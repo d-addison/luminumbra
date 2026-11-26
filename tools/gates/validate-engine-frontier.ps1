@@ -3868,23 +3868,24 @@ function Test-IsolationLayer {
     foreach ($s in $shots) { Assert-PpmArtifact -Path $s.FullName -ArtifactDir $isoDir -Name "IsolationLayer" }
     Assert-CapturePinned -ArtifactDir $isoDir -Name "IsolationLayer (terrain/greenscreen)" -ScreenshotPaths @($shots | ForEach-Object { $_.FullName })
 
-    # Objective backdrop-fill + geometry-present check. numpy REQUIRED (a gate
-    # CI cannot run is not a gate); override with $env:VISUAL_SWEEP_PYTHON.
+    # Each PPM carries a same-frame .coverage.json summary of the exact lower
+    # third ROI. The checker refuses missing evidence and checks backdrop colour.
+    # Stdlib Python only; override with $env:VISUAL_SWEEP_PYTHON.
     $py = $null
     foreach ($cand in @($env:VISUAL_SWEEP_PYTHON, "python", "python3", "py")) {
         if ([string]::IsNullOrWhiteSpace($cand)) { continue }
         if (-not (Get-Command $cand -ErrorAction SilentlyContinue)) { continue }
-        & $cand -c "import numpy" 2>$null
+        & $cand -I -B -c "import json" 2>$null
         if ($LASTEXITCODE -eq 0) { $py = $cand; break }
     }
     if (-not $py) {
-        throw "isolation-layer gate cannot run: no python with numpy found. Install it or set VISUAL_SWEEP_PYTHON (a visual gate that cannot run is not a gate)."
+        throw "isolation-layer gate cannot run: no python found. Install it or set VISUAL_SWEEP_PYTHON (a visual gate that cannot run is not a gate)."
     }
 
     $checkScript = "tools/gates/check-isolation-backdrop.py"
     $outJson = Join-Path $isoDir "isolation-terrain-greenscreen.json"
     $ppmArgs = @($shots | ForEach-Object { $_.FullName })
-    & $py $checkScript "greenscreen" $outJson "true" @ppmArgs
+    & $py -I -B $checkScript "greenscreen" $outJson "true" @ppmArgs
     if ($LASTEXITCODE -ne 0) {
         $detail = if (Test-Path $outJson) { (Get-Content $outJson -Raw) } else { "(no decision JSON produced)" }
         throw "isolation-layer OBJECTIVE CHECK FAILED (backdrop override or layer suppression broke).`n$detail"

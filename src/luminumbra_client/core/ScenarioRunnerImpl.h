@@ -319,6 +319,7 @@ private:
     Luminumbra::EntityID wildlife_arrow_entity{entt::null};
     SkinnedMeshVisualCapture skinned_mesh_capture_a;
     std::vector<unsigned char> skinned_mesh_pixels_a;
+    SkyPixelMask skinned_mesh_mask_a;
     // creature_slice_smoke: data-driven creature game slice. The
     // stimulus appears at 55% progress; captures at 45% and 85%.
     CreatureSliceScene creature_slice_scene;
