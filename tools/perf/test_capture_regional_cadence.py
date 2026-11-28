@@ -118,7 +118,7 @@ class RegionalCadenceCaptureContract(unittest.TestCase):
         self.binary.write_bytes(b"synthetic executable fixture")
         self.args = argparse.Namespace(repository=self.repository, root=self.root, binary=self.binary,
             evidence_dir=self.base / "evidence", presets=list(capture.PRESETS), seeds=["1337"],
-            repeats=2, ticks=2, radius=1, collision_radius=1, anchors=[8])
+            repeats=2, ticks=2, radius=1, collision_radius=1, anchors=[8], cell_timeout=600)
         self.runner = FakeRunner()
         # Artifact-validation cases need no pipe worker. Log-specific cases below
         # restore the real drainer, including coverage with a real Python child.
@@ -583,6 +583,30 @@ class RegionalCadenceCaptureContract(unittest.TestCase):
             with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "identity changed"):
                 capture.capture(self.args, invoke)
             self.assertFalse((self.args.evidence_dir / "capture.json").exists())
+
+    def test_cell_timeout_is_bounded_and_reaches_every_cell(self):
+        for value in (0, 59, 7201, True, 600.0, "600", None):
+            args = copy.copy(self.args)
+            args.cell_timeout = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                capture.capture(args, self.runner)
+            self.assertFalse(self.args.evidence_dir.exists())
+            self.assertEqual(self.runner.calls, [])
+        self.args.cell_timeout = 1800
+        manifest = self.collect()
+        self.assertEqual(len(self.runner.calls), 6)
+        self.assertTrue(all(kwargs["timeout"] == 1800 for _, kwargs in self.runner.calls))
+        self.assertNotIn("cell_timeout", manifest["workload"])
+        required = ["capture", "--root", str(self.root), "--binary", str(self.binary),
+                    "--evidence-dir", str(self.base / "cli-evidence")]
+        for extra, expected in (([], 600), (["--cell-timeout", "1800"], 1800)):
+            with mock.patch.object(capture, "capture", return_value={}) as collect, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(capture.main(required + extra), 0)
+                self.assertEqual(collect.call_args.args[0].cell_timeout, expected)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(capture.main(required + ["--cell-timeout", "59"]), 1)
+        self.assertFalse((self.base / "cli-evidence").exists())
 
     def test_invalid_matrices_refuse_before_evidence_or_launch(self):
         for field, value in (("presets", []), ("presets", ["unknown"]), ("seeds", []),

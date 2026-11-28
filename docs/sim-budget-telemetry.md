@@ -299,7 +299,7 @@ python3 -I -B tools/perf/capture_regional_cadence.py capture \
   --root <runtime-directory> --binary <server-executable> \
   --evidence-dir <new-evidence-directory> \
   --presets default mountains archipelago --seeds 1337 424242 \
-  --anchors 1 8 32 64 --repeats 1 --ticks 3600
+  --anchors 1 8 32 64 --repeats 1 --ticks 3600 --cell-timeout 1800
 python3 -I -B tools/perf/capture_regional_cadence.py compare \
   <before-evidence-directory> <after-evidence-directory> > <comparison-file>
 ```
@@ -311,8 +311,10 @@ the unchanged 32-cell bound. Commands include no-audio, simulation telemetry,
 Inherited `LUMINUMBRA_` overrides are removed from the child environment.
 Capture-only admission bounds are 32 matrix cells, 36,000 ticks per run,
 64 MiB per JSON artifact, 512 MiB total artifact input and a 512 MiB executable.
-Each process has a 600-second deadline and retains at most 16 MiB of combined
-stdout/stderr. Truncation or log I/O failure refuses publication; a per-cell
+Each process has a deadline of `--cell-timeout` seconds (default 600, accepted
+60 to 7,200; it is not a workload input) and retains at most 16 MiB of combined
+stdout/stderr. On a quiet host, a 64-anchor cell at 3,600 ticks needs about
+11 minutes for its two internal runs, so the full matrix above uses 1,800. Truncation or log I/O failure refuses publication; a per-cell
 `cell-N.log.json` records retained bytes, the limit, truncation and log completeness,
 including after process failure or timeout. Unmeasured status fields are null if
 log setup fails. These bounds do not change shipping simulation limits. Larger workloads
