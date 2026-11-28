@@ -27,6 +27,8 @@ COUNTED_WORKLOAD = "distant_regions_v2"
 ANCHORS = (1, 8, 32, 64)
 # Capture/parser allocation bounds only, independent of shipping admission.
 MAX_CELLS, MAX_TICKS = 32, 36000
+# Wall-clock deadline per smoke cell (run plus replay); not a workload input.
+CELL_TIMEOUT_DEFAULT, CELL_TIMEOUT_MIN, CELL_TIMEOUT_MAX = 600, 60, 7200
 MAX_FILE, MAX_TOTAL, MAX_BINARY = 64 * 1024**2, 512 * 1024**2, 512 * 1024**2
 # Existing production water cap, including preparation and both seam endpoints.
 WATER_CELL_CAP = 4096
@@ -303,6 +305,9 @@ def capture(args, runner=None):
     runner = subprocess.run if runner is None else runner
     workload = matrix(list(args.presets), list(args.seeds), args.repeats, args.ticks,
                       args.radius, args.collision_radius, args.anchors)
+    cell_timeout = args.cell_timeout
+    require(type(cell_timeout) is int and CELL_TIMEOUT_MIN <= cell_timeout <= CELL_TIMEOUT_MAX,
+            "invalid per-cell timeout")
     repository, root = args.repository.resolve(strict=True), args.root.resolve(strict=True)
     binary = args.binary.resolve(strict=True)
     evidence = args.evidence_dir.resolve()
@@ -325,7 +330,7 @@ def capture(args, runner=None):
             # draining on POSIX and Windows; no child writes directly to disk.
             with process.bounded_log(evidence / f"cell-{index}.log", status, exclusive=True) as log:
                 completed = runner(argv, cwd=evidence, env=environment.copy(), stdout=log,
-                                   stderr=subprocess.STDOUT, check=False, timeout=600)
+                                   stderr=subprocess.STDOUT, check=False, timeout=cell_timeout)
         finally:
             # Preserve safe diagnostics even on spawn failure or deadline expiry.
             write_new(evidence / f"cell-{index}.log.json", {
@@ -453,6 +458,8 @@ def main(argv=None):
     collect.add_argument("--ticks", type=int, default=3600)
     collect.add_argument("--radius", type=int, default=1)
     collect.add_argument("--collision-radius", type=int, default=1)
+    collect.add_argument("--cell-timeout", type=int, default=CELL_TIMEOUT_DEFAULT,
+                         help=f"seconds per smoke cell, {CELL_TIMEOUT_MIN}-{CELL_TIMEOUT_MAX}")
     comparison = modes.add_parser("compare")
     comparison.add_argument("before", type=Path)
     comparison.add_argument("after", type=Path)
