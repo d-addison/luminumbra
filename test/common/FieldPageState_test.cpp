@@ -62,6 +62,147 @@ void Reseal(std::string& bytes) {
     WriteU(bytes, footer, Fnv(std::string_view(bytes).substr(0, footer)), 8);
 }
 
+// Independent transliteration of the scheduled two-pass algorithm before issue #1441.
+// It deliberately retains the per-cell lookups and computes into its own page copy.
+struct ReferenceCellSlot {
+    FieldPageKey key;
+    std::size_t index = 0;
+};
+
+ReferenceCellSlot ReferenceSlotOf(std::int32_t cell_x, std::int32_t cell_z) {
+    constexpr auto span = FieldPageState::kPageCells;
+    auto page_x = cell_x / span;
+    auto page_z = cell_z / span;
+    if (cell_x % span < 0) {
+        --page_x;
+    }
+    if (cell_z % span < 0) {
+        --page_z;
+    }
+    return {{page_x, page_z},
+            static_cast<std::size_t>((cell_z - page_z * span) * span + cell_x - page_x * span)};
+}
+
+bool ReferenceCellBit(const FieldPage& page, std::size_t index) {
+    return ((page.mask[index / 64] >> (index % 64)) & 1U) != 0;
+}
+
+const FieldPage* ReferenceInitializedPage(const std::map<FieldPageKey, FieldPage>& pages,
+                                          const ReferenceCellSlot& slot) {
+    const auto found = pages.find(slot.key);
+    if (found == pages.end() || !ReferenceCellBit(found->second, slot.index)) {
+        return nullptr;
+    }
+    return &found->second;
+}
+
+std::int32_t ReferenceChannelValue(int channel, std::uint16_t word) {
+    return channel < 2 ? static_cast<std::int32_t>(std::bit_cast<std::int16_t>(word))
+                       : static_cast<std::int32_t>(word);
+}
+
+struct ReferenceScheduledResult {
+    std::map<FieldPageKey, FieldPage> pages;
+    std::map<RegionKey, std::uint64_t> work;
+};
+
+ReferenceScheduledResult
+ReferenceScheduledStep(const FieldPageState& candidate,
+                       const std::map<RegionKey, ActiveRegionRecord>& records,
+                       std::span<const RegionKey> due,
+                       std::uint64_t world_seed,
+                       std::uint64_t tick,
+                       const FieldPageState& previous_tick) {
+    constexpr auto kPageCells = FieldPageState::kPageCells;
+    constexpr auto kChannels = FieldPageState::kChannels;
+    constexpr auto kCadenceTicks = FieldPageState::kCadenceTicks;
+    constexpr auto kRelaxShift = FieldPageState::kRelaxShift;
+    const auto region_of_cell = FieldPageState::region_of_cell;
+    const auto seed_value = FieldPageState::seed_value;
+    ReferenceScheduledResult result{.pages = candidate.pages(), .work = {}};
+    const auto& previous = previous_tick.pages();
+    const std::set<RegionKey> due_keys(due.begin(), due.end());
+    auto& work = result.work;
+    const auto eligible = [&records](RegionKey owner) {
+        const auto found = records.find(owner);
+        return found != records.end() && found->second.state != RegionState::Frozen;
+    };
+    // Seed relaxation uses only the sealed old values, even when an adjacent region's
+    // interior phase differs. No consumer observes a partially updated neighbour.
+    for (const auto& [page_key, old_page] : previous) {
+        for (std::size_t i = 0; i < FieldPage::kCells; ++i) {
+            if (!ReferenceCellBit(old_page, i))
+                continue;
+            const auto x = page_key.x * kPageCells + static_cast<std::int32_t>(i % kPageCells);
+            const auto z = page_key.z * kPageCells + static_cast<std::int32_t>(i / kPageCells);
+            const RegionKey owner = region_of_cell(x, z);
+            if (!eligible(owner) || !due_keys.contains(owner))
+                continue;
+            FieldPage& page = result.pages.at(page_key);
+            for (int channel = 0; channel < kChannels; ++channel)
+                page.cells[static_cast<std::size_t>(channel)][i] = static_cast<std::uint16_t>(
+                    ReferenceChannelValue(channel,
+                                          old_page.cells[static_cast<std::size_t>(channel)][i]) +
+                    ((ReferenceChannelValue(
+                          channel, seed_value(world_seed, channel, x, z, tick / kCadenceTicks)) -
+                      ReferenceChannelValue(
+                          channel, old_page.cells[static_cast<std::size_t>(channel)][i])) >>
+                     kRelaxShift));
+            ++work[owner];
+        }
+    }
+    // Visit every undirected edge once, in page/cell order, and transfer equal/opposite
+    // integer fluxes. The 1/32 edge coefficient plus 1/16 relaxation is a bounded convex
+    // update, so all intermediate and final concentrations remain representable as u16.
+    for (const auto& [page_key, old_page] : previous) {
+        for (std::size_t i = 0; i < FieldPage::kCells; ++i) {
+            if (!ReferenceCellBit(old_page, i))
+                continue;
+            const auto x = page_key.x * kPageCells + static_cast<std::int32_t>(i % kPageCells);
+            const auto z = page_key.z * kPageCells + static_cast<std::int32_t>(i / kPageCells);
+            const RegionKey owner = region_of_cell(x, z);
+            if (!eligible(owner))
+                continue;
+            for (const auto& [dx, dz] : {std::pair{1, 0}, std::pair{0, 1}}) {
+                const ReferenceCellSlot neighbour = ReferenceSlotOf(x + dx, z + dz);
+                const auto* old_neighbour = ReferenceInitializedPage(previous, neighbour);
+                const RegionKey other = region_of_cell(x + dx, z + dz);
+                if (!old_neighbour || !eligible(other))
+                    continue;
+                if (owner == other) {
+                    if (!due_keys.contains(owner))
+                        continue;
+                } else {
+                    const auto shift =
+                        std::max(records.at(owner).cadence_shift, records.at(other).cadence_shift);
+                    if (shift >= 63 || (tick & ((std::uint64_t{1} << shift) - 1)) != 0)
+                        continue;
+                }
+                auto& here = result.pages.at(page_key);
+                auto& there = result.pages.at(neighbour.key);
+                for (int channel = 0; channel < kChannels; ++channel) {
+                    const auto difference =
+                        ReferenceChannelValue(
+                            channel,
+                            old_neighbour
+                                ->cells[static_cast<std::size_t>(channel)][neighbour.index]) -
+                        ReferenceChannelValue(channel,
+                                              old_page.cells[static_cast<std::size_t>(channel)][i]);
+                    const auto flux = difference / 32;
+                    here.cells[static_cast<std::size_t>(channel)][i] = static_cast<std::uint16_t>(
+                        here.cells[static_cast<std::size_t>(channel)][i] + flux);
+                    there.cells[static_cast<std::size_t>(channel)][neighbour.index] =
+                        static_cast<std::uint16_t>(
+                            there.cells[static_cast<std::size_t>(channel)][neighbour.index] - flux);
+                }
+                ++work[owner];
+                ++work[other];
+            }
+        }
+    }
+    return result;
+}
+
 // Region {0,0} at tick 0: 441 cells on four pages (0,0), (0,1), (1,0), (1,1).
 FieldPageState ActivatedStore() {
     FieldPageState store;
@@ -1062,6 +1203,67 @@ TEST(FieldPageStateTest, ScheduledSnapshotMatchesFullSealedInputAndWork) {
         EXPECT_EQ(aliased.step_scheduled(records, due, kSeed, tick, &aliased), work);
         EXPECT_EQ(standalone.serialize(), reference.serialize());
         EXPECT_EQ(aliased.serialize(), reference.serialize());
+    }
+}
+
+TEST(FieldPageStateTest, ScheduledStepMatchesReferenceAcrossManyOwners) {
+    FieldPageState live;
+    std::map<RegionKey, ActiveRegionRecord> records;
+    // 48 adjacent owners straddle both axes and share many physical pages.
+    for (int z = -3; z < 3; ++z) {
+        for (int x = -4; x < 4; ++x) {
+            const RegionKey key{x, z};
+            const int kind = (x + 4 + 8 * (z + 3)) % 5;
+            auto& record = records[key];
+            record.state = kind == 4 ? RegionState::Frozen
+                                     : (kind == 0 ? RegionState::Active : RegionState::Reduced);
+            record.cadence_shift = static_cast<std::uint8_t>(kind == 4 ? 3 : kind);
+            record.cadence_phase = ActiveRegionLedger::phase(key, record.cadence_shift);
+            // Leave one owner uninitialized until its first due tick.
+            if (key != RegionKey{3, 2}) {
+                ASSERT_TRUE(live.activate_region(key, kSeed, 0));
+            }
+        }
+    }
+    for (const RegionKey key : {RegionKey{20, 20}, {-20, -20}, {0, 20}}) {
+        auto& record = records[key];
+        record.state = RegionState::Reduced;
+        record.cadence_shift = 2;
+        record.cadence_phase = ActiveRegionLedger::phase(key, record.cadence_shift);
+        ASSERT_TRUE(live.activate_region(key, kSeed, 0));
+    }
+    // Initialized cells without records border present owners; other outer neighbours
+    // have no initialized cells at all. Neither kind may supply flux.
+    ASSERT_TRUE(live.activate_region({4, -1}, kSeed, 0));
+    ASSERT_TRUE(live.activate_region({0, 3}, kSeed, 0));
+    for (std::uint64_t tick = 1; tick <= 64; ++tick) {
+        SCOPED_TRACE(tick);
+        std::vector<RegionKey> due;
+        for (const auto& [key, record] : records) {
+            if (record.state != RegionState::Frozen &&
+                (tick & ((std::uint64_t{1} << record.cadence_shift) - 1)) == record.cadence_phase) {
+                due.push_back(key);
+            }
+        }
+        const auto previous = live.scheduled_snapshot(records, due, tick);
+        auto candidate = previous;
+        for (const auto owner : due) {
+            if (records.at(owner).state != RegionState::Frozen) {
+                ASSERT_TRUE(candidate.activate_region(owner, kSeed, tick));
+            }
+        }
+        const auto reference =
+            ReferenceScheduledStep(candidate, records, due, kSeed, tick, previous);
+        EXPECT_EQ(candidate.step_scheduled(records, due, kSeed, tick, &previous), reference.work);
+        ASSERT_EQ(candidate.pages().size(), reference.pages.size());
+        for (const auto& [key, expected] : reference.pages) {
+            SCOPED_TRACE(::testing::Message() << "page " << key.x << "," << key.z);
+            const auto found = candidate.pages().find(key);
+            ASSERT_NE(found, candidate.pages().end());
+            EXPECT_EQ(found->second.mask, expected.mask);
+            EXPECT_EQ(found->second.cells, expected.cells);
+        }
+        live.adopt_scheduled_pages(std::move(candidate));
     }
 }
 
