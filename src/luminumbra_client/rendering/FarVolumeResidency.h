@@ -2,6 +2,7 @@
 
 #include "FarVolumeUpload.h"
 #include "FarWorldOwnership.h"
+#include "world/FarWantedSet.h"
 
 #include <array>
 
@@ -23,6 +24,8 @@ struct FarVolumeResidencyLimits {
 struct FarVolumeFrameLimits {
     std::size_t builds = 0, uploads = 0;
     std::uint64_t upload_bytes = 0;
+    // Render-side only: orders within a tier on Handoff; fixture residency ignores it.
+    World::FarCameraMotion motion{};
 };
 enum class FarVolumeEligibility {
     Wanted,

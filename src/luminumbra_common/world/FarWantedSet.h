@@ -53,6 +53,40 @@ std::int64_t FarTileEdgeMeters(std::size_t tier);
 // tier returns infinity.
 double FarTileNearestDistance(const FarTileKey& tile, double x, double z);
 
+// Render-side only. Never read by authority simulation, hashing or saves.
+struct FarCameraMotion {
+    double velocity_x = 0.0; // smoothed horizontal velocity, m/s (world X)
+    double velocity_z = 0.0; // smoothed horizontal velocity, m/s (world Z)
+    double view_x = 0.0;     // horizontal view direction; (0,0) = unknown
+    double view_z = 0.0;
+};
+
+inline constexpr double kFarMotionMinSpeedMps = 2.0;
+inline constexpr double kFarMotionFullSpeedMps = 40.0;
+inline constexpr double kFarMotionMaxBias = 0.5;
+inline constexpr double kFarMotionTravelWeight = 2.0;
+inline constexpr double kFarMotionViewWeight = 1.0;
+inline constexpr double kFarMotionTimeConstantSeconds = 0.25;
+inline constexpr double kFarMotionMaxFrameSeconds = 0.5;
+inline constexpr double kFarMotionTeleportSpeedMps = 2000.0;
+
+// Ordering key within one tier only; never membership, eviction or budgets.
+// Stationary motion returns exactly FarTileNearestDistance.
+double
+FarTilePriorityDistance(const FarTileKey& tile, double x, double z, const FarCameraMotion& motion);
+
+class FarCameraMotionSmoother {
+public:
+    void Reset();
+    // One call per camera sample; dt_seconds is time since the previous sample.
+    FarCameraMotion Update(double x, double z, double view_x, double view_z, double dt_seconds);
+
+private:
+    bool has_position_ = false;
+    double position_x_ = 0.0, position_z_ = 0.0;
+    FarCameraMotion motion_{};
+};
+
 // The tier-(t+1) tile that contains this tile (floor division by 2). Tier 5 and
 // invalid tiers return the key unchanged.
 FarTileKey FarTileParent(const FarTileKey& tile);
@@ -133,12 +167,13 @@ FarEvictionPlan PlanFarEviction(double camera_x,
 // Wanted tiles that need a build started: no resident entry, or an entry in state
 // Wanted, or a Ready/Uploaded/Empty entry that is not current or lacks the span. Rejected and
 // Building entries are skipped. Order: tier descending (coarsest first), then nearest-point
-// distance ascending, then key. At most max_start entries.
+// priority distance ascending, then key. At most max_start entries.
 std::vector<FarTileKey> SelectFarBuilds(double camera_x,
                                         double camera_z,
                                         std::span<const FarTileKey> wanted,
                                         std::span<const FarResidentTile> resident,
-                                        std::size_t max_start);
+                                        std::size_t max_start,
+                                        FarCameraMotion motion = {});
 
 // Resident tiles in state Ready, same ordering as SelectFarBuilds. Stops after
 // max_count tiles or once the running cpu_bytes total would exceed max_bytes, but
@@ -147,7 +182,8 @@ std::vector<FarTileKey> SelectFarUploads(double camera_x,
                                          double camera_z,
                                          std::span<const FarResidentTile> resident,
                                          std::size_t max_count,
-                                         std::uint64_t max_bytes);
+                                         std::uint64_t max_bytes,
+                                         FarCameraMotion motion = {});
 
 struct FarTierCounters {
     std::uint32_t wanted = 0;

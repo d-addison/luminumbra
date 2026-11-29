@@ -1223,7 +1223,9 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
             if (!entry.target)
                 continue;
             tier->order.push_back(i);
-            entry.distance = World::FarTileNearestDistance(entry.target->wanted.identity.key, x, z);
+            // Within-tier ordering priority; nearest distance when the camera is stationary.
+            entry.distance = World::FarTilePriorityDistance(
+                entry.target->wanted.identity.key, x, z, limits.motion);
             if ((entry.eligibility == FarVolumeEligibility::Building ||
                  entry.eligibility == FarVolumeEligibility::Pending) &&
                 held < tier->completion_slots) {

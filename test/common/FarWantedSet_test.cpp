@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -642,4 +643,330 @@ TEST(FarSelection, NonFiniteCameraOrdersLikeTheOrigin) {
     EXPECT_EQ(
         PlanFarEviction(nan, 0.0, resident, std::vector<FarTileKey>{}, FarTierBudgets{}).evict,
         PlanFarEviction(0.0, 0.0, resident, std::vector<FarTileKey>{}, FarTierBudgets{}).evict);
+}
+
+namespace {
+
+std::array<FarCameraMotion, 8> TravelMotions() {
+    return {{{},
+             {kFarMotionMinSpeedMps, 0.0, 0.0, 1.0},
+             {kFarMotionFullSpeedMps, 0.0, 1.0, 0.0},
+             {-kFarMotionFullSpeedMps, 0.0, -1.0, 0.0},
+             {kFarMotionFullSpeedMps, 0.0, 0.0, 1.0},
+             {0.0, kFarMotionFullSpeedMps * 2.0, 1.0, 0.0},
+             {12.0, -5.0, -1.0, 0.0},
+             {kFarMotionFullSpeedMps, 0.0, 0.0, 0.0}}};
+}
+
+void ExpectSameMotion(const FarCameraMotion& actual, const FarCameraMotion& expected) {
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(actual.velocity_x),
+              std::bit_cast<std::uint64_t>(expected.velocity_x));
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(actual.velocity_z),
+              std::bit_cast<std::uint64_t>(expected.velocity_z));
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(actual.view_x),
+              std::bit_cast<std::uint64_t>(expected.view_x));
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(actual.view_z),
+              std::bit_cast<std::uint64_t>(expected.view_z));
+}
+
+} // namespace
+
+TEST(FarTravelPriority, StationaryMatchesNearestDistanceExactly) {
+    std::vector<FarTileKey> wanted;
+    for (std::size_t tier = 1; tier <= kFarTierCount; ++tier) {
+        for (std::int64_t tz = -3; tz <= 3; ++tz) {
+            for (std::int64_t tx = -3; tx <= 3; ++tx) {
+                wanted.push_back(Key(tier, tx, tz));
+            }
+        }
+    }
+    const auto resident = ResidentFor(wanted, FarTileState::Ready);
+    const double camera_x = static_cast<double>(FarTileEdgeMeters(1)) / 3.0;
+    const double camera_z = -camera_x;
+    const auto builds = SelectFarBuilds(camera_x, camera_z, wanted, {}, wanted.size());
+    const auto uploads = SelectFarUploads(camera_x, camera_z, resident, wanted.size(), 0);
+    const std::array<FarCameraMotion, 4> motions = {{{},
+                                                     {0.0, 0.0, 1.0, 0.0},
+                                                     {kFarMotionMinSpeedMps / 2.0, 0.0, 0.0, 1.0},
+                                                     {0.0, -kFarMotionMinSpeedMps, 1.0, 0.0}}};
+    for (const auto& motion : motions) {
+        for (const auto& key : wanted) {
+            EXPECT_EQ(FarTilePriorityDistance(key, camera_x, camera_z, motion),
+                      FarTileNearestDistance(key, camera_x, camera_z));
+        }
+        EXPECT_EQ(SelectFarBuilds(camera_x, camera_z, wanted, {}, wanted.size(), motion), builds);
+        EXPECT_EQ(SelectFarUploads(camera_x, camera_z, resident, wanted.size(), 0, motion),
+                  uploads);
+    }
+}
+
+TEST(FarTravelPriority, MovingForwardPrefersTilesAhead) {
+    const double center = static_cast<double>(FarTileEdgeMeters(1)) / 2.0;
+    const auto positive = Key(1, 1, 0);
+    const auto negative = Key(1, -1, 0);
+    const std::vector<FarTileKey> wanted = {positive, negative};
+    const auto resident = ResidentFor(wanted, FarTileState::Ready);
+    const FarCameraMotion forward{kFarMotionFullSpeedMps, 0.0, 1.0, 0.0};
+    const FarCameraMotion reverse{-kFarMotionFullSpeedMps, 0.0, -1.0, 0.0};
+    EXPECT_EQ(FarTileNearestDistance(positive, center, center),
+              FarTileNearestDistance(negative, center, center));
+    EXPECT_LT(FarTilePriorityDistance(positive, center, center, forward),
+              FarTilePriorityDistance(negative, center, center, forward));
+    EXPECT_LT(FarTilePriorityDistance(negative, center, center, reverse),
+              FarTilePriorityDistance(positive, center, center, reverse));
+    EXPECT_EQ(SelectFarBuilds(center, center, wanted, {}, 1), std::vector<FarTileKey>{negative});
+    EXPECT_EQ(SelectFarUploads(center, center, resident, 1, 0), std::vector<FarTileKey>{negative});
+    for (const auto& motion : {forward, reverse}) {
+        const auto expected = motion.velocity_x > 0.0 ? positive : negative;
+        EXPECT_EQ(SelectFarBuilds(center, center, wanted, {}, 1, motion),
+                  std::vector<FarTileKey>{expected});
+        EXPECT_EQ(SelectFarUploads(center, center, resident, 1, 0, motion),
+                  std::vector<FarTileKey>{expected});
+    }
+    const double distance = FarTileNearestDistance(positive, center, center);
+    EXPECT_EQ(FarTilePriorityDistance(positive, center, center, forward),
+              distance * (1.0 - kFarMotionMaxBias));
+    EXPECT_EQ(FarTilePriorityDistance(negative, center, center, forward),
+              distance * (1.0 + kFarMotionMaxBias));
+    const FarCameraMotion partial{
+        (kFarMotionMinSpeedMps + kFarMotionFullSpeedMps) / 2.0, 0.0, 1.0, 0.0};
+    EXPECT_EQ(FarTilePriorityDistance(positive, center, center, partial),
+              distance * (1.0 - kFarMotionMaxBias / 2.0));
+    auto faster = forward;
+    faster.velocity_x *= 2.0;
+    EXPECT_EQ(FarTilePriorityDistance(positive, center, center, faster),
+              FarTilePriorityDistance(positive, center, center, forward));
+}
+
+TEST(FarTravelPriority, LookingSidewaysPrefersTheViewDirection) {
+    const double center = static_cast<double>(FarTileEdgeMeters(1)) / 2.0;
+    const std::vector<FarTileKey> wanted = {Key(1, 0, -1), Key(1, 0, 1)};
+    const auto resident = ResidentFor(wanted, FarTileState::Ready);
+    for (const double view_z : {-1.0, 1.0}) {
+        const FarCameraMotion motion{kFarMotionFullSpeedMps, 0.0, 0.0, view_z};
+        const auto expected = view_z > 0.0 ? wanted[1] : wanted[0];
+        const auto other = view_z > 0.0 ? wanted[0] : wanted[1];
+        EXPECT_LT(FarTilePriorityDistance(expected, center, center, motion),
+                  FarTilePriorityDistance(other, center, center, motion));
+        EXPECT_EQ(SelectFarBuilds(center, center, wanted, {}, 1, motion),
+                  std::vector<FarTileKey>{expected});
+        EXPECT_EQ(SelectFarUploads(center, center, resident, 1, 0, motion),
+                  std::vector<FarTileKey>{expected});
+        const FarCameraMotion slow{kFarMotionMinSpeedMps / 2.0, 0.0, 0.0, view_z};
+        EXPECT_EQ(SelectFarBuilds(center, center, wanted, {}, 1, slow),
+                  SelectFarBuilds(center, center, wanted, {}, 1));
+    }
+}
+
+TEST(FarTravelPriority, TiesBreakByKeyAndIgnoreInputOrder) {
+    const double center = static_cast<double>(FarTileEdgeMeters(1)) / 2.0;
+    std::vector<FarTileKey> wanted = {Key(1, 1, 1), Key(1, 1, -1), Key(1, -1, 1), Key(1, -1, -1)};
+    auto resident = ResidentFor(wanted, FarTileState::Ready);
+    const FarCameraMotion forward{kFarMotionFullSpeedMps, 0.0, 1.0, 0.0};
+    EXPECT_EQ(FarTilePriorityDistance(wanted[0], center, center, forward),
+              FarTilePriorityDistance(wanted[1], center, center, forward));
+    const std::vector<FarTileKey> tied_order = {wanted[1], wanted[0], wanted[3], wanted[2]};
+    EXPECT_EQ(SelectFarBuilds(center, center, wanted, {}, wanted.size(), forward), tied_order);
+    for (const auto& motion : TravelMotions()) {
+        const auto builds = SelectFarBuilds(center, center, wanted, {}, wanted.size(), motion);
+        const auto uploads = SelectFarUploads(center, center, resident, resident.size(), 0, motion);
+        for (std::size_t permutation = 0; permutation < wanted.size(); ++permutation) {
+            std::rotate(wanted.begin(), wanted.begin() + 1, wanted.end());
+            std::reverse(resident.begin(), resident.end());
+            EXPECT_EQ(SelectFarBuilds(center, center, wanted, {}, wanted.size(), motion), builds);
+            EXPECT_EQ(SelectFarUploads(center, center, resident, resident.size(), 0, motion),
+                      uploads);
+        }
+    }
+}
+
+TEST(FarTravelPriority, PriorityIsFiniteNonNegativeAndStrictWeak) {
+    const double center = static_cast<double>(FarTileEdgeMeters(1)) / 2.0;
+    std::vector<FarTileKey> tiles;
+    for (std::int64_t tz = -1; tz <= 1; ++tz) {
+        for (std::int64_t tx = -1; tx <= 1; ++tx) {
+            tiles.push_back(Key(1, tx, tz));
+        }
+    }
+    for (const auto& motion : TravelMotions()) {
+        const auto before = [&](const FarTileKey& lhs, const FarTileKey& rhs) {
+            const double left = FarTilePriorityDistance(lhs, center, center, motion);
+            const double right = FarTilePriorityDistance(rhs, center, center, motion);
+            return left != right ? left < right : lhs < rhs;
+        };
+        for (const auto& first : tiles) {
+            const double priority = FarTilePriorityDistance(first, center, center, motion);
+            EXPECT_TRUE(std::isfinite(priority));
+            EXPECT_GE(priority, 0.0);
+            EXPECT_FALSE(before(first, first));
+            for (const auto& second : tiles) {
+                if (before(first, second)) {
+                    EXPECT_FALSE(before(second, first));
+                }
+                for (const auto& third : tiles) {
+                    if (before(first, second) && before(second, third)) {
+                        EXPECT_TRUE(before(first, third));
+                    }
+                }
+            }
+        }
+        EXPECT_EQ(FarTilePriorityDistance(Key(1, 0, 0), center, center, motion), 0.0);
+        std::sort(tiles.begin(), tiles.end(), before);
+        EXPECT_EQ(tiles.front(), Key(1, 0, 0));
+        const auto expected = tiles;
+        std::reverse(tiles.begin(), tiles.end());
+        std::sort(tiles.begin(), tiles.end(), before);
+        EXPECT_EQ(tiles, expected);
+    }
+}
+
+TEST(FarTravelPriority, TierOrderAndMembershipAreUnchangedByMotion) {
+    std::vector<FarTileKey> wanted;
+    ASSERT_EQ(ComputeFarWantedSet(0.0, 0.0, wanted), FarWantedError::None);
+    const auto resident = ResidentFor(wanted, FarTileState::Ready);
+    auto stationary = SelectFarBuilds(0.0, 0.0, wanted, {}, wanted.size());
+    std::sort(stationary.begin(), stationary.end());
+    for (const auto& motion : TravelMotions()) {
+        auto builds = SelectFarBuilds(0.0, 0.0, wanted, {}, wanted.size(), motion);
+        const auto uploads = SelectFarUploads(0.0, 0.0, resident, resident.size(), 0, motion);
+        EXPECT_EQ(uploads, builds);
+        ASSERT_FALSE(builds.empty());
+        EXPECT_EQ(builds.front().tier, kFarTierCount);
+        for (std::size_t index = 1; index < builds.size(); ++index) {
+            EXPECT_GE(builds[index - 1].tier, builds[index].tier);
+        }
+        std::sort(builds.begin(), builds.end());
+        EXPECT_EQ(builds, stationary);
+    }
+    const std::vector<FarTileKey> opposed = {Key(1, 1, 0), Key(kFarTierCount, -2, 0)};
+    const FarCameraMotion forward{kFarMotionFullSpeedMps, 0.0, 1.0, 0.0};
+    EXPECT_EQ(SelectFarBuilds(0.0, 0.0, opposed, {}, 1, forward),
+              std::vector<FarTileKey>{opposed[1]});
+    const std::vector<FarResidentTile> sized = {MakeResident(opposed[0], FarTileState::Ready, 20),
+                                                MakeResident(opposed[1], FarTileState::Ready, 100)};
+    EXPECT_EQ(SelectFarUploads(0.0, 0.0, sized, 2, 50, forward),
+              std::vector<FarTileKey>{opposed[1]});
+    EXPECT_TRUE(SelectFarBuilds(0.0, 0.0, opposed, {}, 0, forward).empty());
+    EXPECT_TRUE(SelectFarUploads(0.0, 0.0, sized, 0, 50, forward).empty());
+}
+
+TEST(FarTravelPriority, NonFiniteOrDegenerateMotionIsStationary) {
+    const double center = static_cast<double>(FarTileEdgeMeters(1)) / 2.0;
+    const std::vector<FarTileKey> wanted = {Key(1, 1, 0), Key(1, -1, 0), Key(1, 0, 0)};
+    const auto resident = ResidentFor(wanted, FarTileState::Ready);
+    const FarCameraMotion forward{kFarMotionFullSpeedMps, 0.0, 1.0, 0.0};
+    for (const double invalid : {std::numeric_limits<double>::quiet_NaN(),
+                                 std::numeric_limits<double>::infinity(),
+                                 -std::numeric_limits<double>::infinity()}) {
+        const std::array<FarCameraMotion, 4> motions = {
+            {{invalid, 0.0, 1.0, 0.0},
+             {0.0, invalid, 1.0, 0.0},
+             {kFarMotionFullSpeedMps, 0.0, invalid, 0.0},
+             {kFarMotionFullSpeedMps, 0.0, 0.0, invalid}}};
+        for (const auto& motion : motions) {
+            for (const auto& key : wanted) {
+                EXPECT_EQ(FarTilePriorityDistance(key, center, center, motion),
+                          FarTileNearestDistance(key, center, center));
+            }
+            EXPECT_EQ(SelectFarBuilds(center, center, wanted, {}, wanted.size(), motion),
+                      SelectFarBuilds(center, center, wanted, {}, wanted.size()));
+            EXPECT_EQ(SelectFarUploads(center, center, resident, resident.size(), 0, motion),
+                      SelectFarUploads(center, center, resident, resident.size(), 0));
+        }
+    }
+    // Unknown view uses travel alone; opposite view cannot outweigh travel.
+    for (const double view_x : {0.0, -1.0, -kFarMotionTravelWeight}) {
+        const FarCameraMotion motion{kFarMotionFullSpeedMps, 0.0, view_x, 0.0};
+        for (const auto& key : wanted) {
+            EXPECT_EQ(FarTilePriorityDistance(key, center, center, motion),
+                      FarTilePriorityDistance(key, center, center, forward));
+        }
+    }
+    const double maximum = std::numeric_limits<double>::max();
+    const FarCameraMotion unrepresentable_speed{maximum, maximum, 0.0, 0.0};
+    const FarCameraMotion unrepresentable_view{kFarMotionFullSpeedMps, 0.0, maximum, maximum};
+    for (const auto& key : wanted) {
+        EXPECT_EQ(FarTilePriorityDistance(key, center, center, unrepresentable_speed),
+                  FarTileNearestDistance(key, center, center));
+        EXPECT_EQ(FarTilePriorityDistance(key, center, center, unrepresentable_view),
+                  FarTilePriorityDistance(key, center, center, forward));
+    }
+    for (const auto& motion : TravelMotions()) {
+        for (const std::size_t tier : {0U, 6U}) {
+            EXPECT_EQ(FarTilePriorityDistance(Key(tier, 0, 0), center, center, motion),
+                      std::numeric_limits<double>::infinity());
+        }
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        EXPECT_EQ(SelectFarBuilds(nan, nan, wanted, {}, wanted.size(), motion),
+                  SelectFarBuilds(0.0, 0.0, wanted, {}, wanted.size(), motion));
+        EXPECT_EQ(SelectFarUploads(nan, nan, resident, resident.size(), 0, motion),
+                  SelectFarUploads(0.0, 0.0, resident, resident.size(), 0, motion));
+    }
+}
+
+TEST(FarTravelPriority, SmootherConvergesAndIsDeterministic) {
+    FarCameraMotionSmoother smoother;
+    FarCameraMotionSmoother replay;
+    constexpr double dt = 1.0 / 60.0;
+    FarCameraMotion motion;
+    for (std::size_t sample = 0; sample <= 600; ++sample) {
+        const double time = static_cast<double>(sample) * dt;
+        motion = smoother.Update(12.0 * time, -5.0 * time, 3.0, -2.0, dt);
+        ExpectSameMotion(motion, replay.Update(12.0 * time, -5.0 * time, 3.0, -2.0, dt));
+    }
+    EXPECT_NEAR(motion.velocity_x, 12.0, 1e-10);
+    EXPECT_NEAR(motion.velocity_z, -5.0, 1e-10);
+    for (const double invalid_dt : {0.0,
+                                    -dt,
+                                    std::numeric_limits<double>::quiet_NaN(),
+                                    std::numeric_limits<double>::infinity()}) {
+        const auto unchanged = smoother.Update(10000.0, -10000.0, 1.0, 2.0, invalid_dt);
+        EXPECT_EQ(unchanged.velocity_x, motion.velocity_x);
+        EXPECT_EQ(unchanged.velocity_z, motion.velocity_z);
+        EXPECT_EQ(unchanged.view_x, 1.0);
+        EXPECT_EQ(unchanged.view_z, 2.0);
+    }
+    // The skipped samples must not move the stored position either.
+    ExpectSameMotion(smoother.Update(120.0 + 12.0 * dt, -50.0 - 5.0 * dt, 3.0, -2.0, dt),
+                     replay.Update(120.0 + 12.0 * dt, -50.0 - 5.0 * dt, 3.0, -2.0, dt));
+    motion = smoother.Update(200.0, 300.0, 1.0, 0.0, kFarMotionMaxFrameSeconds + dt);
+    EXPECT_EQ(motion.velocity_x, 0.0);
+    EXPECT_EQ(motion.velocity_z, 0.0);
+    motion = smoother.Update(201.0, 300.0, 1.0, 0.0, dt);
+    const double alpha = 1.0 - std::exp(-dt / kFarMotionTimeConstantSeconds);
+    EXPECT_DOUBLE_EQ(motion.velocity_x, alpha / dt);
+    const double jump = 201.0 + (kFarMotionTeleportSpeedMps + 1.0) * dt;
+    motion = smoother.Update(jump, 300.0, 1.0, 0.0, dt);
+    EXPECT_EQ(motion.velocity_x, 0.0);
+    EXPECT_EQ(motion.velocity_z, 0.0);
+    EXPECT_DOUBLE_EQ(smoother.Update(jump + 1.0, 300.0, 1.0, 0.0, dt).velocity_x, alpha / dt);
+
+    for (const double invalid :
+         {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+        for (const bool invalid_x : {false, true}) {
+            motion = smoother.Update(
+                invalid_x ? invalid : 1.0, invalid_x ? 1.0 : invalid, 3.0, invalid, dt);
+            EXPECT_EQ(motion.velocity_x, 0.0);
+            EXPECT_EQ(motion.velocity_z, 0.0);
+            EXPECT_EQ(motion.view_x, 3.0);
+            EXPECT_EQ(motion.view_z, 0.0);
+            motion = smoother.Update(50.0, 60.0, invalid, 4.0, dt);
+            EXPECT_EQ(motion.velocity_x, 0.0);
+            EXPECT_EQ(motion.velocity_z, 0.0);
+            EXPECT_EQ(motion.view_x, 0.0);
+            EXPECT_EQ(motion.view_z, 4.0);
+            EXPECT_GT(smoother.Update(51.0, 60.0, 0.0, 0.0, dt).velocity_x, 0.0);
+        }
+    }
+    smoother.Reset();
+    ExpectSameMotion(smoother.Update(0.0, 0.0, 0.0, 0.0, -dt), FarCameraMotion{});
+    EXPECT_GT(smoother.Update(1.0, 0.0, 0.0, 0.0, dt).velocity_x, 0.0);
+    smoother.Reset();
+    smoother.Update(0.0, 0.0, 0.0, 0.0, dt);
+    const auto threshold = smoother.Update(kFarMotionTeleportSpeedMps * kFarMotionMaxFrameSeconds,
+                                           0.0,
+                                           0.0,
+                                           0.0,
+                                           kFarMotionMaxFrameSeconds);
+    EXPECT_GT(threshold.velocity_x, 0.0);
 }

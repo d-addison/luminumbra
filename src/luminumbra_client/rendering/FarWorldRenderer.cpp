@@ -629,17 +629,32 @@ FarWorldRenderer::ValidateAndRecordRequests(std::span<const FarVolumeWantedReque
     return FarWorldRefusal::None;
 }
 
+void FarWorldRenderer::SetCameraHeading(double view_x, double view_z, double delta_seconds) {
+    CheckOwner();
+    camera_view_x_ = view_x;
+    camera_view_z_ = view_z;
+    if (std::isfinite(delta_seconds) && delta_seconds > 0.0) {
+        pending_seconds_ =
+            std::min(std::numeric_limits<double>::max(), pending_seconds_ + delta_seconds);
+    }
+}
+
 bool FarWorldRenderer::PrepareFrame(std::uint64_t frame,
                                     const std::array<double, 3>& camera,
                                     std::span<const FarVolumeCoverageSpan> extensions) {
     CheckOwner();
+    const auto motion = motion_smoother_.Update(
+        camera[0], camera[2], camera_view_x_, camera_view_z_, pending_seconds_);
+    pending_seconds_ = 0.0;
     if (session_) {
         if (stopping_ || !extensions.empty() ||
             Selection(FarWorldPurpose::World).effective != FarWorldMode::Ladder ||
             (advanced_frame_ && frame <= *advanced_frame_)) {
             return false;
         }
-        if (!session_->AdvanceFrame(frame, camera, limits_.frame)) {
+        auto frame_limits = limits_.frame;
+        frame_limits.motion = motion;
+        if (!session_->AdvanceFrame(frame, camera, frame_limits)) {
             return false;
         }
         advanced_frame_ = frame;
@@ -1017,6 +1032,10 @@ const FarWorldTerrainCoverage& FarWorldRenderer::TerrainCoverage() const {
 }
 
 void FarWorldRenderer::Drain() {
+    motion_smoother_.Reset();
+    camera_view_x_ = 0.0;
+    camera_view_z_ = 0.0;
+    pending_seconds_ = 0.0;
     refresh_refusal_ = FarWorldRefusal::None;
     refresh_failure_ = {};
     refresh_work_.reset();
