@@ -246,7 +246,8 @@ public:
     // Plan one frame over a schedule previously returned by schedule(). Walks the schedule
     // backwards keeping the set of demanded resources: a node is live when it is a root, is
     // externally consumed, or writes a demanded resource. A live node demands what it reads
-    // and stops demanding what it fully overwrites. Idle nodes are skipped without demanding
+    // and what it blends over, and stops demanding what it fully overwrites. Idle nodes are
+    // skipped without demanding
     // anything. Everything else is pruned.
     RenderGraphPlan plan_frame(const std::vector<std::string>& order,
                                const RenderGraphFrameInputs& inputs) const {
@@ -278,11 +279,20 @@ public:
                 continue;
             live[k] = 1;
             const auto overwritten = m_overwrites.find(node->name);
-            if (overwritten != m_overwrites.end()) {
+            const bool has_overwrites = overwritten != m_overwrites.end();
+            if (has_overwrites) {
                 for (const std::string& resource : overwritten->second) {
                     demanded.erase(std::remove(demanded.begin(), demanded.end(), resource),
                                    demanded.end());
                 }
+            }
+            // A write that is not a declared overwrite blends over the earlier contents, so a
+            // live node demands those contents even when nothing reads the resource after it.
+            for (const std::string& written : node->writes) {
+                if (has_overwrites && listed(overwritten->second, written))
+                    continue;
+                if (!listed(demanded, written))
+                    demanded.push_back(written);
             }
             for (const std::vector<std::string>* reads :
                  {&node->reads, &node->latest_writer_reads}) {

@@ -1763,6 +1763,30 @@ TEST(RenderGraphPruning, OverwriteDeclarationsDecideWhetherEarlierWritersStayAli
     EXPECT_TRUE(build(true).plan_frame(PlanInputs({"second"})).pruned.empty());
 }
 
+TEST(RenderGraphPruning, LiveBlendKeepsEarlierWriterWithoutDownstreamReader) {
+    namespace R = Luminumbra::Rendering;
+    const auto build = [](bool root, bool overwrites) {
+        R::RenderGraph g;
+        g.add({"first", {}, {"color"}, {}, false});
+        g.add({"second", {}, {"color"}, {}, false});
+        if (root) {
+            g.declare_root("second");
+        }
+        if (overwrites) {
+            g.declare_overwrites("second", {"color"});
+        }
+        return g;
+    };
+    // A root or externally consumed blend draws over the earlier writer's output, so that
+    // writer stays live even though no later node reads the resource.
+    EXPECT_TRUE(build(true, false).plan_frame(PlanInputs()).pruned.empty());
+    EXPECT_TRUE(build(false, false).plan_frame(PlanInputs({}, {"second"})).pruned.empty());
+    // A full overwrite still makes the earlier writer dead.
+    const std::vector<std::string> pruned = {"first"};
+    EXPECT_EQ(build(true, true).plan_frame(PlanInputs()).pruned, pruned);
+    EXPECT_EQ(build(false, true).plan_frame(PlanInputs({}, {"second"})).pruned, pruned);
+}
+
 TEST(RenderGraphPruning, ExternalConsumersKeepProducersAndUnknownNamesAreReported) {
     namespace R = Luminumbra::Rendering;
     R::RenderGraph g;
