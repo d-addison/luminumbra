@@ -5,6 +5,7 @@
 //      empty or '0'-prefixed values disable impostors without refusing world entry.
 #include <gtest/gtest.h>
 
+#include "app/HudDocumentSignatures.h"
 #include "core/BenchmarkPose.h"
 #include "core/TimelapseVista.h"
 #include "player/SaveAnchor.h"
@@ -22,6 +23,74 @@ namespace {
 constexpr float kStanding = 1.8f;
 constexpr float kCrouch = 0.9f;
 } // namespace
+
+TEST(HudDocumentSignatures, UnchangedInitialGenerationPreservesSignatures) {
+    std::uint64_t seen_generation = 0;
+    std::string objective = "objective";
+    std::string farming = "farming";
+    std::string codex = "codex";
+
+    EXPECT_FALSE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
+        seen_generation, 0, objective, farming, codex));
+    EXPECT_EQ(seen_generation, 0u);
+    EXPECT_EQ(objective, "objective");
+    EXPECT_EQ(farming, "farming");
+    EXPECT_EQ(codex, "codex");
+}
+
+TEST(HudDocumentSignatures, ReplacementClearsOnceAndPreservesRewrittenSignatures) {
+    std::uint64_t seen_generation = 0;
+    std::string objective = "objective";
+    std::string farming = "farming";
+    std::string codex = "codex";
+
+    EXPECT_TRUE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
+        seen_generation, 1, objective, farming, codex));
+    EXPECT_EQ(seen_generation, 1u);
+    EXPECT_TRUE(objective.empty());
+    EXPECT_TRUE(farming.empty());
+    EXPECT_TRUE(codex.empty());
+
+    objective = "rewritten objective";
+    farming = "rewritten farming";
+    codex = "rewritten codex";
+    EXPECT_FALSE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
+        seen_generation, 1, objective, farming, codex));
+    EXPECT_EQ(seen_generation, 1u);
+    EXPECT_EQ(objective, "rewritten objective");
+    EXPECT_EQ(farming, "rewritten farming");
+    EXPECT_EQ(codex, "rewritten codex");
+}
+
+TEST(HudDocumentSignatures, HotReloadAndReentryEachClearOnce) {
+    std::uint64_t seen_generation = 0;
+    std::string objective;
+    std::string farming;
+    std::string codex;
+
+    for (std::uint64_t generation = 1; generation <= 3; ++generation) {
+        SCOPED_TRACE(generation);
+        objective = "objective";
+        farming = "farming";
+        codex = "codex";
+        EXPECT_TRUE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
+            seen_generation, generation, objective, farming, codex));
+        EXPECT_EQ(seen_generation, generation);
+        EXPECT_TRUE(objective.empty());
+        EXPECT_TRUE(farming.empty());
+        EXPECT_TRUE(codex.empty());
+
+        objective = "rewritten objective";
+        farming = "rewritten farming";
+        codex = "rewritten codex";
+        EXPECT_FALSE(Luminumbra::Client::App::InvalidateHudSignaturesOnDocumentChange(
+            seen_generation, generation, objective, farming, codex));
+        EXPECT_EQ(seen_generation, generation);
+        EXPECT_EQ(objective, "rewritten objective");
+        EXPECT_EQ(farming, "rewritten farming");
+        EXPECT_EQ(codex, "rewritten codex");
+    }
+}
 
 TEST(SaveAnchor, StandingSaveRoundTripsFeet) {
     const glm::vec3 feet(12.0f, 17.152279f, 8.0f);
