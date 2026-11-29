@@ -244,6 +244,37 @@ void traversal_deterministic() {
     refuses([&] { a.sample(1801); });
 }
 
+void soak_fixtures() {
+    const std::array<std::pair<const char*, int>, 2> fixtures = {
+        {{"soak.traversal", 18000}, {"soak-smoke.traversal", 1800}}};
+    for (const auto& [name, expectedTicks] : fixtures) {
+        std::istringstream input(fixture(name));
+        const auto traversal = Traversal::read(input);
+        require(traversal.tickRate == 30 && traversal.speed == 100);
+        require(traversal.expectedTicks == expectedTicks);
+        require(traversal.expectedTicks == traversal.duration * 30);
+        const auto start = traversal.sample(0).position;
+        require(start == traversal.path.front().position);
+        for (int tick = 0; tick <= traversal.expectedTicks; tick += 30) {
+            for (const double coordinate : traversal.sample(tick).position) {
+                require(std::abs(coordinate) <= 32000);
+            }
+        }
+        const auto finish = traversal.sample(traversal.expectedTicks).position;
+        for (const double coordinate : finish) {
+            require(std::abs(coordinate) <= 32000);
+        }
+        const auto previous = traversal.sample(traversal.expectedTicks - 30).position;
+        const double distance =
+            std::hypot(finish[0] - previous[0], finish[1] - previous[1], finish[2] - previous[2]);
+        require(std::abs(distance - 100) <= 1);
+        if (expectedTicks == 18000) {
+            require(traversal.expectedTicks == static_cast<int>(kMaxFrames));
+            require(finish[0] - start[0] >= 20000);
+        }
+    }
+}
+
 void traversal_refusal() {
     const auto source = fixture("surface-flight.traversal");
     for (const auto& replacement : std::vector<std::pair<std::string, std::string>>{
@@ -791,7 +822,9 @@ int main(int argc, char** argv) {
             statistics();
         else if (name == "traversal")
             traversal_deterministic();
-        else if (name == "refusal")
+        else if (name == "soak") {
+            soak_fixtures();
+        } else if (name == "refusal")
             traversal_refusal();
         else if (name == "workloads")
             workload_definitions();
