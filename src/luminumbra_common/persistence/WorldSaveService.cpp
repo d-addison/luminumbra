@@ -137,7 +137,66 @@ std::vector<const std::shared_mutex*>& HeldPublicationMutexes() {
 }
 } // namespace
 
+namespace {
+DurabilityCounts& DurabilityCounters() {
+    static thread_local DurabilityCounts counts;
+    return counts;
+}
+} // namespace
+
+void reset_durability_counts_for_testing() {
+    DurabilityCounters() = {};
+}
+
+DurabilityCounts read_durability_counts_for_testing() {
+    return DurabilityCounters();
+}
+
 namespace detail {
+
+DirectoryFlushBatch*& DirectoryFlushBatch::active() {
+    static thread_local DirectoryFlushBatch* batch = nullptr;
+    return batch;
+}
+
+DirectoryFlushBatch::DirectoryFlushBatch()
+    : m_previous(active()) {
+    active() = this;
+}
+
+DirectoryFlushBatch::~DirectoryFlushBatch() {
+    active() = m_previous;
+}
+
+bool DirectoryFlushBatch::defer(const std::filesystem::path& directory) {
+    if (!active())
+        return false;
+    active()->m_directories.insert(directory);
+    return true;
+}
+
+bool DirectoryFlushBatch::barrier(std::vector<std::string>* errors) {
+    auto* batch = active();
+    if (!batch)
+        return true;
+    const bool flushed = batch->flush(errors);
+    active() = batch;
+    return flushed;
+}
+
+bool DirectoryFlushBatch::flush(std::vector<std::string>* errors) {
+    // Bypass all enclosing batches: success is a real durable phase barrier.
+    active() = nullptr;
+    for (const auto& directory : m_directories) {
+        if (!WorldSaveService::durable_flush_directory(directory, errors)) {
+            active() = m_previous;
+            return false;
+        }
+    }
+    m_directories.clear();
+    active() = m_previous;
+    return true;
+}
 
 struct RegionFileSync {
     std::shared_mutex publication;
@@ -997,8 +1056,10 @@ public:
 
     bool flush() const {
 #if defined(_WIN32)
+        ++DurabilityCounters().file_flushes;
         return ::FlushFileBuffers(m_handle) != 0;
 #else
+        ++DurabilityCounters().file_flushes;
         int flushed = 0;
         do {
             flushed = ::fsync(m_descriptor);
@@ -1252,6 +1313,7 @@ public:
             // Keep only an attributes-only, open-by-ID handle across that reopen.
             retain_publication_identity();
             CreatedWorldArtifacts::publish_bound_file(m_path, destination, m_handle, stage);
+            ++DurabilityCounters().file_flushes;
 #else
             CreatedWorldArtifacts::publish_bound_file(m_path, destination, m_descriptor, stage);
 #endif
@@ -1975,6 +2037,7 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
         }
     }
 
+    ++DurabilityCounters().file_flushes;
     if (!::FlushFileBuffers(file)) {
         const DWORD error = ::GetLastError();
         ::CloseHandle(file);
@@ -2084,6 +2147,7 @@ bool ReplaceRegionFileAtomically(const std::filesystem::path& temp,
                                                      destination,
                                                      GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES);
         // Flush the published object's data and metadata through its bound link.
+        ++DurabilityCounters().file_flushes;
         if (!::FlushFileBuffers(file))
             throw std::system_error(static_cast<int>(::GetLastError()),
                                     std::system_category(),
@@ -2190,6 +2254,7 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
         }
     }
 
+    ++DurabilityCounters().file_flushes;
     while (::fsync(file) != 0) {
         if (errno == EINTR) {
             continue;
@@ -2281,6 +2346,12 @@ bool ReplaceRegionFileAtomically(const std::filesystem::path& temp,
                      Filesystem::GenericUtf8PathString(parent));
         return false;
     }
+    if (detail::DirectoryFlushBatch::defer(parent)) {
+        detail::DirectoryFlushBatch::defer(temp.has_parent_path() ? temp.parent_path()
+                                                                  : std::filesystem::path("."));
+        return true;
+    }
+    ++DurabilityCounters().directory_flushes;
     int directory_flags = O_RDONLY;
 #if defined(O_DIRECTORY)
     directory_flags |= O_DIRECTORY;
@@ -2326,6 +2397,9 @@ bool FlushDirectoryEntry(const std::filesystem::path& directory_path,
                      Filesystem::GenericUtf8PathString(directory_path));
         return false;
     }
+    if (detail::DirectoryFlushBatch::defer(directory_path))
+        return true;
+    ++DurabilityCounters().directory_flushes;
     int directory_flags = O_RDONLY;
 #if defined(O_DIRECTORY)
     directory_flags |= O_DIRECTORY;
@@ -2379,14 +2453,54 @@ struct WrittenRegionDigest {
     std::uint64_t observation_revision = 0;
 };
 
+class MemberPublicationBatch {
+public:
+    explicit MemberPublicationBatch(bool enabled = true)
+        : m_previous(active()) {
+        active() = enabled ? this : nullptr;
+    }
+    ~MemberPublicationBatch() {
+        active() = m_previous;
+        // Unadmitted staging stays neutral; recorded staging belongs to recovery.
+    }
+    MemberPublicationBatch(const MemberPublicationBatch&) = delete;
+    MemberPublicationBatch& operator=(const MemberPublicationBatch&) = delete;
+    static MemberPublicationBatch*& active() {
+        static thread_local MemberPublicationBatch* batch = nullptr;
+        return batch;
+    }
+    bool stage(const std::filesystem::path& temp,
+               const std::filesystem::path& destination,
+               const WrittenRegionDigest* written,
+               std::vector<std::string>* errors) {
+        // The same snapshot member cap bounds paths and retained digests.
+        if (m_publications.size() == kMaxSnapshotMembers) {
+            AddError(errors, "snapshot member count limit");
+            return false;
+        }
+        m_publications.push_back({.destination = destination, .incoming = temp});
+        m_digests.push_back(written ? std::optional<WrittenRegionDigest>{*written} : std::nullopt);
+        return true;
+    }
+    bool publish(std::vector<std::string>* errors);
+
+private:
+    MemberPublicationBatch* m_previous;
+    std::vector<SaveTransaction::Publication> m_publications;
+    std::vector<std::optional<WrittenRegionDigest>> m_digests;
+};
+
 // Every member replacement funnels through here so tests can observe real publication sites.
 bool ReplaceMember(const std::filesystem::path& temp,
                    const std::filesystem::path& destination,
                    std::vector<std::string>* errors,
                    CreatedWorldArtifacts* artifacts = nullptr,
                    StagingFile* retained_payload = nullptr,
-                   const WrittenRegionDigest* written = nullptr) {
-    if (!SaveTransaction::prepare_publication(destination, temp, errors))
+                   const WrittenRegionDigest* written = nullptr,
+                   bool prepared = false) {
+    if (auto* batch = MemberPublicationBatch::active(); batch && !artifacts && !retained_payload)
+        return batch->stage(temp, destination, written, errors);
+    if (!prepared && !SaveTransaction::prepare_publication(destination, temp, errors))
         return false;
     report_snapshot_step("before-replace", destination);
     bool unchanged_output = false;
@@ -2416,6 +2530,26 @@ bool ReplaceMember(const std::filesystem::path& temp,
     report_snapshot_step("after-replace", destination);
     return true;
 }
+bool MemberPublicationBatch::publish(std::vector<std::string>* errors) {
+    active() = m_previous;
+    if (!SaveTransaction::prepare_publications(m_publications, errors))
+        return false;
+    detail::DirectoryFlushBatch directories;
+    for (std::size_t index = 0; index < m_publications.size(); ++index) {
+        const auto& publication = m_publications[index];
+        const auto& digest = m_digests[index];
+        if (!ReplaceMember(publication.incoming,
+                           publication.destination,
+                           errors,
+                           nullptr,
+                           nullptr,
+                           digest ? &*digest : nullptr,
+                           true))
+            return false;
+    }
+    return directories.flush(errors);
+}
+
 class AncestorFlushBatch {
 public:
     explicit AncestorFlushBatch(std::filesystem::path root)
@@ -2566,6 +2700,7 @@ public:
             return false;
         }
         m_published = true;
+        ++DurabilityCounters().file_flushes;
         if (!::FlushFileBuffers(m_handle)) {
             AddError(errors,
                      "cannot flush published file: " + WindowsErrorMessage(::GetLastError()));
@@ -3113,7 +3248,8 @@ bool CreatePayloadDirectory(const std::filesystem::path& destination,
 
 bool WriteRegionFile(const std::filesystem::path& path,
                      std::vector<RegionRecord>& records,
-                     std::vector<std::string>* errors) {
+                     std::vector<std::string>* errors,
+                     bool reclaim_staging = true) {
     if (!AdmitRegionWrite(records, errors))
         return false;
 
@@ -3163,10 +3299,12 @@ bool WriteRegionFile(const std::filesystem::path& path,
         active && DigestRegionRecords(path, records, written.digest, admission_error);
     std::filesystem::path temp_path;
     const auto staging = WorldSaveService::region_staging_path(path);
-    if (active)
-        ReclaimAbandonedStaging(staging, true);
-    else
-        ReclaimAbandonedStaging(staging);
+    if (reclaim_staging) {
+        if (active)
+            ReclaimAbandonedStaging(staging, true);
+        else
+            ReclaimAbandonedStaging(staging);
+    }
     if (admitted)
         written.observation_revision = snapshot_observation_revision();
     if (!WriteDurableRegionTemp(staging,
@@ -5545,6 +5683,13 @@ bool WorldSaveService::PreparedPlantWrite::publish(const std::filesystem::path& 
         !active->protect(
             {"chunks/region/plant-entities.json", "chunks/region/plant-identities.json"}, errors))
         return false;
+    if (!m_empty && !m_identity_bytes.empty() && !FileBytesEqual(path, m_bytes)) {
+        MemberPublicationBatch publications;
+        return write_member_bytes(
+                   save_dir, "chunks/region/plant-identities.json", m_identity_bytes, errors) &&
+               WriteFileDurably(path, m_bytes, staging, errors) && publications.publish(errors) &&
+               scope.commit(errors);
+    }
     if (!m_identity_bytes.empty()) {
         if (!write_member_bytes(
                 save_dir, "chunks/region/plant-identities.json", m_identity_bytes, errors))
@@ -7207,6 +7352,9 @@ bool WorldSaveService::durable_flush_directory(const std::filesystem::path& dire
     (void)errors;
     return true;
 #else
+    if (detail::DirectoryFlushBatch::defer(directory))
+        return true;
+    ++DurabilityCounters().directory_flushes;
     int flags = O_RDONLY;
 #if defined(O_DIRECTORY)
     flags |= O_DIRECTORY;
@@ -7273,6 +7421,7 @@ bool WorldSaveService::append_journal_record(const std::filesystem::path& path,
                                              detail::NamespaceFlushObservation* observation,
                                              std::array<std::uint64_t, 8>* version,
                                              const std::string* expected_bytes) {
+    ++DurabilityCounters().journal_appends;
     const SaveOwnership ownership;
     const auto expected_version = version ? *version : SavedInputFile::Version{};
     if (version)
@@ -7502,12 +7651,21 @@ bool WorldSaveService::append_journal_record(const std::filesystem::path& path,
             report("crash-record-tail-truncated");
     }
     ok = ok && seek(published);
-    // Publish the delimiter only after the body is durable. A torn write can
-    // therefore discard only this record, whose mutation has not started.
-    ok = ok && write_bytes(record.data(), record.size() - 1) && flush();
-    if (ok)
-        report("crash-record-body-flushed");
-    ok = ok && write_bytes("\n", 1) && flush();
+    // A batch contains the same single-entry lines as separate appends. Before
+    // any dependent mutation, one flush makes the entire batch durable. A torn
+    // append exposes only complete prefix lines and an ignored partial tail.
+    const bool batch = record.find('\n') != record.size() - 1;
+    if (batch) {
+        ok = ok && write_bytes(record.data(), record.size()) && flush();
+        if (ok)
+            report("crash-record-body-flushed");
+    } else {
+        // Receipt/recovery callers retain their delimiter publication barrier.
+        ok = ok && write_bytes(record.data(), record.size() - 1) && flush();
+        if (ok)
+            report("crash-record-body-flushed");
+        ok = ok && write_bytes("\n", 1) && flush();
+    }
     detail::NamespaceFlushObservation completed_flush{};
     if (ok && observation) {
         completed_flush.succeeded = true;
@@ -7693,6 +7851,7 @@ bool WorldSaveService::retain_owned_directory(const std::filesystem::path& sourc
             parent.get(), name.c_str(), parent.get(), source.filename().c_str());
         return false;
     }
+    ++DurabilityCounters().directory_flushes;
     int flushed = 0;
     do {
         flushed = ::fsync(parent.get());
@@ -10351,11 +10510,21 @@ bool WorldSaveService::PreparedWorldWrite::publish(std::vector<std::string>* err
         const AncestorFlushBatch directory_flushes(prepared->save_dir);
         for (const auto& path : prepared->unchanged_regions)
             ReclaimAbandonedStaging(region_staging_path(path), true);
+        // Reclaim before incoming staging accumulates. Repeating these scans
+        // during staging would inspect earlier members' temps quadratically.
+        if (scope.engaged()) {
+            for (const auto& [path, records] : prepared->regions) {
+                (void)records;
+                ReclaimAbandonedStaging(region_staging_path(path), true);
+            }
+        }
+        MemberPublicationBatch publications(scope.engaged());
         for (auto& [path, records] : prepared->regions) {
-            if (!WriteRegionFile(path, records, errors))
+            if (!WriteRegionFile(path, records, errors, !scope.engaged()))
                 return false;
         }
-        if (!WriteWorldManifest(world_manifest_path(prepared->save_dir), errors))
+        if (!WriteWorldManifest(world_manifest_path(prepared->save_dir), errors) ||
+            !publications.publish(errors))
             return false;
         if (!scope.commit(errors))
             return false;

@@ -269,8 +269,14 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         self.assertIn("identity_from(m_container.get())", quarantine)
         self.assertIn("O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC", quarantine)
         prepare = body(transaction, "bool SaveTransaction::prepare_publication(")
-        self.assertLess(prepare.index("input.identity(entry->incoming_identity)"),
+        record = body(transaction, "bool SaveTransaction::record_publication(")
+        self.assertLess(record.index("input.identity(entry->incoming_identity)"),
+                        record.index("transaction->m_changed_entries.push_back("))
+        self.assertLess(prepare.index("record_publication(destination, incoming, errors)"),
                         prepare.index("transaction->write_journal(errors)"))
+        batch = body(transaction, "bool SaveTransaction::prepare_publications(")
+        self.assertLess(batch.index("record_publication(publication.destination"),
+                        batch.index("transaction->write_journal(errors)"))
         stages = body(transaction, "bool SaveTransaction::publication_stages(")
         self.assertIn('"incoming", destination', stages)
         self.assertIn('"retired", destination', stages)
@@ -279,6 +285,28 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         for regression in ("EveryJournaledPublicationMoveRecoversThePreviousCommit",
                            "RecoveryRefusesUnknownAndSubstitutedPublicationSlots"):
             self.assertIn(regression, native)
+
+    def test_group_publication_records_every_incoming_before_installing_members(self):
+        writer = (PERSISTENCE / "WorldSaveService.cpp").read_text(encoding="utf-8")
+        publish = body(writer, "bool MemberPublicationBatch::publish(")
+        self.assertLess(publish.index("SaveTransaction::prepare_publications("),
+                        publish.index("ReplaceMember("))
+        self.assertLess(publish.index("ReplaceMember("),
+                        publish.index("directories.flush(errors)"))
+        world = body(writer, "bool WorldSaveService::PreparedWorldWrite::publish(")
+        self.assertLess(world.index("WriteRegionFile("), world.index("publications.publish(errors)"))
+        self.assertLess(world.index("publications.publish(errors)"), world.index("scope.commit(errors)"))
+
+    def test_group_reclaims_staging_before_incoming_temps_accumulate(self):
+        writer = (PERSISTENCE / "WorldSaveService.cpp").read_text(encoding="utf-8")
+        world = body(writer, "bool WorldSaveService::PreparedWorldWrite::publish(")
+        self.assertLess(world.rindex("ReclaimAbandonedStaging("),
+                        world.index("MemberPublicationBatch publications(scope.engaged());"))
+        self.assertIn("WriteRegionFile(path, records, errors, !scope.engaged())", world)
+        region = body(writer, "bool WriteRegionFile(")
+        reclamation = body(region, "if (reclaim_staging)")
+        self.assertIn("ReclaimAbandonedStaging(staging, true)", reclamation)
+        self.assertIn("ReclaimAbandonedStaging(staging)", reclamation)
 
     def test_journal_and_durable_writer_never_convert_native_paths_through_the_code_page(self):
         writer = (PERSISTENCE / "WorldSaveService.cpp").read_text(encoding="utf-8")
