@@ -62,6 +62,107 @@ class Contracts(unittest.TestCase):
                 self.assertEqual(bpy.utils.register_class.call_count, int(version == (5, 2, 4)))
                 bpy.app.timers.register.assert_not_called()
 
+    def test_blender_extension_session_close_survives_broken_stdin(self):
+        _, entry = self.blender_entry("extension/__init__.py", (5, 2, 4))
+        for error in (None, BrokenPipeError("worker exited"), OSError("pipe failed"),
+                      ValueError("pipe already closed")):
+            for timeouts in range(4):
+                with self.subTest(error=error, timeouts=timeouts):
+                    session = object.__new__(entry["Session"])
+                    session.process = Mock()
+                    session.process.stdin.close.side_effect = error
+                    session.process.wait.side_effect = [
+                        subprocess.TimeoutExpired("worker", 0.3) for _ in range(timeouts)
+                    ] + [0]
+                    session.log = Mock()
+                    if timeouts == 3:
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            session.close()
+                    else:
+                        session.close()
+                    session.process.stdin.close.assert_called_once_with()
+                    self.assertEqual(session.process.wait.call_count, min(timeouts + 1, 3))
+                    for wait_call in session.process.wait.call_args_list:
+                        self.assertEqual(wait_call.args, ())
+                        self.assertEqual(wait_call.kwargs, {"timeout": 0.3})
+                    self.assertEqual(session.process.terminate.call_count, int(timeouts >= 1))
+                    self.assertEqual(session.process.kill.call_count, int(timeouts >= 2))
+                    session.log.close.assert_called_once_with()
+
+    def test_blender_extension_session_close_without_stdin(self):
+        _, entry = self.blender_entry("extension/__init__.py", (5, 2, 4))
+        session = object.__new__(entry["Session"])
+        session.process = Mock(stdin=None)
+        session.log = Mock()
+        session.close()
+        session.process.wait.assert_called_once_with(timeout=0.3)
+        session.process.terminate.assert_not_called()
+        session.process.kill.assert_not_called()
+        session.log.close.assert_called_once_with()
+
+    def test_blender_extension_session_close_closes_log_on_process_errors(self):
+        _, entry = self.blender_entry("extension/__init__.py", (5, 2, 4))
+        for stage in ("stdin", "wait", "terminate", "kill"):
+            with self.subTest(stage=stage):
+                session = object.__new__(entry["Session"])
+                session.process = Mock()
+                session.log = Mock()
+                if stage == "stdin":
+                    session.process.stdin.close.side_effect = RuntimeError("unexpected close failure")
+                else:
+                    if stage != "wait":
+                        session.process.wait.side_effect = subprocess.TimeoutExpired("worker", 0.3)
+                    getattr(session.process, stage).side_effect = RuntimeError("process cleanup failed")
+                with self.assertRaises(RuntimeError):
+                    session.close()
+                session.log.close.assert_called_once_with()
+
+    def test_blender_extension_stop_resets_session_when_close_fails(self):
+        for error in (None, OSError("close failed"), ValueError("log closed"),
+                      subprocess.TimeoutExpired("worker", 0.3)):
+            with self.subTest(error=error):
+                _, entry = self.blender_entry("extension/__init__.py", (5, 2, 4))
+                # run_path returns a copy; mutate the globals used by the function.
+                entry = entry["stop"].__globals__
+                session = Mock()
+                session.close.side_effect = error
+                entry["_session"] = session
+                if error is None:
+                    entry["stop"]()
+                else:
+                    with self.assertRaises(type(error)):
+                        entry["stop"]()
+                self.assertIsNone(entry["_session"])
+                entry["stop"]()
+                session.close.assert_called_once_with()
+
+    def test_blender_extension_unregister_completes_when_stop_fails(self):
+        for error in (None, OSError("close failed"), subprocess.TimeoutExpired("worker", 0.3)):
+            with self.subTest(error=error):
+                bpy, entry = self.blender_entry("extension/__init__.py", (5, 2, 4))
+                entry = entry["stop"].__globals__
+                session = Mock()
+                session.close.side_effect = error
+                entry["_session"] = session
+                bpy.app.timers.is_registered.return_value = True
+                bpy.app.handlers.load_pre = [entry["file_changed"]]
+                for name in ("python", "project", "source", "revision"):
+                    setattr(bpy.types.Scene, "lum_mock_" + name, Mock())
+                if error is None:
+                    entry["unregister"]()
+                else:
+                    with self.assertRaises(type(error)):
+                        entry["unregister"]()
+                session.close.assert_called_once_with()
+                bpy.app.timers.unregister.assert_called_once_with(entry["timer"])
+                self.assertNotIn(entry["file_changed"], bpy.app.handlers.load_pre)
+                for name in ("python", "project", "source", "revision"):
+                    self.assertFalse(hasattr(bpy.types.Scene, "lum_mock_" + name))
+                self.assertEqual(bpy.utils.unregister_class.call_count, len(entry["CLASSES"]))
+                self.assertEqual([args.args[0] for args in bpy.utils.unregister_class.call_args_list],
+                                 list(reversed(entry["CLASSES"])))
+                self.assertIsNone(entry["_session"])
+
     def test_blender_extension_probe_exact_profile(self):
         for version in ((5, 2, 4), (5, 1, 0), (5, 2, 3), (5, 2, 5), (5, 3, 0), (4, 5, 4)):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as root:
