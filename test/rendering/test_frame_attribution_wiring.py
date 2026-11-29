@@ -492,7 +492,7 @@ class GpuStageAttributionWiring(unittest.TestCase):
         self.assertLess(reduced.index("end_gpu_pass_timer(GpuTimerPass::CloudDome)"),
                         reduced.index("begin_gpu_pass_timer(GpuTimerPass::CloudComposite)"))
         opaque = block(self.pipeline, "void RenderPipeline::execute_stage_opaque_snapshot(")
-        self.assert_bracket(block(opaque, "if (consumers.opaque_snapshot())"),
+        self.assert_bracket(block(opaque, "if (!snapshot_pruned)"),
                             "OpaqueSnapshot", "copy_lighting_color_to_opaque_texture(")
         taau = block(self.pipeline, "void RenderPipeline::execute_stage_taau_resolve(")
         self.assert_bracket(block(taau, "if (m_taau_enabled)"),

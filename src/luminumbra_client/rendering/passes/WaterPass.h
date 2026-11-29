@@ -18,14 +18,12 @@ constexpr bool WaterPreparationDrawConsumes(std::uint32_t elements) noexcept {
            elements <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
 }
 
+// Consumers of the caustics target generated inside the water pass. The opaque snapshot copy is
+// decided by the frame graph's pruning plan instead.
 struct WaterPreparationConsumers {
     bool water = false;
-    bool glass = false;
     bool capture = false;
 
-    constexpr bool opaque_snapshot() const noexcept {
-        return water || glass || capture;
-    }
     constexpr bool caustics() const noexcept {
         return water || capture;
     }

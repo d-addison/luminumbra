@@ -12,13 +12,20 @@
 // validation catches missing resource dependencies, and the god-rays contract
 // verifies that god rays use their pre-foliage snapshot under both weather branches.
 //
+// PRUNING. For each frame the graph can turn the declared reads and writes plus a few per-frame
+// facts (which nodes have no work, which outputs an outside consumer reads) into a plan that
+// lists the nodes whose outputs nobody consumes. A node is skipped only when no live node reads
+// anything it wrote; roots (final presentation, the exposure meter) always stay live.
+//
 // DETERMINISM. Pure CPU ordering logic over resource NAME strings. No GL, no sim, no readback.
 // Render-only observability -- it can never feed world_hash; the server never
 // even constructs it.
 
 #include <algorithm>
 #include <cstddef>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Rendering {
@@ -33,6 +40,43 @@ struct RenderGraphNode {
     std::vector<std::string> writes;
     std::vector<std::string> latest_writer_reads;
     bool conditional = false; // GL work is runtime-gated; still holds a fixed slot in the order
+};
+
+// Facts about one frame that the static declaration cannot know.
+struct RenderGraphFrameInputs {
+    // Nodes with no work this frame (for example water with an empty draw list). They are
+    // skipped by their own logic; they do not demand the outputs of earlier nodes.
+    std::vector<std::string> idle_nodes;
+    // Nodes whose output a consumer outside the graph reads this frame (for example a capture
+    // that samples the opaque snapshot). They stay live.
+    std::vector<std::string> externally_consumed;
+};
+
+// The per-frame result: the scheduled nodes split into live, idle and pruned, each in schedule
+// order. `pruned` holds the nodes with work whose outputs nobody reads. `unknown_inputs` lists
+// names in the frame inputs that match no node; callers should treat a non-empty list as a
+// declaration bug and skip nothing.
+struct RenderGraphPlan {
+    std::vector<std::string> live;
+    std::vector<std::string> idle;
+    std::vector<std::string> pruned;
+    std::vector<std::string> unknown_inputs;
+
+    bool prunes(const std::string& name) const {
+        return std::find(pruned.begin(), pruned.end(), name) != pruned.end();
+    }
+    // Comma separated pruned node names, or "none". For logs and diagnostics.
+    std::string describe_pruned() const {
+        if (pruned.empty())
+            return "none";
+        std::string text;
+        for (const std::string& name : pruned) {
+            if (!text.empty())
+                text += ", ";
+            text += name;
+        }
+        return text;
+    }
 };
 
 // The ordered declaration + the schedule/validation derived from it.
@@ -179,6 +223,89 @@ public:
         return writer;
     }
 
+    // Declare that `name` always has an effect outside the graph (the swapchain, the exposure
+    // readback), so it is live whatever else is pruned. Returns false for an unknown node.
+    bool declare_root(const std::string& name) {
+        if (!has_node(name))
+            return false;
+        if (std::find(m_roots.begin(), m_roots.end(), name) == m_roots.end())
+            m_roots.push_back(name);
+        return true;
+    }
+    // Declare that `name` fully replaces the listed resources it writes (a copy, not a blend).
+    // Earlier writers of a replaced resource are then not kept alive by later readers. A write
+    // that is not declared here is treated as a read-modify-write that keeps earlier writers
+    // alive. Returns false for an unknown node.
+    bool declare_overwrites(const std::string& name, std::vector<std::string> resources) {
+        if (!has_node(name))
+            return false;
+        m_overwrites[name] = std::move(resources);
+        return true;
+    }
+
+    // Plan one frame over a schedule previously returned by schedule(). Walks the schedule
+    // backwards keeping the set of demanded resources: a node is live when it is a root, is
+    // externally consumed, or writes a demanded resource. A live node demands what it reads
+    // and stops demanding what it fully overwrites. Idle nodes are skipped without demanding
+    // anything. Everything else is pruned.
+    RenderGraphPlan plan_frame(const std::vector<std::string>& order,
+                               const RenderGraphFrameInputs& inputs) const {
+        RenderGraphPlan plan;
+        auto listed = [](const std::vector<std::string>& list, const std::string& name) {
+            return std::find(list.begin(), list.end(), name) != list.end();
+        };
+        for (const std::string& name : inputs.idle_nodes) {
+            if (!has_node(name))
+                plan.unknown_inputs.push_back(name);
+        }
+        for (const std::string& name : inputs.externally_consumed) {
+            if (!has_node(name))
+                plan.unknown_inputs.push_back(name);
+        }
+        std::vector<char> live(order.size(), 0);
+        std::vector<std::string> demanded;
+        for (std::size_t k = order.size(); k-- > 0;) {
+            const RenderGraphNode* node = find_node(order[k]);
+            if (node == nullptr || listed(inputs.idle_nodes, node->name))
+                continue;
+            bool is_live =
+                listed(m_roots, node->name) || listed(inputs.externally_consumed, node->name);
+            for (const std::string& written : node->writes) {
+                if (listed(demanded, written))
+                    is_live = true;
+            }
+            if (!is_live)
+                continue;
+            live[k] = 1;
+            const auto overwritten = m_overwrites.find(node->name);
+            if (overwritten != m_overwrites.end()) {
+                for (const std::string& resource : overwritten->second) {
+                    demanded.erase(std::remove(demanded.begin(), demanded.end(), resource),
+                                   demanded.end());
+                }
+            }
+            for (const std::vector<std::string>* reads :
+                 {&node->reads, &node->latest_writer_reads}) {
+                for (const std::string& resource : *reads) {
+                    if (!listed(demanded, resource))
+                        demanded.push_back(resource);
+                }
+            }
+        }
+        for (std::size_t k = 0; k < order.size(); ++k) {
+            if (listed(inputs.idle_nodes, order[k]))
+                plan.idle.push_back(order[k]);
+            else if (live[k])
+                plan.live.push_back(order[k]);
+            else
+                plan.pruned.push_back(order[k]);
+        }
+        return plan;
+    }
+    RenderGraphPlan plan_frame(const RenderGraphFrameInputs& inputs) const {
+        return plan_frame(schedule(), inputs);
+    }
+
     // Remove a node by name (used to model a conditional stage that did not run this frame).
     void prune(const std::string& name) {
         m_nodes.erase(
@@ -189,7 +316,20 @@ public:
     }
 
 private:
+    const RenderGraphNode* find_node(const std::string& name) const {
+        for (const RenderGraphNode& node : m_nodes) {
+            if (node.name == name)
+                return &node;
+        }
+        return nullptr;
+    }
+    bool has_node(const std::string& name) const {
+        return find_node(name) != nullptr;
+    }
+
     std::vector<RenderGraphNode> m_nodes;
+    std::vector<std::string> m_roots;
+    std::map<std::string, std::vector<std::string>> m_overwrites;
 };
 
 /// The canonical Luminumbra frame graph: render_frame's authored dispatch sequence as data.
@@ -305,6 +445,17 @@ inline RenderGraph BuildLuminumbraFrameGraph(bool authored_static = false) {
     g.add({"final_blit", {"lighting.color"}, {"swapchain.color"}, {}, false});
     // Debug-view override (default-OFF) re-writes the swapchain with a single G-buffer channel.
     g.add({"debug_view", gbuf_all(false), {"swapchain.color"}, {}, true});
+
+    // Pruning declarations. Roots have an effect outside the graph: the swapchain, and the
+    // exposure meter whose result the readback ring consumes next frame.
+    g.declare_root("final_blit");
+    g.declare_root("debug_view");
+    g.declare_root("luminance_meter");
+    // The three snapshot stages copy the lit color over the shared opaque texture, so a reader
+    // after a later snapshot never keeps an earlier one alive.
+    g.declare_overwrites("opaque_snapshot", {"lighting.opaque_color"});
+    g.declare_overwrites("god_rays_opaque_snapshot", {"lighting.opaque_color"});
+    g.declare_overwrites("weather_opaque_snapshot", {"lighting.opaque_color"});
     return g;
 }
 

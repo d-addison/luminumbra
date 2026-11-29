@@ -621,6 +621,11 @@ public:
     const std::vector<std::string>& frame_stage_trace() const {
         return m_frame_stage_trace;
     }
+    // Passes the frame graph skipped last frame because no live pass read their output.
+    // Render-only observability; never hashed.
+    const std::vector<std::string>& frame_pruned_passes() const {
+        return m_frame_pruned_passes;
+    }
     RuntimeRenderStats get_runtime_render_stats() const;
     // Read-only logical allocation inventory for diagnostics and reconciliation.
     std::vector<RenderResourceRegistry::AllocationRecord> allocation_ledger() const {
@@ -1764,6 +1769,8 @@ private:
     RenderPassFrameStats m_last_render_pass_stats;
     RenderPassMetadataCache m_render_pass_metadata;
     std::vector<std::string> m_frame_stage_trace; //  ( ): last frame's dispatch order
+    // Dead passes the frame graph skipped last frame.
+    std::vector<std::string> m_frame_pruned_passes;
 
     // the prepared per-frame state dispatch_stages reads (see prepare_frame).
     FramePrepared m_frame_prepared;

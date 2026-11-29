@@ -206,8 +206,8 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
         std::any_of(input.draw_items.begin(), input.draw_items.end(), [](const auto& item) {
             return WaterPreparationDrawConsumes(item.element_count);
         });
-    const WaterPreparationConsumers consumers{
-        .water = water_draws, .glass = false, .capture = capture_visibility_requested};
+    const WaterPreparationConsumers consumers{.water = water_draws,
+                                              .capture = capture_visibility_requested};
     if (consumers.caustics()) {
         generate_caustics(ctx);
     }
