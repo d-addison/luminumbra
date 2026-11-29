@@ -347,9 +347,9 @@ bool FarVolumeGlDriver::DrawOwnedTile(std::uint32_t vao,
         // Tile-local SSBO addressing assumes zero index offset, zero base vertex, no
         // instancing and no multi-draw; update reconstruction if these change.
         Luminumbra::Rendering::AttributedGl::Submit(glDrawElements,
-                                                    GL_TRIANGLES,
+                                                    static_cast<GLenum>(GL_TRIANGLES),
                                                     static_cast<GLsizei>(index_count),
-                                                    GL_UNSIGNED_INT,
+                                                    static_cast<GLenum>(GL_UNSIGNED_INT),
                                                     nullptr);
     }
     diagnostic.submitted = success;
@@ -398,9 +398,9 @@ bool FarVolumeGlDriver::DrawIndexed(std::int32_t index_count) noexcept {
         // farTileLocal SSBO addressing assumes zero index offset, zero base vertex, no
         // instancing and no multi-draw; update reconstruction if these change.
         Luminumbra::Rendering::AttributedGl::Submit(glDrawElements,
-                                                    GL_TRIANGLES,
+                                                    static_cast<GLenum>(GL_TRIANGLES),
                                                     static_cast<GLsizei>(index_count),
-                                                    GL_UNSIGNED_INT,
+                                                    static_cast<GLenum>(GL_UNSIGNED_INT),
                                                     nullptr);
         success = !HasError();
     }
