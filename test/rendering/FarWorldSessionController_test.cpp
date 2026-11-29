@@ -191,6 +191,31 @@ protected:
                                    0,
                                    0);
     }
+    void ExpectFirstBuildDispatch(const FarTileKey& selected, const FarTileKey& waiting) {
+        const auto* diagnostic = renderer.SessionDiagnostic();
+        ASSERT_NE(diagnostic, nullptr);
+        ASSERT_EQ(diagnostic->tile_count, 2u);
+        EXPECT_EQ(diagnostic->frame, frame);
+        const FarHandoffTileDiagnostic* selected_tile = nullptr;
+        const FarHandoffTileDiagnostic* waiting_tile = nullptr;
+        for (std::size_t index = 0; index < diagnostic->tile_count; ++index) {
+            const auto& tile = diagnostic->tiles[index];
+            if (tile.key == selected) {
+                selected_tile = &tile;
+            }
+            if (tile.key == waiting) {
+                waiting_tile = &tile;
+            }
+        }
+        ASSERT_NE(selected_tile, nullptr);
+        ASSERT_NE(waiting_tile, nullptr);
+        const auto eligibility = selected_tile->observation.target_eligibility;
+        EXPECT_TRUE(eligibility == FarVolumeEligibility::Building ||
+                    eligibility == FarVolumeEligibility::Pending);
+        EXPECT_EQ(waiting_tile->observation.target_eligibility, FarVolumeEligibility::Wanted);
+        EXPECT_EQ(renderer.LastFrame().build_attempts, 1u);
+        EXPECT_EQ(renderer.LastFrame().dispatched, 1u);
+    }
     void CaptureDiscoverySource(const Plan& plan) {
         ASSERT_TRUE(producer->request_capture(plan.source_windows()));
         for (std::uint64_t work = 0; work < limits.admission_operations;
@@ -739,6 +764,40 @@ TEST_F(FarWorldSessionController, UnsortedDuplicateKeysCompleteAdmissionAndRetai
     EXPECT_EQ(controller.RetireIdleHistory(), 1u);
     EXPECT_TRUE(controller.Retains(canonical[0]));
     EXPECT_FALSE(controller.Retains(canonical[1]));
+}
+
+TEST_F(FarWorldSessionController, CameraMotionOrdersAheadTileBeforeEquidistantTileBehind) {
+    limits.rendering.frame.builds = 1;
+    ASSERT_NO_FATAL_FAILURE(ConfigureSource());
+    const std::array<FarTileKey, 2> wanted{{{5, -1, 0}, {5, 1, 0}}};
+    const auto edge = static_cast<double>(FarTileEdgeMeters(5));
+    const std::array<double, 3> camera{edge / 2.0, 0.0, edge / 2.0};
+    constexpr double dt = 1.0 / 60.0;
+    constexpr unsigned warmup_frames = 60;
+    // Feed the renderer before admission: 0.5 m per sample converges toward 30 m/s.
+    for (unsigned sample = 0; sample < warmup_frames; ++sample) {
+        const auto x = camera[0] - static_cast<double>(warmup_frames - sample) * 0.5;
+        renderer.SetCameraHeading(1.0, 0.0, dt);
+        renderer.PrepareFrame(++frame, {x, camera[1], camera[2]});
+    }
+    ASSERT_NO_FATAL_FAILURE(Admit(wanted));
+    renderer.SetCameraHeading(1.0, 0.0, dt);
+    ASSERT_TRUE(renderer.PrepareFrame(++frame, camera));
+    // Equal nearest distances would choose the negative key without motion bias.
+    ASSERT_NO_FATAL_FAILURE(ExpectFirstBuildDispatch(wanted[1], wanted[0]));
+}
+
+TEST_F(FarWorldSessionController, StationaryCameraKeepsKeyOrderForEquidistantTiles) {
+    limits.rendering.frame.builds = 1;
+    ASSERT_NO_FATAL_FAILURE(ConfigureSource());
+    const std::array<FarTileKey, 2> wanted{{{5, -1, 0}, {5, 1, 0}}};
+    const auto edge = static_cast<double>(FarTileEdgeMeters(5));
+    const std::array<double, 3> camera{edge / 2.0, 0.0, edge / 2.0};
+    ASSERT_NO_FATAL_FAILURE(Admit(wanted));
+    renderer.SetCameraHeading(1.0, 0.0, 1.0 / 60.0);
+    ASSERT_TRUE(renderer.PrepareFrame(++frame, camera));
+    // The same heading alone must preserve the stationary key-order tie-break.
+    ASSERT_NO_FATAL_FAILURE(ExpectFirstBuildDispatch(wanted[0], wanted[1]));
 }
 
 TEST_F(FarWorldSessionController, SingleFrameCaptureDeadlineCompletesInOneSourcePump) {
