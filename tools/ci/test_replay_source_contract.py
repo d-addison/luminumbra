@@ -293,7 +293,13 @@ class ReplaySourceContract(unittest.TestCase):
                          r"[^}]*if \(!m_session->SimulationHostIntegrationEnabled\(\)\) \{\s*"
                          r"m_session->SetReplicatedSimulationAnchors\(\{\}\);\s*"
                          r"\} else if \(!m_config.simulation_smoke\) \{[^}]*"
-                         r"m_session->SetHostSimulationAnchors\(\{\}\);\s*\}\s*\}\s*"
+                         r"m_session->SetHostSimulationAnchors\(\{\}\);\s*\} else \{\s*"
+                         r"m_simulationSmokeAnchor = m_session->DefaultSimulationSmokeAnchor\(\);\s*"
+                         r"smoke_anchor_resolved = true;\s*"
+                         r"if \(m_simulationSmokeAnchor &&\s*"
+                         r"!m_session->SetHostSimulationAnchors\(\{&\*m_simulationSmokeAnchor, 1\}\)\) \{\s*"
+                         r'm_bootError = "Simulation anchors refused";\s*return false;\s*'
+                         r"\}\s*\}\s*\}\s*"
                          r"if \(!m_session->SettleInitialSimulation\(boot_anchors, settle_stats\)\)")
         heavy = read_source("src/luminumbra_server/modes/Heavy.cpp")
         self.assertEqual(heavy.count("Luminumbra::Server::HeavyBootSettleContract("), 2)

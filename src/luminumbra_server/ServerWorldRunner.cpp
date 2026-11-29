@@ -567,15 +567,23 @@ bool ServerWorldRunner::Boot() {
         const auto anchors = m_regionalWorkload->Anchors();
         boot_anchors.assign(anchors.begin(), anchors.end());
     }
+    bool smoke_anchor_resolved = false;
     if (boot_anchors.empty() && m_session->ActiveRegionsEnabled()) {
-        // Publish the explicit empty list that the first counted tick will use, so the
-        // loaded-boot projection observes the same participants. A smoke run replaces
-        // it with its default anchor after boot, so it keeps the spawn fallback.
+        // Resolve and publish the smoke anchor (or the explicit empty live list) before
+        // settling so the loaded-boot projection observes the first counted tick's participants.
         if (!m_session->SimulationHostIntegrationEnabled()) {
             m_session->SetReplicatedSimulationAnchors({});
         } else if (!m_config.simulation_smoke) {
             // An empty publication is always admitted.
             m_session->SetHostSimulationAnchors({});
+        } else {
+            m_simulationSmokeAnchor = m_session->DefaultSimulationSmokeAnchor();
+            smoke_anchor_resolved = true;
+            if (m_simulationSmokeAnchor &&
+                !m_session->SetHostSimulationAnchors({&*m_simulationSmokeAnchor, 1})) {
+                m_bootError = "Simulation anchors refused";
+                return false;
+            }
         }
     }
     if (!m_session->SettleInitialSimulation(boot_anchors, settle_stats)) {
@@ -627,7 +635,9 @@ bool ServerWorldRunner::Boot() {
             anchors[count++] = avatar.position;
         }
         if (count == 0 && m_config.simulation_smoke) {
-            m_simulationSmokeAnchor = m_session->DefaultSimulationSmokeAnchor();
+            if (!smoke_anchor_resolved) {
+                m_simulationSmokeAnchor = m_session->DefaultSimulationSmokeAnchor();
+            }
             if (m_simulationSmokeAnchor) {
                 anchors[count++] = *m_simulationSmokeAnchor;
             }

@@ -2199,6 +2199,20 @@ class SimulationHostWiring(unittest.TestCase):
         self.assertIn("m_simulationSmokeAnchor = m_session->DefaultSimulationSmokeAnchor()", boot)
         self.assertNotIn("DefaultSimulationSmokeAnchor()", run)
         self.assertIn("if (count == 0 && m_config.simulation_smoke)", boot)
+        before_settle = boot.split("SettleInitialSimulation(", 1)[0]
+        self.assertIn("bool smoke_anchor_resolved = false;", before_settle)
+        self.assertIn("m_simulationSmokeAnchor = m_session->DefaultSimulationSmokeAnchor()",
+                      before_settle)
+        self.assertIn("smoke_anchor_resolved = true;", before_settle)
+        self.assertIn("m_simulationSmokeAnchor &&", before_settle)
+        self.assertIn("!m_session->SetHostSimulationAnchors({&*m_simulationSmokeAnchor, 1})",
+                      before_settle)
+        later_smoke = function(boot, "if (count == 0 && m_config.simulation_smoke)")
+        resolve = function(later_smoke, "if (!smoke_anchor_resolved)")
+        self.assertIn("m_simulationSmokeAnchor = m_session->DefaultSimulationSmokeAnchor()",
+                      resolve)
+        self.assertNotRegex(boot, r"boot_anchors\.(?:push_back|emplace_back|assign|insert)"
+                                 r"\([^;]*m_simulationSmokeAnchor")
         self.assertIn("if (count == 0 && smoke_anchor)", run)
         self.assertNotIn("SimulationSmokeWetRegionSeamPairs", run)
         smoke_entry = function(self.read("src/luminumbra_server/modes/Smoke.cpp"), "SmokeRunResult RunSmokeOnce(")

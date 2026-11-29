@@ -4792,6 +4792,87 @@ TEST_F(WorldOpenRefusal, LoadedRegionalBootProjectsTheFirstLiveTickAnchorList) {
     session->GetWorldSystem()->SetWaterBootPaused(false);
 }
 
+TEST_F(WorldOpenRefusal, LoadedRegionalSmokeBootProjectsTheFirstLiveTickAnchorList) {
+    auto config = SnapshotRunnerConfig(RootString(), true);
+    config.seed = "1337";
+    config.simulation_smoke = true;
+    Server::ServerWorldRunner original(config);
+    ASSERT_TRUE(original.Boot()) << original.GetBootError();
+    ASSERT_TRUE(original.Session()->SimulationHostIntegrationEnabled());
+    const auto smoke_anchor = original.SimulationSmokeAnchor();
+    ASSERT_TRUE(smoke_anchor.has_value());
+    if (!smoke_anchor) {
+        return;
+    }
+    // Fresh boot still settles the spawn footprint, not the published smoke footprint.
+    ASSERT_EQ(original.GetBootSettleStats().water_chunks, 9u);
+    ASSERT_EQ(original.GetBootSettleStats().uninited, 0u);
+    ASSERT_EQ(original.RunFixedTicks(18).ticks_executed, 18u);
+    auto* original_world = original.Session()->GetWorldSystem();
+    const auto smoke_column = Systems::SHIELD_WorldSystem::world_to_chunk_coords(
+        Vec3(smoke_anchor->x, 0.0f, smoke_anchor->z));
+    const auto spawn = original.Session()->GetMetadata().spawnPoint;
+    const auto spawn_column =
+        Systems::SHIELD_WorldSystem::world_to_chunk_coords(Vec3(spawn.x, 0.0f, spawn.z));
+    ASSERT_TRUE(std::abs(smoke_column.x - spawn_column.x) > 1 ||
+                std::abs(smoke_column.z - spawn_column.z) > 1);
+    const auto column = original_world->inspect_water_column(smoke_column);
+    ASSERT_NE(column, nullptr);
+    ASSERT_TRUE(column->has_water_sim.load());
+    // Persist one uninitialized smoke column while retaining the settled spawn water.
+    // This makes the two projections observably different even if all nine were seeded.
+    column->clear_water_data();
+    column->mark_sdf_loaded_or_edited();
+    ASSERT_GT(original.SaveFullSnapshot(), 0u);
+    config.world_id = original.Session()->GetMetadata().worldId;
+
+    Server::ServerWorldRunner restored(config);
+    ASSERT_TRUE(restored.Boot()) << restored.GetBootError();
+    const auto boot_stats = restored.GetBootSettleStats();
+    EXPECT_TRUE(boot_stats.water_settle_skipped);
+    EXPECT_EQ(boot_stats.iterations, 0);
+    EXPECT_EQ(restored.SimulationSmokeAnchor(), smoke_anchor);
+    auto* session = restored.Session();
+    session->GetWorldSystem()->SetWaterBootPaused(true);
+    GameSession::BootSettleStats observed;
+    const bool observed_ok = session->SettleInitialSimulation({}, observed);
+    GameSession::BootSettleStats smoke_observed;
+    const bool smoke_observed_ok =
+        session->SettleInitialSimulation({*smoke_anchor}, smoke_observed);
+    session->SetReplicatedSimulationAnchors({spawn});
+    GameSession::BootSettleStats spawn_observed;
+    const bool spawn_observed_ok = session->SettleInitialSimulation({}, spawn_observed);
+    session->GetWorldSystem()->SetWaterBootPaused(false);
+    session->SetReplicatedSimulationAnchors({*smoke_anchor});
+    ASSERT_TRUE(observed_ok);
+    ASSERT_TRUE(smoke_observed_ok);
+    ASSERT_TRUE(spawn_observed_ok);
+    ASSERT_TRUE(spawn_observed.water_chunks != observed.water_chunks ||
+                spawn_observed.uninited != observed.uninited);
+    EXPECT_EQ(observed.water_chunks, smoke_observed.water_chunks);
+    EXPECT_EQ(observed.uninited, smoke_observed.uninited);
+    EXPECT_EQ(boot_stats.water_chunks, observed.water_chunks);
+    EXPECT_EQ(boot_stats.uninited, observed.uninited);
+}
+
+TEST_F(WorldOpenRefusal, DrySimulationSmokeBootStillDefersRefusalToCountedTicks) {
+    auto config = SnapshotRunnerConfig(RootString(), true);
+    config.simulation_smoke = true;
+    auto preset = nlohmann::json::parse(Read(root / "worlds/atlas/presets/default.json"));
+    preset["generation_params"]["terrain"]["island_mask_enabled"] = false;
+    preset["generation_params"]["terrain"]["height_offset"] = 4096.0f;
+    preset["generation_params"]["features"]["lakes_enabled"] = false;
+    preset["generation_params"]["features"]["rivers_enabled"] = false;
+    config.preset_json_override = preset.dump();
+    Server::ServerWorldRunner runner(config);
+    ASSERT_TRUE(runner.Boot()) << runner.GetBootError();
+    EXPECT_FALSE(runner.SimulationSmokeAnchor());
+    const auto report = runner.RunFixedTicks(1);
+    EXPECT_TRUE(report.region_fault);
+    EXPECT_EQ(report.ticks_executed, 0u);
+    EXPECT_EQ(report.region_fault_message, "Simulation smoke requires a wet region seam");
+}
+
 TEST(HeavyBootSettleContract, LoadedRegionalObservationsMustBeNonempty) {
     for (const bool regional : {false, true}) {
         for (const bool loaded : {false, true}) {
