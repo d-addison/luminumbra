@@ -298,15 +298,20 @@ repository and runtime tree:
 python3 -I -B tools/perf/capture_regional_cadence.py capture \
   --root <runtime-directory> --binary <server-executable> \
   --evidence-dir <new-evidence-directory> \
-  --presets default mountains archipelago --seeds 1337 424242 \
-  --anchors 1 8 32 64 --repeats 1 --ticks 3600 --cell-timeout 1800
+  --presets default mountains archipelago --seeds 1337 \
+  --anchors 1 8 32 64 --repeats 2 --ticks 3600 --cell-timeout 1800
 python3 -I -B tools/perf/capture_regional_cadence.py compare \
   <before-evidence-directory> <after-evidence-directory> > <comparison-file>
 ```
 
 Each command runs standalone smoke twice internally. Independent repetitions
-are configurable (default two, minimum one); the example has 24 cells within
-the unchanged 32-cell bound. Commands include no-audio, simulation telemetry,
+are configurable (default two); `capture` refuses fewer than two so every cell
+is compared with an independent run. The example has 24 cells within the
+unchanged 32-cell bound. Earlier single-repetition captures still load and
+compare, but are flagged `determinism_unchecked`: the divergent-trace check
+cannot run on them, so they are never reported as deterministic.
+
+Commands include no-audio, simulation telemetry,
 30-tick autosaves and explicit surface/collision radii (both default to one).
 Inherited `LUMINUMBRA_` overrides are removed from the child environment.
 Capture-only admission bounds are 32 matrix cells, 36,000 ticks per run,
@@ -381,7 +386,10 @@ The `luminumbra.regional_cadence_compare.v2` report separates
 hashes for both endpoints, with equality) from `duration_ms` (per-stage
 p50/p95/p99/maximum distributions). Duration changes and render-only mesh hashes
 do not affect deterministic comparisons. Different integer trajectories across
-revisions are reported; divergence within a repeated workload is refused.
+revisions are reported; divergence within a repeated workload is refused. The
+report's `determinism_unchecked` object states, per endpoint, whether the
+capture had a single repetition and so could not be checked for divergence;
+duration distributions and the before/after integer comparison are unchanged.
 There are no timing thresholds or new shipping-limit proposals. Representative
 native runs, batching/save continuation correctness and release acceptance are
 still separate evidence requirements. `RegionalCadenceCaptureContract` registers
