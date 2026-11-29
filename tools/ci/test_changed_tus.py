@@ -1767,17 +1767,21 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         # The GCC Debug ASan maybe-uninitialized demotion (a libstdc++ std::regex
         # false positive at -O1) never reaches the fast-gcc/fast-clang replay
         # databases, so it is pinned separately instead of joining the strict set.
+        # It is scoped to the single strict translation unit that compiles
+        # std::regex, never to the shared first-party helper.
         helper = re.search(r"function\(luminumbra_configure_first_party_target\b(.*?)endfunction\(\)",
                            (ROOT / "CMakeLists.txt").read_text(), re.S)[1]
-        asan_branch = re.search(r"if\(LUMINUMBRA_ENABLE_ASAN\)(.*?)\n  endif\(\)", helper, re.S)
-        self.assertIsNotNone(asan_branch)
-        asan_only = set(re.findall(
-            r"\$<\$<AND:\$<CONFIG:Debug>,\$<CXX_COMPILER_ID:GNU>>:(-Wno-error=[a-zA-Z0-9-]+)>",
-            definitions))
-        self.assertEqual(asan_only, {"-Wno-error=maybe-uninitialized"})
-        self.assertIn("$<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:GNU>>:-Wno-error=maybe-uninitialized>",
-                      asan_branch[1])
-        self.assertEqual({f for f in flags if f.startswith("-Wno-error")}, expected - asan_only)
+        self.assertNotIn("maybe-uninitialized", re.sub(r"(?m)^\s*#.*$", "", helper))
+        demotion = "$<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:GNU>>:-Wno-error=maybe-uninitialized>"
+        tests_cmake = (ROOT / "test/CMakeLists.txt").read_text()
+        scoped = re.search(
+            r"if\(LUMINUMBRA_ENABLE_ASAN AND NOT MSVC\)\s*"
+            r"set_source_files_properties\(rendering/diagnostic_bundle_test\.cpp PROPERTIES\s*"
+            r"COMPILE_OPTIONS\s*\"([^\"]+)\"\)\s*endif\(\)", tests_cmake)
+        self.assertIsNotNone(scoped)
+        self.assertEqual(scoped[1], demotion)
+        self.assertEqual(tests_cmake.count("-Wno-error=maybe-uninitialized"), 1)
+        self.assertEqual({f for f in flags if f.startswith("-Wno-error")}, expected)
         # Preserve the exact nonfatal unused-parameter policy for the strict
         # target; a switch warning remains absent for the excluded client.
         self.a.write_text("void callback(int unused_named_parameter) {}\n")
