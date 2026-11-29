@@ -77,8 +77,7 @@ SmokeRunResult RunSmokeOnce(const ServerCliOptions& options, const char* run_lab
                              grounded,
                              a0.position.y);
     }
-    result.world_hash = runner.ComputeWorldHash();
-    result.sub_hashes = runner.ComputeWorldSubHashes();
+    runner.ComputeWorldHashAndSubHashes(result.world_hash, result.sub_hashes);
     result.scent_hash = runner.Session() ? runner.Session()->ComputeScentSubHash() : std::string();
     result.ecology_hash = runner.ComputeEcologySubHash();
     result.plant_hash = runner.Session() ? runner.Session()->ComputePlantSubHash() : std::string();
