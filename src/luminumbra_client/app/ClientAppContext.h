@@ -86,6 +86,8 @@ struct HudState {
     bool objectivesInit = false;
     std::string objHudSig;
     std::string farmHudSig;
+    // Document generation last observed by the cached HUD signatures.
+    std::uint64_t hudDocumentGeneration = 0;
     // Creature codex browse overlay (client-only). codexOpen toggles via the
     // ToggleCodex key; codexSig throttles re-population so rows are rebuilt
     // only when discovery changes.

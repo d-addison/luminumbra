@@ -4,6 +4,7 @@
 
 #include "app/DebugOverlays.h"
 
+#include "app/HudDocumentSignatures.h"
 #include "audio/IAudioManager.h"
 #include "core/Log.h"
 #include "core/RuntimeScenarioConfig.h"
@@ -163,6 +164,14 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
                                   Luminumbra::Client::Rml_UIManager* uiManager,
                                   Luminumbra::Client::IAudioManager* audioManager,
                                   Luminumbra::world::GameSession* gameSession) {
+    if (uiManager) {
+        InvalidateHudSignaturesOnDocumentChange(app.hud.hudDocumentGeneration,
+                                                uiManager->document_generation(),
+                                                app.hud.objHudSig,
+                                                app.hud.farmHudSig,
+                                                app.hud.codexSig);
+    }
+
     // Codex browse overlay (client-only). Its toggle takes precedence
     // over the HUD/viewfinder swap below and cannot open while the
     // viewfinder is active. Closing it resyncs the hud-swap state.
