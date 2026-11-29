@@ -1824,21 +1824,51 @@ std::string StableDump(const nlohmann::json& value) {
     return text;
 }
 
-std::string Checksum(const std::string& text, std::string_view suffix = {}) {
-    std::uint64_t hash = 14695981039346656037ull;
-    const auto mix = [&hash](std::string_view bytes) {
+// FNV-1a 64 over a byte stream. Checksum and ChecksumStableDump both fold through this, so the
+// streamed and materialized paths share one byte protocol.
+class Fnv1aOutputAdapter final : public nlohmann::detail::output_adapter_protocol<char> {
+public:
+    void write_character(char c) override {
+        mix(std::string_view(&c, 1));
+    }
+    void write_characters(const char* s, std::size_t length) override {
+        mix(std::string_view(s, length));
+    }
+    void mix(std::string_view bytes) {
         for (const char character : bytes) {
             const auto byte = static_cast<unsigned char>(character);
-            hash ^= static_cast<std::uint64_t>(byte);
-            hash *= 1099511628211ull;
+            m_hash ^= static_cast<std::uint64_t>(byte);
+            m_hash *= 1099511628211ull;
         }
-    };
-    mix(text);
-    mix(suffix);
+    }
+    [[nodiscard]] std::string hex() const {
+        std::ostringstream stream;
+        stream << std::hex << std::setw(16) << std::setfill('0') << m_hash;
+        return stream.str();
+    }
 
-    std::ostringstream stream;
-    stream << std::hex << std::setw(16) << std::setfill('0') << hash;
-    return stream.str();
+private:
+    std::uint64_t m_hash = 14695981039346656037ull;
+};
+
+std::string Checksum(const std::string& text, std::string_view suffix = {}) {
+    Fnv1aOutputAdapter hasher;
+    hasher.mix(text);
+    hasher.mix(suffix);
+    return hasher.hex();
+}
+
+// Same value as Checksum(StableDump(value), suffix): the serializer writes the identical bytes
+// straight into the hash, so the canonical text is never materialized or reallocated.
+std::string ChecksumStableDump(const nlohmann::json& value, std::string_view suffix = {}) {
+    const auto hasher = std::make_shared<Fnv1aOutputAdapter>();
+    std::unique_lock construction(ChunkRecordSerializerConstructionMutex());
+    nlohmann::detail::serializer<nlohmann::json> serializer(hasher, ' ');
+    construction.unlock();
+    serializer.dump(value, true, false, 4u);
+    hasher->mix("\n");
+    hasher->mix(suffix);
+    return hasher->hex();
 }
 
 void AddCheck(WorldPersistenceRoundtripAnalysis& analysis, std::string name, bool passed) {
@@ -2798,8 +2828,8 @@ std::string WaterCursorHashInput(std::uint64_t cursor) {
     return bytes;
 }
 
-std::string SerializeWorldStreamingStateSimTruthForHash(const WorldStreamingState& state,
-                                                        AuthorityHashWork* work) {
+nlohmann::json BuildWorldStreamingStateSimTruthForHash(const WorldStreamingState& state,
+                                                       AuthorityHashWork* work) {
     auto chunks = state.snapshot_chunks();
     std::sort(chunks.begin(), chunks.end(), [](const auto& lhs, const auto& rhs) {
         if (!lhs || !rhs) {
@@ -2831,12 +2861,12 @@ std::string SerializeWorldStreamingStateSimTruthForHash(const WorldStreamingStat
         chunk_array.push_back(std::move(cj));
     }
 
-    return StableDump(nlohmann::json{{"schema", kSnapshotSchema},
-                                     {"order_contract", kOrderContract},
-                                     {"hash_scope", "sim_truth_no_render_mesh_v1"},
-                                     {"chunk_count", chunk_array.size()},
-                                     {"persisted_fields", PersistedFields()},
-                                     {"chunks", std::move(chunk_array)}});
+    return nlohmann::json{{"schema", kSnapshotSchema},
+                          {"order_contract", kOrderContract},
+                          {"hash_scope", "sim_truth_no_render_mesh_v1"},
+                          {"chunk_count", chunk_array.size()},
+                          {"persisted_fields", PersistedFields()},
+                          {"chunks", std::move(chunk_array)}};
 }
 } // namespace
 
@@ -2846,8 +2876,8 @@ std::string ComputeWorldStreamingStateHash(const WorldStreamingState& state,
     // Determinism oracle over SIM TRUTH only (render mesh excluded — see
     // kRenderMeshHashExcludedFields). The save/load snapshot remains the full
     // SerializeWorldStreamingStateSnapshotJson; only the HASH scope changes.
-    return Checksum(SerializeWorldStreamingStateSimTruthForHash(state, work),
-                    WaterCursorHashInput(water_sim_cursor));
+    return ChecksumStableDump(BuildWorldStreamingStateSimTruthForHash(state, work),
+                              WaterCursorHashInput(water_sim_cursor));
 }
 
 RegionContentHasher::RegionContentHasher(bool diagnostics)
@@ -2989,21 +3019,22 @@ WorldStreamingStateSubHashes ComputeWorldStreamingStateSubHashes(const WorldStre
             continue;
         }
         // Requested arrays keep their canonical encoding; skipped arrays are never built.
-        const nlohmann::json full =
-            ChunkToJson(*chunk, false, false, false, false, requested, work);
+        // Each field feeds exactly one group, so it is moved rather than deep-copied; only the
+        // scalar chunk_id is shared by all three groups.
+        nlohmann::json full = ChunkToJson(*chunk, false, false, false, false, requested, work);
 
         // Terrain: worldgen field + heightmap + chunk identity/state.
         if (want_terrain) {
             terrain_array.push_back(nlohmann::json{
-                {"coords", full.at("coords")},
+                {"coords", std::move(full.at("coords"))},
                 {"chunk_id", full.at("chunk_id")},
-                {"state", full.at("state")},
-                {"state_value", full.at("state_value")},
-                {"sdf_data", full.at("sdf_data")},
-                {"heightmap_data", full.at("heightmap_data")},
+                {"state", std::move(full.at("state"))},
+                {"state_value", std::move(full.at("state_value"))},
+                {"sdf_data", std::move(full.at("sdf_data"))},
+                {"heightmap_data", std::move(full.at("heightmap_data"))},
                 // structure material channel is terrain worldgen output.
                 // Empty vector => [] => byte-zero contribution for structures-off.
-                {"material_data", full.at("material_data")},
+                {"material_data", std::move(full.at("material_data"))},
             });
         }
 
@@ -3015,18 +3046,18 @@ WorldStreamingStateSubHashes ComputeWorldStreamingStateSubHashes(const WorldStre
         if (want_mesh) {
             mesh_array.push_back(nlohmann::json{
                 {"chunk_id", full.at("chunk_id")},
-                {"mesh_vertices", full.at("mesh_vertices")},
-                {"mesh_indices", full.at("mesh_indices")},
-                {"water_mesh_vertices", full.at("water_mesh_vertices")},
-                {"water_mesh_indices", full.at("water_mesh_indices")},
-                {"pending_mesh_vertices", full.at("pending_mesh_vertices")},
-                {"pending_mesh_indices", full.at("pending_mesh_indices")},
-                {"pending_water_mesh_vertices", full.at("pending_water_mesh_vertices")},
-                {"pending_water_mesh_indices", full.at("pending_water_mesh_indices")},
-                {"mesh_version", full.at("mesh_version")},
-                {"water_mesh_version", full.at("water_mesh_version")},
-                {"water_mesh_generated", full.at("water_mesh_generated")},
-                {"water_mesh_dirty_ticks", full.at("water_mesh_dirty_ticks")},
+                {"mesh_vertices", std::move(full.at("mesh_vertices"))},
+                {"mesh_indices", std::move(full.at("mesh_indices"))},
+                {"water_mesh_vertices", std::move(full.at("water_mesh_vertices"))},
+                {"water_mesh_indices", std::move(full.at("water_mesh_indices"))},
+                {"pending_mesh_vertices", std::move(full.at("pending_mesh_vertices"))},
+                {"pending_mesh_indices", std::move(full.at("pending_mesh_indices"))},
+                {"pending_water_mesh_vertices", std::move(full.at("pending_water_mesh_vertices"))},
+                {"pending_water_mesh_indices", std::move(full.at("pending_water_mesh_indices"))},
+                {"mesh_version", std::move(full.at("mesh_version"))},
+                {"water_mesh_version", std::move(full.at("water_mesh_version"))},
+                {"water_mesh_generated", std::move(full.at("water_mesh_generated"))},
+                {"water_mesh_dirty_ticks", std::move(full.at("water_mesh_dirty_ticks"))},
             });
         }
 
@@ -3040,36 +3071,36 @@ WorldStreamingStateSubHashes ComputeWorldStreamingStateSubHashes(const WorldStre
         if (want_water) {
             water_array.push_back(nlohmann::json{
                 {"chunk_id", full.at("chunk_id")},
-                {"water_depth_mm", full.at("water_depth_mm")},
-                {"water_bed_mm", full.at("water_bed_mm")},
-                {"water_edge_flux", full.at("water_edge_flux")},
-                {"has_water_sim", full.at("has_water_sim")},
-                {"current_water_resolution", full.at("current_water_resolution")},
-                {"is_water_sleeping", full.at("is_water_sleeping")},
-                {"max_water_delta_last_tick", full.at("max_water_delta_last_tick")},
-                {"ticks_below_threshold", full.at("ticks_below_threshold")},
+                {"water_depth_mm", std::move(full.at("water_depth_mm"))},
+                {"water_bed_mm", std::move(full.at("water_bed_mm"))},
+                {"water_edge_flux", std::move(full.at("water_edge_flux"))},
+                {"has_water_sim", std::move(full.at("has_water_sim"))},
+                {"current_water_resolution", std::move(full.at("current_water_resolution"))},
+                {"is_water_sleeping", std::move(full.at("is_water_sleeping"))},
+                {"max_water_delta_last_tick", std::move(full.at("max_water_delta_last_tick"))},
+                {"ticks_below_threshold", std::move(full.at("ticks_below_threshold"))},
             });
         }
     }
 
     WorldStreamingStateSubHashes sub;
     if (want_terrain) {
-        sub.terrain = Checksum(StableDump(nlohmann::json{{"section", "terrain"},
-                                                         {"order_contract", kOrderContract},
-                                                         {"chunk_count", terrain_array.size()},
-                                                         {"chunks", std::move(terrain_array)}}));
+        sub.terrain = ChecksumStableDump(nlohmann::json{{"section", "terrain"},
+                                                        {"order_contract", kOrderContract},
+                                                        {"chunk_count", terrain_array.size()},
+                                                        {"chunks", std::move(terrain_array)}});
     }
     if (want_mesh) {
-        sub.mesh = Checksum(StableDump(nlohmann::json{{"section", "mesh"},
-                                                      {"order_contract", kOrderContract},
-                                                      {"chunk_count", mesh_array.size()},
-                                                      {"chunks", std::move(mesh_array)}}));
+        sub.mesh = ChecksumStableDump(nlohmann::json{{"section", "mesh"},
+                                                     {"order_contract", kOrderContract},
+                                                     {"chunk_count", mesh_array.size()},
+                                                     {"chunks", std::move(mesh_array)}});
     }
     if (want_water) {
-        sub.water = Checksum(StableDump(nlohmann::json{{"section", "water"},
-                                                       {"order_contract", kOrderContract},
-                                                       {"chunk_count", water_array.size()},
-                                                       {"chunks", std::move(water_array)}}));
+        sub.water = ChecksumStableDump(nlohmann::json{{"section", "water"},
+                                                      {"order_contract", kOrderContract},
+                                                      {"chunk_count", water_array.size()},
+                                                      {"chunks", std::move(water_array)}});
     }
     // entities filled by the overload below from the ECS snapshot (no chunk source).
     sub.entities = std::string();
