@@ -1783,19 +1783,21 @@ TEST(RenderGraphPruning, ExternalConsumersKeepProducersAndUnknownNamesAreReporte
 TEST(RenderGraphPruning, PlanKeepsScheduleOrderAndIsRepeatable) {
     namespace R = Luminumbra::Rendering;
     R::RenderGraph g;
-    // Authored out of dependency order on purpose: the schedule decides the plan order.
-    g.add({"late", {"M"}, {"out"}, {}, false});
-    g.add({"mid", {"L"}, {"M"}, {}, false});
+    // Dead nodes are interleaved with the live chain; plan lists keep the schedule order.
     g.add({"early", {}, {"L"}, {}, false});
     g.add({"dead_b", {}, {"D2"}, {}, false});
+    g.add({"mid", {"L"}, {"M"}, {}, false});
     g.add({"dead_a", {}, {"D1"}, {}, false});
+    g.add({"late", {"M"}, {"out"}, {}, false});
     g.declare_root("late");
 
     const std::vector<std::string> order = g.schedule();
     const R::RenderGraphPlan first = g.plan_frame(order, PlanInputs());
     const R::RenderGraphPlan second = g.plan_frame(order, PlanInputs());
     const std::vector<std::string> pruned = {"dead_b", "dead_a"};
+    const std::vector<std::string> live = {"early", "mid", "late"};
     EXPECT_EQ(first.pruned, pruned);
+    EXPECT_EQ(first.live, live);
     EXPECT_EQ(first.live, second.live);
     EXPECT_EQ(first.pruned, second.pruned);
     // Live and pruned nodes together are exactly the schedule, each list a subsequence of it.
