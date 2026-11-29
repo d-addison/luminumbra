@@ -335,6 +335,8 @@ add_executable(common_tests
     rendering/FarWorldSurfaceTag_test.cpp
     rendering/ShaderSource_test.cpp
     ../src/luminumbra_client/rendering/ShaderSource.cpp
+    rendering/ProgramBinaryCache_test.cpp
+    ../src/luminumbra_client/rendering/ProgramBinaryCache.cpp
     ../src/luminumbra_client/rendering/FarWorldDiagnostics.cpp
     ../src/luminumbra_client/rendering/FarWorldRenderer.cpp
     ../src/luminumbra_client/rendering/FarVolumeHandoff.cpp

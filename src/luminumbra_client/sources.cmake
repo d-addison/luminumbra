@@ -92,6 +92,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WaterfallDetect.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/Shader.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/ProgramBinaryCache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ShaderSource.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/GBufferTargets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/static_preview/RenderView.cpp

@@ -1,5 +1,6 @@
 #include "Shader.h"
 #include "FarWorldReplay.h"
+#include "ProgramBinaryCache.h"
 #include "ShaderSource.h"
 #include "app/FrameAttribution.h"
 #include "core/Log.h"
@@ -8,16 +9,152 @@
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "rendering/AttributedGl.h"
 #include <algorithm>
+#include <exception>
 #include <filesystem>
-#include <fstream>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Rendering {
 
 namespace {
+
+namespace BinaryCache = ProgramBinaryCache;
+
+struct BinaryCacheContext {
+    BinaryCache::DriverIdentity driver;
+    std::filesystem::path directory;
+    BinaryCache::Key key;
+};
+
+std::optional<BinaryCacheContext>
+PrepareBinaryCache(std::string_view vertex_source,
+                   std::string_view fragment_source,
+                   std::span<const std::string> feedback_varyings) noexcept {
+    try {
+        if (!glad_glGetString || !glad_glGetIntegerv || !glad_glGetProgramBinary ||
+            !glad_glProgramBinary || !glad_glProgramParameteri ||
+            !BinaryCache::CacheEnabledFromEnvironment()) {
+            return std::nullopt;
+        }
+        const auto* vendor = glGetString(GL_VENDOR);
+        const auto* renderer = glGetString(GL_RENDERER);
+        const auto* version = glGetString(GL_VERSION);
+        if (!vendor || !renderer || !version) {
+            return std::nullopt;
+        }
+        GLint count = 0;
+        glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &count);
+        // Loaded entry points and supported formats imply GL 4.1 or the binary extension.
+        // Bound the driver-supplied list before allocating or querying it.
+        if (count <= 0 || count > 64) {
+            return std::nullopt;
+        }
+        const auto directory =
+            BinaryCache::ResolveCacheDirectory(BinaryCache::ReadEnvironmentPaths());
+        if (!directory) {
+            return std::nullopt;
+        }
+        std::vector<GLint> formats(static_cast<std::size_t>(count));
+        glGetIntegerv(GL_PROGRAM_BINARY_FORMATS, formats.data());
+        BinaryCache::DriverIdentity driver{.vendor = reinterpret_cast<const char*>(vendor),
+                                           .renderer = reinterpret_cast<const char*>(renderer),
+                                           .version = reinterpret_cast<const char*>(version),
+                                           .binary_formats = {}};
+        for (const auto format : formats) {
+            driver.binary_formats.push_back(static_cast<std::uint32_t>(format));
+        }
+        const auto key =
+            BinaryCache::DeriveKey(vertex_source, fragment_source, feedback_varyings, driver);
+        return BinaryCacheContext{.driver = std::move(driver), .directory = *directory, .key = key};
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+AttributedGl::Program LoadProgramBinary(const BinaryCacheContext& cache) noexcept {
+    AttributedGl::Program program{};
+    try {
+        std::vector<std::uint8_t> bytes;
+        const auto path = BinaryCache::EntryPath(cache.directory, cache.key);
+        const auto status = BinaryCache::ReadEntryFile(path, bytes);
+        if (status == BinaryCache::ReadStatus::Missing) {
+            BinaryCache::RecordMiss();
+            return {};
+        }
+        BinaryCache::DecodedEntry entry{};
+        if (status == BinaryCache::ReadStatus::Ok &&
+            BinaryCache::DecodeEntry(bytes, cache.key, cache.driver.binary_formats, entry) ==
+                BinaryCache::DecodeStatus::Ok) {
+            program = AttributedGl::CreateProgram(glCreateProgram);
+            if (program != 0) {
+                glProgramBinary(program,
+                                entry.binary_format,
+                                entry.payload.data(),
+                                static_cast<GLsizei>(entry.payload.size()));
+                GLint linked = GL_FALSE;
+                glGetProgramiv(program, GL_LINK_STATUS, &linked);
+                if (linked == GL_TRUE) {
+                    LUMINUMBRA_CORE_TRACE("[shader-cache] hit {}",
+                                          BinaryCache::KeyToHex(cache.key));
+                    BinaryCache::RecordHit();
+                    return program;
+                }
+                AttributedGl::DeleteProgram(glDeleteProgram, program);
+                program = {};
+            }
+        }
+        BinaryCache::RecordReject();
+        if (status == BinaryCache::ReadStatus::Ok) {
+            // Only remove content that was read but is unusable; a transient read
+            // failure must not discard a valid entry another process just wrote.
+            BinaryCache::RemoveEntryFile(path);
+        }
+    } catch (const std::exception&) {
+        if (program != 0) {
+            AttributedGl::DeleteProgram(glDeleteProgram, program);
+        }
+        BinaryCache::RecordReject();
+    }
+    return {};
+}
+
+void StoreProgramBinary(const BinaryCacheContext& cache, AttributedGl::Program program) noexcept {
+    try {
+        GLint length = 0;
+        glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &length);
+        if (length <= 0 ||
+            static_cast<std::uint64_t>(length) > BinaryCache::kMaxEntryPayloadBytes) {
+            return;
+        }
+        // Driver output is bounded by the 32 MiB entry limit before allocating.
+        std::vector<std::uint8_t> payload(static_cast<std::size_t>(length));
+        GLsizei written = 0;
+        GLenum format = 0;
+        glGetProgramBinary(program, length, &written, &format, payload.data());
+        if (written <= 0 || written > length ||
+            std::find(cache.driver.binary_formats.begin(),
+                      cache.driver.binary_formats.end(),
+                      format) == cache.driver.binary_formats.end()) {
+            return;
+        }
+        payload.resize(static_cast<std::size_t>(written));
+        const auto bytes = BinaryCache::EncodeEntry(cache.key, format, payload);
+        if (BinaryCache::WriteEntryAtomically(cache.directory, cache.key, bytes)) {
+            BinaryCache::RecordStore();
+            static std::once_flag pruned;
+            std::call_once(pruned, [&cache] {
+                BinaryCache::PruneToBudget(cache.directory, BinaryCache::kDefaultMaxCacheBytes);
+            });
+        }
+    } catch (const std::exception&) {
+        // Cache storage is optional and cannot invalidate a successful source link.
+    }
+}
 
 bool LoadShaderSourceRecursive(const std::filesystem::path& path,
                                std::unordered_set<std::string>& include_stack,
@@ -116,6 +253,14 @@ AttributedGl::Program Shader::buildProgram(const char* vertexPath, const char* f
                         "lumin_diagnostic_zero = uvec4(0); }\n";
     }
 
+    const auto cache = PrepareBinaryCache(vertexCode, fragmentCode, m_feedback_varyings);
+    if (cache) {
+        const auto cached_program = LoadProgramBinary(*cache);
+        if (cached_program != 0) {
+            return cached_program;
+        }
+    }
+
     const char* vShaderCode = vertexCode.c_str();
     const char* fShaderCode = fragmentCode.c_str();
 
@@ -154,6 +299,9 @@ AttributedGl::Program Shader::buildProgram(const char* vertexPath, const char* f
         glTransformFeedbackVaryings(
             program, static_cast<GLsizei>(names.size()), names.data(), GL_INTERLEAVED_ATTRIBS);
     }
+    if (cache) {
+        glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+    }
     {
         LUMIN_PROFILE_ZONE_N("Shader link");
         glLinkProgram(program);
@@ -167,6 +315,9 @@ AttributedGl::Program Shader::buildProgram(const char* vertexPath, const char* f
     if (!program_ok) {
         Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, program);
         return {};
+    }
+    if (cache) {
+        StoreProgramBinary(*cache, program);
     }
     return program;
 }
