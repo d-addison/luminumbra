@@ -1,4 +1,5 @@
 #include "../support/RegionFixtureWorld.h"
+#include "luminumbra_common/core/ResidencyContract.h"
 #include "luminumbra_common/fields/EnergyFieldState.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
@@ -15,9 +16,12 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace {
 using namespace Luminumbra;
@@ -455,6 +459,141 @@ TEST(RequestedSubHashes, DirectStringEncodingAndResidencyCoverageRetainContract)
     EXPECT_TRUE(P::UnclassifiedChunkFields_for_testing("water_state").empty());
     EXPECT_EQ(P::UnclassifiedChunkFields_for_testing("unclassified_authority_probe"),
               std::vector<std::string>{"unclassified_authority_probe"});
+}
+
+// Chunks that together make every optional ChunkToJson section appear: populated and empty
+// arrays, legacy chunks without water authority, generated and edited indexed water.
+std::vector<std::shared_ptr<Chunk>> KeyCoverageChunks() {
+    std::vector<std::shared_ptr<Chunk>> chunks;
+    chunks.push_back(PopulatedChunk(IVec3(0, 0, 0)));
+    auto generated = PopulatedChunk(IVec3(1, 0, 0));
+    generated->mark_sdf_generated_current_params();
+    generated->mark_water_data_dirty();
+    chunks.push_back(generated);
+    auto edited = PopulatedChunk(IVec3(2, 0, 0));
+    edited->mark_sdf_loaded_or_edited();
+    edited->mark_water_data_dirty();
+    chunks.push_back(edited);
+    auto empty = std::make_shared<Chunk>(IVec3(3, 0, 0));
+    empty->set_state(ChunkState::Ready);
+    chunks.push_back(empty);
+    return chunks;
+}
+
+std::set<std::string> KeySet(const std::vector<std::string>& keys) {
+    return {keys.begin(), keys.end()};
+}
+
+void FlattenKeys(const nlohmann::json& object,
+                 const std::string& prefix,
+                 std::set<std::string>& out) {
+    for (const auto& [name, value] : object.items()) {
+        out.insert(prefix + name);
+        if (value.is_object()) {
+            FlattenKeys(value, prefix + name + ".", out);
+        }
+    }
+}
+
+// The canonical writer iterates the sorted field inventory instead of the serialized object, so
+// a key added to ChunkToJson but not to the inventory would silently leave the authority hash.
+// Fail closed: the keys ChunkToJson really emits must equal the inventory-derived set exactly.
+TEST(RequestedSubHashes, EmittedChunkKeysEqualSerializedFieldInventory) {
+    // Members of the nested water_state object. All but terrain_authoritative are also
+    // top-level inventory names. terrain_authoritative only exists inside water_state.
+    const std::array<std::string, 8> water_state_members{"current_water_resolution",
+                                                         "has_water_sim",
+                                                         "is_water_sleeping",
+                                                         "max_water_delta_last_tick",
+                                                         "terrain_authoritative",
+                                                         "ticks_below_threshold",
+                                                         "water_mesh_dirty_ticks",
+                                                         "water_mesh_generated"};
+    // Snapshot-only ownership metadata, emitted only when authority is preserved. It is never
+    // part of the authority hash projection.
+    const std::set<std::string> snapshot_only{
+        "authority", "authority.terrain_edited", "authority.water_owned", "water_authority"};
+
+    const auto inventory_vector = P::ChunkSerializedFieldInventory_for_testing();
+    const auto inventory = KeySet(inventory_vector);
+    ASSERT_EQ(inventory.size(), inventory_vector.size());
+    ASSERT_TRUE(std::is_sorted(inventory_vector.begin(), inventory_vector.end()));
+    std::set<std::string> expected = inventory;
+    for (const auto& member : water_state_members) {
+        expected.insert("water_state." + member);
+    }
+    for (const char* axis : {"coords.x", "coords.y", "coords.z"}) {
+        expected.insert(axis);
+    }
+
+    std::set<std::string> emitted_union;
+    std::set<std::string> snapshot_union;
+    for (const auto& chunk : KeyCoverageChunks()) {
+        SCOPED_TRACE(chunk->get_id());
+        const auto emitted = KeySet(P::ChunkEmittedKeys_for_testing(*chunk, false));
+        const auto preserved = KeySet(P::ChunkEmittedKeys_for_testing(*chunk, true));
+        for (const auto& key : emitted) {
+            EXPECT_TRUE(expected.contains(key)) << "emitted but not inventoried: " << key;
+        }
+        for (const auto& key : preserved) {
+            if (!emitted.contains(key)) {
+                EXPECT_TRUE(snapshot_only.contains(key)) << "unexpected snapshot-only key: " << key;
+                snapshot_union.insert(key);
+            }
+        }
+        emitted_union.insert(emitted.begin(), emitted.end());
+    }
+    // Every inventoried and nested key must actually be exercised, so a stale inventory entry
+    // (listed but never emitted) fails as well.
+    EXPECT_EQ(emitted_union, expected);
+    EXPECT_EQ(snapshot_union, snapshot_only);
+
+    // Every residency class is represented, and every classified field is serialized, either
+    // as an inventoried hash field or as snapshot-only ownership metadata.
+    std::set<luminumbra::core::ResidencyClass> classes;
+    for (const auto& entry : luminumbra::core::kChunkFieldResidency) {
+        classes.insert(entry.residency);
+        const std::string field(entry.field);
+        if (snapshot_only.contains(field)) {
+            EXPECT_TRUE(snapshot_union.contains(field)) << field;
+        } else {
+            EXPECT_TRUE(inventory.contains(field)) << "classified but not inventoried: " << field;
+            EXPECT_TRUE(emitted_union.contains(field)) << field;
+        }
+    }
+    EXPECT_TRUE(classes.contains(luminumbra::core::ResidencyClass::Sim));
+    EXPECT_TRUE(classes.contains(luminumbra::core::ResidencyClass::Render));
+    EXPECT_TRUE(P::UnclassifiedChunkFields_for_testing("").empty());
+}
+
+// The bytes the production writer emits must carry exactly the keys the reference serializer
+// emits for every hash-feeding field, nested water_state members included.
+TEST(RequestedSubHashes, WriterBytesCarryEveryHashFeedingEmittedKey) {
+    for (const auto& chunk : KeyCoverageChunks()) {
+        SCOPED_TRACE(chunk->get_id());
+        std::set<std::string> expected;
+        for (const auto& key : P::ChunkEmittedKeys_for_testing(*chunk, false)) {
+            bool hashed = true;
+            for (const auto& entry : luminumbra::core::kChunkFieldResidency) {
+                const std::string_view name(entry.field);
+                const bool match = key == name || key == "water_state." + std::string(name);
+                if (match && !luminumbra::core::MayFeedWorldHash(entry.residency)) {
+                    hashed = false;
+                }
+            }
+            if (hashed) {
+                expected.insert(key);
+            }
+        }
+        WorldStreamingState state;
+        ASSERT_TRUE(state.insert_chunk(chunk));
+        const auto bytes = P::CanonicalAuthorityBytes_for_testing(state, Mask::None)[0];
+        const auto document = nlohmann::json::parse(bytes);
+        ASSERT_EQ(document.at("chunks").size(), 1u);
+        std::set<std::string> written;
+        FlattenKeys(document.at("chunks").at(0), std::string(), written);
+        EXPECT_EQ(written, expected);
+    }
 }
 
 TEST(RequestedSubHashes, CombinedCaptureKeepsCompositeIndependentOfEntitySnapshot) {
