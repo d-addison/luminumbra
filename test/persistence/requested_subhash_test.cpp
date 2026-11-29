@@ -6,7 +6,9 @@
 #include "luminumbra_common/world/GameSession.h"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -134,8 +136,9 @@ TEST(RequestedSubHashes, NetworkCaptureSerializesZeroMeshElementsAndKeepsWorldBy
             P::AuthorityHashWork full_work;
             const auto full = capture(Mask::All, full_work);
             ASSERT_TRUE(full.capture.has_value());
-            if (!full.capture)
+            if (!full.capture) {
                 return;
+            }
             const bool sub = parts == P::AuthorityCaptureParts::All ||
                              parts == P::AuthorityCaptureParts::SubHashes ||
                              parts == P::AuthorityCaptureParts::StreamedAndSubHashes;
@@ -144,8 +147,9 @@ TEST(RequestedSubHashes, NetworkCaptureSerializesZeroMeshElementsAndKeepsWorldBy
             P::AuthorityHashWork network_work;
             const auto network = capture(kNetworkSlots, network_work);
             ASSERT_TRUE(network.capture.has_value());
-            if (!network.capture)
+            if (!network.capture) {
                 return;
+            }
             EXPECT_EQ(network_work.serialized_mesh_elements, 0u);
             EXPECT_EQ(network.capture->streamed, full.capture->streamed);
             EXPECT_EQ(network.capture->chunk, full.capture->chunk);
@@ -175,8 +179,9 @@ TEST(RequestedSubHashes, SessionSkipsUnrequestedRuntimeWorkAndPreservesComposite
     ASSERT_TRUE(session.GetWorldSystem()->adopt_streamed_chunk(PopulatedChunk(IVec3(0, 0, 0))));
     const auto full = session.CaptureAuthorityHashes("entities");
     ASSERT_TRUE(full.capture.has_value());
-    if (!full.capture)
+    if (!full.capture) {
         return;
+    }
     for (const auto parts : {P::AuthorityCaptureParts::StreamedAndSubHashes,
                              P::AuthorityCaptureParts::SubHashes,
                              P::AuthorityCaptureParts::All,
@@ -186,8 +191,9 @@ TEST(RequestedSubHashes, SessionSkipsUnrequestedRuntimeWorkAndPreservesComposite
         const auto selected =
             session.CaptureAuthorityHashes("entities", parts, kNetworkSlots, &work);
         ASSERT_TRUE(selected.capture.has_value());
-        if (!selected.capture)
+        if (!selected.capture) {
             return;
+        }
         EXPECT_EQ(work.serialized_mesh_elements, 0u);
         const bool composite =
             parts == P::AuthorityCaptureParts::All || parts == P::AuthorityCaptureParts::Composite;
@@ -210,8 +216,9 @@ TEST(RequestedSubHashes, SessionSkipsUnrequestedRuntimeWorkAndPreservesComposite
     EXPECT_EQ(refused_work.serialized_mesh_elements, 0u);
     const auto repeated = session.CaptureAuthorityHashes("entities");
     ASSERT_TRUE(repeated.capture.has_value());
-    if (!repeated.capture)
+    if (!repeated.capture) {
         return;
+    }
     EXPECT_EQ(repeated.capture->composite, full.capture->composite);
     ExpectSelected(repeated.capture->sub, full.capture->sub, Mask::All);
     // Runtime singleton masks exercise the state-only aether dependency separately.
@@ -220,8 +227,9 @@ TEST(RequestedSubHashes, SessionSkipsUnrequestedRuntimeWorkAndPreservesComposite
         const auto selected =
             session.CaptureAuthorityHashes("entities", P::AuthorityCaptureParts::SubHashes, mask);
         ASSERT_TRUE(selected.capture.has_value());
-        if (!selected.capture)
+        if (!selected.capture) {
             return;
+        }
         ExpectSelected(selected.capture->sub, full.capture->sub, mask);
     }
 }
@@ -233,6 +241,7 @@ TEST(RequestedSubHashes, InvalidMasksAndUnavailableInputsPublishNoCapture) {
     P::AuthorityRegionalInputs regional;
     const auto invalid = static_cast<Mask>(0x100u);
     EXPECT_THROW(P::ComputeWorldStreamingStateSubHashes(state, 0, invalid), std::invalid_argument);
+    EXPECT_THROW(P::CanonicalAuthorityBytes_for_testing(state, invalid), std::invalid_argument);
     EXPECT_THROW(P::ComputeWorldStreamingStateSubHashes(state, "", 0, invalid),
                  std::invalid_argument);
     world::GameSession absent;
@@ -323,6 +332,157 @@ TEST(RequestedSubHashes, StreamedChecksumsKeepPinnedWorldAndSubHashes) {
                          : "cc82d12d090176e1|waterSimCursor:v1:c26f1a5c7518d981");
         EXPECT_EQ(sub.entities, P::StableChecksum("entities"));
         EXPECT_EQ(work.serialized_mesh_elements, 222u);
+    }
+}
+// All source scalar widths and nested layouts go through the same writer as production.
+// Nonfinite floats are admitted here directly, without going through save/load validation.
+TEST(RequestedSubHashes, DirectBytesMatchReferenceTreesForEveryMask) {
+    for (const int fixture : {0, 1, 2}) {
+        WorldStreamingState state;
+        if (fixture != 0) {
+            auto chunk = PopulatedChunk(IVec3(-2, 0, 3));
+            chunk->sdf_data = {-0.0f,
+                               1.0f,
+                               -1.25f,
+                               0.1f,
+                               std::numeric_limits<float>::denorm_min(),
+                               std::numeric_limits<float>::min(),
+                               std::numeric_limits<float>::max(),
+                               std::numeric_limits<float>::lowest(),
+                               std::numeric_limits<float>::quiet_NaN(),
+                               std::numeric_limits<float>::infinity(),
+                               -std::numeric_limits<float>::infinity()};
+            chunk->heightmap_data = chunk->sdf_data;
+            chunk->material_data = {0, 127, 128, 255};
+            chunk->water_bed_mm = {std::numeric_limits<std::int32_t>::min(),
+                                   -1,
+                                   std::numeric_limits<std::int32_t>::max()};
+            chunk->water_depth_mm = chunk->water_bed_mm;
+            chunk->water_edge_flux = chunk->water_bed_mm;
+            chunk->ticks_below_threshold = std::numeric_limits<int>::min();
+            chunk->mesh_version.store(std::numeric_limits<std::uint32_t>::max());
+            chunk->mesh_vertices.clear();
+            for (const auto sample : chunk->sdf_data) {
+                chunk->mesh_vertices.push_back({Vec3(sample, -sample, 1.0f),
+                                                Vec3(-0.0f, 0.1f, sample),
+                                                std::numeric_limits<std::uint32_t>::max()});
+            }
+            chunk->mesh_indices = {0, std::numeric_limits<std::uint32_t>::max()};
+            chunk->water_mesh_vertices = chunk->mesh_vertices;
+            chunk->pending_mesh_vertices = chunk->mesh_vertices;
+            chunk->pending_water_mesh_vertices = chunk->mesh_vertices;
+            if (fixture == 1) {
+                chunk->mark_sdf_loaded_or_edited();
+                chunk->mark_water_data_dirty();
+                chunk->max_water_delta_last_tick = -0.0f;
+            } else {
+                // Generated terrain with indexed water exercises the optional nested flag.
+                chunk->mark_sdf_generated_current_params();
+                chunk->mark_water_data_dirty();
+                chunk->max_water_delta_last_tick = std::numeric_limits<float>::infinity();
+            }
+            ASSERT_TRUE(state.insert_chunk(chunk));
+            auto empty_chunk = std::make_shared<Chunk>(IVec3(4, -1, 0));
+            empty_chunk->set_state(ChunkState::Ready);
+            ASSERT_TRUE(state.insert_chunk(empty_chunk));
+            ASSERT_TRUE(state.insert_chunk(DenseChunk(IVec3(1, 0, -2))));
+        }
+        const auto reference_region = P::RegionContentValues_for_testing(state);
+        P::RegionContentHasher region(true);
+        auto chunks = state.snapshot_chunks();
+        std::sort(chunks.begin(), chunks.end(), [](const auto& lhs, const auto& rhs) {
+            return lhs->get_id() < rhs->get_id();
+        });
+        for (const auto& chunk : chunks) {
+            region.append(*chunk);
+        }
+        EXPECT_EQ(region.value(), reference_region[0]);
+        EXPECT_EQ(region.terrain_value(), std::optional{reference_region[1]});
+        EXPECT_EQ(region.water_value(), std::optional{reference_region[2]});
+        for (const auto cursor : {std::uint64_t{0}, std::uint64_t{65}}) {
+            SCOPED_TRACE(fixture);
+            SCOPED_TRACE(cursor);
+            std::string reference_world_bytes;
+            P::AuthorityHashWork reference_world_work;
+            const auto reference_world = P::ComputeWorldStreamingStateHash_for_testing(
+                state, cursor, &reference_world_work, &reference_world_bytes);
+            P::AuthorityHashWork world_work;
+            EXPECT_EQ(P::ComputeWorldStreamingStateHash(state, cursor, &world_work),
+                      reference_world);
+            EXPECT_EQ(world_work.serialized_mesh_elements,
+                      reference_world_work.serialized_mesh_elements);
+            // Exhaust all eight selection bits, including each caller's combined mask.
+            for (std::uint16_t bits = 0; bits <= 0xffu; ++bits) {
+                SCOPED_TRACE(bits);
+                const auto mask = static_cast<Mask>(bits);
+                std::array<std::string, 4> reference_bytes;
+                reference_bytes[0] = reference_world_bytes;
+                P::AuthorityHashWork reference_work;
+                const auto reference_sub = P::ComputeWorldStreamingStateSubHashes_for_testing(
+                    state, cursor, mask, &reference_work, &reference_bytes);
+                EXPECT_EQ(P::CanonicalAuthorityBytes_for_testing(state, mask), reference_bytes);
+                P::AuthorityHashWork work;
+                const auto sub = P::ComputeWorldStreamingStateSubHashes(state, cursor, mask, &work);
+                ExpectSelected(sub, reference_sub, mask);
+                EXPECT_EQ(work.serialized_mesh_elements, reference_work.serialized_mesh_elements);
+                for (const std::string& entities :
+                     {std::string(), std::string("entities\n\"\\\xc3\xa9")}) {
+                    const auto with_entities =
+                        P::ComputeWorldStreamingStateSubHashes(state, entities, cursor, mask);
+                    EXPECT_EQ(with_entities.entities,
+                              P::RequestsSubHash(mask, Mask::Entities) ? P::StableChecksum(entities)
+                                                                       : "");
+                    EXPECT_EQ(with_entities.terrain, sub.terrain);
+                    EXPECT_EQ(with_entities.mesh, sub.mesh);
+                    EXPECT_EQ(with_entities.water, sub.water);
+                }
+            }
+        }
+    }
+}
+
+TEST(RequestedSubHashes, DirectStringEncodingAndResidencyCoverageRetainContract) {
+    for (const std::string& text : {std::string(),
+                                    std::string("quote\" slash/ backslash\\"),
+                                    std::string("\b\f\n\r\t"),
+                                    std::string("\xc3\xa9\xe6\xb0\xb4\xf0\x9f\x98\x80"),
+                                    std::string("\0\x01\x1f", 3)}) {
+        EXPECT_EQ(P::CanonicalAuthorityString_for_testing(text), nlohmann::json(text).dump());
+    }
+    EXPECT_THROW(P::CanonicalAuthorityString_for_testing(std::string("\xff", 1)),
+                 nlohmann::json::type_error);
+    EXPECT_TRUE(P::UnclassifiedChunkFields_for_testing("").empty());
+    EXPECT_TRUE(P::UnclassifiedChunkFields_for_testing("water_state").empty());
+    EXPECT_EQ(P::UnclassifiedChunkFields_for_testing("unclassified_authority_probe"),
+              std::vector<std::string>{"unclassified_authority_probe"});
+}
+
+TEST(RequestedSubHashes, CombinedCaptureKeepsCompositeIndependentOfEntitySnapshot) {
+    WorldStreamingState state;
+    ASSERT_TRUE(state.insert_chunk(PopulatedChunk(IVec3(0, 0, 0))));
+    const P::AuthorityRuntimeHashes runtime{
+        "wind", "weather", "aether", "scent", "ecology", "plant", "aether-state"};
+    P::AuthorityRegionalInputs regional;
+    regional.require_index = false;
+    regional.regions.push_back({{0, 0}, {}, std::uint64_t{42}});
+    for (const bool regions : {false, true}) {
+        const auto capture = [&](const std::string& entities, P::AuthorityCaptureParts parts) {
+            return regions
+                       ? P::CaptureAuthorityHashes(state, 65, regional, entities, runtime, parts)
+                       : P::CaptureAuthorityHashes(
+                             state, 65, std::nullopt, entities, runtime, parts);
+        };
+        const auto separate_world = capture({}, P::AuthorityCaptureParts::Composite);
+        const auto separate_sub = capture("avatar entities", P::AuthorityCaptureParts::SubHashes);
+        const auto combined = capture("avatar entities", P::AuthorityCaptureParts::All);
+        ASSERT_TRUE(separate_world.capture.has_value());
+        ASSERT_TRUE(separate_sub.capture.has_value());
+        ASSERT_TRUE(combined.capture.has_value());
+        if (!separate_world.capture || !separate_sub.capture || !combined.capture) {
+            return;
+        }
+        EXPECT_EQ(combined.capture->composite, separate_world.capture->composite);
+        ExpectSelected(combined.capture->sub, separate_sub.capture->sub, Mask::All);
     }
 }
 } // namespace

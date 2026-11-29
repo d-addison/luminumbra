@@ -156,6 +156,7 @@ public:
     FarWorldCavePolicy CavePolicy(FarWorldPurpose purpose, bool enabled = true) const noexcept {
         return CavePolicy(Selection(purpose, enabled));
     }
+    void SetCameraHeading(double view_x, double view_z, double delta_seconds);
     // Normal scheduling: checked XZ wanted set + monotone per-key span ledgers.
     // Leaving the wanted set retains charged history until the binding drains;
     // exhaustion reports SpanHistoryExhausted without replacing wanted requests.
@@ -234,6 +235,8 @@ private:
     std::optional<std::uint64_t> advanced_frame_;
     std::uint64_t world_epoch_ = 0, bake_generation_ = 0;
     FarWorldExperimentalLimits limits_;
+    World::FarCameraMotionSmoother motion_smoother_;
+    double camera_view_x_ = 0.0, camera_view_z_ = 0.0, pending_seconds_ = 0.0;
     FarVolumeFrameResult last_frame_;
     FarWorldDiagnosticSnapshot diagnostic_;
     FarWorldSubmissionRefusal submission_refusal_ = FarWorldSubmissionRefusal::None;

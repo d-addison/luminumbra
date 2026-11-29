@@ -609,6 +609,14 @@ target_link_libraries(diagnostic_bundle_test PRIVATE gtest_main luminumbra_commo
 # Bundle tests may read checked-in sources relative to the checkout.
 target_compile_definitions(diagnostic_bundle_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(diagnostic_bundle_test)
+# This is the only strict first-party translation unit that compiles std::regex.
+# GCC 13 reports a false maybe-uninitialized inside libstdc++'s regex compiler at
+# -O1 under ASan, so demote it to a warning for this source only.
+if(LUMINUMBRA_ENABLE_ASAN AND NOT MSVC)
+  set_source_files_properties(rendering/diagnostic_bundle_test.cpp PROPERTIES
+    COMPILE_OPTIONS
+    "$<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:GNU>>:-Wno-error=maybe-uninitialized>")
+endif()
 
 #  far-field impostors: the hemi-octahedral view<->tile mapping math (GL-free,
 # the shared source of truth for the atlas bake + the impostor shader).
