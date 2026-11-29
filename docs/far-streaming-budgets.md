@@ -120,10 +120,11 @@ The checker reads existing exports and never launches a client. Its default is
 **report-only**, printing findings and exiting 0. `--enforce` explicitly opts into
 exit 1 when findings exist (0 otherwise). Invalid or unreadable input returns 2
 in either mode. Unavailable and insufficient series never affect the exit code.
-The duration, drift distance and tolerances below are **proposals awaiting project
-owner approval**; no approved enforcement budget is established here:
+The project owner approved the duration, drift distance and tolerances below.
+The soak stays a native-host report, not a required CI check, and the checker
+stays report-only by default until the first native soak report is reviewed:
 
-| Proposal | Value |
+| Setting | Value |
 | --- | --- |
 | Full duration / consumed distance / straight drift | 600 s / about 60 km / roughly 48 km |
 | Smoke duration | 60 s |
@@ -135,7 +136,8 @@ owner approval**; no approved enforcement budget is established here:
 | Strictly increasing bucket-step fraction | At least 0.8 |
 | Settling fraction / consecutive equal-count buckets | 0.10 / 10 |
 
-Repeat `--tolerance NAME=VALUE` to override a proposed setting. Names are
+Repeat `--tolerance NAME=VALUE` to override a setting; the report then marks
+the tolerances as not approved. Names are
 `frame_p50_pct`, `frame_p99_pct`, `memory_pct`, `heap_pct`, `quarantine_abs`,
 `residency_pct`, `monotonic_fraction`, `settle_fraction` and `buckets`.
 Unknown names are invalid input. The checker drops the first settling fraction

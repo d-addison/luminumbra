@@ -50,7 +50,7 @@ class SoakDriftTest(unittest.TestCase):
         self.directory = Path(self.temporary.name)
 
     def report(self, data: dict, samples: dict | None = None, **overrides: float) -> dict:
-        limits = dict(checker.PROPOSED_DEFAULTS, **overrides)
+        limits = dict(checker.APPROVED_DEFAULTS, **overrides)
         return checker.make_report(data, samples, limits, False)
 
     def row(self, report: dict, name: str) -> dict:
@@ -63,7 +63,7 @@ class SoakDriftTest(unittest.TestCase):
                               cwd=self.directory, text=True, capture_output=True, check=False)
 
     def test_proposed_defaults_are_deliberate(self) -> None:
-        self.assertEqual(checker.PROPOSED_DEFAULTS, {
+        self.assertEqual(checker.APPROVED_DEFAULTS, {
             "frame_p50_pct": 5, "frame_p99_pct": 10, "memory_pct": 5, "heap_pct": 5,
             "quarantine_abs": 8, "residency_pct": 10, "monotonic_fraction": 0.8,
             "settle_fraction": 0.10, "buckets": 10})
@@ -129,7 +129,7 @@ class SoakDriftTest(unittest.TestCase):
 
     def test_nearest_rank_and_equal_count_buckets(self) -> None:
         entry = {"kind": "frame", "samples": list(enumerate(range(101)))}
-        limits = dict(checker.PROPOSED_DEFAULTS, settle_fraction=0, buckets=2)
+        limits = dict(checker.APPROVED_DEFAULTS, settle_fraction=0, buckets=2)
         row = checker.evaluate("frame_wall_ms.p99", entry, limits, 99)
         self.assertEqual((row["first_bucket_value"], row["last_bucket_value"]), (49, 100))
         self.assertEqual(row["usable_samples"], 101)
@@ -171,7 +171,7 @@ class SoakDriftTest(unittest.TestCase):
                                   "--enforce").returncode, 0)
 
     def test_floors_relative_tolerance_and_strict_rising_steps(self) -> None:
-        limits = dict(checker.PROPOSED_DEFAULTS, settle_fraction=0)
+        limits = dict(checker.APPROVED_DEFAULTS, settle_fraction=0)
         for values, name, expected in [
                 (list(range(100)), "far.tier1.wanted", "finding"),
                 ([index / 20 for index in range(100)], "far.tier1.wanted", "ok"),
@@ -193,11 +193,12 @@ class SoakDriftTest(unittest.TestCase):
         result = self.cli(capture(), "--samples", str(samples), "--json-out", str(output))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("report-only", result.stdout)
-        self.assertIn("unapproved proposals", result.stdout)
+        self.assertIn("tolerances are approved defaults", result.stdout)
         self.assertIn("Findings: chunk_geometry_quarantine", result.stdout)
         report = json.loads(output.read_text(encoding="utf-8"))
         self.assertEqual(report["schema"], "luminumbra.soak_drift_report.v1")
         self.assertEqual(report["mode"], "report-only")
+        self.assertTrue(report["tolerances_approved"])
         self.assertEqual(self.cli(capture(), "--samples", str(samples), "--enforce").returncode, 1)
         clean = self.cli(capture(), "--enforce")
         self.assertEqual(clean.returncode, 0, clean.stderr)
@@ -205,6 +206,7 @@ class SoakDriftTest(unittest.TestCase):
         self.assertEqual(list(self.directory.glob("*.tmp")), [])
         zero_override = self.cli(capture(), "--tolerance", "memory_pct=0")
         self.assertEqual(zero_override.returncode, 0, zero_override.stderr)
+        self.assertIn("overridden, not the approved defaults", zero_override.stdout)
 
     def test_invalid_inputs_in_both_modes_preserve_output(self) -> None:
         output = self.directory / "report.json"

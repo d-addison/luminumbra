@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report traversal drift; default tolerances are proposals awaiting owner approval.
+"""Report traversal drift against the owner-approved default tolerances.
 
 No engine is launched. Report-only exits 0 even with findings; --enforce opts into
 exit 1 for findings. Invalid input exits 2. Missing/short series never fail a run.
@@ -18,8 +18,8 @@ import statistics
 import sys
 import tempfile
 
-# PROPOSED, UNAPPROVED defaults. Changing these requires explicit owner approval.
-PROPOSED_DEFAULTS = {
+# Owner-approved defaults (#1422). Changing these requires explicit owner approval.
+APPROVED_DEFAULTS = {
     "frame_p50_pct": 5, "frame_p99_pct": 10, "memory_pct": 5, "heap_pct": 5,
     "quarantine_abs": 8, "residency_pct": 10, "monotonic_fraction": 0.8,
     "settle_fraction": 0.10, "buckets": 10,
@@ -95,7 +95,7 @@ def array_value(value: object) -> list:
 
 
 def tolerances(overrides: list[str]) -> dict:
-    result = dict(PROPOSED_DEFAULTS)
+    result = dict(APPROVED_DEFAULTS)
     for override in overrides:
         name, separator, text = override.partition("=")
         if not separator or name not in result:
@@ -235,7 +235,7 @@ def make_report(capture: dict, sidecar: dict | None, limits: dict, enforce: bool
               "frame wall time": ["frame_wall_ms"], "GPU frame time": ["gpu_frame_ms"],
               "far residency": FAR_COUNT_NAMES, "far memory": FAR_MEMORY_NAMES}
     return {"schema": "luminumbra.soak_drift_report.v1",
-            "mode": "enforce" if enforce else "report-only", "tolerances_approved": False,
+            "mode": "enforce" if enforce else "report-only", "tolerances_approved": limits == APPROVED_DEFAULTS,
             "tolerances": limits, "series": rows,
             "findings": [row["name"] for row in rows if row["verdict"] == "finding"],
             "unavailable_groups": [group for group, names in groups.items()
@@ -299,8 +299,9 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, OverflowError, RecursionError) as exc:
         print(f"check_soak_drift: {exc}", file=sys.stderr)
         return 2
-    print(f"Soak drift: {report['mode']}; tolerances are unapproved proposals")
-    print("Proposed tolerances: " + json.dumps(report["tolerances"], sort_keys=True))
+    state = "approved defaults" if report["tolerances_approved"] else "overridden, not the approved defaults"
+    print(f"Soak drift: {report['mode']}; tolerances are {state}")
+    print("Tolerances: " + json.dumps(report["tolerances"], sort_keys=True))
     print("name | kind | samples | usable | first bucket | last bucket | relative growth | "
           "absolute growth | rising fraction | verdict")
     for row in report["series"]:
