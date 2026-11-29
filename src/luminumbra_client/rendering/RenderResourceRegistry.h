@@ -95,6 +95,15 @@ struct FboDesc {
 };
 
 class RenderResourceRegistry {
+    struct ResourceNameHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view name) const noexcept {
+            return std::hash<std::string_view>{}(name);
+        }
+    };
+    template<typename T>
+    using ResourceMap = std::unordered_map<std::string, T, ResourceNameHash, std::equal_to<>>;
+
 public:
     enum class AllocationKind : u8 {
         Texture,
@@ -151,22 +160,22 @@ public:
     void destroy_owned(std::string_view name);
     void destroy_all_owned();
     bool owns_texture(std::string_view name) const {
-        return m_owned_textures.count(std::string(name)) != 0;
+        return m_owned_textures.count(name) != 0;
     }
     bool owns_fbo(std::string_view name) const {
-        return m_owned_fbos.count(std::string(name)) != 0;
+        return m_owned_fbos.count(name) != 0;
     }
     bool owns_renderbuffer(std::string_view name) const {
-        return m_owned_renderbuffers.count(std::string(name)) != 0;
+        return m_owned_renderbuffers.count(name) != 0;
     }
     const TextureDesc* owned_texture_desc(std::string_view name) const {
-        auto it = m_owned_textures.find(std::string(name));
+        auto it = m_owned_textures.find(name);
         return it == m_owned_textures.end() ? nullptr : &it->second.desc;
     }
     // Replay restores adoption metadata without duplicating or owning GL resources.
     struct AdoptedState {
-        std::unordered_map<std::string, FboHandle> fbos;
-        std::unordered_map<std::string, TextureHandle> textures;
+        ResourceMap<FboHandle> fbos;
+        ResourceMap<TextureHandle> textures;
     };
     AdoptedState adopted_state() const {
         return {m_fbos, m_textures};
@@ -180,41 +189,49 @@ public:
     // the same name updates the wrapped id (the pilot re-adopts per frame).
     FboHandle adopt_fbo(std::string_view name, u32 gl_id) {
         FboHandle h = adopt_fbo_handle(gl_id);
-        m_fbos[std::string(name)] = h;
+        if (auto it = m_fbos.find(name); it != m_fbos.end()) {
+            it->second = h;
+        } else {
+            m_fbos.emplace(std::string(name), h);
+        }
         return h;
     }
 
     TextureHandle adopt_texture(std::string_view name, u32 gl_id) {
         TextureHandle h = adopt_texture_handle(gl_id);
-        m_textures[std::string(name)] = h;
+        if (auto it = m_textures.find(name); it != m_textures.end()) {
+            it->second = h;
+        } else {
+            m_textures.emplace(std::string(name), h);
+        }
         return h;
     }
 
     // Lookup; OWNED entries win, then adopted; invalid handle if unknown.
     FboHandle fbo(std::string_view name) const {
-        auto owned = m_owned_fbos.find(std::string(name));
+        auto owned = m_owned_fbos.find(name);
         if (owned != m_owned_fbos.end()) {
             return FboHandle{owned->second.gl_id, true};
         }
-        auto it = m_fbos.find(std::string(name));
+        auto it = m_fbos.find(name);
         return it == m_fbos.end() ? FboHandle{} : it->second;
     }
     TextureHandle texture(std::string_view name) const {
-        auto owned = m_owned_textures.find(std::string(name));
+        auto owned = m_owned_textures.find(name);
         if (owned != m_owned_textures.end()) {
             return TextureHandle{owned->second.gl_id};
         }
-        auto it = m_textures.find(std::string(name));
+        auto it = m_textures.find(name);
         return it == m_textures.end() ? TextureHandle{} : it->second;
     }
     RenderbufferHandle renderbuffer(std::string_view name) const {
-        const auto owned = m_owned_renderbuffers.find(std::string(name));
+        const auto owned = m_owned_renderbuffers.find(name);
         return owned == m_owned_renderbuffers.end() ? RenderbufferHandle{}
                                                     : RenderbufferHandle{owned->second.gl_id};
     }
 
     bool has_fbo(std::string_view name) const {
-        return m_owned_fbos.count(std::string(name)) != 0 || m_fbos.count(std::string(name)) != 0;
+        return m_owned_fbos.count(name) != 0 || m_fbos.count(name) != 0;
     }
 
     // Drop per-frame ADOPTED entries only — owned entries persist across frame
@@ -270,11 +287,11 @@ private:
     // recover from saturation without scanning buffers during frame diagnostics.
     std::size_t m_buffer_bytes_low = 0;
     std::size_t m_buffer_bytes_high = 0;
-    std::unordered_map<std::string, FboHandle> m_fbos;
-    std::unordered_map<std::string, TextureHandle> m_textures;
-    std::unordered_map<std::string, OwnedTexture> m_owned_textures;
-    std::unordered_map<std::string, OwnedFbo> m_owned_fbos;
-    std::unordered_map<std::string, OwnedRenderbuffer> m_owned_renderbuffers;
+    ResourceMap<FboHandle> m_fbos;
+    ResourceMap<TextureHandle> m_textures;
+    ResourceMap<OwnedTexture> m_owned_textures;
+    ResourceMap<OwnedFbo> m_owned_fbos;
+    ResourceMap<OwnedRenderbuffer> m_owned_renderbuffers;
 };
 
 } // namespace Luminumbra::Rendering

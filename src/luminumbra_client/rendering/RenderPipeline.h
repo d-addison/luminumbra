@@ -2125,6 +2125,8 @@ private:
     };
 
     HierarchicalCuller m_hierarchicalCuller;
+    // Render-thread submissions are sequential; capacity follows visible residency.
+    std::vector<const ChunkCullEntry*> m_visible_chunk_scratch;
 
     // builds and issues glMultiDrawElementsIndirect for the supplied
     // visible live chunks (one command per pool-resident chunk, grouped by pool

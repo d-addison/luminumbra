@@ -1619,7 +1619,8 @@ RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
 
 SubmitTerrainChunksFn RenderPipeline::make_terrain_submitter(bool record_coverage) {
     return [this, record_coverage](const glm::vec4(&frustum_planes)[6]) -> TerrainSubmitStats {
-        std::vector<const ChunkCullEntry*> visible_chunks;
+        auto& visible_chunks = m_visible_chunk_scratch;
+        visible_chunks.clear();
         m_hierarchicalCuller.CullHierarchical(frustum_planes, visible_chunks);
         std::size_t draws = 0;
         std::size_t indices = 0;
@@ -3746,7 +3747,8 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         // Shadow submission keeps the same cull/draw sequence without publishing support.
         gbuffer_input.submit_terrain_chunks =
             [this](const glm::vec4(&planes)[6]) -> TerrainSubmitStats {
-            std::vector<const ChunkCullEntry*> visible_chunks;
+            auto& visible_chunks = m_visible_chunk_scratch;
+            visible_chunks.clear();
             m_hierarchicalCuller.CullHierarchical(planes, visible_chunks);
             if (m_terrain_coverage_enabled && !m_far_world_paired) {
                 m_terrain_coverage_live_submit_observed = true;
@@ -5323,6 +5325,7 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
                                chunk.coords.z * CHUNK_SIZE_Z + CHUNK_SIZE_Z * 0.5f);
         const auto delta = center - camera.Position;
         const float distance = glm::dot(delta, delta);
+        const auto found = records.find(chunk.id);
         bool refinement_requested = false;
         bool refinement_changed = false;
         if constexpr (!Water) {
@@ -5330,12 +5333,11 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
                 const auto evidence = m_near_terrain_refinement.observe(
                     *chunk.source_chunk, chunk.mesh_version, chunk.near_terrain_snapshot, distance);
                 refinement_requested = static_cast<bool>(evidence);
-                const auto resident = records.find(chunk.id);
+                const auto resident = found;
                 refinement_changed =
                     resident != records.end() && !resident->second.refinement.matches(evidence);
             }
         }
-        const auto found = records.find(chunk.id);
         bool retire_refined = false;
         if constexpr (!Water) {
             retire_refined = found != records.end() && found->second.refinement.requested;
@@ -7125,9 +7127,8 @@ std::vector<glm::mat4> RenderPipeline::get_light_space_matrices(const Camera& ca
                                               split_near,
                                               split_far);
         glm::mat4 view = camera.GetViewMatrix();
-        const std::array<glm::vec4, 8> corner_array =
-            PassGl::cascade_frustum_corners_world(proj, view);
-        const std::vector<glm::vec4> corners(corner_array.begin(), corner_array.end());
+        // Eight fixed frustum corners; preserve the original accumulation order.
+        const auto corners = PassGl::cascade_frustum_corners_world(proj, view);
         glm::vec3 center = glm::vec3(0.0f);
         for (const auto& v : corners)
             center += glm::vec3(v);

@@ -60,6 +60,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <variant>
 #include <vector>
@@ -2874,6 +2875,7 @@ public:
         glad_glTexStorage3D = TexStorage;
         glad_glObjectLabel = ObjectLabel;
         glad_glDispatchCompute = Dispatch;
+        glad_glGetUniformLocation = UniformLocation;
     }
     ~FroxelInitCalls() {
         glad_glGetShaderiv = shader_status;
@@ -2885,6 +2887,7 @@ public:
         glad_glTexStorage3D = tex_storage;
         glad_glObjectLabel = object_label;
         glad_glDispatchCompute = dispatch;
+        glad_glGetUniformLocation = uniform_location;
         current() = nullptr;
     }
     FroxelInitCalls(const FroxelInitCalls&) = delete;
@@ -2901,6 +2904,10 @@ public:
     int live_programs = 0;
     int live_textures = 0;
     int dispatches = 0;
+    int uniform_lookups = 0;
+    bool missing_uniform = false;
+    GLuint uniform_program = 0;
+    std::unordered_map<std::string, GLint> locations;
 
 private:
     static FroxelInitCalls*& current() {
@@ -2981,6 +2988,16 @@ private:
             throw std::runtime_error("volume label failure");
         calls.object_label(type, name, length, label);
     }
+    static GLint GLAPIENTRY UniformLocation(GLuint program, const char* name) {
+        auto& calls = *current();
+        ++calls.uniform_lookups;
+        calls.uniform_program = program;
+        const GLint location = calls.missing_uniform && std::strcmp(name, "u_baseHeight") == 0
+                                   ? -1
+                                   : calls.uniform_location(program, name);
+        calls.locations.insert_or_assign(name, location);
+        return location;
+    }
     static void GLAPIENTRY Dispatch(GLuint, GLuint, GLuint) {
         auto& calls = *current();
         // Verify injection/integration bind real allocated images without running
@@ -3000,6 +3017,7 @@ private:
     PFNGLTEXSTORAGE3DPROC tex_storage = glad_glTexStorage3D;
     PFNGLOBJECTLABELPROC object_label = glad_glObjectLabel;
     PFNGLDISPATCHCOMPUTEPROC dispatch = glad_glDispatchCompute;
+    PFNGLGETUNIFORMLOCATIONPROC uniform_location = glad_glGetUniformLocation;
 };
 
 struct ScopedFroxelPass {
@@ -3010,6 +3028,188 @@ struct ScopedFroxelPass {
 };
 
 } // namespace
+
+TEST(RegistryOwnership, HeterogeneousAdoptedLookupsPreserveKeysAndSnapshots) {
+    Luminumbra::Rendering::RenderResourceRegistry registry;
+    const std::string key = "case_sensitive_resource_name_beyond_small_string_storage";
+    const std::string_view view(key);
+    const char* text = key.c_str();
+    registry.adopt_texture(view, 123u);
+    registry.adopt_fbo(text, 456u);
+    const auto check = [&](const auto& name) {
+        EXPECT_EQ(registry.texture(name).id, 123u);
+        EXPECT_EQ(registry.fbo(name).id, 456u);
+        EXPECT_TRUE(registry.has_fbo(name));
+        EXPECT_FALSE(registry.owns_texture(name));
+        EXPECT_FALSE(registry.owns_fbo(name));
+        EXPECT_FALSE(registry.owns_renderbuffer(name));
+        EXPECT_EQ(registry.owned_texture_desc(name), nullptr);
+        EXPECT_FALSE(static_cast<bool>(registry.renderbuffer(name)));
+    };
+    check(key);
+    check(view);
+    check(text);
+    for (const std::string missing :
+         {"", "missing", "Case_sensitive_resource_name_beyond_small_string_storage"}) {
+        EXPECT_FALSE(static_cast<bool>(registry.texture(std::string_view(missing))));
+        EXPECT_FALSE(static_cast<bool>(registry.fbo(missing.c_str())));
+        EXPECT_FALSE(registry.has_fbo(missing));
+    }
+    // Views need no terminator, and embedded nulls retain their full key length.
+    const std::string decorated = key + "suffix";
+    EXPECT_EQ(registry.texture(std::string_view(decorated.data(), key.size())).id, 123u);
+    const std::string embedded("key\0suffix", 10);
+    registry.adopt_texture(std::string_view(embedded), 789u);
+    EXPECT_EQ(registry.texture(embedded).id, 789u);
+    EXPECT_FALSE(static_cast<bool>(registry.texture(embedded.c_str())));
+
+    // Public snapshots use the same heterogeneous maps; these find(view) calls
+    // fail to compile if either adopted map loses transparent lookup.
+    auto state = registry.adopted_state();
+    const auto texture = state.textures.find(view);
+    const auto fbo = state.fbos.find(view);
+    ASSERT_NE(texture, state.textures.end());
+    ASSERT_NE(fbo, state.fbos.end());
+    EXPECT_EQ(texture->second.id, 123u);
+    EXPECT_EQ(fbo->second.id, 456u);
+    EXPECT_EQ(state.textures.find(std::string_view("missing")), state.textures.end());
+    EXPECT_EQ(state.fbos.find("missing"), state.fbos.end());
+    registry.adopt_texture(text, 321u);
+    registry.adopt_fbo(view, 654u);
+    EXPECT_EQ(registry.texture(view).id, 321u);
+    EXPECT_EQ(registry.fbo(text).id, 654u);
+    registry.restore_adopted_state(state);
+    check(view);
+    const auto restored_texture = state.textures.find(view);
+    const auto restored_fbo = state.fbos.find(text);
+    ASSERT_NE(restored_texture, state.textures.end());
+    ASSERT_NE(restored_fbo, state.fbos.end());
+    EXPECT_EQ(restored_texture->second.id, 321u);
+    EXPECT_EQ(restored_fbo->second.id, 654u);
+    registry.clear_adopted();
+    EXPECT_FALSE(static_cast<bool>(registry.texture(view)));
+    EXPECT_FALSE(registry.has_fbo(text));
+}
+
+TEST(RegistryOwnership, HeterogeneousOwnedLookupsWinOverAdoptedEntries) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    RenderResourceRegistry registry;
+    struct Cleanup {
+        RenderResourceRegistry& registry;
+        ~Cleanup() {
+            registry.destroy_all_owned();
+        }
+    } cleanup{registry};
+    const TextureDesc desc{.width = 16,
+                           .height = 16,
+                           .internal_format = GL_RGBA8,
+                           .format = GL_RGBA,
+                           .type = GL_UNSIGNED_BYTE,
+                           .min_filter = GL_NEAREST,
+                           .mag_filter = GL_NEAREST};
+    const auto texture = registry.create_texture("owned_color", desc);
+    const auto depth = registry.create_renderbuffer(
+        "owned_depth", {.width = 16, .height = 16, .internal_format = GL_DEPTH_COMPONENT24});
+    ASSERT_TRUE(static_cast<bool>(texture));
+    ASSERT_TRUE(static_cast<bool>(depth));
+    FboDesc fbo_desc;
+    fbo_desc.attachments = {{GL_COLOR_ATTACHMENT0, "owned_color"},
+                            {GL_DEPTH_ATTACHMENT, "owned_depth"}};
+    fbo_desc.draw_buffers = {GL_COLOR_ATTACHMENT0};
+    const auto fbo = registry.create_fbo("owned_fbo", fbo_desc);
+    ASSERT_TRUE(static_cast<bool>(fbo));
+    registry.adopt_texture("owned_color", 999999u);
+    registry.adopt_fbo("owned_fbo", 999998u);
+    const auto check = [&]<typename T>() {
+        const T color_key("owned_color");
+        const T fbo_key("owned_fbo");
+        const T depth_key("owned_depth");
+        const T missing("missing");
+        EXPECT_EQ(registry.texture(color_key).id, texture.id);
+        EXPECT_EQ(registry.fbo(fbo_key).id, fbo.id);
+        EXPECT_EQ(registry.renderbuffer(depth_key).id, depth.id);
+        EXPECT_TRUE(registry.owns_texture(color_key));
+        EXPECT_TRUE(registry.owns_fbo(fbo_key));
+        EXPECT_TRUE(registry.owns_renderbuffer(depth_key));
+        EXPECT_TRUE(registry.has_fbo(fbo_key));
+        ASSERT_NE(registry.owned_texture_desc(color_key), nullptr);
+        EXPECT_EQ(registry.owned_texture_desc(color_key)->width, desc.width);
+        EXPECT_FALSE(static_cast<bool>(registry.texture(missing)));
+        EXPECT_FALSE(static_cast<bool>(registry.fbo(missing)));
+        EXPECT_FALSE(static_cast<bool>(registry.renderbuffer(missing)));
+        EXPECT_FALSE(registry.owns_texture(missing));
+        EXPECT_FALSE(registry.owns_fbo(missing));
+        EXPECT_FALSE(registry.owns_renderbuffer(missing));
+        EXPECT_FALSE(registry.has_fbo(missing));
+        EXPECT_EQ(registry.owned_texture_desc(missing), nullptr);
+    };
+    check.operator()<std::string>();
+    check.operator()<std::string_view>();
+    check.operator()<const char*>();
+    registry.clear_adopted();
+    check.operator()<std::string_view>();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, FroxelUniformLocationsAreCachedUntilProgramRecreation) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    FroxelInitCalls calls;
+    ScopedFroxelPass scoped;
+    RenderContext ctx;
+    Luminumbra::Rendering::Camera camera;
+    ctx.camera = &camera;
+    ctx.screen_width = 64;
+    ctx.screen_height = 64;
+    ctx.volumetric_quality = 1;
+    ctx.cascade_splits = glm::vec4(10.0f, 20.0f, 30.0f, 40.0f);
+    std::vector<glm::mat4> matrices(4, glm::mat4(1.0f));
+    ctx.light_space_matrices = &matrices;
+    // Recreate twice, also exercising an ignored -1 location on the second link.
+    for (int generation = 1; generation <= 2; ++generation) {
+        calls.missing_uniform = generation == 2;
+        ASSERT_TRUE(scoped.pass.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+        EXPECT_EQ(calls.uniform_lookups, 18 * generation);
+        EXPECT_EQ(calls.locations.size(), 18u);
+        if (calls.missing_uniform) {
+            EXPECT_EQ(calls.locations.at("u_baseHeight"), -1);
+        }
+        std::array<float, 4> splits{};
+        glGetUniformfv(calls.uniform_program, calls.locations.at("u_cascadeSplits"), splits.data());
+        EXPECT_EQ(splits, (std::array<float, 4>{10.0f, 20.0f, 30.0f, 40.0f}));
+        // Empty, partial, full and excess cascade inputs never refresh the cache.
+        // Only the first four matrices can be uploaded, in their existing order.
+        for (std::size_t count : {0u, 1u, 4u, 5u}) {
+            matrices.assign(count, glm::mat4(static_cast<float>(count + 1)));
+            ASSERT_TRUE(scoped.pass.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+            scoped.pass.execute_integrate(ctx);
+            EXPECT_EQ(calls.uniform_lookups, 18 * generation);
+            if (count > 0) {
+                std::array<float, 16> matrix{};
+                glGetUniformfv(calls.uniform_program,
+                               calls.locations.at("u_lightSpaceMatrices[0]"),
+                               matrix.data());
+                EXPECT_EQ(matrix[0], static_cast<float>(count + 1));
+                EXPECT_EQ(matrix[15], static_cast<float>(count + 1));
+            }
+        }
+        ctx.light_space_matrices = nullptr;
+        ctx.frozen_replay = true;
+        ASSERT_TRUE(scoped.pass.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+        EXPECT_EQ(calls.uniform_lookups, 18 * generation);
+        ctx.frozen_replay = false;
+        ctx.volumetric_quality = 0;
+        ASSERT_TRUE(scoped.pass.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+        EXPECT_EQ(calls.uniform_lookups, 18 * generation);
+        ctx.volumetric_quality = 1;
+        ctx.light_space_matrices = &matrices;
+        scoped.pass.destroy();
+        EXPECT_EQ(calls.live_programs, 0);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+}
 
 TEST(PassContext, FroxelInitializationFailureCleansUpAndRequiresExplicitRetry) {
     HiddenGlContext gl;

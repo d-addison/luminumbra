@@ -94,6 +94,8 @@ struct ParticlePass::ActiveSlots {
     std::array<uint64_t, kSlotWords> slots{};
     std::array<uint64_t, kGroups> groups{};
     uint64_t root = 0;
+    // Render-thread scratch: at most one impact for each of kMaxInstances slots.
+    std::vector<glm::vec3> impacts;
 
     void insert(std::size_t slot) {
         const auto word = slot / kWordBits;
@@ -654,10 +656,8 @@ void ParticlePass::update(float dt) {
 
     // collect impact-splash spawn points this frame, then emit them
     // after the integration loop (so we never mutate the ring while iterating it).
-    struct ImpactEvent {
-        glm::vec3 pos;
-    };
-    std::vector<ImpactEvent> impacts;
+    auto& impacts = m_active_slots->impacts;
+    impacts.clear();
 
     std::size_t live = 0;
     std::size_t written = 0;
@@ -686,8 +686,7 @@ void ParticlePass::update(float dt) {
         // G-buffer surface intersection visually; this is the spray response).
         if (emitter.data.impact_splash && advected_vel.y < 0.0f &&
             p.pos.y <= emitter.data.impact_plane_y && m_splash_emitter_index != kNoSplashEmitter) {
-            impacts.push_back(
-                ImpactEvent{glm::vec3(p.pos.x, emitter.data.impact_plane_y, p.pos.z)});
+            impacts.emplace_back(p.pos.x, emitter.data.impact_plane_y, p.pos.z);
             p.alive = false;
             m_active_slots->erase(slot);
             continue;
@@ -784,7 +783,7 @@ void ParticlePass::update(float dt) {
         // Sub-sample impacts so a dense storm does not flood the ring with splash
         // particles (every 4th impact yields a small crown).
         for (std::size_t i = 0; i < impacts.size(); i += 4) {
-            spawn_splash_burst(impacts[i].pos, 3, splash);
+            spawn_splash_burst(impacts[i], 3, splash);
         }
     }
 
@@ -908,16 +907,42 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
     draw_shader->setFloat("u_sunIntensity", ctx.sun.intensity);
     draw_shader->setVec3("u_ambientColor", ctx.sky_ambient_color);
 
-    const int max_lights = 4;
+    // Fixed names use Shader's per-program cache, including capture variants.
+    // Shader::Reload clears it only after a successful link; replacement owns a new cache.
+    struct PointLightNames {
+        const char* position;
+        const char* color;
+        const char* radius;
+        const char* intensity;
+    };
+    static constexpr std::array<PointLightNames, 4> light_names{{
+        {"u_pointLights[0].position",
+         "u_pointLights[0].color",
+         "u_pointLights[0].radius",
+         "u_pointLights[0].intensity"},
+        {"u_pointLights[1].position",
+         "u_pointLights[1].color",
+         "u_pointLights[1].radius",
+         "u_pointLights[1].intensity"},
+        {"u_pointLights[2].position",
+         "u_pointLights[2].color",
+         "u_pointLights[2].radius",
+         "u_pointLights[2].intensity"},
+        {"u_pointLights[3].position",
+         "u_pointLights[3].color",
+         "u_pointLights[3].radius",
+         "u_pointLights[3].intensity"},
+    }};
+    const int max_lights = static_cast<int>(light_names.size());
     int light_count = std::min(static_cast<int>(ctx.point_lights->size()), max_lights);
     draw_shader->setInt("u_pointLightCount", light_count);
     for (int i = 0; i < light_count; ++i) {
         const PointLight& l = (*ctx.point_lights)[static_cast<std::size_t>(i)];
-        const std::string base = "u_pointLights[" + std::to_string(i) + "].";
-        draw_shader->setVec3(base + "position", l.position);
-        draw_shader->setVec3(base + "color", l.color);
-        draw_shader->setFloat(base + "radius", l.radius);
-        draw_shader->setFloat(base + "intensity", l.intensity);
+        const auto& names = light_names[static_cast<std::size_t>(i)];
+        draw_shader->setVec3(names.position, l.position);
+        draw_shader->setVec3(names.color, l.color);
+        draw_shader->setFloat(names.radius, l.radius);
+        draw_shader->setFloat(names.intensity, l.intensity);
     }
 
     // Soft-particle depth read from the G-buffer depth attachment.
