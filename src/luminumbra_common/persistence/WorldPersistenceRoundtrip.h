@@ -3,6 +3,7 @@
 #include "ecs/EntitySnapshot.h"
 #include "world/WorldStreamingState.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -179,8 +180,8 @@ std::string ComputeWorldStreamingStateHash(const WorldStreamingState& state,
 // Lifecycle, collider and render bookkeeping are excluded. Legacy hashes and
 // persistence continue to use their existing projections.
 // Incremental version of the same canonical region_content_v2 JSON projection.
-// Append authoritative chunks in strictly increasing id order. Only one chunk's
-// JSON is materialized at a time, including when reading a large durable region.
+// Append authoritative chunks in strictly increasing id order. Canonical bytes are
+// emitted directly, including when reading a large durable region.
 class RegionContentHasher {
 public:
     explicit RegionContentHasher(bool diagnostics = false);
@@ -281,6 +282,26 @@ ComputeWorldStreamingStateSubHashes(const WorldStreamingState& state,
                                     std::uint64_t water_sim_cursor = 0,
                                     AuthoritySubHashMask requested = AuthoritySubHashMask::All,
                                     AuthorityHashWork* work = nullptr);
+
+// Test-only canonical encoding oracles. Production captures never call the tree builders.
+// Byte diagnostics contain StableDump's final newline, before the water cursor suffix.
+std::string ComputeWorldStreamingStateHash_for_testing(const WorldStreamingState& state,
+                                                       std::uint64_t water_sim_cursor,
+                                                       AuthorityHashWork* work = nullptr,
+                                                       std::string* canonical_bytes = nullptr);
+WorldStreamingStateSubHashes ComputeWorldStreamingStateSubHashes_for_testing(
+    const WorldStreamingState& state,
+    std::uint64_t water_sim_cursor,
+    AuthoritySubHashMask requested,
+    AuthorityHashWork* work = nullptr,
+    std::array<std::string, 4>* canonical_bytes = nullptr);
+// Slots are world, terrain, mesh, water; unrequested subsystem slots are empty.
+std::array<std::string, 4> CanonicalAuthorityBytes_for_testing(const WorldStreamingState& state,
+                                                               AuthoritySubHashMask requested);
+std::string CanonicalAuthorityString_for_testing(const std::string& text);
+// Region content, terrain and water diagnostic values from the original JSON projection.
+std::array<std::uint64_t, 3> RegionContentValues_for_testing(const WorldStreamingState& state);
+std::vector<std::string> UnclassifiedChunkFields_for_testing(std::string_view additional_field);
 
 // Append-only runtime hash order; shared with the production server runner.
 std::string ComposeWorldHash(const std::string& chunk_hash,

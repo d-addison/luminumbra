@@ -1214,7 +1214,10 @@ class SimulationCollisionWiring(unittest.TestCase):
         refused = function(smoke, guard)
         self.assertIn("runner.Shutdown(&result.shutdown_save);", refused)
         self.assertIn("return result;", refused)
-        self.assertLess(smoke.index(guard), smoke.index("runner.ComputeWorldHash()"))
+        self.assertLess(smoke.index(guard), smoke.index("runner.ComputeWorldHashAndSubHashes("))
+        self.assertEqual(smoke.count("runner.ComputeWorldHashAndSubHashes("), 1)
+        self.assertNotIn("runner.ComputeWorldHash()", smoke)
+        self.assertNotIn("runner.ComputeWorldSubHashes()", smoke)
         smoke_entry = function((modes / "Smoke.cpp").read_text(encoding="utf-8"), "int RunSmoke(")
         for guard in ("if (!first.ok)", "if (!replay.ok)"):
             self.assertIn("return 1;", function(smoke_entry, guard))
@@ -2204,7 +2207,7 @@ class SimulationHostWiring(unittest.TestCase):
         self.assertIn("result.ticks.region_fault = true", guard)
         self.assertIn("session->SimulationSmokeWetRegionSeamPairs(*anchor) == 0", smoke_entry)
         self.assertLess(smoke_entry.index("SimulationSmokeWetRegionSeamPairs(*anchor) == 0"),
-                        smoke_entry.index("runner.ComputeWorldHash()"))
+                        smoke_entry.index("runner.ComputeWorldHashAndSubHashes("))
         self.assertIn("const auto& smoke_anchor = m_simulationSmokeAnchor", run)
         smoke = function(native, "TEST(GameSessionHeadlessWorldTest, "
                          "DefaultSimulationSmokeHasPositiveWetRegionSeamPairs)")
