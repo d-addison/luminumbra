@@ -152,8 +152,8 @@ class RegionalCadenceCaptureContract(unittest.TestCase):
 
     def test_anchor_matrix_identities_commands_and_bound(self):
         self.args.anchors = list((1, 8, 32, 64))
-        self.args.seeds = ["1337", "424242"]
-        self.args.repeats = 1
+        self.args.seeds = ["1337"]
+        self.args.repeats = 2
         manifest = self.collect()
         self.assertEqual(len(manifest["cells"]), 24)
         self.assertEqual(len(capture.load_capture(self.args.evidence_dir)["cells"]), 24)
@@ -167,7 +167,55 @@ class RegionalCadenceCaptureContract(unittest.TestCase):
         self.assertTrue(all(row["same"] for row in capture.compare(
             self.args.evidence_dir, self.args.evidence_dir)["integer_work_and_service"]))
         with self.assertRaisesRegex(ValueError, "cell bound"):
-            capture.matrix(list(capture.PRESETS), self.args.seeds, 2, 2, 1, 1, self.args.anchors)
+            capture.matrix(list(capture.PRESETS), ["1337", "424242"], 2, 2, 1, 1, self.args.anchors)
+
+    def single_run_capture(self, directory):
+        # Rewrite a two-repetition capture of one preset into the older single-run shape.
+        self.args.presets = ["default"]
+        self.args.evidence_dir = directory
+        single = copy.deepcopy(self.collect())
+        single["workload"]["repeats"] = 1
+        single["workload_sha256"] = capture.digest(single["workload"])
+        single["cells"] = [row for row in single["cells"] if row["repeat"] == 0]
+        write(directory / "capture.json", single)
+        return directory
+
+    def test_new_captures_need_two_repetitions_but_single_run_evidence_loads_unchecked(self):
+        with self.assertRaisesRegex(ValueError, "repetitions"):
+            capture.matrix(["default"], ["1337"], 1, 2, 1, 1)
+        self.assertEqual(capture.matrix(["default"], ["1337"], 2, 2, 1, 1)["repeats"], 2)
+        self.args.repeats = 1
+        with self.assertRaisesRegex(ValueError, "repetitions"):
+            self.collect()
+        self.assertFalse(self.args.evidence_dir.exists())
+        self.args.repeats = 2
+        checked = self.base / "checked"
+        self.args.evidence_dir = checked
+        self.collect()
+        self.assertFalse(capture.load_capture(checked)["determinism_unchecked"])
+        single = self.single_run_capture(self.base / "single")
+        loaded = capture.load_capture(single)
+        self.assertTrue(loaded["determinism_unchecked"])
+        self.assertEqual(loaded["manifest"]["workload"]["repeats"], 1)
+        self.assertEqual(len(loaded["cells"]), 1)
+        report = capture.compare(single, single)
+        self.assertEqual(report["determinism_unchecked"], {"before": True, "after": True})
+        self.assertTrue(all(row["same"] for row in report["integer_work_and_service"]))
+        self.assertEqual(len(report["duration_ms"]), 1)
+        report = capture.compare(checked, checked)
+        self.assertEqual(report["determinism_unchecked"], {"before": False, "after": False})
+
+    def test_single_run_capture_never_compares_against_a_checked_one(self):
+        single = self.single_run_capture(self.base / "single")
+        self.args.evidence_dir = self.base / "checked"
+        self.collect()
+        with self.assertRaisesRegex(ValueError, "mismatched workload"):
+            capture.compare(single, self.args.evidence_dir)
+
+    def test_only_current_schema_accepts_single_run_workloads(self):
+        capture.matrix(["default"], ["1337"], 1, 2, 1, 1, accept_single_run=True)
+        with self.assertRaisesRegex(ValueError, "repetitions"):
+            capture.matrix(["default"], ["1337"], 1, 2, 1, 1, legacy=True, accept_single_run=True)
 
     def test_invalid_anchor_matrices_refuse_before_writes(self):
         for counts in ([], [0], [2], [65], [True], [8.0], ["8"], [8, 8], 8):
@@ -179,7 +227,7 @@ class RegionalCadenceCaptureContract(unittest.TestCase):
 
     def test_each_count_requires_all_services_and_frozen_control(self):
         for count in (1, 8, 32, 64):
-            workload = capture.matrix(["default"], ["1337"], 1, 2, 1, 1, [count])
+            workload = capture.matrix(["default"], ["1337"], 2, 2, 1, 1, [count])
             def validate(data):
                 return capture.validate_artifact(data, workload, "default", "1337", count)
             validate(artifact(anchors=count))
@@ -611,7 +659,7 @@ class RegionalCadenceCaptureContract(unittest.TestCase):
     def test_invalid_matrices_refuse_before_evidence_or_launch(self):
         for field, value in (("presets", []), ("presets", ["unknown"]), ("seeds", []),
                              ("seeds", ["1", "01"]), ("seeds", [str(2**64)]),
-                             ("repeats", 0), ("repeats", 33), ("ticks", 0),
+                             ("repeats", 0), ("repeats", 1), ("repeats", 33), ("ticks", 0),
                              ("ticks", 36001), ("radius", 13), ("collision_radius", -1)):
             args = copy.copy(self.args)
             setattr(args, field, value)

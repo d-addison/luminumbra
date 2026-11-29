@@ -27,6 +27,9 @@ COUNTED_WORKLOAD = "distant_regions_v2"
 ANCHORS = (1, 8, 32, 64)
 # Capture/parser allocation bounds only, independent of shipping admission.
 MAX_CELLS, MAX_TICKS = 32, 36000
+# Divergence between independent repetitions is the qualification evidence, so new captures
+# need two. Older single-run v3 captures still load, flagged as determinism-unchecked.
+MIN_REPEATS = 2
 # Wall-clock deadline per smoke cell (run plus replay); not a workload input.
 CELL_TIMEOUT_DEFAULT, CELL_TIMEOUT_MIN, CELL_TIMEOUT_MAX = 600, 60, 7200
 MAX_FILE, MAX_TOTAL, MAX_BINARY = 64 * 1024**2, 512 * 1024**2, 512 * 1024**2
@@ -89,7 +92,7 @@ def workload_identity(anchors):
     return {"workload": COUNTED_WORKLOAD, "anchors": anchors, "participants": anchors + 1}
 
 
-def matrix(presets, seeds, repeats, ticks, radius, collision_radius, anchors=None, *, legacy=False):
+def matrix(presets, seeds, repeats, ticks, radius, collision_radius, anchors=None, *, legacy=False, accept_single_run=False):
     require(isinstance(presets, list) and 0 < len(presets) <= len(PRESETS)
             and all(preset in PRESETS for preset in presets)
             and len(set(presets)) == len(presets), "invalid preset matrix")
@@ -101,7 +104,8 @@ def matrix(presets, seeds, repeats, ticks, radius, collision_radius, anchors=Non
     require(isinstance(anchors, list) and 0 < len(anchors) <= len(ANCHORS)
             and all(type(count) is int and count in ANCHORS for count in anchors)
             and len(set(anchors)) == len(anchors), "invalid anchor matrix")
-    require(type(repeats) is int and (2 if legacy else 1) <= repeats <= MAX_CELLS,
+    minimum = 1 if accept_single_run and not legacy else MIN_REPEATS
+    require(type(repeats) is int and minimum <= repeats <= MAX_CELLS,
             "invalid matrix repetitions")
     require(len(presets) * len(seeds) * len(anchors) * repeats <= MAX_CELLS,
             "capture matrix exceeds cell bound")
@@ -370,7 +374,7 @@ def load_capture(directory, manifest=None):
     workload = matrix(value.get("presets"), value.get("seeds"), value.get("repeats"), value.get("ticks"),
                       value.get("surface_radius"), value.get("collision_radius"),
                       value.get("anchors") if manifest["schema"] == SCHEMA else None,
-                      legacy=manifest["schema"] != SCHEMA)
+                      legacy=manifest["schema"] != SCHEMA, accept_single_run=True)
     require(canonical(value) == canonical(workload) and manifest.get("workload_sha256") == digest(workload),
             "mismatched workload identity")
     identity = manifest.get("identity")
@@ -424,7 +428,9 @@ def load_capture(directory, manifest=None):
                  "workload_sha256": digest(workload), "cells": published_rows,
                  "identity": {key: identity[key] for key in (
                      "revision", "source_dirty", "binary_sha256", "content_sha256")}}
-    return {"manifest": published, "cells": result}
+    # One repetition per cell cannot expose divergent traces; never claim determinism for it.
+    return {"manifest": published, "cells": result,
+            "determinism_unchecked": workload["repeats"] == 1}
 
 
 def compare(before, after):
@@ -441,6 +447,8 @@ def compare(before, after):
         durations.append({"cell": index, "before": old["duration_ms"], "after": new["duration_ms"]})
     return {"schema": "luminumbra.regional_cadence_compare.v2",
             "before": left["manifest"], "after": right["manifest"],
+            "determinism_unchecked": {"before": left["determinism_unchecked"],
+                                      "after": right["determinism_unchecked"]},
             "integer_work_and_service": integer, "duration_ms": durations}
 
 
