@@ -349,7 +349,10 @@ class RegionalCadenceCaptureContract(unittest.TestCase):
         relocated = self.base / "relocated"
         shutil.move(self.args.evidence_dir, relocated)
         report = capture.compare(relocated, relocated)
-        self.assertEqual(report["schema"], "luminumbra.regional_cadence_compare.v2")
+        self.assertEqual(report["schema"], "luminumbra.regional_cadence_compare.v3")
+        self.assertEqual(report["determinism_unchecked"], {"before": False, "after": False})
+        self.assertEqual(set(report), {"schema", "before", "after", "determinism_unchecked",
+                                       "integer_work_and_service", "duration_ms"})
         self.assertNotIn(self.base.as_posix(), capture.canonical(report))
         self.assertEqual(report["before"], manifest)
         self.assertEqual(report["after"], manifest)

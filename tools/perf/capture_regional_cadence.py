@@ -22,6 +22,7 @@ import render_runner_process as process
 SCHEMA = "luminumbra.regional_cadence_capture.v3"
 PORTABLE_LEGACY_SCHEMA = "luminumbra.regional_cadence_capture.v2"
 LEGACY_SCHEMA = "luminumbra.regional_cadence_capture.v1"
+COMPARE_SCHEMA = "luminumbra.regional_cadence_compare.v3"
 WORKLOAD = "eight_distant_regions_v1"
 COUNTED_WORKLOAD = "distant_regions_v2"
 ANCHORS = (1, 8, 32, 64)
@@ -445,7 +446,7 @@ def compare(before, after):
         integer.append({"cell": index, "same": old["integer"] == new["integer"],
                         "before": old["integer"], "after": new["integer"]})
         durations.append({"cell": index, "before": old["duration_ms"], "after": new["duration_ms"]})
-    return {"schema": "luminumbra.regional_cadence_compare.v2",
+    return {"schema": COMPARE_SCHEMA,
             "before": left["manifest"], "after": right["manifest"],
             "determinism_unchecked": {"before": left["determinism_unchecked"],
                                       "after": right["determinism_unchecked"]},
