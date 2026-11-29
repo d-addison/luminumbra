@@ -1771,7 +1771,8 @@ class CTestShardTests(unittest.TestCase):
         self.assertIn('list(FIND ${_lum_cost_test_list} "${_lum_cost_name}" _lum_cost_index)', hook)
         self.assertIn('set_tests_properties("${_lum_cost_name}" PROPERTIES COST "${_lum_cost_seconds}")', hook)
         self.assertIn('TEST_LIST ${_lum_gtest_target}_TESTS\n'
-                      '            PROPERTIES RESOURCE_LOCK luminumbra_gl_context)', cmake)
+                      '            PROPERTIES RESOURCE_LOCK luminumbra_gl_context\n'
+                      '                       ENVIRONMENT "LUMINUMBRA_SHADER_CACHE=0")', cmake)
         self.assertIn('TEST_LIST ${_lum_gtest_target}_TESTS)', cmake)
         self.assertIn("NO_PRETTY_VALUES\n            TEST_LIST LUMINUMBRA_WORLD_OPEN_TESTS\n            PROPERTIES TIMEOUT 1800", cmake)
         self.assertGreater(cmake.index('"${CMAKE_CURRENT_SOURCE_DIR}/HeavyTestsCTest.cmake"'),
