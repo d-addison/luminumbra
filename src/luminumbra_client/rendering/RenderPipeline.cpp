@@ -3427,6 +3427,8 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
     // far field; it stays use-after-free safe because the preview drains far-LOD off its
     // candidate world before freeing it (swap_pending_into_live + the dtor call
     // prepare_world_swap). The preview enable hook applies only to compatibility.
+    // Render-side only: orders far-tile work within a tier.
+    m_far_world->SetCameraHeading(camera.Front.x, camera.Front.z, deltaTime);
     AdvanceSelectedFarWorld(
         m_frame_far_selection,
         [&] {
