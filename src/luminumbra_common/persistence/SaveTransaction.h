@@ -19,7 +19,9 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -34,6 +36,23 @@ class TransactionOwnership;
 struct BoundPublicationStage;
 
 namespace detail {
+// Internal phase barrier. Call flush before dependent work; destruction only cancels
+// deferral, so a failed phase retains its journal for ordinary recovery.
+class DirectoryFlushBatch {
+public:
+    DirectoryFlushBatch();
+    ~DirectoryFlushBatch();
+    DirectoryFlushBatch(const DirectoryFlushBatch&) = delete;
+    DirectoryFlushBatch& operator=(const DirectoryFlushBatch&) = delete;
+    bool flush(std::vector<std::string>* errors);
+    static bool defer(const std::filesystem::path& directory);
+    static bool barrier(std::vector<std::string>* errors);
+
+private:
+    static DirectoryFlushBatch*& active();
+    DirectoryFlushBatch* m_previous;
+    std::set<std::filesystem::path> m_directories;
+};
 // Indexed publication excludes readers until commit/rollback. Reentrant reads and
 // writer-owned reads do not reacquire the shared mutex; readers never take writer ownership.
 class SnapshotReadOwnership {
@@ -181,6 +200,13 @@ public:
     static bool prepare_publication(const std::filesystem::path& destination,
                                     const std::filesystem::path& incoming,
                                     std::vector<std::string>* errors);
+    struct Publication {
+        std::filesystem::path destination;
+        std::filesystem::path incoming;
+    };
+    // All incoming bytes must be flushed first. Installs may start only on success.
+    static bool prepare_publications(std::span<const Publication> publications,
+                                     std::vector<std::string>* errors);
     static bool publication_identity(const std::filesystem::path& destination,
                                      std::array<std::uint64_t, 3>& expected,
                                      std::array<std::uint64_t, 3>& incoming);
@@ -274,6 +300,9 @@ private:
         std::array<std::uint64_t, 8> installed_version{};
         std::array<std::uint64_t, 8> incoming_version{};
     };
+    static bool record_publication(const std::filesystem::path& destination,
+                                   const std::filesystem::path& incoming,
+                                   std::vector<std::string>* errors);
     bool check_member_version(const Entry& entry, std::vector<std::string>* errors) const;
     bool read_live_journal(std::vector<std::string>* errors);
     bool write_journal(std::vector<std::string>* errors);
@@ -306,6 +335,7 @@ private:
     std::vector<std::function<void()>> m_committed_actions;
     std::uint64_t m_next_undo = 0;
     bool m_registered = false;
+    bool m_protection_complete = true;
     std::array<std::uint64_t, 3> m_journal_identity{};
     std::array<std::uint64_t, 3> m_undo_directory_identity{};
     std::array<std::uint64_t, 3> m_control_identity{};
@@ -320,6 +350,15 @@ private:
 using SnapshotStepHook = void (*)(const char* step, const std::filesystem::path& path);
 void set_snapshot_step_hook_for_testing(SnapshotStepHook hook);
 void report_snapshot_step(const char* step, const std::filesystem::path& path);
+
+// Observational, thread-local durability diagnostics. Never part of saved state.
+struct DurabilityCounts {
+    std::size_t journal_appends = 0;
+    std::size_t directory_flushes = 0;
+    std::size_t file_flushes = 0;
+};
+void reset_durability_counts_for_testing();
+DurabilityCounts read_durability_counts_for_testing();
 
 // File callbacks can mutate an otherwise exclusively owned publication. A writer
 // may transfer observations across rename only while this revision is unchanged.

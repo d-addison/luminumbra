@@ -1124,6 +1124,10 @@ bool AppendMetadata(const fs::path& save_dir,
                     ArtifactIdentity& control,
                     std::vector<std::string>* errors,
                     detail::NamespaceFlushObservation* observation = nullptr) {
+    // Receipt phases may depend on names changed within a forward/cleanup
+    // batch. Their records must never overtake that batch's namespace barrier.
+    if (!detail::DirectoryFlushBatch::barrier(errors))
+        return false;
     std::string bytes;
     if (!BoundedJsonDump(record, kMaxSnapshotIndexBytes - 1, bytes)) {
         AddError(errors, "snapshot receipt exceeds control byte limit");
@@ -2499,6 +2503,7 @@ bool FinishJournal(const fs::path& save_dir,
     }
     if (retained_conflict)
         return IsolateRetainedJournal(save_dir, document, errors);
+    detail::DirectoryFlushBatch file_flushes;
     std::vector<ReceiptRemoval> file_removals;
     for (const auto& [path, identity] : files) {
         if (identity == ArtifactIdentity{})
@@ -2525,6 +2530,8 @@ bool FinishJournal(const fs::path& save_dir,
             continue;
         }
     }
+    if (!file_flushes.flush(errors))
+        return false;
     // Receipts also cover rolled-back create destinations and recorded absences,
     // which are deliberately outside the temporary-file inventory. Replay each
     // latest binding; older generations retain evidence but no longer own a name.
@@ -3425,13 +3432,17 @@ bool SaveTransaction::begin(std::vector<std::string>* errors) {
     }
 }
 
-bool SaveTransaction::prepare_publication(const fs::path& destination,
-                                          const fs::path& incoming,
-                                          std::vector<std::string>* errors) {
+bool SaveTransaction::record_publication(const fs::path& destination,
+                                         const fs::path& incoming,
+                                         std::vector<std::string>* errors) {
     auto* transaction = ActiveTransaction();
     if (!transaction ||
         (transaction->m_state != State::Open && transaction->m_state != State::Committing))
         return true;
+    if (!transaction->m_protection_complete) {
+        AddError(errors, "save transaction is not open");
+        return false;
+    }
     std::string relative;
     if (!RelativePublicationPath(transaction->m_save_dir, destination, relative)) {
         AddError(errors, "snapshot publication path escapes transaction root");
@@ -3475,7 +3486,124 @@ bool SaveTransaction::prepare_publication(const fs::path& destination,
             return false;
     }
     transaction->m_changed_entries.push_back(position->second);
-    return transaction->write_journal(errors);
+    return true;
+}
+
+bool SaveTransaction::prepare_publication(const fs::path& destination,
+                                          const fs::path& incoming,
+                                          std::vector<std::string>* errors) {
+    if (!record_publication(destination, incoming, errors))
+        return false;
+    auto* transaction = ActiveTransaction();
+    return !transaction ||
+           (transaction->m_state != State::Open && transaction->m_state != State::Committing) ||
+           transaction->write_journal(errors);
+}
+
+bool SaveTransaction::prepare_publications(std::span<const Publication> publications,
+                                           std::vector<std::string>* errors) {
+    if (publications.size() > kMaxSnapshotMembers) {
+        AddError(errors, "snapshot member count limit");
+        return false;
+    }
+    if (publications.empty())
+        return true;
+    std::set<fs::path> destinations; // At most kMaxSnapshotMembers paths.
+    for (const auto& publication : publications) {
+        if (!destinations.insert(publication.destination.lexically_normal()).second) {
+            AddError(errors, "duplicate snapshot publication member");
+            return false;
+        }
+    }
+    for (const auto& publication : publications) {
+        if (!record_publication(publication.destination, publication.incoming, errors))
+            return false;
+    }
+    auto* transaction = ActiveTransaction();
+    if (!transaction ||
+        (transaction->m_state != State::Open && transaction->m_state != State::Committing))
+        return true;
+    if (!transaction->write_journal(errors))
+        return false;
+#if defined(_WIN32)
+    // File receipts qualify namespace retirement on Windows. Prepare every
+    // binding before removing any occupant, then advance each receipt phase as
+    // a group. The later single-member install observes already-completed slots.
+    if (!transaction->m_journal_state)
+        return true; // A batch containing only control writes records no members.
+    auto& state = *transaction->m_journal_state;
+    auto& document = state.document;
+    document.append_reserve = transaction->m_rollback_reserve;
+    state.valid = false;
+    const RemovalJournalVerification verification(
+        transaction->m_save_dir, document, transaction->m_control_identity);
+    std::map<std::string, RetirementReceipt> candidates;
+    std::vector<std::pair<fs::path, BoundPublicationStage>> retirements;
+    for (const auto& publication : publications) {
+        std::string relative;
+        if (!RelativePublicationPath(transaction->m_save_dir, publication.destination, relative))
+            return false;
+        const auto position = transaction->m_entry_indices.find(relative);
+        if (position == transaction->m_entry_indices.end())
+            continue; // Control writes are outside member coordination.
+        const auto& entry = transaction->m_entries[position->second];
+        if (!transaction->check_member_version(entry, errors))
+            return false;
+        if (entry.installed_identity == ArtifactIdentity{})
+            continue;
+        ArtifactIdentity actual{};
+        bool missing = false;
+        if (!WorldSaveService::artifact_identity(publication.destination, actual, missing) ||
+            (!missing && actual != entry.installed_identity))
+            return false;
+        if (missing)
+            continue; // Retry completion remains with the ordinary recorded path.
+        const auto stage = JournalStage(transaction->m_save_dir,
+                                        document.undo_directory_identity,
+                                        "retired",
+                                        publication.destination);
+        const auto name = Filesystem::GenericUtf8PathString(
+            (stage.directory / stage.name).lexically_relative(transaction->m_save_dir));
+        candidates.emplace(name,
+                           RetirementReceipt{.path = name,
+                                             .completion = {.identity = entry.installed_identity},
+                                             .source_path = publication.destination});
+        retirements.emplace_back(publication.destination, stage);
+    }
+    if (!PrepareReceipts(transaction->m_save_dir,
+                         document,
+                         candidates,
+                         transaction->m_control_identity,
+                         errors,
+                         true))
+        return false;
+    std::vector<ReceiptRemoval> removals;
+    removals.reserve(retirements.size()); // Bounded by the admitted member count.
+    for (const auto& [destination, stage] : retirements) {
+        const auto name = Filesystem::GenericUtf8PathString(
+            (stage.directory / stage.name).lexically_relative(transaction->m_save_dir));
+        auto& receipt = ReceiptFor(document, name);
+        if (!verification.verify(errors) ||
+            !WorldSaveService::remove_owned_entry(destination,
+                                                  receipt.completion.identity,
+                                                  errors,
+                                                  false,
+                                                  &stage,
+                                                  &receipt.completion.stable_volume))
+            return false;
+        removals.push_back(ReceiptRemovalFor(transaction->m_save_dir, document, receipt, &stage));
+    }
+    if (CompleteReceipts(transaction->m_save_dir,
+                         document,
+                         removals,
+                         transaction->m_control_identity,
+                         errors,
+                         &verification) == detail::NamespaceRetirementOutcome::Failed ||
+        !verification.verify(errors))
+        return false;
+    state.valid = true;
+#endif
+    return true;
 }
 
 bool SaveTransaction::publication_identity(const fs::path& destination,
@@ -3751,6 +3879,10 @@ bool SaveTransaction::check_publication_target(const fs::path& destination,
     if (!transaction ||
         (transaction->m_state != State::Open && transaction->m_state != State::Committing))
         return true;
+    if (!transaction->m_protection_complete) {
+        AddError(errors, "save transaction is not open");
+        return false;
+    }
     std::string relative;
     if (!RelativePublicationPath(transaction->m_save_dir, destination, relative)) {
         AddError(errors, "snapshot publication path escapes transaction root");
@@ -3790,7 +3922,7 @@ bool SaveTransaction::check_publication_target(const fs::path& destination,
 
 bool SaveTransaction::protect(const std::vector<std::string>& relative_paths,
                               std::vector<std::string>* errors) {
-    if (m_state != State::Open) {
+    if (m_state != State::Open || !m_protection_complete) {
         AddError(errors, "save transaction is not open");
         return false;
     }
@@ -3802,7 +3934,8 @@ bool SaveTransaction::protect(const std::vector<std::string>& relative_paths,
         todo.insert(todo.end(), relative_paths.begin(), relative_paths.end());
 
         const fs::path undo_directory = journal_directory(m_save_dir) / "undo";
-        bool added = false;
+        const auto first_added = m_entries.size();
+        m_protection_complete = false;
         for (const std::string& rel : todo) {
             if (m_protected.contains(rel))
                 continue;
@@ -3816,7 +3949,6 @@ bool SaveTransaction::protect(const std::vector<std::string>& relative_paths,
             }
             const fs::path destination = m_save_dir / rel;
             Entry entry;
-            fs::path undo_temporary;
             entry.path = rel;
             std::string previous;
             bool missing = false;
@@ -3843,7 +3975,6 @@ bool SaveTransaction::protect(const std::vector<std::string>& relative_paths,
                 entry.undo = "undo/" + undo_name;
                 entry.undo_temporary =
                     Filesystem::GenericUtf8PathString(temporary.lexically_relative(m_save_dir));
-                undo_temporary = std::move(temporary);
             } else {
                 entry.action = "create";
             }
@@ -3852,13 +3983,20 @@ bool SaveTransaction::protect(const std::vector<std::string>& relative_paths,
             m_entry_indices.emplace(entry.path, index);
             m_entries.push_back(std::move(entry));
             m_changed_entries.push_back(index);
-            if (!write_journal(errors))
-                return false;
-            const auto& protected_entry = m_entries.back();
+        }
+        if (m_entries.size() == first_added) {
+            m_protection_complete = true;
+            return true;
+        }
+        if (!write_journal(errors))
+            return false;
+        detail::DirectoryFlushBatch undo_flushes;
+        for (auto index = first_added; index < m_entries.size(); ++index) {
+            const auto& protected_entry = m_entries[index];
             const auto undo_stage =
                 JournalStage(m_save_dir, m_undo_directory_identity, "undo", protected_entry.undo);
             if (!protected_entry.undo.empty() &&
-                !WorldSaveService::publish_restoration(undo_temporary,
+                !WorldSaveService::publish_restoration(m_save_dir / protected_entry.undo_temporary,
                                                        journal_directory(m_save_dir) /
                                                            protected_entry.undo,
                                                        {},
@@ -3866,17 +4004,14 @@ bool SaveTransaction::protect(const std::vector<std::string>& relative_paths,
                                                        errors,
                                                        &undo_stage))
                 return false;
-            added = true;
-        }
-        if (!added) {
-            return true;
         }
         if (!WorldSaveService::durable_flush_directory(undo_directory, errors)) {
             return false;
         }
-        if (!write_journal(errors)) {
+        if (!undo_flushes.flush(errors) || !write_journal(errors)) {
             return false;
         }
+        m_protection_complete = true;
         report_snapshot_step("journal-published", journal_directory(m_save_dir) / "txn.json");
         return true;
     } catch (const std::exception& ex) {
@@ -3974,6 +4109,7 @@ bool SaveTransaction::write_journal(std::vector<std::string>* errors) {
                                                      m_rollback_reserve))
             return false;
     }
+    std::string record; // Bounded by the existing 16 MiB control-stream limit.
     for (const auto index : m_changed_entries) {
         auto& entry = m_entries[index];
         JournalEntry copy;
@@ -3991,12 +4127,12 @@ bool SaveTransaction::write_journal(std::vector<std::string>* errors) {
         copy.undo_temporary = entry.undo_temporary;
         copy.incoming_temporary = entry.incoming_temporary;
         copy.restored_temporary = entry.restored_temporary;
-        const auto record = EncodeJournal(m_txn_id,
-                                          m_previous.generation,
-                                          m_new_generation,
-                                          {copy},
-                                          m_journal_identity,
-                                          m_undo_directory_identity);
+        const auto entry_record = EncodeJournal(m_txn_id,
+                                                m_previous.generation,
+                                                m_new_generation,
+                                                {copy},
+                                                m_journal_identity,
+                                                m_undo_directory_identity);
         // Recovery appends at most retirement plus restoration for each member.
         // Reserve their largest encodings before admitting any forward mutation.
         copy.rollback_retired_identity.fill(std::numeric_limits<std::uint64_t>::max());
@@ -4041,40 +4177,51 @@ bool SaveTransaction::write_journal(std::vector<std::string>* errors) {
             m_rollback_reserve += additional;
             entry.rollback_reserve = rollback_bytes;
         }
-        auto append_reserve = m_rollback_reserve;
-        if (!read_live_journal(errors))
-            return false;
-        auto& state = *m_journal_state;
-        auto& document = state.document;
-        if (!ReservePendingReceipts(document, append_reserve)) {
-            AddError(errors, "cannot reserve pending snapshot completion records");
+        if (entry_record.size() > kMaxSnapshotIndexBytes - record.size()) {
+            AddError(errors, "snapshot journal append failed or exceeded control byte limit");
             return false;
         }
-        state.valid = false;
-        if (!WorldSaveService::append_journal_record(journal_directory(m_save_dir) / "txn.json",
-                                                     record,
-                                                     m_control_identity,
-                                                     errors,
-                                                     append_reserve,
-                                                     nullptr,
-                                                     &document.version,
-                                                     document.cached_bytes ? &*document.cached_bytes
-                                                                           : nullptr))
-            return false;
-        if (document.cached_bytes) {
-            ++document.byte_comparisons;
-            // Mirror the successful writer's unpublished-tail truncation.
-            document.cached_bytes->resize(document.cached_bytes->rfind('\n') + 1u);
-            document.cached_bytes->append(record);
-        }
-        std::string error;
-        if (!ApplyJournalRecords(record, document, error)) {
-            AddError(errors, "cannot apply live snapshot journal record: " + error);
-            return false;
-        }
-        ++state.parsed_records;
-        state.valid = true;
+        record.append(entry_record);
     }
+    if (record.empty())
+        return true;
+    auto append_reserve = m_rollback_reserve;
+    if (!read_live_journal(errors))
+        return false;
+    auto& state = *m_journal_state;
+    auto& document = state.document;
+    if (!ReservePendingReceipts(document, append_reserve)) {
+        AddError(errors, "cannot reserve pending snapshot completion records");
+        return false;
+    }
+    if (record.size() > kMaxSnapshotIndexBytes - append_reserve) {
+        AddError(errors, "snapshot journal append failed or exceeded control byte limit");
+        return false;
+    }
+    state.valid = false;
+    if (!WorldSaveService::append_journal_record(journal_directory(m_save_dir) / "txn.json",
+                                                 record,
+                                                 m_control_identity,
+                                                 errors,
+                                                 append_reserve,
+                                                 nullptr,
+                                                 &document.version,
+                                                 document.cached_bytes ? &*document.cached_bytes
+                                                                       : nullptr))
+        return false;
+    if (document.cached_bytes) {
+        ++document.byte_comparisons;
+        // Mirror truncation at the last complete line, including multi-record batches.
+        document.cached_bytes->resize(document.cached_bytes->rfind('\n') + 1u);
+        document.cached_bytes->append(record);
+    }
+    std::string error;
+    if (!ApplyJournalRecords(record, document, error)) {
+        AddError(errors, "cannot apply live snapshot journal record: " + error);
+        return false;
+    }
+    state.parsed_records += m_changed_entries.size();
+    state.valid = true;
     m_changed_entries.clear();
     return true;
 }
@@ -4097,7 +4244,7 @@ void SaveTransaction::remember_written_digest(const fs::path& destination,
 }
 
 bool SaveTransaction::commit(std::vector<std::string>* errors) {
-    if (m_state != State::Open) {
+    if (m_state != State::Open || !m_protection_complete) {
         AddError(errors, "save transaction is not open");
         return false;
     }
