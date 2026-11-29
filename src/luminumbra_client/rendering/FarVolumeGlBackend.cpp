@@ -53,10 +53,10 @@ FarVolumeGlDriver::~FarVolumeGlDriver() noexcept {
 bool FarVolumeGlDriver::BindLiveOwnership(std::span<const FarWorldLiveCell> cells) noexcept {
     if (!ValidContext() || ownership_bound_ || cells.size() > kFarWorldLiveCellLimit ||
         !glCreateBuffers || !glNamedBufferData || !glNamedBufferSubData ||
-        !glGetNamedBufferParameteri64v || !glGetIntegeri_v || !glGetInteger64i_v ||
-        !glBindBufferBase || !glBindBufferRange || !glIsEnabled || !glGetBooleanv ||
-        !glGetDoublev || !glEnable || !glDisable || !glDepthFunc || !glDepthMask || !glDepthRange ||
-        !glPolygonMode || !glClipControl || HasError())
+        !glGetNamedBufferParameteri64v || !glGetIntegerv || !glGetIntegeri_v ||
+        !glGetInteger64i_v || !glBindBufferBase || !glBindBufferRange || !glIsEnabled ||
+        !glGetBooleanv || !glGetDoublev || !glEnable || !glDisable || !glDepthFunc ||
+        !glDepthMask || !glDepthRange || !glPolygonMode || !glClipControl || HasError())
         return false;
     if (!ownership_buffer_) {
         glCreateBuffers(1, &ownership_buffer_);
@@ -103,6 +103,15 @@ bool FarVolumeGlDriver::BindLiveOwnership(std::span<const FarWorldLiveCell> cell
     saved_offset_point_ = glIsEnabled(GL_POLYGON_OFFSET_POINT) == GL_TRUE;
     glGetIntegerv(GL_CLIP_ORIGIN, &saved_clip_origin_);
     glGetIntegerv(GL_CLIP_DEPTH_MODE, &saved_clip_mode_);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &saved_vao_);
+    for (GLuint i = 0; i < 2; ++i) {
+        auto& binding = saved_tile_bindings_[i];
+        glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, 5 + i, &binding.buffer);
+        glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, 5 + i, &start);
+        glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, 5 + i, &size);
+        binding.start = static_cast<std::int64_t>(start);
+        binding.size = static_cast<std::int64_t>(size);
+    }
     if (HasError())
         return false;
     ownership_bound_ = true;
@@ -136,7 +145,19 @@ void FarVolumeGlDriver::UnbindLiveOwnership() noexcept {
                           static_cast<GLsizeiptr>(saved_ssbo_size_));
     else
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, static_cast<GLuint>(saved_indexed_ssbo_));
+    for (GLuint i = 0; i < 2; ++i) {
+        const auto& binding = saved_tile_bindings_[i];
+        if (binding.buffer && binding.size > 0)
+            glBindBufferRange(GL_SHADER_STORAGE_BUFFER,
+                              5 + i,
+                              static_cast<GLuint>(binding.buffer),
+                              static_cast<GLintptr>(binding.start),
+                              static_cast<GLsizeiptr>(binding.size));
+        else
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5 + i, static_cast<GLuint>(binding.buffer));
+    }
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(saved_ssbo_));
+    glBindVertexArray(static_cast<GLuint>(saved_vao_));
     const auto restore_enable = [](GLenum capability, bool enabled) {
         if (enabled)
             glEnable(capability);
@@ -153,6 +174,9 @@ void FarVolumeGlDriver::UnbindLiveOwnership() noexcept {
     glDepthRange(saved_depth_range_[0], saved_depth_range_[1]);
     glClipControl(static_cast<GLenum>(saved_clip_origin_), static_cast<GLenum>(saved_clip_mode_));
     ownership_bound_ = false;
+    // Per-tile error reads were removed; GL debug output reports details.
+    // Drain once here so a stray error cannot refuse the next submission.
+    (void)HasError();
 }
 void FarVolumeGlDriver::ReleaseLiveOwnership() noexcept {
     UnbindLiveOwnership();
@@ -290,6 +314,46 @@ bool FarWorldDiagnosticDraw::Write(std::int32_t index_count) noexcept {
         capture->abort();
         return false;
     }
+}
+
+bool FarVolumeGlDriver::SubmissionStateOwned() const noexcept {
+    return ownership_bound_;
+}
+
+bool FarVolumeGlDriver::DrawOwnedTile(std::uint32_t vao,
+                                      std::uint32_t vbo,
+                                      std::uint32_t ebo,
+                                      std::int32_t index_count) noexcept {
+    struct DiagnosticDrawResult {
+        GBufferDiagnosticCapture* capture;
+        bool submitted = false;
+        ~DiagnosticDrawResult() {
+            if (!submitted && capture && capture->deferred_attached()) {
+                capture->abort();
+            }
+        }
+    } diagnostic{GBufferDiagnosticCapture::Current()};
+    if (!ownership_bound_ || index_count <= 0 || !vao || !vbo || !ebo || !ValidContext() ||
+        !glBindVertexArray || !glBindBufferBase)
+        return false;
+    glBindVertexArray(vao);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, vbo);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, ebo);
+    bool success = true;
+    if (diagnostic.capture) {
+        success = FarWorldDiagnosticDraw::Write(index_count);
+    }
+    if (success) {
+        // Tile-local SSBO addressing assumes zero index offset, zero base vertex, no
+        // instancing and no multi-draw; update reconstruction if these change.
+        Luminumbra::Rendering::AttributedGl::Submit(glDrawElements,
+                                                    GL_TRIANGLES,
+                                                    static_cast<GLsizei>(index_count),
+                                                    GL_UNSIGNED_INT,
+                                                    nullptr);
+    }
+    diagnostic.submitted = success;
+    return diagnostic.submitted;
 }
 
 bool FarVolumeGlDriver::DrawIndexed(std::int32_t index_count) noexcept {
