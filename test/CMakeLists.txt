@@ -335,6 +335,8 @@ add_executable(common_tests
     rendering/FarWorldSurfaceTag_test.cpp
     rendering/ShaderSource_test.cpp
     ../src/luminumbra_client/rendering/ShaderSource.cpp
+    rendering/ProgramBinaryCache_test.cpp
+    ../src/luminumbra_client/rendering/ProgramBinaryCache.cpp
     ../src/luminumbra_client/rendering/FarWorldDiagnostics.cpp
     ../src/luminumbra_client/rendering/FarWorldRenderer.cpp
     ../src/luminumbra_client/rendering/FarVolumeHandoff.cpp
@@ -2560,9 +2562,13 @@ foreach(_lum_gtest_target ${LUMINUMBRA_GTEST_TARGETS})
             TEST_LIST LUMINUMBRA_WORLD_OPEN_TESTS
             PROPERTIES TIMEOUT 1800)
     elseif(_lum_gtest_target IN_LIST LUMINUMBRA_GL_GTEST_TARGETS)
+        # GL tests read attached shader sources and inject link failures, which a
+        # program binary cache hit skips, and must not write the user's cache
+        # directory. ProgramBinaryCache_test covers the cache with explicit paths.
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             TEST_LIST ${_lum_gtest_target}_TESTS
-            PROPERTIES RESOURCE_LOCK luminumbra_gl_context)
+            PROPERTIES RESOURCE_LOCK luminumbra_gl_context
+                       ENVIRONMENT "LUMINUMBRA_SHADER_CACHE=0")
     else()
         gtest_discover_tests(${_lum_gtest_target} DISCOVERY_TIMEOUT 120
             TEST_LIST ${_lum_gtest_target}_TESTS)

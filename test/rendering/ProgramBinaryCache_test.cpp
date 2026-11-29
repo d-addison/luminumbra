@@ -1,0 +1,387 @@
+#include "../support/UniqueTempPath.h"
+#include "luminumbra_client/rendering/ProgramBinaryCache.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <thread>
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
+
+namespace {
+namespace Cache = Luminumbra::Rendering::ProgramBinaryCache;
+namespace fs = std::filesystem;
+
+const Cache::DriverIdentity kDriver{
+    .vendor = "vendor", .renderer = "renderer", .version = "version", .binary_formats = {7, 9}};
+const std::array<std::uint8_t, 4> kPayload{1, 2, 3, 4};
+
+class ProgramBinaryCacheFiles : public testing::Test {
+protected:
+    void SetUp() override {
+        directory = Luminumbra::TestSupport::CreateUniqueTempDirectory("pbc_");
+    }
+    void TearDown() override {
+        std::error_code error;
+        fs::remove_all(directory, error);
+        EXPECT_FALSE(error);
+    }
+    fs::path directory;
+};
+
+TEST(ProgramBinaryCache, Sha256KnownVectors) {
+    EXPECT_EQ(Cache::KeyToHex(Cache::Sha256(std::string_view{})),
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    EXPECT_EQ(Cache::KeyToHex(Cache::Sha256("abc")),
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    EXPECT_EQ(
+        Cache::KeyToHex(Cache::Sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    EXPECT_EQ(Cache::KeyToHex(Cache::Sha256(std::string(1000000, 'a'))),
+              "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
+
+TEST(ProgramBinaryCache, KeyCoversEveryInputAndCanonicalizesFormats) {
+    const std::vector<std::string> varyings{"first", "second"};
+    const auto key = Cache::DeriveKey("vertex", "fragment", varyings, kDriver);
+    EXPECT_EQ(key, Cache::DeriveKey("vertex", "fragment", varyings, kDriver));
+    EXPECT_NE(key, Cache::DeriveKey("vertex!", "fragment", varyings, kDriver));
+    EXPECT_NE(key, Cache::DeriveKey("vertex", "fragment!", varyings, kDriver));
+    EXPECT_NE(key, Cache::DeriveKey("vertex", "fragment", {}, kDriver));
+    auto changed_varyings = varyings;
+    changed_varyings[0] += '!';
+    EXPECT_NE(key, Cache::DeriveKey("vertex", "fragment", changed_varyings, kDriver));
+    std::reverse(changed_varyings.begin(), changed_varyings.end());
+    EXPECT_NE(key, Cache::DeriveKey("vertex", "fragment", changed_varyings, kDriver));
+    changed_varyings = {"second", "first"};
+    EXPECT_NE(key, Cache::DeriveKey("vertex", "fragment", changed_varyings, kDriver));
+    for (auto member : {&Cache::DriverIdentity::vendor,
+                        &Cache::DriverIdentity::renderer,
+                        &Cache::DriverIdentity::version}) {
+        auto driver = kDriver;
+        driver.*member += '!';
+        EXPECT_NE(key, Cache::DeriveKey("vertex", "fragment", varyings, driver));
+    }
+    auto driver = kDriver;
+    driver.binary_formats.push_back(11);
+    EXPECT_NE(key, Cache::DeriveKey("vertex", "fragment", varyings, driver));
+    driver.binary_formats = {9, 7};
+    EXPECT_EQ(key, Cache::DeriveKey("vertex", "fragment", varyings, driver));
+    EXPECT_NE(Cache::DeriveKey("ab", "c", {}, kDriver), Cache::DeriveKey("a", "bc", {}, kDriver));
+    EXPECT_NE(Cache::DeriveKey("v", "f", std::vector<std::string>{"ab", "c"}, kDriver),
+              Cache::DeriveKey("v", "f", std::vector<std::string>{"a", "bc"}, kDriver));
+    EXPECT_EQ(Cache::KeyToHex(key).size(), 64u);
+    EXPECT_EQ(Cache::KeyToHex(key).find_first_not_of("0123456789abcdef"), std::string::npos);
+}
+
+TEST(ProgramBinaryCache, RoundTripAndEveryTruncatedPrefix) {
+    const auto key = Cache::Sha256("key");
+    const auto bytes = Cache::EncodeEntry(key, 7, kPayload);
+    ASSERT_EQ(bytes.size(), Cache::kEntryHeaderBytes + kPayload.size());
+    Cache::DecodedEntry decoded{};
+    ASSERT_EQ(Cache::DecodeEntry(bytes, key, kDriver.binary_formats, decoded),
+              Cache::DecodeStatus::Ok);
+    EXPECT_EQ(decoded.binary_format, 7u);
+    EXPECT_TRUE(std::equal(decoded.payload.begin(), decoded.payload.end(), kPayload.begin()));
+    EXPECT_EQ(decoded.payload.data(), bytes.data() + Cache::kEntryHeaderBytes);
+    // Refusals preserve an already decoded view and never inspect a missing byte.
+    const auto* original_payload = decoded.payload.data();
+    for (std::size_t length = 0; length < bytes.size(); ++length) {
+        SCOPED_TRACE(length);
+        EXPECT_NE(Cache::DecodeEntry(
+                      std::span(bytes).first(length), key, kDriver.binary_formats, decoded),
+                  Cache::DecodeStatus::Ok);
+        EXPECT_EQ(decoded.payload.data(), original_payload);
+    }
+    EXPECT_EQ(bytes[4], 1);
+    EXPECT_EQ(bytes[40], 7);
+    EXPECT_EQ(bytes[44], kPayload.size());
+}
+
+TEST(ProgramBinaryCache, WireIntegersAreLittleEndianAndMaximumLengthIsNotOversized) {
+    const auto key = Cache::Sha256("key");
+    const std::vector<std::uint8_t> payload(260, 42);
+    const auto bytes = Cache::EncodeEntry(key, 0x12345678, payload);
+    EXPECT_EQ(std::vector<std::uint8_t>(bytes.begin() + 4, bytes.begin() + 8),
+              (std::vector<std::uint8_t>{1, 0, 0, 0}));
+    EXPECT_EQ(std::vector<std::uint8_t>(bytes.begin() + 40, bytes.begin() + 44),
+              (std::vector<std::uint8_t>{0x78, 0x56, 0x34, 0x12}));
+    EXPECT_EQ(std::vector<std::uint8_t>(bytes.begin() + 44, bytes.begin() + 52),
+              (std::vector<std::uint8_t>{4, 1, 0, 0, 0, 0, 0, 0}));
+    Cache::DecodedEntry decoded{};
+    const std::array<std::uint32_t, 1> formats{0x12345678};
+    EXPECT_EQ(Cache::DecodeEntry(bytes, key, formats, decoded), Cache::DecodeStatus::Ok);
+    // A header claiming the exact limit is structurally permitted, then fails
+    // the remaining-byte check without allocating the claimed payload.
+    auto header = bytes;
+    header.resize(Cache::kEntryHeaderBytes);
+    for (unsigned index = 0; index < 8; ++index) {
+        header[44 + index] = static_cast<std::uint8_t>(Cache::kMaxEntryPayloadBytes >> (index * 8));
+    }
+    EXPECT_EQ(Cache::DecodeEntry(header, key, formats, decoded),
+              Cache::DecodeStatus::LengthMismatch);
+}
+
+TEST(ProgramBinaryCache, RejectsCorruptAndIncompatibleEntries) {
+    const auto key = Cache::Sha256("key");
+    const auto original = Cache::EncodeEntry(key, 7, kPayload);
+    Cache::DecodedEntry decoded{};
+    const auto check = [&](std::size_t offset, Cache::DecodeStatus expected) {
+        auto bytes = original;
+        bytes[offset] ^= 0xff;
+        EXPECT_EQ(Cache::DecodeEntry(bytes, key, kDriver.binary_formats, decoded), expected);
+    };
+    check(0, Cache::DecodeStatus::BadMagic);
+    check(4, Cache::DecodeStatus::BadVersion);
+    check(8, Cache::DecodeStatus::KeyMismatch);
+    check(40, Cache::DecodeStatus::UnsupportedFormat);
+    check(52, Cache::DecodeStatus::ChecksumMismatch);
+    check(Cache::kEntryHeaderBytes, Cache::DecodeStatus::ChecksumMismatch);
+    check(44, Cache::DecodeStatus::LengthMismatch);
+    EXPECT_EQ(Cache::DecodeEntry(original, Cache::Sha256("other"), kDriver.binary_formats, decoded),
+              Cache::DecodeStatus::KeyMismatch);
+    EXPECT_EQ(Cache::DecodeEntry(original, key, {}, decoded),
+              Cache::DecodeStatus::UnsupportedFormat);
+    auto bytes = original;
+    bytes.push_back(0);
+    EXPECT_EQ(Cache::DecodeEntry(bytes, key, kDriver.binary_formats, decoded),
+              Cache::DecodeStatus::LengthMismatch);
+    bytes = original;
+    std::fill(bytes.begin() + 44, bytes.begin() + 52, 0);
+    EXPECT_EQ(Cache::DecodeEntry(bytes, key, kDriver.binary_formats, decoded),
+              Cache::DecodeStatus::EmptyPayload);
+    std::fill(bytes.begin() + 44, bytes.begin() + 52, 0xff);
+    EXPECT_EQ(Cache::DecodeEntry(bytes, key, kDriver.binary_formats, decoded),
+              Cache::DecodeStatus::TooLarge);
+    const auto excessive = Cache::kMaxEntryPayloadBytes + 1;
+    for (unsigned index = 0; index < 8; ++index) {
+        bytes[44 + index] = static_cast<std::uint8_t>(excessive >> (index * 8));
+    }
+    EXPECT_EQ(Cache::DecodeEntry(bytes, key, kDriver.binary_formats, decoded),
+              Cache::DecodeStatus::TooLarge);
+    EXPECT_TRUE(Cache::EncodeEntry(key, 7, {}).empty());
+    const std::vector<std::uint8_t> oversized(static_cast<std::size_t>(excessive));
+    EXPECT_TRUE(Cache::EncodeEntry(key, 7, oversized).empty());
+}
+
+TEST(ProgramBinaryCache, DirectoryPrecedenceEmptyValuesAndSwitch) {
+    Cache::EnvironmentPaths paths{.override_dir = "override",
+                                  .local_app_data = "local",
+                                  .xdg_cache_home = "xdg",
+                                  .home = "home"};
+    EXPECT_EQ(Cache::ResolveCacheDirectory(paths), fs::path("override"));
+    paths.override_dir = "";
+    EXPECT_EQ(Cache::ResolveCacheDirectory(paths), fs::path("local/Luminumbra/cache/shaders"));
+    paths.local_app_data = "";
+    EXPECT_EQ(Cache::ResolveCacheDirectory(paths), fs::path("xdg/luminumbra/shaders"));
+    paths.xdg_cache_home = "";
+    EXPECT_EQ(Cache::ResolveCacheDirectory(paths), fs::path("home/.cache/luminumbra/shaders"));
+    paths.home = "";
+    EXPECT_FALSE(Cache::ResolveCacheDirectory(paths));
+    EXPECT_FALSE(Cache::ResolveCacheDirectory({}));
+    paths.override_dir = "cach\xc3\xa9";
+    EXPECT_EQ(Cache::ResolveCacheDirectory(paths), fs::path(u8"cach\u00e9"));
+    EXPECT_TRUE(Cache::CacheEnabled(std::nullopt));
+    EXPECT_TRUE(Cache::CacheEnabled(""));
+    for (const char* value : {"0",
+                              "off",
+                              "OFF",
+                              "false",
+                              "FaLsE",
+                              "no",
+                              "NO",
+                              "disable",
+                              "DiSaBlE",
+                              "disabled",
+                              "DISABLED"}) {
+        EXPECT_FALSE(Cache::CacheEnabled(value)) << value;
+    }
+    for (const char* value : {"1", "on", "true", "yes", "unknown", "00", "0x", " false "}) {
+        EXPECT_TRUE(Cache::CacheEnabled(value)) << value;
+    }
+}
+
+TEST_F(ProgramBinaryCacheFiles, AtomicWriteCreatesOverwritesAndLeavesNoTemporaryFiles) {
+    const auto key = Cache::Sha256("key");
+    const auto nested = directory / "nested" / "shaders";
+    const auto path = Cache::EntryPath(nested, key);
+    EXPECT_EQ(path.filename(), Cache::KeyToHex(key) + ".lpb");
+    for (const std::uint32_t format : {7u, 9u}) {
+        const auto bytes = Cache::EncodeEntry(key, format, kPayload);
+        ASSERT_TRUE(Cache::WriteEntryAtomically(nested, key, bytes));
+        std::vector<std::uint8_t> actual;
+        ASSERT_EQ(Cache::ReadEntryFile(path, actual), Cache::ReadStatus::Ok);
+        EXPECT_EQ(actual, bytes);
+        Cache::DecodedEntry decoded{};
+        ASSERT_EQ(Cache::DecodeEntry(actual, key, kDriver.binary_formats, decoded),
+                  Cache::DecodeStatus::Ok);
+        EXPECT_EQ(decoded.binary_format, format);
+    }
+    std::size_t files = 0;
+    for (const auto& item : fs::directory_iterator(nested)) {
+        EXPECT_EQ(item.path().extension(), ".lpb");
+        ++files;
+    }
+    EXPECT_EQ(files, 1u);
+    Cache::RemoveEntryFile(path);
+    EXPECT_FALSE(fs::exists(path));
+    Cache::RemoveEntryFile(path);
+}
+
+TEST_F(ProgramBinaryCacheFiles, FileFailuresAndSizeCapPreserveOutput) {
+    const auto key = Cache::Sha256("key");
+    const auto bytes = Cache::EncodeEntry(key, 7, kPayload);
+    std::vector<std::uint8_t> output{42};
+    EXPECT_EQ(Cache::ReadEntryFile(directory / "missing", output), Cache::ReadStatus::Missing);
+    EXPECT_EQ(output, std::vector<std::uint8_t>{42});
+    EXPECT_EQ(Cache::ReadEntryFile(directory, output), Cache::ReadStatus::IoError);
+    const auto occupied = directory / "occupied";
+    {
+        std::ofstream file(occupied);
+        file << "keep";
+    }
+    EXPECT_FALSE(Cache::WriteEntryAtomically(occupied, key, bytes));
+    EXPECT_EQ(fs::file_size(occupied), 4u);
+    const auto path = Cache::EntryPath(directory, key);
+    EXPECT_FALSE(Cache::WriteEntryAtomically(directory, key, {}));
+    EXPECT_FALSE(fs::exists(path));
+    fs::create_directory(path);
+    EXPECT_FALSE(Cache::WriteEntryAtomically(directory, key, bytes));
+    EXPECT_TRUE(fs::is_directory(path));
+    fs::remove(path);
+    { std::ofstream file(path, std::ios::binary); }
+    EXPECT_EQ(Cache::ReadEntryFile(path, output), Cache::ReadStatus::Ok);
+    EXPECT_TRUE(output.empty());
+    fs::resize_file(path, Cache::kEntryHeaderBytes + Cache::kMaxEntryPayloadBytes + 1);
+    output = {42};
+    EXPECT_EQ(Cache::ReadEntryFile(path, output), Cache::ReadStatus::TooLarge);
+    EXPECT_EQ(output, std::vector<std::uint8_t>{42});
+    for (const auto& item : fs::directory_iterator(directory)) {
+        EXPECT_NE(item.path().extension(), ".tmp");
+    }
+}
+
+#if !defined(_WIN32)
+TEST_F(ProgramBinaryCacheFiles, RefusesSpecialFilesAndTreatsDanglingLinksAsExistingEntries) {
+    const auto path = directory / "pipe.lpb";
+    ASSERT_EQ(mkfifo(path.c_str(), 0600), 0);
+    std::vector<std::uint8_t> output{42};
+    EXPECT_EQ(Cache::ReadEntryFile(path, output), Cache::ReadStatus::IoError);
+    EXPECT_EQ(output, std::vector<std::uint8_t>{42});
+    EXPECT_EQ(Cache::PruneToBudget(directory, 0), 0u);
+    EXPECT_TRUE(fs::exists(path));
+    const auto dangling = directory / "dangling.lpb";
+    fs::create_symlink(directory / "absent-target", dangling);
+    EXPECT_EQ(Cache::ReadEntryFile(dangling, output), Cache::ReadStatus::IoError);
+    EXPECT_EQ(output, std::vector<std::uint8_t>{42});
+    EXPECT_EQ(Cache::PruneToBudget(directory, 0), 0u);
+    EXPECT_TRUE(fs::is_symlink(dangling));
+}
+#endif
+
+TEST_F(ProgramBinaryCacheFiles, ConcurrentWritersPublishOnlyCompleteImages) {
+    const auto key = Cache::Sha256("key");
+    const auto path = Cache::EntryPath(directory, key);
+    std::atomic<unsigned> failures{0};
+    std::vector<std::jthread> writers;
+    for (unsigned writer = 0; writer < 4; ++writer) {
+        writers.emplace_back([&, writer] {
+            const std::vector<std::uint8_t> payload(1024, static_cast<std::uint8_t>(writer));
+            const auto bytes = Cache::EncodeEntry(key, 7, payload);
+            for (unsigned attempt = 0; attempt < 30; ++attempt) {
+                if (!Cache::WriteEntryAtomically(directory, key, bytes)) {
+                    failures.fetch_add(1);
+                }
+            }
+        });
+    }
+    for (unsigned attempt = 0; attempt < 200; ++attempt) {
+        std::vector<std::uint8_t> bytes;
+        const auto status = Cache::ReadEntryFile(path, bytes);
+        if (status == Cache::ReadStatus::Missing) {
+            continue;
+        }
+        ASSERT_EQ(status, Cache::ReadStatus::Ok);
+        Cache::DecodedEntry decoded{};
+        ASSERT_EQ(Cache::DecodeEntry(bytes, key, kDriver.binary_formats, decoded),
+                  Cache::DecodeStatus::Ok);
+        ASSERT_EQ(decoded.payload.size(), 1024u);
+        EXPECT_TRUE(std::all_of(decoded.payload.begin(), decoded.payload.end(), [&](auto value) {
+            return value == decoded.payload.front();
+        }));
+    }
+    writers.clear();
+    EXPECT_EQ(failures.load(), 0u);
+    std::vector<std::uint8_t> bytes;
+    ASSERT_EQ(Cache::ReadEntryFile(path, bytes), Cache::ReadStatus::Ok);
+    Cache::DecodedEntry decoded{};
+    EXPECT_EQ(Cache::DecodeEntry(bytes, key, kDriver.binary_formats, decoded),
+              Cache::DecodeStatus::Ok);
+    for (const auto& item : fs::directory_iterator(directory)) {
+        EXPECT_NE(item.path().extension(), ".tmp");
+    }
+}
+
+TEST_F(ProgramBinaryCacheFiles, BudgetEvictsOldestAndCleansOnlyStaleTemporaryFiles) {
+    const auto now = fs::file_time_type::clock::now();
+    std::array<fs::path, 3> entries;
+    std::uint64_t entry_size = 0;
+    for (std::size_t index = 0; index < entries.size(); ++index) {
+        const auto key = Cache::Sha256(std::to_string(index));
+        const auto bytes = Cache::EncodeEntry(key, 7, kPayload);
+        ASSERT_TRUE(Cache::WriteEntryAtomically(directory, key, bytes));
+        entries[index] = Cache::EntryPath(directory, key);
+        fs::last_write_time(entries[index],
+                            now - std::chrono::minutes(30 - static_cast<int>(index)));
+        entry_size = bytes.size();
+    }
+    for (const char* name : {"ignored.txt", "stale.tmp", "fresh.tmp"}) {
+        std::ofstream file(directory / name);
+        file << "keep";
+    }
+    fs::create_directory(directory / "directory.lpb");
+    fs::last_write_time(directory / "stale.tmp", now - std::chrono::hours(2));
+    EXPECT_EQ(Cache::PruneToBudget(directory, entry_size * 2), 2u);
+    EXPECT_FALSE(fs::exists(entries[0]));
+    EXPECT_TRUE(fs::exists(entries[1]));
+    EXPECT_TRUE(fs::exists(entries[2]));
+    EXPECT_TRUE(fs::exists(directory / "ignored.txt"));
+    EXPECT_FALSE(fs::exists(directory / "stale.tmp"));
+    EXPECT_TRUE(fs::exists(directory / "fresh.tmp"));
+    EXPECT_TRUE(fs::is_directory(directory / "directory.lpb"));
+    EXPECT_EQ(Cache::PruneToBudget(directory, entry_size), 1u);
+    EXPECT_FALSE(fs::exists(entries[1]));
+    EXPECT_TRUE(fs::exists(entries[2]));
+    EXPECT_EQ(Cache::PruneToBudget(directory, 0), 1u);
+    EXPECT_EQ(Cache::PruneToBudget(directory, 0), 0u);
+    EXPECT_EQ(Cache::PruneToBudget(directory / "absent", 0), 0u);
+    EXPECT_EQ(Cache::PruneToBudget(directory / "ignored.txt", 0), 0u);
+}
+
+TEST(ProgramBinaryCache, CountersRecordAndReset) {
+    Cache::ResetCountersForTest();
+    Cache::RecordHit();
+    Cache::RecordMiss();
+    Cache::RecordMiss();
+    Cache::RecordReject();
+    Cache::RecordStore();
+    const auto snapshot = Cache::Counters();
+    EXPECT_EQ(snapshot.hits, 1u);
+    EXPECT_EQ(snapshot.misses, 2u);
+    EXPECT_EQ(snapshot.rejects, 1u);
+    EXPECT_EQ(snapshot.stores, 1u);
+    Cache::ResetCountersForTest();
+    const auto reset = Cache::Counters();
+    EXPECT_EQ(reset.hits, 0u);
+    EXPECT_EQ(reset.misses, 0u);
+    EXPECT_EQ(reset.rejects, 0u);
+    EXPECT_EQ(reset.stores, 0u);
+}
+} // namespace
