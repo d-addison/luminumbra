@@ -381,7 +381,7 @@ completed work or claiming native correctness.
 Comparison revalidates complete matrices, commands, identities and artifact
 digests. Workload, resolved content and effective gates agree across endpoints;
 source revisions and executable digests may differ and remain in the report.
-The `luminumbra.regional_cadence_compare.v2` report separates
+The `luminumbra.regional_cadence_compare.v3` report separates
 `integer_work_and_service` (raw integer traces, counts, service gaps and truth
 hashes for both endpoints, with equality) from `duration_ms` (per-stage
 p50/p95/p99/maximum distributions). Duration changes and render-only mesh hashes
@@ -390,6 +390,8 @@ revisions are reported; divergence within a repeated workload is refused. The
 report's `determinism_unchecked` object states, per endpoint, whether the
 capture had a single repetition and so could not be checked for divergence;
 duration distributions and the before/after integer comparison are unchanged.
+Version 3 added `determinism_unchecked` to version 2; the identifier changes
+whenever the report's key set changes, and no reader accepts version 2.
 There are no timing thresholds or new shipping-limit proposals. Representative
 native runs, batching/save continuation correctness and release acceptance are
 still separate evidence requirements. `RegionalCadenceCaptureContract` registers
