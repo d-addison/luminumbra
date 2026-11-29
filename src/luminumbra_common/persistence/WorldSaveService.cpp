@@ -2461,7 +2461,28 @@ public:
     }
     ~MemberPublicationBatch() {
         active() = m_previous;
-        // Unadmitted staging stays neutral; recorded staging belongs to recovery.
+        try {
+            if (m_admitted)
+                return;
+            if (m_admission_started) {
+                // A failed append (or Windows receipt preparation) can already be
+                // durable. Only an unchanged complete journal proves no admission.
+                const SavedInputFile journal(m_journal_path);
+                SavedInputFile::Version current{};
+                if (m_journal_version == SavedInputFile::Version{} || !journal.version(current) ||
+                    current != m_journal_version)
+                    return;
+            }
+            // At most kMaxSnapshotMembers identities, captured before admission.
+            for (std::size_t index = 0; index < m_staged.size(); ++index) {
+                StagingFile incoming(m_publications[index].incoming, StagingFile::Mode::Inspect);
+                StagingIdentity current{};
+                if (incoming.identity(current) && current == m_staged[index].identity)
+                    incoming.remove_bound();
+            }
+        } catch (const std::exception&) {
+            // Cleanup is best effort and must not throw while unwinding a writer.
+        }
     }
     MemberPublicationBatch(const MemberPublicationBatch&) = delete;
     MemberPublicationBatch& operator=(const MemberPublicationBatch&) = delete;
@@ -2478,16 +2499,35 @@ public:
             AddError(errors, "snapshot member count limit");
             return false;
         }
-        m_publications.push_back({.destination = destination, .incoming = temp});
-        m_digests.push_back(written ? std::optional<WrittenRegionDigest>{*written} : std::nullopt);
+        StagingFile incoming(temp, StagingFile::Mode::Inspect);
+        StagingIdentity identity{};
+        if (!incoming.identity(identity))
+            return incoming.refuse("cannot bind unadmitted staging", errors);
+        try {
+            m_publications.push_back({.destination = destination, .incoming = temp});
+            m_staged.push_back(
+                {.identity = identity,
+                 .digest = written ? std::optional<WrittenRegionDigest>{*written} : std::nullopt});
+        } catch (const std::exception&) {
+            incoming.remove_bound();
+            throw;
+        }
         return true;
     }
     bool publish(std::vector<std::string>* errors);
 
 private:
+    struct StagedMember {
+        StagingIdentity identity;
+        std::optional<WrittenRegionDigest> digest;
+    };
     MemberPublicationBatch* m_previous;
     std::vector<SaveTransaction::Publication> m_publications;
-    std::vector<std::optional<WrittenRegionDigest>> m_digests;
+    std::vector<StagedMember> m_staged;
+    std::filesystem::path m_journal_path;
+    SavedInputFile::Version m_journal_version{};
+    bool m_admission_started = false;
+    bool m_admitted = false;
 };
 
 // Every member replacement funnels through here so tests can observe real publication sites.
@@ -2532,12 +2572,33 @@ bool ReplaceMember(const std::filesystem::path& temp,
 }
 bool MemberPublicationBatch::publish(std::vector<std::string>* errors) {
     active() = m_previous;
+    if (!m_publications.empty()) {
+        const auto root =
+            m_publications.front().destination.parent_path().parent_path().parent_path();
+        if (SaveTransaction::active_for(root)) {
+            m_journal_path = journal_directory(root) / "txn.json";
+            const SavedInputFile journal(m_journal_path);
+            SavedInputFile::Version current{};
+            char delimiter = 0;
+            // A complete prefix cannot be truncated by append_journal_record.
+            // Read its final byte and version through the same bounded handle.
+            if (!journal.version(m_journal_version) || m_journal_version[3] == 0 ||
+                !journal.seek(m_journal_version[3] - 1) || !journal.read_exact(&delimiter, 1) ||
+                delimiter != '\n' || !journal.version(current) || current != m_journal_version) {
+                // An unreadable journal or partial tail cannot prove non-admission.
+                // Preserve the ordinary append/recovery handling in that case.
+                m_journal_version = {};
+            }
+            m_admission_started = true;
+        }
+    }
     if (!SaveTransaction::prepare_publications(m_publications, errors))
         return false;
+    m_admitted = true;
     detail::DirectoryFlushBatch directories;
     for (std::size_t index = 0; index < m_publications.size(); ++index) {
         const auto& publication = m_publications[index];
-        const auto& digest = m_digests[index];
+        const auto& digest = m_staged[index].digest;
         if (!ReplaceMember(publication.incoming,
                            publication.destination,
                            errors,
