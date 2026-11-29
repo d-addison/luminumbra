@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <thread>
+#include <vector>
 
 #if !defined(_WIN32)
 #include <sys/stat.h>
@@ -363,6 +364,83 @@ TEST_F(ProgramBinaryCacheFiles, BudgetEvictsOldestAndCleansOnlyStaleTemporaryFil
     EXPECT_EQ(Cache::PruneToBudget(directory, 0), 0u);
     EXPECT_EQ(Cache::PruneToBudget(directory / "absent", 0), 0u);
     EXPECT_EQ(Cache::PruneToBudget(directory / "ignored.txt", 0), 0u);
+}
+
+TEST_F(ProgramBinaryCacheFiles, BudgetEnforcerKeepsEveryStoreWithinBudgetOldestFirst) {
+    // Equal-sized entries make the budget exactly ten entries wide.
+    const std::vector<std::uint8_t> payload(1000, 0x5a);
+    const auto entry_size = Cache::EncodeEntry(Cache::Sha256("size"), 7, payload).size();
+    Cache::BudgetEnforcer enforcer(entry_size * 10);
+    const auto now = fs::file_time_type::clock::now();
+    const auto count_files = [this] {
+        std::size_t files = 0;
+        for (const auto& item : fs::directory_iterator(directory)) {
+            files += item.path().extension() == ".lpb" ? 1u : 0u;
+        }
+        return files;
+    };
+    constexpr int kStores = 60;
+    std::array<fs::path, kStores> entries;
+    std::size_t removed_total = 0, most_files = 0;
+    for (int index = 0; index < kStores; ++index) {
+        const auto key = Cache::Sha256("entry-" + std::to_string(index));
+        const auto bytes = Cache::EncodeEntry(key, 7, payload);
+        ASSERT_EQ(bytes.size(), entry_size);
+        ASSERT_TRUE(Cache::WriteEntryAtomically(directory, key, bytes));
+        entries[static_cast<std::size_t>(index)] = Cache::EntryPath(directory, key);
+        // A strictly increasing age makes "oldest" independent of timestamp resolution.
+        fs::last_write_time(entries[static_cast<std::size_t>(index)],
+                            now - std::chrono::hours(1) + std::chrono::seconds(index));
+        removed_total += enforcer.NoteStore(directory, bytes.size());
+        const auto files = count_files();
+        EXPECT_LE(files, 10u) << "store " << index;
+        most_files = std::max(most_files, files);
+        EXPECT_TRUE(fs::exists(entries[static_cast<std::size_t>(index)])) << "store " << index;
+    }
+    // Later stores were pruned, not only the first one, and pruning is throttled: the
+    // directory is allowed to refill toward the budget instead of rescanning each time.
+    EXPECT_EQ(removed_total, static_cast<std::size_t>(kStores) - count_files());
+    EXPECT_GT(removed_total, 40u);
+    EXPECT_GE(most_files, 9u);
+    // Survivors are exactly the newest entries; every evicted entry is older than all of them.
+    std::size_t first_survivor = 0;
+    while (first_survivor < entries.size() && !fs::exists(entries[first_survivor])) {
+        ++first_survivor;
+    }
+    ASSERT_LT(first_survivor, entries.size());
+    for (std::size_t index = first_survivor; index < entries.size(); ++index) {
+        EXPECT_TRUE(fs::exists(entries[index])) << "entry " << index;
+    }
+    EXPECT_GE(entries.size() - first_survivor, 8u);
+}
+
+TEST_F(ProgramBinaryCacheFiles, BudgetEnforcerScansExistingContentOnFirstStoreAndOnNewDirectory) {
+    const std::vector<std::uint8_t> payload(1000, 0x33);
+    const auto entry_size = Cache::EncodeEntry(Cache::Sha256("size"), 7, payload).size();
+    const auto now = fs::file_time_type::clock::now();
+    const auto seed = [&](const fs::path& dir, int count, const char* tag) {
+        std::vector<fs::path> paths;
+        fs::create_directories(dir);
+        for (int index = 0; index < count; ++index) {
+            const auto key = Cache::Sha256(std::string(tag) + std::to_string(index));
+            EXPECT_TRUE(Cache::WriteEntryAtomically(dir, key, Cache::EncodeEntry(key, 7, payload)));
+            paths.push_back(Cache::EntryPath(dir, key));
+            fs::last_write_time(paths.back(),
+                                now - std::chrono::hours(1) + std::chrono::seconds(index));
+        }
+        return paths;
+    };
+    Cache::BudgetEnforcer enforcer(entry_size * 4);
+    // A previous session left twelve entries behind; the first store must trim them.
+    const auto first = seed(directory / "first", 12, "a");
+    EXPECT_GT(enforcer.NoteStore(directory / "first", entry_size), 0u);
+    EXPECT_FALSE(fs::exists(first.front()));
+    EXPECT_TRUE(fs::exists(first.back()));
+    // The tracked size belongs to one directory: switching directories rescans.
+    const auto second = seed(directory / "second", 12, "b");
+    EXPECT_GT(enforcer.NoteStore(directory / "second", entry_size), 0u);
+    EXPECT_FALSE(fs::exists(second.front()));
+    EXPECT_TRUE(fs::exists(second.back()));
 }
 
 TEST(ProgramBinaryCache, CountersRecordAndReset) {

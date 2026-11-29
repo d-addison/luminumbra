@@ -17,6 +17,7 @@
 #include "luminumbra_client/rendering/FarWorldRenderer.h"
 #include "luminumbra_client/rendering/Mesh.h"
 #include "luminumbra_client/rendering/PassShaderLayouts.h"
+#include "luminumbra_client/rendering/ProgramBinaryCache.h"
 #include "luminumbra_client/rendering/RenderGraph.h"
 #include "luminumbra_client/rendering/Shader.h"
 #include "luminumbra_client/rendering/ShaderSource.h"
@@ -41,6 +42,7 @@
 #include "luminumbra_client/rendering/passes/WaterfallPass.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "luminumbra_common/core/Environment.h"
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/Chunk.h"
@@ -66,9 +68,11 @@
 #include <fstream>
 #include <initializer_list>
 #include <iomanip>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -9054,6 +9058,295 @@ TEST(RenderSmokeTest, DefineInjectionRestoresCompilerOriginalLineNumbers) {
                   {"LUMINUMBRA_FAR_WORLD_LADDER 1", "SECOND_DEFINE 1"});
     ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
     ASSERT_TRUE(shader.Reload()) << shader.Diagnostic();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+namespace ProgramCacheTest {
+namespace ProgramCache = Luminumbra::Rendering::ProgramBinaryCache;
+
+void AssignEnvironment(const char* name, const std::optional<std::string>& value) {
+#if defined(_WIN32)
+    _putenv_s(name, value ? value->c_str() : "");
+#else
+    if (value) {
+        setenv(name, value->c_str(), 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+// CTest disables the program binary cache for every GL test so that ordinary tests never
+// touch a user cache. This test turns it on against a private directory and restores
+// the previous switch and directory when it ends.
+class ScopedCacheEnvironment {
+public:
+    ScopedCacheEnvironment(const std::optional<std::string>& enable,
+                           const std::optional<std::string>& directory)
+        : m_previous_enable(Luminumbra::Core::ReadEnvironment("LUMINUMBRA_SHADER_CACHE"))
+        , m_previous_directory(Luminumbra::Core::ReadEnvironment("LUMINUMBRA_SHADER_CACHE_DIR")) {
+        AssignEnvironment("LUMINUMBRA_SHADER_CACHE", enable);
+        AssignEnvironment("LUMINUMBRA_SHADER_CACHE_DIR", directory);
+    }
+    ~ScopedCacheEnvironment() {
+        AssignEnvironment("LUMINUMBRA_SHADER_CACHE", m_previous_enable);
+        AssignEnvironment("LUMINUMBRA_SHADER_CACHE_DIR", m_previous_directory);
+    }
+    ScopedCacheEnvironment(const ScopedCacheEnvironment&) = delete;
+    ScopedCacheEnvironment& operator=(const ScopedCacheEnvironment&) = delete;
+
+private:
+    std::optional<std::string> m_previous_enable;
+    std::optional<std::string> m_previous_directory;
+};
+
+struct ScopedDirectory {
+    fs::path path = Luminumbra::TestSupport::CreateUniqueTempDirectory("shader-cache-");
+    ~ScopedDirectory() {
+        std::error_code error;
+        fs::remove_all(path, error);
+    }
+};
+
+// Active uniforms (with locations) and active attributes (with locations), in a form that
+// compares equal exactly when two programs expose the same interface.
+std::vector<std::string> ProgramInterface(GLuint program) {
+    std::vector<std::string> lines;
+    GLint count = 0;
+    glGetProgramiv(program, GL_ACTIVE_UNIFORMS, &count);
+    for (GLint index = 0; index < count; ++index) {
+        std::array<GLchar, 256> name{};
+        GLint size = 0;
+        GLenum type = 0;
+        glGetActiveUniform(program,
+                           static_cast<GLuint>(index),
+                           static_cast<GLsizei>(name.size()),
+                           nullptr,
+                           &size,
+                           &type,
+                           name.data());
+        lines.push_back("uniform " + std::string(name.data()) + " type " + std::to_string(type) +
+                        " size " + std::to_string(size) + " location " +
+                        std::to_string(glGetUniformLocation(program, name.data())));
+    }
+    glGetProgramiv(program, GL_ACTIVE_ATTRIBUTES, &count);
+    for (GLint index = 0; index < count; ++index) {
+        std::array<GLchar, 256> name{};
+        GLint size = 0;
+        GLenum type = 0;
+        glGetActiveAttrib(program,
+                          static_cast<GLuint>(index),
+                          static_cast<GLsizei>(name.size()),
+                          nullptr,
+                          &size,
+                          &type,
+                          name.data());
+        lines.push_back("attribute " + std::string(name.data()) + " type " + std::to_string(type) +
+                        " size " + std::to_string(size) + " location " +
+                        std::to_string(glGetAttribLocation(program, name.data())));
+    }
+    std::sort(lines.begin(), lines.end());
+    return lines;
+}
+
+// Draws one full-target triangle with the program and returns the RGBA8 pixels.
+std::vector<std::uint8_t> RenderProgram(const Luminumbra::Rendering::Shader& shader) {
+    constexpr GLsizei kSize = 8;
+    GLuint texture = 0, framebuffer = 0, vertex_array = 0;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kSize, kSize, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glGenFramebuffers(1, &framebuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    glGenVertexArrays(1, &vertex_array);
+    glBindVertexArray(vertex_array);
+    glViewport(0, 0, kSize, kSize);
+    glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
+    glClear(GL_COLOR_BUFFER_BIT);
+    shader.use();
+    shader.setVec4("u_tint", 0.8F, 0.4F, 0.2F, 1.0F);
+    glVertexAttrib2f(3, 0.125F, 0.0625F);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(kSize * kSize * 4));
+    glReadPixels(0, 0, kSize, kSize, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    glBindVertexArray(0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteVertexArrays(1, &vertex_array);
+    glDeleteFramebuffers(1, &framebuffer);
+    glDeleteTextures(1, &texture);
+    return pixels;
+}
+
+std::vector<fs::path> CacheEntries(const fs::path& directory) {
+    std::vector<fs::path> entries;
+    for (const auto& item : fs::directory_iterator(directory)) {
+        if (item.path().extension() == ".lpb") {
+            entries.push_back(item.path());
+        }
+    }
+    return entries;
+}
+
+std::vector<std::uint8_t> ReadBytes(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+ProgramCache::Key KeyFromEntryName(const fs::path& entry) {
+    const auto hex = entry.stem().string();
+    ProgramCache::Key key{};
+    for (std::size_t index = 0; index < key.size() && index * 2 + 1 < hex.size(); ++index) {
+        key[index] = static_cast<std::uint8_t>(std::stoul(hex.substr(index * 2, 2), nullptr, 16));
+    }
+    return key;
+}
+
+struct CounterDelta {
+    std::uint64_t hits = 0, misses = 0, rejects = 0, stores = 0;
+    bool operator==(const CounterDelta&) const = default;
+};
+
+// Returns the counters accumulated since the previous call and starts a new window.
+CounterDelta TakeCounters() {
+    const auto counters = ProgramCache::Counters();
+    ProgramCache::ResetCountersForTest();
+    return {counters.hits, counters.misses, counters.rejects, counters.stores};
+}
+
+} // namespace ProgramCacheTest
+
+TEST(RenderSmokeTest, ProgramBinaryCacheColdStoreWarmHitFallbackAndParity) {
+    namespace Test = ProgramCacheTest;
+    namespace ProgramCache = Luminumbra::Rendering::ProgramBinaryCache;
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    GLint binary_format_count = 0;
+    glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &binary_format_count);
+    if (binary_format_count <= 0) {
+        GTEST_SKIP() << "driver exposes no program binary formats";
+    }
+    std::vector<GLint> formats(static_cast<std::size_t>(binary_format_count));
+    glGetIntegerv(GL_PROGRAM_BINARY_FORMATS, formats.data());
+    const std::vector<std::uint32_t> supported_formats(formats.begin(), formats.end());
+
+    Test::ScopedDirectory sources;
+    Test::ScopedDirectory cache_directory;
+    const auto vertex = (sources.path / "cache_parity.vert").string();
+    const auto fragment = (sources.path / "cache_parity.frag").string();
+    {
+        std::ofstream output(vertex, std::ios::binary);
+        output << "#version 450 core\n"
+                  "layout(location = 3) in vec2 a_bias;\n"
+                  "out vec2 v_uv;\n"
+                  "void main() {\n"
+                  "    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
+                  "    v_uv = p + a_bias;\n"
+                  "    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+                  "}\n";
+    }
+    {
+        std::ofstream output(fragment, std::ios::binary);
+        output << "#version 450 core\n"
+                  "uniform vec4 u_tint;\n"
+                  "in vec2 v_uv;\n"
+                  "out vec4 o_color;\n"
+                  "void main() { o_color = vec4(u_tint.rgb * (0.25 + 0.5 * v_uv.x), v_uv.y); }\n";
+    }
+
+    // Reference program from source with the cache explicitly off: it must not touch the
+    // cache directory or the counters.
+    std::vector<std::string> expected_interface;
+    std::vector<std::uint8_t> expected_pixels;
+    {
+        Test::ScopedCacheEnvironment environment("0", cache_directory.path.string());
+        Test::TakeCounters();
+        Luminumbra::Rendering::Shader reference(vertex.c_str(), fragment.c_str());
+        ASSERT_TRUE(reference.IsValid()) << reference.Diagnostic();
+        EXPECT_EQ(Test::TakeCounters(), Test::CounterDelta{});
+        EXPECT_TRUE(Test::CacheEntries(cache_directory.path).empty());
+        expected_interface = Test::ProgramInterface(reference.Id());
+        expected_pixels = Test::RenderProgram(reference);
+    }
+    ASSERT_GE(expected_interface.size(), 2u);
+    ASSERT_TRUE(std::any_of(expected_pixels.begin(), expected_pixels.end(), [](std::uint8_t value) {
+        return value != 0;
+    }));
+
+    Test::ScopedCacheEnvironment environment("1", cache_directory.path.string());
+    const auto expect_parity = [&](const Luminumbra::Rendering::Shader& shader) {
+        ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
+        EXPECT_EQ(Test::ProgramInterface(shader.Id()), expected_interface);
+        EXPECT_EQ(Test::RenderProgram(shader), expected_pixels);
+    };
+
+    // Cold: a miss compiles from source and stores exactly one entry.
+    Test::TakeCounters();
+    {
+        Luminumbra::Rendering::Shader cold(vertex.c_str(), fragment.c_str());
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.misses = 1, .stores = 1}));
+        expect_parity(cold);
+    }
+    const auto entries = Test::CacheEntries(cache_directory.path);
+    ASSERT_EQ(entries.size(), 1u);
+    const auto entry_path = entries.front();
+    const auto key = Test::KeyFromEntryName(entry_path);
+    const auto original = Test::ReadBytes(entry_path);
+
+    // Warm: the stored binary is loaded instead of compiling, on construction and on reload.
+    {
+        Luminumbra::Rendering::Shader warm(vertex.c_str(), fragment.c_str());
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.hits = 1}));
+        expect_parity(warm);
+        ASSERT_TRUE(warm.Reload()) << warm.Diagnostic();
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.hits = 1}));
+        expect_parity(warm);
+    }
+    EXPECT_EQ(Test::ReadBytes(entry_path), original);
+
+    // A damaged entry is rejected by its checksum, discarded, and rebuilt from source.
+    {
+        auto damaged = original;
+        damaged.back() ^= 0x5a;
+        ASSERT_TRUE(ProgramCache::WriteEntryAtomically(cache_directory.path, key, damaged));
+        Luminumbra::Rendering::Shader fallback(vertex.c_str(), fragment.c_str());
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.rejects = 1, .stores = 1}));
+        expect_parity(fallback);
+        // The rebuilt entry replaces the unusable one with a decodable binary.
+        const auto rebuilt = Test::ReadBytes(entry_path);
+        ProgramCache::DecodedEntry rebuilt_entry{};
+        EXPECT_EQ(ProgramCache::DecodeEntry(rebuilt, key, supported_formats, rebuilt_entry),
+                  ProgramCache::DecodeStatus::Ok);
+    }
+
+    // A well-formed entry whose binary the driver refuses falls back the same way.
+    {
+        ProgramCache::DecodedEntry decoded{};
+        ASSERT_EQ(ProgramCache::DecodeEntry(original, key, supported_formats, decoded),
+                  ProgramCache::DecodeStatus::Ok);
+        const std::vector<std::uint8_t> garbage(decoded.payload.size(), 0xa5);
+        ASSERT_TRUE(ProgramCache::WriteEntryAtomically(
+            cache_directory.path,
+            key,
+            ProgramCache::EncodeEntry(key, decoded.binary_format, garbage)));
+        Luminumbra::Rendering::Shader fallback(vertex.c_str(), fragment.c_str());
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.rejects = 1, .stores = 1}));
+        expect_parity(fallback);
+        // The rebuilt entry replaces the unusable one with a decodable binary.
+        const auto rebuilt = Test::ReadBytes(entry_path);
+        ProgramCache::DecodedEntry rebuilt_entry{};
+        EXPECT_EQ(ProgramCache::DecodeEntry(rebuilt, key, supported_formats, rebuilt_entry),
+                  ProgramCache::DecodeStatus::Ok);
+    }
+
+    // The fallback healed the entry: the next load is a hit again.
+    {
+        Luminumbra::Rendering::Shader healed(vertex.c_str(), fragment.c_str());
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.hits = 1}));
+        expect_parity(healed);
+    }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
