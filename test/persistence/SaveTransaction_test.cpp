@@ -333,12 +333,16 @@ bool CommitOnce(const fs::path& dir,
 
 // Each chunk occupies a distinct region file. Both measured sizes start from
 // the same twelve-region committed tree and change only the requested members.
-bool PublishRegionGroup(const fs::path& directory, int members, bool baseline = false) {
+bool PublishRegionGroup(const fs::path& directory,
+                        int members,
+                        bool baseline = false,
+                        int first_region = 0) {
     WorldStreamingState state;
     constexpr std::size_t lattice =
         static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Y + 1) * (CHUNK_SIZE_Z + 1);
     for (int index = 0; index < members; ++index) {
-        auto chunk = state.get_or_create_chunk({index * WorldSaveService::kRegionChunkSpan, 0, 0});
+        auto chunk = state.get_or_create_chunk(
+            {(first_region + index) * WorldSaveService::kRegionChunkSpan, 0, 0});
         chunk->set_state(ChunkState::Ready);
         chunk->sdf_data.assign(lattice, baseline ? -1.0f : 1.0f);
         chunk->mark_voxel_data_dirty();
@@ -413,6 +417,81 @@ public:
     HookGuard(const HookGuard&) = delete;
     HookGuard& operator=(const HookGuard&) = delete;
 };
+
+struct RegionBatchFault {
+    std::string_view mode{};
+    std::vector<fs::path> incoming{};
+    fs::path retained{};
+    bool observed = false;
+    bool journal_owned = false;
+};
+
+RegionBatchFault& BatchFault() {
+    static RegionBatchFault fault;
+    return fault;
+}
+
+void FailRegionBatch(const char* step, const fs::path& path) {
+    auto& fault = BatchFault();
+    const std::string_view event(step);
+    if (event == "crash-staging-created" && path.filename().generic_string().starts_with("r.") &&
+        path.filename().generic_string().find(".lmr.tmp.") != std::string::npos) {
+        fault.incoming.push_back(path);
+        if (fault.incoming.size() == 3 && (fault.mode == "write" || fault.mode == "substitution")) {
+            if (fault.mode == "substitution") {
+                fs::rename(fault.incoming.front(), fault.retained);
+                Put(fault.incoming.front(), "substituted staging");
+            }
+            fault.observed = true;
+            WorldSaveService::set_interrupt_before_region_replace_for_testing(true);
+        }
+    }
+    // Removing an earlier, closed incoming member while the fourth is created
+    // makes prepare_publications fail before its append.
+    if (fault.mode == "admission" && event == "crash-staging-created" &&
+        fault.incoming.size() == 4 && !fault.observed) {
+        fault.observed = true;
+        fs::remove(fault.incoming.front());
+    }
+    if (fault.mode == "admitted" && event == "crash-record-published" &&
+        fault.incoming.size() == 4 && !fault.observed) {
+        fault.observed = true;
+        throw std::runtime_error("interrupt admitted region batch");
+    }
+    if (fault.mode == "partial-tail" && event == "crash-staging-created" &&
+        fault.incoming.size() == 4 && !fault.observed) {
+        fault.observed = true;
+        const auto journal = journal_directory(path.parent_path()) / "txn.json";
+        Put(journal, Get(journal) + "{partial");
+    }
+    if (fault.mode.ends_with("-journal") && event == "crash-staging-created" &&
+        fault.incoming.size() == 4 && !fault.observed) {
+        fault.observed = true;
+        const auto journal = journal_directory(path.parent_path()) / "txn.json";
+        fs::rename(journal, fault.retained);
+        if (fault.mode == "directory-journal") {
+            fs::create_directory(journal);
+        } else if (fault.mode != "missing-journal") {
+            Put(journal, fault.mode == "empty-journal" ? "" : "{partial");
+        }
+    }
+    if (fault.mode == "admitted" && fault.observed && event == "before-rollback") {
+        fault.journal_owned =
+            std::all_of(fault.incoming.begin(), fault.incoming.end(), [](const auto& incoming) {
+                return fs::exists(incoming);
+            });
+    }
+}
+
+std::pair<std::size_t, std::uintmax_t> SaveFootprint(const fs::path& directory) {
+    std::pair<std::size_t, std::uintmax_t> footprint{};
+    for (const auto& entry : fs::recursive_directory_iterator(directory)) {
+        ++footprint.first;
+        if (entry.is_regular_file())
+            footprint.second += entry.file_size();
+    }
+    return footprint;
+}
 
 TreeMap RemovalTree(const fs::path& root) {
     auto tree = Tree(root);
@@ -1508,6 +1587,165 @@ TEST(SaveTransaction, PreparedRegionGroupDurabilityCountsScaleWithDataOnly) {
     }
     EXPECT_EQ(counts[0].directory_flushes, counts[1].directory_flushes);
     EXPECT_EQ(counts[0].journal_appends, counts[1].journal_appends);
+}
+
+TEST(SaveTransaction, FailedRegionBatchRemovesUnadmittedStagingBeforeEitherNextMemberSet) {
+    for (const int next_region : {0, 4}) {
+        SCOPED_TRACE(next_region);
+        TempSave save;
+        ASSERT_TRUE(PublishRegionGroup(save.path(), 8, true));
+        const auto baseline = Tree(save.path());
+        BatchFault() = {.mode = "write", .incoming = {}, .retained = {}, .observed = false};
+        {
+            const HookGuard hook(&FailRegionBatch);
+            EXPECT_FALSE(PublishRegionGroup(save.path(), 4));
+        }
+        ASSERT_TRUE(BatchFault().observed);
+        ASSERT_EQ(BatchFault().incoming.size(), 3u);
+        EXPECT_TRUE(UnregisteredStaging(save.path()).empty());
+        EXPECT_EQ(Tree(save.path()), baseline);
+        EXPECT_FALSE(journal_pending(save.path()));
+        EXPECT_TRUE(PublishRegionGroup(save.path(), 4, false, next_region));
+        EXPECT_TRUE(UnregisteredStaging(save.path()).empty());
+    }
+}
+
+TEST(SaveTransaction, IndexedReclaimRefusesUnrecordedStagingForSameAndDifferentRegions) {
+    for (const int next_region : {0, 4}) {
+        SCOPED_TRACE(next_region);
+        TempSave save;
+        ASSERT_TRUE(PublishRegionGroup(save.path(), 8, true));
+        const auto stranded = save.path() / "r.0.0.lmr.tmp.123.456";
+        Put(stranded, Get(save.path() / "chunks/region/r.0.0.lmr"));
+        const auto evidence = Get(stranded);
+        {
+            SaveTransaction transaction(save.path(), 1, {}, &WorldSaveService::member_digest);
+            ASSERT_TRUE(transaction.begin(nullptr));
+            std::vector<std::string> errors;
+            const auto removed = SaveTransaction::complete_owned_removal(stranded, &errors, false);
+            ASSERT_TRUE(removed.has_value());
+            EXPECT_FALSE(removed.value_or(true));
+            ASSERT_FALSE(errors.empty());
+            EXPECT_NE(errors.front().find("outside recorded snapshot inventory"),
+                      std::string::npos);
+            transaction.abort(nullptr);
+        }
+        // Root staging is neutral to indexed validation, but reclaim cannot
+        // adopt it. A different member set does not even visit its name.
+        ASSERT_TRUE(PublishRegionGroup(save.path(), 4, false, next_region));
+        EXPECT_EQ(Get(stranded), evidence);
+        EXPECT_TRUE(fs::exists(stranded));
+    }
+}
+
+TEST(SaveTransaction, RepeatedFailedRegionBatchesDoNotGrowTheSaveDirectory) {
+    TempSave save;
+    ASSERT_TRUE(PublishRegionGroup(save.path(), 4, true));
+    const auto baseline = Tree(save.path());
+    const auto footprint = SaveFootprint(save.path());
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        SCOPED_TRACE(attempt);
+        BatchFault() = {.mode = "write", .incoming = {}, .retained = {}, .observed = false};
+        {
+            const HookGuard hook(&FailRegionBatch);
+            EXPECT_FALSE(PublishRegionGroup(save.path(), 4));
+        }
+        ASSERT_TRUE(BatchFault().observed);
+        EXPECT_EQ(SaveFootprint(save.path()), footprint);
+        EXPECT_EQ(Tree(save.path()), baseline);
+    }
+    EXPECT_TRUE(PublishRegionGroup(save.path(), 4));
+}
+
+TEST(SaveTransaction, FailedRegionBatchPreservesSubstitutedStaging) {
+    TempSave save, retained;
+    ASSERT_TRUE(PublishRegionGroup(save.path(), 4, true));
+    const auto baseline = Tree(save.path());
+    BatchFault() = {.mode = "substitution",
+                    .incoming = {},
+                    .retained = retained.path() / "incoming",
+                    .observed = false};
+    {
+        const HookGuard hook(&FailRegionBatch);
+        EXPECT_FALSE(PublishRegionGroup(save.path(), 4));
+    }
+    ASSERT_TRUE(BatchFault().observed);
+    ASSERT_EQ(BatchFault().incoming.size(), 3u);
+    EXPECT_EQ(Get(BatchFault().incoming.front()), "substituted staging");
+    EXPECT_TRUE(fs::exists(BatchFault().retained));
+    EXPECT_FALSE(fs::exists(BatchFault().incoming[1]));
+    EXPECT_FALSE(fs::exists(BatchFault().incoming[2]));
+    ASSERT_TRUE(fs::remove(BatchFault().incoming.front()));
+    EXPECT_EQ(Tree(save.path()), baseline);
+    EXPECT_TRUE(PublishRegionGroup(save.path(), 4));
+}
+
+TEST(SaveTransaction, RegionBatchAdmissionFailureReleasesOnlyUnadmittedStaging) {
+    for (const std::string_view mode : {"admission", "admitted"}) {
+        SCOPED_TRACE(mode);
+        TempSave save;
+        ASSERT_TRUE(PublishRegionGroup(save.path(), 4, true));
+        const auto baseline = Tree(save.path());
+        BatchFault() = {.mode = mode, .incoming = {}, .retained = {}, .observed = false};
+        {
+            const HookGuard hook(&FailRegionBatch);
+            EXPECT_FALSE(PublishRegionGroup(save.path(), 4));
+        }
+        ASSERT_TRUE(BatchFault().observed);
+        ASSERT_EQ(BatchFault().incoming.size(), 4u);
+        EXPECT_EQ(BatchFault().journal_owned, mode == "admitted");
+        EXPECT_TRUE(UnregisteredStaging(save.path()).empty());
+        EXPECT_EQ(Tree(save.path()), baseline);
+        EXPECT_FALSE(journal_pending(save.path()));
+        EXPECT_TRUE(PublishRegionGroup(save.path(), 4));
+    }
+}
+
+TEST(SaveTransaction, RegionBatchAdmissionStillTruncatesAPartialJournalTail) {
+    TempSave save;
+    ASSERT_TRUE(PublishRegionGroup(save.path(), 4, true));
+    BatchFault() = {.mode = "partial-tail", .incoming = {}, .retained = {}, .observed = false};
+    {
+        const HookGuard hook(&FailRegionBatch);
+        EXPECT_TRUE(PublishRegionGroup(save.path(), 4));
+    }
+    ASSERT_TRUE(BatchFault().observed);
+    EXPECT_TRUE(UnregisteredStaging(save.path()).empty());
+    EXPECT_FALSE(journal_pending(save.path()));
+}
+
+TEST(SaveTransaction, RegionBatchPreservesStagingWhenJournalAdmissionCannotBeDetermined) {
+    for (const std::string_view mode :
+         {"missing-journal", "empty-journal", "partial-journal", "directory-journal"}) {
+        SCOPED_TRACE(mode);
+        TempSave save, retained;
+        ASSERT_TRUE(PublishRegionGroup(save.path(), 4, true));
+        const auto baseline = Tree(save.path());
+        BatchFault() = {.mode = mode,
+                        .incoming = {},
+                        .retained = retained.path() / "control",
+                        .observed = false};
+        {
+            const HookGuard hook(&FailRegionBatch);
+            EXPECT_FALSE(PublishRegionGroup(save.path(), 4));
+        }
+        ASSERT_TRUE(BatchFault().observed);
+        ASSERT_EQ(BatchFault().incoming.size(), 4u);
+        for (const auto& incoming : BatchFault().incoming) {
+            EXPECT_TRUE(fs::exists(incoming));
+        }
+        // Restore the fixture's known journal before recovery. Its protected
+        // prefix did not admit these temps; their test owner removes them last.
+        const auto journal = journal_directory(save.path()) / "txn.json";
+        fs::remove(journal);
+        fs::rename(BatchFault().retained, journal);
+        ASSERT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::RolledBack);
+        for (const auto& incoming : BatchFault().incoming) {
+            ASSERT_TRUE(fs::remove(incoming));
+        }
+        EXPECT_EQ(Tree(save.path()), baseline);
+        EXPECT_TRUE(PublishRegionGroup(save.path(), 4));
+    }
 }
 
 TEST(SaveTransaction, PublicationBatchTruncatesPartialTailAndKeepsCachedBytes) {
@@ -5749,6 +5987,47 @@ TEST(SaveTransactionDeathTest, EveryRecoveryDiskTransitionRestoresThePreviousCom
         complete = DeathState().last_exit_code == 0;
     }
     EXPECT_TRUE(complete);
+}
+
+TEST(SaveTransactionDeathTest, RegionBatchKilledAfterAdmissionRecoversThroughJournal) {
+    ::testing::GTEST_FLAG(death_test_style) = "fast";
+    TempSave save, finished;
+    ASSERT_TRUE(PublishRegionGroup(save.path(), 4, true));
+    const auto baseline = Tree(save.path());
+    CopyTree(save.path(), finished.path());
+    ASSERT_TRUE(PublishRegionGroup(finished.path(), 4));
+    const auto final_tree = Tree(finished.path());
+    ASSERT_NE(baseline, final_tree);
+    EXPECT_EXIT(
+        {
+            set_snapshot_step_hook_for_testing(+[](const char* step, const fs::path& path) {
+                if (std::string_view(step) == "before-replace" && path.extension() == ".lmr")
+                    std::_Exit(7);
+            });
+            std::_Exit(PublishRegionGroup(save.path(), 4) ? 0 : 9);
+        },
+        ::testing::ExitedWithCode(7),
+        "");
+    ASSERT_TRUE(journal_pending(save.path()));
+    std::set<std::string> incoming;
+    for (const auto& record : JournalRecords(save.path())) {
+        for (const auto& entry : record.at("entries")) {
+            const auto name = entry.at("incoming_temporary").get<std::string>();
+            if (!name.empty()) {
+                EXPECT_TRUE(fs::exists(save.path() / name));
+                incoming.insert(name);
+            }
+        }
+    }
+    EXPECT_EQ(incoming.size(), 4u);
+    std::vector<std::string> errors;
+    ASSERT_EQ(recover_pending_journal(save.path(), &errors), RecoveryOutcome::RolledBack)
+        << ::testing::PrintToString(errors);
+    const auto recovered = Tree(save.path());
+    EXPECT_TRUE(recovered == baseline || recovered == final_tree);
+    EXPECT_TRUE(UnregisteredStaging(save.path()).empty());
+    EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
+    EXPECT_TRUE(PublishRegionGroup(save.path(), 4));
 }
 
 TEST(SaveTransactionDeathTest, BatchedRegionsKillAtEveryDiskStepRecoversToBaselineOrFinal) {
