@@ -3074,6 +3074,7 @@ target_compile_definitions(render_measurement_test PRIVATE LUMINUMBRA_SOURCE_ROO
 luminumbra_configure_first_party_target(render_measurement_test)
 add_test(NAME RenderMeasurementStatistics COMMAND render_measurement_test statistics)
 add_test(NAME RenderTraversalDeterministic COMMAND render_measurement_test traversal)
+add_test(NAME RenderSoakTraversalFixtures COMMAND render_measurement_test soak)
 add_test(NAME RenderTraversalRefusal COMMAND render_measurement_test refusal)
 add_test(NAME RenderWorkloadDefinitions COMMAND render_measurement_test workloads)
 add_test(NAME RenderWorkloadDispatch COMMAND render_measurement_test dispatch)
