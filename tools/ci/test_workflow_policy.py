@@ -1294,6 +1294,42 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "preview-frame", "server-smoke-comparison", "qualification-capture",
         ])
 
+    def test_server_smoke_pull_requests_compare_against_the_merge_base(self):
+        job = jobs(self.workflows["performance.yml"])["server-smoke-comparison"]
+        by_name = {value(step, "- name", 6): step for step in steps(job)}
+        resolve = by_name["Resolve comparison base"]
+        self.assertEqual(value(resolve, "id", 8), "comparison-base")
+        self.assertEqual(value(resolve, "EVENT_NAME", 10), "${{ github.event_name }}")
+        self.assertEqual(value(resolve, "TIP_SHA", 10),
+                         "${{ github.event.pull_request.base.sha || github.event.before }}")
+        self.assertEqual(value(resolve, "HEAD_SHA", 10),
+                         "${{ github.event.pull_request.head.sha || github.sha }}")
+        script = value(resolve, "run", 8)
+        self.assertIn('if [ "$EVENT_NAME" = pull_request ]; then', script)
+        self.assertIn('sha=$(git -C head merge-base "$TIP_SHA" "$HEAD_SHA")', script)
+        self.assertIn('sha="$TIP_SHA"', script)
+        self.assertIn('echo "sha=$sha" >> "$GITHUB_OUTPUT"', script)
+        # The merge base needs the candidate's history, and it must be known
+        # before the base tree is checked out.
+        names = list(by_name)
+        self.assertLess(names.index("Check out candidate"), names.index("Resolve comparison base"))
+        self.assertLess(names.index("Resolve comparison base"), names.index("Check out base"))
+        self.assertEqual(value(by_name["Check out candidate"], "fetch-depth", 10), "0")
+        self.assertEqual(value(by_name["Check out candidate"], "ref", 10),
+                         "${{ github.event.pull_request.head.sha || github.sha }}")
+        base = "${{ steps.comparison-base.outputs.sha }}"
+        self.assertEqual(value(by_name["Check out base"], "ref", 10), base)
+        # Every consumer of the base identity uses the resolved value: the
+        # cache key and each base provenance argument. Only the resolver reads
+        # the target-branch tip.
+        self.assertEqual(job.count("github.event.pull_request.base.sha"), 1)
+        self.assertEqual(job.count("github.event.before"), 2)
+        self.assertEqual(job.count(f'--commit "{base}"'), 4)
+        self.assertEqual(job.count("--commit \"${{ github.event.pull_request.head.sha || github.sha }}\""), 4)
+        self.assertEqual(
+            job.count("key: perf-paired-linux-x64-gcc-" + base
+                      + "-${{ github.event.pull_request.head.sha || github.sha }}"), 2)
+
     def test_fast_lane_runs_drafts_on_a_standard_runner_with_its_own_bound(self):
         fast = jobs(self.workflows["ci.yml"])["fast-compile"]
         self.assertEqual(value(fast, "name", 4), "Fast compile / GCC + clang-tidy")
