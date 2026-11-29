@@ -302,6 +302,10 @@ std::string CanonicalAuthorityString_for_testing(const std::string& text);
 // Region content, terrain and water diagnostic values from the original JSON projection.
 std::array<std::uint64_t, 3> RegionContentValues_for_testing(const WorldStreamingState& state);
 std::vector<std::string> UnclassifiedChunkFields_for_testing(std::string_view additional_field);
+// The sorted serialized-field inventory the canonical authority writer iterates.
+std::vector<std::string> ChunkSerializedFieldInventory_for_testing();
+// Sorted keys the reference JSON serializer emits for one chunk, nested members as "parent.child".
+std::vector<std::string> ChunkEmittedKeys_for_testing(const Chunk& chunk, bool preserve_authority);
 
 // Append-only runtime hash order; shared with the production server runner.
 std::string ComposeWorldHash(const std::string& chunk_hash,

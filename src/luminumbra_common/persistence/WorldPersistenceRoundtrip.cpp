@@ -3561,6 +3561,28 @@ std::vector<std::string> UnclassifiedChunkFields_for_testing(std::string_view ad
     return result;
 }
 
+std::vector<std::string> ChunkSerializedFieldInventory_for_testing() {
+    return {kChunkSerializedFields.begin(), kChunkSerializedFields.end()};
+}
+
+std::vector<std::string> ChunkEmittedKeys_for_testing(const Chunk& chunk, bool preserve_authority) {
+    // Every key the reference serializer actually emits, with all optional sections requested.
+    // Object members are flattened as "parent.child"; arrays are leaves.
+    std::vector<std::string> keys;
+    const auto collect =
+        [&keys](const auto& self, const nlohmann::json& object, const std::string& prefix) -> void {
+        for (const auto& [name, value] : object.items()) {
+            keys.push_back(prefix + name);
+            if (value.is_object()) {
+                self(self, value, prefix + name + ".");
+            }
+        }
+    };
+    collect(collect, ChunkToJson(chunk, false, false, preserve_authority, false), std::string());
+    std::sort(keys.begin(), keys.end());
+    return keys;
+}
+
 std::string ComputeWorldStreamingStateHash_for_testing(const WorldStreamingState& state,
                                                        std::uint64_t water_sim_cursor,
                                                        AuthorityHashWork* work,
