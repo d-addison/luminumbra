@@ -277,4 +277,52 @@ TEST(RequestedSubHashes, InvalidMasksAndUnavailableInputsPublishNoCapture) {
         EXPECT_EQ(work.runtime_hashes, 0u);
     }
 }
+
+// Fractional, negative and sub-normal-scale floats exercise the shortest round-trip number
+// formatting that every chunk group feeds to the checksum.
+std::shared_ptr<Chunk> DenseChunk(const IVec3& coords) {
+    auto chunk = PopulatedChunk(coords);
+    chunk->sdf_data.clear();
+    chunk->heightmap_data.clear();
+    chunk->mesh_vertices.clear();
+    chunk->mesh_indices.clear();
+    for (int i = 0; i < 97; ++i) {
+        const float value = static_cast<float>(i - 48) * 0.1f + 1.0e-7f * static_cast<float>(i);
+        chunk->sdf_data.push_back(value);
+        chunk->heightmap_data.push_back(value * -3.0f);
+        chunk->mesh_vertices.push_back({Vec3(value, 1.0f / static_cast<float>(i + 1), -value),
+                                        Vec3(0.0f, 0.6f, 0.8f),
+                                        static_cast<std::uint32_t>(i)});
+        chunk->mesh_indices.push_back(static_cast<std::uint32_t>(i));
+    }
+    chunk->max_water_delta_last_tick = 0.3f;
+    return chunk;
+}
+
+// Pinned before the hash path stopped materializing canonical text: the streamed checksum
+// must keep every world hash and sub-hash byte-identical, and the mesh work counter unchanged.
+TEST(RequestedSubHashes, StreamedChecksumsKeepPinnedWorldAndSubHashes) {
+    WorldStreamingState state;
+    ASSERT_TRUE(state.insert_chunk(DenseChunk(IVec3(1, 0, -2))));
+    ASSERT_TRUE(state.insert_chunk(PopulatedChunk(IVec3(-2, 0, 3))));
+    auto empty_chunk = std::make_shared<Chunk>(IVec3(4, -1, 0));
+    empty_chunk->set_state(ChunkState::Ready);
+    ASSERT_TRUE(state.insert_chunk(empty_chunk));
+    for (const auto cursor : {std::uint64_t{0}, std::uint64_t{65}}) {
+        SCOPED_TRACE(cursor);
+        P::AuthorityHashWork work;
+        const auto world = P::ComputeWorldStreamingStateHash(state, cursor, &work);
+        const auto sub =
+            P::ComputeWorldStreamingStateSubHashes(state, "entities", cursor, Mask::All, &work);
+        const bool legacy = cursor == 0;
+        EXPECT_EQ(world, legacy ? "025549028ed40b1d" : "dea957f0e336f549");
+        EXPECT_EQ(sub.terrain, "9727a2693b66f6ea");
+        EXPECT_EQ(sub.mesh, "e39dba7a5c46b71c");
+        EXPECT_EQ(sub.water,
+                  legacy ? "cc82d12d090176e1"
+                         : "cc82d12d090176e1|waterSimCursor:v1:c26f1a5c7518d981");
+        EXPECT_EQ(sub.entities, P::StableChecksum("entities"));
+        EXPECT_EQ(work.serialized_mesh_elements, 222u);
+    }
+}
 } // namespace
