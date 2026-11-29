@@ -68,25 +68,33 @@ class Session:
             self.status = "MOCK — draft sidecar validated"
 
     def close(self):
-        if self.process.stdin:
-            self.process.stdin.close()
         try:
-            self.process.wait(timeout=0.3)
-        except subprocess.TimeoutExpired:
-            self.process.terminate()
+            if self.process.stdin:
+                try:
+                    self.process.stdin.close()
+                except (OSError, ValueError):
+                    pass
             try:
                 self.process.wait(timeout=0.3)
             except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=0.3)
-        self.log.close()
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=0.3)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=0.3)
+        finally:
+            self.log.close()
 
 
 def stop():
     global _session
     if _session:
-        _session.close()
-        _session = None
+        session = _session
+        try:
+            session.close()
+        finally:
+            _session = None
 
 
 @persistent
@@ -184,12 +192,14 @@ def register():
 
 
 def unregister():
-    stop()
-    if bpy.app.timers.is_registered(timer):
-        bpy.app.timers.unregister(timer)
-    if file_changed in bpy.app.handlers.load_pre:
-        bpy.app.handlers.load_pre.remove(file_changed)
-    for name in ("python", "project", "source", "revision"):
-        delattr(bpy.types.Scene, "lum_mock_" + name)
-    for cls in reversed(CLASSES):
-        bpy.utils.unregister_class(cls)
+    try:
+        stop()
+    finally:
+        if bpy.app.timers.is_registered(timer):
+            bpy.app.timers.unregister(timer)
+        if file_changed in bpy.app.handlers.load_pre:
+            bpy.app.handlers.load_pre.remove(file_changed)
+        for name in ("python", "project", "source", "revision"):
+            delattr(bpy.types.Scene, "lum_mock_" + name)
+        for cls in reversed(CLASSES):
+            bpy.utils.unregister_class(cls)
