@@ -279,11 +279,22 @@ class ReplaySourceContract(unittest.TestCase):
         self.assertIn("boot_ledger = m_activeRegionLedger;", observation)
         self.assertIn("boot_ledger.schedule(", observation)
         self.assertIn("WorldClock(m_worldClock.tick() + 1, m_worldClock.calendar())", observation)
-        self.assertIn("std::optional<std::span<const Vec3>>(settle_anchors)", observation)
+        self.assertIn("anchors.empty() && m_replicatedSimulationAnchors", observation)
+        self.assertIn("std::span<const Vec3>(*m_replicatedSimulationAnchors)", observation)
+        self.assertIn(": std::span<const Vec3>(settle_anchors)", observation)
+        self.assertIn("projected_anchors.size() > Systems::RegionalWater::kMaxSimulationAnchors",
+                      observation)
+        self.assertIn("std::optional<std::span<const Vec3>>(projected_anchors)", observation)
         self.assertNotIn("m_activeRegionLedger.schedule(", settle)
         self.assertIn(
-            "Systems::RegionalWater::SelectColumns(settle_anchors, {}, boot_ledger)",
+            "Systems::RegionalWater::SelectColumns(projected_anchors, {}, boot_ledger)",
             observation)
+        self.assertRegex(runner, r"if \(boot_anchors.empty\(\) && m_session->ActiveRegionsEnabled\(\)\) \{"
+                         r"[^}]*if \(!m_session->SimulationHostIntegrationEnabled\(\)\) \{\s*"
+                         r"m_session->SetReplicatedSimulationAnchors\(\{\}\);\s*"
+                         r"\} else if \(!m_config.simulation_smoke\) \{[^}]*"
+                         r"m_session->SetHostSimulationAnchors\(\{\}\);\s*\}\s*\}\s*"
+                         r"if \(!m_session->SettleInitialSimulation\(boot_anchors, settle_stats\)\)")
         heavy = read_source("src/luminumbra_server/modes/Heavy.cpp")
         self.assertEqual(heavy.count("Luminumbra::Server::HeavyBootSettleContract("), 2)
         self.assertRegex(heavy, r"orig_at_save\.active_regions &&\s*"

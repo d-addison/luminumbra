@@ -4687,7 +4687,7 @@ TEST_F(WorldOpenRefusal, LoadedRegionalBootCountsCanonicalWaterColumnsWithoutSet
                                      ReadServerWaterHashes(original));
 }
 
-TEST_F(WorldOpenRefusal, LoadedRegionalBootProjectsAnchorRingsFromEmptyLedger) {
+TEST_F(WorldOpenRefusal, LoadedRegionalBootObservesEmptyLiveAnchorsFromEmptyLedger) {
     auto config = SnapshotRunnerConfig(RootString(), true);
     Server::ServerWorldRunner original(config);
     ASSERT_TRUE(original.Boot()) << original.GetBootError();
@@ -4704,11 +4704,11 @@ TEST_F(WorldOpenRefusal, LoadedRegionalBootProjectsAnchorRingsFromEmptyLedger) {
     Server::ServerWorldRunner restored(config);
     ASSERT_TRUE(restored.Boot()) << restored.GetBootError();
     const auto& stats = restored.GetBootSettleStats();
-    EXPECT_EQ(stats.water_chunks, 9u);
+    EXPECT_EQ(stats.water_chunks, 0u);
     EXPECT_EQ(stats.uninited, 0u);
     EXPECT_EQ(stats.iterations, 0);
     EXPECT_TRUE(stats.water_settle_skipped);
-    EXPECT_TRUE(Server::HeavyBootSettleContract(
+    EXPECT_FALSE(Server::HeavyBootSettleContract(
         stats.water_chunks, stats.uninited, stats.water_settle_skipped, true));
     EXPECT_EQ(restored.Session()->GetActiveRegionLedger().canonical_bytes(), ledger);
     EXPECT_EQ(restored.Session()->GetWorldClock().canonical_bytes(), clock);
@@ -4719,6 +4719,77 @@ TEST_F(WorldOpenRefusal, LoadedRegionalBootProjectsAnchorRingsFromEmptyLedger) {
     EXPECT_EQ(actual.chunk, expected.chunk);
     EXPECT_EQ(actual.checkpoint, expected.checkpoint);
     EXPECT_EQ(DiskBytes(restored.Session()->GetWorldSaveDir()), saved_bytes);
+}
+
+TEST_F(WorldOpenRefusal, LoadedRegionalBootProjectsTheFirstLiveTickAnchorList) {
+    auto config = SnapshotRunnerConfig(RootString(), true);
+    Server::ServerWorldRunner original(config, {.owner_continuation = true});
+    ASSERT_TRUE(original.Boot()) << original.GetBootError();
+    ASSERT_EQ(original.RunFixedTicks(1).ticks_executed, 1u);
+    original.Session()->GetWorldSystem()->clear_world(original.Session()->GetPhysicsSystem());
+    ASSERT_TRUE(original.Session()->SaveWorldState());
+    config.world_id = original.Session()->GetMetadata().worldId;
+    Server::ServerWorldRunner restored(config, {.owner_continuation = true});
+    ASSERT_TRUE(restored.Boot()) << restored.GetBootError();
+    const auto& boot_stats = restored.GetBootSettleStats();
+    EXPECT_EQ(boot_stats.water_chunks, 0u);
+    EXPECT_EQ(boot_stats.uninited, 0u);
+    EXPECT_EQ(boot_stats.iterations, 0);
+    EXPECT_TRUE(boot_stats.water_settle_skipped);
+    EXPECT_FALSE(Server::HeavyBootSettleContract(
+        boot_stats.water_chunks, boot_stats.uninited, boot_stats.water_settle_skipped, true));
+
+    auto* session = restored.Session();
+    session->GetWorldSystem()->SetWaterBootPaused(true);
+    const auto spawn = session->GetMetadata().spawnPoint;
+    const auto ledger = session->GetActiveRegionLedger().canonical_bytes();
+    const auto clock = session->GetWorldClock().canonical_bytes();
+    const auto save_dir = session->GetWorldSaveDir();
+    const auto saved_bytes = DiskBytes(save_dir);
+    const auto expect_unchanged = [&] {
+        EXPECT_EQ(session->GetActiveRegionLedger().canonical_bytes(), ledger);
+        EXPECT_EQ(session->GetWorldClock().canonical_bytes(), clock);
+        EXPECT_EQ(DiskBytes(save_dir), saved_bytes);
+        EXPECT_TRUE(session->GetWorldSystem()->snapshot_streamed_chunks().empty());
+    };
+    const auto observe = [&](const std::vector<Vec3>& anchors, std::size_t expected_uninited) {
+        GameSession::BootSettleStats stats;
+        ASSERT_TRUE(session->SettleInitialSimulation(anchors, stats));
+        EXPECT_EQ(stats.water_chunks, 0u);
+        EXPECT_EQ(stats.uninited, expected_uninited);
+        EXPECT_EQ(stats.iterations, 0);
+        EXPECT_TRUE(stats.water_settle_skipped);
+        expect_unchanged();
+    };
+
+    session->SetReplicatedSimulationAnchors({});
+    observe({}, 0u);
+    session->SetReplicatedSimulationAnchors({spawn});
+    observe({}, 9u);
+    session->SetReplicatedSimulationAnchors(
+        std::vector<Vec3>(Systems::RegionalWater::kMaxSimulationAnchors, spawn));
+    observe({}, 9u);
+    session->SetReplicatedSimulationAnchors(
+        std::vector<Vec3>(Systems::RegionalWater::kMaxSimulationAnchors + 1, spawn));
+    GameSession::BootSettleStats refused;
+    EXPECT_THROW(session->SettleInitialSimulation({}, refused), std::invalid_argument);
+    expect_unchanged();
+    // The cap applies only to the selected list; explicit arguments take precedence.
+    observe({spawn}, 9u);
+    for (const bool valid : {true, false}) {
+        const Vec3 anchor = valid ? Vec3(1000000.0f, 0.0f, 1000000.0f)
+                                  : Vec3(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f);
+        session->SetReplicatedSimulationAnchors({anchor});
+        observe({}, valid ? 9u : 0u);
+        observe({spawn}, 9u);
+    }
+    session->SetReplicatedSimulationAnchors({});
+    observe({spawn}, 9u);
+    // Reload clears the publication, restoring the default spawn projection.
+    ASSERT_TRUE(session->LoadWorldStateFrom(save_dir)) << session->GetWorldOpenError();
+    session->GetWorldSystem()->SetWaterBootPaused(true);
+    observe({}, 9u);
+    session->GetWorldSystem()->SetWaterBootPaused(false);
 }
 
 TEST(HeavyBootSettleContract, LoadedRegionalObservationsMustBeNonempty) {
@@ -4744,12 +4815,13 @@ TEST_F(WorldOpenRefusal, LoadedRegionalBootObservesMissingAndEmptyColumnSelectio
     ASSERT_TRUE(original.Session()->SaveWorldState());
     config.world_id = original.Session()->GetMetadata().worldId;
     Server::ServerWorldRunner restored(config, {.owner_continuation = true});
-    // Missing canonical payloads remain a failed diagnostic, not a boot refusal.
+    // Zero avatars publish an empty live anchor list, so boot observes no columns and
+    // fails the loaded contract. Missing payloads under real anchors are observed below.
     ASSERT_TRUE(restored.Boot()) << restored.GetBootError();
     EXPECT_TRUE(restored.GetBootSettleStats().water_settle_skipped);
     EXPECT_EQ(restored.GetBootSettleStats().water_chunks, 0u);
-    EXPECT_EQ(restored.GetBootSettleStats().uninited, 9u);
-    EXPECT_FALSE(restored.GetBootSettleStats().contract_ok());
+    EXPECT_EQ(restored.GetBootSettleStats().uninited, 0u);
+    EXPECT_TRUE(restored.GetBootSettleStats().contract_ok());
     EXPECT_FALSE(Server::HeavyBootSettleContract(restored.GetBootSettleStats().water_chunks,
                                                  restored.GetBootSettleStats().uninited,
                                                  restored.GetBootSettleStats().water_settle_skipped,

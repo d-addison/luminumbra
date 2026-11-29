@@ -567,6 +567,17 @@ bool ServerWorldRunner::Boot() {
         const auto anchors = m_regionalWorkload->Anchors();
         boot_anchors.assign(anchors.begin(), anchors.end());
     }
+    if (boot_anchors.empty() && m_session->ActiveRegionsEnabled()) {
+        // Publish the explicit empty list that the first counted tick will use, so the
+        // loaded-boot projection observes the same participants. A smoke run replaces
+        // it with its default anchor after boot, so it keeps the spawn fallback.
+        if (!m_session->SimulationHostIntegrationEnabled()) {
+            m_session->SetReplicatedSimulationAnchors({});
+        } else if (!m_config.simulation_smoke) {
+            // An empty publication is always admitted.
+            m_session->SetHostSimulationAnchors({});
+        }
+    }
     if (!m_session->SettleInitialSimulation(boot_anchors, settle_stats)) {
         m_bootError = "Initial simulation preparation failed";
         m_session.reset();
