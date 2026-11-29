@@ -219,16 +219,22 @@ private:
     std::vector<ScheduledOwner> m_entries;
 };
 
-std::size_t CountMissingPages(const PageMap& pages, const PageMap& base, const CellList& cells) {
-    // An owner spans at most 3 x 3 pages, bounding this temporary set.
-    std::set<FieldPageKey> missing;
-    for (const auto& [cell_x, cell_z] : cells) {
-        const CellSlot slot = CellSlotOf(cell_x, cell_z);
-        if (!pages.contains(slot.key) && !base.contains(slot.key)) {
-            missing.insert(slot.key);
-        }
+// Seek lazily so an absent, unwritten page still does not throw. Each participating
+// page advances at most 16 nodes before a tree seek; sparse standalone calls must
+// not scan unrelated resident pages between participants.
+FieldPage& ScheduledPage(PageMap& pages, PageMap::iterator& cursor, FieldPageKey key) {
+    for (int skipped = 0;
+         cursor != pages.end() && cursor->first < key && skipped < FieldPageState::kPageCells;
+         ++skipped) {
+        ++cursor;
     }
-    return missing.size();
+    if (cursor != pages.end() && cursor->first < key) {
+        cursor = pages.lower_bound(key);
+    }
+    if (cursor == pages.end() || cursor->first != key) {
+        throw std::out_of_range("Scheduled field page missing");
+    }
+    return cursor->second;
 }
 
 std::uint64_t Fin(std::uint64_t value) {
@@ -238,16 +244,48 @@ std::uint64_t Fin(std::uint64_t value) {
     return z ^ (z >> 31);
 }
 
+// The first two seed stages depend only on the seed and channel. A column
+// retains the third stage too; the remaining two stages preserve the u16 cut.
+struct SeedColumn {
+    std::array<std::uint64_t, FieldPageState::kChannels> channels{};
+
+    std::uint16_t value(int channel, std::int32_t cell_z, std::uint64_t epoch) const {
+        const auto z_bits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(cell_z));
+        return static_cast<std::uint16_t>(
+            Fin(Fin(channels[static_cast<std::size_t>(channel)] ^ z_bits) ^ epoch) >> 48);
+    }
+};
+
+class SeedPrefixes {
+public:
+    explicit SeedPrefixes(std::uint64_t world_seed) {
+        const auto first = Fin(world_seed + FieldPageState::kSeedOffset);
+        for (std::size_t channel = 0; channel < m_channels.size(); ++channel) {
+            m_channels[channel] = Fin(first ^ channel);
+        }
+    }
+
+    SeedColumn column(std::int32_t cell_x) const {
+        const auto x_bits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(cell_x));
+        SeedColumn result;
+        for (std::size_t channel = 0; channel < m_channels.size(); ++channel) {
+            result.channels[channel] = Fin(m_channels[channel] ^ x_bits);
+        }
+        return result;
+    }
+
+private:
+    std::array<std::uint64_t, FieldPageState::kChannels> m_channels{};
+};
+
 void SeedCell(FieldPage& page,
               std::size_t index,
-              std::int32_t cell_x,
+              const SeedColumn& seeds,
               std::int32_t cell_z,
-              std::uint64_t world_seed,
               std::uint64_t epoch) {
     SetCellBit(page, index);
     for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
-        page.cells[static_cast<std::size_t>(channel)][index] =
-            FieldPageState::seed_value(world_seed, channel, cell_x, cell_z, epoch);
+        page.cells[static_cast<std::size_t>(channel)][index] = seeds.value(channel, cell_z, epoch);
     }
 }
 
@@ -263,14 +301,12 @@ std::uint16_t RelaxToward(int channel, std::uint16_t value, std::uint16_t target
 
 void StepCell(FieldPage& page,
               std::size_t index,
-              std::int32_t cell_x,
+              const SeedColumn& seeds,
               std::int32_t cell_z,
-              std::uint64_t world_seed,
               std::uint64_t epoch) {
     for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
         std::uint16_t& value = page.cells[static_cast<std::size_t>(channel)][index];
-        const std::uint16_t target =
-            FieldPageState::seed_value(world_seed, channel, cell_x, cell_z, epoch);
+        const std::uint16_t target = seeds.value(channel, cell_z, epoch);
         value = RelaxToward(channel, value, target);
     }
 }
@@ -634,35 +670,73 @@ std::size_t FieldPageState::owned_initialized_cells(RegionKey key) const {
 }
 
 bool FieldPageState::activate_region(RegionKey key, std::uint64_t world_seed, std::uint64_t tick) {
-    const CellList cells = cells_of_region(key);
+    const auto x = AxisCellRange(key.x), z = AxisCellRange(key.z);
     const auto& base = m_activationBase ? m_activationBase->m_pages : m_pages;
-    const std::size_t missing = CountMissingPages(m_pages, base, cells);
-    if (base.size() > kMaxPages || m_activationNewPages > kMaxPages - base.size() ||
-        missing > kMaxPages - base.size() - m_activationNewPages) {
+    // This is also the missing == 0 cap check, including for an empty region.
+    if (base.size() > kMaxPages || m_activationNewPages > kMaxPages - base.size()) {
+        return false;
+    }
+    if (x.lo > x.hi || z.lo > z.hi) {
+        return true;
+    }
+    // AxisCellRange bounds both factors by 22, so this product cannot overflow.
+    const auto cell_count = static_cast<std::size_t>((x.hi - x.lo + 1) * (z.hi - z.lo + 1));
+    if (owned_initialized_cells(key) == cell_count) {
+        return true;
+    }
+    const auto first_x = FloorDiv(x.lo, kPageSpan), last_x = FloorDiv(x.hi, kPageSpan);
+    const auto first_z = FloorDiv(z.lo, kPageSpan), last_z = FloorDiv(z.hi, kPageSpan);
+    std::size_t missing = 0;
+    // An owner intersects at most 3 x 3 page keys; no cell list or set is needed.
+    for (auto pz = first_z; pz <= last_z; ++pz) {
+        for (auto px = first_x; px <= last_x; ++px) {
+            const FieldPageKey page_key{static_cast<std::int32_t>(px),
+                                        static_cast<std::int32_t>(pz)};
+            missing +=
+                static_cast<std::size_t>(!m_pages.contains(page_key) && !base.contains(page_key));
+        }
+    }
+    if (missing > kMaxPages - base.size() - m_activationNewPages) {
         return false;
     }
     // Preallocate at most nine page nodes before changing the candidate. Copy shared source
     // pages so neither frozen masks nor initialized cells omitted by the snapshot are reseeded.
     PageMap admitted;
-    for (const auto& [cell_x, cell_z] : cells) {
-        const auto slot = CellSlotOf(cell_x, cell_z);
-        if (m_pages.contains(slot.key) || admitted.contains(slot.key)) {
-            continue;
+    for (auto pz = first_z; pz <= last_z; ++pz) {
+        for (auto px = first_x; px <= last_x; ++px) {
+            const FieldPageKey page_key{static_cast<std::int32_t>(px),
+                                        static_cast<std::int32_t>(pz)};
+            if (m_pages.contains(page_key)) {
+                continue;
+            }
+            const auto found = base.find(page_key);
+            admitted.emplace(page_key, found == base.end() ? FieldPage{} : found->second);
         }
-        const auto found = base.find(slot.key);
-        admitted.emplace(slot.key, found == base.end() ? FieldPage{} : found->second);
     }
     m_pages.merge(admitted);
     if (m_activationBase) {
         m_activationNewPages += missing;
     }
+    const SeedPrefixes seeds(world_seed);
     const std::uint64_t epoch = tick / kCadenceTicks;
-    for (const auto& [cell_x, cell_z] : cells) {
-        const CellSlot slot = CellSlotOf(cell_x, cell_z);
-        if (InitializedPage(m_pages, slot) != nullptr) {
-            continue;
+    for (auto pz = first_z; pz <= last_z; ++pz) {
+        for (auto px = first_x; px <= last_x; ++px) {
+            auto& page = m_pages.at({static_cast<std::int32_t>(px), static_cast<std::int32_t>(pz)});
+            for (auto cell_x = std::max(x.lo, px * kPageSpan);
+                 cell_x <= std::min(x.hi, (px + 1) * kPageSpan - 1);
+                 ++cell_x) {
+                const auto column = seeds.column(static_cast<std::int32_t>(cell_x));
+                for (auto cell_z = std::max(z.lo, pz * kPageSpan);
+                     cell_z <= std::min(z.hi, (pz + 1) * kPageSpan - 1);
+                     ++cell_z) {
+                    const auto index = static_cast<std::size_t>(
+                        (cell_z - pz * kPageSpan) * kPageSpan + cell_x - px * kPageSpan);
+                    if (!CellBit(page, index)) {
+                        SeedCell(page, index, column, static_cast<std::int32_t>(cell_z), epoch);
+                    }
+                }
+            }
         }
-        SeedCell(m_pages.find(slot.key)->second, slot.index, cell_x, cell_z, world_seed, epoch);
     }
     return true;
 }
@@ -671,13 +745,14 @@ std::uint64_t
 FieldPageState::step_region(RegionKey key, std::uint64_t world_seed, std::uint64_t tick) {
     const std::uint64_t epoch = tick / kCadenceTicks;
     std::uint64_t stepped = 0;
+    const SeedPrefixes seeds(world_seed);
     for (const auto& [cell_x, cell_z] : cells_of_region(key)) {
         const CellSlot slot = CellSlotOf(cell_x, cell_z);
         FieldPage* page = InitializedPage(m_pages, slot);
         if (page == nullptr) {
             continue;
         }
-        StepCell(*page, slot.index, cell_x, cell_z, world_seed, epoch);
+        StepCell(*page, slot.index, seeds.column(cell_x), cell_z, epoch);
         ++stepped;
     }
     return stepped;
@@ -698,11 +773,16 @@ FieldPageState::step_scheduled(const std::map<RegionKey, ActiveRegionRecord>& re
         !previous_tick || previous_tick == this ? sealed.m_pages : previous_tick->m_pages;
     ScheduledOwnerMemo owners(previous, records, due);
     const std::uint64_t epoch = tick / kCadenceTicks;
+    const SeedPrefixes seeds(world_seed);
+    auto cursor = m_pages.begin();
     // Seed relaxation uses only the sealed old values, even when an adjacent region's
     // interior phase differs. No consumer observes a partially updated neighbour.
     for (const auto& [page_key, old_page] : previous) {
         const auto page_owners = owners.page_owners(page_key);
         FieldPage* page = nullptr;
+        // At most 16 columns per participating page, computed only for due cells.
+        std::array<SeedColumn, kPageCells> columns{};
+        std::uint32_t seeded_columns = 0;
         for (std::size_t i = 0; i < FieldPage::kCells; ++i) {
             if (!CellBit(old_page, i))
                 continue;
@@ -713,18 +793,25 @@ FieldPageState::step_scheduled(const std::map<RegionKey, ActiveRegionRecord>& re
             if (!scheduled.eligible || !scheduled.due)
                 continue;
             if (!page) {
-                page = &m_pages.at(page_key);
+                page = &ScheduledPage(m_pages, cursor, page_key);
+            }
+            const auto column_index = i % kPageCells;
+            const auto column_bit = std::uint32_t{1} << column_index;
+            if ((seeded_columns & column_bit) == 0) {
+                columns[column_index] = seeds.column(x);
+                seeded_columns |= column_bit;
             }
             for (int channel = 0; channel < kChannels; ++channel)
                 page->cells[static_cast<std::size_t>(channel)][i] = static_cast<std::uint16_t>(
                     ChannelValue(channel, old_page.cells[static_cast<std::size_t>(channel)][i]) +
-                    ((ChannelValue(channel, seed_value(world_seed, channel, x, z, epoch)) -
+                    ((ChannelValue(channel, columns[column_index].value(channel, z, epoch)) -
                       ChannelValue(channel,
                                    old_page.cells[static_cast<std::size_t>(channel)][i])) >>
                      kRelaxShift));
             ++scheduled.work;
         }
     }
+    cursor = m_pages.begin();
     // Visit every undirected edge once, in page/cell order, and transfer equal/opposite
     // integer fluxes. The 1/32 edge coefficient plus 1/16 relaxation is a bounded convex
     // update, so all intermediate and final concentrations remain representable as u16.
@@ -774,7 +861,7 @@ FieldPageState::step_scheduled(const std::map<RegionKey, ActiveRegionRecord>& re
                         continue;
                 }
                 if (!page) {
-                    page = &m_pages.at(page_key);
+                    page = &ScheduledPage(m_pages, cursor, page_key);
                 }
                 if (crosses && !borders[edge]) {
                     borders[edge] = &m_pages.at(border_keys[edge]);
@@ -1080,15 +1167,22 @@ FieldPageState::scheduled_snapshot(const std::map<RegionKey, ActiveRegionRecord>
 }
 
 FieldPageState FieldPageState::scheduled_snapshot(std::span<const RegionKey> participants) const {
-    std::set<FieldPageKey> keys;
+    std::vector<FieldPageKey> keys;
+    // Each participating owner contributes at most nine keys, including duplicates.
+    if (participants.size() > keys.max_size() / 9) {
+        throw std::length_error("Scheduled field page capacity exceeded");
+    }
+    keys.reserve(participants.size() * 9);
     for (const auto owner : participants) {
         const auto x = AxisCellRange(owner.x), z = AxisCellRange(owner.z);
         if (x.lo > x.hi || z.lo > z.hi)
             continue;
         for (auto pz = FloorDiv(z.lo, kPageSpan); pz <= FloorDiv(z.hi, kPageSpan); ++pz)
             for (auto px = FloorDiv(x.lo, kPageSpan); px <= FloorDiv(x.hi, kPageSpan); ++px)
-                keys.insert({static_cast<std::int32_t>(px), static_cast<std::int32_t>(pz)});
+                keys.push_back({static_cast<std::int32_t>(px), static_cast<std::int32_t>(pz)});
     }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
     FieldPageState snapshot;
     snapshot.m_activationBase = this;
     for (const auto key : keys) {

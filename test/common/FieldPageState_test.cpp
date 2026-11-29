@@ -11,6 +11,7 @@
 #include <map>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -95,6 +96,67 @@ const FieldPage* ReferenceInitializedPage(const std::map<FieldPageKey, FieldPage
     }
     return &found->second;
 }
+
+// The original activation algorithm, with pages copied from public accessors.
+// Keeping its per-cell set/map operations makes this independent of page traversal.
+struct ReferenceActivation {
+    std::map<FieldPageKey, FieldPage> pages;
+    const std::map<FieldPageKey, FieldPage>* base = nullptr;
+    std::size_t new_pages = 0;
+
+    bool activate(RegionKey key, std::uint64_t world_seed, std::uint64_t tick) {
+        const auto cells = FieldPageState::cells_of_region(key);
+        const auto& source = base ? *base : pages;
+        std::set<FieldPageKey> missing;
+        for (const auto& [x, z] : cells) {
+            const auto slot = ReferenceSlotOf(x, z);
+            if (!pages.contains(slot.key) && !source.contains(slot.key)) {
+                missing.insert(slot.key);
+            }
+        }
+        constexpr auto cap = FieldPageState::kMaxPages;
+        if (source.size() > cap || new_pages > cap - source.size() ||
+            missing.size() > cap - source.size() - new_pages) {
+            return false;
+        }
+        std::map<FieldPageKey, FieldPage> admitted;
+        for (const auto& [x, z] : cells) {
+            const auto slot = ReferenceSlotOf(x, z);
+            if (pages.contains(slot.key) || admitted.contains(slot.key)) {
+                continue;
+            }
+            const auto found = source.find(slot.key);
+            admitted.emplace(slot.key, found == source.end() ? FieldPage{} : found->second);
+        }
+        pages.merge(admitted);
+        if (base) {
+            new_pages += missing.size();
+        }
+        for (const auto& [x, z] : cells) {
+            const auto slot = ReferenceSlotOf(x, z);
+            if (ReferenceInitializedPage(pages, slot)) {
+                continue;
+            }
+            auto& page = pages.at(slot.key);
+            page.mask[slot.index / 64] |= std::uint64_t{1} << (slot.index % 64);
+            for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
+                page.cells[static_cast<std::size_t>(channel)][slot.index] =
+                    FieldPageState::seed_value(
+                        world_seed, channel, x, z, tick / FieldPageState::kCadenceTicks);
+            }
+        }
+        return true;
+    }
+
+    std::size_t initialized_count(RegionKey owner) const {
+        std::size_t count = 0;
+        for (const auto& [x, z] : FieldPageState::cells_of_region(owner)) {
+            count += static_cast<std::size_t>(
+                ReferenceInitializedPage(pages, ReferenceSlotOf(x, z)) != nullptr);
+        }
+        return count;
+    }
+};
 
 std::int32_t ReferenceChannelValue(int channel, std::uint16_t word) {
     return channel < 2 ? static_cast<std::int32_t>(std::bit_cast<std::int16_t>(word))
@@ -668,6 +730,199 @@ TEST(FieldPageStateTest, ActivationPreservesSharedFrozenMasks) {
         EXPECT_EQ(live.region_bytes(frozen), frozen_bytes);
         EXPECT_EQ(live.region_bytes(entering), replacement);
     }
+}
+
+TEST(FieldPageStateTest, SeedPrefixesMatchPublicSeedAcrossCoordinatesAndEpochs) {
+    constexpr std::array<std::uint64_t, 5> seeds{0, 1, 1337, 424242, 0xFFFFFFFFFFFFFFFFULL};
+    constexpr std::array<std::int32_t, 8> coordinates{-70000, -1, 0, 1, 15, 16, 31, 70000};
+    constexpr std::array<std::uint64_t, 4> epochs{0, 1, 19, 123456789};
+    std::set<RegionKey> owners;
+    for (const auto x : coordinates) {
+        for (const auto z : coordinates) {
+            owners.insert(FieldPageState::region_of_cell(x, z));
+        }
+    }
+    for (const auto seed : seeds) {
+        for (const auto epoch : epochs) {
+            SCOPED_TRACE(::testing::Message() << seed << ':' << epoch);
+            FieldPageState state;
+            for (const auto owner : owners) {
+                ASSERT_TRUE(
+                    state.activate_region(owner, seed, epoch * FieldPageState::kCadenceTicks));
+            }
+            for (const auto x : coordinates) {
+                for (const auto z : coordinates) {
+                    for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
+                        std::uint16_t actual = 0;
+                        ASSERT_TRUE(state.sample(channel, x, z, actual));
+                        // Activation exercises the internal prefix/column helper directly
+                        // through stored u16 values, without a production test seam.
+                        EXPECT_EQ(actual, FieldPageState::seed_value(seed, channel, x, z, epoch));
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(FieldPageStateTest, ActivationMatchesCellReferenceForPlainAndSnapshotCandidates) {
+    std::vector<RegionKey> owners;
+    for (int z = -2; z < 2; ++z) {
+        for (int x = -3; x < 3; ++x) {
+            owners.push_back({x, z});
+        }
+    }
+    owners.insert(owners.end(),
+                  {{-100, 70},
+                   {90, -80},
+                   {-32768, 32767},
+                   {32767, -32768},
+                   {std::numeric_limits<std::int32_t>::min(), 0},
+                   {0, std::numeric_limits<std::int32_t>::max()}});
+    for (const bool snapshot : {false, true}) {
+        FieldPageState live;
+        // Adjacent initialized cells must be preserved when missing snapshot pages
+        // are copied back from the live base during activation.
+        ASSERT_TRUE(live.activate_region({-4, -2}, kSeed, 0));
+        ASSERT_TRUE(live.activate_region(owners.front(), kSeed, 0));
+        for (std::uint64_t tick = 1; tick <= 64; ++tick) {
+            SCOPED_TRACE(::testing::Message() << snapshot << ':' << tick);
+            // Intentionally omit other participants: their live pages are restored
+            // by the slow path, then every repeat activation exercises the fast path.
+            const std::array participants{owners.front()};
+            auto candidate = snapshot ? live.scheduled_snapshot(participants) : live;
+            ReferenceActivation reference{.pages = candidate.pages(),
+                                          .base = snapshot ? &live.pages() : nullptr,
+                                          .new_pages = 0};
+            for (const auto owner : owners) {
+                SCOPED_TRACE(::testing::Message() << owner.x << ',' << owner.z);
+                for (int repeat = 0; repeat < 2; ++repeat) {
+                    EXPECT_EQ(candidate.activate_region(owner, kSeed + tick, tick),
+                              reference.activate(owner, kSeed + tick, tick));
+                    EXPECT_EQ(candidate.owned_initialized_cells(owner),
+                              reference.initialized_count(owner));
+                    ASSERT_TRUE(candidate.pages() == reference.pages);
+                }
+            }
+            if (snapshot) {
+                live.adopt_scheduled_pages(std::move(candidate));
+            } else {
+                live = std::move(candidate);
+            }
+        }
+    }
+}
+
+TEST(FieldPageStateTest, FullyInitializedAndEmptyActivationStillRefuseOverbookedBase) {
+    FieldPageState live;
+    {
+        // Bounded by kMaxPages; one initialized zero cell per page avoids seed work.
+        constexpr auto count = FieldPageState::kMaxPages - 10;
+        std::string bytes(kPage0 + count * kPageBytes + 8, '\0');
+        bytes.replace(0, kPage0, FourPageFile(), 0, kPage0);
+        WriteU(bytes, 14, 4 + count * kPageBytes, 4);
+        WriteU(bytes, 18, count, 4);
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto offset = kPage0 + index * kPageBytes;
+            WriteU(bytes, offset, 100 + index, 4);
+            WriteU(bytes, offset + 4, 100, 4);
+            WriteU(bytes, offset + kMaskOffset, 1, 8);
+        }
+        Reseal(bytes);
+        std::string error;
+        ASSERT_TRUE(FieldPageState::parse(bytes, live, error)) << error;
+    }
+    const RegionKey retained{30, 30}, first{0, 0}, second{1, 0};
+    ASSERT_TRUE(live.activate_region(retained, kSeed, 0));
+    const std::array participants{retained};
+    auto candidate = live.scheduled_snapshot(participants);
+    ReferenceActivation reference{
+        .pages = candidate.pages(), .base = &live.pages(), .new_pages = 0};
+    for (const auto owner : {first, second}) {
+        ASSERT_EQ(candidate.activate_region(owner, kSeed, 24),
+                  reference.activate(owner, kSeed, 24));
+    }
+    ASSERT_EQ(reference.new_pages, 6u);
+    // At the combined cap, both zero-missing cases still succeed.
+    const RegionKey empty{std::numeric_limits<std::int32_t>::max(), 0};
+    for (const auto owner : {retained, first, empty}) {
+        EXPECT_EQ(candidate.activate_region(owner, kSeed, 32),
+                  reference.activate(owner, kSeed, 32));
+        ASSERT_TRUE(candidate.pages() == reference.pages);
+    }
+    // Public APIs can grow the borrowed base after staging: zero missing must
+    // still refuse when base.size() + staged-new exceeds the cap.
+    ASSERT_TRUE(live.activate_region(first, kSeed, 24));
+    const auto before = candidate.pages();
+    for (const auto owner : {retained, first, empty}) {
+        EXPECT_FALSE(reference.activate(owner, kSeed, 40));
+        EXPECT_FALSE(candidate.activate_region(owner, kSeed, 40));
+        EXPECT_TRUE(candidate.pages() == before);
+    }
+}
+
+TEST(FieldPageStateTest, ScheduledIterationPreservesLazyMissingPageException) {
+    FieldPageState previous;
+    ASSERT_TRUE(previous.activate_region({0, 0}, kSeed, 0));
+    FieldPageState candidate;
+    std::map<RegionKey, ActiveRegionRecord> records;
+    const std::array<RegionKey, 1> due{RegionKey{0, 0}};
+    EXPECT_TRUE(candidate.step_scheduled(records, due, kSeed, 1, &previous).empty());
+    records[{0, 0}].state = RegionState::Active;
+    EXPECT_THROW((void)candidate.step_scheduled(records, due, kSeed, 1, &previous),
+                 std::out_of_range);
+    EXPECT_TRUE(candidate.pages().empty());
+    // A greater current key is a missing page too, rather than cursor exhaustion.
+    ASSERT_TRUE(candidate.activate_region({90, 90}, kSeed, 0));
+    const auto before = candidate.pages();
+    EXPECT_THROW((void)candidate.step_scheduled(records, due, kSeed, 1, &previous),
+                 std::out_of_range);
+    EXPECT_TRUE(candidate.pages() == before);
+}
+
+TEST(FieldPageStateTest, ScheduledIterationMatchesReferenceAcrossUnrelatedPages) {
+    FieldPageState live;
+    const std::array<RegionKey, 2> due{RegionKey{-30, -30}, RegionKey{30, 30}};
+    std::map<RegionKey, ActiveRegionRecord> records;
+    for (const auto owner : due) {
+        ASSERT_TRUE(live.activate_region(owner, kSeed, 0));
+        records[owner].state = RegionState::Active;
+    }
+    // These keys lie between the participants in map order and exceed the
+    // cursor's bounded walk, exercising its tree-seek fallback in both passes.
+    for (int x = -20; x < 20; ++x) {
+        ASSERT_TRUE(live.activate_region({x, 10}, kSeed, 0));
+    }
+    const auto previous = live.scheduled_snapshot(due);
+    ASSERT_GT(live.page_count(), previous.page_count() + FieldPageState::kPageCells);
+    const auto expected = ReferenceScheduledStep(live, records, due, kSeed, 8, previous);
+    EXPECT_EQ(live.step_scheduled(records, due, kSeed, 8, &previous), expected.work);
+    EXPECT_TRUE(live.pages() == expected.pages);
+}
+
+TEST(FieldPageStateTest, SnapshotVectorKeepsSortedUniqueKeysForRepeatedAndEmptyOwners) {
+    FieldPageState live;
+    const std::array<RegionKey, 6> participants{RegionKey{1, 0},
+                                                {-2, -1},
+                                                {1, 0},
+                                                {std::numeric_limits<std::int32_t>::max(), 0},
+                                                {-2, -1},
+                                                {0, 0}};
+    std::set<FieldPageKey> keys;
+    for (const auto owner : participants) {
+        ASSERT_TRUE(live.activate_region(owner, kSeed, 0));
+        for (const auto& [x, z] : FieldPageState::cells_of_region(owner)) {
+            keys.insert(ReferenceSlotOf(x, z).key);
+        }
+    }
+    ASSERT_TRUE(live.activate_region({90, 90}, kSeed, 0));
+    std::map<FieldPageKey, FieldPage> expected;
+    for (const auto key : keys) {
+        expected.emplace(key, live.pages().at(key));
+    }
+    const auto snapshot = live.scheduled_snapshot(participants);
+    EXPECT_TRUE(snapshot.pages() == expected);
+    EXPECT_TRUE(live.scheduled_snapshot(std::span<const RegionKey>{}).pages().empty());
 }
 
 TEST(FieldPageStateTest, ActivationCapacityCountsLiveAndStagedPages) {
