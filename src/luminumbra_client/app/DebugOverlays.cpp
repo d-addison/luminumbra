@@ -24,11 +24,14 @@
 #include "rendering/Shader.h"
 #include "ui/Rml_UIManager.h"
 
+#include <charconv>
 #include <cmath>
+#include <concepts>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -43,6 +46,35 @@ namespace Luminumbra::Client::App {
 using namespace Luminumbra::Client::ScenarioHarness;
 
 namespace {
+
+// Compare inputs against the existing signature without constructing an owning key.
+// Integer formatting needs at most digits10 + one digit + a sign (and one spare).
+bool ConsumeHudSignature(std::string_view& signature, std::string_view part) {
+    if (!signature.starts_with(part)) {
+        return false;
+    }
+    signature.remove_prefix(part.size());
+    return true;
+}
+
+template<std::integral T>
+bool ConsumeHudSignature(std::string_view& signature, T value) {
+    char digits[std::numeric_limits<T>::digits10 + 3];
+    const auto result = std::to_chars(std::begin(digits), std::end(digits), value);
+    return result.ec == std::errc{} &&
+           ConsumeHudSignature(
+               signature, std::string_view(digits, static_cast<std::size_t>(result.ptr - digits)));
+}
+
+template<typename... Parts>
+bool ConsumeHudSignatureParts(std::string_view& signature, const Parts&... parts) {
+    return (ConsumeHudSignature(signature, parts) && ...);
+}
+
+template<typename... Parts>
+bool HudSignatureMatches(std::string_view signature, const Parts&... parts) {
+    return ConsumeHudSignatureParts(signature, parts...) && signature.empty();
+}
 
 //  map the sun's elevation (radians, >0 above horizon) to a photographic
 // scene luminance [0,1] for photo scoring. Night (sun below horizon) is dark (~0.06);
@@ -166,10 +198,10 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
             const luminumbra::game::CodexView cv =
                 luminumbra::game::BuildCodexView(app.hud.creatureSpecies, app.hud.photoCodex);
             const int pct = static_cast<int>(cv.completeness * 100.0f + 0.5f);
-            std::string sig = std::to_string(cv.discovered_count) + "/" +
-                              std::to_string(cv.total_species) + "|" + std::to_string(pct);
-            if (sig != app.hud.codexSig) {
-                app.hud.codexSig = sig;
+            if (!HudSignatureMatches(
+                    app.hud.codexSig, cv.discovered_count, "/", cv.total_species, "|", pct)) {
+                app.hud.codexSig = std::to_string(cv.discovered_count) + "/" +
+                                   std::to_string(cv.total_species) + "|" + std::to_string(pct);
                 if (auto* h = doc->GetElementById("codex_completion")) {
                     h->SetInnerRML(std::to_string(cv.discovered_count) + " / " +
                                    std::to_string(cv.total_species) + " discovered \xC2\xB7 " +
@@ -221,7 +253,7 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
                 audioManager->PlayOneShot2D("objective_complete",
                                             Luminumbra::Client::BusId::Events);
             s_objDoneLast = done;
-            std::string title = "All goals complete";
+            std::string_view title = "All goals complete";
             float progress = 1.0f;
             if (cur) {
                 title = cur->title;
@@ -230,13 +262,22 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
             const int pct = static_cast<int>(progress * 100.0f + 0.5f);
             // Onboarding hint shows until the first capture lands a species.
             const bool show_tutorial = app.hud.photoCodex.species_count() == 0;
-            std::string sig = std::to_string(done) + "/" +
-                              std::to_string(app.hud.objectives.size()) + "|" + title + "|" +
-                              std::to_string(pct) + "|" + (show_tutorial ? "t1" : "t0");
-            if (sig != app.hud.objHudSig) {
-                app.hud.objHudSig = sig;
+            if (!HudSignatureMatches(app.hud.objHudSig,
+                                     done,
+                                     "/",
+                                     app.hud.objectives.size(),
+                                     "|",
+                                     title,
+                                     "|",
+                                     pct,
+                                     "|",
+                                     show_tutorial ? "t1" : "t0")) {
+                app.hud.objHudSig = std::to_string(done) + "/" +
+                                    std::to_string(app.hud.objectives.size()) + "|" +
+                                    std::string(title) + "|" + std::to_string(pct) + "|" +
+                                    (show_tutorial ? "t1" : "t0");
                 if (auto* e = hud->GetElementById("obj_title"))
-                    e->SetInnerRML(title);
+                    e->SetInnerRML(std::string(title));
                 if (auto* e = hud->GetElementById("obj_progress"))
                     e->SetInnerRML(std::to_string(pct) + "%");
                 if (auto* e = hud->GetElementById("obj_count"))
@@ -268,41 +309,66 @@ void UpdateCodexObjectivesFarmHud(ClientAppContext& app,
             // it's discoverable).
             const bool farmed = app.hud.farming.seeds != 5 || app.hud.farming.harvests > 0;
             const bool show = (crop != entt::null) || farmed || app.hud.farmSelectedSpecies != 0;
-            std::string cropText = "no crop in reach";
-            if (crop != entt::null && freg.all_of<FC::PlantGrowthComponent>(crop)) {
+            static constexpr const char* kStage[] = {
+                "seed", "sprout", "juvenile", "mature", "flowering", "fruiting"};
+            const bool has_crop = crop != entt::null && freg.all_of<FC::PlantGrowthComponent>(crop);
+            std::string_view crop_species = "crop";
+            int crop_stage = 0;
+            int crop_quality = 0;
+            bool crop_ready = false;
+            if (has_crop) {
                 const auto& g = freg.get<FC::PlantGrowthComponent>(crop);
-                static const char* kStage[] = {
-                    "seed", "sprout", "juvenile", "mature", "flowering", "fruiting"};
-                const int s = g.stage < 6 ? static_cast<int>(g.stage) : 5;
-                // Optional species name (reverse-map the stable id; default
-                // "crop").
-                std::string sname = "crop";
+                crop_stage = g.stage < 6 ? static_cast<int>(g.stage) : 5;
+                crop_quality = static_cast<int>(g.quality);
+                crop_ready = g.stage >= static_cast<std::uint8_t>(FC::PlantStage::Mature);
                 if (app.hud.farmSpecies.loaded()) {
-                    for (const auto& t : app.hud.farmSpecies.all())
+                    for (const auto& t : app.hud.farmSpecies.all()) {
                         if (luminumbra::foliage::SpeciesId16(t.id) == g.species_id) {
-                            sname = t.id;
+                            crop_species = t.id;
                             break;
                         }
+                    }
                 }
-                cropText = sname + " - " + kStage[s] + " - quality " +
-                           std::to_string(static_cast<int>(g.quality));
-                if (g.stage >= static_cast<std::uint8_t>(FC::PlantStage::Mature))
-                    cropText += " - ready (J)";
             }
             // Selected planting species (V cycles it) shown so the player knows
-            // what F plants.
-            std::string selName = "wheat";
+            // what F plants. Species storage remains stable throughout this update.
+            std::string_view selName = "wheat";
             if (app.hud.farmSpecies.loaded() && !app.hud.farmSpecies.all().empty())
                 selName = app.hud.farmSpecies
                               .all()[static_cast<std::size_t>(app.hud.farmSelectedSpecies) %
                                      app.hud.farmSpecies.all().size()]
                               .id;
-            const std::string inv = selName + " - " + std::to_string(app.hud.farming.seeds) +
-                                    " seeds - " + std::to_string(app.hud.farming.harvests) +
-                                    " harvested";
-            const std::string sig = (show ? "1" : "0") + inv + "|" + cropText;
-            if (sig != app.hud.farmHudSig) {
-                app.hud.farmHudSig = sig;
+            std::string_view crop_signature = app.hud.farmHudSig;
+            const bool inventory_matches = ConsumeHudSignatureParts(crop_signature,
+                                                                    show ? "1" : "0",
+                                                                    selName,
+                                                                    " - ",
+                                                                    app.hud.farming.seeds,
+                                                                    " seeds - ",
+                                                                    app.hud.farming.harvests,
+                                                                    " harvested|");
+            const bool crop_matches = has_crop
+                                          ? HudSignatureMatches(crop_signature,
+                                                                crop_species,
+                                                                " - ",
+                                                                kStage[crop_stage],
+                                                                " - quality ",
+                                                                crop_quality,
+                                                                crop_ready ? " - ready (J)" : "")
+                                          : HudSignatureMatches(crop_signature, "no crop in reach");
+            if (!inventory_matches || !crop_matches) {
+                const std::string inv = std::string(selName) + " - " +
+                                        std::to_string(app.hud.farming.seeds) + " seeds - " +
+                                        std::to_string(app.hud.farming.harvests) + " harvested";
+                std::string cropText = "no crop in reach";
+                if (has_crop) {
+                    cropText = std::string(crop_species) + " - " + kStage[crop_stage] +
+                               " - quality " + std::to_string(crop_quality);
+                    if (crop_ready) {
+                        cropText += " - ready (J)";
+                    }
+                }
+                app.hud.farmHudSig = (show ? "1" : "0") + inv + "|" + cropText;
                 if (auto* e = hud->GetElementById("farming_panel"))
                     e->SetClass("hidden", !show);
                 if (auto* e = hud->GetElementById("farm_inv"))

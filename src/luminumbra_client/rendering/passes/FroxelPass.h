@@ -3,6 +3,7 @@
 #include "../AttributedGl.h"
 #include "../RenderContext.h"
 
+#include <array>
 #include <filesystem>
 
 namespace Luminumbra::Rendering {
@@ -37,6 +38,25 @@ private:
         Ready,
         Failed
     };
+    struct InjectUniforms {
+        void Cache(u32 program) noexcept;
+        int shadow_cascades = -1;
+        int shadow_tint_cascades = -1;
+        int shadow_tint_enabled = -1;
+        int cascade_splits = -1;
+        int inverse_view = -1;
+        int camera_pos = -1;
+        int tan_half_fov_y = -1;
+        int aspect = -1;
+        int sun_direction = -1;
+        int sun_color = -1;
+        int ambient_color = -1;
+        int base_density = -1;
+        int base_height = -1;
+        int density_falloff = -1;
+        // The injection shader accepts exactly four cascades.
+        std::array<int, 4> light_space_matrices{-1, -1, -1, -1};
+    } m_inject_uniforms;
     InitializationState m_initialization_state = InitializationState::Uninitialized;
     AttributedGl::Program m_inject_program{};
     AttributedGl::Program m_integrate_program{};

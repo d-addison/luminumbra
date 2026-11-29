@@ -1,14 +1,6 @@
 {
   "entries": [
     {
-      "construct": "glGetUniformLocation ( m_inject_program , \"u_densityFalloff\" )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/FroxelPass.cpp",
-      "key": "00d8a8405803953791f20b6671fb2b23eab4d2e9b7ac62aab2622cf15deeeb98",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::FroxelPass::execute_inject( const RenderContext & ctx , const std :: filesystem :: path & root_path )"
-    },
-    {
       "construct": "glGetIntegerv ( GL_STENCIL_FAIL , & glstate_backup . stencil_front . fail )",
       "count": 1,
       "file": "src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp",
@@ -57,14 +49,6 @@
       "symbol": "Luminumbra::Rendering::RenderPipeline::collect_gpu_pass_timers( )"
     },
     {
-      "construct": "glGetUniformLocation ( m_inject_program , \"u_cascadeSplits\" )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/FroxelPass.cpp",
-      "key": "09bdba3162224987bf92074214be61fe16bc92e5d735305e23ee694537fe5be5",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::FroxelPass::execute_inject( const RenderContext & ctx , const std :: filesystem :: path & root_path )"
-    },
-    {
       "construct": "glGetIntegerv ( GL_STENCIL_BACK_FUNC , & glstate_backup . stencil_back . func )",
       "count": 1,
       "file": "src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp",
@@ -79,14 +63,6 @@
       "key": "183decf970c199f62ccf2c93bc6edee696dba4b8331890335be2ed3fbf4f7ea4",
       "rule": "hot-gl-query",
       "symbol": "Luminumbra::Rendering::WaterfallPass::execute( const RenderContext & ctx )"
-    },
-    {
-      "construct": "glGetUniformLocation ( m_inject_program , \"u_shadowCascades\" )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/FroxelPass.cpp",
-      "key": "1a7015c3a3538d94cf2f4ad18995f844905939fae87b192e87fe2ef7530605c8",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::FroxelPass::execute_inject( const RenderContext & ctx , const std :: filesystem :: path & root_path )"
     },
     {
       "construct": "glGetIntegerv ( GL_STENCIL_BACK_REF , & glstate_backup . stencil_back . ref )",
@@ -119,14 +95,6 @@
       "key": "1f684fe15d42e8a2bbf420d94254e4688b17d8af281175507d702cb0606134d3",
       "rule": "hot-gl-query",
       "symbol": "RenderInterface_GL3::BeginFrame( )"
-    },
-    {
-      "construct": "glGetUniformLocation ( m_inject_program , \"u_baseDensity\" )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/FroxelPass.cpp",
-      "key": "1fb2058fcc1fc018ea9ac12b675f7159481021bf58a242665a2fbb96cd60bd89",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::FroxelPass::execute_inject( const RenderContext & ctx , const std :: filesystem :: path & root_path )"
     },
     {
       "construct": "RunWorkerBoundary ( m_job_system , \"committed-chunk-read\" , [ & ] { chunk = m_durable_chunk_loader ( coords ) ; if ( ! chunk || chunk -> get_id ( ) != Chunk :: calculate_id ( coords ) || chunk -> get_coords ( ) != coords || ( chunk -> sdf_data . empty ( ) && chunk -> heightmap_data . empty ( ) && ! ( coords . y == 0 && chunk -> has_water_authority ( ) && Persistence :: HasValidWaterColumnState ( * chunk ) ) ) ) throw std :: runtime_error ( \"expected durable chunk is missing, empty or has wrong identity\" ) ; if ( prepare_water ) { chunk -> stage_water_seed_inputs ( { } ) ; const auto scope = acquire_worldgen_sample_scope ( ) ; if ( const auto inputs = request_water_seed_inputs ( * chunk ) ) { ComputeHighWaterSeedInputs ( * inputs , coords , * this ) ; } } } )",
@@ -201,14 +169,6 @@
       "symbol": "Luminumbra::Rendering::ParticlePass::execute( const RenderContext & ctx , const Camera & camera , const CallerState & caller )"
     },
     {
-      "construct": "glGetUniformLocation ( m_inject_program , \"u_baseHeight\" )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/FroxelPass.cpp",
-      "key": "4c86b4e59256a6d59e8814ef69cb80ac87100ce2142c9c7c8a99006e41f52bc7",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::FroxelPass::execute_inject( const RenderContext & ctx , const std :: filesystem :: path & root_path )"
-    },
-    {
       "construct": "glGetBooleanv ( GL_COLOR_WRITEMASK , glstate_backup . color_writemask )",
       "count": 1,
       "file": "src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp",
@@ -281,14 +241,6 @@
       "symbol": "Luminumbra::Rendering::PlantProcgenPass::execute( const RenderContext & ctx , const Camera & camera )"
     },
     {
-      "construct": "glGetUniformLocation ( m_inject_program , \"u_cameraPos\" )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/FroxelPass.cpp",
-      "key": "6c440a64ad33a2389034938d8b9f226526e92cf7b471e59cd699aff5a63fef80",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::FroxelPass::execute_inject( const RenderContext & ctx , const std :: filesystem :: path & root_path )"
-    },
-    {
       "construct": "glGetIntegerv ( GL_STENCIL_VALUE_MASK , & glstate_backup . stencil_front . value_mask )",
       "count": 1,
       "file": "src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp",
@@ -305,28 +257,12 @@
       "symbol": "RenderInterface_GL3::BeginFrame( )"
     },
     {
-      "construct": "glGetUniformLocation ( m_inject_program , name . c_str ( ) )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/FroxelPass.cpp",
-      "key": "725fdc6bf3a9590f2034bcb86e97ff2d49b5f5a3607c34fcf14686f229ed5ae8",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::FroxelPass::execute_inject( const RenderContext & ctx , const std :: filesystem :: path & root_path )"
-    },
-    {
       "construct": "glIsEnabled ( GL_BLEND )",
       "count": 1,
       "file": "src/luminumbra_client/rendering/passes/WaterfallPass.cpp",
       "key": "7e720c05946d81844bb35cc575cdd6923fed96443acfe205dbea18aadfb9a7f9",
       "rule": "hot-gl-query",
       "symbol": "Luminumbra::Rendering::WaterfallPass::execute( const RenderContext & ctx )"
-    },
-    {
-      "construct": "glGetUniformLocation ( m_inject_program , \"u_inverseView\" )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/FroxelPass.cpp",
-      "key": "87561e4d11fcd41f4562acc60ac704f42f2d6d14799045552a70ef5b6191da6c",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::FroxelPass::execute_inject( const RenderContext & ctx , const std :: filesystem :: path & root_path )"
     },
     {
       "construct": "glGetIntegerv ( GL_DRAW_FRAMEBUFFER_BINDING , & previous_draw_fbo )",
@@ -345,28 +281,12 @@
       "symbol": "Luminumbra::Rendering::WaterfallPass::execute( const RenderContext & ctx )"
     },
     {
-      "construct": "glGetUniformLocation ( m_inject_program , \"u_shadowTintCascades\" )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/FroxelPass.cpp",
-      "key": "8d4e19fd404ae34e05dfe8803e297ebc838ced5143a70851d52cc724796f35bd",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::FroxelPass::execute_inject( const RenderContext & ctx , const std :: filesystem :: path & root_path )"
-    },
-    {
       "construct": "glGetIntegerv ( GL_VIEWPORT , glstate_backup . viewport )",
       "count": 1,
       "file": "src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp",
       "key": "964d7d2be26c4bfd621dd20f9a90b8da0d7640b4818bb29697b2c56d2b47866c",
       "rule": "hot-gl-query",
       "symbol": "RenderInterface_GL3::BeginFrame( )"
-    },
-    {
-      "construct": "glGetUniformLocation ( m_inject_program , \"u_ambientColor\" )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/FroxelPass.cpp",
-      "key": "9697d54c7b77e2c40374a6dc3b0ae6d0e2478b242422ca869ebdaf25eff40ae1",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::FroxelPass::execute_inject( const RenderContext & ctx , const std :: filesystem :: path & root_path )"
     },
     {
       "construct": "glIsEnabled ( GL_POLYGON_OFFSET_FILL )",
@@ -431,14 +351,6 @@
       "key": "b82254c714cc1bccaa13baa9b7dde0d03292c9dd12fb235c24137d1485f166fd",
       "rule": "hot-gl-query",
       "symbol": "RenderInterface_GL3::BeginFrame( )"
-    },
-    {
-      "construct": "glGetUniformLocation ( m_inject_program , \"u_sunColor\" )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/FroxelPass.cpp",
-      "key": "b8aaa05b51a2dae70b92f6f9056a7d74c1edc40131d8934d62052d991ec36943",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::FroxelPass::execute_inject( const RenderContext & ctx , const std :: filesystem :: path & root_path )"
     },
     {
       "construct": "glIsEnabled ( GL_DEPTH_TEST )",
@@ -553,14 +465,6 @@
       "symbol": "RenderInterface_GL3::BeginFrame( )"
     },
     {
-      "construct": "glGetUniformLocation ( m_inject_program , \"u_sunDirection\" )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/FroxelPass.cpp",
-      "key": "e4403c47b838bc47a0f617d40087aac8ff6cdcb87e966421d306d2eff458a1ac",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::FroxelPass::execute_inject( const RenderContext & ctx , const std :: filesystem :: path & root_path )"
-    },
-    {
       "construct": "glGetIntegerv ( GL_BLEND_SRC_RGB , & glstate_backup . blend_src_rgb )",
       "count": 1,
       "file": "src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp",
@@ -609,36 +513,12 @@
       "symbol": "RenderInterface_GL3::BeginFrame( )"
     },
     {
-      "construct": "glGetUniformLocation ( m_inject_program , \"u_aspect\" )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/FroxelPass.cpp",
-      "key": "f287e1ca9d3d2e8fcca3e6bb480e23dd31a7a5b3634284e0c5e348e0d037275c",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::FroxelPass::execute_inject( const RenderContext & ctx , const std :: filesystem :: path & root_path )"
-    },
-    {
       "construct": "glGetIntegerv ( GL_STENCIL_BACK_PASS_DEPTH_PASS , & glstate_backup . stencil_back . pass_depth_pass )",
       "count": 1,
       "file": "src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp",
       "key": "f57e9fbbf89d4648fa01cabe78a06f760e623f910ae8044c973012e2f1e20258",
       "rule": "hot-gl-query",
       "symbol": "RenderInterface_GL3::BeginFrame( )"
-    },
-    {
-      "construct": "glGetUniformLocation ( m_inject_program , \"u_tanHalfFovY\" )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/FroxelPass.cpp",
-      "key": "fa11b64c5ae35d6cc41d4c86292ed85a512e4be409f54b20811a468768853bcb",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::FroxelPass::execute_inject( const RenderContext & ctx , const std :: filesystem :: path & root_path )"
-    },
-    {
-      "construct": "glGetUniformLocation ( m_inject_program , \"u_shadowTintEnabled\" )",
-      "count": 1,
-      "file": "src/luminumbra_client/rendering/passes/FroxelPass.cpp",
-      "key": "fd916df003c2901922262119485b9b0f6aee7d60dfc024e2f3876ebf63a10969",
-      "rule": "hot-gl-query",
-      "symbol": "Luminumbra::Rendering::FroxelPass::execute_inject( const RenderContext & ctx , const std :: filesystem :: path & root_path )"
     },
     {
       "construct": "glIsEnabled ( GL_BLEND )",

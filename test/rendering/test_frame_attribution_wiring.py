@@ -3886,7 +3886,7 @@ class ParticleContributorTests(unittest.TestCase):
         draw = draw.replace("draw_shader->", "m_shader->")
         original = "{" + re.sub(r"\s+", "", draw) + "}"
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(),
-                         "9b814a5581a957dfc4e34b3b3c452693eb1d6e111a81f3f762900b0c3e02b576")
+                         "b582bff6bd6e2b8ff725275cdb7e7f44f939b28706eadbb76ba9c45d53bdd4c2")
 
 class WeatherOverlayContributorTests(unittest.TestCase):
     @staticmethod
