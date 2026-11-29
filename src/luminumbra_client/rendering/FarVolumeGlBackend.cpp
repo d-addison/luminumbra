@@ -32,6 +32,9 @@ static_assert(std::numeric_limits<GLsizeiptr>::max() == std::numeric_limits<std:
 static_assert(std::numeric_limits<GLsizei>::max() == std::numeric_limits<std::int32_t>::max());
 static_assert(std::numeric_limits<GLint64>::max() == std::numeric_limits<std::int64_t>::max());
 
+// Bounds the unbind drain against a lost context that keeps reporting an error.
+constexpr unsigned kMaxDrainedGlErrors = 8;
+
 GLenum Target(FarVolumeBufferKind kind) noexcept {
     return kind == FarVolumeBufferKind::Vertex ? GL_ARRAY_BUFFER : GL_ELEMENT_ARRAY_BUFFER;
 }
@@ -174,9 +177,9 @@ void FarVolumeGlDriver::UnbindLiveOwnership() noexcept {
     glDepthRange(saved_depth_range_[0], saved_depth_range_[1]);
     glClipControl(static_cast<GLenum>(saved_clip_origin_), static_cast<GLenum>(saved_clip_mode_));
     ownership_bound_ = false;
-    // Per-tile error reads were removed; GL debug output reports details.
-    // Drain once here so a stray error cannot refuse the next submission.
-    (void)HasError();
+    // Owned draws read their own errors. Each read clears one flag, so drain every
+    // remaining flag (bounded) so a stray error cannot refuse the next submission.
+    for (unsigned drained = 0; drained < kMaxDrainedGlErrors && HasError(); ++drained) {}
 }
 void FarVolumeGlDriver::ReleaseLiveOwnership() noexcept {
     UnbindLiveOwnership();
@@ -351,6 +354,9 @@ bool FarVolumeGlDriver::DrawOwnedTile(std::uint32_t vao,
                                                     static_cast<GLsizei>(index_count),
                                                     static_cast<GLenum>(GL_UNSIGNED_INT),
                                                     nullptr);
+        // The one error read per owned draw also covers this tile's prepare, so a
+        // rejected draw is never counted, covered or captured as submitted.
+        success = !HasError();
     }
     diagnostic.submitted = success;
     return diagnostic.submitted;

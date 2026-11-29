@@ -3080,7 +3080,11 @@ TEST(DiagnosticAttribution, OwnedLadderDrawPreservesCaptureWithoutQueries) {
     Contains(draw, "nullptr);");
     EXPECT_EQ(draw.find("glGet"), std::string::npos);
     EXPECT_EQ(draw.find("glIsEnabled"), std::string::npos);
-    EXPECT_EQ(draw.find("HasError"), std::string::npos);
+    // One error read per draw, after it, so a rejected draw aborts the capture.
+    EXPECT_EQ(Count(draw, "HasError()"), 1u);
+    Contains(draw, "success = !HasError();");
+    EXPECT_LT(draw.find("glDrawElements,"), draw.find("success = !HasError();"));
+    EXPECT_LT(draw.find("success = !HasError();"), draw.find("diagnostic.submitted = success"));
 }
 
 TEST(DiagnosticAttribution, OwnedLadderAdapterValidatesBeforeBypassingLegacyDraw) {
@@ -3117,6 +3121,7 @@ TEST(DiagnosticAttribution, OwnedLadderSubmissionRestoresIndexedRangesAndVaoOnce
     Contains(unbind, "glBindVertexArray(static_cast<GLuint>(saved_vao_))");
     EXPECT_EQ(Count(unbind, "HasError()"), 1u);
     EXPECT_LT(unbind.find("glBindVertexArray("), unbind.find("HasError()"));
+    Contains(unbind, "drained < kMaxDrainedGlErrors && HasError(); ++drained");
 }
 
 TEST(DiagnosticAttribution, ProceduralStaticsRetainResolvedKeysAndFallbackLods) {

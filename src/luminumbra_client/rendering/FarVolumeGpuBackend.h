@@ -53,8 +53,8 @@ public:
     }
     virtual void UnbindLiveOwnership() noexcept {}
     virtual void ReleaseLiveOwnership() noexcept {}
-    // True only while a submission snapshot owns the draw state; tiles may
-    // then skip state queries and error reads until UnbindLiveOwnership.
+    // True only while a submission snapshot owns the draw state; tiles may then
+    // skip state queries until UnbindLiveOwnership, reading one error per draw.
     virtual bool SubmissionStateOwned() const noexcept {
         return false;
     }
