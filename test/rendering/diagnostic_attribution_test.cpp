@@ -3074,9 +3074,9 @@ TEST(DiagnosticAttribution, OwnedLadderDrawPreservesCaptureWithoutQueries) {
     EXPECT_LT(draw.find("FarWorldDiagnosticDraw::Write(index_count)"),
               draw.find("glDrawElements,"));
     EXPECT_EQ(Count(draw, "glDrawElements,"), 1u);
-    Contains(draw, "GL_TRIANGLES,");
+    Contains(draw, "static_cast<GLenum>(GL_TRIANGLES),");
     Contains(draw, "static_cast<GLsizei>(index_count),");
-    Contains(draw, "GL_UNSIGNED_INT,");
+    Contains(draw, "static_cast<GLenum>(GL_UNSIGNED_INT),");
     Contains(draw, "nullptr);");
     EXPECT_EQ(draw.find("glGet"), std::string::npos);
     EXPECT_EQ(draw.find("glIsEnabled"), std::string::npos);
