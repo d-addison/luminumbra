@@ -197,6 +197,61 @@ Shader* RefusedImpostorProgram(Shader* base, GBufferDiagnosticCapture* capture) 
     }
     return base;
 }
+
+// Uniforms written for every static-prop batch. Order matches the name table.
+enum StaticBatchUniform : std::size_t {
+    kBatchMaterialId,
+    kBatchAlbedoLayer,
+    kBatchNormalLayer,
+    kBatchAlphaTest,
+    kBatchNormalsBound,
+    kBatchSurfaceLayer,
+    kBatchDoubleSided,
+    kBatchMetallicFactor,
+    kBatchWindStrength,
+    kBatchForceFlat,
+    kBatchLeafSurface,
+};
+constexpr std::array<const char*, kStaticBatchUniformCount> kStaticBatchUniformNames{
+    "u_materialId",
+    "u_skinnedAlbedoLayer",
+    "u_skinnedNormalLayer",
+    "u_alphaTest",
+    "u_staticNormalsBound",
+    "u_staticSurfaceLayer",
+    "u_staticDoubleSided",
+    "u_staticMetallicFactor",
+    "u_windStrength",
+    "u_forceFlat",
+    "u_leafSurface",
+};
+static_assert(kBatchLeafSurface + 1 == kStaticBatchUniformNames.size());
+
+// Uniforms written for every skinned creature draw. Order matches the name table.
+enum SkinnedDrawUniform : std::size_t {
+    kSkinnedModel,
+    kSkinnedMaterialId,
+    kSkinnedAlbedoTint,
+};
+constexpr std::array<const char*, kSkinnedDrawUniformCount> kSkinnedDrawUniformNames{
+    "model",
+    "u_materialId",
+    "u_albedo_tint",
+};
+static_assert(kSkinnedAlbedoTint + 1 == kSkinnedDrawUniformNames.size());
+
+// Resolves the uniform locations of the program that will draw. glGetUniformLocation
+// runs only when the Shader object, program name or program generation changes.
+template<std::size_t Count>
+const std::array<std::int32_t, Count>&
+ResolveUniformLocations(PassUniformLocations<Count>& cache,
+                        const Shader& shader,
+                        const std::array<const char*, Count>& names) {
+    const GLuint program = shader.Id();
+    return cache.Get(&shader, program, shader.ProgramGeneration(), [&](std::size_t index) {
+        return static_cast<std::int32_t>(glGetUniformLocation(program, names[index]));
+    });
+}
 } // namespace
 
 void GBufferPass::register_cached_mesh(const std::string& key, std::unique_ptr<Mesh> mesh) {
@@ -393,6 +448,7 @@ void GBufferPass::init_geometry_shader(const std::filesystem::path& root_path) {
 }
 
 void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_path) {
+    m_static_batch_locations.Reset();
     std::string instanced_vert_path = (root_path / "res/shaders/instanced_mesh.vert").string();
     std::string gbuffer_frag_path = (root_path / "res/shaders/g_buffer.frag").string();
     m_instanced_static_mesh_shader =
@@ -480,6 +536,7 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
 }
 
 void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path) {
+    m_skinned_draw_locations.Reset();
     std::string skinned_vert_path = (root_path / "res/shaders/skinned_mesh.vert").string();
     std::string gbuffer_frag_path = (root_path / "res/shaders/g_buffer.frag").string();
     m_skinned_mesh_shader =
@@ -561,6 +618,8 @@ void GBufferPass::reset_shaders() {
     m_geometry_ladder_uniforms.Cache(0);
     m_static_ladder_uniforms.Cache(0);
     m_skinned_ladder_uniforms.Cache(0);
+    m_static_batch_locations.Reset();
+    m_skinned_draw_locations.Reset();
     m_geometry_shader.reset();
     m_instanced_static_mesh_shader.reset();
     m_skinned_mesh_shader.reset();
@@ -1199,6 +1258,13 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
     if (!UseDrawProgram(shader, stats))
         return;
     uniforms.Reset();
+    // Per-batch locations: cached on the pass for the shipping shader, call-local for
+    // diagnostic variants. A reload bumps the generation and re-resolves them.
+    PassUniformLocations<kStaticBatchUniformCount> diagnostic_batch_locations;
+    const auto& batch_loc = ResolveUniformLocations(
+        (capture || surface) ? diagnostic_batch_locations : m_static_batch_locations,
+        *shader,
+        kStaticBatchUniformNames);
     const glm::mat4 static_view = camera.GetViewMatrix();
     const glm::vec2 static_taau_jit = ctx.taau_jitter_ndc; //  TAAU (0 when off)
     glm::mat4 static_proj = ctx.gbuffer_projection;
@@ -1456,7 +1522,7 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             identity_path_unrecordable =
                 batch.basePath.size() > 1024 || batch.drawPath.size() > 1024;
         }
-        shader->setInt("u_materialId", static_cast<int>(batch.materialId));
+        glUniform1i(batch_loc[kBatchMaterialId], static_cast<int>(batch.materialId));
         bool two_sided = false;
         //  static-model UV texture lane: if this mesh has registered bark/leaf
         // textures, bind the static-model array to unit 3 and set its albedo/normal
@@ -1468,28 +1534,28 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
             glActiveTexture(GL_TEXTURE3);
             if (smt && input.static_model_texture_array != 0) {
                 glBindTexture(GL_TEXTURE_2D_ARRAY, input.static_model_texture_array);
-                shader->setInt("u_skinnedAlbedoLayer", smt->albedoLayer);
-                shader->setInt("u_skinnedNormalLayer", smt->normalLayer);
-                shader->setInt("u_alphaTest", smt->alphaTest ? 3 : 0);
-                shader->setInt("u_staticNormalsBound", 1);
-                shader->setInt("u_staticSurfaceLayer", smt->surfaceLayer);
+                glUniform1i(batch_loc[kBatchAlbedoLayer], smt->albedoLayer);
+                glUniform1i(batch_loc[kBatchNormalLayer], smt->normalLayer);
+                glUniform1i(batch_loc[kBatchAlphaTest], smt->alphaTest ? 3 : 0);
+                glUniform1i(batch_loc[kBatchNormalsBound], 1);
+                glUniform1i(batch_loc[kBatchSurfaceLayer], smt->surfaceLayer);
                 two_sided = smt->doubleSided;
-                shader->setInt("u_staticDoubleSided", two_sided ? 1 : 0);
-                shader->setFloat("u_staticMetallicFactor", smt->metallicFactor);
+                glUniform1i(batch_loc[kBatchDoubleSided], two_sided ? 1 : 0);
+                glUniform1f(batch_loc[kBatchMetallicFactor], smt->metallicFactor);
                 // textured tree parts sway in the wind (rigid props stay at 0).
-                shader->setFloat("u_windStrength", 1.0f);
-                shader->setInt("u_forceFlat", 0);
-                shader->setInt("u_leafSurface", 0);
+                glUniform1f(batch_loc[kBatchWindStrength], 1.0f);
+                glUniform1i(batch_loc[kBatchForceFlat], 0);
+                glUniform1i(batch_loc[kBatchLeafSurface], 0);
             } else {
                 glBindTexture(GL_TEXTURE_2D_ARRAY,
                               ctx.skinned_textures.id ? ctx.skinned_textures.id
                                                       : ctx.terrain_textures.id);
-                shader->setInt("u_skinnedAlbedoLayer", -1);
-                shader->setInt("u_skinnedNormalLayer", -1);
-                shader->setInt("u_staticNormalsBound", 0);
-                shader->setInt("u_staticDoubleSided", 0);
-                shader->setInt("u_staticSurfaceLayer", -1);
-                shader->setInt("u_alphaTest", 0);
+                glUniform1i(batch_loc[kBatchAlbedoLayer], -1);
+                glUniform1i(batch_loc[kBatchNormalLayer], -1);
+                glUniform1i(batch_loc[kBatchNormalsBound], 0);
+                glUniform1i(batch_loc[kBatchDoubleSided], 0);
+                glUniform1i(batch_loc[kBatchSurfaceLayer], -1);
+                glUniform1i(batch_loc[kBatchAlphaTest], 0);
                 // VAST-FOREST: the procedural LEAF submeshes (no texture lane) still sway in the
                 // wind (height-scaled); bark/trunk + rigid props stay at 0. Keyed on the palette
                 // key suffix so only procgen leaves flutter.
@@ -1498,15 +1564,15 @@ void GBufferPass::geometry_pass_static_meshes(const RenderContext& ctx,
                 const bool isBush = batch.basePath.starts_with("procgen://bush_");
                 const bool isFarLod = batch.drawPath.find(".lod") != std::string::npos;
                 const bool leafCards = isLeaf || (isBush && !isFarLod);
-                shader->setInt("u_alphaTest", leafCards ? 2 : 0);
+                glUniform1i(batch_loc[kBatchAlphaTest], leafCards ? 2 : 0);
                 two_sided = leafCards;
                 // Near bush leaf cards sway like procgen leaves; far hulls and bark stay rigid.
-                shader->setFloat("u_windStrength", leafCards ? 0.85f : 0.0f);
+                glUniform1f(batch_loc[kBatchWindStrength], leafCards ? 0.85f : 0.0f);
                 // Shrubs are foliage at every distance, never opaque grass-textured stone.
                 // Distant shrubs keep the closed hull; only their near mesh uses leaf cards.
-                shader->setInt("u_forceFlat", (isBush || (isLeaf && isFarLod)) ? 1 : 0);
+                glUniform1i(batch_loc[kBatchForceFlat], (isBush || (isLeaf && isFarLod)) ? 1 : 0);
                 // Near cards and distant hulls share the leaf reflectance, not grass.
-                shader->setInt("u_leafSurface", isBush ? 1 : 0);
+                glUniform1i(batch_loc[kBatchLeafSurface], isBush ? 1 : 0);
             }
         }
         if (two_sided || !cull_was_enabled)
@@ -1687,6 +1753,13 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
         return;
     }
     uniforms.Reset();
+    // Per-creature locations: cached on the pass for the shipping shader, call-local for
+    // diagnostic variants. A reload bumps the generation and re-resolves them.
+    PassUniformLocations<kSkinnedDrawUniformCount> diagnostic_draw_locations;
+    const auto& draw_loc = ResolveUniformLocations((capture || surface) ? diagnostic_draw_locations
+                                                                        : m_skinned_draw_locations,
+                                                   *shader,
+                                                   kSkinnedDrawUniformNames);
     const glm::mat4 skinned_view = camera.GetViewMatrix();
     const glm::vec2 skinned_taau_jit = ctx.taau_jitter_ndc; //  TAAU (0 when off)
     glm::mat4 skinned_proj = ctx.gbuffer_projection;
@@ -1762,11 +1835,11 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
         if (InstanceSphereCulled(TransformInstanceSphere(model, mesh->boundingSphere, 1.5f),
                                  frustum_planes))
             continue;
-        shader->setMat4("model", model);
-        shader->setInt("u_materialId", static_cast<int>(mesh_info.materialId));
+        glUniformMatrix4fv(draw_loc[kSkinnedModel], 1, GL_FALSE, &model[0][0]);
+        glUniform1i(draw_loc[kSkinnedMaterialId], static_cast<int>(mesh_info.materialId));
         //  per-creature albedo tint from the species base_color (white = no-op).
-        shader->setVec3("u_albedo_tint",
-                        glm::vec3(mesh_info.tintR, mesh_info.tintG, mesh_info.tintB));
+        glUniform3f(
+            draw_loc[kSkinnedAlbedoTint], mesh_info.tintR, mesh_info.tintG, mesh_info.tintB);
 
         const std::size_t palette_bytes = player.palette.size() * sizeof(float);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_jointPaletteSSBO);
