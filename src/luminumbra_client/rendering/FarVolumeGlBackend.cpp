@@ -530,10 +530,13 @@ bool FarVolumeGlDriver::DrawOwnedTile(std::uint32_t vao,
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, vbo);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, ebo);
     // Refuse before drawing when this tile's uniform prepare or the bindings above left a GL
-    // error. Draw-time errors are counted by the end-of-pass drain instead.
+    // error. Draw-time errors are counted by the end-of-pass drain instead. A flag read here
+    // may belong to an earlier draw in this pass, so it is also counted for pass invalidation.
     // The bindings are restored once by UnbindLiveOwnership.
-    if (HasError())
+    if (HasError()) {
+        ++drained_errors_;
         return false;
+    }
     bool success = true;
     if (diagnostic.capture) {
         success = FarWorldDiagnosticDraw::Write(index_count);
@@ -644,8 +647,11 @@ bool FarVolumeGlDriver::DrawOwnedPooledTile(const FarVolumePoolSlot& slot,
                       pool_->index_buffer,
                       static_cast<GLintptr>(slot.index_offset),
                       static_cast<GLsizeiptr>(slot.index_bytes));
-    if (HasError())
+    // As in DrawOwnedTile: a flag read here may belong to an earlier draw in this pass.
+    if (HasError()) {
+        ++drained_errors_;
         return false;
+    }
     bool success = true;
     if (diagnostic.capture) {
         success = FarWorldDiagnosticDraw::Write(index_count);

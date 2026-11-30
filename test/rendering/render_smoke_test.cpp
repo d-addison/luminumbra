@@ -8093,7 +8093,10 @@ public:
         RefuseLast,
         ThrowLast,
         RefuseAllWithError,
-        ThrowLastWithError
+        ThrowLastWithError,
+        // The first draw fails and the next tile is clean, so the next tile's pre-draw
+        // error read consumes the first draw's flag before the pass drain.
+        FailFirstDraw
     };
     explicit FarWorldDepthProbe(const FarVolumeGlPoolConfig& config = {})
         : driver_(config) {}
@@ -8407,7 +8410,7 @@ public:
             }
         } const restore{programs_[0], sampler, debug_enabled};
         if (conflict || fault == SubmissionFault::RefuseAllWithError ||
-            fault == SubmissionFault::ThrowLastWithError)
+            fault == SubmissionFault::ThrowLastWithError || fault == SubmissionFault::FailFirstDraw)
             glDisable(GL_DEBUG_OUTPUT);
         std::size_t prepared = 0;
         return renderer.Submit({0, 0, 0}, [&](const FarWorldDrawCommand& command) {
@@ -8428,8 +8431,11 @@ public:
             }
             if (!uniforms_[0].Prepare(command))
                 return false;
-            // Only the final draw fails, leaving its flag for the pass drain.
-            glProgramUniform1i(programs_[0], sampler, conflict && prepared == 2 ? 1 : 0);
+            // With conflict only the final draw fails, leaving its flag for the pass drain.
+            // FailFirstDraw fails the first draw and leaves the second tile clean.
+            const bool fail_this_draw = (conflict && prepared == 2) ||
+                                        (fault == SubmissionFault::FailFirstDraw && prepared == 1);
+            glProgramUniform1i(programs_[0], sampler, fail_this_draw ? 1 : 0);
             return true;
         });
     }
@@ -8915,6 +8921,17 @@ void ExpectRendererPassPublication(Renderer& renderer, FarWorldDepthProbe& probe
     EXPECT_EQ(failed.refused, 2u);
     EXPECT_FALSE(renderer.TerrainCoverage().Covers({200, 0, 0}));
     ExpectSubmissionDiagnostic(renderer, failed);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+
+    // A failed first draw must not survive because the next tile's pre-draw read
+    // consumed its error flag: the whole pass is still invalidated.
+    const auto failed_first = probe.SubmitRendererPass(renderer, false, Fault::FailFirstDraw);
+    EXPECT_EQ(failed_first.draws, 0u);
+    EXPECT_EQ(failed_first.indices, 0u);
+    EXPECT_EQ(failed_first.water_indices, 0u);
+    EXPECT_EQ(failed_first.refused, 2u);
+    EXPECT_FALSE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, failed_first);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 
     const auto recovered = probe.SubmitRendererPass(renderer, false);
