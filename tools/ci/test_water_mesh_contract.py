@@ -162,18 +162,44 @@ class WaterPreparationContract(unittest.TestCase):
         self.assertIn("m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)",
                       snapshot)
         # The graph prunes the snapshot unless water, glass or an outside capture consumes it.
-        self.assertIn("if (m_frame_water_input.draw_items.empty()) { "
-                      "frame_inputs.idle_nodes.push_back(\"water\"); }", snapshot)
-        self.assertIn("if (m_glass_pane_items.empty() || m_glass_quad_vao == 0) { "
-                      "frame_inputs.idle_nodes.push_back(\"glass_oit_accum\"); "
-                      "frame_inputs.idle_nodes.push_back(\"glass_oit_resolve\"); }", snapshot)
-        self.assertIn("if (m_terrain_coverage_enabled || m_water_visibility_capture_enabled) { "
-                      "frame_inputs.externally_consumed.push_back(\"opaque_snapshot\"); }",
-                      snapshot)
+        self.assertIn("const Rendering::RenderGraphPlan frame_plan = plan_frame_passes();", snapshot)
         self.assertRegex(snapshot, r"if \(!snapshot_pruned\) \{ "
                          r"begin_gpu_pass_timer\(GpuTimerPass::OpaqueSnapshot\); "
                          r"m_lighting_pass->copy_lighting_color_to_opaque_texture\(m_frame_lighting_ctx\); "
                          r"end_gpu_pass_timer\(GpuTimerPass::OpaqueSnapshot\);")
+        # The frame facts come from one helper that the snapshot and glass stages share.
+        plan = pipeline.split("Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {", 1)[1].split(
+            "void RenderPipeline::execute_stage_opaque_snapshot(", 1)[0]
+        self.assertIn("facts.water_has_draws = !m_frame_water_input.draw_items.empty();", plan)
+        self.assertIn("facts.glass_has_work = !m_glass_pane_items.empty() && m_glass_quad_vao != 0;", plan)
+        self.assertIn("facts.glass_can_resolve = m_screen_quad_vao != 0 && "
+                      "!(resolve_shader && !resolve_shader->IsValid());", plan)
+        self.assertIn("facts.glass_capture_active = GBufferDiagnosticCapture::Current() != nullptr;", plan)
+        self.assertIn("facts.snapshot_read_outside = m_terrain_coverage_enabled || "
+                      "m_water_visibility_capture_enabled;", plan)
+        self.assertIn("return kGraph.plan_frame(kOrder, Rendering::BuildFrameGraphInputs(facts));", plan)
+        graph = source("src/luminumbra_client/rendering/RenderGraph.h")
+        mapping = graph.split("inline RenderGraphFrameInputs BuildFrameGraphInputs(", 1)[1].split(
+            "class RenderGraph", 1)[0]
+        self.assertIn("if (!facts.water_has_draws) { inputs.idle_nodes.push_back(\"water\"); }", mapping)
+        self.assertIn("if (!facts.glass_has_work) { inputs.idle_nodes.push_back(\"glass_oit_accum\"); }",
+                      mapping)
+        self.assertIn("if (!facts.glass_has_work || !facts.glass_can_resolve) { "
+                      "inputs.idle_nodes.push_back(\"glass_oit_resolve\"); }", mapping)
+        self.assertIn("if (facts.glass_capture_active) { "
+                      "inputs.externally_consumed.push_back(\"glass_oit_accum\"); }", mapping)
+        self.assertIn("if (facts.snapshot_read_outside) { "
+                      "inputs.externally_consumed.push_back(\"opaque_snapshot\"); }", mapping)
+        # The glass stages skip their pass exactly when the plan does not run them; a plan with
+        # unknown names skips nothing.
+        for stage, node in (("accum", "glass_oit_accum"), ("resolve", "glass_oit_resolve")):
+            body = pipeline.split(f"void RenderPipeline::execute_stage_glass_oit_{stage}(", 1)[1].split(
+                "void RenderPipeline::", 1)[0]
+            self.assertIn(f"record_frame_stage(\"{node}\");", body)
+            self.assertIn("const Rendering::RenderGraphPlan plan = plan_frame_passes(); "
+                          f"if (plan.unknown_inputs.empty() && !plan.runs(\"{node}\")) {{ return; }}",
+                          body)
+            self.assertLess(body.index("return;"), body.index(f"m_glass_oit_pass->execute_{stage}("))
         water = pipeline.split("void RenderPipeline::execute_stage_water(", 1)[1].split(
             "const WaterVisibilityMask&", 1)[0]
         self.assertIn("water_ctx, water_input, camera, m_water_visibility_capture_enabled",

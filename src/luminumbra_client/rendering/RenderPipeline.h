@@ -20,6 +20,7 @@
 #include "NearTerrainRefinement.h"
 #include "RenderContext.h"    // pass contract (make_ssao_context returns by value)
 #include "RenderFrameTypes.h" // light/weather/cloud PODs (extracted)
+#include "RenderGraph.h"      // FrameGraphFacts / RenderGraphPlan (per-frame pass plan)
 #include "RenderInputs.h"     //  GlassPaneItem (the glass draw list member)
 #include "RenderPassMetadata.h"
 #include "RenderPreparationScratch.h"
@@ -1384,6 +1385,9 @@ private:
     void execute_stage_lighting(const Camera& camera);
     void execute_stage_depth_blit_to_lighting(const Camera& camera);
     void execute_stage_skybox(const Camera& camera);
+    // The frame graph's plan for this frame: which conditional stages have work, which outputs an
+    // outside consumer reads, and so which passes are pruned. Pure CPU, safe to call repeatedly.
+    Rendering::RenderGraphPlan plan_frame_passes() const;
     void execute_stage_opaque_snapshot(const Camera& camera);
     void execute_stage_water(const Camera& camera);
     void execute_stage_waterfall(const Camera& camera);
