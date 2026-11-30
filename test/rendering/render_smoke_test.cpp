@@ -13,6 +13,7 @@
 #include "luminumbra_client/rendering/EnvironmentBrdfLut.gen.h"
 #include "luminumbra_client/rendering/FarLodSystem.h"
 #include "luminumbra_client/rendering/FarVolumeGlBackend.h"
+#include "luminumbra_client/rendering/FarVolumeTilePool.h"
 #include "luminumbra_client/rendering/FarWorldDepthBias.h"
 #include "luminumbra_client/rendering/FarWorldRenderer.h"
 #include "luminumbra_client/rendering/Mesh.h"
@@ -64,6 +65,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -6896,6 +6898,445 @@ TEST(RenderSmokeTest, FarWorldOwnedUploadIndexedSubmissionAndRelativeOrigin) {
 
 namespace {
 using namespace Luminumbra::Rendering;
+
+// A bounded 96x96 position target and sentinel bindings shared by pool tests.
+class TilePoolPixelProbe {
+public:
+    ~TilePoolPixelProbe() {
+        glBindVertexArray(0);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, 0);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, 0);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+        glDeleteVertexArrays(1, &sentinel_vao_);
+        glDeleteBuffers(1, &sentinel_);
+        glUseProgram(0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteTextures(1, &lut_);
+        glDeleteTextures(1, &position_);
+        glDeleteFramebuffers(1, &fbo_);
+        glDeleteProgram(program_);
+    }
+    bool Initialize() {
+        program_ = LinkProgram({"g_buffer", "g_buffer.vert", "g_buffer.frag"});
+        if (!program_)
+            return false;
+        glGenFramebuffers(1, &fbo_);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+        glGenTextures(1, &position_);
+        glBindTexture(GL_TEXTURE_2D, position_);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, kEdge, kEdge, 0, GL_RGBA, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, position_, 0);
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+            return false;
+        const std::array<float, 16> pixels{0, .8f, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 0};
+        glGenTextures(1, &lut_);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, lut_);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 1, 4, 0, GL_RGBA, GL_FLOAT, pixels.data());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glUseProgram(program_);
+        SetMat3Identity(program_, "u_normalViewMatrix");
+        SetMat3Identity(program_, "normalMatrix");
+        SetMat4Identity(program_, "model");
+        SetMat4Identity(program_, "view");
+        const auto projection = Luminumbra::Rendering::ReversedZPerspective(
+            glm::radians(60.0f), 1, .1f, Luminumbra::World::kFarPlaneMeters);
+        glUniformMatrix4fv(Location("projection"), 1, GL_FALSE, &projection[0][0]);
+        glUniform1i(Location("u_farWorldLadder"), 1);
+        glUniform1i(Location("u_useInstanceOrigin"), 0);
+        glUniform1f(Location("u_farOuterRadius"), 16384);
+        glUniform1i(Location("u_forceFlat"), 1);
+        glUniform1i(Location("u_materialLUT"), 0);
+        for (const char* name : {"u_terrainTextures",
+                                 "u_terrainNormals",
+                                 "u_terrainRoughness",
+                                 "u_skinnedTextures",
+                                 "u_staticNormals",
+                                 "u_staticSurface"})
+            glUniform1i(Location(name), 1);
+        glUniform3i(Location("u_farOriginChunk"), 0, 0, 0);
+        glUniform3f(Location("u_farOriginRemainder"), 0, 0, 0);
+        glDisable(GL_BLEND);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_DEPTH_TEST);
+        glViewport(0, 0, kEdge, kEdge);
+        glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &alignment_);
+        if (alignment_ <= 0 || alignment_ > 256)
+            return false;
+        glCreateBuffers(1, &sentinel_);
+        glNamedBufferStorage(sentinel_,
+                             2 * static_cast<GLsizeiptr>(alignment_) + 256,
+                             nullptr,
+                             GL_DYNAMIC_STORAGE_BIT);
+        glCreateVertexArrays(1, &sentinel_vao_);
+        glBindVertexArray(sentinel_vao_);
+        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 5, sentinel_, alignment_, 256);
+        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 6, sentinel_, 2 * alignment_, 128);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, sentinel_);
+        return glGetError() == GL_NO_ERROR;
+    }
+    std::uint64_t alignment() const {
+        return static_cast<std::uint64_t>(alignment_);
+    }
+    void ExpectRestored() const {
+        GLint vao = 0, generic = 0;
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+        glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &generic);
+        EXPECT_EQ(static_cast<GLuint>(vao), sentinel_vao_);
+        EXPECT_EQ(static_cast<GLuint>(generic), sentinel_);
+        for (GLuint binding = 5; binding <= 6; ++binding) {
+            GLint buffer = 0;
+            GLint64 start = 0, size = 0;
+            glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, binding, &buffer);
+            glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, binding, &start);
+            glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, binding, &size);
+            EXPECT_EQ(static_cast<GLuint>(buffer), sentinel_);
+            EXPECT_EQ(start, static_cast<GLint64>(binding - 4) * alignment_);
+            EXPECT_EQ(size, binding == 5 ? 256 : 128);
+        }
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+    std::vector<float> Draw(FarVolumeGlDriver& driver,
+                            std::span<const std::unique_ptr<FarVolumeGpuAllocation>> allocations,
+                            bool owned) {
+        // These cells cover only the first plane. Other planes must reconstruct
+        // their own constant Z from their tile-local indexed vertices.
+        const std::array<FarWorldLiveCell, 4> cells{
+            {{-1, -1, 0, 1}, {-1, 0, 0, 1}, {0, -1, 0, 1}, {0, 0, 0, 1}}};
+        glUniform1i(Location("u_farLiveCellCount"), owned ? static_cast<GLint>(cells.size()) : 0);
+        if (owned && !driver.BindLiveOwnership(cells)) {
+            ADD_FAILURE() << "Ownership publication refused";
+            return {};
+        }
+        const GLfloat clear[4] = {0, 0, 0, 0};
+        glClearBufferfv(GL_COLOR, 0, clear);
+        for (std::size_t i = 0; i < allocations.size(); ++i) {
+            const auto shift = (static_cast<float>(i) - 1.0f) * 60.0f;
+            glUniform3f(Location("u_farRelativeOrigin"), shift, 0, -216);
+            glUniform3f(Location("u_farWorldOrigin"), shift, 0, -216);
+            EXPECT_TRUE(DrawFarVolumeGpu(*allocations[i], driver));
+        }
+        if (owned)
+            driver.UnbindLiveOwnership();
+        ExpectRestored();
+        std::vector<float> result(static_cast<std::size_t>(kEdge * kEdge * 4));
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glReadPixels(0, 0, kEdge, kEdge, GL_RGBA, GL_FLOAT, result.data());
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return result;
+    }
+
+private:
+    GLint Location(const char* name) const {
+        return glGetUniformLocation(program_, name);
+    }
+    static constexpr int kEdge = 96;
+    GLuint program_ = 0, fbo_ = 0, position_ = 0, lut_ = 0, sentinel_ = 0, sentinel_vao_ = 0;
+    GLint alignment_ = 0;
+};
+
+std::array<FarVolumeRenderMesh, 3> TilePoolMeshes() {
+    std::array<FarVolumeRenderMesh, 3> meshes;
+    for (std::size_t i = 0; i < meshes.size(); ++i) {
+        auto& mesh = meshes[i];
+        mesh.content = Luminumbra::World::FarVolumeContent::Mixed;
+        const auto plane = static_cast<float>(i) * 16.0f;
+        mesh.vertices = {{{-18, -18, plane}, {0, 0, 1}, 1},
+                         {{18, -18, plane}, {0, 0, 1}, 1},
+                         {{0, 18, plane}, {0, 0, 1}, 1}};
+        mesh.indices = {0, 1, 2};
+        if (i > 0) {
+            mesh.vertices.insert(mesh.vertices.begin(), {{512, 512, -64}, {0, 0, 1}, 1});
+            mesh.indices = {3, 1, 2};
+        }
+        if (i == 2) {
+            mesh.vertices.push_back({{18, 18, plane}, {0, 0, 1}, 1});
+            mesh.indices = {3, 1, 2, 3, 2, 4};
+        }
+    }
+    return meshes;
+}
+
+void ExpectIdenticalTilePixels(const std::vector<float>& actual,
+                               const std::vector<float>& expected) {
+    ASSERT_FALSE(actual.empty());
+    ASSERT_EQ(actual.size(), expected.size());
+    EXPECT_EQ(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)), 0);
+    std::size_t covered = 0;
+    for (std::size_t i = 2; i < expected.size(); i += 4)
+        covered += expected[i] != 0 ? 1u : 0u;
+    EXPECT_GT(covered, 0u);
+}
+} // namespace
+
+TEST(RenderSmokeTest, FarWorldPooledTilesDrawIdenticallyToPerTileBuffers) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    FarVolumeGlDriver pooled({64 * 1024, 32 * 1024, 8});
+    FarVolumeGlDriver legacy(FarVolumeGlPoolConfig{0, 0, 0});
+    auto meshes = TilePoolMeshes();
+    std::array<std::unique_ptr<FarVolumeGpuAllocation>, 3> allocations, references;
+    for (std::size_t i = 0; i < meshes.size(); ++i) {
+        allocations[i] = UploadFarVolumeGpu(meshes[i], pooled);
+        references[i] = UploadFarVolumeGpu(meshes[i], legacy);
+        ASSERT_TRUE(allocations[i]);
+        ASSERT_TRUE(references[i]);
+        const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(allocations[i].get());
+        const auto* reference = dynamic_cast<const FarVolumeGlAllocation*>(references[i].get());
+        ASSERT_NE(allocation, nullptr);
+        ASSERT_NE(reference, nullptr);
+        EXPECT_TRUE(allocation->pooled());
+        EXPECT_FALSE(reference->pooled());
+        EXPECT_EQ(allocation->bytes(), reference->bytes());
+        if (i > 0) {
+            EXPECT_GT(allocation->pool_slot().vertex_offset, 0u);
+            EXPECT_GT(allocation->pool_slot().index_offset, 0u);
+            EXPECT_GT(allocation->pool_slot().base_vertex, 0);
+        }
+        probe.ExpectRestored();
+    }
+    for (const bool owned : {false, true}) {
+        const auto expected = probe.Draw(legacy, references, owned);
+        ExpectIdenticalTilePixels(probe.Draw(pooled, allocations, owned), expected);
+    }
+    const auto* middle = dynamic_cast<const FarVolumeGlAllocation*>(allocations[1].get());
+    ASSERT_NE(middle, nullptr);
+    const auto released = middle->pool_slot();
+    allocations[1].reset();
+    references[1].reset();
+    meshes[1].vertices.erase(meshes[1].vertices.begin());
+    meshes[1].indices = {2, 0, 1};
+    allocations[1] = UploadFarVolumeGpu(meshes[1], pooled);
+    references[1] = UploadFarVolumeGpu(meshes[1], legacy);
+    ASSERT_TRUE(allocations[1]);
+    ASSERT_TRUE(references[1]);
+    const auto* replacement = dynamic_cast<const FarVolumeGlAllocation*>(allocations[1].get());
+    ASSERT_NE(replacement, nullptr);
+    ASSERT_TRUE(replacement->pooled());
+    EXPECT_EQ(replacement->pool_slot().vertex_offset, released.vertex_offset);
+    EXPECT_EQ(replacement->pool_slot().index_offset, released.index_offset);
+    for (const bool owned : {false, true}) {
+        const auto expected = probe.Draw(legacy, references, owned);
+        ExpectIdenticalTilePixels(probe.Draw(pooled, allocations, owned), expected);
+    }
+    allocations[2].reset();
+    allocations[0].reset();
+    allocations[1].reset();
+    probe.ExpectRestored();
+}
+
+TEST(RenderSmokeTest, FarWorldTilePoolFullFallsBackToPerTileBuffers) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    auto mesh = TilePoolMeshes()[1];
+    const auto rounded = [](std::uint64_t bytes, std::uint64_t granule) {
+        return (bytes + granule - 1) / granule * granule;
+    };
+    const FarVolumeGlPoolConfig config{
+        rounded(mesh.vertices.size() * sizeof(Luminumbra::VoxelVertex),
+                FarTilePoolGranule(sizeof(Luminumbra::VoxelVertex), probe.alignment())),
+        rounded(mesh.indices.size() * sizeof(std::uint32_t),
+                FarTilePoolGranule(sizeof(std::uint32_t), probe.alignment())),
+        4};
+    FarVolumeGlDriver pooled(config);
+    FarVolumeGlDriver legacy(FarVolumeGlPoolConfig{0, 0, 0});
+    std::array<std::unique_ptr<FarVolumeGpuAllocation>, 2> allocations, references;
+    for (std::size_t i = 0; i < allocations.size(); ++i) {
+        allocations[i] = UploadFarVolumeGpu(mesh, pooled);
+        references[i] = UploadFarVolumeGpu(mesh, legacy);
+        ASSERT_TRUE(allocations[i]);
+        ASSERT_TRUE(references[i]);
+        const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(allocations[i].get());
+        ASSERT_NE(allocation, nullptr);
+        EXPECT_EQ(allocation->pooled(), i == 0);
+        EXPECT_EQ(allocations[i]->bytes(), references[i]->bytes());
+    }
+    for (const bool owned : {false, true}) {
+        const auto expected = probe.Draw(legacy, references, owned);
+        ExpectIdenticalTilePixels(probe.Draw(pooled, allocations, owned), expected);
+    }
+    probe.ExpectRestored();
+}
+
+TEST(RenderSmokeTest, FarWorldTilePoolRefusalsPreserveBindingsAndDoNotRetryFailedCreation) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    const auto mesh = TilePoolMeshes()[1];
+    const auto vertex_bytes = mesh.vertices.size() * sizeof(Luminumbra::VoxelVertex);
+    const auto index_bytes = mesh.indices.size() * sizeof(std::uint32_t);
+    const std::array<FarVolumeGlPoolConfig, 5> configs{
+        {{0, 32768, 4},
+         {65536, 0, 4},
+         {65536, 32768, 0},
+         {std::numeric_limits<std::uint64_t>::max(), 32768, 4},
+         {1, 1, 4}}};
+    for (const auto& config : configs) {
+        FarVolumeGlDriver driver(config);
+        FarVolumePoolSlot untouched{28, 56, 4, 12, 1};
+        EXPECT_FALSE(driver.AcquirePooledTile(
+            mesh.vertices.data(), vertex_bytes, mesh.indices.data(), index_bytes, untouched));
+        EXPECT_EQ(untouched.vertex_offset, 28u);
+        EXPECT_EQ(untouched.vertex_bytes, 56u);
+        EXPECT_EQ(untouched.index_offset, 4u);
+        EXPECT_EQ(untouched.index_bytes, 12u);
+        EXPECT_EQ(untouched.base_vertex, 1);
+        auto fallback = UploadFarVolumeGpu(mesh, driver);
+        ASSERT_TRUE(fallback);
+        const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(fallback.get());
+        ASSERT_NE(allocation, nullptr);
+        EXPECT_FALSE(allocation->pooled());
+        probe.ExpectRestored();
+    }
+    FarVolumeGlDriver failed({65536, 32768, 4});
+    FarVolumePoolSlot slot;
+    const auto create_buffers = glCreateBuffers;
+    glCreateBuffers = nullptr;
+    const bool acquired = failed.AcquirePooledTile(
+        mesh.vertices.data(), vertex_bytes, mesh.indices.data(), index_bytes, slot);
+    glCreateBuffers = create_buffers;
+    EXPECT_FALSE(acquired);
+    EXPECT_FALSE(slot.valid());
+    auto fallback = UploadFarVolumeGpu(mesh, failed);
+    ASSERT_TRUE(fallback);
+    const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(fallback.get());
+    ASSERT_NE(allocation, nullptr);
+    EXPECT_FALSE(allocation->pooled());
+    probe.ExpectRestored();
+
+    FarVolumeGlDriver driver({65536, 32768, 4});
+    EXPECT_FALSE(
+        driver.AcquirePooledTile(nullptr, vertex_bytes, mesh.indices.data(), index_bytes, slot));
+    EXPECT_FALSE(
+        driver.AcquirePooledTile(mesh.vertices.data(), 0, mesh.indices.data(), index_bytes, slot));
+    EXPECT_FALSE(driver.AcquirePooledTile(
+        mesh.vertices.data(), vertex_bytes - 1, mesh.indices.data(), index_bytes, slot));
+    EXPECT_FALSE(
+        driver.AcquirePooledTile(mesh.vertices.data(), vertex_bytes, nullptr, index_bytes, slot));
+    EXPECT_FALSE(
+        driver.AcquirePooledTile(mesh.vertices.data(), vertex_bytes, mesh.indices.data(), 0, slot));
+    EXPECT_FALSE(driver.AcquirePooledTile(
+        mesh.vertices.data(), vertex_bytes, mesh.indices.data(), index_bytes - 1, slot));
+    auto resource = UploadFarVolumeGpu(mesh, driver);
+    ASSERT_TRUE(resource);
+    allocation = dynamic_cast<const FarVolumeGlAllocation*>(resource.get());
+    ASSERT_NE(allocation, nullptr);
+    ASSERT_TRUE(allocation->pooled());
+    const auto valid = allocation->pool_slot();
+    const auto count = allocation->index_count();
+    EXPECT_EQ(valid.vertex_offset, 0u);
+    EXPECT_EQ(valid.index_offset, 0u);
+    EXPECT_FALSE(driver.DrawOwnedPooledTile(valid, count));
+    EXPECT_FALSE(driver.DrawPooledTile(valid, 0));
+    EXPECT_FALSE(driver.DrawPooledTile(valid, -1));
+    EXPECT_FALSE(driver.DrawPooledTile(valid, count + 1));
+    for (unsigned invalid = 0; invalid < 7; ++invalid) {
+        auto refused = valid;
+        switch (invalid) {
+            case 0:
+                refused.vertex_bytes = 0;
+                break;
+            case 1:
+                refused.index_bytes = 0;
+                break;
+            case 2:
+                refused.vertex_offset = std::numeric_limits<std::uint64_t>::max();
+                break;
+            case 3:
+                refused.index_offset = std::numeric_limits<std::uint64_t>::max();
+                break;
+            case 4:
+                refused.vertex_bytes = std::numeric_limits<std::uint64_t>::max();
+                break;
+            case 5:
+                refused.index_bytes = std::numeric_limits<std::uint64_t>::max();
+                break;
+            case 6:
+                refused.base_vertex = -1;
+                break;
+        }
+        EXPECT_FALSE(driver.DrawPooledTile(refused, count));
+        ASSERT_TRUE(driver.BindLiveOwnership({}));
+        EXPECT_FALSE(driver.DrawOwnedPooledTile(refused, count));
+        driver.UnbindLiveOwnership();
+        probe.ExpectRestored();
+    }
+}
+
+namespace {
+void APIENTRY RefuseTilePoolUpload(GLuint, GLintptr, GLsizeiptr, const void*) {
+    glEnable(static_cast<GLenum>(0));
+}
+} // namespace
+
+TEST(RenderSmokeTest, FarWorldTilePoolUploadErrorReturnsBothRangesBeforeFallback) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    const auto mesh = TilePoolMeshes()[1];
+    FarVolumeGlDriver driver({65536, 32768, 4});
+    std::unique_ptr<FarVolumeGpuAllocation> fallback;
+    {
+        struct UploadFailureScope {
+            PFNGLNAMEDBUFFERSUBDATAPROC upload = glNamedBufferSubData;
+            bool debug_enabled = glIsEnabled(GL_DEBUG_OUTPUT) == GL_TRUE;
+            UploadFailureScope() {
+                glDisable(GL_DEBUG_OUTPUT);
+                glNamedBufferSubData = RefuseTilePoolUpload;
+            }
+            ~UploadFailureScope() {
+                glNamedBufferSubData = upload;
+                if (debug_enabled)
+                    glEnable(GL_DEBUG_OUTPUT);
+            }
+        } failure;
+        fallback = UploadFarVolumeGpu(mesh, driver);
+    }
+    ASSERT_TRUE(fallback);
+    const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(fallback.get());
+    ASSERT_NE(allocation, nullptr);
+    EXPECT_FALSE(allocation->pooled());
+    probe.ExpectRestored();
+    auto resource = UploadFarVolumeGpu(mesh, driver);
+    ASSERT_TRUE(resource);
+    allocation = dynamic_cast<const FarVolumeGlAllocation*>(resource.get());
+    ASSERT_NE(allocation, nullptr);
+    ASSERT_TRUE(allocation->pooled());
+    EXPECT_EQ(allocation->pool_slot().vertex_offset, 0u);
+    EXPECT_EQ(allocation->pool_slot().index_offset, 0u);
+    probe.ExpectRestored();
+}
+
+TEST(RenderSmokeTest, FarWorldEmptyTilePoolDestructionAllowsDetachedContext) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    auto driver = std::make_unique<FarVolumeGlDriver>(FarVolumeGlPoolConfig{65536, 32768, 4});
+    auto resource = UploadFarVolumeGpu(TilePoolMeshes()[1], *driver);
+    ASSERT_TRUE(resource);
+    const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(resource.get());
+    ASSERT_NE(allocation, nullptr);
+    ASSERT_TRUE(allocation->pooled());
+    resource.reset();
+    auto* current = glfwGetCurrentContext();
+    glfwMakeContextCurrent(nullptr);
+    EXPECT_EQ(glfwGetCurrentContext(), nullptr);
+    driver.reset();
+    glfwMakeContextCurrent(current);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+namespace {
+using namespace Luminumbra::Rendering;
 // Sample the centre pixel of an odd-sized viewport at the exact centre ray.
 // A 1x1 viewport collapses oblique boundary triangles at rasterizer subpixel
 // precision, before the ownership/arrival fragment code can run.
@@ -7700,9 +8141,9 @@ public:
                 glUniform1f(Location(path, "u_farRayBiasMeters"), injected_bias_);
                 inject_bias_ = false;
             }
-            EXPECT_TRUE(driver_.BindLiveOwnership({}));
-            EXPECT_TRUE(DrawFarVolumeGpu(*allocation_, driver_));
-            driver_.UnbindLiveOwnership();
+            EXPECT_TRUE(GeometryDriver(path).BindLiveOwnership({}));
+            EXPECT_TRUE(DrawFarVolumeGpu(*allocation_, GeometryDriver(path)));
+            GeometryDriver(path).UnbindLiveOwnership();
         } else {
             uniforms_[path].Reset();
             // Deliberately poisonous ladder metadata proves the disabled branch
@@ -7715,7 +8156,7 @@ public:
                 glUniform1i(Location(path, "u_useInstanceOrigin"), 1);
                 glVertexAttrib3f(3, 0, 0, 0);
             }
-            EXPECT_TRUE(DrawFarVolumeGpu(*allocation_, driver_));
+            EXPECT_TRUE(DrawFarVolumeGpu(*allocation_, GeometryDriver(path)));
         }
         Pixel result;
         glReadPixels(0, 0, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &result.depth);
@@ -7760,7 +8201,7 @@ public:
             mesh.vertices.push_back(
                 {camera.Position + relative + glm::transpose(rotation) * corner, {0, 0, 1}, 1});
         mesh.indices = {0, 1, 2};
-        allocation_ = UploadFarVolumeGpu(mesh, driver_);
+        allocation_ = UploadFarVolumeGpu(mesh, GeometryDriver(path));
         ASSERT_TRUE(allocation_);
         if (path != 0) {
             const auto* gl_allocation =
@@ -7900,6 +8341,9 @@ public:
     }
 
 private:
+    FarVolumeGlDriver& GeometryDriver(std::size_t path) {
+        return path == 0 ? driver_ : attribute_driver_;
+    }
     GLint Location(std::size_t path, const char* name) const {
         return glGetUniformLocation(programs_[path], name);
     }
@@ -7910,6 +8354,8 @@ private:
     std::array<FarWorldPassUniforms, 3> uniforms_{};
     GLuint fbo_ = 0, depth_ = 0, lut_ = 0, terrain_ = 0, palette_ = 0;
     FarVolumeGlDriver driver_;
+    // Alternate vertex layouts require individually mutable VAOs.
+    FarVolumeGlDriver attribute_driver_{FarVolumeGlPoolConfig{0, 0, 0}};
     std::unique_ptr<FarVolumeGpuAllocation> allocation_;
 };
 

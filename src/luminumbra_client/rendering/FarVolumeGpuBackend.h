@@ -18,6 +18,14 @@ enum class FarVolumeVertexAttribute {
     Material = 2
 };
 
+struct FarVolumePoolSlot {
+    std::uint64_t vertex_offset = 0, vertex_bytes = 0, index_offset = 0, index_bytes = 0;
+    std::int32_t base_vertex = 0;
+    bool valid() const noexcept {
+        return vertex_bytes > 0 && index_bytes > 0;
+    }
+};
+
 // Only the operations used by the uploader. Attribute formats are fixed:
 // 0 position = 3 float, 1 normal = 3 float, 2 material = 1 unsigned integer.
 // Driver and exact context outlive every allocation. All methods, including
@@ -29,6 +37,37 @@ public:
     // Reads one error only. An earlier error is consumed and causes refusal;
     // the uploader never drains or silently continues past unknown errors.
     virtual bool HasError() noexcept = 0;
+    // Owner thread only. Uploads both stores and returns their slot on success.
+    // On false nothing is retained; the uploader uses per-tile objects instead.
+    virtual bool AcquirePooledTile(const void* vertices,
+                                   std::uint64_t vertex_bytes,
+                                   const void* indices,
+                                   std::uint64_t index_bytes,
+                                   FarVolumePoolSlot& slot) noexcept {
+        (void)vertices;
+        (void)vertex_bytes;
+        (void)indices;
+        (void)index_bytes;
+        (void)slot;
+        return false;
+    }
+    // Owner thread only; returns a successfully acquired slot without GL work.
+    virtual void ReleasePooledTile(const FarVolumePoolSlot& slot) noexcept {
+        (void)slot;
+    }
+    // Owner thread only; submission owns state until UnbindLiveOwnership.
+    virtual bool DrawOwnedPooledTile(const FarVolumePoolSlot& slot,
+                                     std::int32_t index_count) noexcept {
+        (void)slot;
+        (void)index_count;
+        return false;
+    }
+    // Owner thread only; owns error checking and binding save/restore itself.
+    virtual bool DrawPooledTile(const FarVolumePoolSlot& slot, std::int32_t index_count) noexcept {
+        (void)slot;
+        (void)index_count;
+        return false;
+    }
     virtual void GetVertexArrayBinding(std::uint32_t& name) noexcept = 0;
     virtual void GetVertexBufferBinding(std::uint32_t& name) noexcept = 0;
     virtual void CreateVertexArray(std::uint32_t& name) noexcept = 0;
@@ -84,8 +123,10 @@ bool CheckFarVolumeGpuSizes(std::uint64_t vertex_count,
                             std::uint64_t index_count,
                             FarVolumeGpuSizes& sizes) noexcept;
 
-// One VAO, VBO and EBO, with immediate ownership even on partial creation.
+// A pool slot or one VAO, VBO and EBO, owned even on partial creation.
 // bytes() reports logical buffer stores, excluding driver overhead/physical VRAM.
+// Pool alignment padding is uncharged: the pool is one fixed, bounded,
+// separately sized store. Residency still charges unaligned logical tile bytes.
 // Resources MUST be unbound before retirement/replacement by the renderer.
 // Destruction on the wrong thread/context terminates so the upstream charge
 // cannot be released while GPU objects still exist. No deferred deletion.
@@ -114,6 +155,12 @@ public:
     std::int32_t index_count() const noexcept {
         return sizes_.index_count;
     }
+    bool pooled() const noexcept {
+        return pooled_;
+    }
+    const FarVolumePoolSlot& pool_slot() const noexcept {
+        return slot_;
+    }
 
 private:
     friend std::unique_ptr<FarVolumeGpuAllocation> UploadFarVolumeGpu(const FarVolumeRenderMesh&,
@@ -123,11 +170,13 @@ private:
         , sizes_(sizes) {}
     FarVolumeGpuDriver& driver_;
     FarVolumeGpuSizes sizes_;
+    FarVolumePoolSlot slot_;
+    bool pooled_ = false;
     std::uint32_t vao_ = 0, vbo_ = 0, ebo_ = 0;
 };
 
 // Call only after UploadFarVolume's exact-byte admission. No extra reservation,
-// cache, reuse or staging stores. Invalid geometry makes no driver calls.
+// staging stores or residency charge. Invalid geometry makes no driver calls.
 // Saves/restores VAO and ARRAY_BUFFER (the saved VAO owns its EBO binding).
 // Restoration is checked before success; guarantees require a functioning
 // context. Allocation failure may throw before any object creation.

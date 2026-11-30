@@ -2,18 +2,31 @@
 
 #include "FarVolumeGpuBackend.h"
 
+#include <memory>
 #include <thread>
 
 struct GLFWwindow;
 
 namespace Luminumbra::Rendering {
 
+// One fixed uncharged geometry store in addition to per-tile fallbacks.
+// 64/32 MiB bounds vertex/index storage for reuse; these are bounds, not tier
+// budgets. The 2:1 split favors wider vertices while capping backing storage
+// at 96 MiB; logical residency charges and admission policy are unchanged.
+inline constexpr std::uint64_t kFarVolumeVertexPoolBytes = 64 * 1024 * 1024;
+inline constexpr std::uint64_t kFarVolumeIndexPoolBytes = 32 * 1024 * 1024;
+struct FarVolumeGlPoolConfig {
+    std::uint64_t vertex_pool_bytes = kFarVolumeVertexPoolBytes;
+    std::uint64_t index_pool_bytes = kFarVolumeIndexPoolBytes;
+    std::size_t max_tiles = 4096;
+};
+
 // Construct on the owner thread with the exact context current, after glad was
 // loaded by the client (OpenGL 4.5 minimum). This adapter never loads functions.
 // Context, function table and this driver must outlive all its allocations.
 class FarVolumeGlDriver final : public FarVolumeGpuDriver {
 public:
-    FarVolumeGlDriver() noexcept;
+    explicit FarVolumeGlDriver(const FarVolumeGlPoolConfig& config = {}) noexcept;
     ~FarVolumeGlDriver() noexcept override;
     FarVolumeGlDriver(const FarVolumeGlDriver&) = delete;
     FarVolumeGlDriver& operator=(const FarVolumeGlDriver&) = delete;
@@ -21,6 +34,15 @@ public:
     FarVolumeGlDriver& operator=(FarVolumeGlDriver&&) = delete;
     bool ValidContext() const noexcept override;
     bool HasError() noexcept override;
+    bool AcquirePooledTile(const void* vertices,
+                           std::uint64_t vertex_bytes,
+                           const void* indices,
+                           std::uint64_t index_bytes,
+                           FarVolumePoolSlot& slot) noexcept override;
+    void ReleasePooledTile(const FarVolumePoolSlot& slot) noexcept override;
+    bool DrawOwnedPooledTile(const FarVolumePoolSlot& slot,
+                             std::int32_t index_count) noexcept override;
+    bool DrawPooledTile(const FarVolumePoolSlot& slot, std::int32_t index_count) noexcept override;
     void GetVertexArrayBinding(std::uint32_t& name) noexcept override;
     void GetVertexBufferBinding(std::uint32_t& name) noexcept override;
     void CreateVertexArray(std::uint32_t& name) noexcept override;
@@ -47,6 +69,12 @@ public:
     void ReleaseLiveOwnership() noexcept override;
 
 private:
+    struct TilePool;
+    bool CreatePool() noexcept;
+    bool ValidPoolSlot(const FarVolumePoolSlot& slot, std::int32_t index_count) const noexcept;
+    const FarVolumeGlPoolConfig pool_config_;
+    std::unique_ptr<TilePool> pool_;
+    bool pool_failed_ = false;
     struct TileBinding {
         std::int32_t buffer = 0;
         std::int64_t start = 0, size = 0;

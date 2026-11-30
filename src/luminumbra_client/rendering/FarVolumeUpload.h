@@ -8,9 +8,10 @@
 
 namespace Luminumbra::Rendering {
 
-// Backend resource destructor frees its actual GPU objects on the owner thread.
-// Upload allocates exactly the admitted byte count. All backend temporary GL
-// objects are also RAII-managed on failure; no uncharged caching/extra buffers.
+// Backend resource destructor retires its geometry on the owner thread.
+// Upload reports exactly the admitted logical byte count. Backend temporary GL
+// objects are RAII-managed on failure. The optional geometry pool is a fixed,
+// separately bounded store; alignment padding does not alter residency charges.
 class FarVolumeGpuAllocation {
 public:
     virtual ~FarVolumeGpuAllocation() = default;

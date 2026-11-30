@@ -63,10 +63,14 @@ bool CheckFarVolumeGpuSizes(std::uint64_t vertices,
 }
 
 FarVolumeGlAllocation::~FarVolumeGlAllocation() noexcept {
-    if (!vao_ && !vbo_ && !ebo_)
+    if (!pooled_ && !vao_ && !vbo_ && !ebo_)
         return;
     if (!driver_.ValidContext())
         std::terminate();
+    if (pooled_) {
+        driver_.ReleasePooledTile(slot_);
+        return;
+    }
     if (vao_)
         driver_.DeleteVertexArray(vao_);
     if (vbo_)
@@ -86,6 +90,23 @@ std::unique_ptr<FarVolumeGpuAllocation> UploadFarVolumeGpu(const FarVolumeRender
             return nullptr;
     if (!driver.ValidContext() || driver.HasError())
         return nullptr;
+    FarVolumePoolSlot slot;
+    if (driver.AcquirePooledTile(mesh.vertices.data(),
+                                 sizes.vertex_bytes,
+                                 mesh.indices.data(),
+                                 sizes.index_bytes,
+                                 slot)) {
+        try {
+            auto pooled =
+                std::unique_ptr<FarVolumeGlAllocation>(new FarVolumeGlAllocation(driver, sizes));
+            pooled->slot_ = slot;
+            pooled->pooled_ = true;
+            return pooled;
+        } catch (...) {
+            driver.ReleasePooledTile(slot);
+            throw;
+        }
+    }
     std::uint32_t saved_vao = 0, saved_vbo = 0;
     driver.GetVertexArrayBinding(saved_vao);
     if (driver.HasError())
@@ -150,9 +171,15 @@ std::unique_ptr<FarVolumeGpuAllocation> UploadFarVolumeGpu(const FarVolumeRender
 }
 bool DrawFarVolumeGpu(const FarVolumeGpuAllocation& resource, FarVolumeGpuDriver& driver) noexcept {
     const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(&resource);
-    if (!allocation || !allocation->UsesDriver(driver) || !allocation->native_vao() ||
-        allocation->index_count() <= 0 || !driver.ValidContext())
+    if (!allocation || !allocation->UsesDriver(driver) ||
+        !(allocation->native_vao() || allocation->pooled()) ||
+        (allocation->index_count() <= 0 || !driver.ValidContext()))
         return false;
+    if (allocation->pooled()) {
+        return driver.SubmissionStateOwned()
+                   ? driver.DrawOwnedPooledTile(allocation->pool_slot(), allocation->index_count())
+                   : driver.DrawPooledTile(allocation->pool_slot(), allocation->index_count());
+    }
     if (driver.SubmissionStateOwned())
         return driver.DrawOwnedTile(allocation->native_vao(),
                                     allocation->native_vbo(),
