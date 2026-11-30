@@ -551,7 +551,7 @@ TEST(FieldPageStateTest, NeighbouringRegionsPartitionTheCellRectangle) {
 }
 
 TEST(FieldPageStateTest, SeedValueGoldensAreStable) {
-    EXPECT_EQ(FieldPageState::seed_value(1337, 0, 0, 0, 0), 2954);
+    EXPECT_EQ(FieldPageState::seed_value(1337, 0, 0, 0, 0), 1630);
     EXPECT_EQ(FieldPageState::seed_value(1337, 4, -1, 5, 3), 39276);
     EXPECT_EQ(FieldPageState::seed_value(4294967295ULL, 2, 699050, -699051, 123456789ULL), 65535);
 }
@@ -564,12 +564,12 @@ TEST(FieldPageStateTest, WeatherLatticeGoldensPinInterpolationAndSignedWind) {
     };
     // Independent integer reference, including negative floor division, both time
     // nodes, spatial boundaries, stretching/clamping and signed wind conversion.
-    constexpr std::array<Golden, 6> goldens{{{-65, 63, 6749, {53248, 6734, 52652, 0, 41548}},
-                                             {-64, 64, 6750, {53248, 6755, 52712, 0, 9588}},
-                                             {-1, -65, 6751, {12287, 7414, 0, 64580, 18586}},
-                                             {0, -64, 1234, {4618, 53248, 53880, 19294, 874}},
-                                             {63, -1, 9876, {65095, 12287, 39592, 65535, 57257}},
-                                             {64, 0, 20250, {53248, 55162, 0, 5960, 48621}}}};
+    constexpr std::array<Golden, 6> goldens{{{-65, 63, 6749, {58752, 3717, 52652, 0, 41548}},
+                                             {-64, 64, 6750, {58752, 3729, 52712, 0, 9588}},
+                                             {-1, -65, 6751, {6783, 4093, 0, 64580, 18586}},
+                                             {0, -64, 1234, {2549, 58752, 53880, 19294, 874}},
+                                             {63, -1, 9876, {65292, 6783, 39592, 65535, 57257}},
+                                             {64, 0, 20250, {58752, 59808, 0, 5960, 48621}}}};
     for (const auto& golden : goldens) {
         for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
             EXPECT_EQ(FieldPageState::seed_value(kSeed, channel, golden.x, golden.z, golden.epoch),
@@ -582,9 +582,47 @@ TEST(FieldPageStateTest, RegionalSeedStreamsKeepOffsetsAndChargeValues) {
     EXPECT_EQ(FieldPageState::kSeedOffset, 39u);
     EXPECT_EQ(FieldPageState::kWeatherSeedOffset, 40u);
     // Weather uses its lattice domain; charge retains the original ambient hash.
-    EXPECT_EQ(FieldPageState::seed_value(1337, 0, 0, 0, 0), 2954);
+    EXPECT_EQ(FieldPageState::seed_value(1337, 0, 0, 0, 0), 1630);
     EXPECT_EQ(FieldPageState::seed_value(1337, 4, -1, 5, 3), 39276);
     EXPECT_EQ(FieldPageState::seed_value(4294967295ULL, 2, 699050, -699051, 123456789ULL), 65535);
+}
+
+TEST(FieldPageStateTest, RegionalGroundWindSpeedDistributionMatchesTunedRange) {
+    constexpr std::int32_t side = 64;
+    constexpr std::uint64_t time_samples = 16;
+    constexpr std::size_t sample_count = side * side * time_samples;
+    constexpr std::int64_t words_per_mps = 1024;
+    for (const auto seed : {std::uint64_t{0}, kSeed}) {
+        SCOPED_TRACE(seed);
+        // Bounded to 65,536 magnitudes per seed, over the full regional domain
+        // and one lattice time period. Compare squared speeds without rounding.
+        std::vector<std::int64_t> speeds_squared;
+        speeds_squared.reserve(sample_count);
+        for (std::uint64_t time = 0; time < time_samples; ++time) {
+            const auto epoch = time * FieldPageState::kWeatherEpochSpan / time_samples;
+            for (std::int32_t z = 0; z < side; ++z) {
+                for (std::int32_t x = 0; x < side; ++x) {
+                    const auto coordinate = [](std::int32_t index) {
+                        return static_cast<std::int32_t>(
+                            kMin + (static_cast<std::int64_t>(kMax) - kMin) * index / (side - 1));
+                    };
+                    const auto wind_x = static_cast<std::int64_t>(std::bit_cast<std::int16_t>(
+                        FieldPageState::seed_value(seed, 0, coordinate(x), coordinate(z), epoch)));
+                    const auto wind_z = static_cast<std::int64_t>(std::bit_cast<std::int16_t>(
+                        FieldPageState::seed_value(seed, 1, coordinate(x), coordinate(z), epoch)));
+                    speeds_squared.push_back(wind_x * wind_x + wind_z * wind_z);
+                }
+            }
+        }
+        ASSERT_EQ(speeds_squared.size(), sample_count);
+        std::sort(speeds_squared.begin(), speeds_squared.end());
+        const auto median = speeds_squared[sample_count / 2];
+        // Nearest-rank 99th percentile, evaluated separately for each seed.
+        const auto p99 = speeds_squared[(99 * sample_count + 99) / 100 - 1];
+        EXPECT_GE(median, 25 * words_per_mps * words_per_mps);
+        EXPECT_LE(median, 49 * words_per_mps * words_per_mps);
+        EXPECT_LE(p99, 256 * words_per_mps * words_per_mps);
+    }
 }
 
 TEST(FieldPageStateTest, WeatherSeedDomainsRemainDistinct) {
@@ -777,7 +815,11 @@ TEST(FieldPageStateTest, EvolvedWeatherAndWindRemainContinuousForOneDay) {
                 const auto magnitude = [](const auto& wind) {
                     return wind[0] * wind[0] + wind[1] * wind[1];
                 };
-                if (magnitude(previous) > 512 * 512 && magnitude(wind_previous) > 512 * 512) {
+                // Keep the original raw-word direction threshold at exactly 53/96
+                // of its previous value, comparing squared magnitudes as integers.
+                constexpr std::int64_t threshold_squared = 512LL * 512 * 53 * 53;
+                if (magnitude(previous) * 96 * 96 > threshold_squared &&
+                    magnitude(wind_previous) * 96 * 96 > threshold_squared) {
                     direction_flips +=
                         previous[0] * wind_previous[0] + previous[1] * wind_previous[1] < 0;
                 }

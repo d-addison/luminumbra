@@ -247,9 +247,13 @@ inline std::int64_t WeatherLerp(std::int64_t a, std::int64_t b, std::int64_t wei
 inline std::uint16_t WeatherWord(int channel, std::int64_t value) {
     const auto stretched =
         std::clamp(32768 + (value - 32768) * 2, std::int64_t{0}, std::int64_t{65535});
-    return channel < 2 ? static_cast<std::uint16_t>(
-                             static_cast<std::int16_t>(((stretched - 32768) * 3) >> 3))
-                       : static_cast<std::uint16_t>(stretched);
+    if (channel < 2) {
+        // 53/96 of the previous wind scale gives a ground-speed median near 6 m/s.
+        const auto wind =
+            std::clamp(((stretched - 32768) * 53) >> 8, std::int64_t{-32768}, std::int64_t{32767});
+        return static_cast<std::uint16_t>(static_cast<std::int16_t>(wind));
+    }
+    return static_cast<std::uint16_t>(stretched);
 }
 
 struct WeatherLattice {
