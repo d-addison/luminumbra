@@ -1973,6 +1973,11 @@ void RenderPipeline::enumerate_shaders(
     visit("god_rays", m_god_rays_pass->shader().get());
     visit("cloud_composite", m_cloud_composite_shader.get());
     visit("waterfall", m_waterfall_pass->shader().get());
+    // the lightning overlay (built by prewarm during world entry, otherwise on the first
+    // strike). A failed build stays here as an invalid program so reload can recover it.
+    if (m_lighting_pass->lightning_overlay_shader()) {
+        visit("lightning_overlay", m_lighting_pass->lightning_overlay_shader().get());
+    }
     // the WBOIT glass chain (built by prewarm during world entry, otherwise lazily:
     // null until glass first appears; health reports "not initialized" until then).
     if (m_glass_oit_pass->accum_shader()) {
@@ -2005,6 +2010,11 @@ RenderPipeline::ShaderReloadReport RenderPipeline::reload_all_shaders() {
     // broken edit keeps the previous good program and lands in `failures` with
     // its diagnostic; the session never breaks. Render-only; never world_hash.
     ShaderReloadReport report;
+    // A glass program rejected by layout validation is deleted and so absent from the
+    // roster; rebuild it first so the roster pass below reports on it like any other.
+    RenderContext glass_ctx;
+    glass_ctx.frozen_replay = m_far_world_paired;
+    m_glass_oit_pass->reload_missing_shaders(glass_ctx, m_root_path);
     enumerate_shaders([&report](const char* name, Shader* shader) {
         if (!shader)
             return;
@@ -4536,7 +4546,9 @@ void RenderPipeline::on_resize(u32 new_width, u32 new_height) {
     // skybox / far-LOD passes read the resized G-buffer and lighting targets
     // through the shared pipeline state and pick up the new size automatically.
     // SCALED intermediates reallocate at internal res (== output at scale 1.0).
-    m_glass_oit_pass->destroy(); // release the OIT attachment before replacing shared depth
+    // Release the OIT attachment before replacing shared depth. Only the targets go: the
+    // (pre-warmed) glass programs do not depend on the extent and survive the resize.
+    m_glass_oit_pass->destroy_targets();
     m_lighting_pass->destroy_lighting_fbo(m_render_registry);
     m_lighting_pass->init_lighting_fbo(m_render_registry, m_internal_width, m_internal_height);
     m_gbuffer_pass->destroy_gbuffer(m_render_registry);
@@ -4623,8 +4635,9 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
             }
             // OIT borrows lighting depth outside the registry. Detach it before
             // the transaction can retire depth, including failure/rollback
-            // cleanup. The next glass frame lazily recreates its targets.
-            m_glass_oit_pass->destroy();
+            // cleanup. The next glass frame lazily recreates its targets and reuses the
+            // existing glass programs.
+            m_glass_oit_pass->destroy_targets();
             if (!m_render_registry.replace_targets(std::span(extents).first(extent_count))) {
                 LUMINUMBRA_CORE_ERROR(
                     "Render scale target allocation failed; keeping previous scale");

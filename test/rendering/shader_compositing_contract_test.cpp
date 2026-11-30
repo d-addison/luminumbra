@@ -821,15 +821,22 @@ TEST(GlassOitContract, DestroyedBeforeLightingDepthInEveryLifecyclePath) {
     const std::string source = ReadShader("src/luminumbra_client/rendering/RenderPipeline.cpp");
     ASSERT_FALSE(source.empty());
 
-    const char* const functions[] = {
-        "void RenderPipeline::on_resize(u32 new_width, u32 new_height)",
-        "void RenderPipeline::cleanup_gpu_resources()",
+    // A resize keeps the pre-warmed glass programs and releases only the targets that
+    // borrow the lighting depth; shutdown releases the whole pass.
+    struct Lifecycle {
+        const char* signature;
+        const char* release;
     };
-    for (const char* signature : functions) {
+    const Lifecycle functions[] = {
+        {"void RenderPipeline::on_resize(u32 new_width, u32 new_height)",
+         "m_glass_oit_pass->destroy_targets()"},
+        {"void RenderPipeline::cleanup_gpu_resources()", "m_glass_oit_pass->destroy()"},
+    };
+    for (const auto& [signature, release] : functions) {
         SCOPED_TRACE(signature);
         const std::string body = ExtractBlock(source, signature);
         ASSERT_FALSE(body.empty());
-        const std::size_t destroy_pos = body.find("m_glass_oit_pass->destroy()");
+        const std::size_t destroy_pos = body.find(release);
         const std::size_t depth_pos = body.find("m_lighting_pass->destroy_lighting_fbo(");
         ASSERT_NE(destroy_pos, std::string::npos);
         ASSERT_NE(depth_pos, std::string::npos);
@@ -843,7 +850,7 @@ TEST(GlassOitContract, DestroyedBeforeLightingDepthInEveryLifecyclePath) {
     ExpectContains(apply, "resize_graphics_targets(config.render_scale,");
     const auto transaction = ExtractBlock(source, "bool RenderPipeline::resize_graphics_targets(");
     ASSERT_FALSE(transaction.empty());
-    const auto destroy_oit = transaction.find("m_glass_oit_pass->destroy()");
+    const auto destroy_oit = transaction.find("m_glass_oit_pass->destroy_targets()");
     const auto replace = transaction.find("m_render_registry.replace_targets(");
     ASSERT_NE(destroy_oit, std::string::npos);
     ASSERT_NE(replace, std::string::npos);

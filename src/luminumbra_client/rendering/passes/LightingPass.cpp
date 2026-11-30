@@ -743,12 +743,14 @@ void LightingPass::build_lightning_overlay_shader() {
     PassGl::label_gl_object(GL_PROGRAM,
                             m_lightning_overlay_shader ? m_lightning_overlay_shader->Id() : 0u,
                             "shader.lightning_overlay");
-    // Validate the overlay color and reversed-Z depth samplers.
-    if (m_lightning_overlay_shader && m_lightning_overlay_shader->IsValid()) {
-        if (const ExpectedLayout* layout = FindPassExpectedLayout("lightning_overlay");
-            layout && !m_lightning_overlay_shader->ValidateLayout(*layout)) {
-            m_lightning_overlay_shader.reset();
-        }
+    // Validate the overlay color and reversed-Z depth samplers. The expectation is
+    // registered even when the program failed to build (it then stays in the shader
+    // roster as an invalid program), so a Shader::Reload after the source is corrected
+    // re-validates against it instead of adopting an unchecked layout.
+    if (const ExpectedLayout* layout = FindPassExpectedLayout("lightning_overlay");
+        layout && !m_lightning_overlay_shader->ValidateLayout(*layout) &&
+        m_lightning_overlay_shader->IsValid()) {
+        m_lightning_overlay_shader.reset();
     }
 }
 

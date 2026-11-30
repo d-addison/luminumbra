@@ -87,6 +87,11 @@ public:
     const std::unique_ptr<Shader>& shader() const {
         return m_lighting_shader;
     }
+    // The lightning overlay program: null until prewarm or the first strike builds it, and
+    // non-null but invalid after a failed build so the shader roster can reload it.
+    const std::unique_ptr<Shader>& lightning_overlay_shader() const {
+        return m_lightning_overlay_shader;
+    }
 
 private:
     struct UniformNames;

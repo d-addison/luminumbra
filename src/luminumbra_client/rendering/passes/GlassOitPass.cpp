@@ -17,33 +17,60 @@ namespace Luminumbra::Rendering {
 GlassOitPass::GlassOitPass() = default;
 GlassOitPass::~GlassOitPass() = default;
 
-void GlassOitPass::build_shaders(const std::filesystem::path& root_path) {
+void GlassOitPass::build_accum_shader(const std::filesystem::path& root_path) {
     m_accum_shader =
         std::make_unique<Shader>((root_path / "res/shaders/glass_oit.vert").string().c_str(),
                                  (root_path / "res/shaders/glass_oit.frag").string().c_str());
     PassGl::label_gl_object(
         GL_PROGRAM, m_accum_shader ? m_accum_shader->Id() : 0u, "shader.glass_oit");
+    // The expectation is registered even when the program failed to build, so a later
+    // Shader::Reload re-validates against it instead of adopting an unchecked layout.
+    ExpectedLayout layout;
+    layout.pass_name = "glass_oit";
+    layout.samplers = {{"u_opaqueScene", GL_SAMPLER_2D, -1}};
+    if (!m_accum_shader->ValidateLayout(layout) && m_accum_shader->IsValid()) {
+        m_accum_shader.reset();
+    }
+}
+
+void GlassOitPass::build_resolve_shader(const std::filesystem::path& root_path) {
     m_resolve_shader = std::make_unique<Shader>(
         (root_path / "res/shaders/volumetric_lighting.vert").string().c_str(),
         (root_path / "res/shaders/glass_oit_resolve.frag").string().c_str());
     PassGl::label_gl_object(
         GL_PROGRAM, m_resolve_shader ? m_resolve_shader->Id() : 0u, "shader.glass_oit_resolve");
-    if (m_accum_shader && m_accum_shader->IsValid()) {
-        ExpectedLayout layout;
-        layout.pass_name = "glass_oit";
-        layout.samplers = {{"u_opaqueScene", GL_SAMPLER_2D, -1}};
-        if (!m_accum_shader->ValidateLayout(layout)) {
-            m_accum_shader.reset();
-        }
+    ExpectedLayout layout;
+    layout.pass_name = "glass_oit_resolve";
+    layout.samplers = {{"u_accum", GL_SAMPLER_2D, -1}, {"u_reveal", GL_SAMPLER_2D, -1}};
+    if (!m_resolve_shader->ValidateLayout(layout) && m_resolve_shader->IsValid()) {
+        m_resolve_shader.reset();
     }
-    if (m_resolve_shader && m_resolve_shader->IsValid()) {
-        ExpectedLayout layout;
-        layout.pass_name = "glass_oit_resolve";
-        layout.samplers = {{"u_accum", GL_SAMPLER_2D, -1}, {"u_reveal", GL_SAMPLER_2D, -1}};
-        if (!m_resolve_shader->ValidateLayout(layout)) {
-            m_resolve_shader.reset();
-        }
+}
+
+void GlassOitPass::build_shaders(const std::filesystem::path& root_path) {
+    m_shaders_built = true;
+    build_accum_shader(root_path);
+    build_resolve_shader(root_path);
+}
+
+bool GlassOitPass::reload_missing_shaders(const RenderContext& ctx,
+                                          const std::filesystem::path& root_path) {
+    LUMIN_PROFILE_ZONE_N("GL GlassOitPass.reload_missing_shaders");
+    // A program rejected by layout validation is deleted and absent from the shader
+    // roster, so the generic per-shader reload cannot restore it. Rebuild each missing
+    // program on its own: a rejected program never blocks its sibling, and a surviving
+    // program is left to the roster reload. Passes that never attempted their shaders
+    // stay lazy, and frozen replay never initializes.
+    if (ctx.frozen_replay || !m_shaders_built) {
+        return false;
     }
+    if (!m_accum_shader) {
+        build_accum_shader(root_path);
+    }
+    if (!m_resolve_shader) {
+        build_resolve_shader(root_path);
+    }
+    return shaders_ready();
 }
 
 bool GlassOitPass::shaders_ready() const {
@@ -97,7 +124,7 @@ bool GlassOitPass::prewarm(const RenderContext& ctx, const std::filesystem::path
     if (ctx.frozen_replay) {
         return false;
     }
-    if (!m_accum_shader && !m_resolve_shader) {
+    if (!m_shaders_built) {
         build_shaders(root_path);
     }
     return shaders_ready();
@@ -113,7 +140,7 @@ void GlassOitPass::execute_accum(const RenderContext& ctx, const GlassOitPassInp
     if (!input.glass_items || input.glass_items->empty() || input.glass_vao == 0) {
         return;
     }
-    if (!m_accum_shader && !m_resolve_shader) {
+    if (!m_shaders_built) {
         if (ctx.frozen_replay)
             return;
         // Lazy fallback when prewarm did not run: shaders first, then the targets below.
@@ -239,6 +266,11 @@ void GlassOitPass::execute_resolve(const RenderContext& ctx, const GlassOitPassI
 void GlassOitPass::destroy() {
     m_accum_shader.reset();
     m_resolve_shader.reset();
+    m_shaders_built = false;
+    destroy_targets();
+}
+
+void GlassOitPass::destroy_targets() {
     if (m_fbo) {
         glDeleteFramebuffers(1, &m_fbo);
         m_fbo = 0;

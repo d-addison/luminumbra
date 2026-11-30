@@ -27,7 +27,9 @@ struct GlassOitPassInput {
 // fullscreen quad from ctx. The pane list, pane VAO, and shader root are
 // pass-specific inputs. The MRT FBO and textures remain pass-owned raw GL
 // objects, preserving their lazy allocation and cleanup lifetime; the shaders can
-// additionally be built ahead of time by prewarm.
+// additionally be built ahead of time by prewarm. Shader lifetime is independent of
+// the targets: a resize rebuilds only the targets (destroy_targets), and a failed or
+// layout-rejected shader can be rebuilt on its own (reload_missing_shaders).
 class GlassOitPass {
 public:
     GlassOitPass();
@@ -40,8 +42,19 @@ public:
     // were already attempted keeps its state, so this is idempotent. Returns true when
     // both programs are valid. execute_accum remains the lazy fallback.
     bool prewarm(const RenderContext& ctx, const std::filesystem::path& root_path);
+    // Rebuilds each program that is absent after a build attempt (a layout-rejected
+    // program is deleted, so the shader roster cannot reload it), independently of its
+    // sibling. Present programs are untouched (the roster reload covers them). A pass
+    // that never attempted its shaders stays lazy and frozen replay never initializes.
+    // Returns true when both programs are valid; the targets follow on the next glass
+    // frame once they are.
+    bool reload_missing_shaders(const RenderContext& ctx, const std::filesystem::path& root_path);
     void execute_accum(const RenderContext& ctx, const GlassOitPassInput& input);
     void execute_resolve(const RenderContext& ctx, const GlassOitPassInput& input);
+    // Releases the targets only; the shaders (and any prewarm) survive. Used when the
+    // internal size changes and the shared lighting depth is replaced.
+    void destroy_targets();
+    // Releases the targets and the shaders.
     void destroy();
 
     // Const diagnostic for replay admission; shader validity is checked separately.
@@ -59,11 +72,14 @@ public:
 private:
     // Single shader build path shared by prewarm and the lazy first-glass-frame fallback.
     void build_shaders(const std::filesystem::path& root_path);
+    void build_accum_shader(const std::filesystem::path& root_path);
+    void build_resolve_shader(const std::filesystem::path& root_path);
     bool shaders_ready() const;
     // Creates the accum/reveal textures and the MRT FBO; false when the FBO is incomplete.
     bool create_targets(const RenderContext& ctx);
     std::unique_ptr<Shader> m_accum_shader;
     std::unique_ptr<Shader> m_resolve_shader;
+    bool m_shaders_built = false; // a build was attempted; cleared only by destroy()
     u32 m_fbo = 0;
     u32 m_accum_tex = 0;  // RGBA16F: rgb = sum(w*a*c), a = sum(w*a)
     u32 m_reveal_tex = 0; // R16F: product of (1 - a_i)
