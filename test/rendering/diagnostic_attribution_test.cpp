@@ -2986,8 +2986,9 @@ TEST(DiagnosticAttribution, LadderConsumesExactPreparedMetadataAtTheBackendDraw)
              "candidate.diagnostic_span = {record.request.span.min_y, record.request.span.max_y}");
     Contains(make, "candidate.diagnostic_water_indices = record.water_indices");
     Contains(renderer, "MakeFarWorldDrawCommand(");
-    Contains(Read("src/luminumbra_client/rendering/FarWorldHandoffRenderer.cpp"),
-             "MakeFarWorldDrawCommand(record,");
+    const auto handoff = Read("src/luminumbra_client/rendering/FarWorldHandoffRenderer.cpp");
+    Contains(handoff, "!MakeFarWorldDrawCommand(");
+    Contains(handoff, "record, c.camera, allocation->index_count(), command)");
     const auto pass = Read(kPass);
     const auto chunks = Body(pass, "void GBufferPass::geometry_pass_chunks(");
     Contains(chunks, "FarWorldDiagnosticDraw diagnostic_draw(capture)");
