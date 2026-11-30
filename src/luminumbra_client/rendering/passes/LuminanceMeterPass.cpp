@@ -62,7 +62,7 @@ bool LuminanceMeterPass::execute(const RenderContext& ctx, const std::filesystem
     glBindTexture(GL_TEXTURE_2D, ctx.lit_scene_color.id);
     glUniform1i(glGetUniformLocation(m_reduce_program, "u_scene"), 0);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_reduce_ssbo);
-    Luminumbra::Rendering::AttributedGl::Submit(glDispatchCompute, 1, 1, 1);
+    Luminumbra::Rendering::AttributedGl::Submit(glDispatchCompute, GLuint{1}, GLuint{1}, GLuint{1});
     // The ring's GPU->GPU copy must observe the SSBO write.
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, 0);
