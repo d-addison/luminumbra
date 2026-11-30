@@ -164,8 +164,9 @@ public:
         return cells.empty();
     }
     virtual void UnbindLiveOwnership() noexcept {}
-    // Consume end-of-pass errors after unbinding. Drivers without deferred
-    // error reporting return zero; a nonzero count invalidates the whole pass.
+    // Consume pass errors after unbinding: errors that in-pass draw checks read after a draw, and
+    // the end-of-pass drain. Drivers without deferred error reporting return zero;
+    // a nonzero count invalidates the whole pass.
     virtual std::uint32_t TakeDrainedErrorCount() noexcept {
         return 0;
     }

@@ -10,11 +10,24 @@
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"
 
+#include <array>
 #include <optional>
 
 namespace Luminumbra::Rendering {
 
 namespace {
+enum PaneUniform : std::size_t {
+    kPaneModel,
+    kPaneTint,
+    kPaneThickness,
+};
+constexpr std::array<const char*, 3> kPaneUniformNames{"u_model", "u_tint", "u_thickness"};
+static_assert(kPaneThickness + 1 == kPaneUniformNames.size());
+
+GLint QueryUniformLocation(std::uint32_t program, const char* name) {
+    return glGetUniformLocation(program, name);
+}
+
 // The reason a linked program was rejected, kept after the program itself is deleted.
 std::string LayoutRejectionReason(const Shader& shader, const ExpectedLayout& layout) {
     const std::string detail = ValidateReflectedLayout(shader.Reflected(), layout).diagnostic;
@@ -26,6 +39,7 @@ GlassOitPass::GlassOitPass() = default;
 GlassOitPass::~GlassOitPass() = default;
 
 void GlassOitPass::build_accum_shader(const std::filesystem::path& root_path) {
+    m_pane_locations.Reset();
     m_accum_shader =
         std::make_unique<Shader>((root_path / "res/shaders/glass_oit.vert").string().c_str(),
                                  (root_path / "res/shaders/glass_oit.frag").string().c_str());
@@ -110,7 +124,10 @@ bool GlassOitPass::create_targets(const RenderContext& ctx) {
         return t;
     };
     m_accum_tex = make_target(GL_RGBA16F, "oit.accum");
-    m_reveal_tex = make_target(GL_R16F, "oit.reveal");
+    // The reveal target may reuse a same-shape texture whose lifetime ends before this pass
+    // starts (the frame graph's transient target plan); it is cleared before every use.
+    m_reveal_borrowed = m_borrowed_reveal_tex != 0;
+    m_reveal_tex = m_reveal_borrowed ? m_borrowed_reveal_tex : make_target(GL_R16F, "oit.reveal");
     glGenFramebuffers(1, &m_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_accum_tex, 0);
@@ -217,11 +234,13 @@ void GlassOitPass::execute_accum(const RenderContext& ctx, const GlassOitPassInp
         glm::vec2(static_cast<float>(ctx.internal_w()), static_cast<float>(ctx.internal_h())));
     draw_shader->setVec3("u_cameraPos", ctx.camera->Position);
     draw_shader->setFloat("u_refractionStrength", 0.35f);
+    const auto& pane_loc = ResolvePassUniformLocations(
+        m_pane_locations, *draw_shader, kPaneUniformNames, QueryUniformLocation);
     glBindVertexArray(input.glass_vao);
     for (const GlassPaneItem& pane : *input.glass_items) {
-        draw_shader->setMat4("u_model", pane.model);
-        draw_shader->setVec3("u_tint", pane.tint);
-        draw_shader->setFloat("u_thickness", pane.thickness);
+        glUniformMatrix4fv(pane_loc[kPaneModel], 1, GL_FALSE, &pane.model[0][0]);
+        glUniform3fv(pane_loc[kPaneTint], 1, &pane.tint[0]);
+        glUniform1f(pane_loc[kPaneThickness], pane.thickness);
         if (auto* capture = GBufferDiagnosticCapture::Current()) {
             capture->write_current({.mesh_path = {},
                                     .shader_variant = "glass_oit",
@@ -278,6 +297,7 @@ void GlassOitPass::execute_resolve(const RenderContext& ctx, const GlassOitPassI
 }
 
 void GlassOitPass::destroy() {
+    m_pane_locations.Reset();
     m_accum_shader.reset();
     m_resolve_shader.reset();
     m_accum_rejection.clear();
@@ -295,10 +315,12 @@ void GlassOitPass::destroy_targets() {
         glDeleteTextures(1, &m_accum_tex);
         m_accum_tex = 0;
     }
-    if (m_reveal_tex) {
+    if (m_reveal_tex && !m_reveal_borrowed) {
         glDeleteTextures(1, &m_reveal_tex);
-        m_reveal_tex = 0;
     }
+    m_reveal_tex = 0;
+    m_reveal_borrowed = false;
+    m_borrowed_reveal_tex = 0;
 }
 
 } // namespace Luminumbra::Rendering

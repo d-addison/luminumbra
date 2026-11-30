@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -11,19 +12,159 @@
 #include "luminumbra_client/rendering/LightningBolt.h"
 #include "luminumbra_client/rendering/LiveStrikeComposer.h"
 #include "luminumbra_client/rendering/LiveStrikeTracker.h"
+#include "luminumbra_client/rendering/LiveStrikeVisibility.h"
 #include "luminumbra_common/systems/WindFieldSystem.h"
 
 namespace {
 
 using Luminumbra::Rendering::ComposeLiveStrikes;
+using Luminumbra::Rendering::EvaluateLiveStrike;
 using Luminumbra::Rendering::IsLiveBoltPenUp;
 using Luminumbra::Rendering::kLiveBoltPenUp;
 using Luminumbra::Rendering::LiveSegmentTouchesView;
+using Luminumbra::Rendering::LiveStrikeCameraWeather;
 using Luminumbra::Rendering::LiveStrikeTracker;
+using Luminumbra::Rendering::LiveStrikeVisibleRangeM;
 using Luminumbra::Rendering::ProjectedBoltPoint;
 using Luminumbra::Rendering::ProjectedLiveStrike;
 using Luminumbra::Rendering::SelectLiveStrikeGeometry;
 using Luminumbra::Systems::StrikeEvent;
+
+TEST(LiveStrikeVisibility, DistantStormAndExactRangeAreHidden) {
+    const LiveStrikeCameraWeather weather{};
+    for (const float distance : {9000.0f, Luminumbra::Rendering::kLiveStrikeClearRangeM}) {
+        const auto view = EvaluateLiveStrike(distance, 1.0f, weather);
+        EXPECT_FALSE(view.visible);
+        EXPECT_FLOAT_EQ(view.pulse, 0.0f);
+        EXPECT_FLOAT_EQ(view.ground_flash, 0.0f);
+    }
+}
+
+TEST(LiveStrikeVisibility, CloseStormLightsTheScene) {
+    const LiveStrikeCameraWeather weather{.storm_intensity = 0.8f};
+    const auto view = EvaluateLiveStrike(300.0f, 0.9f, weather);
+    EXPECT_TRUE(view.visible);
+    EXPECT_GT(view.pulse, 0.0f);
+    EXPECT_GT(view.ground_flash, 0.0f);
+    EXPECT_FLOAT_EQ(view.pulse, 0.22f * 0.9f / (1.0f + 300.0f / 400.0f));
+    EXPECT_FLOAT_EQ(view.ground_flash, 0.55f * 0.9f * (1.0f - 300.0f / 1500.0f));
+}
+
+TEST(LiveStrikeVisibility, InsideStormFootprintRequiresLocalStormWeather) {
+    using Luminumbra::Systems::WeatherCategory;
+    for (const auto category : {WeatherCategory::Clear,
+                                WeatherCategory::Overcast,
+                                WeatherCategory::Rain,
+                                WeatherCategory::Snow,
+                                WeatherCategory::Fog}) {
+        LiveStrikeCameraWeather weather{.category = category};
+        const auto hidden = EvaluateLiveStrike(100.0f, 0.9f, weather);
+        EXPECT_FALSE(hidden.visible);
+        EXPECT_FLOAT_EQ(hidden.pulse, 0.0f);
+        EXPECT_FLOAT_EQ(hidden.ground_flash, 0.0f);
+        EXPECT_TRUE(
+            EvaluateLiveStrike(Luminumbra::Rendering::kLiveStrikeStormFootprintM, 0.9f, weather)
+                .visible);
+        weather.storm_intensity = 0.5f;
+        const auto visible = EvaluateLiveStrike(100.0f, 0.9f, weather);
+        EXPECT_TRUE(visible.visible);
+        EXPECT_GT(visible.pulse, 0.0f);
+        EXPECT_GT(visible.ground_flash, 0.0f);
+        EXPECT_TRUE(EvaluateLiveStrike(0.0f, 0.9f, weather).visible);
+    }
+}
+
+TEST(LiveStrikeVisibility, FogAndPrecipitationReduceVisibilityRange) {
+    const LiveStrikeCameraWeather clear{};
+    const LiveStrikeCameraWeather fog{.category = Luminumbra::Systems::WeatherCategory::Fog};
+    const LiveStrikeCameraWeather rain{.category = Luminumbra::Systems::WeatherCategory::Rain,
+                                       .precip_intensity = 1.0f};
+    EXPECT_LT(LiveStrikeVisibleRangeM(fog), LiveStrikeVisibleRangeM(clear));
+    EXPECT_FLOAT_EQ(LiveStrikeVisibleRangeM(fog), Luminumbra::Rendering::kLiveStrikeFogRangeM);
+    EXPECT_LT(LiveStrikeVisibleRangeM(rain), LiveStrikeVisibleRangeM(clear));
+    EXPECT_FLOAT_EQ(LiveStrikeVisibleRangeM(rain), 1800.0f);
+    EXPECT_TRUE(EvaluateLiveStrike(2500.0f, 1.0f, clear).visible);
+    for (const auto& weather : {fog, rain}) {
+        const auto view = EvaluateLiveStrike(2500.0f, 1.0f, weather);
+        EXPECT_FALSE(view.visible);
+        EXPECT_FLOAT_EQ(view.pulse, 0.0f);
+        EXPECT_FLOAT_EQ(view.ground_flash, 0.0f);
+    }
+}
+
+TEST(LiveStrikeVisibility, PulseDecreasesWithDistanceAndFadesToZeroAtRange) {
+    const LiveStrikeCameraWeather weather{.storm_intensity = 0.8f};
+    float previous = EvaluateLiveStrike(0.0f, 1.0f, weather).pulse;
+    for (const float distance : {100.0f, 300.0f, 1000.0f, 1800.0f, 2400.0f, 2900.0f, 3000.0f}) {
+        const auto view = EvaluateLiveStrike(distance, 1.0f, weather);
+        EXPECT_LT(view.pulse, previous);
+        EXPECT_GE(view.pulse, 0.0f);
+        previous = view.pulse;
+    }
+    EXPECT_FLOAT_EQ(previous, 0.0f);
+    const auto midpoint = EvaluateLiveStrike(2400.0f, 1.0f, weather);
+    EXPECT_FLOAT_EQ(midpoint.pulse, 0.22f / (1.0f + 2400.0f / 400.0f) * 0.5f);
+}
+
+TEST(LiveStrikeVisibility, GroundFlashStopsAtItsOwnRange) {
+    const LiveStrikeCameraWeather weather{};
+    const float impact_range = Luminumbra::Rendering::kLiveStrikeGroundFlashRangeM;
+    const auto inside = EvaluateLiveStrike(std::nextafter(impact_range, 0.0f), 0.2f, weather);
+    EXPECT_TRUE(inside.visible);
+    EXPECT_GT(inside.ground_flash, 0.0f);
+    for (const float distance : {impact_range, 2000.0f}) {
+        const auto view = EvaluateLiveStrike(distance, 0.9f, weather);
+        EXPECT_TRUE(view.visible);
+        EXPECT_GT(view.pulse, 0.0f);
+        EXPECT_FLOAT_EQ(view.ground_flash, 0.0f);
+    }
+}
+
+TEST(LiveStrikeVisibility, InvalidDistancesAndNanMagnitudeAreHiddenWithoutThrowing) {
+    const LiveStrikeCameraWeather weather{.storm_intensity = 0.8f};
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float infinity = std::numeric_limits<float>::infinity();
+    for (const float distance : {nan, infinity, -infinity, -1.0f}) {
+        Luminumbra::Rendering::LiveStrikeView view{};
+        EXPECT_NO_THROW(view = EvaluateLiveStrike(distance, 0.9f, weather));
+        EXPECT_FALSE(view.visible);
+        EXPECT_FLOAT_EQ(view.pulse, 0.0f);
+        EXPECT_FLOAT_EQ(view.ground_flash, 0.0f);
+    }
+    const auto view = EvaluateLiveStrike(300.0f, nan, weather);
+    EXPECT_FALSE(view.visible);
+    EXPECT_FLOAT_EQ(view.pulse, 0.0f);
+    EXPECT_FLOAT_EQ(view.ground_flash, 0.0f);
+}
+
+TEST(LiveStrikeVisibility, MagnitudeSaturatesAtBothEndpoints) {
+    const LiveStrikeCameraWeather weather{};
+    const float infinity = std::numeric_limits<float>::infinity();
+    for (const float magnitude : {-infinity, -1.0f, 0.0f, 0.1f, 0.2f, 1.0f, 2.0f, infinity}) {
+        const float clamped = magnitude <= 0.2f ? 0.2f : 1.0f;
+        const auto view = EvaluateLiveStrike(300.0f, magnitude, weather);
+        const auto expected = EvaluateLiveStrike(300.0f, clamped, weather);
+        EXPECT_TRUE(view.visible);
+        EXPECT_FLOAT_EQ(view.pulse, expected.pulse);
+        EXPECT_FLOAT_EQ(view.ground_flash, expected.ground_flash);
+    }
+}
+
+TEST(LiveStrikeVisibility, DegenerateWeatherKeepsRangeFiniteAndRequiresPositiveStormIntensity) {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float infinity = std::numeric_limits<float>::infinity();
+    for (const float precip : {-infinity, -1.0f, 0.0f, nan, 1.0f, 2.0f, infinity}) {
+        const LiveStrikeCameraWeather weather{.precip_intensity = precip};
+        const float expected = precip > 0.0f ? 1800.0f : 3000.0f;
+        EXPECT_FLOAT_EQ(LiveStrikeVisibleRangeM(weather), expected);
+    }
+    for (const float storm : {-infinity, -1.0f, 0.0f, nan}) {
+        const auto view = EvaluateLiveStrike(100.0f, 0.9f, {.storm_intensity = storm});
+        EXPECT_FALSE(view.visible);
+        EXPECT_FLOAT_EQ(view.pulse, 0.0f);
+        EXPECT_FLOAT_EQ(view.ground_flash, 0.0f);
+    }
+}
 
 TEST(LiveStrikeTracker, DistinctSameTickIdentitiesAreConsumedOnce) {
     LiveStrikeTracker tracker;

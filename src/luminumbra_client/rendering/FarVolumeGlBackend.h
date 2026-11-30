@@ -108,6 +108,8 @@ private:
     std::int32_t saved_vao_ = 0;
     std::uint32_t ownership_buffer_ = 0;
     std::uint32_t drained_errors_ = 0;
+    // Set when an owned draw is issued; cleared by each pre-draw error read.
+    bool draw_since_error_read_ = false;
     std::int32_t saved_ssbo_ = 0, saved_indexed_ssbo_ = 0;
     std::int64_t saved_ssbo_start_ = 0, saved_ssbo_size_ = 0;
     bool ownership_bound_ = false, saved_clip_enabled_ = false;

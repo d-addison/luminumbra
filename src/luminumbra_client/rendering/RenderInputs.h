@@ -14,6 +14,7 @@
 #include "TerrainSubmit.h"  // SubmitTerrainChunksFn + TerrainSubmitStats
 
 #include <cstddef>     // std::size_t
+#include <cstdint>     // std::uint64_t
 #include <filesystem>  // std::filesystem::path (LOD mesh root)
 #include <functional>  // std::function (static_model_tex lookup)
 #include <glm/glm.hpp> // glm::mat4 (WaterDrawItem model)
@@ -155,6 +156,14 @@ struct ShadowPassInput {
     // opaque depth sub-pass (empty -> the tint stays init-cleared white = identity).
     const std::vector<GlassPaneItem>* glass_items = nullptr;
     unsigned int glass_vao = 0; // the pipeline's shared unit-quad VAO
+    // Inputs of the amortised cascade schedule (ShadowCascadeSchedule.h). With every
+    // cascade interval at one they are ignored and all cascades render every frame.
+    std::uint64_t frame_index = 0;
+    glm::vec3 camera_position{0.0f};
+    glm::vec3 camera_forward{0.0f, 0.0f, -1.0f};
+    glm::vec3 light_direction{0.0f, -1.0f, 0.0f};
+    std::uint64_t resize_generation = 0;
+    bool force_full_refresh = false;
 };
 
 } // namespace Luminumbra::Rendering

@@ -2,6 +2,7 @@
 
 #include "../RenderContext.h"
 #include "../RenderInputs.h"
+#include "PassUniformLocations.h"
 
 #include <filesystem>
 #include <memory>
@@ -58,6 +59,14 @@ public:
     // Releases the targets and the shaders.
     void destroy();
 
+    // Offers an existing R16F texture of the internal extent as the reveal target. It is
+    // used only when the targets are next created, belongs to its owner (this pass never
+    // deletes it), and must be offered again after destroy_targets(). Zero, or never
+    // calling this, keeps a private reveal texture.
+    void set_borrowed_reveal_target(u32 texture) {
+        m_borrowed_reveal_tex = texture;
+    }
+
     // Const diagnostic for replay admission; shader validity is checked separately.
     bool has_targets() const {
         return m_fbo != 0 && m_accum_tex != 0 && m_reveal_tex != 0;
@@ -90,13 +99,16 @@ private:
     // Creates the accum/reveal textures and the MRT FBO; false when the FBO is incomplete.
     bool create_targets(const RenderContext& ctx);
     std::unique_ptr<Shader> m_accum_shader;
+    PassUniformLocations<3> m_pane_locations;
     std::unique_ptr<Shader> m_resolve_shader;
     std::string m_accum_rejection;
     std::string m_resolve_rejection;
     bool m_shaders_built = false; // a build was attempted; cleared only by destroy()
     u32 m_fbo = 0;
-    u32 m_accum_tex = 0;  // RGBA16F: rgb = sum(w*a*c), a = sum(w*a)
-    u32 m_reveal_tex = 0; // R16F: product of (1 - a_i)
+    u32 m_accum_tex = 0;            // RGBA16F: rgb = sum(w*a*c), a = sum(w*a)
+    u32 m_reveal_tex = 0;           // R16F: product of (1 - a_i)
+    u32 m_borrowed_reveal_tex = 0;  // offered by the pipeline; see set_borrowed_reveal_target
+    bool m_reveal_borrowed = false; // m_reveal_tex belongs to another owner
 };
 
 } // namespace Luminumbra::Rendering

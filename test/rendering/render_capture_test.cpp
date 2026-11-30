@@ -34,6 +34,7 @@
 //  rendering ( /  ): the shipping manual-exposure model
 // under test (the SAME functions main_client.cpp + RenderPipeline.cpp call).
 #include "rendering/ExposureModel.h"
+#include "rendering/SkyTwilightModel.h"
 #include "rendering/SunLightModel.h"
 // the pure time-of-day policy facets under test.
 #include "rendering/TimeOfDayModel.h"
@@ -44,7 +45,8 @@
 #include "rendering/GlassTintModel.h"     // Tinted transmission.
 #include "rendering/OitModel.h"           // Weighted blended OIT model.
 #include "rendering/RenderGraph.h"
-#include "rendering/SnowCoverModel.h" // Render-only snow cover.
+#include "rendering/SnowCoverModel.h"      // Render-only snow cover.
+#include "rendering/TransientTargetPool.h" // Transient target lifetimes and slots.
 
 TEST(RenderBenchmarkOverrides, RuntimeLocationsLeaveSystemsConfigurationDeclared) {
     for (const bool assigned_runtime : {false, true}) {
@@ -976,14 +978,56 @@ TEST(ExposureModel, AutoExposureCurveMatchesPrimitivesAndAnchors) {
               R::kManualExposureM0); // golden band dips below day
 }
 
+TEST(TwilightScene, FadeIsSmoothAndKeepsFortyPercentAtMinusFiveDegrees) {
+    namespace R = Luminumbra::Rendering;
+    const auto luminance = [](const glm::vec3& color) {
+        return color.r * 0.2126f + color.g * 0.7152f + color.b * 0.0722f;
+    };
+    const auto sceneIllum = [&luminance](float up) {
+        return luminance(R::TwilightAmbientFloor(up)) *
+               R::MoonScaledAutoExposure(R::AutoExposureForElevation(up),
+                                         up,
+                                         R::kNewMoonFloor,
+                                         0.0f); // Moon below horizon: worst case.
+    };
+    const float minusFiveUp = std::sin(glm::radians(-5.0f));
+    const float plusTwoUp = std::sin(glm::radians(2.0f));
+    EXPECT_GE(sceneIllum(minusFiveUp), 0.40f * sceneIllum(plusTwoUp));
+    EXPECT_GE(R::TwilightAmbientWeight(minusFiveUp), 0.40f * R::TwilightAmbientWeight(plusTwoUp));
+
+    float previousIllum = sceneIllum(-0.35f);
+    // Seventy-one samples bound the full fade and handoff in 0.01 up-factor steps.
+    for (int sample = -35; sample <= 35; ++sample) {
+        const float up = static_cast<float>(sample) / 100.0f;
+        const float illumination = sceneIllum(up);
+        SCOPED_TRACE(up);
+        EXPECT_LT(std::abs(illumination - previousIllum), 0.02f);
+        // Above the horizon the exposure's golden dip lowers the proxy slightly, so only
+        // the dusk side (sun at or below the horizon) must rise monotonically.
+        if (sample <= 0) {
+            EXPECT_GE(illumination, previousIllum);
+        }
+        EXPECT_NEAR(luminance(R::TwilightAmbientFloor(up)),
+                    R::kTwilightAmbientLuminance * R::TwilightAmbientWeight(up),
+                    1e-5f);
+        if (up <= -0.30f || up >= 0.30f) {
+            EXPECT_EQ(R::TwilightAmbientFloor(up), glm::vec3(0.0f));
+        }
+        previousIllum = illumination;
+    }
+    for (float up : {-1.0f, -0.30f, 0.30f, 1.0f}) {
+        EXPECT_EQ(R::TwilightAmbientFloor(up), glm::vec3(0.0f));
+    }
+}
+
 TEST(MoonLightModel, PhaseAndElevationBoundTheKeyAndAmbient) {
     namespace R = Luminumbra::Rendering;
     const auto full = R::NightAmbientColor(1.0f, 1.0f);
     const auto dark = R::NightAmbientColor(0.0f, 1.0f);
     EXPECT_GT(full.b, full.g);
     EXPECT_GT(full.g, full.r);
-    EXPECT_LT(full.b, 0.05f);
-    EXPECT_LT(dark.b, full.b * 0.03f);
+    EXPECT_LT(full.b, 0.05f * R::kNightAmbientGain);
+    EXPECT_FLOAT_EQ(dark.b / full.b, R::kStarlightFillFloor);
     EXPECT_GT(dark.r, 0.0f);
     for (float phase : {0.0f, 0.08f, 0.5f, 1.0f}) {
         float previous = -1.0f;
@@ -1002,7 +1046,49 @@ TEST(MoonLightModel, PhaseAndElevationBoundTheKeyAndAmbient) {
     EXPECT_FLOAT_EQ(R::MoonLightFactor(-1.0f, 1.0f), 0.0f);
     EXPECT_FLOAT_EQ(R::MoonLightFactor(2.0f, 1.0f), 1.0f);
     EXPECT_FLOAT_EQ(R::MoonLightFactor(0.5f, 1.0f), 0.5f);
-    EXPECT_LT(R::NightAmbientColor(R::kNewMoonFloor, 1.0f).b, full.b * 0.1f);
+    EXPECT_LT(R::NightAmbientColor(R::kNewMoonFloor, 1.0f).b, full.b * 0.2f);
+}
+
+TEST(MoonLightModel, KeyScalesWithIlluminationAndElevation) {
+    namespace R = Luminumbra::Rendering;
+    const auto luminance = [](const glm::vec3& color) {
+        return color.r * 0.2126f + color.g * 0.7152f + color.b * 0.0722f;
+    };
+    const glm::vec3 base(0.3f, 0.4f, 0.5f);
+    glm::vec3 previousKey(0.0f);
+    for (float up : {-1.0f, -0.01f, 0.0f, 0.01f, 0.1f, 0.2f, 0.34f, 0.35f, 0.36f, 1.0f}) {
+        SCOPED_TRACE(up);
+        const glm::vec3 key = R::MoonKeyRadiance(base, up);
+        EXPECT_TRUE(glm::all(glm::greaterThanEqual(key, previousKey)));
+        if (up <= 0.0f) {
+            EXPECT_EQ(key, glm::vec3(0.0f));
+        }
+        if (up >= 0.35f) {
+            EXPECT_EQ(key, base * R::kMoonRadianceGain);
+        }
+        previousKey = key;
+
+        float previousAmbient = 0.0f;
+        float previousCeiling = 0.0f;
+        glm::vec3 previousIlluminatedKey(0.0f);
+        for (float illumination : {0.0f, R::kNewMoonFloor, 0.25f, 0.5f, 0.99f, 1.0f}) {
+            SCOPED_TRACE(illumination);
+            const float ambient = luminance(R::NightAmbientColor(illumination, up));
+            const float ceiling = R::MoonScaledAutoExposure(4.0f, -1.0f, illumination, up);
+            // The shipping shaders multiply the elevation-scaled key by lunar illumination.
+            const glm::vec3 illuminatedKey = key * illumination;
+            EXPECT_TRUE(glm::all(glm::greaterThanEqual(illuminatedKey, previousIlluminatedKey)));
+            EXPECT_GE(ambient, previousAmbient);
+            EXPECT_GE(ceiling, previousCeiling);
+            previousAmbient = ambient;
+            previousCeiling = ceiling;
+            previousIlluminatedKey = illuminatedKey;
+        }
+    }
+    const float fullMoonAmbient = luminance(R::NightAmbientColor(1.0f, 1.0f));
+    const float newMoonAmbient = luminance(R::NightAmbientColor(R::kNewMoonFloor, 1.0f));
+    EXPECT_GT(fullMoonAmbient, newMoonAmbient * 5.0f);
+    EXPECT_GT(newMoonAmbient, 0.005f);
 }
 
 TEST(ExposureModel, AutomaticNightAdaptationCannotRestoreDaylight) {
@@ -1012,7 +1098,7 @@ TEST(ExposureModel, AutomaticNightAdaptationCannotRestoreDaylight) {
         for (float phase : {0.0f, 0.08f, 0.5f, 1.0f}) {
             for (float up : {-1.0f, 0.0f, 0.1f, 1.0f}) {
                 const float night = R::MoonScaledAutoExposure(automatic, -1.0f, phase, up);
-                EXPECT_LE(night, 0.85f);
+                EXPECT_LE(night, R::kNightExposureCeilingFullMoon);
                 EXPECT_LE(night, automatic);
                 EXPECT_GT(night, 0.0f);
                 EXPECT_FLOAT_EQ(R::MoonScaledAutoExposure(automatic, 1.0f, phase, up), automatic);
@@ -1021,16 +1107,19 @@ TEST(ExposureModel, AutomaticNightAdaptationCannotRestoreDaylight) {
             }
         }
     }
-    EXPECT_FLOAT_EQ(R::MoonScaledAutoExposure(4.0f, -1.0f, 0.0f, 1.0f), 0.45f);
-    EXPECT_FLOAT_EQ(R::MoonScaledAutoExposure(4.0f, -1.0f, 1.0f, -1.0f), 0.45f);
-    EXPECT_FLOAT_EQ(R::MoonScaledAutoExposure(4.0f, -1.0f, 1.0f, 1.0f), 0.85f);
+    EXPECT_FLOAT_EQ(R::MoonScaledAutoExposure(4.0f, -1.0f, 0.0f, 1.0f),
+                    R::kNightExposureCeilingNewMoon);
+    EXPECT_FLOAT_EQ(R::MoonScaledAutoExposure(4.0f, -1.0f, 1.0f, -1.0f),
+                    R::kNightExposureCeilingNewMoon);
+    EXPECT_FLOAT_EQ(R::MoonScaledAutoExposure(4.0f, -1.0f, 1.0f, 1.0f),
+                    R::kNightExposureCeilingFullMoon);
     EXPECT_GT(R::MoonScaledAutoExposure(4.0f, -1.0f, 1.0f, 0.2f),
               R::MoonScaledAutoExposure(4.0f, -1.0f, 0.5f, 0.2f));
     float previous = 0.0f;
-    for (float sun : {-1.0f, -0.1f, 0.0f, 0.1f, 0.15f, 1.0f}) {
-        const float exposure = R::MoonScaledAutoExposure(1.12f, sun, 1.0f, 1.0f);
+    for (float sun : {-1.0f, -0.22f, -0.15f, -0.1f, -0.05f, 0.0f, 0.1f, 0.15f, 1.0f}) {
+        const float exposure = R::MoonScaledAutoExposure(R::kManualExposureM0, sun, 1.0f, 1.0f);
         EXPECT_GE(exposure, previous);
-        EXPECT_LE(exposure, 1.12f);
+        EXPECT_LE(exposure, R::kManualExposureM0);
         previous = exposure;
     }
 }
@@ -1145,6 +1234,91 @@ TEST(TimeOfDayModel, SunGeometryMatchesCanonicalPrimitivesAndAnchors) {
     // one.
     EXPECT_GT(R::ComputeSunGeometry(0.0f, 0.41015237f).upFactor,
               R::ComputeSunGeometry(0.0f, -0.41015237f).upFactor);
+}
+
+TEST(SkyTwilightModel, GlowIsZeroBelowAstronomicalTwilight) {
+    namespace R = Luminumbra::Rendering;
+    for (const float sun_up_factor : {-1.0f, -0.5f, -0.31f, R::kSkyTwilightAstronomicalSin}) {
+        EXPECT_EQ(R::SkyTwilightGlow(sun_up_factor), 0.0f);
+    }
+    EXPECT_LT(R::SkyTwilightGlow(std::sin(glm::radians(-18.0f))), 1e-6f);
+    EXPECT_EQ(R::SkyTwilightGlow(std::sin(glm::radians(-28.0f))), 0.0f);
+}
+
+TEST(SkyTwilightModel, GlowRisesMonotonicallyThroughDawn) {
+    namespace R = Luminumbra::Rendering;
+    const float start = std::sin(glm::radians(-18.0f));
+    float previous = R::SkyTwilightGlow(start);
+    for (int sample = 0; sample <= 400; ++sample) {
+        const float sun_up_factor =
+            glm::mix(start, R::kSkyTwilightRiseEndSin, static_cast<float>(sample) / 400.0f);
+        const float glow = R::SkyTwilightGlow(sun_up_factor);
+        EXPECT_GE(glow, previous);
+        EXPECT_GE(glow, 0.0f);
+        EXPECT_LE(glow, 1.0f);
+        previous = glow;
+    }
+    for (const float sun_up_factor :
+         {R::kSkyTwilightRiseEndSin, 0.0f, R::kSkyTwilightFadeStartSin}) {
+        EXPECT_GT(R::SkyTwilightGlow(sun_up_factor), 0.99f);
+    }
+    const float nautical = R::SkyTwilightGlow(std::sin(glm::radians(-12.0f)));
+    const float civil = R::SkyTwilightGlow(std::sin(glm::radians(-6.0f)));
+    EXPECT_GT(nautical, 0.0f);
+    EXPECT_GT(civil, nautical);
+}
+
+TEST(SkyTwilightModel, GlowHandsOverToDayDome) {
+    namespace R = Luminumbra::Rendering;
+    float previous = R::SkyTwilightGlow(R::kSkyTwilightFadeStartSin);
+    for (int sample = 0; sample <= 400; ++sample) {
+        const float sun_up_factor = glm::mix(R::kSkyTwilightFadeStartSin,
+                                             R::kSkyTwilightFadeEndSin,
+                                             static_cast<float>(sample) / 400.0f);
+        const float glow = R::SkyTwilightGlow(sun_up_factor);
+        EXPECT_LE(glow, previous);
+        EXPECT_GE(glow, 0.0f);
+        EXPECT_LE(glow, 1.0f);
+        previous = glow;
+    }
+    for (const float sun_up_factor : {0.30f, 0.5f, 1.0f}) {
+        EXPECT_EQ(R::SkyTwilightGlow(sun_up_factor), 0.0f);
+    }
+}
+
+TEST(SkyTwilightModel, WarmthIsCoolAtNauticalAndWarmAtHorizon) {
+    namespace R = Luminumbra::Rendering;
+    EXPECT_EQ(R::SkyTwilightWarmth(std::sin(glm::radians(-18.0f))), 0.0f);
+    EXPECT_EQ(R::SkyTwilightWarmth(R::kSkyTwilightWarmStartSin), 0.0f);
+    EXPECT_EQ(R::SkyTwilightWarmth(R::kSkyTwilightWarmEndSin), 1.0f);
+    EXPECT_EQ(R::SkyTwilightWarmth(0.0f), 1.0f);
+    float previous = R::SkyTwilightWarmth(-1.0f);
+    for (int sample = 0; sample <= 800; ++sample) {
+        const float sun_up_factor = -1.0f + 2.0f * static_cast<float>(sample) / 800.0f;
+        const float warmth = R::SkyTwilightWarmth(sun_up_factor);
+        EXPECT_GE(warmth, previous);
+        EXPECT_GE(warmth, 0.0f);
+        EXPECT_LE(warmth, 1.0f);
+        previous = warmth;
+    }
+}
+
+TEST(SkyTwilightModel, NightFloorBlendHasNoStepAcrossTheHorizon) {
+    namespace R = Luminumbra::Rendering;
+    float previous = R::SkyNightFloorBlend(-0.2f);
+    float largest_step = 0.0f;
+    for (int sample = 1; sample <= 432; ++sample) {
+        const float view_y = -0.2f + static_cast<float>(sample) / 1080.0f;
+        const float blend = R::SkyNightFloorBlend(view_y);
+        EXPECT_GE(blend, previous);
+        largest_step = std::max(largest_step, blend - previous);
+        previous = blend;
+    }
+    EXPECT_LT(largest_step, 0.002f);
+    EXPECT_GT(R::SkyNightFloorBlend(0.0f), 0.1f);
+    EXPECT_LT(R::SkyNightFloorBlend(0.0f), 0.5f);
+    EXPECT_EQ(R::SkyNightFloorBlend(-1.0f), 0.0f);
+    EXPECT_EQ(R::SkyNightFloorBlend(1.0f), 1.0f);
 }
 
 // the MOON + SEASON-PALETTE facets extracted from
@@ -1982,6 +2156,221 @@ TEST(RenderGraphPruning, SsaoStagesStayLiveBecauseLightingAlwaysReadsTheBlur) {
     const R::RenderGraphPlan plan = g.plan_frame(order, lighting_idle);
     EXPECT_TRUE(plan.prunes("ssao"));
     EXPECT_TRUE(plan.prunes("ssao_blur"));
+}
+
+// Transient target pool: lifetimes come from the declared reads/writes and the schedule, same-shape
+// targets with disjoint lifetimes share a slot, and history targets never do.
+namespace {
+Luminumbra::Rendering::TransientTargetDesc TransientTarget(const char* resource,
+                                                           std::uint32_t format = 0x822Du,
+                                                           std::uint32_t width = 64,
+                                                           bool history = false) {
+    Luminumbra::Rendering::TransientTargetDesc target;
+    target.resource = resource;
+    target.shape.width = width;
+    target.shape.height = 32;
+    target.shape.internal_format = format;
+    target.bytes = static_cast<std::size_t>(width) * 32u * 2u;
+    target.history = history;
+    return target;
+}
+
+// first -> A -> mid -> B -> late, with the A and B lifetimes disjoint.
+Luminumbra::Rendering::RenderGraph TransientChainGraph() {
+    Luminumbra::Rendering::RenderGraph g;
+    g.add({"make_a", {}, {"A"}, {}, false});
+    g.add({"use_a", {"A"}, {"mid"}, {}, false});
+    g.add({"make_b", {"mid"}, {"B"}, {}, false});
+    g.add({"use_b", {"B"}, {"out"}, {}, false});
+    g.declare_root("use_b");
+    return g;
+}
+} // namespace
+
+TEST(TransientTargetPool, LifetimesSpanTheFirstToLastScheduledAccess) {
+    namespace R = Luminumbra::Rendering;
+    const R::RenderGraph g = TransientChainGraph();
+    const std::vector<std::string> order = g.schedule();
+    const std::vector<R::TransientLifetime> lifetimes =
+        R::DeriveTransientLifetimes(g, order, {"A", "B", "unused"});
+    ASSERT_EQ(lifetimes.size(), 3u);
+    EXPECT_EQ(lifetimes[0].first, 0);
+    EXPECT_EQ(lifetimes[0].last, 1);
+    EXPECT_FALSE(lifetimes[0].read_before_write);
+    EXPECT_EQ(lifetimes[1].first, 2);
+    EXPECT_EQ(lifetimes[1].last, 3);
+    EXPECT_FALSE(lifetimes[2].touched());
+}
+
+TEST(TransientTargetPool, NonOverlappingSameShapeTargetsShareOneSlot) {
+    namespace R = Luminumbra::Rendering;
+    const R::RenderGraph g = TransientChainGraph();
+    const R::TransientTargetPlan plan =
+        R::PlanTransientTargets(g, g.schedule(), {TransientTarget("A"), TransientTarget("B")});
+    ASSERT_EQ(plan.slots.size(), 1u);
+    const std::vector<std::string> members = {"A", "B"};
+    EXPECT_EQ(plan.slots[0].members, members);
+    EXPECT_EQ(plan.donor_of("B"), "A");
+    EXPECT_EQ(plan.donor_of("A"), "");
+    EXPECT_TRUE(plan.shares_storage("A"));
+    EXPECT_TRUE(plan.shares_storage("B"));
+    const R::TransientPoolStats stats = plan.stats();
+    EXPECT_EQ(stats.pooled_targets, 2u);
+    EXPECT_EQ(stats.permanent_targets, 0u);
+    EXPECT_EQ(stats.backing_objects, 1u);
+    EXPECT_EQ(stats.pooled_bytes, 64u * 32u * 2u);
+    EXPECT_EQ(stats.saved_bytes, 64u * 32u * 2u);
+}
+
+TEST(TransientTargetPool, OverlappingTargetsKeepSeparateSlots) {
+    namespace R = Luminumbra::Rendering;
+    // A is read by the pass that writes B, so the two meet in one pass and must not alias.
+    R::RenderGraph touching;
+    touching.add({"make_a", {}, {"A"}, {}, false});
+    touching.add({"blur", {"A"}, {"B"}, {}, false});
+    touching.add({"use_b", {"B"}, {"out"}, {}, false});
+    touching.declare_root("use_b");
+    const R::TransientTargetPlan touching_plan = R::PlanTransientTargets(
+        touching, touching.schedule(), {TransientTarget("A"), TransientTarget("B")});
+    EXPECT_EQ(touching_plan.slots.size(), 2u);
+    EXPECT_FALSE(touching_plan.shares_storage("A"));
+    EXPECT_FALSE(touching_plan.shares_storage("B"));
+    EXPECT_EQ(touching_plan.donor_of("B"), "");
+    EXPECT_EQ(touching_plan.stats().pooled_targets, 0u);
+    EXPECT_EQ(touching_plan.stats().permanent_targets, 2u);
+
+    // A stays live until a later pass reads it again, across the whole life of B.
+    R::RenderGraph nested;
+    nested.add({"make_a", {}, {"A"}, {}, false});
+    nested.add({"make_b", {}, {"B"}, {}, false});
+    nested.add({"use_b", {"B"}, {"mid"}, {}, false});
+    nested.add({"use_a", {"A", "mid"}, {"out"}, {}, false});
+    nested.declare_root("use_a");
+    const R::TransientTargetPlan nested_plan = R::PlanTransientTargets(
+        nested, nested.schedule(), {TransientTarget("A"), TransientTarget("B")});
+    EXPECT_EQ(nested_plan.slots.size(), 2u);
+    EXPECT_EQ(nested_plan.stats().pooled_targets, 0u);
+}
+
+TEST(TransientTargetPool, DifferentShapesNeverShare) {
+    namespace R = Luminumbra::Rendering;
+    const R::RenderGraph g = TransientChainGraph();
+    const R::TransientTargetPlan format = R::PlanTransientTargets(
+        g, g.schedule(), {TransientTarget("A", 0x822Du), TransientTarget("B", 0x881Au)});
+    EXPECT_EQ(format.slots.size(), 2u);
+    const R::TransientTargetPlan extent = R::PlanTransientTargets(
+        g, g.schedule(), {TransientTarget("A", 0x822Du, 64), TransientTarget("B", 0x822Du, 128)});
+    EXPECT_EQ(extent.slots.size(), 2u);
+    R::TransientTargetDesc filtered = TransientTarget("B");
+    filtered.shape.min_filter = 0x2601u;
+    const R::TransientTargetPlan filter =
+        R::PlanTransientTargets(g, g.schedule(), {TransientTarget("A"), filtered});
+    EXPECT_EQ(filter.slots.size(), 2u);
+}
+
+TEST(TransientTargetPool, HistoryAndCrossFrameTargetsStayPermanent) {
+    namespace R = Luminumbra::Rendering;
+    const R::RenderGraph g = TransientChainGraph();
+    // Declared history: never pooled, even though its scheduled span is disjoint from A.
+    const R::TransientTargetPlan declared = R::PlanTransientTargets(
+        g, g.schedule(), {TransientTarget("A"), TransientTarget("B", 0x822Du, 64, true)});
+    EXPECT_EQ(declared.stats().pooled_targets, 0u);
+    EXPECT_EQ(declared.slot_of("B"), -1);
+    const std::vector<std::string> permanent = {"B"};
+    EXPECT_EQ(declared.permanent, permanent);
+
+    // Read before any pass writes it: its contents come from the previous frame.
+    R::RenderGraph temporal;
+    temporal.add({"resolve", {"HISTORY"}, {"color"}, {}, false});
+    temporal.add({"store", {"color"}, {"HISTORY"}, {}, false});
+    temporal.add({"make_b", {}, {"B"}, {}, false});
+    temporal.add({"use_b", {"B"}, {"out"}, {}, false});
+    temporal.declare_root("use_b");
+    const std::vector<std::string> order = temporal.schedule();
+    const std::vector<R::TransientLifetime> lifetimes =
+        R::DeriveTransientLifetimes(temporal, order, {"HISTORY"});
+    ASSERT_EQ(lifetimes.size(), 1u);
+    EXPECT_TRUE(lifetimes[0].read_before_write);
+    const R::TransientTargetPlan crossing = R::PlanTransientTargets(
+        temporal, order, {TransientTarget("HISTORY"), TransientTarget("B")});
+    EXPECT_EQ(crossing.slot_of("HISTORY"), -1);
+    EXPECT_FALSE(crossing.shares_storage("B"));
+    EXPECT_EQ(crossing.stats().pooled_targets, 0u);
+
+    // A target no scheduled pass touches has no lifetime to share.
+    const R::TransientTargetPlan untouched =
+        R::PlanTransientTargets(g, g.schedule(), {TransientTarget("A"), TransientTarget("none")});
+    EXPECT_EQ(untouched.slot_of("none"), -1);
+    EXPECT_EQ(untouched.stats().pooled_targets, 0u);
+}
+
+TEST(TransientTargetPool, CanonicalGraphLetsGlassRevealReuseTheSsaoRawTexture) {
+    namespace R = Luminumbra::Rendering;
+    const R::RenderGraph g = R::BuildLuminumbraFrameGraph();
+    const std::vector<std::string> order = g.schedule();
+    const auto r16f = [](const char* name) {
+        return TransientTarget(name, 0x822Du, 1920);
+    };
+    R::TransientTargetDesc accum = TransientTarget("oit.accum", 0x881Au, 1920);
+    R::TransientTargetDesc scatter = TransientTarget("froxel.scatter", 0x881Au, 160);
+    R::TransientTargetDesc integrated = TransientTarget("froxel.integrated", 0x881Au, 160);
+    const R::TransientTargetPlan plan = R::PlanTransientTargets(
+        g,
+        order,
+        {r16f("ssao.raw"), r16f("ssao.blur"), accum, r16f("oit.reveal"), scatter, integrated});
+
+    // The raw AO is dead before glass starts; the blur is read by lighting, which also precedes
+    // glass, but it overlaps the raw AO in the blur pass so the raw target takes the first slot.
+    EXPECT_EQ(plan.donor_of("oit.reveal"), "ssao.raw");
+    EXPECT_EQ(plan.donor_of("ssao.blur"), "");
+    EXPECT_FALSE(plan.shares_storage("ssao.blur"));
+    // The accumulation and froxel volumes overlap their only same-shape peers.
+    EXPECT_FALSE(plan.shares_storage("oit.accum"));
+    EXPECT_FALSE(plan.shares_storage("froxel.scatter"));
+    EXPECT_FALSE(plan.shares_storage("froxel.integrated"));
+
+    const R::TransientPoolStats stats = plan.stats();
+    EXPECT_EQ(stats.pooled_targets, 2u);
+    EXPECT_EQ(stats.permanent_targets, 4u);
+    EXPECT_EQ(stats.backing_objects, 1u);
+    EXPECT_EQ(stats.pooled_bytes, r16f("ssao.raw").bytes);
+    EXPECT_EQ(stats.saved_bytes, r16f("ssao.raw").bytes);
+    EXPECT_FALSE(plan.describe().empty());
+}
+
+TEST(TransientTargetPool, TrackerKeepsTheHighWaterMarkAcrossReplans) {
+    namespace R = Luminumbra::Rendering;
+    const R::RenderGraph g = TransientChainGraph();
+    R::TransientPoolTracker tracker;
+    EXPECT_EQ(tracker.stats().high_water_pooled_bytes, 0u);
+    const R::TransientTargetPlan large = R::PlanTransientTargets(
+        g, g.schedule(), {TransientTarget("A", 0x822Du, 256), TransientTarget("B", 0x822Du, 256)});
+    tracker.record(large);
+    EXPECT_EQ(tracker.stats().pooled_bytes, 256u * 32u * 2u);
+    // A smaller extent after a resize lowers the live bytes but not the high-water mark.
+    const R::TransientTargetPlan shrunk_plan = R::PlanTransientTargets(
+        g, g.schedule(), {TransientTarget("A", 0x822Du, 64), TransientTarget("B", 0x822Du, 64)});
+    tracker.record(shrunk_plan);
+    EXPECT_EQ(tracker.stats().pooled_bytes, 64u * 32u * 2u);
+    EXPECT_EQ(tracker.stats().high_water_pooled_bytes, 256u * 32u * 2u);
+}
+
+// The pipeline wiring: the plan decides the reuse, and the pass never deletes a borrowed texture.
+TEST(TransientTargetPool, PipelineAndGlassPassHonorTheBorrowContract) {
+    const auto read = [](const char* relative) {
+        std::ifstream file(std::string(LUMINUMBRA_SOURCE_ROOT) + "/" + relative, std::ios::binary);
+        std::stringstream text;
+        text << file.rdbuf();
+        return text.str();
+    };
+    const std::string pipeline = read("src/luminumbra_client/rendering/RenderPipeline.cpp");
+    const std::string glass = read("src/luminumbra_client/rendering/passes/GlassOitPass.cpp");
+    ASSERT_FALSE(pipeline.empty());
+    ASSERT_FALSE(glass.empty());
+    EXPECT_NE(pipeline.find("m_transient_plan.donor_of(\"oit.reveal\") == \"ssao.raw\""),
+              std::string::npos);
+    EXPECT_NE(pipeline.find("set_borrowed_reveal_target("), std::string::npos);
+    EXPECT_NE(glass.find("m_reveal_tex && !m_reveal_borrowed"), std::string::npos);
 }
 
 TEST(TimeOfDayModel, ElapsedSolarInverseAndCalendarRelativeCelestialSeam) {
