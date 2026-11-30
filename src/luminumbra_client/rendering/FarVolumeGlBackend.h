@@ -37,11 +37,23 @@ public:
                       std::size_t offset) noexcept override;
     void EnableAttribute(FarVolumeVertexAttribute attribute) noexcept override;
     bool DrawIndexed(std::int32_t index_count) noexcept override;
+    bool SubmissionStateOwned() const noexcept override;
+    bool DrawOwnedTile(std::uint32_t vao,
+                       std::uint32_t vbo,
+                       std::uint32_t ebo,
+                       std::int32_t index_count) noexcept override;
     bool BindLiveOwnership(std::span<const FarWorldLiveCell> cells) noexcept override;
     void UnbindLiveOwnership() noexcept override;
     void ReleaseLiveOwnership() noexcept override;
 
 private:
+    struct TileBinding {
+        std::int32_t buffer = 0;
+        std::int64_t start = 0, size = 0;
+    };
+    // Exactly two indexed bindings, reserved for vertex and index stores.
+    TileBinding saved_tile_bindings_[2]{};
+    std::int32_t saved_vao_ = 0;
     std::uint32_t ownership_buffer_ = 0;
     std::int32_t saved_ssbo_ = 0, saved_indexed_ssbo_ = 0;
     std::int64_t saved_ssbo_start_ = 0, saved_ssbo_size_ = 0;

@@ -53,6 +53,21 @@ public:
     }
     virtual void UnbindLiveOwnership() noexcept {}
     virtual void ReleaseLiveOwnership() noexcept {}
+    // True only while a submission snapshot owns the draw state; tiles may then
+    // skip state queries until UnbindLiveOwnership, reading one error per draw.
+    virtual bool SubmissionStateOwned() const noexcept {
+        return false;
+    }
+    virtual bool DrawOwnedTile(std::uint32_t vao,
+                               std::uint32_t vbo,
+                               std::uint32_t ebo,
+                               std::int32_t index_count) noexcept {
+        (void)vao;
+        (void)vbo;
+        (void)ebo;
+        (void)index_count;
+        return false;
+    }
     virtual bool DrawIndexed(std::int32_t index_count) noexcept {
         (void)index_count;
         return false;
@@ -90,6 +105,12 @@ public:
     std::uint32_t native_vao() const noexcept {
         return vao_;
     }
+    std::uint32_t native_vbo() const noexcept {
+        return vbo_;
+    }
+    std::uint32_t native_ebo() const noexcept {
+        return ebo_;
+    }
     std::int32_t index_count() const noexcept {
         return sizes_.index_count;
     }
@@ -114,7 +135,8 @@ std::unique_ptr<FarVolumeGpuAllocation> UploadFarVolumeGpu(const FarVolumeRender
                                                            FarVolumeGpuDriver& driver);
 
 // Checked backend-specific adapter: rejects foreign allocation implementations
-// and allocations from another driver/context. Restores VAO on every draw path.
+// and allocations from another driver/context. Legacy draws restore the VAO;
+// owned submissions restore it once in the driver's UnbindLiveOwnership.
 bool DrawFarVolumeGpu(const FarVolumeGpuAllocation& allocation,
                       FarVolumeGpuDriver& driver) noexcept;
 

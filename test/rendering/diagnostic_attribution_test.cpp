@@ -3049,6 +3049,81 @@ TEST(DiagnosticAttribution, LadderBackendFailuresInvalidateCaptureOnEveryReturn)
               draw.find("diagnostic.submitted ="));
 }
 
+TEST(DiagnosticAttribution, OwnedLadderDrawPreservesCaptureWithoutQueries) {
+    const auto draw = Body(Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp"),
+                           "bool FarVolumeGlDriver::DrawOwnedTile(");
+    Contains(draw, "~DiagnosticDrawResult()");
+    Contains(draw, "!submitted && capture && capture->deferred_attached()");
+    Contains(draw, "capture->abort()");
+    Contains(draw, "if (!ownership_bound_ || index_count <= 0 || !vao || !vbo || !ebo");
+    Contains(draw, "!ValidContext()");
+    Contains(draw, "!glBindVertexArray || !glBindBufferBase");
+    Contains(draw, "if (diagnostic.capture) {");
+    Contains(draw, "success = FarWorldDiagnosticDraw::Write(index_count)");
+    Contains(draw, "if (success) {");
+    Contains(draw, "diagnostic.submitted = success");
+    Contains(draw, "return diagnostic.submitted");
+    EXPECT_LT(draw.find("diagnostic{GBufferDiagnosticCapture::Current()}"),
+              draw.find("if (!ownership_bound_"));
+    EXPECT_LT(draw.find("glBindVertexArray(vao)"),
+              draw.find("glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, vbo)"));
+    EXPECT_LT(draw.find("glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, vbo)"),
+              draw.find("glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, ebo)"));
+    EXPECT_LT(draw.find("glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, ebo)"),
+              draw.find("FarWorldDiagnosticDraw::Write(index_count)"));
+    EXPECT_LT(draw.find("FarWorldDiagnosticDraw::Write(index_count)"),
+              draw.find("glDrawElements,"));
+    EXPECT_EQ(Count(draw, "glDrawElements,"), 1u);
+    Contains(draw, "static_cast<GLenum>(GL_TRIANGLES),");
+    Contains(draw, "static_cast<GLsizei>(index_count),");
+    Contains(draw, "static_cast<GLenum>(GL_UNSIGNED_INT),");
+    Contains(draw, "nullptr);");
+    EXPECT_EQ(draw.find("glGet"), std::string::npos);
+    EXPECT_EQ(draw.find("glIsEnabled"), std::string::npos);
+    // One error read per draw, after it, so a rejected draw aborts the capture.
+    EXPECT_EQ(Count(draw, "HasError()"), 1u);
+    Contains(draw, "success = !HasError();");
+    EXPECT_LT(draw.find("glDrawElements,"), draw.find("success = !HasError();"));
+    EXPECT_LT(draw.find("success = !HasError();"), draw.find("diagnostic.submitted = success"));
+}
+
+TEST(DiagnosticAttribution, OwnedLadderAdapterValidatesBeforeBypassingLegacyDraw) {
+    const auto draw = Body(Read("src/luminumbra_client/rendering/FarVolumeGpuBackend.cpp"),
+                           "bool DrawFarVolumeGpu(");
+    Contains(draw, "allocation->index_count() <= 0 || !driver.ValidContext()");
+    EXPECT_LT(draw.find("allocation->index_count() <= 0"),
+              draw.find("if (driver.SubmissionStateOwned())"));
+    EXPECT_LT(draw.find("return driver.DrawOwnedTile("), draw.find("if (driver.HasError())"));
+    EXPECT_LT(draw.find("if (driver.HasError())"), draw.find("driver.GetVertexArrayBinding("));
+}
+
+TEST(DiagnosticAttribution, OwnedLadderSubmissionRestoresIndexedRangesAndVaoOnce) {
+    const auto source = Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp");
+    const auto bind = Body(source, "bool FarVolumeGlDriver::BindLiveOwnership(");
+    Contains(bind, "glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &saved_vao_)");
+    Contains(bind, "glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, 5 + i, &binding.buffer)");
+    Contains(bind, "glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, 5 + i, &start)");
+    Contains(bind, "glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, 5 + i, &size)");
+    EXPECT_LT(bind.find("binding.size ="), bind.find("ownership_bound_ = true"));
+    const auto unbind = Body(source, "void FarVolumeGlDriver::UnbindLiveOwnership(");
+    Contains(unbind, "if (!ownership_bound_)");
+    Contains(unbind, "if (!ValidContext())");
+    Contains(unbind, "std::terminate()");
+    Contains(unbind, "if (binding.buffer && binding.size > 0)");
+    Contains(unbind, "static_cast<GLintptr>(binding.start)");
+    Contains(unbind, "static_cast<GLsizeiptr>(binding.size)");
+    Contains(
+        unbind,
+        "glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5 + i, static_cast<GLuint>(binding.buffer))");
+    EXPECT_LT(
+        unbind.find("const auto& binding = saved_tile_bindings_[i]"),
+        unbind.find("glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(saved_ssbo_))"));
+    Contains(unbind, "glBindVertexArray(static_cast<GLuint>(saved_vao_))");
+    EXPECT_EQ(Count(unbind, "HasError()"), 1u);
+    EXPECT_LT(unbind.find("glBindVertexArray("), unbind.find("HasError()"));
+    Contains(unbind, "drained < kMaxDrainedGlErrors && HasError(); ++drained");
+}
+
 TEST(DiagnosticAttribution, ProceduralStaticsRetainResolvedKeysAndFallbackLods) {
     const auto draw = Body(Read(kPass), "void GBufferPass::geometry_pass_static_meshes(");
     Contains(draw, "generated && !identity_path_unrecordable");

@@ -31,7 +31,7 @@ enum class Call {
 
 // Fixed storage keeps every driver operation noexcept without allocations.
 // EBO binding belongs to each VAO; attribute pointers capture ARRAY_BUFFER.
-struct FakeDriver final : FarVolumeGpuDriver {
+struct FakeDriver : FarVolumeGpuDriver {
     struct Attribute {
         std::uint32_t vbo = 0;
         std::int32_t stride = 0;
@@ -231,6 +231,26 @@ struct FakeDriver final : FarVolumeGpuDriver {
         if (!vao)
             bad_call = true;
         vaos[vao].attributes[std::size_t(attribute)].enabled = true;
+    }
+};
+
+struct OwnedDriver final : FakeDriver {
+    unsigned owned_draws = 0;
+    std::array<std::uint32_t, 3> submitted_buffers{};
+    std::int32_t submitted_count = 0;
+    bool owned_result = true;
+
+    bool SubmissionStateOwned() const noexcept override {
+        return true;
+    }
+    bool DrawOwnedTile(std::uint32_t tile_vao,
+                       std::uint32_t tile_vbo,
+                       std::uint32_t tile_ebo,
+                       std::int32_t index_count) noexcept override {
+        ++owned_draws;
+        submitted_buffers = {tile_vao, tile_vbo, tile_ebo};
+        submitted_count = index_count;
+        return owned_result;
     }
 };
 
@@ -562,7 +582,16 @@ TEST(FarVolumeGpuBackend, FailedIndexedSubmissionRestoresBindings) {
         auto allocation = UploadFarVolumeGpu(Mesh(), driver);
         ASSERT_TRUE(allocation);
         driver.fail_draw = failed;
+        const auto reads = driver.error_reads;
+        const auto operations = driver.operation_count;
+        EXPECT_FALSE(driver.SubmissionStateOwned());
         EXPECT_EQ(DrawFarVolumeGpu(*allocation, driver), !failed);
+        EXPECT_EQ(driver.error_reads - reads, 5u);
+        ASSERT_EQ(driver.operation_count - operations, 4u);
+        EXPECT_EQ(driver.calls[operations], Call::SnapshotVao);
+        EXPECT_EQ(driver.calls[operations + 1], Call::BindVao);
+        EXPECT_EQ(driver.calls[operations + 2], Call::Draw);
+        EXPECT_EQ(driver.calls[operations + 3], Call::BindVao);
         driver.ExpectOldBindings();
     }
     FakeDriver driver;
@@ -572,4 +601,64 @@ TEST(FarVolumeGpuBackend, FailedIndexedSubmissionRestoresBindings) {
     driver.fail_at = driver.operation_count + 3;
     EXPECT_FALSE(DrawFarVolumeGpu(*allocation, driver));
     driver.ExpectOldBindings();
+}
+
+TEST(FarVolumeGpuBackend, OwnedSubmissionUsesAllocationHandlesWithoutQueriesOrErrorReads) {
+    OwnedDriver driver;
+    auto resource = UploadFarVolumeGpu(Mesh(), driver);
+    ASSERT_TRUE(resource);
+    const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(resource.get());
+    ASSERT_NE(allocation, nullptr);
+    const auto reads = driver.error_reads;
+    const auto operations = driver.operation_count;
+    driver.error = true;
+    EXPECT_TRUE(DrawFarVolumeGpu(*resource, driver));
+    EXPECT_EQ(driver.owned_draws, 1u);
+    EXPECT_EQ(driver.submitted_buffers,
+              (std::array<std::uint32_t, 3>{
+                  allocation->native_vao(), allocation->native_vbo(), allocation->native_ebo()}));
+    EXPECT_EQ(driver.submitted_count, allocation->index_count());
+    EXPECT_EQ(driver.error_reads, reads);
+    // Snapshot, bind and legacy draw operations are all recorded by the fake.
+    EXPECT_EQ(driver.operation_count, operations);
+    EXPECT_TRUE(driver.error);
+}
+
+TEST(FarVolumeGpuBackend, OwnedSubmissionRefusesForeignResourcesDriversAndInvalidContext) {
+    struct ForeignAllocation final : FarVolumeGpuAllocation {
+        std::uint64_t bytes() const noexcept override {
+            return 0;
+        }
+    } foreign;
+    OwnedDriver driver;
+    OwnedDriver other;
+    auto resource = UploadFarVolumeGpu(Mesh(), driver);
+    ASSERT_TRUE(resource);
+    const auto reads = driver.error_reads;
+    const auto operations = driver.operation_count;
+    EXPECT_FALSE(DrawFarVolumeGpu(foreign, driver));
+    EXPECT_FALSE(DrawFarVolumeGpu(*resource, other));
+    driver.current_context = 2;
+    EXPECT_FALSE(DrawFarVolumeGpu(*resource, driver));
+    driver.current_context = 1;
+    EXPECT_EQ(driver.owned_draws, 0u);
+    EXPECT_EQ(other.owned_draws, 0u);
+    EXPECT_EQ(driver.error_reads, reads);
+    EXPECT_EQ(driver.operation_count, operations);
+    driver.owned_result = false;
+    EXPECT_FALSE(DrawFarVolumeGpu(*resource, driver));
+    EXPECT_EQ(driver.owned_draws, 1u);
+    EXPECT_EQ(driver.error_reads, reads);
+    EXPECT_EQ(driver.operation_count, operations);
+}
+
+TEST(FarVolumeGpuBackend, OwnedSubmissionCannotAcquireZeroCountAllocation) {
+    OwnedDriver driver;
+    auto mesh = Mesh();
+    mesh.indices.clear();
+    EXPECT_FALSE(UploadFarVolumeGpu(mesh, driver));
+    EXPECT_EQ(driver.owned_draws, 0u);
+    EXPECT_EQ(driver.validity_calls, 0u);
+    EXPECT_EQ(driver.error_reads, 0u);
+    EXPECT_EQ(driver.operation_count, 0u);
 }
