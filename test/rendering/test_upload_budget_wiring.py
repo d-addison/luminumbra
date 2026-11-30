@@ -3757,7 +3757,7 @@ class NightLightingSourceTests(unittest.TestCase):
                                 ('make_lighting_context', 'make_skybox_context')):
             body = source.split('RenderContext RenderPipeline::' + name + '(', 1)[1].split(
                 'RenderContext RenderPipeline::' + following + '(', 1)[0]
-            self.assertIn('ctx.moon_radiance = m_moonRadiance * MoonLightFactor(1.0f, m_moonUpFactor)', body)
+            self.assertIn('ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor)', body)
             self.assertIn('ctx.moon_illumination = m_moonIllumination', body)
             self.assertIn('m_auto_exposure_metered && m_metered_valid', body)
             self.assertIn('ctx.exposure = SelectRenderExposure(', body)
@@ -3765,6 +3765,20 @@ class NightLightingSourceTests(unittest.TestCase):
             self.assertIn('-m_sun.direction.y, m_moonIllumination, m_moonUpFactor)', body)
         self.assertIn('NightAmbientColor(m_moonIllumination, m_moonUpFactor)', source)
         self.assertNotIn('kStarlightFrac', source)
+
+    def test_twilight_floor_follows_ambient_tints_and_precedes_exposure(self):
+        source = read(RENDERING / 'RenderPipeline.cpp')
+        update = body(source, 'void RenderPipeline::update_time_of_day(')
+        floor = ('m_skyAmbientColor = glm::max(m_skyAmbientColor, '
+                 'Rendering::TwilightAmbientFloor(sun_up_factor));')
+        self.assertIn(floor, compact(update))
+        floor_position = compact(update).index(floor)
+        self.assertLess(compact(update).index('m_skyAmbientColor *= (amb_lum / new_lum);'),
+                        floor_position)
+        self.assertLess(floor_position, compact(update).index('m_scene_exposure ='))
+        # No later tint or assignment may undo the floor before exposure is chosen.
+        suffix = compact(update)[floor_position + len(floor):]
+        self.assertNotIn('m_skyAmbientColor', suffix.split('m_scene_exposure =', 1)[0])
 
     def test_forward_and_deferred_keys_use_the_scaled_radiance(self):
         for filename in ('lighting_pass.frag', 'foliage.frag'):

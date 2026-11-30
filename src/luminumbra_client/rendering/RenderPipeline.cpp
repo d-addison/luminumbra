@@ -1285,7 +1285,7 @@ RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     ctx.sun = m_sun;
     ctx.sky_ambient_color = m_skyAmbientColor;
     ctx.moon_light_dir = m_moonLightDir;
-    ctx.moon_radiance = m_moonRadiance * MoonLightFactor(1.0f, m_moonUpFactor);
+    ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor);
     ctx.moon_illumination = m_moonIllumination;
     const float automatic =
         (m_auto_exposure_metered && m_metered_valid) ? m_metered_exposure : m_scene_exposure;
@@ -1367,7 +1367,7 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     ctx.sky_ambient_color = m_skyAmbientColor;
     ctx.moon_light_dir = m_moonLightDir;
     ctx.moon_illumination = m_moonIllumination; //  rendering (): lunar phase / two night modes
-    ctx.moon_radiance = m_moonRadiance * MoonLightFactor(1.0f, m_moonUpFactor);
+    ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor);
     //  rendering: photo-mode manual EV OVERRIDES the auto exposure;
     // the -1 sentinel (photo mode inactive) selects it.: with
     // metering ON and a first readback consumed, the ring-fed damped servo IS the
@@ -7035,6 +7035,9 @@ void RenderPipeline::update_time_of_day(float deltaTime,
             m_skyAmbientColor *= (amb_lum / new_lum);
         }
     }
+
+    // Retain cool scene illumination through twilight after all ambient hue tints.
+    m_skyAmbientColor = glm::max(m_skyAmbientColor, Rendering::TwilightAmbientFloor(sun_up_factor));
 
     // Deterministic time-of-day exposure fallback. GPU metering and manual
     // photo EV override it when enabled. The shared day anchor keeps toggling
