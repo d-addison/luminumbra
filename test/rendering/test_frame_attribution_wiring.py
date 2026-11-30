@@ -1170,11 +1170,20 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("Phase::ShaderLoad", block(backend, "static bool CreateShaders("))
         self.assertIn("AttributedGl::UseProgram(glUseProgram,",
                       block(backend, "void RenderInterface_GL3::UseProgram("))
-        for path, marker in (("rendering/ImpostorBake.cpp", "AttributedGl::Program CompileBakeProgram("),
-                             ("rendering/SkyAtmosphereLut.ipp", "AttributedGl::Program compile_compute("),
+        self.assertIn("Phase::ShaderLoad",
+                      block(read(CLIENT / "rendering/ImpostorBake.cpp"),
+                            "AttributedGl::Program CompileBakeProgram("))
+        # Every raw compute compile goes through one cached factory that owns the phase scope.
+        compute_factory = block(read(CLIENT / "rendering/Shader.cpp"),
+                                "ComputeProgramResult CreateCachedComputeProgram(")
+        self.assertIn("Phase::ShaderLoad", compute_factory)
+        for path, marker in (("rendering/SkyAtmosphereLut.ipp", "AttributedGl::Program compile_compute("),
                              ("rendering/passes/LuminanceMeterPass.cpp", "AttributedGl::Program create_compute_program("),
                              ("rendering/passes/FoliagePass.cpp", "AttributedGl::Program compile_compute_program(")):
-            self.assertIn("Phase::ShaderLoad", block(read(CLIENT / path), marker))
+            wrapper = block(read(CLIENT / path), marker)
+            self.assertIn("CreateCachedComputeProgram(", wrapper)
+            self.assertNotIn("glCreateShader(", wrapper)
+            self.assertNotIn("glCompileShader(", wrapper)
         legacy = read(CLIENT / "ui/Rml_Interfaces.cpp")
         self.assertIn("Phase::ShaderLoad", block(legacy, "RmlRenderer::RmlRenderer()"))
         self.assertIn("AttributedGl::UseProgram(glUseProgram,",

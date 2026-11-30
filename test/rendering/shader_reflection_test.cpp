@@ -455,8 +455,8 @@ TEST(ReflectionCoverage, EverySamplerBindingPassRegistersAndValidatesALayout) {
     // so an entry cannot quietly outlive its reason.
     const std::map<std::string, std::string> kExempt{
         {"LuminanceMeterPass.cpp",
-         "drives a COMPUTE shader (res/shaders/luminance_reduce.comp) built with raw "
-         "glCreateShader(GL_COMPUTE_SHADER), not the Shader class. Shader is "
+         "drives a COMPUTE shader (res/shaders/luminance_reduce.comp) built by "
+         "CreateCachedComputeProgram, not the Shader class. Shader is "
          "vertex+fragment only (Shader.h:14) and PassShaderLayout requires a vert/frag "
          "pair, so there is no Shader to call ValidateLayout on and no entry this "
          "registry can express. Covering compute programs means teaching Shader and "

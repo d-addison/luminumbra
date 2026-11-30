@@ -6,6 +6,7 @@
 
 #include "PassGlHelpers.h"
 #include "core/Log.h"
+#include "rendering/Shader.h"
 
 #include <fstream>
 #include <sstream>
@@ -13,56 +14,20 @@
 namespace Luminumbra::Rendering {
 
 namespace {
-
-GLuint create_compute_shader(const char* source) {
-    GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
-    glShaderSource(shader, 1, &source, nullptr);
-    {
-        LUMIN_PROFILE_ZONE_N("Shader compile");
-        glCompileShader(shader);
-    }
-
-    GLint success;
-    glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
-    if (!success) {
-        char infoLog[512];
-        glGetShaderInfoLog(shader, 512, nullptr, infoLog);
-        LUMINUMBRA_CORE_ERROR("Compute shader compilation failed: {}", infoLog);
-        glDeleteShader(shader);
-        return 0;
-    }
-
-    return shader;
-}
-
+// Matches the 512-byte info-log buffer the pass used before the shared factory.
+constexpr std::size_t kLuminanceInfoLogChars = 511;
 } // namespace
 
 AttributedGl::Program create_compute_program(const char* compute_source) {
-    const Luminumbra::Client::Attribution::PhaseScope shader_phase(
-        Luminumbra::Client::Attribution::Phase::ShaderLoad);
-    GLuint compute_shader = create_compute_shader(compute_source);
-    if (compute_shader == 0)
-        return {};
-
-    auto program = Luminumbra::Rendering::AttributedGl::CreateProgram(glCreateProgram);
-    glAttachShader(program, compute_shader);
-    {
-        LUMIN_PROFILE_ZONE_N("Shader link");
-        glLinkProgram(program);
+    auto result = CreateCachedComputeProgram(compute_source);
+    if (result.failure == ComputeProgramFailure::Compile) {
+        LUMINUMBRA_CORE_ERROR("Compute shader compilation failed: {}",
+                              result.log.substr(0, kLuminanceInfoLogChars));
+    } else if (result.failure == ComputeProgramFailure::Link) {
+        LUMINUMBRA_CORE_ERROR("Compute program linking failed: {}",
+                              result.log.substr(0, kLuminanceInfoLogChars));
     }
-
-    GLint success;
-    glGetProgramiv(program, GL_LINK_STATUS, &success);
-    if (!success) {
-        char infoLog[512];
-        glGetProgramInfoLog(program, 512, nullptr, infoLog);
-        LUMINUMBRA_CORE_ERROR("Compute program linking failed: {}", infoLog);
-        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, program);
-        program = {};
-    }
-
-    glDeleteShader(compute_shader);
-    return program;
+    return result.program;
 }
 
 LuminanceMeterPass::LuminanceMeterPass() = default;
