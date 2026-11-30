@@ -3417,3 +3417,357 @@ TEST(PassContext, FroxelPrewarmKeepsQualityFrozenReplayAndLatchedFailureGates) {
     EXPECT_EQ(calls.live_textures, 0);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
+
+namespace {
+
+// Counts real program creations at the public GL boundary so a test can tell a
+// build from a reuse. The programs themselves still compile and link for real.
+class ProgramCreations {
+public:
+    ProgramCreations() {
+        current() = this;
+        glad_glCreateProgram = Create;
+    }
+    ~ProgramCreations() {
+        glad_glCreateProgram = create_program;
+        current() = nullptr;
+    }
+    ProgramCreations(const ProgramCreations&) = delete;
+    ProgramCreations& operator=(const ProgramCreations&) = delete;
+
+    int count = 0;
+
+private:
+    static ProgramCreations*& current() {
+        static ProgramCreations* instance = nullptr;
+        return instance;
+    }
+    static GLuint GLAPIENTRY Create() {
+        auto& self = *current();
+        ++self.count;
+        return self.create_program();
+    }
+    PFNGLCREATEPROGRAMPROC create_program = glad_glCreateProgram;
+};
+
+// One tinted pane in front of cleared sky over a lit scene, rendered through the glass
+// accumulation and resolve entries.
+struct GlassPrewarmScene {
+    static constexpr int extent = 16;
+    Luminumbra::Rendering::Camera camera{glm::vec3(0, 0, 2)};
+    std::vector<Luminumbra::Rendering::GlassPaneItem> panes{1};
+    RenderTarget target;
+    GLuint pane_vao = 0;
+    GLuint quad_vao = 0;
+    GLuint opaque = 0;
+    GLuint depth = 0;
+    RenderContext ctx;
+    Luminumbra::Rendering::GlassOitPassInput input;
+
+    GlassPrewarmScene() {
+        std::array<GLuint, 2> buffers{};
+        glGenBuffers(2, buffers.data());
+        glGenVertexArrays(1, &pane_vao);
+        glBindVertexArray(pane_vao);
+        constexpr float pane_vertices[] = {
+            -1, -1, 0, 1, -1, 0, 1, 1, 0, -1, -1, 0, 1, 1, 0, -1, 1, 0};
+        glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(pane_vertices), pane_vertices, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+        glGenVertexArrays(1, &quad_vao);
+        glBindVertexArray(quad_vao);
+        constexpr float quad[] = {-1, -1, 0, 0, 0, 1, -1, 0, 1, 0, -1, 1, 0, 0, 1, 1, 1, 0, 1, 1};
+        glBindBuffer(GL_ARRAY_BUFFER, buffers[1]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), nullptr);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1,
+                              2,
+                              GL_FLOAT,
+                              GL_FALSE,
+                              5 * sizeof(float),
+                              reinterpret_cast<void*>(3 * sizeof(float)));
+        glBindVertexArray(0);
+        panes[0].model = glm::mat4(1);
+        panes[0].tint = glm::vec3(0.2f, 0.8f, 0.3f);
+        panes[0].thickness = 1;
+        input = {&panes, pane_vao, LUMINUMBRA_SOURCE_ROOT};
+        target = MakeTarget(extent, extent);
+        opaque = MakeFloatTexture(extent,
+                                  extent,
+                                  std::vector<float>(static_cast<std::size_t>(extent) *
+                                                         static_cast<std::size_t>(extent) * 4,
+                                                     0.8f));
+        glGenRenderbuffers(1, &depth);
+        glBindRenderbuffer(GL_RENDERBUFFER, depth);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, extent, extent);
+        glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+        ctx.camera = &camera;
+        ctx.screen_width = static_cast<unsigned>(extent);
+        ctx.screen_height = static_cast<unsigned>(extent);
+        ctx.lit_scene = Luminumbra::Rendering::FboHandle{target.fbo};
+        ctx.lit_scene_depth = Luminumbra::Rendering::RenderbufferHandle{depth};
+        ctx.opaque_scene = TextureHandle{opaque};
+        ctx.screen_quad_vao = quad_vao;
+        // Identity projection converted to reversed depth, as in the shared-depth test.
+        ctx.projection[2][2] = -0.5f;
+        ctx.projection[3][2] = 0.5f;
+    }
+
+    // Clears the scene and depth, then runs accumulation and resolve; returns the pixels.
+    std::vector<unsigned char> frame(Luminumbra::Rendering::GlassOitPass& pass) {
+        glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
+        glDepthMask(GL_TRUE);
+        glClearDepth(0.0);
+        glClearColor(0.8f, 0.8f, 0.8f, 1);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        pass.execute_accum(ctx, input);
+        pass.execute_resolve(ctx, input);
+        return ReadTarget(target);
+    }
+};
+
+TEST(PassContext, GlassPrewarmBuildsOnlyShadersAndFirstFrameReusesThemWithIdenticalPixels) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    GlassPrewarmScene scene;
+    std::vector<unsigned char> lazy_pixels;
+    {
+        // Reference: the lazy first-glass-frame path with no prewarm.
+        GlassOitPass lazy;
+        ProgramCreations creations;
+        EXPECT_EQ(creations.count, 0);
+        lazy_pixels = scene.frame(lazy);
+        EXPECT_EQ(creations.count, 2);
+        EXPECT_TRUE(lazy.has_targets());
+        lazy.destroy();
+    }
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+
+    GlassOitPass pass;
+    {
+        ProgramCreations creations;
+        ASSERT_TRUE(pass.prewarm(scene.ctx, scene.input.root_path));
+        EXPECT_EQ(creations.count, 2);
+        ASSERT_NE(pass.accum_shader(), nullptr);
+        ASSERT_NE(pass.resolve_shader(), nullptr);
+        EXPECT_TRUE(pass.accum_shader()->IsValid());
+        EXPECT_TRUE(pass.resolve_shader()->IsValid());
+        // Only the shaders: the targets borrow the lighting depth and stay lazy.
+        EXPECT_FALSE(pass.has_targets());
+        const Shader* accum = pass.accum_shader().get();
+        const Shader* resolve = pass.resolve_shader().get();
+
+        // A second prewarm is a no-op.
+        ASSERT_TRUE(pass.prewarm(scene.ctx, scene.input.root_path));
+        EXPECT_EQ(creations.count, 2);
+        EXPECT_EQ(pass.accum_shader().get(), accum);
+        EXPECT_EQ(pass.resolve_shader().get(), resolve);
+
+        // The first glass frame builds no program, creates the targets and renders
+        // exactly what the lazy path rendered.
+        const auto pixels = scene.frame(pass);
+        EXPECT_EQ(creations.count, 2);
+        EXPECT_EQ(pass.accum_shader().get(), accum);
+        EXPECT_EQ(pass.resolve_shader().get(), resolve);
+        EXPECT_TRUE(pass.has_targets());
+        EXPECT_EQ(pixels, lazy_pixels);
+        constexpr auto half = static_cast<std::size_t>(GlassPrewarmScene::extent / 2);
+        const std::size_t center =
+            (half * static_cast<std::size_t>(GlassPrewarmScene::extent) + half) * 4;
+        EXPECT_LT(pixels[center], 100) << "the pane must tint the lit scene";
+
+        // Later frames neither rebuild nor change the result.
+        EXPECT_EQ(scene.frame(pass), lazy_pixels);
+        EXPECT_EQ(creations.count, 2);
+    }
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, GlassPrewarmKeepsFrozenReplayAndLazyFallbackGates) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    GlassPrewarmScene scene;
+    ProgramCreations creations;
+    GlassOitPass pass;
+
+    // Frozen replay never initializes, through prewarm or through the first frame.
+    RenderContext frozen = scene.ctx;
+    frozen.frozen_replay = true;
+    EXPECT_FALSE(pass.prewarm(frozen, scene.input.root_path));
+    pass.execute_accum(frozen, scene.input);
+    EXPECT_EQ(creations.count, 0);
+    EXPECT_EQ(pass.accum_shader(), nullptr);
+    EXPECT_EQ(pass.resolve_shader(), nullptr);
+
+    // Without prewarm the first glass frame still builds everything itself.
+    scene.frame(pass);
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_TRUE(pass.has_targets());
+
+    // After destroy() a prewarmed pass in frozen replay builds no targets either.
+    pass.destroy();
+    ASSERT_TRUE(pass.prewarm(scene.ctx, scene.input.root_path));
+    EXPECT_EQ(creations.count, 4);
+    pass.execute_accum(frozen, scene.input);
+    EXPECT_FALSE(pass.has_targets());
+    EXPECT_EQ(creations.count, 4);
+
+    // A prewarm with an unusable shader root leaves nothing half-built, and the lazy
+    // path still reports the same failure on the first frame instead of drawing.
+    pass.destroy();
+    const std::filesystem::path missing = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "missing";
+    EXPECT_FALSE(pass.prewarm(scene.ctx, missing));
+    EXPECT_FALSE(pass.has_targets());
+    GlassOitPassInput broken = scene.input;
+    broken.root_path = missing;
+    pass.destroy();
+    pass.execute_accum(scene.ctx, broken);
+    EXPECT_FALSE(pass.has_targets());
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+// A one-pixel-high strike target: lighting FBO, depth sampler and quad for the overlay.
+struct LightningPrewarmScene {
+    static constexpr int width = 4;
+    Luminumbra::Rendering::RenderResourceRegistry registry;
+    Luminumbra::Rendering::LightningRenderState lightning;
+    RenderContext ctx;
+    GLuint quad_vao = 0;
+    GLuint depth = 0;
+
+    LightningPrewarmScene() {
+        GLuint buffer = 0;
+        glGenBuffers(1, &buffer);
+        glGenVertexArrays(1, &quad_vao);
+        glBindVertexArray(quad_vao);
+        constexpr float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+        glBindBuffer(GL_ARRAY_BUFFER, buffer);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), nullptr);
+        glBindVertexArray(0);
+        depth = MakeFloatTexture(1, 1, {0, 0, 0, 0});
+        lightning.active = true;
+        lightning.pulse_intensity = 1.0f;
+        // A strike on the first pixel so the flash visibly brightens it.
+        lightning.flashes.entries[0] = {glm::vec2(-0.75f, 0.0f), 1.0f, true};
+        lightning.flashes.count = 1;
+        ctx.screen_width = static_cast<unsigned>(width);
+        ctx.screen_height = 1;
+        ctx.lightning_state = &lightning;
+        ctx.screen_quad_vao = quad_vao;
+        ctx.gbuffer_depth.id = depth;
+    }
+
+    // Clears the lighting color, runs the overlay and reads the first pixel back.
+    std::array<float, 4> strike(Luminumbra::Rendering::LightingPass& lighting) {
+        glBindFramebuffer(GL_FRAMEBUFFER, lighting.lighting_fbo().fbo_id);
+        glViewport(0, 0, width, 1);
+        glClearColor(0.25f, 0.25f, 0.25f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        lighting.execute_lightning_overlay(ctx);
+        std::array<float, 4> pixel{};
+        glBindFramebuffer(GL_FRAMEBUFFER, lighting.lighting_fbo().fbo_id);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glReadPixels(0, 0, 1, 1, GL_RGBA, GL_FLOAT, pixel.data());
+        return pixel;
+    }
+};
+
+TEST(PassContext, LightningPrewarmBuildsOverlayBeforeFirstStrikeAndMatchesLazyPixels) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LightningPrewarmScene scene;
+    std::array<float, 4> lazy_pixel{};
+    {
+        // Reference: the lazy first-strike path with no prewarm.
+        LightingPass lazy;
+        lazy.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        lazy.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+        ProgramCreations creations;
+        lazy_pixel = scene.strike(lazy);
+        EXPECT_EQ(creations.count, 1);
+        lazy.destroy_lighting_fbo(scene.registry);
+    }
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    EXPECT_GT(lazy_pixel[0], 0.25f) << "the strike pulse must brighten the lit scene";
+
+    LightingPass pass;
+    pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    pass.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+    {
+        ProgramCreations creations;
+        ASSERT_TRUE(pass.prewarm_lightning_overlay(scene.ctx));
+        EXPECT_EQ(creations.count, 1);
+        // A second prewarm keeps the program.
+        ASSERT_TRUE(pass.prewarm_lightning_overlay(scene.ctx));
+        EXPECT_EQ(creations.count, 1);
+        // The first strike builds nothing and renders what the lazy path rendered.
+        const auto pixel = scene.strike(pass);
+        EXPECT_EQ(creations.count, 1);
+        EXPECT_EQ(pixel, lazy_pixel);
+        EXPECT_EQ(scene.strike(pass), lazy_pixel);
+        EXPECT_EQ(creations.count, 1);
+    }
+    pass.destroy_lighting_fbo(scene.registry);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, LightningPrewarmKeepsFrozenReplayAndLazyFallbackGates) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LightningPrewarmScene scene;
+    ProgramCreations creations;
+
+    // Without init_shader there is no shader root: prewarm builds nothing.
+    LightingPass uninitialized;
+    EXPECT_FALSE(uninitialized.prewarm_lightning_overlay(scene.ctx));
+    EXPECT_EQ(creations.count, 0);
+
+    LightingPass pass;
+    pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    pass.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+    const int after_init = creations.count;
+
+    // Frozen replay never initializes, through prewarm or through a strike.
+    RenderContext frozen = scene.ctx;
+    frozen.frozen_replay = true;
+    EXPECT_FALSE(pass.prewarm_lightning_overlay(frozen));
+    pass.execute_lightning_overlay(frozen);
+    EXPECT_EQ(creations.count, after_init);
+
+    // With no strike active the prewarm still builds the program, and a quiet frame
+    // creates nothing more.
+    LightningRenderState quiet;
+    RenderContext quiet_ctx = scene.ctx;
+    quiet_ctx.lightning_state = &quiet;
+    ASSERT_TRUE(pass.prewarm_lightning_overlay(quiet_ctx));
+    EXPECT_EQ(creations.count, after_init + 1);
+    pass.execute_lightning_overlay(quiet_ctx);
+    EXPECT_EQ(creations.count, after_init + 1);
+
+    // Without prewarm the first strike builds it itself.
+    RenderResourceRegistry lazy_registry;
+    LightingPass lazy;
+    lazy.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    lazy.init_lighting_fbo(lazy_registry, LightningPrewarmScene::width, 1);
+    const int before_lazy = creations.count;
+    scene.strike(lazy);
+    EXPECT_EQ(creations.count, before_lazy + 1);
+
+    pass.destroy_lighting_fbo(scene.registry);
+    lazy.destroy_lighting_fbo(lazy_registry);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+} // namespace

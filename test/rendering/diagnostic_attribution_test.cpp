@@ -3540,7 +3540,7 @@ TEST(DiagnosticAttribution, GlassAttributesEachPaneBeforeOitResolveWithoutReplac
     Contains(shader, "float alpha = 0.85;"); // Every depth-passing pane contributes.
     EXPECT_LT(shader.find("outReveal ="), shader.find("gDiagnosticIds ="));
     EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_accum_shader")),
-              0x0991109675814e0bull);
+              0x50b755369e9c70baull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x65ad88713c0671a3ull);
     const auto resolve = Body(source, "void GlassOitPass::execute_resolve(");
     EXPECT_EQ(resolve.find("Diagnostic"), std::string::npos);

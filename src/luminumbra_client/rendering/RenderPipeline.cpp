@@ -1973,8 +1973,8 @@ void RenderPipeline::enumerate_shaders(
     visit("god_rays", m_god_rays_pass->shader().get());
     visit("cloud_composite", m_cloud_composite_shader.get());
     visit("waterfall", m_waterfall_pass->shader().get());
-    // the WBOIT glass chain (lazy — null until glass
-    // first appears; health reports "not initialized", which is accurate).
+    // the WBOIT glass chain (built by prewarm during world entry, otherwise lazily:
+    // null until glass first appears; health reports "not initialized" until then).
     if (m_glass_oit_pass->accum_shader()) {
         visit("glass_oit", m_glass_oit_pass->accum_shader().get());
     }
@@ -4212,6 +4212,15 @@ void RenderPipeline::prewarm_lazy_programs() {
     froxel_ctx.frozen_replay = m_far_world_paired;
     froxel_ctx.volumetric_quality = m_volumetric_quality;
     m_froxel_pass->prewarm(froxel_ctx, m_root_path);
+
+    // Glass OIT and lightning overlay: shaders only. The OIT targets borrow the lighting
+    // depth and follow the internal size, so the first glass frame still creates them. A
+    // build that fails here leaves the same state the first use would, so the lazy path in
+    // each pass reports it exactly as before.
+    RenderContext program_ctx;
+    program_ctx.frozen_replay = m_far_world_paired;
+    m_glass_oit_pass->prewarm(program_ctx, m_root_path);
+    m_lighting_pass->prewarm_lightning_overlay(program_ctx);
 }
 
 void RenderPipeline::execute_stage_froxel_integrate(const Camera& camera) {

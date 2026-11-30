@@ -37,8 +37,8 @@ public:
     u32 environment_brdf_texture() const {
         return m_environment_brdf;
     }
-    // Root path retained so the lightning overlay program can be lazily built on
-    // first strike.
+    // Root path retained so the lightning overlay program can be built by prewarm or,
+    // failing that, lazily on first strike.
     std::filesystem::path m_root_path;
     // the lighting FBO (HDR color attachment + depth
     // renderbuffer) and the standalone opaque-color copy are REGISTRY-OWNED. The
@@ -71,6 +71,12 @@ public:
     // pixels). A no-op (zero added cost) when no strike is active. Owned by the
     // LightingPass so the lightning injection stays part of the lighting subsystem.
     void execute_lightning_overlay(const RenderContext& ctx);
+    // Builds the lightning overlay program ahead of the first strike (world-entry
+    // prewarm). Needs init_shader to have recorded the shader root; frozen replay never
+    // initializes. A program that already exists is kept, so this is idempotent, and
+    // execute_lightning_overlay stays the lazy fallback. Returns true when the program is
+    // present and valid.
+    bool prewarm_lightning_overlay(const RenderContext& ctx);
 
     FrameBufferObject& lighting_fbo() {
         return m_lighting_fbo;
@@ -96,9 +102,11 @@ private:
     unsigned int m_contribution_height = 0;
     void reset_contributions();
     bool prepare_contributions(const RenderContext& ctx);
-    // the lightning overlay program (full-screen additive). Lazily
-    // built on first use so non-lightning frames pay nothing.
+    // the lightning overlay program (full-screen additive). Built by prewarm during
+    // world entry, or lazily on first use when prewarm did not run.
     std::unique_ptr<Shader> m_lightning_overlay_shader;
+    // Single build path shared by prewarm and the lazy first-strike fallback.
+    void build_lightning_overlay_shader();
     // Scratch texture holding a copy of the composited scene the overlay reads
     // (additive over the current lighting FBO color). Sized to the framebuffer.
     unsigned int m_lightning_scene_copy = 0;

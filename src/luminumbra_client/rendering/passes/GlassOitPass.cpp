@@ -17,6 +17,92 @@ namespace Luminumbra::Rendering {
 GlassOitPass::GlassOitPass() = default;
 GlassOitPass::~GlassOitPass() = default;
 
+void GlassOitPass::build_shaders(const std::filesystem::path& root_path) {
+    m_accum_shader =
+        std::make_unique<Shader>((root_path / "res/shaders/glass_oit.vert").string().c_str(),
+                                 (root_path / "res/shaders/glass_oit.frag").string().c_str());
+    PassGl::label_gl_object(
+        GL_PROGRAM, m_accum_shader ? m_accum_shader->Id() : 0u, "shader.glass_oit");
+    m_resolve_shader = std::make_unique<Shader>(
+        (root_path / "res/shaders/volumetric_lighting.vert").string().c_str(),
+        (root_path / "res/shaders/glass_oit_resolve.frag").string().c_str());
+    PassGl::label_gl_object(
+        GL_PROGRAM, m_resolve_shader ? m_resolve_shader->Id() : 0u, "shader.glass_oit_resolve");
+    if (m_accum_shader && m_accum_shader->IsValid()) {
+        ExpectedLayout layout;
+        layout.pass_name = "glass_oit";
+        layout.samplers = {{"u_opaqueScene", GL_SAMPLER_2D, -1}};
+        if (!m_accum_shader->ValidateLayout(layout)) {
+            m_accum_shader.reset();
+        }
+    }
+    if (m_resolve_shader && m_resolve_shader->IsValid()) {
+        ExpectedLayout layout;
+        layout.pass_name = "glass_oit_resolve";
+        layout.samplers = {{"u_accum", GL_SAMPLER_2D, -1}, {"u_reveal", GL_SAMPLER_2D, -1}};
+        if (!m_resolve_shader->ValidateLayout(layout)) {
+            m_resolve_shader.reset();
+        }
+    }
+}
+
+bool GlassOitPass::shaders_ready() const {
+    return m_accum_shader && m_accum_shader->IsValid() && m_resolve_shader &&
+           m_resolve_shader->IsValid();
+}
+
+bool GlassOitPass::create_targets(const RenderContext& ctx) {
+    // The accum/reveal MRT FBO shares the lighting depth, so it can only be built once
+    // the internal size and the lighting depth are known.
+    auto make_target = [&](GLenum ifmt, const char* name) {
+        GLuint t = 0;
+        glGenTextures(1, &t);
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexStorage2D(GL_TEXTURE_2D,
+                       1,
+                       ifmt,
+                       ctx.internal_w(),
+                       ctx.internal_h()); // match internal lighting depth
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        PassGl::label_gl_object(GL_TEXTURE, t, name);
+        return t;
+    };
+    m_accum_tex = make_target(GL_RGBA16F, "oit.accum");
+    m_reveal_tex = make_target(GL_R16F, "oit.reveal");
+    glGenFramebuffers(1, &m_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_accum_tex, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, m_reveal_tex, 0);
+    glFramebufferRenderbuffer(
+        GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, ctx.lit_scene_depth.id);
+    PassGl::label_gl_object(GL_FRAMEBUFFER, m_fbo, "oit.fbo");
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        LUMINUMBRA_CORE_ERROR("glass_oit: MRT FBO incomplete; OIT disabled");
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &m_fbo);
+        m_fbo = 0;
+        return false;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    return true;
+}
+
+bool GlassOitPass::prewarm(const RenderContext& ctx, const std::filesystem::path& root_path) {
+    LUMIN_PROFILE_ZONE_N("GL GlassOitPass.prewarm");
+    // Same gates as the first glass frame: frozen replay never initializes, and a
+    // pass that already attempted its shaders keeps its state. Only the shaders are
+    // built here; the targets borrow the lighting depth and follow its size, so the
+    // first glass frame still creates them.
+    if (ctx.frozen_replay) {
+        return false;
+    }
+    if (!m_accum_shader && !m_resolve_shader) {
+        build_shaders(root_path);
+    }
+    return shaders_ready();
+}
+
 void GlassOitPass::execute_accum(const RenderContext& ctx, const GlassOitPassInput& input) {
     LUMIN_PROFILE_ZONE_N("GL GlassOitPass.execute_accum");
     // WBOIT accumulation — each visible pane writes its
@@ -30,69 +116,16 @@ void GlassOitPass::execute_accum(const RenderContext& ctx, const GlassOitPassInp
     if (!m_accum_shader && !m_resolve_shader) {
         if (ctx.frozen_replay)
             return;
-        // Lazy init: shaders + the accum/reveal MRT FBO sharing the lighting depth.
-        m_accum_shader = std::make_unique<Shader>(
-            (input.root_path / "res/shaders/glass_oit.vert").string().c_str(),
-            (input.root_path / "res/shaders/glass_oit.frag").string().c_str());
-        PassGl::label_gl_object(
-            GL_PROGRAM, m_accum_shader ? m_accum_shader->Id() : 0u, "shader.glass_oit");
-        m_resolve_shader = std::make_unique<Shader>(
-            (input.root_path / "res/shaders/volumetric_lighting.vert").string().c_str(),
-            (input.root_path / "res/shaders/glass_oit_resolve.frag").string().c_str());
-        PassGl::label_gl_object(
-            GL_PROGRAM, m_resolve_shader ? m_resolve_shader->Id() : 0u, "shader.glass_oit_resolve");
-        if (m_accum_shader && m_accum_shader->IsValid()) {
-            ExpectedLayout layout;
-            layout.pass_name = "glass_oit";
-            layout.samplers = {{"u_opaqueScene", GL_SAMPLER_2D, -1}};
-            if (!m_accum_shader->ValidateLayout(layout)) {
-                m_accum_shader.reset();
-            }
-        }
-        if (m_resolve_shader && m_resolve_shader->IsValid()) {
-            ExpectedLayout layout;
-            layout.pass_name = "glass_oit_resolve";
-            layout.samplers = {{"u_accum", GL_SAMPLER_2D, -1}, {"u_reveal", GL_SAMPLER_2D, -1}};
-            if (!m_resolve_shader->ValidateLayout(layout)) {
-                m_resolve_shader.reset();
-            }
-        }
-        if (!m_accum_shader || !m_accum_shader->IsValid() || !m_resolve_shader ||
-            !m_resolve_shader->IsValid())
+        // Lazy fallback when prewarm did not run: shaders first, then the targets below.
+        build_shaders(input.root_path);
+    }
+    // The targets are created once, on the first glass frame. A failed creation leaves
+    // m_accum_tex set (or the FBO deleted), so it is not retried, as before.
+    if (m_fbo == 0 && m_accum_tex == 0 && shaders_ready()) {
+        if (ctx.frozen_replay)
             return;
-
-        auto make_target = [&](GLenum ifmt, const char* name) {
-            GLuint t = 0;
-            glGenTextures(1, &t);
-            glBindTexture(GL_TEXTURE_2D, t);
-            glTexStorage2D(GL_TEXTURE_2D,
-                           1,
-                           ifmt,
-                           ctx.internal_w(),
-                           ctx.internal_h()); // match internal lighting depth
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            PassGl::label_gl_object(GL_TEXTURE, t, name);
-            return t;
-        };
-        m_accum_tex = make_target(GL_RGBA16F, "oit.accum");
-        m_reveal_tex = make_target(GL_R16F, "oit.reveal");
-        glGenFramebuffers(1, &m_fbo);
-        glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_accum_tex, 0);
-        glFramebufferTexture2D(
-            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, m_reveal_tex, 0);
-        glFramebufferRenderbuffer(
-            GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, ctx.lit_scene_depth.id);
-        PassGl::label_gl_object(GL_FRAMEBUFFER, m_fbo, "oit.fbo");
-        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-            LUMINUMBRA_CORE_ERROR("glass_oit: MRT FBO incomplete; OIT disabled");
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            glDeleteFramebuffers(1, &m_fbo);
-            m_fbo = 0;
+        if (!create_targets(ctx))
             return;
-        }
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
     if (m_fbo == 0 || !m_accum_shader || !m_accum_shader->IsValid() || !m_resolve_shader ||
         !m_resolve_shader->IsValid()) {
