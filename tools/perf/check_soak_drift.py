@@ -259,7 +259,9 @@ def check_provenance(capture: dict, path: Path) -> None:
     if workload.get("kind") != "traversal":
         raise InvalidInput("capture workload must be traversal")
     for name, pin in pins.items():
-        if name in workload and str(workload[name]) != pin:
+        if name not in workload:
+            raise InvalidInput(f"capture workload is missing traversal {name}")
+        if str(workload[name]) != pin:
             raise InvalidInput(f"traversal {name} mismatch")
 
 

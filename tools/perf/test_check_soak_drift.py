@@ -291,7 +291,7 @@ class SoakDriftTest(unittest.TestCase):
         result = self.cli(capture(), "--json-out", str(self.directory / "missing" / "report.json"))
         self.assertEqual(result.returncode, 2, result.stderr)
 
-    def test_provenance_pins_optional_and_mismatched(self) -> None:
+    def test_provenance_pins_required_and_matched(self) -> None:
         script = self.directory / "script.traversal"
         source = ("luminumbra.traversal.v1\nseed 424242\npreset_identity abc\n"
                   "content_identity 123\n")
@@ -304,12 +304,24 @@ class SoakDriftTest(unittest.TestCase):
             changed = copy.deepcopy(data)
             changed["workload"][key] = "mismatch"
             self.assertEqual(self.cli(changed, "--traversal", str(script)).returncode, 2)
+        for key in ("seed", "preset_identity", "content_identity"):
+            missing = copy.deepcopy(data)
+            del missing["workload"][key]
+            self.assertEqual(self.cli(missing, "--traversal", str(script)).returncode, 2)
         data["workload"] = {"kind": "traversal"}
-        self.assertEqual(self.cli(data, "--traversal", str(script)).returncode, 0)
+        self.assertEqual(self.cli(data, "--traversal", str(script)).returncode, 2)
         for source in ("", "luminumbra.traversal.v2", "luminumbra.traversal.v1\nseed 1\n",
                        source + "seed 424242\n"):
             script.write_text(source, encoding="utf-8")
             self.assertEqual(self.cli(data, "--traversal", str(script)).returncode, 2)
+
+    def test_documented_isolated_invocations_import_their_siblings(self) -> None:
+        # The soak runbook runs both scripts with -I, which drops the script directory.
+        for name in ("validate_render_capture.py", "check_soak_drift.py"):
+            script = Path(checker.__file__).resolve().parent / name
+            result = subprocess.run([sys.executable, "-I", "-B", str(script), "--help"],
+                                    capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":
