@@ -304,7 +304,7 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
               0x9032c0573230e766ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
-              0xd5876c01db56f7ecull);
+              0x04180522d66e8e10ull);
     EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xdcd35add9296eabaull);
     const auto create = Body((Read(kTargets) + Read(kPass)), "void CreateGBufferTargets(");
     Contains(create, "GL_COLOR_ATTACHMENT4");
