@@ -677,6 +677,7 @@ bool FarWorldRenderer::PrepareFrame(std::uint64_t frame,
         refusal_ = FarWorldRefusal::AdmissionFailed;
         return false;
     }
+    frame_motion_ = motion;
     return AdvanceFrame(frame, camera, std::span(requests_.data(), count));
 }
 
@@ -684,6 +685,8 @@ bool FarWorldRenderer::AdvanceFrame(std::uint64_t frame,
                                     const std::array<double, 3>& camera,
                                     std::span<const FarVolumeWantedRequest> requests) {
     CheckOwner();
+    auto frame_limits = limits_.frame;
+    frame_limits.motion = std::exchange(frame_motion_, World::FarCameraMotion{});
     if (!residency_ || stopping_ ||
         Selection(FarWorldPurpose::World).effective != FarWorldMode::Ladder ||
         (advanced_frame_ && frame <= *advanced_frame_))
@@ -776,7 +779,7 @@ bool FarWorldRenderer::AdvanceFrame(std::uint64_t frame,
             observed && observed->eligibility == FarVolumeEligibility::BudgetEvicted;
     }
     last_frame_ = residency_->AdvanceFrame(
-        camera[0], camera[2], limits_.frame, Producer(), [this](const auto& mesh) {
+        camera[0], camera[2], frame_limits, Producer(), [this](const auto& mesh) {
             return UploadFarVolumeGpu(mesh, *driver_);
         });
     for (std::size_t i = 0; i < requests.size(); ++i) {
@@ -1063,6 +1066,7 @@ const FarWorldTerrainCoverage& FarWorldRenderer::TerrainCoverage() const {
 
 void FarWorldRenderer::Drain() {
     motion_smoother_.Reset();
+    frame_motion_ = {};
     camera_view_x_ = 0.0;
     camera_view_z_ = 0.0;
     pending_seconds_ = 0.0;

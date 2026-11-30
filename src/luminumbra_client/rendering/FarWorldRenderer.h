@@ -236,6 +236,7 @@ private:
     std::uint64_t world_epoch_ = 0, bake_generation_ = 0;
     FarWorldExperimentalLimits limits_;
     World::FarCameraMotionSmoother motion_smoother_;
+    World::FarCameraMotion frame_motion_{};
     double camera_view_x_ = 0.0, camera_view_z_ = 0.0, pending_seconds_ = 0.0;
     FarVolumeFrameResult last_frame_;
     FarWorldDiagnosticSnapshot diagnostic_;

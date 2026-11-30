@@ -30,6 +30,17 @@ struct DriverIdentity {
 
 Key Sha256(std::span<const std::uint8_t> bytes);
 Key Sha256(std::string_view text);
+enum class StageDomain : std::uint8_t {
+    Graphics = 1,
+    Compute = 2
+};
+// The domain separates graphics from compute keys so no source text can cross domains.
+// For Compute, vertex_source carries the compute source; fragment_source and varyings are empty.
+Key DeriveKey(StageDomain domain,
+              std::string_view vertex_source,
+              std::string_view fragment_source,
+              std::span<const std::string> feedback_varyings,
+              const DriverIdentity& driver);
 Key DeriveKey(std::string_view vertex_source,
               std::string_view fragment_source,
               std::span<const std::string> feedback_varyings,

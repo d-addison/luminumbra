@@ -31,7 +31,8 @@ struct BinaryCacheContext {
 };
 
 std::optional<BinaryCacheContext>
-PrepareBinaryCache(std::string_view vertex_source,
+PrepareBinaryCache(BinaryCache::StageDomain domain,
+                   std::string_view vertex_source,
                    std::string_view fragment_source,
                    std::span<const std::string> feedback_varyings) noexcept {
     try {
@@ -67,8 +68,8 @@ PrepareBinaryCache(std::string_view vertex_source,
         for (const auto format : formats) {
             driver.binary_formats.push_back(static_cast<std::uint32_t>(format));
         }
-        const auto key =
-            BinaryCache::DeriveKey(vertex_source, fragment_source, feedback_varyings, driver);
+        const auto key = BinaryCache::DeriveKey(
+            domain, vertex_source, fragment_source, feedback_varyings, driver);
         return BinaryCacheContext{.driver = std::move(driver), .directory = *directory, .key = key};
     } catch (const std::exception&) {
         return std::nullopt;
@@ -251,7 +252,8 @@ AttributedGl::Program Shader::buildProgram(const char* vertexPath, const char* f
                         "lumin_diagnostic_zero = uvec4(0); }\n";
     }
 
-    const auto cache = PrepareBinaryCache(vertexCode, fragmentCode, m_feedback_varyings);
+    const auto cache = PrepareBinaryCache(
+        BinaryCache::StageDomain::Graphics, vertexCode, fragmentCode, m_feedback_varyings);
     if (cache) {
         const auto cached_program = LoadProgramBinary(*cache);
         if (cached_program != 0) {
@@ -321,10 +323,6 @@ AttributedGl::Program Shader::buildProgram(const char* vertexPath, const char* f
 }
 
 namespace {
-// Occupies the vertex-source slot of the cache key. It is not valid GLSL, so no vertex+fragment
-// program can hash to the same key as a compute program, whatever the shader text.
-constexpr std::string_view kComputeStageKeyTag = "luminumbra:stage=compute\n";
-
 std::string ReadInfoLog(GLuint object, bool program) {
     GLint length = 0;
     if (program) {
@@ -351,7 +349,8 @@ ComputeProgramResult CreateCachedComputeProgram(std::string_view compute_source)
     const Luminumbra::Client::Attribution::PhaseScope shader_phase(
         Luminumbra::Client::Attribution::Phase::ShaderLoad);
     ComputeProgramResult result;
-    const auto cache = PrepareBinaryCache(kComputeStageKeyTag, compute_source, {});
+    const auto cache =
+        PrepareBinaryCache(BinaryCache::StageDomain::Compute, compute_source, {}, {});
     if (cache) {
         result.program = LoadProgramBinary(*cache);
         if (result.program != 0) {

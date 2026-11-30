@@ -2,6 +2,7 @@
 
 #include "../RenderContext.h"
 #include "../WaterfallDetect.h"
+#include "PassUniformLocations.h"
 
 #include <filesystem>
 #include <memory>
@@ -79,6 +80,9 @@ public:
 private:
     WaterfallSiteCache m_sites;
     std::unique_ptr<Shader> m_shader;
+    // u_live_factor, u_crest_y, u_foot_y locations for the per-segment loop; diagnostic
+    // variants use call-local storage.
+    PassUniformLocations<3> m_sheet_locations;
     // Baked waterfall sheet geometry. One vertical world-space quad plus one
     // plunge-pool quad (12 verts, interleaved pos+normal) per detected site,
     // packed in fixed-size pages. Render-only, never hashed.

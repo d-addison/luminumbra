@@ -24,7 +24,7 @@ struct FarVolumeResidencyLimits {
 struct FarVolumeFrameLimits {
     std::size_t builds = 0, uploads = 0;
     std::uint64_t upload_bytes = 0;
-    // Render-side only: orders within a tier on Handoff; fixture residency ignores it.
+    // Render-side only: orders within a tier on Handoff and fixture residency.
     World::FarCameraMotion motion{};
 };
 enum class FarVolumeEligibility {
@@ -155,7 +155,7 @@ private:
         FarVolumeEligibility eligibility = FarVolumeEligibility::Wanted;
         std::optional<FarVolumeQueueCompletion> completion;
         FarVolumeUploadedTile uploaded;
-        double distance = 0;
+        double distance = 0, eviction_distance = 0;
     };
     struct Tier {
         static std::size_t IndexSize(std::size_t, const FarVolumeQueueLimits&);
