@@ -136,7 +136,10 @@ void GlassOitPass::execute_accum(const RenderContext& ctx, const GlassOitPassInp
     PreserveReplayObject(ReplayObjectKind::Framebuffer, m_fbo);
     const GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
     glDrawBuffers(2, bufs);
-    glViewport(0, 0, ctx.internal_w(), ctx.internal_h()); // OIT composites into internal scene
+    glViewport(0,
+               0,
+               static_cast<GLsizei>(ctx.internal_w()),
+               static_cast<GLsizei>(ctx.internal_h())); // OIT composites into internal scene
     const GLfloat clear_accum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const GLfloat clear_reveal[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     glClearBufferfv(GL_COLOR, 0, clear_accum);
@@ -188,7 +191,7 @@ void GlassOitPass::execute_accum(const RenderContext& ctx, const GlassOitPassInp
                                     .provenance = DiagnosticProvenance::Mesh,
                                     .generated_mesh = "glass/unit-pane"});
         }
-        Luminumbra::Rendering::AttributedGl::Submit(glDrawArrays, GL_TRIANGLES, 0, 6);
+        Luminumbra::Rendering::AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLES}, 0, 6);
     }
     glBindVertexArray(0);
 
@@ -210,7 +213,10 @@ void GlassOitPass::execute_resolve(const RenderContext& ctx, const GlassOitPassI
         return;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, ctx.lit_scene.id);
-    glViewport(0, 0, ctx.internal_w(), ctx.internal_h()); // into internal lighting FBO
+    glViewport(0,
+               0,
+               static_cast<GLsizei>(ctx.internal_w()),
+               static_cast<GLsizei>(ctx.internal_h())); // into internal lighting FBO
     glDisable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -222,7 +228,7 @@ void GlassOitPass::execute_resolve(const RenderContext& ctx, const GlassOitPassI
     glBindTexture(GL_TEXTURE_2D, m_reveal_tex);
     m_resolve_shader->setInt("u_reveal", 1);
     glBindVertexArray(ctx.screen_quad_vao);
-    Luminumbra::Rendering::AttributedGl::Submit(glDrawArrays, GL_TRIANGLE_STRIP, 0, 4);
+    Luminumbra::Rendering::AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLE_STRIP}, 0, 4);
     glBindVertexArray(0);
     glDisable(GL_BLEND);
     glEnable(GL_DEPTH_TEST);
