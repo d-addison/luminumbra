@@ -13,6 +13,8 @@ import sys
 # Only reviewed, test-backed files may skip native builds. New files require
 # an explicit coverage decision; directory membership never grants an exemption.
 PYTHON_TESTS = (
+    "tools/test_visual_critique.py",
+    "tools/test_timelapse_critique.py",
     "tools/gates/test_temporal_montages.py",
     "tools/gates/test_temporal_capture.py",
     "tools/blender/authoring/extension_tests/test_recipes.py",
@@ -195,6 +197,8 @@ AUTHORING_PYTHON_FILES = {
 PYTHON_SELF_CHECKS = {
     "tools/visual_critique.py": ("tools/test_visual_critique.py",),
     "tools/test_visual_critique.py": ("tools/test_visual_critique.py",),
+    "tools/timelapse_critique.py": ("tools/test_timelapse_critique.py",),
+    "tools/test_timelapse_critique.py": ("tools/test_timelapse_critique.py",),
     "tools/timelapse.py": ("tools/timelapse.py", "--selftest"),
     "tools/check_sdf_contract_doc.py": ("tools/check_sdf_contract_doc.py",),
     "tools/check_runtime_data_manifest.py": ("tools/check_runtime_data_manifest.py",),
@@ -418,7 +422,7 @@ def classify_shader_scenes(root: Path, event: str, base: str, head: str) -> bool
 
 def python_test_commands(root: Path) -> list[tuple[str, ...]]:
     commands = [(test,) for test in PYTHON_TESTS]
-    commands.extend(sorted(set(PYTHON_SELF_CHECKS.values())))
+    commands.extend(sorted(set(PYTHON_SELF_CHECKS.values()) - set(commands)))
     return commands
 
 
