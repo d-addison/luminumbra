@@ -371,6 +371,7 @@ void LightingPass::reset_shader() {
     // The overlay is in the shader roster, so shutdown must drop it for the roster to
     // be empty afterwards. The next prewarm or strike builds it again.
     m_lightning_overlay_shader.reset();
+    m_lightning_overlay_rejection.clear();
 }
 
 void LightingPass::copy_lighting_color_to_opaque_texture(const RenderContext& ctx) {
@@ -740,6 +741,7 @@ void LightingPass::execute(const RenderContext& ctx,
 void LightingPass::build_lightning_overlay_shader() {
     m_uniform_names->flashes.Reset();
     m_uniform_names->bolts.Reset();
+    m_lightning_overlay_rejection.clear();
     m_lightning_overlay_shader = std::make_unique<Shader>(
         (m_root_path / "res/shaders/lightning_overlay.vert").string().c_str(),
         (m_root_path / "res/shaders/lightning_overlay.frag").string().c_str());
@@ -753,19 +755,40 @@ void LightingPass::build_lightning_overlay_shader() {
     if (const ExpectedLayout* layout = FindPassExpectedLayout("lightning_overlay");
         layout && !m_lightning_overlay_shader->ValidateLayout(*layout) &&
         m_lightning_overlay_shader->IsValid()) {
+        // Latch the rejection: the program is deleted and the overlay stays off, so
+        // active strike frames do not rebuild and reject it again. Only an explicit
+        // reload (reload_rejected_lightning_overlay) or reset_shader clears the latch.
+        const std::string detail =
+            ValidateReflectedLayout(m_lightning_overlay_shader->Reflected(), *layout).diagnostic;
+        m_lightning_overlay_rejection =
+            detail.empty() ? std::string("layout rejected") : "layout rejected: " + detail;
         m_lightning_overlay_shader.reset();
     }
+}
+
+bool LightingPass::reload_rejected_lightning_overlay(const RenderContext& ctx) {
+    LUMIN_PROFILE_ZONE_N("GL LightingPass.reload_rejected_lightning_overlay");
+    // A layout-rejected program is deleted, so the roster reload cannot restore it. An
+    // explicit reload clears the latch and builds once more; an overlay that was never
+    // rejected stays as it is (lazy, or already in the roster), and frozen replay never
+    // initializes.
+    if (ctx.frozen_replay || m_root_path.empty() || m_lightning_overlay_rejection.empty()) {
+        return m_lightning_overlay_rejection.empty();
+    }
+    build_lightning_overlay_shader();
+    return m_lightning_overlay_rejection.empty();
 }
 
 bool LightingPass::prewarm_lightning_overlay(const RenderContext& ctx) {
     LUMIN_PROFILE_ZONE_N("GL LightingPass.prewarm_lightning_overlay");
     // Same gates as the first strike: frozen replay never initializes, and an existing
-    // program (valid or not) is kept, so a failed build is not retried here. Without a
+    // program (valid or not) is kept and a layout-rejected one stays latched, so a failed
+    // build is not retried here. Without a
     // recorded shader root (init_shader not run) the lazy path stays the fallback.
     if (ctx.frozen_replay || m_root_path.empty()) {
         return false;
     }
-    if (!m_lightning_overlay_shader) {
+    if (!m_lightning_overlay_shader && m_lightning_overlay_rejection.empty()) {
         build_lightning_overlay_shader();
     }
     return m_lightning_overlay_shader && m_lightning_overlay_shader->IsValid();
@@ -785,6 +808,8 @@ void LightingPass::execute_lightning_overlay(const RenderContext& ctx) {
 
     // Lazy fallback: build the overlay program on first strike if prewarm did not.
     if (!m_lightning_overlay_shader) {
+        if (!m_lightning_overlay_rejection.empty())
+            return; // layout-rejected: latched until an explicit reload
         if (ctx.frozen_replay)
             return;
         build_lightning_overlay_shader();

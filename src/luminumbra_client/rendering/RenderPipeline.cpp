@@ -1988,6 +1988,21 @@ void RenderPipeline::enumerate_shaders(
     }
 }
 
+void RenderPipeline::enumerate_layout_rejections(
+    const std::function<void(const char*, const std::string&)>& visit) const {
+    // A layout-rejected program is deleted, so it is absent from enumerate_shaders; its
+    // pass keeps the reason until a rebuild succeeds or the pass shuts down.
+    if (!m_lighting_pass->lightning_overlay_rejection().empty()) {
+        visit("lightning_overlay", m_lighting_pass->lightning_overlay_rejection());
+    }
+    if (!m_glass_oit_pass->accum_rejection().empty()) {
+        visit("glass_oit", m_glass_oit_pass->accum_rejection());
+    }
+    if (!m_glass_oit_pass->resolve_rejection().empty()) {
+        visit("glass_oit_resolve", m_glass_oit_pass->resolve_rejection());
+    }
+}
+
 std::vector<RenderPipeline::ShaderHealthEntry> RenderPipeline::get_shader_health() const {
     std::vector<ShaderHealthEntry> health;
     enumerate_shaders([&health](const char* name, Shader* shader) {
@@ -1999,6 +2014,13 @@ std::vector<RenderPipeline::ShaderHealthEntry> RenderPipeline::get_shader_health
         } else if (!shader) {
             entry.diagnostic = "not initialized";
         }
+        health.push_back(std::move(entry));
+    });
+    enumerate_layout_rejections([&health](const char* name, const std::string& reason) {
+        ShaderHealthEntry entry;
+        entry.name = name;
+        entry.ok = false;
+        entry.diagnostic = reason;
         health.push_back(std::move(entry));
     });
     return health;
@@ -2015,6 +2037,9 @@ RenderPipeline::ShaderReloadReport RenderPipeline::reload_all_shaders() {
     RenderContext glass_ctx;
     glass_ctx.frozen_replay = m_far_world_paired;
     m_glass_oit_pass->reload_missing_shaders(glass_ctx, m_root_path);
+    // The lightning overlay is latched after a layout rejection; an explicit reload is
+    // the one thing that clears the latch and tries the build again.
+    m_lighting_pass->reload_rejected_lightning_overlay(glass_ctx);
     enumerate_shaders([&report](const char* name, Shader* shader) {
         if (!shader)
             return;
@@ -2025,6 +2050,11 @@ RenderPipeline::ShaderReloadReport RenderPipeline::reload_all_shaders() {
             ++report.kept;
             report.failures.push_back(std::string(name) + ": " + shader->Diagnostic());
         }
+    });
+    // A rebuilt program that compiled but failed layout validation was deleted again, so
+    // the roster pass above never saw it; report it instead of looking successful.
+    enumerate_layout_rejections([&report](const char* name, const std::string& reason) {
+        report.add_failure(name, reason);
     });
     LUMINUMBRA_CORE_INFO("Shader reload-all: {} attempted, {} swapped, {} kept prior program{}",
                          report.attempted,

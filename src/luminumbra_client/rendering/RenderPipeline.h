@@ -640,11 +640,24 @@ public:
     // matching health's "not initialized"). Shader health, reload-all, the dev
     // shader panel, and the auto-reload watcher all consume this one enumeration.
     void enumerate_shaders(const std::function<void(const char*, Shader*)>& visit) const;
+    // Programs that linked but were deleted by layout validation, so the roster cannot
+    // list them: visit(name, reason) once per rejected program. Shader health and the
+    // reload report read these so a disabled pass does not look healthy.
+    void enumerate_layout_rejections(
+        const std::function<void(const char*, const std::string&)>& visit) const;
     struct ShaderReloadReport {
         int attempted = 0;
         int reloaded = 0;                  // swapped to a freshly compiled program
         int kept = 0;                      // Reload failed -> previous good program kept (rollback)
         std::vector<std::string> failures; // "name: diagnostic" per kept shader
+        // Records a shader that could not be brought back (for example one whose rebuild
+        // compiled but failed layout validation and so has no roster entry): it counts
+        // as an attempted shader that kept no program, and lands in `failures`.
+        void add_failure(std::string_view name, std::string_view diagnostic) {
+            ++attempted;
+            ++kept;
+            failures.push_back(std::string(name) + ": " + std::string(diagnostic));
+        }
     };
     // Hot-reload every roster shader from res/shaders/ (the  crawl). Render-only.
     ShaderReloadReport reload_all_shaders();
@@ -1224,6 +1237,7 @@ private:
     friend struct TextureFileTestPeer;
     friend struct RenderClockTestPeer;
     friend struct WaterUploadTestPeer;
+    friend struct ShaderRosterTestPeer;
     // Extracted render pass classes. Passes own their GL resources
     // (FBOs/textures/shaders); the pipeline keeps orchestration order, shared
     // state, stats collection, and GPU timer issue/collect calls.
