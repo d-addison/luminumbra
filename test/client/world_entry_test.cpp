@@ -333,6 +333,34 @@ TEST(WorldPresentation, EmptyPublishedTerrainAndWaterPreparationPreserveAuthorit
     }
 }
 
+TEST(WorldPresentation, WaterPreparationNeedsTheAdmissionAnchorNotAnotherChunkColumn) {
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::world::GameSession session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateTransientWorld("Presentation", "1337", "default"));
+    auto* world = session.GetWorldSystem();
+    const auto spawn = session.GetMetadata().spawnPoint;
+    ASSERT_TRUE(world->EnsureSurfaceReadyNear(spawn, session.GetPhysicsSystem(), 0, 0));
+    const auto inventory = world->snapshot_streamed_chunks();
+    ASSERT_FALSE(inventory.empty());
+    // A camera one chunk column away from the admitted column (as the vista framing places
+    // it) names chunks admission never loaded; preparation refuses instead of streaming.
+    const Luminumbra::Vec3 other_column(spawn.x, spawn.y, spawn.z + 16.0f);
+    EXPECT_FALSE(world->PrepareInitialWaterPresentationNear(other_column, 0));
+    EXPECT_EQ(world->snapshot_streamed_chunks().size(), inventory.size());
+    for (const auto& chunk : inventory) {
+        EXPECT_FALSE(chunk->water_mesh_generated.load());
+    }
+    ASSERT_TRUE(world->PrepareInitialWaterPresentationNear(spawn, 0));
+    for (const auto& chunk : inventory) {
+        EXPECT_TRUE(chunk->water_mesh_generated.load());
+    }
+    EXPECT_EQ(world->snapshot_streamed_chunks().size(), inventory.size());
+}
+
 TEST(WorldPresentation, EveryMissingPartBlocksAndNamesItsFailure) {
     constexpr std::array fields{&WorldPresentationReadiness::terrain,
                                 &WorldPresentationReadiness::horizon,
@@ -1647,6 +1675,17 @@ TEST(WorldEntryWiring, PresentationWaitPrecedesBothActivationsAndCapture) {
     const auto preload = source.substr(preload_start, preload_end - preload_start);
     EXPECT_EQ(preload.find("world->update("), std::string::npos);
     EXPECT_NE(preload.find("PrepareInitialWaterPresentationNear("), std::string::npos);
+    // Water preparation never streams, so it must use the admission anchor (the spawn
+    // point) at both call sites, never the camera, which may sit outside the admitted band.
+    std::size_t water_calls = 0;
+    for (auto at = source.find("PrepareInitialWaterPresentationNear("); at != std::string::npos;
+         at = source.find("PrepareInitialWaterPresentationNear(", at + 1)) {
+        ++water_calls;
+        const auto call = source.substr(at, source.find(';', at) - at);
+        EXPECT_NE(call.find("GetMetadata().spawnPoint"), std::string::npos);
+        EXPECT_EQ(call.find("g_camera->Position"), std::string::npos);
+    }
+    EXPECT_EQ(water_calls, 2u);
     EXPECT_EQ(preload.find("TickSimulation("), std::string::npos);
     EXPECT_NE(preload.find("ObserveWorldPresentation("), std::string::npos);
     const auto simulation_gate = source.find("const bool simulate_frame = !timelapse_waiting && "
