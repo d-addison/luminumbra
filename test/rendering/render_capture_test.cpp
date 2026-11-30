@@ -34,6 +34,7 @@
 //  rendering ( /  ): the shipping manual-exposure model
 // under test (the SAME functions main_client.cpp + RenderPipeline.cpp call).
 #include "rendering/ExposureModel.h"
+#include "rendering/SkyTwilightModel.h"
 #include "rendering/SunLightModel.h"
 // the pure time-of-day policy facets under test.
 #include "rendering/TimeOfDayModel.h"
@@ -1233,6 +1234,91 @@ TEST(TimeOfDayModel, SunGeometryMatchesCanonicalPrimitivesAndAnchors) {
     // one.
     EXPECT_GT(R::ComputeSunGeometry(0.0f, 0.41015237f).upFactor,
               R::ComputeSunGeometry(0.0f, -0.41015237f).upFactor);
+}
+
+TEST(SkyTwilightModel, GlowIsZeroBelowAstronomicalTwilight) {
+    namespace R = Luminumbra::Rendering;
+    for (const float sun_up_factor : {-1.0f, -0.5f, -0.31f, R::kSkyTwilightAstronomicalSin}) {
+        EXPECT_EQ(R::SkyTwilightGlow(sun_up_factor), 0.0f);
+    }
+    EXPECT_LT(R::SkyTwilightGlow(std::sin(glm::radians(-18.0f))), 1e-6f);
+    EXPECT_EQ(R::SkyTwilightGlow(std::sin(glm::radians(-28.0f))), 0.0f);
+}
+
+TEST(SkyTwilightModel, GlowRisesMonotonicallyThroughDawn) {
+    namespace R = Luminumbra::Rendering;
+    const float start = std::sin(glm::radians(-18.0f));
+    float previous = R::SkyTwilightGlow(start);
+    for (int sample = 0; sample <= 400; ++sample) {
+        const float sun_up_factor =
+            glm::mix(start, R::kSkyTwilightRiseEndSin, static_cast<float>(sample) / 400.0f);
+        const float glow = R::SkyTwilightGlow(sun_up_factor);
+        EXPECT_GE(glow, previous);
+        EXPECT_GE(glow, 0.0f);
+        EXPECT_LE(glow, 1.0f);
+        previous = glow;
+    }
+    for (const float sun_up_factor :
+         {R::kSkyTwilightRiseEndSin, 0.0f, R::kSkyTwilightFadeStartSin}) {
+        EXPECT_GT(R::SkyTwilightGlow(sun_up_factor), 0.99f);
+    }
+    const float nautical = R::SkyTwilightGlow(std::sin(glm::radians(-12.0f)));
+    const float civil = R::SkyTwilightGlow(std::sin(glm::radians(-6.0f)));
+    EXPECT_GT(nautical, 0.0f);
+    EXPECT_GT(civil, nautical);
+}
+
+TEST(SkyTwilightModel, GlowHandsOverToDayDome) {
+    namespace R = Luminumbra::Rendering;
+    float previous = R::SkyTwilightGlow(R::kSkyTwilightFadeStartSin);
+    for (int sample = 0; sample <= 400; ++sample) {
+        const float sun_up_factor = glm::mix(R::kSkyTwilightFadeStartSin,
+                                             R::kSkyTwilightFadeEndSin,
+                                             static_cast<float>(sample) / 400.0f);
+        const float glow = R::SkyTwilightGlow(sun_up_factor);
+        EXPECT_LE(glow, previous);
+        EXPECT_GE(glow, 0.0f);
+        EXPECT_LE(glow, 1.0f);
+        previous = glow;
+    }
+    for (const float sun_up_factor : {0.30f, 0.5f, 1.0f}) {
+        EXPECT_EQ(R::SkyTwilightGlow(sun_up_factor), 0.0f);
+    }
+}
+
+TEST(SkyTwilightModel, WarmthIsCoolAtNauticalAndWarmAtHorizon) {
+    namespace R = Luminumbra::Rendering;
+    EXPECT_EQ(R::SkyTwilightWarmth(std::sin(glm::radians(-18.0f))), 0.0f);
+    EXPECT_EQ(R::SkyTwilightWarmth(R::kSkyTwilightWarmStartSin), 0.0f);
+    EXPECT_EQ(R::SkyTwilightWarmth(R::kSkyTwilightWarmEndSin), 1.0f);
+    EXPECT_EQ(R::SkyTwilightWarmth(0.0f), 1.0f);
+    float previous = R::SkyTwilightWarmth(-1.0f);
+    for (int sample = 0; sample <= 800; ++sample) {
+        const float sun_up_factor = -1.0f + 2.0f * static_cast<float>(sample) / 800.0f;
+        const float warmth = R::SkyTwilightWarmth(sun_up_factor);
+        EXPECT_GE(warmth, previous);
+        EXPECT_GE(warmth, 0.0f);
+        EXPECT_LE(warmth, 1.0f);
+        previous = warmth;
+    }
+}
+
+TEST(SkyTwilightModel, NightFloorBlendHasNoStepAcrossTheHorizon) {
+    namespace R = Luminumbra::Rendering;
+    float previous = R::SkyNightFloorBlend(-0.2f);
+    float largest_step = 0.0f;
+    for (int sample = 1; sample <= 432; ++sample) {
+        const float view_y = -0.2f + static_cast<float>(sample) / 1080.0f;
+        const float blend = R::SkyNightFloorBlend(view_y);
+        EXPECT_GE(blend, previous);
+        largest_step = std::max(largest_step, blend - previous);
+        previous = blend;
+    }
+    EXPECT_LT(largest_step, 0.002f);
+    EXPECT_GT(R::SkyNightFloorBlend(0.0f), 0.1f);
+    EXPECT_LT(R::SkyNightFloorBlend(0.0f), 0.5f);
+    EXPECT_EQ(R::SkyNightFloorBlend(-1.0f), 0.0f);
+    EXPECT_EQ(R::SkyNightFloorBlend(1.0f), 1.0f);
 }
 
 // the MOON + SEASON-PALETTE facets extracted from

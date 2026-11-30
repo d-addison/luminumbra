@@ -12799,6 +12799,7 @@ struct ControlledSkyCapture {
 struct ControlledSkyStats {
     double sky_mean_luminance = 0;
     double sky_warm_half_r_b_ratio = 0;
+    std::array<double, 2> sky_half_mean_red{}, sky_half_mean_blue{};
     std::size_t sun_disc_pixels = 0, sun_disc_pixels_near_expected = 0;
     double sun_disc_centroid_x = 0, sun_disc_centroid_y = 0;
 };
@@ -12810,6 +12811,7 @@ AnalyzeControlledSky(const std::vector<unsigned char>& bytes, double sun_x = 0, 
     constexpr double cluster_radius = .30 * height;
     ControlledSkyStats stats;
     std::array<double, 2> red{}, blue{};
+    std::array<std::size_t, 2> half_counts{};
     std::size_t count = 0;
     for (int y = height - sky_rows; y < height; ++y) {
         for (int x = width / 64; x < width - width / 64; ++x) {
@@ -12821,6 +12823,7 @@ AnalyzeControlledSky(const std::vector<unsigned char>& bytes, double sun_x = 0, 
             const std::size_t half = x < width / 2 ? 0u : 1u;
             red[half] += r;
             blue[half] += b;
+            ++half_counts[half];
             ++count;
             if (luminance >= 254) {
                 ++stats.sun_disc_pixels;
@@ -12837,6 +12840,10 @@ AnalyzeControlledSky(const std::vector<unsigned char>& bytes, double sun_x = 0, 
     stats.sky_mean_luminance /= static_cast<double>(count);
     stats.sky_warm_half_r_b_ratio =
         std::max(red[0] / std::max(blue[0], 1.0), red[1] / std::max(blue[1], 1.0));
+    for (std::size_t half = 0; half < half_counts.size(); ++half) {
+        stats.sky_half_mean_red[half] = red[half] / static_cast<double>(half_counts[half]);
+        stats.sky_half_mean_blue[half] = blue[half] / static_cast<double>(half_counts[half]);
+    }
     if (stats.sun_disc_pixels > 0) {
         stats.sun_disc_centroid_x /= static_cast<double>(stats.sun_disc_pixels);
         stats.sun_disc_centroid_y /= static_cast<double>(stats.sun_disc_pixels);
@@ -12905,6 +12912,45 @@ TEST(RenderSmokeTest, SkyControlledNoonDuskNightAndBrightCloudsRetainOrdering) {
                 EXPECT_GE(stats[1].sky_warm_half_r_b_ratio, .95);
                 EXPECT_GE(stats[1].sky_warm_half_r_b_ratio, stats[0].sky_warm_half_r_b_ratio + .05);
             }
+        }
+    }
+}
+
+TEST(RenderSmokeTest, SkyControlledDuskRetainsBlueOppositeTheSun) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    // Six bounded 320x180 captures cover both shipping LUT backends and all
+    // seasons. Face across the sun azimuth so the left half faces the sun and
+    // the right half faces away. Pitch 10 keeps the entire top-55% ROI above
+    // the horizon while including the low band where the red wash was strongest.
+    for (const bool gpu : {false, true}) {
+        ControlledSkyCapture capture;
+        capture.Init(gpu);
+        ASSERT_FALSE(HasFatalFailure());
+        for (const float declination : {-kSeasonalTiltAmplitude, 0.f, kSeasonalTiltAmplitude}) {
+            const auto direction = -ComputeSunGeometry(.22f, declination).direction;
+            capture.camera.Yaw = glm::degrees(std::atan2(direction.z, direction.x)) + 90.0f;
+            capture.camera.Pitch = 10.0f;
+            capture.camera.updateCameraVectors();
+            const auto bytes = capture.Draw(.22f, declination, 0);
+            ASSERT_EQ(bytes.size(), ControlledSkyCapture::channels);
+            const auto stats = AnalyzeControlledSky(bytes);
+            const double sun_red = stats.sky_half_mean_red[0];
+            const double sun_blue = stats.sky_half_mean_blue[0];
+            const double opposite_red = stats.sky_half_mean_red[1];
+            const double opposite_blue = stats.sky_half_mean_blue[1];
+            SCOPED_TRACE(::testing::Message()
+                         << "gpu=" << gpu << " tilt=" << declination << " sun R/B=" << sun_red
+                         << '/' << sun_blue << " opposite R/B=" << opposite_red << '/'
+                         << opposite_blue);
+            ASSERT_GT(sun_blue, 0);
+            ASSERT_GT(opposite_blue, 0);
+            ASSERT_GT(opposite_red, 0);
+            const double sun_ratio = sun_red / sun_blue;
+            const double opposite_ratio = opposite_red / opposite_blue;
+            EXPECT_LE(opposite_ratio, 1.6);
+            EXPECT_GE(opposite_blue, .25 * opposite_red);
+            EXPECT_GE(sun_ratio, 1.3 * opposite_ratio);
         }
     }
 }
