@@ -1,6 +1,7 @@
 #include "FarWorldRenderer.h"
 #include "FarWorldHandoffRenderer.h"
 #include "core/JobSystem.h"
+#include "core/Log.h"
 #include "luminumbra_client/rendering/FarVolumeBuildQueue.h"
 #include "luminumbra_client/rendering/FarVolumeGpuBackend.h"
 #include "luminumbra_client/rendering/FarVolumeResidency.h"
@@ -881,11 +882,36 @@ FarWorldSubmitStats FarWorldRenderer::Submit(const std::array<double, 3>& camera
         }
         ownership_gpu_charge_.emplace(std::move(*charge));
     }
+    const auto finish_submission = [&](bool failed) {
+        driver_->UnbindLiveOwnership();
+        const auto drained_errors = driver_->TakeDrainedErrorCount();
+        if (!failed && drained_errors == 0)
+            return;
+        // Errors have pass-wide attribution. Invalidate every provisional
+        // success, including the fixed five-tier diagnostic counters.
+        // Report each provisional draw as refused, or one pass refusal when
+        // only binding/restoration failed and no draw was issued.
+        stats.refused += std::max(stats.draws, std::size_t{1});
+        stats.draws = 0;
+        stats.indices = 0;
+        stats.water_indices = 0;
+        terrain_coverage_.Clear();
+        submission_refusal_ = FarWorldSubmissionRefusal::DrawRejected;
+        for (auto& tier : diagnostic_tiers_) {
+            tier.draw_refusals += tier.draws;
+            tier.draws = 0;
+            tier.indices = 0;
+            tier.resident.submitted_water_indices = 0;
+        }
+        if (drained_errors != 0)
+            LUMINUMBRA_CORE_WARN("Far-volume pass rejected: {} drained GL errors", drained_errors);
+    };
     if (!driver_->BindLiveOwnership(ownership_.cells())) {
         submission_refusal_ = FarWorldSubmissionRefusal::BackendUnavailable;
         driver_->ReleaseLiveOwnership();
         ownership_gpu_charge_.reset();
         ++stats.refused;
+        finish_submission(false);
         return stats;
     }
     struct Visit {
@@ -894,6 +920,12 @@ FarWorldSubmitStats FarWorldRenderer::Submit(const std::array<double, 3>& camera
         const FarWorldPrepareDraw& prepare;
         FarWorldSubmitStats& stats;
     } context{*this, camera, prepare, stats};
+    struct ResetSubmission {
+        bool& submitting;
+        ~ResetSubmission() {
+            submitting = false;
+        }
+    } const reset_submission{submitting_};
     submitting_ = true;
     try {
         residency_->VisitDraws(
@@ -928,12 +960,10 @@ FarWorldSubmitStats FarWorldRenderer::Submit(const std::array<double, 3>& camera
             },
             &context);
     } catch (...) {
-        driver_->UnbindLiveOwnership();
-        submitting_ = false;
+        finish_submission(true);
         throw;
     }
-    driver_->UnbindLiveOwnership();
-    submitting_ = false;
+    finish_submission(false);
     return stats;
 }
 

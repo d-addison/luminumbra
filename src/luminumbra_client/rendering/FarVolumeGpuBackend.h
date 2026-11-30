@@ -91,6 +91,11 @@ public:
         return cells.empty();
     }
     virtual void UnbindLiveOwnership() noexcept {}
+    // Consume end-of-pass errors after unbinding. Drivers without deferred
+    // error reporting return zero; a nonzero count invalidates the whole pass.
+    virtual std::uint32_t TakeDrainedErrorCount() noexcept {
+        return 0;
+    }
     virtual void ReleaseLiveOwnership() noexcept {}
     // True only while a submission snapshot owns the draw state; tiles may then
     // skip state queries until UnbindLiveOwnership, reading one error per draw.

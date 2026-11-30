@@ -34,6 +34,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {
 std::string Read(std::string_view path) {
@@ -3132,9 +3133,29 @@ TEST(DiagnosticAttribution, OwnedLadderSubmissionRestoresIndexedRangesAndVaoOnce
     Contains(unbind, "++drained_errors_");
     const auto header = Read("src/luminumbra_client/rendering/FarVolumeGlBackend.h");
     Contains(header, "std::uint32_t drained_errors_ = 0;");
-    Contains(header, "std::uint32_t TakeDrainedErrorCount() noexcept;");
+    Contains(header, "std::uint32_t TakeDrainedErrorCount() noexcept override;");
     const auto take = Body(source, "std::uint32_t FarVolumeGlDriver::TakeDrainedErrorCount(");
     Contains(take, "return std::exchange(drained_errors_, 0)");
+    for (const auto& [path, signature] :
+         {std::pair{"src/luminumbra_client/rendering/FarWorldRenderer.cpp",
+                    "FarWorldSubmitStats FarWorldRenderer::Submit("},
+          std::pair{"src/luminumbra_client/rendering/FarWorldHandoffRenderer.cpp",
+                    "FarWorldSubmitStats FarWorldHandoffRenderer::Submit("}}) {
+        const auto submit = Body(Read(path), signature);
+        const auto finish = Body(submit, "const auto finish_submission =");
+        EXPECT_LT(finish.find("driver_->UnbindLiveOwnership()"),
+                  finish.find("driver_->TakeDrainedErrorCount()"));
+        Contains(finish, "if (!failed && drained_errors == 0)");
+        Contains(finish, "stats.refused += std::max(stats.draws, std::size_t{1})");
+        Contains(finish, "stats.draws = 0");
+        Contains(finish, "stats.indices = 0");
+        Contains(finish, "stats.water_indices = 0");
+        Contains(finish, "terrain_coverage_.Clear()");
+        Contains(finish, "LUMINUMBRA_CORE_WARN(");
+        EXPECT_LT(submit.find("Visit"), submit.rfind("finish_submission(false)"));
+        EXPECT_LT(submit.rfind("finish_submission(false)"), submit.rfind("return stats"));
+        Contains(submit, "finish_submission(true)");
+    }
 }
 
 TEST(DiagnosticAttribution, ProceduralStaticsRetainResolvedKeysAndFallbackLods) {

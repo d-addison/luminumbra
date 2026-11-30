@@ -1,6 +1,7 @@
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
 #include "TerrainCullingTestPeer.h"
+#include "core/JobSystem.h"
 #include "luminumbra_client/app/ClientAppContext.h"
 #include "luminumbra_client/app/RuntimeStateRecorder.h"
 #include "luminumbra_client/core/IsolationConfig.h"
@@ -15,6 +16,7 @@
 #include "luminumbra_client/rendering/FarVolumeGlBackend.h"
 #include "luminumbra_client/rendering/FarVolumeTilePool.h"
 #include "luminumbra_client/rendering/FarWorldDepthBias.h"
+#include "luminumbra_client/rendering/FarWorldHandoffRenderer.h"
 #include "luminumbra_client/rendering/FarWorldRenderer.h"
 #include "luminumbra_client/rendering/Mesh.h"
 #include "luminumbra_client/rendering/PassShaderLayouts.h"
@@ -79,6 +81,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -8050,8 +8053,48 @@ private:
 
 // Production programs + checked uploaded allocations; full float attachments
 // expose depth, view position, motion and the unchanged material path directly.
+class SubmissionFixture final : public FarWorldPristineFixture {
+public:
+    std::uint64_t content_identity() const noexcept override {
+        return 42;
+    }
+    std::uint64_t owned_bytes() const noexcept override {
+        return sizeof(*this);
+    }
+    Luminumbra::World::FarVolumeNumericProfile numeric() const noexcept override {
+        return Luminumbra::World::FarVolumeNumericProfile::RawFloat;
+    }
+    std::optional<float> Height(std::int64_t, std::int64_t) const override {
+        return 0.0f;
+    }
+    std::optional<Luminumbra::World::FarVolumeSample>
+    Sample(const Luminumbra::World::FarVolumePosition& position,
+           float,
+           std::uint32_t,
+           Luminumbra::World::FarCaveMode) const override {
+        return Luminumbra::World::FarVolumeSample{static_cast<float>(position.y) + .25f, 7};
+    }
+    FarWorldWaterCapability WaterCapability() const noexcept override {
+        return FarWorldWaterCapability::Wet;
+    }
+    std::optional<FarWorldWaterBound>
+    WaterBound(const Luminumbra::World::FarTileKey&) const override {
+        return FarWorldWaterBound{false, 16, 16};
+    }
+    std::optional<FarWorldWaterSample> WaterSample(std::int64_t, std::int64_t) const override {
+        return FarWorldWaterSample{true, 16};
+    }
+};
+
 class FarWorldDepthProbe {
 public:
+    enum class SubmissionFault {
+        None,
+        RefuseLast,
+        ThrowLast,
+        RefuseAllWithError,
+        ThrowLastWithError
+    };
     explicit FarWorldDepthProbe(const FarVolumeGlPoolConfig& config = {})
         : driver_(config) {}
     struct Pixel {
@@ -8345,6 +8388,50 @@ public:
         result.drained_errors = driver_.TakeDrainedErrorCount();
         result.repeated_count = driver_.TakeDrainedErrorCount();
         return result;
+    }
+    template<class Renderer>
+    FarWorldSubmitStats SubmitRendererPass(Renderer& renderer,
+                                           bool conflict,
+                                           SubmissionFault fault = SubmissionFault::None) {
+        FarWorldPassUniformScope reset(uniforms_[0]);
+        const GLint sampler = Location(0, "u_materialLUT");
+        const bool debug_enabled = glIsEnabled(GL_DEBUG_OUTPUT) == GL_TRUE;
+        struct RestoreSampler {
+            GLuint program;
+            GLint sampler;
+            bool debug_enabled;
+            ~RestoreSampler() {
+                glProgramUniform1i(program, sampler, 0);
+                if (debug_enabled)
+                    glEnable(GL_DEBUG_OUTPUT);
+            }
+        } const restore{programs_[0], sampler, debug_enabled};
+        if (conflict || fault == SubmissionFault::RefuseAllWithError ||
+            fault == SubmissionFault::ThrowLastWithError)
+            glDisable(GL_DEBUG_OUTPUT);
+        std::size_t prepared = 0;
+        return renderer.Submit({0, 0, 0}, [&](const FarWorldDrawCommand& command) {
+            ++prepared;
+            if (fault == SubmissionFault::RefuseAllWithError) {
+                if (prepared == 2)
+                    glEnable(GL_INVALID_ENUM);
+                return false;
+            }
+            if (prepared == 2) {
+                if (fault == SubmissionFault::RefuseLast)
+                    return false;
+                if (fault == SubmissionFault::ThrowLastWithError)
+                    glEnable(GL_INVALID_ENUM);
+                if (fault == SubmissionFault::ThrowLast ||
+                    fault == SubmissionFault::ThrowLastWithError)
+                    throw std::runtime_error("prepare refused");
+            }
+            if (!uniforms_[0].Prepare(command))
+                return false;
+            // Only the final draw fails, leaving its flag for the pass drain.
+            glProgramUniform1i(programs_[0], sampler, conflict && prepared == 2 ? 1 : 0);
+            return true;
+        });
     }
     bool SubmitExisting(const Camera& camera) {
         FarWorldPassUniformScope reset(uniforms_[0]);
@@ -8773,7 +8860,109 @@ TEST(RenderSmokeTest, OwnedTileDrawsReadOneErrorEachAndRefusePrepareErrors) {
     }
 }
 
+namespace {
+void ExpectSubmissionDiagnostic(FarWorldRenderer& renderer, const FarWorldSubmitStats& stats) {
+    renderer.CaptureDiagnostic(renderer.Selection(FarWorldPurpose::World),
+                               1,
+                               {0, 0, 0},
+                               17408,
+                               true,
+                               stats.draws,
+                               stats.indices);
+    const auto& diagnostic = renderer.Diagnostic();
+    EXPECT_EQ(diagnostic.draws, stats.draws);
+    EXPECT_EQ(diagnostic.indices, stats.indices);
+    EXPECT_EQ(diagnostic.tiers[4].draws, stats.draws);
+    EXPECT_EQ(diagnostic.tiers[4].indices, stats.indices);
+    EXPECT_EQ(diagnostic.tiers[4].resident.submitted_water_indices, stats.water_indices);
+    if (stats.refused != 0) {
+        EXPECT_EQ(diagnostic.submission_refusal, FarWorldSubmissionRefusal::DrawRejected);
+        EXPECT_EQ(diagnostic.tiers[4].draw_refusals, std::min(stats.refused, std::size_t{2}));
+    } else if (stats.draws != 0) {
+        EXPECT_EQ(diagnostic.submission_refusal, FarWorldSubmissionRefusal::None);
+    }
+}
+
+void ExpectSubmissionDiagnostic(FarWorldHandoffRenderer& renderer,
+                                const FarWorldSubmitStats& stats) {
+    const auto& diagnostic = renderer.Diagnostic();
+    EXPECT_EQ(diagnostic.submission.draws, stats.draws);
+    EXPECT_EQ(diagnostic.submission.indices, stats.indices);
+    EXPECT_EQ(diagnostic.submission.water_indices, stats.water_indices);
+    EXPECT_EQ(diagnostic.submission.refused, stats.refused);
+    ASSERT_EQ(diagnostic.draw_count, 2u);
+    std::size_t submitted = 0;
+    for (std::size_t i = 0; i < diagnostic.draw_count; ++i)
+        submitted += diagnostic.draws[i].submitted ? 1u : 0u;
+    EXPECT_EQ(submitted, stats.draws);
+}
+
+template<class Renderer>
+void ExpectRendererPassPublication(Renderer& renderer, FarWorldDepthProbe& probe) {
+    using Fault = FarWorldDepthProbe::SubmissionFault;
+    const auto clean = probe.SubmitRendererPass(renderer, false);
+    ASSERT_EQ(clean.draws, 2u);
+    EXPECT_GT(clean.indices, 0u);
+    EXPECT_GT(clean.water_indices, 0u);
+    EXPECT_EQ(clean.refused, 0u);
+    EXPECT_TRUE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, clean);
+
+    const auto failed = probe.SubmitRendererPass(renderer, true);
+    EXPECT_EQ(failed.draws, 0u);
+    EXPECT_EQ(failed.indices, 0u);
+    EXPECT_EQ(failed.water_indices, 0u);
+    EXPECT_EQ(failed.refused, 2u);
+    EXPECT_FALSE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, failed);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+
+    const auto recovered = probe.SubmitRendererPass(renderer, false);
+    EXPECT_EQ(recovered.draws, clean.draws);
+    EXPECT_EQ(recovered.indices, clean.indices);
+    EXPECT_EQ(recovered.water_indices, clean.water_indices);
+    EXPECT_EQ(recovered.refused, 0u);
+    EXPECT_TRUE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, recovered);
+
+    const auto refused = probe.SubmitRendererPass(renderer, false, Fault::RefuseLast);
+    EXPECT_EQ(refused.draws, 1u);
+    EXPECT_EQ(refused.refused, 1u);
+    ExpectSubmissionDiagnostic(renderer, refused);
+
+    for (const auto fault : {Fault::ThrowLast, Fault::ThrowLastWithError}) {
+        EXPECT_THROW(probe.SubmitRendererPass(renderer, false, fault), std::runtime_error);
+        EXPECT_FALSE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+        ExpectSubmissionDiagnostic(renderer, FarWorldSubmitStats{.refused = 1});
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+    const auto undrawn = probe.SubmitRendererPass(renderer, false, Fault::RefuseAllWithError);
+    EXPECT_EQ(undrawn.draws, 0u);
+    EXPECT_EQ(undrawn.indices, 0u);
+    EXPECT_EQ(undrawn.water_indices, 0u);
+    EXPECT_EQ(undrawn.refused, 3u); // Two prepare refusals and one pass error.
+    EXPECT_FALSE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, undrawn);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    const auto empty = renderer.Submit({0, 0, 0}, {});
+    EXPECT_EQ(empty.draws, 0u);
+    EXPECT_EQ(empty.indices, 0u);
+    EXPECT_EQ(empty.water_indices, 0u);
+    EXPECT_EQ(empty.refused, 0u);
+    EXPECT_FALSE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, empty);
+    const auto final_clean = probe.SubmitRendererPass(renderer, false);
+    EXPECT_EQ(final_clean.draws, clean.draws);
+    EXPECT_EQ(final_clean.indices, clean.indices);
+    EXPECT_EQ(final_clean.water_indices, clean.water_indices);
+    EXPECT_EQ(final_clean.refused, 0u);
+    EXPECT_TRUE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, final_clean);
+}
+} // namespace
+
 TEST(RenderSmokeTest, OwnedTileDrawErrorsAreSubmittedAndCountedByPassDrain) {
+    using namespace Luminumbra::World;
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
     for (const bool pooled : {false, true}) {
@@ -8797,6 +8986,113 @@ TEST(RenderSmokeTest, OwnedTileDrawErrorsAreSubmittedAndCountedByPassDrain) {
         EXPECT_EQ(clean.drained_errors, 0u);
         EXPECT_EQ(clean.repeated_count, 0u);
         EXPECT_EQ(clean.leftover_error, static_cast<GLenum>(GL_NO_ERROR));
+
+        // Exercise publication through both production owners, with enough
+        // pool storage for the two terrain/water pairs when pooling is enabled.
+        const auto config = pooled ? FarVolumeGlPoolConfig{32 * 1024 * 1024, 8 * 1024 * 1024, 4}
+                                   : FarVolumeGlPoolConfig{0, 0, 0};
+        Luminumbra::JobSystem jobs;
+        jobs.startup(1);
+        const auto limits = FarWorldDevelopmentLimits();
+        std::array<FarVolumeWantedRequest, 2> requests{};
+        for (std::size_t i = 0; i < requests.size(); ++i) {
+            auto& request = requests[i];
+            const FarTileKey key{5, 0, static_cast<std::int64_t>(i)};
+            request.identity = {
+                1, 42, static_cast<std::uint8_t>(FarCaveMode::BandLimited), key, 1, 1};
+            ASSERT_TRUE(ToFarVolumeTileKey(key, request.intent.key));
+            request.intent.extra_span = FarVolumeCoverageSpan{16, 16};
+        }
+        {
+            auto renderer = std::make_unique<FarWorldRenderer>(FarWorldMode::Ladder);
+            renderer->InstallBackend(std::make_unique<FarVolumeGlDriver>(config));
+            ASSERT_EQ(renderer->BindFixture(
+                          jobs, std::make_shared<const SubmissionFixture>(), 1, 1, limits),
+                      FarWorldRefusal::None);
+            std::uint64_t frame = 0;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            bool settled = false;
+            do {
+                ASSERT_TRUE(renderer->AdvanceFrame(++frame, {0, 0, 0}, requests));
+                settled = true;
+                for (const auto& request : requests) {
+                    const auto observation = renderer->Residency()->Observe(request.identity.key);
+                    settled = settled && observation.has_value() &&
+                              observation->eligibility == FarVolumeEligibility::Settled;
+                }
+                std::this_thread::yield();
+            } while (!settled && std::chrono::steady_clock::now() < deadline);
+            ASSERT_TRUE(settled);
+            renderer->BeginLiveOwnership(frame);
+            ASSERT_TRUE(renderer->FinishLiveOwnership());
+            ExpectRendererPassPublication(*renderer, probe);
+        }
+        {
+            auto renderer = std::make_unique<FarWorldHandoffRenderer>();
+            renderer->InstallBackend(std::make_unique<FarVolumeGlDriver>(config));
+            ASSERT_TRUE(renderer->Bind(jobs,
+                                       1,
+                                       FarCaveMode::BandLimited,
+                                       FarVolumeNumericProfile::RawFloat,
+                                       limits.budgets,
+                                       limits.residency));
+            FarFrozenCaptureSource source;
+            source.pristine.caves = FarCaveMode::BandLimited;
+            source.pristine.numeric = FarVolumeNumericProfile::RawFloat;
+            source.content_identity = source.pristine.field_identity = 42;
+            source.durable = {1, FarEditedImageState::Committed};
+            source.use = FarFrozenUse::Committed;
+            source.committed = [](std::uint8_t, const FarVolumePosition&) {
+                return FarFrozenOverride<FarVolumeSample>{FarFrozenPresence::Absent, {}};
+            };
+            source.pristine.height = [](std::int64_t, std::int64_t) {
+                return 0.0f;
+            };
+            source.pristine.density =
+                [](const FarVolumePosition& position, float, std::uint32_t, FarCaveMode) {
+                    return FarVolumeSample{static_cast<float>(position.y) + .25f, 7};
+                };
+            source.water = [](std::int64_t, std::int64_t) {
+                return FarFrozenWaterSample{true, 16};
+            };
+            std::array<FarHandoffTileInput, 2> inputs{};
+            for (std::size_t i = 0; i < requests.size(); ++i) {
+                FarVolumeRequest capture;
+                ASSERT_TRUE(
+                    ResolveFarVolumeCoverage(requests[i].intent,
+                                             source.pristine,
+                                             limits.residency.queues[4].compilation.authority,
+                                             capture));
+                std::shared_ptr<const FarFrozenObservation> image;
+                ASSERT_EQ(CaptureFarVolumeObservation(
+                              capture,
+                              source,
+                              {1, 100'000, 20'000'000, 100'000, 32ULL * 1024 * 1024},
+                              renderer->MemoryPool(5),
+                              image),
+                          FarFrozenCaptureError::None);
+                ASSERT_TRUE(image);
+                auto wanted = requests[i];
+                wanted.identity.content_hash = image->content_identity();
+                const auto input = MakeFarHandoffTileInput(wanted, image);
+                ASSERT_TRUE(input.has_value());
+                if (input.has_value())
+                    inputs[i] = *input;
+            }
+            ASSERT_TRUE(renderer->StageTarget(
+                {1, 1, 1, FarCaveMode::BandLimited, FarVolumeNumericProfile::RawFloat, inputs}));
+            std::uint64_t frame = 0;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            do {
+                ASSERT_TRUE(renderer->AdvanceFrame(++frame, {0, 0, 0}, limits.frame));
+                std::this_thread::yield();
+            } while (renderer->Handoff()->State().serving_serial != 1 &&
+                     std::chrono::steady_clock::now() < deadline);
+            ASSERT_EQ(renderer->Handoff()->State().serving_serial, 1u);
+            renderer->BeginLiveOwnership(frame);
+            ASSERT_TRUE(renderer->FinishLiveOwnership());
+            ExpectRendererPassPublication(*renderer, probe);
+        }
     }
 }
 

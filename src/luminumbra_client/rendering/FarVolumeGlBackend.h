@@ -68,7 +68,7 @@ public:
     void UnbindLiveOwnership() noexcept override;
     // Owned draw errors are not attributed per tile; the end-of-pass drain
     // counts them for pass diagnostics. Returns the count and resets it to zero.
-    std::uint32_t TakeDrainedErrorCount() noexcept;
+    std::uint32_t TakeDrainedErrorCount() noexcept override;
     void ReleaseLiveOwnership() noexcept override;
 
 private:
