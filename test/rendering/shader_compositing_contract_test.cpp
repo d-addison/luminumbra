@@ -801,6 +801,50 @@ TEST(ShaderCompositingContract, StarsAreGatedByNightAndComposedBeforeClouds) {
     EXPECT_LT(stars_pos, clouds_pos);
 }
 
+TEST(ShaderCompositingContract, SkyDomeKeepsTwilightGradientAndSmoothNightHorizon) {
+    const auto source = ReadShader("res/shaders/enhanced_skybox.frag");
+    ASSERT_FALSE(source.empty());
+    ExpectContains(source, "uniform float u_skyTwilight = 0.0;");
+    ExpectContains(source, "uniform float u_skyTwilightWarmth = 0.0;");
+
+    const auto floor = ExtractBlock(source, "vec3 nightSkyFloor(");
+    ExpectContains(floor, "smoothstep(-0.35, 0.6, viewDir.y)");
+    ExpectContains(floor, "vec3(0.010, 0.020, 0.050)");
+    ExpectContains(floor, "vec3(0.004, 0.009, 0.028)");
+
+    const auto main = ExtractBlock(source, "void main()");
+    EXPECT_EQ(main.find("vec3(0.006, 0.012, 0.03), vec3(0.002, 0.004, 0.012)"), std::string::npos);
+    ExpectContains(main, "vec3 nightFloor = nightSkyFloor(viewDir);");
+    const auto twilight_pos =
+        main.find("skyColor += twilightGlow(viewDir) * nightFactor * u_atmosDensity;");
+    const auto stars_pos = main.find("skyColor += renderStars(viewDir, nightFactor);");
+    ASSERT_NE(twilight_pos, std::string::npos);
+    ASSERT_NE(stars_pos, std::string::npos);
+    EXPECT_LT(twilight_pos, stars_pos);
+
+    const auto glow = ExtractBlock(source, "vec3 twilightGlow(");
+    ASSERT_FALSE(glow.empty());
+    const auto guard_pos = glow.find("if (u_skyTwilight <= 0.0)");
+    ASSERT_NE(guard_pos, std::string::npos);
+    EXPECT_EQ(glow.substr(1, guard_pos - 1).find_first_not_of(" \t\r\n"), std::string::npos);
+    ExpectContains(ExtractBlock(glow, "if (u_skyTwilight <= 0.0)"), "return vec3(0.0);");
+    ExpectContains(glow, "u_skyTwilightWarmth");
+    ExpectContains(glow, "if (viewLen > 1e-4 && sunLen > 1e-4)");
+    ExpectContains(glow, "0.12 + 0.88 * az * az * az");
+    ExpectContains(glow, "1.0 - smoothstep(-0.25, 0.65, viewDir.y)");
+    ExpectContains(main, "float lowSunAmount = 1.0 - smoothstep(0.10, 0.45, u_sunCosZenith);");
+    ExpectContains(main, "duskWarm, lowSunAmount");
+    ExpectContains(main, "pow(max(0.0, moonDot), 48.0)");
+    ExpectContains(main, "moonElevationFade()");
+    ExpectContains(ExtractBlock(source, "float moonElevationFade()"),
+                   "smoothstep(-0.10, 0.25, u_moonDirection.y)");
+    ExpectContains(ExtractBlock(source, "vec3 renderClouds("), "(0.10 + 0.90 * lit * lit * lit)");
+
+    const auto skybox = ReadShader("src/luminumbra_client/rendering/passes/SkyboxPass.cpp");
+    ExpectContains(skybox, "setFloat(\"u_skyTwilight\", SkyTwilightGlow(sun_up_factor));");
+    ExpectContains(skybox, "setFloat(\"u_skyTwilightWarmth\", SkyTwilightWarmth(sun_up_factor));");
+}
+
 TEST(GlassOitContract, UsesInternalExtentAndSharedLightingDepth) {
     const std::string source =
         ReadShader("src/luminumbra_client/rendering/passes/GlassOitPass.cpp");

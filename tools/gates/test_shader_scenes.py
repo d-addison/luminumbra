@@ -93,7 +93,13 @@ class SkyWarmGradeTests(unittest.TestCase):
                    * math.sqrt(1 - sun_y ** 2) * math.cos(azimuth))
         toward = .80 + .20 * min(1, max(-1, sun_dot))
         low_sun = 1.05 + .40 * (1 - self.smoothstep(.10, .85, sun_y))
-        warmth = min(1, max(0, horizon * toward * low_sun))
+        whole_dome = min(1, max(0, horizon * toward * low_sun))
+        # At low sun the weight follows the sun lobe and the horizon band.
+        dusk_lobe = min(1, max(0, sun_dot * .5 + .5)) ** 3
+        dusk_band = 1 - self.smoothstep(0, .7, max(math.sin(elevation), 0))
+        dusk_warm = min(1, max(0, dusk_lobe * dusk_band * 1.1))
+        low_sun_amount = 1 - self.smoothstep(.10, .45, sun_y)
+        warmth = whole_dome + (dusk_warm - whole_dome) * low_sun_amount
         warmth *= self.smoothstep(0, .22, day_factor)
         return tuple(1 + (c - 1) * warmth for c in hue)
 
@@ -143,7 +149,12 @@ class SkyWarmGradeTests(unittest.TestCase):
                 '0.80 + 0.20 * clamp(dot(viewDir, u_sunDirection), -1.0, 1.0)',
                 'mix(1.05, 1.45, 1.0 - smoothstep(0.10, 0.85, u_sunCosZenith))',
                 'smoothstep(0.0, 0.22, dayFactor)',
-                'clamp(aerialHorizonF * aerialTowardSun * aerialLowSun, 0.0, 1.0) * aerialNightFade',
+                'float duskLobe = pow(clamp(dot(viewDir, u_sunDirection) * 0.5 + 0.5, 0.0, 1.0), 3.0);',
+                'float duskBand = 1.0 - smoothstep(0.0, 0.7, max(viewDir.y, 0.0));',
+                'float duskWarm = clamp(duskLobe * duskBand * 1.1, 0.0, 1.0);',
+                'float lowSunAmount = 1.0 - smoothstep(0.10, 0.45, u_sunCosZenith);',
+                'float aerialWarm = mix(clamp(aerialHorizonF * aerialTowardSun * aerialLowSun, '
+                '0.0, 1.0), duskWarm, lowSunAmount) * aerialNightFade;',
                 'vec3 tint = mix(vec3(1.0), aerialHue, clamp(aerialWarm, 0.0, 1.0));',
                 'skyColor = clamp(skyColor * (2.51 * skyColor + 0.03) '
                 '/ (skyColor * (2.43 * skyColor + 0.59) + 0.14), 0.0, 1.0);',

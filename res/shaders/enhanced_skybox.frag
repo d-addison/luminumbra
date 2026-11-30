@@ -51,6 +51,12 @@ uniform float u_sunCosZenith = 1.0;   // dot(toward-sun, up)
 uniform float u_skyExposure = 38.0;   // LUT radiance -> HDR display scale
 uniform int u_useSkyLut = 1;          // 0 falls back to the legacy gradient
 
+// Twilight glow from the CPU twilight model (SkyTwilightModel.h): u_skyTwilight is 0 while the
+// sun is below -18 degrees, so deep night has no horizon glow. u_skyTwilightWarmth runs from
+// a cool deep blue (nautical twilight) to warm orange (sun near the horizon).
+uniform float u_skyTwilight = 0.0;
+uniform float u_skyTwilightWarmth = 0.0;
+
 //  (defect 5): aurora is a DEEP-NIGHT-ONLY phenomenon.
 // u_skyDayFactor alone cannot cleanly separate DUSK (sun on the horizon ->
 // dayFactor ~0.02) from NIGHT (sun well below -> dayFactor ~0): both round to a
@@ -335,7 +341,7 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
         float lowSun = 1.0 - smoothstep(0.10, 0.55, u_sunCosZenith); // 0 noon -> 1 low sun
         float lit = clamp(dot(viewDir, u_sunDirection) * 0.5 + 0.5, 0.0, 1.0); // sun-facing
         vec3 warmCloud = mix(cloudColor, cloudColor * (vec3(1.0) + warmSun * 1.6),
-                             lowSun * (0.35 + 0.65 * lit) * dayFactor);
+                             lowSun * (0.10 + 0.90 * lit * lit * lit) * dayFactor);
         // Golden hour changes hue, not energy. Otherwise this second channel
         // grade amplifies overcast dusk above noon before the display grade.
         const vec3 lumaWeights = vec3(0.2126, 0.7152, 0.0722);
@@ -517,6 +523,43 @@ vec3 legacyGradient(vec3 viewDir, float dayFactor) {
     return mix(bottomColor, topColor, horizonBlend);
 }
 
+// Night base colour. A wide, smooth horizon-to-zenith blend (no step across the horizon row),
+// lifted from near black to a dark blue, plus a faint moon-lit lobe that fades with the moon's
+// elevation. Matches SkyNightFloorBlend in SkyTwilightModel.h.
+float moonElevationFade() {
+    return smoothstep(-0.10, 0.25, u_moonDirection.y);
+}
+
+vec3 nightSkyFloor(vec3 viewDir) {
+    const vec3 nightHorizon = vec3(0.010, 0.020, 0.050);
+    const vec3 nightZenith = vec3(0.004, 0.009, 0.028);
+    vec3 base = mix(nightHorizon, nightZenith, smoothstep(-0.35, 0.6, viewDir.y));
+    float moonLobe = pow(max(dot(viewDir, u_moonDirection), 0.0), 6.0) * moonElevationFade();
+    return base + vec3(0.004, 0.008, 0.016) * moonLobe;
+}
+
+// Azimuth-weighted twilight gradient: cool deep blue at nautical twilight, warming toward the
+// sun's azimuth as the sun nears the horizon. Strongest at the horizon, fading smoothly with
+// height and across the horizon row. Exactly zero when u_skyTwilight is zero (sun below -18 degrees).
+vec3 twilightGlow(vec3 viewDir) {
+    if (u_skyTwilight <= 0.0) {
+        return vec3(0.0);
+    }
+    vec2 viewH = viewDir.xz;
+    vec2 sunH = u_sunDirection.xz;
+    float viewLen = length(viewH);
+    float sunLen = length(sunH);
+    float az = 0.5;
+    if (viewLen > 1e-4 && sunLen > 1e-4) {
+        az = clamp(0.5 + 0.5 * dot(viewH / viewLen, sunH / sunLen), 0.0, 1.0);
+    }
+    float lobe = 0.12 + 0.88 * az * az * az;
+    float height = 1.0 - smoothstep(-0.25, 0.65, viewDir.y);
+    vec3 cool = vec3(0.020, 0.040, 0.110);
+    vec3 warm = vec3(0.42, 0.17, 0.07);
+    return mix(cool, warm, clamp(u_skyTwilightWarmth, 0.0, 1.0)) * (u_skyTwilight * lobe * height);
+}
+
 // Preserve the input luminance, then reduce chroma along its constant-luminance
 // line until every channel fits inside the display gamut. Out-of-gamut chroma
 // rolls below the boundary instead of pinning a band to it. Normalizing the tint
@@ -592,7 +635,16 @@ void main()
     // Night fade: hold the warm grade through dusk (dayFactor ~0.43); only fade
     // it out at deep night. A plain `* dayFactor` halved the warmth at dusk.
     float aerialNightFade = smoothstep(0.0, 0.22, dayFactor);
-    float aerialWarm = clamp(aerialHorizonF * aerialTowardSun * aerialLowSun, 0.0, 1.0)
+    // At a low sun the warm grade follows the sun lobe and the horizon band instead of
+    // covering the whole dome, so the sky keeps a warm-to-cool gradient (warm near the sun
+    // azimuth and horizon, blue-violet overhead and opposite the sun). It blends back to the
+    // original weight as the sun climbs, leaving noon behaviour unchanged.
+    float duskLobe = pow(clamp(dot(viewDir, u_sunDirection) * 0.5 + 0.5, 0.0, 1.0), 3.0);
+    float duskBand = 1.0 - smoothstep(0.0, 0.7, max(viewDir.y, 0.0));
+    float duskWarm = clamp(duskLobe * duskBand * 1.1, 0.0, 1.0);
+    float lowSunAmount = 1.0 - smoothstep(0.10, 0.45, u_sunCosZenith);
+    float aerialWarm = mix(clamp(aerialHorizonF * aerialTowardSun * aerialLowSun, 0.0, 1.0),
+                           duskWarm, lowSunAmount)
                        * aerialNightFade;
 
     // --- 1. SCATTERING COLOR FROM THE SKY-VIEW LUT ---
@@ -608,7 +660,7 @@ void main()
         // ~0.43 at the t=0.22 dusk), pulling the sun-side r/b DOWN below noon --
         // the "dusk got bluer" regression. Instead we (1) scale the LUT radiance
         // by dayFactor so the dome darkens through dusk into night while KEEPING
-        // its warm scattering hue, and (2) add a tiny deep-night ADDITIVE floor
+        // its warm scattering hue, and (2) add a wide smooth deep-night ADDITIVE floor
         // that only matters once dayFactor ~ 0 (true night), so stars/moon still
         // read against a dark dome. The warm low-sun palette now survives dusk.
         //  FIX (aerial reddening of the dome): the sky-view LUT in-scatter
@@ -630,9 +682,9 @@ void main()
         // does NOT darken the HDR scattering here (a pre-tonemap multiply by the
         // sub-unit warm hue dimmed the dome and broke the noon>dusk luminance
         // ordering). The LUT radiance feeds the tonemap at full brightness.
-        vec3 nightFloor = mix(vec3(0.006, 0.012, 0.03), vec3(0.002, 0.004, 0.012),
-                              smoothstep(-0.2, 0.6, viewDir.y));
+        vec3 nightFloor = nightSkyFloor(viewDir);
         skyColor = (lutRadiance * dayFactor + nightFloor * nightFactor) * u_atmosDensity;
+        skyColor += twilightGlow(viewDir) * nightFactor * u_atmosDensity;
     } else {
         skyColor = legacyGradient(viewDir, dayFactor) * u_atmosDensity;
     }
@@ -676,7 +728,9 @@ void main()
     // --- 3. MOON ---
     float moonDot = dot(viewDir, u_moonDirection);
     float moonMask = smoothstep(0.996, 0.9999, moonDot) * nightFactor;
-    float moonGlow = pow(max(0.0, moonDot), 16.0) * nightFactor * 0.2;
+    // Tighter halo that fades as the moon sinks, so a low or set moon does not leave
+    // a broad glow on the horizon.
+    float moonGlow = pow(max(0.0, moonDot), 48.0) * nightFactor * 0.16 * moonElevationFade();
     float craterNoise = fbm(viewDir.xy * 25.0, 4);
     vec3 moonSurface = vec3(0.8, 0.8, 0.7) * (0.7 + 0.3 * craterNoise);
     vec3 moonGlowColor = vec3(0.8, 0.9, 1.0) * moonGlow;
