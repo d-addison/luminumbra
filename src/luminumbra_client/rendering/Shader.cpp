@@ -396,7 +396,7 @@ ComputeProgramResult CreateCachedComputeProgram(std::string_view compute_source)
     if (cache) {
         StoreProgramBinary(*cache, program);
     }
-    result.program = std::move(program);
+    result.program = program;
     return result;
 }
 
