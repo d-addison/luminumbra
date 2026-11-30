@@ -209,7 +209,7 @@ public:
     }
 
 private:
-    static constexpr std::size_t kScratchSlots = 512;
+    static constexpr std::size_t kScratchSlots = kFarDrawRecordCapacity;
     struct Ledger {
         std::optional<FarVolumeWantedRequest> accepted;
         World::FarVolumeSpanLedger span;
