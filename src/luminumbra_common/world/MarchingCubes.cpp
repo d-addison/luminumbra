@@ -223,7 +223,7 @@ constexpr std::array<EdgeGradientStencil, 12> kEdgeGradientStencils = [] {
         {0, 0, 0}, {1, 0, 0}, {1, 0, 1}, {0, 0, 1}, {0, 1, 0}, {1, 1, 0}, {1, 1, 1}, {0, 1, 1}};
     std::array<EdgeGradientStencil, 12> stencils{};
     for (int e = 0; e < 12; ++e) {
-        auto& stencil = stencils[e];
+        auto& stencil = stencils[static_cast<std::size_t>(e)];
         stencil.axis = kAxis[e];
         const auto corner = [&](int along, int other, int side) {
             u8 b[3] = {kBits[kLowCorner[e]][0], kBits[kLowCorner[e]][1], kBits[kLowCorner[e]][2]};
