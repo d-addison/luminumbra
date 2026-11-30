@@ -359,9 +359,14 @@ void FarVolumeGlDriver::UnbindLiveOwnership() noexcept {
     glDepthRange(saved_depth_range_[0], saved_depth_range_[1]);
     glClipControl(static_cast<GLenum>(saved_clip_origin_), static_cast<GLenum>(saved_clip_mode_));
     ownership_bound_ = false;
-    // Owned draws read their own errors. Each read clears one flag, so drain every
-    // remaining flag (bounded) so a stray error cannot refuse the next submission.
-    for (unsigned drained = 0; drained < kMaxDrainedGlErrors && HasError(); ++drained) {}
+    // Count pending draw and restoration errors; each read clears one flag.
+    // The bound prevents a lost context from keeping this drain running.
+    for (unsigned drained = 0; drained < kMaxDrainedGlErrors && HasError(); ++drained) {
+        ++drained_errors_;
+    }
+}
+std::uint32_t FarVolumeGlDriver::TakeDrainedErrorCount() noexcept {
+    return std::exchange(drained_errors_, 0);
 }
 void FarVolumeGlDriver::ReleaseLiveOwnership() noexcept {
     UnbindLiveOwnership();
@@ -525,7 +530,7 @@ bool FarVolumeGlDriver::DrawOwnedTile(std::uint32_t vao,
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, vbo);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, ebo);
     // Refuse before drawing when this tile's uniform prepare or the bindings above left a GL
-    // error. This read consumes that error, so the read after the draw only sees the draw's own.
+    // error. Draw-time errors are counted by the end-of-pass drain instead.
     // The bindings are restored once by UnbindLiveOwnership.
     if (HasError())
         return false;
@@ -543,8 +548,6 @@ bool FarVolumeGlDriver::DrawOwnedTile(std::uint32_t vao,
                                                     static_cast<GLsizei>(index_count),
                                                     static_cast<GLenum>(GL_UNSIGNED_INT),
                                                     nullptr);
-        // A rejected draw is never counted, covered or captured as submitted.
-        success = !HasError();
     }
     diagnostic.submitted = success;
     return diagnostic.submitted;
@@ -655,7 +658,6 @@ bool FarVolumeGlDriver::DrawOwnedPooledTile(const FarVolumePoolSlot& slot,
             static_cast<GLenum>(GL_UNSIGNED_INT),
             reinterpret_cast<const void*>(static_cast<std::uintptr_t>(slot.index_offset)),
             static_cast<GLint>(slot.base_vertex));
-        success = !HasError();
     }
     diagnostic.submitted = success;
     return diagnostic.submitted;

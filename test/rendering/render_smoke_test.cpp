@@ -8009,10 +8009,51 @@ TEST(RenderSmokeTest, FarWorldBoundedOwnershipStoreAndBindingsRestore) {
 }
 
 namespace {
+// Replace only the error reader around one driver call. Scripted errors are
+// consumed before forwarding the result; the real reader is always called.
+class GlErrorReadScope {
+public:
+    explicit GlErrorReadScope(std::uint32_t scripted_errors = 0)
+        : scripted_errors_(scripted_errors) {
+        Active() = this;
+        glGetError = ReadError;
+    }
+    ~GlErrorReadScope() {
+        glGetError = real_reader_;
+        Active() = nullptr;
+    }
+    GlErrorReadScope(const GlErrorReadScope&) = delete;
+    GlErrorReadScope& operator=(const GlErrorReadScope&) = delete;
+    std::uint32_t calls() const {
+        return calls_;
+    }
+
+private:
+    static GlErrorReadScope*& Active() {
+        static thread_local GlErrorReadScope* scope = nullptr;
+        return scope;
+    }
+    static GLenum APIENTRY ReadError() {
+        auto& scope = *Active();
+        ++scope.calls_;
+        const auto error = scope.real_reader_();
+        if (scope.scripted_errors_ != 0) {
+            --scope.scripted_errors_;
+            return GL_INVALID_OPERATION;
+        }
+        return error;
+    }
+    PFNGLGETERRORPROC real_reader_ = glGetError;
+    std::uint32_t calls_ = 0;
+    std::uint32_t scripted_errors_ = 0;
+};
+
 // Production programs + checked uploaded allocations; full float attachments
 // expose depth, view position, motion and the unchanged material path directly.
 class FarWorldDepthProbe {
 public:
+    explicit FarWorldDepthProbe(const FarVolumeGlPoolConfig& config = {})
+        : driver_(config) {}
     struct Pixel {
         glm::vec3 position{};
         glm::vec2 motion{};
@@ -8267,26 +8308,43 @@ public:
         glGetUniformfv(programs_[0], Location(0, "u_farFinerOuterRadius"), &radius);
         EXPECT_EQ(radius, 0);
     }
-    bool FailSamplerSubmission(const Camera& camera) {
+    struct DrawErrorSubmission {
+        bool submitted = false;
+        std::uint32_t error_reads = 0;
+        std::uint32_t drained_errors = 0;
+        std::uint32_t repeated_count = 0;
+    };
+    DrawErrorSubmission FailSamplerSubmission(const Camera& camera) {
         // Different active sampler types sharing a unit make the GL draw fail.
         // Some drivers accept a mapped index buffer, so use a validation error
         // independent of buffer mapping implementation details.
         // The production adapter must still restore VAO, and the owner scope
         // must restore ownership/depth/raster state and reset ladder uniforms.
+        DrawErrorSubmission result;
         FarWorldPassUniformScope reset(uniforms_[0]);
-        if (!driver_.BindLiveOwnership({}) || !uniforms_[0].Prepare(Command(camera, 2, 1040)))
-            return false;
+        if (!driver_.BindLiveOwnership({}))
+            return result;
+        if (!uniforms_[0].Prepare(Command(camera, 2, 1040))) {
+            driver_.UnbindLiveOwnership();
+            return result;
+        }
         const GLint sampler = Location(0, "u_materialLUT");
         EXPECT_GE(sampler, 0);
         EXPECT_GE(Location(0, "u_terrainTextures"), 0);
         glProgramUniform1i(programs_[0], sampler, 1);
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
         glDisable(GL_DEBUG_OUTPUT); // this one driver error is deliberate
-        const bool submitted = DrawFarVolumeGpu(*allocation_, driver_);
+        {
+            GlErrorReadScope reads;
+            result.submitted = DrawFarVolumeGpu(*allocation_, driver_);
+            result.error_reads = reads.calls();
+        }
         glEnable(GL_DEBUG_OUTPUT);
         glProgramUniform1i(programs_[0], sampler, 0);
         driver_.UnbindLiveOwnership();
-        return submitted;
+        result.drained_errors = driver_.TakeDrainedErrorCount();
+        result.repeated_count = driver_.TakeDrainedErrorCount();
+        return result;
     }
     bool SubmitExisting(const Camera& camera) {
         FarWorldPassUniformScope reset(uniforms_[0]);
@@ -8297,11 +8355,56 @@ public:
         driver_.UnbindLiveOwnership();
         return submitted;
     }
+    struct CountedSubmissions {
+        bool bound = false;
+        bool prepared = true;
+        bool pooled = false;
+        // Three tiles exercise repeated submissions in one ownership scope.
+        std::array<bool, 3> submitted{};
+        std::array<std::uint32_t, 3> error_reads{};
+        std::array<GLuint, 3> primitives{};
+        std::uint32_t drained_errors = 0;
+        std::uint32_t repeated_count = 0;
+        GLenum leftover_error = GL_NO_ERROR;
+    };
+    CountedSubmissions SubmitCountedTiles(const Camera& camera, bool refuse_first) {
+        CountedSubmissions result;
+        FarWorldPassUniformScope reset(uniforms_[0]);
+        result.bound = driver_.BindLiveOwnership({});
+        if (!result.bound)
+            return result;
+        const auto& allocation = static_cast<const FarVolumeGlAllocation&>(*allocation_);
+        result.pooled = allocation.pooled();
+        std::array<GLuint, 3> queries{};
+        glGenQueries(static_cast<GLsizei>(queries.size()), queries.data());
+        for (std::size_t i = 0; i < queries.size(); ++i) {
+            const bool prepared = uniforms_[0].Prepare(Command(camera, 2, 1040));
+            result.prepared = result.prepared && prepared;
+            glBeginQuery(GL_PRIMITIVES_GENERATED, queries[i]);
+            if (prepared) {
+                GlErrorReadScope reads(refuse_first && i == 0 ? 1u : 0u);
+                result.submitted[i] = allocation.pooled()
+                                          ? driver_.DrawOwnedPooledTile(allocation.pool_slot(),
+                                                                        allocation.index_count())
+                                          : DrawFarVolumeGpu(allocation, driver_);
+                result.error_reads[i] = reads.calls();
+            }
+            glEndQuery(GL_PRIMITIVES_GENERATED);
+            glGetQueryObjectuiv(queries[i], GL_QUERY_RESULT, &result.primitives[i]);
+        }
+        glDeleteQueries(static_cast<GLsizei>(queries.size()), queries.data());
+        driver_.UnbindLiveOwnership();
+        result.drained_errors = driver_.TakeDrainedErrorCount();
+        result.repeated_count = driver_.TakeDrainedErrorCount();
+        result.leftover_error = glGetError();
+        return result;
+    }
     struct PreparedErrorSubmission {
         bool prepared = false;
         bool submitted = true;
         GLuint primitives = 0;
         GLenum leftover_error = GL_NO_ERROR;
+        std::uint32_t drained_errors = 0;
     };
     PreparedErrorSubmission SubmitAfterPrepareError(const Camera& camera) {
         // The uniform prepare succeeds, then a GL error is left pending before
@@ -8328,6 +8431,7 @@ public:
             glEnable(GL_DEBUG_OUTPUT);
         }
         driver_.UnbindLiveOwnership();
+        result.drained_errors = driver_.TakeDrainedErrorCount();
         result.leftover_error = glGetError();
         return result;
     }
@@ -8610,7 +8714,12 @@ TEST(RenderSmokeTest, FarWorldFailedSubmissionRestoresBindingsClipDepthRasterAnd
         EXPECT_TRUE(probe.SubmitExisting(camera));
         EXPECT_EQ(FarWorldGlSnapshot(), before);
         ExpectFarWorldUniformsReset(probe.program());
-        EXPECT_FALSE(probe.FailSamplerSubmission(camera));
+        const auto draw_error = probe.FailSamplerSubmission(camera);
+        EXPECT_TRUE(draw_error.submitted);
+        EXPECT_EQ(draw_error.error_reads, 1u);
+        EXPECT_GE(draw_error.drained_errors, 1u);
+        EXPECT_EQ(draw_error.repeated_count, 0u);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
         EXPECT_EQ(FarWorldGlSnapshot(), before);
         GLint polygon_modes[2]{};
         glGetIntegerv(GL_POLYGON_MODE, polygon_modes);
@@ -8628,6 +8737,89 @@ TEST(RenderSmokeTest, FarWorldFailedSubmissionRestoresBindingsClipDepthRasterAnd
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     glDeleteBuffers(3, sentinels.data());
     glDeleteVertexArrays(1, &vao);
+}
+
+TEST(RenderSmokeTest, OwnedTileDrawsReadOneErrorEachAndRefusePrepareErrors) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    for (const bool pooled : {false, true}) {
+        SCOPED_TRACE(pooled);
+        FarWorldDepthProbe probe(pooled ? FarVolumeGlPoolConfig{65536, 32768, 4}
+                                        : FarVolumeGlPoolConfig{0, 0, 0});
+        ASSERT_TRUE(probe.Init());
+        Camera camera;
+        camera.SelectFarWorldPlane(FarWorldMode::Ladder);
+        probe.Configure(camera, {0, 0, -200});
+        for (const bool refuse_first : {false, true}) {
+            SCOPED_TRACE(refuse_first);
+            const auto result = probe.SubmitCountedTiles(camera, refuse_first);
+            ASSERT_TRUE(result.bound);
+            ASSERT_TRUE(result.prepared);
+            EXPECT_EQ(result.pooled, pooled);
+            std::uint32_t total_reads = 0;
+            for (std::size_t i = 0; i < result.submitted.size(); ++i) {
+                SCOPED_TRACE(i);
+                const bool expected = !refuse_first || i != 0;
+                EXPECT_EQ(result.submitted[i], expected);
+                EXPECT_EQ(result.error_reads[i], 1u);
+                EXPECT_EQ(result.primitives[i], expected ? 1u : 0u);
+                total_reads += result.error_reads[i];
+            }
+            EXPECT_EQ(total_reads, result.submitted.size());
+            EXPECT_EQ(result.drained_errors, 0u);
+            EXPECT_EQ(result.repeated_count, 0u);
+            EXPECT_EQ(result.leftover_error, static_cast<GLenum>(GL_NO_ERROR));
+        }
+    }
+}
+
+TEST(RenderSmokeTest, OwnedTileDrawErrorsAreSubmittedAndCountedByPassDrain) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    for (const bool pooled : {false, true}) {
+        SCOPED_TRACE(pooled);
+        FarWorldDepthProbe probe(pooled ? FarVolumeGlPoolConfig{65536, 32768, 4}
+                                        : FarVolumeGlPoolConfig{0, 0, 0});
+        ASSERT_TRUE(probe.Init());
+        Camera camera;
+        camera.SelectFarWorldPlane(FarWorldMode::Ladder);
+        probe.Configure(camera, {0, 0, -200});
+        const auto result = probe.FailSamplerSubmission(camera);
+        EXPECT_TRUE(result.submitted);
+        EXPECT_EQ(result.error_reads, 1u);
+        // This conflict must raise a draw-time error on the GL implementation.
+        EXPECT_GE(result.drained_errors, 1u);
+        EXPECT_EQ(result.repeated_count, 0u);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        const auto clean = probe.SubmitCountedTiles(camera, false);
+        EXPECT_TRUE(clean.bound);
+        EXPECT_TRUE(clean.prepared);
+        EXPECT_EQ(clean.drained_errors, 0u);
+        EXPECT_EQ(clean.repeated_count, 0u);
+        EXPECT_EQ(clean.leftover_error, static_cast<GLenum>(GL_NO_ERROR));
+    }
+}
+
+TEST(RenderSmokeTest, OwnedPassDrainAccumulatesBoundedErrorCountsAndResets) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    FarVolumeGlDriver driver({0, 0, 0});
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    for (const auto pending : {0u, 2u, 12u}) {
+        ASSERT_TRUE(driver.BindLiveOwnership({}));
+        GlErrorReadScope reads(pending);
+        driver.UnbindLiveOwnership();
+        // The production drain is bounded to eight positive reads per pass.
+        EXPECT_EQ(reads.calls(), pending < 8u ? pending + 1u : 8u);
+    }
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 10u);
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    driver.UnbindLiveOwnership();
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    ASSERT_TRUE(driver.BindLiveOwnership({}));
+    driver.UnbindLiveOwnership();
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 TEST(RenderSmokeTest, FarWorldPrepareErrorRefusesTileBeforeDrawAndRestoresState) {
@@ -8677,6 +8869,7 @@ TEST(RenderSmokeTest, FarWorldPrepareErrorRefusesTileBeforeDrawAndRestoresState)
     const auto refused = probe.SubmitAfterPrepareError(camera);
     EXPECT_TRUE(refused.prepared);
     EXPECT_FALSE(refused.submitted);
+    EXPECT_EQ(refused.drained_errors, 0u);
     EXPECT_EQ(refused.primitives, 0u); // glDrawElements was never issued
     EXPECT_EQ(refused.leftover_error, static_cast<GLenum>(GL_NO_ERROR));
     EXPECT_EQ(FarWorldGlSnapshot(), before);

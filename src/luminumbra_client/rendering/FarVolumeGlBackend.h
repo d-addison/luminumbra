@@ -66,6 +66,9 @@ public:
                        std::int32_t index_count) noexcept override;
     bool BindLiveOwnership(std::span<const FarWorldLiveCell> cells) noexcept override;
     void UnbindLiveOwnership() noexcept override;
+    // Owned draw errors are not attributed per tile; the end-of-pass drain
+    // counts them for pass diagnostics. Returns the count and resets it to zero.
+    std::uint32_t TakeDrainedErrorCount() noexcept;
     void ReleaseLiveOwnership() noexcept override;
 
 private:
@@ -83,6 +86,7 @@ private:
     TileBinding saved_tile_bindings_[2]{};
     std::int32_t saved_vao_ = 0;
     std::uint32_t ownership_buffer_ = 0;
+    std::uint32_t drained_errors_ = 0;
     std::int32_t saved_ssbo_ = 0, saved_indexed_ssbo_ = 0;
     std::int64_t saved_ssbo_start_ = 0, saved_ssbo_size_ = 0;
     bool ownership_bound_ = false, saved_clip_enabled_ = false;
