@@ -239,7 +239,7 @@ void WaterfallPass::execute(const RenderContext& ctx) {
                     const auto submit_arrays = glDrawArrays;
                     Luminumbra::Rendering::AttributedGl::Submit(
                         submit_arrays,
-                        GL_TRIANGLES,
+                        static_cast<GLenum>(GL_TRIANGLES),
                         static_cast<GLint>((i % kSitesPerPage) * 12) + part * 6,
                         6);
                 }
