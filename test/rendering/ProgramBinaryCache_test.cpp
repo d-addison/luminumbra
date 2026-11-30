@@ -443,6 +443,141 @@ TEST_F(ProgramBinaryCacheFiles, BudgetEnforcerScansExistingContentOnFirstStoreAn
     EXPECT_TRUE(fs::exists(second.back()));
 }
 
+TEST_F(ProgramBinaryCacheFiles, PruneDirectoryReportsRemainingBytesAndCompletion) {
+    const std::vector<std::uint8_t> payload(500, 0x21);
+    const auto entry_size = Cache::EncodeEntry(Cache::Sha256("size"), 7, payload).size();
+    for (int index = 0; index < 5; ++index) {
+        const auto key = Cache::Sha256("report-" + std::to_string(index));
+        ASSERT_TRUE(
+            Cache::WriteEntryAtomically(directory, key, Cache::EncodeEntry(key, 7, payload)));
+    }
+    // Under the trigger nothing is removed, and the measured size is reported.
+    const auto idle = Cache::PruneDirectory(directory, entry_size * 5, entry_size * 2);
+    EXPECT_TRUE(idle.complete);
+    EXPECT_EQ(idle.removed, 0u);
+    EXPECT_EQ(idle.remaining_bytes, entry_size * 5);
+    // Over the trigger it prunes to the target, not just back under the trigger.
+    const auto pruned = Cache::PruneDirectory(directory, entry_size * 4, entry_size * 2);
+    EXPECT_TRUE(pruned.complete);
+    EXPECT_EQ(pruned.removed, 3u);
+    EXPECT_EQ(pruned.remaining_bytes, entry_size * 2);
+    // A directory that cannot be read is reported as incomplete, never as empty and done.
+    const auto occupied = directory / "not-a-directory";
+    { std::ofstream file(occupied, std::ios::binary); }
+    EXPECT_FALSE(Cache::PruneDirectory(occupied, 0, 0).complete);
+    EXPECT_FALSE(Cache::PruneDirectory(directory / "absent", 0, 0).complete);
+}
+
+TEST_F(ProgramBinaryCacheFiles, BudgetEnforcerKeepsSizeUnknownAfterFailedPruneAndRetriesBounded) {
+    const std::uint64_t budget = 1000;
+    int calls = 0;
+    bool fail = true;
+    const std::uint64_t reported_remaining = 400;
+    Cache::BudgetEnforcer enforcer(
+        budget, [&](const fs::path&, std::uint64_t trigger, std::uint64_t target) {
+            ++calls;
+            EXPECT_EQ(trigger, budget);
+            EXPECT_EQ(target, budget - budget / 8);
+            Cache::PruneReport report;
+            report.complete = !fail;
+            // An incomplete scan reports a bogus low-water figure that must not be trusted.
+            report.remaining_bytes = fail ? target : reported_remaining;
+            report.removed = 1;
+            return report;
+        });
+    // The first store scans and fails. Retries back off 1, 2, 4, ... stores apart, so a
+    // persistent failure does not scan every store.
+    EXPECT_EQ(enforcer.NoteStore(directory, 1), 1u);
+    EXPECT_EQ(calls, 1);
+    std::vector<int> scan_stores;
+    for (int store = 1; store <= 70; ++store) {
+        const int before = calls;
+        enforcer.NoteStore(directory, 1);
+        if (calls != before) {
+            scan_stores.push_back(store);
+        }
+    }
+    EXPECT_EQ(scan_stores, (std::vector<int>{1, 3, 7, 15, 31, 63}));
+    // Once a scan succeeds, the measured size is trusted and the retry backoff resets.
+    fail = false;
+    const int failed_calls = calls;
+    for (int store = 0; store < 40 && calls == failed_calls; ++store) {
+        enforcer.NoteStore(directory, 1);
+    }
+    const int after_recovery = calls;
+    EXPECT_EQ(after_recovery, failed_calls + 1);
+    // Known size 400 plus small stores stays under the budget: no scan until the rescan
+    // interval, which is well below the number of stores that would reach the budget.
+    for (std::size_t store = 1; store < Cache::BudgetEnforcer::kRescanIntervalStores; ++store) {
+        EXPECT_EQ(enforcer.NoteStore(directory, 1), 0u);
+    }
+    EXPECT_EQ(calls, after_recovery);
+}
+
+TEST_F(ProgramBinaryCacheFiles, BudgetEnforcerRetriesNextStoreWhenFirstScanFailsOnRealDirectory) {
+    const std::vector<std::uint8_t> payload(1000, 0x44);
+    const auto entry_size = Cache::EncodeEntry(Cache::Sha256("size"), 7, payload).size();
+    const auto now = fs::file_time_type::clock::now();
+    // A path that is a file cannot be scanned; this fails identically on every platform.
+    const auto blocked = directory / "blocked";
+    { std::ofstream file(blocked, std::ios::binary); }
+    Cache::BudgetEnforcer enforcer(entry_size * 4);
+    EXPECT_EQ(enforcer.NoteStore(blocked, entry_size), 0u);
+    // The path becomes a real, oversized cache. The size was never recorded as low-water,
+    // so the very next store scans and trims it.
+    fs::remove(blocked);
+    fs::create_directories(blocked);
+    std::vector<fs::path> paths;
+    for (int index = 0; index < 12; ++index) {
+        const auto key = Cache::Sha256("late-" + std::to_string(index));
+        ASSERT_TRUE(Cache::WriteEntryAtomically(blocked, key, Cache::EncodeEntry(key, 7, payload)));
+        paths.push_back(Cache::EntryPath(blocked, key));
+        fs::last_write_time(paths.back(),
+                            now - std::chrono::hours(1) + std::chrono::seconds(index));
+    }
+    EXPECT_GT(enforcer.NoteStore(blocked, entry_size), 0u);
+    EXPECT_FALSE(fs::exists(paths.front()));
+    EXPECT_TRUE(fs::exists(paths.back()));
+}
+
+TEST_F(ProgramBinaryCacheFiles, BudgetEnforcerRescansSharedDirectoryAtBoundedCadence) {
+    // Another process fills the directory without this enforcer seeing those stores.
+    const std::vector<std::uint8_t> payload(1000, 0x66);
+    const auto entry_size = Cache::EncodeEntry(Cache::Sha256("size"), 7, payload).size();
+    const auto now = fs::file_time_type::clock::now();
+    Cache::BudgetEnforcer enforcer(entry_size * 100);
+    const auto write = [&](const std::string& tag, int index) {
+        const auto key = Cache::Sha256(tag + std::to_string(index));
+        EXPECT_TRUE(
+            Cache::WriteEntryAtomically(directory, key, Cache::EncodeEntry(key, 7, payload)));
+        fs::last_write_time(Cache::EntryPath(directory, key),
+                            now - std::chrono::hours(1) + std::chrono::seconds(index));
+    };
+    const auto count_files = [this] {
+        std::size_t files = 0;
+        for (const auto& item : fs::directory_iterator(directory)) {
+            files += item.path().extension() == ".lpb" ? 1u : 0u;
+        }
+        return files;
+    };
+    write("mine-", 0);
+    EXPECT_EQ(enforcer.NoteStore(directory, entry_size), 0u);
+    // A peer adds much more than the whole budget. Its stores are invisible to this
+    // enforcer's own byte count, which stays well below the budget.
+    for (int index = 0; index < 150; ++index) {
+        write("peer-", index);
+    }
+    ASSERT_GT(count_files(), 100u);
+    std::size_t removed_total = 0;
+    for (std::size_t store = 1; store <= Cache::BudgetEnforcer::kRescanIntervalStores; ++store) {
+        write("mine-", static_cast<int>(store));
+        removed_total += enforcer.NoteStore(directory, entry_size);
+    }
+    // The periodic rescan noticed the shared directory was over budget and trimmed it.
+    EXPECT_GT(removed_total, 0u);
+    EXPECT_LE(count_files(), 100u);
+}
+
 TEST(ProgramBinaryCache, CountersRecordAndReset) {
     Cache::ResetCountersForTest();
     Cache::RecordHit();

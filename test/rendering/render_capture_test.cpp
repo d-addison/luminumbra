@@ -1877,6 +1877,113 @@ TEST(RenderGraphPruning, CanonicalGraphPrunesOpaqueSnapshotOnlyWhenNoStageReadsI
     }
 }
 
+// Glass OIT: resolve is the only reader of the accumulation targets, so accumulation is pruned
+// exactly when it has work, no capture records its draws, and resolve cannot run. The resolve
+// stage writes the lit color every later stage reads, so it is never pruned, only idle.
+TEST(RenderGraphPruning, GlassAccumulationIsPrunedOnlyWhenResolveCannotReadIt) {
+    namespace R = Luminumbra::Rendering;
+    const R::RenderGraph g = R::BuildLuminumbraFrameGraph();
+    const std::vector<std::string> order = g.schedule();
+    for (const bool water : {false, true}) {
+        for (const bool has_work : {false, true}) {
+            for (const bool can_resolve : {false, true}) {
+                for (const bool capture : {false, true}) {
+                    for (const bool outside : {false, true}) {
+                        R::FrameGraphFacts facts;
+                        facts.water_has_draws = water;
+                        facts.glass_has_work = has_work;
+                        facts.glass_can_resolve = can_resolve;
+                        facts.glass_capture_active = capture;
+                        facts.snapshot_read_outside = outside;
+                        const R::RenderGraphPlan plan =
+                            g.plan_frame(order, R::BuildFrameGraphInputs(facts));
+                        const std::string label = "water=" + std::to_string(water) +
+                                                  " work=" + std::to_string(has_work) +
+                                                  " resolve=" + std::to_string(can_resolve) +
+                                                  " capture=" + std::to_string(capture) +
+                                                  " outside=" + std::to_string(outside);
+                        EXPECT_TRUE(plan.unknown_inputs.empty()) << label;
+                        const bool accum_pruned = has_work && !can_resolve && !capture;
+                        EXPECT_EQ(plan.prunes("glass_oit_accum"), accum_pruned) << label;
+                        EXPECT_EQ(plan.runs("glass_oit_accum"),
+                                  has_work && (can_resolve || capture))
+                            << label;
+                        EXPECT_EQ(plan.runs("glass_oit_resolve"), has_work && can_resolve) << label;
+                        EXPECT_FALSE(plan.prunes("glass_oit_resolve")) << label;
+                        // The snapshot is read by water, by live glass accumulation and by
+                        // outside captures; a pruned accumulation no longer reads it.
+                        const bool accum_live = has_work && (can_resolve || capture);
+                        EXPECT_EQ(plan.prunes("opaque_snapshot"), !(water || accum_live || outside))
+                            << label;
+                        // Nothing else is ever pruned, and the diagnostic names what was.
+                        for (const std::string& name : plan.pruned) {
+                            EXPECT_TRUE(name == "opaque_snapshot" || name == "glass_oit_accum")
+                                << name << " pruned: " << label;
+                        }
+                        EXPECT_EQ(plan.describe_pruned().find("glass_oit_accum") !=
+                                      std::string::npos,
+                                  accum_pruned)
+                            << label;
+                    }
+                }
+            }
+        }
+    }
+    // The canonical declaration: resolve is the only reader of the accumulation targets.
+    for (const R::RenderGraphNode& node : g.nodes()) {
+        if (node.name == "glass_oit_resolve") {
+            EXPECT_EQ(node.reads, (std::vector<std::string>{"oit.accum", "oit.reveal"}));
+        } else {
+            EXPECT_EQ(std::count(node.reads.begin(), node.reads.end(), "oit.accum"), 0)
+                << node.name;
+            EXPECT_EQ(std::count(node.reads.begin(), node.reads.end(), "oit.reveal"), 0)
+                << node.name;
+        }
+    }
+}
+
+// SSAO: lighting reads the blurred AO on every frame and is never idle, so neither SSAO stage
+// can be pruned. They are pruned only in the hypothetical frame where lighting itself is idle.
+TEST(RenderGraphPruning, SsaoStagesStayLiveBecauseLightingAlwaysReadsTheBlur) {
+    namespace R = Luminumbra::Rendering;
+    const R::RenderGraph g = R::BuildLuminumbraFrameGraph();
+    const std::vector<std::string> order = g.schedule();
+    std::vector<std::string> conditional;
+    for (const R::RenderGraphNode& node : g.nodes()) {
+        if (node.conditional) {
+            conditional.push_back(node.name);
+        }
+        if (node.name == "lighting") {
+            EXPECT_NE(std::find(node.reads.begin(), node.reads.end(), "ssao.blur"),
+                      node.reads.end());
+        }
+        if (node.name == "ssao" || node.name == "ssao_blur") {
+            EXPECT_FALSE(node.conditional) << node.name;
+        }
+    }
+    // No idle stage, each conditional stage idle alone, all of them idle, and all but one idle.
+    std::vector<std::vector<std::string>> idle_sets = {{}, conditional};
+    for (const std::string& name : conditional) {
+        idle_sets.push_back({name});
+        std::vector<std::string> all_but = conditional;
+        all_but.erase(std::find(all_but.begin(), all_but.end(), name));
+        idle_sets.push_back(all_but);
+    }
+    for (const std::vector<std::string>& idle : idle_sets) {
+        R::RenderGraphFrameInputs inputs;
+        inputs.idle_nodes = idle;
+        const R::RenderGraphPlan plan = g.plan_frame(order, inputs);
+        ASSERT_TRUE(plan.unknown_inputs.empty());
+        EXPECT_TRUE(plan.runs("ssao")) << idle.size();
+        EXPECT_TRUE(plan.runs("ssao_blur")) << idle.size();
+    }
+    R::RenderGraphFrameInputs lighting_idle;
+    lighting_idle.idle_nodes.push_back("lighting");
+    const R::RenderGraphPlan plan = g.plan_frame(order, lighting_idle);
+    EXPECT_TRUE(plan.prunes("ssao"));
+    EXPECT_TRUE(plan.prunes("ssao_blur"));
+}
+
 TEST(TimeOfDayModel, ElapsedSolarInverseAndCalendarRelativeCelestialSeam) {
     namespace R = Luminumbra::Rendering;
     using Luminumbra::world::WorldCalendar;

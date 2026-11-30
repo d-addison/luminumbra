@@ -65,6 +65,10 @@ struct RenderGraphPlan {
     bool prunes(const std::string& name) const {
         return std::find(pruned.begin(), pruned.end(), name) != pruned.end();
     }
+    // True when the node is live this frame: it has work and something reads its output.
+    bool runs(const std::string& name) const {
+        return std::find(live.begin(), live.end(), name) != live.end();
+    }
     // Comma separated pruned node names, or "none". For logs and diagnostics.
     std::string describe_pruned() const {
         if (pruned.empty())
@@ -78,6 +82,39 @@ struct RenderGraphPlan {
         return text;
     }
 };
+
+// What the pipeline knows about one frame, before it is mapped onto graph node names. Keeping
+// the mapping here (pure CPU, no GL) lets the conditional stages be tested without a context.
+struct FrameGraphFacts {
+    bool water_has_draws = false;      // the prepared water draw list is not empty
+    bool glass_has_work = false;       // glass panes exist and the pane quad VAO is present
+    bool glass_can_resolve = true;     // the resolve stage can run (fullscreen quad, usable shader)
+    bool glass_capture_active = false; // a diagnostic capture reads the accumulation draws
+    bool snapshot_read_outside = false; // terrain coverage or water visibility reads the snapshot
+};
+
+// Map the frame facts onto the graph's per-frame inputs. Glass resolve is the only reader of the
+// accumulation targets, so when it cannot run the accumulation is pruned unless a capture
+// records its draws.
+inline RenderGraphFrameInputs BuildFrameGraphInputs(const FrameGraphFacts& facts) {
+    RenderGraphFrameInputs inputs;
+    if (!facts.water_has_draws) {
+        inputs.idle_nodes.push_back("water");
+    }
+    if (!facts.glass_has_work) {
+        inputs.idle_nodes.push_back("glass_oit_accum");
+    }
+    if (!facts.glass_has_work || !facts.glass_can_resolve) {
+        inputs.idle_nodes.push_back("glass_oit_resolve");
+    }
+    if (facts.glass_capture_active) {
+        inputs.externally_consumed.push_back("glass_oit_accum");
+    }
+    if (facts.snapshot_read_outside) {
+        inputs.externally_consumed.push_back("opaque_snapshot");
+    }
+    return inputs;
+}
 
 // The ordered declaration + the schedule/validation derived from it.
 class RenderGraph {

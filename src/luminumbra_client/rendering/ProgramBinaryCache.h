@@ -1,15 +1,18 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Rendering::ProgramBinaryCache {
@@ -79,49 +82,124 @@ bool WriteEntryAtomically(const std::filesystem::path& dir,
                           std::span<const std::uint8_t> bytes);
 std::size_t PruneToBudget(const std::filesystem::path& dir, std::uint64_t max_total_bytes);
 
+struct PruneReport {
+    // Stale temporary files and evicted entries removed by this call.
+    std::size_t removed = 0;
+    // Bytes of cache entries left in the directory. Meaningful only when `complete`.
+    std::uint64_t remaining_bytes = 0;
+    // False when any directory read, stat or removal failed. The directory may then hold
+    // more than `remaining_bytes`, so the caller must not rely on that figure.
+    bool complete = false;
+};
+// Removes entries oldest-first down to `target_bytes`, but only when the directory holds
+// more than `trigger_bytes`. `target_bytes` is expected to be at most `trigger_bytes`.
+PruneReport PruneDirectory(const std::filesystem::path& dir,
+                           std::uint64_t trigger_bytes,
+                           std::uint64_t target_bytes);
+
 // Keeps one cache directory inside its byte budget for the whole session without
 // rescanning it on every store. Each store adds to an upper bound on the directory
 // size; only when that bound may exceed the budget is the directory pruned,
 // oldest-first, down to a low-water mark one eighth below the budget. The mark gives
 // the bound headroom, so a full cache rescans once per budget/8 bytes stored rather
-// than once per store. Writers in other processes are not tracked; they are bounded
-// by their own enforcer and by the first scan this process performs.
+// than once per store.
+//
+// The bound is only trustworthy for this process's own stores. Other processes may
+// share the directory, so the directory is also rescanned, and the bound reset to the
+// measured size, every kRescanIntervalStores stores or once budget/8 bytes have been
+// stored since the last scan, whichever comes first. Between rescans, each process can
+// still add up to that much unseen: with P processes storing concurrently the directory
+// can transiently exceed the budget by roughly P times that window until the next
+// rescan prunes it. The budget is therefore a soft bound with that residual window, not
+// a cross-process guarantee.
+//
+// A scan that fails partway (a read, stat or removal error) leaves the size unknown. The
+// next scan is retried after a growing number of stores (1, 2, 4, ... capped at
+// kMaxRetryGapStores), or once budget/8 bytes have been stored, so a persistent failure
+// does not cost a directory scan on every store.
 class BudgetEnforcer {
 public:
-    explicit BudgetEnforcer(std::uint64_t max_total_bytes)
-        : m_max_total_bytes(max_total_bytes)
-        , m_low_water_bytes(max_total_bytes - max_total_bytes / 8) {}
+    static constexpr std::size_t kRescanIntervalStores = 16;
+    static constexpr std::size_t kMaxRetryGapStores = 32;
+    using PruneFunction =
+        std::function<PruneReport(const std::filesystem::path&, std::uint64_t, std::uint64_t)>;
+
+    // `prune` defaults to PruneDirectory; tests may inject a failing or counting one.
+    explicit BudgetEnforcer(std::uint64_t max_total_bytes, PruneFunction prune = &PruneDirectory)
+        : m_prune(std::move(prune))
+        , m_max_total_bytes(max_total_bytes)
+        , m_low_water_bytes(max_total_bytes - max_total_bytes / 8)
+        , m_rescan_bytes(max_total_bytes / 8) {}
 
     // Call after each successful store of `stored_bytes` into `dir`. The first store
     // into a directory always scans it because its existing size is unknown. Returns
     // the number of files removed.
     std::size_t NoteStore(const std::filesystem::path& dir, std::uint64_t stored_bytes) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (!m_known || dir != m_directory) {
+        if (dir != m_directory || !m_scanned) {
             m_directory = dir;
+            m_scanned = true;
             m_known = false;
+            m_retry_gap_stores = 0;
+            m_stores_since_scan = 0;
+            m_bytes_since_scan = 0;
+            return Scan();
         }
+        ++m_stores_since_scan;
+        m_bytes_since_scan = SaturatingAdd(m_bytes_since_scan, stored_bytes);
         if (m_known) {
-            m_upper_bound_bytes =
-                stored_bytes > std::numeric_limits<std::uint64_t>::max() - m_upper_bound_bytes
-                    ? std::numeric_limits<std::uint64_t>::max()
-                    : m_upper_bound_bytes + stored_bytes;
-            if (m_upper_bound_bytes <= m_max_total_bytes) {
+            m_upper_bound_bytes = SaturatingAdd(m_upper_bound_bytes, stored_bytes);
+            if (m_upper_bound_bytes <= m_max_total_bytes &&
+                m_stores_since_scan < kRescanIntervalStores &&
+                m_bytes_since_scan < m_rescan_bytes) {
                 return 0;
             }
+        } else if (m_stores_since_scan < m_retry_gap_stores &&
+                   m_bytes_since_scan < m_rescan_bytes) {
+            return 0;
         }
-        const auto removed = PruneToBudget(m_directory, m_low_water_bytes);
-        m_known = true;
-        m_upper_bound_bytes = m_low_water_bytes;
-        return removed;
+        return Scan();
     }
 
 private:
+    static std::uint64_t SaturatingAdd(std::uint64_t left, std::uint64_t right) {
+        return right > std::numeric_limits<std::uint64_t>::max() - left
+                   ? std::numeric_limits<std::uint64_t>::max()
+                   : left + right;
+    }
+
+    std::size_t Scan() {
+        m_stores_since_scan = 0;
+        m_bytes_since_scan = 0;
+        PruneReport report;
+        try {
+            report = m_prune(m_directory, m_max_total_bytes, m_low_water_bytes);
+        } catch (const std::exception&) {
+            report = {};
+        }
+        if (report.complete) {
+            m_known = true;
+            m_retry_gap_stores = 0;
+            m_upper_bound_bytes = report.remaining_bytes;
+        } else {
+            m_known = false;
+            m_retry_gap_stores =
+                m_retry_gap_stores == 0 ? 1 : std::min(m_retry_gap_stores * 2, kMaxRetryGapStores);
+        }
+        return report.removed;
+    }
+
+    PruneFunction m_prune;
     std::mutex m_mutex;
     std::filesystem::path m_directory;
     std::uint64_t m_max_total_bytes;
     std::uint64_t m_low_water_bytes;
+    std::uint64_t m_rescan_bytes;
     std::uint64_t m_upper_bound_bytes = 0;
+    std::uint64_t m_bytes_since_scan = 0;
+    std::size_t m_stores_since_scan = 0;
+    std::size_t m_retry_gap_stores = 0;
+    bool m_scanned = false;
     bool m_known = false;
 };
 

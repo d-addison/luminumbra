@@ -4047,6 +4047,24 @@ void RenderPipeline::execute_stage_skybox(const Camera& camera) {
     glBindVertexArray(0); // Unbind after skybox pass
 }
 
+Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {
+    static const Rendering::RenderGraph kGraph = Rendering::BuildLuminumbraFrameGraph();
+    static const std::vector<std::string> kOrder = kGraph.schedule();
+    Rendering::FrameGraphFacts facts;
+    facts.water_has_draws = !m_frame_water_input.draw_items.empty();
+    facts.glass_has_work = !m_glass_pane_items.empty() && m_glass_quad_vao != 0;
+    // The resolve stage needs the fullscreen quad and a usable shader. A resolve shader that
+    // exists but failed to build can never run; a missing one is still created lazily by the
+    // accumulation stage, so it does not count as unavailable.
+    const std::unique_ptr<Shader>& resolve_shader = m_glass_oit_pass->resolve_shader();
+    facts.glass_can_resolve =
+        m_screen_quad_vao != 0 && !(resolve_shader && !resolve_shader->IsValid());
+    // A diagnostic capture records the accumulation draws and reports an unavailable resolve.
+    facts.glass_capture_active = GBufferDiagnosticCapture::Current() != nullptr;
+    facts.snapshot_read_outside = m_terrain_coverage_enabled || m_water_visibility_capture_enabled;
+    return kGraph.plan_frame(kOrder, Rendering::BuildFrameGraphInputs(facts));
+}
+
 void RenderPipeline::execute_stage_opaque_snapshot(const Camera& camera) {
     LUMIN_PROFILE_ZONE_N("GL opaque_snapshot");
     (void)camera;
@@ -4077,20 +4095,7 @@ void RenderPipeline::execute_stage_opaque_snapshot(const Camera& camera) {
     // Water and glass read this pre-water snapshot; rays and weather refresh it at their own
     // stages. Terrain capture reads it from outside the graph. The graph declares those reads,
     // so the copy is pruned exactly when no live stage consumes it.
-    static const Rendering::RenderGraph kGraph = Rendering::BuildLuminumbraFrameGraph();
-    static const std::vector<std::string> kOrder = kGraph.schedule();
-    Rendering::RenderGraphFrameInputs frame_inputs;
-    if (m_frame_water_input.draw_items.empty()) {
-        frame_inputs.idle_nodes.push_back("water");
-    }
-    if (m_glass_pane_items.empty() || m_glass_quad_vao == 0) {
-        frame_inputs.idle_nodes.push_back("glass_oit_accum");
-        frame_inputs.idle_nodes.push_back("glass_oit_resolve");
-    }
-    if (m_terrain_coverage_enabled || m_water_visibility_capture_enabled) {
-        frame_inputs.externally_consumed.push_back("opaque_snapshot");
-    }
-    const Rendering::RenderGraphPlan frame_plan = kGraph.plan_frame(kOrder, frame_inputs);
+    const Rendering::RenderGraphPlan frame_plan = plan_frame_passes();
     m_frame_pruned_passes = frame_plan.pruned;
     // A name the graph does not know is a declaration bug: keep the copy rather than skip it.
     const bool snapshot_pruned =
@@ -4137,6 +4142,12 @@ void RenderPipeline::execute_stage_waterfall(const Camera& camera) {
 void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
     record_frame_stage("glass_oit_accum");
     RenderContext ctx = make_glass_oit_context(camera);
+    // The graph skips the accumulation when it is idle or when nothing reads its targets. A
+    // plan with unknown names is a declaration bug: run the pass rather than skip it.
+    const Rendering::RenderGraphPlan plan = plan_frame_passes();
+    if (plan.unknown_inputs.empty() && !plan.runs("glass_oit_accum")) {
+        return;
+    }
     GlassOitPassInput input;
     input.glass_items = &m_glass_pane_items;
     input.glass_vao = m_glass_quad_vao;
@@ -4147,6 +4158,10 @@ void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
 void RenderPipeline::execute_stage_glass_oit_resolve(const Camera& camera) {
     record_frame_stage("glass_oit_resolve");
     RenderContext ctx = make_glass_oit_context(camera);
+    const Rendering::RenderGraphPlan plan = plan_frame_passes();
+    if (plan.unknown_inputs.empty() && !plan.runs("glass_oit_resolve")) {
+        return;
+    }
     GlassOitPassInput input;
     input.glass_items = &m_glass_pane_items;
     input.glass_vao = m_glass_quad_vao;

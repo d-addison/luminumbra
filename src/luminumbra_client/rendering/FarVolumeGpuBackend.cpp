@@ -151,7 +151,14 @@ std::unique_ptr<FarVolumeGpuAllocation> UploadFarVolumeGpu(const FarVolumeRender
 bool DrawFarVolumeGpu(const FarVolumeGpuAllocation& resource, FarVolumeGpuDriver& driver) noexcept {
     const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(&resource);
     if (!allocation || !allocation->UsesDriver(driver) || !allocation->native_vao() ||
-        allocation->index_count() <= 0 || !driver.ValidContext() || driver.HasError())
+        allocation->index_count() <= 0 || !driver.ValidContext())
+        return false;
+    if (driver.SubmissionStateOwned())
+        return driver.DrawOwnedTile(allocation->native_vao(),
+                                    allocation->native_vbo(),
+                                    allocation->native_ebo(),
+                                    allocation->index_count());
+    if (driver.HasError())
         return false;
     std::uint32_t saved_vao = 0;
     driver.GetVertexArrayBinding(saved_vao);
