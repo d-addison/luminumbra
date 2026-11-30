@@ -2888,9 +2888,6 @@ if(_vc_python)
     add_test(NAME VisualCritiqueFlags
         COMMAND "${_vc_python}" ${CMAKE_SOURCE_DIR}/tools/test_visual_critique.py)
     set_tests_properties(VisualCritiqueFlags PROPERTIES LABELS "visual;critique" TIMEOUT 120)
-    add_test(NAME TimelapseCritiqueFlags
-        COMMAND "${_vc_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_timelapse_critique.py)
-    set_tests_properties(TimelapseCritiqueFlags PROPERTIES LABELS "visual;critique" TIMEOUT 120)
     message(STATUS "VisualCritiqueFlags gate registered using python: ${_vc_python}")
 else()
     message(FATAL_ERROR "No python with numpy found: VisualCritiqueFlags cannot be registered. Install numpy or configure with -DBUILD_TESTING=OFF.")
@@ -2933,6 +2930,9 @@ if(_vl_python)
     add_test(NAME VisualLintCaptures
         COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/gates/test_visual_lint.py)
     set_tests_properties(VisualLintCaptures PROPERTIES LABELS "visual;tools" TIMEOUT 60)
+    add_test(NAME TimelapseCritiqueFlags
+        COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_timelapse_critique.py)
+    set_tests_properties(TimelapseCritiqueFlags PROPERTIES LABELS "visual;critique" TIMEOUT 120)
 else()
     message(FATAL_ERROR "VisualLintCaptures requires a Python interpreter with Pillow and NumPy.")
 endif()
