@@ -977,44 +977,143 @@ TEST(ExposureModel, AutoExposureCurveMatchesPrimitivesAndAnchors) {
               R::kManualExposureM0); // golden band dips below day
 }
 
-TEST(TwilightScene, FadeIsSmoothAndKeepsFortyPercentAtMinusFiveDegrees) {
-    namespace R = Luminumbra::Rendering;
-    const auto luminance = [](const glm::vec3& color) {
-        return color.r * 0.2126f + color.g * 0.7152f + color.b * 0.0722f;
-    };
-    const auto sceneIllum = [&luminance](float up) {
-        return luminance(R::TwilightAmbientFloor(up)) *
-               R::MoonScaledAutoExposure(R::AutoExposureForElevation(up),
-                                         up,
-                                         R::kNewMoonFloor,
-                                         0.0f); // Moon below horizon: worst case.
-    };
-    const float minusFiveUp = std::sin(glm::radians(-5.0f));
-    const float plusTwoUp = std::sin(glm::radians(2.0f));
-    EXPECT_GE(sceneIllum(minusFiveUp), 0.40f * sceneIllum(plusTwoUp));
-    EXPECT_GE(R::TwilightAmbientWeight(minusFiveUp), 0.40f * R::TwilightAmbientWeight(plusTwoUp));
+namespace {
 
-    float previousIllum = sceneIllum(-0.35f);
-    // Seventy-one samples bound the full fade and handoff in 0.01 up-factor steps.
+float SceneLuminance(const glm::vec3& color) {
+    return glm::dot(color, glm::vec3(0.2126f, 0.7152f, 0.0722f));
+}
+
+// CPU-only diffuse reference for the shipping LUT-unavailable branch. Identity
+// transmittance leaves the strongest solar key at sunset, so this exercises its
+// handoff rather than testing the twilight floor in isolation. Horizontal grey
+// dielectric: albedo 0.3, diffuse Fresnel weight 0.96, no AO or cast shadow, no
+// emission/specular. Moon elevation is independent so twilight can be moonless.
+glm::vec3 ExposedGreySurface(float elevationDegrees,
+                             float illumination,
+                             float moonUp,
+                             float moonVisibility = 1.0f) {
+    namespace R = Luminumbra::Rendering;
+    const float sunUp = std::sin(glm::radians(elevationDegrees));
+    const glm::vec3 sun =
+        R::SunBaseHue() * R::SunIrradiance(glm::vec3(1.0f), glm::vec3(1.0f), sunUp);
+    const float dayFactor = glm::smoothstep(-0.1f, 0.15f, sunUp);
+    const glm::vec3 dayAmbient = glm::vec3(0.1f, 0.15f, 0.2f) * glm::pi<float>();
+    const glm::vec3 ambient =
+        glm::max(glm::mix(R::NightAmbientColor(illumination, moonUp), dayAmbient, dayFactor),
+                 R::TwilightAmbientFloor(sunUp));
+    const glm::vec3 sunDiffuse = 0.3f * 0.96f * sun * glm::max(sunUp, 0.0f);
+    const float nightFactor =
+        1.0f - glm::smoothstep(0.0f, 0.06f, glm::max(sun.r, glm::max(sun.g, sun.b)));
+    // PI irradiance and Lambert's 1/PI cancel, exactly as in lighting_pass.frag.
+    const glm::vec3 lunarRadiance = R::MoonKeyRadiance(glm::vec3(0.40f, 0.52f, 0.92f), moonUp);
+    glm::vec3 moonDiffuse = 0.3f * lunarRadiance * (nightFactor * 0.12f * illumination) *
+                            (0.6f * glm::max(moonUp, 0.0f) + 0.25f);
+    moonDiffuse *= moonVisibility;
+    moonDiffuse =
+        glm::mix(moonDiffuse, SceneLuminance(moonDiffuse) * glm::vec3(0.70f, 0.80f, 1.05f), 0.55f);
+    const float exposure = R::SelectRenderExposure(
+        -1.0f,
+        R::MoonScaledAutoExposure(R::AutoExposureForElevation(sunUp), sunUp, illumination, moonUp));
+    return (sunDiffuse + moonDiffuse + 0.3f * 0.96f * ambient) * exposure;
+}
+
+// lighting_pass.frag's filmic curve, shipped grade and gamma, in display bytes.
+// This is a diffuse-surface calibration, not a prediction of whole-frame luma:
+// sky coverage, materials, specular, occlusion and weather vary in captures.
+float DisplayGreySurfaceLuma(const glm::vec3& exposed) {
+    glm::vec3 color =
+        exposed * (2.51f * exposed + 0.03f) / (exposed * (2.43f * exposed + 0.59f) + 0.14f);
+    const float gradeLuma = SceneLuminance(color);
+    color = glm::mix(glm::vec3(gradeLuma), color, 1.30f);
+    const float y = glm::clamp(gradeLuma, 0.0f, 1.0f);
+    const float toe = glm::min(y, 1.0f - y);
+    const float curvedToe = toe / (1.42f + (1.0f - 1.42f) * 2.0f * toe);
+    const float gradedY = y < 0.5f ? curvedToe : 1.0f - curvedToe;
+    color = glm::clamp(color * (gradedY / glm::max(y, 0.000001f)), 0.0f, 1.0f);
+    const float tone = glm::smoothstep(0.12f, 0.88f, gradeLuma);
+    const glm::vec3 tint =
+        glm::mix(glm::vec3(0.88f, 0.96f, 1.14f), glm::vec3(1.14f, 1.04f, 0.84f), tone);
+    color = glm::mix(color, color * tint, 0.55f) * glm::vec3(1.06f, 1.0f, 0.92f);
+    color = glm::pow(glm::clamp(color, 0.0f, 1.0f), glm::vec3(1.0f / 2.2f));
+    return 255.0f * SceneLuminance(glm::max(color, glm::vec3(3.5f / 255.0f)));
+}
+
+} // namespace
+
+TEST(TwilightScene, FadeIsSmoothAndKeepsFortyPercentAtMinusFiveDegrees) {
+    const float reference = SceneLuminance(ExposedGreySurface(2.0f, 0.0f, 0.0f));
+    EXPECT_GE(SceneLuminance(ExposedGreySurface(-5.0f, 0.0f, 0.0f)), 0.40f * reference);
+    float previous = SceneLuminance(ExposedGreySurface(6.0f, 0.0f, 0.0f));
+    // Forty-eight half-degree intervals cover +6 through -18, including sunset
+    // and both ends of the analytic/night-ceiling handoff. No GL context/readback.
+    for (int sample = 1; sample <= 48; ++sample) {
+        const float elevation = 6.0f - 0.5f * static_cast<float>(sample);
+        SCOPED_TRACE(elevation);
+        const float current = SceneLuminance(ExposedGreySurface(elevation, 0.0f, 0.0f));
+        EXPECT_LE(current, previous + 1e-6f);
+        EXPECT_LE(std::abs(current - previous), 0.15f * reference);
+        previous = current;
+    }
+}
+
+TEST(TwilightScene, MoonlitSurfaceHasNavigableLumaAndMoonlessFloor) {
+    // With the complete shipped grade below, the cool full-moon diffuse surface
+    // must land in [35,60] display bytes. A moonless surface retains at least 6.
+    const glm::vec3 full = ExposedGreySurface(-30.0f, 1.0f, 1.0f);
+    const glm::vec3 moonless = ExposedGreySurface(-30.0f, 0.0f, 1.0f);
+    EXPECT_GE(SceneLuminance(full), 0.03f);
+    EXPECT_LE(SceneLuminance(full), 0.06f);
+    EXPECT_GE(DisplayGreySurfaceLuma(full), 35.0f);
+    EXPECT_LE(DisplayGreySurfaceLuma(full), 60.0f);
+    EXPECT_GE(SceneLuminance(moonless), 0.002f);
+    EXPECT_GE(DisplayGreySurfaceLuma(moonless), 6.0f);
+    EXPECT_LT(SceneLuminance(moonless), SceneLuminance(full));
+    EXPECT_EQ(ExposedGreySurface(-30.0f, 1.0f, -1.0f), moonless);
+    // The shipped full-moon cast-shadow floor is 0.25. Redistributed fill must
+    // lift that shaded surface above 44 bytes (the previous model gives 37.4).
+    const glm::vec3 shaded = ExposedGreySurface(-30.0f, 1.0f, 1.0f, 0.25f);
+    EXPECT_GE(DisplayGreySurfaceLuma(shaded), 44.0f);
+    EXPECT_LT(SceneLuminance(shaded), SceneLuminance(full));
+}
+
+TEST(TwilightScene, GoldenHourAndDaylightStayPinned) {
+    namespace R = Luminumbra::Rendering;
+    // Independent pre-change anchors for the same fallback diffuse reference.
+    constexpr std::array<float, 3> elevations{10.0f, 20.0f, 45.0f};
+    constexpr std::array<float, 3> brightness{0.19567365f, 0.24221422f, 0.36234700f};
+    constexpr std::array<float, 3> exposures{1.10521404f, 1.08481074f, 1.12f};
+    for (std::size_t index = 0; index < elevations.size(); ++index) {
+        SCOPED_TRACE(elevations[index]);
+        const float sunUp = std::sin(glm::radians(elevations[index]));
+        EXPECT_NEAR(SceneLuminance(ExposedGreySurface(elevations[index], 0.0f, 0.0f)),
+                    brightness[index],
+                    1e-6f);
+        EXPECT_NEAR(R::AutoExposureForElevation(sunUp), exposures[index], 1e-6f);
+        EXPECT_FLOAT_EQ(R::MoonScaledAutoExposure(exposures[index], sunUp, 0.0f, 0.0f),
+                        exposures[index]);
+        const float originalWeight =
+            glm::smoothstep(-0.30f, 0.04f, sunUp) * (1.0f - glm::smoothstep(0.10f, 0.30f, sunUp));
+        EXPECT_FLOAT_EQ(R::TwilightAmbientWeight(sunUp), originalWeight);
+    }
+}
+
+TEST(TwilightScene, AmbientFloorRetainsItsHueAndBounds) {
+    namespace R = Luminumbra::Rendering;
+    float previous = 0.0f;
+    // Seventy-one samples retain the floor's original hue and continuity checks.
     for (int sample = -35; sample <= 35; ++sample) {
         const float up = static_cast<float>(sample) / 100.0f;
-        const float illumination = sceneIllum(up);
-        SCOPED_TRACE(up);
-        EXPECT_LT(std::abs(illumination - previousIllum), 0.02f);
-        // Above the horizon the exposure's golden dip lowers the proxy slightly, so only
-        // the dusk side (sun at or below the horizon) must rise monotonically.
-        if (sample <= 0) {
-            EXPECT_GE(illumination, previousIllum);
-        }
-        EXPECT_NEAR(luminance(R::TwilightAmbientFloor(up)),
+        const float current = SceneLuminance(R::TwilightAmbientFloor(up));
+        EXPECT_LT(std::abs(current - previous), 0.02f);
+        EXPECT_NEAR(SceneLuminance(R::TwilightAmbientFloor(up)),
                     R::kTwilightAmbientLuminance * R::TwilightAmbientWeight(up),
                     1e-5f);
-        if (up <= -0.30f || up >= 0.30f) {
+        if (up <= -0.32f || up >= 0.30f) {
             EXPECT_EQ(R::TwilightAmbientFloor(up), glm::vec3(0.0f));
         }
-        previousIllum = illumination;
+        previous = current;
     }
-    for (float up : {-1.0f, -0.30f, 0.30f, 1.0f}) {
+    for (float up : {-1.0f, -0.32f, 0.30f, 1.0f}) {
         EXPECT_EQ(R::TwilightAmbientFloor(up), glm::vec3(0.0f));
     }
 }

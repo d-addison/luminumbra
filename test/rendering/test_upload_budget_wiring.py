@@ -3800,6 +3800,17 @@ class NightLightingSourceTests(unittest.TestCase):
             self.assertIn(f'm_draw_uniforms.{field}', source)
             self.assertIn(f'ctx.{field}', source)
 
+    def test_foliage_retains_shared_twilight_and_starlight_ambient(self):
+        foliage = (ROOT / 'res/shaders/foliage.frag').read_text(encoding='utf-8')
+        deferred = (ROOT / 'res/shaders/lighting_pass.frag').read_text(encoding='utf-8')
+        self.assertIn('float ambientLum = max(dot(u_ambientColor, LUMA), 0.0);', foliage)
+        self.assertNotIn('ambient *= (1.0 - nightFactor);', foliage)
+        self.assertNotIn('ambient *= (1.0 - nightFactor);', deferred)
+        self.assertIn('ambient *= (1.0 - 0.9 * lightLoss);', foliage)
+        # Both paths consume the bounded CPU ambient; weather may attenuate it,
+        # but the disappearance of the solar key must never erase it entirely.
+        self.assertIn('vec3 ambient = (ambientDiffuse + ambientSpecular) * ao * skyVis;', deferred)
+
 
 
 class UniformCacheWiring(unittest.TestCase):
