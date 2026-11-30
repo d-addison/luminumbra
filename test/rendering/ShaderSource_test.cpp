@@ -7,6 +7,8 @@
 #include <array>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace {
 using Luminumbra::Rendering::InjectShaderDefines;
@@ -269,5 +271,50 @@ TEST(PassUniformLocations, FailedResolveKeepsPreviousIdentityUsable) {
     refuse = false;
     EXPECT_EQ(cache.Get(&owner, 3, 2, resolve)[1], 1);
     EXPECT_GT(resolves, before);
+}
+
+struct FakePassShader {
+    std::uint32_t id = 0;
+    std::uint64_t generation = 0;
+    std::uint32_t Id() const {
+        return id;
+    }
+    std::uint64_t ProgramGeneration() const {
+        return generation;
+    }
+};
+
+TEST(PassUniformLocations, ResolveHelperQueriesEachNameOncePerProgramGeneration) {
+    using Luminumbra::Rendering::ResolvePassUniformLocations;
+    PassUniformLocations<3> cache;
+    const std::array<const char*, 3> names{"u_live_factor", "u_crest_y", "u_foot_y"};
+    std::vector<std::string> queries;
+    const auto query = [&](std::uint32_t program, const char* name) {
+        queries.push_back(std::to_string(program) + ":" + name);
+        return std::string_view(name) == "u_foot_y" ? -1 : static_cast<int>(queries.size());
+    };
+    FakePassShader shader{5, 1};
+    for (int draw = 0; draw < 100; ++draw) {
+        const auto& locations = ResolvePassUniformLocations(cache, shader, names, query);
+        EXPECT_EQ(locations[0], 1);
+        EXPECT_EQ(locations[1], 2);
+        EXPECT_EQ(locations[2], -1);
+    }
+    ASSERT_EQ(queries.size(), 3U);
+    EXPECT_EQ(queries[0], "5:u_live_factor");
+    EXPECT_EQ(queries[2], "5:u_foot_y");
+    // A successful reload bumps the generation; the next draw re-resolves once.
+    shader.generation = 2;
+    ResolvePassUniformLocations(cache, shader, names, query);
+    ResolvePassUniformLocations(cache, shader, names, query);
+    EXPECT_EQ(queries.size(), 6U);
+    // A rebuilt shader (new program name) re-resolves in the new program.
+    shader.id = 9;
+    ResolvePassUniformLocations(cache, shader, names, query);
+    ASSERT_EQ(queries.size(), 9U);
+    EXPECT_EQ(queries[6], "9:u_live_factor");
+    cache.Reset();
+    ResolvePassUniformLocations(cache, shader, names, query);
+    EXPECT_EQ(queries.size(), 12U);
 }
 } // namespace
