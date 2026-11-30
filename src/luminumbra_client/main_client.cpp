@@ -4299,8 +4299,10 @@ int main(int argc, char* argv[]) {
         if (world && g_camera) {
             if (!entry_water_prepared) {
                 Attribution::StageTimer water_timer(entry_presentation_work.water, true);
+                // Anchor on the spawn point, like the surface admission that loaded the
+                // band. This call never streams, so a camera elsewhere would miss chunks.
                 entry_water_prepared = world->PrepareInitialWaterPresentationNear(
-                    g_camera->Position, presentation_radius());
+                    gameSession->GetMetadata().spawnPoint, presentation_radius());
             }
             double scatter_ms = 0.0, foliage_ms = 0.0;
             UpdateFoliageScatter(g_app,
@@ -6680,7 +6682,9 @@ int main(int argc, char* argv[]) {
                     const bool water_prepared =
                         timelapse_waiting &&
                         gameSession->GetWorldSystem()->PrepareInitialWaterPresentationNear(
-                            g_camera->Position,
+                            // The admission anchor, not the vista camera, which sits outside
+                            // the admitted spawn band. Preparation never streams.
+                            gameSession->GetMetadata().spawnPoint,
                             presentation_radius(),
                             /*initialize_capture_water=*/
                             !scenario_config.networked_session_smoke());

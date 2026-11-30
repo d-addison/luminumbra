@@ -720,6 +720,10 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("timelapse_mode_preparation_failed", self.main)
         self.assertIn("timelapse_presentation_timeout", self.main)
         self.assertLess(self.main.index("PrepareInitialWaterPresentationNear(", reset), render)
+        water_start = self.main.index("PrepareInitialWaterPresentationNear(", reset)
+        water_call = self.main[water_start:self.main.index(";", water_start)]
+        self.assertIn("gameSession->GetMetadata().spawnPoint", water_call)
+        self.assertNotIn("g_camera->Position", water_call)
         self.assertIn("timelapse_mode_prepared || !timelapse_presentation_gate.waiting()",
                       compact(self.main))
 
