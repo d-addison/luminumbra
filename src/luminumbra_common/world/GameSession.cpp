@@ -4686,13 +4686,18 @@ std::map<RegionKey, std::uint64_t> GameSession::AdvanceRegionalWeather(FieldPage
                 continue;
             const auto wind =
                 m_windFieldSystem->SampleWind(Vec3{x, 5, z}, Systems::WindLayer::Ground);
-            vx = wind.x;
-            vz = wind.y;
+            // Persisted lifetime also defines the storm's propagation/envelope time scale.
+            // Existing short-lived cells retain their continuation until they expire.
+            const float time_scale =
+                std::max(1.0f, static_cast<float>(storm.lifetime_ticks) / 240.0f);
+            vx = wind.x / time_scale;
+            vz = wind.y / time_scale;
             storm.velocity_x = std::bit_cast<std::uint32_t>(vx);
             storm.velocity_z = std::bit_cast<std::uint32_t>(vz);
             const auto remaining = storm.lifetime_ticks - storm.active_age;
-            const float intensity =
-                std::min(1.0f, static_cast<float>(std::min(storm.active_age, remaining)) / 45.0f);
+            const float intensity = std::min(
+                1.0f,
+                static_cast<float>(std::min(storm.active_age, remaining)) / (45.0f * time_scale));
             storm.intensity = std::bit_cast<std::uint32_t>(intensity);
         }
         float px = x + vx * (1.0f / 30.0f), pz = z + vz * (1.0f / 30.0f);
@@ -4771,10 +4776,11 @@ std::map<RegionKey, std::uint64_t> GameSession::AdvanceRegionalWeather(FieldPage
             storm_total >= FieldPageState::kMaxStorms)
             continue;
         const auto age = fields.stage_weather_owner(owner).clock.value_or(0);
-        if (age % 45 != 0)
+        if (age % FieldPageState::kStormSpawnEpochTicks != 0)
             continue;
-        auto key = mix((seed + FieldPageState::kWeatherSeedOffset) ^
-                       FieldPageState::kWeatherSpawnDomain ^ ((age / 45) * 0x100000001b3ull));
+        auto key =
+            mix((seed + FieldPageState::kWeatherSeedOffset) ^ FieldPageState::kWeatherSpawnDomain ^
+                ((age / FieldPageState::kStormSpawnEpochTicks) * 0x100000001b3ull));
         key ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(owner.x)) * 0x9e3779b1u;
         key ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(owner.z)) * 0x85ebca77u;
         if (unit(key) >= 0.55f)
@@ -4788,16 +4794,17 @@ std::map<RegionKey, std::uint64_t> GameSession::AdvanceRegionalWeather(FieldPage
         if (fields.has_storm_identity(tick, salt) || !identities.emplace(tick, salt).second) {
             continue;
         }
-        fields.stage_weather_owner(owner).storms.push_back({owner,
-                                                            std::bit_cast<std::uint32_t>(x),
-                                                            std::bit_cast<std::uint32_t>(z),
-                                                            std::bit_cast<std::uint32_t>(wind.x),
-                                                            std::bit_cast<std::uint32_t>(wind.y),
-                                                            0,
-                                                            tick,
-                                                            240,
-                                                            salt,
-                                                            0});
+        fields.stage_weather_owner(owner).storms.push_back(
+            {owner,
+             std::bit_cast<std::uint32_t>(x),
+             std::bit_cast<std::uint32_t>(z),
+             std::bit_cast<std::uint32_t>(wind.x / FieldPageState::kStormTimeScale),
+             std::bit_cast<std::uint32_t>(wind.y / FieldPageState::kStormTimeScale),
+             0,
+             tick,
+             FieldPageState::kStormLifetimeTicks,
+             salt,
+             0});
         ++storm_counts[owner];
         ++storm_total;
         ++work[owner];

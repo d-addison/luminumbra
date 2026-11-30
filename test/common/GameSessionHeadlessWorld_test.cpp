@@ -66,6 +66,8 @@
 #include "luminumbra_client/app/FarmSpeciesCache.h"
 #include "luminumbra_client/app/SessionExit.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
+#include "luminumbra_client/rendering/WeatherOverlayModel.h"
+#include "luminumbra_client/rendering/WeatherRenderBridge.h"
 #include "luminumbra_common/ai/CircadianSystem.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/ai/DecompositionSystem.h"
@@ -170,7 +172,7 @@ std::map<RegionKey, std::uint64_t> StepExpectedAmbient(FieldPageState& fields,
     return work;
 }
 
-// Exact page and clock oracle for ticks before the first regional spawn (active age 45).
+// Exact page and clock oracle for the initial active ages below 45, before any regional spawn.
 std::map<RegionKey, std::uint64_t> StepExpectedQuietAmbient(FieldPageState& fields,
                                                             const ActiveRegionLedger& ledger,
                                                             std::span<const RegionKey> due,
@@ -9813,6 +9815,8 @@ namespace {
 
 using Luminumbra::world::FieldPageState;
 constexpr Luminumbra::world::RegionKey kFieldOwner{0, 0};
+// Pin the regional schedule independently so the regressions also compile against its old rules.
+constexpr std::uint64_t kRegionalStormSpawnEpochTicks = 81000;
 
 void PopulateSessionFieldFixture(FieldPageState& fields, std::uint64_t seed) {
     ASSERT_TRUE(fields.activate_region(kFieldOwner, seed, 0));
@@ -11079,14 +11083,14 @@ void CheckWeatherReopenAndStrike(bool frozen_target) {
         {{source, RegionState::Active},
          {target, frozen_target ? RegionState::Frozen : RegionState::Reduced}});
     FieldPageState fields;
-    ASSERT_TRUE(fields.set_weather_age(source, 44));
+    ASSERT_TRUE(fields.set_weather_age(source, kRegionalStormSpawnEpochTicks - 1));
     ASSERT_TRUE(fields.replace_weather({SessionStorm(source, 500, -256, 0, 0, 53, 4)}, {}));
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
     ASSERT_NO_FATAL_FAILURE(ReopenSessionWeather(session, reopened, root, jobs));
     TickOnce(session);
     TickOnce(reopened);
     ASSERT_NO_FATAL_FAILURE(ExpectWeatherContinuation(session, reopened));
-    EXPECT_EQ(session.GetFieldPages().weather_clocks().at(source), 45u);
+    EXPECT_EQ(session.GetFieldPages().weather_clocks().at(source), kRegionalStormSpawnEpochTicks);
     const auto& storms = session.GetFieldPages().storms();
     ASSERT_EQ(storms.size(), 2u);
     EXPECT_EQ(storms.back().spawn_tick, 1004u);
@@ -11343,8 +11347,8 @@ void CheckWeatherSpawnCapacity(std::size_t count, bool expires) {
     const RegionKey owner{0, -1};
     const auto ledger = ScheduledFieldLedger(1003, {{owner, RegionState::Active}});
     FieldPageState fields, empty;
-    ASSERT_TRUE(fields.set_weather_age(owner, 44));
-    ASSERT_TRUE(empty.set_weather_age(owner, 44));
+    ASSERT_TRUE(fields.set_weather_age(owner, kRegionalStormSpawnEpochTicks - 1));
+    ASSERT_TRUE(empty.set_weather_age(owner, kRegionalStormSpawnEpochTicks - 1));
     std::vector<RegionalStorm> storms;
     for (std::size_t i = 0; i < count; ++i)
         storms.push_back(SessionStorm(owner,
@@ -11365,7 +11369,7 @@ void CheckWeatherSpawnCapacity(std::size_t count, bool expires) {
     const auto survivors = count - static_cast<std::size_t>(expires);
     EXPECT_EQ(session.GetFieldPages().storms().size(),
               std::min(survivors + 1, FieldPageState::kMaxOwnerStorms));
-    EXPECT_EQ(session.GetFieldPages().weather_clocks().at(owner), 45u);
+    EXPECT_EQ(session.GetFieldPages().weather_clocks().at(owner), kRegionalStormSpawnEpochTicks);
     EXPECT_EQ(std::count_if(session.GetFieldPages().storms().begin(),
                             session.GetFieldPages().storms().end(),
                             [](const auto& storm) { return storm.spawn_tick == 1004; }),
@@ -11666,8 +11670,9 @@ void CheckWeatherFailure(bool late_failure) {
     GameSession session;
     const auto ledger = ScheduledFieldLedger(31, {{kFieldOwner, RegionState::Active}});
     FieldPageState fields;
-    ASSERT_TRUE(
-        fields.set_weather_age(kFieldOwner, late_failure ? 44 : WorldClock::kTickLimit - 1));
+    ASSERT_TRUE(fields.set_weather_age(kFieldOwner,
+                                       late_failure ? kRegionalStormSpawnEpochTicks - 1
+                                                    : WorldClock::kTickLimit - 1));
     if (late_failure) {
         ASSERT_TRUE(fields.replace_weather({SessionStorm(kFieldOwner, 256, 256, 0, 0, 239)}, {}));
     }
@@ -12098,7 +12103,7 @@ void CheckWeatherSeedAdoption(const std::string& seed) {
     EnableSnapshotSession(reopened, root, jobs);
     ASSERT_TRUE(original.CreateWorld("Weather seed", seed, "default"));
     FieldPageState fields;
-    ASSERT_TRUE(fields.set_weather_age(kFieldOwner, 44));
+    ASSERT_TRUE(fields.set_weather_age(kFieldOwner, kRegionalStormSpawnEpochTicks - 1));
     ASSERT_NO_FATAL_FAILURE(LoadSessionFieldInput(original, root.path() / "seed-input", fields));
     ASSERT_TRUE(original.SaveWorld());
     ASSERT_TRUE(reopened.CreateTransientWorld("Previous seed", "7331", "default"));
@@ -12124,7 +12129,7 @@ void CheckSynchronizedWeatherSpawns() {
     for (std::int32_t x = -16; x < 16; ++x) {
         const RegionKey owner{x, -1};
         owners.emplace(owner, RegionState::Active);
-        ASSERT_TRUE(fields.set_weather_age(owner, 44));
+        ASSERT_TRUE(fields.set_weather_age(owner, kRegionalStormSpawnEpochTicks - 1));
     }
     const auto ledger = ScheduledFieldLedger(1003, owners);
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
@@ -12152,7 +12157,7 @@ void CheckTransferredStormReservesSpawnIdentity() {
     const RegionKey target{0, -1};
     std::map<RegionKey, RegionState> owners{{target, RegionState::Active}};
     FieldPageState fields;
-    ASSERT_TRUE(fields.set_weather_age(target, 44));
+    ASSERT_TRUE(fields.set_weather_age(target, kRegionalStormSpawnEpochTicks - 1));
     const auto control_ledger = ScheduledFieldLedger(1003, owners);
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(control, root, jobs, control_ledger, fields));
     TickOnce(control);
@@ -12383,11 +12388,11 @@ void CheckGlobalStormSpawnCapacity(bool expires) {
     FieldPageState fields, control_fields;
     const auto storm = SessionStorm(owner, 256, -256, 0, 0, expires ? 239 : 10);
     ASSERT_TRUE(control_fields.replace_weather({storm}, {}));
-    ASSERT_TRUE(control_fields.set_weather_age(owner, 44));
+    ASSERT_TRUE(control_fields.set_weather_age(owner, kRegionalStormSpawnEpochTicks - 1));
     std::vector<RegionalStorm> storms{storm};
     FillGlobalStormCapacity(storms, owners);
     ASSERT_TRUE(fields.replace_weather(storms, {}));
-    ASSERT_TRUE(fields.set_weather_age(owner, 44));
+    ASSERT_TRUE(fields.set_weather_age(owner, kRegionalStormSpawnEpochTicks - 1));
     const auto ledger = ScheduledFieldLedger(1003, owners);
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(control, root, jobs, ledger, control_fields));
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
@@ -12399,7 +12404,7 @@ void CheckGlobalStormSpawnCapacity(bool expires) {
     TickOnce(session);
     ASSERT_FALSE(session.GetRegionSchedulerFault());
     EXPECT_EQ(session.GetFieldPages().storms().size(), FieldPageState::kMaxStorms);
-    EXPECT_EQ(session.GetFieldPages().weather_clocks().at(owner), 45u);
+    EXPECT_EQ(session.GetFieldPages().weather_clocks().at(owner), kRegionalStormSpawnEpochTicks);
     auto frozen_before = fields.storms();
     auto frozen_after = session.GetFieldPages().storms();
     std::erase_if(frozen_before, [owner](const auto& value) { return value.owner == owner; });
@@ -12523,6 +12528,115 @@ void CheckGlobalStrikeCapacity(bool expires) {
 
 TEST(GameSessionHeadlessWorldTest, RegionalWeatherBindsFirstAuthorityWithoutReload) {
     ASSERT_NO_FATAL_FAILURE(CheckNewWorldRegionalBinding());
+}
+
+TEST(GameSessionHeadlessWorldTest, RegionalWeatherAtFixedPointChangesOnWeatherTimeScales) {
+    namespace Bridge = Luminumbra::Rendering::WeatherBridge;
+    using Luminumbra::Rendering::ClassifyWeatherState;
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    FieldPageState fields;
+    ASSERT_TRUE(fields.activate_region(kFieldOwner, 1337, 0));
+    // Epoch 17 produces a cell influencing the static camera. Start just before its birth.
+    ASSERT_TRUE(fields.set_weather_age(kFieldOwner, 17 * kRegionalStormSpawnEpochTicks - 1));
+    const auto ledger = ScheduledFieldLedger(1114, {{kFieldOwner, RegionState::Active}});
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+    const Luminumbra::Vec3 position{14, 25, 16};
+    constexpr std::size_t ticks = 1800;
+    // Fixed storage bounds both the sampling pass and percentile calculation to one minute.
+    std::array<float, ticks> storm_steps{}, cloud_steps{};
+    auto previous = session.GetWeatherSystem()->SampleAt(position);
+    auto previous_type = ClassifyWeatherState(Bridge::BuildWeatherRenderState(previous)).type;
+    float previous_cover = Bridge::BuildCloudRenderState(previous, ledger.tick()).coverage_amount;
+    unsigned category_changes = 0, render_type_changes = 0;
+    float peak_storm = 0;
+    for (std::size_t i = 0; i < ticks; ++i) {
+        ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        const auto sample = session.GetWeatherSystem()->SampleAt(position);
+        const auto type = ClassifyWeatherState(Bridge::BuildWeatherRenderState(sample)).type;
+        const float cover =
+            Bridge::BuildCloudRenderState(sample, session.GetWorldClock().tick()).coverage_amount;
+        category_changes += sample.category != previous.category;
+        render_type_changes += type != previous_type;
+        storm_steps[i] = std::abs(sample.storm_intensity - previous.storm_intensity);
+        cloud_steps[i] = std::abs(cover - previous_cover);
+        peak_storm = std::max(peak_storm, sample.storm_intensity);
+        previous = sample;
+        previous_type = type;
+        previous_cover = cover;
+    }
+    std::sort(storm_steps.begin(), storm_steps.end());
+    std::sort(cloud_steps.begin(), cloud_steps.end());
+    constexpr std::size_t percentile_index = ticks * 9 / 10 - 1;
+    const float storm_rate = storm_steps[percentile_index] * 1800.0f;
+    const float cloud_rate = cloud_steps[percentile_index] * 1800.0f;
+    RecordProperty("category_changes", category_changes);
+    RecordProperty("render_type_changes", render_type_changes);
+    RecordProperty("storm_p90_per_minute", std::to_string(storm_rate));
+    RecordProperty("cloud_p90_per_minute", std::to_string(cloud_rate));
+    EXPECT_LE(category_changes, 1u);
+    EXPECT_LE(render_type_changes, 1u);
+    EXPECT_LE(storm_rate, 0.5f);
+    EXPECT_LE(cloud_rate, 0.5f);
+    EXPECT_LE(storm_steps.back(), 0.05f);
+    EXPECT_LE(cloud_steps.back(), 0.05f);
+    EXPECT_GT(peak_storm, 0.001f); // Exercise a real cell, rather than an empty sky.
+    const auto& storms = session.GetFieldPages().storms();
+    ASSERT_EQ(storms.size(), 1u);
+    EXPECT_EQ(storms.front().lifetime_ticks, 432000u);
+    EXPECT_EQ(storms.front().active_age, ticks - 1);
+}
+
+TEST(GameSessionHeadlessWorldTest, RegionalStormPropagationAndEnvelopeUsePersistedLifetime) {
+    struct Case {
+        std::uint32_t age;
+        float expected_intensity;
+        bool expires;
+    };
+    constexpr std::array cases{Case{0, 1.0f / 81000.0f, false},
+                               Case{80999, 1.0f, false},
+                               Case{81000, 1.0f, false},
+                               Case{350999, 1.0f, false},
+                               Case{431998, 1.0f / 81000.0f, false},
+                               Case{431999, 0.0f, true}};
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.age);
+        const HeadlessRoot root;
+        JobSystem jobs;
+        jobs.startup(1);
+        GameSession session;
+        FieldPageState fields;
+        ASSERT_TRUE(fields.activate_region(kFieldOwner, 1337, 0));
+        ASSERT_TRUE(fields.set_weather_age(kFieldOwner, 7));
+        auto storm = SessionStorm(kFieldOwner, 108, 108, 0, 0, test_case.age);
+        storm.lifetime_ticks = 432000;
+        ASSERT_TRUE(fields.replace_weather({storm}, {}));
+        const auto ledger = ScheduledFieldLedger(1114, {{kFieldOwner, RegionState::Active}});
+        ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+        ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        const auto& storms = session.GetFieldPages().storms();
+        if (test_case.expires) {
+            EXPECT_TRUE(storms.empty());
+        } else {
+            ASSERT_EQ(storms.size(), 1u);
+            const auto& actual = storms.front();
+            const auto wind =
+                session.SampleRegionalWind({108, 5, 108}, Luminumbra::Systems::WindLayer::Ground);
+            EXPECT_NE(wind, Luminumbra::Vec2(0));
+            EXPECT_FLOAT_EQ(std::bit_cast<float>(actual.velocity_x), wind.x / 1800.0f);
+            EXPECT_FLOAT_EQ(std::bit_cast<float>(actual.velocity_z), wind.y / 1800.0f);
+            EXPECT_FLOAT_EQ(std::bit_cast<float>(actual.center_x),
+                            108.0f + (wind.x / 1800.0f) * (1.0f / 30.0f));
+            EXPECT_FLOAT_EQ(std::bit_cast<float>(actual.center_z),
+                            108.0f + (wind.y / 1800.0f) * (1.0f / 30.0f));
+            EXPECT_FLOAT_EQ(std::bit_cast<float>(actual.intensity), test_case.expected_intensity);
+            EXPECT_EQ(actual.active_age, test_case.age + 1);
+        }
+    }
 }
 
 TEST(GameSessionHeadlessWorldTest, RegionalWeatherLeavesUnrelatedFieldOwnersUnchanged) {
