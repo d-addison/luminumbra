@@ -82,6 +82,27 @@ TEST(ProgramBinaryCache, KeyCoversEveryInputAndCanonicalizesFormats) {
     EXPECT_EQ(Cache::KeyToHex(key).find_first_not_of("0123456789abcdef"), std::string::npos);
 }
 
+TEST(ProgramBinaryCache, StageDomainSeparatesGraphicsAndComputeKeys) {
+    constexpr std::string_view src = "layout(local_size_x = 1) in; void main() {}";
+    const auto compute = Cache::DeriveKey(Cache::StageDomain::Compute, src, {}, {}, kDriver);
+    const auto graphics = Cache::DeriveKey("luminumbra:stage=compute\n", src, {}, kDriver);
+    EXPECT_NE(graphics, compute);
+    EXPECT_EQ(graphics,
+              Cache::DeriveKey(
+                  Cache::StageDomain::Graphics, "luminumbra:stage=compute\n", src, {}, kDriver));
+    EXPECT_NE(Cache::DeriveKey(
+                  Cache::StageDomain::Graphics, "luminumbra:stage=compute\n", src, {}, kDriver),
+              Cache::DeriveKey(
+                  Cache::StageDomain::Compute, "luminumbra:stage=compute\n", src, {}, kDriver));
+    EXPECT_EQ(compute, Cache::DeriveKey(Cache::StageDomain::Compute, src, {}, {}, kDriver));
+    EXPECT_NE(compute,
+              Cache::DeriveKey(Cache::StageDomain::Compute, "void main() {}", {}, {}, kDriver));
+    EXPECT_NE(compute, Cache::DeriveKey(Cache::StageDomain::Compute, {}, {}, {}, kDriver));
+    EXPECT_NE(compute, Cache::DeriveKey(src, src, {}, kDriver));
+    EXPECT_NE(compute, Cache::DeriveKey(src, {}, {}, kDriver));
+    EXPECT_NE(compute, Cache::DeriveKey({}, src, {}, kDriver));
+}
+
 TEST(ProgramBinaryCache, RoundTripAndEveryTruncatedPrefix) {
     const auto key = Cache::Sha256("key");
     const auto bytes = Cache::EncodeEntry(key, 7, kPayload);

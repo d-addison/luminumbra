@@ -1206,6 +1206,62 @@ TEST(FarWorldRenderer, UploadByteAdmissionRefusesBeforeAnyNativeAllocation) {
     EXPECT_EQ(owner.State().deletes, 0u);
 }
 
+TEST(FarWorldRenderer, FixtureCameraMotionBiasesPrepareFrameAndDirectAdvanceRemainsStationary) {
+    auto limits = FarWorldDevelopmentLimits();
+    limits.frame.builds = limits.frame.uploads = 1;
+    const auto edge = static_cast<double>(FarTileEdgeMeters(5));
+    const std::array<double, 3> camera{edge / 2.0, 0.0, 1.5 * edge};
+    for (const bool moving : {false, true}) {
+        SCOPED_TRACE(moving);
+        Owner owner(limits);
+        // Settle the containing tile so the next dispatch compares adjacent tiles.
+        auto containing = Request({5, 0, 1});
+        containing.intent.extra_span = FarVolumeCoverageSpan{0, 0};
+        ASSERT_TRUE(owner.WaitSettled(containing));
+        constexpr unsigned warmup_frames = 60;
+        for (unsigned sample = 0; sample < warmup_frames; ++sample) {
+            const auto offset = moving ? static_cast<double>(warmup_frames - sample) * 0.5 : 0.0;
+            owner.Renderer().SetCameraHeading(1.0, 0.0, 1.0 / 60.0);
+            // Repeated frames sample motion without scheduling more work.
+            ASSERT_FALSE(owner.Renderer().PrepareFrame(owner.Frame(),
+                                                       {camera[0] - offset, camera[1], camera[2]}));
+        }
+        owner.Renderer().SetCameraHeading(1.0, 0.0, 1.0 / 60.0);
+        ASSERT_TRUE(owner.Renderer().PrepareFrame(++owner.Frame(), camera));
+        EXPECT_EQ(owner.Renderer().LastFrame().dispatched, 1u);
+        const FarTileKey selected = moving ? FarTileKey{5, 1, 1} : FarTileKey{5, 0, 0};
+        const FarTileKey waiting = moving ? FarTileKey{5, 0, 0} : FarTileKey{5, 1, 1};
+        const auto dispatched = owner.Renderer().Residency()->Observe(selected);
+        const auto deferred = owner.Renderer().Residency()->Observe(waiting);
+        ASSERT_TRUE(dispatched);
+        ASSERT_TRUE(deferred);
+        if (!dispatched || !deferred) {
+            return;
+        }
+        EXPECT_TRUE(dispatched->eligibility == FarVolumeEligibility::Building ||
+                    dispatched->eligibility == FarVolumeEligibility::Pending);
+        EXPECT_EQ(deferred->eligibility, FarVolumeEligibility::Wanted);
+
+        ASSERT_TRUE(owner.Renderer().AdvanceFrame(++owner.Frame(), camera, {}));
+        std::array manifest{Request({5, -1, 1}), Request({5, 1, 1})};
+        for (auto& request : manifest) {
+            request.intent.extra_span = FarVolumeCoverageSpan{0, 0};
+            request.build_headroom_bytes = limits.build_headroom_bytes;
+        }
+        ASSERT_TRUE(owner.Renderer().AdvanceFrame(++owner.Frame(), camera, manifest));
+        const auto first = owner.Renderer().Residency()->Observe(manifest[0].identity.key);
+        const auto second = owner.Renderer().Residency()->Observe(manifest[1].identity.key);
+        ASSERT_TRUE(first);
+        ASSERT_TRUE(second);
+        if (!first || !second) {
+            return;
+        }
+        EXPECT_TRUE(first->eligibility == FarVolumeEligibility::Building ||
+                    first->eligibility == FarVolumeEligibility::Pending);
+        EXPECT_EQ(second->eligibility, FarVolumeEligibility::Wanted);
+    }
+}
+
 TEST(FarWorldRenderer, CameraXZWantedSetSpanGrowthAndRejectedExtensionAreTransactional) {
     Owner owner;
     std::vector<FarTileKey> wanted;
