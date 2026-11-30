@@ -3,6 +3,7 @@
 #include "../RenderContext.h"
 #include "../RenderInputs.h"
 #include "../WaterVisibility.h"
+#include "PassUniformLocations.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -132,6 +133,8 @@ private:
 
     WaterVisibilityMask m_visibility_mask;
     std::unique_ptr<Shader> m_water_shader;
+    // u_model location for the per-chunk draw loop; diagnostic variants use call-local storage.
+    PassUniformLocations<1> m_model_location;
     std::unique_ptr<Shader> m_caustics_shader;
     u32 m_water_flat_normal_texture = 0;
     u32 m_water_neutral_flow_texture = 0;

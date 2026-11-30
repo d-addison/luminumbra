@@ -13,6 +13,7 @@
 #include "../RenderContext.h"
 #include "../RenderInputs.h"
 #include "../TerrainSubmit.h"
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <glm/ext/matrix_float4x4.hpp>
@@ -123,6 +124,7 @@ bool ShadowPass::init_shadow_map(RenderResourceRegistry& registry) {
         return false;
     }
     clear_tint();
+    m_schedule.invalidate();
     return true;
 }
 
@@ -151,6 +153,8 @@ bool ShadowPass::set_resolution(RenderResourceRegistry& registry, u32 resolution
         clear_tint();
     }
     m_shadow_map.resolution = resolution;
+    // The replaced depth array is empty: every cascade must render before it is sampled.
+    m_schedule.invalidate();
     return true;
 }
 
@@ -180,7 +184,7 @@ void ShadowPass::clear_tint() {
     glColorMask(color_mask[0], color_mask[1], color_mask[2], color_mask[3]);
     if (scissor)
         glEnable(GL_SCISSOR_TEST);
-    m_tint_dirty = false;
+    m_tint_layer_dirty.fill(false);
 }
 
 void ShadowPass::destroy_shadow_map(RenderResourceRegistry& registry) {
@@ -193,7 +197,8 @@ void ShadowPass::destroy_shadow_map(RenderResourceRegistry& registry) {
     m_shadow_map.depth_texture_array = 0;
     m_tint_fbo = 0;
     m_tint_texture_array = 0;
-    m_tint_dirty = false;
+    m_tint_layer_dirty.fill(false);
+    m_schedule.invalidate();
     m_shadow_map.light_space_matrices.clear();
     m_shadow_map.cascade_splits.clear();
 }
@@ -201,6 +206,8 @@ void ShadowPass::destroy_shadow_map(RenderResourceRegistry& registry) {
 void ShadowPass::reset_shader() {
     m_shadow_shader.reset();
     m_tint_shader.reset();
+    // The reloaded shader renders every cascade again before any stale layer is trusted.
+    m_schedule.invalidate();
 }
 
 ShadowPass::CallerState ShadowPass::CallerState::QueryExternal() {
@@ -258,7 +265,17 @@ std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
     ReplayRollback restore_raster([&caller]() noexcept { caller.Restore(); });
     glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
 
-    m_shadow_map.light_space_matrices = light_space_matrices;
+    // Cascades the schedule skips keep their depth layer and the light-space matrix they
+    // were rendered with; the lighting pass reads these matrices, so they stay paired.
+    const ShadowCascadeSchedule::Mask render_cascade =
+        m_schedule.plan({.frame_index = input.frame_index,
+                         .camera_position = input.camera_position,
+                         .camera_forward = input.camera_forward,
+                         .light_direction = input.light_direction,
+                         .resize_generation = input.resize_generation,
+                         .force_full_refresh = input.force_full_refresh});
+    ShadowCascadeSchedule::MergeMatrices(
+        m_shadow_map.light_space_matrices, light_space_matrices, render_cascade);
     glViewport(0,
                0,
                static_cast<GLsizei>(m_shadow_map.resolution),
@@ -278,6 +295,8 @@ std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
     // uniform path is left compiled but unused for live chunks.
     m_shadow_shader->setInt("u_useInstanceOrigin", 1);
     for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
+        if (!render_cascade[static_cast<std::size_t>(i)])
+            continue;
         glFramebufferTextureLayer(
             GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, m_shadow_map.depth_texture_array, 0, i);
         // Reset each selected layer. Clearing before the loop only resets the
@@ -307,7 +326,16 @@ std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
     const bool have_glass = input.glass_items && !input.glass_items->empty() &&
                             input.glass_vao != 0 && m_tint_shader && m_tint_shader->IsValid() &&
                             m_tint_fbo != 0;
-    if ((have_glass || m_tint_dirty) && m_tint_fbo != 0) {
+    // A tint layer is touched when its cascade rendered this frame, or when glass left
+    // and the layer still needs its one identity clear.
+    const auto tint_layer_active = [&](int layer) {
+        const auto index = static_cast<std::size_t>(layer);
+        return have_glass ? render_cascade[index] : m_tint_layer_dirty[index];
+    };
+    bool any_tint_layer = false;
+    for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i)
+        any_tint_layer = any_tint_layer || tint_layer_active(i);
+    if (any_tint_layer && m_tint_fbo != 0) {
         glBindFramebuffer(GL_FRAMEBUFFER, m_tint_fbo);
         PreserveReplayObject(ReplayObjectKind::LayerFramebuffer, m_tint_fbo);
         glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
@@ -321,6 +349,8 @@ std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
             m_tint_shader->use();
         }
         for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
+            if (!tint_layer_active(i))
+                continue;
             glFramebufferTextureLayer(
                 GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, m_tint_texture_array, 0, i);
             glFramebufferTextureLayer(
@@ -329,6 +359,7 @@ std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
             glDisable(GL_BLEND);
             glClear(GL_COLOR_BUFFER_BIT);
             glEnable(GL_BLEND);
+            m_tint_layer_dirty[static_cast<std::size_t>(i)] = have_glass;
             if (!have_glass)
                 continue;
             m_tint_shader->setMat4("u_lightSpaceMatrix",
@@ -346,7 +377,6 @@ std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
         glDisable(GL_BLEND);
         glEnable(GL_CULL_FACE);
         glDepthMask(GL_TRUE);
-        m_tint_dirty = have_glass;
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);

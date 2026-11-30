@@ -720,6 +720,10 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("timelapse_mode_preparation_failed", self.main)
         self.assertIn("timelapse_presentation_timeout", self.main)
         self.assertLess(self.main.index("PrepareInitialWaterPresentationNear(", reset), render)
+        water_start = self.main.index("PrepareInitialWaterPresentationNear(", reset)
+        water_call = self.main[water_start:self.main.index(";", water_start)]
+        self.assertIn("gameSession->GetMetadata().spawnPoint", water_call)
+        self.assertNotIn("g_camera->Position", water_call)
         self.assertIn("timelapse_mode_prepared || !timelapse_presentation_gate.waiting()",
                       compact(self.main))
 
@@ -3757,7 +3761,7 @@ class NightLightingSourceTests(unittest.TestCase):
                                 ('make_lighting_context', 'make_skybox_context')):
             body = source.split('RenderContext RenderPipeline::' + name + '(', 1)[1].split(
                 'RenderContext RenderPipeline::' + following + '(', 1)[0]
-            self.assertIn('ctx.moon_radiance = m_moonRadiance * MoonLightFactor(1.0f, m_moonUpFactor)', body)
+            self.assertIn('ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor)', body)
             self.assertIn('ctx.moon_illumination = m_moonIllumination', body)
             self.assertIn('m_auto_exposure_metered && m_metered_valid', body)
             self.assertIn('ctx.exposure = SelectRenderExposure(', body)
@@ -3765,6 +3769,20 @@ class NightLightingSourceTests(unittest.TestCase):
             self.assertIn('-m_sun.direction.y, m_moonIllumination, m_moonUpFactor)', body)
         self.assertIn('NightAmbientColor(m_moonIllumination, m_moonUpFactor)', source)
         self.assertNotIn('kStarlightFrac', source)
+
+    def test_twilight_floor_follows_ambient_tints_and_precedes_exposure(self):
+        source = read(RENDERING / 'RenderPipeline.cpp')
+        update = body(source, 'void RenderPipeline::update_time_of_day(')
+        floor = ('m_skyAmbientColor = glm::max(m_skyAmbientColor, '
+                 'Rendering::TwilightAmbientFloor(sun_up_factor));')
+        self.assertIn(floor, compact(update))
+        floor_position = compact(update).index(floor)
+        self.assertLess(compact(update).index('m_skyAmbientColor *= (amb_lum / new_lum);'),
+                        floor_position)
+        self.assertLess(floor_position, compact(update).index('m_scene_exposure ='))
+        # No later tint or assignment may undo the floor before exposure is chosen.
+        suffix = compact(update)[floor_position + len(floor):]
+        self.assertNotIn('m_skyAmbientColor', suffix.split('m_scene_exposure =', 1)[0])
 
     def test_forward_and_deferred_keys_use_the_scaled_radiance(self):
         for filename in ('lighting_pass.frag', 'foliage.frag'):
@@ -3802,7 +3820,7 @@ class UniformCacheWiring(unittest.TestCase):
                                 + re.escape(key) + r"\s*\]")
 
     def test_indexed_names_are_built_inside_generation_cache_factories(self):
-        for filename in ("LightingPass.cpp", "SsaoPass.cpp"):
+        for filename in ("LightingPass.cpp",):
             source = read(RENDERING / "passes" / filename)
             # All decimal conversions in these passes must live in a cache
             # factory. This also catches prefixes/suffixes built before setters.
@@ -3819,8 +3837,14 @@ class UniformCacheWiring(unittest.TestCase):
         self.assertIn("m_uniform_names->flashes.Reset();", lighting)
         self.assertIn("m_uniform_names->bolts.Reset();", lighting)
         ssao = read(RENDERING / "passes/SsaoPass.cpp")
-        self.assertIn("m_ssao.ssaoShader->ProgramGeneration()", ssao)
-        self.assertIn("m_sample_names.Reset();", body(ssao, "void SsaoPass::init_shaders("))
+        # The legacy kernel is one array upload by a location resolved once per program
+        # generation: no per-element names, no per-frame name strings.
+        self.assertNotIn("std::to_string(", ssao)
+        self.assertNotIn("m_sample_names", ssao)
+        self.assertIn("ResolvePassUniformLocations( m_sample_location, *m_ssao.ssaoShader,", compact(ssao))
+        self.assertIn("m_sample_location.Reset();", body(ssao, "void SsaoPass::init_shaders("))
+        self.assertIn("m_sample_location.Reset();", body(ssao, "void SsaoPass::reset_shaders("))
+        self.assertEqual(ssao.count("glUniform3fv("), 1)
 
 
 if __name__ == "__main__":

@@ -2,9 +2,11 @@
 
 #include "../RenderContext.h"
 #include "../RenderInputs.h"
+#include "../ShadowCascadeSchedule.h"
 #include "../ShadowMap.h"
 #include "PassDepthState.h"
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <memory>
@@ -34,10 +36,12 @@ public:
         void Restore() const;
     };
     bool tint_dirty() const noexcept {
-        return m_tint_dirty;
+        return std::any_of(
+            m_tint_layer_dirty.begin(), m_tint_layer_dirty.end(), [](bool dirty) { return dirty; });
     }
+    // Conservative: a restored dirty state marks every layer for one identity clear.
     void restore_tint_dirty(bool dirty) noexcept {
-        m_tint_dirty = dirty;
+        m_tint_layer_dirty.fill(dirty);
     }
     ShadowPass();
     ~ShadowPass();
@@ -53,6 +57,16 @@ public:
     bool set_resolution(RenderResourceRegistry& registry, u32 resolution);
     void destroy_shadow_map(RenderResourceRegistry& registry);
     void reset_shader();
+
+    // Per-cascade re-render intervals in frames (1 = every frame). A change, a resize, a
+    // shader reset and resource recreation all force the next execute to render every
+    // cascade. Cascades the schedule skips keep their depth layer and light-space matrix.
+    void set_cascade_update_intervals(const ShadowCascadeSchedule::Intervals& intervals) noexcept {
+        m_schedule.set_intervals(intervals);
+    }
+    const ShadowCascadeSchedule& cascade_schedule() const noexcept {
+        return m_schedule;
+    }
 
     // RenderContext seam. Terrain submission goes through
     // input.submit_terrain (make_terrain_submitter) once per cascade; light-space
@@ -92,9 +106,11 @@ private:
     std::unique_ptr<Shader> m_tint_shader;
     unsigned int m_tint_texture_array = 0;
     unsigned int m_tint_fbo = 0;
-    // True while the tint cascades hold non-white texels — an empty glass frame
-    // pays one clear to return to identity, then zero GPU cost until glass returns.
-    bool m_tint_dirty = false;
+    // Per layer: true while that tint cascade holds non-white texels. An empty glass
+    // frame pays one clear per dirty layer to return to identity, then zero GPU cost
+    // until glass returns.
+    std::array<bool, ShadowMap::CASCADE_COUNT> m_tint_layer_dirty{};
+    ShadowCascadeSchedule m_schedule;
 };
 
 } // namespace Luminumbra::Rendering
