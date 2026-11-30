@@ -838,7 +838,7 @@ TEST(ShaderCompositingContract, SkyDomeKeepsTwilightGradientAndSmoothNightHorizo
     ExpectContains(main, "moonElevationFade()");
     ExpectContains(ExtractBlock(source, "float moonElevationFade()"),
                    "smoothstep(-0.10, 0.25, u_moonDirection.y)");
-    ExpectContains(ExtractBlock(source, "vec3 renderClouds("), "(0.10 + 0.90 * lit * lit * lit)");
+    ExpectContains(ExtractBlock(source, "vec3 renderClouds("), "(0.35 + 0.65 * lit)");
 
     const auto skybox = ReadShader("src/luminumbra_client/rendering/passes/SkyboxPass.cpp");
     ExpectContains(skybox, "setFloat(\"u_skyTwilight\", SkyTwilightGlow(sun_up_factor));");

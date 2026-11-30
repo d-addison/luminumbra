@@ -341,7 +341,7 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
         float lowSun = 1.0 - smoothstep(0.10, 0.55, u_sunCosZenith); // 0 noon -> 1 low sun
         float lit = clamp(dot(viewDir, u_sunDirection) * 0.5 + 0.5, 0.0, 1.0); // sun-facing
         vec3 warmCloud = mix(cloudColor, cloudColor * (vec3(1.0) + warmSun * 1.6),
-                             lowSun * (0.10 + 0.90 * lit * lit * lit) * dayFactor);
+                             lowSun * (0.35 + 0.65 * lit) * dayFactor);
         // Golden hour changes hue, not energy. Otherwise this second channel
         // grade amplifies overcast dusk above noon before the display grade.
         const vec3 lumaWeights = vec3(0.2126, 0.7152, 0.0722);
@@ -635,13 +635,13 @@ void main()
     // Night fade: hold the warm grade through dusk (dayFactor ~0.43); only fade
     // it out at deep night. A plain `* dayFactor` halved the warmth at dusk.
     float aerialNightFade = smoothstep(0.0, 0.22, dayFactor);
-    // At a low sun the warm grade follows the sun lobe and the horizon band instead of
-    // covering the whole dome, so the sky keeps a warm-to-cool gradient (warm near the sun
-    // azimuth and horizon, blue-violet overhead and opposite the sun). It blends back to the
-    // original weight as the sun climbs, leaving noon behaviour unchanged.
-    float duskLobe = pow(clamp(dot(viewDir, u_sunDirection) * 0.5 + 0.5, 0.0, 1.0), 3.0);
-    float duskBand = 1.0 - smoothstep(0.0, 0.7, max(viewDir.y, 0.0));
-    float duskWarm = clamp(duskLobe * duskBand * 1.1, 0.0, 1.0);
+    // A broad low-sun lobe keeps the sun-side half warm, not just the sun disc.
+    // The horizon-to-zenith band retains 45% overhead; the opposite horizon gets
+    // weight 0.8 versus 1.0 toward the sun, preserving both colour gradients.
+    // Blend back to the original weight as the sun climbs, leaving noon unchanged.
+    float duskLobe = 0.50 + 0.50 * clamp(dot(viewDir, u_sunDirection) * 0.5 + 0.5, 0.0, 1.0);
+    float duskBand = 1.0 - 0.55 * smoothstep(0.25, 1.0, max(viewDir.y, 0.0));
+    float duskWarm = clamp(duskLobe * duskBand * 1.6, 0.0, 1.0);
     float lowSunAmount = 1.0 - smoothstep(0.10, 0.45, u_sunCosZenith);
     float aerialWarm = mix(clamp(aerialHorizonF * aerialTowardSun * aerialLowSun, 0.0, 1.0),
                            duskWarm, lowSunAmount)

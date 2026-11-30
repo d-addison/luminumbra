@@ -95,9 +95,9 @@ class SkyWarmGradeTests(unittest.TestCase):
         low_sun = 1.05 + .40 * (1 - self.smoothstep(.10, .85, sun_y))
         whole_dome = min(1, max(0, horizon * toward * low_sun))
         # At low sun the weight follows the sun lobe and the horizon band.
-        dusk_lobe = min(1, max(0, sun_dot * .5 + .5)) ** 3
-        dusk_band = 1 - self.smoothstep(0, .7, max(math.sin(elevation), 0))
-        dusk_warm = min(1, max(0, dusk_lobe * dusk_band * 1.1))
+        dusk_lobe = .50 + .50 * min(1, max(0, sun_dot * .5 + .5))
+        dusk_band = 1 - .55 * self.smoothstep(.25, 1, max(math.sin(elevation), 0))
+        dusk_warm = min(1, max(0, dusk_lobe * dusk_band * 1.6))
         low_sun_amount = 1 - self.smoothstep(.10, .45, sun_y)
         warmth = whole_dome + (dusk_warm - whole_dome) * low_sun_amount
         warmth *= self.smoothstep(0, .22, day_factor)
@@ -149,9 +149,10 @@ class SkyWarmGradeTests(unittest.TestCase):
                 '0.80 + 0.20 * clamp(dot(viewDir, u_sunDirection), -1.0, 1.0)',
                 'mix(1.05, 1.45, 1.0 - smoothstep(0.10, 0.85, u_sunCosZenith))',
                 'smoothstep(0.0, 0.22, dayFactor)',
-                'float duskLobe = pow(clamp(dot(viewDir, u_sunDirection) * 0.5 + 0.5, 0.0, 1.0), 3.0);',
-                'float duskBand = 1.0 - smoothstep(0.0, 0.7, max(viewDir.y, 0.0));',
-                'float duskWarm = clamp(duskLobe * duskBand * 1.1, 0.0, 1.0);',
+                'float duskLobe = 0.50 + 0.50 * clamp(dot(viewDir, u_sunDirection) * 0.5 + 0.5, 0.0, 1.0);',
+                'float duskBand = 1.0 - 0.55 * smoothstep(0.25, 1.0, max(viewDir.y, 0.0));',
+                'float duskWarm = clamp(duskLobe * duskBand * 1.6, 0.0, 1.0);',
+                'lowSun * (0.35 + 0.65 * lit) * dayFactor',
                 'float lowSunAmount = 1.0 - smoothstep(0.10, 0.45, u_sunCosZenith);',
                 'float aerialWarm = mix(clamp(aerialHorizonF * aerialTowardSun * aerialLowSun, '
                 '0.0, 1.0), duskWarm, lowSunAmount) * aerialNightFade;',
@@ -256,6 +257,60 @@ class SkyWarmGradeTests(unittest.TestCase):
                     self.assertGreaterEqual(red, green)
                     self.assertGreaterEqual(green, blue)
                     self.assertGreater(red - blue, .01)
+
+    def test_dusk_warm_half_retains_noon_ordering_and_directional_gradient(self):
+        # Match the controlled capture camera and top-55% ROI, sampled at a
+        # bounded 31 columns * 10 rows * 3 seasons * 2 phases * 2 input colours.
+        # Analytical post-ACES inputs isolate the grade; this does not replace
+        # the native CPU/GPU LUT and cloud-rendering smoke regression.
+        yaw = math.atan2(.2, -math.sin(.04 * 2 * math.pi))
+        pitch = math.pi / 6
+        forward = (math.cos(yaw) * math.cos(pitch), math.sin(pitch),
+                   math.sin(yaw) * math.cos(pitch))
+        right = (-math.sin(yaw), 0, math.cos(yaw))
+        up = (-math.sin(pitch) * math.cos(yaw), math.cos(pitch),
+              -math.sin(pitch) * math.sin(yaw))
+        for tilt in (-.41015237, 0, .41015237):
+            for color in ((.25, .40, .65), (.60, .65, .70)):
+                ratios = []
+                for phase in (.04, .22):
+                    angle = phase * 2 * math.pi
+                    z = math.sin(tilt) - .2
+                    length = math.sqrt(1 + z * z)
+                    sun = (-math.sin(angle) / length, math.cos(angle) / length, -z / length)
+                    day_factor = self.smoothstep(-.22, .34, sun[1])
+                    transmittance = self.transmittance(sun[1])
+                    red, blue = [0., 0.], [0., 0.]
+                    for y in range(81, 180, 10):
+                        for x in range(5, 315, 10):
+                            ray = tuple(forward[c] + ((x + .5) / 320 * 2 - 1) * 320 / 180 * right[c]
+                                        + ((y + .5) / 180 * 2 - 1) * up[c] for c in range(3))
+                            magnitude = math.sqrt(sum(c * c for c in ray))
+                            ray = tuple(c / magnitude for c in ray)
+                            horizontal_dot = ((ray[0] * sun[0] + ray[2] * sun[2])
+                                              / math.sqrt((1 - ray[1] ** 2) * (1 - sun[1] ** 2)))
+                            azimuth = math.acos(min(1, max(-1, horizontal_dot)))
+                            tint = self.tint(transmittance, sun[1], day_factor,
+                                             math.asin(ray[1]), azimuth)
+                            graded = self.grade(color, tint, day_factor=day_factor, sun_y=sun[1])
+                            half = int(x >= 160)
+                            red[half] += round(min(graded[0] ** (1 / 2.2), .99) * 255)
+                            blue[half] += round(min(graded[2] ** (1 / 2.2), .99) * 255)
+                    ratios.append(max(r / b for r, b in zip(red, blue)))
+                with self.subTest(tilt=tilt, color=color):
+                    self.assertGreaterEqual(ratios[1], .95)
+                    self.assertGreaterEqual(ratios[1], ratios[0] + .05)
+
+        for sun_y in (0, .161, .184):
+            transmittance = self.transmittance(sun_y)
+            ratios = []
+            for elevation, azimuth in ((0, 0), (0, math.pi), (math.pi / 2, 0)):
+                tint = self.tint(transmittance, sun_y, .9, elevation, azimuth)
+                graded = self.grade((.25, .40, .65), tint, day_factor=.9, sun_y=sun_y)
+                ratios.append((graded[0] / graded[2]) ** (1 / 2.2))
+            with self.subTest(sun_y=sun_y):
+                self.assertGreater(ratios[0], ratios[1] + .05)
+                self.assertGreater(ratios[0], ratios[2] + .05)
 
     def test_gamut_bound_preserves_in_range_grades_luminance_and_extinction(self):
         # 8 tint corners, neutral/faded/near-zero tints, and 125 input colors.
