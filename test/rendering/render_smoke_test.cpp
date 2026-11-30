@@ -3707,6 +3707,157 @@ FragColor = vec4(shadow, shadow, shadow, 1); })";
         glDeleteProgram(program);
 }
 
+// Returns the text of `name` up to `next` in a production shader, or an empty string.
+std::string ShaderSpan(const std::string& file, const char* name, const char* next) {
+    const std::string source = ReadTextFile(SourceRoot() / "res/shaders" / file);
+    const auto begin = source.find(name);
+    const auto end = begin == std::string::npos ? begin : source.find(next, begin);
+    return end == std::string::npos ? std::string() : source.substr(begin, end - begin);
+}
+
+// Compiles the production sky dome noise (hash, noise, fbm, cloudCoverageAt) and aurora,
+// the two other copies of the cloud field hash, and a probe main() into one program
+// drawn by FullscreenFloatProbe.
+void CompileSkyDomeProbe(const std::string& probeMain, GLuint& program) {
+    const std::array<std::string, 4> spans = {
+        ShaderSpan("enhanced_skybox.frag", "float hash(vec2 p)", "// sample the sky-view LUT"),
+        ShaderSpan("enhanced_skybox.frag", "vec3 renderAurora(", "// Legacy authored gradient"),
+        ShaderSpan("lighting_pass.frag", "float cloud_hash(vec2 p)", "float cloud_noise("),
+        ShaderSpan("foliage.frag", "float fol_cloud_hash(vec2 p)", "float fol_cloud_noise(")};
+    std::string probe = R"(#version 450 core
+out vec4 FragColor;
+const float PI_SKY = 3.14159265359;
+uniform vec2 u_cloudScrollOffset;
+uniform float u_cloudCoverageAmount, u_cloudBiomeVariation;
+uniform float u_auroraStrength, u_stormSkyFloor, u_time;
+uniform vec4 u_probe;
+)";
+    for (const std::string& span : spans) {
+        ASSERT_FALSE(span.empty()) << "a sky probe function moved; update the probe";
+        probe += span;
+    }
+    probe += probeMain;
+    GLuint fragment = glCreateShader(GL_FRAGMENT_SHADER);
+    const char* text = probe.c_str();
+    glShaderSource(fragment, 1, &text, nullptr);
+    glCompileShader(fragment);
+    GLint compiled = GL_FALSE;
+    glGetShaderiv(fragment, GL_COMPILE_STATUS, &compiled);
+    ASSERT_EQ(compiled, GL_TRUE) << GetShaderInfoLog(fragment);
+    const GLuint vertex = CompileShader(SourceRoot() / "res/shaders/ssao.vert", GL_VERTEX_SHADER);
+    program = glCreateProgram();
+    glAttachShader(program, vertex);
+    glAttachShader(program, fragment);
+    glLinkProgram(program);
+    glDeleteShader(vertex);
+    glDeleteShader(fragment);
+    GLint linked = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    ASSERT_EQ(linked, GL_TRUE) << GetProgramInfoLog(program);
+}
+
+// Issue 1536: the dome clouds showed a hard vertical edge on a world axis, and zig-zag
+// steps elsewhere. The cloud field hash was fract(sin(dot(p, k)) * 43758.5), which
+// amplifies the rounding of the lattice corner coordinate: the same corner reached from
+// two neighbouring cells (i + 1 against the next cell's i) could hash differently on a GPU
+// whose compiler rounds those two paths differently. The hash must depend only on the
+// lattice cell: any point inside a cell hashes to the cell corner's value. The sky dome,
+// lighting pass and foliage copies must also agree, so dome clouds stay registered with
+// their ground shadows.
+TEST(RenderSmokeTest, SkyCloudFieldHashDependsOnlyOnTheLatticeCell) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    GLuint program = 0;
+    CompileSkyDomeProbe(R"(
+void main() {
+    float pixel = floor(gl_FragCoord.x);
+    vec2 corner = vec2(pixel * 131.0 + u_probe.x, pixel * -97.0 + u_probe.y);
+    FragColor = vec4(hash(corner), cloud_hash(corner), fol_cloud_hash(corner),
+                     hash(corner + u_probe.zw));
+})",
+                        program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    float largest_copy_difference = 0, largest_in_cell_difference = 0;
+    float lowest = 1, highest = 0;
+    for (const glm::vec2 origin : {glm::vec2(0), glm::vec2(-4000, 2500), glm::vec2(1, -1)}) {
+        // Offsets inside the cell, from one float step above the corner to just below the
+        // next corner.
+        for (const glm::vec2 offset : {glm::vec2(1e-3f, 0),
+                                       glm::vec2(0, 1e-3f),
+                                       glm::vec2(0.37f, 0.61f),
+                                       glm::vec2(0.999f)}) {
+            glUniform4f(
+                glGetUniformLocation(program, "u_probe"), origin.x, origin.y, offset.x, offset.y);
+            for (const glm::vec4& sample : probe.draw()) {
+                largest_copy_difference = std::max({largest_copy_difference,
+                                                    std::abs(sample.r - sample.g),
+                                                    std::abs(sample.r - sample.b)});
+                largest_in_cell_difference =
+                    std::max(largest_in_cell_difference, std::abs(sample.r - sample.a));
+                lowest = std::min(lowest, sample.r);
+                highest = std::max(highest, sample.r);
+            }
+        }
+    }
+    EXPECT_GE(lowest, 0.0f);
+    EXPECT_LT(highest, 1.0f);
+    EXPECT_GT(highest - lowest, 0.5f) << "the hash must still spread lattice corners over [0, 1)";
+    EXPECT_EQ(largest_copy_difference, 0.0f)
+        << "the sky dome, lighting pass and foliage cloud hashes must be identical";
+    EXPECT_EQ(largest_in_cell_difference, 0.0f)
+        << "the cloud hash changes inside a lattice cell, so rounding of a corner coordinate "
+           "changes the cloud field: a vertical seam in the dome clouds";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Issue 1536 at night: the aurora azimuth wraps from +pi to -pi behind the -X axis, and
+// the curtain noise must be continuous across it. Each probe pixel pair looks just
+// either side of the wrap at one elevation.
+TEST(RenderSmokeTest, SkyDomeAuroraIsContinuousAcrossTheAzimuthWrap) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    GLuint program = 0;
+    CompileSkyDomeProbe(R"(
+void main() {
+    int pixel = int(gl_FragCoord.x);
+    float y = 0.30 + 0.04 * float(pixel / 2);
+    float z = (pixel % 2 == 0) ? 2e-4 : -2e-4;
+    vec3 view = normalize(vec3(-sqrt(1.0 - y * y), y, z));
+    FragColor = vec4(renderAurora(view, 0.0), 1.0);
+})",
+                        program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    glUniform1f(glGetUniformLocation(program, "u_auroraStrength"), 1.0f);
+    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 0.2f);
+    glUniform1f(glGetUniformLocation(program, "u_stormSkyFloor"), 0.0f);
+    float largest_step = 0, brightest = 0;
+    for (const float time : {0.0f, 37.0f, 123.0f, 400.0f, 911.0f, 2750.0f}) {
+        glUniform1f(glGetUniformLocation(program, "u_time"), time);
+        const auto samples = probe.draw();
+        for (std::size_t i = 0; i + 1 < samples.size(); i += 2) {
+            brightest = std::max(brightest, samples[i].g);
+            for (int channel = 0; channel < 3; ++channel) {
+                largest_step =
+                    std::max(largest_step, std::abs(samples[i][channel] - samples[i + 1][channel]));
+            }
+        }
+    }
+    EXPECT_GT(brightest, 0.02f) << "the probe must see aurora curtains at the wrap";
+    EXPECT_LT(largest_step, 0.002f)
+        << "the aurora jumps across the azimuth wrap: a vertical seam in the night sky";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
 // A reduced-resolution G-buffer silhouette moves between depth texels across
 // subpixel jitter phases. Check both sides of the unjittered channel and glow.
 void ExpectLightningJitteredSilhouettes(
