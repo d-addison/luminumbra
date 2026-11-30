@@ -2234,11 +2234,34 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertLess(reload.index("m_glass_oit_pass->reload_missing_shaders(glass_ctx, m_root_path);"),
                         reload.index("enumerate_shaders("))
         self.assertIn("glass_ctx.frozen_replay = m_far_world_paired;", reload)
+        # An explicit reload is the only thing that clears the lightning latch, and every
+        # layout-rejected program (deleted, so absent from the roster) lands in the report
+        # and in shader health.
+        self.assertLess(reload.index("m_lighting_pass->reload_rejected_lightning_overlay(glass_ctx);"),
+                        reload.index("enumerate_shaders("))
+        self.assertIn("enumerate_layout_rejections(", reload)
+        self.assertIn("report.add_failure(name, reason);", reload)
+        health = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),
+                               "std::vector<RenderPipeline::ShaderHealthEntry> RenderPipeline::get_shader_health("))
+        self.assertIn("enumerate_layout_rejections(", health)
+        rejections = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),
+                                   "void RenderPipeline::enumerate_layout_rejections("))
+        for accessor in ("lightning_overlay_rejection()", "accum_rejection()", "resolve_rejection()"):
+            self.assertIn(accessor, rejections)
+        strike = compact(block(lighting_src, "void LightingPass::execute_lightning_overlay("))
+        self.assertLess(strike.index("if (!m_lightning_overlay_rejection.empty()) return;"),
+                        strike.index("build_lightning_overlay_shader();"))
+        prewarm = compact(block(lighting_src, "bool LightingPass::prewarm_lightning_overlay("))
+        self.assertIn("if (!m_lightning_overlay_shader && m_lightning_overlay_rejection.empty()) {", prewarm)
+        self.assertIn("m_lightning_overlay_rejection.clear();",
+                      compact(block(lighting_src, "void LightingPass::reset_shader(")))
         native = compact(read(ROOT / "test/rendering/pass_context_test.cpp"))
         for name in ("GlassPrewarmBuildsOnlyShadersAndFirstFrameReusesThemWithIdenticalPixels",
                      "GlassPrewarmKeepsFrozenReplayAndLazyFallbackGates",
                      "LightningPrewarmBuildsOverlayBeforeFirstStrikeAndMatchesLazyPixels",
-                     "LightningPrewarmKeepsFrozenReplayAndLazyFallbackGates"):
+                     "LightningPrewarmKeepsFrozenReplayAndLazyFallbackGates",
+                     "LightningLayoutRejectionIsLatchedUntilExplicitReload",
+                     "ReloadReportAndHealthShowLayoutRejectedShaders"):
             self.assertIn(f"TEST(PassContext, {name})", native)
 
     def test_job_callback_state_outlives_shutdown_on_returns_and_dispatch_exceptions(self):

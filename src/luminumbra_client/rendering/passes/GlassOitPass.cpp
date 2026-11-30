@@ -14,6 +14,14 @@
 
 namespace Luminumbra::Rendering {
 
+namespace {
+// The reason a linked program was rejected, kept after the program itself is deleted.
+std::string LayoutRejectionReason(const Shader& shader, const ExpectedLayout& layout) {
+    const std::string detail = ValidateReflectedLayout(shader.Reflected(), layout).diagnostic;
+    return detail.empty() ? std::string("layout rejected") : "layout rejected: " + detail;
+}
+} // namespace
+
 GlassOitPass::GlassOitPass() = default;
 GlassOitPass::~GlassOitPass() = default;
 
@@ -28,7 +36,11 @@ void GlassOitPass::build_accum_shader(const std::filesystem::path& root_path) {
     ExpectedLayout layout;
     layout.pass_name = "glass_oit";
     layout.samplers = {{"u_opaqueScene", GL_SAMPLER_2D, -1}};
+    m_accum_rejection.clear();
     if (!m_accum_shader->ValidateLayout(layout) && m_accum_shader->IsValid()) {
+        // Keep the reason: the deleted program leaves the roster, and the reload report
+        // and shader health must still show that glass is disabled.
+        m_accum_rejection = LayoutRejectionReason(*m_accum_shader, layout);
         m_accum_shader.reset();
     }
 }
@@ -42,7 +54,9 @@ void GlassOitPass::build_resolve_shader(const std::filesystem::path& root_path) 
     ExpectedLayout layout;
     layout.pass_name = "glass_oit_resolve";
     layout.samplers = {{"u_accum", GL_SAMPLER_2D, -1}, {"u_reveal", GL_SAMPLER_2D, -1}};
+    m_resolve_rejection.clear();
     if (!m_resolve_shader->ValidateLayout(layout) && m_resolve_shader->IsValid()) {
+        m_resolve_rejection = LayoutRejectionReason(*m_resolve_shader, layout);
         m_resolve_shader.reset();
     }
 }
@@ -266,6 +280,8 @@ void GlassOitPass::execute_resolve(const RenderContext& ctx, const GlassOitPassI
 void GlassOitPass::destroy() {
     m_accum_shader.reset();
     m_resolve_shader.reset();
+    m_accum_rejection.clear();
+    m_resolve_rejection.clear();
     m_shaders_built = false;
     destroy_targets();
 }
