@@ -125,6 +125,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/ImpostorBake.h"  //  far-field tree impostor atlas bake (render-only)
 #include "rendering/LightningBolt.h" // Deterministic bolt geometry.
 #include "rendering/LiveStrikeComposer.h"
+#include "rendering/LiveStrikeVisibility.h"
 #include "rendering/PixelIo.h" // Rendering::WritePixelBufferPpm (capture artifact writer)
 #include "rendering/RenderPipeline.h"
 #include "rendering/SceneSurvey.h" // survey: autonomous tour+screenshot of world POIs (render-only)
@@ -6298,26 +6299,32 @@ int main(int argc, char* argv[]) {
                                         wsample, sim_tick));
                             }
                         }
-                        // Consume the simulation StrikeSchedule in live play. A
-                        // scheduled strike renders a real world-space bolt through the
-                        // ACTUAL camera view-proj (unlike the scenario's screen-anchored
-                        // capture aid), pulses by magnitude with distance attenuation,
-                        // and queues the thunder cue (distance + tick) for.
-                        // Same flag as the weather bridge; reads the schedule, writes
-                        // nothing back .
+                        // Consume the simulation StrikeSchedule in live play. Camera
+                        // weather and distance gate bolts, flashes and thunder. Visible
+                        // strikes use the camera view-projection and distance attenuation.
+                        // Same flag as the weather bridge; never writes to the schedule.
                         if (g_systemConfig.enabled(luminumbra::core::SysKey::RenderLiveWeather)) {
                             if (const auto* lweather = gameSession->GetWeatherSystem()) {
                                 g_app.weather.consumedStrikes.AdvanceTo(sim_tick);
+                                const Luminumbra::Vec3 cam_pos(g_camera->Position.x,
+                                                               g_camera->Position.y,
+                                                               g_camera->Position.z);
+                                const auto wsample = lweather->SampleAt(cam_pos);
+                                const Luminumbra::Rendering::LiveStrikeCameraWeather camera_weather{
+                                    .category = wsample.category,
+                                    .precip_intensity = wsample.precip_intensity,
+                                    .storm_intensity = wsample.storm_intensity};
                                 // Strikes consumed on the same frame share one bolt state. Every
-                                // consumed strike flashes and queues thunder; bolt geometry is
-                                // built only for the strongest strikes that can fit the point
-                                // budget.
+                                // visible strike flashes and queues thunder; bolt geometry is
+                                // built only for the strongest strikes that fit the point budget.
                                 struct ConsumedStrike {
                                     const Luminumbra::Systems::StrikeEvent* event;
                                     float ground_y;
                                 };
                                 std::vector<ConsumedStrike> consumed;
                                 std::vector<float> pulses;
+                                // Parallel entries are bounded by LiveStrikeTracker::kCapacity.
+                                std::vector<float> ground_flashes;
                                 auto* lws = gameSession->GetWorldSystem();
                                 for (const auto& strike : lweather->StrikeSchedule()) {
                                     if (!g_app.weather.consumedStrikes.TryConsume(strike)) {
@@ -6328,11 +6335,13 @@ int main(int argc, char* argv[]) {
                                                          : 0.0f;
                                     const glm::vec3 ground(strike.world_x, gy, strike.world_z);
                                     const float dist = glm::length(ground - g_camera->Position);
-                                    // Magnitude-scaled flash, attenuated with distance (a far
-                                    // strike lights the sky, a near one lights the scene).
-                                    pulses.push_back(0.22f *
-                                                     std::clamp(strike.magnitude, 0.2f, 1.0f) /
-                                                     (1.0f + dist / 400.0f));
+                                    const auto view = Luminumbra::Rendering::EvaluateLiveStrike(
+                                        dist, strike.magnitude, camera_weather);
+                                    if (!view.visible) {
+                                        continue;
+                                    }
+                                    pulses.push_back(view.pulse);
+                                    ground_flashes.push_back(view.ground_flash);
                                     consumed.push_back({&strike, gy});
                                     //  hook: queue the physically-delayed thunder cue.
                                     g_app.audio.pendingThunder.push_back({strike.strike_tick,
@@ -6342,6 +6351,8 @@ int main(int argc, char* argv[]) {
                                 }
                                 std::vector<Luminumbra::Rendering::ProjectedLiveStrike>
                                     frame_strikes;
+                                glm::vec2 ground_ndc{0.0f};
+                                float ground_flash = 0.0f;
                                 constexpr float bolt_width = 0.010f;
                                 constexpr float bolt_glow = 0.034f;
                                 glm::vec2 view_margin{0.0f};
@@ -6425,6 +6436,21 @@ int main(int argc, char* argv[]) {
                                                                   flash.world_z));
                                         }
                                     }
+                                    // Only the at most 56 frame candidates can light the ground.
+                                    for (const std::size_t index : frame_indices) {
+                                        if (ground_flashes[index] <= ground_flash) {
+                                            continue;
+                                        }
+                                        const auto& strike = *consumed[index].event;
+                                        const auto ndc = project(glm::vec3(strike.world_x,
+                                                                           consumed[index].ground_y,
+                                                                           strike.world_z));
+                                        if (!Luminumbra::Rendering::IsLiveBoltPenUp(ndc) &&
+                                            std::abs(ndc.x) <= 1.0f && std::abs(ndc.y) <= 1.0f) {
+                                            ground_ndc = ndc;
+                                            ground_flash = ground_flashes[index];
+                                        }
+                                    }
                                 }
                                 if (!frame_strikes.empty()) {
                                     auto composed = Luminumbra::Rendering::ComposeLiveStrikes(
@@ -6438,6 +6464,8 @@ int main(int argc, char* argv[]) {
                                         std::move(composed.points);
                                     g_app.weather.liveBolt.pulse_intensity = composed.pulse;
                                     g_app.weather.liveBolt.flashes = composed.flashes;
+                                    g_app.weather.liveBolt.ground_ndc = ground_ndc;
+                                    g_app.weather.liveBolt.ground_flash = ground_flash;
                                     g_app.weather.liveBolt.bolt_width_ndc = bolt_width;
                                     g_app.weather.liveBolt.bolt_glow_ndc = bolt_glow;
                                     g_app.weather.boltFramesLeft = 3; // a few frames of flash
