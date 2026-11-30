@@ -1,6 +1,7 @@
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
 #include "TerrainCullingTestPeer.h"
+#include "core/JobSystem.h"
 #include "luminumbra_client/app/ClientAppContext.h"
 #include "luminumbra_client/app/RuntimeStateRecorder.h"
 #include "luminumbra_client/core/IsolationConfig.h"
@@ -15,6 +16,7 @@
 #include "luminumbra_client/rendering/FarVolumeGlBackend.h"
 #include "luminumbra_client/rendering/FarVolumeTilePool.h"
 #include "luminumbra_client/rendering/FarWorldDepthBias.h"
+#include "luminumbra_client/rendering/FarWorldHandoffRenderer.h"
 #include "luminumbra_client/rendering/FarWorldRenderer.h"
 #include "luminumbra_client/rendering/Mesh.h"
 #include "luminumbra_client/rendering/PassShaderLayouts.h"
@@ -79,6 +81,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -8009,10 +8012,94 @@ TEST(RenderSmokeTest, FarWorldBoundedOwnershipStoreAndBindingsRestore) {
 }
 
 namespace {
+// Replace only the error reader around one driver call. Scripted errors are
+// consumed before forwarding the result; the real reader is always called.
+class GlErrorReadScope {
+public:
+    explicit GlErrorReadScope(std::uint32_t scripted_errors = 0)
+        : scripted_errors_(scripted_errors) {
+        Active() = this;
+        glGetError = ReadError;
+    }
+    ~GlErrorReadScope() {
+        glGetError = real_reader_;
+        Active() = nullptr;
+    }
+    GlErrorReadScope(const GlErrorReadScope&) = delete;
+    GlErrorReadScope& operator=(const GlErrorReadScope&) = delete;
+    std::uint32_t calls() const {
+        return calls_;
+    }
+
+private:
+    static GlErrorReadScope*& Active() {
+        static thread_local GlErrorReadScope* scope = nullptr;
+        return scope;
+    }
+    static GLenum APIENTRY ReadError() {
+        auto& scope = *Active();
+        ++scope.calls_;
+        const auto error = scope.real_reader_();
+        if (scope.scripted_errors_ != 0) {
+            --scope.scripted_errors_;
+            return GL_INVALID_OPERATION;
+        }
+        return error;
+    }
+    PFNGLGETERRORPROC real_reader_ = glGetError;
+    std::uint32_t calls_ = 0;
+    std::uint32_t scripted_errors_ = 0;
+};
+
 // Production programs + checked uploaded allocations; full float attachments
 // expose depth, view position, motion and the unchanged material path directly.
+class SubmissionFixture final : public FarWorldPristineFixture {
+public:
+    std::uint64_t content_identity() const noexcept override {
+        return 42;
+    }
+    std::uint64_t owned_bytes() const noexcept override {
+        return sizeof(*this);
+    }
+    Luminumbra::World::FarVolumeNumericProfile numeric() const noexcept override {
+        return Luminumbra::World::FarVolumeNumericProfile::RawFloat;
+    }
+    std::optional<float> Height(std::int64_t, std::int64_t) const override {
+        return 0.0f;
+    }
+    std::optional<Luminumbra::World::FarVolumeSample>
+    Sample(const Luminumbra::World::FarVolumePosition& position,
+           float,
+           std::uint32_t,
+           Luminumbra::World::FarCaveMode) const override {
+        return Luminumbra::World::FarVolumeSample{static_cast<float>(position.y) + .25f, 7};
+    }
+    FarWorldWaterCapability WaterCapability() const noexcept override {
+        return FarWorldWaterCapability::Wet;
+    }
+    std::optional<FarWorldWaterBound>
+    WaterBound(const Luminumbra::World::FarTileKey&) const override {
+        return FarWorldWaterBound{false, 16, 16};
+    }
+    std::optional<FarWorldWaterSample> WaterSample(std::int64_t, std::int64_t) const override {
+        return FarWorldWaterSample{true, 16};
+    }
+};
+
 class FarWorldDepthProbe {
 public:
+    enum class SubmissionFault {
+        None,
+        RefuseLast,
+        ThrowLast,
+        RefuseAllWithError,
+        ThrowLastWithError,
+        // The first draw fails and the next tile is clean, so the next tile's pre-draw
+        // error read consumes the first draw's flag before the pass drain.
+        FailFirstDraw
+    };
+    explicit FarWorldDepthProbe(const FarVolumeGlPoolConfig& config = {})
+        : driver_(config) {}
     struct Pixel {
         glm::vec3 position{};
         glm::vec2 motion{};
@@ -8267,26 +8354,90 @@ public:
         glGetUniformfv(programs_[0], Location(0, "u_farFinerOuterRadius"), &radius);
         EXPECT_EQ(radius, 0);
     }
-    bool FailSamplerSubmission(const Camera& camera) {
+    struct DrawErrorSubmission {
+        bool submitted = false;
+        std::uint32_t error_reads = 0;
+        std::uint32_t drained_errors = 0;
+        std::uint32_t repeated_count = 0;
+    };
+    DrawErrorSubmission FailSamplerSubmission(const Camera& camera) {
         // Different active sampler types sharing a unit make the GL draw fail.
         // Some drivers accept a mapped index buffer, so use a validation error
         // independent of buffer mapping implementation details.
         // The production adapter must still restore VAO, and the owner scope
         // must restore ownership/depth/raster state and reset ladder uniforms.
+        DrawErrorSubmission result;
         FarWorldPassUniformScope reset(uniforms_[0]);
-        if (!driver_.BindLiveOwnership({}) || !uniforms_[0].Prepare(Command(camera, 2, 1040)))
-            return false;
+        if (!driver_.BindLiveOwnership({}))
+            return result;
+        if (!uniforms_[0].Prepare(Command(camera, 2, 1040))) {
+            driver_.UnbindLiveOwnership();
+            return result;
+        }
         const GLint sampler = Location(0, "u_materialLUT");
         EXPECT_GE(sampler, 0);
         EXPECT_GE(Location(0, "u_terrainTextures"), 0);
         glProgramUniform1i(programs_[0], sampler, 1);
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
         glDisable(GL_DEBUG_OUTPUT); // this one driver error is deliberate
-        const bool submitted = DrawFarVolumeGpu(*allocation_, driver_);
+        {
+            GlErrorReadScope reads;
+            result.submitted = DrawFarVolumeGpu(*allocation_, driver_);
+            result.error_reads = reads.calls();
+        }
         glEnable(GL_DEBUG_OUTPUT);
         glProgramUniform1i(programs_[0], sampler, 0);
         driver_.UnbindLiveOwnership();
-        return submitted;
+        result.drained_errors = driver_.TakeDrainedErrorCount();
+        result.repeated_count = driver_.TakeDrainedErrorCount();
+        return result;
+    }
+    template<class Renderer>
+    FarWorldSubmitStats SubmitRendererPass(Renderer& renderer,
+                                           bool conflict,
+                                           SubmissionFault fault = SubmissionFault::None) {
+        FarWorldPassUniformScope reset(uniforms_[0]);
+        const GLint sampler = Location(0, "u_materialLUT");
+        const bool debug_enabled = glIsEnabled(GL_DEBUG_OUTPUT) == GL_TRUE;
+        struct RestoreSampler {
+            GLuint program;
+            GLint sampler;
+            bool debug_enabled;
+            ~RestoreSampler() {
+                glProgramUniform1i(program, sampler, 0);
+                if (debug_enabled)
+                    glEnable(GL_DEBUG_OUTPUT);
+            }
+        } const restore{programs_[0], sampler, debug_enabled};
+        if (conflict || fault == SubmissionFault::RefuseAllWithError ||
+            fault == SubmissionFault::ThrowLastWithError || fault == SubmissionFault::FailFirstDraw)
+            glDisable(GL_DEBUG_OUTPUT);
+        std::size_t prepared = 0;
+        return renderer.Submit({0, 0, 0}, [&](const FarWorldDrawCommand& command) {
+            ++prepared;
+            if (fault == SubmissionFault::RefuseAllWithError) {
+                if (prepared == 2)
+                    glEnable(GL_INVALID_ENUM);
+                return false;
+            }
+            if (prepared == 2) {
+                if (fault == SubmissionFault::RefuseLast)
+                    return false;
+                if (fault == SubmissionFault::ThrowLastWithError)
+                    glEnable(GL_INVALID_ENUM);
+                if (fault == SubmissionFault::ThrowLast ||
+                    fault == SubmissionFault::ThrowLastWithError)
+                    throw std::runtime_error("prepare refused");
+            }
+            if (!uniforms_[0].Prepare(command))
+                return false;
+            // With conflict only the final draw fails, leaving its flag for the pass drain.
+            // FailFirstDraw fails the first draw and leaves the second tile clean.
+            const bool fail_this_draw = (conflict && prepared == 2) ||
+                                        (fault == SubmissionFault::FailFirstDraw && prepared == 1);
+            glProgramUniform1i(programs_[0], sampler, fail_this_draw ? 1 : 0);
+            return true;
+        });
     }
     bool SubmitExisting(const Camera& camera) {
         FarWorldPassUniformScope reset(uniforms_[0]);
@@ -8297,11 +8448,56 @@ public:
         driver_.UnbindLiveOwnership();
         return submitted;
     }
+    struct CountedSubmissions {
+        bool bound = false;
+        bool prepared = true;
+        bool pooled = false;
+        // Three tiles exercise repeated submissions in one ownership scope.
+        std::array<bool, 3> submitted{};
+        std::array<std::uint32_t, 3> error_reads{};
+        std::array<GLuint, 3> primitives{};
+        std::uint32_t drained_errors = 0;
+        std::uint32_t repeated_count = 0;
+        GLenum leftover_error = GL_NO_ERROR;
+    };
+    CountedSubmissions SubmitCountedTiles(const Camera& camera, bool refuse_first) {
+        CountedSubmissions result;
+        FarWorldPassUniformScope reset(uniforms_[0]);
+        result.bound = driver_.BindLiveOwnership({});
+        if (!result.bound)
+            return result;
+        const auto& allocation = static_cast<const FarVolumeGlAllocation&>(*allocation_);
+        result.pooled = allocation.pooled();
+        std::array<GLuint, 3> queries{};
+        glGenQueries(static_cast<GLsizei>(queries.size()), queries.data());
+        for (std::size_t i = 0; i < queries.size(); ++i) {
+            const bool prepared = uniforms_[0].Prepare(Command(camera, 2, 1040));
+            result.prepared = result.prepared && prepared;
+            glBeginQuery(GL_PRIMITIVES_GENERATED, queries[i]);
+            if (prepared) {
+                GlErrorReadScope reads(refuse_first && i == 0 ? 1u : 0u);
+                result.submitted[i] = allocation.pooled()
+                                          ? driver_.DrawOwnedPooledTile(allocation.pool_slot(),
+                                                                        allocation.index_count())
+                                          : DrawFarVolumeGpu(allocation, driver_);
+                result.error_reads[i] = reads.calls();
+            }
+            glEndQuery(GL_PRIMITIVES_GENERATED);
+            glGetQueryObjectuiv(queries[i], GL_QUERY_RESULT, &result.primitives[i]);
+        }
+        glDeleteQueries(static_cast<GLsizei>(queries.size()), queries.data());
+        driver_.UnbindLiveOwnership();
+        result.drained_errors = driver_.TakeDrainedErrorCount();
+        result.repeated_count = driver_.TakeDrainedErrorCount();
+        result.leftover_error = glGetError();
+        return result;
+    }
     struct PreparedErrorSubmission {
         bool prepared = false;
         bool submitted = true;
         GLuint primitives = 0;
         GLenum leftover_error = GL_NO_ERROR;
+        std::uint32_t drained_errors = 0;
     };
     PreparedErrorSubmission SubmitAfterPrepareError(const Camera& camera) {
         // The uniform prepare succeeds, then a GL error is left pending before
@@ -8328,6 +8524,7 @@ public:
             glEnable(GL_DEBUG_OUTPUT);
         }
         driver_.UnbindLiveOwnership();
+        result.drained_errors = driver_.TakeDrainedErrorCount();
         result.leftover_error = glGetError();
         return result;
     }
@@ -8610,7 +8807,12 @@ TEST(RenderSmokeTest, FarWorldFailedSubmissionRestoresBindingsClipDepthRasterAnd
         EXPECT_TRUE(probe.SubmitExisting(camera));
         EXPECT_EQ(FarWorldGlSnapshot(), before);
         ExpectFarWorldUniformsReset(probe.program());
-        EXPECT_FALSE(probe.FailSamplerSubmission(camera));
+        const auto draw_error = probe.FailSamplerSubmission(camera);
+        EXPECT_TRUE(draw_error.submitted);
+        EXPECT_EQ(draw_error.error_reads, 1u);
+        EXPECT_GE(draw_error.drained_errors, 1u);
+        EXPECT_EQ(draw_error.repeated_count, 0u);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
         EXPECT_EQ(FarWorldGlSnapshot(), before);
         GLint polygon_modes[2]{};
         glGetIntegerv(GL_POLYGON_MODE, polygon_modes);
@@ -8628,6 +8830,309 @@ TEST(RenderSmokeTest, FarWorldFailedSubmissionRestoresBindingsClipDepthRasterAnd
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     glDeleteBuffers(3, sentinels.data());
     glDeleteVertexArrays(1, &vao);
+}
+
+TEST(RenderSmokeTest, OwnedTileDrawsReadOneErrorEachAndRefusePrepareErrors) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    for (const bool pooled : {false, true}) {
+        SCOPED_TRACE(pooled);
+        FarWorldDepthProbe probe(pooled ? FarVolumeGlPoolConfig{65536, 32768, 4}
+                                        : FarVolumeGlPoolConfig{0, 0, 0});
+        ASSERT_TRUE(probe.Init());
+        Camera camera;
+        camera.SelectFarWorldPlane(FarWorldMode::Ladder);
+        probe.Configure(camera, {0, 0, -200});
+        for (const bool refuse_first : {false, true}) {
+            SCOPED_TRACE(refuse_first);
+            const auto result = probe.SubmitCountedTiles(camera, refuse_first);
+            ASSERT_TRUE(result.bound);
+            ASSERT_TRUE(result.prepared);
+            EXPECT_EQ(result.pooled, pooled);
+            std::uint32_t total_reads = 0;
+            for (std::size_t i = 0; i < result.submitted.size(); ++i) {
+                SCOPED_TRACE(i);
+                const bool expected = !refuse_first || i != 0;
+                EXPECT_EQ(result.submitted[i], expected);
+                EXPECT_EQ(result.error_reads[i], 1u);
+                EXPECT_EQ(result.primitives[i], expected ? 1u : 0u);
+                total_reads += result.error_reads[i];
+            }
+            EXPECT_EQ(total_reads, result.submitted.size());
+            EXPECT_EQ(result.drained_errors, 0u);
+            EXPECT_EQ(result.repeated_count, 0u);
+            EXPECT_EQ(result.leftover_error, static_cast<GLenum>(GL_NO_ERROR));
+        }
+    }
+}
+
+namespace {
+void ExpectSubmissionDiagnostic(FarWorldRenderer& renderer, const FarWorldSubmitStats& stats) {
+    renderer.CaptureDiagnostic(renderer.Selection(FarWorldPurpose::World),
+                               1,
+                               {0, 0, 0},
+                               17408,
+                               true,
+                               stats.draws,
+                               stats.indices);
+    const auto& diagnostic = renderer.Diagnostic();
+    EXPECT_EQ(diagnostic.draws, stats.draws);
+    EXPECT_EQ(diagnostic.indices, stats.indices);
+    EXPECT_EQ(diagnostic.tiers[4].draws, stats.draws);
+    EXPECT_EQ(diagnostic.tiers[4].indices, stats.indices);
+    EXPECT_EQ(diagnostic.tiers[4].resident.submitted_water_indices, stats.water_indices);
+    if (stats.refused != 0) {
+        EXPECT_EQ(diagnostic.submission_refusal, FarWorldSubmissionRefusal::DrawRejected);
+        EXPECT_EQ(diagnostic.tiers[4].draw_refusals, std::min(stats.refused, std::size_t{2}));
+    } else if (stats.draws != 0) {
+        EXPECT_EQ(diagnostic.submission_refusal, FarWorldSubmissionRefusal::None);
+    }
+}
+
+void ExpectSubmissionDiagnostic(FarWorldHandoffRenderer& renderer,
+                                const FarWorldSubmitStats& stats) {
+    const auto& diagnostic = renderer.Diagnostic();
+    EXPECT_EQ(diagnostic.submission.draws, stats.draws);
+    EXPECT_EQ(diagnostic.submission.indices, stats.indices);
+    EXPECT_EQ(diagnostic.submission.water_indices, stats.water_indices);
+    EXPECT_EQ(diagnostic.submission.refused, stats.refused);
+    ASSERT_EQ(diagnostic.draw_count, 2u);
+    std::size_t submitted = 0;
+    for (std::size_t i = 0; i < diagnostic.draw_count; ++i)
+        submitted += diagnostic.draws[i].submitted ? 1u : 0u;
+    EXPECT_EQ(submitted, stats.draws);
+}
+
+template<class Renderer>
+void ExpectRendererPassPublication(Renderer& renderer, FarWorldDepthProbe& probe) {
+    using Fault = FarWorldDepthProbe::SubmissionFault;
+    const auto clean = probe.SubmitRendererPass(renderer, false);
+    ASSERT_EQ(clean.draws, 2u);
+    EXPECT_GT(clean.indices, 0u);
+    EXPECT_GT(clean.water_indices, 0u);
+    EXPECT_EQ(clean.refused, 0u);
+    EXPECT_TRUE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, clean);
+
+    const auto failed = probe.SubmitRendererPass(renderer, true);
+    EXPECT_EQ(failed.draws, 0u);
+    EXPECT_EQ(failed.indices, 0u);
+    EXPECT_EQ(failed.water_indices, 0u);
+    EXPECT_EQ(failed.refused, 2u);
+    EXPECT_FALSE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, failed);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+
+    // A failed first draw must not survive because the next tile's pre-draw read
+    // consumed its error flag: the whole pass is still invalidated.
+    const auto failed_first = probe.SubmitRendererPass(renderer, false, Fault::FailFirstDraw);
+    EXPECT_EQ(failed_first.draws, 0u);
+    EXPECT_EQ(failed_first.indices, 0u);
+    EXPECT_EQ(failed_first.water_indices, 0u);
+    EXPECT_EQ(failed_first.refused, 2u);
+    EXPECT_FALSE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, failed_first);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+
+    const auto recovered = probe.SubmitRendererPass(renderer, false);
+    EXPECT_EQ(recovered.draws, clean.draws);
+    EXPECT_EQ(recovered.indices, clean.indices);
+    EXPECT_EQ(recovered.water_indices, clean.water_indices);
+    EXPECT_EQ(recovered.refused, 0u);
+    EXPECT_TRUE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, recovered);
+
+    const auto refused = probe.SubmitRendererPass(renderer, false, Fault::RefuseLast);
+    EXPECT_EQ(refused.draws, 1u);
+    EXPECT_EQ(refused.refused, 1u);
+    ExpectSubmissionDiagnostic(renderer, refused);
+
+    for (const auto fault : {Fault::ThrowLast, Fault::ThrowLastWithError}) {
+        EXPECT_THROW(probe.SubmitRendererPass(renderer, false, fault), std::runtime_error);
+        EXPECT_FALSE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+        ExpectSubmissionDiagnostic(renderer, FarWorldSubmitStats{.refused = 1});
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+    const auto undrawn = probe.SubmitRendererPass(renderer, false, Fault::RefuseAllWithError);
+    EXPECT_EQ(undrawn.draws, 0u);
+    EXPECT_EQ(undrawn.indices, 0u);
+    EXPECT_EQ(undrawn.water_indices, 0u);
+    EXPECT_EQ(undrawn.refused, 3u); // Two prepare refusals and one pass error.
+    EXPECT_FALSE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, undrawn);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    const auto empty = renderer.Submit({0, 0, 0}, {});
+    EXPECT_EQ(empty.draws, 0u);
+    EXPECT_EQ(empty.indices, 0u);
+    EXPECT_EQ(empty.water_indices, 0u);
+    EXPECT_EQ(empty.refused, 0u);
+    EXPECT_FALSE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, empty);
+    const auto final_clean = probe.SubmitRendererPass(renderer, false);
+    EXPECT_EQ(final_clean.draws, clean.draws);
+    EXPECT_EQ(final_clean.indices, clean.indices);
+    EXPECT_EQ(final_clean.water_indices, clean.water_indices);
+    EXPECT_EQ(final_clean.refused, 0u);
+    EXPECT_TRUE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, final_clean);
+}
+} // namespace
+
+TEST(RenderSmokeTest, OwnedTileDrawErrorsAreSubmittedAndCountedByPassDrain) {
+    using namespace Luminumbra::World;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    for (const bool pooled : {false, true}) {
+        SCOPED_TRACE(pooled);
+        FarWorldDepthProbe probe(pooled ? FarVolumeGlPoolConfig{65536, 32768, 4}
+                                        : FarVolumeGlPoolConfig{0, 0, 0});
+        ASSERT_TRUE(probe.Init());
+        Camera camera;
+        camera.SelectFarWorldPlane(FarWorldMode::Ladder);
+        probe.Configure(camera, {0, 0, -200});
+        const auto result = probe.FailSamplerSubmission(camera);
+        EXPECT_TRUE(result.submitted);
+        EXPECT_EQ(result.error_reads, 1u);
+        // This conflict must raise a draw-time error on the GL implementation.
+        EXPECT_GE(result.drained_errors, 1u);
+        EXPECT_EQ(result.repeated_count, 0u);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        const auto clean = probe.SubmitCountedTiles(camera, false);
+        EXPECT_TRUE(clean.bound);
+        EXPECT_TRUE(clean.prepared);
+        EXPECT_EQ(clean.drained_errors, 0u);
+        EXPECT_EQ(clean.repeated_count, 0u);
+        EXPECT_EQ(clean.leftover_error, static_cast<GLenum>(GL_NO_ERROR));
+
+        // Exercise publication through both production owners, with enough
+        // pool storage for the two terrain/water pairs when pooling is enabled.
+        const auto config = pooled ? FarVolumeGlPoolConfig{32 * 1024 * 1024, 8 * 1024 * 1024, 4}
+                                   : FarVolumeGlPoolConfig{0, 0, 0};
+        Luminumbra::JobSystem jobs;
+        jobs.startup(1);
+        const auto limits = FarWorldDevelopmentLimits();
+        std::array<FarVolumeWantedRequest, 2> requests{};
+        for (std::size_t i = 0; i < requests.size(); ++i) {
+            auto& request = requests[i];
+            const FarTileKey key{5, 0, static_cast<std::int64_t>(i)};
+            request.identity = {
+                1, 42, static_cast<std::uint8_t>(FarCaveMode::BandLimited), key, 1, 1};
+            ASSERT_TRUE(ToFarVolumeTileKey(key, request.intent.key));
+            request.intent.extra_span = FarVolumeCoverageSpan{16, 16};
+        }
+        {
+            auto renderer = std::make_unique<FarWorldRenderer>(FarWorldMode::Ladder);
+            renderer->InstallBackend(std::make_unique<FarVolumeGlDriver>(config));
+            ASSERT_EQ(renderer->BindFixture(
+                          jobs, std::make_shared<const SubmissionFixture>(), 1, 1, limits),
+                      FarWorldRefusal::None);
+            std::uint64_t frame = 0;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            bool settled = false;
+            do {
+                ASSERT_TRUE(renderer->AdvanceFrame(++frame, {0, 0, 0}, requests));
+                settled = true;
+                for (const auto& request : requests) {
+                    const auto observation = renderer->Residency()->Observe(request.identity.key);
+                    settled = settled && observation.has_value() &&
+                              observation->eligibility == FarVolumeEligibility::Settled;
+                }
+                std::this_thread::yield();
+            } while (!settled && std::chrono::steady_clock::now() < deadline);
+            ASSERT_TRUE(settled);
+            renderer->BeginLiveOwnership(frame);
+            ASSERT_TRUE(renderer->FinishLiveOwnership());
+            ExpectRendererPassPublication(*renderer, probe);
+        }
+        {
+            auto renderer = std::make_unique<FarWorldHandoffRenderer>();
+            renderer->InstallBackend(std::make_unique<FarVolumeGlDriver>(config));
+            ASSERT_TRUE(renderer->Bind(jobs,
+                                       1,
+                                       FarCaveMode::BandLimited,
+                                       FarVolumeNumericProfile::RawFloat,
+                                       limits.budgets,
+                                       limits.residency));
+            FarFrozenCaptureSource source;
+            source.pristine.caves = FarCaveMode::BandLimited;
+            source.pristine.numeric = FarVolumeNumericProfile::RawFloat;
+            source.content_identity = source.pristine.field_identity = 42;
+            source.durable = {1, FarEditedImageState::Committed};
+            source.use = FarFrozenUse::Committed;
+            source.committed = [](std::uint8_t, const FarVolumePosition&) {
+                return FarFrozenOverride<FarVolumeSample>{FarFrozenPresence::Absent, {}};
+            };
+            source.pristine.height = [](std::int64_t, std::int64_t) {
+                return 0.0f;
+            };
+            source.pristine.density =
+                [](const FarVolumePosition& position, float, std::uint32_t, FarCaveMode) {
+                    return FarVolumeSample{static_cast<float>(position.y) + .25f, 7};
+                };
+            source.water = [](std::int64_t, std::int64_t) {
+                return FarFrozenWaterSample{true, 16};
+            };
+            std::array<FarHandoffTileInput, 2> inputs{};
+            for (std::size_t i = 0; i < requests.size(); ++i) {
+                FarVolumeRequest capture;
+                ASSERT_TRUE(
+                    ResolveFarVolumeCoverage(requests[i].intent,
+                                             source.pristine,
+                                             limits.residency.queues[4].compilation.authority,
+                                             capture));
+                std::shared_ptr<const FarFrozenObservation> image;
+                ASSERT_EQ(CaptureFarVolumeObservation(
+                              capture,
+                              source,
+                              {1, 100'000, 20'000'000, 100'000, 32ULL * 1024 * 1024},
+                              renderer->MemoryPool(5),
+                              image),
+                          FarFrozenCaptureError::None);
+                ASSERT_TRUE(image);
+                auto wanted = requests[i];
+                wanted.identity.content_hash = image->content_identity();
+                const auto input = MakeFarHandoffTileInput(wanted, image);
+                ASSERT_TRUE(input.has_value());
+                if (input.has_value())
+                    inputs[i] = *input;
+            }
+            ASSERT_TRUE(renderer->StageTarget(
+                {1, 1, 1, FarCaveMode::BandLimited, FarVolumeNumericProfile::RawFloat, inputs}));
+            std::uint64_t frame = 0;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            do {
+                ASSERT_TRUE(renderer->AdvanceFrame(++frame, {0, 0, 0}, limits.frame));
+                std::this_thread::yield();
+            } while (renderer->Handoff()->State().serving_serial != 1 &&
+                     std::chrono::steady_clock::now() < deadline);
+            ASSERT_EQ(renderer->Handoff()->State().serving_serial, 1u);
+            renderer->BeginLiveOwnership(frame);
+            ASSERT_TRUE(renderer->FinishLiveOwnership());
+            ExpectRendererPassPublication(*renderer, probe);
+        }
+    }
+}
+
+TEST(RenderSmokeTest, OwnedPassDrainAccumulatesBoundedErrorCountsAndResets) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    FarVolumeGlDriver driver({0, 0, 0});
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    for (const auto pending : {0u, 2u, 12u}) {
+        ASSERT_TRUE(driver.BindLiveOwnership({}));
+        GlErrorReadScope reads(pending);
+        driver.UnbindLiveOwnership();
+        // The production drain is bounded to eight positive reads per pass.
+        EXPECT_EQ(reads.calls(), pending < 8u ? pending + 1u : 8u);
+    }
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 10u);
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    driver.UnbindLiveOwnership();
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    ASSERT_TRUE(driver.BindLiveOwnership({}));
+    driver.UnbindLiveOwnership();
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 TEST(RenderSmokeTest, FarWorldPrepareErrorRefusesTileBeforeDrawAndRestoresState) {
@@ -8677,6 +9182,7 @@ TEST(RenderSmokeTest, FarWorldPrepareErrorRefusesTileBeforeDrawAndRestoresState)
     const auto refused = probe.SubmitAfterPrepareError(camera);
     EXPECT_TRUE(refused.prepared);
     EXPECT_FALSE(refused.submitted);
+    EXPECT_EQ(refused.drained_errors, 0u);
     EXPECT_EQ(refused.primitives, 0u); // glDrawElements was never issued
     EXPECT_EQ(refused.leftover_error, static_cast<GLenum>(GL_NO_ERROR));
     EXPECT_EQ(FarWorldGlSnapshot(), before);
@@ -10309,6 +10815,288 @@ TEST(RenderSmokeTest, GlassLayoutsRequireBothProgramsBeforeAccumulationAndResolv
                 }
                 EXPECT_EQ(glGetError(), GL_NO_ERROR);
             });
+    }
+}
+
+namespace {
+// Observe the framebuffer at a real pane draw; every draw still reaches the driver.
+class GlassFramebufferObservation {
+public:
+    GlassFramebufferObservation() {
+        Active() = this;
+        glad_glDrawArrays = Draw;
+    }
+    ~GlassFramebufferObservation() {
+        glad_glDrawArrays = m_draw;
+        Active() = nullptr;
+    }
+    GlassFramebufferObservation(const GlassFramebufferObservation&) = delete;
+    GlassFramebufferObservation& operator=(const GlassFramebufferObservation&) = delete;
+    GLint framebuffer = 0;
+    unsigned draws = 0;
+
+private:
+    static GlassFramebufferObservation*& Active() {
+        static GlassFramebufferObservation* active = nullptr;
+        return active;
+    }
+    static void GLAPIENTRY Draw(GLenum mode, GLint first, GLsizei count) {
+        auto& observation = *Active();
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &observation.framebuffer);
+        ++observation.draws;
+        observation.m_draw(mode, first, count);
+    }
+    PFNGLDRAWARRAYSPROC m_draw = glad_glDrawArrays;
+};
+
+struct BorrowedGlassScene {
+    // Two fixed extents, at most two panes and two donors; readbacks hold at most 32 * 24 pixels.
+    static constexpr std::size_t max_pixels = 32u * 24u;
+    using RevealPixels = std::array<float, max_pixels>;
+    using ColorPixels = std::array<float, max_pixels * 4u>;
+    RenderResourceRegistry registry;
+    LightingPass lighting;
+    Camera camera{glm::vec3(0, 0, 2)};
+    GlassOitPass glass;
+    std::vector<GlassPaneItem> panes{2};
+    std::array<GLuint, 2> vaos{};
+    std::array<GLuint, 2> buffers{};
+    std::array<GLuint, 2> donors{};
+    RenderContext ctx;
+    GlassOitPassInput input;
+    GLsizei width = 16;
+    GLsizei height = 12;
+
+    BorrowedGlassScene() {
+        glGenVertexArrays(2, vaos.data());
+        glGenBuffers(2, buffers.data());
+        glBindVertexArray(vaos[0]);
+        constexpr std::array<float, 18> pane_vertices{
+            -1, -1, 0, 1, -1, 0, 1, 1, 0, -1, -1, 0, 1, 1, 0, -1, 1, 0};
+        glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(pane_vertices), pane_vertices.data(), GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+        glBindVertexArray(vaos[1]);
+        constexpr std::array<float, 20> quad{-1, -1, 0, 0, 0, 1, -1, 0, 1, 0,
+                                             -1, 1,  0, 0, 1, 1, 1,  0, 1, 1};
+        glBindBuffer(GL_ARRAY_BUFFER, buffers[1]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad.data(), GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), nullptr);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1,
+                              2,
+                              GL_FLOAT,
+                              GL_FALSE,
+                              5 * sizeof(float),
+                              reinterpret_cast<void*>(3 * sizeof(float)));
+        glBindVertexArray(0);
+        panes[0].model = glm::scale(glm::translate(glm::mat4(1), glm::vec3(-0.2f, 0, -0.1f)),
+                                    glm::vec3(0.65f, 0.7f, 1));
+        panes[0].tint = glm::vec3(0.2f, 0.8f, 0.3f);
+        panes[0].thickness = 1;
+        panes[1].model = glm::scale(glm::translate(glm::mat4(1), glm::vec3(0.2f, 0, -0.3f)),
+                                    glm::vec3(0.65f, 0.7f, 1));
+        panes[1].tint = glm::vec3(0.7f, 0.2f, 0.5f);
+        panes[1].thickness = 0.7f;
+        input = {.glass_items = &panes, .glass_vao = vaos[0], .root_path = SourceRoot()};
+        ctx.camera = &camera;
+        ctx.screen_width = 64;
+        ctx.screen_height = 64;
+        ctx.screen_quad_vao = vaos[1];
+        ctx.projection[2][2] = -0.5f;
+        ctx.projection[3][2] = 0.5f;
+        resize(false);
+    }
+    ~BorrowedGlassScene() {
+        glass.destroy();
+        lighting.destroy_lighting_fbo(registry);
+        glDeleteTextures(2, donors.data());
+        glDeleteBuffers(2, buffers.data());
+        glDeleteVertexArrays(2, vaos.data());
+    }
+    void resize(bool enlarged) {
+        lighting.destroy_lighting_fbo(registry);
+        width = enlarged ? 32 : 16;
+        height = enlarged ? 24 : 12;
+        ctx.internal_width = static_cast<unsigned>(width);
+        ctx.internal_height = static_cast<unsigned>(height);
+        lighting.init_lighting_fbo(registry, ctx.internal_width, ctx.internal_height);
+        const auto& target = lighting.lighting_fbo();
+        ctx.lit_scene = FboHandle{target.fbo_id};
+        ctx.lit_scene_depth = RenderbufferHandle{target.depth_texture};
+        ctx.opaque_scene = TextureHandle{target.opaque_color_texture};
+        constexpr std::array<float, 4> background{0.8f, 0.7f, 0.6f, 1};
+        glClearTexImage(ctx.opaque_scene.id, 0, GL_RGBA, GL_FLOAT, background.data());
+    }
+    GLuint make_donor(bool enlarged) {
+        GLuint& texture = donors[enlarged ? 1u : 0u];
+        glCreateTextures(GL_TEXTURE_2D, 1, &texture);
+        glTextureStorage2D(texture, 1, GL_R16F, width, height);
+        glTextureParameteri(texture, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTextureParameteri(texture, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        return texture;
+    }
+    void poison(GLuint texture) const {
+        RevealPixels garbage{};
+        for (std::size_t i = 0; i < garbage.size(); ++i) {
+            garbage[i] = 0.125f + 0.25f * static_cast<float>(i % 4u);
+        }
+        glTextureSubImage2D(texture, 0, 0, 0, width, height, GL_RED, GL_FLOAT, garbage.data());
+    }
+    static RevealPixels reveal_pixels(GLuint texture) {
+        RevealPixels pixels{};
+        glGetTextureImage(texture, 0, GL_RED, GL_FLOAT, sizeof(pixels), pixels.data());
+        return pixels;
+    }
+    GLuint accumulate() {
+        glBindFramebuffer(GL_FRAMEBUFFER, ctx.lit_scene.id);
+        glDisable(GL_SCISSOR_TEST);
+        glDepthMask(GL_TRUE);
+        glClearDepth(0);
+        glClearColor(0.8f, 0.7f, 0.6f, 1);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        GlassFramebufferObservation observation;
+        glass.execute_accum(ctx, input);
+        EXPECT_EQ(observation.draws, panes.size());
+        EXPECT_NE(observation.framebuffer, 0);
+        if (observation.framebuffer == 0) {
+            return 0;
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(observation.framebuffer));
+        EXPECT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+        GLint type = 0;
+        GLint texture = 0;
+        glGetFramebufferAttachmentParameteriv(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+        EXPECT_EQ(type, GL_TEXTURE);
+        glGetFramebufferAttachmentParameteriv(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &texture);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (texture != 0) {
+            GLint texture_width = 0;
+            GLint texture_height = 0;
+            GLint format = 0;
+            glGetTextureLevelParameteriv(
+                static_cast<GLuint>(texture), 0, GL_TEXTURE_WIDTH, &texture_width);
+            glGetTextureLevelParameteriv(
+                static_cast<GLuint>(texture), 0, GL_TEXTURE_HEIGHT, &texture_height);
+            glGetTextureLevelParameteriv(
+                static_cast<GLuint>(texture), 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+            EXPECT_EQ(texture_width, width);
+            EXPECT_EQ(texture_height, height);
+            EXPECT_EQ(format, GL_R16F);
+        }
+        return static_cast<GLuint>(texture);
+    }
+    ColorPixels composite() {
+        glass.execute_resolve(ctx, input);
+        ColorPixels pixels{};
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, ctx.lit_scene.id);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glReadPixels(0, 0, width, height, GL_RGBA, GL_FLOAT, pixels.data());
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        return pixels;
+    }
+};
+} // namespace
+
+TEST(RenderSmokeTest, GlassBorrowedRevealAttachmentOwnershipAndResize) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    BorrowedGlassScene scene;
+    const GLuint borrowed = scene.make_donor(false);
+    scene.poison(borrowed);
+    scene.glass.set_borrowed_reveal_target(borrowed);
+    ASSERT_EQ(scene.accumulate(), borrowed);
+    ASSERT_TRUE(scene.glass.has_targets());
+    const auto original_contents = BorrowedGlassScene::reveal_pixels(borrowed);
+    ASSERT_EQ(scene.accumulate(), borrowed); // Reuse the existing targets.
+    scene.glass.destroy_targets();
+    EXPECT_FALSE(scene.glass.has_targets());
+    ASSERT_EQ(glIsTexture(borrowed), GL_TRUE);
+    EXPECT_EQ(BorrowedGlassScene::reveal_pixels(borrowed), original_contents);
+
+    const GLuint private_reveal = scene.accumulate(); // No new offer.
+    ASSERT_NE(private_reveal, 0u);
+    ASSERT_NE(private_reveal, borrowed);
+    ASSERT_EQ(glIsTexture(private_reveal), GL_TRUE);
+    scene.glass.destroy_targets();
+    EXPECT_EQ(glIsTexture(private_reveal), GL_FALSE);
+    const GLuint next_private = scene.accumulate();
+    ASSERT_NE(next_private, 0u);
+    ASSERT_NE(next_private, borrowed);
+    scene.glass.destroy();
+    EXPECT_EQ(glIsTexture(next_private), GL_FALSE);
+    ASSERT_EQ(glIsTexture(borrowed), GL_TRUE);
+    EXPECT_EQ(BorrowedGlassScene::reveal_pixels(borrowed), original_contents);
+
+    scene.resize(true); // Replace lighting depth only after the glass FBO is released.
+    const GLuint resized_borrowed = scene.make_donor(true);
+    ASSERT_NE(resized_borrowed, borrowed);
+    scene.poison(resized_borrowed);
+    scene.glass.set_borrowed_reveal_target(resized_borrowed);
+    ASSERT_EQ(scene.accumulate(), resized_borrowed);
+    ASSERT_TRUE(scene.glass.has_targets());
+    const auto resized_contents = BorrowedGlassScene::reveal_pixels(resized_borrowed);
+    scene.glass.destroy();
+    EXPECT_FALSE(scene.glass.has_targets());
+    ASSERT_EQ(glIsTexture(resized_borrowed), GL_TRUE);
+    EXPECT_EQ(BorrowedGlassScene::reveal_pixels(resized_borrowed), resized_contents);
+    ASSERT_EQ(glIsTexture(borrowed), GL_TRUE);
+    EXPECT_EQ(BorrowedGlassScene::reveal_pixels(borrowed), original_contents);
+    const GLuint resized_private = scene.accumulate();
+    ASSERT_NE(resized_private, 0u);
+    EXPECT_NE(resized_private, resized_borrowed);
+    EXPECT_NE(resized_private, borrowed);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(RenderSmokeTest, GlassBorrowedRevealCompositeMatchesPrivateAfterReuseAndResize) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    BorrowedGlassScene scene;
+    for (const bool enlarged : {false, true}) {
+        SCOPED_TRACE(enlarged);
+        scene.glass.destroy_targets();
+        scene.resize(enlarged);
+        const GLuint private_reveal = scene.accumulate();
+        ASSERT_NE(private_reveal, 0u);
+        // Seed the reference explicitly so omitting the pass clear cannot depend on
+        // undefined initial texture storage in the private path.
+        constexpr float one = 1;
+        glClearTexImage(private_reveal, 0, GL_RED, GL_FLOAT, &one);
+        ASSERT_EQ(scene.accumulate(), private_reveal);
+        const auto private_pixels = scene.composite();
+        const auto private_reveal_pixels = BorrowedGlassScene::reveal_pixels(private_reveal);
+        const auto center =
+            static_cast<std::size_t>((scene.height / 2) * scene.width + scene.width / 2);
+        // Both panes cover the center: reveal = (1 - 0.85)^2. The corner has no glass.
+        EXPECT_NEAR(private_reveal_pixels[center], 0.0225f, 0.0001f);
+        EXPECT_FLOAT_EQ(private_reveal_pixels[0], 1);
+        EXPECT_LT(private_pixels[center * 4u], private_pixels[0] - 0.1f);
+        scene.glass.destroy_targets();
+        EXPECT_EQ(glIsTexture(private_reveal), GL_FALSE);
+
+        const GLuint borrowed = scene.make_donor(enlarged);
+        scene.glass.set_borrowed_reveal_target(borrowed);
+        // First use and reuse must both clear the donor's spatially varying garbage.
+        for (int frame = 0; frame < 2; ++frame) {
+            SCOPED_TRACE(frame);
+            scene.poison(borrowed);
+            const auto garbage = BorrowedGlassScene::reveal_pixels(borrowed);
+            EXPECT_FLOAT_EQ(garbage[0], 0.125f);
+            EXPECT_FLOAT_EQ(garbage[1], 0.375f);
+            ASSERT_EQ(scene.accumulate(), borrowed);
+            EXPECT_EQ(BorrowedGlassScene::reveal_pixels(borrowed), private_reveal_pixels);
+            EXPECT_EQ(scene.composite(), private_pixels);
+        }
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
     }
 }
 
