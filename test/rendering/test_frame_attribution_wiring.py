@@ -6075,7 +6075,7 @@ class GlassUniformLocationWiring(unittest.TestCase):
     def test_tint_resolves_once_before_cascades_and_keeps_clear_only_frames_query_free(self):
         source = read(CLIENT / "rendering/passes/ShadowPass.cpp")
         draw = block(source, "ShadowPass::execute(")
-        tint = block(draw, "if ((have_glass || m_tint_dirty) && m_tint_fbo != 0)")
+        tint = block(draw, "if (any_tint_layer && m_tint_fbo != 0)")
         setup = block(tint, "if (have_glass)")
         self.assertIn("ResolvePassUniformLocations(", setup)
         self.assertLess(setup.index("m_tint_shader->use();"),
