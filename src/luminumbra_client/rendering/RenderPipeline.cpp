@@ -9,6 +9,7 @@
 #include "FarWorldReplay.h"
 #include "FarWorldReplayGl.h"
 #include "FarWorldSessionController.h"
+#include "FroxelGrid.h" // froxel volume extent for the transient target plan
 #include "GBufferTargets.h"
 #include "GraphicsRuntimeConfig.h"
 #include "ImpostorBake.h"  //  far-field tree impostor atlas (opt-in)
@@ -4149,8 +4150,76 @@ void RenderPipeline::execute_stage_waterfall(const Camera& camera) {
     m_waterfall_pass->execute(ctx);
 }
 
+void RenderPipeline::refresh_transient_target_plan() {
+    if (m_transient_plan_valid && m_transient_plan_generation == m_resize_generation) {
+        return;
+    }
+    static const Rendering::RenderGraph kGraph = Rendering::BuildLuminumbraFrameGraph();
+    static const std::vector<std::string> kOrder = kGraph.schedule();
+    std::vector<Rendering::TransientTargetDesc> targets;
+    auto add = [&targets](const char* resource, const TextureDesc& desc) {
+        Rendering::TransientTargetDesc target;
+        target.resource = resource;
+        target.shape = {desc.width,
+                        desc.height,
+                        desc.depth,
+                        desc.layers,
+                        desc.internal_format,
+                        desc.min_filter,
+                        desc.mag_filter,
+                        desc.wrap_s,
+                        desc.wrap_t,
+                        desc.wrap_r};
+        target.bytes = RenderResourceRegistry::texture_allocation_bytes(desc);
+        target.history = desc.lifetime == ResourceLifetime::History;
+        targets.push_back(std::move(target));
+    };
+    // The AO targets as the SSAO pass allocated them.
+    if (const TextureDesc* raw = m_render_registry.owned_texture_desc("ssao_raw")) {
+        add("ssao.raw", *raw);
+    }
+    if (const TextureDesc* blur = m_render_registry.owned_texture_desc("ssao_blur")) {
+        add("ssao.blur", *blur);
+    }
+    // The glass accumulation targets as GlassOitPass::create_targets allocates them: internal
+    // extent, NEAREST, default wrap. The reveal shape equals the SSAO raw shape.
+    TextureDesc oit;
+    oit.width = m_internal_width;
+    oit.height = m_internal_height;
+    oit.min_filter = GL_NEAREST;
+    oit.mag_filter = GL_NEAREST;
+    oit.internal_format = GL_RGBA16F;
+    oit.format = GL_RGBA;
+    oit.type = GL_FLOAT;
+    add("oit.accum", oit);
+    oit.internal_format = GL_R16F;
+    oit.format = GL_RED;
+    add("oit.reveal", oit);
+    // The froxel volumes keep their own storage: scatter and integrated overlap in the
+    // integrate stage, and nothing else shares their shape.
+    TextureDesc froxel;
+    froxel.width = static_cast<u32>(Rendering::Froxel::kGridX);
+    froxel.height = static_cast<u32>(Rendering::Froxel::kGridY);
+    froxel.depth = static_cast<u32>(Rendering::Froxel::kGridZ);
+    froxel.internal_format = GL_RGBA16F;
+    froxel.format = GL_RGBA;
+    froxel.type = GL_FLOAT;
+    add("froxel.scatter", froxel);
+    add("froxel.integrated", froxel);
+
+    m_transient_plan = Rendering::PlanTransientTargets(kGraph, kOrder, targets);
+    m_transient_pool.record(m_transient_plan);
+    m_transient_plan_valid = true;
+    m_transient_plan_generation = m_resize_generation;
+    LUMINUMBRA_CORE_INFO("Transient render targets: {}, pooled bytes {} (high water {})",
+                         m_transient_plan.describe(),
+                         m_transient_pool.stats().pooled_bytes,
+                         m_transient_pool.stats().high_water_pooled_bytes);
+}
+
 void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
     record_frame_stage("glass_oit_accum");
+    refresh_transient_target_plan();
     RenderContext ctx = make_glass_oit_context(camera);
     // The graph skips the accumulation when it is idle or when nothing reads its targets. A
     // plan with unknown names is a declaration bug: run the pass rather than skip it.
@@ -4162,6 +4231,11 @@ void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
     input.glass_items = &m_glass_pane_items;
     input.glass_vao = m_glass_quad_vao;
     input.root_path = m_root_path;
+    // The reveal target reuses the SSAO raw texture when the frame graph shows their lifetimes
+    // do not overlap. Offered every frame because a resize recreates the texture.
+    const bool reveal_reuses_ssao = m_transient_plan.donor_of("oit.reveal") == "ssao.raw";
+    m_glass_oit_pass->set_borrowed_reveal_target(
+        reveal_reuses_ssao ? m_render_registry.texture("ssao_raw").id : 0u);
     m_glass_oit_pass->execute_accum(ctx, input);
 }
 

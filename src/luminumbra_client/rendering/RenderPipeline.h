@@ -29,7 +29,8 @@
 #include "SkyAtmosphereLut.h"       //  Hillaire 2020 scattering LUTs
 #include "StaticModelTex.h"         // StaticModelTex hoisted to namespace scope
 #include "TerrainStreamRing.h"
-#include "TerrainSubmit.h" // SubmitTerrainChunksFn + TerrainSubmitStats
+#include "TerrainSubmit.h"       // SubmitTerrainChunksFn + TerrainSubmitStats
+#include "TransientTargetPool.h" // transient render-target plan + diagnostic
 #include "UploadBudget.h"
 #include "core/AssetManager.h"
 #include "core/IsolationConfig.h" // isolation/layer render mode (backdrop + spawn-suppression)
@@ -633,6 +634,12 @@ public:
         return m_render_registry.allocation_ledger();
     }
     RenderResourceRegistryStats get_resource_registry_stats() const;
+    // Pooled vs permanent render targets and the pooled-bytes high-water mark, from the
+    // transient target plan (a few targets are considered; see refresh_transient_target_plan).
+    // Render-only observability; never hashed. Zero until the first glass stage runs.
+    const Rendering::TransientPoolStats& transient_target_stats() const {
+        return m_transient_pool.stats();
+    }
     std::vector<ShaderHealthEntry> get_shader_health() const;
 
     //  (live shader authoring, -1/2): the shader ROSTER — visit
@@ -1389,6 +1396,10 @@ private:
     // The frame graph's plan for this frame: which conditional stages have work, which outputs an
     // outside consumer reads, and so which passes are pruned. Pure CPU, safe to call repeatedly.
     Rendering::RenderGraphPlan plan_frame_passes() const;
+    // Derives which same-shape targets take turns on one backing texture from the frame graph's
+    // declared reads/writes and schedule, and records the pooled/permanent diagnostic. Replans
+    // after each target reallocation (the resize generation); otherwise a no-op.
+    void refresh_transient_target_plan();
     void execute_stage_opaque_snapshot(const Camera& camera);
     void execute_stage_water(const Camera& camera);
     void execute_stage_waterfall(const Camera& camera);
@@ -1544,6 +1555,11 @@ private:
     // Render-target reallocation counter. Bumped once per
     // real on_resize so the resize-stress gate can assert targets were rebuilt.
     u64 m_resize_generation = 0;
+    // The transient target plan for the current extent. Valid for one resize generation.
+    Rendering::TransientTargetPlan m_transient_plan;
+    Rendering::TransientPoolTracker m_transient_pool;
+    bool m_transient_plan_valid = false;
+    u64 m_transient_plan_generation = 0;
     //  offscreen render-target redirect for the live preview.
     // When active, render_frame's final blit targets m_offscreen_target_fbo at
     // m_offscreen_target_w/h instead of framebuffer 0. Default inactive == the
