@@ -537,8 +537,10 @@ void RemoveEntryFile(const std::filesystem::path& path) {
     }
 }
 
-std::size_t PruneToBudget(const std::filesystem::path& dir, std::uint64_t max_total_bytes) {
-    std::size_t removed = 0;
+PruneReport PruneDirectory(const std::filesystem::path& dir,
+                           std::uint64_t trigger_bytes,
+                           std::uint64_t target_bytes) {
+    PruneReport report;
     try {
         struct Candidate {
             std::filesystem::path path;
@@ -547,6 +549,9 @@ std::size_t PruneToBudget(const std::filesystem::path& dir, std::uint64_t max_to
         };
         std::vector<Candidate> entries;
         std::uint64_t total = 0;
+        // A skipped or failed step leaves part of the directory unaccounted for, so the
+        // report must not claim a size it did not establish.
+        bool complete = true;
         std::error_code error;
         const auto stale_before =
             std::filesystem::file_time_type::clock::now() - std::chrono::hours(1);
@@ -556,7 +561,11 @@ std::size_t PruneToBudget(const std::filesystem::path& dir, std::uint64_t max_to
             std::error_code item_error;
             // Refuse links and special files; maintenance never traverses a child directory.
             const auto status = it->symlink_status(item_error);
-            if (item_error || !std::filesystem::is_regular_file(status)) {
+            if (item_error) {
+                complete = false;
+                continue;
+            }
+            if (!std::filesystem::is_regular_file(status)) {
                 continue;
             }
             const auto extension = it->path().extension();
@@ -565,41 +574,66 @@ std::size_t PruneToBudget(const std::filesystem::path& dir, std::uint64_t max_to
             }
             const auto modified = it->last_write_time(item_error);
             if (item_error) {
+                complete = false;
                 continue;
             }
             if (extension == ".tmp") {
-                if (modified < stale_before && std::filesystem::remove(it->path(), item_error)) {
-                    ++removed;
+                if (modified < stale_before) {
+                    if (std::filesystem::remove(it->path(), item_error)) {
+                        ++report.removed;
+                    } else if (item_error) {
+                        complete = false;
+                    }
                 }
                 continue;
             }
             const auto size = it->file_size(item_error);
             if (item_error || size > std::numeric_limits<std::uint64_t>::max() - total) {
+                complete = false;
                 continue;
             }
             total += size;
             entries.push_back({.path = it->path(), .modified = modified, .size = size});
         }
-        std::sort(
-            entries.begin(), entries.end(), [](const Candidate& left, const Candidate& right) {
-                if (left.modified != right.modified) {
-                    return left.modified < right.modified;
+        if (error) {
+            complete = false;
+        }
+        if (total > trigger_bytes) {
+            std::sort(
+                entries.begin(), entries.end(), [](const Candidate& left, const Candidate& right) {
+                    if (left.modified != right.modified) {
+                        return left.modified < right.modified;
+                    }
+                    return left.path < right.path;
+                });
+            for (const auto& entry : entries) {
+                if (total <= target_bytes) {
+                    break;
                 }
-                return left.path < right.path;
-            });
-        for (const auto& entry : entries) {
-            if (total <= max_total_bytes) {
-                break;
-            }
-            if (std::filesystem::remove(entry.path, error)) {
-                ++removed;
+                std::error_code remove_error;
+                const bool removed = std::filesystem::remove(entry.path, remove_error);
+                if (remove_error) {
+                    complete = false;
+                    continue;
+                }
+                // An entry another process already removed no longer counts either way.
                 total -= entry.size;
+                if (removed) {
+                    ++report.removed;
+                }
             }
         }
+        report.remaining_bytes = total;
+        report.complete = complete;
     } catch (const std::exception&) {
         // A cache maintenance failure cannot affect rendering.
+        report.complete = false;
     }
-    return removed;
+    return report;
+}
+
+std::size_t PruneToBudget(const std::filesystem::path& dir, std::uint64_t max_total_bytes) {
+    return PruneDirectory(dir, max_total_bytes, max_total_bytes).removed;
 }
 
 void RecordHit() {
