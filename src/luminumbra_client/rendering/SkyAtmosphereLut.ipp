@@ -1,6 +1,7 @@
 #include "SkyAtmosphereLut.h"
 #include "app/FrameAttribution.h"
 #include "rendering/AttributedGl.h"
+#include "rendering/Shader.h"
 
 #include "passes/PassGlHelpers.h"
 
@@ -325,29 +326,10 @@ void main() {
 }
 )GLSL";
 
-// Compile + link a compute program from source. Returns 0 on failure (caller falls back to CPU).
+// Compile + link a compute program from source through the shared cached factory. Returns 0 on
+// failure (caller falls back to CPU).
 AttributedGl::Program compile_compute(const char* src) {
-    const Luminumbra::Client::Attribution::PhaseScope shader_phase(
-        Luminumbra::Client::Attribution::Phase::ShaderLoad);
-    GLuint s = glCreateShader(GL_COMPUTE_SHADER);
-    glShaderSource(s, 1, &src, nullptr);
-    glCompileShader(s);
-    GLint ok = GL_FALSE;
-    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        glDeleteShader(s);
-        return {};
-    }
-    auto p = Luminumbra::Rendering::AttributedGl::CreateProgram(glCreateProgram);
-    glAttachShader(p, s);
-    glLinkProgram(p);
-    glDeleteShader(s);
-    glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, p);
-        return {};
-    }
-    return p;
+    return CreateCachedComputeProgram(src).program;
 }
 
 } // namespace

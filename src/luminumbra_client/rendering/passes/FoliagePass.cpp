@@ -523,43 +523,16 @@ bool FoliagePass::contributes_to_scatter(const ChunkScatter& chunk,
 }
 
 namespace {
-// Minimal compute-program compile/link helper. Returns 0
+// Compute-program helper over the shared cached factory. Returns 0
 // on any failure so the caller can fall back to the CPU scatter path.
 AttributedGl::Program compile_compute_program(const std::string& source) {
-    const Luminumbra::Client::Attribution::PhaseScope shader_phase(
-        Luminumbra::Client::Attribution::Phase::ShaderLoad);
-    const char* src = source.c_str();
-    GLuint s = glCreateShader(GL_COMPUTE_SHADER);
-    glShaderSource(s, 1, &src, nullptr);
-    {
-        LUMIN_PROFILE_ZONE_N("Shader compile");
-        glCompileShader(s);
+    auto result = CreateCachedComputeProgram(source);
+    if (result.failure == ComputeProgramFailure::Compile) {
+        LUMINUMBRA_CORE_WARN("FoliagePass: grass_scatter.comp compile failed: {}", result.log);
+    } else if (result.failure == ComputeProgramFailure::Link) {
+        LUMINUMBRA_CORE_WARN("FoliagePass: grass_scatter program link failed: {}", result.log);
     }
-    GLint ok = GL_FALSE;
-    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        char log[2048];
-        glGetShaderInfoLog(s, sizeof(log), nullptr, log);
-        LUMINUMBRA_CORE_WARN("FoliagePass: grass_scatter.comp compile failed: {}", log);
-        glDeleteShader(s);
-        return {};
-    }
-    auto p = Luminumbra::Rendering::AttributedGl::CreateProgram(glCreateProgram);
-    glAttachShader(p, s);
-    {
-        LUMIN_PROFILE_ZONE_N("Shader link");
-        glLinkProgram(p);
-    }
-    glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    glDeleteShader(s);
-    if (!ok) {
-        char log[2048];
-        glGetProgramInfoLog(p, sizeof(log), nullptr, log);
-        LUMINUMBRA_CORE_WARN("FoliagePass: grass_scatter program link failed: {}", log);
-        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, p);
-        return {};
-    }
-    return p;
+    return result.program;
 }
 } // namespace
 
