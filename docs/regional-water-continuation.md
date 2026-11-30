@@ -2,7 +2,7 @@
 
 Enabled `sim.active_regions` configurations select elapsed foliage consumers,
 fixed-tick regional water and shared simulation-host integration in production.
-Clients, servers and replays use the same profile under authority revision 10.
+Clients, servers and replays use the same profile under authority revision 11.
 Native qualification remains pending for v0.3.2 (in preparation).
 
 ## Planning and execution
@@ -78,15 +78,17 @@ the current region admission gates. Irrigation seam exchange samples prior-state
 flux and applies paired transfers limited by current donor moisture and recipient
 capacity, preserving their combined quantity.
 
-Authority revision 10 (issue #1331) applies in both region modes. Crop births
+Authority revision 11 (issue #1514) replaces the regional weather producer with slow,
+spatially coherent lattice noise and gates Snow on the cold season; page bytes keep their
+format. Revision 10 (issue #1331) applies in both region modes. Crop births
 check farming admission before allocating identity, and refused births leave the
 parent unchanged; senescence completes only after child creation. Recovered plants
 can cross the infection threshold again while retaining acquired resistance.
 Legacy one-tick and elapsed consumers share these rules. The canonical configuration
 hash retains ASCII `regional-cadence:v1:` after the calendar only for enabled
-active regions. Enabled defaults identify as `a281d995a5f63702`; off defaults
-identify as `6f0b1285671af053`. Earlier enabled identities `c1cfd4e42aa58f8d`,
-`bf48b15682a969bd` and `45664f7615d96904`, and off revision-8 identity
+active regions. Enabled defaults identify as `b371f110a92c82ef`; off defaults
+identify as `24b22697cd1d73c2`. Earlier enabled identities `a281d995a5f63702`,
+`c1cfd4e42aa58f8d`, `bf48b15682a969bd` and `45664f7615d96904`, and off revision-8 identity
 `bafe22eabc5fc385`, refuse peer and replay admission before advancement. Existing
 replay envelopes, checkpoints and Hello fields carry the changed identities
 without a codec change. World, water, foliage and field state projections are unchanged.
@@ -120,7 +122,7 @@ sampled inputs and subsequent commands; they do not establish equivalence for
 unsaved runtime-only participants or historical environmental replay.
 
 Save encodings and disabled-water byte checks remain unchanged. Revision-pinned
-identity and replay expectations require native qualification under revision 10. Broader
+identity and replay expectations require native qualification under revision 11. Broader
 native correctness and representative-world telemetry remain separate evidence
 requirements for issue #138.
 

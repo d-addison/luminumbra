@@ -11594,6 +11594,70 @@ void CheckWeatherCellOwnership() {
     EXPECT_FLOAT_EQ(reopened.GetAetherFieldSystem()->SampleAether(position), 16384.0f / 65535.0f);
 }
 
+TEST(GameSessionHeadlessWorldTest, RegionalSnowRequiresColdSeasonIncludingBoundaries) {
+    using Category = Luminumbra::Systems::WeatherCategory;
+    const WorldClock calendar_clock;
+    const auto year = calendar_clock.year_length_ticks();
+    // Tick zero is midwinter (a saved ledger needs a positive tick, so use tick one): summer
+    // is half a year later. Spring phase boundaries
+    // 9/16 and 15/16 correspond to year phases 13/16 and 3/16 respectively.
+    const std::array<std::pair<std::uint64_t, bool>, 6> seasons{{{1, true},
+                                                                 {year / 2, false},
+                                                                 {year * 13 / 16 - 1, false},
+                                                                 {year * 13 / 16, true},
+                                                                 {year * 3 / 16 - 1, true},
+                                                                 {year * 3 / 16, false}}};
+    for (const auto& [tick, cold_season] : seasons) {
+        SCOPED_TRACE(tick);
+        const HeadlessRoot root;
+        JobSystem jobs;
+        jobs.startup(1);
+        GameSession session;
+        const RegionKey owner{100, 100};
+        const auto ledger = ScheduledFieldLedger(tick, {{owner, RegionState::Frozen}});
+        FieldPageState fields;
+        ASSERT_TRUE(fields.activate_region(owner, 1337, 0));
+        FillWeatherCells(fields, {1024, 64512, 40000, 45000, 16384});
+        ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+        const auto& clock = session.GetWorldClock();
+        ASSERT_EQ(clock.calendar(), calendar_clock.calendar());
+        ASSERT_EQ(clock.tick(), tick);
+        const auto forced = session.SampleRegionalWeather({51308, 0, 51308});
+        EXPECT_EQ(forced.category, cold_season ? Category::Snow : Category::Rain);
+        EXPECT_FLOAT_EQ(forced.precip_intensity, 40000.0f / 65535.0f);
+        unsigned snow_count = 0, snow_band_count = 0;
+        // 400 fallback cells spread across positive and negative lattice coordinates.
+        for (std::int32_t z = -300; z < 300; z += 30) {
+            for (std::int32_t x = -300; x < 300; x += 30) {
+                const Luminumbra::Vec3 position{static_cast<float>(x) * 24.0f + 12.0f,
+                                                0,
+                                                static_cast<float>(z) * 24.0f + 12.0f};
+                const auto front =
+                    FieldPageState::seed_value(1337, 3, x, z, tick / FieldPageState::kCadenceTicks);
+                const auto sample = session.SampleRegionalWeather(position);
+                snow_count += sample.category == Category::Snow;
+                if (front >= 39321 && front < 52428) {
+                    ++snow_band_count;
+                    EXPECT_EQ(sample.category, cold_season ? Category::Snow : Category::Rain);
+                    const auto moisture = FieldPageState::seed_value(
+                        1337, 2, x, z, tick / FieldPageState::kCadenceTicks);
+                    EXPECT_FLOAT_EQ(sample.precip_intensity,
+                                    static_cast<float>(moisture) / 65535.0f);
+                }
+                if (!cold_season) {
+                    EXPECT_NE(sample.category, Category::Snow);
+                }
+            }
+        }
+        EXPECT_GT(snow_band_count, 0u);
+        if (cold_season) {
+            EXPECT_GT(snow_count, 0u);
+        } else {
+            EXPECT_EQ(snow_count, 0u);
+        }
+    }
+}
+
 void CheckWeatherFailure(bool late_failure) {
     SCOPED_TRACE(late_failure);
     const HeadlessRoot root;
@@ -11692,10 +11756,13 @@ void ExpectWeatherOverlaySample(GameSession& session,
         wind * 2.0f);
     const auto sample = session.GetWeatherSystem()->SampleAt(position);
     using Category = Luminumbra::Systems::WeatherCategory;
+    const auto& clock = session.GetWorldClock();
+    const auto phase = clock.spring_phase(clock.tick());
+    const bool cold_season = phase >= 0.5625 && phase < 0.9375;
     const auto category = words[3] < 13107   ? Category::Clear
                           : words[3] < 26214 ? Category::Overcast
                           : words[3] < 39321 ? Category::Rain
-                          : words[3] < 52428 ? Category::Snow
+                          : words[3] < 52428 ? (cold_season ? Category::Snow : Category::Rain)
                                              : Category::Fog;
     EXPECT_EQ(sample.category, category);
     EXPECT_EQ(sample.wind, wind);
