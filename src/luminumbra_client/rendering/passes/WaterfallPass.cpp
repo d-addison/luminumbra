@@ -11,6 +11,7 @@
 #include "rendering/Shader.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -21,6 +22,22 @@
 
 namespace Luminumbra::Rendering {
 
+namespace {
+// Uniforms written for every waterfall sheet. Order matches the name table.
+enum SheetUniform : std::size_t {
+    kSheetLiveFactor,
+    kSheetCrestY,
+    kSheetFootY,
+};
+constexpr std::array<const char*, 3> kSheetUniformNames{"u_live_factor", "u_crest_y", "u_foot_y"};
+static_assert(kSheetFootY + 1 == kSheetUniformNames.size());
+
+// GL query handed to ResolvePassUniformLocations.
+GLint QueryUniformLocation(std::uint32_t program, const char* name) {
+    return glGetUniformLocation(program, name);
+}
+} // namespace
+
 WaterfallPass::WaterfallPass() = default;
 WaterfallPass::~WaterfallPass() = default;
 
@@ -29,6 +46,7 @@ void WaterfallPass::init_shader(const std::filesystem::path& root_path) {
     // (waterfall_sites) on a world-deterministic site; the dressing is
     // render-only and never hashed. Reuses the basic vertex stage
     // (world-position + normal varyings) the sheet quad is built with.
+    m_sheet_locations.Reset();
     m_shader =
         std::make_unique<Shader>((root_path / "res/shaders/basic.vert").string().c_str(),
                                  (root_path / "res/shaders/waterfall.frag").string().c_str());
@@ -36,6 +54,7 @@ void WaterfallPass::init_shader(const std::filesystem::path& root_path) {
 }
 
 void WaterfallPass::reset_shader() {
+    m_sheet_locations.Reset();
     m_shader.reset();
 }
 
@@ -163,6 +182,14 @@ void WaterfallPass::execute(const RenderContext& ctx) {
         // WaterfallVisual gate never sets this uniform -> it keeps the shader default 1.0).
         const float waterfall_scene_lit = 0.10f + 0.90f * glm::clamp(ctx.sun.intensity, 0.0f, 1.0f);
         draw_shader->setVec3("u_scene_light", glm::vec3(waterfall_scene_lit));
+        // Per-segment locations: cached on the pass for the shipping shader, call-local for
+        // a diagnostic variant. A reload bumps the program generation and re-resolves them.
+        PassUniformLocations<3> diagnostic_sheet_locations;
+        const auto& sheet_loc = ResolvePassUniformLocations(
+            draw_shader == m_shader.get() ? m_sheet_locations : diagnostic_sheet_locations,
+            *draw_shader,
+            kSheetUniformNames,
+            QueryUniformLocation);
 
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -189,9 +216,9 @@ void WaterfallPass::execute(const RenderContext& ctx) {
             if (live < 0.02f) {
                 continue; // extinguished: no sheet, no plunge pool
             }
-            draw_shader->setFloat("u_live_factor", live);
-            draw_shader->setFloat("u_crest_y", s.crest.y);
-            draw_shader->setFloat("u_foot_y", s.foot.y);
+            glUniform1f(sheet_loc[kSheetLiveFactor], live);
+            glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);
+            glUniform1f(sheet_loc[kSheetFootY], s.foot.y);
             if (auto* capture = GBufferDiagnosticCapture::Current()) {
                 // Separate the original six-vertex sheet and pool ranges in capture
                 // so pool-only coverage cannot certify a visible falling sheet.

@@ -3802,7 +3802,7 @@ class UniformCacheWiring(unittest.TestCase):
                                 + re.escape(key) + r"\s*\]")
 
     def test_indexed_names_are_built_inside_generation_cache_factories(self):
-        for filename in ("LightingPass.cpp", "SsaoPass.cpp"):
+        for filename in ("LightingPass.cpp",):
             source = read(RENDERING / "passes" / filename)
             # All decimal conversions in these passes must live in a cache
             # factory. This also catches prefixes/suffixes built before setters.
@@ -3819,8 +3819,14 @@ class UniformCacheWiring(unittest.TestCase):
         self.assertIn("m_uniform_names->flashes.Reset();", lighting)
         self.assertIn("m_uniform_names->bolts.Reset();", lighting)
         ssao = read(RENDERING / "passes/SsaoPass.cpp")
-        self.assertIn("m_ssao.ssaoShader->ProgramGeneration()", ssao)
-        self.assertIn("m_sample_names.Reset();", body(ssao, "void SsaoPass::init_shaders("))
+        # The legacy kernel is one array upload by a location resolved once per program
+        # generation: no per-element names, no per-frame name strings.
+        self.assertNotIn("std::to_string(", ssao)
+        self.assertNotIn("m_sample_names", ssao)
+        self.assertIn("ResolvePassUniformLocations( m_sample_location, *m_ssao.ssaoShader,", compact(ssao))
+        self.assertIn("m_sample_location.Reset();", body(ssao, "void SsaoPass::init_shaders("))
+        self.assertIn("m_sample_location.Reset();", body(ssao, "void SsaoPass::reset_shaders("))
+        self.assertEqual(ssao.count("glUniform3fv("), 1)
 
 
 if __name__ == "__main__":

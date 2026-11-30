@@ -26,6 +26,14 @@ namespace Luminumbra::Rendering {
 
 namespace {
 
+// Uniforms written for every water chunk draw.
+constexpr std::array<const char*, 1> kWaterDrawUniformNames{"u_model"};
+
+// GL query handed to ResolvePassUniformLocations.
+GLint QueryUniformLocation(std::uint32_t program, const char* name) {
+    return glGetUniformLocation(program, name);
+}
+
 GLsizei WaterElementCount(u32 count) {
     static_assert(std::numeric_limits<GLsizei>::max() == std::numeric_limits<std::int32_t>::max());
     if (count > static_cast<u32>(std::numeric_limits<GLsizei>::max())) {
@@ -55,6 +63,7 @@ WaterPass::~WaterPass() = default;
 
 void WaterPass::init_shader(const std::filesystem::path& root_path) {
     m_caustics_valid = false;
+    m_model_location.Reset();
     m_water_shader =
         std::make_unique<Shader>((root_path / "res/shaders/water.vert").string().c_str(),
                                  (root_path / "res/shaders/water.frag").string().c_str());
@@ -156,6 +165,7 @@ void WaterPass::destroy_water_fallback_textures(RenderResourceRegistry& registry
 
 void WaterPass::reset_shader() {
     m_caustics_valid = false;
+    m_model_location.Reset();
     m_water_shader.reset();
     m_caustics_shader.reset();
 }
@@ -310,6 +320,14 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
     glActiveTexture(GL_TEXTURE5);
     glBindTexture(GL_TEXTURE_2D, m_water_underwater_texture);
     draw_shader->setInt("u_underwater_texture", 5);
+    // Per-chunk u_model location: cached on the pass for the shipping shader, call-local
+    // for a diagnostic variant. A reload bumps the program generation and re-resolves it.
+    PassUniformLocations<1> diagnostic_model_location;
+    const auto& model_loc = ResolvePassUniformLocations(
+        draw_shader == m_water_shader.get() ? m_model_location : diagnostic_model_location,
+        *draw_shader,
+        kWaterDrawUniformNames,
+        QueryUniformLocation);
     // shoreline foam is generated procedurally in the shader; the
     // old u_foam_texture slot (black fallback) is gone.
 
@@ -321,7 +339,7 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
         if (count == 0) {
             continue;
         }
-        draw_shader->setMat4("u_model", item.model);
+        glUniformMatrix4fv(model_loc[0], 1, GL_FALSE, &item.model[0][0]);
         if (auto* capture = GBufferDiagnosticCapture::Current()) {
             // The input contract is a chunk translation, never a guessed asset or GL name.
             // Recover only exact integral coordinates; check bounds before conversion.
