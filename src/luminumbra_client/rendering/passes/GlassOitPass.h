@@ -2,6 +2,7 @@
 
 #include "../RenderContext.h"
 #include "../RenderInputs.h"
+#include "PassUniformLocations.h"
 
 #include <filesystem>
 #include <memory>
@@ -98,6 +99,7 @@ private:
     // Creates the accum/reveal textures and the MRT FBO; false when the FBO is incomplete.
     bool create_targets(const RenderContext& ctx);
     std::unique_ptr<Shader> m_accum_shader;
+    PassUniformLocations<3> m_pane_locations;
     std::unique_ptr<Shader> m_resolve_shader;
     std::string m_accum_rejection;
     std::string m_resolve_rejection;
