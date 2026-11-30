@@ -3614,16 +3614,24 @@ TEST(DiagnosticAttribution, GlassAttributesEachPaneBeforeOitResolveWithoutReplac
     EXPECT_LT(draw.find("glClearBufferfv(GL_COLOR, 1"),
               draw.find("diagnostic_attachment.emplace("));
     Contains(draw, "for (const GlassPaneItem& pane : *input.glass_items)");
-    Contains(draw, "draw_shader->setMat4(\"u_model\", pane.model)");
-    Contains(draw, "draw_shader->setVec3(\"u_tint\", pane.tint)");
-    Contains(draw, "draw_shader->setFloat(\"u_thickness\", pane.thickness)");
+    Contains(WithoutWhitespace(draw),
+             "ResolvePassUniformLocations(m_pane_locations,*draw_shader,kPaneUniformNames,"
+             "QueryUniformLocation)");
+    Before(draw,
+           "ResolvePassUniformLocations(",
+           "for (const GlassPaneItem& pane : *input.glass_items)");
+    const auto panes = Body(draw, "for (const GlassPaneItem& pane : *input.glass_items)");
+    EXPECT_EQ(panes.find("setMat4(\"u_model\""), std::string::npos);
+    Contains(panes, "glUniformMatrix4fv(pane_loc[kPaneModel], 1, GL_FALSE, &pane.model[0][0]);");
+    Contains(panes, "glUniform3fv(pane_loc[kPaneTint], 1, &pane.tint[0]);");
+    Contains(panes, "glUniform1f(pane_loc[kPaneThickness], pane.thickness);");
     Contains(draw, ".shader_variant = \"glass_oit\"");
     Contains(draw, ".generated_mesh = \"glass/unit-pane\"");
     EXPECT_EQ(Count(draw, "Submit(glDrawArrays,"), 1u);
     Contains(shader, "float alpha = 0.85;"); // Every depth-passing pane contributes.
     EXPECT_LT(shader.find("outReveal ="), shader.find("gDiagnosticIds ="));
     EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_accum_shader")),
-              0xb54ac2489b0888b9ull);
+              0x12dad9aa0eb4804bull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x65ad88713c0671a3ull);
     const auto resolve = Body(source, "void GlassOitPass::execute_resolve(");
     EXPECT_EQ(resolve.find("Diagnostic"), std::string::npos);

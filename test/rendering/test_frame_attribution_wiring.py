@@ -6015,6 +6015,73 @@ class PassCallerStateContract(unittest.TestCase):
             self.assertLess(gbuffer.index(call), gbuffer.index("StaticDrawPass::CallerState authored_caller"))
 
 
+class GlassUniformLocationWiring(unittest.TestCase):
+    def test_pane_loops_resolve_the_drawing_program_before_uploads(self):
+        pane_loop = "for (const GlassPaneItem& pane : *input.glass_items)"
+        for name, entry, cache, shader, names, locations, indices, count, resets in (
+                ("GlassOit", "void GlassOitPass::execute_accum(", "m_pane_locations",
+                 "draw_shader", "kPaneUniformNames", "pane_loc",
+                 ("kPaneModel", "kPaneTint", "kPaneThickness"), 3,
+                 ("build_accum_shader", "destroy")),
+                ("Shadow", "ShadowPass::execute(", "m_tint_locations",
+                 "m_tint_shader", "kTintUniformNames", "tint_loc",
+                 ("kTintModel", "kTintColor", "kTintThickness"), 4,
+                 ("init_shader", "reset_shader"))):
+            with self.subTest(pass_name=name):
+                source = read(CLIENT / f"rendering/passes/{name}Pass.cpp")
+                header = read(CLIENT / f"rendering/passes/{name}Pass.h")
+                draw = block(source, entry)
+                panes = block(draw, pane_loop)
+                resolve = (f"ResolvePassUniformLocations( {cache}, *{shader}, {names}, "
+                           "QueryUniformLocation)")
+                self.assertIn(resolve, compact(draw))
+                self.assertLess(draw.index("ResolvePassUniformLocations("), draw.index(pane_loop))
+                self.assertNotIn("ResolvePassUniformLocations(", panes)
+                for setter, uniform in (("setMat4", "u_model"), ("setVec3", "u_tint"),
+                                        ("setFloat", "u_thickness")):
+                    self.assertNotIn(f'{setter}("{uniform}"', panes)
+                for call in (
+                        f"glUniformMatrix4fv({locations}[{indices[0]}], 1, GL_FALSE, &pane.model[0][0]);",
+                        f"glUniform3fv({locations}[{indices[1]}], 1, &pane.tint[0]);",
+                        f"glUniform1f({locations}[{indices[2]}], pane.thickness);"):
+                    self.assertIn(call, compact(panes))
+                self.assertIn(f"PassUniformLocations<{count}> {cache};", header)
+                self.assertIn('#include "PassUniformLocations.h"', header)
+                self.assertIn('"u_model", "u_tint", "u_thickness"', source)
+                self.assertIn("return glGetUniformLocation(program, name);",
+                              block(source, "GLint QueryUniformLocation("))
+                for reset in resets:
+                    self.assertIn(f"{cache}.Reset();", block(source, f"void {name}Pass::{reset}("))
+
+        glass = block(read(CLIENT / "rendering/passes/GlassOitPass.cpp"),
+                      "void GlassOitPass::execute_accum(")
+        self.assertIn("ResolvePassUniformLocations(", glass)
+        self.assertLess(glass.index("draw_shader = capture->variant(draw_shader, false)"),
+                        glass.index("ResolvePassUniformLocations("))
+        self.assertLess(glass.index("draw_shader->use();"),
+                        glass.index("ResolvePassUniformLocations("))
+
+    def test_tint_resolves_once_before_cascades_and_keeps_clear_only_frames_query_free(self):
+        source = read(CLIENT / "rendering/passes/ShadowPass.cpp")
+        draw = block(source, "ShadowPass::execute(")
+        tint = block(draw, "if ((have_glass || m_tint_dirty) && m_tint_fbo != 0)")
+        setup = block(tint, "if (have_glass)")
+        self.assertIn("ResolvePassUniformLocations(", setup)
+        self.assertLess(setup.index("m_tint_shader->use();"),
+                        setup.index("ResolvePassUniformLocations("))
+        self.assertEqual(tint.count("ResolvePassUniformLocations("), 1)
+        self.assertLess(tint.index("ResolvePassUniformLocations("),
+                        tint.index("for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i)"))
+        cascades = block(tint, "for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i)")
+        self.assertLess(cascades.index("if (!have_glass)"),
+                        cascades.index("glUniformMatrix4fv("))
+        self.assertIn("if (!have_glass) continue;", compact(cascades))
+        self.assertNotIn('setMat4("u_lightSpaceMatrix"', cascades)
+        self.assertIn("glUniformMatrix4fv(tint_loc[kTintLightSpaceMatrix], 1, GL_FALSE, "
+                      "&light_space_matrices[static_cast<std::size_t>(i)][0][0]);", compact(cascades))
+        self.assertIn('"u_model", "u_tint", "u_thickness", "u_lightSpaceMatrix"', compact(source))
+
+
 class SweepCameraInputWiring(unittest.TestCase):
     def test_hold_covers_event_polling_driving_and_nested_capture(self):
         loop = block(read(CLIENT / "main_client.cpp"),

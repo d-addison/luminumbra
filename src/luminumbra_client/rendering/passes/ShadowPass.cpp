@@ -22,10 +22,27 @@
 
 namespace Luminumbra::Rendering {
 
+namespace {
+enum TintUniform : std::size_t {
+    kTintModel,
+    kTintColor,
+    kTintThickness,
+    kTintLightSpaceMatrix,
+};
+constexpr std::array<const char*, 4> kTintUniformNames{
+    "u_model", "u_tint", "u_thickness", "u_lightSpaceMatrix"};
+static_assert(kTintLightSpaceMatrix + 1 == kTintUniformNames.size());
+
+GLint QueryUniformLocation(std::uint32_t program, const char* name) {
+    return glGetUniformLocation(program, name);
+}
+} // namespace
+
 ShadowPass::ShadowPass() = default;
 ShadowPass::~ShadowPass() = default;
 
 void ShadowPass::init_shader(const std::filesystem::path& root_path) {
+    m_tint_locations.Reset();
     m_shadow_shader =
         std::make_unique<Shader>((root_path / "res/shaders/shadow_map.vert").string().c_str(),
                                  (root_path / "res/shaders/shadow_map.frag").string().c_str());
@@ -199,6 +216,7 @@ void ShadowPass::destroy_shadow_map(RenderResourceRegistry& registry) {
 }
 
 void ShadowPass::reset_shader() {
+    m_tint_locations.Reset();
     m_shadow_shader.reset();
     m_tint_shader.reset();
 }
@@ -317,8 +335,11 @@ std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
         glDisable(GL_CULL_FACE); // panes are double-sided occluders
         glEnable(GL_BLEND);
         glBlendFunc(GL_DST_COLOR, GL_ZERO); // multiply accumulate
+        PassUniformLocations<4>::Locations tint_loc{};
         if (have_glass) {
             m_tint_shader->use();
+            tint_loc = ResolvePassUniformLocations(
+                m_tint_locations, *m_tint_shader, kTintUniformNames, QueryUniformLocation);
         }
         for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
             glFramebufferTextureLayer(
@@ -331,13 +352,15 @@ std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
             glEnable(GL_BLEND);
             if (!have_glass)
                 continue;
-            m_tint_shader->setMat4("u_lightSpaceMatrix",
-                                   light_space_matrices[static_cast<std::size_t>(i)]);
+            glUniformMatrix4fv(tint_loc[kTintLightSpaceMatrix],
+                               1,
+                               GL_FALSE,
+                               &light_space_matrices[static_cast<std::size_t>(i)][0][0]);
             glBindVertexArray(input.glass_vao);
             for (const GlassPaneItem& pane : *input.glass_items) {
-                m_tint_shader->setMat4("u_model", pane.model);
-                m_tint_shader->setVec3("u_tint", pane.tint);
-                m_tint_shader->setFloat("u_thickness", pane.thickness);
+                glUniformMatrix4fv(tint_loc[kTintModel], 1, GL_FALSE, &pane.model[0][0]);
+                glUniform3fv(tint_loc[kTintColor], 1, &pane.tint[0]);
+                glUniform1f(tint_loc[kTintThickness], pane.thickness);
                 Luminumbra::Rendering::AttributedGl::Submit(
                     glDrawArrays, GLenum{GL_TRIANGLES}, 0, 6);
             }

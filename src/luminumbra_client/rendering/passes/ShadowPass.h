@@ -4,6 +4,7 @@
 #include "../RenderInputs.h"
 #include "../ShadowMap.h"
 #include "PassDepthState.h"
+#include "PassUniformLocations.h"
 
 #include <array>
 #include <filesystem>
@@ -90,6 +91,7 @@ private:
     //  the tint cascade + its per-cascade FBO (color = tint layer,
     // depth = the SAME opaque depth layer, depth-test on / write off) + shader.
     std::unique_ptr<Shader> m_tint_shader;
+    PassUniformLocations<4> m_tint_locations;
     unsigned int m_tint_texture_array = 0;
     unsigned int m_tint_fbo = 0;
     // True while the tint cascades hold non-white texels — an empty glass frame
