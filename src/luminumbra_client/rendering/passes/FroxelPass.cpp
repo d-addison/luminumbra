@@ -85,14 +85,8 @@ void FroxelPass::InjectUniforms::Cache(u32 program) noexcept {
 FroxelPass::FroxelPass() = default;
 FroxelPass::~FroxelPass() = default;
 
-bool FroxelPass::execute_inject(const RenderContext& ctx, const std::filesystem::path& root_path) {
-    LUMIN_PROFILE_ZONE_N("GL FroxelPass.execute_inject");
-    //  rendering: per-froxel media density + in-scatter into
-    // the scatter volume, sampling the shadow depth AND the  tint cascade so
-    // stained glass throws COLORED shafts. Quality 0 = zero-GL no-op.
-    if (ctx.volumetric_quality <= 0) {
-        return true;
-    }
+bool FroxelPass::ensure_initialized(const RenderContext& ctx,
+                                    const std::filesystem::path& root_path) {
     if (m_initialization_state == InitializationState::Failed)
         return false;
     if (m_initialization_state == InitializationState::Uninitialized) {
@@ -158,6 +152,30 @@ bool FroxelPass::execute_inject(const RenderContext& ctx, const std::filesystem:
         m_integrated_tex = std::exchange(pending.integrated, 0);
         m_inject_uniforms.Cache(m_inject_program);
         m_initialization_state = InitializationState::Ready;
+    }
+    return true;
+}
+
+bool FroxelPass::prewarm(const RenderContext& ctx, const std::filesystem::path& root_path) {
+    LUMIN_PROFILE_ZONE_N("GL FroxelPass.prewarm");
+    // Same gates as the first injection: quality 0 is a zero-GL no-op, a latched failure
+    // stays latched, and frozen replay never initializes.
+    if (ctx.volumetric_quality <= 0) {
+        return true;
+    }
+    return ensure_initialized(ctx, root_path);
+}
+
+bool FroxelPass::execute_inject(const RenderContext& ctx, const std::filesystem::path& root_path) {
+    LUMIN_PROFILE_ZONE_N("GL FroxelPass.execute_inject");
+    //  rendering: per-froxel media density + in-scatter into
+    // the scatter volume, sampling the shadow depth AND the  tint cascade so
+    // stained glass throws COLORED shafts. Quality 0 = zero-GL no-op.
+    if (ctx.volumetric_quality <= 0) {
+        return true;
+    }
+    if (!ensure_initialized(ctx, root_path)) {
+        return false;
     }
 
     PreserveReplayObject(ReplayObjectKind::Program, m_inject_program);

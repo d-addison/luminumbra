@@ -25,6 +25,12 @@ public:
     // Initialization failure disables volumetrics until destroy() explicitly
     // releases the state and permits a retry. Frozen replay never initializes.
     bool execute_inject(const RenderContext& ctx, const std::filesystem::path& root_path);
+    // Runs the same lazy initialization as the first injection ahead of time, so staged
+    // loading can pay for both compute programs and both volumes instead of the first
+    // frame. Only ctx.volumetric_quality and ctx.frozen_replay are read. Idempotent: Ready
+    // is a no-op, Failed stays Failed without a retry, quality 0 and frozen replay do no GL
+    // work. Returns false exactly when execute_inject would. Needs a current GL context.
+    bool prewarm(const RenderContext& ctx, const std::filesystem::path& root_path);
     void execute_integrate(const RenderContext& ctx);
     void destroy(); // Also clears a latched initialization failure for retry.
 
@@ -33,6 +39,8 @@ public:
     }
 
 private:
+    // The single lazy-init path shared by prewarm() and execute_inject().
+    bool ensure_initialized(const RenderContext& ctx, const std::filesystem::path& root_path);
     enum class InitializationState {
         Uninitialized,
         Ready,
