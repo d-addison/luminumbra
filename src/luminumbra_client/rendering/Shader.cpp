@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <exception>
 #include <filesystem>
-#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string_view>
@@ -146,10 +145,9 @@ void StoreProgramBinary(const BinaryCacheContext& cache, AttributedGl::Program p
         const auto bytes = BinaryCache::EncodeEntry(cache.key, format, payload);
         if (BinaryCache::WriteEntryAtomically(cache.directory, cache.key, bytes)) {
             BinaryCache::RecordStore();
-            static std::once_flag pruned;
-            std::call_once(pruned, [&cache] {
-                BinaryCache::PruneToBudget(cache.directory, BinaryCache::kDefaultMaxCacheBytes);
-            });
+            // Every later store and hot reload counts toward the budget, not only the first.
+            static BinaryCache::BudgetEnforcer budget(BinaryCache::kDefaultMaxCacheBytes);
+            budget.NoteStore(cache.directory, bytes.size());
         }
     } catch (const std::exception&) {
         // Cache storage is optional and cannot invalidate a successful source link.
