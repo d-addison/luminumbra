@@ -3861,3 +3861,66 @@ TEST(DiagnosticAttribution, DetachedForwardFallbackChecksLabelAndIdentityBoundsW
         }
     }
 }
+
+TEST(DiagnosticAttribution, OwnedPooledDrawPreservesCaptureWithTwoErrorReadsAndNoQueries) {
+    const auto draw = Body(Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp"),
+                           "bool FarVolumeGlDriver::DrawOwnedPooledTile(");
+    Contains(draw, "~DiagnosticDrawResult()");
+    Contains(draw, "!submitted && capture && capture->deferred_attached()");
+    Contains(draw, "capture->abort()");
+    Contains(draw, "diagnostic.submitted = success");
+    Contains(draw, "return diagnostic.submitted");
+    EXPECT_LT(draw.find("diagnostic{GBufferDiagnosticCapture::Current()}"),
+              draw.find("if (!ownership_bound_"));
+    auto packed = draw;
+    std::erase_if(packed, [](unsigned char character) { return std::isspace(character) != 0; });
+    Before(
+        packed, "glBindVertexArray(pool_->vao)", "glBindBufferRange(GL_SHADER_STORAGE_BUFFER,5,");
+    Before(packed,
+           "glBindBufferRange(GL_SHADER_STORAGE_BUFFER,5,",
+           "glBindBufferRange(GL_SHADER_STORAGE_BUFFER,6,");
+    Before(packed, "glBindBufferRange(GL_SHADER_STORAGE_BUFFER,6,", "if(HasError())");
+    EXPECT_LT(draw.find("if (HasError())"),
+              draw.find("FarWorldDiagnosticDraw::Write(index_count)"));
+    EXPECT_LT(draw.find("FarWorldDiagnosticDraw::Write(index_count)"),
+              draw.find("glDrawElementsBaseVertex,"));
+    EXPECT_LT(draw.find("glDrawElementsBaseVertex,"), draw.find("success = !HasError()"));
+    EXPECT_LT(draw.find("success = !HasError()"), draw.find("diagnostic.submitted = success"));
+    EXPECT_EQ(Count(draw, "glDrawElementsBaseVertex,"), 1u);
+    EXPECT_EQ(Count(draw, "HasError()"), 2u);
+    EXPECT_EQ(draw.find("glGet"), std::string::npos);
+    EXPECT_EQ(draw.find("glIsEnabled"), std::string::npos);
+}
+
+TEST(DiagnosticAttribution, LegacyPooledDrawRestoresStateBeforeCompletingCapture) {
+    const auto draw = Body(Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp"),
+                           "bool FarVolumeGlDriver::DrawPooledTile(");
+    Contains(draw, "~DiagnosticDrawResult()");
+    Contains(draw, "!submitted && capture && capture->deferred_attached()");
+    Contains(draw, "capture->abort()");
+    Contains(draw, "diagnostic.submitted = success && restored");
+    Contains(draw, "return diagnostic.submitted");
+    EXPECT_LT(draw.find("diagnostic{GBufferDiagnosticCapture::Current()}"),
+              draw.find("if (index_count <= 0"));
+    EXPECT_LT(draw.find("FarWorldDiagnosticDraw::Write(index_count)"),
+              draw.find("glDrawElementsBaseVertex,"));
+    EXPECT_EQ(Count(draw, "glDrawElementsBaseVertex,"), 1u);
+    EXPECT_LT(draw.find("glDrawElementsBaseVertex,"), draw.find("if (saved[i].buffer"));
+    EXPECT_LT(draw.find("glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(generic))"),
+              draw.find("diagnostic.submitted ="));
+    EXPECT_LT(draw.find("glBindVertexArray(static_cast<GLuint>(saved_vao))"),
+              draw.find("diagnostic.submitted ="));
+}
+
+TEST(DiagnosticAttribution, PooledAdapterRoutesBeforeLegacyErrorReads) {
+    const auto draw = Body(Read("src/luminumbra_client/rendering/FarVolumeGpuBackend.cpp"),
+                           "bool DrawFarVolumeGpu(");
+    Contains(draw, "!(allocation->native_vao() || allocation->pooled())");
+    Contains(draw,
+             "driver.DrawOwnedPooledTile(allocation->pool_slot(), allocation->index_count())");
+    Contains(draw, "driver.DrawPooledTile(allocation->pool_slot(), allocation->index_count())");
+    EXPECT_LT(draw.find("allocation->index_count() <= 0"), draw.find("if (allocation->pooled())"));
+    EXPECT_LT(draw.find("if (allocation->pooled())"),
+              draw.find("if (driver.SubmissionStateOwned())"));
+    EXPECT_LT(draw.find("driver.DrawPooledTile("), draw.find("if (driver.HasError())"));
+}
