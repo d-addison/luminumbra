@@ -95,13 +95,22 @@ class WaterMeshContract(unittest.TestCase):
         self.assertIn("const std::array<std::size_t, 4> samples", self.sampler)
         self.assertIn("const std::array<float, 4> weights", self.sampler)
         self.assertIn("corner < samples.size()", self.sampler)
-        self.assertRegex(self.sampler, r"if \(chunk.water_depth_mm\[index\] > "
-                         r"kMinRenderableWaterDepthMm\) \{ "
-                         r"surface_sum \+= chunk.water_level_data\[index\] \* weights\[corner\]; "
-                         r"weight_sum \+= weights\[corner\]; \} else \{ all_wet = false; \}")
-        self.assertIn("return all_wet || weight_sum == 0.0f ? legacy_height : "
-                      "surface_sum / weight_sum;", self.sampler)
-        self.assertEqual(self.producer.count("SampleChunkWaterLevel("), 4)
+        self.assertIn("const float level = chunk.water_level_data[index];", self.sampler)
+        self.assertRegex(self.sampler, r"if \(std::isfinite\(level\) && "
+                         r"\(!have_depth \|\| chunk.water_depth_mm\[index\] > "
+                         r"kMinRenderableWaterDepthMm\) && "
+                         r"std::abs\(level - reference_surface\) <= kMaxWaterCornerBandM\) \{ "
+                         r"surface_sum \+= level \* weights\[corner\]; "
+                         r"weight_sum \+= weights\[corner\]; \} else \{ all_contribute = false; \}")
+        self.assertIn("return weight_sum == 0.0f ? reference_surface : surface_sum / weight_sum;",
+                      self.sampler)
+        self.assertIn("int resolution, float reference_surface)", self.sampler)
+        self.assertIn("constexpr float kMaxWaterCornerBandM = 0.5f;", self.mesh)
+        calls = re.findall(r"SampleChunkWaterLevel\(([^;]+)\);", self.producer)
+        self.assertEqual(len(calls), 4)
+        for call in calls:
+            self.assertTrue(call.startswith("water_source,"))
+            self.assertTrue(call.endswith("resolution, surface"))
 
     def test_sampling_and_quad_culling_use_one_strict_threshold(self):
         self.assertEqual(self.mesh.count("constexpr std::int32_t kMinRenderableWaterDepthMm"), 1)
@@ -111,12 +120,13 @@ class WaterMeshContract(unittest.TestCase):
         self.assertIn("if (renderable) {", self.producer)
 
     def test_missing_partial_and_fully_wet_grids_preserve_legacy_interpolation(self):
-        self.assertIn("if (chunk.water_depth_mm.size() != cells) { return legacy_height; }",
+        self.assertIn("const bool have_depth = chunk.water_depth_mm.size() == cells;",
                       self.sampler)
         self.assertIn("const float legacy_height = glm::mix(h_z0, h_z1, tz);", self.sampler)
-        self.assertLess(self.sampler.index("chunk.water_depth_mm.size() != cells"),
+        self.assertLess(self.sampler.index("chunk.water_depth_mm.size() == cells"),
                         self.sampler.index("chunk.water_depth_mm[index]"))
-        self.assertIn("all_wet || weight_sum == 0.0f ? legacy_height", self.sampler)
+        self.assertIn("bool all_contribute = true;", self.sampler)
+        self.assertIn("if (all_contribute) { return legacy_height; }", self.sampler)
         # Both inline and worker lanes copy the depth grid into their scratch chunk.
         world = source("src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
         # The worker snapshot copies depth from the shared column water source.
@@ -134,6 +144,8 @@ class WaterMeshContract(unittest.TestCase):
     def test_native_and_source_regressions_are_registered(self):
         native = source("test/shield/async_water_meshing_test.cpp")
         for name in ("DryBedsCannotPullStandingWaterOntoBanksOrIntoExcavations",
+                     "WetNeighboursOutsideTheSurfaceBandAreNotBlendedIntoCorners",
+                     "NonFiniteNeighboursCannotRemoveFiniteSurfaceQuads",
                      "WetGradientsAndIncompleteDepthGridsKeepBilinearHeights"):
             self.assertIn(f"TEST(WaterMesh, {name})", native)
         self.assertIn("shield/async_water_meshing_test.cpp", source("test/CMakeLists.txt"))
