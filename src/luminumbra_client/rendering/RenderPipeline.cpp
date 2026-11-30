@@ -3717,6 +3717,18 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         // translucent occluders for the tint cascade.
         shadow_input.glass_items = &m_glass_pane_items;
         shadow_input.glass_vao = m_glass_quad_vao;
+        // Amortised-cascade schedule inputs (ignored while every interval is one).
+        // m_far_world_frame advances once per rendered frame, so replays and parity
+        // dispatches of the same frame plan identically. Offscreen targets (previews,
+        // captures) always refresh every cascade.
+        shadow_input.frame_index = m_far_world_frame;
+        shadow_input.camera_position = camera.Position;
+        shadow_input.camera_forward = camera.Front;
+        shadow_input.light_direction =
+            glm::dot(m_sun.direction, glm::vec3(0.0f, -1.0f, 0.0f)) < 0.0f ? m_moonLightDir
+                                                                           : m_sun.direction;
+        shadow_input.resize_generation = m_resize_generation;
+        shadow_input.force_full_refresh = m_offscreen_target_active;
         // Startup establishes reversed Z; scene stages retain that convention.
         // dispatch_stages establishes depth writes/testing and back-face culling.
         const ShadowPass::CallerState caller{
@@ -4801,6 +4813,8 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     const auto previous = graphics_runtime_config();
     if (!resize_graphics_targets(config.render_scale, static_cast<u32>(config.shadow_resolution)))
         return false;
+    m_shadow_pass->set_cascade_update_intervals(
+        resolved.values.shadow_cascade_update_interval_frames);
     m_sky_lut.discard_pending_readback();
     m_foliage_pass->set_enabled(config.grass_enabled);
     m_foliage_pass->set_density_scale(config.grass_density);
