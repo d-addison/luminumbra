@@ -3722,6 +3722,15 @@ TEST(PassContext, LightningPrewarmBuildsOverlayBeforeFirstStrikeAndMatchesLazyPi
         EXPECT_EQ(scene.strike(pass), lazy_pixel);
         EXPECT_EQ(creations.count, 1);
     }
+    // Shader cleanup at shutdown drops the prewarmed overlay, and the next prewarm
+    // builds it again.
+    pass.reset_shader();
+    EXPECT_EQ(pass.lightning_overlay_shader(), nullptr);
+    {
+        ProgramCreations creations;
+        ASSERT_TRUE(pass.prewarm_lightning_overlay(scene.ctx));
+        EXPECT_EQ(creations.count, 1);
+    }
     pass.destroy_lighting_fbo(scene.registry);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }

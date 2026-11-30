@@ -368,6 +368,9 @@ void LightingPass::reset_shader() {
     m_contribution_source_program = 0;
     reset_contributions();
     m_lighting_shader.reset();
+    // The overlay is in the shader roster, so shutdown must drop it for the roster to
+    // be empty afterwards. The next prewarm or strike builds it again.
+    m_lightning_overlay_shader.reset();
 }
 
 void LightingPass::copy_lighting_color_to_opaque_texture(const RenderContext& ctx) {

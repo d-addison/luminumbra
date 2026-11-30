@@ -1075,7 +1075,10 @@ void DrawShaderContents(ClientAppContext& app,
                 console.Commands().Dispatch("shader reload", {std::string(sh_name)});
             const GLuint prog = sh->Id();
             GLint uniform_count = 0;
-            glGetProgramiv(prog, GL_ACTIVE_UNIFORMS, &uniform_count);
+            // A shader whose first build failed has no program; skip uniform inspection.
+            if (prog != 0U) {
+                glGetProgramiv(prog, GL_ACTIVE_UNIFORMS, &uniform_count);
+            }
             for (GLint u = 0; u < uniform_count; ++u) {
                 char uname[128];
                 GLsizei ulen = 0;
