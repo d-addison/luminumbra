@@ -135,7 +135,8 @@
     }
   ],
   "diagnostic_shader_sha256": {
-    "res/shaders/debug_view.frag": "1cf6e11af393befe2df9fd2d74588616694b2782a826552025307668f100b75a"
+    "res/shaders/debug_view.frag": "1cf6e11af393befe2df9fd2d74588616694b2782a826552025307668f100b75a",
+    "res/shaders/waterfall.frag": "7c9b2b63e40649aed2098ec093403fda0a693602be822cf2edd3b7abd10c610d"
   },
   "inputs": {
     "res/shaders/enhanced_skybox.frag": "275392fd46eb9f6dc6fc002d94e5843d028ee3468bed68c10a86c07d3619f618",
