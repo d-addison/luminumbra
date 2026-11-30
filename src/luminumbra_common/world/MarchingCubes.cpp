@@ -515,8 +515,11 @@ bool HasCompleteWaterGrid(const Chunk& chunk, int resolution) {
 }
 
 constexpr std::int32_t kMinRenderableWaterDepthMm = 50; // 5 cm, shared by sampling and culling
+// Blend only neighbours within this surface band of the emitting cell's own level.
+constexpr float kMaxWaterCornerBandM = 0.5f;
 
-float SampleChunkWaterLevel(const Chunk& chunk, float world_x, float world_z, int resolution) {
+float SampleChunkWaterLevel(
+    const Chunk& chunk, float world_x, float world_z, int resolution, float reference_surface) {
     const Vec3 base_pos = Vec3(chunk.get_coords() * IVec3(CHUNK_SIZE_X, 0, CHUNK_SIZE_Z));
     const float local_x = world_x - base_pos.x;
     const float local_z = world_z - base_pos.z;
@@ -544,14 +547,13 @@ float SampleChunkWaterLevel(const Chunk& chunk, float world_x, float world_z, in
     const float h_z1 = glm::mix(h01, h11, tx);
     const float legacy_height = glm::mix(h_z0, h_z1, tz);
     const auto cells = static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution);
-    if (chunk.water_depth_mm.size() != cells) {
-        return legacy_height;
-    }
+    const bool have_depth = chunk.water_depth_mm.size() == cells;
 
     // A dry cell's level is its BED height, not a water surface. Interpolating
     // that height into a wet cell stretches the surface up a dry bank (or down
     // an empty excavation), producing translucent triangles over land. Keep the
-    // bilinear footprint, but normalize only the standing-water contributions.
+    // bilinear footprint, but normalize only finite, in-band surface contributions
+    // that hold standing water when the depth grid is complete.
     // Exactly four samples per corner; this changes render geometry only.
     const std::array<std::size_t, 4> samples = {
         static_cast<std::size_t>(z0 * resolution + x0),
@@ -562,19 +564,24 @@ float SampleChunkWaterLevel(const Chunk& chunk, float world_x, float world_z, in
         (1.0f - tx) * (1.0f - tz), tx * (1.0f - tz), (1.0f - tx) * tz, tx * tz};
     float surface_sum = 0.0f;
     float weight_sum = 0.0f;
-    bool all_wet = true;
+    bool all_contribute = true;
     for (std::size_t corner = 0; corner < samples.size(); ++corner) {
         const auto index = samples[corner];
-        if (chunk.water_depth_mm[index] > kMinRenderableWaterDepthMm) {
-            surface_sum += chunk.water_level_data[index] * weights[corner];
+        const float level = chunk.water_level_data[index];
+        if (std::isfinite(level) &&
+            (!have_depth || chunk.water_depth_mm[index] > kMinRenderableWaterDepthMm) &&
+            std::abs(level - reference_surface) <= kMaxWaterCornerBandM) {
+            surface_sum += level * weights[corner];
             weight_sum += weights[corner];
         } else {
-            all_wet = false;
+            all_contribute = false;
         }
     }
-    // Preserve fully wet and legacy interpolation. A zero-weight footprint is
-    // dry and is culled by GenerateWaterMesh before its heights can be emitted.
-    return all_wet || weight_sum == 0.0f ? legacy_height : surface_sum / weight_sum;
+    // Preserve unfiltered interpolation; an empty footprint stays at the cell's own surface.
+    if (all_contribute) {
+        return legacy_height;
+    }
+    return weight_sum == 0.0f ? reference_surface : surface_sum / weight_sum;
 }
 
 u32 FallbackTransitionMaterial(const Chunk& chunk, TerrainTransitionFace face) {
@@ -2219,10 +2226,14 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
             float world_x1 = world_x0 + cell_width_x;
             float world_z1 = world_z0 + cell_width_z;
 
-            float water_h00 = SampleChunkWaterLevel(water_source, world_x0, world_z0, resolution);
-            float water_h10 = SampleChunkWaterLevel(water_source, world_x1, world_z0, resolution);
-            float water_h01 = SampleChunkWaterLevel(water_source, world_x0, world_z1, resolution);
-            float water_h11 = SampleChunkWaterLevel(water_source, world_x1, world_z1, resolution);
+            float water_h00 =
+                SampleChunkWaterLevel(water_source, world_x0, world_z0, resolution, surface);
+            float water_h10 =
+                SampleChunkWaterLevel(water_source, world_x1, world_z0, resolution, surface);
+            float water_h01 =
+                SampleChunkWaterLevel(water_source, world_x0, world_z1, resolution, surface);
+            float water_h11 =
+                SampleChunkWaterLevel(water_source, world_x1, world_z1, resolution, surface);
 
             if (!std::isfinite(water_h00) || !std::isfinite(water_h10) ||
                 !std::isfinite(water_h01) || !std::isfinite(water_h11)) {
