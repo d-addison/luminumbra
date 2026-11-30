@@ -3422,6 +3422,22 @@ TEST(PassContext, FroxelPrewarmKeepsQualityFrozenReplayAndLatchedFailureGates) {
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+namespace Luminumbra::Rendering {
+// Reaches the pipeline's glass and lighting passes and shader root, so a test can rebuild
+// their programs from a scratch shader root.
+struct ShaderRosterTestPeer {
+    static GlassOitPass& glass(RenderPipeline& pipeline) {
+        return *pipeline.m_glass_oit_pass;
+    }
+    static LightingPass& lighting(RenderPipeline& pipeline) {
+        return *pipeline.m_lighting_pass;
+    }
+    static void set_root(RenderPipeline& pipeline, const std::filesystem::path& root) {
+        pipeline.m_root_path = root;
+    }
+};
+} // namespace Luminumbra::Rendering
+
 namespace {
 
 // Counts real program creations at the public GL boundary so a test can tell a
@@ -3886,6 +3902,23 @@ std::string GlassAccumWithWrongSamplerType(const ScratchShaderRoot& root) {
     return text;
 }
 
+// The lightning overlay fragment shader with u_scene declared as a cube sampler: it still
+// compiles and links, but the pass adopts that sampler as a 2D texture, so layout
+// validation rejects it.
+std::string LightningOverlayWithWrongSamplerType(const ScratchShaderRoot& root) {
+    std::string text = root.original("lightning_overlay.frag");
+    const auto replace = [&text](const std::string& from, const std::string& to) {
+        const auto at = text.find(from);
+        EXPECT_NE(at, std::string::npos) << from;
+        if (at != std::string::npos) {
+            text.replace(at, from.size(), to);
+        }
+    };
+    replace("uniform sampler2D u_scene;", "uniform samplerCube u_scene;");
+    replace("texture(u_scene, TexCoords).rgb", "texture(u_scene, vec3(TexCoords, 0.0)).rgb");
+    return text;
+}
+
 TEST(PassContext, GlassFailedFirstBuildAllocatesTargetsAndRendersAfterReload) {
     HiddenGlContext gl;
     ASSERT_TRUE(gl.ready()) << gl.error();
@@ -3974,6 +4007,10 @@ TEST(PassContext, GlassLayoutRejectedShaderIsRebuiltIndependentlyOfItsSibling) {
     EXPECT_EQ(pass.accum_shader(), nullptr);
     ASSERT_NE(pass.resolve_shader(), nullptr);
     const Shader* resolve = pass.resolve_shader().get();
+    // The rejection stays visible after the program is gone, for the reload report and
+    // shader health; the surviving sibling reports none.
+    EXPECT_NE(pass.accum_rejection().find("layout rejected"), std::string::npos);
+    EXPECT_TRUE(pass.resolve_rejection().empty());
 
     // The attempt is latched: glass frames neither recompile nor allocate targets.
     scene.frame(pass);
@@ -3988,6 +4025,7 @@ TEST(PassContext, GlassLayoutRejectedShaderIsRebuiltIndependentlyOfItsSibling) {
     EXPECT_FALSE(pass.reload_missing_shaders(scene.ctx, root.path()));
     EXPECT_EQ(creations.count, 3);
     EXPECT_EQ(pass.accum_shader(), nullptr);
+    EXPECT_NE(pass.accum_rejection().find("layout rejected"), std::string::npos);
     EXPECT_EQ(pass.resolve_shader().get(), resolve);
 
     // After the source is corrected, the reload restores glass without touching the
@@ -3997,6 +4035,7 @@ TEST(PassContext, GlassLayoutRejectedShaderIsRebuiltIndependentlyOfItsSibling) {
     EXPECT_EQ(creations.count, 4);
     ASSERT_NE(pass.accum_shader(), nullptr);
     EXPECT_TRUE(pass.accum_shader()->IsValid());
+    EXPECT_TRUE(pass.accum_rejection().empty());
     EXPECT_EQ(pass.resolve_shader().get(), resolve);
     EXPECT_EQ(scene.frame(pass), reference);
     EXPECT_TRUE(pass.has_targets());
@@ -4100,6 +4139,179 @@ TEST(PassContext, LightningFailedBuildStaysReloadableAndRendersAfterReload) {
         pass.destroy_lighting_fbo(scene.registry);
     }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, LightningLayoutRejectionIsLatchedUntilExplicitReload) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LightningPrewarmScene scene;
+    std::array<float, 4> reference{};
+    {
+        LightingPass clean;
+        clean.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        clean.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+        reference = scene.strike(clean);
+        clean.destroy_lighting_fbo(scene.registry);
+    }
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    ASSERT_GT(reference[0], 0.25f);
+    RenderContext frozen = scene.ctx;
+    frozen.frozen_replay = true;
+
+    ScratchShaderRoot root({"lightning_overlay.vert", "lightning_overlay.frag"});
+    root.write("lightning_overlay.frag", LightningOverlayWithWrongSamplerType(root));
+    LightingPass pass;
+    pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    pass.m_root_path = root.path();
+    pass.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+
+    // A reload before any build attempt stays lazy.
+    {
+        ProgramCreations untouched;
+        EXPECT_TRUE(pass.reload_rejected_lightning_overlay(scene.ctx));
+        EXPECT_EQ(untouched.count, 0);
+        EXPECT_EQ(pass.lightning_overlay_shader(), nullptr);
+    }
+
+    ProgramCreations creations;
+    // The first strike builds the program once; validation rejects and deletes it, and
+    // the rejected program never draws.
+    EXPECT_FLOAT_EQ(scene.strike(pass)[0], 0.25f);
+    EXPECT_EQ(creations.count, 1);
+    EXPECT_EQ(pass.lightning_overlay_shader(), nullptr);
+    EXPECT_NE(pass.lightning_overlay_rejection().find("layout rejected"), std::string::npos);
+
+    // Active strike frames and prewarm do not rebuild a latched rejection.
+    for (int frame = 0; frame < 5; ++frame) {
+        EXPECT_FLOAT_EQ(scene.strike(pass)[0], 0.25f);
+    }
+    EXPECT_FALSE(pass.prewarm_lightning_overlay(scene.ctx));
+    EXPECT_EQ(creations.count, 1);
+
+    // Frozen replay never reloads; an explicit reload with the source still broken builds
+    // once, rejects again, and re-latches.
+    EXPECT_FALSE(pass.reload_rejected_lightning_overlay(frozen));
+    EXPECT_EQ(creations.count, 1);
+    EXPECT_FALSE(pass.reload_rejected_lightning_overlay(scene.ctx));
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_FALSE(pass.lightning_overlay_rejection().empty());
+    for (int frame = 0; frame < 5; ++frame) {
+        EXPECT_FLOAT_EQ(scene.strike(pass)[0], 0.25f);
+    }
+    EXPECT_EQ(creations.count, 2);
+
+    // After the source is corrected the next strike alone changes nothing; the explicit
+    // reload clears the latch and the overlay draws.
+    root.restore("lightning_overlay.frag");
+    EXPECT_FLOAT_EQ(scene.strike(pass)[0], 0.25f);
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_TRUE(pass.reload_rejected_lightning_overlay(scene.ctx));
+    EXPECT_EQ(creations.count, 3);
+    EXPECT_TRUE(pass.lightning_overlay_rejection().empty());
+    ASSERT_NE(pass.lightning_overlay_shader(), nullptr);
+    EXPECT_TRUE(pass.lightning_overlay_shader()->IsValid());
+    EXPECT_EQ(scene.strike(pass), reference);
+    EXPECT_EQ(creations.count, 3);
+
+    // reset_shader (shutdown) clears a latch too, so a later prewarm builds afresh.
+    root.write("lightning_overlay.frag", LightningOverlayWithWrongSamplerType(root));
+    pass.reset_shader();
+    EXPECT_FALSE(pass.prewarm_lightning_overlay(scene.ctx));
+    EXPECT_EQ(creations.count, 4);
+    EXPECT_FALSE(pass.lightning_overlay_rejection().empty());
+    pass.reset_shader();
+    EXPECT_TRUE(pass.lightning_overlay_rejection().empty());
+    EXPECT_EQ(pass.lightning_overlay_shader(), nullptr);
+    root.restore("lightning_overlay.frag");
+    EXPECT_TRUE(pass.prewarm_lightning_overlay(scene.ctx));
+    EXPECT_EQ(creations.count, 5);
+    EXPECT_EQ(scene.strike(pass), reference);
+    pass.destroy_lighting_fbo(scene.registry);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, GlassDestroyClearsLayoutRejection) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    GlassPrewarmScene scene;
+    ScratchShaderRoot root(kGlassShaderFiles);
+    root.write("glass_oit.frag", GlassAccumWithWrongSamplerType(root));
+    GlassOitPass pass;
+    EXPECT_FALSE(pass.prewarm(scene.ctx, root.path()));
+    EXPECT_FALSE(pass.accum_rejection().empty());
+    pass.destroy();
+    EXPECT_TRUE(pass.accum_rejection().empty());
+    EXPECT_TRUE(pass.resolve_rejection().empty());
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, ReloadReportAndHealthShowLayoutRejectedShaders) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    ScopedEnv pinned_scale("LUMIN_RENDER_SCALE", "1.0");
+    RenderPipeline pipeline;
+    ASSERT_TRUE(pipeline.startup(64, 48, LUMINUMBRA_SOURCE_ROOT));
+    const auto rejected_health = [&pipeline](const std::string& name) {
+        for (const auto& entry : pipeline.get_shader_health()) {
+            if (entry.name == name && !entry.ok) {
+                return entry.diagnostic;
+            }
+        }
+        return std::string();
+    };
+    const auto has_failure = [](const RenderPipeline::ShaderReloadReport& report,
+                                const std::string& name) {
+        for (const std::string& failure : report.failures) {
+            if (failure.rfind(name + ": layout rejected", 0) == 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Break both programs' sampler layouts and rebuild them from the scratch root.
+    std::vector<std::string> files = kGlassShaderFiles;
+    files.push_back("lightning_overlay.vert");
+    files.push_back("lightning_overlay.frag");
+    ScratchShaderRoot root(files);
+    root.write("glass_oit.frag", GlassAccumWithWrongSamplerType(root));
+    root.write("lightning_overlay.frag", LightningOverlayWithWrongSamplerType(root));
+    ShaderRosterTestPeer::glass(pipeline).destroy();
+    ShaderRosterTestPeer::lighting(pipeline).reset_shader();
+    ShaderRosterTestPeer::lighting(pipeline).m_root_path = root.path();
+    ShaderRosterTestPeer::set_root(pipeline, root.path());
+    pipeline.prewarm_lazy_programs();
+
+    // Shader health lists each rejected program as not ok with the reason, even though
+    // the deleted program is gone from the roster.
+    EXPECT_NE(rejected_health("glass_oit").find("layout rejected"), std::string::npos);
+    EXPECT_NE(rejected_health("lightning_overlay").find("layout rejected"), std::string::npos);
+
+    // A reload that still rejects them reports each failure instead of looking clean.
+    const RenderPipeline::ShaderReloadReport broken = pipeline.reload_all_shaders();
+    EXPECT_TRUE(has_failure(broken, "glass_oit"));
+    EXPECT_TRUE(has_failure(broken, "lightning_overlay"));
+    EXPECT_GE(broken.kept, 2);
+
+    // Once the sources are corrected the reload recovers both and health clears.
+    root.restore("glass_oit.frag");
+    root.restore("lightning_overlay.frag");
+    const RenderPipeline::ShaderReloadReport fixed = pipeline.reload_all_shaders();
+    EXPECT_FALSE(has_failure(fixed, "glass_oit"));
+    EXPECT_FALSE(has_failure(fixed, "lightning_overlay"));
+    EXPECT_TRUE(rejected_health("glass_oit").empty());
+    EXPECT_TRUE(rejected_health("lightning_overlay").empty());
+
+    // Shutdown drops a rejection along with the programs.
+    root.write("glass_oit.frag", GlassAccumWithWrongSamplerType(root));
+    ShaderRosterTestPeer::glass(pipeline).destroy();
+    pipeline.prewarm_lazy_programs();
+    ASSERT_FALSE(rejected_health("glass_oit").empty());
+    pipeline.shutdown();
+    EXPECT_TRUE(rejected_health("glass_oit").empty());
 }
 
 } // namespace

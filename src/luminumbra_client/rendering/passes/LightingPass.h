@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <string>
 
 namespace Luminumbra::Rendering {
 
@@ -77,6 +78,16 @@ public:
     // execute_lightning_overlay stays the lazy fallback. Returns true when the program is
     // present and valid.
     bool prewarm_lightning_overlay(const RenderContext& ctx);
+    // Explicit reload for a layout-rejected overlay (it is deleted, so the roster cannot
+    // reload it): clears the rejection latch and builds once. Does nothing when the
+    // overlay was not rejected, when frozen replay is active, or before init_shader.
+    // Returns true when no rejection remains.
+    bool reload_rejected_lightning_overlay(const RenderContext& ctx);
+    // Why the overlay was rejected by layout validation; empty when it is not latched.
+    // Cleared by a successful reload and by reset_shader.
+    const std::string& lightning_overlay_rejection() const {
+        return m_lightning_overlay_rejection;
+    }
 
     FrameBufferObject& lighting_fbo() {
         return m_lighting_fbo;
@@ -110,6 +121,9 @@ private:
     // the lightning overlay program (full-screen additive). Built by prewarm during
     // world entry, or lazily on first use when prewarm did not run.
     std::unique_ptr<Shader> m_lightning_overlay_shader;
+    // Non-empty after layout validation deleted the overlay program: the latch that keeps
+    // strike frames from rebuilding it.
+    std::string m_lightning_overlay_rejection;
     // Single build path shared by prewarm and the lazy first-strike fallback.
     void build_lightning_overlay_shader();
     // Scratch texture holding a copy of the composited scene the overlay reads

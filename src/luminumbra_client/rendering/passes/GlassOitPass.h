@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace Luminumbra::Rendering {
@@ -68,6 +69,17 @@ public:
     const std::unique_ptr<Shader>& resolve_shader() const {
         return m_resolve_shader;
     }
+    // Why the last build of each program was rejected by layout validation; empty when
+    // the program is present, failed to compile (it then stays in the roster as an
+    // invalid program), or was never attempted. A rejected program is deleted, so this
+    // is how the reload report and shader health still see it. Cleared by a successful
+    // rebuild and by destroy().
+    const std::string& accum_rejection() const {
+        return m_accum_rejection;
+    }
+    const std::string& resolve_rejection() const {
+        return m_resolve_rejection;
+    }
 
 private:
     // Single shader build path shared by prewarm and the lazy first-glass-frame fallback.
@@ -79,6 +91,8 @@ private:
     bool create_targets(const RenderContext& ctx);
     std::unique_ptr<Shader> m_accum_shader;
     std::unique_ptr<Shader> m_resolve_shader;
+    std::string m_accum_rejection;
+    std::string m_resolve_rejection;
     bool m_shaders_built = false; // a build was attempted; cleared only by destroy()
     u32 m_fbo = 0;
     u32 m_accum_tex = 0;  // RGBA16F: rgb = sum(w*a*c), a = sum(w*a)
