@@ -228,6 +228,14 @@ TEST(ShadowCascadeSchedule, FrameGapsReversalsAndNonFiniteInputsForceAFullRefres
     EXPECT_NE(Plan(schedule, At(101)), kAll);
     EXPECT_EQ(Plan(schedule, At(101 + ShadowCascadeSchedule::kMaxInterval + 1)), kAll);
     EXPECT_NE(Plan(schedule, At(111)), kAll);
+    // Even a one-frame skip refreshes everything: with interval 4, a cascade due on the skipped
+    // frame would otherwise keep its layer for up to 2 * 4 - 1 frames.
+    EXPECT_EQ(Plan(schedule, At(113)), kAll);
+    EXPECT_NE(Plan(schedule, At(114)), kAll);
+    for (std::uint64_t gap = 2; gap <= ShadowCascadeSchedule::kMaxInterval; ++gap) {
+        auto gapped = Warm(kLow, 200);
+        EXPECT_EQ(Plan(gapped, At(200 + gap)), kAll) << "gap " << gap;
+    }
     EXPECT_EQ(Plan(schedule, At(50)), kAll); // frame index moved backwards
 
     Inputs nan = At(51);
