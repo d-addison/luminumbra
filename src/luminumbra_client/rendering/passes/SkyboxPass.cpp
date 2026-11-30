@@ -5,6 +5,7 @@
 #include "rendering/AttributedGl.h"
 
 #include "../PassShaderLayouts.h" // enumerable ExpectedLayout registry
+#include "../SkyTwilightModel.h"
 #include "../WeatherOverlayModel.h"
 #include "PassGlHelpers.h"
 #include "core/IsolationConfig.h"
@@ -333,7 +334,8 @@ void SkyboxPass::execute(const RenderContext& ctx,
         m_skybox_shader->setFloat("u_cloudShadowStrength", cloud.shadow_strength);
     }
 
-    //
+    // Twilight uniforms follow the sun elevation, adding a cool-to-warm glow only
+    // above astronomical twilight and handing over to the scattering dome in daylight.
     //  (defect 5) AURORA gate -- a deep-night-only strength from the sun's RAW
     //  elevation. u_skyDayFactor cannot separate dusk (sun on the horizon) from
     //  night (sun below), so derive the gate here: the sun must be clearly below
@@ -352,6 +354,8 @@ void SkyboxPass::execute(const RenderContext& ctx,
         // sun_up_factor >= -0.22 (dusk/twilight), full by -0.42 (deep night).
         const float aurora_strength = glm::smoothstep(-0.22f, -0.42f, sun_up_factor);
         m_skybox_shader->setFloat("u_auroraStrength", aurora_strength);
+        m_skybox_shader->setFloat("u_skyTwilight", SkyTwilightGlow(sun_up_factor));
+        m_skybox_shader->setFloat("u_skyTwilightWarmth", SkyTwilightWarmth(sun_up_factor));
 
         const auto weather =
             ResolveWeatherOverlayState(*ctx.weather_state, ctx.weather_type, ctx.weather_intensity);
