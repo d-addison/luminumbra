@@ -3080,8 +3080,15 @@ TEST(DiagnosticAttribution, OwnedLadderDrawPreservesCaptureWithoutQueries) {
     Contains(draw, "nullptr);");
     EXPECT_EQ(draw.find("glGet"), std::string::npos);
     EXPECT_EQ(draw.find("glIsEnabled"), std::string::npos);
-    // One error read per draw, after it, so a rejected draw aborts the capture.
-    EXPECT_EQ(Count(draw, "HasError()"), 1u);
+    // One error read before the draw refuses a tile whose prepare or bindings left an
+    // error, and one after it, so a rejected draw aborts the capture.
+    EXPECT_EQ(Count(draw, "HasError()"), 2u);
+    Contains(draw, "if (HasError())\n        return false;");
+    EXPECT_LT(draw.find("glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, ebo)"),
+              draw.find("if (HasError())"));
+    EXPECT_LT(draw.find("if (HasError())"),
+              draw.find("FarWorldDiagnosticDraw::Write(index_count)"));
+    EXPECT_LT(draw.find("if (HasError())"), draw.find("glDrawElements,"));
     Contains(draw, "success = !HasError();");
     EXPECT_LT(draw.find("glDrawElements,"), draw.find("success = !HasError();"));
     EXPECT_LT(draw.find("success = !HasError();"), draw.find("diagnostic.submitted = success"));

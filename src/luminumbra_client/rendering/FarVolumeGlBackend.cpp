@@ -342,6 +342,11 @@ bool FarVolumeGlDriver::DrawOwnedTile(std::uint32_t vao,
     glBindVertexArray(vao);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, vbo);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, ebo);
+    // Refuse before drawing when this tile's uniform prepare or the bindings above left a GL
+    // error. This read consumes that error, so the read after the draw only sees the draw's own.
+    // The bindings are restored once by UnbindLiveOwnership.
+    if (HasError())
+        return false;
     bool success = true;
     if (diagnostic.capture) {
         success = FarWorldDiagnosticDraw::Write(index_count);
@@ -354,8 +359,7 @@ bool FarVolumeGlDriver::DrawOwnedTile(std::uint32_t vao,
                                                     static_cast<GLsizei>(index_count),
                                                     static_cast<GLenum>(GL_UNSIGNED_INT),
                                                     nullptr);
-        // The one error read per owned draw also covers this tile's prepare, so a
-        // rejected draw is never counted, covered or captured as submitted.
+        // A rejected draw is never counted, covered or captured as submitted.
         success = !HasError();
     }
     diagnostic.submitted = success;
