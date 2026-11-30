@@ -10312,6 +10312,288 @@ TEST(RenderSmokeTest, GlassLayoutsRequireBothProgramsBeforeAccumulationAndResolv
     }
 }
 
+namespace {
+// Observe the framebuffer at a real pane draw; every draw still reaches the driver.
+class GlassFramebufferObservation {
+public:
+    GlassFramebufferObservation() {
+        Active() = this;
+        glad_glDrawArrays = Draw;
+    }
+    ~GlassFramebufferObservation() {
+        glad_glDrawArrays = m_draw;
+        Active() = nullptr;
+    }
+    GlassFramebufferObservation(const GlassFramebufferObservation&) = delete;
+    GlassFramebufferObservation& operator=(const GlassFramebufferObservation&) = delete;
+    GLint framebuffer = 0;
+    unsigned draws = 0;
+
+private:
+    static GlassFramebufferObservation*& Active() {
+        static GlassFramebufferObservation* active = nullptr;
+        return active;
+    }
+    static void GLAPIENTRY Draw(GLenum mode, GLint first, GLsizei count) {
+        auto& observation = *Active();
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &observation.framebuffer);
+        ++observation.draws;
+        observation.m_draw(mode, first, count);
+    }
+    PFNGLDRAWARRAYSPROC m_draw = glad_glDrawArrays;
+};
+
+struct BorrowedGlassScene {
+    // Two fixed extents, at most two panes and two donors; readbacks hold at most 32 * 24 pixels.
+    static constexpr std::size_t max_pixels = 32u * 24u;
+    using RevealPixels = std::array<float, max_pixels>;
+    using ColorPixels = std::array<float, max_pixels * 4u>;
+    RenderResourceRegistry registry;
+    LightingPass lighting;
+    Camera camera{glm::vec3(0, 0, 2)};
+    GlassOitPass glass;
+    std::vector<GlassPaneItem> panes{2};
+    std::array<GLuint, 2> vaos{};
+    std::array<GLuint, 2> buffers{};
+    std::array<GLuint, 2> donors{};
+    RenderContext ctx;
+    GlassOitPassInput input;
+    GLsizei width = 16;
+    GLsizei height = 12;
+
+    BorrowedGlassScene() {
+        glGenVertexArrays(2, vaos.data());
+        glGenBuffers(2, buffers.data());
+        glBindVertexArray(vaos[0]);
+        constexpr std::array<float, 18> pane_vertices{
+            -1, -1, 0, 1, -1, 0, 1, 1, 0, -1, -1, 0, 1, 1, 0, -1, 1, 0};
+        glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(pane_vertices), pane_vertices.data(), GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+        glBindVertexArray(vaos[1]);
+        constexpr std::array<float, 20> quad{-1, -1, 0, 0, 0, 1, -1, 0, 1, 0,
+                                             -1, 1,  0, 0, 1, 1, 1,  0, 1, 1};
+        glBindBuffer(GL_ARRAY_BUFFER, buffers[1]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad.data(), GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), nullptr);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1,
+                              2,
+                              GL_FLOAT,
+                              GL_FALSE,
+                              5 * sizeof(float),
+                              reinterpret_cast<void*>(3 * sizeof(float)));
+        glBindVertexArray(0);
+        panes[0].model = glm::scale(glm::translate(glm::mat4(1), glm::vec3(-0.2f, 0, -0.1f)),
+                                    glm::vec3(0.65f, 0.7f, 1));
+        panes[0].tint = glm::vec3(0.2f, 0.8f, 0.3f);
+        panes[0].thickness = 1;
+        panes[1].model = glm::scale(glm::translate(glm::mat4(1), glm::vec3(0.2f, 0, -0.3f)),
+                                    glm::vec3(0.65f, 0.7f, 1));
+        panes[1].tint = glm::vec3(0.7f, 0.2f, 0.5f);
+        panes[1].thickness = 0.7f;
+        input = {.glass_items = &panes, .glass_vao = vaos[0], .root_path = SourceRoot()};
+        ctx.camera = &camera;
+        ctx.screen_width = 64;
+        ctx.screen_height = 64;
+        ctx.screen_quad_vao = vaos[1];
+        ctx.projection[2][2] = -0.5f;
+        ctx.projection[3][2] = 0.5f;
+        resize(false);
+    }
+    ~BorrowedGlassScene() {
+        glass.destroy();
+        lighting.destroy_lighting_fbo(registry);
+        glDeleteTextures(2, donors.data());
+        glDeleteBuffers(2, buffers.data());
+        glDeleteVertexArrays(2, vaos.data());
+    }
+    void resize(bool enlarged) {
+        lighting.destroy_lighting_fbo(registry);
+        width = enlarged ? 32 : 16;
+        height = enlarged ? 24 : 12;
+        ctx.internal_width = static_cast<unsigned>(width);
+        ctx.internal_height = static_cast<unsigned>(height);
+        lighting.init_lighting_fbo(registry, ctx.internal_width, ctx.internal_height);
+        const auto& target = lighting.lighting_fbo();
+        ctx.lit_scene = FboHandle{target.fbo_id};
+        ctx.lit_scene_depth = RenderbufferHandle{target.depth_texture};
+        ctx.opaque_scene = TextureHandle{target.opaque_color_texture};
+        constexpr std::array<float, 4> background{0.8f, 0.7f, 0.6f, 1};
+        glClearTexImage(ctx.opaque_scene.id, 0, GL_RGBA, GL_FLOAT, background.data());
+    }
+    GLuint make_donor(bool enlarged) {
+        GLuint& texture = donors[enlarged ? 1u : 0u];
+        glCreateTextures(GL_TEXTURE_2D, 1, &texture);
+        glTextureStorage2D(texture, 1, GL_R16F, width, height);
+        glTextureParameteri(texture, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTextureParameteri(texture, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        return texture;
+    }
+    void poison(GLuint texture) const {
+        RevealPixels garbage{};
+        for (std::size_t i = 0; i < garbage.size(); ++i) {
+            garbage[i] = 0.125f + 0.25f * static_cast<float>(i % 4u);
+        }
+        glTextureSubImage2D(texture, 0, 0, 0, width, height, GL_RED, GL_FLOAT, garbage.data());
+    }
+    static RevealPixels reveal_pixels(GLuint texture) {
+        RevealPixels pixels{};
+        glGetTextureImage(texture, 0, GL_RED, GL_FLOAT, sizeof(pixels), pixels.data());
+        return pixels;
+    }
+    GLuint accumulate() {
+        glBindFramebuffer(GL_FRAMEBUFFER, ctx.lit_scene.id);
+        glDisable(GL_SCISSOR_TEST);
+        glDepthMask(GL_TRUE);
+        glClearDepth(0);
+        glClearColor(0.8f, 0.7f, 0.6f, 1);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        GlassFramebufferObservation observation;
+        glass.execute_accum(ctx, input);
+        EXPECT_EQ(observation.draws, panes.size());
+        EXPECT_NE(observation.framebuffer, 0);
+        if (observation.framebuffer == 0) {
+            return 0;
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(observation.framebuffer));
+        EXPECT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+        GLint type = 0;
+        GLint texture = 0;
+        glGetFramebufferAttachmentParameteriv(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+        EXPECT_EQ(type, GL_TEXTURE);
+        glGetFramebufferAttachmentParameteriv(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &texture);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (texture != 0) {
+            GLint texture_width = 0;
+            GLint texture_height = 0;
+            GLint format = 0;
+            glGetTextureLevelParameteriv(
+                static_cast<GLuint>(texture), 0, GL_TEXTURE_WIDTH, &texture_width);
+            glGetTextureLevelParameteriv(
+                static_cast<GLuint>(texture), 0, GL_TEXTURE_HEIGHT, &texture_height);
+            glGetTextureLevelParameteriv(
+                static_cast<GLuint>(texture), 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+            EXPECT_EQ(texture_width, width);
+            EXPECT_EQ(texture_height, height);
+            EXPECT_EQ(format, GL_R16F);
+        }
+        return static_cast<GLuint>(texture);
+    }
+    ColorPixels composite() {
+        glass.execute_resolve(ctx, input);
+        ColorPixels pixels{};
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, ctx.lit_scene.id);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glReadPixels(0, 0, width, height, GL_RGBA, GL_FLOAT, pixels.data());
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        return pixels;
+    }
+};
+} // namespace
+
+TEST(RenderSmokeTest, GlassBorrowedRevealAttachmentOwnershipAndResize) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    BorrowedGlassScene scene;
+    const GLuint borrowed = scene.make_donor(false);
+    scene.poison(borrowed);
+    scene.glass.set_borrowed_reveal_target(borrowed);
+    ASSERT_EQ(scene.accumulate(), borrowed);
+    ASSERT_TRUE(scene.glass.has_targets());
+    const auto original_contents = BorrowedGlassScene::reveal_pixels(borrowed);
+    ASSERT_EQ(scene.accumulate(), borrowed); // Reuse the existing targets.
+    scene.glass.destroy_targets();
+    EXPECT_FALSE(scene.glass.has_targets());
+    ASSERT_EQ(glIsTexture(borrowed), GL_TRUE);
+    EXPECT_EQ(BorrowedGlassScene::reveal_pixels(borrowed), original_contents);
+
+    const GLuint private_reveal = scene.accumulate(); // No new offer.
+    ASSERT_NE(private_reveal, 0u);
+    ASSERT_NE(private_reveal, borrowed);
+    ASSERT_EQ(glIsTexture(private_reveal), GL_TRUE);
+    scene.glass.destroy_targets();
+    EXPECT_EQ(glIsTexture(private_reveal), GL_FALSE);
+    const GLuint next_private = scene.accumulate();
+    ASSERT_NE(next_private, 0u);
+    ASSERT_NE(next_private, borrowed);
+    scene.glass.destroy();
+    EXPECT_EQ(glIsTexture(next_private), GL_FALSE);
+    ASSERT_EQ(glIsTexture(borrowed), GL_TRUE);
+    EXPECT_EQ(BorrowedGlassScene::reveal_pixels(borrowed), original_contents);
+
+    scene.resize(true); // Replace lighting depth only after the glass FBO is released.
+    const GLuint resized_borrowed = scene.make_donor(true);
+    ASSERT_NE(resized_borrowed, borrowed);
+    scene.poison(resized_borrowed);
+    scene.glass.set_borrowed_reveal_target(resized_borrowed);
+    ASSERT_EQ(scene.accumulate(), resized_borrowed);
+    ASSERT_TRUE(scene.glass.has_targets());
+    const auto resized_contents = BorrowedGlassScene::reveal_pixels(resized_borrowed);
+    scene.glass.destroy();
+    EXPECT_FALSE(scene.glass.has_targets());
+    ASSERT_EQ(glIsTexture(resized_borrowed), GL_TRUE);
+    EXPECT_EQ(BorrowedGlassScene::reveal_pixels(resized_borrowed), resized_contents);
+    ASSERT_EQ(glIsTexture(borrowed), GL_TRUE);
+    EXPECT_EQ(BorrowedGlassScene::reveal_pixels(borrowed), original_contents);
+    const GLuint resized_private = scene.accumulate();
+    ASSERT_NE(resized_private, 0u);
+    EXPECT_NE(resized_private, resized_borrowed);
+    EXPECT_NE(resized_private, borrowed);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(RenderSmokeTest, GlassBorrowedRevealCompositeMatchesPrivateAfterReuseAndResize) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    BorrowedGlassScene scene;
+    for (const bool enlarged : {false, true}) {
+        SCOPED_TRACE(enlarged);
+        scene.glass.destroy_targets();
+        scene.resize(enlarged);
+        const GLuint private_reveal = scene.accumulate();
+        ASSERT_NE(private_reveal, 0u);
+        // Seed the reference explicitly so omitting the pass clear cannot depend on
+        // undefined initial texture storage in the private path.
+        constexpr float one = 1;
+        glClearTexImage(private_reveal, 0, GL_RED, GL_FLOAT, &one);
+        ASSERT_EQ(scene.accumulate(), private_reveal);
+        const auto private_pixels = scene.composite();
+        const auto private_reveal_pixels = BorrowedGlassScene::reveal_pixels(private_reveal);
+        const auto center =
+            static_cast<std::size_t>((scene.height / 2) * scene.width + scene.width / 2);
+        // Both panes cover the center: reveal = (1 - 0.85)^2. The corner has no glass.
+        EXPECT_NEAR(private_reveal_pixels[center], 0.0225f, 0.0001f);
+        EXPECT_FLOAT_EQ(private_reveal_pixels[0], 1);
+        EXPECT_LT(private_pixels[center * 4u], private_pixels[0] - 0.1f);
+        scene.glass.destroy_targets();
+        EXPECT_EQ(glIsTexture(private_reveal), GL_FALSE);
+
+        const GLuint borrowed = scene.make_donor(enlarged);
+        scene.glass.set_borrowed_reveal_target(borrowed);
+        // First use and reuse must both clear the donor's spatially varying garbage.
+        for (int frame = 0; frame < 2; ++frame) {
+            SCOPED_TRACE(frame);
+            scene.poison(borrowed);
+            const auto garbage = BorrowedGlassScene::reveal_pixels(borrowed);
+            EXPECT_FLOAT_EQ(garbage[0], 0.125f);
+            EXPECT_FLOAT_EQ(garbage[1], 0.375f);
+            ASSERT_EQ(scene.accumulate(), borrowed);
+            EXPECT_EQ(BorrowedGlassScene::reveal_pixels(borrowed), private_reveal_pixels);
+            EXPECT_EQ(scene.composite(), private_pixels);
+        }
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+}
+
 TEST(RenderSmokeTest, UnavailableGlassProgramsSkipBeforeAllocatingTargets) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
