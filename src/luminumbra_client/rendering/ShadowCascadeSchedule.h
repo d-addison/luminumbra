@@ -153,9 +153,9 @@ private:
         if (!Finite(in.camera_position) || !Finite(in.camera_forward) ||
             !Finite(in.light_direction))
             return true;
-        // Time moved backwards, or frames were skipped for longer than any cascade interval.
-        if (in.frame_index < prev.frame_index ||
-            in.frame_index - prev.frame_index > static_cast<std::uint64_t>(kMaxInterval))
+        // Time moved backwards or any frame was skipped: a cascade due on a skipped frame
+        // would otherwise wait for its next due frame and stay stale past its interval.
+        if (in.frame_index != prev.frame_index + 1u)
             return true;
         if (in.resize_generation != prev.resize_generation)
             return true;
