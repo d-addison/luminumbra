@@ -169,6 +169,142 @@ FarVolumeUploadBackend Backend(std::size_t& calls) {
 }
 } // namespace
 
+namespace {
+struct MotionOrder {
+    FarCameraMotion motion;
+    std::size_t selected = 0;
+};
+class FarVolumeResidencyMotion : public ::testing::TestWithParam<MotionOrder> {};
+} // namespace
+
+TEST_P(FarVolumeResidencyMotion, BuildOrderIsDeterministicAndPreservesMembership) {
+    const auto& [motion, selected] = GetParam();
+    const std::array requests{Wanted({5, -1, 0}), Wanted({5, 1, 0})};
+    const auto center = static_cast<double>(FarTileEdgeMeters(5)) / 2.0;
+    JobSystem jobs;
+    jobs.startup(2);
+    for (unsigned repetition = 0; repetition < 2; ++repetition) {
+        SCOPED_TRACE(repetition);
+        FarVolumeTierMemory memory(Budgets());
+        FarVolumeResidency owner(jobs, memory, Limits());
+        auto manifest = requests;
+        if (repetition != 0) {
+            std::reverse(manifest.begin(), manifest.end());
+        }
+        ASSERT_TRUE(owner.ReplaceWanted(manifest));
+        const auto frame = owner.AdvanceFrame(center, center, {1, 0, 0, motion}, Producer(), {});
+        CheckFrameWork(frame);
+        ASSERT_EQ(frame.dispatched, 1u);
+        EXPECT_EQ(frame.build_attempts, 1u);
+        const auto dispatched = owner.Observe(requests[selected].identity.key);
+        const auto waiting = owner.Observe(requests[1 - selected].identity.key);
+        ASSERT_TRUE(dispatched);
+        ASSERT_TRUE(waiting);
+        if (!dispatched || !waiting) {
+            return;
+        }
+        EXPECT_EQ(dispatched->desired, requests[selected].identity);
+        EXPECT_EQ(waiting->desired, requests[1 - selected].identity);
+        EXPECT_TRUE(dispatched->eligibility == FarVolumeEligibility::Building ||
+                    dispatched->eligibility == FarVolumeEligibility::Pending);
+        EXPECT_EQ(waiting->eligibility, FarVolumeEligibility::Wanted);
+        const auto snapshot = owner.Snapshot();
+        std::size_t tracked = 0;
+        for (const auto& tier : snapshot) {
+            tracked += tier.wanted;
+        }
+        EXPECT_EQ(tracked, requests.size());
+        EXPECT_EQ(snapshot[4].wanted, requests.size());
+        EXPECT_FALSE(owner.Observe({5, 0, 0}));
+    }
+}
+
+TEST_P(FarVolumeResidencyMotion, UploadOrderIsDeterministicAndPreservesDeferredReadyTile) {
+    const auto& [motion, selected] = GetParam();
+    const std::array requests{Wanted({5, -1, 0}), Wanted({5, 1, 0})};
+    const auto center = static_cast<double>(FarTileEdgeMeters(5)) / 2.0;
+    JobSystem jobs;
+    jobs.startup(2);
+    for (unsigned repetition = 0; repetition < 2; ++repetition) {
+        SCOPED_TRACE(repetition);
+        FarVolumeTierMemory memory(Budgets());
+        FarVolumeResidency owner(jobs, memory, Limits());
+        auto manifest = requests;
+        if (repetition != 0) {
+            std::reverse(manifest.begin(), manifest.end());
+        }
+        ASSERT_TRUE(owner.ReplaceWanted(manifest));
+        ASSERT_TRUE(WaitReady(owner, requests, Producer(true)));
+        const auto ready = owner.Observe(requests[selected].identity.key);
+        ASSERT_TRUE(ready);
+        if (!ready) {
+            return;
+        }
+        ASSERT_GT(ready->ready_upload_bytes, 0u);
+        std::size_t calls = 0;
+        const auto frame = owner.AdvanceFrame(
+            center, center, {0, 1, 32ULL * 1024 * 1024, motion}, {}, Backend(calls));
+        CheckFrameWork(frame);
+        EXPECT_EQ(frame.upload_attempts, 1u);
+        EXPECT_EQ(frame.uploaded, 1u);
+        EXPECT_EQ(frame.upload_bytes, ready->ready_upload_bytes);
+        EXPECT_EQ(calls, 1u);
+        const auto uploaded = owner.Observe(requests[selected].identity.key);
+        const auto deferred = owner.Observe(requests[1 - selected].identity.key);
+        ASSERT_TRUE(uploaded);
+        ASSERT_TRUE(deferred);
+        if (!uploaded || !deferred) {
+            return;
+        }
+        EXPECT_EQ(uploaded->desired, requests[selected].identity);
+        EXPECT_EQ(deferred->desired, requests[1 - selected].identity);
+        EXPECT_EQ(uploaded->eligibility, FarVolumeEligibility::Settled);
+        EXPECT_EQ(deferred->eligibility, FarVolumeEligibility::Ready);
+        EXPECT_EQ(owner.Snapshot()[4].wanted, requests.size());
+    }
+}
+
+TEST_P(FarVolumeResidencyMotion, MotionDoesNotChangeGeometricEvictionOrder) {
+    JobSystem jobs;
+    jobs.startup(2);
+    FarVolumeTierMemory memory(Budgets());
+    FarVolumeResidency owner(jobs, memory, Limits());
+    const std::array initial{
+        Wanted({5, -1, 0}), Wanted({5, 0, 0}), Wanted({4, -1, 0}), Wanted({4, 1, 0})};
+    ASSERT_TRUE(owner.ReplaceWanted(initial));
+    ASSERT_TRUE(WaitReady(owner, initial, Producer(true)));
+    std::size_t calls = 0;
+    ASSERT_EQ(owner.AdvanceFrame(0, 0, {0, 4, 32ULL * 1024 * 1024}, {}, Backend(calls)).uploaded,
+              initial.size());
+    const auto* retained = owner.Resource(initial[2].identity.key);
+    ASSERT_NE(retained, nullptr);
+    ASSERT_NE(owner.Resource(initial[3].identity.key), nullptr);
+    auto* pool = memory.Pool(4);
+    ASSERT_NE(pool, nullptr);
+    auto added = Wanted({4, 0, 1});
+    added.build_headroom_bytes = pool->limit() - pool->used() + 1;
+    ASSERT_TRUE(
+        owner.ReplaceWanted(std::array{initial[0], initial[1], initial[2], initial[3], added}));
+    const auto edge = static_cast<double>(FarTileEdgeMeters(4));
+    // The positive tile is farther geometrically, even when travel favours it.
+    const auto frame = owner.AdvanceFrame(
+        0.4 * edge, 0.5 * edge, {1, 0, 0, GetParam().motion}, Producer(true), {});
+    CheckFrameWork(frame);
+    EXPECT_EQ(frame.dispatched, 1u);
+    EXPECT_EQ(frame.evicted, 1u);
+    EXPECT_EQ(owner.Resource(initial[2].identity.key), retained);
+    EXPECT_EQ(Observation(owner, initial[3].identity.key).eligibility,
+              FarVolumeEligibility::BudgetEvicted);
+}
+
+INSTANTIATE_TEST_SUITE_P(CameraTravel,
+                         FarVolumeResidencyMotion,
+                         ::testing::Values(MotionOrder{{}, 0},
+                                           MotionOrder{{kFarMotionFullSpeedMps, 0.0, 1.0, 0.0}, 1},
+                                           MotionOrder{{-kFarMotionFullSpeedMps, 0.0, -1.0, 0.0},
+                                                       0},
+                                           MotionOrder{{kFarMotionMinSpeedMps, 0.0, 1.0, 0.0}, 0}));
+
 TEST(FarVolumeResidency, PerTierWorkReconcilesWithFrameTotals) {
     JobSystem jobs;
     jobs.startup(2);

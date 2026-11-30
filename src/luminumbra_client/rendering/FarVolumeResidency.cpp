@@ -344,8 +344,8 @@ bool FarVolumeResidency::Headroom(std::size_t number,
             if (!parent || !World::IsFarTileCovering(parent->uploaded.Status(
                                parent->desired->identity, parent->desired->intent)))
                 continue;
-            if (!candidate || entry.distance > candidate->distance ||
-                (entry.distance == candidate->distance &&
+            if (!candidate || entry.eviction_distance > candidate->eviction_distance ||
+                (entry.eviction_distance == candidate->eviction_distance &&
                  key < RequireEngaged(candidate->desired).identity.key))
                 candidate = &entry;
         }
@@ -388,7 +388,11 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
             if (!entry.desired)
                 continue;
             tier->order.push_back(i);
-            entry.distance = World::FarTileNearestDistance(entry.desired->identity.key, x, z);
+            // Eviction remains geometric; motion only orders builds and uploads.
+            entry.eviction_distance =
+                World::FarTileNearestDistance(entry.desired->identity.key, x, z);
+            entry.distance =
+                World::FarTilePriorityDistance(entry.desired->identity.key, x, z, limits.motion);
             if ((entry.eligibility == FarVolumeEligibility::Building ||
                  entry.eligibility == FarVolumeEligibility::Pending) &&
                 held < tier->completion_slots) {
