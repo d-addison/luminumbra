@@ -3755,7 +3755,11 @@ TEST(WaterfallSurvey, BakedEndpointsAreaFacingAndDiagnosticIndicesStayTogether) 
         EXPECT_FLOAT_EQ(top.y,
                         std::max(site.crest.y, world.WaterLevelAt(site.crest.x, site.crest.z)));
         EXPECT_NEAR(glm::length(bottom - site.foot), 0.0f, 0.001f);
-        EXPECT_NEAR(bottom.y, world.GetTerrainHeightAt(site.foot.x, site.foot.z), 0.001f);
+        // A fall landing in a lake or the sea ends at that water surface.
+        EXPECT_NEAR(bottom.y,
+                    std::max(world.GetTerrainHeightAt(site.foot.x, site.foot.z),
+                             world.WaterLevelAt(site.foot.x, site.foot.z)),
+                    0.001f);
         const auto triangle_normal = glm::cross(vertex(1) - vertex(0), vertex(2) - vertex(0));
         EXPECT_GT(glm::length(triangle_normal), 0.0f);
         EXPECT_GT(glm::dot(triangle_normal, glm::vec3(site.flow_dir.x, 0, site.flow_dir.y)), 0.0f);
