@@ -138,7 +138,7 @@
     "res/shaders/debug_view.frag": "1cf6e11af393befe2df9fd2d74588616694b2782a826552025307668f100b75a"
   },
   "inputs": {
-    "res/shaders/enhanced_skybox.frag": "b9034a52f898137f41ffd7501b5d8ba2baa6f404c73fe05f2b31acd529ae5ce7",
+    "res/shaders/enhanced_skybox.frag": "275392fd46eb9f6dc6fc002d94e5843d028ee3468bed68c10a86c07d3619f618",
     "res/shaders/foliage.frag": "fc0345ef7d4d7895acb440bf34a728b3cfd478186742948528e47f7202c6daae",
     "res/shaders/foliage.vert": "aba0d84c40685a71d6b332d8e3e72ff68144d2aa6b01a3a89abcd70bd6c2c20f",
     "res/shaders/g_buffer.frag": "6e07692ad1d04e3fdaa79184c03d31d4d61965ea0e4c77e8de48fa98b57a227d",

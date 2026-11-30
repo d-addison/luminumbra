@@ -623,7 +623,7 @@ void main()
     // Deepen the hue so the bright midday sky still resolves a clearly warm
     // (pale-amber) band rather than the too-blue Rayleigh dome. R stays ~1
     // (peak), G/B pushed DOWN (exponent > 1 on a sub-unit value shrinks it). At
-    // low sun the hue is already deeply red so this saturates harmlessly.
+    // low sun the hue is already deeply red, so its weight must stay bounded.
     aerialHue = pow(clamp(aerialHue, vec3(0.0), vec3(1.0)), vec3(1.0, 1.45, 2.6));
     float aerialHorizonF = 1.0 - 0.55 * smoothstep(0.25, 1.0, max(viewDir.y, 0.0));
     float aerialTowardSun = 0.80 + 0.20 * clamp(dot(viewDir, u_sunDirection), -1.0, 1.0);
@@ -635,13 +635,13 @@ void main()
     // Night fade: hold the warm grade through dusk (dayFactor ~0.43); only fade
     // it out at deep night. A plain `* dayFactor` halved the warmth at dusk.
     float aerialNightFade = smoothstep(0.0, 0.22, dayFactor);
-    // A broad low-sun lobe keeps the sun-side half warm, not just the sun disc.
-    // The horizon-to-zenith band retains 45% overhead; the opposite horizon gets
-    // weight 0.8 versus 1.0 toward the sun, preserving both colour gradients.
+    // A broad low-sun lobe warms the sun-side horizon without a floor on the
+    // opposite side. Retain only 20% of the band overhead and cap its weight at
+    // 0.65: at full low-sun blend, even a pure-red hue retains 35% of the blue.
     // Blend back to the original weight as the sun climbs, leaving noon unchanged.
-    float duskLobe = 0.50 + 0.50 * clamp(dot(viewDir, u_sunDirection) * 0.5 + 0.5, 0.0, 1.0);
-    float duskBand = 1.0 - 0.55 * smoothstep(0.25, 1.0, max(viewDir.y, 0.0));
-    float duskWarm = clamp(duskLobe * duskBand * 1.6, 0.0, 1.0);
+    float duskLobe = clamp(dot(viewDir, u_sunDirection) * 2.0, 0.0, 1.0);
+    float duskBand = 1.0 - 0.80 * smoothstep(0.25, 1.0, max(viewDir.y, 0.0));
+    float duskWarm = clamp(duskLobe * duskBand * 2.0, 0.0, 0.65);
     float lowSunAmount = 1.0 - smoothstep(0.10, 0.45, u_sunCosZenith);
     float aerialWarm = mix(clamp(aerialHorizonF * aerialTowardSun * aerialLowSun, 0.0, 1.0),
                            duskWarm, lowSunAmount)
