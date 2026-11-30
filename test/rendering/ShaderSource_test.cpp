@@ -1,5 +1,6 @@
 #include "luminumbra_client/rendering/IndexedUniformNames.h"
 #include "luminumbra_client/rendering/ShaderSource.h"
+#include "luminumbra_client/rendering/passes/PassUniformLocations.h"
 
 #include <gtest/gtest.h>
 
@@ -197,5 +198,76 @@ TEST(IndexedUniformNames, RefusedIndexAndFailedBuildDoNotPublishEntries) {
     IndexedUniformNames<0> empty;
     EXPECT_THROW(empty.Get(0, 0, build), std::out_of_range);
     EXPECT_EQ(builds, 4U);
+}
+
+using Luminumbra::Rendering::PassUniformLocations;
+
+TEST(PassUniformLocations, ResolvesOncePerProgramIdentityAndGeneration) {
+    PassUniformLocations<3> cache;
+    std::size_t resolves = 0;
+    const auto resolve = [&](std::size_t index) {
+        ++resolves;
+        return static_cast<std::int32_t>(10 + index);
+    };
+    const int owner_a = 0;
+    const int owner_b = 0;
+    // Every later frame with the same identity reads the stored locations.
+    for (int frame = 0; frame < 5; ++frame) {
+        const auto& locations = cache.Get(&owner_a, 7, 1, resolve);
+        EXPECT_EQ(locations[0], 10);
+        EXPECT_EQ(locations[2], 12);
+    }
+    EXPECT_EQ(resolves, 3U);
+    // A successful reload bumps the generation and re-resolves exactly once.
+    cache.Get(&owner_a, 7, 2, resolve);
+    cache.Get(&owner_a, 7, 2, resolve);
+    EXPECT_EQ(resolves, 6U);
+    // A different program name or Shader object is a different identity.
+    cache.Get(&owner_a, 8, 2, resolve);
+    EXPECT_EQ(resolves, 9U);
+    cache.Get(&owner_b, 8, 2, resolve);
+    EXPECT_EQ(resolves, 12U);
+    cache.Get(&owner_b, 8, 2, resolve);
+    EXPECT_EQ(resolves, 12U);
+}
+
+TEST(PassUniformLocations, ResetForcesResolveAndKeepsMissingUniformsAsNegative) {
+    PassUniformLocations<2> cache;
+    std::size_t resolves = 0;
+    const auto resolve = [&](std::size_t index) {
+        ++resolves;
+        return index == 0 ? std::int32_t{4} : std::int32_t{-1};
+    };
+    const int owner = 0;
+    EXPECT_EQ(cache.Get(&owner, 3, 1, resolve)[1], -1);
+    cache.Get(&owner, 3, 1, resolve);
+    EXPECT_EQ(resolves, 2U);
+    cache.Reset();
+    EXPECT_EQ(cache.Get(&owner, 3, 1, resolve)[0], 4);
+    EXPECT_EQ(resolves, 4U);
+}
+
+TEST(PassUniformLocations, FailedResolveKeepsPreviousIdentityUsable) {
+    PassUniformLocations<2> cache;
+    bool refuse = false;
+    std::size_t resolves = 0;
+    const auto resolve = [&](std::size_t index) -> std::int32_t {
+        if (refuse && index == 1) {
+            throw std::runtime_error("resolve refused");
+        }
+        ++resolves;
+        return static_cast<std::int32_t>(index);
+    };
+    const int owner = 0;
+    cache.Get(&owner, 3, 1, resolve);
+    refuse = true;
+    EXPECT_THROW(cache.Get(&owner, 3, 2, resolve), std::runtime_error);
+    // The previous generation still hits; the failed one stays eligible for a retry.
+    const auto before = resolves;
+    EXPECT_EQ(cache.Get(&owner, 3, 1, resolve)[1], 1);
+    EXPECT_EQ(resolves, before);
+    refuse = false;
+    EXPECT_EQ(cache.Get(&owner, 3, 2, resolve)[1], 1);
+    EXPECT_GT(resolves, before);
 }
 } // namespace

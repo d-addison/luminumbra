@@ -3,6 +3,7 @@
 #include "../StaticPropSpatialIndex.h"
 #include "../UploadBudget.h"
 #include "FarWorldPassUniforms.h"
+#include "PassUniformLocations.h"
 
 #include "../GBuffer.h"       // GBuffer attachments (value member)
 #include "../RenderContext.h" // per-frame pass contract (RenderContext)
@@ -34,6 +35,11 @@ class Camera;
 class StaticDrawPass;
 class Shader;
 struct Mesh;
+
+// Uniform counts for the per-batch (static props) and per-creature (skinned) draw loops.
+inline constexpr std::size_t kStaticBatchUniformCount = 11;
+inline constexpr std::size_t kSkinnedDrawUniformCount = 3;
+
 class RenderResourceRegistry;
 
 // Deferred geometry (G-Buffer) render pass extracted from RenderPipeline
@@ -185,6 +191,10 @@ private:
     FarWorldPassUniforms m_geometry_far_uniforms, m_static_far_uniforms, m_skinned_far_uniforms;
     FarWorldPassUniforms m_geometry_ladder_uniforms, m_static_ladder_uniforms,
         m_skinned_ladder_uniforms;
+    // Per-batch / per-creature uniform locations, resolved when a shader is built or
+    // reloaded. Diagnostic variants use call-local storage, never these members.
+    PassUniformLocations<kStaticBatchUniformCount> m_static_batch_locations;
+    PassUniformLocations<kSkinnedDrawUniformCount> m_skinned_draw_locations;
     GBuffer m_gbuffer;
     std::unique_ptr<StaticDrawPass> m_authored_pass;
     std::unique_ptr<Shader> m_geometry_shader;
