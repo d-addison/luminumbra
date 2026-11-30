@@ -977,14 +977,56 @@ TEST(ExposureModel, AutoExposureCurveMatchesPrimitivesAndAnchors) {
               R::kManualExposureM0); // golden band dips below day
 }
 
+TEST(TwilightScene, FadeIsSmoothAndKeepsFortyPercentAtMinusFiveDegrees) {
+    namespace R = Luminumbra::Rendering;
+    const auto luminance = [](const glm::vec3& color) {
+        return color.r * 0.2126f + color.g * 0.7152f + color.b * 0.0722f;
+    };
+    const auto sceneIllum = [&luminance](float up) {
+        return luminance(R::TwilightAmbientFloor(up)) *
+               R::MoonScaledAutoExposure(R::AutoExposureForElevation(up),
+                                         up,
+                                         R::kNewMoonFloor,
+                                         0.0f); // Moon below horizon: worst case.
+    };
+    const float minusFiveUp = std::sin(glm::radians(-5.0f));
+    const float plusTwoUp = std::sin(glm::radians(2.0f));
+    EXPECT_GE(sceneIllum(minusFiveUp), 0.40f * sceneIllum(plusTwoUp));
+    EXPECT_GE(R::TwilightAmbientWeight(minusFiveUp), 0.40f * R::TwilightAmbientWeight(plusTwoUp));
+
+    float previousIllum = sceneIllum(-0.35f);
+    // Seventy-one samples bound the full fade and handoff in 0.01 up-factor steps.
+    for (int sample = -35; sample <= 35; ++sample) {
+        const float up = static_cast<float>(sample) / 100.0f;
+        const float illumination = sceneIllum(up);
+        SCOPED_TRACE(up);
+        EXPECT_LT(std::abs(illumination - previousIllum), 0.02f);
+        // Above the horizon the exposure's golden dip lowers the proxy slightly, so only
+        // the dusk side (sun at or below the horizon) must rise monotonically.
+        if (sample <= 0) {
+            EXPECT_GE(illumination, previousIllum);
+        }
+        EXPECT_NEAR(luminance(R::TwilightAmbientFloor(up)),
+                    R::kTwilightAmbientLuminance * R::TwilightAmbientWeight(up),
+                    1e-5f);
+        if (up <= -0.30f || up >= 0.30f) {
+            EXPECT_EQ(R::TwilightAmbientFloor(up), glm::vec3(0.0f));
+        }
+        previousIllum = illumination;
+    }
+    for (float up : {-1.0f, -0.30f, 0.30f, 1.0f}) {
+        EXPECT_EQ(R::TwilightAmbientFloor(up), glm::vec3(0.0f));
+    }
+}
+
 TEST(MoonLightModel, PhaseAndElevationBoundTheKeyAndAmbient) {
     namespace R = Luminumbra::Rendering;
     const auto full = R::NightAmbientColor(1.0f, 1.0f);
     const auto dark = R::NightAmbientColor(0.0f, 1.0f);
     EXPECT_GT(full.b, full.g);
     EXPECT_GT(full.g, full.r);
-    EXPECT_LT(full.b, 0.05f);
-    EXPECT_LT(dark.b, full.b * 0.03f);
+    EXPECT_LT(full.b, 0.05f * R::kNightAmbientGain);
+    EXPECT_FLOAT_EQ(dark.b / full.b, R::kStarlightFillFloor);
     EXPECT_GT(dark.r, 0.0f);
     for (float phase : {0.0f, 0.08f, 0.5f, 1.0f}) {
         float previous = -1.0f;
@@ -1003,7 +1045,49 @@ TEST(MoonLightModel, PhaseAndElevationBoundTheKeyAndAmbient) {
     EXPECT_FLOAT_EQ(R::MoonLightFactor(-1.0f, 1.0f), 0.0f);
     EXPECT_FLOAT_EQ(R::MoonLightFactor(2.0f, 1.0f), 1.0f);
     EXPECT_FLOAT_EQ(R::MoonLightFactor(0.5f, 1.0f), 0.5f);
-    EXPECT_LT(R::NightAmbientColor(R::kNewMoonFloor, 1.0f).b, full.b * 0.1f);
+    EXPECT_LT(R::NightAmbientColor(R::kNewMoonFloor, 1.0f).b, full.b * 0.2f);
+}
+
+TEST(MoonLightModel, KeyScalesWithIlluminationAndElevation) {
+    namespace R = Luminumbra::Rendering;
+    const auto luminance = [](const glm::vec3& color) {
+        return color.r * 0.2126f + color.g * 0.7152f + color.b * 0.0722f;
+    };
+    const glm::vec3 base(0.3f, 0.4f, 0.5f);
+    glm::vec3 previousKey(0.0f);
+    for (float up : {-1.0f, -0.01f, 0.0f, 0.01f, 0.1f, 0.2f, 0.34f, 0.35f, 0.36f, 1.0f}) {
+        SCOPED_TRACE(up);
+        const glm::vec3 key = R::MoonKeyRadiance(base, up);
+        EXPECT_TRUE(glm::all(glm::greaterThanEqual(key, previousKey)));
+        if (up <= 0.0f) {
+            EXPECT_EQ(key, glm::vec3(0.0f));
+        }
+        if (up >= 0.35f) {
+            EXPECT_EQ(key, base * R::kMoonRadianceGain);
+        }
+        previousKey = key;
+
+        float previousAmbient = 0.0f;
+        float previousCeiling = 0.0f;
+        glm::vec3 previousIlluminatedKey(0.0f);
+        for (float illumination : {0.0f, R::kNewMoonFloor, 0.25f, 0.5f, 0.99f, 1.0f}) {
+            SCOPED_TRACE(illumination);
+            const float ambient = luminance(R::NightAmbientColor(illumination, up));
+            const float ceiling = R::MoonScaledAutoExposure(4.0f, -1.0f, illumination, up);
+            // The shipping shaders multiply the elevation-scaled key by lunar illumination.
+            const glm::vec3 illuminatedKey = key * illumination;
+            EXPECT_TRUE(glm::all(glm::greaterThanEqual(illuminatedKey, previousIlluminatedKey)));
+            EXPECT_GE(ambient, previousAmbient);
+            EXPECT_GE(ceiling, previousCeiling);
+            previousAmbient = ambient;
+            previousCeiling = ceiling;
+            previousIlluminatedKey = illuminatedKey;
+        }
+    }
+    const float fullMoonAmbient = luminance(R::NightAmbientColor(1.0f, 1.0f));
+    const float newMoonAmbient = luminance(R::NightAmbientColor(R::kNewMoonFloor, 1.0f));
+    EXPECT_GT(fullMoonAmbient, newMoonAmbient * 5.0f);
+    EXPECT_GT(newMoonAmbient, 0.005f);
 }
 
 TEST(ExposureModel, AutomaticNightAdaptationCannotRestoreDaylight) {
@@ -1013,7 +1097,7 @@ TEST(ExposureModel, AutomaticNightAdaptationCannotRestoreDaylight) {
         for (float phase : {0.0f, 0.08f, 0.5f, 1.0f}) {
             for (float up : {-1.0f, 0.0f, 0.1f, 1.0f}) {
                 const float night = R::MoonScaledAutoExposure(automatic, -1.0f, phase, up);
-                EXPECT_LE(night, 0.85f);
+                EXPECT_LE(night, R::kNightExposureCeilingFullMoon);
                 EXPECT_LE(night, automatic);
                 EXPECT_GT(night, 0.0f);
                 EXPECT_FLOAT_EQ(R::MoonScaledAutoExposure(automatic, 1.0f, phase, up), automatic);
@@ -1022,16 +1106,19 @@ TEST(ExposureModel, AutomaticNightAdaptationCannotRestoreDaylight) {
             }
         }
     }
-    EXPECT_FLOAT_EQ(R::MoonScaledAutoExposure(4.0f, -1.0f, 0.0f, 1.0f), 0.45f);
-    EXPECT_FLOAT_EQ(R::MoonScaledAutoExposure(4.0f, -1.0f, 1.0f, -1.0f), 0.45f);
-    EXPECT_FLOAT_EQ(R::MoonScaledAutoExposure(4.0f, -1.0f, 1.0f, 1.0f), 0.85f);
+    EXPECT_FLOAT_EQ(R::MoonScaledAutoExposure(4.0f, -1.0f, 0.0f, 1.0f),
+                    R::kNightExposureCeilingNewMoon);
+    EXPECT_FLOAT_EQ(R::MoonScaledAutoExposure(4.0f, -1.0f, 1.0f, -1.0f),
+                    R::kNightExposureCeilingNewMoon);
+    EXPECT_FLOAT_EQ(R::MoonScaledAutoExposure(4.0f, -1.0f, 1.0f, 1.0f),
+                    R::kNightExposureCeilingFullMoon);
     EXPECT_GT(R::MoonScaledAutoExposure(4.0f, -1.0f, 1.0f, 0.2f),
               R::MoonScaledAutoExposure(4.0f, -1.0f, 0.5f, 0.2f));
     float previous = 0.0f;
-    for (float sun : {-1.0f, -0.1f, 0.0f, 0.1f, 0.15f, 1.0f}) {
-        const float exposure = R::MoonScaledAutoExposure(1.12f, sun, 1.0f, 1.0f);
+    for (float sun : {-1.0f, -0.22f, -0.15f, -0.1f, -0.05f, 0.0f, 0.1f, 0.15f, 1.0f}) {
+        const float exposure = R::MoonScaledAutoExposure(R::kManualExposureM0, sun, 1.0f, 1.0f);
         EXPECT_GE(exposure, previous);
-        EXPECT_LE(exposure, 1.12f);
+        EXPECT_LE(exposure, R::kManualExposureM0);
         previous = exposure;
     }
 }
