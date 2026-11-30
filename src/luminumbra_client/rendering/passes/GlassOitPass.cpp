@@ -10,11 +10,24 @@
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"
 
+#include <array>
 #include <optional>
 
 namespace Luminumbra::Rendering {
 
 namespace {
+enum PaneUniform : std::size_t {
+    kPaneModel,
+    kPaneTint,
+    kPaneThickness,
+};
+constexpr std::array<const char*, 3> kPaneUniformNames{"u_model", "u_tint", "u_thickness"};
+static_assert(kPaneThickness + 1 == kPaneUniformNames.size());
+
+GLint QueryUniformLocation(std::uint32_t program, const char* name) {
+    return glGetUniformLocation(program, name);
+}
+
 // The reason a linked program was rejected, kept after the program itself is deleted.
 std::string LayoutRejectionReason(const Shader& shader, const ExpectedLayout& layout) {
     const std::string detail = ValidateReflectedLayout(shader.Reflected(), layout).diagnostic;
@@ -26,6 +39,7 @@ GlassOitPass::GlassOitPass() = default;
 GlassOitPass::~GlassOitPass() = default;
 
 void GlassOitPass::build_accum_shader(const std::filesystem::path& root_path) {
+    m_pane_locations.Reset();
     m_accum_shader =
         std::make_unique<Shader>((root_path / "res/shaders/glass_oit.vert").string().c_str(),
                                  (root_path / "res/shaders/glass_oit.frag").string().c_str());
@@ -220,11 +234,13 @@ void GlassOitPass::execute_accum(const RenderContext& ctx, const GlassOitPassInp
         glm::vec2(static_cast<float>(ctx.internal_w()), static_cast<float>(ctx.internal_h())));
     draw_shader->setVec3("u_cameraPos", ctx.camera->Position);
     draw_shader->setFloat("u_refractionStrength", 0.35f);
+    const auto& pane_loc = ResolvePassUniformLocations(
+        m_pane_locations, *draw_shader, kPaneUniformNames, QueryUniformLocation);
     glBindVertexArray(input.glass_vao);
     for (const GlassPaneItem& pane : *input.glass_items) {
-        draw_shader->setMat4("u_model", pane.model);
-        draw_shader->setVec3("u_tint", pane.tint);
-        draw_shader->setFloat("u_thickness", pane.thickness);
+        glUniformMatrix4fv(pane_loc[kPaneModel], 1, GL_FALSE, &pane.model[0][0]);
+        glUniform3fv(pane_loc[kPaneTint], 1, &pane.tint[0]);
+        glUniform1f(pane_loc[kPaneThickness], pane.thickness);
         if (auto* capture = GBufferDiagnosticCapture::Current()) {
             capture->write_current({.mesh_path = {},
                                     .shader_variant = "glass_oit",
@@ -281,6 +297,7 @@ void GlassOitPass::execute_resolve(const RenderContext& ctx, const GlassOitPassI
 }
 
 void GlassOitPass::destroy() {
+    m_pane_locations.Reset();
     m_accum_shader.reset();
     m_resolve_shader.reset();
     m_accum_rejection.clear();
