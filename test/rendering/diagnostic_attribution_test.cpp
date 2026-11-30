@@ -3083,10 +3083,14 @@ TEST(DiagnosticAttribution, OwnedLadderDrawPreservesCaptureWithoutQueries) {
     Contains(draw, "nullptr);");
     EXPECT_EQ(draw.find("glGet"), std::string::npos);
     EXPECT_EQ(draw.find("glIsEnabled"), std::string::npos);
-    // The only error read refuses a tile whose prepare or bindings failed.
-    // Draw-time errors belong to the end-of-pass drain.
+    // The only error read refuses a tile whose prepare or bindings failed. It counts toward
+    // pass invalidation only after a draw; other draw-time errors belong to the drain.
     EXPECT_EQ(Count(draw, "HasError()"), 1u);
-    Contains(draw, "if (HasError())\n        return false;");
+    Contains(draw, "const bool after_draw = std::exchange(draw_since_error_read_, false);");
+    Contains(draw,
+             "if (HasError()) {\n        if (after_draw) {\n            ++drained_errors_;\n"
+             "        }\n        return false;\n    }");
+    EXPECT_LT(draw.find("glDrawElements,"), draw.find("draw_since_error_read_ = true;"));
     EXPECT_LT(draw.find("glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, ebo)"),
               draw.find("if (HasError())"));
     EXPECT_LT(draw.find("if (HasError())"),

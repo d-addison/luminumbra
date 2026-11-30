@@ -300,6 +300,7 @@ bool FarVolumeGlDriver::BindLiveOwnership(std::span<const FarWorldLiveCell> cell
     if (HasError())
         return false;
     ownership_bound_ = true;
+    draw_since_error_read_ = false;
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, ownership_buffer_);
     glEnable(GL_CLIP_DISTANCE0);
     glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
@@ -359,6 +360,7 @@ void FarVolumeGlDriver::UnbindLiveOwnership() noexcept {
     glDepthRange(saved_depth_range_[0], saved_depth_range_[1]);
     glClipControl(static_cast<GLenum>(saved_clip_origin_), static_cast<GLenum>(saved_clip_mode_));
     ownership_bound_ = false;
+    draw_since_error_read_ = false;
     // Count pending draw and restoration errors; each read clears one flag.
     // The bound prevents a lost context from keeping this drain running.
     for (unsigned drained = 0; drained < kMaxDrainedGlErrors && HasError(); ++drained) {
@@ -529,12 +531,16 @@ bool FarVolumeGlDriver::DrawOwnedTile(std::uint32_t vao,
     glBindVertexArray(vao);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, vbo);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, ebo);
-    // Refuse before drawing when this tile's uniform prepare or the bindings above left a GL
-    // error. Draw-time errors are counted by the end-of-pass drain instead. A flag read here
-    // may belong to an earlier draw in this pass, so it is also counted for pass invalidation.
+    // Refuse before drawing when the error flag is set. With no draw issued since the last
+    // read, the flag can only come from this tile's uniform prepare or the bindings above, so
+    // only this tile is refused. After a draw it may belong to that draw, so it is also counted
+    // for pass invalidation. Other draw-time errors are counted by the end-of-pass drain.
     // The bindings are restored once by UnbindLiveOwnership.
+    const bool after_draw = std::exchange(draw_since_error_read_, false);
     if (HasError()) {
-        ++drained_errors_;
+        if (after_draw) {
+            ++drained_errors_;
+        }
         return false;
     }
     bool success = true;
@@ -551,6 +557,7 @@ bool FarVolumeGlDriver::DrawOwnedTile(std::uint32_t vao,
                                                     static_cast<GLsizei>(index_count),
                                                     static_cast<GLenum>(GL_UNSIGNED_INT),
                                                     nullptr);
+        draw_since_error_read_ = true;
     }
     diagnostic.submitted = success;
     return diagnostic.submitted;
@@ -647,9 +654,12 @@ bool FarVolumeGlDriver::DrawOwnedPooledTile(const FarVolumePoolSlot& slot,
                       pool_->index_buffer,
                       static_cast<GLintptr>(slot.index_offset),
                       static_cast<GLsizeiptr>(slot.index_bytes));
-    // As in DrawOwnedTile: a flag read here may belong to an earlier draw in this pass.
+    // As in DrawOwnedTile: after a draw, a flag read here may belong to that draw.
+    const bool after_draw = std::exchange(draw_since_error_read_, false);
     if (HasError()) {
-        ++drained_errors_;
+        if (after_draw) {
+            ++drained_errors_;
+        }
         return false;
     }
     bool success = true;
@@ -664,6 +674,7 @@ bool FarVolumeGlDriver::DrawOwnedPooledTile(const FarVolumePoolSlot& slot,
             static_cast<GLenum>(GL_UNSIGNED_INT),
             reinterpret_cast<const void*>(static_cast<std::uintptr_t>(slot.index_offset)),
             static_cast<GLint>(slot.base_vertex));
+        draw_since_error_read_ = true;
     }
     diagnostic.submitted = success;
     return diagnostic.submitted;
