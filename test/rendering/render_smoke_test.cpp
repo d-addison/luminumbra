@@ -12841,13 +12841,9 @@ private:
 
 TEST(RenderSmokeTest, WaterPreparationConsumerTruthTableAndDrawLimits) {
     for (const bool water : {false, true}) {
-        for (const bool glass : {false, true}) {
-            for (const bool capture : {false, true}) {
-                const WaterPreparationConsumers consumers{
-                    .water = water, .glass = glass, .capture = capture};
-                EXPECT_EQ(consumers.opaque_snapshot(), water || glass || capture);
-                EXPECT_EQ(consumers.caustics(), water || capture);
-            }
+        for (const bool capture : {false, true}) {
+            const WaterPreparationConsumers consumers{.water = water, .capture = capture};
+            EXPECT_EQ(consumers.caustics(), water || capture);
         }
     }
     EXPECT_FALSE(WaterPreparationDrawConsumes(0));
@@ -12881,6 +12877,10 @@ TEST(RenderSmokeTest, WaterPreparationCountsActualWritesForDryGlassCaptureAndWat
         pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Settled);
         EXPECT_EQ(calls.caustics_draws, caustics);
         EXPECT_EQ(calls.opaque_copies, copies);
+        // The frame graph prunes the snapshot exactly when no stage consumes it.
+        const auto& pruned = pipeline.frame_pruned_passes();
+        EXPECT_EQ(std::find(pruned.begin(), pruned.end(), "opaque_snapshot") != pruned.end(),
+                  copies == 0u);
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     };
     render(0, 0);

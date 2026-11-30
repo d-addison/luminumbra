@@ -3572,6 +3572,7 @@ void RenderPipeline::dispatch_stages(const Camera& camera, bool deferred_only_ca
     // each stage's slot (a conditional stage that does no GL work still holds its place in the
     // order). Pure CPU observability: never a GL call, never world_hash.
     m_frame_stage_trace.clear();
+    m_frame_pruned_passes.clear();
 
     //  -c3/c4 —  EXECUTION MIGRATION COMPLETE: the graph DRIVES
     // the passes. The order comes from the DECLARATION (schedule over
@@ -4073,13 +4074,28 @@ void RenderPipeline::execute_stage_opaque_snapshot(const Camera& camera) {
     // cloud/aurora sky pixels from overwriting water over far-depth/background
     // samples while still giving refraction a stable pre-water color source.
     record_frame_stage("opaque_snapshot");
-    // Glass uses this pre-water snapshot. Rays and weather refresh it at their
-    // own stages. Terrain capture can read it even when no transparent mesh draws.
-    const WaterPreparationConsumers consumers{
-        .water = !m_frame_water_input.draw_items.empty(),
-        .glass = !m_glass_pane_items.empty() && m_glass_quad_vao != 0,
-        .capture = m_terrain_coverage_enabled || m_water_visibility_capture_enabled};
-    if (consumers.opaque_snapshot()) {
+    // Water and glass read this pre-water snapshot; rays and weather refresh it at their own
+    // stages. Terrain capture reads it from outside the graph. The graph declares those reads,
+    // so the copy is pruned exactly when no live stage consumes it.
+    static const Rendering::RenderGraph kGraph = Rendering::BuildLuminumbraFrameGraph();
+    static const std::vector<std::string> kOrder = kGraph.schedule();
+    Rendering::RenderGraphFrameInputs frame_inputs;
+    if (m_frame_water_input.draw_items.empty()) {
+        frame_inputs.idle_nodes.push_back("water");
+    }
+    if (m_glass_pane_items.empty() || m_glass_quad_vao == 0) {
+        frame_inputs.idle_nodes.push_back("glass_oit_accum");
+        frame_inputs.idle_nodes.push_back("glass_oit_resolve");
+    }
+    if (m_terrain_coverage_enabled || m_water_visibility_capture_enabled) {
+        frame_inputs.externally_consumed.push_back("opaque_snapshot");
+    }
+    const Rendering::RenderGraphPlan frame_plan = kGraph.plan_frame(kOrder, frame_inputs);
+    m_frame_pruned_passes = frame_plan.pruned;
+    // A name the graph does not know is a declaration bug: keep the copy rather than skip it.
+    const bool snapshot_pruned =
+        frame_plan.unknown_inputs.empty() && frame_plan.prunes("opaque_snapshot");
+    if (!snapshot_pruned) {
         begin_gpu_pass_timer(GpuTimerPass::OpaqueSnapshot);
         m_lighting_pass->copy_lighting_color_to_opaque_texture(m_frame_lighting_ctx);
         end_gpu_pass_timer(GpuTimerPass::OpaqueSnapshot);

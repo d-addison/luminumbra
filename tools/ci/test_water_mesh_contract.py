@@ -161,11 +161,16 @@ class WaterPreparationContract(unittest.TestCase):
         self.assertIn("PresentedLadderWaterEligible", snapshot)
         self.assertIn("m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)",
                       snapshot)
-        self.assertIn(".water = !m_frame_water_input.draw_items.empty()", snapshot)
-        self.assertIn(".glass = !m_glass_pane_items.empty() && m_glass_quad_vao != 0", snapshot)
-        self.assertIn(".capture = m_terrain_coverage_enabled || m_water_visibility_capture_enabled",
+        # The graph prunes the snapshot unless water, glass or an outside capture consumes it.
+        self.assertIn("if (m_frame_water_input.draw_items.empty()) { "
+                      "frame_inputs.idle_nodes.push_back(\"water\"); }", snapshot)
+        self.assertIn("if (m_glass_pane_items.empty() || m_glass_quad_vao == 0) { "
+                      "frame_inputs.idle_nodes.push_back(\"glass_oit_accum\"); "
+                      "frame_inputs.idle_nodes.push_back(\"glass_oit_resolve\"); }", snapshot)
+        self.assertIn("if (m_terrain_coverage_enabled || m_water_visibility_capture_enabled) { "
+                      "frame_inputs.externally_consumed.push_back(\"opaque_snapshot\"); }",
                       snapshot)
-        self.assertRegex(snapshot, r"if \(consumers.opaque_snapshot\(\)\) \{ "
+        self.assertRegex(snapshot, r"if \(!snapshot_pruned\) \{ "
                          r"begin_gpu_pass_timer\(GpuTimerPass::OpaqueSnapshot\); "
                          r"m_lighting_pass->copy_lighting_color_to_opaque_texture\(m_frame_lighting_ctx\); "
                          r"end_gpu_pass_timer\(GpuTimerPass::OpaqueSnapshot\);")
@@ -182,14 +187,13 @@ class WaterPreparationContract(unittest.TestCase):
             "void WaterPass::capture_visibility(", 1)[0]
         self.assertIn("m_caustics_valid = false;", execute)
         self.assertIn("return WaterPreparationDrawConsumes(item.element_count);", execute)
-        self.assertIn(".water = water_draws, .glass = false, .capture = capture_visibility_requested",
+        self.assertIn(".water = water_draws, .capture = capture_visibility_requested",
                       execute)
         self.assertRegex(execute, r"if \(consumers.caustics\(\)\) \{ generate_caustics\(ctx\); \}")
         self.assertEqual(execute.count("generate_caustics(ctx)"), 1)
         self.assertIn("std::numeric_limits<GLsizei>::max() == std::numeric_limits<std::int32_t>::max()", water)
         self.assertIn("m_caustics_valid = true;", water)
         helper = source("src/luminumbra_client/rendering/passes/WaterPass.h")
-        self.assertIn("return water || glass || capture;", helper)
         self.assertIn("return water || capture;", helper)
         self.assertIn("elements != 0 && elements <= "
                       "static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())",

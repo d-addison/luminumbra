@@ -1681,6 +1681,202 @@ TEST(RenderGraph, WriteAfterWriteAndReadAfterWriteOrderingHold) {
     EXPECT_EQ(g.latest_writer_of("T", "c"), "b");
 }
 
+// Dead-pass pruning on a synthetic graph: a node is skipped only when nothing live reads what
+// it wrote, and roots plus outside consumers keep their producers alive.
+namespace {
+Luminumbra::Rendering::RenderGraphFrameInputs PlanInputs(std::vector<std::string> idle = {},
+                                                         std::vector<std::string> external = {}) {
+    Luminumbra::Rendering::RenderGraphFrameInputs inputs;
+    inputs.idle_nodes = std::move(idle);
+    inputs.externally_consumed = std::move(external);
+    return inputs;
+}
+} // namespace
+
+TEST(RenderGraphPruning, PassWithNoConsumerIsPrunedAndLiveConsumerIsKept) {
+    namespace R = Luminumbra::Rendering;
+    R::RenderGraph g;
+    g.add({"orphan", {}, {"unused"}, {}, false});
+    g.add({"producer", {}, {"color"}, {}, false});
+    g.add({"consumer", {"color"}, {"swap"}, {}, false});
+    ASSERT_TRUE(g.declare_root("consumer"));
+
+    const R::RenderGraphPlan plan = g.plan_frame(PlanInputs());
+    const std::vector<std::string> live = {"producer", "consumer"};
+    const std::vector<std::string> pruned = {"orphan"};
+    EXPECT_EQ(plan.live, live);
+    EXPECT_EQ(plan.pruned, pruned);
+    EXPECT_TRUE(plan.idle.empty());
+    EXPECT_TRUE(plan.unknown_inputs.empty());
+    EXPECT_TRUE(plan.prunes("orphan"));
+    EXPECT_FALSE(plan.prunes("producer"));
+    EXPECT_EQ(plan.describe_pruned(), "orphan");
+}
+
+TEST(RenderGraphPruning, TransitiveChainsLiveOrDieTogether) {
+    namespace R = Luminumbra::Rendering;
+    R::RenderGraph g;
+    g.add({"a", {}, {"A"}, {}, false});
+    g.add({"b", {"A"}, {"B"}, {}, false});
+    g.add({"c", {"B"}, {"C"}, {}, false});
+    g.add({"sink", {"C"}, {"out"}, {}, false});
+    g.add({"tail_a", {}, {"X"}, {}, false});
+    g.add({"tail_b", {"X"}, {"Y"}, {}, false}); // Y is read by nobody.
+    g.declare_root("sink");
+
+    const R::RenderGraphPlan plan = g.plan_frame(PlanInputs());
+    const std::vector<std::string> live = {"a", "b", "c", "sink"};
+    const std::vector<std::string> pruned = {"tail_a", "tail_b"};
+    EXPECT_EQ(plan.live, live);
+    EXPECT_EQ(plan.pruned, pruned);
+
+    // An idle middle node stops demanding its inputs, so its feeder is pruned too, while the
+    // downstream consumer stays live.
+    const R::RenderGraphPlan idle_middle = g.plan_frame(PlanInputs({"b"}));
+    const std::vector<std::string> idle = {"b"};
+    const std::vector<std::string> live_after_idle = {"c", "sink"};
+    const std::vector<std::string> pruned_after_idle = {"a", "tail_a", "tail_b"};
+    EXPECT_EQ(idle_middle.idle, idle);
+    EXPECT_EQ(idle_middle.live, live_after_idle);
+    EXPECT_EQ(idle_middle.pruned, pruned_after_idle);
+}
+
+TEST(RenderGraphPruning, OverwriteDeclarationsDecideWhetherEarlierWritersStayAlive) {
+    namespace R = Luminumbra::Rendering;
+    const auto build = [](bool overwrites) {
+        R::RenderGraph g;
+        g.add({"first", {}, {"S"}, {}, false});
+        g.add({"second", {}, {"S"}, {}, false});
+        g.add({"reader", {"S"}, {"out"}, {}, false});
+        g.declare_root("reader");
+        if (overwrites) {
+            g.declare_overwrites("second", {"S"});
+        }
+        return g;
+    };
+    // A blend keeps the earlier writer alive; a full overwrite makes it dead.
+    EXPECT_TRUE(build(false).plan_frame(PlanInputs()).pruned.empty());
+    const R::RenderGraphPlan replaced = build(true).plan_frame(PlanInputs());
+    const std::vector<std::string> pruned = {"first"};
+    EXPECT_EQ(replaced.pruned, pruned);
+    // An idle overwriter does not replace anything, so the earlier writer is needed again.
+    EXPECT_TRUE(build(true).plan_frame(PlanInputs({"second"})).pruned.empty());
+}
+
+TEST(RenderGraphPruning, LiveBlendKeepsEarlierWriterWithoutDownstreamReader) {
+    namespace R = Luminumbra::Rendering;
+    const auto build = [](bool root, bool overwrites) {
+        R::RenderGraph g;
+        g.add({"first", {}, {"color"}, {}, false});
+        g.add({"second", {}, {"color"}, {}, false});
+        if (root) {
+            g.declare_root("second");
+        }
+        if (overwrites) {
+            g.declare_overwrites("second", {"color"});
+        }
+        return g;
+    };
+    // A root or externally consumed blend draws over the earlier writer's output, so that
+    // writer stays live even though no later node reads the resource.
+    EXPECT_TRUE(build(true, false).plan_frame(PlanInputs()).pruned.empty());
+    EXPECT_TRUE(build(false, false).plan_frame(PlanInputs({}, {"second"})).pruned.empty());
+    // A full overwrite still makes the earlier writer dead.
+    const std::vector<std::string> pruned = {"first"};
+    EXPECT_EQ(build(true, true).plan_frame(PlanInputs()).pruned, pruned);
+    EXPECT_EQ(build(false, true).plan_frame(PlanInputs({}, {"second"})).pruned, pruned);
+}
+
+TEST(RenderGraphPruning, ExternalConsumersKeepProducersAndUnknownNamesAreReported) {
+    namespace R = Luminumbra::Rendering;
+    R::RenderGraph g;
+    g.add({"snapshot", {}, {"copy"}, {}, false});
+    g.add({"present", {}, {"out"}, {}, false});
+    g.declare_root("present");
+    EXPECT_FALSE(g.declare_root("missing"));
+    EXPECT_FALSE(g.declare_overwrites("missing", {"copy"}));
+
+    EXPECT_TRUE(g.plan_frame(PlanInputs()).prunes("snapshot"));
+    const R::RenderGraphPlan kept = g.plan_frame(PlanInputs({}, {"snapshot"}));
+    EXPECT_TRUE(kept.pruned.empty());
+    const R::RenderGraphPlan typo = g.plan_frame(PlanInputs({}, {"snapsot"}));
+    const std::vector<std::string> unknown = {"snapsot"};
+    EXPECT_EQ(typo.unknown_inputs, unknown);
+}
+
+TEST(RenderGraphPruning, PlanKeepsScheduleOrderAndIsRepeatable) {
+    namespace R = Luminumbra::Rendering;
+    R::RenderGraph g;
+    // Dead nodes are interleaved with the live chain; plan lists keep the schedule order.
+    g.add({"early", {}, {"L"}, {}, false});
+    g.add({"dead_b", {}, {"D2"}, {}, false});
+    g.add({"mid", {"L"}, {"M"}, {}, false});
+    g.add({"dead_a", {}, {"D1"}, {}, false});
+    g.add({"late", {"M"}, {"out"}, {}, false});
+    g.declare_root("late");
+
+    const std::vector<std::string> order = g.schedule();
+    const R::RenderGraphPlan first = g.plan_frame(order, PlanInputs());
+    const R::RenderGraphPlan second = g.plan_frame(order, PlanInputs());
+    const std::vector<std::string> pruned = {"dead_b", "dead_a"};
+    const std::vector<std::string> live = {"early", "mid", "late"};
+    EXPECT_EQ(first.pruned, pruned);
+    EXPECT_EQ(first.live, live);
+    EXPECT_EQ(first.live, second.live);
+    EXPECT_EQ(first.pruned, second.pruned);
+    // Live and pruned nodes together are exactly the schedule, each list a subsequence of it.
+    std::vector<std::string> merged = first.live;
+    merged.insert(merged.end(), first.pruned.begin(), first.pruned.end());
+    std::vector<std::string> sorted_order = order;
+    std::sort(merged.begin(), merged.end());
+    std::sort(sorted_order.begin(), sorted_order.end());
+    EXPECT_EQ(merged, sorted_order);
+    std::size_t cursor = 0;
+    for (const std::string& name : first.live) {
+        while (cursor < order.size() && order[cursor] != name) {
+            ++cursor;
+        }
+        ASSERT_LT(cursor, order.size()) << name << " out of schedule order";
+    }
+}
+
+// The shipping graph: nothing is pruned when every stage has work, and the opaque snapshot is
+// pruned exactly when water, glass and outside captures all leave it unread.
+TEST(RenderGraphPruning, CanonicalGraphPrunesOpaqueSnapshotOnlyWhenNoStageReadsIt) {
+    namespace R = Luminumbra::Rendering;
+    const R::RenderGraph g = R::BuildLuminumbraFrameGraph();
+    const std::vector<std::string> order = g.schedule();
+    EXPECT_TRUE(g.plan_frame(order, PlanInputs()).pruned.empty());
+
+    for (const bool water : {false, true}) {
+        for (const bool glass : {false, true}) {
+            for (const bool capture : {false, true}) {
+                R::RenderGraphFrameInputs inputs;
+                if (!water) {
+                    inputs.idle_nodes.push_back("water");
+                }
+                if (!glass) {
+                    inputs.idle_nodes.push_back("glass_oit_accum");
+                    inputs.idle_nodes.push_back("glass_oit_resolve");
+                }
+                if (capture) {
+                    inputs.externally_consumed.push_back("opaque_snapshot");
+                }
+                const R::RenderGraphPlan plan = g.plan_frame(order, inputs);
+                EXPECT_TRUE(plan.unknown_inputs.empty());
+                EXPECT_EQ(plan.prunes("opaque_snapshot"), !(water || glass || capture))
+                    << "water=" << water << " glass=" << glass << " capture=" << capture;
+                // Only the snapshot can ever be pruned; the later snapshots and presentation stay.
+                EXPECT_LE(plan.pruned.size(), 1u);
+                EXPECT_FALSE(plan.prunes("god_rays_opaque_snapshot"));
+                EXPECT_FALSE(plan.prunes("weather_opaque_snapshot"));
+                EXPECT_FALSE(plan.prunes("final_blit"));
+                EXPECT_FALSE(plan.prunes("luminance_meter"));
+            }
+        }
+    }
+}
+
 TEST(TimeOfDayModel, ElapsedSolarInverseAndCalendarRelativeCelestialSeam) {
     namespace R = Luminumbra::Rendering;
     using Luminumbra::world::WorldCalendar;
