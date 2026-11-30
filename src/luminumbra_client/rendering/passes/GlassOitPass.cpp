@@ -61,8 +61,8 @@ bool GlassOitPass::create_targets(const RenderContext& ctx) {
         glTexStorage2D(GL_TEXTURE_2D,
                        1,
                        ifmt,
-                       ctx.internal_w(),
-                       ctx.internal_h()); // match internal lighting depth
+                       static_cast<GLsizei>(ctx.internal_w()),
+                       static_cast<GLsizei>(ctx.internal_h())); // match internal lighting depth
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         PassGl::label_gl_object(GL_TEXTURE, t, name);
