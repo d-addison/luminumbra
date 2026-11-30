@@ -2068,7 +2068,8 @@ class FrameAttributionWiring(unittest.TestCase):
 
     def test_froxel_publishes_programs_and_volumes_only_after_complete_initialization(self):
         source = read(CLIENT / "rendering/passes/FroxelPass.cpp")
-        inject = block(source, "bool FroxelPass::execute_inject(")
+        # The lazy-init body lives in one function shared by prewarm and execute_inject.
+        inject = block(source, "bool FroxelPass::ensure_initialized(")
         self.assertIn("if (m_initialization_state == InitializationState::Uninitialized)", inject)
         attempt = block(inject, "if (m_initialization_state == InitializationState::Uninitialized)")
         shader_guard = "if (pending.inject == 0 || pending.integrate == 0)"
@@ -2102,7 +2103,7 @@ class FrameAttributionWiring(unittest.TestCase):
 
     def test_froxel_failure_is_latched_until_explicit_destroy_and_retry_is_registered(self):
         source = read(CLIENT / "rendering/passes/FroxelPass.cpp")
-        inject = compact(block(source, "bool FroxelPass::execute_inject("))
+        inject = compact(block(source, "bool FroxelPass::ensure_initialized("))
         failed = "if (m_initialization_state == InitializationState::Failed) return false;"
         attempt = "m_initialization_state = InitializationState::Failed;"
         self.assertIn(failed, inject)
@@ -2126,6 +2127,51 @@ class FrameAttributionWiring(unittest.TestCase):
             self.assertIn(fragment, regression)
         self.assertIn("TEST(PassContext, FroxelOffAndUninitializedFrozenReplayDoNotAllocateOrLatchFailure)", native)
         self.assertIn("rendering/pass_context_test.cpp", read(ROOT / "test/CMakeLists.txt"))
+
+    def test_froxel_prewarm_and_first_injection_share_one_gated_init_path(self):
+        source = read(CLIENT / "rendering/passes/FroxelPass.cpp")
+        header = compact(read(CLIENT / "rendering/passes/FroxelPass.h"))
+        self.assertIn("bool prewarm(const RenderContext& ctx, const std::filesystem::path& root_path);", header)
+        self.assertIn("bool ensure_initialized(const RenderContext& ctx, const std::filesystem::path& root_path);",
+                      header)
+        init = compact(block(source, "bool FroxelPass::ensure_initialized("))
+        # Only the shared function may create programs or volumes.
+        self.assertEqual(source.count("create_compute_program(source.str().c_str())"), 1)
+        self.assertEqual(init.count("create_compute_program(source.str().c_str())"), 1)
+        self.assertTrue(init.endswith("return true;"))
+        prewarm = compact(block(source, "bool FroxelPass::prewarm("))
+        self.assertLess(prewarm.index("if (ctx.volumetric_quality <= 0) { return true; }"),
+                        prewarm.index("return ensure_initialized(ctx, root_path);"))
+        self.assertNotIn("PendingFroxelResources", prewarm)
+        inject = compact(block(source, "bool FroxelPass::execute_inject("))
+        gate = "if (ctx.volumetric_quality <= 0) { return true; }"
+        shared = "if (!ensure_initialized(ctx, root_path)) { return false; }"
+        self.assertLess(inject.index(gate), inject.index(shared))
+        self.assertLess(inject.index(shared), inject.index("PreserveReplayObject(ReplayObjectKind::Program, m_inject_program);"))
+        self.assertNotIn("PendingFroxelResources", inject)
+        # The pipeline entry point forwards the frozen-replay and quality inputs unchanged.
+        pipeline = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),
+                                 "void RenderPipeline::prewarm_lazy_programs()"))
+        self.assertIn("froxel_ctx.frozen_replay = m_far_world_paired;", pipeline)
+        self.assertIn("froxel_ctx.volumetric_quality = m_volumetric_quality;", pipeline)
+        self.assertIn("m_froxel_pass->prewarm(froxel_ctx, m_root_path);", pipeline)
+        # World entry calls it from the existing PrepareHorizon stage, after the refusal
+        # path, and no stage label or enumerator was added for it.
+        main = read(CLIENT / "main_client.cpp")
+        stage = main.split("case WorldEntryStage::PrepareHorizon:", 1)[1].split(
+            "case WorldEntryStage::Activate:", 1)[0]
+        self.assertEqual(main.count("renderPipeline.prewarm_lazy_programs();"), 1)
+        self.assertLess(stage.index("return WorldEntryResult::Failed;"),
+                        stage.index("renderPipeline.prewarm_lazy_programs();"))
+        self.assertRegex(compact(read(CLIENT / "rendering/RenderPipeline.h")),
+                         r"void prewarm_lazy_programs\(\);")
+        # The unchanged per-frame stage keeps its GPU timer scope around execute_inject.
+        stage_src = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),
+                                  "void RenderPipeline::execute_stage_froxel_inject("))
+        self.assertLess(stage_src.index("begin_gpu_pass_timer(GpuTimerPass::FroxelInject);"),
+                        stage_src.index("m_froxel_pass->execute_inject(ctx, m_root_path)"))
+        self.assertLess(stage_src.index("m_froxel_pass->execute_inject(ctx, m_root_path)"),
+                        stage_src.index("end_gpu_pass_timer(GpuTimerPass::FroxelInject);"))
 
     def test_job_callback_state_outlives_shutdown_on_returns_and_dispatch_exceptions(self):
         source = read(ROOT / "test/common/JobSystem_test.cpp")

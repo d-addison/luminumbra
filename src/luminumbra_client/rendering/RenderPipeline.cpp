@@ -4204,6 +4204,16 @@ void RenderPipeline::execute_stage_froxel_inject(const Camera& camera) {
     end_gpu_pass_timer(GpuTimerPass::FroxelInject);
 }
 
+void RenderPipeline::prewarm_lazy_programs() {
+    // Froxel: the volumes are fixed-grid, so nothing here depends on per-frame data.
+    // A failed prewarm latches inside the pass; the first frame's execute_inject then
+    // reports the same failure and disables volumetrics exactly as before.
+    RenderContext froxel_ctx;
+    froxel_ctx.frozen_replay = m_far_world_paired;
+    froxel_ctx.volumetric_quality = m_volumetric_quality;
+    m_froxel_pass->prewarm(froxel_ctx, m_root_path);
+}
+
 void RenderPipeline::execute_stage_froxel_integrate(const Camera& camera) {
     record_frame_stage("froxel_integrate");
     RenderContext ctx = make_froxel_context(camera);

@@ -3310,3 +3310,110 @@ TEST(PassContext, FroxelOffAndUninitializedFrozenReplayDoNotAllocateOrLatchFailu
     EXPECT_EQ(calls.live_textures, 0);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
+
+TEST(PassContext, FroxelPrewarmIsIdempotentAndFirstInjectionCreatesNoNewProgram) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    FroxelInitCalls calls;
+    ScopedFroxelPass scoped;
+    auto& pass = scoped.pass;
+    Luminumbra::Rendering::Camera camera;
+    RenderContext ctx;
+    ctx.camera = &camera;
+    ctx.screen_width = 64;
+    ctx.screen_height = 64;
+    ctx.volumetric_quality = 1;
+    ctx.cascade_splits = glm::vec4(10.0f, 20.0f, 30.0f, 40.0f);
+    std::vector<glm::mat4> matrices(4, glm::mat4(1.0f));
+    ctx.light_space_matrices = &matrices;
+
+    ASSERT_TRUE(pass.prewarm(ctx, LUMINUMBRA_SOURCE_ROOT));
+    // Both compute programs and both volumes exist before any injection runs.
+    EXPECT_EQ(calls.shader_checks, 2);
+    EXPECT_EQ(calls.texture_calls, 2);
+    EXPECT_EQ(calls.live_programs, 2);
+    EXPECT_EQ(calls.live_textures, 2);
+    EXPECT_EQ(calls.uniform_lookups, 18);
+    EXPECT_EQ(calls.dispatches, 0);
+    EXPECT_NE(pass.integrated_texture(), 0u);
+
+    // A second prewarm is a no-op: no compile, no allocation, no new lookup.
+    const GLuint integrated = pass.integrated_texture();
+    ASSERT_TRUE(pass.prewarm(ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(calls.shader_checks, 2);
+    EXPECT_EQ(calls.texture_calls, 2);
+    EXPECT_EQ(calls.live_programs, 2);
+    EXPECT_EQ(calls.uniform_lookups, 18);
+    EXPECT_EQ(pass.integrated_texture(), integrated);
+
+    // The first injection after prewarm creates nothing and still dispatches once.
+    ASSERT_TRUE(pass.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(calls.shader_checks, 2);
+    EXPECT_EQ(calls.texture_calls, 2);
+    EXPECT_EQ(calls.live_programs, 2);
+    EXPECT_EQ(calls.live_textures, 2);
+    EXPECT_EQ(calls.uniform_lookups, 18);
+    EXPECT_EQ(calls.dispatches, 1);
+    EXPECT_EQ(pass.integrated_texture(), integrated);
+    pass.execute_integrate(ctx);
+    EXPECT_EQ(calls.dispatches, 2);
+    // Prewarm after the pass is in use stays a no-op.
+    ASSERT_TRUE(pass.prewarm(ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(calls.shader_checks, 2);
+    EXPECT_EQ(calls.texture_calls, 2);
+
+    pass.destroy();
+    EXPECT_EQ(calls.live_programs, 0);
+    EXPECT_EQ(calls.live_textures, 0);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, FroxelPrewarmKeepsQualityFrozenReplayAndLatchedFailureGates) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    FroxelInitCalls calls;
+    ScopedFroxelPass scoped;
+    auto& pass = scoped.pass;
+    Luminumbra::Rendering::Camera camera;
+    RenderContext ctx;
+    ctx.camera = &camera;
+    ctx.screen_width = 64;
+    ctx.screen_height = 64;
+    const std::filesystem::path root = LUMINUMBRA_SOURCE_ROOT;
+
+    // Quality 0 succeeds without GL work; frozen replay refuses without latching.
+    ctx.volumetric_quality = 0;
+    EXPECT_TRUE(pass.prewarm(ctx, root));
+    ctx.volumetric_quality = 1;
+    ctx.frozen_replay = true;
+    EXPECT_FALSE(pass.prewarm(ctx, root));
+    EXPECT_EQ(calls.shader_checks, 0);
+    EXPECT_EQ(calls.texture_calls, 0);
+    EXPECT_EQ(calls.live_programs, 0);
+    EXPECT_EQ(pass.integrated_texture(), 0u);
+
+    // A failed prewarm latches: fixing the input does not retry it, the first
+    // injection reports the same failure, and only destroy() permits a new attempt.
+    ctx.frozen_replay = false;
+    calls.failed_shader = 1;
+    EXPECT_FALSE(pass.prewarm(ctx, root));
+    const int checks = calls.shader_checks;
+    const int textures = calls.texture_calls;
+    EXPECT_EQ(calls.live_programs, 0);
+    EXPECT_EQ(calls.live_textures, 0);
+    calls.failed_shader = 0;
+    EXPECT_FALSE(pass.prewarm(ctx, root));
+    EXPECT_FALSE(pass.execute_inject(ctx, root));
+    EXPECT_EQ(calls.shader_checks, checks);
+    EXPECT_EQ(calls.texture_calls, textures);
+    EXPECT_EQ(calls.dispatches, 0);
+    pass.destroy();
+    ASSERT_TRUE(pass.prewarm(ctx, root));
+    EXPECT_EQ(calls.live_programs, 2);
+    EXPECT_EQ(calls.live_textures, 2);
+    EXPECT_EQ(calls.dispatches, 0);
+    pass.destroy();
+    EXPECT_EQ(calls.live_programs, 0);
+    EXPECT_EQ(calls.live_textures, 0);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}

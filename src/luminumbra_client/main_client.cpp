@@ -4780,6 +4780,10 @@ int main(int argc, char* argv[]) {
                                        false);
                     return WorldEntryResult::Failed;
                 }
+                // Stages run on the owner thread with the GL context current, like
+                // AdoptWaterfalls above. Build lazily created programs now instead of
+                // mid-frame on the first frame in the world.
+                renderPipeline.prewarm_lazy_programs();
                 break;
             case WorldEntryStage::Activate:
                 if (wait_for_world_presentation()) {
