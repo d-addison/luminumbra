@@ -53,11 +53,15 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -3718,6 +3722,15 @@ TEST(PassContext, LightningPrewarmBuildsOverlayBeforeFirstStrikeAndMatchesLazyPi
         EXPECT_EQ(scene.strike(pass), lazy_pixel);
         EXPECT_EQ(creations.count, 1);
     }
+    // Shader cleanup at shutdown drops the prewarmed overlay, and the next prewarm
+    // builds it again.
+    pass.reset_shader();
+    EXPECT_EQ(pass.lightning_overlay_shader(), nullptr);
+    {
+        ProgramCreations creations;
+        ASSERT_TRUE(pass.prewarm_lightning_overlay(scene.ctx));
+        EXPECT_EQ(creations.count, 1);
+    }
     pass.destroy_lighting_fbo(scene.registry);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
@@ -3767,6 +3780,325 @@ TEST(PassContext, LightningPrewarmKeepsFrozenReplayAndLazyFallbackGates) {
 
     pass.destroy_lighting_fbo(scene.registry);
     lazy.destroy_lighting_fbo(lazy_registry);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+// A scratch shader root holding copies of the named shader sources, so a test can break
+// a source, watch the pass fail, then restore it and reload. Removed on destruction.
+class ScratchShaderRoot {
+public:
+    explicit ScratchShaderRoot(const std::vector<std::string>& files)
+        : m_root(std::filesystem::temp_directory_path() /
+                 ("lum-pass-shader-root-" +
+                  std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))) {
+        std::filesystem::create_directories(m_root / "res/shaders");
+        for (const std::string& file : files) {
+            restore(file);
+        }
+    }
+    ~ScratchShaderRoot() {
+        std::error_code ec;
+        std::filesystem::remove_all(m_root, ec);
+    }
+    ScratchShaderRoot(const ScratchShaderRoot&) = delete;
+    ScratchShaderRoot& operator=(const ScratchShaderRoot&) = delete;
+
+    const std::filesystem::path& path() const {
+        return m_root;
+    }
+    std::string original(const std::string& file) const {
+        std::ifstream in(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "res/shaders" / file,
+                         std::ios::binary);
+        std::ostringstream text;
+        text << in.rdbuf();
+        return text.str();
+    }
+    void write(const std::string& file, const std::string& text) const {
+        std::ofstream out(m_root / "res/shaders" / file, std::ios::binary | std::ios::trunc);
+        out << text;
+    }
+    void restore(const std::string& file) const {
+        write(file, original(file));
+    }
+    void remove(const std::string& file) const {
+        std::filesystem::remove(m_root / "res/shaders" / file);
+    }
+
+private:
+    std::filesystem::path m_root;
+};
+
+// Lets a test build a deliberately broken shader. The fixture fails the test on any GL
+// error message, so this swaps in a counting callback and restores the fixture's on exit.
+class ExpectGlShaderErrors {
+public:
+    ExpectGlShaderErrors() {
+        count() = 0;
+        glDebugMessageCallback(Count, nullptr);
+    }
+    ~ExpectGlShaderErrors() {
+        glDebugMessageCallback(Fail, nullptr);
+    }
+    ExpectGlShaderErrors(const ExpectGlShaderErrors&) = delete;
+    ExpectGlShaderErrors& operator=(const ExpectGlShaderErrors&) = delete;
+
+    int errors() const {
+        return count();
+    }
+
+private:
+    static int& count() {
+        static int errors = 0;
+        return errors;
+    }
+    static void GLAPIENTRY
+    Count(GLenum, GLenum type, GLuint, GLenum, GLsizei, const GLchar*, const void*) {
+        if (type == GL_DEBUG_TYPE_ERROR) {
+            ++count();
+        }
+    }
+    static void GLAPIENTRY
+    Fail(GLenum, GLenum type, GLuint, GLenum, GLsizei, const GLchar* message, const void*) {
+        if (type == GL_DEBUG_TYPE_ERROR) {
+            ADD_FAILURE() << "GL debug error: " << message;
+        }
+    }
+};
+
+const std::vector<std::string> kGlassShaderFiles = {
+    "glass_oit.vert", "glass_oit.frag", "volumetric_lighting.vert", "glass_oit_resolve.frag"};
+
+// The accumulation fragment shader with u_opaqueScene declared as a cube sampler: it still
+// compiles and links, but the pass adopts that sampler as a 2D texture, so layout
+// validation rejects it.
+std::string GlassAccumWithWrongSamplerType(const ScratchShaderRoot& root) {
+    std::string text = root.original("glass_oit.frag");
+    const auto replace = [&text](const std::string& from, const std::string& to) {
+        const auto at = text.find(from);
+        EXPECT_NE(at, std::string::npos) << from;
+        if (at != std::string::npos) {
+            text.replace(at, from.size(), to);
+        }
+    };
+    replace("uniform sampler2D u_opaqueScene;", "uniform samplerCube u_opaqueScene;");
+    replace("texture(u_opaqueScene, clamp(uv + offset, vec2(0.001), vec2(0.999)))",
+            "texture(u_opaqueScene, vec3(clamp(uv + offset, vec2(0.001), vec2(0.999)), 0.0))");
+    return text;
+}
+
+TEST(PassContext, GlassFailedFirstBuildAllocatesTargetsAndRendersAfterReload) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    GlassPrewarmScene scene;
+    std::vector<unsigned char> reference;
+    {
+        GlassOitPass lazy;
+        reference = scene.frame(lazy);
+        lazy.destroy();
+    }
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+
+    ScratchShaderRoot root(kGlassShaderFiles);
+    root.write("glass_oit.frag", "this is not GLSL\n");
+    scene.input.root_path = root.path();
+    GlassOitPass pass;
+    {
+        const ExpectGlShaderErrors expected;
+        EXPECT_FALSE(pass.prewarm(scene.ctx, root.path()));
+        EXPECT_GT(expected.errors(), 0);
+    }
+    ASSERT_NE(pass.accum_shader(), nullptr);
+    ASSERT_NE(pass.resolve_shader(), nullptr);
+    EXPECT_FALSE(pass.accum_shader()->IsValid());
+    EXPECT_TRUE(pass.resolve_shader()->IsValid());
+
+    // The failed first build draws nothing and allocates no targets.
+    const auto empty = scene.frame(pass);
+    EXPECT_FALSE(pass.has_targets());
+    EXPECT_NE(empty, reference);
+
+    // A fix that breaks the pass-adopted layout is rolled back, not adopted unchecked.
+    root.write("glass_oit.frag", GlassAccumWithWrongSamplerType(root));
+    EXPECT_FALSE(pass.accum_shader()->Reload());
+    EXPECT_FALSE(pass.accum_shader()->IsValid());
+    EXPECT_FALSE(pass.has_targets());
+
+    // Correcting the source and reloading restores the shader, and the next glass frame
+    // allocates the targets and renders what a clean pass renders.
+    root.restore("glass_oit.frag");
+    EXPECT_TRUE(pass.accum_shader()->Reload());
+    EXPECT_TRUE(pass.accum_shader()->IsValid());
+    EXPECT_FALSE(pass.has_targets());
+    const auto pixels = scene.frame(pass);
+    EXPECT_TRUE(pass.has_targets());
+    EXPECT_EQ(pixels, reference);
+    EXPECT_NE(pixels, empty);
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, GlassLayoutRejectedShaderIsRebuiltIndependentlyOfItsSibling) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    GlassPrewarmScene scene;
+    std::vector<unsigned char> reference;
+    {
+        GlassOitPass lazy;
+        reference = scene.frame(lazy);
+        lazy.destroy();
+    }
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+
+    ScratchShaderRoot root(kGlassShaderFiles);
+    scene.input.root_path = root.path();
+    RenderContext frozen = scene.ctx;
+    frozen.frozen_replay = true;
+
+    // A pass that never attempted its shaders stays lazy on reload.
+    {
+        GlassOitPass untouched;
+        ProgramCreations creations;
+        EXPECT_FALSE(untouched.reload_missing_shaders(scene.ctx, root.path()));
+        EXPECT_EQ(creations.count, 0);
+        EXPECT_EQ(untouched.accum_shader(), nullptr);
+    }
+
+    root.write("glass_oit.frag", GlassAccumWithWrongSamplerType(root));
+    GlassOitPass pass;
+    ProgramCreations creations;
+    EXPECT_FALSE(pass.prewarm(scene.ctx, root.path()));
+    EXPECT_EQ(creations.count, 2);
+    // Layout validation deleted the accumulation program; its sibling survives.
+    EXPECT_EQ(pass.accum_shader(), nullptr);
+    ASSERT_NE(pass.resolve_shader(), nullptr);
+    const Shader* resolve = pass.resolve_shader().get();
+
+    // The attempt is latched: glass frames neither recompile nor allocate targets.
+    scene.frame(pass);
+    scene.frame(pass);
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_FALSE(pass.has_targets());
+
+    // Frozen replay never rebuilds; a reload with the source still broken rebuilds only
+    // the missing program and rejects it again.
+    EXPECT_FALSE(pass.reload_missing_shaders(frozen, root.path()));
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_FALSE(pass.reload_missing_shaders(scene.ctx, root.path()));
+    EXPECT_EQ(creations.count, 3);
+    EXPECT_EQ(pass.accum_shader(), nullptr);
+    EXPECT_EQ(pass.resolve_shader().get(), resolve);
+
+    // After the source is corrected, the reload restores glass without touching the
+    // surviving program, and the next frame renders it.
+    root.restore("glass_oit.frag");
+    EXPECT_TRUE(pass.reload_missing_shaders(scene.ctx, root.path()));
+    EXPECT_EQ(creations.count, 4);
+    ASSERT_NE(pass.accum_shader(), nullptr);
+    EXPECT_TRUE(pass.accum_shader()->IsValid());
+    EXPECT_EQ(pass.resolve_shader().get(), resolve);
+    EXPECT_EQ(scene.frame(pass), reference);
+    EXPECT_TRUE(pass.has_targets());
+    EXPECT_EQ(creations.count, 4);
+
+    // With nothing missing the reload builds nothing.
+    EXPECT_TRUE(pass.reload_missing_shaders(scene.ctx, root.path()));
+    EXPECT_EQ(creations.count, 4);
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, GlassTargetRebuildKeepsPrewarmedShadersAndPixels) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    GlassPrewarmScene scene;
+    GlassOitPass pass;
+    ProgramCreations creations;
+    ASSERT_TRUE(pass.prewarm(scene.ctx, scene.input.root_path));
+    EXPECT_EQ(creations.count, 2);
+    const Shader* accum = pass.accum_shader().get();
+    const Shader* resolve = pass.resolve_shader().get();
+    const auto before = scene.frame(pass);
+    ASSERT_TRUE(pass.has_targets());
+
+    // A resize or render-scale change releases only the targets: no shader is destroyed or
+    // compiled, and the next glass frame recreates the targets and draws the same image.
+    pass.destroy_targets();
+    EXPECT_FALSE(pass.has_targets());
+    EXPECT_EQ(pass.accum_shader().get(), accum);
+    EXPECT_EQ(pass.resolve_shader().get(), resolve);
+    EXPECT_TRUE(pass.accum_shader()->IsValid());
+    EXPECT_TRUE(pass.resolve_shader()->IsValid());
+    EXPECT_EQ(scene.frame(pass), before);
+    EXPECT_TRUE(pass.has_targets());
+    EXPECT_EQ(creations.count, 2);
+
+    // Frozen replay still never builds targets after the shaders survive a rebuild.
+    pass.destroy_targets();
+    RenderContext frozen = scene.ctx;
+    frozen.frozen_replay = true;
+    pass.execute_accum(frozen, scene.input);
+    EXPECT_FALSE(pass.has_targets());
+    EXPECT_EQ(creations.count, 2);
+
+    // destroy() still releases the shaders as well.
+    pass.destroy();
+    EXPECT_EQ(pass.accum_shader(), nullptr);
+    EXPECT_EQ(pass.resolve_shader(), nullptr);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, LightningFailedBuildStaysReloadableAndRendersAfterReload) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LightningPrewarmScene scene;
+    std::array<float, 4> reference{};
+    {
+        LightingPass clean;
+        clean.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        clean.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+        reference = scene.strike(clean);
+        clean.destroy_lighting_fbo(scene.registry);
+    }
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    ASSERT_GT(reference[0], 0.25f) << "the strike pulse must brighten the lit scene";
+
+    ScratchShaderRoot root({"lightning_overlay.vert", "lightning_overlay.frag"});
+    // The compile failure and the file-read failure both leave an invalid overlay program.
+    for (const bool unreadable : {false, true}) {
+        SCOPED_TRACE(unreadable ? "source file missing" : "source does not compile");
+        if (unreadable) {
+            root.remove("lightning_overlay.frag");
+        } else {
+            root.write("lightning_overlay.frag", "this is not GLSL\n");
+        }
+        LightingPass pass;
+        pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        pass.m_root_path = root.path();
+        pass.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+        const ExpectGlShaderErrors expected;
+        EXPECT_FALSE(pass.prewarm_lightning_overlay(scene.ctx));
+        if (!unreadable) {
+            EXPECT_GT(expected.errors(), 0);
+        }
+        // The failed program stays exposed (so the shader roster enumerates it) and the
+        // strike draws nothing.
+        ASSERT_NE(pass.lightning_overlay_shader(), nullptr);
+        EXPECT_FALSE(pass.lightning_overlay_shader()->IsValid());
+        EXPECT_FLOAT_EQ(scene.strike(pass)[0], 0.25f);
+
+        // The failure is latched, not retried on every strike: a corrected source alone
+        // changes nothing until the enumerated shader is reloaded.
+        root.restore("lightning_overlay.frag");
+        EXPECT_FLOAT_EQ(scene.strike(pass)[0], 0.25f);
+        EXPECT_TRUE(pass.lightning_overlay_shader()->Reload());
+        EXPECT_TRUE(pass.lightning_overlay_shader()->IsValid());
+        EXPECT_EQ(scene.strike(pass), reference);
+        pass.destroy_lighting_fbo(scene.registry);
+    }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 

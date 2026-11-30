@@ -2186,11 +2186,20 @@ class FrameAttributionWiring(unittest.TestCase):
         glass_src = read(CLIENT / "rendering/passes/GlassOitPass.cpp")
         glass_hdr = compact(read(CLIENT / "rendering/passes/GlassOitPass.h"))
         self.assertIn("bool prewarm(const RenderContext& ctx, const std::filesystem::path& root_path);", glass_hdr)
-        # Only build_shaders may construct the OIT programs; prewarm and the lazy first
-        # glass frame both go through it, and prewarm never touches the targets.
+        # Only the two per-shader builders may construct the OIT programs; build_shaders
+        # (prewarm and the lazy first glass frame) and the reload path both go through
+        # them, and prewarm never touches the targets.
         self.assertEqual(glass_src.count("std::make_unique<Shader>("), 2)
+        for builder in ("void GlassOitPass::build_accum_shader(",
+                        "void GlassOitPass::build_resolve_shader("):
+            self.assertEqual(compact(block(glass_src, builder)).count("std::make_unique<Shader>("), 1)
         build = compact(block(glass_src, "void GlassOitPass::build_shaders("))
-        self.assertEqual(build.count("std::make_unique<Shader>("), 2)
+        self.assertIn("build_accum_shader(root_path); build_resolve_shader(root_path);", build)
+        reload = compact(block(glass_src, "bool GlassOitPass::reload_missing_shaders("))
+        self.assertLess(reload.index("if (ctx.frozen_replay || !m_shaders_built) { return false; }"),
+                        reload.index("build_accum_shader(root_path);"))
+        self.assertNotIn("create_targets", reload)
+        self.assertNotIn("build_shaders(", reload)
         prewarm = compact(block(glass_src, "bool GlassOitPass::prewarm("))
         self.assertLess(prewarm.index("if (ctx.frozen_replay) { return false; }"),
                         prewarm.index("build_shaders(root_path);"))
@@ -2215,6 +2224,16 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("program_ctx.frozen_replay = m_far_world_paired;", pipeline)
         self.assertIn("m_glass_oit_pass->prewarm(program_ctx, m_root_path);", pipeline)
         self.assertIn("m_lighting_pass->prewarm_lightning_overlay(program_ctx);", pipeline)
+        # A failed build stays enumerable so the roster reload can recover it, and the
+        # reload-all path first rebuilds any glass program that validation deleted.
+        roster = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),
+                               "void RenderPipeline::enumerate_shaders("))
+        self.assertIn('visit("lightning_overlay", m_lighting_pass->lightning_overlay_shader().get());', roster)
+        reload = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),
+                               "RenderPipeline::ShaderReloadReport RenderPipeline::reload_all_shaders("))
+        self.assertLess(reload.index("m_glass_oit_pass->reload_missing_shaders(glass_ctx, m_root_path);"),
+                        reload.index("enumerate_shaders("))
+        self.assertIn("glass_ctx.frozen_replay = m_far_world_paired;", reload)
         native = compact(read(ROOT / "test/rendering/pass_context_test.cpp"))
         for name in ("GlassPrewarmBuildsOnlyShadersAndFirstFrameReusesThemWithIdenticalPixels",
                      "GlassPrewarmKeepsFrozenReplayAndLazyFallbackGates",
