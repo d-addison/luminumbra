@@ -685,7 +685,8 @@ public:
     // keeps its own lazy-init gates (quality, frozen replay, latched failure), so this is
     // idempotent and never changes what a later frame renders. Extend this function, not
     // the call site, when another pass gains a prewarm step. Currently prewarms: Froxel
-    // (both compute programs and both fixed-size volumes, when volumetric quality > 0).
+    // (both compute programs and both fixed-size volumes, when volumetric quality > 0),
+    // the glass OIT shaders (its targets stay lazy) and the lightning overlay shader.
     void prewarm_lazy_programs();
     RenderHealthSnapshot get_render_health_snapshot(bool drain_gl_errors = false) const;
     // Owner-thread lifetime allocation count for light/snapshot/upload/submission

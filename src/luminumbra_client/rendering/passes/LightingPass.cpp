@@ -734,6 +734,38 @@ void LightingPass::execute(const RenderContext& ctx,
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
+void LightingPass::build_lightning_overlay_shader() {
+    m_uniform_names->flashes.Reset();
+    m_uniform_names->bolts.Reset();
+    m_lightning_overlay_shader = std::make_unique<Shader>(
+        (m_root_path / "res/shaders/lightning_overlay.vert").string().c_str(),
+        (m_root_path / "res/shaders/lightning_overlay.frag").string().c_str());
+    PassGl::label_gl_object(GL_PROGRAM,
+                            m_lightning_overlay_shader ? m_lightning_overlay_shader->Id() : 0u,
+                            "shader.lightning_overlay");
+    // Validate the overlay color and reversed-Z depth samplers.
+    if (m_lightning_overlay_shader && m_lightning_overlay_shader->IsValid()) {
+        if (const ExpectedLayout* layout = FindPassExpectedLayout("lightning_overlay");
+            layout && !m_lightning_overlay_shader->ValidateLayout(*layout)) {
+            m_lightning_overlay_shader.reset();
+        }
+    }
+}
+
+bool LightingPass::prewarm_lightning_overlay(const RenderContext& ctx) {
+    LUMIN_PROFILE_ZONE_N("GL LightingPass.prewarm_lightning_overlay");
+    // Same gates as the first strike: frozen replay never initializes, and an existing
+    // program (valid or not) is kept, so a failed build is not retried here. Without a
+    // recorded shader root (init_shader not run) the lazy path stays the fallback.
+    if (ctx.frozen_replay || m_root_path.empty()) {
+        return false;
+    }
+    if (!m_lightning_overlay_shader) {
+        build_lightning_overlay_shader();
+    }
+    return m_lightning_overlay_shader && m_lightning_overlay_shader->IsValid();
+}
+
 void LightingPass::execute_lightning_overlay(const RenderContext& ctx) {
     LUMIN_PROFILE_ZONE_N("GL LightingPass.execute_lightning_overlay");
     const LightningRenderState& lit = *ctx.lightning_state;
@@ -746,25 +778,11 @@ void LightingPass::execute_lightning_overlay(const RenderContext& ctx) {
         return;
     }
 
-    // Lazily build the overlay program on first strike.
+    // Lazy fallback: build the overlay program on first strike if prewarm did not.
     if (!m_lightning_overlay_shader) {
         if (ctx.frozen_replay)
             return;
-        m_uniform_names->flashes.Reset();
-        m_uniform_names->bolts.Reset();
-        m_lightning_overlay_shader = std::make_unique<Shader>(
-            (m_root_path / "res/shaders/lightning_overlay.vert").string().c_str(),
-            (m_root_path / "res/shaders/lightning_overlay.frag").string().c_str());
-        PassGl::label_gl_object(GL_PROGRAM,
-                                m_lightning_overlay_shader ? m_lightning_overlay_shader->Id() : 0u,
-                                "shader.lightning_overlay");
-        // Validate the overlay color and reversed-Z depth samplers.
-        if (m_lightning_overlay_shader && m_lightning_overlay_shader->IsValid()) {
-            if (const ExpectedLayout* layout = FindPassExpectedLayout("lightning_overlay");
-                layout && !m_lightning_overlay_shader->ValidateLayout(*layout)) {
-                m_lightning_overlay_shader.reset();
-            }
-        }
+        build_lightning_overlay_shader();
     }
     if (!m_lightning_overlay_shader || !m_lightning_overlay_shader->IsValid()) {
         return;

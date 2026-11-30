@@ -2173,6 +2173,46 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertLess(stage_src.index("m_froxel_pass->execute_inject(ctx, m_root_path)"),
                         stage_src.index("end_gpu_pass_timer(GpuTimerPass::FroxelInject);"))
 
+    def test_glass_and_lightning_prewarm_share_one_build_path_with_the_lazy_fallback(self):
+        glass_src = read(CLIENT / "rendering/passes/GlassOitPass.cpp")
+        glass_hdr = compact(read(CLIENT / "rendering/passes/GlassOitPass.h"))
+        self.assertIn("bool prewarm(const RenderContext& ctx, const std::filesystem::path& root_path);", glass_hdr)
+        # Only build_shaders may construct the OIT programs; prewarm and the lazy first
+        # glass frame both go through it, and prewarm never touches the targets.
+        self.assertEqual(glass_src.count("std::make_unique<Shader>("), 2)
+        build = compact(block(glass_src, "void GlassOitPass::build_shaders("))
+        self.assertEqual(build.count("std::make_unique<Shader>("), 2)
+        prewarm = compact(block(glass_src, "bool GlassOitPass::prewarm("))
+        self.assertLess(prewarm.index("if (ctx.frozen_replay) { return false; }"),
+                        prewarm.index("build_shaders(root_path);"))
+        self.assertNotIn("create_targets", prewarm)
+        self.assertNotIn("glGenTextures", prewarm)
+        accum = compact(block(glass_src, "void GlassOitPass::execute_accum("))
+        self.assertLess(accum.index("if (ctx.frozen_replay) return; "),
+                        accum.index("build_shaders(input.root_path);"))
+        self.assertLess(accum.index("build_shaders(input.root_path);"),
+                        accum.index("create_targets(ctx)"))
+        self.assertEqual(glass_src.count("create_targets(ctx)"), 1)  # the single first-frame use
+        lighting_src = read(CLIENT / "rendering/passes/LightingPass.cpp")
+        self.assertEqual(lighting_src.count('"res/shaders/lightning_overlay.vert"'), 1)
+        prewarm = compact(block(lighting_src, "bool LightingPass::prewarm_lightning_overlay("))
+        self.assertLess(prewarm.index("if (ctx.frozen_replay || m_root_path.empty()) { return false; }"),
+                        prewarm.index("build_lightning_overlay_shader();"))
+        strike = compact(block(lighting_src, "void LightingPass::execute_lightning_overlay("))
+        self.assertLess(strike.index("if (ctx.frozen_replay) return; build_lightning_overlay_shader();"),
+                        strike.index("m_lightning_overlay_shader->ProgramGeneration()"))
+        pipeline = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),
+                                 "void RenderPipeline::prewarm_lazy_programs()"))
+        self.assertIn("program_ctx.frozen_replay = m_far_world_paired;", pipeline)
+        self.assertIn("m_glass_oit_pass->prewarm(program_ctx, m_root_path);", pipeline)
+        self.assertIn("m_lighting_pass->prewarm_lightning_overlay(program_ctx);", pipeline)
+        native = compact(read(ROOT / "test/rendering/pass_context_test.cpp"))
+        for name in ("GlassPrewarmBuildsOnlyShadersAndFirstFrameReusesThemWithIdenticalPixels",
+                     "GlassPrewarmKeepsFrozenReplayAndLazyFallbackGates",
+                     "LightningPrewarmBuildsOverlayBeforeFirstStrikeAndMatchesLazyPixels",
+                     "LightningPrewarmKeepsFrozenReplayAndLazyFallbackGates"):
+            self.assertIn(f"TEST(PassContext, {name})", native)
+
     def test_job_callback_state_outlives_shutdown_on_returns_and_dispatch_exceptions(self):
         source = read(ROOT / "test/common/JobSystem_test.cpp")
         # Declaration order protects fatal assertion returns and partial dispatch
