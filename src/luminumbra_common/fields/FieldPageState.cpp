@@ -119,14 +119,6 @@ const FieldPage* InitializedPage(const PageMap& pages, const CellSlot& slot) {
     return &found->second;
 }
 
-FieldPage* InitializedPage(PageMap& pages, const CellSlot& slot) {
-    const auto found = pages.find(slot.key);
-    if (found == pages.end() || !CellBit(found->second, slot.index)) {
-        return nullptr;
-    }
-    return &found->second;
-}
-
 struct ScheduledOwner {
     RegionKey key;
     bool eligible = false, due = false;
@@ -244,15 +236,43 @@ std::uint64_t Fin(std::uint64_t value) {
     return z ^ (z >> 31);
 }
 
-// The first two seed stages depend only on the seed and channel. A column
-// retains the third stage too; the remaining two stages preserve the u16 cut.
+inline std::int64_t WeatherSmooth(std::int64_t fraction) {
+    return (((fraction * fraction) >> 16) * ((3LL << 16) - 2 * fraction)) >> 16;
+}
+
+inline std::int64_t WeatherLerp(std::int64_t a, std::int64_t b, std::int64_t weight) {
+    return a + (((b - a) * weight) >> 16);
+}
+
+inline std::uint16_t WeatherWord(int channel, std::int64_t value) {
+    const auto stretched =
+        std::clamp(32768 + (value - 32768) * 2, std::int64_t{0}, std::int64_t{65535});
+    return channel < 2 ? static_cast<std::uint16_t>(
+                             static_cast<std::int16_t>(((stretched - 32768) * 3) >> 3))
+                       : static_cast<std::uint16_t>(stretched);
+}
+
+struct WeatherLattice {
+    std::int64_t x = 0, z = 0;
+    std::array<std::array<std::int64_t, 4>, 4> corners{}; // channel, dz * 2 + dx
+};
+
+// Retain x-interpolated rows, so cells only need the final z interpolation.
+// Charge keeps its original column hash, including the original rounding and u16 cut.
 struct SeedColumn {
-    std::array<std::uint64_t, FieldPageState::kChannels> channels{};
+    std::uint64_t charge = 0;
+    std::int64_t lattice_z = 0;
+    std::array<std::array<std::int64_t, 2>, 4> rows{};
 
     std::uint16_t value(int channel, std::int32_t cell_z, std::uint64_t epoch) const {
+        if (channel < 4) {
+            const auto weight =
+                WeatherSmooth((cell_z - lattice_z * FieldPageState::kWeatherLatticeCells) << 10);
+            const auto& row = rows[static_cast<std::size_t>(channel)];
+            return WeatherWord(channel, WeatherLerp(row[0], row[1], weight));
+        }
         const auto z_bits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(cell_z));
-        return static_cast<std::uint16_t>(
-            Fin(Fin(channels[static_cast<std::size_t>(channel)] ^ z_bits) ^ epoch) >> 48);
+        return static_cast<std::uint16_t>(Fin(Fin(charge ^ z_bits) ^ epoch) >> 48);
     }
 };
 
@@ -260,22 +280,54 @@ class SeedPrefixes {
 public:
     explicit SeedPrefixes(std::uint64_t world_seed) {
         const auto first = Fin(world_seed + FieldPageState::kSeedOffset);
-        for (std::size_t channel = 0; channel < m_channels.size(); ++channel) {
-            m_channels[channel] = Fin(first ^ channel);
+        m_charge = Fin(first ^ 4);
+        const auto domain = Fin(first ^ FieldPageState::kWeatherDomain);
+        for (std::size_t channel = 0; channel < m_weather.size(); ++channel) {
+            m_weather[channel] = Fin(domain ^ channel);
         }
     }
 
-    SeedColumn column(std::int32_t cell_x) const {
+    WeatherLattice lattice(std::int64_t x, std::int64_t z, std::uint64_t epoch) const {
+        WeatherLattice result{.x = x, .z = z, .corners = {}};
+        const auto time_node = epoch / FieldPageState::kWeatherEpochSpan;
+        const auto weight = WeatherSmooth(
+            static_cast<std::int64_t>(((epoch % FieldPageState::kWeatherEpochSpan) << 16) /
+                                      FieldPageState::kWeatherEpochSpan));
+        // Four channels x four corners x two time nodes, once per participating page.
+        for (std::size_t channel = 0; channel < m_weather.size(); ++channel) {
+            for (int dz = 0; dz < 2; ++dz) {
+                for (int dx = 0; dx < 2; ++dx) {
+                    const auto x_bits =
+                        static_cast<std::uint64_t>(static_cast<std::uint32_t>(x + dx));
+                    const auto z_bits =
+                        static_cast<std::uint64_t>(static_cast<std::uint32_t>(z + dz));
+                    const auto spatial = Fin(Fin(m_weather[channel] ^ x_bits) ^ z_bits);
+                    const auto a = static_cast<std::int64_t>(Fin(spatial ^ time_node) >> 48);
+                    const auto b = static_cast<std::int64_t>(Fin(spatial ^ (time_node + 1)) >> 48);
+                    result.corners[channel][static_cast<std::size_t>(dz * 2 + dx)] =
+                        WeatherLerp(a, b, weight);
+                }
+            }
+        }
+        return result;
+    }
+
+    SeedColumn column(std::int32_t cell_x, const WeatherLattice& lattice) const {
         const auto x_bits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(cell_x));
-        SeedColumn result;
-        for (std::size_t channel = 0; channel < m_channels.size(); ++channel) {
-            result.channels[channel] = Fin(m_channels[channel] ^ x_bits);
+        SeedColumn result{.charge = Fin(m_charge ^ x_bits), .lattice_z = lattice.z, .rows = {}};
+        const auto weight =
+            WeatherSmooth((cell_x - lattice.x * FieldPageState::kWeatherLatticeCells) << 10);
+        for (std::size_t channel = 0; channel < m_weather.size(); ++channel) {
+            const auto& corners = lattice.corners[channel];
+            result.rows[channel] = {WeatherLerp(corners[0], corners[1], weight),
+                                    WeatherLerp(corners[2], corners[3], weight)};
         }
         return result;
     }
 
 private:
-    std::array<std::uint64_t, FieldPageState::kChannels> m_channels{};
+    std::uint64_t m_charge = 0;
+    std::array<std::uint64_t, 4> m_weather{};
 };
 
 void SeedCell(FieldPage& page,
@@ -611,6 +663,12 @@ std::uint16_t FieldPageState::seed_value(std::uint64_t world_seed,
                                          std::int32_t cell_x,
                                          std::int32_t cell_z,
                                          std::uint64_t epoch) {
+    if (channel >= 0 && channel < 4) {
+        const SeedPrefixes seeds(world_seed);
+        const auto lattice = seeds.lattice(
+            FloorDiv(cell_x, kWeatherLatticeCells), FloorDiv(cell_z, kWeatherLatticeCells), epoch);
+        return seeds.column(cell_x, lattice).value(channel, cell_z, epoch);
+    }
     const auto x_bits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(cell_x));
     const auto z_bits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(cell_z));
     std::uint64_t h = Fin(world_seed + kSeedOffset);
@@ -722,10 +780,13 @@ bool FieldPageState::activate_region(RegionKey key, std::uint64_t world_seed, st
     for (auto pz = first_z; pz <= last_z; ++pz) {
         for (auto px = first_x; px <= last_x; ++px) {
             auto& page = m_pages.at({static_cast<std::int32_t>(px), static_cast<std::int32_t>(pz)});
+            const auto lattice = seeds.lattice(FloorDiv(px * kPageSpan, kWeatherLatticeCells),
+                                               FloorDiv(pz * kPageSpan, kWeatherLatticeCells),
+                                               epoch);
             for (auto cell_x = std::max(x.lo, px * kPageSpan);
                  cell_x <= std::min(x.hi, (px + 1) * kPageSpan - 1);
                  ++cell_x) {
-                const auto column = seeds.column(static_cast<std::int32_t>(cell_x));
+                const auto column = seeds.column(static_cast<std::int32_t>(cell_x), lattice);
                 for (auto cell_z = std::max(z.lo, pz * kPageSpan);
                      cell_z <= std::min(z.hi, (pz + 1) * kPageSpan - 1);
                      ++cell_z) {
@@ -746,14 +807,50 @@ FieldPageState::step_region(RegionKey key, std::uint64_t world_seed, std::uint64
     const std::uint64_t epoch = tick / kCadenceTicks;
     std::uint64_t stepped = 0;
     const SeedPrefixes seeds(world_seed);
-    for (const auto& [cell_x, cell_z] : cells_of_region(key)) {
-        const CellSlot slot = CellSlotOf(cell_x, cell_z);
-        FieldPage* page = InitializedPage(m_pages, slot);
-        if (page == nullptr) {
-            continue;
+    const auto x = AxisCellRange(key.x), z = AxisCellRange(key.z);
+    if (x.lo > x.hi || z.lo > z.hi) {
+        return 0;
+    }
+    // A region spans at most 22 cells per axis, hence at most four lattice cells.
+    std::array<std::optional<WeatherLattice>, 4> lattices{};
+    const auto first_lattice_x = FloorDiv(x.lo, kWeatherLatticeCells);
+    const auto first_lattice_z = FloorDiv(z.lo, kWeatherLatticeCells);
+    for (auto pz = FloorDiv(z.lo, kPageSpan); pz <= FloorDiv(z.hi, kPageSpan); ++pz) {
+        for (auto px = FloorDiv(x.lo, kPageSpan); px <= FloorDiv(x.hi, kPageSpan); ++px) {
+            const auto found =
+                m_pages.find({static_cast<std::int32_t>(px), static_cast<std::int32_t>(pz)});
+            if (found == m_pages.end()) {
+                continue;
+            }
+            const auto cx = FloorDiv(px * kPageSpan, kWeatherLatticeCells);
+            const auto cz = FloorDiv(pz * kPageSpan, kWeatherLatticeCells);
+            auto& cached = lattices[static_cast<std::size_t>(cx - first_lattice_x +
+                                                             2 * (cz - first_lattice_z))];
+            if (!cached) {
+                cached = seeds.lattice(cx, cz, epoch);
+            }
+            auto& page = found->second;
+            const auto min_x = std::max(x.lo, px * kPageSpan) - px * kPageSpan;
+            const auto end_x = std::min(x.hi + 1, (px + 1) * kPageSpan) - px * kPageSpan;
+            const auto row_mask = ((std::uint64_t{1} << (end_x - min_x)) - 1) << min_x;
+            for (auto cell_z = std::max(z.lo, pz * kPageSpan);
+                 cell_z <= std::min(z.hi, (pz + 1) * kPageSpan - 1);
+                 ++cell_z) {
+                const auto offset = static_cast<std::size_t>((cell_z - pz * kPageSpan) * kPageSpan);
+                auto bits = (page.mask[offset / 64] >> (offset % 64)) & row_mask;
+                while (bits != 0) {
+                    const auto local_x = std::countr_zero(bits);
+                    const auto cell_x = static_cast<std::int32_t>(px * kPageSpan + local_x);
+                    StepCell(page,
+                             offset + static_cast<std::size_t>(local_x),
+                             seeds.column(cell_x, *cached),
+                             static_cast<std::int32_t>(cell_z),
+                             epoch);
+                    bits &= bits - 1;
+                    ++stepped;
+                }
+            }
         }
-        StepCell(*page, slot.index, seeds.column(cell_x), cell_z, epoch);
-        ++stepped;
     }
     return stepped;
 }
@@ -783,6 +880,7 @@ FieldPageState::step_scheduled(const std::map<RegionKey, ActiveRegionRecord>& re
         // At most 16 columns per participating page, computed only for due cells.
         std::array<SeedColumn, kPageCells> columns{};
         std::uint32_t seeded_columns = 0;
+        std::optional<WeatherLattice> lattice;
         for (std::size_t i = 0; i < FieldPage::kCells; ++i) {
             if (!CellBit(old_page, i))
                 continue;
@@ -798,7 +896,12 @@ FieldPageState::step_scheduled(const std::map<RegionKey, ActiveRegionRecord>& re
             const auto column_index = i % kPageCells;
             const auto column_bit = std::uint32_t{1} << column_index;
             if ((seeded_columns & column_bit) == 0) {
-                columns[column_index] = seeds.column(x);
+                if (!lattice) {
+                    lattice = seeds.lattice(FloorDiv(x, kWeatherLatticeCells),
+                                            FloorDiv(z, kWeatherLatticeCells),
+                                            epoch);
+                }
+                columns[column_index] = seeds.column(x, *lattice);
                 seeded_columns |= column_bit;
             }
             for (int channel = 0; channel < kChannels; ++channel)

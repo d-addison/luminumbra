@@ -4311,10 +4311,13 @@ Systems::WeatherSample GameSession::SampleRegionalWeather(const Vec3& position) 
     Systems::WeatherSample sample;
     const auto moisture = SampleRegionalChannel(2, position);
     const auto front = SampleRegionalChannel(3, position);
+    const auto phase = m_worldClock.spring_phase(m_worldClock.tick());
+    const bool cold_season = phase >= 0.5625 && phase < 0.9375;
     sample.category = front < 13107   ? Systems::WeatherCategory::Clear
                       : front < 26214 ? Systems::WeatherCategory::Overcast
                       : front < 39321 ? Systems::WeatherCategory::Rain
-                      : front < 52428 ? Systems::WeatherCategory::Snow
+                      : front < 52428 ? (cold_season ? Systems::WeatherCategory::Snow
+                                                     : Systems::WeatherCategory::Rain)
                                       : Systems::WeatherCategory::Fog;
     sample.precip_intensity = sample.category == Systems::WeatherCategory::Rain ||
                                       sample.category == Systems::WeatherCategory::Snow

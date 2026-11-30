@@ -3,6 +3,7 @@
 #include "luminumbra_common/core/DeterministicRng.h"
 #include "luminumbra_common/fields/FieldPageState.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -550,18 +551,40 @@ TEST(FieldPageStateTest, NeighbouringRegionsPartitionTheCellRectangle) {
 }
 
 TEST(FieldPageStateTest, SeedValueGoldensAreStable) {
-    EXPECT_EQ(FieldPageState::seed_value(1337, 0, 0, 0, 0), 7333);
+    EXPECT_EQ(FieldPageState::seed_value(1337, 0, 0, 0, 0), 2954);
     EXPECT_EQ(FieldPageState::seed_value(1337, 4, -1, 5, 3), 39276);
-    EXPECT_EQ(FieldPageState::seed_value(4294967295ULL, 2, 699050, -699051, 123456789ULL), 29741);
+    EXPECT_EQ(FieldPageState::seed_value(4294967295ULL, 2, 699050, -699051, 123456789ULL), 65535);
 }
 
-TEST(FieldPageStateTest, RegionalSeedStreamsKeepExistingValues) {
+TEST(FieldPageStateTest, WeatherLatticeGoldensPinInterpolationAndSignedWind) {
+    struct Golden {
+        std::int32_t x, z;
+        std::uint64_t epoch;
+        std::array<std::uint16_t, 5> words;
+    };
+    // Independent integer reference, including negative floor division, both time
+    // nodes, spatial boundaries, stretching/clamping and signed wind conversion.
+    constexpr std::array<Golden, 6> goldens{{{-65, 63, 6749, {53248, 6734, 52652, 0, 41548}},
+                                             {-64, 64, 6750, {53248, 6755, 52712, 0, 9588}},
+                                             {-1, -65, 6751, {12287, 7414, 0, 64580, 18586}},
+                                             {0, -64, 1234, {4618, 53248, 53880, 19294, 874}},
+                                             {63, -1, 9876, {65095, 12287, 39592, 65535, 57257}},
+                                             {64, 0, 20250, {53248, 55162, 0, 5960, 48621}}}};
+    for (const auto& golden : goldens) {
+        for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
+            EXPECT_EQ(FieldPageState::seed_value(kSeed, channel, golden.x, golden.z, golden.epoch),
+                      golden.words[static_cast<std::size_t>(channel)]);
+        }
+    }
+}
+
+TEST(FieldPageStateTest, RegionalSeedStreamsKeepOffsetsAndChargeValues) {
     EXPECT_EQ(FieldPageState::kSeedOffset, 39u);
     EXPECT_EQ(FieldPageState::kWeatherSeedOffset, 40u);
-    // Naming the weather stream leaves the existing ambient seed results intact.
-    EXPECT_EQ(FieldPageState::seed_value(1337, 0, 0, 0, 0), 7333);
+    // Weather uses its lattice domain; charge retains the original ambient hash.
+    EXPECT_EQ(FieldPageState::seed_value(1337, 0, 0, 0, 0), 2954);
     EXPECT_EQ(FieldPageState::seed_value(1337, 4, -1, 5, 3), 39276);
-    EXPECT_EQ(FieldPageState::seed_value(4294967295ULL, 2, 699050, -699051, 123456789ULL), 29741);
+    EXPECT_EQ(FieldPageState::seed_value(4294967295ULL, 2, 699050, -699051, 123456789ULL), 65535);
 }
 
 TEST(FieldPageStateTest, WeatherSeedDomainsRemainDistinct) {
@@ -593,7 +616,8 @@ TEST(FieldPageStateTest, SeedValueIsDeterministicAndSensitiveToEachInput) {
         by_cell_x.insert(FieldPageState::seed_value(kSeed, 1, i, 4, 5));
         by_cell_z.insert(FieldPageState::seed_value(kSeed, 1, 3, i, 5));
         const auto epoch = static_cast<std::uint64_t>(i);
-        by_epoch.insert(FieldPageState::seed_value(kSeed, 1, 3, 4, epoch));
+        by_epoch.insert(
+            FieldPageState::seed_value(kSeed, 1, 3, 4, epoch * FieldPageState::kWeatherEpochSpan));
         by_seed.insert(FieldPageState::seed_value(kSeed + epoch, 1, 3, 4, 5));
     }
     EXPECT_GT(by_channel.size(), 1u);
@@ -601,6 +625,177 @@ TEST(FieldPageStateTest, SeedValueIsDeterministicAndSensitiveToEachInput) {
     EXPECT_GT(by_cell_z.size(), 1u);
     EXPECT_GT(by_epoch.size(), 1u);
     EXPECT_GT(by_seed.size(), 1u);
+}
+
+TEST(FieldPageStateTest, WeatherSeedAndStepPathsAgreeAcrossLatticeBoundaries) {
+    constexpr std::array<std::int32_t, 6> coordinates{-1, 0, 63, 64, -64, -65};
+    for (const auto seed : {std::uint64_t{0}, kSeed, std::numeric_limits<std::uint64_t>::max()}) {
+        for (const auto epoch : {0ULL, 6749ULL, 6750ULL, 6751ULL, 20250ULL}) {
+            SCOPED_TRACE(seed);
+            SCOPED_TRACE(epoch);
+            FieldPageState store;
+            std::set<RegionKey> owners;
+            for (const auto x : coordinates) {
+                for (const auto z : coordinates) {
+                    const auto owner = FieldPageState::region_of_cell(x, z);
+                    owners.insert(owner);
+                    ASSERT_TRUE(
+                        store.activate_region(owner, seed, epoch * FieldPageState::kCadenceTicks));
+                    for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
+                        std::uint16_t word = 0;
+                        ASSERT_TRUE(store.sample(channel, x, z, word));
+                        EXPECT_EQ(word, FieldPageState::seed_value(seed, channel, x, z, epoch));
+                    }
+                }
+            }
+            const auto before = store;
+            constexpr std::uint64_t epoch_jump = 1234;
+            for (const auto owner : owners) {
+                EXPECT_GT(store.step_region(
+                              owner, seed, (epoch + epoch_jump) * FieldPageState::kCadenceTicks),
+                          0u);
+            }
+            for (const auto x : coordinates) {
+                for (const auto z : coordinates) {
+                    for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
+                        std::uint16_t old_word = 0, word = 0;
+                        ASSERT_TRUE(before.sample(channel, x, z, old_word));
+                        ASSERT_TRUE(store.sample(channel, x, z, word));
+                        const auto current = ReferenceChannelValue(channel, old_word);
+                        const auto goal = ReferenceChannelValue(
+                            channel,
+                            FieldPageState::seed_value(seed, channel, x, z, epoch + epoch_jump));
+                        EXPECT_EQ(word,
+                                  static_cast<std::uint16_t>(
+                                      current + ((goal - current) >> FieldPageState::kRelaxShift)));
+                    }
+                }
+            }
+            std::map<RegionKey, ActiveRegionRecord> records;
+            const std::vector<RegionKey> due(owners.begin(), owners.end());
+            for (const auto owner : owners) {
+                records[owner].state = RegionState::Active;
+            }
+            auto scheduled = before;
+            const auto tick = (epoch + epoch_jump) * FieldPageState::kCadenceTicks;
+            const auto reference =
+                ReferenceScheduledStep(scheduled, records, due, seed, tick, before);
+            EXPECT_EQ(scheduled.step_scheduled(records, due, seed, tick, &before), reference.work);
+            EXPECT_EQ(scheduled.pages(), reference.pages);
+        }
+    }
+}
+
+TEST(FieldPageStateTest, RegionalWeatherStepsClipWorldEdgesAndPreserveEmptyRegions) {
+    FieldPageState store;
+    for (const auto owner : {RegionKey{-32768, -32768}, RegionKey{32767, 32767}}) {
+        ASSERT_TRUE(store.activate_region(owner, kSeed, 0));
+        const auto cells = FieldPageState::cells_of_region(owner);
+        const auto before = Values(store, cells);
+        EXPECT_EQ(store.step_region(owner, kSeed, 54000), cells.size());
+        const auto after = Values(store, cells);
+        for (std::size_t i = 0; i < cells.size(); ++i) {
+            for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
+                const auto index = i * kChannelCount + static_cast<std::size_t>(channel);
+                const auto current = ReferenceChannelValue(channel, before[index]);
+                const auto goal = ReferenceChannelValue(
+                    channel,
+                    FieldPageState::seed_value(
+                        kSeed, channel, cells[i].first, cells[i].second, 6750));
+                EXPECT_EQ(after[index],
+                          static_cast<std::uint16_t>(
+                              current + ((goal - current) >> FieldPageState::kRelaxShift)));
+            }
+        }
+    }
+    const auto bytes = store.serialize();
+    for (const auto owner : {RegionKey{-32769, 0},
+                             RegionKey{32768, 0},
+                             RegionKey{0, -32769},
+                             RegionKey{0, 32768},
+                             RegionKey{0, 0}}) {
+        EXPECT_EQ(store.step_region(owner, kSeed, 54000), 0u);
+        EXPECT_EQ(store.serialize(), bytes);
+    }
+}
+
+TEST(FieldPageStateTest, EvolvedWeatherAndWindRemainContinuousForOneDay) {
+    struct Point {
+        std::uint64_t seed;
+        std::int32_t x, z;
+    };
+    constexpr std::array<Point, 8> points{{{1337, 0, 0},
+                                           {0, -1, 63},
+                                           {1, 63, -1},
+                                           {42, 64, -64},
+                                           {99, -64, 64},
+                                           {123, -65, -65},
+                                           {424242, 299, -300},
+                                           {std::numeric_limits<std::uint64_t>::max(), -300, 299}}};
+    const auto category = [](std::int32_t front) {
+        return front < 13107 ? 0 : front < 26214 ? 1 : front < 39321 ? 2 : front < 52428 ? 3 : 4;
+    };
+    bool visits_multiple_categories = false;
+    for (const auto& point : points) {
+        SCOPED_TRACE(point.seed);
+        SCOPED_TRACE(point.x);
+        SCOPED_TRACE(point.z);
+        FieldPageState store;
+        const auto slot = ReferenceSlotOf(point.x, point.z);
+        // One real initialized cell keeps the cadence regression bounded to eight points.
+        auto& pages = const_cast<std::map<FieldPageKey, FieldPage>&>(store.pages());
+        auto& page = pages[slot.key];
+        page.mask[slot.index / 64] |= std::uint64_t{1} << (slot.index % 64);
+        for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
+            page.cells[static_cast<std::size_t>(channel)][slot.index] =
+                FieldPageState::seed_value(point.seed, channel, point.x, point.z, 0);
+        }
+        const auto read = [&page, &slot] {
+            return std::array<std::int64_t, 3>{ReferenceChannelValue(0, page.cells[0][slot.index]),
+                                               ReferenceChannelValue(1, page.cells[1][slot.index]),
+                                               page.cells[3][slot.index]};
+        };
+        auto previous = read();
+        auto wind_previous = previous;
+        unsigned category_changes = 0, sign_changes = 0, direction_flips = 0;
+        std::int64_t max_delta = 0;
+        bool work_matches = true;
+        const auto owner = FieldPageState::region_of_cell(point.x, point.z);
+        // One full default day, stepping at the eight-tick field seed cadence.
+        for (std::uint64_t tick = 1; tick <= 162000; ++tick) {
+            if (tick % FieldPageState::kCadenceTicks == 0) {
+                work_matches &= store.step_region(owner, point.seed, tick) == 1;
+                const auto current = read();
+                category_changes += category(static_cast<std::int32_t>(current[2])) !=
+                                    category(static_cast<std::int32_t>(previous[2]));
+                sign_changes += (current[0] < 0) != (previous[0] < 0);
+                const auto difference = current[2] - previous[2];
+                max_delta = std::max(max_delta, difference < 0 ? -difference : difference);
+                previous = current;
+            }
+            if (tick % 31 == 0) {
+                const auto magnitude = [](const auto& wind) {
+                    return wind[0] * wind[0] + wind[1] * wind[1];
+                };
+                if (magnitude(previous) > 512 * 512 && magnitude(wind_previous) > 512 * 512) {
+                    direction_flips +=
+                        previous[0] * wind_previous[0] + previous[1] * wind_previous[1] < 0;
+                }
+                wind_previous = previous;
+            }
+        }
+        EXPECT_TRUE(work_matches);
+        EXPECT_LE(category_changes, 24u);
+        EXPECT_LE(sign_changes, 24u);
+        EXPECT_EQ(direction_flips, 0u);
+        EXPECT_LE(max_delta, 600);
+        visits_multiple_categories |= category_changes != 0;
+        RecordProperty("category_changes_" + std::to_string(point.seed),
+                       static_cast<int>(category_changes));
+        RecordProperty("wind_sign_changes_" + std::to_string(point.seed),
+                       static_cast<int>(sign_changes));
+    }
+    EXPECT_TRUE(visits_multiple_categories);
 }
 
 TEST(FieldPageStateTest, ActivateSeedsOwnedCellsOnceAndNeverTouchesThemAgain) {
@@ -1237,7 +1432,7 @@ TEST(FieldPageStateTest, ParseRefusesAnEmptyMask) {
 
 TEST(FieldPageStateTest, ParseRefusesAValueOnAnUninitializedCell) {
     std::string bytes = FourPageFile();
-    // Clear the mask bit of cell 0 on page 0; its channel 0 value (7333) stays behind.
+    // Clear the mask bit of cell 0 on page 0; its nonzero channel 0 value stays behind.
     WriteU(bytes, kPage0 + kMaskOffset, ReadU(bytes, kPage0 + kMaskOffset, 8) & ~1ULL, 8);
     Reseal(bytes);
     EXPECT_TRUE(RefusedUntouched(bytes));
