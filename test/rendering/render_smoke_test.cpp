@@ -7856,6 +7856,40 @@ public:
         driver_.UnbindLiveOwnership();
         return submitted;
     }
+    struct PreparedErrorSubmission {
+        bool prepared = false;
+        bool submitted = true;
+        GLuint primitives = 0;
+        GLenum leftover_error = GL_NO_ERROR;
+    };
+    PreparedErrorSubmission SubmitAfterPrepareError(const Camera& camera) {
+        // The uniform prepare succeeds, then a GL error is left pending before
+        // the tile draw, as with a reloaded shader whose uniform type changed.
+        // The owned draw must refuse before glDrawElements: no primitive is
+        // generated and the pending error is consumed, not read after a draw.
+        PreparedErrorSubmission result;
+        FarWorldPassUniformScope reset(uniforms_[0]);
+        if (!driver_.BindLiveOwnership({}))
+            return result;
+        result.prepared = uniforms_[0].Prepare(Command(camera, 2, 1040));
+        if (result.prepared) {
+            const GLint sampler = Location(0, "u_materialLUT");
+            EXPECT_GE(sampler, 0);
+            glDisable(GL_DEBUG_OUTPUT); // this one driver error is deliberate
+            glProgramUniform1f(programs_[0], sampler, 1.0f);
+            GLuint query = 0;
+            glGenQueries(1, &query);
+            glBeginQuery(GL_PRIMITIVES_GENERATED, query);
+            result.submitted = DrawFarVolumeGpu(*allocation_, driver_);
+            glEndQuery(GL_PRIMITIVES_GENERATED);
+            glGetQueryObjectuiv(query, GL_QUERY_RESULT, &result.primitives);
+            glDeleteQueries(1, &query);
+            glEnable(GL_DEBUG_OUTPUT);
+        }
+        driver_.UnbindLiveOwnership();
+        result.leftover_error = glGetError();
+        return result;
+    }
     GLuint program() const {
         return programs_[0];
     }
@@ -8148,6 +8182,70 @@ TEST(RenderSmokeTest, FarWorldFailedSubmissionRestoresBindingsClipDepthRasterAnd
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     glDeleteBuffers(3, sentinels.data());
     glDeleteVertexArrays(1, &vao);
+}
+
+TEST(RenderSmokeTest, FarWorldPrepareErrorRefusesTileBeforeDrawAndRestoresState) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    FarWorldDepthProbe probe;
+    ASSERT_TRUE(probe.Init());
+    Camera camera;
+    camera.SelectFarWorldPlane(FarWorldMode::Ladder);
+    probe.Configure(camera, {0, 0, -200});
+    GLint alignment = 0;
+    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &alignment);
+    ASSERT_GT(alignment, 0);
+    GLuint sentinel = 0;
+    glGenBuffers(1, &sentinel);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, sentinel);
+    glBufferData(GL_SHADER_STORAGE_BUFFER,
+                 2 * static_cast<GLsizeiptr>(alignment) + 256,
+                 nullptr,
+                 GL_DYNAMIC_DRAW);
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 5, sentinel, alignment, 256);
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 6, sentinel, 2 * alignment, 128);
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 7, sentinel, alignment, 64);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_CLIP_DISTANCE0);
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_FALSE);
+    glDepthRange(.2, .8);
+    glClipControl(GL_UPPER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+    glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(-4, 7);
+    const auto before = FarWorldGlSnapshot();
+    const auto expect_aliases_restored = [&] {
+        for (GLuint binding = 5; binding <= 6; ++binding) {
+            GLint buffer = 0;
+            GLint64 start = 0, size = 0;
+            glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, binding, &buffer);
+            glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, binding, &start);
+            glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, binding, &size);
+            EXPECT_EQ(static_cast<GLuint>(buffer), sentinel);
+            EXPECT_EQ(start, static_cast<GLint64>(binding - 4) * alignment);
+            EXPECT_EQ(size, binding == 5 ? 256 : 128);
+        }
+    };
+    const auto refused = probe.SubmitAfterPrepareError(camera);
+    EXPECT_TRUE(refused.prepared);
+    EXPECT_FALSE(refused.submitted);
+    EXPECT_EQ(refused.primitives, 0u); // glDrawElements was never issued
+    EXPECT_EQ(refused.leftover_error, static_cast<GLenum>(GL_NO_ERROR));
+    EXPECT_EQ(FarWorldGlSnapshot(), before);
+    expect_aliases_restored();
+    ExpectFarWorldUniformsReset(probe.program());
+    // The consumed error does not leak into the next tile, and that tile draws.
+    EXPECT_TRUE(probe.SubmitExisting(camera));
+    EXPECT_EQ(FarWorldGlSnapshot(), before);
+    expect_aliases_restored();
+    ExpectFarWorldUniformsReset(probe.program());
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, 0);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, 0);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, 0);
+    glDeleteBuffers(1, &sentinel);
 }
 
 TEST(RenderSmokeTest, FarWorldUniformTierBoundaryKeepsLaterArrivalRadiusAndBatchedSpans) {
