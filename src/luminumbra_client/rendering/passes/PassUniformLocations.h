@@ -53,4 +53,19 @@ private:
     bool m_ready = false;
 };
 
+// Resolves `names` in the program of `shader` through `cache`. `shader` needs Id() and
+// ProgramGeneration(); `get_location(program, name)` is the GL query, passed in so tests can
+// count it. Runs the query once per name per program identity, never on a cache hit.
+template<std::size_t Count, typename ShaderType, typename GetLocation>
+const typename PassUniformLocations<Count>::Locations&
+ResolvePassUniformLocations(PassUniformLocations<Count>& cache,
+                            const ShaderType& shader,
+                            const std::array<const char*, Count>& names,
+                            const GetLocation& get_location) {
+    const std::uint32_t program = shader.Id();
+    return cache.Get(&shader, program, shader.ProgramGeneration(), [&](std::size_t index) {
+        return static_cast<std::int32_t>(get_location(program, names[index]));
+    });
+}
+
 } // namespace Luminumbra::Rendering

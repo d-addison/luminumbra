@@ -3263,6 +3263,17 @@ class StormLightningWiring(unittest.TestCase):
         self.assertIn("for (const std::size_t index : frame_indices)", live)
         self.assertNotIn("pulses[strongest]", live)
 
+    def test_live_strike_visibility_gates_thunder_and_sets_ground_flash(self):
+        live = read(CLIENT / "main_client.cpp")
+        evaluate = "Luminumbra::Rendering::EvaluateLiveStrike("
+        self.assertIn(evaluate, live)
+        self.assertIn("g_app.weather.liveBolt.ground_flash = ground_flash;", live)
+        self.assertIn("g_app.weather.liveBolt.ground_ndc = ground_ndc;", live)
+        self.assertIn("continue;", block(live, "if (!view.visible)"))
+        self.assertLess(live.index(evaluate), live.index("if (!view.visible)"))
+        self.assertLess(live.index("if (!view.visible)"),
+                        live.index("g_app.audio.pendingThunder.push_back"))
+
     def test_storm_does_not_add_a_night_visibility_floor(self):
         weather = read(ROOT / "res/shaders/weather_system.frag")
         sky = read(ROOT / "res/shaders/enhanced_skybox.frag")

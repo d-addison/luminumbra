@@ -291,9 +291,19 @@ Key DeriveKey(std::string_view vertex_source,
               std::string_view fragment_source,
               std::span<const std::string> feedback_varyings,
               const DriverIdentity& driver) {
+    return DeriveKey(
+        StageDomain::Graphics, vertex_source, fragment_source, feedback_varyings, driver);
+}
+
+Key DeriveKey(StageDomain domain,
+              std::string_view vertex_source,
+              std::string_view fragment_source,
+              std::span<const std::string> feedback_varyings,
+              const DriverIdentity& driver) {
     Sha256State state;
     HashField(state, Bytes("Luminumbra program binary cache"));
     HashInteger(state, kFormatVersion);
+    HashInteger(state, static_cast<std::uint8_t>(domain));
     HashField(state, Bytes(driver.vendor));
     HashField(state, Bytes(driver.renderer));
     HashField(state, Bytes(driver.version));
