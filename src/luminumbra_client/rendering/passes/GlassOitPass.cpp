@@ -124,7 +124,10 @@ bool GlassOitPass::create_targets(const RenderContext& ctx) {
         return t;
     };
     m_accum_tex = make_target(GL_RGBA16F, "oit.accum");
-    m_reveal_tex = make_target(GL_R16F, "oit.reveal");
+    // The reveal target may reuse a same-shape texture whose lifetime ends before this pass
+    // starts (the frame graph's transient target plan); it is cleared before every use.
+    m_reveal_borrowed = m_borrowed_reveal_tex != 0;
+    m_reveal_tex = m_reveal_borrowed ? m_borrowed_reveal_tex : make_target(GL_R16F, "oit.reveal");
     glGenFramebuffers(1, &m_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_accum_tex, 0);
@@ -312,10 +315,12 @@ void GlassOitPass::destroy_targets() {
         glDeleteTextures(1, &m_accum_tex);
         m_accum_tex = 0;
     }
-    if (m_reveal_tex) {
+    if (m_reveal_tex && !m_reveal_borrowed) {
         glDeleteTextures(1, &m_reveal_tex);
-        m_reveal_tex = 0;
     }
+    m_reveal_tex = 0;
+    m_reveal_borrowed = false;
+    m_borrowed_reveal_tex = 0;
 }
 
 } // namespace Luminumbra::Rendering

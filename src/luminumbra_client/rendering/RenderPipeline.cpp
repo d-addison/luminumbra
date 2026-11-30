@@ -9,6 +9,7 @@
 #include "FarWorldReplay.h"
 #include "FarWorldReplayGl.h"
 #include "FarWorldSessionController.h"
+#include "FroxelGrid.h" // froxel volume extent for the transient target plan
 #include "GBufferTargets.h"
 #include "GraphicsRuntimeConfig.h"
 #include "ImpostorBake.h"  //  far-field tree impostor atlas (opt-in)
@@ -1285,7 +1286,7 @@ RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     ctx.sun = m_sun;
     ctx.sky_ambient_color = m_skyAmbientColor;
     ctx.moon_light_dir = m_moonLightDir;
-    ctx.moon_radiance = m_moonRadiance * MoonLightFactor(1.0f, m_moonUpFactor);
+    ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor);
     ctx.moon_illumination = m_moonIllumination;
     const float automatic =
         (m_auto_exposure_metered && m_metered_valid) ? m_metered_exposure : m_scene_exposure;
@@ -1367,7 +1368,7 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     ctx.sky_ambient_color = m_skyAmbientColor;
     ctx.moon_light_dir = m_moonLightDir;
     ctx.moon_illumination = m_moonIllumination; //  rendering (): lunar phase / two night modes
-    ctx.moon_radiance = m_moonRadiance * MoonLightFactor(1.0f, m_moonUpFactor);
+    ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor);
     //  rendering: photo-mode manual EV OVERRIDES the auto exposure;
     // the -1 sentinel (photo mode inactive) selects it.: with
     // metering ON and a first readback consumed, the ring-fed damped servo IS the
@@ -3716,6 +3717,18 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         // translucent occluders for the tint cascade.
         shadow_input.glass_items = &m_glass_pane_items;
         shadow_input.glass_vao = m_glass_quad_vao;
+        // Amortised-cascade schedule inputs (ignored while every interval is one).
+        // m_far_world_frame advances once per rendered frame, so replays and parity
+        // dispatches of the same frame plan identically. Offscreen targets (previews,
+        // captures) always refresh every cascade.
+        shadow_input.frame_index = m_far_world_frame;
+        shadow_input.camera_position = camera.Position;
+        shadow_input.camera_forward = camera.Front;
+        shadow_input.light_direction =
+            glm::dot(m_sun.direction, glm::vec3(0.0f, -1.0f, 0.0f)) < 0.0f ? m_moonLightDir
+                                                                           : m_sun.direction;
+        shadow_input.resize_generation = m_resize_generation;
+        shadow_input.force_full_refresh = m_offscreen_target_active;
         // Startup establishes reversed Z; scene stages retain that convention.
         // dispatch_stages establishes depth writes/testing and back-face culling.
         const ShadowPass::CallerState caller{
@@ -4179,8 +4192,76 @@ void RenderPipeline::execute_stage_waterfall(const Camera& camera) {
     m_waterfall_pass->execute(ctx);
 }
 
+void RenderPipeline::refresh_transient_target_plan() {
+    if (m_transient_plan_valid && m_transient_plan_generation == m_resize_generation) {
+        return;
+    }
+    static const Rendering::RenderGraph kGraph = Rendering::BuildLuminumbraFrameGraph();
+    static const std::vector<std::string> kOrder = kGraph.schedule();
+    std::vector<Rendering::TransientTargetDesc> targets;
+    auto add = [&targets](const char* resource, const TextureDesc& desc) {
+        Rendering::TransientTargetDesc target;
+        target.resource = resource;
+        target.shape = {desc.width,
+                        desc.height,
+                        desc.depth,
+                        desc.layers,
+                        desc.internal_format,
+                        desc.min_filter,
+                        desc.mag_filter,
+                        desc.wrap_s,
+                        desc.wrap_t,
+                        desc.wrap_r};
+        target.bytes = RenderResourceRegistry::texture_allocation_bytes(desc);
+        target.history = desc.lifetime == ResourceLifetime::History;
+        targets.push_back(std::move(target));
+    };
+    // The AO targets as the SSAO pass allocated them.
+    if (const TextureDesc* raw = m_render_registry.owned_texture_desc("ssao_raw")) {
+        add("ssao.raw", *raw);
+    }
+    if (const TextureDesc* blur = m_render_registry.owned_texture_desc("ssao_blur")) {
+        add("ssao.blur", *blur);
+    }
+    // The glass accumulation targets as GlassOitPass::create_targets allocates them: internal
+    // extent, NEAREST, default wrap. The reveal shape equals the SSAO raw shape.
+    TextureDesc oit;
+    oit.width = m_internal_width;
+    oit.height = m_internal_height;
+    oit.min_filter = GL_NEAREST;
+    oit.mag_filter = GL_NEAREST;
+    oit.internal_format = GL_RGBA16F;
+    oit.format = GL_RGBA;
+    oit.type = GL_FLOAT;
+    add("oit.accum", oit);
+    oit.internal_format = GL_R16F;
+    oit.format = GL_RED;
+    add("oit.reveal", oit);
+    // The froxel volumes keep their own storage: scatter and integrated overlap in the
+    // integrate stage, and nothing else shares their shape.
+    TextureDesc froxel;
+    froxel.width = static_cast<u32>(Rendering::Froxel::kGridX);
+    froxel.height = static_cast<u32>(Rendering::Froxel::kGridY);
+    froxel.depth = static_cast<u32>(Rendering::Froxel::kGridZ);
+    froxel.internal_format = GL_RGBA16F;
+    froxel.format = GL_RGBA;
+    froxel.type = GL_FLOAT;
+    add("froxel.scatter", froxel);
+    add("froxel.integrated", froxel);
+
+    m_transient_plan = Rendering::PlanTransientTargets(kGraph, kOrder, targets);
+    m_transient_pool.record(m_transient_plan);
+    m_transient_plan_valid = true;
+    m_transient_plan_generation = m_resize_generation;
+    LUMINUMBRA_CORE_INFO("Transient render targets: {}, pooled bytes {} (high water {})",
+                         m_transient_plan.describe(),
+                         m_transient_pool.stats().pooled_bytes,
+                         m_transient_pool.stats().high_water_pooled_bytes);
+}
+
 void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
     record_frame_stage("glass_oit_accum");
+    refresh_transient_target_plan();
     RenderContext ctx = make_glass_oit_context(camera);
     // The graph skips the accumulation when it is idle or when nothing reads its targets. A
     // plan with unknown names is a declaration bug: run the pass rather than skip it.
@@ -4192,6 +4273,11 @@ void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
     input.glass_items = &m_glass_pane_items;
     input.glass_vao = m_glass_quad_vao;
     input.root_path = m_root_path;
+    // The reveal target reuses the SSAO raw texture when the frame graph shows their lifetimes
+    // do not overlap. Offered every frame because a resize recreates the texture.
+    const bool reveal_reuses_ssao = m_transient_plan.donor_of("oit.reveal") == "ssao.raw";
+    m_glass_oit_pass->set_borrowed_reveal_target(
+        reveal_reuses_ssao ? m_render_registry.texture("ssao_raw").id : 0u);
     m_glass_oit_pass->execute_accum(ctx, input);
 }
 
@@ -4727,6 +4813,8 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     const auto previous = graphics_runtime_config();
     if (!resize_graphics_targets(config.render_scale, static_cast<u32>(config.shadow_resolution)))
         return false;
+    m_shadow_pass->set_cascade_update_intervals(
+        resolved.values.shadow_cascade_update_interval_frames);
     m_sky_lut.discard_pending_readback();
     m_foliage_pass->set_enabled(config.grass_enabled);
     m_foliage_pass->set_density_scale(config.grass_density);
@@ -7035,6 +7123,9 @@ void RenderPipeline::update_time_of_day(float deltaTime,
             m_skyAmbientColor *= (amb_lum / new_lum);
         }
     }
+
+    // Retain cool scene illumination through twilight after all ambient hue tints.
+    m_skyAmbientColor = glm::max(m_skyAmbientColor, Rendering::TwilightAmbientFloor(sun_up_factor));
 
     // Deterministic time-of-day exposure fallback. GPU metering and manual
     // photo EV override it when enabled. The shared day anchor keeps toggling

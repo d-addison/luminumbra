@@ -202,7 +202,7 @@ luminumbra_pin_fp_determinism(morph_asset_test)
 add_executable(palette_table_test
     common/PaletteTable_test.cpp
     ../src/luminumbra_common/core/PaletteTable.cpp)
-target_include_directories(palette_table_test PRIVATE ../src ../include)
+target_include_directories(palette_table_test PRIVATE ../src ../src/luminumbra_client ../include)
 target_link_libraries(palette_table_test PRIVATE gtest_main glm::glm entt)
 luminumbra_configure_first_party_target(palette_table_test)
 
@@ -744,6 +744,15 @@ add_executable(foliage_cache_prune_test
 add_executable(foliage_surface_slots_test rendering/foliage_surface_slots_test.cpp)
 target_include_directories(foliage_surface_slots_test PRIVATE ../src/luminumbra_client)
 target_link_libraries(foliage_surface_slots_test PRIVATE gtest_main)
+
+# GL-free: the amortised shadow-cascade update schedule and its preset table.
+add_executable(shadow_cascade_schedule_test rendering/shadow_cascade_schedule_test.cpp)
+target_compile_definitions(shadow_cascade_schedule_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+)
+target_include_directories(shadow_cascade_schedule_test PRIVATE ../src ../src/luminumbra_client ../include)
+target_link_libraries(shadow_cascade_schedule_test PRIVATE gtest_main luminumbra_common glm::glm)
+luminumbra_configure_first_party_target(shadow_cascade_schedule_test)
 
 add_executable(foliage_ground_work_test rendering/foliage_ground_work_test.cpp)
 target_include_directories(foliage_ground_work_test PRIVATE ../src)
@@ -2430,6 +2439,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     foliage_cache_prune_test
     foliage_surface_slots_test
     foliage_ground_work_test
+    shadow_cascade_schedule_test
     foliage_visual_contract_test
     render_view_test
     render_smoke_test
