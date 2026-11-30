@@ -320,6 +320,86 @@ AttributedGl::Program Shader::buildProgram(const char* vertexPath, const char* f
     return program;
 }
 
+namespace {
+// Occupies the vertex-source slot of the cache key. It is not valid GLSL, so no vertex+fragment
+// program can hash to the same key as a compute program, whatever the shader text.
+constexpr std::string_view kComputeStageKeyTag = "luminumbra:stage=compute\n";
+
+std::string ReadInfoLog(GLuint object, bool program) {
+    GLint length = 0;
+    if (program) {
+        glGetProgramiv(object, GL_INFO_LOG_LENGTH, &length);
+    } else {
+        glGetShaderiv(object, GL_INFO_LOG_LENGTH, &length);
+    }
+    if (length <= 1) {
+        return {};
+    }
+    std::string log(std::min(static_cast<std::size_t>(length), kComputeInfoLogBytes + 1), '\0');
+    GLsizei written = 0;
+    if (program) {
+        glGetProgramInfoLog(object, static_cast<GLsizei>(log.size()), &written, log.data());
+    } else {
+        glGetShaderInfoLog(object, static_cast<GLsizei>(log.size()), &written, log.data());
+    }
+    log.resize(written > 0 ? static_cast<std::size_t>(written) : 0);
+    return log;
+}
+} // namespace
+
+ComputeProgramResult CreateCachedComputeProgram(std::string_view compute_source) {
+    const Luminumbra::Client::Attribution::PhaseScope shader_phase(
+        Luminumbra::Client::Attribution::Phase::ShaderLoad);
+    ComputeProgramResult result;
+    const auto cache = PrepareBinaryCache(kComputeStageKeyTag, compute_source, {});
+    if (cache) {
+        result.program = LoadProgramBinary(*cache);
+        if (result.program != 0) {
+            return result;
+        }
+    }
+
+    const char* code = compute_source.data();
+    const auto code_length = static_cast<GLint>(compute_source.size());
+    const GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
+    glShaderSource(shader, 1, &code, &code_length);
+    {
+        LUMIN_PROFILE_ZONE_N("Shader compile");
+        glCompileShader(shader);
+    }
+    GLint ok = GL_FALSE;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        result.failure = ComputeProgramFailure::Compile;
+        result.log = ReadInfoLog(shader, false);
+        glDeleteShader(shader);
+        return result;
+    }
+
+    auto program = Luminumbra::Rendering::AttributedGl::CreateProgram(glCreateProgram);
+    glAttachShader(program, shader);
+    if (cache) {
+        glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+    }
+    {
+        LUMIN_PROFILE_ZONE_N("Shader link");
+        glLinkProgram(program);
+    }
+    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    glDeleteShader(shader);
+    if (!ok) {
+        result.failure = ComputeProgramFailure::Link;
+        result.log = ReadInfoLog(program, true);
+        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, program);
+        return result;
+    }
+    if (cache) {
+        StoreProgramBinary(*cache, program);
+    }
+    result.program = program;
+    return result;
+}
+
 Shader::Shader(const char* vertexPath,
                const char* fragmentPath,
                std::vector<std::string> feedback_varyings,

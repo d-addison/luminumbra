@@ -9448,6 +9448,197 @@ TEST(RenderSmokeTest, ProgramBinaryCacheColdStoreWarmHitFallbackAndParity) {
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+namespace ComputeProgramCacheTest {
+namespace ProgramCache = Luminumbra::Rendering::ProgramBinaryCache;
+
+constexpr std::string_view kScaleSource =
+    "#version 450 core\n"
+    "layout(local_size_x = 8) in;\n"
+    "layout(std430, binding = 0) buffer Out { uint values[]; };\n"
+    "uniform uint u_scale;\n"
+    "void main() {\n"
+    "    uint i = gl_GlobalInvocationID.x;\n"
+    "    values[i] = i * u_scale + 7u;\n"
+    "}\n";
+
+// Runs one 8-invocation group with u_scale = 5 and returns the SSBO contents.
+std::vector<std::uint32_t> Dispatch(GLuint program) {
+    constexpr std::size_t kCount = 8;
+    GLuint buffer = 0;
+    glGenBuffers(1, &buffer);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffer);
+    const std::vector<std::uint32_t> zeros(kCount, 0u);
+    glBufferData(GL_SHADER_STORAGE_BUFFER,
+                 static_cast<GLsizeiptr>(kCount * sizeof(std::uint32_t)),
+                 zeros.data(),
+                 GL_DYNAMIC_COPY);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffer);
+    glUseProgram(program);
+    glUniform1ui(glGetUniformLocation(program, "u_scale"), 5u);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+    std::vector<std::uint32_t> values(kCount, 0u);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER,
+                       0,
+                       static_cast<GLsizeiptr>(kCount * sizeof(std::uint32_t)),
+                       values.data());
+    glUseProgram(0);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+    glDeleteBuffers(1, &buffer);
+    return values;
+}
+
+std::vector<std::uint32_t> ExpectedValues() {
+    std::vector<std::uint32_t> values;
+    for (std::uint32_t index = 0; index < 8; ++index) {
+        values.push_back(index * 5u + 7u);
+    }
+    return values;
+}
+
+// The fixture context fails a test on any GL debug error, so a step that provokes shader
+// compile or link errors on purpose mutes them for its duration.
+class ScopedExpectedShaderErrors {
+public:
+    ScopedExpectedShaderErrors() {
+        glDebugMessageControl(
+            GL_DONT_CARE, GL_DEBUG_TYPE_ERROR, GL_DONT_CARE, 0, nullptr, GL_FALSE);
+    }
+    ~ScopedExpectedShaderErrors() {
+        glDebugMessageControl(GL_DONT_CARE, GL_DEBUG_TYPE_ERROR, GL_DONT_CARE, 0, nullptr, GL_TRUE);
+    }
+    ScopedExpectedShaderErrors(const ScopedExpectedShaderErrors&) = delete;
+    ScopedExpectedShaderErrors& operator=(const ScopedExpectedShaderErrors&) = delete;
+};
+
+// Creates the program, dispatches it and releases it.
+std::vector<std::uint32_t> CreateAndDispatch(std::string_view source) {
+    auto result = Luminumbra::Rendering::CreateCachedComputeProgram(source);
+    EXPECT_EQ(result.failure, Luminumbra::Rendering::ComputeProgramFailure::None) << result.log;
+    if (result.program == 0) {
+        return {};
+    }
+    auto values = Dispatch(result.program);
+    Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, result.program);
+    return values;
+}
+} // namespace ComputeProgramCacheTest
+
+TEST(RenderSmokeTest, ComputeProgramBinaryCacheColdStoreWarmHitFallbackAndDisabled) {
+    namespace Test = ProgramCacheTest;
+    namespace ComputeTest = ComputeProgramCacheTest;
+    namespace ProgramCache = Luminumbra::Rendering::ProgramBinaryCache;
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    GLint binary_format_count = 0;
+    glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &binary_format_count);
+    if (binary_format_count <= 0) {
+        GTEST_SKIP() << "driver exposes no program binary formats";
+    }
+    std::vector<GLint> formats(static_cast<std::size_t>(binary_format_count));
+    glGetIntegerv(GL_PROGRAM_BINARY_FORMATS, formats.data());
+    const std::vector<std::uint32_t> supported_formats(formats.begin(), formats.end());
+    const auto expected = ComputeTest::ExpectedValues();
+    Test::ScopedDirectory cache_directory;
+
+    // Cache disabled: the program works from source, nothing is stored or counted.
+    {
+        Test::ScopedCacheEnvironment environment("0", cache_directory.path.string());
+        Test::TakeCounters();
+        EXPECT_EQ(ComputeTest::CreateAndDispatch(ComputeTest::kScaleSource), expected);
+        EXPECT_EQ(Test::TakeCounters(), Test::CounterDelta{});
+        EXPECT_TRUE(Test::CacheEntries(cache_directory.path).empty());
+    }
+
+    Test::ScopedCacheEnvironment environment("1", cache_directory.path.string());
+
+    // Cold: a miss compiles from source and stores exactly one entry.
+    Test::TakeCounters();
+    EXPECT_EQ(ComputeTest::CreateAndDispatch(ComputeTest::kScaleSource), expected);
+    EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.misses = 1, .stores = 1}));
+    const auto entries = Test::CacheEntries(cache_directory.path);
+    ASSERT_EQ(entries.size(), 1u);
+    const auto entry_path = entries.front();
+    const auto key = Test::KeyFromEntryName(entry_path);
+    const auto original = Test::ReadBytes(entry_path);
+
+    // The entry key does not match any vertex+fragment key built from the same text.
+    ProgramCache::DriverIdentity driver{
+        .vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR)),
+        .renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
+        .version = reinterpret_cast<const char*>(glGetString(GL_VERSION)),
+        .binary_formats = supported_formats};
+    const std::string text(ComputeTest::kScaleSource);
+    EXPECT_NE(key, ProgramCache::DeriveKey(text, text, {}, driver));
+    EXPECT_NE(key, ProgramCache::DeriveKey(text, {}, {}, driver));
+    EXPECT_NE(key, ProgramCache::DeriveKey({}, text, {}, driver));
+
+    // A vertex+fragment program over the same text would look in a different entry.
+    for (const auto& other : {ProgramCache::DeriveKey(text, text, {}, driver),
+                              ProgramCache::DeriveKey(text, {}, {}, driver),
+                              ProgramCache::DeriveKey({}, text, {}, driver)}) {
+        EXPECT_FALSE(fs::exists(ProgramCache::EntryPath(cache_directory.path, other)));
+    }
+
+    // Warm: the stored binary is loaded and dispatches to the same output.
+    EXPECT_EQ(ComputeTest::CreateAndDispatch(ComputeTest::kScaleSource), expected);
+    EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.hits = 1}));
+    EXPECT_EQ(Test::ReadBytes(entry_path), original);
+
+    // A damaged entry is rejected by its checksum and rebuilt from source.
+    {
+        auto damaged = original;
+        damaged.back() ^= 0x5a;
+        ASSERT_TRUE(ProgramCache::WriteEntryAtomically(cache_directory.path, key, damaged));
+        EXPECT_EQ(ComputeTest::CreateAndDispatch(ComputeTest::kScaleSource), expected);
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.rejects = 1, .stores = 1}));
+        ProgramCache::DecodedEntry rebuilt{};
+        const auto bytes = Test::ReadBytes(entry_path);
+        EXPECT_EQ(ProgramCache::DecodeEntry(bytes, key, supported_formats, rebuilt),
+                  ProgramCache::DecodeStatus::Ok);
+    }
+
+    // A well-formed entry whose binary the driver refuses falls back the same way.
+    {
+        ProgramCache::DecodedEntry decoded{};
+        ASSERT_EQ(ProgramCache::DecodeEntry(original, key, supported_formats, decoded),
+                  ProgramCache::DecodeStatus::Ok);
+        const std::vector<std::uint8_t> garbage(decoded.payload.size(), 0xa5);
+        ASSERT_TRUE(ProgramCache::WriteEntryAtomically(
+            cache_directory.path,
+            key,
+            ProgramCache::EncodeEntry(key, decoded.binary_format, garbage)));
+        EXPECT_EQ(ComputeTest::CreateAndDispatch(ComputeTest::kScaleSource), expected);
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.rejects = 1, .stores = 1}));
+    }
+
+    // The fallback healed the entry: the next load is a hit again.
+    EXPECT_EQ(ComputeTest::CreateAndDispatch(ComputeTest::kScaleSource), expected);
+    EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.hits = 1}));
+
+    // Compile and link failures keep the source-compile contract and store nothing.
+    {
+        const ComputeTest::ScopedExpectedShaderErrors expected_errors;
+        const auto compile_failure = Luminumbra::Rendering::CreateCachedComputeProgram(
+            "#version 450 core\nlayout(local_size_x = 1) in;\nvoid main() { undeclared = 1; }\n");
+        EXPECT_EQ(static_cast<std::uint32_t>(compile_failure.program), 0u);
+        EXPECT_EQ(compile_failure.failure, Luminumbra::Rendering::ComputeProgramFailure::Compile);
+        EXPECT_FALSE(compile_failure.log.empty());
+        EXPECT_LE(compile_failure.log.size(), Luminumbra::Rendering::kComputeInfoLogBytes);
+        const auto link_failure = Luminumbra::Rendering::CreateCachedComputeProgram(
+            "#version 450 core\nlayout(local_size_x = 1) in;\nvoid missing();\n"
+            "void main() { missing(); }\n");
+        EXPECT_EQ(static_cast<std::uint32_t>(link_failure.program), 0u);
+        EXPECT_EQ(link_failure.failure, Luminumbra::Rendering::ComputeProgramFailure::Link);
+        EXPECT_FALSE(link_failure.log.empty());
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.misses = 2}));
+        EXPECT_EQ(Test::CacheEntries(cache_directory.path).size(), 1u);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 TEST(RenderSmokeTest, UnterminatedBlockCommentRefusesCompilationAndRollsBackReload) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
