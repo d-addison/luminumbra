@@ -2937,31 +2937,38 @@ class ServerArtifactWriterContract(unittest.TestCase):
 
 
 def capture_refusals_before_verdict_placeholder(main_source):
-    """Return early exits between capture-option parsing and --verdict-out admission.
+    """Return exits in main() that run before the --verdict-out placeholder is written.
 
-    Only a missing --verdict-out path may refuse before the placeholder is written."""
-    begin = main_source.index('GetCommandLineIntOption(argc, argv, "--timelapse-frames"')
-    admission = main_source.index('GetCommandLineOption(argc, argv, "--verdict-out"', begin)
-    placeholder = main_source.index("IncompleteRunJson(", admission)
-    between = main_source[admission:placeholder]
-    early = re.findall(r"\breturn\b[^;]*;", main_source[begin:admission])
-    if len(re.findall(r"\breturn\b", between)) != 1 or "requires a path" not in between:
-        early.append("verdict admission refuses more than a missing path")
+    The placeholder must precede every admission and option check (temporal, path,
+    benchmark, camera, scene and capture options), so the only permitted earlier exit is
+    the refusal of a --verdict-out without a path."""
+    begin = main_source.index("int main(int argc, char* argv[])")
+    placeholder = main_source.index("IncompleteRunJson(", begin)
+    before = main_source[begin:placeholder]
+    early = re.findall(r"\breturn\b[^;]*;", before)
+    if early[:1] == ["return 2;"] and "--verdict-out requires a path" in before:
+        early = early[1:]
     return early
 
 
 class CaptureVerdictPlaceholderContract(unittest.TestCase):
-    def test_placeholder_precedes_every_capture_option_refusal(self):
+    def test_placeholder_precedes_every_refusal_in_main(self):
         main = read_source("src/luminumbra_client/main_client.cpp")
         self.assertEqual(capture_refusals_before_verdict_placeholder(main), [])
+        self.assertEqual(main.count("IncompleteRunJson("), 1)
         for option in ("--timelapse-daystep", "--timelapse-tod"):
             self.assertIn(f'return refuse_verdict_run("invalid {option} value");', main)
 
     def test_detects_a_refusal_ahead_of_the_placeholder(self):
-        regressed = ('GetCommandLineIntOption(argc, argv, "--timelapse-frames", 0);\n'
-                     'if (!ok) { return 2; }\nGetCommandLineOption(argc, argv, "--verdict-out", "");\n'
-                     'if (none) { "requires a path"; return 2; }\nWriteJson(out, IncompleteRunJson(mode));\n')
+        regressed = ('int main(int argc, char* argv[]) {\n'
+                     'if (bad_yaw) { return 2; }\n'
+                     'if (none) { fprintf(stderr, "--verdict-out requires a path"); return 2; }\n'
+                     'WriteJson(out, IncompleteRunJson(mode));\n')
         self.assertEqual(capture_refusals_before_verdict_placeholder(regressed), ["return 2;"])
+        version_first = ('int main(int argc, char* argv[]) {\n'
+                         'if (PrintEngineVersionIfRequested()) { return 0; }\n'
+                         'WriteJson(out, IncompleteRunJson(mode));\n')
+        self.assertEqual(capture_refusals_before_verdict_placeholder(version_first), ["return 0;"])
 
 
 def load_tests(loader, tests, pattern):
