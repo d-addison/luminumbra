@@ -297,6 +297,24 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
     float sunlight = smoothstep(-0.08, 0.06, u_sunCosZenith);
     vec3 sunLight = sunTransmittance(u_sunCosZenith) * (2.4 * sunlight);
     vec3 ambient = mix(vec3(0.025, 0.028, 0.035), vec3(0.42, 0.47, 0.58), dayFactor);
+    if (structureWeight > 0.0) {
+        // An opaque slab integrates constant ambient to a flat colour even with
+        // density erosion. Vary its incident fill on two wind-advected scales.
+        // Intersect a gently curved underside: unlike clamping the ray elevation,
+        // this bounded distance has a nonzero elevation derivative at the horizon.
+        // Keep the density/shadow projection on the original world-space ray.
+        float deckDistance = 2.0 * cloudSlabBottom()
+                             / (viewDir.y + sqrt(viewDir.y * viewDir.y + 0.012));
+        vec3 deckBase = viewDir * deckDistance
+                        + vec3(u_cloudScrollOffset.x, 0.0, u_cloudScrollOffset.y);
+        float deckMass = cloudNoise3D(deckBase * (1.0 / 1600.0));
+        float deckDetail = cloudNoise3D(deckBase * (1.0 / 430.0));
+        float deckLight = smoothstep(0.32, 0.68, deckMass * 0.55 + deckDetail * 0.45);
+        // Aerial perspective removes unresolved distant contrast, not high-band
+        // structure. The unmodified base deck and horizon fade remain underneath.
+        float deckHaze = exp(-pow(deckDistance / 6500.0, 2.0));
+        ambient *= mix(1.0, mix(0.45, 2.3, deckLight), structureWeight * deckHaze);
+    }
     float cosToSun = dot(viewDir, u_sunDirection);
     // Blend a forward (silver lining) and a near-isotropic lobe.
     float phase = mix(hgPhase(cosToSun, 0.20), hgPhase(cosToSun, 0.76), 0.5);

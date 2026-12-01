@@ -27,6 +27,7 @@
 #include "luminumbra_client/rendering/Shader.h"
 #include "luminumbra_client/rendering/ShaderSource.h"
 #include "luminumbra_client/rendering/SkyAtmosphereLut.h"
+#include "luminumbra_client/rendering/SkyDeckMetrics.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
 #include "luminumbra_client/rendering/TreeLod.h"
 #include "luminumbra_client/rendering/passes/AerialPass.h"
@@ -13307,6 +13308,58 @@ TEST(RenderSmokeTest, SkyControlledDuskRetainsBlueOppositeTheSun) {
             EXPECT_LE(opposite_ratio, 1.6);
             EXPECT_GE(opposite_blue, .25 * opposite_red);
             EXPECT_GE(sun_ratio, 1.3 * opposite_ratio);
+        }
+    }
+}
+
+TEST(RenderSmokeTest, SkyStormDeckRetainsStructureWithoutHorizonStreaks) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    struct DeckView {
+        std::string_view angle;
+        float yaw;
+        float pitch;
+    };
+    constexpr std::array<DeckView, 3> views{
+        {{"yaw120", 120.f, 0.f}, {"yaw240", 240.f, 0.f}, {"up25", 200.f, 25.f}}};
+    // Same times, angles and vertical FOV as world_visual_sweep. The existing
+    // 320x180 target yields 80x45 metric pixels, including six low-band rows.
+    // Bound this regression to 48 captures across both shipping LUT backends,
+    // the coverage threshold and a filled storm deck; all buffers stay fixed.
+    for (const bool gpu : {false, true}) {
+        ControlledSkyCapture capture;
+        capture.Init(gpu);
+        ASSERT_FALSE(HasFatalFailure());
+        capture.camera.Zoom = 75.f;
+        capture.weather.driven = true;
+        capture.weather.storm_intensity = 1.f;
+        capture.weather.rain_intensity = 1.f;
+        for (const float coverage : {.75f, 1.f}) {
+            for (const float time_of_day : {.17f, 0.f, .25f, .5f}) {
+                for (const auto& view : views) {
+                    SCOPED_TRACE(::testing::Message()
+                                 << "gpu=" << gpu << " coverage=" << coverage
+                                 << " time=" << time_of_day << " angle=" << view.angle);
+                    capture.camera.Yaw = view.yaw;
+                    capture.camera.Pitch = view.pitch;
+                    capture.camera.updateCameraVectors();
+                    const auto bytes = capture.Draw(time_of_day, 0.f, coverage);
+                    ASSERT_EQ(bytes.size(), ControlledSkyCapture::channels);
+                    const auto metrics = MeasureSkyDeck(bytes,
+                                                        ControlledSkyCapture::width,
+                                                        ControlledSkyCapture::height,
+                                                        true,
+                                                        view.angle,
+                                                        coverage);
+                    ASSERT_TRUE(metrics.judged);
+                    EXPECT_FALSE(metrics.flat()) << "high_cv=" << metrics.high_cv;
+                    EXPECT_FALSE(metrics.streaks()) << "low_aniso=" << metrics.low_aniso;
+                    EXPECT_GE(metrics.high_cv, .10);
+                    if (metrics.horizon) {
+                        EXPECT_LE(metrics.low_aniso, .32);
+                    }
+                }
+            }
         }
     }
 }
