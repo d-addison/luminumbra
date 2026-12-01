@@ -280,19 +280,22 @@ Camera SurveyCamera(const Systems::SHIELD_WorldSystem& world, const WaterfallSit
 void SettleUploads(RenderPipeline& pipeline, world::GameSession& session, const Camera& camera) {
     // No simulation or world updates in this variable-length presentation loop.
     // Thus upload throughput cannot change how much water evolution is measured.
+    // Settled presentation draws (and so reaches the bounded top updater) only
+    // after a frame whose uploads were all submitted; count those frames.
+    const auto top_frames = (pipeline.waterfall_sites().size() + 15) / 16;
+    std::size_t visiting_frames = 0;
     for (int frame = 0; frame < kSettleFrames; ++frame) {
+        if (pipeline.render_uploads_settled()) {
+            ++visiting_frames;
+        }
         pipeline.render_frame(session.GetRegistry(),
                               *session.GetWorldSystem(),
                               camera,
                               0.0f,
                               false,
                               UploadPresentation::Settled);
-        const auto& pending = pipeline.get_last_mesh_upload_stats();
         // Let the bounded top updater visit every baked site after world changes.
-        const auto top_frames = (pipeline.waterfall_sites().size() + 15) / 16;
-        if (static_cast<std::size_t>(frame + 1) >= top_frames &&
-            pending.terrain_uploads_deferred == 0 && pending.water_uploads_deferred == 0 &&
-            pending.asset_uploads_deferred == 0) {
+        if (visiting_frames >= top_frames && pipeline.render_uploads_settled()) {
             return;
         }
     }
