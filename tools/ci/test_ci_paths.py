@@ -40,6 +40,23 @@ def run_block(workflow: str, step: str) -> str:
 
 
 class PathGateTests(unittest.TestCase):
+    def test_visual_critique_suites_are_registered_as_separate_commands(self):
+        paths = ("tools/test_visual_critique.py", "tools/test_visual_critique_gate.py")
+        self.assertEqual(gate.PYTHON_SELF_CHECKS["tools/visual_critique.py"], paths)
+        self.assertEqual(gate.PYTHON_SELF_CHECKS[paths[1]], (paths[1],))
+        commands = gate.python_test_commands(ROOT)
+        for path in paths:
+            self.assertEqual(gate.PYTHON_TESTS.count(path), 1)
+            self.assertEqual(commands.count((path,)), 1)
+            self.assertIn(path, gate.CI_ENTRYPOINTS)
+        self.assertNotIn(paths, commands)
+        with patch.object(gate, "PYTHON_TESTS", ()):
+            commands = gate.python_test_commands(ROOT)
+            for path in paths:
+                self.assertEqual(commands.count((path,)), 1)
+            self.assertNotIn(paths, commands)
+            self.assertIn(("tools/timelapse.py", "--selftest"), commands)
+
     def test_deferred_evidence_is_registered_in_every_python_entrypoint(self):
         path = "tools/perf/test_capture_deferred_stack.py"
         self.assertEqual(gate.python_test_commands(ROOT).count((path,)), 1)

@@ -3763,6 +3763,11 @@ class WorldVisualSweepWiring(unittest.TestCase):
         cls.capture = block(read(CLIENT / "core/ScenarioRunnerCapture.cpp"),
                             "void ScenarioRunnerImpl::onPreRenderWorldSweep()")
 
+    def test_produced_sweep_cells_fail_when_expected_deck_metrics_are_unjudged(self):
+        source = re.sub(r"\s+", "", compact(self.sweep))
+        self.assertIn("if(c.produced&&SkyDeckMissed(c.deck,c.storm,c.angle,c.cloud_coverage))"
+                      '{failures.push_back("sky_deck_unjudged:"+c.file);}', source)
+
     def test_sweep_streams_at_camera_until_residency_with_water_initialization(self):
         main = read(CLIENT / "main_client.cpp")
         anchored = main.split("const bool cam_anchored =", 1)[1].split(";", 1)[0]
