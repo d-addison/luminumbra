@@ -4247,6 +4247,17 @@ TEST(PassContext, GlassDestroyClearsLayoutRejection) {
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+TEST(PassContext, ReloadReportCountsRejectedShadersSeparatelyFromKept) {
+    Luminumbra::Rendering::RenderPipeline::ShaderReloadReport report;
+    report.add_failure("x", "layout rejected: y");
+    EXPECT_EQ(report.attempted, 1);
+    EXPECT_EQ(report.rejected, 1);
+    EXPECT_EQ(report.kept, 0);
+    EXPECT_EQ(report.reloaded, 0);
+    ASSERT_EQ(report.failures.size(), 1u);
+    EXPECT_EQ(report.failures.front(), "x: layout rejected: y");
+}
+
 TEST(PassContext, ReloadReportAndHealthShowLayoutRejectedShaders) {
     HiddenGlContext gl;
     ASSERT_TRUE(gl.ready()) << gl.error();
@@ -4294,12 +4305,13 @@ TEST(PassContext, ReloadReportAndHealthShowLayoutRejectedShaders) {
     const RenderPipeline::ShaderReloadReport broken = pipeline.reload_all_shaders();
     EXPECT_TRUE(has_failure(broken, "glass_oit"));
     EXPECT_TRUE(has_failure(broken, "lightning_overlay"));
-    EXPECT_GE(broken.kept, 2);
+    EXPECT_GE(broken.rejected, 2);
 
     // Once the sources are corrected the reload recovers both and health clears.
     root.restore("glass_oit.frag");
     root.restore("lightning_overlay.frag");
     const RenderPipeline::ShaderReloadReport fixed = pipeline.reload_all_shaders();
+    EXPECT_EQ(fixed.rejected, 0);
     EXPECT_FALSE(has_failure(fixed, "glass_oit"));
     EXPECT_FALSE(has_failure(fixed, "lightning_overlay"));
     EXPECT_TRUE(rejected_health("glass_oit").empty());

@@ -2030,8 +2030,8 @@ std::vector<RenderPipeline::ShaderHealthEntry> RenderPipeline::get_shader_health
 RenderPipeline::ShaderReloadReport RenderPipeline::reload_all_shaders() {
     //  (-1, the crawl): hot-reload every roster shader from
     // res/shaders/. Per-shader rollback safety is Shader::Reload's contract — a
-    // broken edit keeps the previous good program and lands in `failures` with
-    // its diagnostic; the session never breaks. Render-only; never world_hash.
+    // broken edit keeps any previous good program. Without a usable program the shader
+    // is rejected; both cases land in `failures` with a diagnostic. Render-only; never world_hash.
     ShaderReloadReport report;
     // A glass program rejected by layout validation is deleted and so absent from the
     // roster; rebuild it first so the roster pass below reports on it like any other.
@@ -2048,7 +2048,11 @@ RenderPipeline::ShaderReloadReport RenderPipeline::reload_all_shaders() {
         if (shader->Reload()) {
             ++report.reloaded;
         } else {
-            ++report.kept;
+            if (shader->IsValid()) {
+                ++report.kept;
+            } else {
+                ++report.rejected;
+            }
             report.failures.push_back(std::string(name) + ": " + shader->Diagnostic());
         }
     });
@@ -2057,13 +2061,15 @@ RenderPipeline::ShaderReloadReport RenderPipeline::reload_all_shaders() {
     enumerate_layout_rejections([&report](const char* name, const std::string& reason) {
         report.add_failure(name, reason);
     });
-    LUMINUMBRA_CORE_INFO("Shader reload-all: {} attempted, {} swapped, {} kept prior program{}",
-                         report.attempted,
-                         report.reloaded,
-                         report.kept,
-                         report.failures.empty() ? "" : " (see failures)");
+    LUMINUMBRA_CORE_INFO(
+        "Shader reload-all: {} attempted, {} swapped, {} kept prior program, {} rejected{}",
+        report.attempted,
+        report.reloaded,
+        report.kept,
+        report.rejected,
+        report.failures.empty() ? "" : " (see failures)");
     for (const std::string& failure : report.failures) {
-        LUMINUMBRA_CORE_WARN("  shader kept prior program: {}", failure);
+        LUMINUMBRA_CORE_WARN("  shader reload failed: {}", failure);
     }
     return report;
 }

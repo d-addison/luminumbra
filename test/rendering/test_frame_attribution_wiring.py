@@ -2241,6 +2241,7 @@ class FrameAttributionWiring(unittest.TestCase):
                         reload.index("enumerate_shaders("))
         self.assertIn("enumerate_layout_rejections(", reload)
         self.assertIn("report.add_failure(name, reason);", reload)
+        self.assertIn("++report.rejected;", reload)
         health = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),
                                "std::vector<RenderPipeline::ShaderHealthEntry> RenderPipeline::get_shader_health("))
         self.assertIn("enumerate_layout_rejections(", health)
@@ -2263,6 +2264,28 @@ class FrameAttributionWiring(unittest.TestCase):
                      "LightningLayoutRejectionIsLatchedUntilExplicitReload",
                      "ReloadReportAndHealthShowLayoutRejectedShaders"):
             self.assertIn(f"TEST(PassContext, {name})", native)
+
+    def test_shader_reload_report_counts_only_usable_previous_programs_as_kept(self):
+        reload = block(read(CLIENT / "rendering/RenderPipeline.cpp"),
+                       "RenderPipeline::ShaderReloadReport RenderPipeline::reload_all_shaders(")
+        roster = compact(block(reload, "enumerate_shaders("))
+        reload = compact(reload)
+        self.assertIn("if (!shader) return; ++report.attempted;", roster)
+        self.assertIn("if (shader->Reload()) { ++report.reloaded; } else { "
+                      "if (shader->IsValid()) { ++report.kept; } else { ++report.rejected; } "
+                      'report.failures.push_back(std::string(name) + ": " + shader->Diagnostic()); }', roster)
+        report = block(read(CLIENT / "rendering/RenderPipeline.h"), "struct ShaderReloadReport")
+        self.assertIn("int rejected = 0;", report)
+        failure = compact(block(report, "void add_failure("))
+        self.assertIn("++attempted; ++rejected;", failure)
+        self.assertNotIn("++kept", failure)
+        self.assertIn("Shader reload-all: {} attempted, {} swapped, {} kept prior program, {} rejected{}", reload)
+        self.assertIn("report.kept, report.rejected,", reload)
+        self.assertIn('LUMINUMBRA_CORE_WARN(" shader reload failed: {}", failure);', reload)
+        native = block(read(ROOT / "test/rendering/pass_context_test.cpp"),
+                       "TEST(PassContext, ReloadReportCountsRejectedShadersSeparatelyFromKept)")
+        self.assertNotIn("HiddenGlContext", native)
+        self.assertIn('report.add_failure("x", "layout rejected: y");', native)
 
     def test_job_callback_state_outlives_shutdown_on_returns_and_dispatch_exceptions(self):
         source = read(ROOT / "test/common/JobSystem_test.cpp")
