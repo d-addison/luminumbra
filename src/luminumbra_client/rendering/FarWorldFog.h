@@ -8,6 +8,20 @@
 
 namespace Luminumbra::Rendering {
 
+// CPU mirrors of the aerial shader's illumination contract. The same mapped
+// sky luminance bounds the mist; extinction vanishes with unlit media.
+inline glm::vec3 LitValleyMist(const glm::vec3& inscatter, const glm::vec3& hue) {
+    const glm::vec3 weights(0.2126f, 0.7152f, 0.0722f);
+    const glm::vec3 pale = glm::mix(glm::vec3(0.82f, 0.84f, 0.90f), hue, 0.35f);
+    const float illumination = std::max(glm::dot(inscatter, weights), 0.0f);
+    return pale * std::min(1.0f, illumination / std::max(glm::dot(pale, weights), 1e-4f));
+}
+
+inline float AerialLitOpacity(float sky_luminance) {
+    const float t = std::clamp((sky_luminance - 0.01f) / (0.08f - 0.01f), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 inline float
 AerialOuterFade(float ray_distance,
                 float outer_radius = static_cast<float>(World::kFarOuterRadiusMeters)) {

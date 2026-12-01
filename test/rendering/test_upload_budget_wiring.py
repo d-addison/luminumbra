@@ -3858,5 +3858,41 @@ class UniformCacheWiring(unittest.TestCase):
         self.assertEqual(ssao.count("glUniform3fv("), 1)
 
 
+class AerialIlluminationTests(unittest.TestCase):
+    """Pin the CPU mirror to the shipping mist and extinction expressions."""
+
+    def test_mist_and_opacity_share_the_sky_illumination_without_a_density_gate(self):
+        shader = read(ROOT / 'res/shaders/volumetric_lighting.frag')
+        mirror = read(ROOT / 'src/luminumbra_client/rendering/FarWorldFog.h')
+        self.assertIn('vec3 litValleyMist(', shader)
+        mist = compact(body(shader, 'vec3 litValleyMist('))
+        self.assertEqual(mist, 'const vec3 weights = vec3(0.2126, 0.7152, 0.0722); '
+                         'vec3 pale = mix(vec3(0.82, 0.84, 0.90), hue, 0.35); '
+                         'float illumination = max(dot(inscatter, weights), 0.0); '
+                         'return pale * min(1.0, illumination / max(dot(pale, weights), 1e-4));')
+        self.assertEqual(compact(body(shader, 'float aerialLitOpacity(')),
+                         'return smoothstep(0.01, 0.08, skyLuminance);')
+        self.assertIn('illumination / std::max(glm::dot(pale, weights), 1e-4f)', mirror)
+        self.assertIn('(sky_luminance - 0.01f) / (0.08f - 0.01f)', mirror)
+        main = compact(body(shader, 'void main()'))
+        self.assertNotIn('groundFog *=', main)
+        self.assertEqual(main.count('inscatter *= clamp(u_skyDayFactor, 0.0, 1.0);'), 1)
+        self.assertIn('float skyLuminance = dot(inscatter, vec3(0.2126, 0.7152, 0.0722));', main)
+        self.assertIn('vec3 mistColor = litValleyMist(inscatter, aHue);', main)
+        self.assertIn('max(skyLuminance, dot(fx.rgb, vec3(0.2126, 0.7152, 0.0722)))', main)
+        self.assertIn('FragColor.a *= aerialLitOpacity(mediaLuminance);', main)
+        self.assertLess(main.index('FragColor = composeFinalFog('),
+                        main.index('FragColor.a *= aerialLitOpacity('))
+        # Ensure the registered native tests consume the mirror and production
+        # shader, including both composition modes and depth conventions.
+        native = read(ROOT / 'test/rendering/render_capture_test.cpp')
+        gpu = read(ROOT / 'test/rendering/FarWorldFogGl_test.cpp')
+        self.assertIn('TEST(AerialIllumination, MistCannotAddLightAndUnlitCompositeIsNeutral)', native)
+        self.assertIn('R::LitValleyMist(', native)
+        self.assertIn('R::AerialLitOpacity(', native)
+        self.assertIn('ProductionMistUsesSkyLightAndNightExtinctionIsNeutral', gpu)
+        self.assertIn('EXPECT_GE(twilight / sunset, .40f);', gpu)
+
+
 if __name__ == "__main__":
     unittest.main()

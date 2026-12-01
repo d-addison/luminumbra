@@ -206,7 +206,8 @@
   },
   "regression_inputs": {
     "res/shaders/froxel_inject.comp": "64db4d491132c4aa1dffd9b11019d2d4241d276b4bf8cc4e64afd6edd11ee3b8",
-    "res/shaders/water.frag": "8dbff0289803ce423d567eec75346d44b11d7a7ef324a0da8d818dd42f69ccef"
+    "res/shaders/water.frag": "8dbff0289803ce423d567eec75346d44b11d7a7ef324a0da8d818dd42f69ccef",
+    "res/shaders/volumetric_lighting.frag": "8f499a63368c446f4fb824d67027ec32f8e3db28a864dc82cb7c8aab5e27cc53"
   },
   "schema": 3,
   "size": [

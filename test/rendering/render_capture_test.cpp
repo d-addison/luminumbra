@@ -34,6 +34,7 @@
 //  rendering ( /  ): the shipping manual-exposure model
 // under test (the SAME functions main_client.cpp + RenderPipeline.cpp call).
 #include "rendering/ExposureModel.h"
+#include "rendering/FarWorldFog.h"
 #include "rendering/SkyTwilightModel.h"
 #include "rendering/SunLightModel.h"
 // the pure time-of-day policy facets under test.
@@ -47,6 +48,59 @@
 #include "rendering/RenderGraph.h"
 #include "rendering/SnowCoverModel.h"      // Render-only snow cover.
 #include "rendering/TransientTargetPool.h" // Transient target lifetimes and slots.
+
+TEST(AerialIllumination, MistCannotAddLightAndUnlitCompositeIsNeutral) {
+    namespace R = Luminumbra::Rendering;
+    const glm::vec3 weights(0.2126f, 0.7152f, 0.0722f);
+    // Bounded Cartesian product: black, threshold, twilight, day and HDR light;
+    // warm/neutral hues, both historical composition modes and both depth paths.
+    for (const float illumination : {0.0f, 0.01f, 0.045f, 0.08f, 1.0f, 4.0f}) {
+        for (const glm::vec3 hue : {glm::vec3(1), glm::vec3(1, .3f, .02f)}) {
+            const auto mist = R::LitValleyMist(glm::vec3(illumination), hue);
+            EXPECT_LE(glm::dot(mist, weights), illumination + 1e-6f);
+            EXPECT_GE(glm::dot(mist, weights), 0.0f);
+            for (const bool froxel_on : {false, true}) {
+                for (const bool ladder : {false, true}) {
+                    auto fog = R::ComposeFinalFog(
+                        .9f, mist, froxel_on, glm::vec4(0, 0, 0, 1), 17000, ladder);
+                    fog.a *= R::AerialLitOpacity(illumination);
+                    EXPECT_GE(fog.a, 0.0f);
+                    EXPECT_LE(fog.a, 1.0f);
+                    if (illumination <= .01f) {
+                        // Lit ground ranges from moonless to bright moonlit surfaces.
+                        for (const float ground : {.02f, 35.0f / 255.0f, .8f}) {
+                            const float composite =
+                                ground * (1.0f - fog.a) + glm::dot(glm::vec3(fog), weights) * fog.a;
+                            EXPECT_EQ(composite, ground);
+                        }
+                    }
+                    if (illumination >= .08f) {
+                        EXPECT_EQ(R::AerialLitOpacity(illumination), 1.0f);
+                    }
+                }
+            }
+        }
+    }
+    float previous = 0;
+    for (int sample = 0; sample <= 100; ++sample) {
+        const float opacity = R::AerialLitOpacity(static_cast<float>(sample) / 1000.0f);
+        EXPECT_GE(opacity, previous);
+        EXPECT_LE(opacity - previous, .022f);
+        previous = opacity;
+    }
+    // The measured ground-only ratio is .489. An unlit -5 degree sky must not
+    // collapse that ratio after the +2 degree veil has been composed.
+    const auto composite = [](float ground, float radiance) {
+        const glm::vec3 mapped = glm::pow(glm::vec3(radiance * (2.51f * radiance + .03f) /
+                                                    (radiance * (2.43f * radiance + .59f) + .14f)),
+                                          glm::vec3(1.0f / 2.2f));
+        const auto mist = R::LitValleyMist(mapped, glm::vec3(1));
+        const float veil = glm::dot(glm::mix(mapped, mist, .7f), glm::vec3(.2126f, .7152f, .0722f));
+        const float opacity = .9f * R::AerialLitOpacity(radiance);
+        return ground * (1.0f - opacity) + veil * opacity;
+    };
+    EXPECT_GE(composite(48.9f / 255.0f, .003f) / composite(100.0f / 255.0f, .1f), .40f);
+}
 
 TEST(RenderBenchmarkOverrides, RuntimeLocationsLeaveSystemsConfigurationDeclared) {
     for (const bool assigned_runtime : {false, true}) {

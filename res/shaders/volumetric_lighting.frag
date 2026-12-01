@@ -95,6 +95,23 @@ vec3 sunTransmittance(float cosZenith) {
     return texture(u_transmittanceLut, vec2(u, 0.0)).rgb;
 }
 
+// The display-space mist may desaturate the veil, but cannot add illumination.
+// Preserve the authored day colour whenever the sky can actually light it.
+vec3 litValleyMist(vec3 inscatter, vec3 hue) {
+    const vec3 weights = vec3(0.2126, 0.7152, 0.0722);
+    vec3 pale = mix(vec3(0.82, 0.84, 0.90), hue, 0.35);
+    float illumination = max(dot(inscatter, weights), 0.0);
+    return pale * min(1.0, illumination / max(dot(pale, weights), 1e-4));
+}
+
+// Extinction without illumination paints black over already-lit ground. Fade
+// opacity with the SAME sky radiance that lights both distance haze and mist;
+// these bounds are HDR radiance, before filmic mapping. Zero radiance is neutral,
+// including after the Ladder outer fade. Day radiance leaves opacity unchanged.
+float aerialLitOpacity(float skyLuminance) {
+    return smoothstep(0.01, 0.08, skyLuminance);
+}
+
 // Mirrors FarWorldFog.h, including the two historical caps and display mapping.
 float aerialOuterFade(float rayDistance, float outerRadius) {
     return 1.0 - smoothstep(0.9 * outerRadius, outerRadius, rayDistance);
@@ -199,14 +216,14 @@ void main() {
     // pale midday mist reading as "sky below the horizon" in the PlayerView gate.)
     float lowSunMist = 1.0 - smoothstep(0.08, 0.42, u_sunCosZenith);
     float groundFog = (1.0 - exp(-dist * u_groundFogDensity * heightF)) * lowSunMist;
-    groundFog *= clamp(u_skyDayFactor, 0.0, 1.0); // vanish at true night like the dome
     fog = max(fog, clamp(groundFog, 0.0, 0.9));
 
     // In-scatter color from the shared sky scattering, scaled into the HDR
-    // display range and gated by the night envelope so distance fog vanishes at
-    // night exactly as the dome darkens.
+    // display range. The dome's radiance envelope is applied exactly once;
+    // mist density has no independent twilight gate.
     vec3 inscatter = sampleSkyInscatter(viewDir) * u_inscatterStrength;
     inscatter *= clamp(u_skyDayFactor, 0.0, 1.0);
+    float skyLuminance = dot(inscatter, vec3(0.2126, 0.7152, 0.0722));
     vec3 rawInscatter = inscatter; // un-warmed sky-view hue (crisp/aerial blue)
 
     //  FIX (FarLodHorizon): the raw sky-view in-scatter is BLUE-dominant
@@ -243,12 +260,10 @@ void main() {
                 (inscatter * (2.43 * inscatter + 0.59) + 0.14);
     inscatter = pow(max(inscatter, vec3(0.0)), vec3(1.0 / 2.2));
 
-    // VALLEY MIST is luminous (pale), not just the warm sky hue over dark ground.
-    // Lift the in-scatter toward a pale warm-white where the ground fog dominates so
-    // morning/evening mist reads as actual mist filling the valleys. Tinted slightly
-    // by the warm low-sun hue so it stays palette-coherent.
+    // Mist shares the mapped sky luminance rather than adding a constant pale
+    // light source as the ground darkens. Its pale hue remains palette-coherent.
     float mistAmt = clamp(groundFog / 0.9, 0.0, 1.0);
-    vec3 mistColor = mix(vec3(0.82, 0.84, 0.90), aHue, 0.35); // pale, faintly warm
+    vec3 mistColor = litValleyMist(inscatter, aHue);
     inscatter = mix(inscatter, mistColor, mistAmt * 0.7);
 
     // Evaluation uses the clamped distance. Only the final fade uses the raw ray.
@@ -260,4 +275,7 @@ void main() {
     }
     FragColor = composeFinalFog(fog, inscatter, u_volumetricMode == 1,
                                fx, rawRayDistance, u_farWorldLadder != 0);
+    // Froxel emission can illuminate its own medium even without solar light.
+    float mediaLuminance = max(skyLuminance, dot(fx.rgb, vec3(0.2126, 0.7152, 0.0722)));
+    FragColor.a *= aerialLitOpacity(mediaLuminance);
 }

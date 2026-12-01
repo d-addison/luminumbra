@@ -123,6 +123,15 @@ protected:
         }
         shader->setMat4("u_inverseView", glm::mat4(1));
         shader->setVec3("u_viewPos", glm::vec3(0));
+        if (std::string(fragment) == "volumetric_lighting.frag") {
+            // Composition/fade fixtures require lit media; black LUTs now
+            // correctly produce zero opacity rather than extinguishing terrain.
+            Input(*shader,
+                  "u_skyViewLut",
+                  GL_RGBA32F,
+                  GL_RGBA,
+                  std::vector<glm::vec4>(extent * extent, glm::vec4(.1f, .1f, .1f, 1)));
+        }
         return shader;
     }
 
@@ -188,6 +197,114 @@ protected:
     std::vector<GLuint> allocated;
     std::map<std::string, int> units;
 };
+
+TEST_F(FarWorldFogGl, ProductionMistUsesSkyLightAndNightExtinctionIsNeutral) {
+    auto program = Production("volumetric_lighting.frag");
+    ASSERT_TRUE(program->IsValid());
+    auto& shader = *program;
+    Input(shader,
+          "u_transmittanceLut",
+          GL_RGBA32F,
+          GL_RGBA,
+          std::vector<glm::vec4>(extent * extent, glm::vec4(1)));
+    const auto projection = ReversedZPerspective(glm::radians(45.0f), 1, .1f, 2000);
+    shader.setMat4("u_inverseProjection", glm::inverse(projection));
+    Depth(shader, "gDepth", std::vector<float>(extent * extent, DepthAt(500, 2000)));
+    shader.setFloat("u_aerialDensity", .00045f);
+    shader.setFloat("u_inscatterStrength", 60);
+    shader.setVec3("u_sunDirection", 0, 1, 0);
+    float sunset = 0;
+    float twilight = 0;
+    // Six fixed solar states, two mist densities, both depth/composition paths.
+    for (const float degrees : {24.4f, 20.0f, 2.0f, -5.0f, -16.3f, -30.9f}) {
+        const float elevation = std::sin(glm::radians(degrees));
+        const float day = glm::smoothstep(-.22f, .34f, elevation);
+        shader.setFloat("u_sunCosZenith", elevation);
+        shader.setFloat("u_skyDayFactor", day);
+        const float sky = degrees == -5.0f ? .001f : .004f;
+        Input(shader,
+              "u_skyViewLut",
+              GL_RGBA32F,
+              GL_RGBA,
+              std::vector<glm::vec4>(extent * extent, glm::vec4(sky, sky, sky, 1)));
+        const float radiance = sky * 60 * day;
+        const float mapped = std::pow(radiance * (2.51f * radiance + .03f) /
+                                          (radiance * (2.43f * radiance + .59f) + .14f),
+                                      1.0f / 2.2f);
+        for (const float density : {0.0f, .022f}) {
+            shader.setFloat("u_groundFogDensity", density);
+            for (const bool ladder : {false, true}) {
+                shader.setInt("u_farWorldLadder", ladder ? 1 : 0);
+                for (const bool froxel_on : {false, true}) {
+                    shader.setInt("u_volumetricMode", froxel_on ? 1 : 0);
+                    const auto actual = Draw();
+                    const float luma =
+                        glm::dot(glm::vec3(actual), glm::vec3(.2126f, .7152f, .0722f));
+                    EXPECT_LE(luma, mapped + 2e-5f);
+                    const float ground_fog = (1 - std::exp(-500 * density)) *
+                                             (1 - glm::smoothstep(.08f, .42f, elevation));
+                    const float expected_alpha =
+                        std::max(1 - std::exp(-500 * .00045f), std::min(ground_fog, .9f)) *
+                        AerialLitOpacity(radiance);
+                    EXPECT_NEAR(actual.a, expected_alpha, 2e-5f);
+                    const auto mist = LitValleyMist(glm::vec3(mapped), glm::vec3(1));
+                    const auto expected_color = glm::mix(
+                        glm::vec3(mapped), mist, std::clamp(ground_fog / .9f, 0.0f, 1.0f) * .7f);
+                    for (int channel = 0; channel < 3; ++channel) {
+                        EXPECT_NEAR(actual[channel], expected_color[channel], 2e-5f);
+                    }
+                    if (degrees >= 20) {
+                        const auto legacy_color =
+                            glm::mix(glm::vec3(mapped),
+                                     glm::mix(glm::vec3(.82f, .84f, .90f), glm::vec3(1), .35f),
+                                     std::clamp(ground_fog / .9f, 0.0f, 1.0f) * .7f);
+                        const float change = glm::dot(glm::abs(glm::vec3(actual) - legacy_color),
+                                                      glm::vec3(.2126f, .7152f, .0722f)) *
+                                             actual.a;
+                        EXPECT_LE(change, 3.0f / 255.0f);
+                    }
+                    const float ground = degrees == -5.0f ? 48.9f / 255.0f : 100.0f / 255.0f;
+                    const float composed = ground * (1 - actual.a) + luma * actual.a;
+                    if (day == 0) {
+                        EXPECT_EQ(actual.a, 0);
+                        EXPECT_EQ(composed, ground);
+                    }
+                    if (density > 0 && !ladder && !froxel_on && degrees == 2) {
+                        sunset = composed;
+                    }
+                    if (density > 0 && !ladder && !froxel_on && degrees == -5) {
+                        twilight = composed;
+                    }
+                }
+            }
+        }
+    }
+    ASSERT_GT(sunset, 0);
+    EXPECT_GE(twilight / sunset, .40f);
+    // The final Ladder fade must not reintroduce extinction after night has
+    // made the analytic medium unlit, even beyond the outer radius.
+    shader.setFloat("u_skyDayFactor", 0);
+    shader.setInt("u_farWorldLadder", 1);
+    shader.setMat4("u_inverseProjection",
+                   glm::inverse(ReversedZPerspective(glm::radians(45.0f), 1, .1f, 32768)));
+    Depth(shader, "gDepth", std::vector<float>(extent * extent, DepthAt(17000, 32768)));
+    for (const bool froxel_on : {false, true}) {
+        shader.setInt("u_volumetricMode", froxel_on ? 1 : 0);
+        EXPECT_EQ(Draw().a, 0);
+    }
+    // Emitting media retain their own illumination at night.
+    shader.setInt("u_volumetricMode", 1);
+    Bind(shader,
+         "u_froxelIntegrated",
+         Texture(GL_TEXTURE_3D,
+                 GL_RGBA32F,
+                 GL_RGBA,
+                 std::vector<glm::vec4>(extent * extent * 4, glm::vec4(.1f, .1f, .1f, .5f)).data()),
+         GL_TEXTURE_3D);
+    const auto emitting = Draw();
+    EXPECT_GT(emitting.a, 0);
+    EXPECT_GT(emitting.r, 0);
+}
 
 TEST_F(FarWorldFogGl, ProductionAerialMatchesCompleteCppCompositionAndRawRadialFade) {
     auto program = Production("volumetric_lighting.frag");

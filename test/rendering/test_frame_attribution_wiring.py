@@ -4937,7 +4937,8 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         import hashlib
         inventory = json.loads(read(ROOT / "test/rendering/shader_scenes/scenes.json"))
         self.assertEqual(set(inventory["regression_inputs"]),
-                         {"res/shaders/froxel_inject.comp", "res/shaders/water.frag"})
+                         {"res/shaders/froxel_inject.comp", "res/shaders/water.frag",
+                          "res/shaders/volumetric_lighting.frag"})
         for path, expected in inventory["regression_inputs"].items():
             self.assertEqual(hashlib.sha256(read(ROOT / path).encode()).hexdigest(), expected)
 
