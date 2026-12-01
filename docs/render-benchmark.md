@@ -1278,6 +1278,3 @@ Each present drains completed rows, including nested captures. On exit, unresolv
 frames become `dropped` without waiting; a render attempt abandoned before presentation does
 not produce a row. The timing is a diagnostic: it adds a second set of timestamp queries, so
 compare frame times with and without the flag before reading absolute numbers.
-
-Frame capture with PIX is not available for the OpenGL client: the PIX leg reports unsupported
-and points to RenderDoc or Nsight Graphics instead of reporting a capture as started.

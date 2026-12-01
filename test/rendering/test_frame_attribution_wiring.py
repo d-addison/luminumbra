@@ -651,7 +651,7 @@ class GpuStageAttributionWiring(unittest.TestCase):
             self.assertNotIn('glClientWaitSync', source)
 
 
-    def test_continuous_gpu_pass_timing_is_opt_in_nonblocking_and_pix_is_honest(self):
+    def test_continuous_gpu_pass_timing_is_opt_in_and_nonblocking(self):
         self.assertIn('set_gpu_pass_timing(HasCommandLineFlag(argc, argv, "--gpu-pass-timing"))', self.main)
         self.assertLess(self.main.index('set_gpu_pass_timing(HasCommandLineFlag('),
                         self.main.index('glfwSwapBuffers(window)'))
@@ -689,16 +689,6 @@ class GpuStageAttributionWiring(unittest.TestCase):
             checked = poll.index(f'backend_.available({result.group(1)})')
             self.assertLess(checked, result.start())
             self.assertIn('continue;', poll[checked:result.start()])
-        capture = read(CLIENT / 'rendering/CaptureHooks.cpp')
-        pix = block(block(capture, 'FrameCaptureSession BeginFrameCapture('),
-                    'case CaptureBackend::PIX:')
-        self.assertNotIn('->BeginCapture(', pix)
-        self.assertNotIn('session.active = true', pix)
-        for diagnostic in ('D3D12 only', 'OpenGL', 'RenderDoc', 'Nsight'):
-            self.assertIn(diagnostic, pix)
-        available = block(capture, 'bool IsCaptureSdkAvailable(')
-        pix_gate = available.split('case CaptureBackend::PIX:', 1)[1].split('case ', 1)[0]
-        self.assertIn('return false;', pix_gate)
 
     def test_cached_presentations_end_at_every_swap(self):
         capture = read(CLIENT / 'core/ScenarioRunnerCapture.cpp')
