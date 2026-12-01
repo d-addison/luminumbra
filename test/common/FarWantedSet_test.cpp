@@ -738,6 +738,45 @@ TEST(FarTravelPriority, MovingForwardPrefersTilesAhead) {
               FarTilePriorityDistance(positive, center, center, forward));
 }
 
+TEST(FarTravelPriority, CachedNearestDistanceMatchesOriginalExactly) {
+    const auto travel = TravelMotions();
+    std::vector<FarCameraMotion> motions(travel.begin(), travel.end());
+    for (const double invalid : {std::numeric_limits<double>::quiet_NaN(),
+                                 std::numeric_limits<double>::infinity(),
+                                 -std::numeric_limits<double>::infinity()}) {
+        motions.push_back({invalid, 0.0, 1.0, 0.0});
+        motions.push_back({0.0, invalid, 1.0, 0.0});
+        motions.push_back({kFarMotionFullSpeedMps, 0.0, invalid, 0.0});
+        motions.push_back({kFarMotionFullSpeedMps, 0.0, 0.0, invalid});
+    }
+    const double maximum = std::numeric_limits<double>::max();
+    motions.push_back({maximum, maximum, 0.0, 0.0});
+    motions.push_back({kFarMotionFullSpeedMps, 0.0, maximum, maximum});
+    const double center = static_cast<double>(FarTileEdgeMeters(1)) / 2.0;
+    const std::array<std::array<double, 2>, 4> cameras = {
+        {{0.0, 0.0}, {center, center}, {-1234.5, 567.25}, {8192.0, -16384.0}}};
+    const std::array keys{Key(0, 0, 0),
+                          Key(1, 0, 0),
+                          Key(1, 1, -1),
+                          Key(2, -2, 3),
+                          Key(4, -1, 0),
+                          Key(5, 1, -2),
+                          Key(6, 0, 0)};
+    for (const auto& motion : motions) {
+        for (const auto& [camera_x, camera_z] : cameras) {
+            for (const auto& key : keys) {
+                const double distance = FarTileNearestDistance(key, camera_x, camera_z);
+                const double original = FarTilePriorityDistance(key, camera_x, camera_z, motion);
+                const double cached =
+                    FarTilePriorityDistance(key, camera_x, camera_z, motion, distance);
+                EXPECT_EQ(cached, original);
+                EXPECT_EQ(std::bit_cast<std::uint64_t>(cached),
+                          std::bit_cast<std::uint64_t>(original));
+            }
+        }
+    }
+}
+
 TEST(FarTravelPriority, LookingSidewaysPrefersTheViewDirection) {
     const double center = static_cast<double>(FarTileEdgeMeters(1)) / 2.0;
     const std::vector<FarTileKey> wanted = {Key(1, 0, -1), Key(1, 0, 1)};

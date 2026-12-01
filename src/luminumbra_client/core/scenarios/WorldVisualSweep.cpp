@@ -25,6 +25,7 @@
 #include "luminumbra_common/world/WorldStreamingState.h"
 #include "rendering/Camera.h"
 #include "rendering/LightningBolt.h"
+#include "rendering/SkyDeckMetrics.h"
 #include "rendering/TemporalSweep.h"
 #include "rendering/WaterVisibility.h"
 #include "rendering/passes/FoliagePass.h"
@@ -84,6 +85,7 @@ struct SweepCell {
     std::uint64_t water_indices_drawn = 0;
     bool lightning_active = false;
     double cloud_coverage = 0.0;
+    Luminumbra::Rendering::SkyDeckMetrics deck;
     std::uint64_t water_like_pixels = 0;
     double water_like_ratio = 0.0;
     std::uint64_t visible_water_pixels = 0;
@@ -588,6 +590,8 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
                                           cell.non_black,
                                           cell.water_like_pixels,
                                           cell.water_like_ratio);
+                        cell.deck = MeasureSkyDeck(
+                            pixels, fb_w, fb_h, cell.storm, cell.angle, cell.cloud_coverage);
                         const auto write_water_mask = [&] {
                             const auto& mask = pipeline->water_visibility_mask();
                             cell.visible_water_pixels = mask.visible_pixels_in_target();
@@ -667,6 +671,12 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
         if (c.water_aimed && (c.water_draws == 0 || c.water_indices_drawn == 0)) {
             failures.push_back("no_water_geometry:" + c.file);
         }
+        if (c.deck.streaks()) {
+            failures.push_back("sky_deck_streaks:" + c.file);
+        }
+        if (c.deck.flat()) {
+            failures.push_back("sky_deck_flat:" + c.file);
+        }
     }
 
     nlohmann::json manifest;
@@ -714,6 +724,12 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
             {"water_indices_drawn", c.water_indices_drawn},
             {"lightning_active", c.lightning_active},
             {"cloud_coverage", c.cloud_coverage},
+            {"deck_judged", c.deck.judged},
+            {"deck_low_aniso",
+             c.deck.judged && c.deck.horizon ? nlohmann::json(c.deck.low_aniso)
+                                             : nlohmann::json(nullptr)},
+            {"deck_high_cv",
+             c.deck.judged ? nlohmann::json(c.deck.high_cv) : nlohmann::json(nullptr)},
             {"water_like_pixels", c.water_like_pixels},
             {"water_like_ratio", c.water_like_ratio},
             {"visible_water_pixels", c.visible_water_pixels},

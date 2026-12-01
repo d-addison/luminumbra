@@ -5008,15 +5008,42 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x66a3e6a2546dcc34)
+                         0xf8b91213a23a25aa)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
                          0x7289f9525f762361)
+
+    def test_twilight_mist_density_retains_one_day_envelope(self):
+        aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")
+        self.assertEqual(aerial.count("groundFog *= clamp(u_skyDayFactor, 0.0, 1.0);"), 1)
+        self.assertLess(aerial.index("groundFog *= clamp(u_skyDayFactor"),
+                        aerial.index("fog = max(fog, clamp(groundFog"))
+
+    def test_lunar_fill_uses_the_shipping_terrain_and_foliage_paths(self):
+        for path in ("lighting_pass.frag", "foliage.frag"):
+            shader = read(ROOT / "res/shaders" / path)
+            scale = re.search(r"const float kMoonKeyScale = ([0-9.]+);", shader)
+            self.assertIsNotNone(scale)
+            self.assertEqual(float(scale.group(1)), 0.16)
+            self.assertIn("kMoonAlbedoDesaturation * moonAmbientWeight", shader)
+        native = read(ROOT / "test/rendering/FarWorldFogGl_test.cpp")
+        self.assertIn("ProductionMoonlitGroundIsDimAndKeepsMaterialChroma", native)
+        self.assertIn("EXPECT_GE(luma, 28);", native)
+        self.assertIn("EXPECT_LE(luma, .40f * day_luma);", native)
+
+    def test_lunar_albedo_retains_material_chroma_in_both_shipping_paths(self):
+        for path in ("lighting_pass.frag", "foliage.frag"):
+            shader = read(ROOT / "res/shaders" / path)
+            self.assertIn("const float kMoonAlbedoDesaturation = 0.40;", shader)
+            self.assertIn("kMoonAlbedoDesaturation * moonAmbientWeight", shader)
+        native = read(ROOT / "test/rendering/FarWorldFogGl_test.cpp")
+        self.assertIn("EXPECT_GE(255 * (actual.g - std::max(actual.r, actual.b)), 6);", native)
 
     def test_compute_regression_source_pin_matches_the_production_shader(self):
         import hashlib
         inventory = json.loads(read(ROOT / "test/rendering/shader_scenes/scenes.json"))
         self.assertEqual(set(inventory["regression_inputs"]),
-                         {"res/shaders/froxel_inject.comp", "res/shaders/water.frag"})
+                         {"res/shaders/froxel_inject.comp", "res/shaders/water.frag",
+                          "res/shaders/volumetric_lighting.frag"})
         for path, expected in inventory["regression_inputs"].items():
             self.assertEqual(hashlib.sha256(read(ROOT / path).encode()).hexdigest(), expected)
 
