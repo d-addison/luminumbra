@@ -3787,7 +3787,7 @@ class NightLightingSourceTests(unittest.TestCase):
     def test_forward_and_deferred_keys_use_the_scaled_radiance(self):
         for filename in ('lighting_pass.frag', 'foliage.frag'):
             source = (ROOT / 'res/shaders' / filename).read_text(encoding='utf-8')
-            self.assertIn('const float kMoonKeyScale = 0.12;', source)
+            self.assertIn('const float kMoonKeyScale = 0.48;', source)
             self.assertIn('u_moonRadiance *', source)
             self.assertIn('kMoonKeyScale * u_moonIllum * SUN_IRRADIANCE_SCALE', source)
             self.assertNotIn('const vec3 kMoonColor', source)
@@ -3861,7 +3861,7 @@ class UniformCacheWiring(unittest.TestCase):
 class AerialIlluminationTests(unittest.TestCase):
     """Pin the CPU mirror to the shipping mist and extinction expressions."""
 
-    def test_mist_and_opacity_share_the_sky_illumination_without_a_density_gate(self):
+    def test_mist_density_and_colour_each_have_one_day_envelope(self):
         shader = read(ROOT / 'res/shaders/volumetric_lighting.frag')
         mirror = read(ROOT / 'src/luminumbra_client/rendering/FarWorldFog.h')
         self.assertIn('vec3 litValleyMist(', shader)
@@ -3875,7 +3875,8 @@ class AerialIlluminationTests(unittest.TestCase):
         self.assertIn('illumination / std::max(glm::dot(pale, weights), 1e-4f)', mirror)
         self.assertIn('(sky_luminance - 0.01f) / (0.08f - 0.01f)', mirror)
         main = compact(body(shader, 'void main()'))
-        self.assertNotIn('groundFog *=', main)
+        self.assertEqual(main.count('groundFog *= clamp(u_skyDayFactor, 0.0, 1.0);'), 1)
+        self.assertIn('std::clamp(sky_day_factor, 0.0f, 1.0f)', mirror)
         self.assertEqual(main.count('inscatter *= clamp(u_skyDayFactor, 0.0, 1.0);'), 1)
         self.assertIn('float skyLuminance = dot(inscatter, vec3(0.2126, 0.7152, 0.0722));', main)
         self.assertIn('vec3 mistColor = litValleyMist(inscatter, aHue);', main)

@@ -102,6 +102,31 @@ TEST(AerialIllumination, MistCannotAddLightAndUnlitCompositeIsNeutral) {
     EXPECT_GE(composite(48.9f / 255.0f, .003f) / composite(100.0f / 255.0f, .1f), .40f);
 }
 
+TEST(AerialIllumination, TwilightMistDensityNeverExceedsTheDevelEnvelope) {
+    namespace R = Luminumbra::Rendering;
+    // Four elevations, zero/saturated media and height, and clamped day inputs.
+    // Independent devel arithmetic catches either a missing or doubled envelope.
+    for (const float degrees : {8.0f, 2.0f, -2.0f, -5.0f}) {
+        const float elevation = std::sin(glm::radians(degrees));
+        const float day = glm::smoothstep(-.22f, .34f, elevation);
+        for (const float density : {0.0f, .022f}) {
+            for (const float height : {0.0f, 1.0f}) {
+                for (const float distance : {0.0f, 500.0f}) {
+                    for (const float envelope : {-1.0f, 0.0f, day, 1.0f, 2.0f}) {
+                        const float devel_density = (1 - std::exp(-distance * density * height)) *
+                                                    (1 - glm::smoothstep(.08f, .42f, elevation)) *
+                                                    std::clamp(envelope, 0.0f, 1.0f);
+                        const float actual =
+                            R::ValleyMistDensity(distance, density, height, elevation, envelope);
+                        EXPECT_NEAR(actual, devel_density, 1e-6f);
+                        EXPECT_LE(actual, devel_density + 1e-6f);
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST(RenderBenchmarkOverrides, RuntimeLocationsLeaveSystemsConfigurationDeclared) {
     for (const bool assigned_runtime : {false, true}) {
         for (const bool assigned_save : {false, true}) {
@@ -1038,11 +1063,10 @@ float SceneLuminance(const glm::vec3& color) {
     return glm::dot(color, glm::vec3(0.2126f, 0.7152f, 0.0722f));
 }
 
-// CPU-only diffuse reference for the shipping LUT-unavailable branch. Identity
-// transmittance leaves the strongest solar key at sunset, so this exercises its
-// handoff rather than testing the twilight floor in isolation. Horizontal grey
-// dielectric: albedo 0.3, diffuse Fresnel weight 0.96, no AO or cast shadow, no
-// emission/specular. Moon elevation is independent so twilight can be moonless.
+// Fixed diffuse calibration for the production exposure/ambient policy, with
+// identity transmittance, albedo 0.3 and the historical 0.12 lunar key. Keeping
+// this stimulus fixed isolates policy changes. Current lunar shading is tested
+// through lighting_pass.frag in FarWorldFogGl, including warm soil and grading.
 glm::vec3 ExposedGreySurface(float elevationDegrees,
                              float illumination,
                              float moonUp,

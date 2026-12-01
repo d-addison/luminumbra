@@ -1,4 +1,5 @@
 #include "luminumbra_client/rendering/Camera.h"
+#include "luminumbra_client/rendering/ExposureModel.h"
 #include "luminumbra_client/rendering/FarWorldDepthPosition.h"
 #include "luminumbra_client/rendering/FarWorldFog.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
@@ -215,8 +216,8 @@ TEST_F(FarWorldFogGl, ProductionMistUsesSkyLightAndNightExtinctionIsNeutral) {
     shader.setVec3("u_sunDirection", 0, 1, 0);
     float sunset = 0;
     float twilight = 0;
-    // Six fixed solar states, two mist densities, both depth/composition paths.
-    for (const float degrees : {24.4f, 20.0f, 2.0f, -5.0f, -16.3f, -30.9f}) {
+    // Eight fixed solar states, two mist densities, both depth/composition paths.
+    for (const float degrees : {24.4f, 20.0f, 8.0f, 2.0f, -2.0f, -5.0f, -16.3f, -30.9f}) {
         const float elevation = std::sin(glm::radians(degrees));
         const float day = glm::smoothstep(-.22f, .34f, elevation);
         shader.setFloat("u_sunCosZenith", elevation);
@@ -241,12 +242,20 @@ TEST_F(FarWorldFogGl, ProductionMistUsesSkyLightAndNightExtinctionIsNeutral) {
                     const float luma =
                         glm::dot(glm::vec3(actual), glm::vec3(.2126f, .7152f, .0722f));
                     EXPECT_LE(luma, mapped + 2e-5f);
-                    const float ground_fog = (1 - std::exp(-500 * density)) *
-                                             (1 - glm::smoothstep(.08f, .42f, elevation));
+                    const float ground_fog = ValleyMistDensity(500, density, 1, elevation, day);
                     const float expected_alpha =
                         std::max(1 - std::exp(-500 * .00045f), std::min(ground_fog, .9f)) *
                         AerialLitOpacity(radiance);
                     EXPECT_NEAR(actual.a, expected_alpha, 2e-5f);
+                    // Independent devel envelope: colour bounds alone cannot
+                    // prevent a bright, opaque twilight veil. Red without the gate.
+                    if (degrees >= -5 && degrees <= 8) {
+                        const float devel_mist = (1 - std::exp(-500 * density)) *
+                                                 (1 - glm::smoothstep(.08f, .42f, elevation)) * day;
+                        const float devel_alpha =
+                            std::max(1 - std::exp(-500 * .00045f), std::min(devel_mist, .9f));
+                        EXPECT_LE(actual.a, devel_alpha + 2e-5f);
+                    }
                     const auto mist = LitValleyMist(glm::vec3(mapped), glm::vec3(1));
                     const auto expected_color = glm::mix(
                         glm::vec3(mapped), mist, std::clamp(ground_fog / .9f, 0.0f, 1.0f) * .7f);
@@ -304,6 +313,96 @@ TEST_F(FarWorldFogGl, ProductionMistUsesSkyLightAndNightExtinctionIsNeutral) {
     const auto emitting = Draw();
     EXPECT_GT(emitting.a, 0);
     EXPECT_GT(emitting.r, 0);
+}
+
+TEST_F(FarWorldFogGl, ProductionMoonlitSoilIsCoolAndMoonlessFillIsUnchanged) {
+    auto program = Production("lighting_pass.frag");
+    ASSERT_TRUE(program->IsValid());
+    auto& shader = *program;
+    const glm::vec3 soil(.18f, .10f, .025f);
+    const glm::vec3 weights(.2126f, .7152f, .0722f);
+    Input(shader,
+          "gPosition",
+          GL_RGB32F,
+          GL_RGB,
+          std::vector<glm::vec3>(extent * extent, {0, 0, -10}));
+    Input(shader,
+          "gNormalMaterial",
+          GL_RGBA32F,
+          GL_RGBA,
+          std::vector<glm::vec4>(extent * extent, {.5f, 1, 0, 0}));
+    Input(shader,
+          "gAlbedoRoughness",
+          GL_RGBA32F,
+          GL_RGBA,
+          std::vector<glm::vec4>(extent * extent, glm::vec4(soil, 1)));
+    Input(shader, "u_ssao", GL_R32F, GL_RED, std::vector<float>(extent * extent, 1));
+    shader.setFloat("u_saturation", 1.30f);
+    shader.setFloat("u_contrast", 1.42f);
+    shader.setVec3("u_lightWarmth", 1.06f, 1, .92f);
+    shader.setVec3("u_shadowTint", .88f, .96f, 1.14f);
+    shader.setVec3("u_highlightTint", 1.14f, 1.04f, .84f);
+    shader.setFloat("u_splitToneStrength", .55f);
+    shader.setVec3("u_sun.direction", 0, -1, 0);
+    shader.setVec3("u_sun.color", glm::vec3(0));
+    for (int index = 0; index < 4; ++index) {
+        shader.setMat4("u_lightSpaceMatrices[" + std::to_string(index) + "]", glm::mat4(1));
+    }
+    const auto projection = ReversedZPerspective(glm::radians(45.0f), 1, .1f, 2000);
+    shader.setMat4("u_gbufferInverseProjection", glm::inverse(projection));
+    Depth(shader, "u_sceneDepth", std::vector<float>(extent * extent, DepthAt(10, 2000)));
+    // Bounded product: both position backends and live/tagged distant receivers,
+    // three lunar elevations, three phases. Draw the actual shipped grade/BRDF.
+    for (const bool ladder : {false, true}) {
+        shader.setInt("u_farWorldLadder", ladder ? 1 : 0);
+        for (const bool distant : {false, true}) {
+            Input(shader,
+                  "gMetallicAO",
+                  GL_RG32F,
+                  GL_RG,
+                  std::vector<glm::vec2>(extent * extent, {0, distant ? -2.0f : 1.0f}));
+            glm::vec4 moonless(0);
+            for (const float phase : {0.0f, .5f, 1.0f}) {
+                for (const float moon_up : {-1.0f, .35f, 1.0f}) {
+                    SCOPED_TRACE(::testing::Message()
+                                 << ladder << ' ' << distant << ' ' << phase << ' ' << moon_up);
+                    shader.setVec3("u_moonDir", std::sqrt(1 - moon_up * moon_up), -moon_up, 0);
+                    shader.setVec3("u_moonRadiance", MoonKeyRadiance({.40f, .52f, .92f}, moon_up));
+                    shader.setFloat("u_moonIllum", phase);
+                    shader.setVec3("u_skyAmbientColor", NightAmbientColor(phase, moon_up));
+                    shader.setFloat("u_exposure",
+                                    MoonScaledAutoExposure(1.75f, -1, phase, moon_up));
+                    const auto actual = Draw();
+                    const float luma = 255 * glm::dot(glm::vec3(actual), weights);
+                    if (phase == 0 && moon_up == -1) {
+                        moonless = actual;
+                    }
+                    if (phase == 0 || moon_up < 0) {
+                        Near(actual, moonless, 1e-6f);
+                        // Independent pre-change floor, from the same production
+                        // draw with the lunar radiance explicitly absent.
+                        shader.setVec3("u_moonRadiance", glm::vec3(0));
+                        Near(actual, Draw(), 1e-6f);
+                        EXPECT_LT(luma, 20);
+                    }
+                    if (phase == 1 && moon_up > 0) {
+                        EXPECT_GE(luma, 35);
+                        EXPECT_GE(actual.b, actual.r);
+                        // Key direction must still affect the result: face the
+                        // same surface away from an equally elevated moon.
+                        shader.setVec3("u_moonDir", 0, 1, 0);
+                        EXPECT_GT(luma, 255 * glm::dot(glm::vec3(Draw()), weights));
+                    }
+                    // Daylight removes every new lunar adjustment exactly.
+                    shader.setVec3("u_sun.color", glm::vec3(1));
+                    const auto daylight = Draw();
+                    shader.setVec3("u_moonRadiance", glm::vec3(0));
+                    Near(Draw(), daylight, 1e-6f);
+                    shader.setVec3("u_sun.color", glm::vec3(0));
+                }
+            }
+        }
+    }
 }
 
 TEST_F(FarWorldFogGl, ProductionAerialMatchesCompleteCppCompositionAndRawRadialFade) {

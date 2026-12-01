@@ -740,15 +740,19 @@ void main() {
     diagnosticSpecular = diagnosticLightSpecular * shadow * (1.0 - cloud_shadow) * shadowTint;
     diagnosticShadow = shadow;
 #endif
-    //  moonlight (owner: "there should be some brightness from the moon"):
-    // a dim cool directional fill so night terrain reads as FORMED (directional
-    // N.L gives contrast/detail) rather than a flat near-black sheet. Derived
-    // entirely from the (working) sun uniforms: the moon is the anti-sun, and it
-    // ramps in as the sun color fades to ~0 below the horizon (see L_moon below
-    // for the direction). Diffuse-only + unshadowed (moonlight is soft; we
-    // avoid a second shadow pass). u_sun.color is already x-transmittance scaled.
+    // Cool lunar key and sky fill share phase, horizon attenuation and colour.
+    // Preserve the directional cascade shadows as the solar key fades out.
     float sunLum = max(u_sun.color.r, max(u_sun.color.g, u_sun.color.b));
     float nightFactor = 1.0 - smoothstep(0.0, 0.06, sunLum); // ~0 day -> ~1 night
+    // Rod-dominated vision reduces material chroma under lunar illumination.
+    // Keep reflectance luminance; the existing moon colour supplies the cool hue.
+    const float kMoonAlbedoDesaturation = 0.85;
+    vec3 moonAlbedo = mix(Albedo, vec3(dot(Albedo, vec3(0.2126, 0.7152, 0.0722))),
+                          kMoonAlbedoDesaturation);
+    // Radiance already includes the moon's smooth horizon gate. An absent key
+    // or zero lunar phase retains the existing ambient, including its floor.
+    float moonAmbientWeight = nightFactor * clamp(u_moonIllum, 0.0, 1.0) *
+        clamp(max(u_moonRadiance.r, max(u_moonRadiance.g, u_moonRadiance.b)), 0.0, 1.0);
     if (u_staticStudio == 0 && nightFactor > 0.001) {
         // MoonGeometry supplies a ray-travel direction too. Use its opposite for
         // lighting, matching foliage and the cascade camera convention.
@@ -767,8 +771,8 @@ void main() {
         float moonShadowFloor = mix(0.70, 0.25, u_moonIllum);
         if (!isFarSurface) moonShadow = mix(moonShadowFloor, 1.0, moonShadow);
         // The CPU radiance includes horizon attenuation; apply lunar phase once.
-        // Keep the full-moon key well below the calibrated daylight irradiance.
-        const float kMoonKeyScale = 0.12;
+        // Lunar irradiance lifts dark terrain while remaining below daylight.
+        const float kMoonKeyScale = 0.48;
         float moonKey = nightFactor * kMoonKeyScale * u_moonIllum * SUN_IRRADIANCE_SCALE;
         vec3 moonRadiance = u_moonRadiance * moonKey;
         // WRAPPED Lambert: an overhead midnight moon gives camera-facing SLOPES
@@ -778,7 +782,7 @@ void main() {
         // floor + cast-shadow term keep it clearly NIGHT (dim, directional) not a
         // flat day-bright wash.
         float moonWrap = NdotL_moon * 0.6 + u_moonWrapFloor;
-        vec3 moonDiffuse = (Albedo / PI) * moonRadiance * moonWrap;
+        vec3 moonDiffuse = (moonAlbedo / PI) * moonRadiance * moonWrap;
         // Soft, cheap specular highlight so wet/low-roughness night surfaces catch
         // a cool moon glint (sun uses the full BRDF; the moon gets a light Blinn-
         // Phong lobe to stay inexpensive). Reuses the existing N, V, and Roughness.
@@ -918,6 +922,9 @@ void main() {
     vec3 groundBounce = u_skyAmbientColor * vec3(0.32, 0.29, 0.25); // dim, warm
     vec3 hemiAmbient = mix(groundBounce, u_skyAmbientColor, hemi);
     vec3 ambientDiffuse  = kD_amb * Albedo * hemiAmbient;
+    ambientDiffuse = mix(ambientDiffuse, kD_amb *
+        vec3(dot(Albedo, vec3(0.2126, 0.7152, 0.0722))) * hemiAmbient,
+        kMoonAlbedoDesaturation * moonAmbientWeight * float(u_staticStudio == 0));
     // Recover incident radiance from the PI-scaled sky irradiance and apply the
     // integrated rough-surface response. Pointwise Fresnel overstates grazing
     // reflections and previously turned brown soil purple under the cool sky.

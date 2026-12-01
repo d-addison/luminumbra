@@ -8,6 +8,19 @@
 
 namespace Luminumbra::Rendering {
 
+// Mirrors valley-mist density before the 0.9 cap. height_factor is the shader's
+// squared, clamped height profile; only one daylight envelope gates density.
+inline float ValleyMistDensity(float distance,
+                               float density,
+                               float height_factor,
+                               float sun_elevation_sin,
+                               float sky_day_factor) {
+    const float t = std::clamp((sun_elevation_sin - 0.08f) / (0.42f - 0.08f), 0.0f, 1.0f);
+    const float low_sun = 1.0f - t * t * (3.0f - 2.0f * t);
+    return (1.0f - std::exp(-distance * density * height_factor)) * low_sun *
+           std::clamp(sky_day_factor, 0.0f, 1.0f);
+}
+
 // CPU mirrors of the aerial shader's illumination contract. The same mapped
 // sky luminance bounds the mist; extinction vanishes with unlit media.
 inline glm::vec3 LitValleyMist(const glm::vec3& inscatter, const glm::vec3& hue) {

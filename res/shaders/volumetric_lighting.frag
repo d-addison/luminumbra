@@ -216,11 +216,13 @@ void main() {
     // pale midday mist reading as "sky below the horizon" in the PlayerView gate.)
     float lowSunMist = 1.0 - smoothstep(0.08, 0.42, u_sunCosZenith);
     float groundFog = (1.0 - exp(-dist * u_groundFogDensity * heightF)) * lowSunMist;
+    // Valley-mist density follows the daylight envelope once, as at sunset.
+    // Colour illumination and neutral unlit extinction are separate contracts.
+    groundFog *= clamp(u_skyDayFactor, 0.0, 1.0);
     fog = max(fog, clamp(groundFog, 0.0, 0.9));
 
     // In-scatter color from the shared sky scattering, scaled into the HDR
-    // display range. The dome's radiance envelope is applied exactly once;
-    // mist density has no independent twilight gate.
+    // display range. Apply the dome's radiance envelope once to the colour.
     vec3 inscatter = sampleSkyInscatter(viewDir) * u_inscatterStrength;
     inscatter *= clamp(u_skyDayFactor, 0.0, 1.0);
     float skyLuminance = dot(inscatter, vec3(0.2126, 0.7152, 0.0722));

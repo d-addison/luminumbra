@@ -108,8 +108,8 @@ inline glm::vec3 TwilightAmbientFloor(float sunUp) {
 // Gain targets mean frame luma 35 to 60 (8-bit sRGB) on a clear full-moon night
 // (illumination approximately 1, moon up factor >= 0.35), with readable terrain
 // and tree silhouettes. Moonless night stays darker; illumination scales in the shaders.
-// Transfer some directional energy into the ambient below: shaded terrain gains
-// detail while an unoccluded grey horizontal surface stays within the luma band.
+// Keep the shared radiance gain modest; the lit shaders calibrate the lunar key.
+// The ambient below retains shaded detail alongside that directional light.
 inline constexpr float kMoonRadianceGain = 1.25f;
 
 inline glm::vec3 MoonKeyRadiance(const glm::vec3& base, float moonUpFactor) {
