@@ -448,8 +448,7 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
         if (*bytes > limits.upload_bytes - result.upload_bytes)
             return;
         const auto& desired = RequireEngaged(entry.desired);
-        bool admitted = Headroom(n, *bytes, desired.identity.key, result);
-        if (!admitted && may_pull) {
+        const auto find_replacement = [&] {
             // Bounded by this tier's entry_slots; pull at most one replacement,
             // with no recursive pulls or allocation of a deferred work list.
             for (std::size_t next = position + 1; next < tier.order.size(); ++next) {
@@ -462,14 +461,32 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
                     *replacement_bytes > limits.upload_bytes - result.upload_bytes ||
                     replacement.uploaded.gpu_bytes() <= *replacement_bytes)
                     continue;
-                // Reserve an attempt for this entry as well as the pulled replacement.
-                if (limits.uploads - result.upload_attempts <= 1)
-                    return;
+                return next;
+            }
+            return tier.order.size();
+        };
+        const bool can_pull = may_pull && limits.uploads - result.upload_attempts > 1;
+        if (may_pull && !can_pull) {
+            auto* pool = memory_.Pool(n);
+            const bool fits = *bytes <= pool->limit() && pool->used() <= pool->limit() - *bytes;
+            // Reserve attempts for both uploads before Headroom can discard
+            // covered detail for an entry that must wait for a replacement.
+            if (!fits && find_replacement() != tier.order.size())
+                return;
+        }
+        bool admitted = Headroom(n, *bytes, desired.identity.key, result);
+        if (!admitted && can_pull) {
+            const auto next = find_replacement();
+            if (next != tier.order.size()) {
+                auto& replacement = tier.entries[tier.order[next]];
                 self(self, n, tier, replacement, next, false);
+                // The replacement's admission may evict this completion. Its
+                // eviction is already counted; it never became an upload attempt.
+                if (entry.eligibility != FarVolumeEligibility::Ready || !entry.completion)
+                    return;
                 if (*bytes > limits.upload_bytes - result.upload_bytes)
                     return;
                 admitted = Headroom(n, *bytes, desired.identity.key, result);
-                break;
             }
         }
         ++result.upload_attempts;
