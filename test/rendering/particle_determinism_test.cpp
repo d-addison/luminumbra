@@ -801,3 +801,66 @@ TEST_F(ParticleLiveTest, ActiveTraversalEmptyExpiryRemovalAndBufferReset) {
     pass.update(0.0f);
     EXPECT_EQ(pass.update_slot_visits(), 0u);
 }
+
+TEST_F(ParticleLiveTest, LayeredSnowOverrideKeepsFlakesAcrossLiveRainSetter) {
+    const glm::vec3 camera(0.0f, 100.0f, 0.0f);
+    constexpr uint32_t kRainType = 1u;
+    constexpr uint32_t kSnowType = 2u;
+    float oldest_snow_age = 0.0f;
+    std::size_t snow_seen = 0;
+    for (int frame = 0; frame < 30; ++frame) {
+        // Live weather reports rain, then the scene override layers snow over it.
+        pass.set_precipitation(particle_root, camera, 1.0f, 0.0f);
+        pass.set_precipitation(particle_root, camera, 0.0f, 1.0f);
+        pass.update(0.1f);
+        pass.rebuild_emitter_descriptors(777u, 10u);
+        for (const auto& particle : pass.live_particle_states()) {
+            const uint32_t type = pass.emitter_descriptors().at(particle.emitter_index).type;
+            EXPECT_NE(type, kRainType) << "the overridden rain must never emit";
+            if (type == kSnowType) {
+                ++snow_seen;
+                oldest_snow_age = std::max(oldest_snow_age, particle.age);
+            }
+        }
+    }
+    EXPECT_GT(snow_seen, 0u);
+    EXPECT_GT(oldest_snow_age, 1.0f) << "snow must survive successive frames";
+}
+
+TEST_F(ParticleLiveTest, PrecipitationSwitchRetiresDisabledTypeAtNextUpdate) {
+    const glm::vec3 camera(0.0f, 100.0f, 0.0f);
+    ASSERT_NE(pass.add_emitter(FixtureEmitter(), camera), ParticlePass::kInvalidEmitter);
+    pass.set_precipitation(particle_root, camera, 1.0f, 0.0f);
+    pass.rebuild_emitter_descriptors(777u, 10u);
+    const auto count_type = [&](uint32_t type) {
+        const auto states = pass.live_particle_states();
+        return std::count_if(states.begin(), states.end(), [&](const auto& particle) {
+            return pass.emitter_descriptors().at(particle.emitter_index).type == type;
+        });
+    };
+    for (int frame = 0; frame < 3; ++frame) {
+        pass.update(0.1f);
+    }
+    ASSERT_GT(count_type(1u), 0);
+    const auto ambient = count_type(0u);
+    ASSERT_GT(ambient, 0);
+    // Clearing the weather keeps the natural fade-out.
+    const auto drops = count_type(1u);
+    pass.set_precipitation(particle_root, camera, 0.0f, 0.0f);
+    pass.update(0.0f);
+    EXPECT_EQ(count_type(1u), drops);
+    // A genuine switch retires the old type at the next update only.
+    pass.set_precipitation(particle_root, camera, 0.0f, 1.0f);
+    pass.rebuild_emitter_descriptors(777u, 10u);
+    EXPECT_EQ(count_type(1u), drops);
+    pass.update(0.0f);
+    EXPECT_EQ(count_type(1u), 0);
+    EXPECT_EQ(count_type(0u), ambient);
+    EXPECT_EQ(pass.frame_instance_count(), static_cast<std::size_t>(ambient));
+    pass.update(0.1f);
+    EXPECT_GT(count_type(2u), 0);
+    const auto snow = count_type(2u);
+    pass.set_precipitation(particle_root, camera, 0.0f, 1.0f);
+    pass.update(0.0f);
+    EXPECT_EQ(count_type(2u), snow) << "retire once per switch";
+}
