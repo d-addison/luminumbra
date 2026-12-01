@@ -317,30 +317,43 @@ void FarVolumeResidency::Reject(Entry& entry, FarVolumeFrameResult& result) {
     if (desired.identity.key.tier == World::kFarTierCount)
         result.horizon_refused = true;
 }
-bool FarVolumeResidency::Headroom(std::size_t number,
-                                  std::uint64_t bytes,
-                                  const World::FarTileKey& preserve,
-                                  FarVolumeFrameResult& result) {
+FarVolumeResidency::HeadroomAdmission
+FarVolumeResidency::Headroom(std::size_t number,
+                             std::uint64_t bytes,
+                             const World::FarTileKey& preserve,
+                             FarVolumeFrameResult* result,
+                             const Entry* protected_entry) {
     auto* pool = memory_.Pool(number);
+    auto used = pool->used();
     const auto fits = [&] {
-        return bytes <= pool->limit() && pool->used() <= pool->limit() - bytes;
+        return bytes <= pool->limit() && used <= pool->limit() - bytes;
     };
+    HeadroomAdmission admission;
     if (fits())
-        return true;
+        return {true, false, false};
     if (number == World::kFarTierCount || bytes > pool->limit())
-        return false;
+        return {};
     const auto* target = Find(preserve);
     if (!target)
-        return false;
+        return {};
     auto& tier = RequireEngaged(tiers_[number - 1]);
     // Only evict tiles farther than the target by geometric distance, then key,
     // so the final resident set cannot depend on motion-driven build/upload order.
     // Among permitted victims, keep farthest first, then smaller canonical key.
     // Other tiers cannot free this pool.
+    const auto before = [](const Entry& a, const Entry& b) {
+        return a.eviction_distance != b.eviction_distance
+                   ? a.eviction_distance > b.eviction_distance
+                   : RequireEngaged(a.desired).identity.key <
+                         RequireEngaged(b.desired).identity.key;
+    };
+    const Entry* previous = nullptr;
+    // Both admission modes visit at most entry_slots candidates, each selected
+    // by one entry_slots scan. The cursor needs no allocated victim list.
     for (std::size_t step = 0; step < tier.entries.size(); ++step) {
         Entry* candidate = nullptr;
         for (auto& entry : tier.entries) {
-            if (!entry.desired)
+            if (!entry.desired || (previous && !before(*previous, entry)))
                 continue;
             const auto& key = entry.desired->identity.key;
             if (entry.eviction_distance < target->eviction_distance ||
@@ -352,25 +365,36 @@ bool FarVolumeResidency::Headroom(std::size_t number,
             if (!parent || !World::IsFarTileCovering(parent->uploaded.Status(
                                parent->desired->identity, parent->desired->intent)))
                 continue;
-            if (!candidate || entry.eviction_distance > candidate->eviction_distance ||
-                (entry.eviction_distance == candidate->eviction_distance &&
-                 key < RequireEngaged(candidate->desired).identity.key))
+            if (!candidate || before(entry, *candidate))
                 candidate = &entry;
         }
         if (!candidate)
             break;
+        if (candidate == protected_entry)
+            return {false, true, admission.evicts_ready};
+        previous = candidate;
         auto& entry = *candidate;
-        const auto& key = RequireEngaged(entry.desired).identity.key;
-        tier.queue.Forget(key);
-        entry.completion.reset();
-        entry.uploaded = FarVolumeUploadedTile{};
-        entry.eligibility = FarVolumeEligibility::BudgetEvicted;
-        ++result.evicted;
-        ++result.tiers[number - 1].evicted;
+        admission.evicts_ready |=
+            entry.eligibility == FarVolumeEligibility::Ready && entry.completion.has_value();
+        if (result) {
+            const auto& key = RequireEngaged(entry.desired).identity.key;
+            tier.queue.Forget(key);
+            entry.completion.reset();
+            entry.uploaded = FarVolumeUploadedTile{};
+            entry.eligibility = FarVolumeEligibility::BudgetEvicted;
+            ++result->evicted;
+            ++result->tiers[number - 1].evicted;
+            used = pool->used();
+        } else {
+            // Subtract separately to avoid overflowing a combined release count.
+            used -= std::min(used, entry.uploaded.gpu_bytes());
+            if (entry.completion)
+                used -= std::min(used, entry.completion->retained_bytes());
+        }
         if (fits())
-            return true;
+            return {true, false, admission.evicts_ready};
     }
-    return false;
+    return admission;
 }
 FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
                                                       double z,
@@ -430,12 +454,7 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
         });
     }
     // One global upload budget, V5 first. Frame deferral retains Ready CPU data.
-    const auto upload = [&](const auto& self,
-                            std::size_t n,
-                            Tier& tier,
-                            Entry& entry,
-                            std::size_t position,
-                            bool may_pull) -> void {
+    const auto upload = [&](std::size_t n, Entry& entry, const Entry* protected_entry = nullptr) {
         if (entry.eligibility != FarVolumeEligibility::Ready || !entry.completion)
             return;
         const auto bytes = UploadBytes(entry.completion->mesh());
@@ -448,46 +467,8 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
         if (*bytes > limits.upload_bytes - result.upload_bytes)
             return;
         const auto& desired = RequireEngaged(entry.desired);
-        const auto find_replacement = [&] {
-            // Bounded by this tier's entry_slots; pull at most one replacement,
-            // with no recursive pulls or allocation of a deferred work list.
-            for (std::size_t next = position + 1; next < tier.order.size(); ++next) {
-                auto& replacement = tier.entries[tier.order[next]];
-                if (replacement.eligibility != FarVolumeEligibility::Ready ||
-                    !replacement.completion)
-                    continue;
-                const auto replacement_bytes = UploadBytes(replacement.completion->mesh());
-                if (!replacement_bytes ||
-                    *replacement_bytes > limits.upload_bytes - result.upload_bytes ||
-                    replacement.uploaded.gpu_bytes() + replacement.completion->retained_bytes() <=
-                        *replacement_bytes)
-                    continue;
-                return next;
-            }
-            return tier.order.size();
-        };
-        const bool can_pull = may_pull && limits.uploads - result.upload_attempts > 1;
-        const auto fits_now = [&] {
-            const auto* pool = memory_.Pool(n);
-            return *bytes <= pool->limit() && pool->used() <= pool->limit() - *bytes;
-        };
-        if (may_pull && !fits_now()) {
-            const auto next = find_replacement();
-            if (next != tier.order.size()) {
-                // Pull before eviction; reserve attempts for both uploads.
-                if (!can_pull)
-                    return;
-                auto& replacement = tier.entries[tier.order[next]];
-                self(self, n, tier, replacement, next, false);
-                // The replacement's admission may evict this completion. Its
-                // eviction is already counted; it never became an upload attempt.
-                if (entry.eligibility != FarVolumeEligibility::Ready || !entry.completion)
-                    return;
-                if (*bytes > limits.upload_bytes - result.upload_bytes)
-                    return;
-            }
-        }
-        const bool admitted = Headroom(n, *bytes, desired.identity.key, result);
+        const bool admitted =
+            Headroom(n, *bytes, desired.identity.key, &result, protected_entry).admitted;
         ++result.upload_attempts;
         ++result.tiers[n - 1].upload_attempts;
         if (!admitted) {
@@ -514,12 +495,71 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
         result.successful_upload_bytes += *bytes;
         result.tiers[n - 1].successful_upload_bytes += *bytes;
     };
+    const auto schedule_upload =
+        [&](std::size_t n, Tier& tier, Entry& entry, std::size_t position) {
+            if (entry.eligibility != FarVolumeEligibility::Ready || !entry.completion)
+                return;
+            const auto bytes = UploadBytes(entry.completion->mesh());
+            if (!bytes || *bytes > limits.upload_bytes) {
+                upload(n, entry);
+                return;
+            }
+            if (*bytes > limits.upload_bytes - result.upload_bytes)
+                return;
+            const auto own_admission =
+                Headroom(n, *bytes, RequireEngaged(entry.desired).identity.key, nullptr);
+            const auto find_replacement = [&] {
+                // Bounded by this tier's entry_slots; pull at most one replacement,
+                // with no recursive pulls or allocation of a deferred work list.
+                for (std::size_t next = position + 1; next < tier.order.size(); ++next) {
+                    auto& replacement = tier.entries[tier.order[next]];
+                    if (replacement.eligibility != FarVolumeEligibility::Ready ||
+                        !replacement.completion)
+                        continue;
+                    const auto replacement_bytes = UploadBytes(replacement.completion->mesh());
+                    if (!replacement_bytes ||
+                        *replacement_bytes > limits.upload_bytes - result.upload_bytes ||
+                        replacement.uploaded.gpu_bytes() +
+                                replacement.completion->retained_bytes() <=
+                            *replacement_bytes)
+                        continue;
+                    // Only the first candidate is preflighted, bounding this to one
+                    // additional victim walk per active entry, even on refusal.
+                    const auto replacement_admission =
+                        Headroom(n,
+                                 *replacement_bytes,
+                                 RequireEngaged(replacement.desired).identity.key,
+                                 nullptr,
+                                 &entry);
+                    if (replacement_admission.evicts_protected ||
+                        (own_admission.admitted && !replacement_admission.admitted))
+                        return tier.order.size();
+                    return next;
+                }
+                return tier.order.size();
+            };
+            // A ready victim that can upload independently must get that chance in
+            // either motion order. Settled victims alone admit the active entry first.
+            if (!own_admission.admitted || own_admission.evicts_ready) {
+                const auto next = find_replacement();
+                if (next != tier.order.size()) {
+                    // The pull preserves this entry. Reserve attempts for both uploads.
+                    if (limits.uploads - result.upload_attempts < 2)
+                        return;
+                    auto& replacement = tier.entries[tier.order[next]];
+                    // Worker reservations may change pool use after preflight.
+                    // Keep the active entry protected during actual admission too.
+                    upload(n, replacement, &entry);
+                }
+            }
+            upload(n, entry);
+        };
     for (std::size_t n = tiers_.size(); n > 0; --n) {
         auto& tier = RequireEngaged(tiers_[n - 1]);
         for (std::size_t position = 0; position < tier.order.size(); ++position) {
             if (result.upload_attempts == limits.uploads)
                 break;
-            upload(upload, n, tier, tier.entries[tier.order[position]], position, true);
+            schedule_upload(n, tier, tier.entries[tier.order[position]], position);
         }
     }
     // One global dispatch budget; explicit single-key Pump avoids fallback.
@@ -552,7 +592,8 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
             }
             if (!producer ||
                 !Headroom(
-                    n, entry.desired->build_headroom_bytes, entry.desired->identity.key, result)) {
+                     n, entry.desired->build_headroom_bytes, entry.desired->identity.key, &result)
+                     .admitted) {
                 Reject(entry, result);
                 continue;
             }
