@@ -459,25 +459,24 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
                 const auto replacement_bytes = UploadBytes(replacement.completion->mesh());
                 if (!replacement_bytes ||
                     *replacement_bytes > limits.upload_bytes - result.upload_bytes ||
-                    replacement.uploaded.gpu_bytes() <= *replacement_bytes)
+                    replacement.uploaded.gpu_bytes() + replacement.completion->retained_bytes() <=
+                        *replacement_bytes)
                     continue;
                 return next;
             }
             return tier.order.size();
         };
         const bool can_pull = may_pull && limits.uploads - result.upload_attempts > 1;
-        if (may_pull && !can_pull) {
-            auto* pool = memory_.Pool(n);
-            const bool fits = *bytes <= pool->limit() && pool->used() <= pool->limit() - *bytes;
-            // Reserve attempts for both uploads before Headroom can discard
-            // covered detail for an entry that must wait for a replacement.
-            if (!fits && find_replacement() != tier.order.size())
-                return;
-        }
-        bool admitted = Headroom(n, *bytes, desired.identity.key, result);
-        if (!admitted && can_pull) {
+        const auto fits_now = [&] {
+            const auto* pool = memory_.Pool(n);
+            return *bytes <= pool->limit() && pool->used() <= pool->limit() - *bytes;
+        };
+        if (may_pull && !fits_now()) {
             const auto next = find_replacement();
             if (next != tier.order.size()) {
+                // Pull before eviction; reserve attempts for both uploads.
+                if (!can_pull)
+                    return;
                 auto& replacement = tier.entries[tier.order[next]];
                 self(self, n, tier, replacement, next, false);
                 // The replacement's admission may evict this completion. Its
@@ -486,9 +485,9 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
                     return;
                 if (*bytes > limits.upload_bytes - result.upload_bytes)
                     return;
-                admitted = Headroom(n, *bytes, desired.identity.key, result);
             }
         }
+        const bool admitted = Headroom(n, *bytes, desired.identity.key, result);
         ++result.upload_attempts;
         ++result.tiers[n - 1].upload_attempts;
         if (!admitted) {
