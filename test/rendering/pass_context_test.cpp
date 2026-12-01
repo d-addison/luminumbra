@@ -1671,9 +1671,12 @@ TEST(PassContext, SnowSwitchRetiresStaleRainParticles) {
                 EXPECT_EQ(count_type(old_type), drops) << "clear weather keeps natural fade-out";
             }
             pass.set_precipitation(root, camera, start_with_snow ? 1 : 0, start_with_snow ? 0 : 1);
-            EXPECT_EQ(pass.frame_instance_count(), 0u) << "prepared streaks must be invalidated";
             pass.rebuild_emitter_descriptors(1337, 0);
             const auto descriptor_hash = pass.emitter_descriptor_hash();
+            EXPECT_GT(count_type(old_type), 0) << "retirement waits for the frame update";
+            pass.update(0.0f); // Retires the switched-off type without aging or spawning.
+            EXPECT_EQ(pass.frame_instance_count(), static_cast<std::size_t>(ambient_count))
+                << "prepared streaks must be invalidated";
             EXPECT_EQ(count_type(old_type), 0);
             EXPECT_EQ(count_type(0u), ambient_count);
             pass.update(0.0f); // Nothing can age out or spawn at zero dt.
@@ -1685,6 +1688,7 @@ TEST(PassContext, SnowSwitchRetiresStaleRainParticles) {
             EXPECT_EQ(count_type(old_type), 0);
             const auto prepared = pass.frame_instance_count();
             pass.set_precipitation(root, camera, start_with_snow ? 1 : 0, start_with_snow ? 0 : 1);
+            pass.update(0.0f);
             EXPECT_EQ(pass.frame_instance_count(), prepared) << "retire once per switch";
             pass.rebuild_emitter_descriptors(1337, 0);
             EXPECT_EQ(pass.emitter_descriptor_hash(), descriptor_hash);
