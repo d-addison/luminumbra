@@ -8916,6 +8916,63 @@ TEST(GameSessionHeadlessWorldTest, DespawnAfterRemovesObjectAndPublishesGroundDe
     EXPECT_EQ(FirstPayload(seen, "ground.despawned"), "1,7,5200,0,-1500");
 }
 
+// Production publishes every ground notification at the current world tick and drains it on the
+// next ordered drain, so the pending queue never holds a future-tick event. Sorting the whole
+// queue therefore only touches events that are about to be delivered, and a queue kept ordered on
+// insertion would not reduce that work.
+TEST(GameSessionHeadlessWorldTest, GroundNotificationQueueNeverHoldsFutureEventsAcrossDrains) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session{kLegacyCadenceProfile, GameSession::AuthorityProfileTestOnly{}};
+    CreateGroundWorld(session, root, jobs, "Ground queue depth");
+    auto& bus = session.GetSimulationEventBus();
+    std::size_t delivered_in_tick = 0;
+    bus.subscribe([&delivered_in_tick](const auto&) { ++delivered_in_tick; });
+
+    constexpr std::size_t kBurst = 512;
+    constexpr std::size_t kPerTick = 16;
+    constexpr std::size_t kTicks = 64;
+    std::size_t spawned = 0;
+    for (std::size_t i = 0; i < kBurst; ++i) {
+        ASSERT_NE(SpawnGround(session, 5200, -1500, 8), 0u);
+        ++spawned;
+    }
+    std::size_t delivered_total = 0;
+    std::size_t max_pending_before = 0;
+    std::size_t max_comparisons = 0;
+    std::size_t total_comparisons = 0;
+    for (std::size_t tick = 0; tick < kTicks; ++tick) {
+        if (tick != 0) {
+            for (std::size_t i = 0; i < kPerTick; ++i) {
+                ASSERT_NE(SpawnGround(session, 5200, -1500, 4), 0u);
+                ++spawned;
+            }
+        }
+        const std::size_t pending_before = bus.pending_count();
+        const std::size_t comparisons_before = bus.drain_work().sort_comparisons;
+        delivered_in_tick = 0;
+        TickOnce(session);
+        const std::size_t comparisons = bus.drain_work().sort_comparisons - comparisons_before;
+        // Every queued event is due at the drain, so nothing is left pending afterwards.
+        EXPECT_EQ(bus.pending_count(), 0u) << "tick " << tick;
+        EXPECT_GE(delivered_in_tick, pending_before) << "tick " << tick;
+        // One stable sort over a queue that is entirely delivered this tick.
+        const auto sorted = std::max<std::size_t>(delivered_in_tick, 1);
+        EXPECT_LE(comparisons, sorted * (std::bit_width(sorted) + 1u)) << "tick " << tick;
+        delivered_total += delivered_in_tick;
+        max_pending_before = std::max(max_pending_before, pending_before);
+        max_comparisons = std::max(max_comparisons, comparisons);
+        total_comparisons += comparisons;
+    }
+    const std::size_t despawned = spawned - session.GetGroundObjects().size();
+    EXPECT_EQ(delivered_total, spawned + despawned);
+    std::cout << "[ground queue depth] ticks=" << kTicks << " spawned=" << spawned
+              << " despawned=" << despawned << " max_pending_before_drain=" << max_pending_before
+              << " max_sort_comparisons_per_drain=" << max_comparisons
+              << " total_sort_comparisons=" << total_comparisons << std::endl;
+}
+
 TEST(GameSessionHeadlessWorldTest, FrozenRegionDoesNotAgeItsGroundObjects) {
     const HeadlessRoot root;
     JobSystem jobs;
