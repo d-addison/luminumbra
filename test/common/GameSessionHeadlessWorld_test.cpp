@@ -8959,7 +8959,8 @@ TEST(GameSessionHeadlessWorldTest, GroundNotificationQueueNeverHoldsFutureEvents
         EXPECT_GE(delivered_in_tick, pending_before) << "tick " << tick;
         // One stable sort over a queue that is entirely delivered this tick.
         const auto sorted = std::max<std::size_t>(delivered_in_tick, 1);
-        EXPECT_LE(comparisons, sorted * (std::bit_width(sorted) + 1u)) << "tick " << tick;
+        EXPECT_LE(comparisons, sorted * (static_cast<std::size_t>(std::bit_width(sorted)) + 1))
+            << "tick " << tick;
         delivered_total += delivered_in_tick;
         max_pending_before = std::max(max_pending_before, pending_before);
         max_comparisons = std::max(max_comparisons, comparisons);
