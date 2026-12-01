@@ -26,6 +26,11 @@ from typing import Dict, List, Optional, Sequence, Tuple
 SCHEMA = "luminumbra.verify_release.v1"
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = Path(__file__).resolve().parents[2]
+# The gate validator is standalone so that release.yml can run it in isolated mode. Its
+# version, package-name and native-verdict rules are reused here rather than copied. The
+# directory is appended, not prepended, so it can never shadow a standard module.
+sys.path.append(str(SCRIPT_DIR))
+import validate_release_gates as gates  # noqa: E402
 SIGNER_WORKFLOW = ".github/workflows/release.yml"
 SLSA_PREDICATE = "https://slsa.dev/provenance/v1"
 SPDX_PREDICATE = "https://spdx.dev/Document/v2.3"
@@ -33,7 +38,7 @@ SUMS_NAME = "SHA256SUMS"
 REPORT_NAME = "verify-report.json"
 SHA_LINE = re.compile(r"^([0-9a-f]{64}) [ *](.+)$")
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-TAG_PATTERN = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
+PLATFORMS = ("linux", "windows")
 SHA40_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -246,6 +251,22 @@ def asset_names(version: str) -> Tuple[str, str]:
     return (f"luminumbra-{version}-source.tar.gz", f"luminumbra-{version}-source.spdx.json")
 
 
+def binary_assets(version: str) -> Dict[str, Dict[str, str]]:
+    """Per-platform package, SBOM and checksum names, as the release workflow uploads them."""
+    packages = gates.binary_package_names(version)
+    return {platform: {"package": packages[platform],
+                       "spdx": f"luminumbra-{platform}.spdx.json",
+                       "sums": f"SHA256SUMS-{platform}"}
+            for platform in PLATFORMS}
+
+
+def all_asset_names(version: str) -> List[str]:
+    names = list(asset_names(version)) + [SUMS_NAME]
+    for entry in binary_assets(version).values():
+        names += [entry["package"], entry["spdx"], entry["sums"]]
+    return names
+
+
 def plan_commands(args: argparse.Namespace) -> List[List[str]]:
     version = args.tag[1:]
     archive_name, spdx_name = asset_names(version)
@@ -255,7 +276,7 @@ def plan_commands(args: argparse.Namespace) -> List[List[str]]:
     commit = args.expected_commit
     plan = [cmd_tag_ref(args.repo, args.tag), cmd_tag_object(args.repo, "<tag-object-sha>"),
             cmd_release(args.repo, args.tag)]
-    plan += [cmd_download(args.repo, args.tag, out, name) for name in (archive_name, spdx_name, SUMS_NAME)]
+    plan += [cmd_download(args.repo, args.tag, out, name) for name in all_asset_names(version)]
     plan.append(cmd_git_archive(Path("<tmp>/source.tar"), commit, version))
     plan.append(cmd_gzip(Path("<tmp>/source.tar")))
     plan.append(cmd_validate_package(archive))
@@ -264,6 +285,10 @@ def plan_commands(args: argparse.Namespace) -> List[List[str]]:
     plan.append(cmd_attest(args.repo, spdx, SLSA_PREDICATE, True, commit))
     plan.append(cmd_attest(args.repo, out / SUMS_NAME, SLSA_PREDICATE, True, commit))
     plan.append(cmd_attest(args.repo, archive, SPDX_PREDICATE, False, commit))
+    for entry in binary_assets(version).values():
+        package = out / entry["package"]
+        plan.append(cmd_validate_package(package))
+        plan.append(cmd_attest(args.repo, package, SLSA_PREDICATE, True, commit))
     return plan
 
 
@@ -271,7 +296,9 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
     repo, tag, expected = args.repo, args.tag, args.expected_commit
     version = tag[1:]
     archive_name, spdx_name = asset_names(version)
-    expected_assets = [archive_name, spdx_name, SUMS_NAME]
+    parsed_version = gates.parse_release_version(version)
+    binaries = binary_assets(version)
+    expected_assets = all_asset_names(version)
     out = Path(args.out)
     source_root = Path(args.source_root) if args.source_root else REPO_ROOT
     python = args.python or sys.executable
@@ -300,12 +327,15 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
     except Exception as exc:
         record_failure(checks, ["tag-annotated-commit", "tag-github-verified"], exc)
 
-    # Release metadata: published, not draft or prerelease, exactly three assets.
+    # Release metadata: published, flagged as a prerelease exactly when the version is
+    # X.Y.Z-rc.N, and exactly the source and binary assets.
     try:
         ok, release, err = api_json(runner, cmd_release(repo, tag))
         add_check(checks, "release-state",
-                  ok and release.get("draft") is False and release.get("prerelease") is False,
-                  f"draft={release.get('draft')!r} prerelease={release.get('prerelease')!r}"
+                  ok and release.get("draft") is False
+                  and release.get("prerelease") is parsed_version.is_prerelease,
+                  f"draft={release.get('draft')!r} prerelease={release.get('prerelease')!r} "
+                  f"expected prerelease={parsed_version.is_prerelease!r}"
                   + (f"; {err}" if err else ""))
         observed: List[str] = []
         asset_problems: List[str] = []
@@ -343,7 +373,7 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
     digests = {name: sha256_file(path) for name, path in paths.items() if present[name]}
     missing = [name for name, here in present.items() if not here]
     download_ok = not download_errors and not missing
-    download_detail = "all three assets downloaded"
+    download_detail = f"all {len(expected_assets)} assets downloaded"
     if not download_ok:
         problems = download_errors + ([f"missing: {', '.join(missing)}"] if missing else [])
         download_detail = "; ".join(problems)
@@ -462,6 +492,66 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
         add_check(checks, "attestation-sbom", False, "archive or SPDX not downloaded")
         add_check(checks, "sbom-predicate-matches-spdx", False, "archive or SPDX not downloaded")
 
+    # Binary packages fail closed: every package, checksum file and attestation is required.
+    for platform, entry in binaries.items():
+        package_name, sums_name = entry["package"], entry["sums"]
+        checksum_check = f"binary-{platform}-checksum"
+        try:
+            entries: Optional[List[Tuple[str, str]]] = None
+            reason = f"{sums_name} or {package_name} missing, or checksum file not sha256sum format"
+            if present[sums_name] and present[package_name]:
+                try:
+                    entries = parse_sums(paths[sums_name].read_bytes().decode("utf-8"))
+                except UnicodeDecodeError:
+                    reason = f"{sums_name} is not valid UTF-8"
+            if entries is None:
+                add_check(checks, checksum_check, False, reason)
+            else:
+                listed = [name for _, name in entries]
+                mismatches = [name for digest, name in entries
+                              if name not in digests or digests[name] != digest]
+                known = set(expected_assets)
+                unknown = [name for name in listed if name not in known]
+                add_check(checks, checksum_check,
+                          listed.count(package_name) == 1 and not mismatches and not unknown,
+                          f"listed={sorted(listed)}; mismatched={mismatches or 'none'}; "
+                          f"unlisted package={package_name not in listed}; "
+                          f"unknown={unknown or 'none'}")
+        except Exception as exc:
+            record_failure(checks, [checksum_check], exc)
+        validation_check = f"binary-{platform}-package-validation"
+        if present[package_name]:
+            rc, sout, serr = runner.run(cmd_validate_package(paths[package_name]))
+            add_check(checks, validation_check, rc == 0,
+                      (sout.strip() or serr.strip())[:300] or f"rc={rc}")
+        else:
+            add_check(checks, validation_check, False, f"{package_name} not downloaded")
+        attest_check = f"binary-{platform}-attestation"
+        if not present[package_name]:
+            add_check(checks, attest_check, False, f"{package_name} not downloaded")
+            continue
+        try:
+            ok, results, detail = attestation_results(
+                runner, cmd_attest(repo, paths[package_name], SLSA_PREDICATE, True, expected))
+            signer_ok = ok and all(signer_matches(r, repo, tag) for r in results)
+            commit_ok = ok and all(commit_pinned(r, expected) for r in results)
+            pred_ok = ok and all(statement_of(r).get("predicateType") == SLSA_PREDICATE for r in results)
+            add_check(checks, attest_check, ok and signer_ok and commit_ok and pred_ok,
+                      detail or f"{len(results)} attestation(s); signer identity "
+                      f"{'matches' if signer_ok else 'does NOT match'} "
+                      f"{expected_signer(repo, tag)}; source digest "
+                      f"{'pinned' if commit_ok else 'NOT pinned'} to {expected}")
+        except Exception as exc:
+            record_failure(checks, [attest_check], exc)
+
+    # Native engine verdicts: at least one, and every one must pass for this release.
+    try:
+        accepted = tuple(c for c in (expected, args.qualified_commit) if c)
+        names = gates.validate_native_verdicts(args.verdicts, version, accepted)
+        add_check(checks, "native-verdicts", True, f"{len(names)} passing verdict file(s): {', '.join(names)}")
+    except gates.GateError as exc:
+        add_check(checks, "native-verdicts", False, str(exc))
+
     assets = {name: {"sha256": digests[name], "bytes": paths[name].stat().st_size}
               for name in expected_assets if present[name]}
     return checks, assets
@@ -527,9 +617,14 @@ def format_table(checks: List[Check]) -> str:
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, type=_pattern(REPO_PATTERN, "OWNER/NAME"))
-    parser.add_argument("--tag", required=True, type=_pattern(TAG_PATTERN, "vX.Y.Z"))
+    parser.add_argument("--tag", required=True, type=_release_tag)
     parser.add_argument("--expected-commit", required=True, type=_pattern(SHA40_PATTERN, "40 lowercase hex"))
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--verdicts", type=Path, default=None,
+                        help="directory of native luminumbra.verdict.v1 files; a missing or "
+                             "failing verdict fails the verification")
+    parser.add_argument("--qualified-commit", default=None, type=_pattern(SHA40_PATTERN, "40 lowercase hex"),
+                        help="gate record qualified_commit when the native build predates the tag commit")
     parser.add_argument("--source-root", type=Path, default=None,
                         help="checkout used for git archive (default: the repository containing this script)")
     parser.add_argument("--python", default=None,
@@ -537,6 +632,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--dry-run-plan", action="store_true",
                         help="print the commands that would run, without executing them")
     return parser.parse_args(argv)
+
+
+def _release_tag(value: str) -> str:
+    try:
+        if not value.startswith("v"):
+            raise gates.GateError("tag must start with 'v'")
+        gates.parse_release_version(value[1:])
+    except gates.GateError as exc:
+        raise argparse.ArgumentTypeError(f"expected vX.Y.Z or vX.Y.Z-rc.N, got {value!r}: {exc}")
+    return value
 
 
 def _pattern(regex: "re.Pattern[str]", label: str):

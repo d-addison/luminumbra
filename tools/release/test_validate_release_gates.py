@@ -102,6 +102,13 @@ def repository_id_link(link: str, repository_id: str = REPOSITORY_ID) -> str:
     return link.replace(f"/repos/{REPOSITORY}/", f"/repositories/{repository_id}/")
 
 
+def verdict(commit: str = COMMIT, version: str = VERSION) -> dict:
+    """The fields of a passing luminumbra.verdict.v1 report that the gate reads."""
+    return {"schema": "luminumbra.verdict.v1", "engine_version": version, "git_sha": commit[:12],
+            "mode": "timelapse", "frames": 3, "verdict": "pass",
+            "checks": [{"id": "frame_health", "status": "pass"}]}
+
+
 class RecordTests(unittest.TestCase):
     def test_revision_bound_evidence_supports_runs_artifacts_and_comments(self):
         for name in EXPECTED_IDS:
@@ -253,6 +260,151 @@ class RecordTests(unittest.TestCase):
             with self.assertRaises(gate.GateError):
                 gate.read_json("-", 2)
         stream.read.assert_called_once_with(3)
+
+
+    # Pre-release versions, the v0.3.2 gate record and native verdicts.
+
+    def test_release_versions_accepted_and_rejected(self):
+        for value in ("0.3.2", "10.20.30", "0.3.2-rc.1", "1.0.0-rc.12"):
+            with self.subTest(value=value):
+                version = gate.parse_release_version(value)
+                self.assertEqual(version.text, value)
+                self.assertEqual(version.is_prerelease, "-rc." in value)
+        self.assertEqual(gate.parse_release_version("0.3.2-rc.4").core, "0.3.2")
+        self.assertEqual(gate.parse_release_version("0.3.2-rc.4").prerelease, "rc.4")
+        for value in ("", "0.3", "0.3.2.1", "v0.3.2", "01.3.2", "0.3.2-rc", "0.3.2-rc.0",
+                      "0.3.2-rc.01", "0.3.2-rc.1.2", "0.3.2-beta.1", "0.3.2-RC.1",
+                      "0.3.2+build", "0.3.2-rc.1+build", "0.3.2-", "0.3.2\n", " 0.3.2", 3, None):
+            with self.subTest(value=value), self.assertRaises(gate.GateError):
+                gate.parse_release_version(value)
+
+    def test_dev_version_is_the_version_file_form_only(self):
+        self.assertEqual(gate.parse_release_version("0.3.2-dev", "file").prerelease, "dev")
+        self.assertEqual(gate.parse_release_version("0.3.2-rc.1", "file").prerelease, "rc.1")
+        self.assertEqual(gate.parse_release_version("0.3.2", "file").prerelease, "")
+        with self.assertRaisesRegex(gate.GateError, "development version"):
+            gate.parse_release_version("0.3.2-dev")
+        with self.assertRaisesRegex(gate.GateError, "development version"):
+            gate.validate_record(record(), "9.8.7-dev")
+        for value in ("0.3.2-beta.1", "0.3.2-dev.1", "0.3.2-devel"):
+            with self.subTest(value=value), self.assertRaises(gate.GateError):
+                gate.parse_release_version(value, "file")
+
+    def test_record_accepts_release_candidate_version(self):
+        value = record()
+        value["version"] = "9.8.7-rc.2"
+        self.assertEqual(gate.validate_record(value, "9.8.7-rc.2"), COMMIT)
+        with self.assertRaisesRegex(gate.GateError, "does not match"):
+            gate.validate_record(value, VERSION)
+        value["version"] = "9.8.7-beta.1"
+        with self.assertRaisesRegex(gate.GateError, "release version"):
+            gate.validate_record(value, "9.8.7-beta.1")
+
+    def test_binary_package_names_use_the_numeric_core(self):
+        self.assertEqual(gate.binary_package_names("0.3.2"),
+                         {"linux": "luminumbra-0.3.2-Linux-x86_64.tar.gz",
+                          "windows": "luminumbra-0.3.2-Windows-AMD64.zip"})
+        self.assertEqual(gate.binary_package_names("0.3.2-rc.1"),
+                         gate.binary_package_names("0.3.2"))
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('"luminumbra-${PROJECT_VERSION}-${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}"',
+                      cmake)
+
+    def test_v032_gate_record_is_a_valid_unqualified_template(self):
+        path = ROOT / "docs/release-gates/v0.3.2.json"
+        value = gate.parse_json(path.read_bytes(), gate.RECORD_LIMIT)
+        gate.validate_record_template(value, "0.3.2")
+        self.assertEqual(tuple(item["id"] for item in value["gates"]), gate.GATE_IDS)
+        # The template names the engine version in VERSION and can never publish.
+        version = gate.parse_release_version((ROOT / "VERSION").read_text(encoding="utf-8").strip(), "file")
+        self.assertEqual(version.core, value["version"])
+        with self.assertRaises(gate.GateError):
+            gate.validate_record(value, "0.3.2")
+        with self.assertRaises(gate.GateError):
+            gate.validate_record_template(value, "0.3.3")
+
+    def test_gate_record_template_refuses_unfinished_or_forged_content(self):
+        base = gate.parse_json((ROOT / "docs/release-gates/v0.3.2.json").read_bytes(), gate.RECORD_LIMIT)
+        for mutate in (
+                lambda v: v.update(qualified_commit=COMMIT),
+                lambda v: v["gates"][0].update(status="passed"),
+                lambda v: v["gates"][1].update(evidence=f"{COMMIT} https://example.org"),
+                lambda v: v["gates"].reverse(),
+                lambda v: v["gates"].pop(),
+                lambda v: v.update(extra=1),
+                lambda v: v.update(schema_version=2)):
+            value = copy.deepcopy(base)
+            mutate(value)
+            with self.subTest(value=value), self.assertRaises(gate.GateError):
+                gate.validate_record_template(value, "0.3.2")
+
+    def test_changelog_has_the_v032_heading(self):
+        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("\n## v0.3.2 \u2014 in preparation\n", changelog)
+        self.assertLess(changelog.index("## v0.3.2 "), changelog.index("## v0.3.1 "))
+
+    def check_verdicts(self, files: dict, commits=(COMMIT,), version=VERSION):
+        with tempfile.TemporaryDirectory() as directory:
+            for name, content in files.items():
+                (Path(directory) / name).write_text(
+                    content if type(content) is str else json.dumps(content), encoding="utf-8")
+            return gate.validate_native_verdicts(directory, version, commits)
+
+    def test_passing_native_verdicts_are_accepted(self):
+        self.assertEqual(self.check_verdicts({"a.json": verdict(), "b.json": verdict(),
+                                              "notes.txt": "ignored"}), ["a.json", "b.json"])
+        # A build of the qualified commit is accepted when the tag commit adds only the record.
+        other = "89abcdef" * 5
+        self.assertEqual(self.check_verdicts({"a.json": verdict(other)}, (COMMIT, other)), ["a.json"])
+
+    def test_missing_native_verdicts_fail_closed(self):
+        with self.assertRaisesRegex(gate.GateError, "required"):
+            gate.validate_native_verdicts(None, VERSION, (COMMIT,))
+        with self.assertRaisesRegex(gate.GateError, "unreadable"):
+            gate.validate_native_verdicts("/nonexistent-verdict-directory", VERSION, (COMMIT,))
+        with self.assertRaisesRegex(gate.GateError, "no .json"):
+            self.check_verdicts({})
+        with self.assertRaisesRegex(gate.GateError, "no .json"):
+            self.check_verdicts({"verdict.txt": "pass"})
+
+    def test_failing_or_foreign_native_verdicts_block_the_release(self):
+        passing = verdict()
+        for label, content in (
+                ("fail", dict(passing, verdict="fail")),
+                ("unmeasured", dict(passing, verdict="unmeasured")),
+                ("missing verdict", {k: v for k, v in passing.items() if k != "verdict"}),
+                ("failing check", dict(passing, checks=[{"id": "x", "status": "fail"}])),
+                ("unmeasured check", dict(passing, checks=[{"id": "x", "status": "unmeasured"}])),
+                ("no checks", dict(passing, checks=[])),
+                ("other schema", dict(passing, schema="luminumbra.verdict.v2")),
+                ("other engine", dict(passing, engine_version="9.8.6")),
+                ("other commit", dict(passing, git_sha="f" * 12)),
+                ("short sha", dict(passing, git_sha=COMMIT[:8])),
+                ("unknown sha", dict(passing, git_sha="unknown")),
+                ("no frames", dict(passing, frames=0)),
+                ("not an object", [passing]),
+                ("not json", "{"),
+                ("duplicate key", '{"verdict": "pass", "verdict": "pass"}'),
+                ("nan", '{"verdict": NaN}')):
+            with self.subTest(label=label), self.assertRaises(gate.GateError):
+                self.check_verdicts({"a.json": passing, "b.json": content})
+
+    def test_one_failing_verdict_among_passing_ones_blocks(self):
+        with self.assertRaisesRegex(gate.GateError, "b.json"):
+            self.check_verdicts({"a.json": verdict(), "b.json": dict(verdict(), verdict="fail"),
+                                 "c.json": verdict()})
+
+    def test_symlinked_native_verdict_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "real.txt"
+            target.write_text(json.dumps(verdict()), encoding="utf-8")
+            link = Path(directory) / "link.json"
+            try:
+                link.symlink_to(target)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            with self.assertRaisesRegex(gate.GateError, "regular file"):
+                gate.validate_native_verdicts(directory, VERSION, (COMMIT,))
 
 
 class ApiTests(unittest.TestCase):
@@ -1069,6 +1221,14 @@ class _GitFixture:
         self.statuses_path.write_bytes(rule_stream([]))
         self.branch_path = self.root / "branch.json"
         self.branch_path.write_text(json.dumps(branch(enabled=False, level="off")), encoding="utf-8")
+        self.verdicts_path = self.root / "verdicts"
+        self.verdicts_path.mkdir()
+        self.write_verdict("timelapse.json")
+
+    def write_verdict(self, name: str, **overrides) -> None:
+        report = verdict(self.tag)
+        report.update(overrides)
+        (self.verdicts_path / name).write_text(json.dumps(report), encoding="utf-8")
 
     def git(self, *args: str, data: bytes = b"") -> str:
         result = subprocess.run(["git", "-C", str(self.root), *args], env=self.env, input=data,
@@ -1147,6 +1307,19 @@ class GitTests(_GitFixture, unittest.TestCase):
                     self.validate(candidate)
                 self.assertEqual(self.git("show-ref"), before)
                 self.assertFalse((self.root / ".git/index").exists())
+
+    def test_release_candidate_record_validates_at_its_own_path(self):
+        version = "9.8.7-rc.1"
+        value = dict(record(self.base), version=version)
+        candidate = self.commit(dict(self.base_files, **{
+            f"docs/release-gates/v{version}.json": ("100644", json.dumps(value).encode()),
+        }), self.base)
+        self.promote(candidate)
+        self.assertEqual(gate.validate_git_record(self.root, version, candidate), self.base)
+        with self.assertRaisesRegex(gate.GateError, "development version"):
+            gate.validate_git_record(self.root, "9.8.7-dev", candidate)
+        with self.assertRaisesRegex(gate.GateError, "release version"):
+            gate.validate_git_record(self.root, "9.8.7-beta.1", candidate)
 
     def test_git_arguments_survive_msys_brace_expansion(self):
         # MSYS2 runtimes brace-expand argv, so validator Git arguments must contain no braces.
@@ -1346,7 +1519,7 @@ class GitTests(_GitFixture, unittest.TestCase):
             rules_path.write_bytes(rule_stream(rules("Linux")))
             result = subprocess.run([
                 sys.executable, "-I", "-B", str(script), "--repository", REPOSITORY, "--repository-id", REPOSITORY_ID, "--version", VERSION,
-                "--tag-commit", self.tag, "--rules", str(rules_path), "--statuses", str(self.statuses_path),
+                "--tag-commit", self.tag, "--verdicts", str(self.verdicts_path), "--rules", str(rules_path), "--statuses", str(self.statuses_path),
                 "--branch", str(self.branch_path),
             ], input=rule_stream(*pages(run(head_sha=self.tag))), cwd=home,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
@@ -1374,7 +1547,7 @@ class CliTests(_GitFixture, unittest.TestCase):
                    check_link(1, "prev").replace(COMMIT, self.tag))))
         args = [sys.executable, "-I", "-B", str(Path(gate.__file__)), "--repo-root", str(self.root),
                 "--branch", str(self.branch_path),
-                "--repository", REPOSITORY, "--repository-id", REPOSITORY_ID, "--version", VERSION, "--tag-commit", self.tag, "--rules", str(rules_path), "--statuses", str(self.statuses_path)]
+                "--repository", REPOSITORY, "--repository-id", REPOSITORY_ID, "--version", VERSION, "--tag-commit", self.tag, "--verdicts", str(self.verdicts_path), "--rules", str(rules_path), "--statuses", str(self.statuses_path)]
         before = self.git("show-ref")
         result = subprocess.run(args, input=checks_path.read_bytes(), stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, env=self.env, check=False)
@@ -1399,6 +1572,31 @@ class CliTests(_GitFixture, unittest.TestCase):
         self.assertEqual(self.git("show-ref"), before)
         self.assertFalse((self.root / ".git/index").exists())
 
+    def test_cli_blocks_missing_or_failing_native_verdicts(self):
+        rules_path = self.root / "rules.json"
+        rules_path.write_bytes(rule_stream(rules("Linux")))
+        args = ["--repo-root", str(self.root), "--branch", str(self.branch_path),
+                "--repository", REPOSITORY, "--repository-id", REPOSITORY_ID, "--version", VERSION,
+                "--tag-commit", self.tag, "--rules", str(rules_path),
+                "--statuses", str(self.statuses_path)]
+        checks = rule_stream(*pages(run(head_sha=self.tag)))
+        result = self.invoke_gate([*args, "--verdicts", str(self.verdicts_path)], input=checks)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # No directory argument, a missing directory and an empty directory all fail closed.
+        empty = self.root / "empty-verdicts"
+        empty.mkdir()
+        for extra in ([], ["--verdicts", str(self.root / "absent")], ["--verdicts", str(empty)]):
+            with self.subTest(extra=extra):
+                result = self.invoke_gate([*args, *extra], input=checks)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b"native verdict", result.stderr)
+        for outcome in ("fail", "unmeasured"):
+            with self.subTest(outcome=outcome):
+                self.write_verdict("survey.json", verdict=outcome)
+                result = self.invoke_gate([*args, "--verdicts", str(self.verdicts_path)], input=checks)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b"survey.json", result.stderr)
+
     def test_cli_requires_repository_and_refuses_foreign_links(self):
         rules_path = self.root / "rules.json"
         first = [{"ruleset_id": index, "type": "required_signatures"} for index in range(1, 101)]
@@ -1406,7 +1604,7 @@ class CliTests(_GitFixture, unittest.TestCase):
         rules_path.write_bytes(rule_stream(first, rules("Linux"), links=links))
         args = [sys.executable, "-I", "-B", str(Path(gate.__file__)), "--repo-root", str(self.root),
                 "--repository-id", REPOSITORY_ID,
-                "--version", VERSION, "--tag-commit", self.tag, "--rules", str(rules_path),
+                "--version", VERSION, "--tag-commit", self.tag, "--verdicts", str(self.verdicts_path), "--rules", str(rules_path),
                 "--branch", str(self.branch_path), "--statuses", str(self.statuses_path)]
         before = self.git("show-ref")
         for repository, expected in ((None, 2), ("foreign/repository", 1), ("owner/foreign", 1),
@@ -1435,7 +1633,7 @@ class CliTests(_GitFixture, unittest.TestCase):
                       for page, relation in ((2, "next"), (1, "prev")))
         data = rule_stream(first, final, links=links)
         args = [sys.executable, "-I", "-B", str(Path(gate.__file__)), "--repo-root", str(self.root),
-                "--repository", REPOSITORY, "--version", VERSION, "--tag-commit", self.tag,
+                "--repository", REPOSITORY, "--version", VERSION, "--tag-commit", self.tag, "--verdicts", str(self.verdicts_path),
                 "--rules", str(rules_path), "--branch", str(self.branch_path),
                 "--statuses", str(self.statuses_path)]
         before = self.git("show-ref")
@@ -1459,7 +1657,7 @@ class CliTests(_GitFixture, unittest.TestCase):
         complete = rule_stream(first, later, links=(next_link, rule_link(1, "prev")))
         args = ["--repo-root", str(self.root),
                 "--branch", str(self.branch_path),
-                "--repository", REPOSITORY, "--repository-id", REPOSITORY_ID, "--version", VERSION, "--tag-commit", self.tag, "--rules", str(rules_path), "--statuses", str(self.statuses_path)]
+                "--repository", REPOSITORY, "--repository-id", REPOSITORY_ID, "--version", VERSION, "--tag-commit", self.tag, "--verdicts", str(self.verdicts_path), "--rules", str(rules_path), "--statuses", str(self.statuses_path)]
         before = self.git("show-ref")
         for rules_data, runs, expected in (
                 (complete, [run(name="Windows", head_sha=self.tag, app={"id": 42})], 0),
@@ -1484,7 +1682,7 @@ class ProtectionTests(_GitFixture, unittest.TestCase):
         rules_path.write_bytes(rule_stream(rules("Linux")))
         args = ["--repo-root", str(self.root),
                 "--branch", str(self.branch_path),
-                "--repository", REPOSITORY, "--repository-id", REPOSITORY_ID, "--version", VERSION, "--tag-commit", self.tag, "--rules", str(rules_path),
+                "--repository", REPOSITORY, "--repository-id", REPOSITORY_ID, "--version", VERSION, "--tag-commit", self.tag, "--verdicts", str(self.verdicts_path), "--rules", str(rules_path),
                 "--statuses", str(self.statuses_path)]
         first = [status(index, context=f"Other {index}") for index in range(1, 101)]
         next_link = status_link(2, "next", self.tag) + ", " + status_link(2, "last", self.tag)
@@ -1526,7 +1724,7 @@ class ProtectionTests(_GitFixture, unittest.TestCase):
         rules_path = self.root / "rules.json"
         rules_path.write_bytes(rule_stream(rules("Linux")))
         args = ["--repo-root", str(self.root),
-                "--repository", REPOSITORY, "--repository-id", REPOSITORY_ID, "--version", VERSION, "--tag-commit", self.tag, "--rules", str(rules_path),
+                "--repository", REPOSITORY, "--repository-id", REPOSITORY_ID, "--version", VERSION, "--tag-commit", self.tag, "--verdicts", str(self.verdicts_path), "--rules", str(rules_path),
                 "--statuses", str(self.statuses_path)]
         bound = branch("Windows", checks=[{"context": "Windows", "app_id": 42}])
         before = self.git("show-ref")

@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import tarfile
 import tempfile
@@ -33,6 +34,14 @@ TAG_OBJECT = "fedcba9876543210fedcba9876543210fedcba98"
 ARCHIVE = f"luminumbra-{VERSION}-source.tar.gz"
 SPDX = f"luminumbra-{VERSION}-source.spdx.json"
 SUMS = "SHA256SUMS"
+LINUX_PACKAGE = f"luminumbra-{VERSION}-Linux-x86_64.tar.gz"
+WINDOWS_PACKAGE = f"luminumbra-{VERSION}-Windows-AMD64.zip"
+LINUX_SPDX = "luminumbra-linux.spdx.json"
+WINDOWS_SPDX = "luminumbra-windows.spdx.json"
+LINUX_SUMS = "SHA256SUMS-linux"
+WINDOWS_SUMS = "SHA256SUMS-windows"
+PLATFORM_PACKAGES = {"linux": LINUX_PACKAGE, "windows": WINDOWS_PACKAGE}
+CHECK_COUNT = 21
 SIGNER = f"https://github.com/{REPO}/.github/workflows/release.yml@refs/tags/{TAG}"
 SLSA_PRED = verifier.SLSA_PREDICATE
 SIGNER_CHECKS = ("attestation-provenance-archive", "attestation-provenance-spdx",
@@ -72,32 +81,49 @@ def gzip_n(data: bytes) -> bytes:
     return buffer.getvalue()
 
 
-def build_scenario() -> Dict[str, object]:
+def build_scenario(version: str = VERSION) -> Dict[str, object]:
+    tag = f"v{version}"
+    archive_name = f"luminumbra-{version}-source.tar.gz"
+    spdx_name = f"luminumbra-{version}-source.spdx.json"
+    cert = certificate(signer=f"https://github.com/{REPO}/.github/workflows/release.yml@refs/tags/{tag}")
     tar = source_tar()
     archive = gzip_n(tar)
-    spdx_doc = {"spdxVersion": "SPDX-2.3", "name": f"luminumbra-source-{VERSION}"}
+    spdx_doc = {"spdxVersion": "spdx_name-2.3", "name": f"luminumbra-source-{version}"}
     spdx = (json.dumps(spdx_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    sums = (f"{hashlib.sha256(archive).hexdigest()}  {ARCHIVE}\n"
-            f"{hashlib.sha256(spdx).hexdigest()}  {SPDX}\n").encode("utf-8")
+    sums = (f"{hashlib.sha256(archive).hexdigest()}  {archive_name}\n"
+            f"{hashlib.sha256(spdx).hexdigest()}  {spdx_name}\n").encode("utf-8")
+    linux_package, windows_package = b"linux package bytes", b"windows package bytes"
+    linux_spdx, windows_spdx = b'{"name": "luminumbra-linux"}\n', b'{"name": "luminumbra-windows"}\n'
+    # Mirrors release.yml: Linux lists package and SBOM, Windows lists only the package.
+    linux_sums = (f"{hashlib.sha256(linux_package).hexdigest()}  {LINUX_PACKAGE}\n"
+                  f"{hashlib.sha256(linux_spdx).hexdigest()}  {LINUX_SPDX}\n").encode("utf-8")
+    windows_sums = f"{hashlib.sha256(windows_package).hexdigest()}  {WINDOWS_PACKAGE}\n".encode("utf-8")
 
     def attestation(predicate_type: str, predicate: object) -> str:
-        return attestation_json(predicate_type, predicate)
+        return attestation_json(predicate_type, predicate, cert)
 
     return {
         "tar": tar,
-        "ref": {"ref": f"refs/tags/{TAG}", "object": {"type": "tag", "sha": TAG_OBJECT}},
+        "ref": {"ref": f"refs/tags/{tag}", "object": {"type": "tag", "sha": TAG_OBJECT}},
         "tag": {"sha": TAG_OBJECT, "object": {"type": "commit", "sha": COMMIT},
                 "verification": {"verified": True, "reason": "valid"}},
         "release": {"draft": False, "prerelease": False,
-                    "assets": [{"name": ARCHIVE}, {"name": SPDX}, {"name": SUMS}]},
-        "assets": {ARCHIVE: archive, SPDX: spdx, SUMS: sums},
+                    "assets": [{"name": name} for name in (
+                        archive_name, spdx_name, SUMS, LINUX_PACKAGE, LINUX_SPDX, LINUX_SUMS,
+                        WINDOWS_PACKAGE, WINDOWS_SPDX, WINDOWS_SUMS)]},
+        "assets": {archive_name: archive, spdx_name: spdx, SUMS: sums,
+                   LINUX_PACKAGE: linux_package, LINUX_SPDX: linux_spdx, LINUX_SUMS: linux_sums,
+                   WINDOWS_PACKAGE: windows_package, WINDOWS_SPDX: windows_spdx,
+                   WINDOWS_SUMS: windows_sums},
         "git_rc": 0,
         "validators": {},
         "attest": {
-            (ARCHIVE, verifier.SLSA_PREDICATE): (0, attestation(verifier.SLSA_PREDICATE, {})),
-            (SPDX, verifier.SLSA_PREDICATE): (0, attestation(verifier.SLSA_PREDICATE, {})),
+            (archive_name, verifier.SLSA_PREDICATE): (0, attestation(verifier.SLSA_PREDICATE, {})),
+            (spdx_name, verifier.SLSA_PREDICATE): (0, attestation(verifier.SLSA_PREDICATE, {})),
             (SUMS, verifier.SLSA_PREDICATE): (0, attestation(verifier.SLSA_PREDICATE, {})),
-            (ARCHIVE, verifier.SPDX_PREDICATE): (0, attestation(verifier.SPDX_PREDICATE, spdx_doc)),
+            (archive_name, verifier.SPDX_PREDICATE): (0, attestation(verifier.SPDX_PREDICATE, spdx_doc)),
+            (LINUX_PACKAGE, verifier.SLSA_PREDICATE): (0, attestation(verifier.SLSA_PREDICATE, {})),
+            (WINDOWS_PACKAGE, verifier.SLSA_PREDICATE): (0, attestation(verifier.SLSA_PREDICATE, {})),
         },
     }
 
@@ -151,7 +177,10 @@ class FakeRunner(verifier.Runner):
             rc, body = self.s["attest"].get(key, (1, ""))
             return rc, body, "" if rc == 0 else "verification failed"
         if len(argv) > 1 and Path(argv[1]).name in ("validate_package.py", "validate_sbom.py"):
-            return self.s["validators"].get(Path(argv[1]).name, (0, "ok", ""))
+            key = Path(argv[1]).name
+            if key == "validate_package.py" and Path(argv[2]).name in self.s["validators"]:
+                return self.s["validators"][Path(argv[2]).name]
+            return self.s["validators"].get(key, (0, "ok", ""))
         return 1, "", f"unexpected command: {argv}"
 
 
@@ -185,18 +214,34 @@ def report_symlink(link: Path, target: Path):
         yield
 
 
+def native_verdict() -> dict:
+    """The fields of a passing luminumbra.verdict.v1 report that the verifier reads."""
+    return {"schema": "luminumbra.verdict.v1", "engine_version": VERSION, "git_sha": COMMIT[:12],
+            "mode": "timelapse", "frames": 3, "verdict": "pass",
+            "checks": [{"id": "frame_health", "status": "pass"}]}
+
+
 class VerifyReleaseTests(unittest.TestCase):
     def setUp(self) -> None:
         self.scenario = build_scenario()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.out = Path(self.tmp.name) / "out"
+        self.verdicts = Path(self.tmp.name) / "verdicts"
+        self.verdicts.mkdir()
+        self.write_verdict("timelapse.json")
+
+    def write_verdict(self, name: str, **overrides: object) -> None:
+        report = native_verdict()
+        report.update(overrides)
+        (self.verdicts / name).write_text(json.dumps(report), encoding="utf-8")
 
     def run_with(self, scenario: Optional[Dict[str, object]] = None):
         scenario = scenario or self.scenario
         args = verifier.parse_args([
             "--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT,
             "--out", str(self.out), "--source-root", self.tmp.name, "--python", sys.executable,
+            "--verdicts", str(self.verdicts),
         ])
         checks = verifier.run_checks(args, FakeRunner(scenario))[0]
         return {c.name: c for c in checks}
@@ -208,7 +253,7 @@ class VerifyReleaseTests(unittest.TestCase):
         results = self.run_with()
         failing = [c for c in results.values() if c.status != "PASS"]
         self.assertEqual(failing, [], [f"{c.name}: {c.detail}" for c in failing])
-        self.assertEqual(len(results), 14)
+        self.assertEqual(len(results), CHECK_COUNT)
 
     def test_wrong_asset_set_fails(self) -> None:
         scenario = copy.deepcopy(self.scenario)
@@ -298,6 +343,7 @@ class VerifyReleaseTests(unittest.TestCase):
         args = verifier.parse_args([
             "--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT,
             "--out", str(self.out), "--source-root", self.tmp.name, "--python", sys.executable,
+            "--verdicts", str(self.verdicts),
         ])
         checks = {c.name: c for c in verifier.run_checks(args, runner)[0]}
         self.assertEqual(checks["archive-regenerated"].status, "PASS", checks["archive-regenerated"].detail)
@@ -344,7 +390,8 @@ class VerifyReleaseTests(unittest.TestCase):
 
     def cli_args(self) -> List[str]:
         return ["--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT,
-                "--out", str(self.out), "--source-root", self.tmp.name, "--python", sys.executable]
+                "--out", str(self.out), "--source-root", self.tmp.name, "--python", sys.executable,
+                "--verdicts", str(self.verdicts)]
 
     def archive_attestation(self, body: str) -> Dict[str, object]:
         scenario = copy.deepcopy(self.scenario)
@@ -408,7 +455,7 @@ class VerifyReleaseTests(unittest.TestCase):
         runner = FakeRunner(self.scenario)
         verifier.run_checks(verifier.parse_args(self.cli_args()), runner)
         attest = [c for c in runner.calls if c[:3] == ["gh", "attestation", "verify"]]
-        self.assertEqual(len(attest), 4)
+        self.assertEqual(len(attest), 6)
         for argv in attest:
             with self.subTest(argv=argv):
                 self.assertIn("--source-digest", argv)
@@ -418,7 +465,7 @@ class VerifyReleaseTests(unittest.TestCase):
         args = verifier.parse_args(["--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT,
                                     "--out", str(self.out)])
         attest = [c for c in verifier.plan_commands(args) if "attestation" in c]
-        self.assertEqual(len(attest), 4)
+        self.assertEqual(len(attest), 6)
         for argv in attest:
             self.assertEqual(argv[argv.index("--source-digest") + 1], COMMIT)
 
@@ -503,14 +550,14 @@ class VerifyReleaseTests(unittest.TestCase):
         scenario = copy.deepcopy(self.scenario)
         scenario["assets"][SUMS] = b"\xff\xfe  not utf-8\n"
         results = self.run_with(scenario)
-        self.assertEqual(len(results), 14)
+        self.assertEqual(len(results), CHECK_COUNT)
         self.assertFailed(results, "sha256sums-manifest")
         self.assertIn("UTF-8", results["sha256sums-manifest"].detail)
 
     def test_unexpected_error_is_recorded_not_raised(self) -> None:
         with mock.patch.object(verifier, "signer_matches", side_effect=RuntimeError("boom")):
             results = self.run_with()
-        self.assertEqual(len(results), 14)
+        self.assertEqual(len(results), CHECK_COUNT)
         for name in SIGNER_CHECKS:
             with self.subTest(check=name):
                 self.assertFailed(results, name)
@@ -529,6 +576,152 @@ class VerifyReleaseTests(unittest.TestCase):
         by_name = {c["name"]: c for c in report["checks"]}
         self.assertEqual(by_name["tag-github-verified"]["status"], "FAIL")
         self.assertEqual(by_name["release-assets"]["status"], "FAIL")
+
+    # Pre-release versions, binary packages and native verdicts.
+
+    def test_release_candidate_tag_verifies_with_prerelease_flag(self) -> None:
+        version = f"{VERSION}-rc.1"
+        scenario = build_scenario(version)
+        scenario["release"]["prerelease"] = True
+        args = verifier.parse_args([
+            "--repo", REPO, "--tag", f"v{version}", "--expected-commit", COMMIT,
+            "--out", str(self.out), "--source-root", self.tmp.name, "--python", sys.executable,
+            "--verdicts", str(self.verdicts)])
+        self.write_verdict("timelapse.json", engine_version=version)
+        results = {c.name: c for c in verifier.run_checks(args, FakeRunner(scenario))[0]}
+        failing = [f"{c.name}: {c.detail}" for c in results.values() if c.status != "PASS"]
+        self.assertEqual(failing, [])
+        scenario["release"]["prerelease"] = False
+        results = {c.name: c for c in verifier.run_checks(args, FakeRunner(scenario))[0]}
+        self.assertFailed(results, "release-state")
+
+    def test_final_release_marked_prerelease_fails(self) -> None:
+        scenario = copy.deepcopy(self.scenario)
+        scenario["release"]["prerelease"] = True
+        self.assertFailed(self.run_with(scenario), "release-state")
+
+    def test_tag_version_forms(self) -> None:
+        for tag in ("v0.3.2", "v1.0.0-rc.1", "v10.20.30-rc.12"):
+            with self.subTest(tag=tag):
+                self.assertEqual(verifier.parse_args(
+                    ["--repo", REPO, "--tag", tag, "--expected-commit", COMMIT, "--out", "x"]).tag, tag)
+        for tag in ("v0.3.2-dev", "v0.3.2-rc.0", "v0.3.2-rc.01", "v0.3.2-rc", "v0.3.2-beta.1",
+                    "v0.3.2-rc.1+build", "v0.3.2+build", "v03.2.0", "0.3.2", "v0.3", "v0.3.2-rc.1\n"):
+            with self.subTest(tag=tag), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                verifier.parse_args(["--repo", REPO, "--tag", tag, "--expected-commit", COMMIT,
+                                     "--out", "x"])
+
+    def test_binary_package_names_follow_cpack(self) -> None:
+        self.assertEqual(verifier.binary_assets("0.3.2-rc.1")["linux"]["package"],
+                         "luminumbra-0.3.2-Linux-x86_64.tar.gz")
+        self.assertEqual(verifier.binary_assets("0.3.2")["windows"]["package"],
+                         "luminumbra-0.3.2-Windows-AMD64.zip")
+
+    def test_missing_binary_package_fails_closed(self) -> None:
+        for platform, name in PLATFORM_PACKAGES.items():
+            with self.subTest(platform=platform):
+                self.out = Path(self.tmp.name) / f"out-{platform}"
+                scenario = copy.deepcopy(self.scenario)
+                scenario["release"]["assets"] = [a for a in scenario["release"]["assets"]
+                                                 if a["name"] != name]
+                del scenario["assets"][name]
+                results = self.run_with(scenario)
+                for check in ("release-assets", "download-assets", f"binary-{platform}-checksum",
+                              f"binary-{platform}-package-validation",
+                              f"binary-{platform}-attestation"):
+                    self.assertFailed(results, check)
+
+    def test_wrongly_named_binary_package_fails(self) -> None:
+        scenario = copy.deepcopy(self.scenario)
+        wrong = f"luminumbra-{VERSION}-linux.tar.gz"
+        scenario["release"]["assets"] = [{"name": wrong if a["name"] == LINUX_PACKAGE else a["name"]}
+                                         for a in scenario["release"]["assets"]]
+        scenario["assets"][wrong] = scenario["assets"].pop(LINUX_PACKAGE)
+        results = self.run_with(scenario)
+        self.assertFailed(results, "release-assets")
+        self.assertFailed(results, "binary-linux-checksum")
+
+    def test_binary_checksum_mismatch_fails(self) -> None:
+        for platform, name, sums in (("linux", LINUX_PACKAGE, LINUX_SUMS),
+                                     ("windows", WINDOWS_PACKAGE, WINDOWS_SUMS)):
+            with self.subTest(platform=platform):
+                scenario = copy.deepcopy(self.scenario)
+                scenario["assets"][name] = scenario["assets"][name] + b" tampered"
+                self.assertFailed(self.run_with(scenario), f"binary-{platform}-checksum")
+                scenario = copy.deepcopy(self.scenario)
+                scenario["assets"][sums] = f"{'0' * 64}  {name}\n".encode("utf-8")
+                self.assertFailed(self.run_with(scenario), f"binary-{platform}-checksum")
+
+    def test_binary_checksum_file_must_list_the_package(self) -> None:
+        scenario = copy.deepcopy(self.scenario)
+        scenario["assets"][WINDOWS_SUMS] = b""
+        self.assertFailed(self.run_with(scenario), "binary-windows-checksum")
+        scenario = copy.deepcopy(self.scenario)
+        scenario["assets"][LINUX_SUMS] += b"0" * 64 + b"  unexpected.bin\n"
+        self.assertFailed(self.run_with(scenario), "binary-linux-checksum")
+
+    def test_invalid_binary_package_fails(self) -> None:
+        scenario = copy.deepcopy(self.scenario)
+        scenario["validators"][WINDOWS_PACKAGE] = (1, "forbidden package entry", "")
+        results = self.run_with(scenario)
+        self.assertFailed(results, "binary-windows-package-validation")
+        self.assertEqual(results["binary-linux-package-validation"].status, "PASS")
+
+    def test_binary_attestation_failure_fails(self) -> None:
+        scenario = copy.deepcopy(self.scenario)
+        scenario["attest"][(LINUX_PACKAGE, SLSA_PRED)] = (1, "")
+        self.assertFailed(self.run_with(scenario), "binary-linux-attestation")
+
+    def test_dry_run_plan_covers_binary_packages(self) -> None:
+        args = verifier.parse_args([
+            "--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", str(self.out)])
+        plan = [" ".join(cmd) for cmd in verifier.plan_commands(args)]
+        for name in (LINUX_PACKAGE, WINDOWS_PACKAGE, LINUX_SUMS, WINDOWS_SUMS):
+            self.assertTrue(any(f"--pattern {name}" in line for line in plan), name)
+
+    def test_native_verdict_pass_is_reported(self) -> None:
+        self.assertEqual(self.run_with()["native-verdicts"].status, "PASS")
+
+    def test_missing_native_verdicts_fail(self) -> None:
+        shutil.rmtree(self.verdicts)
+        self.assertFailed(self.run_with(), "native-verdicts")
+        self.verdicts.mkdir()
+        self.assertFailed(self.run_with(), "native-verdicts")
+
+    def test_unsupplied_native_verdicts_fail(self) -> None:
+        args = verifier.parse_args([
+            "--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT,
+            "--out", str(self.out), "--source-root", self.tmp.name, "--python", sys.executable])
+        results = {c.name: c for c in verifier.run_checks(args, FakeRunner(self.scenario))[0]}
+        self.assertFailed(results, "native-verdicts")
+
+    def test_failing_native_verdict_fails(self) -> None:
+        for outcome in ("fail", "unmeasured"):
+            with self.subTest(outcome=outcome):
+                self.write_verdict("survey.json", verdict=outcome)
+                self.assertFailed(self.run_with(), "native-verdicts")
+        (self.verdicts / "survey.json").unlink()
+        self.write_verdict("check.json", checks=[{"id": "twilight_cliff", "status": "fail"}])
+        self.assertFailed(self.run_with(), "native-verdicts")
+
+    def test_native_verdict_must_match_release(self) -> None:
+        for overrides in ({"engine_version": "0.0.1"}, {"git_sha": "f" * 12},
+                          {"schema": "luminumbra.verdict.v2"}, {"frames": 0}):
+            with self.subTest(overrides=overrides):
+                self.write_verdict("timelapse.json", **overrides)
+                self.assertFailed(self.run_with(), "native-verdicts")
+
+    def test_native_verdict_may_come_from_qualified_commit(self) -> None:
+        qualified = "89abcdef" * 5
+        self.write_verdict("timelapse.json", git_sha=qualified[:12])
+        self.assertFailed(self.run_with(), "native-verdicts")
+        args = verifier.parse_args([
+            "--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", str(self.out),
+            "--source-root", self.tmp.name, "--python", sys.executable,
+            "--verdicts", str(self.verdicts), "--qualified-commit", qualified])
+        results = {c.name: c for c in verifier.run_checks(args, FakeRunner(self.scenario))[0]}
+        self.assertEqual(results["native-verdicts"].status, "PASS", results["native-verdicts"].detail)
 
     # Finding 4: refuse an existing report path (symlink or any file) before network work.
 

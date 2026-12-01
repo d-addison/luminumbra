@@ -206,7 +206,8 @@ To evaluate captured API responses offline (Python standard library and Git):
 python3 -I -B tools/release/validate_release_gates.py \
   --repository OWNER/NAME --repository-id ID --version X.Y.Z \
   --tag-commit <40-hex tagged commit> --rules main-rules.json \
-  --branch main-branch.json --checks check-pages.json --statuses status-pages.json
+  --branch main-branch.json --checks check-pages.json --statuses status-pages.json \
+  --verdicts native-verdicts
 python3 -I -B tools/release/test_validate_release_gates.py
 ```
 
@@ -282,15 +283,26 @@ owner has published the release.
 
 `verify_release.py` checks a published source release from a fresh directory on an
 operator machine, not on the release runner. It requires the tag to be annotated, to
-point at the expected commit, and to be GitHub-verified; the release must be neither
-a draft nor a prerelease and must contain exactly the archive, the SPDX document, and
-`SHA256SUMS`. It downloads those assets, checks `SHA256SUMS`, regenerates the archive
+point at the expected commit, and to be GitHub-verified; the release must not be a
+draft, must be a prerelease exactly when the tag is `vX.Y.Z-rc.N`, and must contain
+exactly the source files and both binary packages described below.
+It downloads those assets, checks `SHA256SUMS`, regenerates the archive
 with `git archive` and deterministic gzip, runs the package and SBOM validators, and
 verifies the provenance and SBOM attestations with `gh attestation verify --source-digest
 <commit>`. The certificate's `buildSignerURI` must equal
 `https://github.com/<repo>/.github/workflows/release.yml@refs/tags/<tag>` exactly, its
 `sourceRepositoryDigest` must equal the expected commit, and `buildSignerDigest` must
 equal it when present. Malformed responses are reported as FAIL checks.
+
+Binary packages are never optional. For each of Linux and Windows the release must hold
+the package named by CPack (`luminumbra-X.Y.Z-Linux-x86_64.tar.gz`,
+`luminumbra-X.Y.Z-Windows-AMD64.zip`; the name uses the numeric `X.Y.Z` even for a
+release candidate), `luminumbra-linux.spdx.json` or `luminumbra-windows.spdx.json`, and
+`SHA256SUMS-linux` or `SHA256SUMS-windows`. A missing or misnamed package, a package that is
+not listed exactly once in its checksum file, a checksum mismatch, an entry that is not a
+release asset, a package that `validate_package.py` refuses, or a missing or foreign
+provenance attestation is a FAIL, never a skip. Pass `--verdicts DIR` with the native
+`luminumbra.verdict.v1` files written by the engine's capture runs; see below.
 
 ```sh
 python3 tools/release/verify_release.py --repo OWNER/NAME --tag vX.Y.Z \
@@ -305,3 +317,25 @@ The `--python` interpreter must have the pinned schema dependencies from
 writes `verify-report.json` with the SHA-256 of each asset. The script refuses, before any
 network work, an `--out` directory where `verify-report.json` already exists, including as
 a symlink; use a fresh or empty directory.
+
+## Release versions, native verdicts and the v0.3.2 record
+
+Both scripts accept exactly these version forms: `X.Y.Z` for a final release and
+`X.Y.Z-rc.N` (positive `N`, no leading zeros) for a release candidate, each tagged
+`v` plus the version. `X.Y.Z-dev` is the form of the root `VERSION` file between
+releases; it is refused as a release version, as are build metadata and every other
+pre-release label. A release candidate's gate record is
+`docs/release-gates/vX.Y.Z-rc.N.json` and its version field is `X.Y.Z-rc.N`.
+
+`validate_release_gates.py` and `verify_release.py` both require native verdict files
+through `--verdicts DIR`. Every `*.json` file in the directory must be a regular file with
+schema `luminumbra.verdict.v1`, `"verdict": "pass"`, every check `pass`, at least one frame,
+`engine_version` equal to the release version, and a `git_sha` that is a prefix of the tagged
+commit or of the qualified commit. A missing option, an unreadable or empty directory, or one
+file that fails, is `unmeasured`, or belongs to another build blocks the release. The
+release workflow does not supply this directory yet, so its existing gate invocation fails
+closed until the automatic cut provides the evidence.
+
+`docs/release-gates/v0.3.2.json` is a pending template, not a qualified record: every gate is
+`pending`, evidence is empty and `qualified_commit` is `null`, so `validate_record` refuses it.
+Replace it with the completed record described above when qualifying the release.
