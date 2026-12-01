@@ -89,8 +89,10 @@ corner inclusion, culling and depth ordering. The registered production-filter G
 regression covers sub-texel motion on both axes, every cascade, small and shipping
 shadow sizes, open/blocked regions, border taps and out-of-frustum receivers.
 These code defects do not establish the producer of the audit pixels. Froxel
-injection retains its single-tap depth filter; changing its media appearance requires
-attribution with volumetrics active. Orange-brown canopy hue remains unattributed;
+injection now averages five depth comparisons over neighbouring froxels and floors
+sun visibility at 25% for omitted skylight and multiple scattering; centre-tap tint
+is unchanged. Its appearance still requires attribution with volumetrics active.
+Orange-brown canopy hue remains unattributed;
 no palette or art change is justified by the code evidence alone.
 A native review must locate the wedge in paired final/depth first, then compare
 fog opacity/color, cascade layers and matrices, sky LUT, SSAO and canopy controls.
