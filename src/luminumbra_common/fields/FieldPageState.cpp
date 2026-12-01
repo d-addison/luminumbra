@@ -256,6 +256,47 @@ inline std::uint16_t WeatherWord(int channel, std::int64_t value) {
     return static_cast<std::uint16_t>(stretched);
 }
 
+std::array<std::int64_t, 4> WeatherCorners(std::uint64_t prefix,
+                                           std::int64_t x,
+                                           std::int64_t z,
+                                           std::uint64_t time_node,
+                                           std::int64_t weight) {
+    std::array<std::int64_t, 4> corners{};
+    for (int dz = 0; dz < 2; ++dz) {
+        for (int dx = 0; dx < 2; ++dx) {
+            const auto x_bits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(x + dx));
+            const auto z_bits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(z + dz));
+            const auto spatial = Fin(Fin(prefix ^ x_bits) ^ z_bits);
+            const auto a = static_cast<std::int64_t>(Fin(spatial ^ time_node) >> 48);
+            const auto b = static_cast<std::int64_t>(Fin(spatial ^ (time_node + 1)) >> 48);
+            corners[static_cast<std::size_t>(dz * 2 + dx)] = WeatherLerp(a, b, weight);
+        }
+    }
+    return corners;
+}
+
+// Scalar queries hash only the requested weather channel.
+std::uint16_t WeatherSeedValue(std::uint64_t world_seed,
+                               int channel,
+                               std::int32_t cell_x,
+                               std::int32_t cell_z,
+                               std::uint64_t epoch) {
+    const auto first = Fin(world_seed + FieldPageState::kSeedOffset);
+    const auto domain = Fin(first ^ FieldPageState::kWeatherDomain);
+    const auto prefix = Fin(domain ^ static_cast<std::uint64_t>(channel));
+    const auto x = FloorDiv(cell_x, FieldPageState::kWeatherLatticeCells);
+    const auto z = FloorDiv(cell_z, FieldPageState::kWeatherLatticeCells);
+    const auto time_node = epoch / FieldPageState::kWeatherEpochSpan;
+    const auto weight = WeatherSmooth(static_cast<std::int64_t>(
+        ((epoch % FieldPageState::kWeatherEpochSpan) << 16) / FieldPageState::kWeatherEpochSpan));
+    const auto corners = WeatherCorners(prefix, x, z, time_node, weight);
+    const auto x_weight = WeatherSmooth((cell_x - x * FieldPageState::kWeatherLatticeCells) << 10);
+    const std::array<std::int64_t, 2> rows{WeatherLerp(corners[0], corners[1], x_weight),
+                                           WeatherLerp(corners[2], corners[3], x_weight)};
+    const auto z_weight = WeatherSmooth((cell_z - z * FieldPageState::kWeatherLatticeCells) << 10);
+    return WeatherWord(channel, WeatherLerp(rows[0], rows[1], z_weight));
+}
+
 struct WeatherLattice {
     std::int64_t x = 0, z = 0;
     std::array<std::array<std::int64_t, 4>, 4> corners{}; // channel, dz * 2 + dx
@@ -299,19 +340,7 @@ public:
                                       FieldPageState::kWeatherEpochSpan));
         // Four channels x four corners x two time nodes, once per participating page.
         for (std::size_t channel = 0; channel < m_weather.size(); ++channel) {
-            for (int dz = 0; dz < 2; ++dz) {
-                for (int dx = 0; dx < 2; ++dx) {
-                    const auto x_bits =
-                        static_cast<std::uint64_t>(static_cast<std::uint32_t>(x + dx));
-                    const auto z_bits =
-                        static_cast<std::uint64_t>(static_cast<std::uint32_t>(z + dz));
-                    const auto spatial = Fin(Fin(m_weather[channel] ^ x_bits) ^ z_bits);
-                    const auto a = static_cast<std::int64_t>(Fin(spatial ^ time_node) >> 48);
-                    const auto b = static_cast<std::int64_t>(Fin(spatial ^ (time_node + 1)) >> 48);
-                    result.corners[channel][static_cast<std::size_t>(dz * 2 + dx)] =
-                        WeatherLerp(a, b, weight);
-                }
-            }
+            result.corners[channel] = WeatherCorners(m_weather[channel], x, z, time_node, weight);
         }
         return result;
     }
@@ -668,10 +697,7 @@ std::uint16_t FieldPageState::seed_value(std::uint64_t world_seed,
                                          std::int32_t cell_z,
                                          std::uint64_t epoch) {
     if (channel >= 0 && channel < 4) {
-        const SeedPrefixes seeds(world_seed);
-        const auto lattice = seeds.lattice(
-            FloorDiv(cell_x, kWeatherLatticeCells), FloorDiv(cell_z, kWeatherLatticeCells), epoch);
-        return seeds.column(cell_x, lattice).value(channel, cell_z, epoch);
+        return WeatherSeedValue(world_seed, channel, cell_x, cell_z, epoch);
     }
     const auto x_bits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(cell_x));
     const auto z_bits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(cell_z));

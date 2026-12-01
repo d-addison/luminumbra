@@ -654,15 +654,17 @@ public:
         const std::function<void(const char*, const std::string&)>& visit) const;
     struct ShaderReloadReport {
         int attempted = 0;
-        int reloaded = 0;                  // swapped to a freshly compiled program
-        int kept = 0;                      // Reload failed -> previous good program kept (rollback)
-        std::vector<std::string> failures; // "name: diagnostic" per kept shader
+        int reloaded = 0; // swapped to a freshly compiled program
+        int kept = 0;     // Reload failed -> previous good program kept (rollback)
+        // Failed to rebuild with no usable program: layout-rejected and deleted, or never built.
+        int rejected = 0;
+        std::vector<std::string> failures; // "name: diagnostic" per shader that failed to reload
         // Records a shader that could not be brought back (for example one whose rebuild
         // compiled but failed layout validation and so has no roster entry): it counts
         // as an attempted shader that kept no program, and lands in `failures`.
         void add_failure(std::string_view name, std::string_view diagnostic) {
             ++attempted;
-            ++kept;
+            ++rejected;
             failures.push_back(std::string(name) + ": " + std::string(diagnostic));
         }
     };
@@ -962,9 +964,9 @@ public:
     // render-only cloud layer control. set_cloud_state enables the
     // wind-advected cloud dome + (optionally) the projected cast shadow and sets
     // the weather-derived coverage/biome/plane parameters. The wind scroll offset
-    // is advanced internally each frame from the pushed wind direction * a tick-
-    // derived phase (advance_cloud_phase, called inside update_time_of_day) so the
-    // clouds drift deterministically with the wind; callers supply the static
+    // integrates the pushed wind each live frame, or resolves from the capture
+    // clock (advance_cloud_phase, called inside update_time_of_day), so the
+    // clouds drift downwind; callers supply the static
     // coverage parameters here. One-way: the cloud field never feeds the sim.
     void set_cloud_state(const CloudRenderState& state);
     const CloudRenderState& get_cloud_state() const {
@@ -1654,9 +1656,9 @@ private:
     // SIM-DRIVEN weather render state (one-way from WeatherSystem).
     WeatherRenderState m_weather_state;
     // render-only cloud layer state + the wind-advection scroll
-    // phase. m_cloud_phase accumulates the tick-derived deltaTime so the scroll
-    // offset (= wind_dir * wind_strength * phase) advances with the wind; it is a
-    // pure render accumulator (never hashed, one-way). advance_cloud_phase runs
+    // phase. Live scroll integrates negative wind velocity; captures replace it
+    // using m_cloud_phase from the presentation clock. Both are render-only
+    // (never hashed, one-way). advance_cloud_phase runs
     // inside update_time_of_day on the same deltaTime that drives the sun.
     CloudRenderState m_cloud_state;
     float m_cloud_phase = 0.0f;

@@ -6299,19 +6299,11 @@ int main(int argc, char* argv[]) {
                                 renderPipeline.set_cloud_state(
                                     Luminumbra::Rendering::WeatherBridge::BuildCloudRenderState(
                                         wsample, sim_tick));
-                            }
-                        }
-                        // Consume the simulation StrikeSchedule in live play. Camera
-                        // weather and distance gate bolts, flashes and thunder. Visible
-                        // strikes use the camera view-projection and distance attenuation.
-                        // Same flag as the weather bridge; never writes to the schedule.
-                        if (g_systemConfig.enabled(luminumbra::core::SysKey::RenderLiveWeather)) {
-                            if (const auto* lweather = gameSession->GetWeatherSystem()) {
+                                // Consume the simulation StrikeSchedule in live play. Camera
+                                // weather and distance gate bolts, flashes and thunder. Visible
+                                // strikes use the camera view-projection and distance attenuation.
+                                // Same flag as the weather bridge; never writes to the schedule.
                                 g_app.weather.consumedStrikes.AdvanceTo(sim_tick);
-                                const Luminumbra::Vec3 cam_pos(g_camera->Position.x,
-                                                               g_camera->Position.y,
-                                                               g_camera->Position.z);
-                                const auto wsample = lweather->SampleAt(cam_pos);
                                 const Luminumbra::Rendering::LiveStrikeCameraWeather camera_weather{
                                     .category = wsample.category,
                                     .precip_intensity = wsample.precip_intensity,
@@ -6328,7 +6320,7 @@ int main(int argc, char* argv[]) {
                                 // Parallel entries are bounded by LiveStrikeTracker::kCapacity.
                                 std::vector<float> ground_flashes;
                                 auto* lws = gameSession->GetWorldSystem();
-                                for (const auto& strike : lweather->StrikeSchedule()) {
+                                for (const auto& strike : live_weather->StrikeSchedule()) {
                                     if (!g_app.weather.consumedStrikes.TryConsume(strike)) {
                                         continue;
                                     }
@@ -6355,6 +6347,7 @@ int main(int argc, char* argv[]) {
                                     frame_strikes;
                                 glm::vec2 ground_ndc{0.0f};
                                 float ground_flash = 0.0f;
+                                float ground_inverse_depth = 0.0f;
                                 constexpr float bolt_width = 0.010f;
                                 constexpr float bolt_glow = 0.034f;
                                 glm::vec2 view_margin{0.0f};
@@ -6371,8 +6364,7 @@ int main(int argc, char* argv[]) {
                                         glm::perspective(
                                             glm::radians(g_camera->Zoom), aspect, 0.1f, 10000.0f) *
                                         g_camera->GetViewMatrix();
-                                    const auto project = [&](const glm::vec3& wp) -> glm::vec2 {
-                                        const glm::vec4 clip = vp * glm::vec4(wp, 1.0f);
+                                    const auto project = [](const glm::vec4& clip) -> glm::vec2 {
                                         if (!std::isfinite(clip.w) || !(clip.w > 0.0f)) {
                                             return Luminumbra::Rendering::kLiveBoltPenUp;
                                         }
@@ -6433,9 +6425,10 @@ int main(int argc, char* argv[]) {
                                             auto& flash_only = frame_strikes.emplace_back();
                                             flash_only.pulse = pulses[index];
                                             flash_only.strike_ndc =
-                                                project(glm::vec3(flash.world_x,
-                                                                  consumed[index].ground_y,
-                                                                  flash.world_z));
+                                                project(vp * glm::vec4(flash.world_x,
+                                                                       consumed[index].ground_y,
+                                                                       flash.world_z,
+                                                                       1.0f));
                                         }
                                     }
                                     // Only the at most 56 frame candidates can light the ground.
@@ -6444,13 +6437,22 @@ int main(int argc, char* argv[]) {
                                             continue;
                                         }
                                         const auto& strike = *consumed[index].event;
-                                        const auto ndc = project(glm::vec3(strike.world_x,
-                                                                           consumed[index].ground_y,
-                                                                           strike.world_z));
+                                        const glm::vec4 clip =
+                                            vp * glm::vec4(strike.world_x,
+                                                           consumed[index].ground_y,
+                                                           strike.world_z,
+                                                           1.0f);
+                                        const auto ndc = project(clip);
                                         if (!Luminumbra::Rendering::IsLiveBoltPenUp(ndc) &&
                                             std::abs(ndc.x) <= 1.0f && std::abs(ndc.y) <= 1.0f) {
+                                            const float inverse_depth = 1.0f / clip.w;
+                                            if (!std::isfinite(inverse_depth) ||
+                                                !(inverse_depth > 0.0f)) {
+                                                continue;
+                                            }
                                             ground_ndc = ndc;
                                             ground_flash = ground_flashes[index];
+                                            ground_inverse_depth = inverse_depth;
                                         }
                                     }
                                 }
@@ -6468,6 +6470,8 @@ int main(int argc, char* argv[]) {
                                     g_app.weather.liveBolt.flashes = composed.flashes;
                                     g_app.weather.liveBolt.ground_ndc = ground_ndc;
                                     g_app.weather.liveBolt.ground_flash = ground_flash;
+                                    g_app.weather.liveBolt.ground_inverse_depth =
+                                        ground_inverse_depth;
                                     g_app.weather.liveBolt.bolt_width_ndc = bolt_width;
                                     g_app.weather.liveBolt.bolt_glow_ndc = bolt_glow;
                                     g_app.weather.boltFramesLeft = 3; // a few frames of flash
