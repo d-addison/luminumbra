@@ -1202,6 +1202,12 @@ public:
                                                       const WaterfallDetectParams& params = {}) {
         return m_waterfall_pass->waterfall_sites(world, params);
     }
+    const std::vector<WaterfallSite>& waterfall_sites() const {
+        return m_waterfall_pass->waterfall_sites();
+    }
+    WaterfallPass::SheetDiagnostic waterfall_sheet_diagnostic(std::size_t site_index) const {
+        return m_waterfall_pass->sheet_diagnostic(site_index);
+    }
     WaterfallSiteCache& waterfall_cache() {
         return m_waterfall_pass->waterfall_cache();
     }
