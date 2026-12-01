@@ -2187,13 +2187,21 @@ int main(int argc, char* argv[]) {
         const std::string ds = GetCommandLineOption(argc, argv, "--timelapse-daystep", "");
         if (!ds.empty()) {
             if (!Luminumbra::Core::ParseNumber(ds, g_app.capture.timelapse_daystep)) {
-                return refuse_verdict_run("invalid --timelapse-daystep value");
+                LUMINUMBRA_CORE_ERROR("Invalid --timelapse-daystep value; refusing capture");
+                if (capture_verdict) {
+                    return refuse_verdict_run("invalid --timelapse-daystep value");
+                }
+                return 2;
             }
         }
         const std::string t0 = GetCommandLineOption(argc, argv, "--timelapse-tod", "");
         if (!t0.empty()) {
             if (!Luminumbra::Core::ParseNumber(t0, g_app.capture.timelapse_tod)) {
-                return refuse_verdict_run("invalid --timelapse-tod value");
+                LUMINUMBRA_CORE_ERROR("Invalid --timelapse-tod value; refusing capture");
+                if (capture_verdict) {
+                    return refuse_verdict_run("invalid --timelapse-tod value");
+                }
+                return 2;
             }
         }
         const std::string td = GetCommandLineOption(argc, argv, "--timelapse-dir", "");
