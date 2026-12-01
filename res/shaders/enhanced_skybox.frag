@@ -82,7 +82,21 @@ const float PI_SKY = 3.14159265359;
 
 // Enhanced noise functions for atmospheric effects
 float hash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    // Integer lattice hash (pcg2d). The noise lattice is integer valued, so this is
+    // exact: the same corner always hashes to the same value whichever cell asks for
+    // it. The previous fract(sin(dot(p, k)) * 43758.5) hash was ill-conditioned: the
+    // same corner reached from two neighbouring cells could differ, and with every
+    // octave sharing the lattice line at p = 0 the errors stacked into a hard vertical
+    // seam in the dome clouds and zig-zag steps elsewhere (issue 1536).
+    uvec2 v = uvec2(ivec2(floor(p)));
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= v >> 16u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= v >> 16u;
+    return float(v.x >> 8u) * (1.0 / 16777216.0);
 }
 
 float noise(vec2 p) {
@@ -445,15 +459,24 @@ vec3 renderAurora(vec3 viewDir, float dayFactor) {
     // --- curtain placement: a few wandering vertical sheets in azimuth ---------
     // Warp the azimuth coordinate slowly so the sheets drape and flow rather than
     // sitting on fixed meridians. fbm of (azimuth, slow time) gives the meander.
-    float meander = fbm(vec2(azu * 6.0, t * 1.3), 4) - 0.5;       // [-0.5,0.5]
+    // azu jumps from 1 back to 0 at az = +-pi, so every azimuth-driven noise term
+    // is cross-faded over the last 15% of the turn into the same term evaluated one
+    // full turn back (azu - 1, i.e. curtainCoord - 7). At azu = 1 the faded value
+    // equals the value at azu = 0, so the curtains are continuous across the wrap
+    // instead of showing a hard vertical edge at yaw 180 (issue 1536).
+    float wrapBlend = smoothstep(0.85, 1.0, azu);
+    float meander = mix(fbm(vec2(azu * 6.0, t * 1.3), 4),
+                        fbm(vec2((azu - 1.0) * 6.0, t * 1.3), 4), wrapBlend) - 0.5;  // [-0.5,0.5]
     float curtainCoord = azu * 7.0 + meander * 2.2 + t * 0.35;    // sheets per dome
+    float wrapCoord = curtainCoord - 7.0;                         // same sheet, one turn back
 
     // RIDGE function: fract->triangular gives evenly-ish spaced sheets; sharpen
     // into narrow bright filaments (the curtain seen near edge-on). The width is
     // modulated by a second slow noise so some sheets are broad, some are thin.
     float ridgePhase = fract(curtainCoord);
     float ridge = abs(ridgePhase - 0.5) * 2.0;                    // 0 at sheet core, 1 between
-    float widthMod = 0.45 + 0.40 * fbm(vec2(curtainCoord * 0.7, t), 3);
+    float widthMod = 0.45 + 0.40 * mix(fbm(vec2(curtainCoord * 0.7, t), 3),
+                                       fbm(vec2(wrapCoord * 0.7, t), 3), wrapBlend);
     float sheet = 1.0 - smoothstep(0.0, widthMod, ridge);         // bright sheet cores
 
     // Vary sheet brightness so the curtain breaks into separate draped panels
@@ -465,7 +488,9 @@ vec3 renderAurora(vec3 viewDir, float dayFactor) {
     // panels with dark sky GAPS between them, instead of an always-on green wash
     // across the whole dome (which read as GREEN_SKY_SPECKLE). Some green is still
     // always present for the night-aurora-presence gate.
-    float panel = 0.28 + 0.62 * smoothstep(0.30, 0.80, fbm(vec2(floor(curtainCoord) * 1.7, t * 0.5), 3));
+    float panelNoise = mix(fbm(vec2(floor(curtainCoord) * 1.7, t * 0.5), 3),
+                           fbm(vec2(floor(wrapCoord) * 1.7, t * 0.5), 3), wrapBlend);
+    float panel = 0.28 + 0.62 * smoothstep(0.30, 0.80, panelNoise);
     sheet *= panel;
 
     // --- vertical structure: striations running UP the sheet -------------------
@@ -473,7 +498,9 @@ vec3 renderAurora(vec3 viewDir, float dayFactor) {
     // upward slowly. Kept SMOOTH + low-contrast (lower amplitude + frequency) so the
     // aurora reads as soft luminous curtains rather than high-frequency green specks
     // sharp striations registered as firefly speckle in the up-view sky critique.
-    float striation = 0.82 + 0.18 * fbm(vec2(curtainCoord * 3.0, height * 5.0 - t * 1.5), 3);
+    float striation = 0.82 + 0.18 * mix(fbm(vec2(curtainCoord * 3.0, height * 5.0 - t * 1.5), 3),
+                                        fbm(vec2(wrapCoord * 3.0, height * 5.0 - t * 1.5), 3),
+                                        wrapBlend);
     sheet *= striation;
 
     // --- height envelope: curtains hang from the upper dome --------------------

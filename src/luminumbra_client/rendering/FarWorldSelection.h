@@ -10,6 +10,9 @@
 
 namespace Luminumbra::Rendering {
 
+// Shared with the far renderer's bounded wanted/draw scratch (512 slots).
+inline constexpr std::size_t kFarDrawRecordCapacity = 512;
+
 enum class FarWorldMode {
     Legacy,
     Ladder

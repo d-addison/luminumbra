@@ -593,7 +593,7 @@ TEST_F(DiagnosticContributionsGl, FroxelTintIsIdentityOutsideEveryLightPlane) {
 TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte) {
     const auto lighting = Source("res/shaders/lighting_pass.frag");
     EXPECT_NE(lighting.find("#ifdef LUMIN_DIAG_CONTRIBUTIONS\n"), std::string::npos);
-    EXPECT_EQ(Hash(CaptureOff(lighting)), 0xf8fca67f768319eeULL);
+    EXPECT_EQ(Hash(CaptureOff(lighting)), 0x66a3e6a2546dcc34ULL);
     // Pin the production source outside additive diagnostic instrumentation.
     EXPECT_EQ(Hash(CaptureOff(Source("res/shaders/g_buffer.frag"), "#ifdef LUMIN_DIAG_SURFACE\n")),
               0x7289f9525f762361ULL);

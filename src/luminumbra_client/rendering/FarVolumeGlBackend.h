@@ -15,10 +15,18 @@ namespace Luminumbra::Rendering {
 // at 96 MiB; logical residency charges and admission policy are unchanged.
 inline constexpr std::uint64_t kFarVolumeVertexPoolBytes = 64 * 1024 * 1024;
 inline constexpr std::uint64_t kFarVolumeIndexPoolBytes = 32 * 1024 * 1024;
+// All vertex shaders linked with g_buffer.frag use attributes 0..7 (the
+// instanced matrix occupies 3..6). SSBOs use 0 (joints), 5/6 (geometry), 7 (live).
+// Sampler binding 4 is a separate namespace from SSBO binding 4.
+inline constexpr std::uint32_t kFarDrawRecordAttribute = 8;
+inline constexpr std::uint32_t kFarDrawRecordBinding = 4;
 struct FarVolumeGlPoolConfig {
     std::uint64_t vertex_pool_bytes = kFarVolumeVertexPoolBytes;
     std::uint64_t index_pool_bytes = kFarVolumeIndexPoolBytes;
     std::size_t max_tiles = 4096;
+    // Driver workaround: mask the base-instance entry point on implementations
+    // where it is unreliable. The per-driver probe treats it as unavailable.
+    bool allow_base_instance = true;
 };
 
 // Construct on the owner thread with the exact context current, after glad was
@@ -43,6 +51,16 @@ public:
     bool DrawOwnedPooledTile(const FarVolumePoolSlot& slot,
                              std::int32_t index_count) noexcept override;
     bool DrawPooledTile(const FarVolumePoolSlot& slot, std::int32_t index_count) noexcept override;
+    bool FarDrawRecordsAvailable() const noexcept override;
+    bool BeginFarDrawRecords() noexcept override;
+    bool AppendFarDrawRecord(const FarVolumePoolSlot& slot,
+                             const FarDrawRecordValues& values,
+                             std::uint32_t& record_index) noexcept override;
+    bool UploadFarDrawRecords() noexcept override;
+    void BindFarDrawRecordPass() noexcept override;
+    bool DrawOwnedPooledTileRecord(const FarVolumePoolSlot& slot,
+                                   std::int32_t index_count,
+                                   std::uint32_t record_index) noexcept override;
     void GetVertexArrayBinding(std::uint32_t& name) noexcept override;
     void GetVertexBufferBinding(std::uint32_t& name) noexcept override;
     void CreateVertexArray(std::uint32_t& name) noexcept override;
@@ -74,6 +92,7 @@ public:
 private:
     struct TilePool;
     bool CreatePool() noexcept;
+    void CreateFarDrawRecords(TilePool& created) noexcept;
     bool ValidPoolSlot(const FarVolumePoolSlot& slot, std::int32_t index_count) const noexcept;
     const FarVolumeGlPoolConfig pool_config_;
     std::unique_ptr<TilePool> pool_;
@@ -84,6 +103,8 @@ private:
     };
     // Exactly two indexed bindings, reserved for vertex and index stores.
     TileBinding saved_tile_bindings_[2]{};
+    TileBinding saved_record_binding_{};
+    bool record_pass_bound_ = false;
     std::int32_t saved_vao_ = 0;
     std::uint32_t ownership_buffer_ = 0;
     std::uint32_t drained_errors_ = 0;

@@ -138,15 +138,15 @@
     "res/shaders/debug_view.frag": "1cf6e11af393befe2df9fd2d74588616694b2782a826552025307668f100b75a"
   },
   "inputs": {
-    "res/shaders/enhanced_skybox.frag": "275392fd46eb9f6dc6fc002d94e5843d028ee3468bed68c10a86c07d3619f618",
-    "res/shaders/foliage.frag": "fc0345ef7d4d7895acb440bf34a728b3cfd478186742948528e47f7202c6daae",
+    "res/shaders/enhanced_skybox.frag": "7056672aa12439cc56c93c23de658a64c33816e62e8fa10ac3aa9d88acd012b8",
+    "res/shaders/foliage.frag": "92a6865d92988900688cb37181556be5b723c9839af47417852c9477d3fddb7f",
     "res/shaders/foliage.vert": "aba0d84c40685a71d6b332d8e3e72ff68144d2aa6b01a3a89abcd70bd6c2c20f",
     "res/shaders/g_buffer.frag": "6e07692ad1d04e3fdaa79184c03d31d4d61965ea0e4c77e8de48fa98b57a227d",
     "res/shaders/g_buffer.vert": "bb20ba2c791ac0d4c087d8c7b792ee45eb6dbfcffa12cfa1838c27002e2b25b4",
     "res/shaders/grass_compact_prefix.comp": "efcb77ed4b0f514887b79883345b16e7485dbbb9317ce607db3344413b5a1203",
     "res/shaders/grass_scatter.comp": "f5d98e2bca9004977b2c44202dd6cdb996bee7fd017304b7c07459bb5d7f42db",
     "res/shaders/instanced_mesh.vert": "83198486e34bcb2d2ad4dcd5271efc9b4fd5deab5842768a8a85eac76d245d9c",
-    "res/shaders/lighting_pass.frag": "85af518c331ee1eb07b361f7b3b5177fb2d0f6b9d2ab0a1b462ec4f0439fa54d",
+    "res/shaders/lighting_pass.frag": "b5887460457f907c80295a7b7b5cbc31747fef16452032c9469e536b6c9cb89f",
     "res/shaders/magical_particles.frag": "4b04d290eba44750b4c908a8195a9d5f94d14b9a00b4ff19e9eb5d862e6b4e2d",
     "res/shaders/ssao.vert": "f5c6db443362910b98714dd5dcfb5bc1c54e4e23e4a87f1cfc043f07ee01777c",
     "res/shaders/static_asset.frag": "38945ff338541c021f1b4d736648794cc556ce09183d520d76a28e7843e08d2c",
