@@ -6010,6 +6010,35 @@ const Chunk& SHIELD_WorldSystem::column_water_mesh_source(const Chunk& chunk) co
     return source != nullptr ? *source : chunk;
 }
 
+SHIELD_WorldSystem::WaterMeshBorder
+SHIELD_WorldSystem::capture_water_mesh_border(const Chunk& source) {
+    // Called only for a source validated by SelectColumnWaterSource: a complete
+    // 2..32 grid. Capture at most 124 perimeter cells, independent of world size.
+    WaterMeshBorder border;
+    border.resolution = source.current_water_resolution.load(std::memory_order_acquire);
+    const auto cells =
+        static_cast<std::size_t>(border.resolution) * static_cast<std::size_t>(border.resolution);
+    const bool have_depth = source.water_depth_mm.size() == cells;
+    std::size_t slot = 0;
+    const auto capture_cell = [&](int x, int z) {
+        const auto index = static_cast<std::size_t>(z * border.resolution + x);
+        const auto depth =
+            have_depth ? source.water_depth_mm[index] : std::numeric_limits<std::int32_t>::max();
+        border.cells[slot++] =
+            static_cast<u64>(std::bit_cast<u32>(source.water_level_data[index])) |
+            (static_cast<u64>(std::bit_cast<u32>(depth)) << 32u);
+    };
+    for (int x = 0; x < border.resolution; ++x) {
+        capture_cell(x, 0);
+        capture_cell(x, border.resolution - 1);
+    }
+    for (int z = 1; z < border.resolution - 1; ++z) {
+        capture_cell(0, z);
+        capture_cell(border.resolution - 1, z);
+    }
+    return border;
+}
+
 void SHIELD_WorldSystem::capture_water_mesh_ring(const Chunk& owner,
                                                  int resolution,
                                                  std::vector<float>& ring_level,
@@ -6029,8 +6058,8 @@ void SHIELD_WorldSystem::capture_water_mesh_ring(const Chunk& owner,
             if (dx == 0 && dz == 0) {
                 continue;
             }
-            const auto column = m_activation_index.columns().find(
-                horizontal_chunk_key(coords.x + dx, coords.z + dz));
+            const auto key = horizontal_chunk_key(coords.x + dx, coords.z + dz);
+            const auto column = m_activation_index.columns().find(key);
             if (column == m_activation_index.columns().end()) {
                 continue;
             }
@@ -6040,6 +6069,10 @@ void SHIELD_WorldSystem::capture_water_mesh_ring(const Chunk& owner,
                 source->current_water_resolution.load(std::memory_order_acquire) != resolution) {
                 continue;
             }
+            // A direct presentation can be the first consumer after initialization.
+            // A zero-resolution entry records its presence without acknowledging
+            // the first wake owed to other consumers that still hold an absent ring.
+            m_water_mesh_borders.try_emplace(key);
             const bool have_depth = source->water_depth_mm.size() == cells;
             // Ring cell (rx, rz) in [-1, resolution]. The neighbour's cell is the
             // one across the shared border: the last along a negative step, the
@@ -6116,20 +6149,32 @@ void SHIELD_WorldSystem::propagate_column_water_mesh_invalidations() {
 
 void SHIELD_WorldSystem::invalidate_column_water_mesh(const Chunk& chunk) {
     const auto coords = chunk.get_coords();
-    const auto column = m_activation_index.columns().find(horizontal_chunk_key(coords.x, coords.z));
+    const auto key = horizontal_chunk_key(coords.x, coords.z);
+    const auto column = m_activation_index.columns().find(key);
     const auto has_water = [](const auto& layers) {
         return std::any_of(layers.begin(), layers.end(), [](const auto& entry) {
             return entry.second->has_water_sim.load(std::memory_order_acquire);
         });
     };
-    // The eight adjacent columns copy this column's border cells for their
-    // shared edges, so they remesh too. Their own selection is unchanged and
-    // stays unacknowledged: a neighbour wake never propagates onward. At most
-    // eight further resident stacks per affected column. This also runs when this
-    // column just lost its last resident, which changes what the neighbours border.
-    // A column that is present but dry has no water cells to copy, so it wakes nobody.
-    if (column == m_activation_index.columns().end() || column->second.water_layers.empty() ||
-        has_water(column->second.water_layers)) {
+    const Chunk* border_source = column == m_activation_index.columns().end()
+                                     ? nullptr
+                                     : SelectColumnWaterSource(column->second);
+    const auto previous = m_water_mesh_borders.find(key);
+    bool border_changed = false;
+    if (border_source != nullptr) {
+        const auto border = capture_water_mesh_border(*border_source);
+        border_changed = previous == m_water_mesh_borders.end() || previous->second != border;
+        if (border_changed) {
+            m_water_mesh_borders.insert_or_assign(key, border);
+        }
+    } else if (previous != m_water_mesh_borders.end()) {
+        border_changed = true;
+        m_water_mesh_borders.erase(previous);
+    }
+    // Only changed shared cells wake the eight adjacent resident stacks. Their
+    // selection stays unacknowledged: a neighbour wake never propagates onward.
+    // The retained border detects source loss even with dry residents remaining.
+    if (border_changed) {
         for (int dz = -1; dz <= 1; ++dz) {
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dz == 0) {
@@ -6145,6 +6190,8 @@ void SHIELD_WorldSystem::invalidate_column_water_mesh(const Chunk& chunk) {
                 for (const auto& [y, layer] : neighbour->second.water_layers) {
                     ++m_water_column_mesh_work.owner_visits;
                     (void)y;
+                    // Publication compares this captured stamp before retiring a wake.
+                    ++layer->water_mesh_owner_version;
                     layer->water_mesh_generated.store(false, std::memory_order_release);
                     if (m_water_system) {
                         m_water_system->retain_mesh_invalidation(layer->get_id());
@@ -6161,6 +6208,8 @@ void SHIELD_WorldSystem::invalidate_column_water_mesh(const Chunk& chunk) {
     for (const auto& [y, layer] : column->second.water_layers) {
         ++m_water_column_mesh_work.owner_visits;
         (void)y;
+        // Own-source and neighbour wakes share the same publication freshness.
+        ++layer->water_mesh_owner_version;
         layer->water_mesh_generated.store(false, std::memory_order_release);
         if (m_water_system) {
             m_water_system->retain_mesh_invalidation(layer->get_id());
@@ -7384,6 +7433,7 @@ void SHIELD_WorldSystem::clear_world(PhysicsSystem* physics_system) {
     m_deferred_generation_candidates = 0;
     m_unadmitted_meshing_candidates = 0;
     m_activation_index.clear();
+    m_water_mesh_borders.clear();
     m_activation_plan_valid = false;
     m_activation_has_run = false;
     m_last_eviction_radius = -1;

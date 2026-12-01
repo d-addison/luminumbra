@@ -169,6 +169,13 @@ class WaterMeshContract(unittest.TestCase):
             self.assertIn(f"TEST(WaterMesh, {name})", native)
         self.assertIn("TEST(AsyncWaterMeshing, NeighbourWaterChangeRemeshesAdjacentColumnsOnly)",
                       native)
+        for name in ("PendingMeshCannotRetireLaterNeighbourAdoptionWake",
+                     "LosingLastUsableSourceWithDryResidentsWakesAdjacentWater",
+                     "InteriorOnlyCadencesDoNotWakeEightWetNeighbours",
+                     "BorderMetadataChangesWakeNeighboursOnlyWhenCapturedCellsChange",
+                     "EquivalentSourceReplacementAndWorldResetDoNotWakeNeighbours",
+                     "DirectRingCaptureRemembersSourceInitializedAfterAdoption"):
+            self.assertIn(f"TEST(AsyncWaterMeshing, {name})", native)
         self.assertIn("shield/async_water_meshing_test.cpp", source("test/CMakeLists.txt"))
         spec = importlib.util.spec_from_file_location("water_ci_paths", ROOT / "tools/ci/ci_paths.py")
         gate = importlib.util.module_from_spec(spec)

@@ -1569,6 +1569,18 @@ private:
     void publish_generated_column_span(const ::Luminumbra::Chunk& chunk);
     void propagate_column_water_mesh_invalidations();
     WaterColumnMeshWork m_water_column_mesh_work;
+    struct WaterMeshBorder {
+        // Zero records capture of a usable source before its first invalidation.
+        int resolution = 0;
+        // Exact level/depth bits for at most 4*32-4 perimeter cells. Render-only;
+        // retaining the last usable border also detects loss to a dry stack.
+        std::array<u64, 124> cells{};
+        bool operator==(const WaterMeshBorder&) const = default;
+    };
+    static WaterMeshBorder capture_water_mesh_border(const Chunk& source);
+    // Owner-thread cache, including const presentation capture. One entry per
+    // resident column observed with a usable source; erased on loss or reset.
+    mutable std::unordered_map<u64, WaterMeshBorder> m_water_mesh_borders;
     World::ActivationResidencyIndex m_activation_index;
     bool m_activation_plan_valid = false;
     int m_activation_plan_radius = -1;
