@@ -10,7 +10,9 @@ function(luminumbra_read_version)
     if(_version_hex MATCHES "^([0-9a-f][0-9a-f])*00")
         message(FATAL_ERROR "VERSION must contain strict SemVer without NUL bytes")
     endif()
-    string(REGEX REPLACE "\r?\n$" "" _version "${_version}")
+    # file(READ) already drops a lone trailing CR; strip every single line ending
+    # explicitly so the accepted forms do not depend on that.
+    string(REGEX REPLACE "(\r\n|\n|\r)$" "" _version "${_version}")
     if(NOT _version MATCHES "^([0-9]+\\.[0-9]+\\.[0-9]+)(-([0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*))?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$")
         message(FATAL_ERROR "VERSION must contain one strict SemVer MAJOR.MINOR.PATCH[-prerelease][+build]: '${_version}'")
     endif()
