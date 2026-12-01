@@ -20,12 +20,15 @@ namespace Luminumbra::Systems::RegionalWater {
 // non-loading participation snapshot, never a world-store scan or durable lookup.
 inline constexpr std::size_t kMaxResidents = std::size_t{1} << 20;
 inline constexpr std::size_t kMaxSources = std::size_t{1} << 20;
-// Admission scratch is inline: at most 64 simulation anchors with a 3x3 ring,
+// Admission scratch is inline: at most 64 simulation anchors with a 5x5 ring,
 // plus 256 explicit sources. Duplicate columns coalesce by packed Y=0 identity.
 inline constexpr std::size_t kMaxSimulationAnchors = 64;
 inline constexpr std::size_t kMaxSimulationSources = 256;
+inline constexpr int kSimulationRingRadius = 2;
+inline constexpr std::size_t kSimulationRingColumns =
+    (2 * kSimulationRingRadius + 1) * (2 * kSimulationRingRadius + 1);
 inline constexpr std::size_t kMaxSimulationColumns =
-    9 * kMaxSimulationAnchors + kMaxSimulationSources;
+    kSimulationRingColumns * kMaxSimulationAnchors + kMaxSimulationSources;
 struct Columns {
     std::array<ChunkID, kMaxSimulationColumns> ids{};
     std::size_t size = 0;

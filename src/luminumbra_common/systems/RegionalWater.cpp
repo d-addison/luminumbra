@@ -41,8 +41,8 @@ Columns SelectColumns(std::span<const Vec3> anchors,
             continue;
         }
         const auto centre = SHIELD_WorldSystem::world_to_chunk_coords({anchor.x, 0.0f, anchor.z});
-        for (int dz = -1; dz <= 1; ++dz) {
-            for (int dx = -1; dx <= 1; ++dx) {
+        for (int dz = -kSimulationRingRadius; dz <= kSimulationRingRadius; ++dz) {
+            for (int dx = -kSimulationRingRadius; dx <= kSimulationRingRadius; ++dx) {
                 append(centre.x + dx, centre.z + dz);
             }
         }

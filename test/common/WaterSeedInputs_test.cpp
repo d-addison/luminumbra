@@ -4842,6 +4842,65 @@ TEST(WaterSeedInputs, ExplicitRegionalOffRetainsLegacyHashAndSaveBytes) {
 } // namespace
 
 namespace {
+TEST(WaterSeedInputs, WaterCrestChunkTwoChunksFromAnchorGetsLiveGrid) {
+    const TestSupport::HeadlessRoot root;
+    const Vec3 crest(60.0f, 18.08f, -452.0f);
+    // Repeat (2,0) in a fresh session to compare exact surfaces and grid membership.
+    const std::array<std::array<int, 2>, 8> offsets{
+        {{2, 0}, {0, 2}, {2, 2}, {-2, 0}, {0, 0}, {1, 0}, {3, 0}, {2, 0}}};
+    std::uint32_t reference_surface = 0;
+    std::vector<IVec3> reference_grids;
+    for (std::size_t run = 0; run < offsets.size(); ++run) {
+        const auto& offset = offsets[run];
+        SCOPED_TRACE(::testing::Message() << run << ':' << offset[0] << ',' << offset[1]);
+        JobSystem jobs;
+        jobs.startup(2);
+        world::GameSession session;
+        session.SetJobSystem(&jobs);
+        session.SetRootPath(root.root_string());
+        ASSERT_TRUE(session.CreateWorld("Water crest " + std::to_string(run), "424242", "default"));
+        auto* ws = session.GetWorldSystem();
+        ASSERT_NE(ws, nullptr);
+        ws->debug_set_streaming_radius_cap(8);
+        const auto anchor = crest + Vec3(static_cast<float>(offset[0] * CHUNK_SIZE_X),
+                                         0.0f,
+                                         static_cast<float>(offset[1] * CHUNK_SIZE_Z));
+        ws->update(session.GetRegistry(), anchor, session.GetPhysicsSystem());
+        ASSERT_TRUE(ws->EnsureSurfaceReadyNear(anchor, session.GetPhysicsSystem(), 12, 4));
+        ws->wait_for_streaming_jobs();
+        session.SetLocalPlayerSimulationPosition(anchor, true);
+        const std::array anchors{anchor};
+        ASSERT_TRUE(session.SetHostSimulationAnchors(anchors));
+        const bool admitted = offset[0] != 3;
+        for (int tick = 0; tick < 30; ++tick) {
+            ws->update(session.GetRegistry(), anchor, session.GetPhysicsSystem());
+            ws->wait_for_streaming_jobs();
+            ASSERT_EQ(session.TickSimulation(1.0 / 30.0), 1u);
+            ws->wait_for_streaming_jobs();
+            ASSERT_FALSE(session.GetRegionSchedulerFault());
+            if (tick == 0 && admitted && (std::abs(offset[0]) == 2 || offset[1] == 2)) {
+                const float depth = ws->live_water_surface_at(crest.x, crest.z) -
+                                    ws->GetTerrainHeightAt(crest.x, crest.z);
+                EXPECT_GT(depth, 0.05f);
+            }
+        }
+        // Three chunks remains outside the 5x5 admission window.
+        EXPECT_EQ(ws->debug_water_grid_at(crest.x, crest.z), admitted);
+        if (offset[0] == 2 && offset[1] == 0) {
+            const auto surface =
+                std::bit_cast<std::uint32_t>(ws->live_water_surface_at(crest.x, crest.z));
+            const auto grids = ws->debug_water_grid_chunk_coords(10000);
+            if (run == 0) {
+                reference_surface = surface;
+                reference_grids = grids;
+            } else {
+                EXPECT_EQ(surface, reference_surface);
+                EXPECT_EQ(grids, reference_grids);
+            }
+        }
+    }
+}
+
 TEST(WaterSeedInputs, SessionRegionalParticipantsIgnoreCameraStreamingAndWorkerReadiness) {
     const TestSupport::HeadlessRoot root;
     JobSystem jobs;
@@ -4906,11 +4965,12 @@ TEST(WaterSeedInputs, SessionRegionalParticipantsIgnoreCameraStreamingAndWorkerR
         EXPECT_EQ(left.GetActiveRegionLedger().encode(), right.GetActiveRegionLedger().encode());
         EXPECT_EQ(left.ComputeChunkStateHash(), right.ComputeChunkStateHash());
         EXPECT_EQ(left.GetWaterSystem()->regional_work(), right.GetWaterSystem()->regional_work());
-        EXPECT_EQ(left.GetWaterSystem()->regional_work().residents_visited, 9u);
+        EXPECT_EQ(left.GetWaterSystem()->regional_work().residents_visited,
+                  Systems::RegionalWater::kSimulationRingColumns);
         EXPECT_LE(left.GetWaterSystem()->regional_work().total_cells, 4096u);
         WorldStreamingState a, b;
-        for (int z = 0; z < 3; ++z) {
-            for (int x = 0; x < 3; ++x) {
+        for (int z = -1; z <= 3; ++z) {
+            for (int x = -1; x <= 3; ++x) {
                 const auto first = left.GetWorldSystem()->find_authoritative_chunk({x, 0, z});
                 const auto second = right.GetWorldSystem()->find_authoritative_chunk({x, 0, z});
                 EXPECT_EQ(first && first->has_water_authority(),
@@ -5066,7 +5126,8 @@ TEST(WaterSeedInputs, RegionalSimulationAnchorsPreferReplicatedIncludingEmpty) {
     // With no replicated set, use the ledger's local simulation anchor.
     ASSERT_EQ(session.TickSimulation(SECONDS_PER_TICK), 1u);
     ASSERT_FALSE(session.GetRegionSchedulerFault().has_value());
-    EXPECT_EQ(session.GetWaterSystem()->regional_work().residents_visited, 9u);
+    EXPECT_EQ(session.GetWaterSystem()->regional_work().residents_visited,
+              Systems::RegionalWater::kSimulationRingColumns);
     session.SetReplicatedSimulationAnchors({});
     ASSERT_EQ(session.TickSimulation(SECONDS_PER_TICK), 1u);
     ASSERT_FALSE(session.GetRegionSchedulerFault().has_value());
@@ -5074,12 +5135,13 @@ TEST(WaterSeedInputs, RegionalSimulationAnchorsPreferReplicatedIncludingEmpty) {
     session.SetReplicatedSimulationAnchors({Vec3(1048, 0, 1048)});
     ASSERT_EQ(session.TickSimulation(SECONDS_PER_TICK), 1u);
     ASSERT_FALSE(session.GetRegionSchedulerFault().has_value());
-    EXPECT_EQ(session.GetWaterSystem()->regional_work().residents_visited, 9u);
+    EXPECT_EQ(session.GetWaterSystem()->regional_work().residents_visited,
+              Systems::RegionalWater::kSimulationRingColumns);
     ASSERT_FALSE(session.GetWaterSystem()->regional_work().visits.empty());
     for (const auto id : session.GetWaterSystem()->regional_work().visits) {
         const auto coords = Chunk::decode_id(id);
-        EXPECT_GE(coords.x, 64);
-        EXPECT_GE(coords.z, 64);
+        EXPECT_GE(coords.x, 63);
+        EXPECT_GE(coords.z, 63);
     }
 }
 
@@ -5156,8 +5218,8 @@ TEST(WaterSeedInputs, RegionalSavedResolutionParityAcrossBootStreamingAndColdRes
         world::GameSession cold(profile, world::GameSession::AuthorityProfileTestOnly{});
         std::vector<IVec3> inventory;
         WorldStreamingState original;
-        for (int z = 0; z < 3; ++z) {
-            for (int x = 0; x < 3; ++x) {
+        for (int z = -1; z <= 3; ++z) {
+            for (int x = -1; x <= 3; ++x) {
                 const auto chunk = std::make_shared<Chunk>(IVec3(x, 0, z));
                 chunk->heightmap_data.assign(289, 1.0f);
                 chunk->has_water_sim.store(true);

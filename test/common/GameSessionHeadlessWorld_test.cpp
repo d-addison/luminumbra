@@ -93,6 +93,7 @@
 #include "luminumbra_common/systems/IrrigationSystem.h"
 #include "luminumbra_common/systems/PlantGrowthSystem.h"
 #include "luminumbra_common/systems/RegionalFoliage.h"
+#include "luminumbra_common/systems/RegionalWater.h"
 #include "luminumbra_common/systems/SoilNutrientSystem.h"
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
@@ -20933,10 +20934,12 @@ TEST(GameSessionHeadlessWorldTest, HostBoundaryInputsShareAuthoritySequenceWitho
         for (auto* session : {&server, &networked, &local}) {
             ASSERT_FALSE(session->GetRegionSchedulerFault());
             EXPECT_EQ(session->GetPhysicsSystem()->simulation_collision_sample_count(), 9u);
-            EXPECT_LE(session->GetWaterSystem()->regional_work().participants_visited, 9u);
-            // Admission visits the nine selected descriptors, independent of
+            EXPECT_LE(session->GetWaterSystem()->regional_work().participants_visited,
+                      Luminumbra::Systems::RegionalWater::kSimulationRingColumns);
+            // Admission visits kSimulationRingColumns selected descriptors, independent of
             // whether their payloads are resident, parked or still unseeded.
-            EXPECT_EQ(session->GetWaterSystem()->regional_work().residents_visited, 9u);
+            EXPECT_EQ(session->GetWaterSystem()->regional_work().residents_visited,
+                      Luminumbra::Systems::RegionalWater::kSimulationRingColumns);
             // One published anchor and one registered sphere share the same nine columns.
             EXPECT_EQ(session->GetPhysicsSystem()->simulation_collision_owner_visit_count(), 2u);
         }
@@ -21020,15 +21023,15 @@ TEST(GameSessionHeadlessWorldTest, DefaultSimulationSmokeHasPositiveWetRegionSea
         int wet_pairs = 0;
         // Funding reserves border endpoints before inspecting their payloads.
         // At resolution 16 the seven-window budget leaves one interior credit
-        // per tick. Exercise two rounds of the nine-column ring so fractional
+        // per tick. Exercise two rounds of the admission ring so fractional
         // owner credit and cursor rotation can seed both sampled endpoints.
-        constexpr int columns = 9;
-        for (int tick = 0; tick < 2 * columns; ++tick) {
+        constexpr auto columns = Luminumbra::Systems::RegionalWater::kSimulationRingColumns;
+        for (std::size_t tick = 0; tick < 2 * columns; ++tick) {
             ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
             ASSERT_FALSE(session.GetRegionSchedulerFault());
             const auto& work = session.GetWaterSystem()->regional_work();
-            EXPECT_EQ(work.residents_visited, 9u);
-            EXPECT_LE(work.participants_visited, high_resolution ? 7u : 9u);
+            EXPECT_EQ(work.residents_visited, columns);
+            EXPECT_LE(work.participants_visited, high_resolution ? 7u : columns);
             EXPECT_LE(work.total_cells, 4096u);
             wet_pairs = std::max(wet_pairs, session.GetWaterSystem()->dbg_seam_wet_pairs());
         }

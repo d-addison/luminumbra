@@ -1770,13 +1770,14 @@ void PrepareWaterSession(world::GameSession& session,
     session.SetActiveRegionsEnabled(true);
     session.SetWeatherRainEnabled(false);
     ASSERT_TRUE(session.CreateTransientWorld("Water events", "777", "default"));
-    // All nine anchored columns fit the existing budget at this resolution,
+    // All kSimulationRingColumns anchored columns fit the budget at this resolution,
     // so the source column is funded on both sides of the callback boundary.
     session.GetWorldSystem()->SetWaterSimResolution(8);
-    session.SetReplicatedSimulationAnchors({Vec3(24, 0, 24)});
+    session.SetReplicatedSimulationAnchors({Vec3(40, 0, 40)});
     ASSERT_EQ(session.TickSimulation(SECONDS_PER_TICK), 1u);
     ASSERT_FALSE(session.GetRegionSchedulerFault());
-    ASSERT_EQ(session.GetWaterSystem()->regional_work().visits.size(), 9u);
+    ASSERT_EQ(session.GetWaterSystem()->regional_work().visits.size(),
+              Systems::RegionalWater::kSimulationRingColumns);
 }
 
 TEST(RegionalWaterSession, CallbackSourcesAffectCurrentTickWithActiveAndIdleFoliage) {
@@ -5480,10 +5481,10 @@ TEST(RegionalWaterExecution, NonfiniteAndOutOfRangeSeedHeightsDiscardPreparedArr
 namespace {
 TEST(RegionalWaterAdmission, ColumnsCoalesceAndVisitOnlyBoundedSimulationInputs) {
     auto ledger = PlanningLedger({{0, 0}, {-1, -1}});
-    const std::array anchors{Vec3(24, 0, 24), Vec3(-24, 0, -24), Vec3(24, 128, 24)};
-    const std::array sources{Vec3(24, -100, 24), Vec3(24, 100, 24)};
+    const std::array anchors{Vec3(40, 0, 40), Vec3(-40, 0, -40), Vec3(40, 128, 40)};
+    const std::array sources{Vec3(40, -100, 40), Vec3(40, 100, 40)};
     const auto first = Planning::SelectColumns(anchors, sources, ledger);
-    EXPECT_EQ(first.size, 18u);
+    EXPECT_EQ(first.size, 2 * Planning::kSimulationRingColumns);
     EXPECT_EQ(first.inputs_visited, 5u);
     auto reversed = anchors;
     std::reverse(reversed.begin(), reversed.end());
@@ -5504,15 +5505,15 @@ TEST(RegionalWaterAdmission, ColumnsCoalesceAndVisitOnlyBoundedSimulationInputs)
 TEST(RegionalWaterAdmission, EmptyUnknownInvalidFrozenAndWorldBoundaryInputs) {
     auto ledger = PlanningLedger({{-32768, 0}, {32767, 0}});
     EXPECT_EQ(Planning::SelectColumns({}, {}, ledger).size, 0u);
-    const std::array unknown{Vec3(24, 0, 24)};
+    const std::array unknown{Vec3(40, 0, 40)};
     EXPECT_EQ(Planning::SelectColumns(unknown, {}, ledger).size, 0u);
     const std::array invalid{Vec3(std::numeric_limits<float>::quiet_NaN())};
     EXPECT_EQ(Planning::SelectColumns(invalid, {}, ledger).size, 0u);
     EXPECT_THROW(static_cast<void>(Planning::SelectColumns({}, invalid, ledger)),
                  std::invalid_argument);
-    const std::array edges{Vec3(-16777216, 0, 24), Vec3(16777215, 0, 24)};
+    const std::array edges{Vec3(-16777216, 0, 40), Vec3(16777215, 0, 40)};
     const auto columns = Planning::SelectColumns(edges, {}, ledger);
-    EXPECT_EQ(columns.size, 12u);
+    EXPECT_EQ(columns.size, 30u);
     for (std::size_t i = 0; i < columns.size; ++i) {
         const auto coords = Chunk::decode_id(columns.ids[i]);
         EXPECT_TRUE(coords.x < -1048573 || coords.x > 1048572);
@@ -5525,18 +5526,88 @@ TEST(RegionalWaterAdmission, EmptyUnknownInvalidFrozenAndWorldBoundaryInputs) {
 
 TEST(RegionalWaterAdmission, ExactCapsAreAcceptedAndOversizedInputsRefuse) {
     auto ledger = PlanningLedger({{0, 0}});
-    std::vector<Vec3> anchors(Planning::kMaxSimulationAnchors, Vec3(24, 0, 24));
-    std::vector<Vec3> sources(Planning::kMaxSimulationSources, Vec3(24, 0, 24));
+    std::vector<Vec3> anchors(Planning::kMaxSimulationAnchors, Vec3(40, 0, 40));
+    std::vector<Vec3> sources(Planning::kMaxSimulationSources, Vec3(40, 0, 40));
     const auto columns = Planning::SelectColumns(anchors, sources, ledger);
-    EXPECT_EQ(columns.size, 9u);
+    EXPECT_EQ(columns.size, Planning::kSimulationRingColumns);
     EXPECT_EQ(columns.inputs_visited, anchors.size() + sources.size());
-    anchors.push_back(Vec3(24, 0, 24));
+    anchors.push_back(Vec3(40, 0, 40));
     EXPECT_THROW(static_cast<void>(Planning::SelectColumns(anchors, sources, ledger)),
                  std::invalid_argument);
     anchors.pop_back();
-    sources.push_back(Vec3(24, 0, 24));
+    sources.push_back(Vec3(40, 0, 40));
     EXPECT_THROW(static_cast<void>(Planning::SelectColumns(anchors, sources, ledger)),
                  std::invalid_argument);
+}
+
+TEST(RegionalWaterAdmission, FiveByFiveRingsReachTheExactDeterministicCap) {
+    static_assert(Planning::kSimulationRingRadius == 2);
+    static_assert(Planning::kSimulationRingColumns == 25);
+    static_assert(Planning::kMaxSimulationColumns == 25 * 64 + 256);
+    auto ledger = PlanningLedger({{0, 0}, {1, 0}, {0, 1}, {1, 1}});
+    std::vector<Vec3> anchors;
+    anchors.reserve(Planning::kMaxSimulationAnchors + 1);
+    for (int z = 0; z < 8; ++z) {
+        for (int x = 0; x < 8; ++x) {
+            anchors.emplace_back(static_cast<float>((4 + 6 * x) * CHUNK_SIZE_X),
+                                 0.0f,
+                                 static_cast<float>((4 + 6 * z) * CHUNK_SIZE_Z));
+        }
+    }
+    const auto rings = Planning::SelectColumns(anchors, {}, ledger);
+    EXPECT_EQ(rings.size, 25u * 64u);
+    EXPECT_EQ(rings.inputs_visited, 64u);
+    std::vector<Vec3> sources;
+    sources.reserve(Planning::kMaxSimulationSources + 1);
+    for (std::size_t i = 0; i < Planning::kMaxSimulationSources; ++i) {
+        sources.emplace_back(static_cast<float>((100 + static_cast<int>(i)) * CHUNK_SIZE_X),
+                             0.0f,
+                             static_cast<float>(100 * CHUNK_SIZE_Z));
+        ledger.mark_edited(ActiveRegionLedger::region_at(sources.back()), WorldClock{});
+    }
+    const auto full = Planning::SelectColumns(anchors, sources, ledger);
+    EXPECT_EQ(full.size, Planning::kMaxSimulationColumns);
+    EXPECT_EQ(full.inputs_visited, anchors.size() + sources.size());
+    const auto repeated = Planning::SelectColumns(anchors, sources, ledger);
+    EXPECT_EQ(full.ids, repeated.ids);
+    EXPECT_EQ(full.size, repeated.size);
+    EXPECT_EQ(full.inputs_visited, repeated.inputs_visited);
+    anchors.push_back(Vec3(0.0f));
+    EXPECT_THROW(static_cast<void>(Planning::SelectColumns(anchors, sources, ledger)),
+                 std::invalid_argument);
+    anchors.pop_back();
+    sources.push_back(Vec3(0.0f));
+    EXPECT_THROW(static_cast<void>(Planning::SelectColumns(anchors, sources, ledger)),
+                 std::invalid_argument);
+}
+
+TEST(RegionalWaterAdmission, FiveByFiveRingOrderAndOverlappingColumnsAreDeterministic) {
+    auto ledger = PlanningLedger({{0, 0}});
+    const std::array anchors{Vec3(4 * CHUNK_SIZE_X, 0, 4 * CHUNK_SIZE_Z)};
+    const auto first = Planning::SelectColumns(anchors, {}, ledger);
+    ASSERT_EQ(first.size, Planning::kSimulationRingColumns);
+    std::array<ChunkID, Planning::kSimulationRingColumns> expected{};
+    std::size_t index = 0;
+    // Generate each ring row-major, then preserve the canonical sorted output.
+    for (int dz = -2; dz <= 2; ++dz) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            expected[index++] = Chunk::calculate_id({4 + dx, 0, 4 + dz});
+        }
+    }
+    std::sort(expected.begin(), expected.end());
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), first.ids.begin()));
+    const auto second = Planning::SelectColumns(anchors, {}, ledger);
+    EXPECT_EQ(first.ids, second.ids);
+    EXPECT_EQ(first.size, second.size);
+    EXPECT_EQ(first.inputs_visited, second.inputs_visited);
+    const std::array overlapping{anchors[0], Vec3(6 * CHUNK_SIZE_X, 0, 4 * CHUNK_SIZE_Z)};
+    const auto coalesced = Planning::SelectColumns(overlapping, {}, ledger);
+    // Two 5x5 rings displaced by two columns share a 3x5 rectangle.
+    EXPECT_EQ(coalesced.size, 2 * Planning::kSimulationRingColumns - 3 * 5);
+    EXPECT_EQ(coalesced.inputs_visited, overlapping.size());
+    for (std::size_t i = 1; i < coalesced.size; ++i) {
+        EXPECT_LT(coalesced.ids[i - 1], coalesced.ids[i]);
+    }
 }
 
 TEST(RegionalWaterAdmission, DisabledAndInvalidPhysicalInputsDoNotAdmitColumns) {
@@ -5546,10 +5617,10 @@ TEST(RegionalWaterAdmission, DisabledAndInvalidPhysicalInputsDoNotAdmitColumns) 
     auto ledger = PlanningLedger({{0, 0}});
     entt::registry registry;
     const auto entity = registry.create();
-    registry.emplace<Components::TransformComponent>(entity).position = Vec3(24, 0, 24);
+    registry.emplace<Components::TransformComponent>(entity).position = Vec3(40, 0, 40);
     registry.emplace<Components::FlowingWaterSourceComponent>(entity).flow_rate = -1.0f;
     std::vector<world::RegionWork> completed;
-    const std::array anchors{Vec3(24, 0, 24)};
+    const std::array anchors{Vec3(40, 0, 40)};
     water.UpdateRegionalFromSimulation(
         registry, anchors, ledger, ExecutionSchedule(0, {{0, 0}}), completed);
     EXPECT_TRUE(shield.snapshot_authoritative_chunks().empty());
@@ -5578,7 +5649,7 @@ TEST(RegionalWaterAdmission, SourceOverflowAndRepeatedTicksRefuseBeforeAdmission
     std::vector<world::RegionWork> completed;
     for (std::size_t i = 0; i <= Planning::kMaxSimulationSources; ++i) {
         const auto entity = registry.create();
-        registry.emplace<Components::TransformComponent>(entity).position = Vec3(24, 0, 24);
+        registry.emplace<Components::TransformComponent>(entity).position = Vec3(40, 0, 40);
         registry.emplace<Components::FlowingWaterSourceComponent>(entity);
     }
     EXPECT_THROW(water.UpdateRegionalFromSimulation(
@@ -5587,7 +5658,7 @@ TEST(RegionalWaterAdmission, SourceOverflowAndRepeatedTicksRefuseBeforeAdmission
     EXPECT_TRUE(shield.snapshot_authoritative_chunks().empty());
     registry.clear();
     water.UpdateRegionalFromSimulation(registry, {}, ledger, ExecutionSchedule(0, {}), completed);
-    const std::array anchors{Vec3(24, 0, 24)};
+    const std::array anchors{Vec3(40, 0, 40)};
     EXPECT_THROW(water.UpdateRegionalFromSimulation(
                      registry, anchors, ledger, ExecutionSchedule(0, {{0, 0}}), completed),
                  std::invalid_argument);
@@ -5786,7 +5857,7 @@ TEST(RegionalWaterAdmission, LargeLedgerSchedulesFundOnlySelectedDueOwnersInCano
             water.SetRegionalScheduling(true);
             water.SetSimResolution(8);
             auto ledger = PlanningLedger({});
-            for (int x = 0; x < 1024; ++x) {
+            for (int x = 0; x < 2048; ++x) {
                 ledger.mark_edited({x, 0}, WorldClock{});
             }
             ledger.set_water_cursor({3, 0}, 17);
@@ -5799,7 +5870,7 @@ TEST(RegionalWaterAdmission, LargeLedgerSchedulesFundOnlySelectedDueOwnersInCano
             if (reverse) {
                 std::reverse(schedule.due.begin(), schedule.due.end());
             }
-            const std::array anchors{Vec3(24, 0, 24), Vec3(1048, 0, 24)};
+            const std::array anchors{Vec3(40, 0, 40), Vec3(1064, 0, 40)};
             const auto anchor_count = std::min(selection, std::size_t{2});
             const auto due_count = selection == 3 ? std::size_t{1} : selection;
             entt::registry registry;
@@ -5814,14 +5885,14 @@ TEST(RegionalWaterAdmission, LargeLedgerSchedulesFundOnlySelectedDueOwnersInCano
             EXPECT_EQ(work.visits.size(), due_count);
             EXPECT_EQ(work.allocated_windows, due_count);
             EXPECT_EQ(work.participants_visited, due_count);
-            EXPECT_EQ(work.residents_visited, 9 * anchor_count);
+            EXPECT_EQ(work.residents_visited, Planning::kSimulationRingColumns * anchor_count);
             EXPECT_EQ(shield.water_columns_generated(), due_count);
             EXPECT_EQ(completed.size(), due_count);
             for (const auto& contribution : completed) {
                 EXPECT_TRUE(contribution.key == (RegionKey{0, 0}) ||
                             (due_count == 2 && contribution.key == (RegionKey{2, 0})));
             }
-            for (int x = 0; x < 1024; ++x) {
+            for (int x = 0; x < 2048; ++x) {
                 const bool funded_owner = (due_count > 0 && x == 0) || (due_count == 2 && x == 2);
                 EXPECT_EQ(ledger.records().at({x, 0}).water_cursor,
                           x == 3 ? 17u : (funded_owner ? 1u : 0u));
@@ -6129,11 +6200,13 @@ TEST(RegionalWaterAdmission, ZeroWholeWindowTickCarriesCreditIntoTheNextGrant) {
     water.SetRegionalScheduling(true);
     water.SetSimResolution(16);
     auto ledger = PlanningLedger({{0, 0}, {1, 0}});
-    const std::array anchors{Vec3(24, 0, 24), Vec3(536, 0, 24)};
+    const std::array anchors{Vec3(40, 0, 40), Vec3(552, 0, 40)};
     entt::registry registry;
     std::vector<world::RegionWork> completed;
+    constexpr std::uint64_t window_capacity = 2 * 16 * 16 + 4 * 16;
     const auto first_schedule = ledger.schedule(WorldClock(1));
-    water.UpdateRegionalFromSimulation(registry, anchors, ledger, first_schedule, completed, 576);
+    water.UpdateRegionalFromSimulation(
+        registry, anchors, ledger, first_schedule, completed, window_capacity);
     EXPECT_TRUE(water.regional_work().visits.empty());
     EXPECT_TRUE(completed.empty());
     EXPECT_EQ(shield.water_columns_generated(), 0u);
@@ -6146,7 +6219,8 @@ TEST(RegionalWaterAdmission, ZeroWholeWindowTickCarriesCreditIntoTheNextGrant) {
     ASSERT_TRUE(ActiveRegionLedger::decode(ledger.encode(), restored, error)) << error;
     ledger = std::move(restored);
     const auto next_schedule = ledger.schedule(WorldClock(2));
-    water.UpdateRegionalFromSimulation(registry, anchors, ledger, next_schedule, completed, 576);
+    water.UpdateRegionalFromSimulation(
+        registry, anchors, ledger, next_schedule, completed, window_capacity);
     const auto columns = Planning::SelectColumns(anchors, {}, ledger);
     ASSERT_GT(columns.size, 0u);
     EXPECT_EQ(water.regional_work().visits, std::vector<ChunkID>{columns.ids[0]});
@@ -6224,9 +6298,9 @@ void CheckSleepingOwnerProgress(bool wake) {
     water.SetRegionalScheduling(true);
     water.SetSimResolution(16);
     auto ledger = PlanningLedger({{0, 0}, {1, 0}});
-    const std::array anchors{Vec3(24, 0, 24), Vec3(536, 0, 24)};
+    const std::array anchors{Vec3(40, 0, 40), Vec3(552, 0, 40)};
     const auto columns = Planning::SelectColumns(anchors, {}, ledger);
-    ASSERT_EQ(columns.size, 18u); // Two equal nine-column owners; seven funded windows.
+    ASSERT_EQ(columns.size, 2 * Planning::kSimulationRingColumns); // Equal owners; seven windows.
     std::vector<IVec3> committed;
     std::map<ChunkID, std::shared_ptr<Chunk>> chunks;
     for (std::size_t i = 0; i < columns.size; ++i) {
@@ -6257,7 +6331,7 @@ void CheckSleepingOwnerProgress(bool wake) {
         water.UpdateRegionalFromSimulation(registry, anchors, ledger, schedule, completed);
         const auto& work = water.regional_work();
         EXPECT_EQ(work.global_windows, 7u);
-        EXPECT_EQ(work.residents_visited, 18u);
+        EXPECT_EQ(work.residents_visited, 2 * Planning::kSimulationRingColumns);
         EXPECT_LE(work.participants_visited, 7u);
         std::array<std::uint64_t, 2> steps{};
         for (const auto id : work.visits) {
@@ -6308,7 +6382,7 @@ TEST(RegionalWaterAdmission, ReconciliationDoesNotRecreditFundedOwnersNearTheDeb
     // funded subset as a sole owner would overflow its checked debt cap.
     const auto saved = world::water_share::kMaxDebt - 7 * world::water_share::kQ32 / 2;
     ASSERT_TRUE(ledger.set_water_debts({{{0, 0}, saved}, {{1, 0}, saved}}));
-    const std::array anchors{Vec3(24, 0, 24), Vec3(536, 0, 24)};
+    const std::array anchors{Vec3(40, 0, 40), Vec3(552, 0, 40)};
     entt::registry registry;
     std::vector<world::RegionWork> completed;
     ASSERT_NO_THROW(water.UpdateRegionalFromSimulation(
@@ -6332,7 +6406,7 @@ TEST(RegionalWaterAdmission, OddPairReconciliationPublishesTheFundingCursor) {
     auto ledger = PlanningLedger({{0, 0}});
     ledger.set_water_cursor({0, 0}, 8);
     const auto schedule = ledger.schedule(WorldClock(1));
-    const std::array anchors{Vec3(24, 0, 24)};
+    const std::array anchors{Vec3(40, 0, 40)};
     const auto columns = Planning::SelectColumns(anchors, {}, ledger);
     std::vector<Planning::Resident> residents;
     for (std::size_t i = 0; i < columns.size; ++i) {
@@ -6361,7 +6435,7 @@ TEST(RegionalWaterAdmission, FailedFundedPayloadResolutionDiscardsFundingAccount
         ledger.set_water_cursor({0, 0}, 4);
         ASSERT_TRUE(ledger.set_water_debts({{{0, 0}, 17}}));
         const auto before = ledger.encode();
-        const std::array anchors{Vec3(24, 0, 24)};
+        const std::array anchors{Vec3(40, 0, 40)};
         const auto columns = Planning::SelectColumns(anchors, {}, ledger);
         std::vector<IVec3> committed;
         for (std::size_t i = 0; i < columns.size; ++i) {
@@ -6404,18 +6478,19 @@ TEST(RegionalWaterAdmission, TerrainGenerationIsFundedBeforeResolvingSixtyFourAn
     shield.set_durable_residency(true);
     water.SetRegionalScheduling(true);
     water.SetSimResolution(16);
-    auto ledger = PlanningLedger({{0, 0}});
+    auto ledger = PlanningLedger({{0, 0}, {1, 0}, {0, 1}, {1, 1}});
     std::array<Vec3, Planning::kMaxSimulationAnchors> anchors{};
     for (std::size_t i = 0; i < anchors.size(); ++i) {
         anchors[i] =
-            Vec3(static_cast<float>(24 + 64 * (i % 8)), 0, static_cast<float>(24 + 64 * (i / 8)));
+            Vec3(static_cast<float>(40 + 96 * (i % 8)), 0, static_cast<float>(40 + 96 * (i / 8)));
     }
-    const auto schedule = ExecutionSchedule(0, {{0, 0}});
+    const auto schedule = ExecutionSchedule(0, {{0, 0}, {1, 0}, {0, 1}, {1, 1}});
     entt::registry registry;
     std::vector<world::RegionWork> completed;
     water.UpdateRegionalFromSimulation(registry, anchors, ledger, schedule, completed);
     constexpr std::uint64_t funded_bound = 4096 / (2 * 16 * 16 + 4 * 16);
-    EXPECT_EQ(water.regional_work().residents_visited, 9 * anchors.size());
+    EXPECT_EQ(water.regional_work().residents_visited,
+              Planning::kSimulationRingColumns * anchors.size());
     EXPECT_GT(shield.water_columns_generated(), 0u);
     EXPECT_LE(shield.water_columns_generated(), funded_bound);
     EXPECT_EQ(shield.water_columns_generated(), water.regional_work().participants_visited);
@@ -6429,11 +6504,11 @@ TEST(RegionalWaterAdmission, SavedTerrainReadsAreFundedBeforeResolvingSixtyFourA
     shield.set_durable_residency(true);
     water.SetRegionalScheduling(true);
     water.SetSimResolution(16);
-    auto ledger = PlanningLedger({{0, 0}});
+    auto ledger = PlanningLedger({{0, 0}, {1, 0}, {0, 1}, {1, 1}});
     std::array<Vec3, Planning::kMaxSimulationAnchors> anchors{};
     for (std::size_t i = 0; i < anchors.size(); ++i) {
         anchors[i] =
-            Vec3(static_cast<float>(24 + 64 * (i % 8)), 0, static_cast<float>(24 + 64 * (i / 8)));
+            Vec3(static_cast<float>(40 + 96 * (i % 8)), 0, static_cast<float>(40 + 96 * (i / 8)));
     }
     const auto columns = Planning::SelectColumns(anchors, {}, ledger);
     std::vector<IVec3> committed;
@@ -6454,13 +6529,17 @@ TEST(RegionalWaterAdmission, SavedTerrainReadsAreFundedBeforeResolvingSixtyFourA
         {});
     entt::registry registry;
     std::vector<world::RegionWork> completed;
-    water.UpdateRegionalFromSimulation(
-        registry, anchors, ledger, ExecutionSchedule(0, {{0, 0}}), completed);
+    water.UpdateRegionalFromSimulation(registry,
+                                       anchors,
+                                       ledger,
+                                       ExecutionSchedule(0, {{0, 0}, {1, 0}, {0, 1}, {1, 1}}),
+                                       completed);
     constexpr std::uint64_t funded_bound = 4096 / (2 * 16 * 16 + 4 * 16);
     EXPECT_GT(reads, 0u);
     EXPECT_LE(reads, funded_bound);
     EXPECT_EQ(shield.water_columns_generated(), 0u);
-    EXPECT_EQ(water.regional_work().residents_visited, 9 * anchors.size());
+    EXPECT_EQ(water.regional_work().residents_visited,
+              Planning::kSimulationRingColumns * anchors.size());
     EXPECT_LE(water.regional_work().total_cells, 4096u);
 }
 
@@ -6485,7 +6564,7 @@ TEST(RegionalWaterAdmission, ParkingPressureDiscardsAllFundingAndAllowsSameTickR
         const auto before = ledger.encode();
         const auto before_work = water.regional_work();
         const auto generated = shield.water_columns_generated();
-        const std::array anchors{Vec3(24, 0, 24)};
+        const std::array anchors{Vec3(40, 0, 40)};
         entt::registry registry;
         std::vector<world::RegionWork> completed{{.key = {0, 0}, .water_cells = 23}};
         const auto before_completed = CompletionBytes(completed);
@@ -6515,7 +6594,7 @@ TEST(RegionalWaterAdmission, LatePayloadRefusalDiscardsEarlierUnclaimedColumns) 
     water.SetRegionalScheduling(true);
     water.SetSimResolution(16);
     auto ledger = PlanningLedger({{0, 0}});
-    const std::array anchors{Vec3(24, 0, 24)};
+    const std::array anchors{Vec3(40, 0, 40)};
     const auto columns = Planning::SelectColumns(anchors, {}, ledger);
     ASSERT_GE(columns.size, 2u);
     const auto bad = TransactionChunkAt(Chunk::decode_id(columns.ids[1]), 1000, 16);
@@ -6579,7 +6658,7 @@ TEST(RegionalWaterAdmission, InvalidContextRefusesBeforeReadingOrPublishing) {
         entt::registry registry;
         std::vector<world::RegionWork> completed{{.key = {0, 0}, .water_cells = 23}};
         const auto before_completed = CompletionBytes(completed);
-        const std::array anchors{Vec3(24, 0, 24)};
+        const std::array anchors{Vec3(40, 0, 40)};
         EXPECT_THROW(
             water.UpdateRegionalFromSimulation(registry, anchors, ledger, schedule, completed),
             std::invalid_argument);
@@ -6638,9 +6717,9 @@ TEST(RegionalWaterAdmission, DisabledAndPausedCallsPreserveExistingWaterAndSaveB
         const auto work = water.regional_work();
         entt::registry registry;
         const auto entity = registry.create();
-        registry.emplace<Components::TransformComponent>(entity).position = Vec3(24, 0, 24);
+        registry.emplace<Components::TransformComponent>(entity).position = Vec3(40, 0, 40);
         registry.emplace<Components::FlowingWaterSourceComponent>(entity).flow_rate = -1.0f;
-        const std::array anchors{Vec3(24, 0, 24)};
+        const std::array anchors{Vec3(40, 0, 40)};
         std::vector<world::RegionWork> completed{{.key = {0, 0}, .water_cells = 23}};
         const auto completion = CompletionBytes(completed);
         water.UpdateRegionalFromSimulation(
@@ -6920,7 +6999,7 @@ TEST(RegionalWaterAdmission, OneColumnCapacityFundsOneParticipantWithoutFaultOrE
     auto ledger = PlanningLedger({{0, 0}});
     entt::registry registry;
     std::vector<world::RegionWork> completed;
-    const std::array anchors{Vec3(24, 0, 24)};
+    const std::array anchors{Vec3(40, 0, 40)};
     EXPECT_EQ(shield.water_column_capacity(), 1u);
     water.UpdateRegionalFromSimulation(
         registry, anchors, ledger, ExecutionSchedule(0, {{0, 0}}), completed);

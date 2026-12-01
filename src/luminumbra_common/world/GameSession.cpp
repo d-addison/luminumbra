@@ -391,7 +391,7 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
         // explicitly empty published list. Without one, retain the spawn fallback.
         // Restored records can be absent or Frozen until that schedule wakes them.
         // The copy is bounded by kMaxRegions; selection by
-        // RegionalWater::kMaxSimulationAnchors anchor rings.
+        // RegionalWater::kMaxSimulationAnchors rings of kSimulationRingColumns columns.
         boot_ledger = m_activeRegionLedger;
         boot_ledger.schedule(WorldClock(m_worldClock.tick() + 1, m_worldClock.calendar()),
                              std::optional<std::span<const Vec3>>(projected_anchors),
@@ -4964,7 +4964,7 @@ std::optional<Vec3> GameSession::DefaultSimulationSmokeAnchor() const {
         return std::nullopt;
     }
     // 81 fixed seams, <=34 paired terrain/water samples each, selected once at host boot.
-    // The returned 3x3 column footprint spans the selected 512 m region boundary.
+    // The selected water ring spans the selected 512 m region boundary.
     const int resolution = m_waterHighResEnabled ? 16 : 8;
     const float cell = static_cast<float>(CHUNK_SIZE_X) / static_cast<float>(resolution);
     for (int z = -4; z <= 4; ++z) {

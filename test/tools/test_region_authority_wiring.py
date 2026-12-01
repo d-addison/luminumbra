@@ -28,7 +28,28 @@ def function(source, name):
 
 
 class RegionAuthorityWiring(unittest.TestCase):
-    def test_water_admission_cap_uses_one_named_constant(self):
+    def test_water_admission_uses_one_derived_five_by_five_cap(self):
+        header = (ROOT / "src/luminumbra_common/systems/RegionalWater.h").read_text(
+            encoding="utf-8")
+        normalized = re.sub(r"\s+", " ", header)
+        for token in ("kSimulationRingRadius = 2;",
+                      "kSimulationRingColumns = (2 * kSimulationRingRadius + 1) * "
+                      "(2 * kSimulationRingRadius + 1);",
+                      "kMaxSimulationColumns = kSimulationRingColumns * "
+                      "kMaxSimulationAnchors + kMaxSimulationSources;",
+                      "std::array<ChunkID, kMaxSimulationColumns> ids{};"):
+            self.assertIn(token, normalized)
+        source = (ROOT / "src/luminumbra_common/systems/RegionalWater.cpp").read_text(
+            encoding="utf-8")
+        select = function(source, "Columns SelectColumns(")
+        row = function(select, "for (int dz = -kSimulationRingRadius;")
+        column = function(row, "for (int dx = -kSimulationRingRadius;")
+        self.assertIn("dz <= kSimulationRingRadius", select)
+        self.assertIn("dx <= kSimulationRingRadius", row)
+        self.assertEqual(column, "append(centre.x + dx, centre.z + dz);")
+        self.assertLess(select.index("for (const auto& anchor : anchors)"),
+                        select.index("for (const auto& source : sources)"))
+        self.assertIn("std::sort(columns.ids.begin(), end);", select)
         shield = SOURCE.read_text(encoding="utf-8")
         reserve = function(shield, "bool SHIELD_WorldSystem::reserve_water_columns(")
         self.assertIn("static_assert(kMaxWaterReservations >= "
@@ -234,7 +255,7 @@ class RegionAuthorityWiring(unittest.TestCase):
         native = (ROOT / "test/common/RegionalWater_test.cpp").read_text(encoding="utf-8")
         regression = function(native, "TEST(RegionalWaterAdmission, "
                               "LargeLedgerSchedulesFundOnlySelectedDueOwnersInCanonicalOrder)")
-        for token in ("{false, true}", "{0u, 1u, 2u, 3u}", "x < 1024",
+        for token in ("{false, true}", "{0u, 1u, 2u, 3u}", "x < 2048",
                       "ledger.schedule(WorldClock(1))", "std::erase(schedule.due, RegionKey{2, 0});",
                       "ASSERT_GT(schedule.due.size(), Planning::kMaxSimulationColumns);",
                       "ASSERT_NO_THROW(water.UpdateRegionalFromSimulation(",
