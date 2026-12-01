@@ -596,7 +596,7 @@ TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte)
     EXPECT_EQ(Hash(CaptureOff(lighting)), 0xf8b91213a23a25aaULL);
     // Pin the production source outside additive diagnostic instrumentation.
     EXPECT_EQ(Hash(CaptureOff(Source("res/shaders/g_buffer.frag"), "#ifdef LUMIN_DIAG_SURFACE\n")),
-              0x7289f9525f762361ULL);
+              0x959ce4853d492938ULL);
 }
 
 TEST(DiagnosticContributions, UnsupportedAndStaleInputsAreHatchedWithoutSamplingGuessedPlanes) {

@@ -164,8 +164,15 @@ class TerrainShaderContract(unittest.TestCase):
                 self.assertIn("gl_Position = projection * viewPos;", text)
         terrain_vertex = source("res/shaders/g_buffer.vert")
         self.assertIn("vec4 viewPos = u_farWorldLadder == 1 ? "
-                      "vec4(mat3(view) * (aPos + u_farRelativeOrigin), 1.0) : view * worldPos;",
+                      "vec4(mat3(view) * (aPos + relativeOrigin), 1.0) : view * worldPos;",
                       terrain_vertex)
+        self.assertIn("relativeOrigin = u_farRecords[aFarRecord].relative_origin;", terrain_vertex)
+        self.assertIn("u_farWorldLadder == 1 && u_farUseRecords == 1", terrain_vertex)
+        self.assertIn("layout(location = 8) in uint aFarRecord;", terrain_vertex)
+        for vertex in ("g_buffer.vert", "instanced_mesh.vert", "skinned_mesh.vert"):
+            self.assertIn("flat uint FarRecord;", source("res/shaders/" + vertex))
+        self.assertIn("flat uint FarRecord;", self.shader)
+        self.assertNotIn("gl_DrawID", terrain_vertex + self.shader)
         renderer = source("src/luminumbra_client/rendering/FarWorldRenderer.cpp")
         self.assertIn("const std::array<double, 3>& camera", renderer)
         self.assertIn("candidate.relative_origin[i] = static_cast<float>(origin[i] - camera[i]);",
