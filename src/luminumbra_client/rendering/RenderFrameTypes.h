@@ -124,6 +124,8 @@ struct LightningRenderState {
     // ground_flash scales the radial impact glow (0 = off, keeps gates byte-stable).
     glm::vec2 ground_ndc = glm::vec2(0.0f, -1.0f);
     float ground_flash = 0.0f;
+    // Reciprocal positive view depth of touchdown; 0 disables scene depth test (scenario captures).
+    float ground_inverse_depth = 0.0f;
     // Flattened NDC polyline points. kLiveBoltPenUp (-3, -3), declared in
     // LiveStrikeFlash.h, is the exact PEN-UP separator between disjoint polylines
     // (main channel / each branch). Points are clipped to the view with a glow margin.

@@ -50,11 +50,11 @@ T = {
     # contrast. The floor is judged only on down-pitched daytime-clear cells because
     # eye-level horizon views legitimately minify distant terrain. Its fixture is pinned
     # by tools/test_visual_critique.py.
-    "fidelity_relative_detail_min": 0.08,  # |Laplacian|/luma floor (light-independent)
+    "fidelity_relative_detail_min": 0.04,  # |Laplacian|/luma floor (light-independent)
     # Per-time-of-day raking scale on the fidelity floor: overhead noon light casts less
     # micro-shadow than raking dawn/dusk light on the same texture, so noon's bar is lower
     # (sun-elevation awareness; see the LOW_TEXTURE_DETAIL gate). Missing tod -> 1.0.
-    "raking_floor_scale": {"dawn": 1.0, "noon": 0.7, "dusk": 1.0},
+    "raking_floor_scale": {"dawn": 1.0, "noon": 0.86, "dusk": 1.0},
     "fidelity_luma_floor": 8.0,            # eps for the division; below this a cell is too dark to judge
     "fidelity_detail_min": 8.0,            # RAW |Laplacian| floor — telemetry only now (light-coupled; superseded)
     # Issue #1536: three native sweeps separate straight sky steps from trees:
@@ -111,6 +111,11 @@ FIDELITY_FLAGS = {
     "LOW_TEXTURE_DETAIL",
 }
 
+# At 400px reference height, native 3840x1600 clear down35 captures score
+# dawn/noon/dusk 0.070/0.060/0.055; sigma-4 blur scores 0.014/0.011/0.021.
+# This scale separates texture from broad terrain shape. Smaller frames stay native.
+DETAIL_REFERENCE_HEIGHT = 400
+
 def luma(a):  # a: HxWx3 uint8
     return (0.2126*a[...,0] + 0.7152*a[...,1] + 0.0722*a[...,2])
 
@@ -123,6 +128,26 @@ def detail_energy(L):
         return 0.0
     lap = np.abs(4.0*L[1:-1, 1:-1] - L[:-2, 1:-1] - L[2:, 1:-1] - L[1:-1, :-2] - L[1:-1, 2:])
     return float(lap.mean())
+
+def reference_detail_energy(L, image_height):
+    """Ground Laplacian after integer box reduction to the reference scale.
+
+    Choose the factor from the full capture height, not the ground-third height.
+    Partial edge boxes average their actual pixels, retaining the whole region.
+    Work and temporary storage are bounded by the input ground pixels.
+    """
+    factor = max(1, (image_height + DETAIL_REFERENCE_HEIGHT//2) // DETAIL_REFERENCE_HEIGHT)
+    if factor == 1:
+        return detail_energy(L)
+    if L.shape[0] < 3 or L.shape[1] < 3:
+        return 0.0
+    rows = np.arange(0, L.shape[0], factor)
+    cols = np.arange(0, L.shape[1], factor)
+    reduced = np.add.reduceat(np.add.reduceat(L, cols, axis=1), rows, axis=0)
+    row_sizes = np.minimum(factor, L.shape[0] - rows)
+    col_sizes = np.minimum(factor, L.shape[1] - cols)
+    reduced = reduced / row_sizes[:, None] / col_sizes[None, :]
+    return detail_energy(reduced)
 
 def load(p):
     return np.asarray(Image.open(p).convert("RGB"), dtype=np.float32)
@@ -218,9 +243,12 @@ def analyze_array(a, m):
     # Brightness-normalized micro-contrast: |Laplacian| / mean-luma is light-independent,
     # so the SAME texture scores identically at noon and dusk (the raw |Laplacian| above
     # scales with luma and spuriously fails dim-but-textured terrain). This is the metric
-    # the visual-fidelity  fidelity floor judges on.
+    # the visual-fidelity floor judges on. Measure its Laplacian at a fixed
+    # capture scale so enlarged pixels do not dilute detail. Raw telemetry above
+    # and the brightness denominator retain their original full-resolution values.
     metrics["ground_relative_detail"] = (
-        metrics["ground_detail_energy"] / max(metrics["ground_luma"], T["fidelity_luma_floor"]))
+        reference_detail_energy(region(L, "ground"), h)
+        / max(metrics["ground_luma"], T["fidelity_luma_floor"]))
     # --- universal flags ---
     if metrics["black_frac"] > T["black_frac_dead"]:
         flags.append("DEAD_BLACK_FRAME")
@@ -281,13 +309,12 @@ def analyze_array(a, m):
     # BRIGHTNESS-NORMALIZED micro-contrast so dim dusk terrain is not penalized for being
     # dark (the raw |Laplacian| floor conflated texture with light level).
     # Sun-elevation (RAKING) awareness: flat OVERHEAD light (noon) casts far less micro-
-    # shadow than RAKING low-sun light (dawn/dusk) on the SAME textured surface, so the
-    # achievable micro-contrast is intrinsically lower at high sun. Measured on the 1024
-    # AmbientCG terrain: identical ground scores noon ~0.067 vs dawn/dusk ~0.10 — a ~1.5x
-    # lighting-geometry gap, NOT a texture deficit. Scale the floor by the expected raking
-    # so a well-textured noon cell is judged against a flat-light-appropriate bar (the same
-    # light-awareness principle as the brightness-normalized metric above). dawn/dusk =
-    # full raking (1.0); noon = overhead (0.7). Pinned by tools/test_visual_critique.py.
+    # shadow than RAKING low-sun light (dawn/dusk) on the SAME textured surface.
+    # Native 3840x1600 clear down35 captures at the 400px reference score
+    # dawn/noon/dusk 0.070/0.060/0.055: noon/dawn is ~0.86. Floors of
+    # 0.040/0.0344/0.040 leave >=25% healthy margin while rejecting sigma-4 blur
+    # (0.014/0.011/0.021) and sigma-10 blur (0.005/0.003/0.008).
+    # Pinned by tools/test_visual_critique.py.
     if daytime and not storm and bool(m.get("pitched_down")) and angle != "water":
         floor = T["fidelity_relative_detail_min"] * T["raking_floor_scale"].get(tod, 1.0)
         if metrics["ground_relative_detail"] < floor:

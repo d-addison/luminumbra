@@ -76,6 +76,8 @@ struct GraphicsValues {
     bool taau = true;
     bool gpu_sky_lut = true;
     bool exposure_meter = false;
+    // Saved preference for the main-menu preview; no render path consumes it yet.
+    // Capture manifests report this as a preference, not as live state.
     bool live_menu_preview = true;
     bool terrain_near_refinement = false;
 };

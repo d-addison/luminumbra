@@ -441,11 +441,13 @@ void ParticlePass::set_precipitation(const std::filesystem::path& particle_data_
                                      const glm::vec3& camera_position,
                                      float rain_intensity,
                                      float snow_intensity) {
-    const std::array<float, 2> intensities{rain_intensity, snow_intensity};
+    std::array<float, 2> intensities{rain_intensity, snow_intensity};
+    for (float& intensity : intensities) {
+        intensity = std::isfinite(intensity) ? std::clamp(intensity, 0.0f, 1.0f) : 0.0f;
+    }
     constexpr std::array<const char*, 2> files{"precip_rain.json", "precip_snow.json"};
     for (std::size_t i = 0; i < files.size(); ++i) {
-        const float intensity =
-            std::isfinite(intensities[i]) ? std::clamp(intensities[i], 0.0f, 1.0f) : 0.0f;
+        const float intensity = intensities[i];
         if (intensity > 0.0f && !m_precip_load_attempted[i]) {
             m_precip_load_attempted[i] = true;
             m_precip_emitters[i] = add_emitter(particle_data_root / files[i], camera_position);
@@ -456,10 +458,41 @@ void ParticlePass::set_precipitation(const std::filesystem::path& particle_data_
         for (ActiveEmitter& emitter : m_active_emitters) {
             if (emitter.id == m_precip_emitters[i]) {
                 emitter.spawn_scale = intensity;
+                if (intensity > 0.0f) {
+                    emitter.precip_may_have_particles = true;
+                }
                 break;
             }
         }
     }
+    for (std::size_t i = 0; i < intensities.size(); ++i) {
+        if (intensities[i] != 0.0f || intensities[1 - i] <= 0.0f ||
+            m_precip_emitters[i] == kInvalidEmitter) {
+            continue;
+        }
+        for (std::size_t index = 0; index < m_active_emitters.size(); ++index) {
+            auto& emitter = m_active_emitters[index];
+            if (emitter.id == m_precip_emitters[i] && emitter.precip_may_have_particles) {
+                retire_emitter_particles(static_cast<uint32_t>(index));
+                emitter.precip_may_have_particles = false;
+                break;
+            }
+        }
+    }
+}
+
+void ParticlePass::retire_emitter_particles(uint32_t emitter_index) {
+    // The ring is bounded by kMaxInstances; scan only once per type switch.
+    for (std::size_t slot = 0; slot < m_particles.size(); ++slot) {
+        auto& particle = m_particles[slot];
+        if (particle.alive && particle.emitter_index == emitter_index) {
+            particle.alive = false;
+            m_active_slots->erase(slot);
+            --m_live_count;
+        }
+    }
+    // Prepared instance records may still contain the retired precipitation.
+    m_frame_instance_count = 0;
 }
 
 uint32_t ParticlePass::add_splash_emitter(const std::filesystem::path& json_path) {
