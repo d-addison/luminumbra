@@ -348,9 +348,17 @@ bool RunSceneSurvey(GLFWwindow* window,
                         capture_verdict->mark_unmeasured("frame health readback invalid");
                         return false;
                     }
-                    CaptureVerdictFrame metrics;
-                    metrics.mean_display_luma = health.mean_luminance * 255.0;
-                    metrics.frame_health = health.verdict;
+                    const auto& clouds = pipeline.get_cloud_state();
+                    CaptureVerdictFrame metrics{
+                        .simulation_tick = session.GetSimulationTickCount(),
+                        .sun_elevation_degrees = glm::degrees(pipeline.get_sun_elevation_rad()),
+                        .moon_illumination = pipeline.get_moon_illumination(),
+                        .cloud_coverage = clouds.enabled ? clouds.coverage_amount : 0.0,
+                        .mean_display_luma = health.mean_luminance * 255.0,
+                        .frame_health = health.verdict};
+                    metrics.set_rendered_weather(pipeline.get_weather_state(),
+                                                 pipeline.get_weather_type(),
+                                                 pipeline.get_weather_intensity());
                     if (!capture_verdict->append(metrics)) {
                         return false;
                     }

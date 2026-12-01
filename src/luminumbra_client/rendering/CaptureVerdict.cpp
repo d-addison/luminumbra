@@ -1,5 +1,6 @@
 #include "CaptureVerdict.h"
 
+#include "WeatherOverlayModel.h"
 #include "core/EngineVersion.h"
 #include "luminumbra_common/core/SystemConfig.h"
 
@@ -9,14 +10,24 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <random>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace Luminumbra::Rendering {
 namespace {
-using Json = nlohmann::json;
+using Json = nlohmann::ordered_json;
 
 bool Unit(double value) {
     return std::isfinite(value) && value >= 0.0 && value <= 1.0;
@@ -207,6 +218,18 @@ Json Health(const std::vector<CaptureVerdictFrame>& frames) {
 }
 } // namespace
 
+void CaptureVerdictFrame::set_rendered_weather(const WeatherRenderState& state,
+                                               WeatherType type,
+                                               float intensity) {
+    const auto weather = ResolveWeatherOverlayState(state, type, intensity);
+    storm_intensity = weather.storm_intensity;
+    rain_intensity = weather.rain_intensity;
+    wind_strength = weather.wind_strength;
+    wind_direction_degrees =
+        glm::degrees(std::atan2(weather.wind_direction.z, weather.wind_direction.x));
+    weather_intensity = intensity;
+}
+
 int CaptureVerdictResult::exit_code() const {
     return status == CaptureVerdictStatus::Pass ? 0
                                                 : (status == CaptureVerdictStatus::Fail ? 2 : 3);
@@ -247,6 +270,20 @@ void CaptureVerdict::mark_unmeasured(std::string_view reason) {
 }
 
 CaptureVerdictResult CaptureVerdict::evaluate() const {
+    Json records = Json::array();
+    for (const auto& frame : frames_) {
+        records.push_back({{"simulation_tick", frame.simulation_tick},
+                           {"sun_elevation_degrees", frame.sun_elevation_degrees},
+                           {"moon_illumination", frame.moon_illumination},
+                           {"cloud_coverage", frame.cloud_coverage},
+                           {"storm_intensity", frame.storm_intensity},
+                           {"rain_intensity", frame.rain_intensity},
+                           {"wind_strength", frame.wind_strength},
+                           {"wind_direction_degrees", frame.wind_direction_degrees},
+                           {"weather_intensity", frame.weather_intensity},
+                           {"mean_display_luma", frame.mean_display_luma},
+                           {"frame_health", frame.frame_health.reason}});
+    }
     Json checks = Json::array();
     if (mode_ == CaptureVerdictMode::Timelapse) {
         checks.push_back(Twilight(frames_));
@@ -272,11 +309,72 @@ CaptureVerdictResult CaptureVerdict::evaluate() const {
         {"rules_revision", luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision},
         {"mode", mode_ == CaptureVerdictMode::Timelapse ? "timelapse" : "survey"},
         {"frames", frames_.size()},
+        {"frame_records", std::move(records)},
         {"checks", std::move(checks)},
         {"verdict",
          status == CaptureVerdictStatus::Pass
              ? "pass"
              : (status == CaptureVerdictStatus::Fail ? "fail" : "unmeasured")}};
-    return {report.dump(2) + "\n", status};
+    return {report.dump() + "\n", status};
+}
+
+std::string CaptureVerdict::IncompleteRunJson(CaptureVerdictMode mode, std::string_view reason) {
+    CaptureVerdict incomplete(mode);
+    incomplete.mark_unmeasured(reason);
+    return incomplete.evaluate().json;
+}
+
+bool CaptureVerdict::WriteJson(const std::filesystem::path& path, std::string_view json) {
+    if (path.empty() || path.filename().empty() || json.empty()) {
+        return false;
+    }
+    std::error_code error;
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), error);
+    }
+    if (error) {
+        return false;
+    }
+    // Stage under a fresh random name with exclusive creation: a staging file left by a
+    // crashed run can never block later runs, be truncated, or be followed as a symlink.
+    // Only the file this call created is ever removed.
+    std::random_device entropy;
+    std::filesystem::path temporary;
+    std::FILE* output = nullptr;
+    for (int attempt = 0; attempt < 8 && !output; ++attempt) {
+        const std::uint64_t token = (static_cast<std::uint64_t>(entropy()) << 32U) ^ entropy();
+        std::array<char, 17> hex{};
+        std::snprintf(hex.data(), hex.size(), "%016llx", static_cast<unsigned long long>(token));
+        temporary = path;
+        temporary += std::string(".") + hex.data() + ".tmp";
+#if defined(_WIN32)
+        if (_wfopen_s(&output, temporary.c_str(), L"wbx") != 0) {
+            output = nullptr;
+        }
+#else
+        output = std::fopen(temporary.c_str(), "wbx");
+#endif
+    }
+    if (!output) {
+        return false;
+    }
+    const bool written = std::fwrite(json.data(), 1, json.size(), output) == json.size();
+    const bool flushed = std::fflush(output) == 0;
+    const bool closed = std::fclose(output) == 0;
+    bool replaced = false;
+    if (written && flushed && closed) {
+#if defined(_WIN32)
+        // Windows filesystem::rename cannot replace a previous run's verdict.
+        replaced = MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+        std::filesystem::rename(temporary, path, error);
+        replaced = !error;
+#endif
+    }
+    if (!replaced) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+    }
+    return replaced;
 }
 } // namespace Luminumbra::Rendering

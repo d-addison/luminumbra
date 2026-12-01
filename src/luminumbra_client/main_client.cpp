@@ -879,22 +879,18 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                                 capture_verdict->mark_unmeasured("frame health readback invalid");
                                 return false;
                             }
-                            const auto& weather = renderPipeline.get_weather_state();
                             const auto& clouds = renderPipeline.get_cloud_state();
-                            const Luminumbra::Rendering::CaptureVerdictFrame metrics{
+                            Luminumbra::Rendering::CaptureVerdictFrame metrics{
                                 .simulation_tick = gameSession->GetSimulationTickCount(),
                                 .sun_elevation_degrees =
                                     glm::degrees(renderPipeline.get_sun_elevation_rad()),
                                 .moon_illumination = renderPipeline.get_moon_illumination(),
                                 .cloud_coverage = clouds.enabled ? clouds.coverage_amount : 0.0,
-                                .storm_intensity = weather.storm_intensity,
-                                .rain_intensity = weather.rain_intensity,
-                                .wind_strength = weather.wind_strength,
-                                .wind_direction_degrees = glm::degrees(
-                                    std::atan2(weather.wind_direction.z, weather.wind_direction.x)),
-                                .weather_intensity = renderPipeline.get_weather_intensity(),
                                 .mean_display_luma = health.mean_luminance * 255.0,
                                 .frame_health = health.verdict};
+                            metrics.set_rendered_weather(renderPipeline.get_weather_state(),
+                                                         renderPipeline.get_weather_type(),
+                                                         renderPipeline.get_weather_intensity());
                             if (!capture_verdict->append(metrics)) {
                                 return false;
                             }
@@ -2178,9 +2174,18 @@ int main(int argc, char* argv[]) {
             LUMINUMBRA_CORE_ERROR("--verdict-out requires a path");
             return 2;
         }
-        capture_verdict = std::make_unique<Luminumbra::Rendering::CaptureVerdict>(
-            g_app.capture.survey_active ? Luminumbra::Rendering::CaptureVerdictMode::Survey
-                                        : Luminumbra::Rendering::CaptureVerdictMode::Timelapse);
+        const auto mode = g_app.capture.survey_active
+                              ? Luminumbra::Rendering::CaptureVerdictMode::Survey
+                              : Luminumbra::Rendering::CaptureVerdictMode::Timelapse;
+        // Admit the run only after replacing any stale success. All subsequent early
+        // returns retain this complete, unmeasured verdict and their existing exit code.
+        if (!Luminumbra::Rendering::CaptureVerdict::WriteJson(
+                verdict_out, Luminumbra::Rendering::CaptureVerdict::IncompleteRunJson(mode))) {
+            LUMINUMBRA_CORE_ERROR("Cannot initialize capture verdict at {}",
+                                  Luminumbra::Filesystem::GenericUtf8PathString(verdict_out));
+            return 2;
+        }
+        capture_verdict = std::make_unique<Luminumbra::Rendering::CaptureVerdict>(mode);
         g_app.capture.verdict = capture_verdict.get();
     }
     const auto refuse_verdict_run = [&](std::string_view reason) {
@@ -2191,7 +2196,7 @@ int main(int argc, char* argv[]) {
         capture_verdict->mark_unmeasured(reason);
         const auto result = capture_verdict->evaluate();
         LUMINUMBRA_CORE_INFO("Capture verdict: {}", result.json);
-        return Luminumbra::Rendering::WriteCaptureText(verdict_out, result.json)
+        return Luminumbra::Rendering::CaptureVerdict::WriteJson(verdict_out, result.json)
                    ? result.exit_code()
                    : 2;
     };
@@ -8639,7 +8644,7 @@ int main(int argc, char* argv[]) {
         const auto result = capture_verdict->evaluate();
         LUMINUMBRA_CORE_INFO("Capture verdict: {}", result.json);
         exit_code = result.exit_code();
-        if (!Luminumbra::Rendering::WriteCaptureText(verdict_out, result.json)) {
+        if (!Luminumbra::Rendering::CaptureVerdict::WriteJson(verdict_out, result.json)) {
             LUMINUMBRA_CORE_ERROR("Cannot write capture verdict to {}",
                                   Luminumbra::Filesystem::GenericUtf8PathString(verdict_out));
             exit_code = 2;

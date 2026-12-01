@@ -1,8 +1,10 @@
 #include "luminumbra_client/rendering/CaptureVerdict.h"
 
+#include "../support/UniqueTempPath.h"
 #include "core/EngineVersion.h"
 #include "core/RuntimeScenarioConfig.h"
 #include "luminumbra_common/core/SystemConfig.h"
+#include "rendering/RenderFrameTypes.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -10,6 +12,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -275,7 +279,11 @@ TEST(CaptureVerdict, InvalidMetricsRefuseBeforeAccumulation) {
             frame.frame_health.reason.assign(513, 'x');
         }
         EXPECT_FALSE(verdict.append(frame));
-        EXPECT_EQ(Json::parse(verdict.evaluate().json).at("frames"), 0);
+        const auto result = verdict.evaluate();
+        const auto report = Json::parse(result.json);
+        EXPECT_EQ(report.at("frames"), 0);
+        EXPECT_TRUE(report.at("frame_records").empty());
+        EXPECT_EQ(result.status, CaptureVerdictStatus::Unmeasured);
     }
 }
 
@@ -284,7 +292,13 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
     for (std::size_t index = 0; index < CaptureVerdict::kMaxFrames; ++index) {
         ASSERT_TRUE(verdict.append(Frame(0, 0, 80)));
     }
-    EXPECT_EQ(verdict.evaluate().status, CaptureVerdictStatus::Pass);
+    const auto complete = verdict.evaluate();
+    EXPECT_EQ(complete.status, CaptureVerdictStatus::Pass);
+    const auto report = Json::parse(complete.json);
+    EXPECT_EQ(report.at("frame_records").size(), CaptureVerdict::kMaxFrames);
+    EXPECT_EQ(report.at("frames"), report.at("frame_records").size());
+    // Compact scalar records: this 10,000-frame fixture must stay below 4 MB.
+    EXPECT_LT(complete.json.size(), 4'000'000U);
     EXPECT_FALSE(verdict.append(Frame(0, 0, 80)));
     EXPECT_EQ(Json::parse(verdict.evaluate().json).at("frames"), 10000);
     EXPECT_EQ(verdict.evaluate().status, CaptureVerdictStatus::Unmeasured);
@@ -297,6 +311,215 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
     empty_reason.mark_unmeasured("");
     EXPECT_EQ(empty_reason.evaluate().exit_code(), 3);
     EXPECT_FALSE(empty_reason.append(Frame(0, 0, 80)));
+}
+
+TEST(CaptureVerdict, EveryFrameFieldRoundTripsInCaptureOrderForBothModes) {
+    for (const auto mode : {CaptureVerdictMode::Timelapse, CaptureVerdictMode::Survey}) {
+        CaptureVerdict verdict(mode);
+        std::array<CaptureVerdictFrame, 3> frames;
+        for (std::size_t index = 0; index < frames.size(); ++index) {
+            const double value = static_cast<double>(index + 1) / 8.0;
+            frames[index] = {
+                .simulation_tick = mode == CaptureVerdictMode::Survey ? 42 : 1800 * index,
+                .sun_elevation_degrees = -30.0 + static_cast<double>(index),
+                .moon_illumination = value,
+                .cloud_coverage = value + 0.125,
+                .storm_intensity = value + 0.25,
+                .rain_intensity = value + 0.375,
+                .wind_strength = value + 0.5,
+                .wind_direction_degrees = -180.0 + static_cast<double>(index),
+                .weather_intensity = value + 0.625,
+                .mean_display_luma = 80.0 + static_cast<double>(index),
+                .frame_health = {.likely_black_frame = false,
+                                 .likely_unlit = false,
+                                 .likely_blown = false,
+                                 .anomalous = index == 1,
+                                 .reason = "health \"" + std::to_string(index) + "\"\n"}};
+            ASSERT_TRUE(verdict.append(frames[index]));
+        }
+        const auto result = verdict.evaluate();
+        const auto report = Json::parse(result.json);
+        const auto& records = report.at("frame_records");
+        ASSERT_EQ(records.size(), frames.size());
+        EXPECT_EQ(report.at("frames"), records.size());
+        EXPECT_LT(result.json.find("\"frames\":"), result.json.find("\"frame_records\":"));
+        for (std::size_t index = 0; index < frames.size(); ++index) {
+            const auto& frame = frames[index];
+            const auto& record = records.at(index);
+            EXPECT_EQ(record.size(), 11);
+            EXPECT_EQ(record.at("simulation_tick").get<std::uint64_t>(), frame.simulation_tick);
+            EXPECT_DOUBLE_EQ(record.at("sun_elevation_degrees").get<double>(),
+                             frame.sun_elevation_degrees);
+            EXPECT_DOUBLE_EQ(record.at("moon_illumination").get<double>(), frame.moon_illumination);
+            EXPECT_DOUBLE_EQ(record.at("cloud_coverage").get<double>(), frame.cloud_coverage);
+            EXPECT_DOUBLE_EQ(record.at("storm_intensity").get<double>(), frame.storm_intensity);
+            EXPECT_DOUBLE_EQ(record.at("rain_intensity").get<double>(), frame.rain_intensity);
+            EXPECT_DOUBLE_EQ(record.at("wind_strength").get<double>(), frame.wind_strength);
+            EXPECT_DOUBLE_EQ(record.at("wind_direction_degrees").get<double>(),
+                             frame.wind_direction_degrees);
+            EXPECT_DOUBLE_EQ(record.at("weather_intensity").get<double>(), frame.weather_intensity);
+            EXPECT_DOUBLE_EQ(record.at("mean_display_luma").get<double>(), frame.mean_display_luma);
+            EXPECT_EQ(record.at("frame_health"), frame.frame_health.reason);
+        }
+    }
+}
+
+TEST(CaptureVerdict, NonfiniteFrameRetainsOnlyPreviouslyAcceptedRecords) {
+    CaptureVerdict verdict(CaptureVerdictMode::Survey);
+    ASSERT_TRUE(verdict.append(Frame(0, 20, 80)));
+    auto invalid = Frame(1, 30, 90);
+    invalid.rain_intensity = std::numeric_limits<double>::infinity();
+    EXPECT_FALSE(verdict.append(invalid));
+    EXPECT_FALSE(verdict.append(Frame(2, 40, 100)));
+    const auto result = verdict.evaluate();
+    const auto report = Json::parse(result.json);
+    EXPECT_EQ(result.status, CaptureVerdictStatus::Unmeasured);
+    ASSERT_EQ(report.at("frame_records").size(), 1);
+    EXPECT_EQ(report.at("frames"), 1);
+    EXPECT_EQ(report.at("frame_records").at(0).at("sun_elevation_degrees"), 20.0);
+}
+
+TEST(CaptureVerdict, IncompleteRunHasNoRecordsAndNamesTheReason) {
+    for (const auto mode : {CaptureVerdictMode::Timelapse, CaptureVerdictMode::Survey}) {
+        for (const auto reason : {std::string_view("run did not complete"),
+                                  std::string_view("startup \"failure\"\n"),
+                                  std::string_view()}) {
+            const auto report = Json::parse(CaptureVerdict::IncompleteRunJson(mode, reason));
+            EXPECT_EQ(report.at("verdict"), "unmeasured");
+            EXPECT_EQ(report.at("frames"), 0);
+            EXPECT_TRUE(report.at("frame_records").empty());
+            const auto& check = report.at("checks").back();
+            EXPECT_EQ(check.at("id"), "run_complete");
+            EXPECT_EQ(check.at("status"), "unmeasured");
+            EXPECT_EQ(check.at("detail"), reason.empty() ? "capture metrics unavailable" : reason);
+        }
+    }
+}
+
+TEST(CaptureVerdict, RenderedWeatherDiscardsStaleFieldsForEveryLegacyTypeAndZeroIntensity) {
+    WeatherRenderState cached;
+    cached.rain_intensity = 0.8f;
+    cached.storm_intensity = 0.9f;
+    cached.wind_strength = 0.7f;
+    cached.wind_direction = glm::vec3(0.0f, 0.0f, 1.0f);
+    for (const auto type : {WeatherType::None,
+                            WeatherType::Rain,
+                            WeatherType::Snow,
+                            WeatherType::Fog,
+                            WeatherType::Storm}) {
+        for (const float intensity : {0.0f, 0.5f}) {
+            auto frame = Frame(0, 20, 80);
+            frame.set_rendered_weather(cached, type, intensity);
+            CaptureVerdict verdict(CaptureVerdictMode::Survey);
+            ASSERT_TRUE(verdict.append(frame));
+            const auto record = Json::parse(verdict.evaluate().json).at("frame_records").at(0);
+            EXPECT_EQ(record.at("rain_intensity"),
+                      type == WeatherType::Rain || type == WeatherType::Storm ? intensity : 0.0f);
+            EXPECT_EQ(record.at("storm_intensity"), type == WeatherType::Storm ? intensity : 0.0f);
+            EXPECT_EQ(record.at("wind_strength"), static_cast<double>(0.3f * intensity));
+            EXPECT_EQ(record.at("wind_direction_degrees"), 0.0);
+            EXPECT_EQ(record.at("weather_intensity"), intensity);
+        }
+    }
+}
+
+TEST(CaptureVerdict, RenderedWeatherKeepsDrivenStateAndRecordsDirectionInDegrees) {
+    WeatherRenderState weather;
+    weather.driven = true;
+    weather.rain_intensity = 0.25f;
+    weather.storm_intensity = 0.5f;
+    weather.wind_strength = 0.75f;
+    weather.wind_direction = glm::vec3(0.0f, 0.0f, -1.0f);
+    auto frame = Frame(0, 20, 80);
+    frame.set_rendered_weather(weather, WeatherType::None, 0.0f);
+    CaptureVerdict verdict(CaptureVerdictMode::Survey);
+    ASSERT_TRUE(verdict.append(frame));
+    const auto record = Json::parse(verdict.evaluate().json).at("frame_records").at(0);
+    EXPECT_EQ(record.at("rain_intensity"), 0.25);
+    EXPECT_EQ(record.at("storm_intensity"), 0.5);
+    EXPECT_EQ(record.at("wind_strength"), 0.75);
+    EXPECT_NEAR(record.at("wind_direction_degrees").get<double>(), -90.0, 0.0001);
+    EXPECT_EQ(record.at("weather_intensity"), 0.0);
+}
+
+class CaptureVerdictFileTest : public testing::Test {
+protected:
+    void SetUp() override {
+        directory = Luminumbra::TestSupport::CreateUniqueTempDirectory("capture-verdict-");
+    }
+    void TearDown() override {
+        std::error_code error;
+        std::filesystem::remove_all(directory, error);
+    }
+    static std::string Read(const std::filesystem::path& path) {
+        std::ifstream input(path, std::ios::binary);
+        return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    }
+    // Staging files are named <file>.<random>.tmp; none may survive a write attempt.
+    static std::vector<std::string> StagingFiles(const std::filesystem::path& in) {
+        std::vector<std::string> staged;
+        for (const auto& entry : std::filesystem::directory_iterator(in)) {
+            const auto name = entry.path().filename().string();
+            if (name.size() > 4 && name.compare(name.size() - 4, 4, ".tmp") == 0) {
+                staged.push_back(name);
+            }
+        }
+        return staged;
+    }
+    std::filesystem::path directory;
+};
+
+TEST_F(CaptureVerdictFileTest, AdmissionReplacesStalePassAndCompletionReplacesPlaceholder) {
+    const auto path = directory / "nested" / "verdict.json";
+    CaptureVerdict complete(CaptureVerdictMode::Survey);
+    ASSERT_TRUE(complete.append(Frame(42, 20, 80)));
+    const auto success = complete.evaluate().json;
+    ASSERT_TRUE(CaptureVerdict::WriteJson(path, success));
+    const auto incomplete = CaptureVerdict::IncompleteRunJson(CaptureVerdictMode::Survey);
+    ASSERT_TRUE(CaptureVerdict::WriteJson(path, incomplete));
+    EXPECT_EQ(Read(path), incomplete);
+    EXPECT_EQ(Json::parse(Read(path)).at("checks").back().at("detail"), "run did not complete");
+    ASSERT_TRUE(CaptureVerdict::WriteJson(path, success));
+    EXPECT_EQ(Read(path), success);
+    EXPECT_TRUE(StagingFiles(directory / "nested").empty());
+}
+
+TEST_F(CaptureVerdictFileTest, StaleStagingFromACrashedRunNeitherBlocksNorIsTouched) {
+    const auto path = directory / "verdict.json";
+    const auto incomplete = CaptureVerdict::IncompleteRunJson(CaptureVerdictMode::Survey);
+    ASSERT_TRUE(CaptureVerdict::WriteJson(path, incomplete));
+    // A run killed mid-write leaves its staging file behind; later runs must still publish.
+    const auto stale = directory / "verdict.json.tmp";
+    {
+        std::ofstream partial(stale, std::ios::binary);
+        partial << "{partial";
+    }
+    ASSERT_TRUE(CaptureVerdict::WriteJson(path, "{}\n"));
+    EXPECT_EQ(Read(path), "{}\n");
+    EXPECT_EQ(Read(stale), "{partial");
+    ASSERT_TRUE(CaptureVerdict::WriteJson(path, incomplete));
+    EXPECT_EQ(Read(path), incomplete);
+    EXPECT_EQ(StagingFiles(directory), std::vector<std::string>{"verdict.json.tmp"});
+}
+
+TEST_F(CaptureVerdictFileTest, InvalidDestinationsAndFailedReplacementAreRefused) {
+    EXPECT_FALSE(CaptureVerdict::WriteJson({}, "{}"));
+    EXPECT_FALSE(CaptureVerdict::WriteJson(directory / "", "{}"));
+    EXPECT_FALSE(CaptureVerdict::WriteJson(directory / "empty.json", ""));
+    EXPECT_TRUE(StagingFiles(directory).empty());
+    const auto parent_file = directory / "parent-file";
+    {
+        std::ofstream output(parent_file);
+        output << "retained";
+    }
+    EXPECT_FALSE(CaptureVerdict::WriteJson(parent_file / "verdict.json", "{}"));
+    EXPECT_EQ(Read(parent_file), "retained");
+    const auto destination = directory / "destination";
+    ASSERT_TRUE(std::filesystem::create_directory(destination));
+    EXPECT_FALSE(CaptureVerdict::WriteJson(destination, "{}"));
+    EXPECT_TRUE(std::filesystem::is_directory(destination));
+    // A failed replacement removes its own staging file.
+    EXPECT_TRUE(StagingFiles(directory).empty());
 }
 
 TEST(CaptureVerdict, FirstAnomalyAndRollupPrecedenceAndSchema) {

@@ -4,11 +4,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace Luminumbra::Rendering {
+
+struct WeatherRenderState;
+enum class WeatherType;
 
 enum class CaptureVerdictMode {
     Timelapse,
@@ -32,6 +36,8 @@ struct CaptureVerdictFrame {
     double weather_intensity = 0.0;
     double mean_display_luma = 0.0; // Rec.709 RGB8 display luma, [0,255].
     FrameHealthVerdict frame_health;
+    // Match the overlay's driven-state / legacy type-and-intensity resolution.
+    void set_rendered_weather(const WeatherRenderState& state, WeatherType type, float intensity);
 };
 
 struct CaptureVerdictResult {
@@ -50,6 +56,11 @@ public:
     bool append(const CaptureVerdictFrame& frame);
     void mark_unmeasured(std::string_view reason);
     CaptureVerdictResult evaluate() const;
+    static std::string IncompleteRunJson(CaptureVerdictMode mode,
+                                         std::string_view reason = "run did not complete");
+    // Same-directory, exclusive, uniquely named staging; failed writes retain the previous
+    // verdict and remove only their own staging file.
+    static bool WriteJson(const std::filesystem::path& path, std::string_view json);
 
 private:
     CaptureVerdictMode mode_;
