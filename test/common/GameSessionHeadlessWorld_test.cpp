@@ -20801,7 +20801,9 @@ TEST(GameSessionHeadlessWorldTest, BoundaryWaterAndFreezeIgnoreCameraFramesAndRe
     ASSERT_TRUE(moving.CreateWorld("Boundary moving", "1337", "default"));
     const std::array keys{RegionKey{0, 0}, RegionKey{1, 0}};
     // The 5x5 ring spans chunk rows 0 to 4, so the only cross-region seams are the five
-    // x=512 faces and the tested seam at row 0 sorts first in the funded seam list.
+    // x=512 faces. The seven-window budget funds three of them per tick and the funded
+    // window rotates with the tick, so the tested row-0 seam exchanges water on some tick
+    // of the first rotation rather than on the first tick.
     const std::array anchors{Vec3(504, 8, 40)};
     for (auto* session : {&resident, &moving}) {
         ASSERT_TRUE(session->SetHostSimulationAnchors(anchors));
@@ -20818,19 +20820,22 @@ TEST(GameSessionHeadlessWorldTest, BoundaryWaterAndFreezeIgnoreCameraFramesAndRe
         }
     };
     const auto dt = resident.GetSimulationClock().fixed_dt();
+    std::array<bool, 2> transferred{};
     for (int tick = 0; tick < 8; ++tick) {
         SCOPED_TRACE(tick);
         const auto before = moving.ComputeChunkStateHash();
         camera_frames();
         EXPECT_EQ(moving.ComputeChunkStateHash(), before);
+        std::size_t index = 0;
         for (auto* session : {&resident, &moving}) {
             ASSERT_EQ(session->TickSimulation(dt), 1u);
             ASSERT_FALSE(session->GetRegionSchedulerFault());
             EXPECT_EQ(session->GetPhysicsSystem()->simulation_collision_sample_count(), 9u);
-            if (tick == 0) {
-                EXPECT_GT(session->GetWaterSystem()->dbg_seam_wet_pairs(), 0);
+            if (!transferred[index] && session->GetWaterSystem()->dbg_seam_wet_pairs() > 0) {
+                transferred[index] = true;
                 ASSERT_NO_FATAL_FAILURE(ExpectBoundaryWaterTransfer(*session));
             }
+            ++index;
         }
         ExpectHostAuthorityEqual(moving, resident);
         for (const auto key : keys) {
@@ -20844,6 +20849,8 @@ TEST(GameSessionHeadlessWorldTest, BoundaryWaterAndFreezeIgnoreCameraFramesAndRe
                           moving.GetWorldSystem()->region_digest_inputs(key.x, key.z)));
         }
     }
+    EXPECT_TRUE(transferred[0]);
+    EXPECT_TRUE(transferred[1]);
     const auto flowing = resident.GetWorldSystem()->resolve_water_column({31, 0, 0});
     ASSERT_NE(flowing, nullptr);
     EXPECT_NE(flowing->water_depth_mm, BoundaryFlowingChunk({31, 0, 0})->water_depth_mm);

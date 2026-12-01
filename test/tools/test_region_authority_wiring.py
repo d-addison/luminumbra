@@ -2431,7 +2431,9 @@ class SimulationHostWiring(unittest.TestCase):
                             "BoundaryWaterAndFreezeIgnoreCameraFramesAndRestore)")
         for token in ("moving.SaveWorldState()", "reloaded.LoadWorld(", "RegionState::Frozen",
                       "EXPECT_NE(record.frozen_digest, 0u)", "EXPECT_NE(flowing->water_depth_mm",
-                      "EXPECT_GT(session->GetWaterSystem()->dbg_seam_wet_pairs(), 0)"):
+                      "session->GetWaterSystem()->dbg_seam_wet_pairs() > 0",
+                      "ExpectBoundaryWaterTransfer(*session)", "EXPECT_TRUE(transferred[0])",
+                      "EXPECT_TRUE(transferred[1])"):
             self.assertIn(token, boundary)
         parity = function(native, "TEST(GameSessionHeadlessWorldTest, "
                           "HostBoundaryInputsShareAuthoritySequenceWithoutRenderCadence)")
