@@ -372,6 +372,34 @@ TEST(GroundCoverContract, GrassHasSeparatedCurvedBladesAndClutterHasCutoutCorner
     ExpectContains(pass, "res/shaders/foliage.frag");
 }
 
+TEST(WeatherFrameContract, CloudScrollDriftsDownwindFromTheSampledWind) {
+    using Luminumbra::Rendering::WeatherBridge::BuildCloudRenderState;
+    Luminumbra::Systems::WeatherSample sample{};
+    for (const glm::vec2 wind : {glm::vec2(3.0f, 4.0f), glm::vec2(-4.0f, 3.0f)}) {
+        sample.wind = {wind.x, wind.y};
+        const auto at_zero = BuildCloudRenderState(sample, 0).scroll_offset;
+        EXPECT_EQ(at_zero, glm::vec2(0.0f));
+        const auto offset = BuildCloudRenderState(sample, 100).scroll_offset;
+        const auto direction = glm::normalize(wind);
+        EXPECT_LT(glm::dot(offset, direction), 0.0f);
+        EXPECT_NEAR(offset.x * direction.y - offset.y * direction.x, 0.0f, 1e-5f);
+        float previous_magnitude = 0.0f;
+        for (const float speed : {0.0f, 0.001f, 5.0f, 13.0f, 26.0f}) {
+            sample.wind = {direction.x * speed, direction.y * speed};
+            const auto drift = BuildCloudRenderState(sample, 100).scroll_offset;
+            EXPECT_TRUE(std::isfinite(drift.x));
+            EXPECT_TRUE(std::isfinite(drift.y));
+            EXPECT_GE(glm::length(drift), previous_magnitude);
+            previous_magnitude = glm::length(drift);
+        }
+    }
+    sample.wind = {0.0f, 0.0f};
+    const auto fallback = BuildCloudRenderState(sample, 100).scroll_offset;
+    EXPECT_LT(fallback.x, 0.0f);
+    EXPECT_FLOAT_EQ(fallback.y, 0.0f);
+    EXPECT_EQ(BuildCloudRenderState(sample, 100).scroll_offset, fallback);
+}
+
 TEST(WeatherFrameContract, LiveRainReachesSkyAndOverlayWithoutANearbyStorm) {
     namespace R = Luminumbra::Rendering;
     using Luminumbra::Systems::WeatherCategory;

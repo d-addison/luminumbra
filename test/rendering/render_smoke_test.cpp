@@ -27,6 +27,7 @@
 #include "luminumbra_client/rendering/Shader.h"
 #include "luminumbra_client/rendering/ShaderSource.h"
 #include "luminumbra_client/rendering/SkyAtmosphereLut.h"
+#include "luminumbra_client/rendering/SkyTwilightModel.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
 #include "luminumbra_client/rendering/TreeLod.h"
 #include "luminumbra_client/rendering/passes/AerialPass.h"
@@ -3717,6 +3718,27 @@ std::string ShaderSpan(const std::string& file, const char* name, const char* ne
     return end == std::string::npos ? std::string() : source.substr(begin, end - begin);
 }
 
+// Shared compiler for extracted layer probes and the complete shipping dome.
+void CompileSkyProbeSource(const std::string& probe, GLuint& program) {
+    GLuint fragment = glCreateShader(GL_FRAGMENT_SHADER);
+    const char* text = probe.c_str();
+    glShaderSource(fragment, 1, &text, nullptr);
+    glCompileShader(fragment);
+    GLint compiled = GL_FALSE;
+    glGetShaderiv(fragment, GL_COMPILE_STATUS, &compiled);
+    ASSERT_EQ(compiled, GL_TRUE) << GetShaderInfoLog(fragment);
+    const GLuint vertex = CompileShader(SourceRoot() / "res/shaders/ssao.vert", GL_VERTEX_SHADER);
+    program = glCreateProgram();
+    glAttachShader(program, vertex);
+    glAttachShader(program, fragment);
+    glLinkProgram(program);
+    glDeleteShader(vertex);
+    glDeleteShader(fragment);
+    GLint linked = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    ASSERT_EQ(linked, GL_TRUE) << GetProgramInfoLog(program);
+}
+
 // Compiles the production sky dome noise (hash, noise, fbm, cloudCoverageAt) and aurora,
 // the two other copies of the cloud field hash, and a probe main() into one program
 // drawn by FullscreenFloatProbe.
@@ -3739,23 +3761,7 @@ uniform vec4 u_probe;
         probe += span;
     }
     probe += probeMain;
-    GLuint fragment = glCreateShader(GL_FRAGMENT_SHADER);
-    const char* text = probe.c_str();
-    glShaderSource(fragment, 1, &text, nullptr);
-    glCompileShader(fragment);
-    GLint compiled = GL_FALSE;
-    glGetShaderiv(fragment, GL_COMPILE_STATUS, &compiled);
-    ASSERT_EQ(compiled, GL_TRUE) << GetShaderInfoLog(fragment);
-    const GLuint vertex = CompileShader(SourceRoot() / "res/shaders/ssao.vert", GL_VERTEX_SHADER);
-    program = glCreateProgram();
-    glAttachShader(program, vertex);
-    glAttachShader(program, fragment);
-    glLinkProgram(program);
-    glDeleteShader(vertex);
-    glDeleteShader(fragment);
-    GLint linked = GL_FALSE;
-    glGetProgramiv(program, GL_LINK_STATUS, &linked);
-    ASSERT_EQ(linked, GL_TRUE) << GetProgramInfoLog(program);
+    CompileSkyProbeSource(probe, program);
 }
 
 // Issue 1536: the dome clouds showed a hard vertical edge on a world axis, and zig-zag
@@ -3855,6 +3861,157 @@ void main() {
     EXPECT_GT(brightest, 0.02f) << "the probe must see aurora curtains at the wrap";
     EXPECT_LT(largest_step, 0.002f)
         << "the aurora jumps across the azimuth wrap: a vertical seam in the night sky";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Feed explicit directions to the complete shipping fragment shader, including
+// cloud occlusion, display grade and gamma. Each draw reads only 32 float pixels.
+void CompileSkyDomeRenderProbe(const std::string& probeMain, GLuint& program) {
+    std::string source = ReadTextFile(SourceRoot() / "res/shaders/enhanced_skybox.frag");
+    const auto input = source.find("in vec3 WorldPos;");
+    const auto entry = source.find("void main()");
+    ASSERT_NE(input, std::string::npos);
+    ASSERT_NE(entry, std::string::npos);
+    source.replace(entry, std::string("void main()").size(), "void skyDomeMain()");
+    source.replace(input, std::string("in vec3 WorldPos;").size(), "vec3 WorldPos;");
+    source += "\nuniform vec4 u_probe;\n" + probeMain;
+    CompileSkyProbeSource(source, program);
+}
+
+float SkyProbeLuma(const glm::vec3& color) {
+    return glm::dot(color, glm::vec3(0.2126f, 0.7152f, 0.0722f));
+}
+
+void SetSkyProbeSun(GLuint program, float degrees) {
+    const float sun_y = std::sin(glm::radians(degrees));
+    glUniform3f(
+        glGetUniformLocation(program, "u_sunDirection"), std::sqrt(1.0f - sun_y * sun_y), sun_y, 0);
+    glUniform3f(glGetUniformLocation(program, "u_moonDirection"), 0, -1, 0);
+    glUniform1f(glGetUniformLocation(program, "u_sunCosZenith"), sun_y);
+    glUniform1f(glGetUniformLocation(program, "u_skyDayFactor"),
+                glm::smoothstep(-0.22f, 0.34f, sun_y));
+    glUniform1f(glGetUniformLocation(program, "u_skyTwilight"),
+                Luminumbra::Rendering::SkyTwilightGlow(sun_y));
+    glUniform1f(glGetUniformLocation(program, "u_skyTwilightWarmth"),
+                Luminumbra::Rendering::SkyTwilightWarmth(sun_y));
+}
+
+TEST(RenderSmokeTest, SkyDomeSubhorizonSunHasOnlyColouredTwilight) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    float pixel = floor(gl_FragCoord.x);
+    float az = (pixel < 16.0 ? 0.0 : PI_SKY);
+    float y = 0.002 + mod(pixel, 16.0) * 0.001;
+    WorldPos = vec3(sqrt(1.0 - y * y) * cos(az), y,
+                    sqrt(1.0 - y * y) * sin(az));
+    skyDomeMain();
+})",
+                              program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    // A neutral sun-side LUT lobe isolates daylight leakage from the coloured
+    // twilight term. Its deliberately bright HDR value also stresses the grade.
+    std::vector<glm::vec4> radiance(32, glm::vec4(0));
+    std::fill_n(radiance.begin(), 8, glm::vec4(20.0f));
+    probe.texture(0, radiance);
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    for (const int use_lut : {0, 1}) {
+        glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), use_lut);
+        for (const float coverage : {0.0f, 0.85f}) {
+            glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+            for (const float elevation : {-25.0f, -12.0f, -2.0f}) {
+                SetSkyProbeSun(program, elevation);
+                const auto pixels = probe.draw();
+                // Rotate only the sun, keeping every cloud sample fixed. Subtract
+                // that reference so cloud-base masses are not counted as solar glow.
+                const float sun_y = std::sin(glm::radians(elevation));
+                glUniform3f(glGetUniformLocation(program, "u_sunDirection"),
+                            -std::sqrt(1.0f - sun_y * sun_y),
+                            sun_y,
+                            0);
+                const auto reference = probe.draw();
+                glm::vec3 sun_band(0), opposite_band(0);
+                for (std::size_t i = 0; i < 16; ++i) {
+                    sun_band += glm::vec3(pixels[i] - reference[i]) / 32.0f;
+                    opposite_band += glm::vec3(pixels[i + 16] - reference[i + 16]) / 32.0f;
+                }
+                const glm::vec3 excess = sun_band - opposite_band;
+                const float excess_luma = SkyProbeLuma(excess);
+                SCOPED_TRACE(::testing::Message() << "sun=" << elevation << " coverage=" << coverage
+                                                  << " lut=" << use_lut);
+                if (elevation == -25.0f) {
+                    EXPECT_LT(std::abs(excess_luma), 0.5f / 255.0f);
+                } else {
+                    const float chroma = std::max({excess.r, excess.g, excess.b}) -
+                                         std::min({excess.r, excess.g, excess.b});
+                    EXPECT_GT(excess_luma, 1.0f / 255.0f);
+                    EXPECT_GT(chroma, 0.5f * excess_luma);
+                    if (elevation == -12.0f) {
+                        EXPECT_GT(excess.b, excess.r);
+                    } else {
+                        EXPECT_GT(excess.r, excess.b);
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+TEST(RenderSmokeTest, SkyDomeAuroraHasSoftPanelsThroughoutTheAzimuth) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeProbe(R"(
+void main() {
+    float az = (u_probe.x + floor(gl_FragCoord.x)) * (2.0 * PI_SKY / 4096.0) - PI_SKY;
+    float y = 0.45;
+    vec3 view = vec3(sqrt(1.0 - y * y) * cos(az), y,
+                     sqrt(1.0 - y * y) * sin(az));
+    FragColor = vec4(renderAurora(view, 0.0), 1.0);
+})",
+                        program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    glUniform1f(glGetUniformLocation(program, "u_auroraStrength"), 1.0f);
+    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 0.2f);
+    float largest_step = 0, brightest = 0;
+    for (const float time : {0.0f, 37.0f, 123.0f, 400.0f, 911.0f, 2750.0f}) {
+        glUniform1f(glGetUniformLocation(program, "u_time"), time);
+        float first = 0, previous = 0;
+        // 128 bounded batches cover every adjacent pair, including the wrap.
+        for (int offset = 0; offset < 4096; offset += FullscreenFloatProbe::width) {
+            glUniform4f(
+                glGetUniformLocation(program, "u_probe"), static_cast<float>(offset), 0, 0, 0);
+            const auto pixels = probe.draw();
+            for (std::size_t i = 0; i < pixels.size(); ++i) {
+                const float luma = SkyProbeLuma(glm::vec3(pixels[i]));
+                brightest = std::max(brightest, luma);
+                if (offset == 0 && i == 0) {
+                    first = luma;
+                } else {
+                    largest_step = std::max(largest_step, std::abs(luma - previous));
+                }
+                previous = luma;
+            }
+        }
+        largest_step = std::max(largest_step, std::abs(first - previous));
+    }
+    EXPECT_GT(brightest, 0.02f);
+    // CPU evaluation of the base shader gives 0.00203411 at time 400,
+    // column 3302/4096; interpolated panels give a maximum of 0.00174765.
+    EXPECT_LT(largest_step, 0.0019f) << "adjacent-column aurora luma step";
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     glUseProgram(0);
     glDeleteProgram(program);
@@ -4061,6 +4218,76 @@ TEST(RenderSmokeTest, LightningChannelAndGlowRespectReversedSceneDepthAndRidges)
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+TEST(RenderSmokeTest, LightningGroundBloomRespectsSceneDepth) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    const auto vertex = (SourceRoot() / "res/shaders/lightning_overlay.vert").string();
+    const auto fragment = (SourceRoot() / "res/shaders/lightning_overlay.frag").string();
+    Luminumbra::Rendering::Shader shader(vertex.c_str(), fragment.c_str());
+    ASSERT_TRUE(shader.IsValid());
+    FullscreenFloatProbe probe;
+    shader.use();
+    shader.setInt("u_scene", 0);
+    shader.setInt("u_sceneDepth", 1);
+    shader.setVec2("u_jitter_ndc", {0, 0});
+    shader.setInt("u_active", 1);
+    shader.setFloat("u_pulse", 1);
+    shader.setFloat("u_aspect", 1);
+    shader.setInt("u_boltCount", 0);
+    shader.setInt("u_flashCount", 0);
+    constexpr int touchdown_pixel = FullscreenFloatProbe::width / 2;
+    const float touchdown_ndc =
+        (static_cast<float>(touchdown_pixel) + 0.5f) * 2.0f / FullscreenFloatProbe::width - 1.0f;
+    shader.setVec2("u_groundNdc", {touchdown_ndc, 0});
+    probe.texture(0, {glm::vec4(0.1f, 0.1f, 0.1f, 1)});
+    for (float far_plane : {3200.0f, 17408.0f}) {
+        const auto projection =
+            Luminumbra::Rendering::ReversedZPerspective(glm::radians(70.0f), 1.0f, 0.1f, far_plane);
+        shader.setMat4("u_gbufferInverseProjection", glm::inverse(projection));
+        const auto depth_at = [&](float distance) {
+            const glm::vec4 clip = projection * glm::vec4(0, 0, -distance, 1);
+            return clip.z / clip.w;
+        };
+        shader.setFloat("u_groundInverseDepth", 1.0f / 1000.0f);
+        shader.setFloat("u_groundFlash", 0);
+        probe.texture(1, {glm::vec4(0)});
+        const auto baseline = probe.draw();
+        shader.setFloat("u_groundFlash", 1);
+        const auto sky = probe.draw();
+        EXPECT_GT(sky[touchdown_pixel].r, baseline[touchdown_pixel].r + 0.5f);
+        // A foreground ridge hides the entire bloom, including the wash.
+        probe.texture(1, {glm::vec4(depth_at(25))});
+        const auto occluded = probe.draw();
+        probe.texture(1, {glm::vec4(depth_at(1000))});
+        const auto equal_depth = probe.draw();
+        shader.setFloat("u_groundInverseDepth", 0);
+        probe.texture(1, {glm::vec4(depth_at(25))});
+        const auto capture = probe.draw();
+        for (std::size_t i = 0; i < sky.size(); ++i) {
+            EXPECT_EQ(occluded[i], baseline[i]);
+            for (int channel = 0; channel < 3; ++channel) {
+                EXPECT_NEAR(equal_depth[i][channel], sky[i][channel], 0.0001f);
+            }
+            EXPECT_EQ(capture[i], sky[i]);
+        }
+        // Depth away from touchdown must not carve up an otherwise visible bloom.
+        shader.setFloat("u_groundInverseDepth", 1.0f / 1000.0f);
+        std::vector<glm::vec4> ridge_depth(FullscreenFloatProbe::width, glm::vec4(depth_at(25)));
+        ridge_depth[touchdown_pixel] = glm::vec4(0);
+        probe.texture(1, ridge_depth);
+        const auto visible_touchdown = probe.draw();
+        std::fill(ridge_depth.begin(), ridge_depth.end(), glm::vec4(0));
+        ridge_depth[touchdown_pixel] = glm::vec4(depth_at(25));
+        probe.texture(1, ridge_depth);
+        const auto hidden_touchdown = probe.draw();
+        for (std::size_t i = 0; i < sky.size(); ++i) {
+            EXPECT_EQ(visible_touchdown[i], sky[i]);
+            EXPECT_EQ(hidden_touchdown[i], baseline[i]);
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 TEST(RenderSmokeTest, LightningOverlayUploadsCurrentProjectionJitter) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -4080,6 +4307,7 @@ TEST(RenderSmokeTest, LightningOverlayUploadsCurrentProjectionJitter) {
     Luminumbra::Rendering::LightningRenderState lightning;
     lightning.active = true;
     lightning.pulse_intensity = 1;
+    lightning.ground_inverse_depth = 1.0f / 1000.0f;
     Luminumbra::Rendering::RenderContext ctx;
     ctx.screen_width = FullscreenFloatProbe::width;
     ctx.screen_height = 1;
@@ -4101,6 +4329,11 @@ TEST(RenderSmokeTest, LightningOverlayUploadsCurrentProjectionJitter) {
             glm::vec2 uploaded(0);
             glGetUniformfv(overlay, location, &uploaded.x);
             EXPECT_EQ(uploaded, jitter);
+            const GLint ground_location = glGetUniformLocation(overlay, "u_groundInverseDepth");
+            ASSERT_GE(ground_location, 0);
+            float uploaded_ground_depth = 0;
+            glGetUniformfv(overlay, ground_location, &uploaded_ground_depth);
+            EXPECT_FLOAT_EQ(uploaded_ground_depth, lightning.ground_inverse_depth);
         }
     }
     lighting.destroy_lighting_fbo(registry);

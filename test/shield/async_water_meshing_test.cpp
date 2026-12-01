@@ -283,11 +283,13 @@ TEST(WaterMesh, WetNeighboursOutsideTheSurfaceBandAreNotBlendedIntoCorners) {
     params.height_offset = 0.0f;
     SHIELD_WorldSystem world(nullptr, nullptr, params, 424242);
     WaterSystem water(nullptr, &world);
-    // Bounded matrix: three resolutions, six steps, five layouts and four depth grids.
+    // Bands overlap through a one-metre step; larger steps stay discontinuous.
+    // Bounded matrix: three resolutions, nine steps, five layouts and four depth grids.
     for (const int resolution : {2, 4, 8}) {
         const auto cells = static_cast<std::size_t>(resolution * resolution);
         for (const std::size_t depth_count : {cells, std::size_t{0}, cells - 1u, cells + 1u}) {
-            for (const float step : {0.25f, 0.5f, 0.5009765625f, 2.0f, 5.0f, 40.0f}) {
+            for (const float step :
+                 {0.25f, 0.5f, 0.5009765625f, 0.75f, 1.0f, 1.0009765625f, 2.0f, 5.0f, 40.0f}) {
                 for (std::size_t layout = 0; layout < 5u; ++layout) {
                     SCOPED_TRACE(::testing::Message() << resolution << '/' << depth_count << '/'
                                                       << step << '/' << layout);
@@ -312,6 +314,9 @@ TEST(WaterMesh, WetNeighboursOutsideTheSurfaceBandAreNotBlendedIntoCorners) {
                     // All cells render, so each consecutive group of four vertices owns one cell.
                     ASSERT_EQ(chunk.water_mesh_vertices.size(), cells * 4u);
                     ASSERT_EQ(chunk.water_mesh_indices.size(), cells * 6u);
+                    // At most 9*9 grid corners for this matrix.
+                    std::array<float, 9 * 9> corner_heights;
+                    corner_heights.fill(std::numeric_limits<float>::quiet_NaN());
                     std::size_t blended_vertices = 0;
                     for (std::size_t index = 0; index < cells; ++index) {
                         SCOPED_TRACE(index);
@@ -323,20 +328,195 @@ TEST(WaterMesh, WetNeighboursOutsideTheSurfaceBandAreNotBlendedIntoCorners) {
                                 static_cast<float>(CHUNK_SIZE_Y * chunk.get_coords().y);
                             EXPECT_GE(world_y, surface - 0.5f);
                             EXPECT_LE(world_y, surface + 0.5f);
-                            if (step > 0.5f) {
+                            if (step > 1.0f) {
                                 EXPECT_FLOAT_EQ(world_y, surface);
                             } else if (world_y > 6.0f && world_y < 6.0f + step) {
                                 ++blended_vertices;
                             }
+                            if (step <= 1.0f) {
+                                const auto gx = static_cast<std::size_t>(
+                                    std::lround(vertex.position.x * static_cast<float>(resolution) /
+                                                static_cast<float>(CHUNK_SIZE_X)));
+                                const auto gz = static_cast<std::size_t>(
+                                    std::lround(vertex.position.z * static_cast<float>(resolution) /
+                                                static_cast<float>(CHUNK_SIZE_Z)));
+                                ASSERT_LE(gx, static_cast<std::size_t>(resolution));
+                                ASSERT_LE(gz, static_cast<std::size_t>(resolution));
+                                auto& shared_height = corner_heights[gz * 9u + gx];
+                                if (std::isnan(shared_height)) {
+                                    shared_height = world_y;
+                                } else {
+                                    EXPECT_FLOAT_EQ(world_y, shared_height);
+                                }
+                            }
                         }
                     }
-                    if (step <= 0.5f) {
+                    if (step <= 1.0f) {
                         EXPECT_GT(blended_vertices, 0u);
                     }
                 }
             }
         }
     }
+}
+
+TEST(WaterMesh, MultiLevelGradientsShareOneHeightPerCorner) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.base_amplitude = 0.0f;
+    params.height_offset = 0.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 424242);
+    WaterSystem water(nullptr, &world);
+
+    {
+        Chunk chunk(IVec3(0, 0, 0));
+        chunk.current_water_resolution.store(2);
+        chunk.has_water_sim.store(true);
+        chunk.water_depth_mm.assign(4u, 2000);
+        chunk.water_level_data = {6.0f, 6.25f, 6.5f, 6.75f};
+        World::MarchingCubes::GenerateWaterMesh(water, world, chunk);
+        ASSERT_EQ(chunk.water_mesh_vertices.size(), 16u);
+        ASSERT_EQ(chunk.water_mesh_indices.size(), 24u);
+        std::size_t centre_vertices = 0;
+        for (std::size_t index = 0; index < chunk.water_mesh_vertices.size(); ++index) {
+            const auto& position = chunk.water_mesh_vertices[index].position;
+            const float surface = chunk.water_level_data[index / 4u];
+            EXPECT_LE(std::abs(position.y - surface), 0.5f);
+            if (position.x == static_cast<float>(CHUNK_SIZE_X) / 2.0f &&
+                position.z == static_cast<float>(CHUNK_SIZE_Z) / 2.0f) {
+                EXPECT_FLOAT_EQ(position.y, 6.375f);
+                ++centre_vertices;
+            }
+        }
+        EXPECT_EQ(centre_vertices, 4u);
+    }
+
+    // Bounded matrix: three resolutions, five fields, complete/absent depth.
+    // Each footprint spans at most one metre, so every emitter must agree.
+    for (const int resolution : {4, 8, 16}) {
+        const auto cells = static_cast<std::size_t>(resolution * resolution);
+        for (const bool complete_depth : {true, false}) {
+            for (std::size_t field = 0; field < 5u; ++field) {
+                SCOPED_TRACE(::testing::Message()
+                             << resolution << '/' << complete_depth << '/' << field);
+                Chunk chunk(IVec3(0, 0, 0));
+                chunk.current_water_resolution.store(resolution);
+                chunk.has_water_sim.store(true);
+                if (complete_depth) {
+                    chunk.water_depth_mm.assign(cells, 2000);
+                }
+                chunk.water_level_data.resize(cells);
+                for (int z = 0; z < resolution; ++z) {
+                    for (int x = 0; x < resolution; ++x) {
+                        float level = 6.0f;
+                        if (field < 3u) {
+                            constexpr std::array<float, 3> increments = {0.1f, 0.25f, 0.3f};
+                            level += increments[field] * static_cast<float>(x + 2 * z);
+                        } else if (field == 3u) {
+                            level +=
+                                (x > z ? 0.75f : 0.0f) + 0.125f * static_cast<float>((x + z) % 2);
+                        } else {
+                            level += 0.375f * static_cast<float>((x + z) % 3);
+                        }
+                        chunk.water_level_data[static_cast<std::size_t>(z * resolution + x)] =
+                            level;
+                    }
+                }
+                World::MarchingCubes::GenerateWaterMesh(water, world, chunk);
+                ASSERT_EQ(chunk.water_mesh_vertices.size(), cells * 4u);
+                ASSERT_EQ(chunk.water_mesh_indices.size(), cells * 6u);
+                // At most 17*17 distinct corners in this matrix.
+                std::array<float, 17 * 17> corner_heights;
+                corner_heights.fill(std::numeric_limits<float>::quiet_NaN());
+                for (std::size_t index = 0; index < chunk.water_mesh_vertices.size(); ++index) {
+                    SCOPED_TRACE(index);
+                    const auto& position = chunk.water_mesh_vertices[index].position;
+                    const float surface = chunk.water_level_data[index / 4u];
+                    EXPECT_LE(std::abs(position.y - surface), 0.5f + 1e-5f);
+                    const auto gx = static_cast<std::size_t>(
+                        std::lround(position.x * static_cast<float>(resolution) /
+                                    static_cast<float>(CHUNK_SIZE_X)));
+                    const auto gz = static_cast<std::size_t>(
+                        std::lround(position.z * static_cast<float>(resolution) /
+                                    static_cast<float>(CHUNK_SIZE_Z)));
+                    ASSERT_LE(gx, static_cast<std::size_t>(resolution));
+                    ASSERT_LE(gz, static_cast<std::size_t>(resolution));
+                    auto& shared_height = corner_heights[gz * 17u + gx];
+                    if (std::isnan(shared_height)) {
+                        shared_height = position.y;
+                    } else {
+                        EXPECT_FLOAT_EQ(position.y, shared_height);
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        Chunk chunk(IVec3(0, 0, 0));
+        chunk.current_water_resolution.store(2);
+        chunk.has_water_sim.store(true);
+        chunk.water_depth_mm.assign(4u, 2000);
+        chunk.water_level_data = {6.0f, 6.9f, 7.8f, 7.8f};
+        World::MarchingCubes::GenerateWaterMesh(water, world, chunk);
+        ASSERT_EQ(chunk.water_mesh_vertices.size(), 16u);
+        ASSERT_EQ(chunk.water_mesh_indices.size(), 24u);
+        std::array<float, 4> centre_heights;
+        centre_heights.fill(std::numeric_limits<float>::quiet_NaN());
+        std::size_t centre_vertices = 0;
+        std::size_t border_vertices = 0;
+        for (std::size_t index = 0; index < chunk.water_mesh_vertices.size(); ++index) {
+            const auto& position = chunk.water_mesh_vertices[index].position;
+            const float surface = chunk.water_level_data[index / 4u];
+            EXPECT_LE(std::abs(position.y - surface), 0.5f + 1e-5f);
+            if (position.x == static_cast<float>(CHUNK_SIZE_X) / 2.0f &&
+                position.z == static_cast<float>(CHUNK_SIZE_Z) / 2.0f) {
+                centre_heights[index / 4u] = position.y;
+                ++centre_vertices;
+            }
+            // The zero-weight 6.0 cell must not split the two border contributors.
+            if (position.x == static_cast<float>(CHUNK_SIZE_X) &&
+                position.z == static_cast<float>(CHUNK_SIZE_Z) / 2.0f) {
+                EXPECT_FLOAT_EQ(position.y, (6.9f + 7.8f) / 2.0f);
+                ++border_vertices;
+            }
+        }
+        EXPECT_EQ(centre_vertices, 4u);
+        EXPECT_EQ(border_vertices, 2u);
+        EXPECT_FLOAT_EQ(centre_heights[0], (6.0f + 6.9f) / 2.0f);
+        EXPECT_FLOAT_EQ(centre_heights[1], centre_heights[0]);
+        EXPECT_FLOAT_EQ(centre_heights[2], 7.8f);
+        EXPECT_FLOAT_EQ(centre_heights[3], 7.8f);
+    }
+}
+
+TEST(WaterMesh, RoundedBandIntersectionKeepsFiniteWeightedHeight) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.base_amplitude = 0.0f;
+    params.height_offset = 0.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 424242);
+    WaterSystem water(nullptr, &world);
+    Chunk chunk(IVec3(0, 0, 0));
+    chunk.current_water_resolution.store(2);
+    chunk.has_water_sim.store(true);
+    chunk.water_depth_mm.assign(4u, 2000);
+    const float lowest = -std::numeric_limits<float>::epsilon() / 4.0f;
+    // The spread rounds to one metre, but the permitted interval is inverted.
+    ASSERT_FLOAT_EQ(1.0f - lowest, 1.0f);
+    ASSERT_GT(1.0f - 0.5f, lowest + 0.5f);
+    chunk.water_level_data = {lowest, 1.0f, 1.0f, 1.0f};
+    World::MarchingCubes::GenerateWaterMesh(water, world, chunk);
+    ASSERT_EQ(chunk.water_mesh_vertices.size(), 16u);
+    ASSERT_EQ(chunk.water_mesh_indices.size(), 24u);
+    std::size_t centre_vertices = 0;
+    for (const auto& vertex : chunk.water_mesh_vertices) {
+        EXPECT_TRUE(std::isfinite(vertex.position.y));
+        if (vertex.position.x == static_cast<float>(CHUNK_SIZE_X) / 2.0f &&
+            vertex.position.z == static_cast<float>(CHUNK_SIZE_Z) / 2.0f) {
+            EXPECT_FLOAT_EQ(vertex.position.y, 0.75f);
+            ++centre_vertices;
+        }
+    }
+    EXPECT_EQ(centre_vertices, 4u);
 }
 
 TEST(WaterMesh, NonFiniteNeighboursCannotRemoveFiniteSurfaceQuads) {
