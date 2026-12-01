@@ -654,15 +654,17 @@ public:
         const std::function<void(const char*, const std::string&)>& visit) const;
     struct ShaderReloadReport {
         int attempted = 0;
-        int reloaded = 0;                  // swapped to a freshly compiled program
-        int kept = 0;                      // Reload failed -> previous good program kept (rollback)
-        std::vector<std::string> failures; // "name: diagnostic" per kept shader
+        int reloaded = 0; // swapped to a freshly compiled program
+        int kept = 0;     // Reload failed -> previous good program kept (rollback)
+        // Failed to rebuild with no usable program: layout-rejected and deleted, or never built.
+        int rejected = 0;
+        std::vector<std::string> failures; // "name: diagnostic" per shader that failed to reload
         // Records a shader that could not be brought back (for example one whose rebuild
         // compiled but failed layout validation and so has no roster entry): it counts
         // as an attempted shader that kept no program, and lands in `failures`.
         void add_failure(std::string_view name, std::string_view diagnostic) {
             ++attempted;
-            ++kept;
+            ++rejected;
             failures.push_back(std::string(name) + ": " + std::string(diagnostic));
         }
     };
