@@ -4192,6 +4192,72 @@ void main() {
     glDeleteProgram(program);
 }
 
+TEST(RenderSmokeTest, SkyDomeLegacyFallbackMatchesLutPathAtTwilightAndNight) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    int pixel = int(gl_FragCoord.x);
+    float az = float(pixel % 8) * (2.0 * PI_SKY / 8.0);
+    const float elevations[4] = float[4](-0.1, 0.0, 0.45, 0.9);
+    float y = elevations[pixel / 8];
+    WorldPos = vec3(sqrt(1.0 - y * y) * cos(az), y,
+                    sqrt(1.0 - y * y) * sin(az));
+    skyDomeMain();
+})",
+                              program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    // Bright neutral daylight exposes any leak below the horizon. Each draw
+    // covers eight azimuths at four elevations, including the horizon and upper dome.
+    probe.texture(0, {glm::vec4(20.0f)});
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    glUniform1f(glGetUniformLocation(program, "u_atmosDensity"), 1.0f);
+    glUniform1f(glGetUniformLocation(program, "u_skyExposure"), 1.0f);
+    glUniform1f(glGetUniformLocation(program, "u_auroraStrength"), 0.0f);
+    // Fixed bounds: 7 sun elevations x 2 coverages x 2 moon states x 2 paths,
+    // with 32 float pixels per draw and no image-sized allocations.
+    for (const float elevation : {-25.0f, -18.0f, -12.0f, -8.0f, -6.0f, -4.0f, -2.0f}) {
+        for (const float coverage : {0.0f, 0.85f}) {
+            glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+            for (const bool moon_above : {false, true}) {
+                SetSkyProbeSun(program, elevation);
+                if (moon_above) {
+                    glUniform3f(glGetUniformLocation(program, "u_moonDirection"), 0.6f, 0.8f, 0.0f);
+                }
+                SCOPED_TRACE(::testing::Message() << "sun=" << elevation << " coverage=" << coverage
+                                                  << " moon=" << (moon_above ? "above" : "below"));
+                glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), 1);
+                const auto lut_pixels = probe.draw();
+                glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), 0);
+                const auto legacy_pixels = probe.draw();
+                float mean_luma = 0.0f;
+                for (std::size_t pixel_index = 0; pixel_index < lut_pixels.size(); ++pixel_index) {
+                    SCOPED_TRACE(::testing::Message() << "pixel=" << pixel_index);
+                    for (int channel = 0; channel < 4; ++channel) {
+                        EXPECT_LT(std::abs(lut_pixels[pixel_index][channel] -
+                                           legacy_pixels[pixel_index][channel]),
+                                  1.0f / 255.0f)
+                            << "channel=" << channel;
+                    }
+                    mean_luma += SkyProbeLuma(glm::vec3(lut_pixels[pixel_index])) /
+                                 static_cast<float>(lut_pixels.size());
+                }
+                if (elevation == -25.0f) {
+                    EXPECT_GT(mean_luma, 0.02f) << "the night dome must not be trivially black";
+                }
+            }
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
 TEST(RenderSmokeTest, SkyDomeAuroraHasSoftPanelsThroughoutTheAzimuth) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
