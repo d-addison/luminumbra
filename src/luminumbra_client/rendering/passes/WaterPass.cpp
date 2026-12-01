@@ -45,8 +45,9 @@ GLsizei WaterElementCount(u32 count) {
 GLuint make_solid_rgba_texture(const unsigned char rgba[4], const std::string& label) {
     GLuint texture = 0;
     glGenTextures(1, &texture);
-    PassGl::label_gl_object(GL_TEXTURE, texture, label);
+
     glBindTexture(GL_TEXTURE_2D, texture);
+    PassGl::label_gl_object(GL_TEXTURE, texture, label);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -67,7 +68,6 @@ void WaterPass::init_shader(const std::filesystem::path& root_path) {
     m_water_shader =
         std::make_unique<Shader>((root_path / "res/shaders/water.vert").string().c_str(),
                                  (root_path / "res/shaders/water.frag").string().c_str());
-    PassGl::label_gl_object(GL_PROGRAM, m_water_shader ? m_water_shader->Id() : 0u, "shader.water");
     // validate water.frag's sampler bindings (the caustics generator
     // program binds no samplers, so it has no registry entry).
     if (m_water_shader && m_water_shader->IsValid()) {
@@ -82,8 +82,6 @@ void WaterPass::init_shader(const std::filesystem::path& root_path) {
     m_caustics_shader = std::make_unique<Shader>(
         (root_path / "res/shaders/lighting_pass.vert").string().c_str(),
         (root_path / "res/shaders/caustics_generator.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_caustics_shader ? m_caustics_shader->Id() : 0u, "shader.water_caustics");
 }
 
 void WaterPass::init_water_fallback_textures(RenderResourceRegistry& registry) {
@@ -433,10 +431,12 @@ void WaterPass::capture_visibility(const RenderContext& ctx, const WaterPassInpu
     glGenFramebuffers(1, &fbo);
     glGenTextures(1, &color);
     glBindTexture(GL_TEXTURE_2D, color);
+    Luminumbra::Rendering::PassGl::label_gl_object(GL_TEXTURE, color, "water_pass.color");
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, width, height);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    Luminumbra::Rendering::PassGl::label_gl_object(GL_FRAMEBUFFER, fbo, "water_pass.fbo");
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture));
     // Share the exact opaque depth used by the real draw. Depth writes stay OFF.
