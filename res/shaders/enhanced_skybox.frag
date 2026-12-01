@@ -226,7 +226,7 @@ float cloudNoise3D(vec3 p) {
 
 float cloudHorizonFade(float elevation, float structureWeight) {
     return mix(smoothstep(0.0, 0.22, elevation),
-               smoothstep(-0.12, -0.04, elevation), structureWeight);
+               smoothstep(0.0, 0.10, elevation), structureWeight);
 }
 
 // Azimuth-weighted twilight gradient: cool deep blue at nautical twilight, warming toward the
@@ -284,67 +284,44 @@ float cloudDensity(vec3 p, float structureWeight, out float coverageOut) {
 // tier-1 single-plane projection. dayFactor lights the clouds; at night they
 // fall to a faint dark silhouette.
 vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
-    float structureWeight = smoothstep(0.55, 0.80, u_cloudCoverageAmount);
-    if (viewDir.y <= 0.0 && structureWeight <= 0.0) return baseColor;
+    if (viewDir.y <= 0.0) return baseColor;
 
-    // An opaque deck continues into horizon haze. Bound the grazing projection
-    // to avoid undersampling kilometres of cloud with the fixed 28-step march.
-    // Fair weather retains its original ray, opacity and lighting (issue 1519).
-    vec3 cloudRay = viewDir;
-    if (structureWeight > 0.0) {
-        float cloudElevation = mix(viewDir.y, max(viewDir.y, 0.12), structureWeight);
-        vec2 cloudHorizontal = viewDir.xz / max(length(viewDir.xz), 1e-4);
-        cloudRay.xz = cloudHorizontal * sqrt(max(0.0, 1.0 - cloudElevation * cloudElevation));
-        cloudRay.y = cloudElevation;
-    }
+    float structureWeight = smoothstep(0.55, 0.80, u_cloudCoverageAmount);
 
     // Eye at the origin of the (translation-stripped) sky cube. The slab spans
-    // [tEnter, tExit] along cloudRay. Fair weather retains the lighting pass's
-    // world-XZ projection; overcast bounds grazing rays as described above.
-    float tEnter = cloudSlabBottom() / max(cloudRay.y, 1e-3);
-    float tExit  = cloudSlabTop()    / max(cloudRay.y, 1e-3);
+    // [tEnter, tExit] along the ray; p.xz = viewDir.xz * t matches the lighting
+    // pass world XZ (same as the tier-1 plane projection -> registration kept).
+    float tEnter = cloudSlabBottom() / max(viewDir.y, 1e-3);
+    float tExit  = cloudSlabTop()    / max(viewDir.y, 1e-3);
 
     // Probe the bounded slab at bottom, middle, and top. A midpoint-only reject
     // can miss tilted columns that clip cloud near a slab edge.
-    float lowCov = cloudCoverageAt(cloudRay.xz * tEnter);
-    float midCov = cloudCoverageAt(cloudRay.xz * (0.5 * (tEnter + tExit)));
-    float highCov = cloudCoverageAt(cloudRay.xz * tExit);
+    float lowCov = cloudCoverageAt(viewDir.xz * tEnter);
+    float midCov = cloudCoverageAt(viewDir.xz * (0.5 * (tEnter + tExit)));
+    float highCov = cloudCoverageAt(viewDir.xz * tExit);
     midCov = max(midCov, max(lowCov, highCov));
     midCov = mix(midCov, max(midCov, mix(0.55, 0.95, structureWeight)), structureWeight);
     if (midCov <= 0.01) return baseColor;
 
-    // Fair weather thins to clear haze; overcast stays opaque across y=0.
+    // Horizon fade: fair weather thins to clear haze at the horizon (clear-sky
+    // gate intact); a storm keeps near-full cover right down to the horizon band.
     float horizonFade = cloudHorizonFade(viewDir.y, structureWeight);
 
     // --- Raymarch the slab front-to-back. ---
     const int   kSteps      = 28;
     const int   kLightSteps = 5;
     float dt = (tExit - tEnter) / float(kSteps);
-    // Stable jitter breaks fair-weather entry bands. Filled decks use a fixed
-    // midpoint so their grazing base cannot sparkle between adjacent pixels.
-    float jitter = mix(hash(gl_FragCoord.xy), 0.5, structureWeight);
+    // Stable per-pixel jitter breaks slab-entry bands without temporal swimming.
+    float jitter = hash(gl_FragCoord.xy);
 
     // Lighting palette. Sun colour reddens at low sun via the transmittance LUT
     // (coherent with the disc/aerial); ambient is a cool sky fill.
     float sunlight = smoothstep(0.0, 0.06, u_sunCosZenith);
     vec3 sunLight = sunTransmittance(u_sunCosZenith) * (2.4 * sunlight);
     vec3 ambient = mix(vec3(0.025, 0.028, 0.035), vec3(0.42, 0.47, 0.58), dayFactor);
-    // At high optical depth a constant ambient integrates to a flat slab,
-    // regardless of density erosion. Two wind-advected scales instead vary the
-    // cloud-base illumination, preserving masses even once alpha saturates.
-    if (structureWeight > 0.0) {
-        vec3 cloudBase = cloudRay * tEnter
-                         + vec3(u_cloudScrollOffset.x, 0.0, u_cloudScrollOffset.y);
-        float baseMass = cloudNoise3D(cloudBase * (1.0 / 1600.0));
-        float baseDetail = cloudNoise3D(cloudBase * (1.0 / 430.0));
-        float baseLight = smoothstep(0.30, 0.70, baseMass * 0.65 + baseDetail * 0.35);
-        ambient *= mix(1.0, mix(0.18, 4.0, baseLight), structureWeight);
-        // Scattered twilight can illuminate the underside without direct sunlight.
-        ambient += twilightGlow(cloudRay) * (1.0 - dayFactor) * structureWeight;
-    }
-    // Shade the same bounded column throughout the horizon band. Using the
-    // original ray here would relight that column as the view crosses the band.
-    float cosToSun = dot(cloudRay, u_sunDirection);
+    // Scattered twilight can illuminate the underside without direct sunlight.
+    ambient += twilightGlow(viewDir) * (1.0 - dayFactor) * structureWeight;
+    float cosToSun = dot(viewDir, u_sunDirection);
     // Blend a forward (silver lining) and a near-isotropic lobe.
     float phase = mix(hgPhase(cosToSun, 0.20), hgPhase(cosToSun, 0.76), 0.5);
 
@@ -356,7 +333,7 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
 
     for (int i = 0; i < kSteps; ++i) {
         float t = tEnter + (float(i) + jitter) * dt;
-        vec3 p = cloudRay * t;
+        vec3 p = viewDir * t;
         float cov;
         float density = cloudDensity(p, structureWeight, cov);
         if (density > 0.001) {
@@ -386,10 +363,6 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
     }
 
     float alpha = clamp((1.0 - transmittance) * horizonFade, 0.0, 1.0);
-    // Termination leaves at most 2% transmission. For a filled storm column
-    // that is unintegrated cloud, not a hole onto the potentially bright LUT.
-    // Close that tail only for opaque overcast; retain fair-weather fringes.
-    alpha = mix(alpha, min((1.0 - transmittance) / 0.98, 1.0) * horizonFade, structureWeight);
     // The integral already contains opacity. Unpremultiply before grading and
     // the straight-alpha composite below; applying alpha twice darkens fringes.
     vec3 cloudColor = scatter / max(1.0 - transmittance, 1e-4);
@@ -404,7 +377,7 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
     {
         vec3 warmSun = sunTransmittance(u_sunCosZenith);
         float lowSun = 1.0 - smoothstep(0.10, 0.55, u_sunCosZenith); // 0 noon -> 1 low sun
-        float lit = clamp(dot(cloudRay, u_sunDirection) * 0.5 + 0.5, 0.0, 1.0); // sun-facing
+        float lit = clamp(dot(viewDir, u_sunDirection) * 0.5 + 0.5, 0.0, 1.0); // sun-facing
         vec3 warmCloud = mix(cloudColor, cloudColor * (vec3(1.0) + warmSun * 1.6),
                              lowSun * (0.35 + 0.65 * lit) * dayFactor * sunlight);
         // Golden hour changes hue, not energy. Otherwise this second channel

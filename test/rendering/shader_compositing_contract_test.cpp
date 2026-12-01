@@ -748,17 +748,8 @@ TEST(ShaderCompositingContract, CloudAndAuroraGatesCoverTheFullStormSlab) {
     const std::string source = ReadShader("res/shaders/enhanced_skybox.frag");
     ASSERT_FALSE(source.empty());
 
-    const auto clouds = ExtractBlock(source, "vec3 renderClouds(");
-    ExpectContains(clouds, "vec3 cloudRay = viewDir;");
-    ExpectContains(clouds, "if (structureWeight > 0.0)");
-    EXPECT_EQ(CountOccurrences(clouds, "cloudRay ="), 1u);
-    const auto projection = ExtractBlock(clouds, "if (structureWeight > 0.0)");
-    ExpectContains(projection, "cloudRay.xz = cloudHorizontal * sqrt(");
-    ExpectContains(projection, "cloudRay.y = cloudElevation;");
-    ExpectContains(source, "float lowCov = cloudCoverageAt(cloudRay.xz * tEnter)");
-    ExpectContains(source,
-                   "float midCov = cloudCoverageAt(cloudRay.xz * (0.5 * (tEnter + tExit)))");
-    ExpectContains(source, "float highCov = cloudCoverageAt(cloudRay.xz * tExit)");
+    ExpectContains(source, "float lowCov = cloudCoverageAt(viewDir.xz * tEnter)");
+    ExpectContains(source, "float highCov = cloudCoverageAt(viewDir.xz * tExit)");
     ExpectContains(source, "midCov = max(midCov, max(lowCov, highCov))");
     ExpectContains(source, "float stormGate = 1.0 - smoothstep(0.05, 0.35, u_stormSkyFloor)");
     ExpectContains(source, "overcastGate * stormGate");

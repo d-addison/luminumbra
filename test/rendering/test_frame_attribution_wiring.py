@@ -2816,17 +2816,14 @@ class CloudRenderingWiring(unittest.TestCase):
         fade = block(source, "float cloudHorizonFade(")
         expression = re.search(r"return (.*?);", fade, re.S).group(1)
         march = block(source, "vec3 renderClouds(")
-        self.assertIn("if (viewDir.y <= 0.0 && structureWeight <= 0.0) return baseColor;", march)
+        self.assertIn("if (viewDir.y <= 0.0) return baseColor;", march)
         self.assertIn("cloudHorizonFade(viewDir.y, structureWeight)", march)
         for structure in (0.0, 0.5, 1.0):
             def sample(elevation):
                 return self.scalar(expression, elevation=elevation, structureWeight=structure)
-            # Fair weather still vanishes at y=0. An overcast deck continues
-            # through it into haze, rather than exposing a bright sky band.
-            self.assertEqual(sample(-0.12), 0.0)
-            self.assertEqual(sample(-0.01), structure)
-            self.assertEqual(sample(0.0), structure)
-            self.assertLess(abs(sample(0.00001) - structure), 1e-6)
+            self.assertEqual(sample(-0.01), 0.0)
+            self.assertEqual(sample(0.0), 0.0)
+            self.assertLess(sample(0.00001), 1e-6)
             self.assertLess(abs(sample(0.020001) - sample(0.019999)), 0.0001)
             self.assertEqual(sample(1.0), 1.0)
 
@@ -2851,7 +2848,7 @@ class CloudRenderingWiring(unittest.TestCase):
                 self.assertEqual(self.scalar(profile, base=height, hf=hf), 0.0)
             self.assertGreater(self.scalar(profile, base=height, hf=0.49), 0.99)
         march = compact(block(source, "vec3 renderClouds("))
-        self.assertIn("float jitter = mix(hash(gl_FragCoord.xy), 0.5, structureWeight)", march)
+        self.assertIn("float jitter = hash(gl_FragCoord.xy)", march)
         self.assertIn("float lightDt = (cloudSlabTop() - cloudSlabBottom()) / float(kLightSteps)", march)
         self.assertIn("kSteps = 28", march)
         self.assertIn("kLightSteps = 5", march)
@@ -2891,116 +2888,7 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("(sunMask + sunCorona + sunCore * 2.2) * solarVisibility", main)
         clouds = block(source, "vec3 renderClouds(")
         self.assertIn("dayFactor * sunlight", clouds)
-        self.assertIn("twilightGlow(cloudRay) * (1.0 - dayFactor) * structureWeight", clouds)
-
-    def test_overcast_illumination_preserves_two_scales_and_fair_weather(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
-        clouds = block(source, "vec3 renderClouds(")
-        self.assertIn("vec3 cloudRay = viewDir;", clouds)
-        self.assertIn("float structureWeight = smoothstep(0.55, 0.80, u_cloudCoverageAmount)", clouds)
-        self.assertIn("cloudNoise3D(cloudBase * (1.0 / 1600.0))", clouds)
-        self.assertIn("cloudNoise3D(cloudBase * (1.0 / 430.0))", clouds)
-        guards = re.findall(r"if \(structureWeight > 0.0\) \{(.*?)\n    \}", clouds, re.S)
-        self.assertEqual(len(guards), 2)
-        self.assertIn("cloudRay.xz = cloudHorizontal * sqrt(", guards[0])
-        self.assertIn("cloudRay.y = cloudElevation;", guards[0])
-        self.assertIn("viewDir.xz / max(length(viewDir.xz), 1e-4)", guards[0])
-        projection = re.search(r"float cloudElevation = (.*?);", guards[0]).group(1)
-        projection = projection.replace("viewDir.y", "view_y")
-        for structure in (0.0, 0.5, 1.0):
-            for elevation in (-1.0, -0.12, 0.0, 0.06, 0.12, 0.5, 1.0):
-                projected = self.scalar(projection, view_y=elevation,
-                                        structureWeight=structure, max=max)
-                self.assertGreaterEqual(projected, -1.0)
-                self.assertLessEqual(projected, 1.0)
-                if structure == 1.0 and elevation <= 0.12:
-                    self.assertAlmostEqual(projected, 0.12)
-        self.assertIn("ambient *=", guards[1])
-        self.assertIn("u_cloudScrollOffset", guards[1])
-        self.assertEqual(self.scalar("smoothstep(0.55, 0.80, coverage)", coverage=0.45), 0.0)
-        tail = re.search(r"\n    alpha = (.*?);", clouds, re.S).group(1)
-        for structure in (0.0, 0.5, 1.0):
-            for transmission in (0.0, 0.01, 0.019, 0.02, 0.5, 1.0):
-                for horizon in (0.0, 0.5, 1.0):
-                    opacity = (1.0 - transmission) * horizon
-                    closed = min((1.0 - transmission) / 0.98, 1.0) * horizon
-                    expected = opacity + (closed - opacity) * structure
-                    actual = self.scalar(tail, alpha=opacity, horizonFade=horizon,
-                                         structureWeight=structure, transmittance=transmission,
-                                         min=min)
-                    self.assertAlmostEqual(actual, expected)
-
-    def test_bounded_cloud_ray_keeps_elevation_in_y_at_every_azimuth(self):
-        clouds = block(read(ROOT / "res/shaders/enhanced_skybox.frag"), "vec3 renderClouds(")
-        projection = block(clouds, "if (structureWeight > 0.0)")
-        elevation = re.search(r"float cloudElevation = (.*?);", projection).group(1)
-        elevation = elevation.replace("viewDir.y", "view_y")
-        horizontal_assignment = re.search(r"cloudRay.xz = (.*?);", projection)
-        vertical_assignment = re.search(r"cloudRay.y = (.*?);", projection)
-        self.assertIsNotNone(horizontal_assignment, "bounded projection must write XZ explicitly")
-        self.assertIsNotNone(vertical_assignment, "bounded projection must put elevation in Y")
-        horizontal = horizontal_assignment.group(1).replace("cloudHorizontal", "horizontal")
-        vertical = vertical_assignment.group(1)
-        weight = re.search(r"float structureWeight = (.*?);", clouds).group(1)
-        self.assertIn("vec3 cloudRay = viewDir;", clouds)
-        # All writes remain in the guard; fair weather keeps the input exactly.
-        self.assertEqual(re.findall(r"cloudRay(?:\.[xyz]+)?\s*=(?!=)", clouds),
-                         ["cloudRay =", "cloudRay.xz =", "cloudRay.y ="])
-        # Seven weather states, nine elevations and 32 azimuths include both
-        # poles, the full horizon band, the clamp boundary and all quadrants.
-        for coverage in (0.0, 0.45, 0.55, 0.675, 0.80, 0.95, 1.0):
-            structure = self.scalar(weight, u_cloudCoverageAmount=coverage)
-            for view_y in (-1.0, -0.12, -0.04, 0.0, 0.06, 0.08, 0.12, 0.5, 1.0):
-                for column in range(32):
-                    azimuth = column * 2.0 * math.pi / 32.0
-                    radius = math.sqrt(max(0.0, 1.0 - view_y * view_y))
-                    view = (radius * math.cos(azimuth), view_y, radius * math.sin(azimuth))
-                    actual = view
-                    expected_y = view_y
-                    if structure > 0.0:
-                        projected_y = self.scalar(elevation, view_y=view_y,
-                                                  structureWeight=structure, max=max)
-                        axes = [self.scalar(horizontal, horizontal=component / max(radius, 1e-4),
-                                            cloudElevation=projected_y, sqrt=math.sqrt, max=max)
-                                for component in (view[0], view[2])]
-                        actual = (axes[0], self.scalar(vertical, cloudElevation=projected_y), axes[1])
-                        expected_y += structure * (max(view_y, 0.12) - view_y)
-                    with self.subTest(coverage=coverage, y=view_y, azimuth=azimuth):
-                        self.assertAlmostEqual(actual[1], expected_y)
-                        horizontal_length = radius / max(radius, 1e-4)
-                        expected_length_squared = (expected_y**2 + (1.0 - expected_y**2) *
-                                                   horizontal_length**2)
-                        self.assertAlmostEqual(sum(axis * axis for axis in actual),
-                                               expected_length_squared)
-                        if structure == 0.0 or view_y >= 0.12:
-                            for result, original in zip(actual, view):
-                                self.assertAlmostEqual(result, original)
-                        if structure == 1.0 and view_y <= 0.12:
-                            expected = (math.sqrt(1.0 - 0.12**2) * math.cos(azimuth) * horizontal_length,
-                                        0.12, math.sqrt(1.0 - 0.12**2) * math.sin(azimuth) *
-                                        horizontal_length)
-                            for result, deck in zip(actual, expected):
-                                self.assertAlmostEqual(result, deck)
-
-    def test_projected_cloud_column_uses_its_own_lighting_through_the_horizon(self):
-        clouds = block(read(ROOT / "res/shaders/enhanced_skybox.frag"), "vec3 renderClouds(")
-        self.assertIn("float cosToSun = dot(cloudRay, u_sunDirection);", clouds)
-        self.assertIn("float lit = clamp(dot(cloudRay, u_sunDirection)", clouds)
-        self.assertIn("twilightGlow(cloudRay) * (1.0 - dayFactor) * structureWeight", clouds)
-        self.assertNotIn("dot(viewDir, u_sunDirection)", clouds)
-        self.assertNotIn("twilightGlow(viewDir)", clouds)
-        # At full overcast the fade is one, so the closed optical tail cannot
-        # mix the brighter background back into this projected column.
-        fade = re.search(r"return (.*?);", block(read(ROOT / "res/shaders/enhanced_skybox.frag"),
-                                               "float cloudHorizonFade("), re.S).group(1)
-        tail = re.search(r"\n    alpha = (.*?);", clouds, re.S).group(1)
-        for view_y in (0.0, 0.02, 0.04, 0.06, 0.08, 0.12):
-            horizon = self.scalar(fade, elevation=view_y, structureWeight=1.0)
-            for transmission in (0.0, 0.01, 0.019, 0.02):
-                alpha = self.scalar(tail, alpha=(1.0 - transmission) * horizon,
-                                    transmittance=transmission, horizonFade=horizon,
-                                    structureWeight=1.0, min=min)
-                self.assertEqual(alpha, 1.0)
+        self.assertIn("twilightGlow(viewDir) * (1.0 - dayFactor) * structureWeight", clouds)
 
     def test_taau_sky_bypass_precedes_history_and_sharpen_in_live_and_replay(self):
         shader = read(ROOT / "res/shaders/taau_resolve.frag")
