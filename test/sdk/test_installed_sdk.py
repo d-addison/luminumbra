@@ -27,18 +27,24 @@ def run(*args, cwd):
                           timeout=15)
 
 
-def install_relocated(root):
-    """Use a source tree containing only the package recipe and three headers."""
+def copy_fixture_source(root):
+    """Copy the fixed recipe, version inputs and headers without scanning the tree."""
     source = root / "producer source"
-    build = root / "producer build"
-    original = root / "original prefix"
-    relocated = root / "relocated prefix"
-    # The fixture copies a fixed six files; it never scans engine or content trees.
-    for relative in ("CMakeLists.txt", "tools/sdk/CMakeLists.txt",
+    for relative in ("CMakeLists.txt", "VERSION", "cmake/engine_version.cmake",
+                     "src/luminumbra_common/core/EngineVersion.h.in", "tools/sdk/CMakeLists.txt",
                      "tools/sdk/LuminumbraConfig.cmake.in", *PUBLIC_HEADERS.values()):
         target = source / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / relative, target)
+    return source
+
+
+def install_relocated(root):
+    """Use a source tree containing only the package recipe and its fixed inputs."""
+    source = copy_fixture_source(root)
+    build = root / "producer build"
+    original = root / "original prefix"
+    relocated = root / "relocated prefix"
     run("cmake", "-S", str(source / "tools/sdk"), "-B", str(build), cwd=root)
     run("cmake", "--install", str(build), "--prefix", str(original),
         "--component", "SDK", cwd=root)
@@ -78,7 +84,10 @@ class InstalledSdkPackage(unittest.TestCase):
                     self.assertNotIn(private, text)
                 self.assertNotIn("find_dependency(", text)
 
-            result = probe(root, prefix, "valid", "0.3.0 EXACT CONFIG REQUIRED COMPONENTS ABI ModuleContracts", r'''
+            version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+            numeric = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+)(?:[-+].*)?", version)[1]
+            result = probe(root, prefix, "valid",
+                           f"{numeric} EXACT CONFIG REQUIRED COMPONENTS ABI ModuleContracts", r'''
 get_target_property(abi_imported Luminumbra::ABI IMPORTED)
 get_target_property(modules_imported Luminumbra::ModuleContracts IMPORTED)
 get_target_property(abi_type Luminumbra::ABI TYPE)
@@ -101,7 +110,8 @@ endif()
             result = probe(root, prefix, "unknown", "CONFIG REQUIRED COMPONENTS Renderer")
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Luminumbra_FOUND", result.stdout + result.stderr)
-            result = probe(root, prefix, "wrong version", "1.0 CONFIG REQUIRED")
+            incompatible = f"{int(numeric.split('.')[0]) + 1}.0.0"
+            result = probe(root, prefix, "wrong version", f"{incompatible} CONFIG REQUIRED")
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("version", (result.stdout + result.stderr).lower())
             result = probe(root, prefix, "optional", "CONFIG REQUIRED OPTIONAL_COMPONENTS Renderer",
@@ -111,8 +121,10 @@ endif()
     def test_registration_and_standalone_version(self):
         main_cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         sdk_cmake = (ROOT / "tools/sdk/CMakeLists.txt").read_text(encoding="utf-8")
-        pattern = r"project\(Luminumbra VERSION ([0-9.]+) "
-        self.assertEqual(re.search(pattern, main_cmake)[1], re.search(pattern, sdk_cmake)[1])
+        for cmake in (main_cmake, sdk_cmake):
+            self.assertIn('project(Luminumbra VERSION "${LUMINUMBRA_VERSION_NUMERIC}" LANGUAGES ', cmake)
+            self.assertIn("engine_version.cmake", cmake)
+            self.assertLess(cmake.index("luminumbra_read_version()"), cmake.index("project("))
         self.assertLess(main_cmake.index("add_subdirectory(tools/sdk)"),
                         main_cmake.index("include(cmake/dependencies.cmake)"))
         test_cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
@@ -127,6 +139,134 @@ endif()
                                     r'add_test\(NAME InstalledSdkConsumer')
         self.assertIn('"test/sdk/test_installed_sdk.py",',
                       (ROOT / "tools/ci/ci_paths.py").read_text(encoding="utf-8"))
+
+
+class EngineVersionContract(unittest.TestCase):
+    def configure_version(self, source, build, *, without_git=False):
+        (source / "CMakeLists.txt").write_text(
+            'cmake_minimum_required(VERSION 3.20)\n'
+            'include(cmake/engine_version.cmake)\n'
+            'luminumbra_read_version()\n'
+            'project(VersionProbe VERSION "${LUMINUMBRA_VERSION_NUMERIC}" LANGUAGES NONE)\n'
+            'luminumbra_configure_engine_version()\n', encoding="utf-8")
+        options = ("-DCMAKE_DISABLE_FIND_PACKAGE_Git=TRUE",) if without_git else ()
+        run("cmake", "-S", str(source), "-B", str(build), *options, cwd=source.parent)
+        header = build / "generated/luminumbra_common/core/EngineVersion.h"
+        return dict(re.findall(r'kEngine(\w+)\s*=\s*"([^"\n]*)";',
+                               header.read_text(encoding="utf-8")))
+
+    def test_malformed_semver_rejected_before_dependency_configuration(self):
+        invalid_versions = ("", "0", "1.2", "1.2.3.4", "v1.2.3", "01.2.3", "1.02.3",
+                            "1.2.03", "1.2.3-01", "1.2.3-rc.01", "1.2.3-", "1.2.3+",
+                            "1.2.3-rc..1", "1.2.3+build..1", "1.2.3_rc", "1.2.3;other",
+                            "1.2.3\n2.3.4", "1.2.3\n\n", " 1.2.3", "1.2.3 ",
+                            '1.2.3-rc"', "1.2.3-rc\\", "\0", "\0" + "1.2.3",
+                            "1.2.3\0", "1.2.3\0other", "1.2.3\n\0other")
+        with tempfile.TemporaryDirectory(prefix="engine-version-invalid-") as temporary:
+            root = Path(temporary)
+            source = copy_fixture_source(root)
+            for index, version in enumerate(invalid_versions):
+                (source / "VERSION").write_text(version, encoding="utf-8")
+                for entry in (".", "tools/sdk"):
+                    with self.subTest(version=version, entry=entry):
+                        build = root / f"build {index} {Path(entry).name}"
+                        result = subprocess.run(
+                            ["cmake", "-S", str(source / entry), "-B", str(build)],
+                            cwd=root, capture_output=True, text=True, timeout=15)
+                        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertIn("VERSION must contain", result.stderr)
+                        self.assertFalse((build / "generated").exists())
+
+    def test_missing_version_is_a_configure_error(self):
+        with tempfile.TemporaryDirectory(prefix="engine-version-missing-") as temporary:
+            root = Path(temporary)
+            source = copy_fixture_source(root)
+            (source / "VERSION").unlink()
+            # Probe the shared reader without invoking compiler detection after a read error.
+            (source / "CMakeLists.txt").write_text(
+                'cmake_minimum_required(VERSION 3.20)\n'
+                'include(cmake/engine_version.cmake)\n'
+                'luminumbra_read_version()\n'
+                'project(MissingVersion LANGUAGES NONE)\n', encoding="utf-8")
+            for index, entry in enumerate((".", "tools/sdk")):
+                with self.subTest(entry=entry):
+                    result = subprocess.run(
+                        ["cmake", "-S", str(source / entry), "-B", str(root / f"build {index}")],
+                        cwd=root, capture_output=True, text=True, timeout=15)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("VERSION", result.stderr)
+                    self.assertIn("file failed to open for reading", result.stderr)
+
+    def test_untagged_and_no_git_version_strings(self):
+        cases = ((b"1.2.3", "1.2.3", "dev", "1.2.3-dev+unknown"),
+                 (b"1.2.3\n", "1.2.3", "dev", "1.2.3-dev+unknown"),
+                 (b"1.2.3\r", "1.2.3", "dev", "1.2.3-dev+unknown"),
+                 (b"1.2.3-rc.2\r\n", "1.2.3-rc.2", "rc.2", "1.2.3-rc.2+unknown"),
+                 (b"0.0.0-0+build.001\n", "0.0.0-0+build.001", "0", "0.0.0-0+unknown"),
+                 (b"1.2.3+build.001\n", "1.2.3+build.001", "dev", "1.2.3-dev+unknown"),
+                 (b"1.2.3-01a.x-y\n", "1.2.3-01a.x-y", "01a.x-y", "1.2.3-01a.x-y+unknown"))
+        with tempfile.TemporaryDirectory(prefix="engine-version-no-git-") as temporary:
+            root = Path(temporary)
+            source = copy_fixture_source(root)
+            for index, (content, version, prerelease, display) in enumerate(cases):
+                with self.subTest(content=content):
+                    (source / "VERSION").write_bytes(content)
+                    values = self.configure_version(source, root / f"build {index}", without_git=True)
+                    self.assertEqual(values, {"Version": version, "VersionNumeric": version.split("-")[0].split("+")[0],
+                                              "VersionPrerelease": prerelease, "GitSha": "unknown",
+                                              "VersionString": display})
+            # Finding Git without a repository must have the same fallback as disabling Git.
+            values = self.configure_version(source, root / "not a repository")
+            self.assertEqual(values["GitSha"], "unknown")
+            self.assertEqual(values["VersionString"], cases[-1][-1])
+
+    def test_tagged_rc_tagged_and_untagged_git_version_strings(self):
+        with tempfile.TemporaryDirectory(prefix="engine-version-git-") as temporary:
+            root = Path(temporary)
+            source = root / "producer source"
+            # Reuse local objects only; create no commits and perform no network access.
+            run("git", "clone", "--shared", "--no-checkout", "--no-tags", "--single-branch",
+                "--", str(ROOT), str(source), cwd=root)
+            copy_fixture_source(root)
+            sha = run("git", "rev-parse", "HEAD", cwd=source).stdout.strip()[:12]
+            run("git", "-c", "tag.gpgSign=false", "tag", "v9.9.9", cwd=source)
+            cases = (("1.2.3", False, "dev", f"1.2.3-dev+{sha}"),
+                     ("1.2.3", True, "", "1.2.3"),
+                     ("1.2.3-rc.2", False, "rc.2", f"1.2.3-rc.2+{sha}"),
+                     ("1.2.3-rc.2", True, "rc.2", "1.2.3-rc.2"),
+                     ("1.2.3-rc.2+build.001", True, "rc.2", "1.2.3-rc.2+build.001"))
+            for index, (version, tagged, prerelease, display) in enumerate(cases):
+                with self.subTest(version=version, tagged=tagged):
+                    (source / "VERSION").write_text(version + "\n", encoding="utf-8")
+                    if tagged:
+                        annotation = ("-a", "-m", "Version fixture") if "-rc." in version else ()
+                        run("git", "-c", "tag.gpgSign=false", "-c", "user.name=Fixture",
+                            "-c", "user.email=fixture@example.invalid", "tag", *annotation,
+                            f"v{version}", cwd=source)
+                    values = self.configure_version(source, root / f"build {index}")
+                    self.assertEqual(values, {"Version": version, "VersionNumeric": "1.2.3",
+                                              "VersionPrerelease": prerelease, "GitSha": sha,
+                                              "VersionString": display})
+
+    def test_version_flags_precede_runtime_initialization(self):
+        for relative, runtime in (("src/luminumbra_client/main_client.cpp", "ClientRuntimeState runtime;"),
+                                  ("src/luminumbra_server/main_server.cpp", "Log::Init();")):
+            with self.subTest(source=relative):
+                text = (ROOT / relative).read_text(encoding="utf-8")
+                main = text[text.index("int main(int argc, char* argv[]) {"):]
+                self.assertRegex(main, r"^int main\(int argc, char\* argv\[\]\) \{\s+"
+                                 r"if \(luminumbra::core::PrintEngineVersionIfRequested\(\s*"
+                                 r"argc, argv, luminumbra::core::SimulationIdentityValues::"
+                                 r"kAuthorityRulesRevision\)\) \{\s+return 0;\s+\}")
+                self.assertLess(main.index("PrintEngineVersionIfRequested"), main.index(runtime))
+        header = (ROOT / "src/luminumbra_common/core/EngineVersion.h.in").read_text(encoding="utf-8")
+        for flag in ("--version-json", "--version"):
+            with self.subTest(flag=flag):
+                self.assertRegex(header, r'if \(argument == "' + re.escape(flag)
+                                 + r'"\) \{[^}]*std::printf\([\s\S]*?return true;\s+\}')
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("add_test(NAME ServerVersionJson", cmake)
+        self.assertIn('("--root", "--version-json")', cmake)
 
 
 def consume():

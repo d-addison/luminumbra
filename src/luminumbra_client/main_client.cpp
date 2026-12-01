@@ -44,6 +44,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "audio/NullAudioManager.h"
 #include "core/BenchmarkPose.h"
 #include "core/Debug.h"
+#include "core/EngineVersion.h"
 #include "core/FrameLimiter.h"
 #include "core/GameState.h"
 #include "core/HardwareInfo.h"
@@ -1447,6 +1448,10 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
 // Grandfathered monolith: main() currently scores 1281 against the gate's 250 threshold.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 int main(int argc, char* argv[]) {
+    if (luminumbra::core::PrintEngineVersionIfRequested(
+            argc, argv, luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision)) {
+        return 0;
+    }
     const auto benchmark_process_start = std::chrono::steady_clock::now();
     ClientRuntimeState runtime;
     auto& g_camera = runtime.camera;
