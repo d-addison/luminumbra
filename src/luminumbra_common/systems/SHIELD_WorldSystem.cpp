@@ -10,6 +10,7 @@
 #include "../world/HydraulicErosion.h" //
 #include "../world/MarchingCubes.h"
 #include "../world/NearTerrainMeshSnapshot.h"
+#include "RegionalWater.h"
 #include "WaterSystem.h"
 #include "core/Profiler.h"
 #include "entt/entity/fwd.hpp"
@@ -8070,7 +8071,8 @@ std::size_t SHIELD_WorldSystem::water_column_capacity() const {
 }
 
 bool SHIELD_WorldSystem::reserve_water_columns(std::span<const ChunkID> ids) {
-    if (ids.size() > 832) {
+    static_assert(kMaxWaterReservations >= RegionalWater::kMaxSimulationColumns);
+    if (ids.size() > RegionalWater::kMaxSimulationColumns) {
         throw std::invalid_argument("Regional water reservation cap exceeded");
     }
     if (ids.empty()) {
@@ -8194,7 +8196,7 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::resolve_water_column(const IVec3& coo
         chunk->water_sim_terrain_height.empty() && chunk->water_rest_level.empty() &&
         chunk->water_src_mm.empty();
     const bool generate = !restored && !pristine;
-    if (m_admitted_water_columns.size() >= 832) {
+    if (m_admitted_water_columns.size() >= RegionalWater::kMaxSimulationColumns) {
         throw std::invalid_argument("Regional water admission cap exceeded");
     }
 
@@ -8271,7 +8273,8 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::resolve_water_column(const IVec3& coo
 
 void SHIELD_WorldSystem::discard_unclaimed_water_columns(
     std::span<const std::shared_ptr<Chunk>> candidates, std::span<const ChunkID> reservations) {
-    if (candidates.size() > 832 || reservations.size() > 832) {
+    if (candidates.size() > RegionalWater::kMaxSimulationColumns ||
+        reservations.size() > RegionalWater::kMaxSimulationColumns) {
         throw std::invalid_argument("Regional water candidate cleanup cap exceeded");
     }
     const Persistence::WorldSaveService::SaveOwnership ownership;
@@ -8310,7 +8313,8 @@ void SHIELD_WorldSystem::discard_unclaimed_water_columns(
         invalidate_collision_samples(chunk->get_coords());
     }
     // Resolution can fail before returning a handle. Inspect only retained owners,
-    // never worker arrays, disk records or terrain, for these <=832 reservations.
+    // never worker arrays, disk records or terrain, for at most
+    // RegionalWater::kMaxSimulationColumns reservations.
     for (const auto id : reservations) {
         const auto live = m_streaming_state.chunks.find(id);
         const auto parked = m_parked.find(id);

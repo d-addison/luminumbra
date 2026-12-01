@@ -4432,13 +4432,15 @@ TEST(WaterSeedInputs, LoadingAdmittedAndPublishedHandlesRefuseWithoutReadingStor
 }
 
 TEST(WaterSeedInputs, AdmissionCapRefusesBeforeGenerationAndCleanupReleasesParkedCapacity) {
+    constexpr auto cap = Systems::RegionalWater::kMaxSimulationColumns;
+    constexpr auto cap_coord = static_cast<int>(cap);
     ColumnFixture fixture;
     std::vector<std::shared_ptr<Chunk>> candidates;
-    candidates.reserve(832);
+    candidates.reserve(cap);
     // Full pristine live caches plus one generated parked admission exercise the
-    // real 832-column cap while generating terrain only twice. At most 832 fixed
-    // 17^3 lattices are retained.
-    for (int x = 0; x < 831; ++x) {
+    // kMaxSimulationColumns cap while generating terrain only twice. At most
+    // kMaxSimulationColumns fixed 17^3 lattices are retained.
+    for (int x = 0; x < cap_coord - 1; ++x) {
         auto chunk = std::make_shared<Chunk>(IVec3(x, 0, 0));
         chunk->sdf_data.resize(17u * 17u * 17u);
         chunk->heightmap_data.resize(17u * 17u);
@@ -4447,19 +4449,20 @@ TEST(WaterSeedInputs, AdmissionCapRefusesBeforeGenerationAndCleanupReleasesParke
         ASSERT_EQ(fixture.world.resolve_water_column(chunk->get_coords()), chunk);
         candidates.push_back(chunk);
     }
-    const auto parked = fixture.world.resolve_water_column({831, 0, 0});
+    const auto parked = fixture.world.resolve_water_column({cap_coord - 1, 0, 0});
     ASSERT_NE(parked, nullptr);
     ASSERT_EQ(fixture.world.parking_status().parked_count, 1u);
     candidates.push_back(parked);
-    EXPECT_THROW(fixture.world.resolve_water_column({832, 0, 0}), std::invalid_argument);
+    EXPECT_THROW(fixture.world.resolve_water_column({cap_coord, 0, 0}), std::invalid_argument);
     EXPECT_EQ(fixture.world.water_columns_generated(), 1u);
     EXPECT_EQ(fixture.world.resolve_water_column({0, 0, 0}), candidates.front());
     const std::array stale{std::make_shared<Chunk>(IVec3(0)), std::shared_ptr<Chunk>{}};
     fixture.world.discard_unclaimed_water_columns(stale);
-    EXPECT_THROW(fixture.world.resolve_water_column({832, 0, 0}), std::invalid_argument);
+    EXPECT_THROW(fixture.world.resolve_water_column({cap_coord, 0, 0}), std::invalid_argument);
     // The admission-cap exception must roll back only its own reservation.
-    fixture.world.set_parked_bytes_limit(833 * SHIELD_WorldSystem::kWaterColumnReservationBytes);
-    const std::array last_slot{Chunk::calculate_id({833, 0, 0})};
+    fixture.world.set_parked_bytes_limit((cap + 1) *
+                                         SHIELD_WorldSystem::kWaterColumnReservationBytes);
+    const std::array last_slot{Chunk::calculate_id({cap_coord + 1, 0, 0})};
     ASSERT_TRUE(fixture.world.reserve_water_columns(last_slot));
     // Funding generates nothing: only the earlier parked admission was generated.
     EXPECT_EQ(fixture.world.water_columns_generated(), 1u);
@@ -4468,9 +4471,9 @@ TEST(WaterSeedInputs, AdmissionCapRefusesBeforeGenerationAndCleanupReleasesParke
     // Only the parked candidate is released; live admissions keep their handles.
     EXPECT_EQ(fixture.world.parking_status().parked_count, 0u);
     EXPECT_EQ(fixture.world.resolve_water_column({0, 0, 0}), candidates.front());
-    EXPECT_NE(fixture.world.resolve_water_column({832, 0, 0}), nullptr);
+    EXPECT_NE(fixture.world.resolve_water_column({cap_coord, 0, 0}), nullptr);
     EXPECT_EQ(fixture.world.water_columns_generated(), 2u);
-    EXPECT_THROW(fixture.world.resolve_water_column({833, 0, 0}), std::invalid_argument);
+    EXPECT_THROW(fixture.world.resolve_water_column({cap_coord + 1, 0, 0}), std::invalid_argument);
     fixture.world.clear_world(nullptr);
     EXPECT_NE(fixture.world.resolve_water_column({0, 0, 0}), nullptr);
 }
@@ -4790,7 +4793,8 @@ TEST(WaterSeedInputs, UnclaimedColumnCleanupIsBoundedAndChecksIdentityAfterParti
     columns[3]->mark_water_state_dirty();
     columns[3]->clear_water_state_dirty();
     ASSERT_TRUE(fixture.world.unpark_chunk(columns[4]->get_id()));
-    const std::vector<std::shared_ptr<Chunk>> oversized(833);
+    const std::vector<std::shared_ptr<Chunk>> oversized(
+        Systems::RegionalWater::kMaxSimulationColumns + 1);
     const auto before = fixture.world.parking_status().parked_bytes;
     EXPECT_THROW(fixture.world.discard_unclaimed_water_columns(oversized), std::invalid_argument);
     EXPECT_EQ(fixture.world.parking_status().parked_bytes, before);

@@ -6877,7 +6877,7 @@ TEST(RegionalWaterAdmission, ReservationsAreBoundedAtomicAndReleasedOnlyAfterCom
     const std::array duplicate{first_id, first_id};
     const std::array next{next_id};
     const std::array invalid{Chunk::calculate_id({0, 1, 0})};
-    const std::vector<ChunkID> oversized(833, first_id);
+    const std::vector<ChunkID> oversized(Planning::kMaxSimulationColumns + 1, first_id);
     EXPECT_THROW(shield.reserve_water_columns(oversized), std::invalid_argument);
     EXPECT_THROW(shield.reserve_water_columns(invalid), std::invalid_argument);
     EXPECT_TRUE(shield.reserve_water_columns({}));

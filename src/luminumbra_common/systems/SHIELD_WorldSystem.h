@@ -1190,8 +1190,9 @@ public:
                       std::size_t{32} * 32 *
                           (5 * sizeof(std::int32_t) + 3 * sizeof(float) + sizeof(Vec2)) <=
                   kWaterColumnReservationBytes);
-    // Retire matching unclaimed parked admissions; at most 832 per span. Live
-    // caches keep their reservations until a clean committed save or retirement.
+    // Retire matching unclaimed parked admissions; each span is bounded by
+    // RegionalWater::kMaxSimulationColumns. Live caches keep their reservations
+    // until a clean committed save or retirement.
     void discard_unclaimed_water_columns(std::span<const std::shared_ptr<Chunk>> candidates,
                                          std::span<const ChunkID> reservations = {});
     // Const work diagnostic: full terrain generations performed by column admission.
@@ -1473,7 +1474,8 @@ private:
     // until a clean committed save; at most 4096 fixed charges, also byte-limited.
     static constexpr std::size_t kMaxWaterReservations = 4096;
     std::set<ChunkID> m_water_column_reservations;
-    // Canonical handles after successful resolution; at most 832 candidates.
+    // Canonical handles after successful resolution; at most
+    // RegionalWater::kMaxSimulationColumns candidates.
     // Cleanup and residency retirement release these independently of saving.
     std::unordered_set<ChunkID> m_admitted_water_columns;
     std::uint64_t m_water_columns_generated = 0;

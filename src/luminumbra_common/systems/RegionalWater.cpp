@@ -73,8 +73,8 @@ using world::RegionState;
 
 world::RegionSchedule FilterSchedule(const Columns& columns,
                                      const world::RegionSchedule& schedule) {
-    // Each selected column has one owner: <= 9*64+256 = 832 owners, independent
-    // of ledger size. Only this bounded set is allocated or passed to planning.
+    // Each selected column has one owner: at most kMaxSimulationColumns owners,
+    // independent of ledger size. Only this bounded set is allocated or passed to planning.
     std::map<RegionKey, bool> owners;
     for (std::size_t i = 0; i < columns.size; ++i) {
         const auto coords = Chunk::decode_id(columns.ids[i]);
@@ -487,7 +487,7 @@ void Reconcile(const Groups& groups,
     // Only funding sees the full rings; execution may have no admitted group
     // for an owner that received no windows.
     // Never recredit owners or advance a cursor against the narrowed snapshot.
-    // Simulation admission bounds this pass to 832 owners and candidates.
+    // Simulation admission bounds this pass to kMaxSimulationColumns owners and candidates.
     for (const auto& funded : funding.regions) {
         const auto found = groups.find(funded.owner);
         if (found == groups.end()) {
@@ -1201,7 +1201,8 @@ void WaterSystem::UpdateRegionalFromSimulation(entt::registry& registry,
     }
     // Reserve the bounded append before stepping; never copy other consumers' work.
     completed.reserve(completed.size() + columns.size);
-    // At most 832 lookups and handles; no world scan or growing admission container.
+    // At most RegionalWater::kMaxSimulationColumns lookups and handles; no world scan
+    // or growing admission container.
     std::array<std::shared_ptr<Chunk>, std::tuple_size_v<decltype(columns.ids)>> participants{};
     std::vector<RegionalWater::Resident> residents;
     residents.reserve(columns.size);

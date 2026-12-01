@@ -28,6 +28,19 @@ def function(source, name):
 
 
 class RegionAuthorityWiring(unittest.TestCase):
+    def test_water_admission_cap_uses_one_named_constant(self):
+        shield = SOURCE.read_text(encoding="utf-8")
+        reserve = function(shield, "bool SHIELD_WorldSystem::reserve_water_columns(")
+        self.assertIn("static_assert(kMaxWaterReservations >= "
+                      "RegionalWater::kMaxSimulationColumns);", reserve)
+        self.assertIn("ids.size() > RegionalWater::kMaxSimulationColumns", reserve)
+        resolve = function(shield, "SHIELD_WorldSystem::resolve_water_column(")
+        self.assertIn("m_admitted_water_columns.size() >= "
+                      "RegionalWater::kMaxSimulationColumns", resolve)
+        discard = function(shield, "void SHIELD_WorldSystem::discard_unclaimed_water_columns(")
+        self.assertIn("candidates.size() > RegionalWater::kMaxSimulationColumns", discard)
+        self.assertIn("reservations.size() > RegionalWater::kMaxSimulationColumns", discard)
+
     def test_server_regional_diagnostics_follow_completed_water_authority(self):
         source = (ROOT / "src/luminumbra_server/ServerWorldRunner.cpp").read_text(
             encoding="utf-8")

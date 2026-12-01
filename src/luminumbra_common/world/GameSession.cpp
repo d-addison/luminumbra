@@ -390,7 +390,8 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
         // Project first-tick anchor admission on a private ledger, preserving an
         // explicitly empty published list. Without one, retain the spawn fallback.
         // Restored records can be absent or Frozen until that schedule wakes them.
-        // The copy is bounded by kMaxRegions; selection by 64 rings (576 columns).
+        // The copy is bounded by kMaxRegions; selection by
+        // RegionalWater::kMaxSimulationAnchors anchor rings.
         boot_ledger = m_activeRegionLedger;
         boot_ledger.schedule(WorldClock(m_worldClock.tick() + 1, m_worldClock.calendar()),
                              std::optional<std::span<const Vec3>>(projected_anchors),
@@ -417,7 +418,7 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
         m_waterSystem->UpdateRegionalFromSimulation(
             m_registry, settle_anchors, boot_ledger, schedule, completed);
         const auto& visits = m_waterSystem->regional_work().visits;
-        // At most 64 anchor rings and 256 sources (832 unique columns), as
+        // At most RegionalWater::kMaxSimulationColumns unique columns, as
         // enforced by the regional executor before admission and allocation.
         boot_water_columns.insert(visits.begin(), visits.end());
     };
