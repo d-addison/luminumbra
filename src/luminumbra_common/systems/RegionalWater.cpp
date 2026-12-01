@@ -18,7 +18,8 @@
 namespace Luminumbra::Systems::RegionalWater {
 Columns SelectColumns(std::span<const Vec3> anchors,
                       std::span<const Vec3> sources,
-                      const world::ActiveRegionLedger& ledger) {
+                      const world::ActiveRegionLedger& ledger,
+                      std::span<const ChunkID> crest_columns) {
     if (anchors.size() > kMaxSimulationAnchors || sources.size() > kMaxSimulationSources) {
         throw std::invalid_argument("Regional water simulation input cap exceeded");
     }
@@ -26,14 +27,16 @@ Columns SelectColumns(std::span<const Vec3> anchors,
     const auto append = [&](int x, int z) {
         if (x < Chunk::kPackedMinXz || x > Chunk::kPackedMaxXz || z < Chunk::kPackedMinXz ||
             z > Chunk::kPackedMaxXz) {
-            return;
+            return false;
         }
         const auto owner = world::ActiveRegionLedger::region_at(
             {static_cast<float>(x * CHUNK_SIZE_X), 0.0f, static_cast<float>(z * CHUNK_SIZE_Z)});
         const auto found = ledger.records().find(owner);
         if (found != ledger.records().end() && found->second.state != world::RegionState::Frozen) {
             columns.ids[columns.size++] = Chunk::calculate_id({x, 0, z});
+            return true;
         }
+        return false;
     };
     for (const auto& anchor : anchors) {
         ++columns.inputs_visited;
@@ -54,6 +57,21 @@ Columns SelectColumns(std::span<const Vec3> anchors,
         }
         const auto coords = SHIELD_WorldSystem::world_to_chunk_coords({source.x, 0.0f, source.z});
         append(coords.x, coords.z);
+    }
+    const auto crest_cap = kMaxSimulationSources - sources.size();
+    std::size_t admitted_crests = 0;
+    for (const auto id : crest_columns) {
+        if (admitted_crests == crest_cap) {
+            break;
+        }
+        const auto coords = Chunk::decode_id(id);
+        if (coords.y != 0) {
+            continue;
+        }
+        // append validates packed coordinates and the ledger before spending a slot.
+        if (append(coords.x, coords.z)) {
+            ++admitted_crests;
+        }
     }
     const auto end = columns.ids.begin() + static_cast<std::ptrdiff_t>(columns.size);
     std::sort(columns.ids.begin(), end);
@@ -1193,8 +1211,10 @@ void WaterSystem::UpdateRegionalFromSimulation(entt::registry& registry,
         sources[source_count++] = position;
         source_inputs.push_back(input);
     }
-    const auto columns =
-        RegionalWater::SelectColumns(anchors, {sources.data(), source_count}, ledger);
+    const auto columns = RegionalWater::SelectColumns(anchors,
+                                                      {sources.data(), source_count},
+                                                      ledger,
+                                                      m_shield_system->waterfall_crest_columns());
     const auto selected_schedule = RegionalWater::FilterSchedule(columns, schedule);
     if (completed.size() > world::ActiveRegionLedger::kMaxRegions - columns.size) {
         throw std::invalid_argument("Regional water completed work cap exceeded");

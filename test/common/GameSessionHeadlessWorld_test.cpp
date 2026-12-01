@@ -20936,12 +20936,16 @@ TEST(GameSessionHeadlessWorldTest, HostBoundaryInputsShareAuthoritySequenceWitho
         for (auto* session : {&server, &networked, &local}) {
             ASSERT_FALSE(session->GetRegionSchedulerFault());
             EXPECT_EQ(session->GetPhysicsSystem()->simulation_collision_sample_count(), 9u);
+            const auto columns = Luminumbra::Systems::RegionalWater::SelectColumns(
+                anchors,
+                {},
+                session->GetActiveRegionLedger(),
+                session->GetWorldSystem()->waterfall_crest_columns());
             EXPECT_LE(session->GetWaterSystem()->regional_work().participants_visited,
-                      Luminumbra::Systems::RegionalWater::kSimulationRingColumns);
-            // Admission visits kSimulationRingColumns selected descriptors, independent of
+                      columns.size);
+            // Admission visits the selected ring and crest descriptors, independent of
             // whether their payloads are resident, parked or still unseeded.
-            EXPECT_EQ(session->GetWaterSystem()->regional_work().residents_visited,
-                      Luminumbra::Systems::RegionalWater::kSimulationRingColumns);
+            EXPECT_EQ(session->GetWaterSystem()->regional_work().residents_visited, columns.size);
             // One published anchor and one registered sphere share the same nine columns.
             EXPECT_EQ(session->GetPhysicsSystem()->simulation_collision_owner_visit_count(), 2u);
         }
@@ -21025,9 +21029,16 @@ TEST(GameSessionHeadlessWorldTest, DefaultSimulationSmokeHasPositiveWetRegionSea
         int wet_pairs = 0;
         // Funding reserves border endpoints before inspecting their payloads.
         // At resolution 16 the seven-window budget leaves one interior credit
-        // per tick. Exercise two rounds of the admission ring so fractional
-        // owner credit and cursor rotation can seed both sampled endpoints.
-        constexpr auto columns = Luminumbra::Systems::RegionalWater::kSimulationRingColumns;
+        // per tick. Exercise two rounds of the admitted ring and crest columns so
+        // fractional owner credit and cursor rotation can seed both sampled endpoints.
+        ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        const auto columns = Luminumbra::Systems::RegionalWater::SelectColumns(
+                                 anchors,
+                                 {},
+                                 session.GetActiveRegionLedger(),
+                                 session.GetWorldSystem()->waterfall_crest_columns())
+                                 .size;
         for (std::size_t tick = 0; tick < 2 * columns; ++tick) {
             ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
             ASSERT_FALSE(session.GetRegionSchedulerFault());

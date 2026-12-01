@@ -10,6 +10,7 @@
 #include "../world/HydraulicErosion.h" //
 #include "../world/MarchingCubes.h"
 #include "../world/NearTerrainMeshSnapshot.h"
+#include "../world/WaterfallSites.h"
 #include "RegionalWater.h"
 #include "WaterSystem.h"
 #include "core/Profiler.h"
@@ -34,6 +35,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <span>
@@ -706,6 +708,41 @@ struct SHIELD_WorldSystem::SamplingCache {
     MaterialSamplingWork work{};
 };
 
+struct SHIELD_WorldSystem::WaterfallCrestCache {
+    std::once_flag once;
+    std::vector<ChunkID> columns;
+    std::atomic<std::uint64_t> scans{0};
+};
+
+const std::vector<ChunkID>& SHIELD_WorldSystem::waterfall_crest_columns() const {
+    const auto scope = acquire_worldgen_sample_scope();
+    auto& cache = *m_waterfall_crest_cache;
+    std::call_once(cache.once, [this, &cache] {
+        const auto sites = World::DetectWaterfalls(*this);
+        // At most 2 * 385 * 385 candidates from the default lattice before clustering.
+        std::vector<ChunkID> columns;
+        columns.reserve(sites.size());
+        for (const auto& site : sites) {
+            const auto coords = world_to_chunk_coords({site.crest.x, 0.0f, site.crest.z});
+            if (coords.x < Chunk::kPackedMinXz || coords.x > Chunk::kPackedMaxXz ||
+                coords.z < Chunk::kPackedMinXz || coords.z > Chunk::kPackedMaxXz) {
+                continue;
+            }
+            columns.push_back(Chunk::calculate_id(coords));
+        }
+        std::sort(columns.begin(), columns.end());
+        columns.erase(std::unique(columns.begin(), columns.end()), columns.end());
+        cache.columns = std::move(columns);
+        cache.scans.fetch_add(1, std::memory_order_relaxed);
+    });
+    return cache.columns;
+}
+
+std::uint64_t SHIELD_WorldSystem::waterfall_crest_scan_count() const {
+    const auto scope = acquire_worldgen_sample_scope();
+    return m_waterfall_crest_cache->scans.load(std::memory_order_relaxed);
+}
+
 SHIELD_WorldSystem::SHIELD_WorldSystem(JobSystem* job_system,
                                        WaterSystem* water_system,
                                        const TerrainGenParams& params,
@@ -734,6 +771,7 @@ SHIELD_WorldSystem::SHIELD_WorldSystem(const SHIELD_WorldSystem& source, WaterSe
     , m_humidity_generator(source.m_humidity_generator)
     , m_river_generator(source.m_river_generator)
     , m_water_system(nullptr) {
+    m_waterfall_crest_cache = std::make_unique<WaterfallCrestCache>();
     // The epoch is held by capture. Nodes are configured before publication and
     // replaced on reset, never mutated. Surface/rest sampling does not consult
     // material or structure tables: no content reload or world-sized data copy.
@@ -1345,6 +1383,8 @@ void SHIELD_WorldSystem::reinitialize_noise(const TerrainGenParams* params,
                        worldgen_epoch,
                        m_worldgen_epoch_mutex,
                        "Worldgen epoch lock wait");
+    // Default detection depends only on this generated identity, never water epochs.
+    m_waterfall_crest_cache = std::make_unique<WaterfallCrestCache>();
     // All seed payloads from the previous generator set become unusable. Never
     // wrap the key: at saturation consumers conservatively use inline sampling.
     const auto seed_generation = m_water_seed_terrain_generation.load(std::memory_order_relaxed);

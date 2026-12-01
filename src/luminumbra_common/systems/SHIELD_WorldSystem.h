@@ -685,6 +685,15 @@ public:
 
     static IVec3 world_to_chunk_coords(const Vec3& position);
 
+    // Generated crest columns, sorted and unique by packed Y=0 id. First use
+    // synchronously surveys the default fixed lattice, once per generated identity.
+    // Concurrent readers are safe; as with get_params(), returned references must
+    // not outlive an owner-thread seed/parameter reset. Chunk clearing and water
+    // edits preserve this cache because neither changes generated-world queries.
+    [[nodiscard]] const std::vector<ChunkID>& waterfall_crest_columns() const;
+    // Const diagnostic: completed default scans in the current generated identity.
+    [[nodiscard]] std::uint64_t waterfall_crest_scan_count() const;
+
     // --- API for WorldGenViewer ---
     const TerrainGenParams& get_params() const {
         return m_params;
@@ -1314,6 +1323,8 @@ private:
 
     StreamingState m_streaming_state;
     // the worldgen-epoch gate (see acquire_worldgen_sample_scope).
+    struct WaterfallCrestCache;
+    std::unique_ptr<WaterfallCrestCache> m_waterfall_crest_cache;
     mutable std::shared_mutex m_worldgen_epoch_mutex;
     mutable std::atomic<bool> m_worldgen_writer_pending{false};
     std::atomic<std::uint64_t> m_water_seed_terrain_generation{0};

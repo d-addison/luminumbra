@@ -8,10 +8,21 @@ Native qualification remains pending for v0.3.2 (in preparation).
 ## Planning and execution
 
 The planner consumes a bounded participation snapshot selected from simulation
-anchors and physical sources. Residency does not define that simulation horizon.
+anchors, physical sources and generated waterfall crests. Residency does not define
+that simulation horizon.
 Only funded columns may read committed payloads or generate terrain. Missing or
 frozen owners are sealed, and parking pressure can defer the entire opportunity.
 Planning leaves chunks, debt and cursors unchanged.
+
+The shared pure waterfall detector surveys the default 768 m half-extent lattice
+at 4 m spacing. Its full site vector supplies sorted, unique packed Y=0 crest
+columns, cached once per generated seed and terrain parameters, independent of edits.
+Admission appends anchor rings in input order (each row-major), explicit sources
+in input order, then crest columns in ascending packed-id order. Every column
+requires a present, non-Frozen ledger owner. Invalid crest columns are skipped.
+After that gate, crest entries consume the remaining `256 - sources.size()` slots;
+explicit sources retain priority, and duplicates consume slots before the final
+sort and unique. Boot projection and simulation ticks use this same crest list.
 
 Each admitted owner has a canonical candidate order. Budgeted preparation can
 initialize or resize a selected grid; kernels and seams consume the same bounded

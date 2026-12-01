@@ -21,7 +21,8 @@ namespace Luminumbra::Systems::RegionalWater {
 inline constexpr std::size_t kMaxResidents = std::size_t{1} << 20;
 inline constexpr std::size_t kMaxSources = std::size_t{1} << 20;
 // Admission scratch is inline: at most 64 simulation anchors with a 5x5 ring,
-// plus 256 explicit sources. Duplicate columns coalesce by packed Y=0 identity.
+// plus 256 explicit sources and generated crests combined. Duplicate columns
+// coalesce by packed Y=0 identity.
 inline constexpr std::size_t kMaxSimulationAnchors = 64;
 inline constexpr std::size_t kMaxSimulationSources = 256;
 inline constexpr int kSimulationRingRadius = 2;
@@ -36,10 +37,17 @@ struct Columns {
 };
 // Pure, bounded admission from simulation inputs. Unknown/frozen owners are sealed.
 // Invalid anchors are ignored exactly as by the ledger; invalid sources refuse.
+// Append anchors in input order, each ring row-major, then explicit sources in
+// input order, then the supplied sorted unique crest ids in ascending packed order.
+// Every append requires a present, non-Frozen owner. Invalid/non-Y=0 crest ids
+// are skipped. After that gate, at most kMaxSimulationSources - sources.size()
+// crest entries append (duplicates still spend a slot); explicit sources take priority.
+// The final output is sorted and unique. inputs_visited counts anchors/sources only.
 // Neither residency nor asynchronous preparation is an input.
 [[nodiscard]] Columns SelectColumns(std::span<const Vec3> anchors,
                                     std::span<const Vec3> sources,
-                                    const world::ActiveRegionLedger& ledger);
+                                    const world::ActiveRegionLedger& ledger,
+                                    std::span<const ChunkID> crest_columns = {});
 
 struct Resident {
     ChunkID id = 0;

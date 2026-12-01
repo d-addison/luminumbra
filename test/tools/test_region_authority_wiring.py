@@ -62,6 +62,80 @@ class RegionAuthorityWiring(unittest.TestCase):
         self.assertIn("candidates.size() > RegionalWater::kMaxSimulationColumns", discard)
         self.assertIn("reservations.size() > RegionalWater::kMaxSimulationColumns", discard)
 
+    def test_crests_share_source_capacity_and_the_owner_gate(self):
+        header = (ROOT / "src/luminumbra_common/systems/RegionalWater.h").read_text(
+            encoding="utf-8")
+        self.assertIn("std::span<const ChunkID> crest_columns = {}", header)
+        source = (ROOT / "src/luminumbra_common/systems/RegionalWater.cpp").read_text(
+            encoding="utf-8")
+        select = function(source, "Columns SelectColumns(")
+        append = function(select, "const auto append =")
+        self.assertLess(append.index("found != ledger.records().end()"),
+                        append.index("columns.ids[columns.size++]"))
+        self.assertLess(append.index("found->second.state != world::RegionState::Frozen"),
+                        append.index("columns.ids[columns.size++]"))
+        self.assertIn("return true;", append)
+        self.assertIn("return false;", append)
+        self.assertIn("crest_cap = kMaxSimulationSources - sources.size();", select)
+        crests = function(select, "for (const auto id : crest_columns)")
+        self.assertIn("if (admitted_crests == crest_cap) { break; }", crests)
+        self.assertIn("if (coords.y != 0) { continue; }", crests)
+        self.assertIn("if (append(coords.x, coords.z)) { ++admitted_crests; }", crests)
+        self.assertNotIn("inputs_visited", crests)
+        self.assertNotIn("sort(crest", select)
+        self.assertLess(select.index("for (const auto& source : sources)"),
+                        select.index("for (const auto id : crest_columns)"))
+        update = function(source, "void WaterSystem::UpdateRegionalFromSimulation(")
+        self.assertIn("ledger, m_shield_system->waterfall_crest_columns()", update)
+        session = (ROOT / "src/luminumbra_common/world/GameSession.cpp").read_text(
+            encoding="utf-8")
+        boot = function(session, "bool GameSession::SettleInitialSimulation(")
+        for anchors in ("projected_anchors", "settle_anchors"):
+            self.assertIn("SelectColumns( " + anchors +
+                          ", {}, boot_ledger, ws->waterfall_crest_columns())", boot)
+
+    def test_crest_regressions_are_registered_in_existing_common_sources(self):
+        native = (ROOT / "test/common/WaterSeedInputs_test.cpp").read_text(encoding="utf-8")
+        for case in ("WaterCrestChunkTwoChunksFromAnchorGetsLiveGrid",
+                     "WaterCrestChunkDistantFromEveryAnchorGetsLiveGrid"):
+            regression = function(native, "TEST(WaterSeedInputs, " + case + ")")
+            self.assertLess(regression.index("jobs.startup(2);"),
+                            regression.index("world::GameSession "))
+            self.assertIn("tick < 30", regression)
+            self.assertIn("TickSimulation(1.0 / 30.0)", regression)
+            self.assertIn("debug_water_grid_at(crest.x, crest.z)", regression)
+        cache = function(native, "TEST(WaterSeedInputs, "
+                         "GeneratedCrestColumnsMatchUnfilteredSitesAndCacheAcrossReaders)")
+        for token in ("{424242, 777}", "World::DetectWaterfalls(world)",
+                      "waterfall_crest_scan_count()", "first.join()", "second.join()",
+                      "world.clear_world(nullptr)", "world.set_params(params)",
+                      "world.set_seed(seed + 1)", "water.EditTerrainBed("):
+            self.assertIn(token, cache)
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("common/WaterSeedInputs_test.cpp", cmake)
+        self.assertIn("common/RegionalWater_test.cpp", cmake)
+        self.assertIn("gtest_discover_tests(${_lum_gtest_target}", cmake)
+
+    def test_generated_crest_cache_uses_the_world_identity_epoch(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        cache = function(source, "SHIELD_WorldSystem::waterfall_crest_columns() const")
+        for token in ("acquire_worldgen_sample_scope()", "std::call_once(cache.once",
+                      "World::DetectWaterfalls(*this)", "world_to_chunk_coords(",
+                      "Chunk::kPackedMinXz", "Chunk::kPackedMaxXz",
+                      "std::sort(columns.begin(), columns.end())",
+                      "std::unique(columns.begin(), columns.end())"):
+            self.assertIn(token, cache)
+        self.assertNotIn("water_epoch", cache)
+        reset = function(source, "void SHIELD_WorldSystem::reinitialize_noise(")
+        self.assertLess(reset.index("m_worldgen_epoch_mutex"),
+                        reset.index("m_waterfall_crest_cache ="))
+        self.assertNotIn("m_waterfall_crest_cache", function(
+            source, "void SHIELD_WorldSystem::clear_world("))
+        client = (ROOT / "src/luminumbra_client/rendering/WaterfallDetect.h").read_text(
+            encoding="utf-8")
+        for name in ("DetectWaterfalls", "WaterfallSite", "WaterfallDetectParams"):
+            self.assertIn("using World::" + name + ";", client)
+
     def test_server_regional_diagnostics_follow_completed_water_authority(self):
         source = (ROOT / "src/luminumbra_server/ServerWorldRunner.cpp").read_text(
             encoding="utf-8")

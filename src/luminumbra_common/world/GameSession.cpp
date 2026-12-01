@@ -391,7 +391,8 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
         // explicitly empty published list. Without one, retain the spawn fallback.
         // Restored records can be absent or Frozen until that schedule wakes them.
         // The copy is bounded by kMaxRegions; selection by
-        // RegionalWater::kMaxSimulationAnchors rings of kSimulationRingColumns columns.
+        // RegionalWater::kMaxSimulationAnchors rings plus kMaxSimulationSources
+        // explicit source/crest columns.
         boot_ledger = m_activeRegionLedger;
         boot_ledger.schedule(WorldClock(m_worldClock.tick() + 1, m_worldClock.calendar()),
                              std::optional<std::span<const Vec3>>(projected_anchors),
@@ -401,8 +402,8 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
                                  // hypothetical digests are never inspected or published by boot.
                                  return m_activeRegionLedger.records().at(key).frozen_digest;
                              });
-        const auto columns =
-            Systems::RegionalWater::SelectColumns(projected_anchors, {}, boot_ledger);
+        const auto columns = Systems::RegionalWater::SelectColumns(
+            projected_anchors, {}, boot_ledger, ws->waterfall_crest_columns());
         boot_water_columns.insert(columns.ids.begin(),
                                   columns.ids.begin() + static_cast<std::ptrdiff_t>(columns.size));
     }
@@ -411,7 +412,8 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
             return;
         const auto schedule = boot_ledger.schedule(
             WorldClock(++boot_tick), std::optional<std::span<const Vec3>>(settle_anchors));
-        const auto columns = Systems::RegionalWater::SelectColumns(settle_anchors, {}, boot_ledger);
+        const auto columns = Systems::RegionalWater::SelectColumns(
+            settle_anchors, {}, boot_ledger, ws->waterfall_crest_columns());
         boot_water_columns.insert(columns.ids.begin(),
                                   columns.ids.begin() + static_cast<std::ptrdiff_t>(columns.size));
         std::vector<RegionWork> completed;

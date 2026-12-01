@@ -181,7 +181,7 @@ public:
     // schedule is authoritative; planning filters it to admitted due owners. Admission uses
     // at most RegionalWater::kMaxSimulationColumns candidates from
     // RegionalWater::kMaxSimulationAnchors anchors and
-    // RegionalWater::kMaxSimulationSources sources;
+    // RegionalWater::kMaxSimulationSources explicit sources and generated crests combined;
     // only funded columns may read committed payloads or generate terrain.
     // Parking pressure defers the whole call without publishing accounting.
     void UpdateRegionalFromSimulation(entt::registry& registry,

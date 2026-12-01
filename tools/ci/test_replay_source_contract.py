@@ -287,8 +287,9 @@ class ReplaySourceContract(unittest.TestCase):
         self.assertIn("std::optional<std::span<const Vec3>>(projected_anchors)", observation)
         self.assertNotIn("m_activeRegionLedger.schedule(", settle)
         self.assertIn(
-            "Systems::RegionalWater::SelectColumns(projected_anchors, {}, boot_ledger)",
-            observation)
+            "Systems::RegionalWater::SelectColumns( projected_anchors, {}, boot_ledger, "
+            "ws->waterfall_crest_columns())",
+            " ".join(observation.split()))
         self.assertRegex(runner, r"if \(boot_anchors.empty\(\) && m_session->ActiveRegionsEnabled\(\)\) \{"
                          r"[^}]*if \(!m_session->SimulationHostIntegrationEnabled\(\)\) \{\s*"
                          r"m_session->SetReplicatedSimulationAnchors\(\{\}\);\s*"

@@ -5610,8 +5610,118 @@ TEST(RegionalWaterAdmission, FiveByFiveRingOrderAndOverlappingColumnsAreDetermin
     }
 }
 
+TEST(RegionalWaterAdmission, CrestsUseTheLedgerGateAndCanonicalUniqueOrder) {
+    auto ledger = PlanningLedger({{0, 0}, {1, 0}});
+    const auto active = Chunk::calculate_id({20, 0, 20});
+    const auto frozen = Chunk::calculate_id({40, 0, 20});
+    const auto absent = Chunk::calculate_id({80, 0, 20});
+    auto& records = const_cast<std::map<RegionKey, world::ActiveRegionRecord>&>(ledger.records());
+    records.at({1, 0}).state = RegionState::Frozen;
+    const std::array anchors{Vec3(64, 0, 64)};
+    const std::array sources{Vec3(160, 0, 160)};
+    std::array crests{
+        active, frozen, absent, Chunk::calculate_id({4, 0, 4}), Chunk::calculate_id({10, 0, 10})};
+    std::sort(crests.begin(), crests.end());
+    const auto baseline = Planning::SelectColumns(anchors, sources, ledger);
+    const auto columns = Planning::SelectColumns(anchors, sources, ledger, crests);
+    EXPECT_EQ(columns.size, baseline.size + 1);
+    EXPECT_EQ(columns.inputs_visited, baseline.inputs_visited);
+    std::vector<ChunkID> expected(
+        baseline.ids.begin(), baseline.ids.begin() + static_cast<std::ptrdiff_t>(baseline.size));
+    expected.push_back(active);
+    std::sort(expected.begin(), expected.end());
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), columns.ids.begin()));
+    const auto empty = Planning::SelectColumns(anchors, sources, ledger, {});
+    EXPECT_EQ(empty.ids, baseline.ids);
+    EXPECT_EQ(empty.size, baseline.size);
+    const std::array active_crest{active};
+    EXPECT_EQ(Planning::SelectColumns({}, {}, ledger, active_crest).size, 1u);
+    records.at({0, 0}).state = RegionState::Frozen;
+    EXPECT_EQ(Planning::SelectColumns({}, {}, ledger, active_crest).size, 0u);
+    const auto untracked = PlanningLedger({{1, 0}});
+    EXPECT_EQ(Planning::SelectColumns({}, {}, untracked, active_crest).size, 0u);
+}
+
+TEST(RegionalWaterAdmission, CrestsSpendOnlyRemainingSourceSlotsAfterTheLedgerGate) {
+    auto ledger = PlanningLedger({{0, 0}, {1, 0}});
+    auto& records = const_cast<std::map<RegionKey, world::ActiveRegionRecord>&>(ledger.records());
+    records.at({1, 0}).state = RegionState::Frozen;
+    std::vector<Vec3> sources;
+    for (int i = 0; i < 250; ++i) {
+        sources.emplace_back(static_cast<float>((i % 25) * CHUNK_SIZE_X),
+                             0.0f,
+                             static_cast<float>((i / 25) * CHUNK_SIZE_Z));
+    }
+    std::vector<ChunkID> crests;
+    for (int x = 0; x < 20; ++x) {
+        crests.push_back(Chunk::calculate_id({x, 0, 20}));
+    }
+    // Refused owners precede every admitted crest; they must not consume slots.
+    crests.push_back(Chunk::calculate_id({40, 0, 0}));
+    crests.push_back(Chunk::calculate_id({80, 0, 0}));
+    std::sort(crests.begin(), crests.end());
+    const auto columns = Planning::SelectColumns({}, sources, ledger, crests);
+    EXPECT_EQ(columns.size, 256u);
+    EXPECT_LE(columns.size, Planning::kMaxSimulationColumns);
+    EXPECT_EQ(columns.inputs_visited, sources.size());
+    const auto end = columns.ids.begin() + static_cast<std::ptrdiff_t>(columns.size);
+    for (int x = 0; x < 20; ++x) {
+        EXPECT_EQ(std::binary_search(columns.ids.begin(), end, Chunk::calculate_id({x, 0, 20})),
+                  x < 6);
+    }
+    for (int i = 250; i < 256; ++i) {
+        sources.emplace_back(static_cast<float>(i * CHUNK_SIZE_X), 0.0f, 0.0f);
+        ledger.mark_edited(ActiveRegionLedger::region_at(sources.back()), WorldClock{});
+    }
+    const auto explicit_only = Planning::SelectColumns({}, sources, ledger);
+    const auto full = Planning::SelectColumns({}, sources, ledger, crests);
+    EXPECT_EQ(full.size, 256u);
+    EXPECT_EQ(full.ids, explicit_only.ids);
+    sources.emplace_back(0.0f);
+    EXPECT_THROW(static_cast<void>(Planning::SelectColumns({}, sources, ledger, crests)),
+                 std::invalid_argument);
+    crests.clear();
+    for (int i = 0; i < 300; ++i) {
+        crests.push_back(Chunk::calculate_id({i % 30, 0, i / 30}));
+    }
+    std::sort(crests.begin(), crests.end());
+    const auto crest_only = Planning::SelectColumns({}, {}, ledger, crests);
+    EXPECT_EQ(crest_only.size, 256u);
+    EXPECT_EQ(crest_only.inputs_visited, 0u);
+    EXPECT_TRUE(std::equal(crests.begin(), crests.begin() + 256, crest_only.ids.begin()));
+}
+
+TEST(RegionalWaterAdmission, DuplicateCrestAppendsSpendTheRemainingSlotBeforeCoalescing) {
+    auto ledger = PlanningLedger({{0, 0}});
+    const std::vector<Vec3> sources(255, Vec3(0.0f));
+    const std::array crests{Chunk::calculate_id({0, 0, 0}), Chunk::calculate_id({20, 0, 20})};
+    const auto columns = Planning::SelectColumns({}, sources, ledger, crests);
+    EXPECT_EQ(columns.size, 1u);
+    EXPECT_EQ(columns.ids[0], crests[0]);
+    EXPECT_EQ(columns.inputs_visited, sources.size());
+}
+
+TEST(RegionalWaterAdmission, InvalidCrestWordsAreSkippedWithoutThrowing) {
+    auto ledger = PlanningLedger({{0, 0}});
+    // All 64 bits encode coordinates, so decoded X/Z always fit the packed range.
+    // Nonzero Y and the maximal word are non-column ids and must be ignored.
+    const std::array crests{Chunk::calculate_id({4, 1, 4}),
+                            Chunk::calculate_id({4, -1, 4}),
+                            std::numeric_limits<ChunkID>::max()};
+    EXPECT_NO_THROW(static_cast<void>(Planning::SelectColumns({}, {}, ledger, crests)));
+    EXPECT_EQ(Planning::SelectColumns({}, {}, ledger, crests).size, 0u);
+}
+
+// These execution fixtures explicitly prescribe every participating column.
+// Generated crest admission has separate default-terrain integration coverage.
+TerrainGenParams AdmissionTerrainParams() {
+    TerrainGenParams params;
+    params.rivers_enabled = false;
+    return params;
+}
+
 TEST(RegionalWaterAdmission, DisabledAndInvalidPhysicalInputsDoNotAdmitColumns) {
-    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+    SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
     WaterSystem water(nullptr, &shield);
     shield.SetWaterSystem(&water);
     auto ledger = PlanningLedger({{0, 0}});
@@ -5639,7 +5749,7 @@ TEST(RegionalWaterAdmission, DisabledAndInvalidPhysicalInputsDoNotAdmitColumns) 
 }
 
 TEST(RegionalWaterAdmission, SourceOverflowAndRepeatedTicksRefuseBeforeAdmission) {
-    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+    SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
     WaterSystem water(nullptr, &shield);
     shield.SetWaterSystem(&water);
     shield.set_durable_residency(true);
@@ -5669,7 +5779,7 @@ TEST(RegionalWaterAdmission, EightFractionallyFundedRegionsInitializeOnDetermini
     std::array<std::vector<ChunkID>, 3> expected_visits;
     std::array<std::string, 3> expected_ledgers;
     for (const bool reverse : {false, true}) {
-        SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+        SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
         WaterSystem water(nullptr, &shield);
         shield.SetWaterSystem(&water);
         shield.set_durable_residency(true);
@@ -5724,7 +5834,7 @@ TEST(RegionalWaterAdmission, EightFractionallyFundedRegionsInitializeOnDetermini
 TEST(RegionalWaterAdmission, ThreeWindowBorderFundingKeepsBothEndpointsFlowingAcrossTicks) {
     for (const bool is_x : {false, true}) {
         SCOPED_TRACE(is_x);
-        SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+        SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
         WaterSystem water(nullptr, &shield);
         shield.SetWaterSystem(&water);
         shield.set_durable_residency(true);
@@ -5768,7 +5878,7 @@ TEST(RegionalWaterAdmission, ThreeWindowBorderFundingKeepsBothEndpointsFlowingAc
 }
 
 TEST(RegionalWaterAdmission, SleepingInteriorRefundsExcludeBorderOnlyDemandAndCannotStarveSources) {
-    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+    SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
     WaterSystem water(nullptr, &shield);
     shield.SetWaterSystem(&water);
     shield.set_durable_residency(true);
@@ -5851,7 +5961,7 @@ TEST(RegionalWaterAdmission, LargeLedgerSchedulesFundOnlySelectedDueOwnersInCano
         // Empty, one owner, two owners, and a selected owner absent from due.
         for (const std::size_t selection : {0u, 1u, 2u, 3u}) {
             SCOPED_TRACE(::testing::Message() << reverse << ',' << selection);
-            SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+            SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
             WaterSystem water(nullptr, &shield);
             shield.SetWaterSystem(&water);
             shield.set_durable_residency(true);
@@ -5914,7 +6024,7 @@ TEST(RegionalWaterAdmission, LargeLedgerSchedulesFundOnlySelectedDueOwnersInCano
 TEST(RegionalWaterAdmission, BorderFundingPayloadRefusalPreservesBothOwnersAccounting) {
     for (int payload = 0; payload < 3; ++payload) {
         SCOPED_TRACE(payload);
-        SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+        SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
         WaterSystem water(nullptr, &shield);
         shield.SetWaterSystem(&water);
         shield.set_durable_residency(true);
@@ -5970,7 +6080,7 @@ TEST(RegionalWaterAdmission, BorderFundingPayloadRefusalPreservesBothOwnersAccou
 }
 
 TEST(RegionalWaterAdmission, FundingCapsOwnerGrantsBeforeServingRemainingOwners) {
-    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+    SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
     WaterSystem water(nullptr, &shield);
     shield.SetWaterSystem(&water);
     shield.set_durable_residency(true);
@@ -6000,7 +6110,7 @@ TEST(RegionalWaterAdmission, FundingCapsOwnerGrantsBeforeServingRemainingOwners)
 
 TEST(RegionalWaterAdmission, ZeroWindowOwnersRetainFundingAccountingAndReceiveLaterService) {
     for (const std::uint64_t windows : {1u, 2u}) {
-        SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+        SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
         WaterSystem water(nullptr, &shield);
         shield.SetWaterSystem(&water);
         shield.set_durable_residency(true);
@@ -6051,7 +6161,7 @@ TEST(RegionalWaterAdmission, ZeroWindowOwnersRetainFundingAccountingAndReceiveLa
 }
 
 TEST(RegionalWaterAdmission, BorderParticipantsCannotDisplaceFundedInteriorIdentities) {
-    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+    SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
     WaterSystem water(nullptr, &shield);
     shield.SetWaterSystem(&water);
     shield.set_durable_residency(true);
@@ -6108,7 +6218,7 @@ TEST(RegionalWaterAdmission, BorderParticipantsCannotDisplaceFundedInteriorIdent
 }
 
 TEST(RegionalWaterAdmission, IdleFundedInteriorCannotBeReplacedByAnAwakeBorderParticipant) {
-    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+    SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
     WaterSystem water(nullptr, &shield);
     shield.SetWaterSystem(&water);
     shield.set_durable_residency(true);
@@ -6154,7 +6264,7 @@ TEST(RegionalWaterAdmission, IdleFundedInteriorCannotBeReplacedByAnAwakeBorderPa
 }
 
 TEST(RegionalWaterAdmission, ReconciliationPreservesTheFullColumnCursorRing) {
-    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+    SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
     WaterSystem water(nullptr, &shield);
     shield.SetWaterSystem(&water);
     shield.set_durable_residency(true);
@@ -6194,7 +6304,7 @@ TEST(RegionalWaterAdmission, ReconciliationPreservesTheFullColumnCursorRing) {
 }
 
 TEST(RegionalWaterAdmission, ZeroWholeWindowTickCarriesCreditIntoTheNextGrant) {
-    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+    SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
     WaterSystem water(nullptr, &shield);
     shield.SetWaterSystem(&water);
     shield.set_durable_residency(true);
@@ -6239,7 +6349,7 @@ TEST(RegionalWaterAdmission, SleepingFundedColumnsBoundCreditWithoutResettingThe
          {std::uint64_t{0}, world::water_share::kMaxDebt - 7 * world::water_share::kQ32}) {
         for (const bool one_awake : {false, true}) {
             SCOPED_TRACE(::testing::Message() << saved << ',' << one_awake);
-            SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+            SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
             WaterSystem water(nullptr, &shield);
             shield.SetWaterSystem(&water);
             shield.set_durable_residency(true);
@@ -6292,7 +6402,7 @@ TEST(RegionalWaterAdmission, SleepingFundedColumnsBoundCreditWithoutResettingThe
 }
 
 void CheckSleepingOwnerProgress(bool wake) {
-    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+    SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
     WaterSystem water(nullptr, &shield);
     shield.SetWaterSystem(&water);
     shield.set_durable_residency(true);
@@ -6372,7 +6482,7 @@ TEST(RegionalWaterAdmission, WakingOwnerResumesFairProgressWithoutIdleCredit) {
 }
 
 TEST(RegionalWaterAdmission, ReconciliationDoesNotRecreditFundedOwnersNearTheDebtCap) {
-    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+    SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
     WaterSystem water(nullptr, &shield);
     shield.SetWaterSystem(&water);
     shield.set_durable_residency(true);
@@ -6398,7 +6508,7 @@ TEST(RegionalWaterAdmission, ReconciliationDoesNotRecreditFundedOwnersNearTheDeb
 }
 
 TEST(RegionalWaterAdmission, OddPairReconciliationPublishesTheFundingCursor) {
-    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+    SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
     WaterSystem water(nullptr, &shield);
     shield.SetWaterSystem(&water);
     shield.set_durable_residency(true);
@@ -6426,7 +6536,7 @@ TEST(RegionalWaterAdmission, OddPairReconciliationPublishesTheFundingCursor) {
 TEST(RegionalWaterAdmission, FailedFundedPayloadResolutionDiscardsFundingAccounting) {
     for (const bool unreadable : {false, true}) {
         SCOPED_TRACE(unreadable);
-        SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+        SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
         WaterSystem water(nullptr, &shield);
         shield.SetWaterSystem(&water);
         shield.set_durable_residency(true);
@@ -6473,7 +6583,7 @@ TEST(RegionalWaterAdmission, FailedFundedPayloadResolutionDiscardsFundingAccount
 }
 
 TEST(RegionalWaterAdmission, TerrainGenerationIsFundedBeforeResolvingSixtyFourAnchors) {
-    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+    SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
     WaterSystem water(nullptr, &shield);
     shield.SetWaterSystem(&water);
     shield.set_durable_residency(true);
@@ -6503,7 +6613,7 @@ TEST(RegionalWaterAdmission, TerrainGenerationIsFundedBeforeResolvingSixtyFourAn
 }
 
 TEST(RegionalWaterAdmission, SavedTerrainReadsAreFundedBeforeResolvingSixtyFourAnchors) {
-    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+    SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
     WaterSystem water(nullptr, &shield);
     shield.SetWaterSystem(&water);
     shield.set_durable_residency(true);
@@ -6551,7 +6661,7 @@ TEST(RegionalWaterAdmission, SavedTerrainReadsAreFundedBeforeResolvingSixtyFourA
 TEST(RegionalWaterAdmission, ParkingPressureDiscardsAllFundingAndAllowsSameTickRetry) {
     for (const bool partial : {false, true}) {
         SCOPED_TRACE(partial);
-        SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+        SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
         WaterSystem water(nullptr, &shield);
         shield.SetWaterSystem(&water);
         shield.set_durable_residency(true);
@@ -6592,7 +6702,7 @@ TEST(RegionalWaterAdmission, ParkingPressureDiscardsAllFundingAndAllowsSameTickR
 }
 
 TEST(RegionalWaterAdmission, LatePayloadRefusalDiscardsEarlierUnclaimedColumns) {
-    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+    SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
     WaterSystem water(nullptr, &shield);
     shield.SetWaterSystem(&water);
     shield.set_durable_residency(true);
@@ -6627,7 +6737,7 @@ TEST(RegionalWaterAdmission, LatePayloadRefusalDiscardsEarlierUnclaimedColumns) 
 TEST(RegionalWaterAdmission, InvalidContextRefusesBeforeReadingOrPublishing) {
     for (int fault = 0; fault < 10; ++fault) {
         SCOPED_TRACE(fault);
-        SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+        SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
         WaterSystem water(nullptr, fault == 0 ? nullptr : &shield);
         shield.SetWaterSystem(&water);
         shield.set_durable_residency(fault != 1);
@@ -6676,7 +6786,7 @@ TEST(RegionalWaterAdmission, InvalidContextRefusesBeforeReadingOrPublishing) {
 }
 
 TEST(RegionalWaterAdmission, FilteredSourceComponentsStillObeyTheTraversalCap) {
-    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+    SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
     WaterSystem water(nullptr, &shield);
     shield.SetWaterSystem(&water);
     shield.set_durable_residency(true);
@@ -6707,7 +6817,7 @@ TEST(RegionalWaterAdmission, FilteredSourceComponentsStillObeyTheTraversalCap) {
 TEST(RegionalWaterAdmission, DisabledAndPausedCallsPreserveExistingWaterAndSaveBytes) {
     for (const bool paused : {false, true}) {
         SCOPED_TRACE(paused);
-        SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+        SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
         WaterSystem water(nullptr, &shield);
         shield.SetWaterSystem(&water);
         const auto chunk = TransactionChunk(0);
@@ -6745,7 +6855,7 @@ TEST(RegionalWaterAdmission, SleepingResizedSavedColumnsHaveTheSameColdAndRestor
     std::string expected_ledger;
     for (const bool restored : {false, true}) {
         SCOPED_TRACE(restored);
-        SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+        SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
         WaterSystem water(nullptr, &shield);
         shield.SetWaterSystem(&water);
         shield.set_durable_residency(true);
@@ -6796,7 +6906,7 @@ TEST(RegionalWaterAdmission, OffSavedColumnsPreserveRetainedWaterAndDoNotAbortFu
     for (const int disabled_x : {0, 32}) {
         for (int entry = 0; entry < 3; ++entry) {
             SCOPED_TRACE(::testing::Message() << disabled_x << ',' << entry);
-            SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+            SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
             WaterSystem water(nullptr, &shield);
             shield.SetWaterSystem(&water);
             shield.set_durable_residency(true);
@@ -6994,7 +7104,7 @@ TEST(RegionalWaterAdmission, ReservationsAreBoundedAtomicAndReleasedOnlyAfterCom
 }
 
 TEST(RegionalWaterAdmission, OneColumnCapacityFundsOneParticipantWithoutFaultOrExtraTerrain) {
-    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+    SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
     WaterSystem water(nullptr, &shield);
     shield.SetWaterSystem(&water);
     shield.set_durable_residency(true);
@@ -7053,7 +7163,7 @@ TEST(RegionalWaterAdmission, FullParkingRefusesBeforeGenerationAndRollsBackOnlyN
 TEST(RegionalWaterAdmission, ReservationPressureIsIndependentOfResidentCandidates) {
     for (int cache_state = 0; cache_state < 4; ++cache_state) {
         SCOPED_TRACE(cache_state);
-        SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 777);
+        SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
         WaterSystem water(nullptr, &shield);
         shield.SetWaterSystem(&water);
         shield.set_durable_residency(true);
