@@ -8641,6 +8641,50 @@ private:
     std::uint32_t scripted_errors_ = 0;
 };
 
+} // namespace
+
+TEST(RenderSmokeTest, FarDrawRecordErrorsAfterSubmissionInvalidateThePass) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    FarVolumeGlDriver driver({65536, 32768, 4});
+    const auto meshes = TilePoolMeshes();
+    auto allocation = UploadFarVolumeGpu(meshes[0], driver);
+    const auto* tile = dynamic_cast<const FarVolumeGlAllocation*>(allocation.get());
+    ASSERT_NE(tile, nullptr);
+    ASSERT_TRUE(tile->pooled());
+    ASSERT_TRUE(driver.BeginFarDrawRecords());
+    std::uint32_t record_index = 0;
+    ASSERT_TRUE(driver.AppendFarDrawRecord(tile->pool_slot(), {}, record_index));
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    const auto discard_enabled = glIsEnabled(GL_RASTERIZER_DISCARD);
+    for (const bool prior_draw : {true, false}) {
+        SCOPED_TRACE(prior_draw);
+        ASSERT_TRUE(driver.BindLiveOwnership({}));
+        driver.BindFarDrawRecordPass();
+        glEnable(GL_RASTERIZER_DISCARD);
+        if (prior_draw) {
+            EXPECT_TRUE(driver.DrawOwnedPooledTileRecord(
+                tile->pool_slot(), tile->index_count(), record_index));
+        }
+        {
+            GlErrorReadScope reads(1);
+            EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(
+                tile->pool_slot(), tile->index_count(), record_index));
+            EXPECT_EQ(reads.calls(), 1u);
+        }
+        driver.UnbindLiveOwnership();
+        EXPECT_EQ(driver.TakeDrainedErrorCount(), prior_draw ? 1u : 0u);
+        if (!discard_enabled) {
+            glDisable(GL_RASTERIZER_DISCARD);
+        }
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+namespace {
 // Production programs + checked uploaded allocations; full float attachments
 // expose depth, view position, motion and the unchanged material path directly.
 class SubmissionFixture final : public FarWorldPristineFixture {
