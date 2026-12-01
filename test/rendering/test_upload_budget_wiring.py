@@ -3787,7 +3787,7 @@ class NightLightingSourceTests(unittest.TestCase):
     def test_forward_and_deferred_keys_use_the_scaled_radiance(self):
         for filename in ('lighting_pass.frag', 'foliage.frag'):
             source = (ROOT / 'res/shaders' / filename).read_text(encoding='utf-8')
-            self.assertIn('const float kMoonKeyScale = 0.48;', source)
+            self.assertIn('const float kMoonKeyScale = 0.16;', source)
             self.assertIn('u_moonRadiance *', source)
             self.assertIn('kMoonKeyScale * u_moonIllum * SUN_IRRADIANCE_SCALE', source)
             self.assertNotIn('const vec3 kMoonColor', source)

@@ -4929,7 +4929,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x85f0935c712d916d)
+                         0xf8b91213a23a25aa)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
                          0x7289f9525f762361)
 
@@ -4944,11 +4944,20 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             shader = read(ROOT / "res/shaders" / path)
             scale = re.search(r"const float kMoonKeyScale = ([0-9.]+);", shader)
             self.assertIsNotNone(scale)
-            self.assertGreaterEqual(float(scale.group(1)), 0.48)
-            self.assertIn("const float kMoonAlbedoDesaturation = 0.85;", shader)
+            self.assertEqual(float(scale.group(1)), 0.16)
             self.assertIn("kMoonAlbedoDesaturation * moonAmbientWeight", shader)
         native = read(ROOT / "test/rendering/FarWorldFogGl_test.cpp")
-        self.assertIn("ProductionMoonlitSoilIsCoolAndMoonlessFillIsUnchanged", native)
+        self.assertIn("ProductionMoonlitGroundIsDimAndKeepsMaterialChroma", native)
+        self.assertIn("EXPECT_GE(luma, 28);", native)
+        self.assertIn("EXPECT_LE(luma, .40f * day_luma);", native)
+
+    def test_lunar_albedo_retains_material_chroma_in_both_shipping_paths(self):
+        for path in ("lighting_pass.frag", "foliage.frag"):
+            shader = read(ROOT / "res/shaders" / path)
+            self.assertIn("const float kMoonAlbedoDesaturation = 0.40;", shader)
+            self.assertIn("kMoonAlbedoDesaturation * moonAmbientWeight", shader)
+        native = read(ROOT / "test/rendering/FarWorldFogGl_test.cpp")
+        self.assertIn("EXPECT_GE(255 * (actual.g - std::max(actual.r, actual.b)), 6);", native)
 
     def test_compute_regression_source_pin_matches_the_production_shader(self):
         import hashlib

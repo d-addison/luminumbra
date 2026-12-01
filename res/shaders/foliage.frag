@@ -231,9 +231,9 @@ void main() {
     // gating it again here caused grass to lose the entire twilight handoff.
     float sunLum = max(max(u_sunColor.r, u_sunColor.g), u_sunColor.b);
     float nightFactor = 1.0 - smoothstep(0.0, 0.06, sunLum);
-    // Lunar vision reduces material chroma while retaining reflectance luminance.
-    // Match the deferred ground's response to the existing phase and radiance.
-    const float kMoonAlbedoDesaturation = 0.85;
+    // Lunar adaptation removes 40% of material chroma, preserving recognisable
+    // soil and grass hues at the same reflectance luminance under the cool key.
+    const float kMoonAlbedoDesaturation = 0.40;
     vec3 moonAlbedo = mix(albedo, vec3(dot(albedo, LUMA)), kMoonAlbedoDesaturation);
     float moonAmbientWeight = nightFactor * clamp(u_moonIllum, 0.0, 1.0) *
         clamp(max(u_moonRadiance.r, max(u_moonRadiance.g, u_moonRadiance.b)), 0.0, 1.0);
@@ -255,12 +255,12 @@ void main() {
     vec3 color = (ambient + direct) * ao;
 
     // Share the deferred key's radiance and scale, including phase and elevation.
-    // Lunar irradiance lifts dark terrain while remaining below daylight.
-    const float kMoonKeyScale = 0.48;
+    // Dim lunar irradiance preserves ground detail without a daylight wash.
+    const float kMoonKeyScale = 0.16;
     float ndlMoon = max(dot(N, -normalize(u_moonDir)), 0.0);
     // Wrap the moon Lambert a little (half-lit) so vertical blade backs aren't pure
-    // black under an overhead midnight moon; keep it dim. Hue = blade albedo crossed
-    // with the cool moon colour so it stays desaturated + blue-leaning.
+    // black under an overhead midnight moon; keep it dim. Blade albedo and the
+    // cool moon colour retain a muted green hue with a cool cast.
     float moonWrap = ndlMoon * 0.7 + 0.3;
     vec3 moonFill = (moonAlbedo / PI) * u_moonRadiance *
                     (kMoonKeyScale * u_moonIllum * SUN_IRRADIANCE_SCALE) * moonWrap;
