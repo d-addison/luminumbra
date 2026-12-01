@@ -651,6 +651,20 @@ class GpuStageAttributionWiring(unittest.TestCase):
             self.assertNotIn('glClientWaitSync', source)
 
 
+class PixCaptureLegWiring(unittest.TestCase):
+    def test_pix_leg_is_honest_on_opengl(self):
+        capture = read(CLIENT / 'rendering/CaptureHooks.cpp')
+        pix = block(block(capture, 'FrameCaptureSession BeginFrameCapture('),
+                    'case CaptureBackend::PIX:')
+        self.assertNotIn('->BeginCapture(', pix)
+        self.assertNotIn('session.active = true', pix)
+        for diagnostic in ('D3D12 only', 'OpenGL', 'RenderDoc', 'Nsight'):
+            self.assertIn(diagnostic, pix)
+        available = block(capture, 'bool IsCaptureSdkAvailable(')
+        pix_gate = available.split('case CaptureBackend::PIX:', 1)[1].split('case ', 1)[0]
+        self.assertIn('return false;', pix_gate)
+
+
 class RenderPassMetadataWiring(unittest.TestCase):
     def test_frame_refresh_uses_retained_schema_and_exact_draw_totals(self):
         source = read(CLIENT / "rendering/RenderPipeline.cpp")
