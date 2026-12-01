@@ -34,7 +34,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^project(Luminumbra VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          version=$(tr -d '\r' < VERSION)
           test "${GITHUB_REF_NAME}" = "v${version}"
           tag_object=$(git rev-parse "${GITHUB_REF_NAME}^{tag}")
           test "$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_object}" --jq .verification.verified)" = true

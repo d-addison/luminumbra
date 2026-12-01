@@ -95,7 +95,7 @@ void main() {
 
     // --- Foam bands at the crest and the plunge foot (widened so they read). ---
     // Crest froth (top ~18%) and plunge-pool foam (bottom ~30%) churn white.
-    float crest_foam = smoothstep(0.18, 0.0, fall_t);
+    float crest_foam = 1.0 - smoothstep(0.0, 0.18, fall_t);
     float plunge_foam = smoothstep(0.70, 1.0, fall_t);
     // Animate the plunge foam so the pool roils.
     float roil = 0.5 + 0.5 * value_noise(vec2(lane * 4.0, u_time * 2.2));

@@ -10,6 +10,7 @@
 #include "luminumbra_client/core/ScenarioRunner.h"
 #include "luminumbra_client/core/scenarios/ScenarioCommon.h"
 #include "luminumbra_client/rendering/Camera.h"
+#include "luminumbra_client/rendering/DiagnosticDrawTable.h"
 #include "luminumbra_client/rendering/DiagnosticReadback.h"
 #include "luminumbra_client/rendering/EnvironmentBrdfLut.gen.h"
 #include "luminumbra_client/rendering/FarLodSystem.h"
@@ -18,6 +19,7 @@
 #include "luminumbra_client/rendering/FarWorldDepthBias.h"
 #include "luminumbra_client/rendering/FarWorldHandoffRenderer.h"
 #include "luminumbra_client/rendering/FarWorldRenderer.h"
+#include "luminumbra_client/rendering/GBufferTargets.h"
 #include "luminumbra_client/rendering/Mesh.h"
 #include "luminumbra_client/rendering/PassShaderLayouts.h"
 #include "luminumbra_client/rendering/ProgramBinaryCache.h"
@@ -25,6 +27,8 @@
 #include "luminumbra_client/rendering/Shader.h"
 #include "luminumbra_client/rendering/ShaderSource.h"
 #include "luminumbra_client/rendering/SkyAtmosphereLut.h"
+#include "luminumbra_client/rendering/SkyDeckMetrics.h"
+#include "luminumbra_client/rendering/SkyTwilightModel.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
 #include "luminumbra_client/rendering/TreeLod.h"
 #include "luminumbra_client/rendering/passes/AerialPass.h"
@@ -3707,6 +3711,313 @@ FragColor = vec4(shadow, shadow, shadow, 1); })";
         glDeleteProgram(program);
 }
 
+// Returns the text of `name` up to `next` in a production shader, or an empty string.
+std::string ShaderSpan(const std::string& file, const char* name, const char* next) {
+    const std::string source = ReadTextFile(SourceRoot() / "res/shaders" / file);
+    const auto begin = source.find(name);
+    const auto end = begin == std::string::npos ? begin : source.find(next, begin);
+    return end == std::string::npos ? std::string() : source.substr(begin, end - begin);
+}
+
+// Shared compiler for extracted layer probes and the complete shipping dome.
+void CompileSkyProbeSource(const std::string& probe, GLuint& program) {
+    GLuint fragment = glCreateShader(GL_FRAGMENT_SHADER);
+    const char* text = probe.c_str();
+    glShaderSource(fragment, 1, &text, nullptr);
+    glCompileShader(fragment);
+    GLint compiled = GL_FALSE;
+    glGetShaderiv(fragment, GL_COMPILE_STATUS, &compiled);
+    ASSERT_EQ(compiled, GL_TRUE) << GetShaderInfoLog(fragment);
+    const GLuint vertex = CompileShader(SourceRoot() / "res/shaders/ssao.vert", GL_VERTEX_SHADER);
+    program = glCreateProgram();
+    glAttachShader(program, vertex);
+    glAttachShader(program, fragment);
+    glLinkProgram(program);
+    glDeleteShader(vertex);
+    glDeleteShader(fragment);
+    GLint linked = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    ASSERT_EQ(linked, GL_TRUE) << GetProgramInfoLog(program);
+}
+
+// Compiles the production sky dome noise (hash, noise, fbm, cloudCoverageAt) and aurora,
+// the two other copies of the cloud field hash, and a probe main() into one program
+// drawn by FullscreenFloatProbe.
+void CompileSkyDomeProbe(const std::string& probeMain, GLuint& program) {
+    const std::array<std::string, 4> spans = {
+        ShaderSpan("enhanced_skybox.frag", "float hash(vec2 p)", "// sample the sky-view LUT"),
+        ShaderSpan("enhanced_skybox.frag", "vec3 renderAurora(", "// Legacy authored gradient"),
+        ShaderSpan("lighting_pass.frag", "float cloud_hash(vec2 p)", "float cloud_noise("),
+        ShaderSpan("foliage.frag", "float fol_cloud_hash(vec2 p)", "float fol_cloud_noise(")};
+    std::string probe = R"(#version 450 core
+out vec4 FragColor;
+const float PI_SKY = 3.14159265359;
+uniform vec2 u_cloudScrollOffset;
+uniform float u_cloudCoverageAmount, u_cloudBiomeVariation;
+uniform float u_auroraStrength, u_stormSkyFloor, u_time;
+uniform vec4 u_probe;
+)";
+    for (const std::string& span : spans) {
+        ASSERT_FALSE(span.empty()) << "a sky probe function moved; update the probe";
+        probe += span;
+    }
+    probe += probeMain;
+    CompileSkyProbeSource(probe, program);
+}
+
+// Issue 1536: the dome clouds showed a hard vertical edge on a world axis, and zig-zag
+// steps elsewhere. The cloud field hash was fract(sin(dot(p, k)) * 43758.5), which
+// amplifies the rounding of the lattice corner coordinate: the same corner reached from
+// two neighbouring cells (i + 1 against the next cell's i) could hash differently on a GPU
+// whose compiler rounds those two paths differently. The hash must depend only on the
+// lattice cell: any point inside a cell hashes to the cell corner's value. The sky dome,
+// lighting pass and foliage copies must also agree, so dome clouds stay registered with
+// their ground shadows.
+TEST(RenderSmokeTest, SkyCloudFieldHashDependsOnlyOnTheLatticeCell) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    GLuint program = 0;
+    CompileSkyDomeProbe(R"(
+void main() {
+    float pixel = floor(gl_FragCoord.x);
+    vec2 corner = vec2(pixel * 131.0 + u_probe.x, pixel * -97.0 + u_probe.y);
+    FragColor = vec4(hash(corner), cloud_hash(corner), fol_cloud_hash(corner),
+                     hash(corner + u_probe.zw));
+})",
+                        program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    float largest_copy_difference = 0, largest_in_cell_difference = 0;
+    float lowest = 1, highest = 0;
+    for (const glm::vec2 origin : {glm::vec2(0), glm::vec2(-4000, 2500), glm::vec2(1, -1)}) {
+        // Offsets inside the cell, from one float step above the corner to just below the
+        // next corner.
+        for (const glm::vec2 offset : {glm::vec2(1e-3f, 0),
+                                       glm::vec2(0, 1e-3f),
+                                       glm::vec2(0.37f, 0.61f),
+                                       glm::vec2(0.999f)}) {
+            glUniform4f(
+                glGetUniformLocation(program, "u_probe"), origin.x, origin.y, offset.x, offset.y);
+            for (const glm::vec4& sample : probe.draw()) {
+                largest_copy_difference = std::max({largest_copy_difference,
+                                                    std::abs(sample.r - sample.g),
+                                                    std::abs(sample.r - sample.b)});
+                largest_in_cell_difference =
+                    std::max(largest_in_cell_difference, std::abs(sample.r - sample.a));
+                lowest = std::min(lowest, sample.r);
+                highest = std::max(highest, sample.r);
+            }
+        }
+    }
+    EXPECT_GE(lowest, 0.0f);
+    EXPECT_LT(highest, 1.0f);
+    EXPECT_GT(highest - lowest, 0.5f) << "the hash must still spread lattice corners over [0, 1)";
+    EXPECT_EQ(largest_copy_difference, 0.0f)
+        << "the sky dome, lighting pass and foliage cloud hashes must be identical";
+    EXPECT_EQ(largest_in_cell_difference, 0.0f)
+        << "the cloud hash changes inside a lattice cell, so rounding of a corner coordinate "
+           "changes the cloud field: a vertical seam in the dome clouds";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Issue 1536 at night: the aurora azimuth wraps from +pi to -pi behind the -X axis, and
+// the curtain noise must be continuous across it. Each probe pixel pair looks just
+// either side of the wrap at one elevation.
+TEST(RenderSmokeTest, SkyDomeAuroraIsContinuousAcrossTheAzimuthWrap) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    GLuint program = 0;
+    CompileSkyDomeProbe(R"(
+void main() {
+    int pixel = int(gl_FragCoord.x);
+    float y = 0.30 + 0.04 * float(pixel / 2);
+    float z = (pixel % 2 == 0) ? 2e-4 : -2e-4;
+    vec3 view = normalize(vec3(-sqrt(1.0 - y * y), y, z));
+    FragColor = vec4(renderAurora(view, 0.0), 1.0);
+})",
+                        program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    glUniform1f(glGetUniformLocation(program, "u_auroraStrength"), 1.0f);
+    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 0.2f);
+    glUniform1f(glGetUniformLocation(program, "u_stormSkyFloor"), 0.0f);
+    float largest_step = 0, brightest = 0;
+    for (const float time : {0.0f, 37.0f, 123.0f, 400.0f, 911.0f, 2750.0f}) {
+        glUniform1f(glGetUniformLocation(program, "u_time"), time);
+        const auto samples = probe.draw();
+        for (std::size_t i = 0; i + 1 < samples.size(); i += 2) {
+            brightest = std::max(brightest, samples[i].g);
+            for (int channel = 0; channel < 3; ++channel) {
+                largest_step =
+                    std::max(largest_step, std::abs(samples[i][channel] - samples[i + 1][channel]));
+            }
+        }
+    }
+    EXPECT_GT(brightest, 0.02f) << "the probe must see aurora curtains at the wrap";
+    EXPECT_LT(largest_step, 0.002f)
+        << "the aurora jumps across the azimuth wrap: a vertical seam in the night sky";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Feed explicit directions to the complete shipping fragment shader, including
+// cloud occlusion, display grade and gamma. Each draw reads only 32 float pixels.
+void CompileSkyDomeRenderProbe(const std::string& probeMain, GLuint& program) {
+    std::string source = ReadTextFile(SourceRoot() / "res/shaders/enhanced_skybox.frag");
+    const auto input = source.find("in vec3 WorldPos;");
+    const auto entry = source.find("void main()");
+    ASSERT_NE(input, std::string::npos);
+    ASSERT_NE(entry, std::string::npos);
+    source.replace(entry, std::string("void main()").size(), "void skyDomeMain()");
+    source.replace(input, std::string("in vec3 WorldPos;").size(), "vec3 WorldPos;");
+    source += "\nuniform vec4 u_probe;\n" + probeMain;
+    CompileSkyProbeSource(source, program);
+}
+
+float SkyProbeLuma(const glm::vec3& color) {
+    return glm::dot(color, glm::vec3(0.2126f, 0.7152f, 0.0722f));
+}
+
+void SetSkyProbeSun(GLuint program, float degrees) {
+    const float sun_y = std::sin(glm::radians(degrees));
+    glUniform3f(
+        glGetUniformLocation(program, "u_sunDirection"), std::sqrt(1.0f - sun_y * sun_y), sun_y, 0);
+    glUniform3f(glGetUniformLocation(program, "u_moonDirection"), 0, -1, 0);
+    glUniform1f(glGetUniformLocation(program, "u_sunCosZenith"), sun_y);
+    glUniform1f(glGetUniformLocation(program, "u_skyDayFactor"),
+                glm::smoothstep(-0.22f, 0.34f, sun_y));
+    glUniform1f(glGetUniformLocation(program, "u_skyTwilight"),
+                Luminumbra::Rendering::SkyTwilightGlow(sun_y));
+    glUniform1f(glGetUniformLocation(program, "u_skyTwilightWarmth"),
+                Luminumbra::Rendering::SkyTwilightWarmth(sun_y));
+}
+
+TEST(RenderSmokeTest, SkyDomeSubhorizonSunHasOnlyColouredTwilight) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    float pixel = floor(gl_FragCoord.x);
+    float az = (pixel < 16.0 ? 0.0 : PI_SKY);
+    float y = 0.002 + mod(pixel, 16.0) * 0.001;
+    WorldPos = vec3(sqrt(1.0 - y * y) * cos(az), y,
+                    sqrt(1.0 - y * y) * sin(az));
+    skyDomeMain();
+})",
+                              program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    // A neutral sun-side LUT lobe isolates daylight leakage from the coloured
+    // twilight term. Its deliberately bright HDR value also stresses the grade.
+    std::vector<glm::vec4> radiance(32, glm::vec4(0));
+    std::fill_n(radiance.begin(), 8, glm::vec4(20.0f));
+    probe.texture(0, radiance);
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    for (const int use_lut : {0, 1}) {
+        glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), use_lut);
+        for (const float coverage : {0.0f, 0.85f}) {
+            glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+            for (const float elevation : {-25.0f, -12.0f, -2.0f}) {
+                SetSkyProbeSun(program, elevation);
+                const auto pixels = probe.draw();
+                // Rotate only the sun, keeping every cloud sample fixed. Subtract
+                // that reference so cloud-base masses are not counted as solar glow.
+                const float sun_y = std::sin(glm::radians(elevation));
+                glUniform3f(glGetUniformLocation(program, "u_sunDirection"),
+                            -std::sqrt(1.0f - sun_y * sun_y),
+                            sun_y,
+                            0);
+                const auto reference = probe.draw();
+                glm::vec3 sun_band(0), opposite_band(0);
+                for (std::size_t i = 0; i < 16; ++i) {
+                    sun_band += glm::vec3(pixels[i] - reference[i]) / 32.0f;
+                    opposite_band += glm::vec3(pixels[i + 16] - reference[i + 16]) / 32.0f;
+                }
+                const glm::vec3 excess = sun_band - opposite_band;
+                const float excess_luma = SkyProbeLuma(excess);
+                SCOPED_TRACE(::testing::Message() << "sun=" << elevation << " coverage=" << coverage
+                                                  << " lut=" << use_lut);
+                if (elevation == -25.0f) {
+                    EXPECT_LT(std::abs(excess_luma), 0.5f / 255.0f);
+                } else {
+                    const float chroma = std::max({excess.r, excess.g, excess.b}) -
+                                         std::min({excess.r, excess.g, excess.b});
+                    EXPECT_GT(excess_luma, 1.0f / 255.0f);
+                    EXPECT_GT(chroma, 0.5f * excess_luma);
+                    if (elevation == -12.0f) {
+                        EXPECT_GT(excess.b, excess.r);
+                    } else {
+                        EXPECT_GT(excess.r, excess.b);
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+TEST(RenderSmokeTest, SkyDomeAuroraHasSoftPanelsThroughoutTheAzimuth) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeProbe(R"(
+void main() {
+    float az = (u_probe.x + floor(gl_FragCoord.x)) * (2.0 * PI_SKY / 4096.0) - PI_SKY;
+    float y = 0.45;
+    vec3 view = vec3(sqrt(1.0 - y * y) * cos(az), y,
+                     sqrt(1.0 - y * y) * sin(az));
+    FragColor = vec4(renderAurora(view, 0.0), 1.0);
+})",
+                        program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    glUniform1f(glGetUniformLocation(program, "u_auroraStrength"), 1.0f);
+    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 0.2f);
+    float largest_step = 0, brightest = 0;
+    for (const float time : {0.0f, 37.0f, 123.0f, 400.0f, 911.0f, 2750.0f}) {
+        glUniform1f(glGetUniformLocation(program, "u_time"), time);
+        float first = 0, previous = 0;
+        // 128 bounded batches cover every adjacent pair, including the wrap.
+        for (int offset = 0; offset < 4096; offset += FullscreenFloatProbe::width) {
+            glUniform4f(
+                glGetUniformLocation(program, "u_probe"), static_cast<float>(offset), 0, 0, 0);
+            const auto pixels = probe.draw();
+            for (std::size_t i = 0; i < pixels.size(); ++i) {
+                const float luma = SkyProbeLuma(glm::vec3(pixels[i]));
+                brightest = std::max(brightest, luma);
+                if (offset == 0 && i == 0) {
+                    first = luma;
+                } else {
+                    largest_step = std::max(largest_step, std::abs(luma - previous));
+                }
+                previous = luma;
+            }
+        }
+        largest_step = std::max(largest_step, std::abs(first - previous));
+    }
+    EXPECT_GT(brightest, 0.02f);
+    // CPU evaluation of the base shader gives 0.00203411 at time 400,
+    // column 3302/4096; interpolated panels give a maximum of 0.00174765.
+    EXPECT_LT(largest_step, 0.0019f) << "adjacent-column aurora luma step";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
 // A reduced-resolution G-buffer silhouette moves between depth texels across
 // subpixel jitter phases. Check both sides of the unjittered channel and glow.
 void ExpectLightningJitteredSilhouettes(
@@ -3908,6 +4219,76 @@ TEST(RenderSmokeTest, LightningChannelAndGlowRespectReversedSceneDepthAndRidges)
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+TEST(RenderSmokeTest, LightningGroundBloomRespectsSceneDepth) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    const auto vertex = (SourceRoot() / "res/shaders/lightning_overlay.vert").string();
+    const auto fragment = (SourceRoot() / "res/shaders/lightning_overlay.frag").string();
+    Luminumbra::Rendering::Shader shader(vertex.c_str(), fragment.c_str());
+    ASSERT_TRUE(shader.IsValid());
+    FullscreenFloatProbe probe;
+    shader.use();
+    shader.setInt("u_scene", 0);
+    shader.setInt("u_sceneDepth", 1);
+    shader.setVec2("u_jitter_ndc", {0, 0});
+    shader.setInt("u_active", 1);
+    shader.setFloat("u_pulse", 1);
+    shader.setFloat("u_aspect", 1);
+    shader.setInt("u_boltCount", 0);
+    shader.setInt("u_flashCount", 0);
+    constexpr int touchdown_pixel = FullscreenFloatProbe::width / 2;
+    const float touchdown_ndc =
+        (static_cast<float>(touchdown_pixel) + 0.5f) * 2.0f / FullscreenFloatProbe::width - 1.0f;
+    shader.setVec2("u_groundNdc", {touchdown_ndc, 0});
+    probe.texture(0, {glm::vec4(0.1f, 0.1f, 0.1f, 1)});
+    for (float far_plane : {3200.0f, 17408.0f}) {
+        const auto projection =
+            Luminumbra::Rendering::ReversedZPerspective(glm::radians(70.0f), 1.0f, 0.1f, far_plane);
+        shader.setMat4("u_gbufferInverseProjection", glm::inverse(projection));
+        const auto depth_at = [&](float distance) {
+            const glm::vec4 clip = projection * glm::vec4(0, 0, -distance, 1);
+            return clip.z / clip.w;
+        };
+        shader.setFloat("u_groundInverseDepth", 1.0f / 1000.0f);
+        shader.setFloat("u_groundFlash", 0);
+        probe.texture(1, {glm::vec4(0)});
+        const auto baseline = probe.draw();
+        shader.setFloat("u_groundFlash", 1);
+        const auto sky = probe.draw();
+        EXPECT_GT(sky[touchdown_pixel].r, baseline[touchdown_pixel].r + 0.5f);
+        // A foreground ridge hides the entire bloom, including the wash.
+        probe.texture(1, {glm::vec4(depth_at(25))});
+        const auto occluded = probe.draw();
+        probe.texture(1, {glm::vec4(depth_at(1000))});
+        const auto equal_depth = probe.draw();
+        shader.setFloat("u_groundInverseDepth", 0);
+        probe.texture(1, {glm::vec4(depth_at(25))});
+        const auto capture = probe.draw();
+        for (std::size_t i = 0; i < sky.size(); ++i) {
+            EXPECT_EQ(occluded[i], baseline[i]);
+            for (int channel = 0; channel < 3; ++channel) {
+                EXPECT_NEAR(equal_depth[i][channel], sky[i][channel], 0.0001f);
+            }
+            EXPECT_EQ(capture[i], sky[i]);
+        }
+        // Depth away from touchdown must not carve up an otherwise visible bloom.
+        shader.setFloat("u_groundInverseDepth", 1.0f / 1000.0f);
+        std::vector<glm::vec4> ridge_depth(FullscreenFloatProbe::width, glm::vec4(depth_at(25)));
+        ridge_depth[touchdown_pixel] = glm::vec4(0);
+        probe.texture(1, ridge_depth);
+        const auto visible_touchdown = probe.draw();
+        std::fill(ridge_depth.begin(), ridge_depth.end(), glm::vec4(0));
+        ridge_depth[touchdown_pixel] = glm::vec4(depth_at(25));
+        probe.texture(1, ridge_depth);
+        const auto hidden_touchdown = probe.draw();
+        for (std::size_t i = 0; i < sky.size(); ++i) {
+            EXPECT_EQ(visible_touchdown[i], sky[i]);
+            EXPECT_EQ(hidden_touchdown[i], baseline[i]);
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 TEST(RenderSmokeTest, LightningOverlayUploadsCurrentProjectionJitter) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -3927,6 +4308,7 @@ TEST(RenderSmokeTest, LightningOverlayUploadsCurrentProjectionJitter) {
     Luminumbra::Rendering::LightningRenderState lightning;
     lightning.active = true;
     lightning.pulse_intensity = 1;
+    lightning.ground_inverse_depth = 1.0f / 1000.0f;
     Luminumbra::Rendering::RenderContext ctx;
     ctx.screen_width = FullscreenFloatProbe::width;
     ctx.screen_height = 1;
@@ -3948,6 +4330,11 @@ TEST(RenderSmokeTest, LightningOverlayUploadsCurrentProjectionJitter) {
             glm::vec2 uploaded(0);
             glGetUniformfv(overlay, location, &uploaded.x);
             EXPECT_EQ(uploaded, jitter);
+            const GLint ground_location = glGetUniformLocation(overlay, "u_groundInverseDepth");
+            ASSERT_GE(ground_location, 0);
+            float uploaded_ground_depth = 0;
+            glGetUniformfv(overlay, ground_location, &uploaded_ground_depth);
+            EXPECT_FLOAT_EQ(uploaded_ground_depth, lightning.ground_inverse_depth);
         }
     }
     lighting.destroy_lighting_fbo(registry);
@@ -7074,7 +7461,210 @@ void ExpectIdenticalTilePixels(const std::vector<float>& actual,
         covered += expected[i] != 0 ? 1u : 0u;
     EXPECT_GT(covered, 0u);
 }
+void ExpectFarDrawRecordStorage(GLint record_buffer, GLint instance_buffer) {
+    GLint64 record_bytes = 0, instance_bytes = 0;
+    glGetNamedBufferParameteri64v(
+        static_cast<GLuint>(record_buffer), GL_BUFFER_SIZE, &record_bytes);
+    glGetNamedBufferParameteri64v(
+        static_cast<GLuint>(instance_buffer), GL_BUFFER_SIZE, &instance_bytes);
+    EXPECT_EQ(record_bytes, kFarDrawRecordCapacity * sizeof(FarDrawRecord));
+    EXPECT_EQ(instance_bytes, kFarDrawRecordCapacity * sizeof(std::uint32_t));
+    std::array<std::uint32_t, kFarDrawRecordCapacity> instance_indices{};
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(instance_buffer));
+    glGetBufferSubData(
+        GL_SHADER_STORAGE_BUFFER, 0, sizeof(instance_indices), instance_indices.data());
+    for (std::size_t i = 0; i < instance_indices.size(); ++i) {
+        EXPECT_EQ(instance_indices[i], i);
+    }
+}
 } // namespace
+
+TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    FarVolumeGlDriver driver({65536, 32768, 4});
+    EXPECT_FALSE(driver.FarDrawRecordsAvailable());
+    EXPECT_FALSE(driver.BeginFarDrawRecords());
+    const auto meshes = TilePoolMeshes();
+    auto first = UploadFarVolumeGpu(meshes[0], driver);
+    auto second = UploadFarVolumeGpu(meshes[1], driver);
+    const auto* first_tile = dynamic_cast<const FarVolumeGlAllocation*>(first.get());
+    const auto* second_tile = dynamic_cast<const FarVolumeGlAllocation*>(second.get());
+    ASSERT_NE(first_tile, nullptr);
+    ASSERT_NE(second_tile, nullptr);
+    ASSERT_TRUE(first_tile->pooled());
+    ASSERT_TRUE(second_tile->pooled());
+    const auto first_slot = first_tile->pool_slot();
+    const auto second_slot = second_tile->pool_slot();
+    ASSERT_GT(second_slot.vertex_offset, first_slot.vertex_offset);
+    ASSERT_GT(second_slot.index_offset, first_slot.index_offset);
+    ASSERT_TRUE(driver.FarDrawRecordsAvailable());
+    FarDrawRecordValues values{
+        .relative_origin = {1, 2, 3},
+        .world_origin = {4, 5, 6},
+        .origin_chunk = {-7, 8, -9},
+        .origin_remainder = {10, 11, 12},
+        .child_local_y_spans = {{{-13, 14}, {-15, 16}, {-17, 18}, {-19, 20}}},
+        .arrival_eligible = 1};
+    std::uint32_t record_index = 1234;
+    EXPECT_FALSE(driver.UploadFarDrawRecords());
+    EXPECT_FALSE(driver.AppendFarDrawRecord(first_slot, values, record_index));
+    EXPECT_EQ(record_index, 1234u);
+    ASSERT_TRUE(driver.BeginFarDrawRecords());
+    EXPECT_FALSE(driver.AppendFarDrawRecord({}, values, record_index));
+    EXPECT_EQ(record_index, 1234u);
+    for (std::size_t i = 0; i < kFarDrawRecordCapacity; ++i) {
+        ASSERT_TRUE(driver.AppendFarDrawRecord(first_slot, values, record_index));
+        EXPECT_EQ(record_index, i);
+    }
+    EXPECT_FALSE(driver.AppendFarDrawRecord(first_slot, values, record_index));
+    EXPECT_EQ(record_index, kFarDrawRecordCapacity - 1);
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    ASSERT_TRUE(driver.BindLiveOwnership({}));
+    driver.BindFarDrawRecordPass();
+    GLint record_buffer = 0, instance_buffer = 0, integer_attribute = 0, divisor = 0;
+    glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, kFarDrawRecordBinding, &record_buffer);
+    glGetVertexAttribiv(
+        kFarDrawRecordAttribute, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &instance_buffer);
+    glGetVertexAttribiv(
+        kFarDrawRecordAttribute, GL_VERTEX_ATTRIB_ARRAY_INTEGER, &integer_attribute);
+    glGetVertexAttribiv(kFarDrawRecordAttribute, GL_VERTEX_ATTRIB_ARRAY_DIVISOR, &divisor);
+    ASSERT_GT(record_buffer, 0);
+    ASSERT_GT(instance_buffer, 0);
+    EXPECT_EQ(integer_attribute, GL_TRUE);
+    EXPECT_EQ(divisor, 1);
+    ExpectFarDrawRecordStorage(record_buffer, instance_buffer);
+    std::array<FarDrawRecord, kFarDrawRecordCapacity> before{}, after{};
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(record_buffer));
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(before), before.data());
+    EXPECT_FALSE(driver.BeginFarDrawRecords());
+    EXPECT_FALSE(driver.UploadFarDrawRecords());
+    EXPECT_FALSE(driver.AppendFarDrawRecord(first_slot, values, record_index));
+    driver.UnbindLiveOwnership();
+    probe.ExpectRestored();
+    GLint restored_record_buffer = -1;
+    glGetIntegeri_v(
+        GL_SHADER_STORAGE_BUFFER_BINDING, kFarDrawRecordBinding, &restored_record_buffer);
+    EXPECT_EQ(restored_record_buffer, 0);
+
+    ASSERT_TRUE(driver.BeginFarDrawRecords());
+    values.relative_origin = {21, 22, 23};
+    ASSERT_TRUE(driver.AppendFarDrawRecord(first_slot, values, record_index));
+    EXPECT_EQ(record_index, 0u);
+    values.arrival_eligible = 0;
+    ASSERT_TRUE(driver.AppendFarDrawRecord(second_slot, values, record_index));
+    EXPECT_EQ(record_index, 1u);
+    EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(second_slot, second_tile->index_count(), 1));
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(record_buffer));
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(after), after.data());
+    // The remaining records were initialized by the full upload above. A short
+    // upload must preserve every byte after the two newly staged records.
+    EXPECT_EQ(std::memcmp(after.data() + 2,
+                          before.data() + 2,
+                          (kFarDrawRecordCapacity - 2) * sizeof(FarDrawRecord)),
+              0);
+    for (std::size_t i = 0; i < 2; ++i) {
+        const auto& slot = i == 0 ? first_slot : second_slot;
+        const FarDrawRecord expected{
+            .relative_origin = values.relative_origin,
+            .arrival_eligible = i == 0 ? 1 : 0,
+            .world_origin = values.world_origin,
+            .vertex_word_base =
+                static_cast<std::uint32_t>(slot.vertex_offset / sizeof(std::uint32_t)),
+            .origin_chunk = values.origin_chunk,
+            .index_base = static_cast<std::uint32_t>(slot.index_offset / sizeof(std::uint32_t)),
+            .origin_remainder = values.origin_remainder,
+            .reserved = 0,
+            .child_local_y_spans = values.child_local_y_spans};
+        EXPECT_EQ(std::memcmp(&after[i], &expected, sizeof(expected)), 0);
+    }
+    // Also preserve a pre-existing indexed range, independently of the generic
+    // target. The first pass above covered the initially unbound case.
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER,
+                      kFarDrawRecordBinding,
+                      static_cast<GLuint>(record_buffer),
+                      static_cast<GLintptr>(probe.alignment()),
+                      sizeof(FarDrawRecord));
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    ASSERT_TRUE(driver.BindLiveOwnership({}));
+    // Capture must block even a detached diagnostic scope.
+    {
+        DiagnosticDrawTable table;
+        GBufferDiagnosticCapture capture(table);
+        driver.BindFarDrawRecordPass();
+        EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(second_slot, second_tile->index_count(), 1));
+    }
+    driver.BindFarDrawRecordPass();
+    EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(second_slot, 0, 1));
+    EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(second_slot, second_tile->index_count() + 1, 1));
+    EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(second_slot, second_tile->index_count(), 2));
+    EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(first_slot, first_tile->index_count(), 1));
+    {
+        DiagnosticDrawTable table;
+        GBufferDiagnosticCapture capture(table);
+        EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(second_slot, second_tile->index_count(), 1));
+    }
+    // No pixel contract until the shader record consumer is introduced.
+    glEnable(GL_RASTERIZER_DISCARD);
+    EXPECT_TRUE(driver.DrawOwnedPooledTileRecord(second_slot, second_tile->index_count(), 1));
+    glDisable(GL_RASTERIZER_DISCARD);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    driver.UnbindLiveOwnership();
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    GLint64 restored_record_start = 0, restored_record_size = 0;
+    glGetIntegeri_v(
+        GL_SHADER_STORAGE_BUFFER_BINDING, kFarDrawRecordBinding, &restored_record_buffer);
+    glGetInteger64i_v(
+        GL_SHADER_STORAGE_BUFFER_START, kFarDrawRecordBinding, &restored_record_start);
+    glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, kFarDrawRecordBinding, &restored_record_size);
+    EXPECT_EQ(restored_record_buffer, record_buffer);
+    EXPECT_EQ(restored_record_start, probe.alignment());
+    EXPECT_EQ(restored_record_size, sizeof(FarDrawRecord));
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, kFarDrawRecordBinding, 0);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    ASSERT_TRUE(driver.BeginFarDrawRecords());
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    driver.BindFarDrawRecordPass();
+    EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(first_slot, first_tile->index_count(), 0));
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(RenderSmokeTest, FarDrawRecordMissingBaseInstanceLeavesPooledFallbackUsable) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    const FarVolumeGlPoolConfig config{.vertex_pool_bytes = 65536,
+                                       .index_pool_bytes = 32768,
+                                       .max_tiles = 4,
+                                       .allow_base_instance = false};
+    FarVolumeGlDriver driver(config);
+    auto allocation = UploadFarVolumeGpu(TilePoolMeshes()[1], driver);
+    const auto* tile = dynamic_cast<const FarVolumeGlAllocation*>(allocation.get());
+    ASSERT_NE(tile, nullptr);
+    ASSERT_TRUE(tile->pooled());
+    ASSERT_TRUE(driver.BindLiveOwnership({}));
+    EXPECT_FALSE(driver.FarDrawRecordsAvailable());
+    EXPECT_FALSE(driver.BeginFarDrawRecords());
+    std::uint32_t record_index = 1234;
+    EXPECT_FALSE(driver.AppendFarDrawRecord(tile->pool_slot(), {}, record_index));
+    EXPECT_EQ(record_index, 1234u);
+    EXPECT_FALSE(driver.UploadFarDrawRecords());
+    driver.BindFarDrawRecordPass();
+    EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(tile->pool_slot(), tile->index_count(), 0));
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    EXPECT_TRUE(driver.DrawOwnedPooledTile(tile->pool_slot(), tile->index_count()));
+    driver.UnbindLiveOwnership();
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    probe.ExpectRestored();
+}
 
 TEST(RenderSmokeTest, FarWorldPooledTilesDrawIdenticallyToPerTileBuffers) {
     HiddenGlContext context;
@@ -12951,6 +13541,58 @@ TEST(RenderSmokeTest, SkyControlledDuskRetainsBlueOppositeTheSun) {
             EXPECT_LE(opposite_ratio, 1.6);
             EXPECT_GE(opposite_blue, .25 * opposite_red);
             EXPECT_GE(sun_ratio, 1.3 * opposite_ratio);
+        }
+    }
+}
+
+TEST(RenderSmokeTest, SkyStormDeckRetainsStructureWithoutHorizonStreaks) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    struct DeckView {
+        std::string_view angle;
+        float yaw;
+        float pitch;
+    };
+    constexpr std::array<DeckView, 3> views{
+        {{"yaw120", 120.f, 0.f}, {"yaw240", 240.f, 0.f}, {"up25", 200.f, 25.f}}};
+    // Same times, angles and vertical FOV as world_visual_sweep. The existing
+    // 320x180 target yields 80x45 metric pixels, including six low-band rows.
+    // Bound this regression to 48 captures across both shipping LUT backends,
+    // the coverage threshold and a filled storm deck; all buffers stay fixed.
+    for (const bool gpu : {false, true}) {
+        ControlledSkyCapture capture;
+        capture.Init(gpu);
+        ASSERT_FALSE(HasFatalFailure());
+        capture.camera.Zoom = 75.f;
+        capture.weather.driven = true;
+        capture.weather.storm_intensity = 1.f;
+        capture.weather.rain_intensity = 1.f;
+        for (const float coverage : {.75f, 1.f}) {
+            for (const float time_of_day : {.17f, 0.f, .25f, .5f}) {
+                for (const auto& view : views) {
+                    SCOPED_TRACE(::testing::Message()
+                                 << "gpu=" << gpu << " coverage=" << coverage
+                                 << " time=" << time_of_day << " angle=" << view.angle);
+                    capture.camera.Yaw = view.yaw;
+                    capture.camera.Pitch = view.pitch;
+                    capture.camera.updateCameraVectors();
+                    const auto bytes = capture.Draw(time_of_day, 0.f, coverage);
+                    ASSERT_EQ(bytes.size(), ControlledSkyCapture::channels);
+                    const auto metrics = MeasureSkyDeck(bytes,
+                                                        ControlledSkyCapture::width,
+                                                        ControlledSkyCapture::height,
+                                                        true,
+                                                        view.angle,
+                                                        coverage);
+                    ASSERT_TRUE(metrics.judged);
+                    EXPECT_FALSE(metrics.flat()) << "high_cv=" << metrics.high_cv;
+                    EXPECT_FALSE(metrics.streaks()) << "low_aniso=" << metrics.low_aniso;
+                    EXPECT_GE(metrics.high_cv, .10);
+                    if (metrics.horizon) {
+                        EXPECT_LE(metrics.low_aniso, .32);
+                    }
+                }
+            }
         }
     }
 }

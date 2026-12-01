@@ -2030,8 +2030,8 @@ std::vector<RenderPipeline::ShaderHealthEntry> RenderPipeline::get_shader_health
 RenderPipeline::ShaderReloadReport RenderPipeline::reload_all_shaders() {
     //  (-1, the crawl): hot-reload every roster shader from
     // res/shaders/. Per-shader rollback safety is Shader::Reload's contract — a
-    // broken edit keeps the previous good program and lands in `failures` with
-    // its diagnostic; the session never breaks. Render-only; never world_hash.
+    // broken edit keeps any previous good program. Without a usable program the shader
+    // is rejected; both cases land in `failures` with a diagnostic. Render-only; never world_hash.
     ShaderReloadReport report;
     // A glass program rejected by layout validation is deleted and so absent from the
     // roster; rebuild it first so the roster pass below reports on it like any other.
@@ -2048,7 +2048,11 @@ RenderPipeline::ShaderReloadReport RenderPipeline::reload_all_shaders() {
         if (shader->Reload()) {
             ++report.reloaded;
         } else {
-            ++report.kept;
+            if (shader->IsValid()) {
+                ++report.kept;
+            } else {
+                ++report.rejected;
+            }
             report.failures.push_back(std::string(name) + ": " + shader->Diagnostic());
         }
     });
@@ -2057,13 +2061,15 @@ RenderPipeline::ShaderReloadReport RenderPipeline::reload_all_shaders() {
     enumerate_layout_rejections([&report](const char* name, const std::string& reason) {
         report.add_failure(name, reason);
     });
-    LUMINUMBRA_CORE_INFO("Shader reload-all: {} attempted, {} swapped, {} kept prior program{}",
-                         report.attempted,
-                         report.reloaded,
-                         report.kept,
-                         report.failures.empty() ? "" : " (see failures)");
+    LUMINUMBRA_CORE_INFO(
+        "Shader reload-all: {} attempted, {} swapped, {} kept prior program, {} rejected{}",
+        report.attempted,
+        report.reloaded,
+        report.kept,
+        report.rejected,
+        report.failures.empty() ? "" : " (see failures)");
     for (const std::string& failure : report.failures) {
-        LUMINUMBRA_CORE_WARN("  shader kept prior program: {}", failure);
+        LUMINUMBRA_CORE_WARN("  shader reload failed: {}", failure);
     }
     return report;
 }
@@ -7252,19 +7258,14 @@ void RenderPipeline::set_cloud_state(const CloudRenderState& state) {
 }
 
 void RenderPipeline::advance_cloud_phase(float deltaTime) {
-    // advance the wind-advection scroll. The phase accumulates the
-    // SAME tick-derived deltaTime that drives the sun (deterministic per tick in
-    // the headless/scenario stepping — no wall-clock), and the scroll offset is
-    // wind_direction * wind_strength * phase, so the entire coverage field (dome
-    // clouds AND the projected cast shadow) translates with the large-scale wind.
-    // Pure render accumulator: never hashed, never read back into the sim.
+    // Integrate live wind so changes in direction or strength keep the cloud
+    // field continuous. Captures instead resolve a pure clock-derived offset,
+    // independent of earlier renders. Shaders sample worldXZ + scroll_offset,
+    // so subtract wind to move the dome and its cast shadow downwind.
+    // Render-only: never hashed, never read back into the sim.
     if (!m_cloud_state.enabled) {
         return;
     }
-    if (const auto& seconds = Client::presentation_clock().capture_seconds())
-        m_cloud_phase = static_cast<float>(*seconds);
-    else
-        m_cloud_phase += deltaTime;
     // Wind comes from the replicated weather render state (one-way bridge). A
     // gentle base drift so clouds still move when no wind has been pushed yet.
     glm::vec2 wind_xz(m_weather_state.wind_direction.x, m_weather_state.wind_direction.z);
@@ -7279,7 +7280,13 @@ void RenderPipeline::advance_cloud_phase(float deltaTime) {
     // the few-second gate window while staying a believable high-altitude drift.
     constexpr float kCloudDriftMetersPerSec = 60.0f;
     const float speed = kCloudDriftMetersPerSec * std::max(0.12f, m_weather_state.wind_strength);
-    m_cloud_state.scroll_offset = wind_xz * (m_cloud_phase * speed);
+    if (const auto& seconds = Client::presentation_clock().capture_seconds()) {
+        m_cloud_phase = static_cast<float>(*seconds);
+        m_cloud_state.scroll_offset = -wind_xz * (m_cloud_phase * speed);
+    } else {
+        m_cloud_phase += deltaTime;
+        m_cloud_state.scroll_offset -= wind_xz * speed * deltaTime;
+    }
     m_cloud_state.sun_travel_dir = m_sun.direction;
 }
 

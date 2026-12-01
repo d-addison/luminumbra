@@ -82,7 +82,21 @@ const float PI_SKY = 3.14159265359;
 
 // Enhanced noise functions for atmospheric effects
 float hash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    // Integer lattice hash (pcg2d). The noise lattice is integer valued, so this is
+    // exact: the same corner always hashes to the same value whichever cell asks for
+    // it. The previous fract(sin(dot(p, k)) * 43758.5) hash was ill-conditioned: the
+    // same corner reached from two neighbouring cells could differ, and with every
+    // octave sharing the lattice line at p = 0 the errors stacked into a hard vertical
+    // seam in the dome clouds and zig-zag steps elsewhere (issue 1536).
+    uvec2 v = uvec2(ivec2(floor(p)));
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= v >> 16u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= v >> 16u;
+    return float(v.x >> 8u) * (1.0 / 16777216.0);
 }
 
 float noise(vec2 p) {
@@ -215,6 +229,28 @@ float cloudHorizonFade(float elevation, float structureWeight) {
                smoothstep(0.0, 0.10, elevation), structureWeight);
 }
 
+// Azimuth-weighted twilight gradient: cool deep blue at nautical twilight, warming toward the
+// sun's azimuth as the sun nears the horizon. Strongest at the horizon, fading smoothly with
+// height and across the horizon row. Exactly zero when u_skyTwilight is zero (sun below -18 degrees).
+vec3 twilightGlow(vec3 viewDir) {
+    if (u_skyTwilight <= 0.0) {
+        return vec3(0.0);
+    }
+    vec2 viewH = viewDir.xz;
+    vec2 sunH = u_sunDirection.xz;
+    float viewLen = length(viewH);
+    float sunLen = length(sunH);
+    float az = 0.5;
+    if (viewLen > 1e-4 && sunLen > 1e-4) {
+        az = clamp(0.5 + 0.5 * dot(viewH / viewLen, sunH / sunLen), 0.0, 1.0);
+    }
+    float lobe = 0.12 + 0.88 * az * az * az;
+    float height = 1.0 - smoothstep(-0.25, 0.65, viewDir.y);
+    vec3 cool = vec3(0.020, 0.040, 0.110);
+    vec3 warm = vec3(0.42, 0.17, 0.07);
+    return mix(cool, warm, clamp(u_skyTwilightWarmth, 0.0, 1.0)) * (u_skyTwilight * lobe * height);
+}
+
 // Volumetric cloud density at a world-space sample p. Combines the shared 2D
 // coverage field (registration), a vertical profile, and 3D erosion. Returns
 // [0,1]; also outputs the raw horizontal coverage for the caller's cheap reject.
@@ -280,9 +316,29 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
 
     // Lighting palette. Sun colour reddens at low sun via the transmittance LUT
     // (coherent with the disc/aerial); ambient is a cool sky fill.
-    float sunlight = smoothstep(-0.08, 0.06, u_sunCosZenith);
+    float sunlight = smoothstep(0.0, 0.06, u_sunCosZenith);
     vec3 sunLight = sunTransmittance(u_sunCosZenith) * (2.4 * sunlight);
     vec3 ambient = mix(vec3(0.025, 0.028, 0.035), vec3(0.42, 0.47, 0.58), dayFactor);
+    // Scattered twilight can illuminate the underside without direct sunlight.
+    ambient += twilightGlow(viewDir) * (1.0 - dayFactor) * structureWeight;
+    if (structureWeight > 0.0) {
+        // An opaque slab integrates constant ambient to a flat colour even with
+        // density erosion. Vary its incident fill on two wind-advected scales.
+        // Intersect a gently curved underside: unlike clamping the ray elevation,
+        // this bounded distance has a nonzero elevation derivative at the horizon.
+        // Keep the density/shadow projection on the original world-space ray.
+        float deckDistance = 2.0 * cloudSlabBottom()
+                             / (viewDir.y + sqrt(viewDir.y * viewDir.y + 0.012));
+        vec3 deckBase = viewDir * deckDistance
+                        + vec3(u_cloudScrollOffset.x, 0.0, u_cloudScrollOffset.y);
+        float deckMass = cloudNoise3D(deckBase * (1.0 / 1600.0));
+        float deckDetail = cloudNoise3D(deckBase * (1.0 / 430.0));
+        float deckLight = smoothstep(0.32, 0.68, deckMass * 0.55 + deckDetail * 0.45);
+        // Aerial perspective removes unresolved distant contrast, not high-band
+        // structure. The unmodified base deck and horizon fade remain underneath.
+        float deckHaze = exp(-pow(deckDistance / 6500.0, 2.0));
+        ambient *= mix(1.0, mix(0.45, 2.3, deckLight), structureWeight * deckHaze);
+    }
     float cosToSun = dot(viewDir, u_sunDirection);
     // Blend a forward (silver lining) and a near-isotropic lobe.
     float phase = mix(hgPhase(cosToSun, 0.20), hgPhase(cosToSun, 0.76), 0.5);
@@ -341,7 +397,7 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
         float lowSun = 1.0 - smoothstep(0.10, 0.55, u_sunCosZenith); // 0 noon -> 1 low sun
         float lit = clamp(dot(viewDir, u_sunDirection) * 0.5 + 0.5, 0.0, 1.0); // sun-facing
         vec3 warmCloud = mix(cloudColor, cloudColor * (vec3(1.0) + warmSun * 1.6),
-                             lowSun * (0.35 + 0.65 * lit) * dayFactor);
+                             lowSun * (0.35 + 0.65 * lit) * dayFactor * sunlight);
         // Golden hour changes hue, not energy. Otherwise this second channel
         // grade amplifies overcast dusk above noon before the display grade.
         const vec3 lumaWeights = vec3(0.2126, 0.7152, 0.0722);
@@ -445,15 +501,24 @@ vec3 renderAurora(vec3 viewDir, float dayFactor) {
     // --- curtain placement: a few wandering vertical sheets in azimuth ---------
     // Warp the azimuth coordinate slowly so the sheets drape and flow rather than
     // sitting on fixed meridians. fbm of (azimuth, slow time) gives the meander.
-    float meander = fbm(vec2(azu * 6.0, t * 1.3), 4) - 0.5;       // [-0.5,0.5]
+    // azu jumps from 1 back to 0 at az = +-pi, so every azimuth-driven noise term
+    // is cross-faded over the last 15% of the turn into the same term evaluated one
+    // full turn back (azu - 1, i.e. curtainCoord - 7). At azu = 1 the faded value
+    // equals the value at azu = 0, so the curtains are continuous across the wrap
+    // instead of showing a hard vertical edge at yaw 180 (issue 1536).
+    float wrapBlend = smoothstep(0.85, 1.0, azu);
+    float meander = mix(fbm(vec2(azu * 6.0, t * 1.3), 4),
+                        fbm(vec2((azu - 1.0) * 6.0, t * 1.3), 4), wrapBlend) - 0.5;  // [-0.5,0.5]
     float curtainCoord = azu * 7.0 + meander * 2.2 + t * 0.35;    // sheets per dome
+    float wrapCoord = curtainCoord - 7.0;                         // same sheet, one turn back
 
     // RIDGE function: fract->triangular gives evenly-ish spaced sheets; sharpen
     // into narrow bright filaments (the curtain seen near edge-on). The width is
     // modulated by a second slow noise so some sheets are broad, some are thin.
     float ridgePhase = fract(curtainCoord);
     float ridge = abs(ridgePhase - 0.5) * 2.0;                    // 0 at sheet core, 1 between
-    float widthMod = 0.45 + 0.40 * fbm(vec2(curtainCoord * 0.7, t), 3);
+    float widthMod = 0.45 + 0.40 * mix(fbm(vec2(curtainCoord * 0.7, t), 3),
+                                       fbm(vec2(wrapCoord * 0.7, t), 3), wrapBlend);
     float sheet = 1.0 - smoothstep(0.0, widthMod, ridge);         // bright sheet cores
 
     // Vary sheet brightness so the curtain breaks into separate draped panels
@@ -465,7 +530,14 @@ vec3 renderAurora(vec3 viewDir, float dayFactor) {
     // panels with dark sky GAPS between them, instead of an always-on green wash
     // across the whole dome (which read as GREEN_SKY_SPECKLE). Some green is still
     // always present for the night-aurora-presence gate.
-    float panel = 0.28 + 0.62 * smoothstep(0.30, 0.80, fbm(vec2(floor(curtainCoord) * 1.7, t * 0.5), 3));
+    float panelCell = floor(curtainCoord);
+    float panelBlend = smoothstep(0.0, 1.0, fract(curtainCoord));
+    float panelForward = mix(fbm(vec2(panelCell * 1.7, t * 0.5), 3),
+                             fbm(vec2((panelCell + 1.0) * 1.7, t * 0.5), 3), panelBlend);
+    float panelWrapped = mix(fbm(vec2((panelCell - 7.0) * 1.7, t * 0.5), 3),
+                             fbm(vec2((panelCell - 6.0) * 1.7, t * 0.5), 3), panelBlend);
+    float panelNoise = mix(panelForward, panelWrapped, wrapBlend);
+    float panel = 0.28 + 0.62 * smoothstep(0.30, 0.80, panelNoise);
     sheet *= panel;
 
     // --- vertical structure: striations running UP the sheet -------------------
@@ -473,7 +545,9 @@ vec3 renderAurora(vec3 viewDir, float dayFactor) {
     // upward slowly. Kept SMOOTH + low-contrast (lower amplitude + frequency) so the
     // aurora reads as soft luminous curtains rather than high-frequency green specks
     // sharp striations registered as firefly speckle in the up-view sky critique.
-    float striation = 0.82 + 0.18 * fbm(vec2(curtainCoord * 3.0, height * 5.0 - t * 1.5), 3);
+    float striation = 0.82 + 0.18 * mix(fbm(vec2(curtainCoord * 3.0, height * 5.0 - t * 1.5), 3),
+                                        fbm(vec2(wrapCoord * 3.0, height * 5.0 - t * 1.5), 3),
+                                        wrapBlend);
     sheet *= striation;
 
     // --- height envelope: curtains hang from the upper dome --------------------
@@ -538,28 +612,6 @@ vec3 nightSkyFloor(vec3 viewDir) {
     return base + vec3(0.004, 0.008, 0.016) * moonLobe;
 }
 
-// Azimuth-weighted twilight gradient: cool deep blue at nautical twilight, warming toward the
-// sun's azimuth as the sun nears the horizon. Strongest at the horizon, fading smoothly with
-// height and across the horizon row. Exactly zero when u_skyTwilight is zero (sun below -18 degrees).
-vec3 twilightGlow(vec3 viewDir) {
-    if (u_skyTwilight <= 0.0) {
-        return vec3(0.0);
-    }
-    vec2 viewH = viewDir.xz;
-    vec2 sunH = u_sunDirection.xz;
-    float viewLen = length(viewH);
-    float sunLen = length(sunH);
-    float az = 0.5;
-    if (viewLen > 1e-4 && sunLen > 1e-4) {
-        az = clamp(0.5 + 0.5 * dot(viewH / viewLen, sunH / sunLen), 0.0, 1.0);
-    }
-    float lobe = 0.12 + 0.88 * az * az * az;
-    float height = 1.0 - smoothstep(-0.25, 0.65, viewDir.y);
-    vec3 cool = vec3(0.020, 0.040, 0.110);
-    vec3 warm = vec3(0.42, 0.17, 0.07);
-    return mix(cool, warm, clamp(u_skyTwilightWarmth, 0.0, 1.0)) * (u_skyTwilight * lobe * height);
-}
-
 // Preserve the input luminance, then reduce chroma along its constant-luminance
 // line until every channel fits inside the display gamut. Out-of-gamut chroma
 // rolls below the boundary instead of pinning a band to it. Normalizing the tint
@@ -607,6 +659,10 @@ void main()
     vec3 viewDir = normalize(WorldPos);
     float dayFactor = clamp(u_skyDayFactor, 0.0, 1.0);
     float nightFactor = 1.0 - dayFactor;
+    // The daylight LUT/corona are not twilight models: their Mie lobe can
+    // contribute neutral light while the sun is below the horizon (issue 1518).
+    // Hand that interval to the explicitly coloured twilight model in both paths.
+    float solarVisibility = smoothstep(-0.035, 0.0, u_sunCosZenith);
 
     // aerial warm-grade factors, computed once and applied POST-tonemap
     // (section 7). The dome is bright (~0.8-1.0 after exposure), which is exactly
@@ -683,10 +739,11 @@ void main()
         // sub-unit warm hue dimmed the dome and broke the noon>dusk luminance
         // ordering). The LUT radiance feeds the tonemap at full brightness.
         vec3 nightFloor = nightSkyFloor(viewDir);
-        skyColor = (lutRadiance * dayFactor + nightFloor * nightFactor) * u_atmosDensity;
+        skyColor = (lutRadiance * dayFactor * solarVisibility + nightFloor * nightFactor) * u_atmosDensity;
         skyColor += twilightGlow(viewDir) * nightFactor * u_atmosDensity;
     } else {
-        skyColor = legacyGradient(viewDir, dayFactor) * u_atmosDensity;
+        skyColor = legacyGradient(viewDir, dayFactor * solarVisibility) * u_atmosDensity;
+        skyColor += twilightGlow(viewDir) * nightFactor * u_atmosDensity;
     }
 
     // --- 2. SUN DISC (colored by the transmittance toward the sun) ---
@@ -723,7 +780,7 @@ void main()
     // warm horizon scattering -- no hand-authored sunset color.
     vec3 sunTrans = sunTransmittance(u_sunCosZenith);
     vec3 sunColor = sunTrans * 4.0;
-    skyColor += sunColor * (sunMask + sunCorona + sunCore * 2.2);
+    skyColor += sunColor * (sunMask + sunCorona + sunCore * 2.2) * solarVisibility;
 
     // --- 3. MOON ---
     float moonDot = dot(viewDir, u_moonDirection);

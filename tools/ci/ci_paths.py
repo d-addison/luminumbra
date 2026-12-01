@@ -13,6 +13,8 @@ import sys
 # Only reviewed, test-backed files may skip native builds. New files require
 # an explicit coverage decision; directory membership never grants an exemption.
 PYTHON_TESTS = (
+    "tools/test_visual_critique.py",
+    "tools/test_timelapse_critique.py",
     "tools/gates/test_temporal_montages.py",
     "tools/gates/test_temporal_capture.py",
     "tools/blender/authoring/extension_tests/test_recipes.py",
@@ -51,6 +53,7 @@ PYTHON_TESTS = (
     "tools/ci/test_asan_shards.py",
     "tools/ci/test_ctest_shards.py",
     "tools/ci/test_workflow_policy.py",
+    "tools/ci/test_devel_issue_sync.py",
     "tools/ci/test_self_hosted_admission.py",
     "tools/ci/test_replay_source_contract.py",
     "tools/ci/test_engine_game_boundary.py",
@@ -59,6 +62,7 @@ PYTHON_TESTS = (
     "tools/ci/test_terrain_shader_contract.py",
     "tools/ci/test_terrain_winding_contract.py",
     "tools/ci/test_water_mesh_contract.py",
+    "tools/ci/test_shader_hash_contract.py",
     "tools/ci/test_cache_retention.py",
     "tools/ci/test_check_acceptance_matrix.py",
     "tools/ci/test_check_v03_receipt.py",
@@ -136,6 +140,7 @@ PYTHON_MODULES = {
     "tools/ci/check_v03_receipt.py",
     "tools/ci/ci_paths.py", "tools/ci/ci_shell.py", "tools/ci/check_docs.py",
     "tools/ci/self_hosted_admission.py",
+    "tools/ci/devel_issue_sync.py",
     "tools/ci/ratchet.py",
     "tools/ci/changed_tus.py", "tools/ci/offline_deps.py", "tools/ci/path_safety.py",
     "tools/ci/check_ctest_junit.py", "tools/ci/slowest_tests.py",
@@ -195,6 +200,8 @@ AUTHORING_PYTHON_FILES = {
 PYTHON_SELF_CHECKS = {
     "tools/visual_critique.py": ("tools/test_visual_critique.py",),
     "tools/test_visual_critique.py": ("tools/test_visual_critique.py",),
+    "tools/timelapse_critique.py": ("tools/test_timelapse_critique.py",),
+    "tools/test_timelapse_critique.py": ("tools/test_timelapse_critique.py",),
     "tools/timelapse.py": ("tools/timelapse.py", "--selftest"),
     "tools/check_sdf_contract_doc.py": ("tools/check_sdf_contract_doc.py",),
     "tools/check_runtime_data_manifest.py": ("tools/check_runtime_data_manifest.py",),
@@ -418,7 +425,7 @@ def classify_shader_scenes(root: Path, event: str, base: str, head: str) -> bool
 
 def python_test_commands(root: Path) -> list[tuple[str, ...]]:
     commands = [(test,) for test in PYTHON_TESTS]
-    commands.extend(sorted(set(PYTHON_SELF_CHECKS.values())))
+    commands.extend(sorted(set(PYTHON_SELF_CHECKS.values()) - set(commands)))
     return commands
 
 
