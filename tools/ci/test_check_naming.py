@@ -71,6 +71,11 @@ class PathRuleTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(rules(path), [])
 
+    def test_c_abi_header_is_a_permanent_casing_exception(self):
+        self.assertEqual(rules("include/luminumbra/abi/luminumbra_abi.h"), [])
+        self.assertEqual(rules("include/luminumbra/abi/luminumbra_abi_extra.h"), ["file-casing"])
+        self.assertEqual(rules("src/luminumbra_client/luminumbra_abi.h"), ["file-casing"])
+
     def test_third_party_trees_are_out_of_scope(self):
         self.assertEqual(MODULE.first_party([
             "vendor/rmlui/Enhanced_old.cpp", "src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp",

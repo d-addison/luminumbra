@@ -33,6 +33,9 @@ ROOTS = ("src", "include", "test", "tools", "res", "cmake", "scripts", "config",
 # names must match the SDK includes they stand in for.
 EXCLUDED = ("vendor/", "src/luminumbra_client/ui/gl3/", "test/support/net_sockets/steam/")
 EXCLUDED_PARTS = {"third_party", "_deps", "__pycache__"}
+# Permanent file-casing exceptions. The public C ABI header follows C naming
+# (snake_case), not the C++ PascalCase rule. Other rules still apply here.
+CASING_EXCEPTIONS = {"include/luminumbra/abi/luminumbra_abi.h"}
 
 CPP = {".cpp", ".cc", ".h", ".hpp", ".inl", ".ipp"}
 SHADER_STAGES = {".vert", ".frag", ".comp", ".geom", ".tesc", ".tese"}
@@ -141,7 +144,7 @@ def path_findings(path: str) -> list[tuple[str, str]]:
 
 def casing_findings(path: str, stem: str, suffix: str) -> list[tuple[str, str]]:
     top = PurePosixPath(path).parts[0]
-    if stem == "" or (stem.startswith("__") and stem.endswith("__")):
+    if stem == "" or (stem.startswith("__") and stem.endswith("__")) or path in CASING_EXCEPTIONS:
         return []
     if suffix in CPP and top in ("src", "include"):
         if not (PASCAL.fullmatch(stem) or re.fullmatch(r"main(?:_[a-z0-9]+)*", stem)):

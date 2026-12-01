@@ -3,12 +3,6 @@
   "entries": [
     {
       "rule": "file-casing",
-      "path": "include/luminumbra/abi/luminumbra_abi.h",
-      "name": "luminumbra_abi",
-      "count": 1
-    },
-    {
-      "rule": "file-casing",
       "path": "src/luminumbra_client/ui/Rml_Interfaces.cpp",
       "name": "Rml_Interfaces",
       "count": 1
