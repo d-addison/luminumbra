@@ -42,6 +42,7 @@
 #include "luminumbra_common/core/CrashReport.h"
 #include "luminumbra_common/core/Environment.h"
 #include "luminumbra_common/core/Log.h"
+#include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/net/GnsTransport.h" // body #ifdef LUMINUMBRA_ENABLE_GNS
 #include "luminumbra_common/net/LockstepSession.h"
 #include "luminumbra_common/net/ReplicationEndpoint.h"
@@ -369,8 +370,12 @@ int LoadSimBudgetProfileOption(ServerCliOptions& options) {
 }
 
 int main(int argc, char* argv[]) {
+    if (luminumbra::core::PrintEngineVersionIfRequested(
+            argc, argv, luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision)) {
+        return 0;
+    }
     Log::Init();
-    LUMINUMBRA_CORE_INFO("Luminumbra headless server");
+    LUMINUMBRA_CORE_INFO("Luminumbra headless server {}", luminumbra::core::kEngineVersionString);
 
     ServerCliOptions options = ParseOptions(argc, argv);
     if (options.parse_error) {

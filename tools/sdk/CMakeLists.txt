@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(Luminumbra VERSION 0.3.0 LANGUAGES NONE)
+    include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/engine_version.cmake")
+    luminumbra_read_version()
+    project(Luminumbra VERSION "${LUMINUMBRA_VERSION_NUMERIC}" LANGUAGES NONE)
 endif()
 
 get_filename_component(SDK_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
