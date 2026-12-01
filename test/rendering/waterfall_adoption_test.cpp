@@ -1,3 +1,7 @@
+#include "../fixtures/TerrainFixtureParams.h"
+#include "luminumbra_common/systems/WaterSystem.h"
+#include "luminumbra_common/world/Chunk.h"
+#include "rendering/WaterfallDetect.h"
 #include "rendering/passes/ParticlePass.h"
 #include "rendering/passes/WaterfallPass.h"
 #include "world/TerrainPresetLoader.h"
@@ -12,6 +16,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -19,6 +24,29 @@
 namespace {
 using Luminumbra::Rendering::ParticlePass;
 using Luminumbra::Rendering::WaterfallPass;
+
+TEST(WaterfallAdoption, GeneratedResidentRiverCrestExceedsLiveWaterDrawThreshold) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.base_amplitude = params.peaks_amplitude = 0.0f;
+    params.continental_spline = {{-1, 0}, {1, 0}};
+    params.rivers_enabled = true;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    Luminumbra::Systems::WaterSystem water(nullptr, &world);
+    const auto chunk = std::make_shared<Luminumbra::Chunk>(Luminumbra::IVec3(0, 0, 0));
+    water.InitializeGeneratedWater(*chunk);
+    ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+    Luminumbra::Rendering::WaterfallSite site;
+    site.crest = {0.5f, world.GetTerrainHeightAt(0.5f, 0.5f), 0.5f};
+    ASSERT_GT(site.crest.y, Luminumbra::SEA_LEVEL);
+    ASSERT_TRUE(world.debug_water_grid_at(site.crest.x, site.crest.z));
+    EXPECT_GT(Luminumbra::Rendering::LiveWaterFactorAt(world, site), 0.02f);
+    std::fill(chunk->water_depth_mm.begin(), chunk->water_depth_mm.end(), 0);
+    chunk->water_level_data = chunk->water_sim_terrain_height;
+    EXPECT_EQ(Luminumbra::Rendering::LiveWaterFactorAt(world, site), 0.0f);
+}
 
 template<typename Result, typename... Args>
 Result GLAPIENTRY IgnoreParticleCall(Args...) {
