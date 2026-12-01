@@ -430,49 +430,97 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
         });
     }
     // One global upload budget, V5 first. Frame deferral retains Ready CPU data.
-    for (std::size_t n = tiers_.size(); n > 0; --n) {
-        auto& tier = RequireEngaged(tiers_[n - 1]);
-        for (const auto i : tier.order) {
-            auto& entry = tier.entries[i];
-            if (entry.eligibility != FarVolumeEligibility::Ready || !entry.completion)
-                continue;
-            if (result.upload_attempts == limits.uploads)
-                break;
-            const auto bytes = UploadBytes(entry.completion->mesh());
-            if (!bytes || *bytes > limits.upload_bytes) {
-                ++result.upload_attempts;
-                ++result.tiers[n - 1].upload_attempts;
-                Reject(entry, result);
-                continue;
-            }
-            if (*bytes > limits.upload_bytes - result.upload_bytes)
-                continue;
+    const auto upload = [&](const auto& self,
+                            std::size_t n,
+                            Tier& tier,
+                            Entry& entry,
+                            std::size_t position,
+                            bool may_pull) -> void {
+        if (entry.eligibility != FarVolumeEligibility::Ready || !entry.completion)
+            return;
+        const auto bytes = UploadBytes(entry.completion->mesh());
+        if (!bytes || *bytes > limits.upload_bytes) {
             ++result.upload_attempts;
             ++result.tiers[n - 1].upload_attempts;
-            const auto& desired = RequireEngaged(entry.desired);
-            if (!Headroom(n, *bytes, desired.identity.key, result)) {
-                Reject(entry, result);
-                continue;
+            Reject(entry, result);
+            return;
+        }
+        if (*bytes > limits.upload_bytes - result.upload_bytes)
+            return;
+        const auto& desired = RequireEngaged(entry.desired);
+        const auto find_replacement = [&] {
+            // Bounded by this tier's entry_slots; pull at most one replacement,
+            // with no recursive pulls or allocation of a deferred work list.
+            for (std::size_t next = position + 1; next < tier.order.size(); ++next) {
+                auto& replacement = tier.entries[tier.order[next]];
+                if (replacement.eligibility != FarVolumeEligibility::Ready ||
+                    !replacement.completion)
+                    continue;
+                const auto replacement_bytes = UploadBytes(replacement.completion->mesh());
+                if (!replacement_bytes ||
+                    *replacement_bytes > limits.upload_bytes - result.upload_bytes ||
+                    replacement.uploaded.gpu_bytes() <= *replacement_bytes)
+                    continue;
+                return next;
             }
-            const auto remaining = limits.upload_bytes - result.upload_bytes;
-            result.upload_bytes += *bytes;
-            result.tiers[n - 1].upload_bytes += *bytes;
-            if (!UploadFarVolume(*entry.completion,
-                                 desired.identity,
-                                 desired.intent,
-                                 memory_,
-                                 remaining,
-                                 backend,
-                                 entry.uploaded)) {
-                Reject(entry, result);
-                continue;
+            return tier.order.size();
+        };
+        const bool can_pull = may_pull && limits.uploads - result.upload_attempts > 1;
+        if (may_pull && !can_pull) {
+            auto* pool = memory_.Pool(n);
+            const bool fits = *bytes <= pool->limit() && pool->used() <= pool->limit() - *bytes;
+            // Reserve attempts for both uploads before Headroom can discard
+            // covered detail for an entry that must wait for a replacement.
+            if (!fits && find_replacement() != tier.order.size())
+                return;
+        }
+        bool admitted = Headroom(n, *bytes, desired.identity.key, result);
+        if (!admitted && can_pull) {
+            const auto next = find_replacement();
+            if (next != tier.order.size()) {
+                auto& replacement = tier.entries[tier.order[next]];
+                self(self, n, tier, replacement, next, false);
+                // The replacement's admission may evict this completion. Its
+                // eviction is already counted; it never became an upload attempt.
+                if (entry.eligibility != FarVolumeEligibility::Ready || !entry.completion)
+                    return;
+                if (*bytes > limits.upload_bytes - result.upload_bytes)
+                    return;
+                admitted = Headroom(n, *bytes, desired.identity.key, result);
             }
-            entry.completion.reset();
-            entry.eligibility = FarVolumeEligibility::Settled;
-            ++result.uploaded;
-            ++result.tiers[n - 1].uploaded;
-            result.successful_upload_bytes += *bytes;
-            result.tiers[n - 1].successful_upload_bytes += *bytes;
+        }
+        ++result.upload_attempts;
+        ++result.tiers[n - 1].upload_attempts;
+        if (!admitted) {
+            Reject(entry, result);
+            return;
+        }
+        const auto remaining = limits.upload_bytes - result.upload_bytes;
+        result.upload_bytes += *bytes;
+        result.tiers[n - 1].upload_bytes += *bytes;
+        if (!UploadFarVolume(*entry.completion,
+                             desired.identity,
+                             desired.intent,
+                             memory_,
+                             remaining,
+                             backend,
+                             entry.uploaded)) {
+            Reject(entry, result);
+            return;
+        }
+        entry.completion.reset();
+        entry.eligibility = FarVolumeEligibility::Settled;
+        ++result.uploaded;
+        ++result.tiers[n - 1].uploaded;
+        result.successful_upload_bytes += *bytes;
+        result.tiers[n - 1].successful_upload_bytes += *bytes;
+    };
+    for (std::size_t n = tiers_.size(); n > 0; --n) {
+        auto& tier = RequireEngaged(tiers_[n - 1]);
+        for (std::size_t position = 0; position < tier.order.size(); ++position) {
+            if (result.upload_attempts == limits.uploads)
+                break;
+            upload(upload, n, tier, tier.entries[tier.order[position]], position, true);
         }
     }
     // One global dispatch budget; explicit single-key Pump avoids fallback.
