@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""Reconcile local issues named by pull requests recently merged into devel."""
+
+import argparse
+from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
+import json
+import os
+import re
+import stat
+import sys
+import time
+from typing import NamedTuple
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+# Bound event input to GitHub's 25 MiB payload limit, bodies to 65,536 characters,
+# and individual REST responses to 32 MiB. A full discovery page is the largest
+# response: each list-pulls record carries nested head/base repository objects
+# (about 13 KB observed, allowed 16 KB) plus a body of at most 65,536 characters
+# (at most 256 KB as UTF-8), so 100 records stay under 28 MB.
+#
+# Each run reconciles merges from the last 48 hours, so a run dropped by the
+# one-pending concurrency group or a late hourly schedule is covered by the next. Devel peaked at 55 merges in 48 hours (172 in
+# seven days, 2026-11-30); discovery scans at most 10 * 100 pulls and allows 300
+# merges. Each merge names at most 20 issues: one issue GET, then for open issues
+# up to 10 comment-page GETs, one POST, and one PATCH. Already-closed issues cost
+# one GET, so a steady-state run uses roughly one request per named issue. The
+# shared budget is a fixed 900 requests, under the GITHUB_TOKEN limit of 1,000
+# per hour per repository. Exhausting any page, merge, or request cap is an error,
+# never a successful partial scan; writes are idempotent, so the next run resumes.
+MAX_EVENT_BYTES = 25 * 1024 * 1024
+MAX_BODY_CHARS = 65536
+MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+MAX_ISSUES = 20
+MAX_PULLS = 300
+MAX_PULL_PAGES = 10
+MAX_COMMENT_PAGES = 10
+MAX_REQUESTS = 900
+PULLS_PER_PAGE = 100
+COMMENTS_PER_PAGE = 100
+WINDOW_HOURS = 48
+MAX_NUMBER = (1 << 63) - 1
+KEYWORD = re.compile(r"\b(fixes|closes|resolves)(?:\s*:\s*|\s+)#(\d+)", re.IGNORECASE)
+
+
+class Context(NamedTuple):
+    repository: str
+    number: int
+    body: str
+    sha: str
+    milestone: int | None
+
+
+def positive_number(value):
+    if type(value) is not int or not 0 < value <= MAX_NUMBER:
+        raise ValueError("expected a positive issue or milestone number within 64 bits")
+    return value
+
+
+def milestone_number(value):
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("invalid milestone metadata")
+    return positive_number(value.get("number"))
+
+
+def event_context(event, log=print):
+    try:
+        if not isinstance(event, dict):
+            raise ValueError("invalid event metadata")
+        event_name = os.environ.get("GITHUB_EVENT_NAME", "push")
+        if event_name not in ("push", "schedule", "workflow_dispatch"):
+            raise ValueError("unsupported issue sync event")
+        repository = (event["repository"]["full_name"] if "repository" in event
+                      else os.environ["GITHUB_REPOSITORY"])
+        if (not isinstance(repository, str)
+                or not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repository)
+                or repository.split("/")[1] in (".", "..")):
+            raise ValueError("invalid event repository")
+        if event_name == "push":
+            if event["ref"] != "refs/heads/devel":
+                log("Ignoring push outside refs/heads/devel.")
+                return None
+            if type(event["deleted"]) is not bool or type(event["forced"]) is not bool:
+                raise ValueError("invalid push flags")
+            if event["deleted"] or event["forced"]:
+                log("Ignoring deleted or forced push.")
+                return None
+        return repository
+    except (KeyError, TypeError) as error:
+        raise ValueError("missing or malformed event metadata") from error
+
+
+def api_timestamp(value):
+    if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value):
+        raise ValueError("invalid pull-request timestamp")
+    return datetime.fromisoformat(value[:-1] + "+00:00")
+
+
+def pull_context(pull, repository, cutoff, now):
+    try:
+        if not isinstance(pull, dict):
+            raise ValueError("invalid pull-request metadata")
+        updated = api_timestamp(pull["updated_at"])
+        merged = None if pull["merged_at"] is None else api_timestamp(pull["merged_at"])
+        if merged is not None and (merged > updated or merged > now):
+            raise ValueError("inconsistent pull-request timestamps")
+        if (merged is None or merged < cutoff or pull["state"] != "closed"
+                or pull["base"]["ref"] != "devel"
+                or pull["base"]["repo"]["full_name"] != repository):
+            return None
+        number = positive_number(pull["number"])
+        sha = pull["merge_commit_sha"]
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+            raise ValueError("invalid merge commit SHA")
+        body = pull["body"]
+        if body is None:
+            body = ""
+        if not isinstance(body, str) or len(body) > MAX_BODY_CHARS:
+            raise ValueError("invalid or oversized pull-request body")
+        return Context(repository, number, body, sha.lower(), milestone_number(pull["milestone"]))
+    except (KeyError, TypeError) as error:
+        raise ValueError("missing or malformed pull-request metadata") from error
+
+
+def visible_body(body):
+    """Mask fenced blocks and exact-length backtick spans without joining words."""
+    # Markdown replaces input NULs; reserve NUL exclusively for masked blocks.
+    body = body.replace("\0", "\ufffd")
+    lines = []
+    fence = None
+    for line in body.splitlines(keepends=True):
+        # Also mask fences nested in quotes, indentation and list items.
+        marker = re.match(r"^([ \t>]*(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)*)"
+                          r"(`{3,}|~{3,})([^\r\n]*)", line)
+        if fence is not None:
+            character, length, quote_depth, list_padding = fence
+            content = line.expandtabs(4)
+            quotes = re.match(r"(?: {0,3}> ?)*", content)
+            content = content[quotes.end():]
+            if quotes[0].count(">") == quote_depth and content.startswith(list_padding):
+                closer = re.fullmatch(r" {0,3}(`{3,}|~{3,})[ \t]*(?:\r\n?|\n)?",
+                                      content[len(list_padding):])
+                if closer and closer[1][0] == character and len(closer[1]) >= length:
+                    fence = None
+            lines.append("\0\n")
+        elif marker and (marker[2][0] == "~" or "`" not in marker[3]):
+            # List indentation and quote prefixes belong to the container, not
+            # the fence's at-most-three-space closing indentation (GFM 4.5).
+            prefix = marker[1].expandtabs(4)
+            quotes = re.match(r"(?: {0,3}> ?)*", prefix)
+            list_prefix = prefix[quotes.end():]
+            list_indent = (len(list_prefix) if re.search(r"[-+*]|[0-9]{1,9}[.)]", list_prefix)
+                           else 0)
+            fence = (marker[2][0], len(marker[2]), quotes[0].count(">"), " " * list_indent)
+            lines.append("\0\n")
+        else:
+            lines.append(line)
+    # Fences end paragraphs; inline spans cannot cross them.
+    return "\0".join(visible_spans(part) for part in "".join(lines).split("\0"))
+
+
+def visible_spans(text):
+    # A blank line ends a Markdown paragraph, including an unmatched span.
+    return "".join(visible_span_paragraph(part)
+                   for part in re.split(r"(\r?\n[ \t]*\r?\n)", text))
+
+
+def visible_span_paragraph(text):
+    runs = list(re.finditer(r"`+", text))
+    following = {}
+    pairs = {}
+    # Precompute the next equal-length delimiter so unmatched spans stay linear.
+    for index in range(len(runs) - 1, -1, -1):
+        length = len(runs[index][0])
+        position = runs[index].start()
+        escapes = 0
+        while position > 0 and text[position - 1] == "\\":
+            position -= 1
+            escapes += 1
+        # Outside a span, an escape consumes only the first backtick in a run.
+        # Inside a span, closing delimiters retain their complete run length.
+        opening_length = length - escapes % 2
+        if opening_length in following:
+            pairs[index] = following[opening_length]
+        following[length] = index
+    parts = []
+    start = 0
+    index = 0
+    while index < len(runs):
+        closing = pairs.get(index)
+        if closing is None:
+            index += 1
+            continue
+        parts.extend((text[start:runs[index].start()], "\0"))
+        start = runs[closing].end()
+        index = closing + 1
+    parts.append(text[start:])
+    return "".join(parts)
+
+
+def closing_issues(body, log=print):
+    issues = []
+    seen = set()
+    for match in KEYWORD.finditer(visible_body(body)):
+        digits = match[2].lstrip("0")
+        if len(digits) > 19:
+            raise ValueError("closing issue number exceeds 64 bits")
+        number = positive_number(int(digits or "0"))
+        if number in seen:
+            continue
+        if len(issues) == MAX_ISSUES:
+            log("More than 20 closing issues; stopping after the first 20.")
+            break
+        seen.add(number)
+        issues.append(number)
+    return issues
+
+
+class ApiError(RuntimeError):
+    """A failed or incomplete GitHub REST request."""
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, new_url):
+        raise HTTPError(request.full_url, code, "API redirect refused", headers, response)
+
+
+class GitHubApi:
+    def __init__(self, repository, token):
+        if not token:
+            raise ValueError("missing GITHUB_TOKEN")
+        self.root = f"https://api.github.com/repos/{repository}"
+        self.token = token
+        self.opener = build_opener(NoRedirect())
+        # The entire batch, including streamed response reads, has four minutes.
+        self.deadline = time.monotonic() + 240
+
+    def remaining(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("issue sync API deadline expired")
+        return min(20, remaining)
+
+    def request(self, method, path, data=None):
+        request = Request(self.root + path, method=method,
+                          data=None if data is None else json.dumps(data).encode("utf-8"),
+                          headers={"Authorization": f"Bearer {self.token}",
+                                   "Accept": "application/vnd.github+json",
+                                   "Content-Type": "application/json",
+                                   "X-GitHub-Api-Version": "2022-11-28"})
+        try:
+            with self.opener.open(request, timeout=self.remaining()) as response:
+                payload = bytearray()
+                while len(payload) <= MAX_RESPONSE_BYTES:
+                    chunk = response.read1(min(65536, MAX_RESPONSE_BYTES + 1 - len(payload)))
+                    self.remaining()
+                    if not chunk:
+                        break
+                    payload.extend(chunk)
+            if len(payload) > MAX_RESPONSE_BYTES:
+                raise ValueError(f"API response exceeds {MAX_RESPONSE_BYTES // (1024 * 1024)} MiB")
+            result = json.loads(payload)
+            expected = (list if method == "GET" and re.fullmatch(
+                r"/(?:pulls|issues/[0-9]+/comments)(?:\?[^#]*)?", path) else dict)
+            if not isinstance(result, expected):
+                raise ValueError(f"expected an API {expected.__name__}")
+            return result
+        except (OSError, URLError, HTTPException, ValueError) as error:
+            if isinstance(error, HTTPError):
+                error.close()
+            raise ApiError(f"{method} {path} failed: {error}") from error
+
+
+class RequestBudget:
+    def __init__(self, api):
+        self.api = api
+        self.remaining = MAX_REQUESTS
+
+    def request(self, method, path, data=None):
+        if self.remaining == 0:
+            raise ApiError("issue sync request budget exhausted")
+        self.remaining -= 1
+        return self.api.request(method, path, data)
+
+
+def landed_contexts(repository, api, now):
+    contexts = []
+    seen = set()
+    cutoff = now - timedelta(hours=WINDOW_HOURS)
+    previous_updated = None
+    for page in range(1, MAX_PULL_PAGES + 1):
+        pulls = api.request("GET", "/pulls?state=closed&base=devel&sort=updated&direction=desc"
+                            f"&per_page={PULLS_PER_PAGE}&page={page}")
+        if not isinstance(pulls, list) or len(pulls) > PULLS_PER_PAGE:
+            raise ValueError("invalid pull-request list response")
+        for pull in pulls:
+            context = pull_context(pull, repository, cutoff, now)
+            updated = api_timestamp(pull["updated_at"])
+            if previous_updated is not None and updated > previous_updated:
+                raise ValueError("pull requests are not sorted by updated time")
+            previous_updated = updated
+            # A merge cannot follow its update. Older updates therefore prove
+            # the remaining sorted pages are outside the reconciliation window.
+            if updated < cutoff:
+                return contexts
+            if context is None or context.number in seen:
+                continue
+            if len(contexts) == MAX_PULLS:
+                raise ValueError(f"more than {MAX_PULLS} merged pull requests in the reconciliation window")
+            seen.add(context.number)
+            contexts.append(context)
+        if len(pulls) < PULLS_PER_PAGE:
+            return contexts
+    raise ApiError("pull-request pagination cap exhausted before completing the reconciliation window")
+
+
+def sync_issues(event, api, *, dry_run=False, log=print, now=None):
+    repository = event_context(event, log)
+    if repository is None:
+        return 0
+    api = RequestBudget(api)
+    try:
+        contexts = landed_contexts(repository, api, datetime.now(timezone.utc) if now is None else now)
+        # Validate every body before the first write, including numeric bounds.
+        batches = [(context, closing_issues(context.body, log)) for context in contexts]
+    except (ApiError, ValueError) as error:
+        log(f"ERROR discovering landed pull requests: {error}")
+        return 1
+    if not contexts:
+        log("No merged devel pull requests in the reconciliation window.")
+    failed = False
+    for context, issues in batches:
+        if sync_pull_issues(context, issues, api, dry_run=dry_run, log=log):
+            failed = True
+    return int(failed)
+
+
+def has_landing_comment(path, marker, api):
+    for page in range(1, MAX_COMMENT_PAGES + 1):
+        comments = api.request("GET", path + f"/comments?per_page={COMMENTS_PER_PAGE}&page={page}")
+        if not isinstance(comments, list) or len(comments) > COMMENTS_PER_PAGE:
+            raise ValueError("invalid issue comments response")
+        found = False
+        for comment in comments:
+            if (not isinstance(comment, dict) or not isinstance(comment.get("body"), str)
+                    or len(comment["body"]) > MAX_BODY_CHARS):
+                raise ValueError("missing, invalid or oversized issue comment body")
+            found = found or marker in comment["body"]
+        if found:
+            return True
+        if len(comments) < COMMENTS_PER_PAGE:
+            return False
+    raise ApiError("issue comments pagination cap exhausted before finding landing marker")
+
+
+def sync_pull_issues(context, issues, api, *, dry_run=False, log=print):
+    marker = f"<!-- devel-issue-sync:pr={context.number} -->"
+    comment = f"Landed on devel in #{context.number} ({context.sha[:10]}).\n\n{marker}"
+    failed = False
+    for number in issues:
+        path = f"/issues/{number}"
+        if dry_run:
+            inheritance = (f"; inherit milestone {context.milestone} if missing"
+                           if context.milestone is not None else "")
+            log(f"DRY RUN {context.repository}#{number}: inspect; skip closed issues and pull requests; "
+                f"otherwise close{inheritance}; comment: {comment}")
+            continue
+        try:
+            issue = api.request("GET", path)
+            if (not isinstance(issue, dict) or type(issue.get("number")) is not int
+                    or issue["number"] != number):
+                raise ValueError("issue response has missing or mismatched number")
+            if "pull_request" in issue:
+                log(f"Skipping #{number}: pull request.")
+                continue
+            state = issue.get("state")
+            if state == "closed":
+                log(f"Skipping #{number}: already closed.")
+                continue
+            if state != "open" or "milestone" not in issue:
+                raise ValueError("issue response has missing or invalid state or milestone")
+            existing_milestone = milestone_number(issue["milestone"])
+            update = {"state": "closed"}
+            if existing_milestone is None and context.milestone is not None:
+                update["milestone"] = context.milestone
+            # Publish the explanation before the final state/milestone update.
+            # A failed PATCH can leave the comment on an open issue. The stable
+            # marker makes the next reconciliation retry only the final update.
+            if not has_landing_comment(path, marker, api):
+                api.request("POST", path + "/comments", {"body": comment})
+            api.request("PATCH", path, update)
+            log(f"Closed #{number}: {comment}")
+        except (ApiError, ValueError) as error:
+            log(f"ERROR issue #{number}: {error}")
+            failed = True
+    if not issues:
+        log("No closing issue references.")
+    return int(failed)
+
+
+def read_event(path):
+    # Open once and inspect that descriptor. Nonblocking open lets POSIX reject
+    # pipes without waiting for a writer; O_BINARY preserves Windows bytes.
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    with os.fdopen(descriptor, "rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("event must be a regular file")
+        if metadata.st_size > MAX_EVENT_BYTES:
+            raise ValueError("event exceeds 25 MiB")
+        payload = stream.read(MAX_EVENT_BYTES + 1)
+    if len(payload) > MAX_EVENT_BYTES:
+        raise ValueError("event exceeds 25 MiB")
+    return json.loads(payload)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        event = read_event(os.environ["GITHUB_EVENT_PATH"])
+        context = event_context(event)
+        if context is None:
+            return 0
+        api = GitHubApi(context, os.environ.get("GITHUB_TOKEN", ""))
+        return sync_issues(event, api, dry_run=args.dry_run)
+    except (OSError, KeyError, ValueError) as error:
+        print(f"ERROR devel issue sync: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
