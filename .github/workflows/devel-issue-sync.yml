@@ -1,5 +1,8 @@
 name: Devel issue sync
 
+# GitHub runs schedule and workflow_dispatch only from the default branch
+# (main). An identical copy of this file is kept on main, so the hourly backstop
+# runs there and still executes the trusted devel script.
 on:
   push:
     branches: [devel]

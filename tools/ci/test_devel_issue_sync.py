@@ -652,11 +652,25 @@ class RestTests(unittest.TestCase):
                 self.response(b"[]")
                 self.api.request(method, path)
 
+    def test_full_discovery_page_of_real_sized_pulls_fits_the_response_limit(self):
+        # List-pulls records nest full head/base repository objects (about 13 KB
+        # each on this repository); with the longest allowed body, a full page of
+        # them must still parse instead of failing every run before reconciliation.
+        repo = {"full_name": "owner/repository", "description": "x" * 12000}
+        record = pull(body="Closes #1 " + "\u00e9" * (sync.MAX_BODY_CHARS - 10))
+        record["head"] = {"ref": "feature", "repo": repo}
+        record["base"] = {"ref": "devel", "repo": repo}
+        payload = json.dumps([record] * sync.PULLS_PER_PAGE, ensure_ascii=False).encode("utf-8")
+        self.assertGreater(len(payload), 1024 * 1024)
+        self.assertLess(len(payload), sync.MAX_RESPONSE_BYTES)
+        self.response(payload)
+        self.assertEqual(len(self.api.request("GET", LOOKUP)), sync.PULLS_PER_PAGE)
+
     def test_response_limit_and_expired_deadline_refuse_further_work(self):
         self.response(b" " * (sync.MAX_RESPONSE_BYTES - 2) + b"{}")
         self.assertEqual(self.api.request("GET", "/issues/1"), {})
         self.response(b" " * (sync.MAX_RESPONSE_BYTES + 1))
-        with self.assertRaisesRegex(sync.ApiError, "exceeds 1 MiB"):
+        with self.assertRaisesRegex(sync.ApiError, "exceeds 32 MiB"):
             self.api.request("GET", "/issues/1")
         self.opener.reset_mock()
         with patch.object(sync.time, "monotonic", return_value=self.api.deadline + 1):

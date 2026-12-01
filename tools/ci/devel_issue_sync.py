@@ -16,9 +16,13 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 # Bound event input to GitHub's 25 MiB payload limit, bodies to 65,536 characters,
-# and individual REST responses to 1 MiB. Each run reconciles merges from the last
-# 48 hours, so a run dropped by the one-pending concurrency group or a late hourly
-# schedule is covered by the next. Devel peaked at 55 merges in 48 hours (172 in
+# and individual REST responses to 32 MiB. A full discovery page is the largest
+# response: each list-pulls record carries nested head/base repository objects
+# (about 13 KB observed, allowed 16 KB) plus a body of at most 65,536 characters
+# (at most 256 KB as UTF-8), so 100 records stay under 28 MB.
+#
+# Each run reconciles merges from the last 48 hours, so a run dropped by the
+# one-pending concurrency group or a late hourly schedule is covered by the next. Devel peaked at 55 merges in 48 hours (172 in
 # seven days, 2026-11-30); discovery scans at most 10 * 100 pulls and allows 300
 # merges. Each merge names at most 20 issues: one issue GET, then for open issues
 # up to 10 comment-page GETs, one POST, and one PATCH. Already-closed issues cost
@@ -28,7 +32,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 # never a successful partial scan; writes are idempotent, so the next run resumes.
 MAX_EVENT_BYTES = 25 * 1024 * 1024
 MAX_BODY_CHARS = 65536
-MAX_RESPONSE_BYTES = 1024 * 1024
+MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 MAX_ISSUES = 20
 MAX_PULLS = 300
 MAX_PULL_PAGES = 10
@@ -259,7 +263,7 @@ class GitHubApi:
                         break
                     payload.extend(chunk)
             if len(payload) > MAX_RESPONSE_BYTES:
-                raise ValueError("API response exceeds 1 MiB")
+                raise ValueError(f"API response exceeds {MAX_RESPONSE_BYTES // (1024 * 1024)} MiB")
             result = json.loads(payload)
             expected = (list if method == "GET" and re.fullmatch(
                 r"/(?:pulls|issues/[0-9]+/comments)(?:\?[^#]*)?", path) else dict)
