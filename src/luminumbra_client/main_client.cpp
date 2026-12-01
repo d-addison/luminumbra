@@ -124,7 +124,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/FoliageSurface.h" // Rendering::FoliageScatterContext / FoliageSurfaceQuery
 #include "rendering/FrameHealth.h" // auto frame-health anomaly verdict (black/unlit/blown), render-only
 #include "rendering/FrameScan.h" // framescan: deterministic what's-in-frame scan tool (render-only)
-#include "rendering/GlDebugOutput.h" // KHR_debug callback + debug groups/labels (env-gated LUMIN_GL_DEBUG)
+#include "rendering/GlDebugOutput.h" // KHR_debug annotations; callback opt-in via LUMIN_GL_DEBUG
 #include "rendering/ImpostorBake.h"  //  far-field tree impostor atlas bake (render-only)
 #include "rendering/LightningBolt.h" // Deterministic bolt geometry.
 #include "rendering/LiveStrikeComposer.h"
@@ -4912,6 +4912,7 @@ int main(int argc, char* argv[]) {
     Measurement::GpuPassTimingRecorder gpu_pass_recorder(gpu_pass_timing_enabled, "logs");
     if (gpu_pass_timing_enabled && !gpu_pass_recorder.active())
         LUMINUMBRA_CORE_ERROR("Cannot open logs/gpu-pass-timing.csv");
+    bool gpu_pass_csv_failed = false;
     Attribution::FrameRecorder frame_recorder(frame_csv_enabled, "logs");
     if (frame_csv_enabled && !frame_recorder.active())
         LUMINUMBRA_CORE_ERROR("Cannot open logs/frame-attribution.csv");
@@ -7405,23 +7406,26 @@ int main(int argc, char* argv[]) {
         // shows whatever in-game document is loaded (hud.rml on entry).
         const double ui_phases_before = Attribution::phase_total_ms();
         const auto _rb_ui_t0 = std::chrono::steady_clock::now(); //
-        if (currentState == GameState::IN_GAME && g_uiManager) {
-            g_uiManager->Render();
-        }
-
-        if (g_app.overlay.imgui_enabled) {
-            if (DeveloperUiAllowed(g_app)) {
-                Developer::DeveloperFrameAdapter developerFrame;
-                developerFrame.draw = [&](const Developer::WidgetDef& def,
-                                          const Developer::DrawFn& contents) {
-                    Developer::DrawDeveloperWidget(
-                        developerConsole.Widgets(), developerFrame, def, contents);
-                };
-                developerConsole.Draw(developerFrame);
+        {
+            Luminumbra::Rendering::GlDebug::GlDebugGroup ui_group("UI");
+            if (currentState == GameState::IN_GAME && g_uiManager) {
+                g_uiManager->Render();
             }
-            RefreshInputOwnership(window);
-            ImGui::Render();
-            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+
+            if (g_app.overlay.imgui_enabled) {
+                if (DeveloperUiAllowed(g_app)) {
+                    Developer::DeveloperFrameAdapter developerFrame;
+                    developerFrame.draw = [&](const Developer::WidgetDef& def,
+                                              const Developer::DrawFn& contents) {
+                        Developer::DrawDeveloperWidget(
+                            developerConsole.Widgets(), developerFrame, def, contents);
+                    };
+                    developerConsole.Draw(developerFrame);
+                }
+                RefreshInputOwnership(window);
+                ImGui::Render();
+                ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            }
         }
         if (g_rb_active || frame_attribution_enabled)
             rb_ui_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
@@ -7600,9 +7604,9 @@ int main(int argc, char* argv[]) {
             if (gpu_pass_timing_enabled) {
                 Measurement::GpuPassTimingFrame gpu_frame;
                 while (renderPipeline.pop_gpu_pass_timing(gpu_frame)) {
-                    if (!gpu_pass_recorder.record(gpu_frame)) {
+                    if (!gpu_pass_csv_failed && !gpu_pass_recorder.record(gpu_frame)) {
+                        gpu_pass_csv_failed = true;
                         LUMINUMBRA_CORE_ERROR("GPU pass timing CSV write failed");
-                        break;
                     }
                 }
             }
