@@ -57,6 +57,28 @@ T = {
     "raking_floor_scale": {"dawn": 1.0, "noon": 0.7, "dusk": 1.0},
     "fidelity_luma_floor": 8.0,            # eps for the division; below this a cell is too dark to judge
     "fidelity_detail_min": 8.0,            # RAW |Laplacian| floor — telemetry only now (light-coupled; superseded)
+    # Issue #1536: three native sweeps separate straight sky steps from trees:
+    # weakest seam supports 16.5% of rows; strongest clean candidate supports
+    # 12.9%. Require BOTH persistence and a column/median contrast ratio.
+    "seam_column_ratio": 10.0,
+    "seam_run_fraction": 0.145,
+    "seam_row_ratio": 6.0,
+    "seam_row_floor": 1.0,       # summed 8-bit RGB; quantization must not be a step
+    "seam_column_floor": 0.01,
+    "seam_edge_columns": 4,
+    # A seam column must also out-step its own neighbourhood: the mean step over
+    # columns 3..8 either side, times this ratio. The glow around a lightning bolt
+    # is a broad steep gradient (every neighbour steps alike), not a seam. On the
+    # four native sweeps: weakest seam 1.14, strongest clean cell 0.75 (storms <= 0.75).
+    "seam_local_window": 8,
+    "seam_local_gap": 2,
+    "seam_local_ratio": 3.0,
+    "sky_band_start": 0.02,
+    "sky_band_end": 0.30,
+    # Issue #1516: red-dome sweep has >=2 blue-starved thirds in all four
+    # dusk level/up clear cells; corrected sweeps have zero starved thirds.
+    "dusk_blue_red_min": 0.40,
+    "dusk_starved_thirds": 2,
 }
 
 # Flags that BLOCK the gate in --strict mode. All objective defect flags are
@@ -72,6 +94,8 @@ HARD_FLAGS = {
     "CLOUDS_FLAT_NO_STRUCTURE",
     "AURORA_AT_DUSK",
     "FOLIAGE_SPARSE",
+    "SKY_VERTICAL_SEAM",
+    "DUSK_DOME_NO_BLUE",
 }
 
 # Visual-FIDELITY-FLOOR flags (owner principle: minimum realistic fidelity at the
@@ -121,6 +145,45 @@ def isolated_green_mask(a):
     nb /= 4.0
     outlier = L > nb + 30
     return green & outlier
+
+def sky_step_metrics(a):
+    """Score a fixed column's row support in the 2--30% band.
+
+    Run fraction is the fraction of band rows supporting that same column,
+    allowing cloud/tree occlusion. Curved tree silhouettes spread their support
+    across columns. Work and temporary storage are bounded by the band pixels.
+    Column names identify the pixel on the right of the step.
+    """
+    h, w = a.shape[:2]
+    band = a[int(h*T["sky_band_start"]):int(h*T["sky_band_end"])]
+    edge = T["seam_edge_columns"]
+    if not len(band) or w <= 2*edge + 1:
+        return {"sky_seam_column": None, "sky_seam_run_fraction": 0.0,
+                "sky_seam_column_ratio": 0.0, "sky_seam_score": 0.0}
+    full = np.abs(np.diff(band, axis=1)).sum(axis=2)
+    steps = full[:, edge:-edge]
+    means = steps.mean(axis=0)
+    ratios = means / max(float(np.median(means)), T["seam_column_floor"])
+    row_floor = np.maximum(np.median(steps, axis=1), T["seam_row_floor"])
+    sums = np.concatenate([np.zeros((len(full), 1)), np.cumsum(full, axis=1, dtype=np.float64)], axis=1)
+    index = np.arange(full.shape[1])
+
+    def window(radius):
+        lo = np.clip(index - radius, 0, full.shape[1])
+        hi = np.clip(index + radius + 1, 0, full.shape[1])
+        return sums[:, hi] - sums[:, lo], hi - lo
+    outer, outer_n = window(T["seam_local_window"])
+    inner, inner_n = window(T["seam_local_gap"])
+    local = (outer - inner) / np.maximum(outer_n - inner_n, 1)
+    threshold = np.maximum(T["seam_row_ratio"]*row_floor[:, None],
+                           T["seam_local_ratio"]*local[:, edge:-edge])
+    runs = (steps > threshold).mean(axis=0)
+    scores = np.minimum(ratios/T["seam_column_ratio"], runs/T["seam_run_fraction"])
+    i = int(np.argmax(scores))
+    return {"sky_seam_column": i + edge + 1,
+            "sky_seam_run_fraction": float(runs[i]),
+            "sky_seam_column_ratio": float(ratios[i]),
+            "sky_seam_score": float(scores[i])}
 
 def analyze_cell(path, m):
     """Thin wrapper: load the PNG and run the pure-numpy core. Kept so callers
@@ -190,6 +253,25 @@ def analyze_array(a, m):
     storm = bool(m.get("storm"))
     daytime = bool(m.get("daytime"))
     tod = m.get("tod"); angle = m.get("angle")
+
+    sky_view = (not _is_down_view and not m.get("pitched_down")
+                and angle != "water" and not m.get("water_aimed")
+                and (str(angle).startswith(("yaw", "up")) or m.get("pitched_up")))
+    if sky_view:
+        metrics.update(sky_step_metrics(a))
+        if metrics["sky_seam_score"] > 1.0:
+            flags.append("SKY_VERTICAL_SEAM")
+        if tod == "dusk" and m.get("weather") == "clear" and not storm:
+            band = a[int(h*T["sky_band_start"]):int(h*T["sky_band_end"])]
+            if len(band) and w >= 3:
+                rgb = np.array([third.mean(axis=(0, 1), dtype=np.float64)
+                                for third in np.array_split(band, 3, axis=1)])
+                ratios = rgb[:, 2] / np.maximum(rgb[:, 0], 1.0)
+                starved = int(np.count_nonzero(rgb[:, 2] < T["dusk_blue_red_min"]*rgb[:, 0]))
+                metrics["dusk_blue_red_thirds"] = ratios.tolist()
+                metrics["dusk_blue_starved_thirds"] = starved
+                if starved >= T["dusk_starved_thirds"]:
+                    flags.append("DUSK_DOME_NO_BLUE")
 
     # --- VISUAL-FIDELITY FLOOR: terrain micro-contrast (visual-fidelity  realism) ---
     # Judge ONLY on DOWN-PITCHED daytime-clear cells: those frame NEAR terrain (where
