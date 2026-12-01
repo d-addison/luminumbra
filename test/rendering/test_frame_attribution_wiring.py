@@ -2889,7 +2889,7 @@ class CloudRenderingWiring(unittest.TestCase):
         source = read(ROOT / "res/shaders/enhanced_skybox.frag")
         march = block(source, "vec3 renderClouds(")
         expression = re.search(r"float sunlight = (.*?);", march, re.S).group(1)
-        for elevation in (-1.0, -0.1, -0.08):
+        for elevation in (-1.0, -0.1, -0.08, -0.04, -0.001, 0.0):
             self.assertEqual(self.scalar(expression, u_sunCosZenith=elevation), 0.0)
         for elevation in (0.06, 0.5, 1.0):
             self.assertEqual(self.scalar(expression, u_sunCosZenith=elevation), 1.0)
@@ -2897,6 +2897,21 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("mix(vec3(0.025, 0.028, 0.035), vec3(0.42, 0.47, 0.58), dayFactor)", march)
         self.assertNotIn("cloudColor * 0.12", march)
         self.assertIn("pow(graded, mix(vec3(1.0), vec3(0.9, 0.95, 1.05), dayFactor))", source)
+
+    def test_daylight_lobe_hands_subhorizon_light_to_coloured_twilight(self):
+        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        main = block(source, "void main()")
+        expression = re.search(r"float solarVisibility = (.*?);", main, re.S).group(1)
+        for elevation in (-1.0, -0.422618, -0.309017, -0.207912, -0.035):
+            self.assertEqual(self.scalar(expression, u_sunCosZenith=elevation), 0.0)
+        for elevation in (0.0, 0.1, 1.0):
+            self.assertEqual(self.scalar(expression, u_sunCosZenith=elevation), 1.0)
+        self.assertIn("lutRadiance * dayFactor * solarVisibility", main)
+        self.assertIn("legacyGradient(viewDir, dayFactor * solarVisibility)", main)
+        self.assertIn("(sunMask + sunCorona + sunCore * 2.2) * solarVisibility", main)
+        clouds = block(source, "vec3 renderClouds(")
+        self.assertIn("dayFactor * sunlight", clouds)
+        self.assertIn("twilightGlow(viewDir) * (1.0 - dayFactor) * structureWeight", clouds)
 
     def test_taau_sky_bypass_precedes_history_and_sharpen_in_live_and_replay(self):
         shader = read(ROOT / "res/shaders/taau_resolve.frag")
