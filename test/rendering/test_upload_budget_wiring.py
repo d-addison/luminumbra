@@ -503,12 +503,14 @@ class UploadBudgetWiring(unittest.TestCase):
     def test_column_water_inputs_are_shared_before_owner_filtering(self):
         world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
         source = compact(body(world, "SHIELD_WorldSystem::column_water_mesh_source("))
-        self.assertIn("column->second.water_layers", source)
         self.assertIn("resident->second.get() != &chunk", source)
-        self.assertIn("resolution > 1 && resolution <= 32", source)
-        self.assertIn("return *layer;", source)
-        self.assertIn("water_layers.find(0)", source)
-        self.assertIn("complete(*zero->second)", source)
+        self.assertIn("SelectColumnWaterSource(column->second)", source)
+        selection = compact(body(world, "const Chunk* SelectColumnWaterSource("))
+        self.assertIn("column.water_layers", selection)
+        self.assertIn("resolution > 1 && resolution <= 32", selection)
+        self.assertIn("return layer.get();", selection)
+        self.assertIn("water_layers.find(0)", selection)
+        self.assertIn("complete(*zero->second)", selection)
         dispatch = compact(body(world, "SHIELD_WorldSystem::dispatch_meshing_jobs("))
         self.assertIn("const auto& water_source = column_water_mesh_source(*chunk);", dispatch)
         self.assertIn("snapshot.water_mesh_inputs_captured = true;", dispatch)
@@ -635,6 +637,45 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("const bool replaces_water = water_owner_current &&", publication)
         self.assertIn("const auto& water_source = column_water_mesh_source(*chunk);", publication)
         self.assertIn("water_source.water_level_data.begin()", publication)
+
+    def test_neighbour_wakes_keep_pending_publication_dirty(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        wake = compact(body(world, "SHIELD_WorldSystem::invalidate_column_water_mesh("))
+        # Adjacent-stack wakes stamp the ring version, which publication compares
+        # before setting the generated flag. Own-source wakes rely on the content
+        # compare, so they must not stamp the owner version and drop the result.
+        stores = "++layer->water_mesh_ring_version; layer->water_mesh_generated.store(false, "
+        self.assertEqual(wake.count(stores), 1)
+        self.assertNotIn("++layer->water_mesh_owner_version;", wake)
+        publication = compact(body(world, "bool SHIELD_WorldSystem::publish_front_meshing_batch("))
+        self.assertIn("chunk->water_mesh_ring_version == snapshot.water_mesh_ring_version", publication)
+        self.assertIn("water_unchanged && ring_unchanged &&", publication)
+        self.assertIn("snapshot.water_mesh_ring_version = chunk->water_mesh_ring_version;", compact(world))
+
+    def test_column_border_loss_is_remembered_after_source_disappears(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        wake = compact(body(world, "SHIELD_WorldSystem::invalidate_column_water_mesh("))
+        self.assertIn("SelectColumnWaterSource(column->second)", wake)
+        loss = body(wake, "else if (previous != m_water_mesh_borders.end())")
+        self.assertIn("border_changed = true;", loss)
+        self.assertIn("m_water_mesh_borders.erase(previous);", loss)
+        self.assertIn("m_water_mesh_borders.clear();", body(world, "void SHIELD_WorldSystem::clear_world("))
+        capture = compact(body(world, "SHIELD_WorldSystem::capture_water_mesh_ring("))
+        self.assertIn("m_water_mesh_borders.try_emplace(key);", capture)
+
+    def test_only_changed_perimeters_fan_out_to_adjacent_stacks(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        wake = compact(body(world, "SHIELD_WorldSystem::invalidate_column_water_mesh("))
+        self.assertIn("previous->second != border", wake)
+        fanout = body(wake, "if (border_changed)")
+        # The first branch updates the cache; the second branch does the fan-out.
+        self.assertIn("m_water_mesh_borders.insert_or_assign(key, border);", fanout)
+        self.assertRegex(wake, r"if \(border_changed\) \{ for \(int dz = -1; dz <= 1;")
+        perimeter = compact(body(world, "SHIELD_WorldSystem::capture_water_mesh_border("))
+        for capture in ("capture_cell(x, 0);", "capture_cell(x, border.resolution - 1);",
+                        "capture_cell(0, z);", "capture_cell(border.resolution - 1, z);"):
+            self.assertIn(capture, perimeter)
+        self.assertNotIn("for (int z = 0; z < border.resolution", perimeter)
 
     def test_water_only_regressions_use_registered_targets(self):
         cmake = read(ROOT / "test/CMakeLists.txt")

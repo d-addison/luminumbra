@@ -57,6 +57,7 @@ PYTHON_TESTS = (
     "tools/ci/test_workflow_policy.py",
     "tools/ci/test_devel_issue_sync.py",
     "tools/ci/test_self_hosted_admission.py",
+    "tools/ci/test_subprocess_env_inherit.py",
     "tools/ci/test_replay_source_contract.py",
     "tools/ci/test_engine_game_boundary.py",
     "test/tools/test_region_fixture_capture_contract.py",

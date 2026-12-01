@@ -303,7 +303,7 @@ class SyncTests(unittest.TestCase):
                 self.assertEqual(any(method == "PATCH" for method, _, _ in api.calls), closes)
                 self.assertFalse(any(method == "POST" for method, _, _ in api.calls))
                 if not closes:
-                    self.assertIn("reopened after landing", " ".join(messages))
+                    self.assertIn("reopened after merge", " ".join(messages))
 
     def test_reopen_after_merge_without_current_landing_comment_is_left_open(self):
         for events, closes in (([reopened()], False), ([reopened(LANDED_AT)], False),
@@ -344,7 +344,7 @@ class SyncTests(unittest.TestCase):
                                                  ("POST", "/issues/1/comments", {"body": COMMENT}),
                                                  ("GET", EVENTS, None)])
                 if not closes:
-                    self.assertEqual(messages, ["Skipping #1: reopened after landing."])
+                    self.assertEqual(messages, ["Skipping #1: reopened after merge."])
 
     def test_invalid_post_timestamp_fails_closed_and_retry_reuses_comment(self):
         class InvalidTimestamp(FakeApi):
@@ -367,23 +367,49 @@ class SyncTests(unittest.TestCase):
                 self.assertEqual(api.issues[1]["state"], "closed")
                 self.assertEqual(sum(method == "POST" for method, _, _ in api.calls), 1)
 
-    def test_post_response_time_is_the_reference_for_reopens(self):
+    def test_merge_time_is_the_reopen_cutoff_during_delayed_comment_post(self):
+        comment_time = "2026-11-30T12:05:00Z"
+
         class LaterComment(FakeApi):
             def request(self, method, path, data=None):
                 result = super().request(method, path, data)
                 if method == "POST":
-                    result["created_at"] = "2026-11-30T12:10:00Z"
+                    result["created_at"] = comment_time
                     self.events[EVENTS] = [reopened(timestamp)]
                 return result
 
-        for timestamp, closes in (("2026-11-30T12:09:59Z", True),
-                                  ("2026-11-30T12:10:00Z", False),
-                                  ("2026-11-30T12:10:01Z", False)):
+        for timestamp, closes in (("2026-11-30T11:59:59Z", True), (LANDED_AT, False),
+                                  ("2026-11-30T12:02:00Z", False), (comment_time, False),
+                                  ("2026-11-30T12:05:01Z", False)):
             with self.subTest(timestamp=timestamp):
-                result, api, _ = self.run_sync(LaterComment())
+                result, api, messages = self.run_sync(LaterComment())
+                self.assertEqual(result, 0)
+                self.assertEqual(api.issues[1]["state"], "closed" if closes else "open")
+                self.assertEqual(api.comments[COMMENTS], [landing(created_at=comment_time)])
+                self.assertEqual(sum(method == "POST" for method, _, _ in api.calls), 1)
+                self.assertEqual(any(method == "PATCH" for method, _, _ in api.calls), closes)
+                self.assertEqual(api.calls[4:7], [("GET", EVENTS, None),
+                                                 ("POST", "/issues/1/comments", {"body": COMMENT}),
+                                                 ("GET", EVENTS, None)])
+                if not closes:
+                    self.assertEqual(messages, ["Skipping #1: reopened after merge."])
+
+    def test_merge_time_is_the_reopen_cutoff_when_retrying_delayed_comment(self):
+        comment_time = "2026-11-30T12:05:00Z"
+        for timestamp, closes in (("2026-11-30T11:59:59Z", True), (LANDED_AT, False),
+                                  ("2026-11-30T12:02:00Z", False), (comment_time, False),
+                                  ("2026-11-30T12:05:01Z", False)):
+            with self.subTest(timestamp=timestamp):
+                api = FakeApi(comments={COMMENTS: [landing(created_at=comment_time)]},
+                              events={EVENTS: [reopened(timestamp)]})
+                result, api, messages = self.run_sync(api)
                 self.assertEqual(result, 0)
                 self.assertEqual(api.issues[1]["state"], "closed" if closes else "open")
                 self.assertEqual(any(method == "PATCH" for method, _, _ in api.calls), closes)
+                self.assertFalse(any(method == "POST" for method, _, _ in api.calls))
+                self.assertEqual(sum(path == EVENTS for _, path, _ in api.calls), 1)
+                if not closes:
+                    self.assertEqual(messages, ["Skipping #1: reopened after merge."])
 
     def test_same_second_reopen_stays_open_on_initial_sync_and_retries(self):
         class ReopeningOnPost(FakeApi):
@@ -402,8 +428,7 @@ class SyncTests(unittest.TestCase):
                     result, api, messages = self.run_sync(api)
                     self.assertEqual(result, 0)
                     self.assertEqual(api.issues[1]["state"], "open")
-                    reference = "merge" if phase == "merge" else "landing"
-                    self.assertEqual(messages, [f"Skipping #1: reopened after {reference}."])
+                    self.assertEqual(messages, ["Skipping #1: reopened after merge."])
                     self.assertFalse(any(method == "PATCH" for method, _, _ in api.calls))
                     self.assertEqual(sum(method == "POST" for method, _, _ in api.calls), int(phase == "post"))
 
