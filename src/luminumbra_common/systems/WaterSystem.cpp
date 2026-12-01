@@ -1240,6 +1240,20 @@ void WaterSystem::seed_chunk_water(Chunk* cp,
             cp->water_depth_mm[cell] = ClampWaterDepth(depth0);
         }
     }
+    // An admitted edit owns its supplied bed. The shared quadrature describes
+    // generated terrain only; it must not seed water through a raised edit.
+    const bool edited_bed =
+        have_terrain && cp->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited;
+    if (m_shield_system->get_params().rivers_enabled && initial_resolution != 16 && !edited_bed) {
+        ComputeConservativeWaterSeedDepths(
+            cp->water_depth_mm, c_coords, initial_resolution, *m_shield_system);
+        for (std::size_t cell = 0; cell < sim_size; ++cell) {
+            cp->water_level_data[cell] =
+                static_cast<float>(static_cast<std::int64_t>(cp->water_bed_mm[cell]) +
+                                   cp->water_depth_mm[cell]) /
+                static_cast<float>(MM_PER_M);
+        }
+    }
     cp->has_water_sim.store(true);
     cp->water_mesh_generated.store(false);
     cp->water_mesh_dirty_ticks = 0;

@@ -1,5 +1,6 @@
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_common/core/WaterSeedInputs.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/systems/WaterSystem.h"
@@ -1707,7 +1708,8 @@ protected:
     }
 };
 
-TEST_F(FarWorldFrozenComposeTest, GeneratedRiverFallbackMatchesSeededIntegerSurface) {
+TEST_F(FarWorldFrozenComposeTest,
+       GeneratedRiverFallbackAndSeededVolumeMatchTheirSamplingFootprints) {
     auto params = Luminumbra::Test::SyntheticTerrainParams();
     params.caves_enabled = false;
     params.height_offset = 200.0f;
@@ -1749,7 +1751,17 @@ TEST_F(FarWorldFrozenComposeTest, GeneratedRiverFallbackMatchesSeededIntegerSurf
             Chunk seeded({0, 0, 0});
             water.InitializeGeneratedWater(seeded);
             EXPECT_EQ(seeded.water_bed_mm[0], bed_mm);
-            EXPECT_EQ(seeded.water_depth_mm[0], depth_mm);
+            // The unowned render fallback is a point surface. Simulation seeds
+            // area-integrated depth, so coarse cells need a volume oracle.
+            water.SetSimResolution(16);
+            Chunk canonical({0, 0, 0});
+            water.InitializeGeneratedWater(canonical);
+            std::vector<std::int32_t> expected(seeded.water_depth_mm.size());
+            ASSERT_TRUE(ResampleWaterDepths(canonical.water_depth_mm, 16, expected, resolution));
+            EXPECT_EQ(seeded.water_depth_mm, expected);
+            if (resolution == 16) {
+                EXPECT_EQ(seeded.water_depth_mm[0], depth_mm);
+            }
         }
     }
 }

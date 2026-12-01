@@ -1,10 +1,13 @@
 #pragma once
 
 #include "../../../include/luminumbra/core/Types.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 
 namespace Luminumbra {
@@ -50,6 +53,43 @@ inline bool ResampleWaterDepths(std::span<const std::int32_t> source,
         }
     }
     return true;
+}
+
+// Initial water in river-bearing worlds uses a shared 1 m quadrature, including
+// the sea/lake maximum at each sample. Averaging surfaces or sampling a coarser
+// cell's centre loses sub-cell channels. Remap integer depths instead: physical
+// volume differs by at most half a destination-cell mm per chunk. This runs only
+// at initialization; storage and sampling are bounded to 256 canonical cells.
+template<typename World>
+bool ComputeConservativeWaterSeedDepths(std::span<std::int32_t> destination,
+                                        const IVec3& coords,
+                                        int resolution,
+                                        const World& world) {
+    if (resolution <= 1 || resolution > 32 || 32 % resolution != 0 ||
+        destination.size() != static_cast<std::size_t>(resolution * resolution)) {
+        return false;
+    }
+    std::array<std::int32_t, 256> depths{};
+    for (int z = 0; z < 16; ++z) {
+        for (int x = 0; x < 16; ++x) {
+            const float wx =
+                static_cast<float>(coords.x * CHUNK_SIZE_X) + static_cast<float>(x) + 0.5f;
+            const float wz =
+                static_cast<float>(coords.z * CHUNK_SIZE_Z) + static_cast<float>(z) + 0.5f;
+            const float rest = world.WaterLevelAt(wx, wz);
+            const float bed = world.GetTerrainHeightAt(wx, wz);
+            const double depth = std::round(static_cast<double>(rest - bed) * 1000.0);
+            // Match the inline initializer's saturating quantization boundary.
+            depths[static_cast<std::size_t>(z * 16 + x)] =
+                std::isnan(depth)
+                    ? 0
+                    : static_cast<std::int32_t>(std::clamp(
+                          depth,
+                          0.0,
+                          static_cast<double>(std::numeric_limits<std::int32_t>::max())));
+        }
+    }
+    return ResampleWaterDepths(depths, 16, destination, resolution);
 }
 
 struct WaterSeedGeneration {

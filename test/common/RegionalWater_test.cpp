@@ -4739,6 +4739,12 @@ TEST(RegionalWaterExecution, GeneratedRiverDepthMatchesDirectPreparedAndRegional
         }
         // The legacy session supports 2..16; regional authority supports 4..32.
         WaterSystem water(nullptr, &shield);
+        Chunk canonical({0, 0, 0});
+        water.SetSimResolution(16);
+        water.InitializeGeneratedWater(canonical);
+        std::vector<std::int32_t> expected_depths(
+            static_cast<std::size_t>(resolution * resolution));
+        ASSERT_TRUE(ResampleWaterDepths(canonical.water_depth_mm, 16, expected_depths, resolution));
         Chunk direct({0, 0, 0});
         HighWaterSeedInputs inputs;
         if (resolution <= 16) {
@@ -4757,19 +4763,28 @@ TEST(RegionalWaterExecution, GeneratedRiverDepthMatchesDirectPreparedAndRegional
                 const float wz =
                     (static_cast<float>(z) + 0.5f) * (16.0f / static_cast<float>(resolution));
                 const float bed = shield.GetTerrainHeightAt(wx, wz);
-                const float generated = params.river_depth * shield.RiverInfluenceAt(wx, wz);
-                const auto expected = static_cast<std::int32_t>(std::round(generated * 1000.0f));
                 const auto cell = static_cast<std::size_t>(z * resolution + x);
+                const auto expected = expected_depths[cell];
                 ASSERT_GT(bed, SEA_LEVEL);
                 ASSERT_GT(expected, 20);
                 if (resolution >= 4) {
-                    EXPECT_NEAR(regional->water_depth_mm[cell], expected, 1);
+                    EXPECT_EQ(regional->water_depth_mm[cell], expected);
                 }
                 if (resolution <= 16) {
-                    EXPECT_NEAR(direct.water_depth_mm[cell], expected, 1);
-                    const auto prepared_depth = static_cast<std::int32_t>(std::round(
-                        static_cast<double>(inputs.rest[cell] - inputs.terrain[cell]) * 1000.0));
-                    EXPECT_EQ(prepared_depth, direct.water_depth_mm[cell]);
+                    EXPECT_EQ(direct.water_depth_mm[cell], expected);
+                    EXPECT_EQ(inputs.rest[cell], direct.water_rest_level[cell]);
+                    EXPECT_EQ(inputs.terrain[cell], direct.water_sim_terrain_height[cell]);
+                    if (resolution == 16) {
+                        const float generated =
+                            params.river_depth * shield.RiverInfluenceAt(wx, wz);
+                        EXPECT_NEAR(expected,
+                                    static_cast<std::int32_t>(std::round(generated * 1000.0f)),
+                                    1);
+                        const auto prepared_depth = static_cast<std::int32_t>(std::round(
+                            static_cast<double>(inputs.rest[cell] - inputs.terrain[cell]) *
+                            1000.0));
+                        EXPECT_EQ(prepared_depth, direct.water_depth_mm[cell]);
+                    }
                     if (resolution >= 4) {
                         EXPECT_EQ(regional->water_depth_mm[cell], direct.water_depth_mm[cell]);
                         EXPECT_EQ(regional->water_bed_mm[cell], direct.water_bed_mm[cell]);

@@ -974,6 +974,12 @@ void Transaction::PrepareGrid(ChunkID id, SHIELD_WorldSystem& shield, int resolu
             Refuse();
         }
         const auto coords = grid.get_coords();
+        const bool conservative_seed =
+            !initialized && shield.get_params().rivers_enabled && resolution != 16;
+        if (conservative_seed &&
+            !ComputeConservativeWaterSeedDepths(grid.water_depth_mm, coords, resolution, shield)) {
+            Refuse();
+        }
         for (int z = 0; z < resolution; ++z) {
             for (int x = 0; x < resolution; ++x) {
                 const auto cell = static_cast<std::size_t>(z * resolution + x);
@@ -993,8 +999,10 @@ void Transaction::PrepareGrid(ChunkID id, SHIELD_WorldSystem& shield, int resolu
                 } else {
                     const auto bed = shield.GetTerrainHeightAt(wx, wz);
                     grid.water_bed_mm[cell] = RoundedWaterMm(bed * 1000.0f);
-                    grid.water_depth_mm[cell] = std::max<std::int32_t>(
-                        0, RoundedWaterMm(static_cast<double>(rest - bed) * 1000.0));
+                    if (!conservative_seed) {
+                        grid.water_depth_mm[cell] = std::max<std::int32_t>(
+                            0, RoundedWaterMm(static_cast<double>(rest - bed) * 1000.0));
+                    }
                 }
                 grid.water_rest_level[cell] = rest;
                 grid.water_sim_terrain_height[cell] =
