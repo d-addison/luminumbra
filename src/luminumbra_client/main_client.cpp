@@ -1475,7 +1475,12 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
 // Grandfathered monolith: main() currently scores 1281 against the gate's 250 threshold.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 int main(int argc, char* argv[]) {
-    // A --verdict-out run replaces any stale verdict before ANY admission or option check,
+    if (luminumbra::core::PrintEngineVersionIfRequested(
+            argc, argv, luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision)) {
+        return 0;
+    }
+    // After --version (which runs nothing), a --verdict-out run replaces any stale verdict
+    // before ANY admission or option check,
     // so every later refusal (temporal, path, benchmark, camera, scene or capture options)
     // leaves a complete, unmeasured verdict rather than a previous run's pass. Only a
     // missing path refuses first. The logger is not initialized yet, so report on stderr.
@@ -1498,10 +1503,6 @@ int main(int argc, char* argv[]) {
                          Luminumbra::Filesystem::GenericUtf8PathString(verdict_out).c_str());
             return 2;
         }
-    }
-    if (luminumbra::core::PrintEngineVersionIfRequested(
-            argc, argv, luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision)) {
-        return 0;
     }
     const auto benchmark_process_start = std::chrono::steady_clock::now();
     ClientRuntimeState runtime;

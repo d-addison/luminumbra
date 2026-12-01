@@ -2940,12 +2940,15 @@ def capture_refusals_before_verdict_placeholder(main_source):
     """Return exits in main() that run before the --verdict-out placeholder is written.
 
     The placeholder must precede every admission and option check (temporal, path,
-    benchmark, camera, scene and capture options), so the only permitted earlier exit is
-    the refusal of a --verdict-out without a path."""
+    benchmark, camera, scene and capture options). The only permitted earlier exits are
+    --version (first in main(), runs nothing) and a --verdict-out without a path."""
     begin = main_source.index("int main(int argc, char* argv[])")
     placeholder = main_source.index("IncompleteRunJson(", begin)
     before = main_source[begin:placeholder]
     early = re.findall(r"\breturn\b[^;]*;", before)
+    # --version prints and exits before anything runs; it must stay first in main().
+    if early[:1] == ["return 0;"] and "PrintEngineVersionIfRequested(" in before:
+        early = early[1:]
     if early[:1] == ["return 2;"] and "--verdict-out requires a path" in before:
         early = early[1:]
     return early
@@ -2965,10 +2968,12 @@ class CaptureVerdictPlaceholderContract(unittest.TestCase):
                      'if (none) { fprintf(stderr, "--verdict-out requires a path"); return 2; }\n'
                      'WriteJson(out, IncompleteRunJson(mode));\n')
         self.assertEqual(capture_refusals_before_verdict_placeholder(regressed), ["return 2;"])
-        version_first = ('int main(int argc, char* argv[]) {\n'
-                         'if (PrintEngineVersionIfRequested()) { return 0; }\n'
-                         'WriteJson(out, IncompleteRunJson(mode));\n')
-        self.assertEqual(capture_refusals_before_verdict_placeholder(version_first), ["return 0;"])
+        version_then_temporal = ('int main(int argc, char* argv[]) {\n'
+                                 'if (PrintEngineVersionIfRequested()) { return 0; }\n'
+                                 'if (temporal_refused) { return 2; }\n'
+                                 'WriteJson(out, IncompleteRunJson(mode));\n')
+        self.assertEqual(capture_refusals_before_verdict_placeholder(version_then_temporal),
+                         ["return 2;"])
 
 
 def load_tests(loader, tests, pattern):
