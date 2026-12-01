@@ -340,8 +340,14 @@ bool FarVolumeGlDriver::DrawOwnedPooledTileRecord(const FarVolumePoolSlot& slot,
         record.index_base != slot.index_offset / sizeof(std::uint32_t)) {
         return false;
     }
-    // Exactly one read, as for owned pooled draws. Pass unbind drains draw errors.
+    // Refuse before drawing when the error flag is set. With no draw issued since the last
+    // read, only this tile is refused. After a draw the flag may belong to that draw, so it
+    // is also counted for pass invalidation. Other draw-time errors belong to the pass drain.
+    const bool after_draw = std::exchange(draw_since_error_read_, false);
     if (HasError()) {
+        if (after_draw) {
+            ++drained_errors_;
+        }
         return false;
     }
     AttributedGl::Submit(
@@ -353,6 +359,7 @@ bool FarVolumeGlDriver::DrawOwnedPooledTileRecord(const FarVolumePoolSlot& slot,
         GLsizei{1},
         static_cast<GLint>(slot.base_vertex),
         static_cast<GLuint>(record_index));
+    draw_since_error_read_ = true;
     return true;
 }
 
