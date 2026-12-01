@@ -6,10 +6,16 @@ from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import re
+import shlex
 import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +26,14 @@ SPEC.loader.exec_module(MODULE)
 
 def rules(path):
     return [rule for rule, _ in MODULE.path_findings(path)]
+
+
+def naming_workflow():
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    job = re.search(r"^  public-tree:\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.MULTILINE | re.DOTALL)[1]
+    step = next(block for block in re.split(r"(?=^      - name: )", job, flags=re.MULTILINE)
+                if block.startswith("      - name: Check naming baseline against PR base\n"))
+    return workflow, job, step
 
 
 class WordTests(unittest.TestCase):
@@ -37,11 +51,23 @@ class PathRuleTests(unittest.TestCase):
         self.assertEqual(rules("tools/perf/better_report.py"), ["path-qualifier"])
         self.assertEqual(rules("data/misc/sample.json"), ["path-qualifier"])
 
+    def test_relative_qualifiers_between_dots_are_reported(self):
+        for path, name in (("res/shaders/foo.enhanced.frag", "enhanced"),
+                           ("res/shaders/sky.improved.gen.glsl", "improved"),
+                           ("res/shaders/pilot/sky.modern.frag.hlsl", "modern"),
+                           ("src/a/Widget.fancy.gen.h", "fancy"),
+                           ("data/sky.ultimate.schema.json", "ultimate"),
+                           ("data/.enhanced", "enhanced"),
+                           ("data/enhanced", "enhanced")):
+            with self.subTest(path=path):
+                self.assertIn(("path-qualifier", name), MODULE.path_findings(path))
+
     def test_renamed_and_domain_names_are_quiet(self):
         for path in ("res/shaders/skybox.frag", "src/luminumbra_client/rendering/passes/FinalBlitPass.h",
                      "test/fixtures/smoke_artifact/FixedInputs.h", "test/support/UniqueTempPath.h",
                      "test/rendering/FarWorldLegacyIsolation_test.cpp", "cmake/copy_networking_runtime.cmake",
                      "res/shaders/config_constants.gen.glsl", "src/luminumbra_common/core/ConfigConstants.gen.h",
+                     "res/shaders/pilot/ssao.frag.hlsl",
                      "tools/blender/authoring/service/luminumbra_author/schemas/meshgen.provenance.v2.schema.json",
                      "data/ui/thumbs/thumb_2.tga", "src/luminumbra_client/main_client.cpp",
                      "tools/blender/authoring/extension/__init__.py"):
@@ -86,10 +112,10 @@ class ContentRuleTests(unittest.TestCase):
                          [("shader-stage-extension", "reduce.frag")])
         self.assertEqual(MODULE.shader_findings("res/shaders/reduce.comp", "void main() {}\n"),
                          [("shader-stage-extension", "reduce.comp")])
-        self.assertEqual(MODULE.shader_findings("res/shaders/sky.fs", "void main() {}\n"),
+        self.assertEqual(MODULE.path_findings("res/shaders/sky.fs"),
                          [("shader-stage-extension", "sky.fs")])
-        self.assertEqual(MODULE.shader_findings("res/shaders/pilot/ssao.frag.hlsl", "float4 main() {}\n"), [])
-        self.assertEqual(MODULE.shader_findings("res/shaders/pilot/ssao.hlsl", "float4 main() {}\n"),
+        self.assertEqual(MODULE.path_findings("res/shaders/pilot/ssao.frag.hlsl"), [])
+        self.assertEqual(MODULE.path_findings("res/shaders/pilot/ssao.hlsl"),
                          [("shader-stage-extension", "ssao.hlsl")])
 
     def test_uniforms_need_the_u_prefix_outside_comments(self):
@@ -106,6 +132,18 @@ class ContentRuleTests(unittest.TestCase):
         names = MODULE.identifiers("src/a/Widget.cpp", source)
         flagged = [name for name in names if set(MODULE.words(name)) & MODULE.IDENTIFIER_QUALIFIERS]
         self.assertEqual(flagged, ["modern", "FancyWidget", "--" + "enhanced-mode"])
+
+    def test_flags_in_comments_are_ignored_but_literals_survive(self):
+        flag = "--" + "enhanced-mode"
+        comments = f'// "{flag}"\n/* documentation: "{flag}" */\n'
+        literal = f'const char* flag = "{flag}";\n'
+        for suffix in sorted(MODULE.CPP | MODULE.SHADER):
+            with self.subTest(suffix=suffix):
+                path = "src/a/Widget" + suffix
+                self.assertNotIn(flag, MODULE.identifiers(path, comments))
+                self.assertIn(flag, MODULE.identifiers(path, comments + literal))
+                self.assertIn(flag, MODULE.identifiers(path, f'auto text = R"doc("{flag}")doc";'))
+                self.assertNotIn(flag, MODULE.identifiers(path, f'const char* text = "/* comment */";\n{comments}'))
 
     def test_python_cmake_and_json_names(self):
         python = 'modern = 1  # enhanced\nparser.add_argument("--improved")\ntext = "enhanced"\n'
@@ -138,6 +176,28 @@ class RatchetTests(unittest.TestCase):
             code = MODULE.main(list(argv))
         return code, out.getvalue(), err.getvalue()
 
+    def commit(self, root):
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(root), *identity, "commit", "-q", "-m", "fixture"], check=True)
+        return subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+
+    def run_workflow(self, root, base):
+        spec = importlib.util.spec_from_file_location("ci_shell", ROOT / "tools/ci/ci_shell.py")
+        shell = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(shell)
+        script = textwrap.dedent(naming_workflow()[2].split("        run: |\n", 1)[1])
+        # Git Bash and POSIX Bash both accept forward-slash interpreter paths.
+        script = script.replace("python3 -I -B", shlex.quote(Path(sys.executable).as_posix()) + " -I -B")
+        with tempfile.TemporaryDirectory(prefix="naming-workflow-") as directory:
+            runner = Path(directory)
+            script_path = runner / "step.sh"
+            script_path.write_bytes(script.encode("utf-8"))
+            return subprocess.run(
+                [shell.bash_executable(), "--noprofile", "--norc", "-e", "-o", "pipefail", script_path.as_posix()],
+                cwd=root, env={**os.environ, "BASE": base, "GITHUB_WORKSPACE": root.as_posix(),
+                               "RUNNER_TEMP": runner.as_posix()}, capture_output=True, text=True)
+
     def test_seeded_violation_passes_new_one_fails(self):
         root = self.repository({"res/shaders/enhanced_skybox.frag": "void main() {}\n"})
         self.assertEqual(self.run_main("--root", str(root))[0], 0)
@@ -148,6 +208,7 @@ class RatchetTests(unittest.TestCase):
 
     def test_rename_leaves_stale_entry_until_shrink(self):
         root = self.repository({"res/shaders/enhanced_skybox.frag": "void main() {}\n"})
+        self.commit(root)
         (root / "res/shaders/enhanced_skybox.frag").rename(root / "res/shaders/skybox.frag")
         code, _, err = self.run_main("--root", str(root))
         self.assertEqual(code, 1)
@@ -155,6 +216,42 @@ class RatchetTests(unittest.TestCase):
         self.assertEqual(self.run_main("--root", str(root), "--shrink-only")[0], 0)
         self.assertEqual(json.loads((root / MODULE.BASELINE).read_text(encoding="utf-8"))["entries"], [])
         self.assertEqual(self.run_main("--root", str(root))[0], 0)
+
+    def test_deleted_tracked_name_is_retired_by_shrink(self):
+        root = self.repository({"res/shaders/enhanced_skybox.frag": "uniform float modern;\n"})
+        self.commit(root)
+        (root / "res/shaders/enhanced_skybox.frag").unlink()
+        code, _, err = self.run_main("--root", str(root))
+        self.assertEqual(code, 1)
+        self.assertIn("stale baseline path-qualifier", err)
+        self.assertEqual(self.run_main("--root", str(root), "--shrink-only")[0], 0)
+        self.assertEqual(MODULE.load_baseline(root), Counter())
+        self.assertEqual(self.run_main("--root", str(root))[0], 0)
+
+    def test_dangling_link_name_is_checked_without_reading_its_target(self):
+        root = self.repository({})
+        path = "res/enhanced_link.tga"
+        # Model lexists for a dangling link without requiring symlink privilege.
+        with patch.object(MODULE.os.path, "lexists", return_value=True) as lexists:
+            observed = MODULE.scan(root, [path])
+        lexists.assert_called_once_with(root / path)
+        self.assertEqual(observed, Counter({("path-qualifier", path, "enhanced_link"): 1}))
+
+    def test_shader_extensions_are_checked_before_content_filtering(self):
+        root = self.repository({}, baseline=Counter())
+        for filename in ("sky.fs", "sky", "sky.hlsl"):
+            with self.subTest(filename=filename):
+                path = "res/shaders/" + filename
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text("void main() {}\n", encoding="utf-8")
+                observed = MODULE.scan(root, [path])
+                self.assertEqual(observed, Counter({("shader-stage-extension", path, filename): 1}))
+        code, _, err = self.run_main("--root", str(root))
+        self.assertEqual(code, 1)
+        self.assertIn("new shader-stage-extension: res/shaders/sky.fs", err)
+        with patch.object(MODULE, "read_text", side_effect=AssertionError("content must be filtered")):
+            self.assertEqual(MODULE.scan(root, ["res/shaders/sky.fs"]),
+                             Counter({("shader-stage-extension", "res/shaders/sky.fs", "sky.fs"): 1}))
 
     def test_shrink_never_adds_and_still_fails_new_findings(self):
         root = self.repository({"src/a/Ok.h": "int modern = 0;\n"}, baseline=Counter())
@@ -172,15 +269,76 @@ class RatchetTests(unittest.TestCase):
 
     def test_committed_baseline_cannot_grow(self):
         root = self.repository({"src/a/Ok.h": "int x;\n"})
-        identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
-        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
-        subprocess.run(["git", "-C", str(root), *identity, "commit", "-q", "-m", "seed"], check=True)
+        base = self.commit(root)
         (root / "src/a/Ok.h").write_text("int modern;\n", encoding="utf-8")
         (root / MODULE.BASELINE).write_text(MODULE.serialize(MODULE.scan(root)), encoding="utf-8")
         code, _, err = self.run_main("--root", str(root))
         self.assertEqual(code, 1)
         self.assertIn("baseline grew identifier-qualifier: src/a/Ok.h: modern", err)
+        self.commit(root)
+        self.assertEqual(self.run_main("--root", str(root))[0], 0)
+        code, _, err = self.run_main("--root", str(root), "--target", base)
+        self.assertEqual(code, 1)
+        self.assertIn("baseline grew identifier-qualifier: src/a/Ok.h: modern", err)
         self.assertEqual(self.run_main("--root", str(root), "--target", "no-such-ref")[0], 2)
+
+    def test_workflow_uses_base_checker_even_when_worktree_checker_is_weakened(self):
+        checker = "tools/ci/check_naming.py"
+        root = self.repository({checker: (ROOT / checker).read_text(encoding="utf-8"), "src/a/Ok.h": "int x;\n"})
+        base = self.commit(root)
+        (root / "src/a/Ok.h").write_text("int modern;\n", encoding="utf-8")
+        (root / checker).write_text("raise SystemExit(0)\n", encoding="utf-8")
+        (root / MODULE.BASELINE).write_text(MODULE.serialize(MODULE.scan(root)), encoding="utf-8")
+        self.commit(root)
+        result = self.run_workflow(root, base)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("baseline grew", result.stderr)
+
+    def test_workflow_seeds_with_worktree_checker_only_when_base_has_no_checker(self):
+        checker = "tools/ci/check_naming.py"
+        root = self.repository({"src/a/Ok.h": "int x;\n"})
+        (root / MODULE.BASELINE).unlink()
+        base = self.commit(root)
+        (root / checker).write_text((ROOT / checker).read_text(encoding="utf-8"), encoding="utf-8")
+        (root / MODULE.BASELINE).write_text(MODULE.serialize(MODULE.scan(root)), encoding="utf-8")
+        self.commit(root)
+        result = self.run_workflow(root, base)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("naming ok", result.stdout)
+        (root / "src/a/Ok.h").write_text("int modern;\n", encoding="utf-8")
+        result = self.run_workflow(root, base)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("new identifier-qualifier", result.stderr)
+        for target in ("no-such-ref", ""):
+            with self.subTest(target=target):
+                result = self.run_workflow(root, target)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("naming ok", result.stdout)
+
+    def test_workflow_fallback_still_checks_an_existing_base_baseline(self):
+        checker = "tools/ci/check_naming.py"
+        root = self.repository({"src/a/Ok.h": "int x;\n"})
+        base = self.commit(root)
+        (root / checker).write_text((ROOT / checker).read_text(encoding="utf-8"), encoding="utf-8")
+        (root / "src/a/Ok.h").write_text("int modern;\n", encoding="utf-8")
+        (root / MODULE.BASELINE).write_text(MODULE.serialize(MODULE.scan(root)), encoding="utf-8")
+        self.commit(root)
+        result = self.run_workflow(root, base)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("baseline grew", result.stderr)
+
+    def test_workflow_does_not_fallback_when_base_checker_cannot_be_read(self):
+        checker = "tools/ci/check_naming.py"
+        root = self.repository({checker: "raise SystemExit(1)\n"})
+        base = self.commit(root)
+        blob = subprocess.check_output(["git", "-C", str(root), "rev-parse", f"{base}:{checker}"], text=True).strip()
+        object_path = root / ".git/objects" / blob[:2] / blob[2:]
+        object_path.chmod(0o600)  # Git objects can be read-only on Windows.
+        object_path.unlink()
+        (root / checker).write_text("raise SystemExit(0)\n", encoding="utf-8")
+        result = self.run_workflow(root, base)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("naming ok", result.stdout)
 
     def test_invalid_or_unsorted_baseline_fails_closed(self):
         root = self.repository({"src/a/Ok.h": "int x;\n"})
@@ -194,6 +352,23 @@ class RatchetTests(unittest.TestCase):
 
 
 class RepositoryTests(unittest.TestCase):
+    def test_required_workflow_checks_naming_against_pr_base(self):
+        workflow, job, step = naming_workflow()
+        trigger = workflow.split("\npermissions:", 1)[0]
+        self.assertIn("  pull_request:\n", trigger)
+        self.assertNotRegex(trigger, r"(?m)^    paths(?:-ignore)?:")
+        self.assertIn("    name: Public tree / inventory honesty\n", job)
+        self.assertNotRegex(job, r"(?m)^    (?:if|needs|continue-on-error):")
+        checkout = job.split("      - name: Check naming baseline", 1)[0]
+        self.assertIn("          fetch-depth: 0\n", checkout)
+        self.assertIn("        if: github.event_name == 'pull_request'\n", step)
+        self.assertIn("          BASE: ${{ github.event.pull_request.base.sha }}\n", step)
+        self.assertIn('checker_entry=$(git ls-tree "$BASE" -- tools/ci/check_naming.py)', step)
+        self.assertIn('git show "$BASE:tools/ci/check_naming.py" > "$RUNNER_TEMP/check_naming_base.py"', step)
+        for checker in ('"$RUNNER_TEMP/check_naming_base.py"', "tools/ci/check_naming.py"):
+            self.assertIn(f'python3 -I -B {checker} --root "$GITHUB_WORKSPACE" --target "$BASE"\n', step)
+        self.assertNotRegex(step, r"continue-on-error|\|\|\s*true")
+
     def test_repository_names_match_the_baseline(self):
         errors = MODULE.compare(MODULE.scan(ROOT), MODULE.load_baseline(ROOT))
         self.assertEqual(errors, [])

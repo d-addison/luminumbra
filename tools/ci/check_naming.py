@@ -126,7 +126,11 @@ def split_name(path: str) -> tuple[str, str]:
 def path_findings(path: str) -> list[tuple[str, str]]:
     found = []
     stem, suffix = split_name(path)
-    for part in PurePosixPath(path).parts[:-1] + (stem,):
+    filename = PurePosixPath(path).name
+    # Only the final extension is exempt; generated and stage components remain
+    # valid, but cannot hide a relative qualifier between dots.
+    components = filename.split(".")[:-1] if suffix else filename.split(".")
+    for part in PurePosixPath(path).parts[:-1] + tuple(components):
         hits = sorted(set(words(part)) & PATH_QUALIFIERS)
         if hits:
             found.append(("path-qualifier", part))
@@ -136,6 +140,13 @@ def path_findings(path: str) -> list[tuple[str, str]]:
                       or VERSION_SUFFIX.search(stem)):
             found.append(("path-version-marker", stem))
     found.extend(casing_findings(path, stem, suffix))
+    if path.startswith("res/shaders/"):
+        if suffix == ".hlsl":
+            stage = PurePosixPath(PurePosixPath(filename).stem).suffix
+            if stage not in SHADER_STAGES:
+                found.append(("shader-stage-extension", filename))
+        elif suffix not in SHADER:
+            found.append(("shader-stage-extension", filename))
     return found
 
 
@@ -164,14 +175,8 @@ def casing_findings(path: str, stem: str, suffix: str) -> list[tuple[str, str]]:
 
 def shader_findings(path: str, text: str) -> list[tuple[str, str]]:
     name = PurePosixPath(path).name
-    stem, suffix = split_name(path)
+    _, suffix = split_name(path)
     found = []
-    if suffix == ".hlsl":
-        stage = PurePosixPath(PurePosixPath(name).stem).suffix
-        if stage not in SHADER_STAGES:
-            found.append(("shader-stage-extension", name))
-    elif suffix not in SHADER:
-        found.append(("shader-stage-extension", name))
     code = strip_c(text)
     if suffix in SHADER_STAGES and ("local_size_" in code) != (suffix == ".comp"):
         found.append(("shader-stage-extension", name))
@@ -194,7 +199,8 @@ def identifiers(path: str, text: str) -> list[str]:
     name = PurePosixPath(path).name
     if suffix in CPP or suffix in SHADER:
         result = [match["name"] for match in C_TOKENS.finditer(text) if match["name"]]
-        result += FLAG.findall(text)
+        result += [flag for match in C_TOKENS.finditer(text) if match["literal"]
+                   for flag in FLAG.findall(match[0])]
         return result
     if suffix == ".py":
         result = []
@@ -227,6 +233,8 @@ def identifiers(path: str, text: str) -> list[str]:
 def scan(root: Path, paths=None) -> Counter:
     findings = Counter()
     for path in tracked(root) if paths is None else first_party(paths):
+        if not os.path.lexists(root / path):
+            continue  # Deleted tracked paths retire names too; dangling links keep theirs.
         for rule, name in path_findings(path):
             findings[(rule, path, name)] += 1
         _, suffix = split_name(path)
