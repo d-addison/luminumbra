@@ -13,7 +13,7 @@
 namespace Luminumbra {
 
 // Area-conservative depth remap for the bounded power-of-two water grids (at
-// most 1,024 source/destination cells). Refinement replicates depth, not volume.
+// most 4,096 source/destination cells). Refinement replicates depth, not volume.
 // Coarsening averages covered cells, carrying remainders in z-major order so the
 // total rounds once to the nearest destination-cell mm volume (ties upward).
 // The unavoidable error is at most half that quantum; representable volumes are
@@ -23,7 +23,7 @@ inline bool ResampleWaterDepths(std::span<const std::int32_t> source,
                                 std::span<std::int32_t> destination,
                                 int destination_resolution) {
     const auto supported = [](int resolution) {
-        return resolution > 1 && resolution <= 32 && 32 % resolution == 0;
+        return resolution > 1 && resolution <= 64 && 64 % resolution == 0;
     };
     if (!supported(source_resolution) || !supported(destination_resolution) ||
         source.size() != static_cast<std::size_t>(source_resolution * source_resolution) ||
@@ -65,7 +65,7 @@ bool ComputeConservativeWaterSeedDepths(std::span<std::int32_t> destination,
                                         const IVec3& coords,
                                         int resolution,
                                         const World& world) {
-    if (resolution <= 1 || resolution > 32 || 32 % resolution != 0 ||
+    if (resolution <= 1 || resolution > 64 || 64 % resolution != 0 ||
         destination.size() != static_cast<std::size_t>(resolution * resolution)) {
         return false;
     }
@@ -90,6 +90,42 @@ bool ComputeConservativeWaterSeedDepths(std::span<std::int32_t> destination,
         }
     }
     return ResampleWaterDepths(depths, 16, destination, resolution);
+}
+
+// Edited beds own the complete 17x17 heightmap, independent of renderer LOD.
+// Sample cell centres with exact binary weights; refuse partial data before any
+// writes. At most 4,096 cells; all nodes lie inside the supplied chunk boundary.
+inline bool SampleWaterSeedHeightmap(std::span<float> destination,
+                                     std::span<const float> heightmap,
+                                     int resolution) {
+    if (resolution <= 1 || resolution > 64 || 64 % resolution != 0 ||
+        destination.size() != static_cast<std::size_t>(resolution * resolution) ||
+        heightmap.size() != static_cast<std::size_t>((CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1))) {
+        return false;
+    }
+    const int denominator = 2 * resolution;
+    for (int z = 0; z < resolution; ++z) {
+        for (int x = 0; x < resolution; ++x) {
+            const int numerator_x = (2 * x + 1) * CHUNK_SIZE_X;
+            const int numerator_z = (2 * z + 1) * CHUNK_SIZE_Z;
+            const auto node = static_cast<std::size_t>(
+                numerator_z / denominator * (CHUNK_SIZE_X + 1) + numerator_x / denominator);
+            float height = heightmap[node];
+            if (numerator_x % denominator != 0 || numerator_z % denominator != 0) {
+                const float weight_x =
+                    static_cast<float>(numerator_x % denominator) / static_cast<float>(denominator);
+                const float weight_z =
+                    static_cast<float>(numerator_z % denominator) / static_cast<float>(denominator);
+                const float top = height + (heightmap[node + 1] - height) * weight_x;
+                const float bottom_left = heightmap[node + CHUNK_SIZE_X + 1];
+                const float bottom =
+                    bottom_left + (heightmap[node + CHUNK_SIZE_X + 2] - bottom_left) * weight_x;
+                height = top + (bottom - top) * weight_z;
+            }
+            destination[static_cast<std::size_t>(z * resolution + x)] = height;
+        }
+    }
+    return true;
 }
 
 struct WaterSeedGeneration {

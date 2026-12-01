@@ -3520,6 +3520,63 @@ TEST(WaterSeedInputs, CanonicalSeedRetainsSubCellChannelAndRoundsVolumeOnce) {
     EXPECT_EQ(sampler.WaterLevelAt(-15.0f, -15.0f), 200.0f);
 }
 
+TEST(WaterSeedInputs, RiverShapesConserveCanonicalVolumeThrough64CellsPerSide) {
+    struct RiverSampler {
+        int shape;
+        float WaterLevelAt(float x, float z) const {
+            const int column = static_cast<int>(x + 16.0f);
+            const int row = static_cast<int>(z + 16.0f);
+            bool wet = false;
+            switch (shape) {
+                case 0:
+                    wet = column == 7 || column == 8;
+                    break;
+                case 1:
+                    wet = std::abs(column - row) <= 1;
+                    break;
+                case 2:
+                    wet = column == 0 || row == 15; // Channel touches two chunk edges.
+                    break;
+                default:
+                    wet = column == (row / 4) * 3;
+                    break;
+            }
+            return wet ? static_cast<float>(1001 + row * 37) / 1000.0f : 0.0f;
+        }
+        float GetTerrainHeightAt(float x, float) const {
+            // Include standing sea/lake water alongside each channel.
+            return x < -12.0f ? -0.125f : 0.0f;
+        }
+    };
+    for (const int shape : {0, 1, 2, 3}) {
+        SCOPED_TRACE(shape);
+        const RiverSampler sampler{shape};
+        std::int64_t canonical_volume = 0;
+        for (int z = 0; z < 16; ++z) {
+            for (int x = 0; x < 16; ++x) {
+                const float wx = -15.5f + static_cast<float>(x);
+                const float wz = -15.5f + static_cast<float>(z);
+                canonical_volume += static_cast<std::int32_t>(
+                    std::round(static_cast<double>(sampler.WaterLevelAt(wx, wz) -
+                                                   sampler.GetTerrainHeightAt(wx, wz)) *
+                               1000.0));
+            }
+        }
+        ASSERT_GT(canonical_volume, 0);
+        for (const int resolution : {8, 16, 32, 64}) {
+            SCOPED_TRACE(resolution);
+            std::vector<std::int32_t> depths(static_cast<std::size_t>(resolution * resolution), -1);
+            ASSERT_TRUE(
+                ComputeConservativeWaterSeedDepths(depths, {-1, 0, -1}, resolution, sampler));
+            const auto sum = std::accumulate(depths.begin(), depths.end(), std::int64_t{0});
+            // Sixteenth-mm*m^2 units represent even the 0.25 m grid exactly.
+            const std::int64_t area = 4096 / (resolution * resolution);
+            EXPECT_LE(std::abs(sum * area - canonical_volume * 16), area / 2);
+            EXPECT_TRUE(std::all_of(depths.begin(), depths.end(), [](auto d) { return d >= 0; }));
+        }
+    }
+}
+
 TEST(WaterSeedInputs, CanonicalSeedRejectsInvalidExtentWithoutQueriesOrWrites) {
     struct RefusingSampler {
         float WaterLevelAt(float, float) const {
@@ -3532,18 +3589,42 @@ TEST(WaterSeedInputs, CanonicalSeedRejectsInvalidExtentWithoutQueriesOrWrites) {
         }
     };
     const RefusingSampler sampler;
-    for (const int resolution :
-         {std::numeric_limits<int>::min(), -1, 0, 1, 3, 17, 33, std::numeric_limits<int>::max()}) {
+    const std::vector<float> heightmap(17u * 17u, 1.0f);
+    for (const int resolution : {std::numeric_limits<int>::min(),
+                                 -1,
+                                 0,
+                                 1,
+                                 3,
+                                 17,
+                                 33,
+                                 65,
+                                 128,
+                                 std::numeric_limits<int>::max()}) {
         std::array<std::int32_t, 64> depths;
         depths.fill(42);
         EXPECT_FALSE(ComputeConservativeWaterSeedDepths(depths, {0, 0, 0}, resolution, sampler));
         EXPECT_TRUE(
             std::all_of(depths.begin(), depths.end(), [](auto value) { return value == 42; }));
+        std::array<float, 64> terrain;
+        terrain.fill(42.0f);
+        EXPECT_FALSE(SampleWaterSeedHeightmap(terrain, heightmap, resolution));
+        EXPECT_EQ(terrain.front(), 42.0f);
+        EXPECT_EQ(terrain.back(), 42.0f);
     }
     for (const std::size_t cells : {0u, 63u, 65u}) {
         std::vector<std::int32_t> depths(cells, 42);
         EXPECT_FALSE(ComputeConservativeWaterSeedDepths(depths, {0, 0, 0}, 8, sampler));
         EXPECT_EQ(depths, std::vector<std::int32_t>(cells, 42));
+        std::vector<float> terrain(cells, 42.0f);
+        EXPECT_FALSE(SampleWaterSeedHeightmap(terrain, heightmap, 8));
+        EXPECT_EQ(terrain, std::vector<float>(cells, 42.0f));
+    }
+    for (const std::size_t cells : {0u, 1u, 288u, 290u}) {
+        const std::vector<float> partial(cells, -1000.0f);
+        std::array<float, 64> terrain;
+        terrain.fill(42.0f);
+        EXPECT_FALSE(SampleWaterSeedHeightmap(terrain, partial, 8));
+        EXPECT_TRUE(std::all_of(terrain.begin(), terrain.end(), [](auto h) { return h == 42.0f; }));
     }
 }
 
@@ -3636,6 +3717,58 @@ TEST(WaterSeedInputs, RiverConservationPreservesSuppliedEditedBeds) {
                     const auto cell = static_cast<std::size_t>(z * resolution + x);
                     EXPECT_EQ(chunk.water_depth_mm[cell], expected);
                     EXPECT_EQ(chunk.water_bed_mm[cell], static_cast<std::int32_t>(bed * 1000.0f));
+                }
+            }
+        }
+    }
+}
+
+TEST(WaterSeedInputs, RiverConservationSkipsEditedOwnersWithCompleteOrPartialHeightmaps) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.rivers_enabled = true;
+    params.river_frequency = 0.09f;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    WaterSystem water(nullptr, &world);
+    for (const int resolution : {2, 4, 8, 16}) {
+        SCOPED_TRACE(resolution);
+        water.SetSimResolution(resolution);
+        for (const std::size_t heightmap_size : {0u, 1u, 288u, 289u, 290u}) {
+            SCOPED_TRACE(heightmap_size);
+            Chunk chunk({0, 0, 0});
+            chunk.mark_sdf_loaded_or_edited();
+            chunk.current_lod.store(2);
+            chunk.heightmap_data.assign(heightmap_size, 10000.0f);
+            if (heightmap_size == 289u) {
+                for (int z = 0; z < 17; ++z) {
+                    for (int x = 0; x < 17; ++x) {
+                        chunk.heightmap_data[static_cast<std::size_t>(z * 17 + x)] +=
+                            static_cast<float>(x) * 0.25f + static_cast<float>(z) * 0.5f;
+                    }
+                }
+            }
+            // A partial explicit bed cannot conceal a complete edited heightmap.
+            const std::vector<float> partial(static_cast<std::size_t>(resolution * resolution - 1),
+                                             -10000.0f);
+            water.InitializeGeneratedWater(chunk, partial);
+            for (int z = 0; z < resolution; ++z) {
+                for (int x = 0; x < resolution; ++x) {
+                    const float wx =
+                        (static_cast<float>(x) + 0.5f) * (16.0f / static_cast<float>(resolution));
+                    const float wz =
+                        (static_cast<float>(z) + 0.5f) * (16.0f / static_cast<float>(resolution));
+                    const float bed = heightmap_size == 289u ? 10000.0f + wx * 0.25f + wz * 0.5f
+                                                             : world.GetTerrainHeightAt(wx, wz);
+                    const auto cell = static_cast<std::size_t>(z * resolution + x);
+                    const auto expected = std::max<std::int32_t>(
+                        0,
+                        static_cast<std::int32_t>(std::round(
+                            static_cast<double>(world.WaterLevelAt(wx, wz) - bed) * 1000.0)));
+                    EXPECT_EQ(chunk.water_bed_mm[cell],
+                              static_cast<std::int32_t>(std::round(bed * 1000.0f)));
+                    EXPECT_EQ(chunk.water_depth_mm[cell], expected);
                 }
             }
         }

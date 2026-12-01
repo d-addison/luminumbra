@@ -974,8 +974,15 @@ void Transaction::PrepareGrid(ChunkID id, SHIELD_WorldSystem& shield, int resolu
             Refuse();
         }
         const auto coords = grid.get_coords();
+        // The transaction copies water only. Terrain provenance and heightmap
+        // belong to the live owner, never to the fresh staging chunk.
+        const bool edited_bed = entry.live->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited;
+        const bool have_edited_terrain =
+            !initialized && shield.get_params().rivers_enabled && edited_bed &&
+            SampleWaterSeedHeightmap(
+                grid.water_sim_terrain_height, entry.live->heightmap_data, resolution);
         const bool conservative_seed =
-            !initialized && shield.get_params().rivers_enabled && resolution != 16;
+            !initialized && shield.get_params().rivers_enabled && resolution != 16 && !edited_bed;
         if (conservative_seed &&
             !ComputeConservativeWaterSeedDepths(grid.water_depth_mm, coords, resolution, shield)) {
             Refuse();
@@ -997,7 +1004,8 @@ void Transaction::PrepareGrid(ChunkID id, SHIELD_WorldSystem& shield, int resolu
                     grid.water_bed_mm[cell] =
                         SampleInteger(old_bed, old_resolution, resolution, x, z);
                 } else {
-                    const auto bed = shield.GetTerrainHeightAt(wx, wz);
+                    const auto bed = have_edited_terrain ? grid.water_sim_terrain_height[cell]
+                                                         : shield.GetTerrainHeightAt(wx, wz);
                     grid.water_bed_mm[cell] = RoundedWaterMm(bed * 1000.0f);
                     if (!conservative_seed) {
                         grid.water_depth_mm[cell] = std::max<std::int32_t>(

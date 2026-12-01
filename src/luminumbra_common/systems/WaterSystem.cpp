@@ -1151,6 +1151,9 @@ void WaterSystem::initialize_water_chunks(std::span<Chunk* const> pending,
 }
 
 void WaterSystem::InitializeGeneratedWater(Chunk& chunk, std::span<const float> terrain) const {
+    if (chunk.has_water_sim.load()) {
+        return;
+    }
     seed_chunk_water(&chunk, terrain, nullptr);
     if (chunk.has_water_authority()) {
         MarkRuntimeWaterMutation(chunk);
@@ -1171,6 +1174,11 @@ void WaterSystem::seed_chunk_water(Chunk* cp,
     // sized samples; retain the exact inline queries and rounding on fallback.
     if (inputs && !inputs->ready_for(initial_resolution))
         inputs = nullptr;
+    // A published or prepared grid already owns its finite water, including a
+    // drained grid or an edited bed. Initialization must never refill it.
+    if (cp->has_water_sim.load()) {
+        return;
+    }
     cp->current_water_resolution.store(initial_resolution);
     // The validated session resolution divides the 16 m chunk: at most 256 cells.
     const size_t sim_size =
@@ -1187,7 +1195,17 @@ void WaterSystem::seed_chunk_water(Chunk* cp,
     const IVec3 c_coords = cp->get_coords();
     const float cell_width_x = CHUNK_SIZE_X / (float)initial_resolution;
     const float cell_width_z = CHUNK_SIZE_Z / (float)initial_resolution;
-    const bool have_terrain = (terrain.size() == sim_size); // main thread pre-read the heightmap
+    const bool edited_bed = cp->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited;
+    const bool rivers_enabled = m_shield_system->get_params().rivers_enabled;
+    // Legacy session resolutions have at most 256 cells. An explicit complete
+    // bed takes precedence; otherwise an edited chunk owns its heightmap.
+    std::array<float, HighWaterSeedInputs::kCells> edited_terrain{};
+    if (rivers_enabled && edited_bed && terrain.size() != sim_size &&
+        SampleWaterSeedHeightmap(
+            std::span(edited_terrain).first(sim_size), cp->heightmap_data, initial_resolution)) {
+        terrain = std::span(edited_terrain).first(sim_size);
+    }
+    const bool have_terrain = (terrain.size() == sim_size);
     const auto cell_world_x = [&](int x) {
         return static_cast<float>(c_coords.x * CHUNK_SIZE_X) +
                (static_cast<float>(x) + 0.5f) * cell_width_x;
@@ -1242,9 +1260,7 @@ void WaterSystem::seed_chunk_water(Chunk* cp,
     }
     // An admitted edit owns its supplied bed. The shared quadrature describes
     // generated terrain only; it must not seed water through a raised edit.
-    const bool edited_bed =
-        have_terrain && cp->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited;
-    if (m_shield_system->get_params().rivers_enabled && initial_resolution != 16 && !edited_bed) {
+    if (rivers_enabled && initial_resolution != 16 && !edited_bed) {
         ComputeConservativeWaterSeedDepths(
             cp->water_depth_mm, c_coords, initial_resolution, *m_shield_system);
         for (std::size_t cell = 0; cell < sim_size; ++cell) {

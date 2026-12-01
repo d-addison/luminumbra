@@ -4807,6 +4807,122 @@ TEST(RegionalWaterExecution, GeneratedRiverDepthMatchesDirectPreparedAndRegional
     }
 }
 
+TEST(RegionalWaterExecution, RepeatedPreparationAndGeneratedInitializationPreserveEditedVolume) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.rivers_enabled = true;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    SHIELD_WorldSystem shield(nullptr, nullptr, params, 777);
+    WaterSystem water(nullptr, &shield);
+    for (const int resolution : {8, 16}) {
+        SCOPED_TRACE(resolution);
+        water.SetSimResolution(resolution);
+        auto ledger = PlanningLedger({{0, 0}});
+        const auto chunk = std::make_shared<Chunk>(IVec3(0, 0, 0));
+        const std::vector chunks{chunk};
+        Planning::Transaction stage;
+        stage.Begin(ledger, 0, chunks, {});
+        stage.PrepareGrid(chunk->get_id(), shield, resolution);
+        const auto* grid = stage.staged(chunk->get_id());
+        ASSERT_NE(grid, nullptr);
+        ASSERT_GT(Mass(*grid), 0);
+        const auto seeded = TransactionBytes(*grid);
+        stage.PrepareGrid(chunk->get_id(), shield, resolution);
+        EXPECT_EQ(TransactionBytes(*grid), seeded);
+        stage.Publish(&shield);
+
+        // A pit edit and partial drain must survive either initialization entry.
+        const std::unordered_map<ChunkID, std::shared_ptr<Chunk>> owners{{chunk->get_id(), chunk}};
+        ASSERT_GT(water.EditTerrainBed({8.0f, 0.0f, 8.0f}, -4000, 12.0f, &owners), 0);
+        for (auto& depth : chunk->water_depth_mm) {
+            depth /= 2;
+        }
+        const auto edited = TransactionBytes(*chunk);
+        Planning::Transaction prepared;
+        prepared.Begin(ledger, 0, chunks, {});
+        prepared.PrepareGrid(chunk->get_id(), shield, resolution);
+        prepared.Publish(&shield);
+        EXPECT_EQ(TransactionBytes(*chunk), edited);
+        water.InitializeGeneratedWater(*chunk);
+        EXPECT_EQ(TransactionBytes(*chunk), edited);
+
+        // Zero is also an initialized finite volume, never a request to refill.
+        std::fill(chunk->water_depth_mm.begin(), chunk->water_depth_mm.end(), 0);
+        const auto drained = TransactionBytes(*chunk);
+        water.InitializeGeneratedWater(*chunk);
+        EXPECT_EQ(TransactionBytes(*chunk), drained);
+    }
+}
+
+TEST(RegionalWaterExecution, EditedRiverBedsSkipGeneratedRemapAtEveryResolution) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.rivers_enabled = true;
+    params.river_frequency = 0.09f;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    SHIELD_WorldSystem shield(nullptr, nullptr, params, 777);
+    WaterSystem water(nullptr, &shield);
+    for (const int resolution : {4, 8, 16, 32}) {
+        SCOPED_TRACE(resolution);
+        for (const std::size_t heightmap_size : {0u, 1u, 288u, 289u, 290u}) {
+            SCOPED_TRACE(heightmap_size);
+            for (const float height : {-100.0f, 10000.0f}) {
+                SCOPED_TRACE(height);
+                auto ledger = PlanningLedger({{0, 0}});
+                const auto chunk = std::make_shared<Chunk>(IVec3(0, 0, 0));
+                chunk->mark_sdf_loaded_or_edited();
+                chunk->current_lod.store(2);
+                chunk->heightmap_data.assign(heightmap_size, height);
+                if (heightmap_size == 289u) {
+                    for (int z = 0; z < 17; ++z) {
+                        for (int x = 0; x < 17; ++x) {
+                            chunk->heightmap_data[static_cast<std::size_t>(z * 17 + x)] +=
+                                static_cast<float>(x) * 0.25f + static_cast<float>(z) * 0.5f;
+                        }
+                    }
+                }
+                const std::vector chunks{chunk};
+                const auto before = TransactionBytes(*chunk);
+                Planning::Transaction stage;
+                stage.Begin(ledger, 0, chunks, {});
+                stage.PrepareGrid(chunk->get_id(), shield, resolution);
+                EXPECT_EQ(TransactionBytes(*chunk), before);
+                stage.Publish(&shield);
+                for (int z = 0; z < resolution; ++z) {
+                    for (int x = 0; x < resolution; ++x) {
+                        const float wx = (static_cast<float>(x) + 0.5f) *
+                                         (16.0f / static_cast<float>(resolution));
+                        const float wz = (static_cast<float>(z) + 0.5f) *
+                                         (16.0f / static_cast<float>(resolution));
+                        const float bed = heightmap_size == 289u
+                                              ? height + wx * 0.25f + wz * 0.5f
+                                              : shield.GetTerrainHeightAt(wx, wz);
+                        const auto cell = static_cast<std::size_t>(z * resolution + x);
+                        const auto expected = std::max<std::int32_t>(
+                            0,
+                            static_cast<std::int32_t>(std::round(
+                                static_cast<double>(shield.WaterLevelAt(wx, wz) - bed) * 1000.0)));
+                        EXPECT_EQ(chunk->water_bed_mm[cell],
+                                  static_cast<std::int32_t>(std::round(bed * 1000.0f)));
+                        EXPECT_EQ(chunk->water_depth_mm[cell], expected);
+                    }
+                }
+                if (resolution <= 16) {
+                    water.SetSimResolution(resolution);
+                    Chunk direct({0, 0, 0});
+                    direct.mark_sdf_loaded_or_edited();
+                    direct.heightmap_data = chunk->heightmap_data;
+                    water.InitializeGeneratedWater(direct);
+                    EXPECT_EQ(direct.water_bed_mm, chunk->water_bed_mm);
+                    EXPECT_EQ(direct.water_depth_mm, chunk->water_depth_mm);
+                }
+            }
+        }
+    }
+}
+
 TEST(RegionalWaterExecution, GridPreparationConservesDepthVolumeAndAccountsQuantisation) {
     SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 1337);
     for (const int resolution : {4, 8, 16, 32}) {
