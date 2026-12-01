@@ -470,6 +470,7 @@ bool Shader::Reload() {
     if (m_has_expected) {
         const ValidationResult vr = ValidateReflectedLayout(candidate_layout, m_expected);
         if (!vr.ok) {
+            m_diagnostic = vr.diagnostic;
             LUMINUMBRA_CORE_ERROR("[shader-reload] {} reflected-layout MISMATCH after edit; "
                                   "ROLLING BACK to the previous good program. {}",
                                   m_debug_name,
@@ -486,6 +487,7 @@ bool Shader::Reload() {
     m_id = candidate;
     m_reflected = candidate_layout;
     m_uniformLocationCache.clear();
+    m_diagnostic.clear();
     m_valid = true;
     ++m_program_generation;
     LUMINUMBRA_CORE_INFO("[shader-reload] {} reloaded (id {}).", m_debug_name, m_id.name);

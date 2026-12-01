@@ -4328,10 +4328,12 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         cmake = read(ROOT / "test/CMakeLists.txt")
         self.assertRegex(cmake, r"add_executable\(octa_impostor_test\s+rendering/octa_impostor_test.cpp")
 
-    def test_live_capture_reports_menu_preview_as_preference(self):
+    def test_live_capture_reports_menu_preview_preference_with_schema_1_alias(self):
         live = compact(read(CLIENT / "rendering/CaptureManifestLive.cpp"))
         self.assertIn('{"live_menu_preview_preference", values.live_menu_preview}', live)
-        self.assertNotRegex(live, r'"live_menu_preview",')
+        self.assertIn('{"live_menu_preview", values.live_menu_preview}', live)
+        manifest = read(CLIENT / "rendering/CaptureManifest.cpp")
+        self.assertIn('document["schema"] = 1;', manifest)
 
     def test_readback_restores_transfer_state_and_uses_bounded_dsa(self):
         source = read(CLIENT / "rendering/ImpostorBake.cpp")
