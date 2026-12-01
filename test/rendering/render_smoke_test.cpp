@@ -3824,6 +3824,84 @@ void main() {
     glDeleteProgram(program);
 }
 
+TEST(RenderSmokeTest, SkyDomeAuroraUsesFiveFbmSamplesWithoutWrapCrossfades) {
+    const std::string source =
+        ShaderSpan("enhanced_skybox.frag", "vec3 renderAurora(", "// Legacy authored gradient");
+    ASSERT_FALSE(source.empty());
+    std::size_t calls = 0;
+    // Both searches are bounded by the aurora source span and advance past each call.
+    for (const std::string_view token : {"fbm(", "fbmPeriodicX("}) {
+        std::size_t position = 0;
+        while ((position = source.find(token, position)) != std::string::npos) {
+            ++calls;
+            position += token.size();
+        }
+    }
+    EXPECT_EQ(calls, 5u);
+    EXPECT_EQ(source.find("wrapBlend"), std::string::npos);
+    EXPECT_EQ(source.find("wrapCoord"), std::string::npos);
+}
+
+TEST(RenderSmokeTest, SkyDomeAuroraNoiseIsPeriodicAcrossTheAzimuthTurn) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeProbe(R"(
+void main() {
+    float pixel = floor(gl_FragCoord.x);
+    float x = u_probe.x + pixel * 0.37;
+    float y = u_probe.y;
+    float period = u_probe.z;
+    int octaves = int(u_probe.w);
+    float k = floor(u_probe.x) + pixel;
+    FragColor = vec4(fbmPeriodicX(vec2(x, y), octaves, period),
+                     fbmPeriodicX(vec2(x + period, y), octaves, period),
+                     fbmPeriodicX(vec2(k - 1e-4, y), octaves, period),
+                     fbmPeriodicX(vec2(k + 1e-4, y), octaves, period));
+})",
+                        program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    // 72 bounded draws include negative/fractional x, just below zero, and every
+    // lattice boundary in each period, including the wrap at k = period.
+    for (const float period : {6.0f, 5.0f, 21.0f}) {
+        float largest_period_difference = 0, largest_boundary_step = 0;
+        for (const int octaves : {3, 4}) {
+            for (const float y : {-0.37f, 0.0f, 1.19f}) {
+                float lowest = 1, highest = 0;
+                for (const float origin : {-43.25f, -1e-4f, 17.375f, 0.0f}) {
+                    glUniform4f(glGetUniformLocation(program, "u_probe"),
+                                origin,
+                                y,
+                                period,
+                                static_cast<float>(octaves));
+                    for (const glm::vec4& sample : probe.draw()) {
+                        for (int channel = 0; channel < 4; ++channel) {
+                            EXPECT_TRUE(std::isfinite(sample[channel]));
+                        }
+                        lowest = std::min(lowest, sample.r);
+                        highest = std::max(highest, sample.r);
+                        largest_period_difference =
+                            std::max(largest_period_difference, std::abs(sample.r - sample.g));
+                        largest_boundary_step =
+                            std::max(largest_boundary_step, std::abs(sample.b - sample.a));
+                    }
+                }
+                SCOPED_TRACE(::testing::Message()
+                             << "period=" << period << " octaves=" << octaves << " y=" << y);
+                EXPECT_GT(highest - lowest, 0.1f) << "periodic noise must vary across x";
+            }
+        }
+        SCOPED_TRACE(::testing::Message() << "period=" << period);
+        EXPECT_LE(largest_period_difference, 1e-5f);
+        EXPECT_LT(largest_boundary_step, 1e-3f);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
 // Issue 1536 at night: the aurora azimuth wraps from +pi to -pi behind the -X axis, and
 // the curtain noise must be continuous across it. Each probe pixel pair looks just
 // either side of the wrap at one elevation.
@@ -3897,6 +3975,67 @@ void SetSkyProbeSun(GLuint program, float degrees) {
                 Luminumbra::Rendering::SkyTwilightGlow(sun_y));
     glUniform1f(glGetUniformLocation(program, "u_skyTwilightWarmth"),
                 Luminumbra::Rendering::SkyTwilightWarmth(sun_y));
+}
+
+TEST(RenderSmokeTest, SkyDomeFairWeatherCloudsReceiveTwilightTint) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    float pixel = u_probe.x + floor(gl_FragCoord.x);
+    float az = mod(pixel, 16.0) * (2.0 * PI_SKY / 16.0);
+    float y = 0.30 + 0.60 * floor(pixel / 16.0) / 5.0;
+    vec3 dir = vec3(sqrt(1.0 - y * y) * cos(az), y,
+                    sqrt(1.0 - y * y) * sin(az));
+    FragColor = vec4(renderClouds(dir, vec3(0.0), u_skyDayFactor), 1.0);
+})",
+                              program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    probe.texture(0, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 0);
+    glUniform1f(glGetUniformLocation(program, "u_cloudPlaneHeight"), 900.0f);
+    glUniform1f(glGetUniformLocation(program, "u_cloudBiomeVariation"), 0.0f);
+    glUniform2f(glGetUniformLocation(program, "u_cloudScrollOffset"), 0.0f, 0.0f);
+    for (const float coverage : {0.5f, 0.9f}) {
+        glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+        float total_gain = 0;
+        std::size_t cloudy_pixels = 0;
+        // Three 32-pixel batches cover 16 azimuths at six elevations, 0.3 to 0.9.
+        for (int offset = 0; offset < 96; offset += FullscreenFloatProbe::width) {
+            glUniform4f(
+                glGetUniformLocation(program, "u_probe"), static_cast<float>(offset), 0, 0, 0);
+            SetSkyProbeSun(program, -8.0f);
+            const auto twilight = probe.draw();
+            glUniform1f(glGetUniformLocation(program, "u_skyTwilight"), 0.0f);
+            glUniform1f(glGetUniformLocation(program, "u_skyTwilightWarmth"), 0.0f);
+            const auto unlit_cool = probe.draw();
+            glUniform1f(glGetUniformLocation(program, "u_skyTwilightWarmth"), 1.0f);
+            const auto unlit_warm = probe.draw();
+            for (std::size_t i = 0; i < twilight.size(); ++i) {
+                for (int channel = 0; channel < 3; ++channel) {
+                    EXPECT_TRUE(std::isfinite(twilight[i][channel]));
+                    EXPECT_TRUE(std::isfinite(unlit_cool[i][channel]));
+                    EXPECT_EQ(unlit_cool[i][channel], unlit_warm[i][channel])
+                        << "zero twilight must ignore warmth";
+                }
+                if (SkyProbeLuma(glm::vec3(unlit_cool[i])) > 1e-5f) {
+                    ++cloudy_pixels;
+                    total_gain += SkyProbeLuma(glm::vec3(twilight[i] - unlit_cool[i]));
+                }
+            }
+        }
+        SCOPED_TRACE(::testing::Message() << "coverage=" << coverage);
+        ASSERT_GT(cloudy_pixels, 0u) << "the probe must sample cloud bodies";
+        // CPU reference means: 0.00070623 at coverage 0.5, 0.00130314 at 0.9.
+        // Leave margin for raymarch rounding while rejecting absent twilight tint.
+        EXPECT_GT(total_gain / static_cast<float>(cloudy_pixels), 0.0003f);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
 }
 
 TEST(RenderSmokeTest, SkyDomeSubhorizonSunHasOnlyColouredTwilight) {
@@ -4011,7 +4150,7 @@ void main() {
     }
     EXPECT_GT(brightest, 0.02f);
     // CPU evaluation of the base shader gives 0.00203411 at time 400,
-    // column 3302/4096; interpolated panels give a maximum of 0.00174765.
+    // column 3302/4096; periodic noise and panels give a CPU maximum of 0.00153877.
     EXPECT_LT(largest_step, 0.0019f) << "adjacent-column aurora luma step";
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     glUseProgram(0);
