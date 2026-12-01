@@ -386,7 +386,8 @@ bool RunSceneSurvey(GLFWwindow* window,
                         .moon_illumination = pipeline.get_moon_illumination(),
                         .cloud_coverage = clouds.enabled ? clouds.coverage_amount : 0.0,
                         .mean_display_luma = health.mean_luminance * 255.0,
-                        .frame_health = health.verdict};
+                        .frame_health = health.verdict,
+                        .defects = health.defects};
                     metrics.set_rendered_weather(pipeline.get_weather_state(),
                                                  pipeline.get_weather_type(),
                                                  pipeline.get_weather_intensity());

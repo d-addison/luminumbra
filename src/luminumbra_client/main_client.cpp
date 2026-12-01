@@ -888,7 +888,8 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                                 .moon_illumination = renderPipeline.get_moon_illumination(),
                                 .cloud_coverage = clouds.enabled ? clouds.coverage_amount : 0.0,
                                 .mean_display_luma = health.mean_luminance * 255.0,
-                                .frame_health = health.verdict};
+                                .frame_health = health.verdict,
+                                .defects = health.defects};
                             metrics.set_rendered_weather(renderPipeline.get_weather_state(),
                                                          renderPipeline.get_weather_type(),
                                                          renderPipeline.get_weather_intensity());
@@ -7215,6 +7216,22 @@ int main(int argc, char* argv[]) {
                                                 const auto health =
                                                     Luminumbra::Rendering::AnalyzeFrameHealth(
                                                         vw, vh, px, pos_rgb16f, albedo_rgb8);
+                                                Luminumbra::Rendering::CaptureVerdictFrame
+                                                    scan_metrics;
+                                                scan_metrics.defects = health.defects;
+                                                scan_metrics.set_rendered_weather(
+                                                    renderPipeline.get_weather_state(),
+                                                    renderPipeline.get_weather_type(),
+                                                    renderPipeline.get_weather_intensity());
+                                                if (health.defects.likely_edge_black_wedge() ||
+                                                    scan_metrics.likely_bright_specks()) {
+                                                    LUMINUMBRA_CORE_WARN(
+                                                        "Frame-health defects: edge pixels {}, "
+                                                        "bright specks {} ({:.2f}/MP)",
+                                                        health.defects.edge_black.pixels,
+                                                        health.defects.bright_speck_count,
+                                                        health.defects.bright_speck_per_megapixel);
+                                                }
                                                 {
                                                     std::filesystem::path hp(
                                                         g_app.capture.frame_scan_path);
@@ -7223,7 +7240,8 @@ int main(int argc, char* argv[]) {
                                                         hp, std::ios::binary | std::ios::trunc);
                                                     const std::string j =
                                                         Luminumbra::Rendering::FrameHealthToJson(
-                                                            health);
+                                                            health,
+                                                            scan_metrics.bright_specks_evaluated());
                                                     hf.write(
                                                         j.data(),
                                                         static_cast<std::streamsize>(j.size()));
