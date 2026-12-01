@@ -1,0 +1,416 @@
+"""Offline regressions for devel issue closing, REST failures and workflow trust."""
+
+from contextlib import redirect_stderr, redirect_stdout
+import copy
+from http.client import IncompleteRead
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import unittest
+from unittest.mock import MagicMock, Mock, patch
+from urllib.error import HTTPError, URLError
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location("devel_issue_sync", Path(__file__).with_name("devel_issue_sync.py"))
+sync = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(sync)
+
+
+def event(body="Closes #1", milestone=None):
+    return {"action": "closed", "repository": {"full_name": "owner/repository"},
+            "pull_request": {"number": 70, "body": body, "merged": True,
+                             "merge_commit_sha": "1234567890abcdef" + "0" * 24,
+                             "milestone": milestone,
+                             "base": {"ref": "devel", "repo": {"full_name": "owner/repository"}}}}
+
+
+def issue(number=1, state="open", milestone=None):
+    return {"number": number, "state": state, "milestone": milestone}
+
+
+class FakeApi:
+    def __init__(self, issues=None, failures=None):
+        self.issues = {1: issue()} if issues is None else issues
+        self.failures = {} if failures is None else failures
+        self.calls = []
+
+    def request(self, method, path, data=None):
+        self.calls.append((method, path, copy.deepcopy(data)))
+        if (method, path) in self.failures:
+            raise self.failures[method, path]
+        if method == "GET":
+            return copy.deepcopy(self.issues[int(path.rsplit("/", 1)[1])])
+        if method == "PATCH":
+            self.issues[int(path.rsplit("/", 1)[1])].update(data)
+        return {}
+
+
+class ParsingTests(unittest.TestCase):
+    def test_keywords_case_boundaries_multiple_and_deduplication(self):
+        self.assertEqual(sync.closing_issues(
+            "FIXES #1, cLoSeS\t#2; Resolves\n#3; fixes #1; encloses #4; fixed #5; closes #0006"),
+            [1, 2, 3, 6])
+
+    def test_cross_repository_and_unrelated_references(self):
+        self.assertEqual(sync.closing_issues(
+            "fixes other/repository#1; closes owner/repository#2; resolves #3; #4; "
+            "fixes https://github.com/owner/repository/issues/5; closes #6"), [3, 6])
+
+    def test_keyword_boundaries_and_whitespace_follow_unicode_regex_semantics(self):
+        self.assertEqual(sync.closing_issues("préfixes #1; fixes\u00a0#2; resolves #٣"), [2, 3])
+
+    def test_code_spans_with_equal_delimiters_multiline_and_unmatched_runs(self):
+        cases = [
+            ("`closes #1` fixes #2", [2]),
+            ("``literal ` closes #1`` resolves #2", [2]),
+            ("```closes #1``` fixes #2", [2]),
+            ("`code\nfixes #1\n` closes #2", [2]),
+            ("unmatched ` closes #1", [1]),
+            ("closes `literal` #1; fixes #2", [2]),
+            ("clo`literal`ses #1; fixes #2", [2]),
+            ("``closes #1` fixes #2`` resolves #3", [3]),
+            (r"\`closes #1\` fixes #2", [1, 2]),
+            (r"\\`closes #1` fixes #2", [2]),
+            (r"`code\` closes #1", [1]),
+            (r"\``closes #1` fixes #2", [2]),
+            (r"\```closes #1`` fixes #2", [2]),
+            (r"`code\`` closes #1` fixes #2", [2]),
+            ("`unmatched\n\ncloses #1 `other`", [1]),
+            ("`unmatched\r\n \t\r\ncloses #1 `other`", [1]),
+            ("closes\n\n#1", [1]),
+            ("`literal\0closes #1` fixes #2", [2]),
+        ]
+        for body, expected in cases:
+            with self.subTest(body=body):
+                self.assertEqual(sync.closing_issues(body), expected)
+
+    def test_fences_indentation_quotes_longer_closers_and_unclosed_blocks(self):
+        cases = [
+            ("```python\ncloses #1\n```\nfixes #2", [2]),
+            ("~~~text\nresolves #1\n~~~\nfixes #2", [2]),
+            ("  ````\nfixes #1\n```\ncloses #2\n`````\ncloses #3", [3]),
+            ("> ```\n> fixes #1\n> ```\ncloses #2", [2]),
+            ("- ~~~\n  fixes #1\n  ~~~\ncloses #2", [2]),
+            ("1. ````\n   fixes #1\n   `````\ncloses #2", [2]),
+            ("- - ~~~\n    fixes #1\n    ~~~\ncloses #2", [2]),
+            ("```\nfixes #1\n~~~\ncloses #2", []),
+            ("~~~\nfixes #1\n~~~ trailing\ncloses #2\n~~~\nfixes #3", [3]),
+            ("fixes\n```\ncode\n```\n#1; closes #2", [2]),
+            ("`unmatched\n```\nfixes #1\n```\ncloses #2 `unmatched", [2]),
+            ("~~~\r\nfixes #1\r\n~~~\r\ncloses\r\n#2", [2]),
+        ]
+        for body, expected in cases:
+            with self.subTest(body=body):
+                self.assertEqual(sync.closing_issues(body), expected)
+
+    def test_cap_is_first_twenty_unique_references_in_body_order(self):
+        for count in (0, 19, 20, 21, 25):
+            messages = []
+            body = " ".join(f"fixes #{number} closes #{number}" for number in range(1, count + 1))
+            self.assertEqual(sync.closing_issues(body, messages.append), list(range(1, min(count, 20) + 1)))
+            self.assertEqual(bool(messages), count > 20)
+
+    def test_invalid_numbers_are_refused_before_mutation(self):
+        for digits in ("0", "000", str(1 << 63), "9" * 5000):
+            api = FakeApi()
+            with self.subTest(digits=digits[:30]), self.assertRaises(ValueError):
+                sync.sync_issues(event("closes #1; fixes #" + digits), api)
+            self.assertEqual(api.calls, [])
+
+
+class SyncTests(unittest.TestCase):
+    def run_sync(self, payload=None, api=None, **kwargs):
+        api = FakeApi() if api is None else api
+        messages = []
+        result = sync.sync_issues(event() if payload is None else payload, api, log=messages.append, **kwargs)
+        return result, api, messages
+
+    def test_close_comment_and_repeat_skip_are_idempotent(self):
+        result, api, _ = self.run_sync()
+        self.assertEqual(result, 0)
+        self.assertEqual(api.calls, [
+            ("GET", "/issues/1", None),
+            ("POST", "/issues/1/comments", {"body": "Landed on devel in #70 (1234567890)."}),
+            ("PATCH", "/issues/1", {"state": "closed"})])
+        api.calls.clear()
+        self.assertEqual(self.run_sync(api=api)[0], 0)
+        self.assertEqual(api.calls, [("GET", "/issues/1", None)])
+
+    def test_closed_issues_and_pull_requests_never_get_writes(self):
+        api = FakeApi({1: issue(state="closed"), 2: {**issue(2), "pull_request": {}}})
+        result, api, messages = self.run_sync(event("closes #1 fixes #2", {"number": 4}), api)
+        self.assertEqual(result, 0)
+        self.assertEqual([call[0] for call in api.calls], ["GET", "GET"])
+        self.assertIn("already closed", messages[0])
+        self.assertIn("pull request", messages[1])
+
+    def test_milestone_inheritance_preserves_existing_milestones(self):
+        for existing in (None, {"number": 8}):
+            for inherited in (None, {"number": 4}):
+                with self.subTest(existing=existing, inherited=inherited):
+                    api = FakeApi({1: issue(milestone=existing)})
+                    result, api, _ = self.run_sync(event(milestone=inherited), api)
+                    self.assertEqual(result, 0)
+                    expected = {"state": "closed"}
+                    if existing is None and inherited is not None:
+                        expected["milestone"] = 4
+                    self.assertEqual(api.calls[2], ("PATCH", "/issues/1", expected))
+
+    def test_dry_run_prints_conditional_actions_without_any_api_calls(self):
+        api = Mock()
+        for milestone in (None, {"number": 4}):
+            result, _, messages = self.run_sync(event(milestone=milestone), api, dry_run=True)
+            self.assertEqual(result, 0)
+            self.assertIn("DRY RUN owner/repository#1", messages[0])
+            self.assertIn("skip closed issues and pull requests", messages[0])
+            self.assertIn("Landed on devel in #70 (1234567890).", messages[0])
+            self.assertEqual("inherit milestone 4 if missing" in messages[0], milestone is not None)
+        api.request.assert_not_called()
+
+    def test_cap_bounds_requests_even_with_many_ignored_and_duplicate_references(self):
+        body = "`closes #99` fixes other/repository#98 " * 100
+        body += " ".join(f"fixes #{number} closes #{number}" for number in range(1, 26))
+        api = FakeApi({number: issue(number) for number in range(1, 21)})
+        result, api, messages = self.run_sync(event(body), api)
+        self.assertEqual(result, 0)
+        self.assertEqual(len(api.calls), 60)
+        self.assertEqual([path for method, path, _ in api.calls if method == "GET"],
+                         [f"/issues/{number}" for number in range(1, 21)])
+        self.assertIn("stopping after the first 20", messages[0])
+
+    def test_each_request_failure_fails_batch_but_other_issues_continue(self):
+        for method, path, calls_before_next in (("GET", "/issues/1", 1),
+                                               ("POST", "/issues/1/comments", 2),
+                                               ("PATCH", "/issues/1", 3)):
+            with self.subTest(method=method):
+                api = FakeApi({1: issue(), 2: issue(2)}, {(method, path): sync.ApiError("network unavailable")})
+                result, api, messages = self.run_sync(event("fixes #1 closes #2"), api)
+                self.assertEqual(result, 1)
+                self.assertEqual(api.calls[calls_before_next], ("GET", "/issues/2", None))
+                self.assertEqual(api.issues[2]["state"], "closed")
+                self.assertIn("ERROR issue #1", messages[0])
+                self.assertIn("network unavailable", messages[0])
+                self.assertEqual(api.issues[1]["state"], "open")
+
+    def test_unknown_or_partial_issue_metadata_refuses_writes_and_continues(self):
+        invalid = [None, [], {}, {"number": 2}, {**issue(), "number": True}, {**issue(), "state": "unknown"},
+                   {"number": 1, "state": "open"}, {**issue(), "milestone": {}},
+                   {**issue(), "milestone": {"number": -1}}]
+        for response in invalid:
+            with self.subTest(response=response):
+                api = FakeApi({1: response, 2: issue(2)})
+                result, api, _ = self.run_sync(event("closes #1 fixes #2"), api)
+                self.assertEqual(result, 1)
+                self.assertEqual([call for call in api.calls if call[1] == "/issues/1"],
+                                 [("GET", "/issues/1", None)])
+                self.assertEqual(api.issues[2]["state"], "closed")
+
+    def test_empty_and_null_body_do_no_api_work(self):
+        for body in (None, "", "No closing references"):
+            result, api, messages = self.run_sync(event(body))
+            self.assertEqual(result, 0)
+            self.assertEqual(api.calls, [])
+            self.assertEqual(messages, ["No closing issue references."])
+
+    def test_invalid_event_metadata_refuses_all_writes(self):
+        invalid = [None, [], {}, {**event(), "action": "opened"},
+                   {**event(), "repository": {"full_name": "owner/../elsewhere"}}]
+        for key, value in (("merged", False), ("merged", 1), ("number", True), ("number", -1),
+                           ("body", []), ("body", "x" * 65537), ("merge_commit_sha", "abc"),
+                           ("milestone", {}), ("milestone", {"number": True}),
+                           ("base", {"ref": "main"}),
+                           ("base", {"ref": "devel", "repo": {"full_name": "other/repository"}})):
+            payload = event()
+            payload["pull_request"][key] = value
+            invalid.append(payload)
+        for payload in invalid:
+            api = Mock()
+            with self.subTest(payload=str(payload)[:150]), self.assertRaises(ValueError):
+                sync.sync_issues(payload, api)
+            api.request.assert_not_called()
+
+    def test_maximal_body_and_issue_numbers_are_accepted(self):
+        payload = event("x" * sync.MAX_BODY_CHARS)
+        self.assertEqual(sync.event_context(payload).body, payload["pull_request"]["body"])
+        self.assertEqual(sync.closing_issues(f"closes #{sync.MAX_NUMBER}"), [sync.MAX_NUMBER])
+
+
+class RestTests(unittest.TestCase):
+    def setUp(self):
+        self.api = sync.GitHubApi("owner/repository", "test-token")
+        self.opener = MagicMock()
+        self.api.opener = self.opener
+
+    def response(self, payload):
+        response = Mock()
+        response.read1 = io.BytesIO(payload).read
+        self.opener.open.return_value.__enter__.return_value = response
+        return response
+
+    def test_authenticated_rest_requests_use_fixed_origin_and_bounded_timeout(self):
+        for method, data in (("GET", None), ("PATCH", {"state": "closed"}), ("POST", {"body": "comment"})):
+            self.response(b'{"number":1}')
+            self.assertEqual(self.api.request(method, "/issues/1", data), {"number": 1})
+            args, kwargs = self.opener.open.call_args
+            request = args[0]
+            self.assertEqual(request.full_url, "https://api.github.com/repos/owner/repository/issues/1")
+            self.assertEqual(request.method, method)
+            self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
+            self.assertEqual(request.get_header("X-github-api-version"), "2022-11-28")
+            self.assertEqual(None if request.data is None else json.loads(request.data), data)
+            self.assertGreater(kwargs["timeout"], 0)
+            self.assertLessEqual(kwargs["timeout"], 20)
+
+    def test_network_http_partial_read_and_malformed_responses_are_clear_errors(self):
+        for error in (URLError("offline"), TimeoutError("deadline"),
+                      HTTPError("https://api.github.com", 403, "forbidden", {}, None),
+                      IncompleteRead(b'{"number":')):
+            with self.subTest(error=error):
+                self.opener.open.side_effect = error
+                with self.assertRaisesRegex(sync.ApiError, "GET /issues/1 failed"):
+                    self.api.request("GET", "/issues/1")
+        self.opener.open.side_effect = None
+        for payload in (b"", b'{"number":', b"[]", b"null", b"\xff"):
+            with self.subTest(payload=payload):
+                self.response(payload)
+                with self.assertRaises(sync.ApiError):
+                    self.api.request("GET", "/issues/1")
+        response = self.response(b"{}")
+        response.read1 = Mock(side_effect=IncompleteRead(b"partial"))
+        with self.assertRaises(sync.ApiError):
+            self.api.request("GET", "/issues/1")
+
+    def test_response_limit_and_expired_deadline_refuse_further_work(self):
+        self.response(b" " * (sync.MAX_RESPONSE_BYTES - 2) + b"{}")
+        self.assertEqual(self.api.request("GET", "/issues/1"), {})
+        self.response(b" " * (sync.MAX_RESPONSE_BYTES + 1))
+        with self.assertRaisesRegex(sync.ApiError, "exceeds 1 MiB"):
+            self.api.request("GET", "/issues/1")
+        self.opener.reset_mock()
+        with patch.object(sync.time, "monotonic", return_value=self.api.deadline + 1):
+            with self.assertRaisesRegex(sync.ApiError, "deadline expired"):
+                self.api.request("GET", "/issues/1")
+        self.opener.open.assert_not_called()
+
+    def test_deadline_is_checked_during_streaming(self):
+        self.response(b"{}")
+        with patch.object(sync.time, "monotonic", side_effect=[self.api.deadline - 1, self.api.deadline + 1]):
+            with self.assertRaisesRegex(sync.ApiError, "deadline expired"):
+                self.api.request("GET", "/issues/1")
+
+    def test_redirects_refused_and_missing_token_rejected(self):
+        with self.assertRaises(HTTPError):
+            sync.NoRedirect().redirect_request(Mock(full_url="https://api.github.com"), None,
+                                               302, "redirect", {}, "https://elsewhere.invalid")
+        with self.assertRaisesRegex(ValueError, "missing GITHUB_TOKEN"):
+            sync.GitHubApi("owner/repository", "")
+
+
+class EntryPointTests(unittest.TestCase):
+    def test_dry_run_cli_reads_event_and_never_constructs_api(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "event file \u03a9.json"
+            path.write_text(json.dumps(event(milestone={"number": 4})), encoding="utf-8")
+            output = io.StringIO()
+            with patch.dict(os.environ, {"GITHUB_EVENT_PATH": str(path)}, clear=True), patch.object(
+                    sync, "GitHubApi") as api, redirect_stdout(output):
+                self.assertEqual(sync.main(["--dry-run"]), 0)
+            api.assert_not_called()
+            self.assertIn("inherit milestone 4", output.getvalue())
+
+    def test_cli_calls_fake_api_and_propagates_issue_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "event.json"
+            path.write_text(json.dumps(event()), encoding="utf-8")
+            for fails in (False, True):
+                api = FakeApi(failures={("GET", "/issues/1"): sync.ApiError("offline")} if fails else {})
+                with patch.dict(os.environ, {"GITHUB_EVENT_PATH": str(path), "GITHUB_TOKEN": "test-token"},
+                                clear=True), patch.object(sync, "GitHubApi", return_value=api) as constructor, redirect_stdout(io.StringIO()):
+                    self.assertEqual(sync.main([]), int(fails))
+                constructor.assert_called_once_with("owner/repository", "test-token")
+                self.assertTrue(api.calls)
+
+    def test_missing_unreadable_partial_and_oversized_event_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "event.json"
+            for content in (None, b'{"pull_request":', b"x" * 101):
+                if content is not None:
+                    path.write_bytes(content)
+                with patch.dict(os.environ, {"GITHUB_EVENT_PATH": str(path)}, clear=True), patch.object(
+                        sync, "MAX_EVENT_BYTES", 100), patch.object(sync, "GitHubApi") as api, redirect_stderr(io.StringIO()) as output:
+                    self.assertEqual(sync.main(["--dry-run"]), 1)
+                self.assertIn("ERROR devel issue sync", output.getvalue())
+                api.assert_not_called()
+            with patch.dict(os.environ, {}, clear=True), redirect_stderr(io.StringIO()):
+                self.assertEqual(sync.main([]), 1)
+            with patch.dict(os.environ, {"GITHUB_EVENT_PATH": str(path)}, clear=True), patch.object(
+                    sync.os, "open", side_effect=PermissionError("unreadable")), redirect_stderr(io.StringIO()):
+                self.assertEqual(sync.main([]), 1)
+
+    def test_event_descriptor_is_regular_bounded_and_used_after_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "event.json"
+            content = json.dumps(event()).encode("utf-8")
+            path.write_bytes(content)
+            with patch.object(sync, "MAX_EVENT_BYTES", len(content)):
+                self.assertEqual(sync.read_event(path), event())
+            metadata = os.stat(path)
+            # Inspect the opened descriptor, including wrong type and a file
+            # that grows past its initial stat size. No path is checked/reopened.
+            with patch.object(sync.os, "fstat", return_value=Mock(st_mode=0)):
+                with self.assertRaisesRegex(ValueError, "regular file"):
+                    sync.read_event(path)
+            with patch.object(sync.os, "fstat", return_value=metadata), patch.object(sync, "MAX_EVENT_BYTES", len(content) - 1):
+                with self.assertRaisesRegex(ValueError, "exceeds 25 MiB"):
+                    sync.read_event(path)
+            with patch.object(sync.os, "fstat", return_value=Mock(st_mode=metadata.st_mode, st_size=1)), patch.object(
+                    sync, "MAX_EVENT_BYTES", len(content) - 1):
+                with self.assertRaisesRegex(ValueError, "exceeds 25 MiB"):
+                    sync.read_event(path)
+
+
+class WiringTests(unittest.TestCase):
+    def test_workflow_runs_only_trusted_base_with_exact_permissions_and_trigger(self):
+        workflow = (ROOT / ".github/workflows/devel-issue-sync.yml").read_text(encoding="utf-8")
+        trigger = workflow.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
+        self.assertEqual(trigger.strip(), "pull_request_target:\n    types: [closed]\n    branches: [devel]")
+        permissions = workflow.split("\npermissions:\n", 1)[1].split("\njobs:\n", 1)[0]
+        self.assertEqual(permissions.strip(), "issues: write\n  pull-requests: read\n  contents: read")
+        self.assertEqual(workflow.count("permissions:"), 1)
+        self.assertIn("    if: github.event.pull_request.merged == true\n", workflow)
+        self.assertIn("          ref: refs/heads/devel\n", workflow)
+        self.assertIn("          sparse-checkout: tools/ci/devel_issue_sync.py\n", workflow)
+        self.assertIn("          persist-credentials: false\n", workflow)
+        self.assertIn("          sparse-checkout-cone-mode: false\n", workflow)
+        self.assertEqual(re.findall(r"^\s+run: (.+)$", workflow, re.MULTILINE),
+                         ["python3 -I -B tools/ci/devel_issue_sync.py"])
+        actions = re.findall(r"uses: (\S+)", workflow)
+        self.assertEqual(len(actions), 1)
+        self.assertRegex(actions[0], r"^actions/checkout@[0-9a-f]{40}$")
+        self.assertIn("uses: " + actions[0], (ROOT / ".github/workflows/base-retarget.yml").read_text(encoding="utf-8"))
+        self.assertNotIn(".head", workflow)
+        self.assertNotIn("${{ github.event.pull_request.body", workflow)
+        self.assertIn("          GITHUB_TOKEN: ${{ github.token }}", workflow)
+
+    def test_registration_reaches_standalone_and_ctest_on_all_platforms(self):
+        spec = importlib.util.spec_from_file_location("ci_paths", ROOT / "tools/ci/ci_paths.py")
+        paths = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(paths)
+        suite = "tools/ci/test_devel_issue_sync.py"
+        self.assertEqual(paths.python_test_commands(ROOT).count((suite,)), 1)
+        for path in (suite, "tools/ci/devel_issue_sync.py", ".github/workflows/devel-issue-sync.yml"):
+            self.assertTrue(paths.needs_python(path))
+            self.assertTrue(paths.needs_cpp(path))
+        self.assertIn("tools/ci/devel_issue_sync.py", paths.PYTHON_MODULES)
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('add_test(NAME DevelIssueSyncContract COMMAND "${Python3_EXECUTABLE}" -I -B\n'
+                      '    "${CMAKE_SOURCE_DIR}/' + suite + '")', cmake)
+
+
+if __name__ == "__main__":
+    unittest.main()
