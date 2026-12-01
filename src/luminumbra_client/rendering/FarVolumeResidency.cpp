@@ -329,15 +329,23 @@ bool FarVolumeResidency::Headroom(std::size_t number,
         return true;
     if (number == World::kFarTierCount || bytes > pool->limit())
         return false;
+    const auto* target = Find(preserve);
+    if (!target)
+        return false;
     auto& tier = RequireEngaged(tiers_[number - 1]);
-    // Farthest first, then canonical key. Other tiers cannot free this pool.
+    // Only evict tiles farther than the target by geometric distance, then key,
+    // so the final resident set cannot depend on motion-driven build/upload order.
+    // Among permitted victims, keep farthest first, then smaller canonical key.
+    // Other tiers cannot free this pool.
     for (std::size_t step = 0; step < tier.entries.size(); ++step) {
         Entry* candidate = nullptr;
         for (auto& entry : tier.entries) {
             if (!entry.desired)
                 continue;
             const auto& key = entry.desired->identity.key;
-            if (key == preserve || entry.eligibility == FarVolumeEligibility::BudgetEvicted ||
+            if (entry.eviction_distance < target->eviction_distance ||
+                (entry.eviction_distance == target->eviction_distance && !(preserve < key)) ||
+                entry.eligibility == FarVolumeEligibility::BudgetEvicted ||
                 (!entry.completion && entry.uploaded.gpu_bytes() == 0))
                 continue;
             const auto* parent = Find(World::FarTileParent(key));
@@ -391,8 +399,8 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
             // Eviction remains geometric; motion only orders builds and uploads.
             entry.eviction_distance =
                 World::FarTileNearestDistance(entry.desired->identity.key, x, z);
-            entry.distance =
-                World::FarTilePriorityDistance(entry.desired->identity.key, x, z, limits.motion);
+            entry.distance = World::FarTilePriorityDistance(
+                entry.desired->identity.key, x, z, limits.motion, entry.eviction_distance);
             if ((entry.eligibility == FarVolumeEligibility::Building ||
                  entry.eligibility == FarVolumeEligibility::Pending) &&
                 held < tier->completion_slots) {
