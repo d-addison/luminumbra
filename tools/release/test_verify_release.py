@@ -30,6 +30,8 @@ REPO = "example-owner/example-repo"
 TAG = "v9.9.9"
 VERSION = "9.9.9"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
+QUALIFIED = "89abcdef" * 5
+RECORD_BLOB = "a" * 40
 TAG_OBJECT = "fedcba9876543210fedcba9876543210fedcba98"
 ARCHIVE = f"luminumbra-{VERSION}-source.tar.gz"
 SPDX = f"luminumbra-{VERSION}-source.spdx.json"
@@ -104,6 +106,13 @@ def build_scenario(version: str = VERSION) -> Dict[str, object]:
         return attestation_json(predicate_type, predicate, cert)
 
     return {
+        "record": json.dumps({
+            "schema_version": 1, "version": version, "qualified_commit": QUALIFIED,
+            "gates": [{"id": name, "status": "passed",
+                       "evidence": f"{QUALIFIED} https://github.com/owner/repository/actions/runs/123"}
+                      for name in verifier.gates.GATE_IDS],
+        }).encode("utf-8"),
+        "record_path": f"docs/release-gates/v{version}.json",
         "tar": tar,
         "ref": {"ref": f"refs/tags/{tag}", "object": {"type": "tag", "sha": TAG_OBJECT}},
         "tag": {"sha": TAG_OBJECT, "object": {"type": "commit", "sha": COMMIT},
@@ -143,6 +152,19 @@ class FakeRunner(verifier.Runner):
             if self.s.get("gzip_rc", 0) != 0:
                 return self.s["gzip_rc"], b"", "gzip failed"
             return 0, gzip_n(Path(argv[3]).read_bytes()), ""
+        if argv[:3] == ["git", "--no-replace-objects", "ls-tree"]:
+            expected = ["git", "--no-replace-objects", "ls-tree", "-z", COMMIT, "--",
+                        self.s["record_path"]]
+            if argv != expected:
+                return 1, b"", f"gate record must target the expected tree: {argv}"
+            default = f"100644 blob {RECORD_BLOB}\t{self.s['record_path']}\0".encode()
+            return self.s.get("record_tree", (0, default, ""))
+        if argv[:3] == ["git", "--no-replace-objects", "cat-file"] and argv[-1] == RECORD_BLOB:
+            if argv[3] == "-s":
+                size = str(len(self.s["record"])).encode() + b"\n"
+                return self.s.get("record_size", (0, size, ""))
+            if argv[3] == "blob":
+                return self.s.get("record_read", (0, self.s["record"], ""))
         return 1, b"", f"unexpected binary command: {argv}"
 
     def run(self, argv: Sequence[str], cwd: Optional[Path] = None) -> Tuple[int, str, str]:
@@ -246,12 +268,13 @@ class VerifyReleaseTests(unittest.TestCase):
         report.update(overrides)
         (self.verdicts / name).write_text(json.dumps(report), encoding="utf-8")
 
-    def run_with(self, scenario: Optional[Dict[str, object]] = None):
+    def run_with(self, scenario: Optional[Dict[str, object]] = None, *options: str):
         scenario = scenario or self.scenario
         args = verifier.parse_args([
             "--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT,
             "--out", str(self.out), "--source-root", self.tmp.name, "--python", sys.executable,
             "--verdicts", str(self.verdicts),
+            *options,
         ])
         checks = verifier.run_checks(args, FakeRunner(scenario))[0]
         return {c.name: c for c in checks}
@@ -269,6 +292,68 @@ class VerifyReleaseTests(unittest.TestCase):
         scenario = copy.deepcopy(self.scenario)
         scenario["release"]["assets"].append({"name": "luminumbra-9.9.9-linux.tar.gz"})
         self.assertFailed(self.run_with(scenario), "release-assets")
+
+    def source_only_scenario(self):
+        scenario = copy.deepcopy(self.scenario)
+        names = (ARCHIVE, SPDX, SUMS)
+        scenario["release"]["assets"] = [{"name": name} for name in names]
+        scenario["assets"] = {name: scenario["assets"][name] for name in names}
+        return scenario
+
+    def test_default_refuses_source_only_release(self):
+        results = self.run_with(self.source_only_scenario())
+        self.assertFailed(results, "release-assets")
+        self.assertFailed(results, "download-assets")
+        for platform in PLATFORM_PACKAGES:
+            for check in ("checksum", "package-validation", "attestation"):
+                self.assertFailed(results, f"binary-{platform}-{check}")
+
+    def test_source_only_accepts_exact_source_assets(self):
+        args = verifier.parse_args([*self.cli_args(), "--source-only"])
+        runner = FakeRunner(self.source_only_scenario())
+        checks, assets = verifier.run_checks(args, runner)
+        self.assertEqual([f"{c.name}: {c.detail}" for c in checks if c.status != "PASS"], [])
+        self.assertEqual(set(assets), {ARCHIVE, SPDX, SUMS})
+        self.assertFalse(any(c.name.startswith("binary-") for c in checks))
+        downloads = [cmd[-1] for cmd in runner.calls if cmd[:3] == ["gh", "release", "download"]]
+        self.assertEqual(set(downloads), set(assets))
+
+    def test_source_only_refuses_each_binary_asset_and_complete_binary_release(self):
+        for name in (LINUX_PACKAGE, LINUX_SPDX, LINUX_SUMS,
+                     WINDOWS_PACKAGE, WINDOWS_SPDX, WINDOWS_SUMS):
+            with self.subTest(asset=name):
+                scenario = self.source_only_scenario()
+                scenario["release"]["assets"].append({"name": name})
+                self.assertFailed(self.run_with(scenario, "--source-only"), "release-assets")
+        self.assertFailed(self.run_with(self.scenario, "--source-only"), "release-assets")
+
+    def test_asset_metadata_refused_in_both_modes(self):
+        for options in ((), ("--source-only",)):
+            for extra in ({"name": "unknown.bin"}, {"name": ARCHIVE}, {"name": None}, None):
+                with self.subTest(options=options, extra=extra):
+                    scenario = self.source_only_scenario() if options else copy.deepcopy(self.scenario)
+                    scenario["release"]["assets"].append(extra)
+                    self.assertFailed(self.run_with(scenario, *options), "release-assets")
+
+    def test_source_only_checks_source_checksums(self):
+        for value in (b"", b"partial", b"\xff", b"0" * 64 + b"  unknown.bin\n"):
+            with self.subTest(value=value):
+                scenario = self.source_only_scenario()
+                scenario["assets"][SUMS] = value
+                self.assertFailed(self.run_with(scenario, "--source-only"), "sha256sums-manifest")
+        scenario = self.source_only_scenario()
+        scenario["assets"][ARCHIVE] += b"tampered"
+        self.assertFailed(self.run_with(scenario, "--source-only"), "sha256sums-manifest")
+
+    def test_source_only_dry_run_matches_downloads_and_omits_binary_checks(self):
+        args = verifier.parse_args([*self.cli_args(), "--source-only"])
+        plan = verifier.plan_commands(args)
+        downloads = [cmd[-1] for cmd in plan if cmd[:3] == ["gh", "release", "download"]]
+        self.assertEqual(downloads, [ARCHIVE, SPDX, SUMS])
+        for cmd in plan:
+            self.assertFalse(any(name in cmd for name in
+                                 (LINUX_PACKAGE, LINUX_SPDX, LINUX_SUMS,
+                                  WINDOWS_PACKAGE, WINDOWS_SPDX, WINDOWS_SUMS)))
 
     def test_draft_release_fails(self) -> None:
         scenario = copy.deepcopy(self.scenario)
@@ -357,7 +442,7 @@ class VerifyReleaseTests(unittest.TestCase):
         ])
         checks = {c.name: c for c in verifier.run_checks(args, runner)[0]}
         self.assertEqual(checks["archive-regenerated"].status, "PASS", checks["archive-regenerated"].detail)
-        git_calls = [c for c in runner.calls if c[0] == "git"]
+        git_calls = [c for c in runner.calls if c[:2] == ["git", "archive"]]
         self.assertEqual(len(git_calls), 1)
         self.assertEqual(git_calls[0][-1], COMMIT)
         self.assertIn(["gzip", "-n", "-c", git_calls[0][-2].split("=", 1)[1]], runner.calls)
@@ -776,15 +861,115 @@ class VerifyReleaseTests(unittest.TestCase):
                 self.assertFailed(self.run_with(), "native-verdicts")
 
     def test_native_verdict_may_come_from_qualified_commit(self) -> None:
-        qualified = "89abcdef" * 5
-        self.write_verdict("timelapse.json", git_sha=qualified[:12])
-        self.assertFailed(self.run_with(), "native-verdicts")
-        args = verifier.parse_args([
-            "--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", str(self.out),
-            "--source-root", self.tmp.name, "--python", sys.executable,
-            "--verdicts", str(self.verdicts), "--qualified-commit", qualified])
-        results = {c.name: c for c in verifier.run_checks(args, FakeRunner(self.scenario))[0]}
-        self.assertEqual(results["native-verdicts"].status, "PASS", results["native-verdicts"].detail)
+        for options in ((), ("--qualified-commit", QUALIFIED), ("--source-only",)):
+            with self.subTest(options=options):
+                self.write_verdict("timelapse.json", git_sha=QUALIFIED[:12])
+                scenario = self.source_only_scenario() if "--source-only" in options else self.scenario
+                result = self.run_with(scenario, *options)["native-verdicts"]
+                self.assertEqual(result.status, "PASS", result.detail)
+
+    def test_record_accepts_size_boundary_and_crlf_size_output(self):
+        self.write_verdict("timelapse.json", git_sha=QUALIFIED[:12])
+        for size in (len(self.scenario["record"]), verifier.gates.RECORD_LIMIT):
+            with self.subTest(size=size):
+                scenario = copy.deepcopy(self.scenario)
+                scenario["record"] = scenario["record"].ljust(size, b" ")
+                scenario["record_size"] = (0, f"{size}\r\n".encode(), "")
+                result = self.run_with(scenario)["native-verdicts"]
+                self.assertEqual(result.status, "PASS", result.detail)
+
+    def test_record_os_errors_are_named_failures(self):
+        args = verifier.parse_args(self.cli_args())
+        runner = FakeRunner(self.scenario)
+        original = runner.run_bytes
+        def read(argv, cwd=None):
+            if argv[0] == "git":
+                raise OSError("cannot read repository")
+            return original(argv, cwd=cwd)
+        with mock.patch.object(runner, "run_bytes", side_effect=read):
+            results = {c.name: c for c in verifier.run_checks(args, runner)[0]}
+        self.assertFailed(results, "native-verdicts")
+        self.assertIn(self.scenario["record_path"], results["native-verdicts"].detail)
+
+    def test_explicit_qualified_commit_must_match_record_even_for_tag_verdict(self):
+        result = self.run_with(self.scenario, "--qualified-commit", COMMIT)["native-verdicts"]
+        self.assertEqual(result.status, "FAIL")
+        self.assertIn(self.scenario["record_path"], result.detail)
+        self.assertIn("does not match", result.detail)
+
+    def test_missing_or_unreadable_record_fails_even_with_explicit_commit(self):
+        for key, response in (("record_tree", (0, b"", "")),
+                              ("record_tree", (1, b"", "unreadable tree")),
+                              ("record_tree", (124, b"", "command timed out")),
+                              ("record_size", (1, b"", "unreadable size")),
+                              ("record_read", (1, b"", "unreadable blob")),
+                              ("record_read", (124, b"", "command timed out")),
+                              ("record_read", (0, b"partial", ""))):
+            for options in ((), ("--qualified-commit", QUALIFIED)):
+                with self.subTest(key=key, response=response, options=options):
+                    scenario = copy.deepcopy(self.scenario)
+                    scenario[key] = response
+                    result = self.run_with(scenario, *options)["native-verdicts"]
+                    self.assertEqual(result.status, "FAIL", result.detail)
+                    self.assertIn(scenario["record_path"], result.detail)
+
+    def test_invalid_records_never_fall_back_to_tag_commit(self):
+        record = json.loads(self.scenario["record"])
+        pending = dict(record, qualified_commit=None, gates=[
+            dict(gate, status="pending", evidence="") for gate in record["gates"]])
+        for data in (b"", b"{", b"\xff", b"[]", json.dumps(pending).encode(),
+                     json.dumps(dict(record, version="0.0.1")).encode(),
+                     json.dumps(dict(record, gates=[])).encode(),
+                     json.dumps(dict(record, unknown=True)).encode(),
+                     b'{"version":"9.9.9","version":"9.9.9"}',
+                     b"[" * 33 + b"]" * 33):
+            for options in ((), ("--qualified-commit", QUALIFIED)):
+                with self.subTest(data=data, options=options):
+                    scenario = copy.deepcopy(self.scenario)
+                    scenario["record"] = data
+                    result = self.run_with(scenario, *options)["native-verdicts"]
+                    self.assertEqual(result.status, "FAIL", result.detail)
+                    self.assertIn(scenario["record_path"], result.detail)
+
+    def test_record_metadata_and_size_fail_closed_before_blob_read(self):
+        path = self.scenario["record_path"]
+        for key, value in (("record_tree", b"partial"),
+                           ("record_tree", f"120000 blob {RECORD_BLOB}\t{path}\0".encode()),
+                           ("record_tree", f"100644 blob {RECORD_BLOB}\twrong.json\0".encode()),
+                           ("record_tree", f"100644 blob invalid\t{path}\0".encode()),
+                           ("record_tree", b"malformed\0"),
+                           ("record_size", b""), ("record_size", b"-1\n"),
+                           ("record_size", b"invalid\n"), ("record_size", b"9" * 21),
+                           ("record_size", str(verifier.gates.RECORD_LIMIT + 1).encode())):
+            with self.subTest(key=key, value=value):
+                scenario = copy.deepcopy(self.scenario)
+                scenario[key] = (0, value, "")
+                runner = FakeRunner(scenario)
+                args = verifier.parse_args(self.cli_args())
+                results = {c.name: c for c in verifier.run_checks(args, runner)[0]}
+                self.assertFailed(results, "native-verdicts")
+                self.assertIn(path, results["native-verdicts"].detail)
+                self.assertNotIn(["git", "--no-replace-objects", "cat-file", "blob", RECORD_BLOB],
+                                 runner.calls)
+
+    def test_tagged_record_ignores_worktree_and_uses_source_root(self):
+        path = Path(self.tmp.name) / self.scenario["record_path"]
+        path.parent.mkdir(parents=True)
+        path.write_text("invalid worktree record", encoding="utf-8")
+        args = verifier.parse_args(self.cli_args())
+        runner = FakeRunner(self.scenario)
+        with mock.patch.object(runner, "run_bytes", wraps=runner.run_bytes) as run_bytes:
+            checks = {c.name: c for c in verifier.run_checks(args, runner)[0]}
+        self.assertEqual(checks["native-verdicts"].status, "PASS")
+        record_calls = [call for call in run_bytes.call_args_list if call.args[0][0] == "git"]
+        self.assertEqual(len(record_calls), 3)
+        for call in record_calls:
+            self.assertEqual(call.kwargs["cwd"], Path(self.tmp.name))
+
+    def test_dry_run_plan_includes_tagged_record(self):
+        args = verifier.parse_args(self.cli_args())
+        self.assertIn(["git", "--no-replace-objects", "ls-tree", "-z", COMMIT, "--",
+                       self.scenario["record_path"]], verifier.plan_commands(args))
 
     # Finding 4: refuse an existing report path (symlink or any file) before network work.
 

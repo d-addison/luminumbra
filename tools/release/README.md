@@ -283,11 +283,11 @@ owner has published the release.
 
 ## Independent verification
 
-`verify_release.py` checks a published source release from a fresh directory on an
+`verify_release.py` checks a published release from a fresh directory on an
 operator machine, not on the release runner. It requires the tag to be annotated, to
 point at the expected commit, and to be GitHub-verified; the release must not be a
 draft, must be a prerelease exactly when the tag is `vX.Y.Z-rc.N`, and must contain
-exactly the source files and both binary packages described below.
+exactly the source files and, by default, both binary packages described below.
 It downloads those assets, checks `SHA256SUMS`, regenerates the archive
 with `git archive` and deterministic gzip, runs the package and SBOM validators, and
 verifies the provenance and SBOM attestations with `gh attestation verify --source-digest
@@ -296,7 +296,10 @@ verifies the provenance and SBOM attestations with `gh attestation verify --sour
 `sourceRepositoryDigest` must equal the expected commit, and `buildSignerDigest` must
 equal it when present. Malformed responses are reported as FAIL checks.
 
-Binary packages are never optional. For each of Linux and Windows the release must hold
+The default mode requires binary packages and matches the release workflow when
+`vars.ENABLE_BINARY_RELEASES == 'true'`. Project policy requires Windows and Linux
+binaries for every release, so use this strict default for normal releases. For each
+of Linux and Windows the release must hold
 the package named by CPack (`luminumbra-X.Y.Z-Linux-x86_64.tar.gz`,
 `luminumbra-X.Y.Z-Windows-AMD64.zip`; the name uses the numeric `X.Y.Z` even for a
 release candidate), `luminumbra-linux.spdx.json` or `luminumbra-windows.spdx.json`, and
@@ -307,13 +310,30 @@ release asset, a package that `validate_package.py` refuses, or a missing or for
 provenance attestation is a FAIL, never a skip. Pass `--verdicts DIR` with the native
 `luminumbra.verdict.v1` files written by the engine's capture runs; see below.
 
+Use `--source-only` only to verify the source-only output produced when
+`ENABLE_BINARY_RELEASES` is not `'true'`. This explicit mode requires exactly the
+source archive, source SPDX file and `SHA256SUMS`, with the same source checksum,
+package and attestation checks. Any binary package, platform SPDX file, platform
+checksum file or other unexpected asset fails verification, including partial
+binary uploads. Unknown assets fail in both modes.
+
 ```sh
 python3 tools/release/verify_release.py --repo OWNER/NAME --tag vX.Y.Z \
   --expected-commit <40-hex commit> --out verify-out \
   --python /path/to/sbom-venv/bin/python --verdicts docs/release-gates/verdicts/vX.Y.Z
 python3 tools/release/verify_release.py ... --dry-run-plan   # print commands only
+python3 tools/release/verify_release.py ... --source-only    # binary jobs disabled
 python3 tools/release/test_verify_release.py                 # offline, fake runner
 ```
+
+The verifier reads `docs/release-gates/v<version>.json` from the expected tag commit
+in `--source-root` (the checkout containing the script by default), validates the
+record with `validate_release_gates.validate_record`, and automatically accepts native
+verdicts from its `qualified_commit` as well as the tag commit. The checkout's current
+files cannot override that committed record. No `--qualified-commit` option is needed;
+if supplied, it must match the record. A missing, unreadable, pending-template or
+invalid record fails `native-verdicts` even when the option is supplied or the verdict
+matches the tag commit. The diagnostic names the record path.
 
 The `--python` interpreter must have the pinned schema dependencies from
 `requirements-sbom.txt` installed. The script exits 0 only when every check passes and
