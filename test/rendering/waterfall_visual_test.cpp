@@ -309,12 +309,23 @@ TEST(WaterfallVisualTest, SiteDetectionDeterministicAndDressed) {
            "SEA_LEVEL through 70 m relief; if this fires, the drop/steepness thresholds "
            "in WaterfallDetectParams need retuning for the shipped preset)";
 
-    // Every detected site is a genuine steep drop.
+    // Both creation paths produce steep drops, with their own admission bounds.
+    std::size_t river_lips = 0;
+    std::size_t lake_outlets = 0;
     for (const WaterfallSite& site : sites_a1) {
-        EXPECT_GE(site.drop_height, dp.min_drop);
-        EXPECT_GE(site.steepness, dp.min_steepness);
+        if (site.lake_outlet) {
+            EXPECT_GE(site.drop_height, dp.lake_outlet_min_drop);
+            EXPECT_GE(site.steepness, dp.lake_outlet_min_steepness);
+            ++lake_outlets;
+        } else {
+            EXPECT_GE(site.drop_height, dp.min_drop);
+            EXPECT_GE(site.steepness, dp.min_steepness);
+            ++river_lips;
+        }
         EXPECT_GT(site.crest.y, site.foot.y);
     }
+    EXPECT_GT(river_lips, 0u);
+    EXPECT_GT(lake_outlets, 0u);
 
     // Pick the steepest+tallest site for the dressing capture.
     const WaterfallSite* best = &sites_a1.front();

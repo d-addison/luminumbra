@@ -1,7 +1,9 @@
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_common/core/WaterSeedInputs.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
+#include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/world/FarLodStore.h"
 #include "luminumbra_common/world/FarWorldAuthorityProducer.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
@@ -10,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -1704,6 +1707,64 @@ protected:
         return producer.compose_frozen(*world, Request(x), policy, limits, pool, output);
     }
 };
+
+TEST_F(FarWorldFrozenComposeTest,
+       GeneratedRiverFallbackAndSeededVolumeMatchTheirSamplingFootprints) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = false;
+    params.height_offset = 200.0f;
+    params.base_amplitude = params.peaks_amplitude = 0.0f;
+    params.continental_spline = {{-1, 0}, {1, 0}};
+    params.rivers_enabled = true;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    world->set_params(params);
+    for (const int resolution : {4, 8, 16, 32}) {
+        policy.water_resolution = resolution;
+        policy.pristine_identity =
+            World::WorldFarVolumeIdentity(*world, policy.caves, policy.numeric, resolution);
+        ASSERT_NO_FATAL_FAILURE(Capture(WorldStreamingState{}));
+        std::shared_ptr<const World::FarFrozenObservation> image;
+        ASSERT_TRUE(Compose(image).ok());
+        ASSERT_NE(image, nullptr);
+        const auto sample = image->WaterSample(0, 0, 0);
+        if (!sample) {
+            FAIL() << "Generated river water sample is absent";
+            return;
+        }
+        const float center = 8.0f / static_cast<float>(resolution);
+        const float bed = world->GetTerrainHeightAt(center, center);
+        const float generated = params.river_depth * world->RiverInfluenceAt(center, center);
+        ASSERT_GT(bed, SEA_LEVEL);
+        ASSERT_GT(generated, 0.02f);
+        EXPECT_TRUE(sample->wet);
+        EXPECT_NEAR(sample->surface_height - bed, generated, 0.001f);
+        const auto bed_mm = static_cast<std::int32_t>(std::round(bed * 1000.0f));
+        const auto depth_mm = static_cast<std::int32_t>(
+            std::round(static_cast<double>(world->WaterLevelAt(center, center) - bed) * 1000.0));
+        const float surface = static_cast<float>(std::int64_t(bed_mm) + depth_mm) / 1000.0f;
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(sample->surface_height),
+                  std::bit_cast<std::uint32_t>(surface));
+        if (resolution <= 16) {
+            Systems::WaterSystem water(nullptr, world.get());
+            water.SetSimResolution(resolution);
+            Chunk seeded({0, 0, 0});
+            water.InitializeGeneratedWater(seeded);
+            EXPECT_EQ(seeded.water_bed_mm[0], bed_mm);
+            // The unowned render fallback is a point surface. Simulation seeds
+            // area-integrated depth, so coarse cells need a volume oracle.
+            water.SetSimResolution(16);
+            Chunk canonical({0, 0, 0});
+            water.InitializeGeneratedWater(canonical);
+            std::vector<std::int32_t> expected(seeded.water_depth_mm.size());
+            ASSERT_TRUE(ResampleWaterDepths(canonical.water_depth_mm, 16, expected, resolution));
+            EXPECT_EQ(seeded.water_depth_mm, expected);
+            if (resolution == 16) {
+                EXPECT_EQ(seeded.water_depth_mm[0], depth_mm);
+            }
+        }
+    }
+}
 
 TEST_F(FarWorldFrozenComposeTest, UncapturedGapRefusesBeforeComposition) {
     ASSERT_NO_FATAL_FAILURE(Capture(WorldStreamingState{}));
