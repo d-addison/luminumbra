@@ -4766,8 +4766,12 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
 
     def test_shadow_footprint_rejects_every_incomplete_quad_with_the_existing_sentinel(self):
         validity = block(self.lighting, "bool diagnosticPositionAt(")
+        bounds = block(self.lighting, "bool diagnosticUvInsideTarget(")
+        self.assertIn("all(greaterThanEqual(uv, vec2(0.0))) && "
+                      "all(lessThanEqual(uv, vec2(1.0)))", bounds)
+        self.assertIn("diagnosticUvInsideTarget(uv) && reconstructed", validity)
         for statement in ("farWorldPosition(gPosition, u_sceneDepth, uv, position)",
-                          "reconstructed && !any(isnan(position)) && !any(isinf(position))",
+                          "reconstructed && !any(isnan(position)) &&",
                           "dot(position, position) >= 1e-8"):
             self.assertIn(statement, validity)
         main = block(self.lighting, "void main()")

@@ -3765,6 +3765,90 @@ uniform vec4 u_probe;
     CompileSkyProbeSource(probe, program);
 }
 
+// Compiles one shipping shader function span inside a minimal fragment probe.
+void CompileShaderFunctionProbe(const std::string& span,
+                                const std::string& probeMain,
+                                GLuint& program) {
+    ASSERT_FALSE(span.empty()) << "the probed shader function moved; update the probe";
+    CompileSkyProbeSource("#version 450 core\nout vec4 FragColor;\n" + span + probeMain, program);
+}
+
+// Water specular: surface-to-light exactly opposite surface-to-eye (camera under the
+// surface looking toward the sun) makes the half vector zero. The shipping function
+// must return a finite zero there and must keep the ordinary highlight elsewhere.
+TEST(RenderSmokeTest, WaterSpecularStaysFiniteWhenTheHalfVectorVanishes) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    GLuint program = 0;
+    CompileShaderFunctionProbe(
+        ShaderSpan("water.frag", "float water_specular_power(", "void main()"),
+        R"(
+void main() {
+    int i = int(floor(gl_FragCoord.x));
+    vec3 n = vec3(0.0, 1.0, 0.0);
+    vec3 to_light = vec3(0.0, 1.0, 0.0);
+    vec3 to_eye = vec3(0.0, -1.0, 0.0);
+    if (i == 1) to_eye = vec3(0.0, -1.0 + 1e-5, 0.0);
+    if (i == 2) { to_light = normalize(vec3(1.0, 1.0, 0.0)); to_eye = normalize(vec3(-1.0, 1.0, 0.0)); }
+    if (i == 3) to_eye = vec3(0.0, 1.0, 0.0);
+    if (i == 4) { n = vec3(1.0, 0.0, 0.0); to_light = vec3(1.0, 0.0, 0.0); to_eye = vec3(-1.0, 0.0, 0.0); }
+    FragColor = vec4(water_specular_power(n, to_light, to_eye), 0.0, 0.0, 1.0);
+})",
+        program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    const auto pixels = probe.draw();
+    for (int i = 0; i < 5; ++i) {
+        SCOPED_TRACE(::testing::Message() << "case=" << i);
+        const float value = pixels[static_cast<std::size_t>(i)].r;
+        EXPECT_TRUE(std::isfinite(value));
+        EXPECT_GE(value, 0.0f);
+        EXPECT_LE(value, 1.0f);
+    }
+    EXPECT_EQ(pixels[0].r, 0.0f) << "an exactly opposed light and eye has no defined highlight";
+    EXPECT_EQ(pixels[4].r, 0.0f) << "a vanishing half vector must not leak a highlight";
+    EXPECT_NEAR(pixels[2].r, 1.0f, 1e-4f) << "a mirror configuration keeps the full highlight";
+    EXPECT_NEAR(pixels[3].r, 1.0f, 1e-4f) << "light and eye along the normal keep the highlight";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Lighting diagnostic quad pairing: on an odd-sized target the paired lane of the last
+// row is one texel outside the image, where clamp-to-edge sampling would look valid.
+// The shipping bounds predicate must reject exactly the rows that are outside.
+TEST(RenderSmokeTest, DiagnosticPairedLaneRejectsRowsOutsideAnOddSizedTarget) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    GLuint program = 0;
+    CompileShaderFunctionProbe(ShaderSpan("lighting_pass.frag",
+                                          "bool diagnosticUvInsideTarget(",
+                                          "bool diagnosticPositionAt("),
+                               R"(
+void main() {
+    // Five-row target: row r has centre (r + 0.5) / 5. Pixels 0..31 probe rows -16..15.
+    int row = int(floor(gl_FragCoord.x)) - 16;
+    vec2 uv = vec2(0.5, (float(row) + 0.5) / 5.0);
+    FragColor = vec4(diagnosticUvInsideTarget(uv) ? 1.0 : 0.0, 0.0, 0.0, 1.0);
+})",
+                               program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    const auto pixels = probe.draw();
+    for (int row = -16; row < 16; ++row) {
+        SCOPED_TRACE(::testing::Message() << "row=" << row);
+        const bool inside = row >= 0 && row < 5;
+        EXPECT_EQ(pixels[static_cast<std::size_t>(row + 16)].r, inside ? 1.0f : 0.0f);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
 // Issue 1536: the dome clouds showed a hard vertical edge on a world axis, and zig-zag
 // steps elsewhere. The cloud field hash was fract(sin(dot(p, k)) * 43758.5), which
 // amplifies the rounding of the lattice corner coordinate: the same corner reached from

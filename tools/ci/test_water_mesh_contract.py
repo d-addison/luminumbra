@@ -23,11 +23,20 @@ class WaterSpecularContract(unittest.TestCase):
         # Evaluate the shipping expression's signs, rather than an independent
         # corrected formula. Unknown expressions fail instead of using a fallback.
         expression = re.search(
-            r"vec3 half_vector = normalize\(\s*(-?)\s*u_sun_direction\s*([+-])\s*view_dir\s*\);",
+            r"water_specular_power\(\s*surface_normal,\s*(-?)\s*u_sun_direction,"
+            r"\s*(-?)\s*view_dir\s*\)",
             shader)
         self.assertIsNotNone(expression)
         self.light_sign = -1 if expression[1] == "-" else 1
         self.view_sign = -1 if expression[2] == "-" else 1
+        function = re.search(r"float water_specular_power\([^)]*\) \{(.*?)\n?\} void main",
+                             shader)
+        self.assertIsNotNone(function)
+        body = function[1]
+        self.assertIn("vec3 half_sum = to_light + to_eye;", body)
+        # The zero-length guard must return before normalize() sees the sum.
+        self.assertIn("if (dot(half_sum, half_sum) < 1e-6) { return 0.0; }", body)
+        self.assertLess(body.index("return 0.0;"), body.index("normalize(half_sum)"))
         self.assertIn('setVec3("u_sun_direction", ctx.sun.direction);',
                       source("src/luminumbra_client/rendering/passes/WaterPass.cpp"))
 
