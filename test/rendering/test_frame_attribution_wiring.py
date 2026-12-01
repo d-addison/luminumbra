@@ -2271,7 +2271,7 @@ class FrameAttributionWiring(unittest.TestCase):
         roster = compact(block(reload, "enumerate_shaders("))
         reload = compact(reload)
         self.assertIn("if (!shader) return; ++report.attempted;", roster)
-        self.assertIn("if (shader->Reload()) { ++report.reloaded; } else { "
+        self.assertIn("if (reload_shader(name, shader)) { ++report.reloaded; } else { "
                       "if (shader->IsValid()) { ++report.kept; } else { ++report.rejected; } "
                       'report.failures.push_back(std::string(name) + ": " + shader->Diagnostic()); }', roster)
         report = block(read(CLIENT / "rendering/RenderPipeline.h"), "struct ShaderReloadReport")
@@ -6139,6 +6139,37 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertIn("kTreeCasterCascades = 2", header)
         self.assertIn("m_tree_casters_enabled = false", header)
         self.assertIn("m_schedule.invalidate()", block(header, "void set_tree_casters_enabled("))
+
+    def test_tree_caster_selection_and_reload_paths_share_the_contract(self):
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        reload_one = block(pipeline, "bool RenderPipeline::reload_shader(")
+        self.assertIn("const bool succeeded = shader->Reload()", reload_one)
+        self.assertIn("m_shadow_pass->on_shader_reload(name, succeeded)", reload_one)
+        self.assertIn("reload_shader(name, shader)", read(CLIENT / "main_client.cpp"))
+        self.assertIn("reload_shader(sh_name, sh)", read(CLIENT / "app/DebugOverlays.cpp"))
+        header = read(CLIENT / "rendering/passes/ShadowPass.h")
+        decision = block(header, "inline void InvalidateShadowScheduleAfterReload(")
+        self.assertIn('succeeded && name == "shadow_caster"', decision)
+        self.assertIn("schedule.invalidate()", decision)
+        source = read(CLIENT / "rendering/passes/GBufferPass.cpp")
+        draw = block(source, "void GBufferPass::draw_shadow_casters(")
+        prepare = block(source, "void GBufferPass::prepare_shadow_casters(")
+        self.assertNotIn("m_visibleGroups", draw + prepare)
+        self.assertIn("m_treeCasterIndex->Visit(", prepare)
+        self.assertIn("kTreeCasterCandidateBudget", prepare)
+        self.assertIn("m_staticPropCache[index]", prepare)
+        self.assertIn("static_prop_supported(ctx, cp)", prepare)
+        for body in (draw, prepare):
+            self.assertNotIn("lookup_mesh(", body)
+            self.assertNotIn("request_mesh(", body)
+        stage = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
+        self.assertLess(stage.index("prepare_shadow_casters("), stage.index("m_shadow_pass->execute("))
+        native = read(ROOT / "test/rendering/pass_context_test.cpp")
+        for name in ("ShadowCasterReloadInvalidatesOnlySuccessfulCasterSwaps",
+                     "ShadowTreeCasterContentOrderWinsAcrossDenseForestPermutations",
+                     "ShadowTreeCasterWorkCutoffAndResidentFallbacks",
+                     "ShadowTreeCasterSupportAndCacheChangesApplyOutsideTheView"):
+            self.assertIn(f"TEST(PassContext, {name})", native)
 
     def test_tree_caster_wind_matches_visible_mesh_shader(self):
         vertex = read(ROOT / "res/shaders/shadow_map.vert")

@@ -2043,6 +2043,14 @@ std::vector<RenderPipeline::ShaderHealthEntry> RenderPipeline::get_shader_health
     return health;
 }
 
+bool RenderPipeline::reload_shader(const char* name, Shader* shader) {
+    if (!shader)
+        return false;
+    const bool succeeded = shader->Reload();
+    m_shadow_pass->on_shader_reload(name, succeeded);
+    return succeeded;
+}
+
 RenderPipeline::ShaderReloadReport RenderPipeline::reload_all_shaders() {
     //  (-1, the crawl): hot-reload every roster shader from
     // res/shaders/. Per-shader rollback safety is Shader::Reload's contract — a
@@ -2057,11 +2065,11 @@ RenderPipeline::ShaderReloadReport RenderPipeline::reload_all_shaders() {
     // The lightning overlay is latched after a layout rejection; an explicit reload is
     // the one thing that clears the latch and tries the build again.
     m_lighting_pass->reload_rejected_lightning_overlay(glass_ctx);
-    enumerate_shaders([&report](const char* name, Shader* shader) {
+    enumerate_shaders([this, &report](const char* name, Shader* shader) {
         if (!shader)
             return;
         ++report.attempted;
-        if (shader->Reload()) {
+        if (reload_shader(name, shader)) {
             ++report.reloaded;
         } else {
             if (shader->IsValid()) {
@@ -3734,6 +3742,13 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         shadow_ctx.frozen_replay = m_far_world_paired;
         shadow_ctx.registry = &m_render_registry;
         m_shadow_pass->set_tree_caster_frame(camera.Position, m_wall_clock_time);
+        if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired) {
+            RenderContext caster_ctx;
+            caster_ctx.camera = &camera;
+            caster_ctx.world_system = m_frame_prepared.world_system;
+            m_gbuffer_pass->prepare_shadow_casters(
+                caster_ctx, *m_frame_prepared.registry, tree_impostor_enabled());
+        }
         ShadowPassInput shadow_input;
         shadow_input.light_space_matrices = get_light_space_matrices(camera);
         shadow_input.submit_terrain = make_terrain_submitter();
