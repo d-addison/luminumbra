@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
 import stat
 import subprocess
 import sys
-from typing import NamedTuple
+from typing import Mapping, NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -43,6 +44,21 @@ VERDICT_CHECK_KEYS = frozenset({"id", "measured", "limit", "status", "detail"})
 VERDICT_LIMIT = 16 * 1024 * 1024
 VERDICT_FILE_LIMIT = 64
 VERDICT_SHA = re.compile(r"[0-9a-f]{12,40}")
+# Mirror CaptureVerdict.cpp's check limits and CaptureVerdict.h's frame bound.
+TWILIGHT_LIMIT = 0.40
+MOON_NIGHT_LIMIT = 35.0
+CHURN_LIMITS = {"wind_strength": 1.0, "wind_direction_degrees": 90.0,
+                "cloud_coverage": 0.5, "weather_intensity": 1.0}
+FRAME_HEALTH_LIMIT = 0
+MAX_VERDICT_FRAMES = 10000
+FRAME_NUMBER_BOUNDS = {
+    "sun_elevation_degrees": (-90, 90), "moon_illumination": (0, 1),
+    "cloud_coverage": (0, 1), "storm_intensity": (0, 1), "rain_intensity": (0, 1),
+    "wind_strength": (0, 1), "wind_direction_degrees": (-360, 360),
+    "weather_intensity": (0, 1), "mean_display_luma": (0, 255),
+}
+FRAME_HEALTH_FLAGS = frozenset({"anomalous", "likely_black_frame", "likely_unlit", "likely_blown"})
+FRAME_KEYS = frozenset(FRAME_NUMBER_BOUNDS) | {"simulation_tick", "frame_health", "frame_health_flags"}
 RESULT_URL = re.compile(
     r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/"
     r"(?:actions/runs/[1-9][0-9]*(?:/artifacts/[1-9][0-9]*)?"
@@ -335,9 +351,95 @@ def binary_package_names(version: str) -> dict[str, str]:
             "windows": f"luminumbra-{core}-Windows-AMD64.zip"}
 
 
+def finite_number(value: object) -> bool:
+    """JSON booleans are not numbers; huge integers must also fail closed."""
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def validate_frame_records(records: list, mode: str, name: str) -> int:
+    anomalous = 0
+    previous_tick = -1
+    for index, frame in enumerate(records):
+        context = f"native verdict {name} frame_records[{index}]"
+        require(type(frame) is dict and set(frame) == FRAME_KEYS,
+                f"{context} must contain exactly the engine frame fields")
+        tick = frame["simulation_tick"]
+        require(type(tick) is int and 0 <= tick <= (1 << 64) - 1,
+                f"{context} simulation_tick must be a uint64 integer")
+        require(mode != "timelapse" or tick > previous_tick,
+                f"{context} simulation_tick must be strictly increasing in timelapse mode")
+        previous_tick = tick
+        for field, (low, high) in FRAME_NUMBER_BOUNDS.items():
+            value = frame[field]
+            require(finite_number(value) and low <= value <= high,
+                    f"{context} {field} must be a finite number in [{low}, {high}]")
+        require(type(frame["frame_health"]) is str and len(frame["frame_health"]) <= 512,
+                f"{context} frame_health must be a string of at most 512 characters")
+        flags = frame["frame_health_flags"]
+        require(type(flags) is dict and set(flags) == FRAME_HEALTH_FLAGS
+                and all(type(value) is bool for value in flags.values()),
+                f"{context} frame_health_flags must contain exactly the engine boolean flags")
+        anomalous += flags["anomalous"]
+    return anomalous
+
+
+def churn_passes(measured: object, limit: object, frames: int, context: str) -> bool:
+    require(type(limit) is dict and set(limit) == set(CHURN_LIMITS)
+            and all(finite_number(limit[key]) and limit[key] == value
+                    for key, value in CHURN_LIMITS.items()),
+            f"{context} limit must equal the engine churn limits")
+    require(type(measured) is dict and set(measured) == set(CHURN_LIMITS),
+            f"{context} measured must contain exactly the engine churn quantities")
+    passed = True
+    for key, bound in CHURN_LIMITS.items():
+        value = measured[key]
+        require(type(value) is dict and set(value) == {"p90", "exceedances"},
+                f"{context} measured {key} must contain exactly p90 and exceedances")
+        percentile, count = value["p90"], value["exceedances"]
+        require(finite_number(percentile) and percentile >= 0,
+                f"{context} measured {key} p90 must be a finite non-negative number")
+        require(type(count) is int and 0 <= count <= frames - 1,
+                f"{context} measured {key} exceedances must be an integer in [0, frames-1]")
+        passed = passed and not (percentile > bound and count >= 3)
+    return passed
+
+
+def validate_check_values(check: dict, frames: int, anomalous: int, name: str) -> None:
+    check_id = check["id"]
+    context = f"native verdict {name} check {check_id}"
+    measured, limit = check["measured"], check["limit"]
+    require(type(check["detail"]) is str, f"{context} detail must be a string")
+    require(check["status"] == "pass", f"{context} is not 'pass'")
+    if check_id == "weather_churn":
+        passed = churn_passes(measured, limit, frames, context)
+    else:
+        bound = {"twilight_cliff": TWILIGHT_LIMIT,
+                 "clear_moon_night_underexposed": MOON_NIGHT_LIMIT,
+                 "frame_health": FRAME_HEALTH_LIMIT}[check_id]
+        require(finite_number(limit) and limit == bound,
+                f"{context} limit must equal engine limit {bound}")
+        require(finite_number(measured), f"{context} measured must be a finite number")
+        if check_id == "frame_health":
+            require(type(measured) is int and measured >= 0,
+                    f"{context} measured must be a non-negative integer")
+            require(measured == anomalous, f"{context} measured must equal anomalous frame count")
+            passed = measured <= limit
+        else:
+            require(check_id != "clear_moon_night_underexposed" or 0 <= measured <= 255,
+                    f"{context} measured must be in [0, 255]")
+            passed = measured >= limit
+    require(passed, f"{context} measured values do not pass the engine limit")
+
+
 def validate_verdict(data: bytes, name: str, version: str, commits: tuple[str, ...]) -> None:
     """Require one native luminumbra.verdict.v1 report that passed for this release."""
-    report = parse_json(data, VERDICT_LIMIT)
+    try:
+        report = parse_json(data, VERDICT_LIMIT)
+    except GateError as error:
+        raise GateError(f"native verdict {name}: {error}") from error
     require(type(report) is dict, f"native verdict {name} must be a JSON object")
     require(report.get("schema") == VERDICT_SCHEMA,
             f"native verdict {name} must have schema {VERDICT_SCHEMA}")
@@ -352,6 +454,7 @@ def validate_verdict(data: bytes, name: str, version: str, commits: tuple[str, .
             f"native verdict {name} git_sha does not match the release commit")
     frames = report.get("frames")
     require(type(frames) is int and frames > 0, f"native verdict {name} has no frames")
+    require(frames <= MAX_VERDICT_FRAMES, f"native verdict {name} exceeds {MAX_VERDICT_FRAMES} frames")
     mode = report.get("mode")
     require(type(mode) is str and mode in VERDICT_REQUIRED_CHECK_IDS,
             f"native verdict {name} has an unknown mode")
@@ -361,6 +464,7 @@ def validate_verdict(data: bytes, name: str, version: str, commits: tuple[str, .
     records = report.get("frame_records")
     require(type(records) is list and len(records) == frames,
             f"native verdict {name} frame_records length must equal frames")
+    anomalous = validate_frame_records(records, mode, name)
     # Check structure and identity here; authenticity comes from the reviewed
     # commit of the verdict directory.
     checks = report.get("checks")
@@ -374,32 +478,77 @@ def validate_verdict(data: bytes, name: str, version: str, commits: tuple[str, .
                 f"native verdict {name} check id must be a non-empty string")
         require(check_id not in ids, f"native verdict {name} has duplicate check id {check_id}")
         ids.add(check_id)
-        require(check["status"] == "pass", f"native verdict {name} has a check that is not 'pass'")
+        require(check_id in VERDICT_REQUIRED_CHECK_IDS[mode],
+                f"native verdict {name} has unknown check id {check_id} for {mode}")
+        validate_check_values(check, frames, anomalous, name)
     missing = VERDICT_REQUIRED_CHECK_IDS[mode] - ids
     require(not missing, f"native verdict {name} is missing required checks: {', '.join(sorted(missing))}")
 
 
-def validate_native_verdicts(directory: object, version: str, commits: tuple[str, ...]) -> list[str]:
-    """Fail closed unless the directory holds at least one .json file and all of them pass."""
+def read_verdict_file(root: Path, name: str, directory_fd: int | None) -> bytes:
+    path = root / name if directory_fd is None else name
+    options = {} if directory_fd is None else {"dir_fd": directory_fd}
+    try:
+        before = os.lstat(path, **options)
+        require(stat.S_ISREG(before.st_mode), f"native verdict {name} must be a regular file")
+        # Nonblocking open prevents a swapped FIFO from hanging the reader.
+        flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(os.open(path, flags, **options), "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            require(stat.S_ISREG(opened.st_mode) and os.path.samestat(before, opened)
+                    and os.path.samestat(opened, os.lstat(path, **options)),
+                    f"native verdict {name} must remain the same regular file")
+            return stream.read(VERDICT_LIMIT + 1)
+    except OSError as error:
+        raise GateError(f"native verdict {name} is unreadable: {error.strerror or error}") from error
+
+
+def read_verdict_directory(directory: object) -> dict[str, bytes]:
+    """Read only regular files from a real directory, with bounded file contents."""
     require(directory is not None, "native verdict directory is required (--verdicts)")
     root = Path(directory)
+    directory_fd = None
     try:
-        listing = sorted(entry for entry in os.listdir(root) if entry.endswith(".json"))
+        root_stat = os.lstat(root)
+        require(not stat.S_ISLNK(root_stat.st_mode),
+                f"native verdict directory must be a real directory, not a symlink: {root}")
+        require(stat.S_ISDIR(root_stat.st_mode), f"native verdict directory is not a directory: {root}")
+        # POSIX pins listing and opens to one directory. Other platforms retain
+        # lstat/fstat identity checks; DirEntry.stat identity is not portable.
+        if os.open in os.supports_dir_fd and os.scandir in os.supports_fd:
+            directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            require(os.path.samestat(root_stat, os.fstat(directory_fd)),
+                    f"native verdict directory changed while opening: {root}")
+        listing = []
+        with os.scandir(root if directory_fd is None else directory_fd) as entries:
+            for entry in entries:
+                if entry.name.endswith(".json"):
+                    listing.append(entry.name)
+                    require(len(listing) <= VERDICT_FILE_LIMIT, "native verdict directory has too many files")
+        require(bool(listing), f"native verdict directory {root} contains no .json verdict files")
+        files = {name: read_verdict_file(root, name, directory_fd) for name in sorted(listing)}
+        require(os.path.samestat(root_stat, os.lstat(root)),
+                f"native verdict directory changed while reading: {root}")
+        return files
     except OSError as error:
         raise GateError(f"native verdict directory is unreadable: {root}: {error.strerror or error}") from error
-    require(bool(listing), f"native verdict directory {root} contains no .json verdict files")
-    require(len(listing) <= VERDICT_FILE_LIMIT, "native verdict directory has too many files")
-    for name in listing:
-        path = root / name
-        try:
-            require(stat.S_ISREG(os.lstat(path).st_mode),
-                    f"native verdict {name} must be a regular file")
-            with open(path, "rb") as stream:
-                data = stream.read(VERDICT_LIMIT + 1)
-        except OSError as error:
-            raise GateError(f"native verdict {name} is unreadable: {error.strerror or error}") from error
-        validate_verdict(data, name, version, commits)
-    return listing
+    finally:
+        if directory_fd is not None:
+            os.close(directory_fd)
+
+
+def validate_verdict_files(files: Mapping[str, bytes], version: str, commits: tuple[str, ...]) -> list[str]:
+    require(bool(files), "native verdict files contain no .json verdict files")
+    require(len(files) <= VERDICT_FILE_LIMIT, "native verdict directory has too many files")
+    for name in sorted(files):
+        validate_verdict(files[name], name, version, commits)
+    return sorted(files)
+
+
+def validate_native_verdicts(directory: object, version: str, commits: tuple[str, ...]) -> list[str]:
+    """Fail closed unless the directory holds at least one .json file and all of them pass."""
+    return validate_verdict_files(read_verdict_directory(directory), version, commits)
 
 
 def validate_evidence(evidence: str, qualified: str, gate_id: str) -> None:

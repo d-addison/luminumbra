@@ -9,3 +9,6 @@ Commit the reports through a reviewed PR alongside the gate record. That reviewe
 commit is their provenance; the release workflow reads only the tagged tree.
 Gate records stay separate at `docs/release-gates/v<version>.json`, outside the
 verdict directories. Missing or empty verdict directories refuse release.
+The external verifier requires a real, non-symlink verdict directory whose JSON
+file names and bytes exactly match this version's directory in the expected tagged
+commit, and validates those tagged reports against the engine's frame and check schema.

@@ -153,6 +153,13 @@ class FakeRunner(verifier.Runner):
                 return self.s["gzip_rc"], b"", "gzip failed"
             return 0, gzip_n(Path(argv[3]).read_bytes()), ""
         if argv[:3] == ["git", "--no-replace-objects", "ls-tree"]:
+            prefix = self.s["record_path"].replace("/v", "/verdicts/v").removesuffix(".json") + "/"
+            if argv == ["git", "--no-replace-objects", "ls-tree", "-z", COMMIT, "--", prefix]:
+                files = self.verdict_files()
+                default = b"".join(
+                    f"100644 blob {self.verdict_blob(name)}\t{prefix}{name}\0".encode()
+                    for name in sorted(files))
+                return self.s.get("verdict_tree", (0, default, ""))
             expected = ["git", "--no-replace-objects", "ls-tree", "-z", COMMIT, "--",
                         self.s["record_path"]]
             if argv != expected:
@@ -165,7 +172,26 @@ class FakeRunner(verifier.Runner):
                 return self.s.get("record_size", (0, size, ""))
             if argv[3] == "blob":
                 return self.s.get("record_read", (0, self.s["record"], ""))
+        if argv[:3] == ["git", "--no-replace-objects", "cat-file"]:
+            for name, data in self.verdict_files().items():
+                if argv[-1] == self.verdict_blob(name):
+                    if argv[3] == "-s":
+                        return self.s.get("verdict_size", (0, f"{len(data)}\n".encode(), ""))
+                    if argv[3] == "blob":
+                        return self.s.get("verdict_read", (0, data, ""))
         return 1, b"", f"unexpected binary command: {argv}"
+
+    def verdict_files(self):
+        if "tagged_verdicts" in self.s:
+            return self.s["tagged_verdicts"]
+        root = self.s.get("verdict_directory")
+        if root is None:
+            return {"timelapse.json": json.dumps(native_verdict()).encode()}
+        return {path.name: path.read_bytes() for path in Path(root).glob("*.json")}
+
+    @staticmethod
+    def verdict_blob(name):
+        return hashlib.sha1(name.encode()).hexdigest()
 
     def run(self, argv: Sequence[str], cwd: Optional[Path] = None) -> Tuple[int, str, str]:
         argv = list(argv)
@@ -240,17 +266,27 @@ def report_symlink(link: Path, target: Path):
 def native_verdict() -> dict:
     """A passing native report with the engine writer's complete structure."""
     frame = {"simulation_tick": 1, "sun_elevation_degrees": 10.0,
-             "moon_illumination": 0.0, "cloud_coverage": 0.0, "storm_intensity": 0.0,
+             "moon_illumination": 1.0, "cloud_coverage": 0.0, "storm_intensity": 0.0,
              "rain_intensity": 0.0, "wind_strength": 0.0, "wind_direction_degrees": 0.0,
-             "weather_intensity": 0.0, "mean_display_luma": 0.5, "frame_health": "healthy"}
+             "weather_intensity": 0.0, "mean_display_luma": 60.0, "frame_health": "healthy",
+             "frame_health_flags": {"anomalous": False, "likely_black_frame": False,
+                                    "likely_unlit": False, "likely_blown": False}}
+    quantities = ("wind_strength", "wind_direction_degrees", "cloud_coverage", "weather_intensity")
+    values = ((0.8, 0.40), (60.0, 35.0),
+              ({key: {"p90": 0.0, "exceedances": 0} for key in quantities},
+               dict(zip(quantities, (1.0, 90.0, 0.5, 1.0)))), (0, 0))
     return {"schema": "luminumbra.verdict.v1", "engine_version": VERSION, "git_sha": COMMIT[:12],
-            "rules_revision": 0, "mode": "timelapse", "frames": 3,
-            "frame_records": [dict(frame, simulation_tick=tick) for tick in (1, 2, 3)],
+            "rules_revision": 0, "mode": "timelapse", "frames": 4,
+            "frame_records": [dict(copy.deepcopy(frame), simulation_tick=tick,
+                                   sun_elevation_degrees=elevation, mean_display_luma=luma)
+                              for tick, (elevation, luma) in enumerate(
+                                  ((2, 75), (-5, 60), (-19, 60), (-20, 60)), 1)],
             "verdict": "pass",
-            "checks": [{"id": name, "measured": 0.0, "limit": 1.0,
+            "checks": [{"id": name, "measured": measured, "limit": limit,
                         "status": "pass", "detail": "within limit"}
-                       for name in ("twilight_cliff", "clear_moon_night_underexposed",
-                                    "weather_churn", "frame_health")]}
+                       for name, (measured, limit) in zip(
+                           ("twilight_cliff", "clear_moon_night_underexposed",
+                            "weather_churn", "frame_health"), values)]}
 
 
 class VerifyReleaseTests(unittest.TestCase):
@@ -261,6 +297,7 @@ class VerifyReleaseTests(unittest.TestCase):
         self.out = Path(self.tmp.name) / "out"
         self.verdicts = Path(self.tmp.name) / "verdicts"
         self.verdicts.mkdir()
+        self.scenario["verdict_directory"] = str(self.verdicts)
         self.write_verdict("timelapse.json")
 
     def write_verdict(self, name: str, **overrides: object) -> None:
@@ -677,6 +714,7 @@ class VerifyReleaseTests(unittest.TestCase):
     def test_release_candidate_tag_verifies_with_prerelease_flag(self) -> None:
         version = f"{VERSION}-rc.1"
         scenario = build_scenario(version)
+        scenario["verdict_directory"] = str(self.verdicts)
         scenario["release"]["prerelease"] = True
         args = verifier.parse_args([
             "--repo", REPO, "--tag", f"v{version}", "--expected-commit", COMMIT,
@@ -962,9 +1000,130 @@ class VerifyReleaseTests(unittest.TestCase):
             checks = {c.name: c for c in verifier.run_checks(args, runner)[0]}
         self.assertEqual(checks["native-verdicts"].status, "PASS")
         record_calls = [call for call in run_bytes.call_args_list if call.args[0][0] == "git"]
-        self.assertEqual(len(record_calls), 3)
+        self.assertEqual([call.args[0] for call in record_calls], [
+            verifier.cmd_gate_record(COMMIT, VERSION),
+            verifier.cmd_git_blob("-s", RECORD_BLOB), verifier.cmd_git_blob("blob", RECORD_BLOB),
+            ["git", "--no-replace-objects", "ls-tree", "-z", COMMIT, "--",
+             f"docs/release-gates/verdicts/v{VERSION}/"],
+            verifier.cmd_git_blob("-s", runner.verdict_blob("timelapse.json")),
+            verifier.cmd_git_blob("blob", runner.verdict_blob("timelapse.json")),
+        ])
         for call in record_calls:
             self.assertEqual(call.kwargs["cwd"], Path(self.tmp.name))
+
+    def test_supplied_verdicts_must_match_tagged_bytes_and_names(self):
+        original = (self.verdicts / "timelapse.json").read_bytes()
+        self.scenario["tagged_verdicts"] = {"timelapse.json": original}
+        cases = ({"timelapse.json": original + b" "},
+                 {"timelapse.json": original, "extra.json": original},
+                 {"other.json": original}, {})
+        for files in cases:
+            for path in self.verdicts.iterdir():
+                path.unlink()
+            for name, data in files.items():
+                (self.verdicts / name).write_bytes(data)
+            result = self.run_with()["native-verdicts"]
+            self.assertEqual(result.status, "FAIL", result.detail)
+            if files:
+                self.assertIn("does not match tagged tree", result.detail)
+                self.assertIn("timelapse.json" if len(files) == 1 else "extra.json", result.detail)
+            else:
+                self.assertIn("no .json verdict files", result.detail)
+
+    def test_tagged_verdict_tree_refusals(self):
+        prefix = f"docs/release-gates/verdicts/v{VERSION}/"
+        blob = FakeRunner.verdict_blob("timelapse.json")
+        for listing in (b"", b"partial", b"malformed\0",
+                        f"120000 blob {blob}\t{prefix}timelapse.json\0".encode(),
+                        f"040000 tree {blob}\t{prefix}timelapse.json\0".encode(),
+                        f"100644 blob invalid\t{prefix}timelapse.json\0".encode(),
+                        f"100644 blob {blob}\twrong/timelapse.json\0".encode(),
+                        f"100644 blob {blob}\t{prefix}nested/timelapse.json\0".encode(),
+                        f"100644 blob {blob}\t{prefix}\0".encode(),
+                        (f"100644 blob {blob}\t{prefix}timelapse.json\0" * 2).encode()):
+            scenario = copy.deepcopy(self.scenario)
+            scenario["verdict_tree"] = (0, listing, "")
+            with self.subTest(listing=listing):
+                result = self.run_with(scenario)["native-verdicts"]
+                self.assertEqual(result.status, "FAIL", result.detail)
+                self.assertIn(prefix, result.detail)
+        for key, response in (("verdict_tree", (1, b"", "unreadable tree")),
+                              ("verdict_tree", (124, b"", "command timed out")),
+                              ("verdict_size", (1, b"", "unreadable size")),
+                              ("verdict_read", (1, b"", "unreadable blob")),
+                              ("verdict_read", (124, b"", "command timed out")),
+                              ("verdict_read", (0, b"partial", ""))):
+            scenario = copy.deepcopy(self.scenario)
+            scenario[key] = response
+            with self.subTest(key=key, response=response):
+                result = self.run_with(scenario)["native-verdicts"]
+                self.assertEqual(result.status, "FAIL", result.detail)
+                self.assertIn(prefix, result.detail)
+
+    def test_verdict_metadata_size_and_count_checked_before_blob_read(self):
+        for value in (b"", b"-1", b"invalid", b"9" * 21,
+                      str(verifier.gates.VERDICT_LIMIT + 1).encode()):
+            scenario = copy.deepcopy(self.scenario)
+            scenario["verdict_size"] = (0, value, "")
+            runner = FakeRunner(scenario)
+            result = {c.name: c for c in verifier.run_checks(
+                verifier.parse_args(self.cli_args()), runner)[0]}["native-verdicts"]
+            self.assertEqual(result.status, "FAIL", result.detail)
+            self.assertNotIn(verifier.cmd_git_blob("blob", runner.verdict_blob("timelapse.json")), runner.calls)
+        scenario = copy.deepcopy(self.scenario)
+        scenario["tagged_verdicts"] = {f"{index}.json": b"{}" for index in range(65)}
+        runner = FakeRunner(scenario)
+        checks = {c.name: c for c in verifier.run_checks(verifier.parse_args(self.cli_args()), runner)[0]}
+        self.assertFailed(checks, "native-verdicts")
+        self.assertIn("too many files", checks["native-verdicts"].detail)
+        self.assertFalse(any(call[:4] == ["git", "--no-replace-objects", "cat-file", "blob"]
+                             and call[-1] != RECORD_BLOB for call in runner.calls))
+
+    def test_matching_hand_written_tagged_verdict_is_still_refused(self):
+        for mutate in (lambda report: report.update(frame_records=[None] * report["frames"]),
+                       lambda report: report["checks"][0].update(measured=0.2),
+                       lambda report: report.update(verdict="fail")):
+            report = native_verdict()
+            mutate(report)
+            data = json.dumps(report).encode()
+            (self.verdicts / "timelapse.json").write_bytes(data)
+            self.scenario["tagged_verdicts"] = {"timelapse.json": data}
+            result = self.run_with()["native-verdicts"]
+            self.assertEqual(result.status, "FAIL", result.detail)
+            self.assertIn("native verdict timelapse.json", result.detail)
+
+    def test_symlinked_verdict_root_is_refused(self):
+        target = self.verdicts
+        self.verdicts = Path(self.tmp.name) / "linked-verdicts"
+        with report_symlink(self.verdicts, target):
+            result = self.run_with()["native-verdicts"]
+            self.assertEqual(result.status, "FAIL", result.detail)
+            self.assertIn("not a symlink", result.detail)
+
+    def test_tagged_verdict_os_errors_name_the_path(self):
+        runner = FakeRunner(self.scenario)
+        read = runner.run_bytes
+        def fail(argv, cwd=None):
+            if "ls-tree" in argv and "/verdicts/" in argv[-1]:
+                raise OSError("cannot read tree")
+            return read(argv, cwd=cwd)
+        with mock.patch.object(runner, "run_bytes", side_effect=fail):
+            results = {c.name: c for c in verifier.run_checks(verifier.parse_args(self.cli_args()), runner)[0]}
+        self.assertFailed(results, "native-verdicts")
+        self.assertIn(f"docs/release-gates/verdicts/v{VERSION}/", results["native-verdicts"].detail)
+
+    def test_tagged_verdict_ignores_other_extensions_and_accepts_size_boundary(self):
+        data = (self.verdicts / "timelapse.json").read_bytes().ljust(verifier.gates.VERDICT_LIMIT, b" ")
+        (self.verdicts / "timelapse.json").write_bytes(data)
+        self.scenario["tagged_verdicts"] = {"notes.txt": b"ignored", "timelapse.json": data}
+        prefix = f"docs/release-gates/verdicts/v{VERSION}/"
+        self.scenario["verdict_tree"] = (0, (
+            f"120000 blob {FakeRunner.verdict_blob('notes.txt')}\t{prefix}notes.txt\0"
+            f"100755 blob {FakeRunner.verdict_blob('timelapse.json')}\t{prefix}timelapse.json\0"
+        ).encode(), "")
+        self.scenario["verdict_size"] = (0, f"{len(data)}\r\n".encode(), "")
+        result = self.run_with()["native-verdicts"]
+        self.assertEqual(result.status, "PASS", result.detail)
 
     def test_dry_run_plan_includes_tagged_record(self):
         args = verifier.parse_args(self.cli_args())

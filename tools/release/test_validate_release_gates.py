@@ -105,17 +105,27 @@ def repository_id_link(link: str, repository_id: str = REPOSITORY_ID) -> str:
 def verdict(commit: str = COMMIT, version: str = VERSION) -> dict:
     """A passing native report with the engine writer's complete structure."""
     frame = {"simulation_tick": 1, "sun_elevation_degrees": 10.0,
-             "moon_illumination": 0.0, "cloud_coverage": 0.0, "storm_intensity": 0.0,
+             "moon_illumination": 1.0, "cloud_coverage": 0.0, "storm_intensity": 0.0,
              "rain_intensity": 0.0, "wind_strength": 0.0, "wind_direction_degrees": 0.0,
-             "weather_intensity": 0.0, "mean_display_luma": 0.5, "frame_health": "healthy"}
+             "weather_intensity": 0.0, "mean_display_luma": 60.0, "frame_health": "healthy",
+             "frame_health_flags": {"anomalous": False, "likely_black_frame": False,
+                                    "likely_unlit": False, "likely_blown": False}}
+    quantities = ("wind_strength", "wind_direction_degrees", "cloud_coverage", "weather_intensity")
+    values = ((0.8, 0.40), (60.0, 35.0),
+              ({key: {"p90": 0.0, "exceedances": 0} for key in quantities},
+               dict(zip(quantities, (1.0, 90.0, 0.5, 1.0)))), (0, 0))
     return {"schema": "luminumbra.verdict.v1", "engine_version": version, "git_sha": commit[:12],
-            "rules_revision": 0, "mode": "timelapse", "frames": 3,
-            "frame_records": [dict(frame, simulation_tick=tick) for tick in (1, 2, 3)],
+            "rules_revision": 0, "mode": "timelapse", "frames": 4,
+            "frame_records": [dict(copy.deepcopy(frame), simulation_tick=tick,
+                                   sun_elevation_degrees=elevation, mean_display_luma=luma)
+                              for tick, (elevation, luma) in enumerate(
+                                  ((2, 75), (-5, 60), (-19, 60), (-20, 60)), 1)],
             "verdict": "pass",
-            "checks": [{"id": name, "measured": 0.0, "limit": 1.0,
+            "checks": [{"id": name, "measured": measured, "limit": limit,
                         "status": "pass", "detail": "within limit"}
-                       for name in ("twilight_cliff", "clear_moon_night_underexposed",
-                                    "weather_churn", "frame_health")]}
+                       for name, (measured, limit) in zip(
+                           ("twilight_cliff", "clear_moon_night_underexposed",
+                            "weather_churn", "frame_health"), values)]}
 
 
 class RecordTests(unittest.TestCase):
@@ -446,6 +456,249 @@ class RecordTests(unittest.TestCase):
                 self.skipTest("symlinks unavailable")
             with self.assertRaisesRegex(gate.GateError, "regular file"):
                 gate.validate_native_verdicts(directory, VERSION, (COMMIT,))
+
+    def validate(self, report):
+        gate.validate_verdict(json.dumps(report).encode(), "capture.json", VERSION, (COMMIT,))
+
+    def refuse(self, report, field=""):
+        with self.assertRaisesRegex(gate.GateError, "native verdict capture.json.*" + field):
+            self.validate(report)
+
+    def test_frame_objects_and_exact_keys(self):
+        for value in (None, "frame", [], {},
+                      {k: v for k, v in verdict()["frame_records"][0].items() if k != "frame_health"},
+                      dict(verdict()["frame_records"][0], extra=0)):
+            report = verdict()
+            report["frame_records"] = [value] * report["frames"]
+            with self.subTest(value=value):
+                self.refuse(report, "frame_records")
+
+    def test_numeric_frame_fields_refuse_wrong_types_and_ranges(self):
+        bounds = {"sun_elevation_degrees": (-90, 90), "moon_illumination": (0, 1),
+                  "cloud_coverage": (0, 1), "storm_intensity": (0, 1), "rain_intensity": (0, 1),
+                  "wind_strength": (0, 1), "wind_direction_degrees": (-360, 360),
+                  "weather_intensity": (0, 1), "mean_display_luma": (0, 255)}
+        for field, (low, high) in bounds.items():
+            for value in (True, False, "0", None, [], {}, low - 1, high + 1, 1e309, 10 ** 400):
+                report = verdict()
+                report["frame_records"][0][field] = value
+                with self.subTest(field=field, value=value):
+                    self.refuse(report)
+            for value in (low, high):
+                report = verdict()
+                report["frame_records"][0][field] = value
+                self.validate(report)
+        for field, value in (("moon_illumination", 1.5), ("mean_display_luma", 300),
+                             ("sun_elevation_degrees", 91), ("wind_direction_degrees", 361)):
+            report = verdict()
+            report["frame_records"][0][field] = value
+            self.refuse(report, field)
+
+    def test_tick_health_flags_and_frame_bound(self):
+        cases = [("simulation_tick", value) for value in (-1, 0.5, True, "1", None, 1 << 64)]
+        cases += [("frame_health", value) for value in (None, 1, [], "x" * 513)]
+        flags = verdict()["frame_records"][0]["frame_health_flags"]
+        cases += [("frame_health_flags", value) for value in (None, [], True, {},
+                   {key: value for key, value in flags.items() if key != "anomalous"},
+                   dict(flags, extra=False))]
+        cases += [("frame_health_flags", dict(flags, **{key: value}))
+                  for key in flags for value in (0, 1, "false", None, [], {})]
+        for field, value in cases:
+            report = verdict()
+            report["frame_records"][0][field] = value
+            with self.subTest(field=field, value=value):
+                self.refuse(report, field)
+        report = verdict()
+        report["frame_records"][0].update(simulation_tick=0, frame_health="x" * 512)
+        self.validate(report)
+
+    def test_frame_count_cap_with_matching_record_count(self):
+        report = verdict()
+        report.update(mode="survey", checks=[report["checks"][-1]], frames=10000)
+        report["frame_records"] = [copy.deepcopy(report["frame_records"][0]) for _ in range(10000)]
+        self.validate(report)
+        report["frames"] = 10001
+        report["frame_records"].append(copy.deepcopy(report["frame_records"][0]))
+        self.refuse(report, "frames")
+
+    def test_timelapse_ticks_increase_but_survey_ticks_need_not(self):
+        for tick in (0, 1):
+            report = verdict()
+            report["frame_records"][1]["simulation_tick"] = tick
+            self.refuse(report, "simulation_tick")
+            report.update(mode="survey", checks=[report["checks"][-1]])
+            self.validate(report)
+        report["frame_records"][0]["simulation_tick"] = (1 << 64) - 1
+        self.validate(report)
+
+    def test_check_values_must_be_numeric_and_engine_shaped(self):
+        for index, check in enumerate(verdict()["checks"]):
+            for field in ("measured", "limit"):
+                for value in (None, "0", True, False, [], {}, float("nan"), float("inf")):
+                    report = verdict()
+                    report["checks"][index][field] = value
+                    with self.subTest(check=check["id"], field=field, value=value):
+                        self.refuse(report)
+            report = verdict()
+            report["checks"][index]["detail"] = None
+            self.refuse(report, check["id"])
+
+    def test_failing_measured_values_and_drifting_limits(self):
+        for index, measured in ((0, 0.2), (1, 10.0), (3, 1)):
+            report = verdict()
+            report["checks"][index]["measured"] = measured
+            with self.subTest(index=index):
+                self.refuse(report, report["checks"][index]["id"])
+        for index in (0, 1, 3):
+            report = verdict()
+            report["checks"][index]["limit"] = 5
+            self.refuse(report, report["checks"][index]["id"])
+        report = verdict()
+        report["checks"][0]["limit"] = 0.0
+        self.refuse(report, "twilight_cliff")
+        for value in (-1, 256):
+            report = verdict()
+            report["checks"][1]["measured"] = value
+            self.refuse(report, "clear_moon_night_underexposed")
+        for value in (-1, 0.0):
+            report = verdict()
+            report["checks"][-1]["measured"] = value
+            self.refuse(report, "frame_health")
+        for index in (0, 1):
+            report = verdict()
+            report["checks"][index]["measured"] = report["checks"][index]["limit"]
+            self.validate(report)
+
+    def test_frame_health_count_matches_records(self):
+        for measured in (0, 1):
+            report = verdict()
+            report["frame_records"][0]["frame_health_flags"]["anomalous"] = True
+            report["checks"][-1]["measured"] = measured
+            self.refuse(report, "frame_health")
+
+    def test_churn_recomputes_engine_rule_for_every_quantity(self):
+        for key, limit in gate.CHURN_LIMITS.items():
+            for p90, count, accepted in ((limit + 1, 3, False), (limit + 1, 2, True),
+                                         (limit, 3, True), (0, 0, True)):
+                report = verdict()
+                report["checks"][2]["measured"][key] = {"p90": p90, "exceedances": count}
+                with self.subTest(key=key, p90=p90, count=count):
+                    if accepted:
+                        self.validate(report)
+                    else:
+                        self.refuse(report, "weather_churn")
+            for field, values in (("p90", (-1, None, True, "0", [], {}, float("nan"))),
+                                  ("exceedances", (-1, 4, 0.5, True, None, "0", [], {}))):
+                for value in values:
+                    report = verdict()
+                    report["checks"][2]["measured"][key][field] = value
+                    self.refuse(report)
+            for value in (None, [], {}, {"p90": 0}, {"exceedances": 0},
+                          {"p90": 0, "exceedances": 0, "extra": 0}):
+                report = verdict()
+                report["checks"][2]["measured"][key] = value
+                self.refuse(report, "weather_churn")
+            for value in (None, True, "0", limit + 1):
+                report = verdict()
+                report["checks"][2]["limit"][key] = value
+                self.refuse(report, "weather_churn")
+        for field in ("measured", "limit"):
+            for extra in (False, True):
+                report = verdict()
+                if extra:
+                    report["checks"][2][field]["unknown"] = 0
+                else:
+                    del report["checks"][2][field]["wind_strength"]
+                self.refuse(report, "weather_churn")
+
+    def test_exact_check_set(self):
+        for name in ("unknown", "run_complete"):
+            report = verdict()
+            report["checks"].append(dict(report["checks"][-1], id=name))
+            self.refuse(report, name)
+        report = verdict()
+        report["checks"].pop()
+        self.refuse(report, "missing required checks")
+        report = verdict()
+        report["mode"] = "survey"
+        self.refuse(report, "twilight_cliff")
+
+    def test_real_directory_required(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            file = root / "capture.json"
+            file.write_text(json.dumps(verdict()), encoding="utf-8")
+            with self.assertRaisesRegex(gate.GateError, "is not a directory"):
+                gate.validate_native_verdicts(file, VERSION, (COMMIT,))
+            link = root / "linked"
+            try:
+                link.symlink_to(root, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                with mock.patch.object(gate.os, "lstat", return_value=mock.Mock(st_mode=0o120777)):
+                    with self.assertRaisesRegex(gate.GateError, "not a symlink"):
+                        gate.validate_native_verdicts(link, VERSION, (COMMIT,))
+            else:
+                with self.assertRaisesRegex(gate.GateError, "not a symlink"):
+                    gate.validate_native_verdicts(link, VERSION, (COMMIT,))
+
+    def test_file_mapping_bounds_and_sorted_names(self):
+        data = json.dumps(verdict()).encode()
+        self.assertEqual(gate.validate_verdict_files({"b.json": data, "a.json": data},
+                                                   VERSION, (COMMIT,)), ["a.json", "b.json"])
+        for files in ({}, {f"{index}.json": data for index in range(65)},
+                      {"large.json": b" " * (gate.VERDICT_LIMIT + 1)}):
+            with self.assertRaises(gate.GateError):
+                gate.validate_verdict_files(files, VERSION, (COMMIT,))
+
+    def test_directory_and_file_read_errors_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "capture.json").write_text(json.dumps(verdict()), encoding="utf-8")
+            for operation in ("scandir", "open", "fstat"):
+                with self.subTest(operation=operation), mock.patch.object(
+                        gate.os, operation, side_effect=OSError("unreadable")):
+                    with self.assertRaisesRegex(gate.GateError, "unreadable"):
+                        gate.read_verdict_directory(root)
+            # Exercise the path-based fallback used when directory descriptors
+            # are unavailable, without relying on DirEntry.stat on Windows.
+            with mock.patch.object(gate.os, "supports_dir_fd", set()):
+                self.assertEqual(list(gate.read_verdict_directory(root)), ["capture.json"])
+                with mock.patch.object(gate.os, "fstat", return_value=os.lstat(root)):
+                    with self.assertRaisesRegex(gate.GateError, "same regular file"):
+                        gate.read_verdict_directory(root)
+            original_lstat = os.lstat
+            other_directory = os.lstat(root.parent)
+            root_reads = 0
+            def replaced_root(path, **kwargs):
+                nonlocal root_reads
+                if Path(path) == root:
+                    root_reads += 1
+                    if root_reads > 1:
+                        return other_directory
+                return original_lstat(path, **kwargs)
+            with mock.patch.object(gate.os, "lstat", side_effect=replaced_root):
+                with self.assertRaisesRegex(gate.GateError, "directory changed while reading"):
+                    gate.read_verdict_directory(root)
+            if os.open in os.supports_dir_fd and os.scandir in os.supports_fd:
+                with mock.patch.object(gate.os, "fstat", return_value=other_directory):
+                    with self.assertRaisesRegex(gate.GateError, "directory changed while opening"):
+                        gate.read_verdict_directory(root)
+            for index in range(gate.VERDICT_FILE_LIMIT):
+                (root / f"{index}.json").write_bytes(b"{}")
+            with self.assertRaisesRegex(gate.GateError, "too many files"):
+                gate.read_verdict_directory(root)
+
+    def test_engine_constants_have_not_drifted(self):
+        source = ROOT / "src/luminumbra_client/rendering/CaptureVerdict.cpp"
+        engine = source.read_text(encoding="utf-8")
+        header = source.with_suffix(".h").read_text(encoding="utf-8")
+        self.assertIn(f"minimum < {gate.TWILIGHT_LIMIT:.2f}", engine)
+        self.assertIn(f"minimum < {gate.MOON_NIGHT_LIMIT:.1f}", engine)
+        limits = ", ".join(f"{value:.1f}" for value in gate.CHURN_LIMITS.values())
+        self.assertIn("constexpr std::array limits{" + limits + "}", engine)
+        names = ", ".join(f'"{key}"' for key in gate.CHURN_LIMITS)
+        self.assertIn(names, engine)
+        self.assertIn(f"kMaxFrames = {gate.MAX_VERDICT_FRAMES};", header)
 
 
 class ApiTests(unittest.TestCase):
@@ -1651,7 +1904,8 @@ class CliTests(_GitFixture, unittest.TestCase):
         # No directory argument, a missing directory and an empty directory all fail closed.
         empty = self.root / "empty-verdicts"
         empty.mkdir()
-        for extra in ([], ["--verdicts", str(self.root / "absent")], ["--verdicts", str(empty)]):
+        for extra in ([], ["--verdicts", str(self.root / "absent")], ["--verdicts", str(empty)],
+                      ["--verdicts", str(self.verdicts_path / "timelapse.json")]):
             with self.subTest(extra=extra):
                 result = self.invoke_gate([*args, *extra], input=checks)
                 self.assertEqual(result.returncode, 1)
