@@ -4729,13 +4729,15 @@ std::map<RegionKey, std::uint64_t> GameSession::AdvanceRegionalWeather(FieldPage
         }
         storm.center_x = std::bit_cast<std::uint32_t>(px);
         storm.center_z = std::bit_cast<std::uint32_t>(pz);
-        // Strike cadence follows the storm's own active age, not elapsed absolute ticks.
+        // Strike cadence uses active age and scales with the storm's time scale,
+        // like velocity and the intensity envelope.
+        const auto strike_interval = FieldPageState::storm_strike_interval(storm.lifetime_ticks);
         const float intensity = std::bit_cast<float>(storm.intensity);
-        if (interior_due && storm.active_age % 18 == 0 && intensity >= 0.45f) {
+        if (interior_due && storm.active_age % strike_interval == 0 && intensity >= 0.45f) {
             auto key = mix((seed + FieldPageState::kWeatherSeedOffset) ^
                            FieldPageState::kWeatherStrikeDomain ^
                            (static_cast<std::uint64_t>(storm.seed_salt) * 0x9e3779b97f4a7c15ull));
-            key = mix(key ^ ((storm.active_age / 18) * 0xff51afd7ed558ccdull));
+            key = mix(key ^ ((storm.active_age / strike_interval) * 0xff51afd7ed558ccdull));
             if (unit(key) < 0.4f * intensity) {
                 const float sx = px + (unit(key ^ 0x1111222233334444ull) * 2.0f - 1.0f) * 180.0f;
                 const float sz = pz + (unit(key ^ 0x5555666677778888ull) * 2.0f - 1.0f) * 180.0f;

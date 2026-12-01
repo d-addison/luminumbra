@@ -12718,6 +12718,123 @@ TEST(GameSessionHeadlessWorldTest, RegionalWeatherAtFixedPointChangesOnWeatherTi
     EXPECT_EQ(storms.front().active_age, ticks - 1);
 }
 
+TEST(GameSessionHeadlessWorldTest, RegionalStormStrikeIntervalUsesIntegerPersistedLifetime) {
+    for (const std::uint32_t lifetime : {0u, 1u, 239u, 240u, 241u, 253u}) {
+        EXPECT_EQ(FieldPageState::storm_strike_interval(lifetime), 18u) << lifetime;
+    }
+    EXPECT_EQ(FieldPageState::storm_strike_interval(254), 19u);
+    EXPECT_EQ(FieldPageState::storm_strike_interval(432000), 32400u);
+    EXPECT_EQ(FieldPageState::storm_strike_interval(std::numeric_limits<std::uint32_t>::max()),
+              322122547u);
+}
+
+TEST(GameSessionHeadlessWorldTest, RegionalStormStrikeOpportunitiesAreLifetimeInvariant) {
+    // Bound the scan to the two shipping lifetimes; use the production envelope formula.
+    for (const std::uint32_t lifetime : {240u, 432000u}) {
+        const auto interval = FieldPageState::storm_strike_interval(lifetime);
+        const float time_scale = std::max(1.0f, static_cast<float>(lifetime) / 240.0f);
+        unsigned opportunities = 0;
+        for (std::uint32_t age = 1; age < lifetime; ++age) {
+            const float intensity = std::min(
+                1.0f, static_cast<float>(std::min(age, lifetime - age)) / (45.0f * time_scale));
+            if (age % interval == 0 && intensity >= 0.45f) {
+                ++opportunities;
+            }
+        }
+        EXPECT_EQ(opportunities, 11u) << lifetime;
+    }
+}
+
+TEST(GameSessionHeadlessWorldTest, RegionalStormStrikeCadenceAndKeyScaleWithLifetime) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    FieldPageState fields;
+    ASSERT_TRUE(fields.activate_region(kFieldOwner, 1337, 0));
+    const auto ledger = ScheduledFieldLedger(1114, {{kFieldOwner, RegionState::Active}});
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+    ASSERT_NO_FATAL_FAILURE(PrimeRegionalStormEpoch(session, kFieldOwner, 17));
+    ASSERT_NO_FATAL_FAILURE(TickOnce(session));
+    ASSERT_NO_FATAL_FAILURE(ExpectGameHourStormBirth(session));
+    const auto born = session.GetFieldPages().storms().front();
+    ASSERT_EQ(born.seed_salt, 4098372690u);
+
+    // Two 180-tick windows at peak intensity: no scaled epoch, then exactly epoch 4.
+    // Centre the fixture so all 180 m strike scatter remains in the active owner.
+    for (const std::uint32_t start_age : {100000u, 129510u}) {
+        SCOPED_TRACE(start_age);
+        auto storm = born;
+        storm.active_age = start_age;
+        storm.center_x = storm.center_z = std::bit_cast<std::uint32_t>(256.0f);
+        auto& live_fields = const_cast<FieldPageState&>(session.GetFieldPages());
+        ASSERT_TRUE(live_fields.replace_weather({storm}, {}));
+        std::size_t strike_count = 0;
+        for (std::uint32_t step = 1; step <= 180; ++step) {
+            ASSERT_NO_FATAL_FAILURE(TickOnce(session));
+            const auto& current = session.GetFieldPages().storms();
+            ASSERT_EQ(current.size(), 1u);
+            ASSERT_EQ(current.front().active_age, start_age + step);
+            ASSERT_FLOAT_EQ(std::bit_cast<float>(current.front().intensity), 1.0f);
+            const auto& strikes = session.GetFieldPages().strikes();
+            strike_count += strikes.size();
+            if (start_age + step == 129600u) {
+                // Seed 1337, salt 4098372690, epoch 4: coin 0.19332397 < 0.4.
+                ASSERT_EQ(strikes.size(), 1u);
+                EXPECT_FLOAT_EQ(std::bit_cast<float>(strikes.front().magnitude), 0.92928523f);
+            } else {
+                EXPECT_TRUE(strikes.empty());
+            }
+        }
+        EXPECT_EQ(strike_count, start_age == 100000u ? 0u : 1u);
+    }
+}
+
+TEST(GameSessionHeadlessWorldTest, RegionalStormLegacyStrikesKeepOriginalCadenceAndKey) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    FieldPageState fields;
+    ASSERT_TRUE(fields.activate_region(kFieldOwner, 1337, 0));
+    ASSERT_TRUE(fields.set_weather_age(kFieldOwner, 7));
+    const auto ledger = ScheduledFieldLedger(1114, {{kFieldOwner, RegionState::Active}});
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+    // Original salt-99 stream: age 54 and 108 succeed, age 72 loses its coin;
+    // age 55 is off cadence and age 18 is below the intensity threshold.
+    for (const std::uint32_t age : {18u, 54u, 55u, 72u, 108u}) {
+        SCOPED_TRACE(age);
+        auto& live_fields = const_cast<FieldPageState&>(session.GetFieldPages());
+        ASSERT_TRUE(
+            live_fields.replace_weather({SessionStorm(kFieldOwner, 256, 256, 0, 0, age - 1)}, {}));
+        ASSERT_NO_FATAL_FAILURE(TickOnce(session));
+        const auto& storms = session.GetFieldPages().storms();
+        ASSERT_EQ(storms.size(), 1u);
+        ASSERT_EQ(storms.front().lifetime_ticks, 240u);
+        ASSERT_EQ(storms.front().active_age, age);
+        const auto& strikes = session.GetFieldPages().strikes();
+        if (age == 54u || age == 108u) {
+            ASSERT_EQ(strikes.size(), 1u);
+            const float offset_x = age == 54u ? -152.916687f : -3.00737858f;
+            const float offset_z = age == 54u ? -65.1839218f : -159.483841f;
+            const float magnitude = age == 54u ? 0.915445328f : 0.861532211f;
+            const Luminumbra::world::RegionalStrike expected{
+                kFieldOwner,
+                session.GetSimulationTickCount(),
+                std::bit_cast<std::uint32_t>(std::bit_cast<float>(storms.front().center_x) +
+                                             offset_x),
+                std::bit_cast<std::uint32_t>(std::bit_cast<float>(storms.front().center_z) +
+                                             offset_z),
+                std::bit_cast<std::uint32_t>(magnitude),
+                99,
+                0};
+            EXPECT_EQ(strikes.front(), expected);
+        } else {
+            EXPECT_TRUE(strikes.empty());
+        }
+    }
+}
+
 TEST(GameSessionHeadlessWorldTest, RegionalStormPropagationAndEnvelopeUsePersistedLifetime) {
     struct Case {
         std::uint32_t age;
