@@ -11,6 +11,7 @@
 //   * each pass is a true no-op when OFF (mode None / inactive mirror) -> target stays
 //     as cleared.
 #include "luminumbra_client/core/IsolationConfig.h"
+#include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/FarWorldReplayGl.h"
 #include "luminumbra_client/rendering/GBufferInstanceData.h"
@@ -54,6 +55,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -1595,7 +1597,7 @@ TEST(PassContext, LivePrecipitationStartsStopsAndRetainsOtherEmitters) {
     pass.update(0.1f);
     EXPECT_GT(pass.frame_instance_count(), 400u)
         << "live rain must actually emit world-space drops";
-    // A weather change retains the existing emitter identities and particles.
+    // A weather change retains emitter identities and unrelated particles.
     pass.set_precipitation(root, glm::vec3(100, 200, -100), 0, 1);
     pass.rebuild_emitter_descriptors(1337, 1);
     ASSERT_EQ(pass.emitter_descriptors().size(), 3u);
@@ -1621,6 +1623,81 @@ TEST(PassContext, LivePrecipitationStartsStopsAndRetainsOtherEmitters) {
         << "world reset must recreate the weather emitter";
     pass.update(0.1f);
     EXPECT_GT(pass.frame_instance_count(), 400u);
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+    pass.destroy_buffers();
+}
+
+TEST(PassContext, SnowSwitchRetiresStaleRainParticles) {
+    HiddenGlContext gl;
+    if (!gl.ready()) {
+        GTEST_SKIP() << gl.error();
+    }
+    using Luminumbra::Rendering::ParticlePass;
+    ParticlePass pass;
+    pass.init_buffers();
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "data/common/particles";
+    const glm::vec3 camera(0.0f, 100.0f, 0.0f);
+    for (const bool start_with_snow : {false, true}) {
+        for (const bool clear_between : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "snow=" << start_with_snow << " clear=" << clear_between);
+            pass.clear_emitters();
+            // Removing spray leaves emitter ids distinct from vector indices.
+            ASSERT_NE(pass.add_waterfall_spray(root / "waterfall_spray.json", camera, 8.0f, 4.0f),
+                      ParticlePass::kInvalidEmitter);
+            ASSERT_NE(pass.add_emitter(root / "fixture_sparkle.json", camera),
+                      ParticlePass::kInvalidEmitter);
+            pass.set_precipitation(root, camera, start_with_snow ? 0 : 1, start_with_snow ? 1 : 0);
+            pass.clear_waterfall_spray();
+            pass.rebuild_emitter_descriptors(1337, 0);
+            const auto count_type = [&](uint32_t type) {
+                const auto states = pass.live_particle_states();
+                return std::count_if(states.begin(), states.end(), [&](const auto& particle) {
+                    return pass.emitter_descriptors().at(particle.emitter_index).type == type;
+                });
+            };
+            const uint32_t old_type = start_with_snow ? 2u : 1u;
+            const uint32_t new_type = start_with_snow ? 1u : 2u;
+            for (int frame = 0; frame < 3; ++frame) {
+                pass.update(0.1f);
+            }
+            ASSERT_GT(count_type(old_type), 0);
+            const auto ambient_count = count_type(0u);
+            ASSERT_GT(ambient_count, 0);
+            if (clear_between) {
+                const auto drops = count_type(old_type);
+                pass.set_precipitation(root, camera, 0, 0);
+                pass.update(0.0f);
+                EXPECT_EQ(count_type(old_type), drops) << "clear weather keeps natural fade-out";
+            }
+            pass.set_precipitation(root, camera, start_with_snow ? 1 : 0, start_with_snow ? 0 : 1);
+            EXPECT_EQ(pass.frame_instance_count(), 0u) << "prepared streaks must be invalidated";
+            pass.rebuild_emitter_descriptors(1337, 0);
+            const auto descriptor_hash = pass.emitter_descriptor_hash();
+            EXPECT_EQ(count_type(old_type), 0);
+            EXPECT_EQ(count_type(0u), ambient_count);
+            pass.update(0.0f); // Nothing can age out or spawn at zero dt.
+            EXPECT_EQ(count_type(old_type), 0);
+            EXPECT_EQ(count_type(0u), ambient_count);
+            EXPECT_EQ(pass.live_particle_count(), pass.live_particle_states().size());
+            pass.update(0.1f);
+            EXPECT_GT(count_type(new_type), 0);
+            EXPECT_EQ(count_type(old_type), 0);
+            const auto prepared = pass.frame_instance_count();
+            pass.set_precipitation(root, camera, start_with_snow ? 1 : 0, start_with_snow ? 0 : 1);
+            EXPECT_EQ(pass.frame_instance_count(), prepared) << "retire once per switch";
+            pass.rebuild_emitter_descriptors(1337, 0);
+            EXPECT_EQ(pass.emitter_descriptor_hash(), descriptor_hash);
+            // Mixed precipitation preserves both kinds, including existing drops.
+            const auto retained = count_type(new_type);
+            pass.set_precipitation(root, camera, 1, 1);
+            pass.update(0.0f);
+            EXPECT_EQ(count_type(new_type), retained);
+            pass.update(0.1f);
+            EXPECT_GT(count_type(1u), 0);
+            EXPECT_GT(count_type(2u), 0);
+        }
+    }
     EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
     pass.destroy_buffers();
 }
@@ -2416,6 +2493,81 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
         glDeleteTextures(1, &cleanup.target.tex);
         cleanup.target = {};
     }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, CloudScrollIsDownwindAndContinuousAcrossWindChanges) {
+    HiddenGlContext gl;
+    if (!gl.ready()) {
+        GTEST_SKIP() << gl.error();
+    }
+    using namespace Luminumbra;
+    using namespace Luminumbra::Rendering;
+    struct ClockGuard {
+        Client::PresentationClock saved = Client::presentation_clock();
+        ~ClockGuard() {
+            Client::presentation_clock() = saved;
+        }
+    } clock_guard;
+    Client::presentation_clock().use_wall_clock();
+    ScopedEnv pinned_scale("LUMIN_RENDER_SCALE", "1.0");
+    RenderPipeline pipeline;
+    ASSERT_TRUE(pipeline.startup(64, 48, LUMINUMBRA_SOURCE_ROOT));
+    pipeline.set_far_lod_enabled(false);
+    Systems::TerrainGenParams params;
+    params.biomes_enabled = params.structures_enabled = params.hydro_enabled = false;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
+    entt::registry registry;
+    Camera camera({8, 80, 8}, {0, 1, 0}, -90, 0);
+    CloudRenderState clouds;
+    clouds.enabled = true;
+    clouds.scroll_offset = {12345.0f, -54321.0f}; // Incoming offsets are ignored.
+    WeatherRenderState weather;
+    weather.wind_direction = {1.0f, 0.0f, 0.0f};
+    weather.wind_strength = 0.5f;
+    constexpr float dt = 1.0f / 30.0f;
+    const auto render = [&](float frame_dt) {
+        pipeline.set_weather_state(weather);
+        pipeline.set_cloud_state(clouds);
+        pipeline.render_frame(registry, world, camera, frame_dt);
+        return pipeline.get_cloud_state().scroll_offset;
+    };
+    const auto initial = pipeline.get_cloud_state().scroll_offset;
+    for (int frame = 0; frame < 8; ++frame) {
+        render(dt);
+    }
+    const auto before_turn = pipeline.get_cloud_state().scroll_offset;
+    EXPECT_LT(before_turn.x, initial.x);
+    EXPECT_NEAR(before_turn.y, initial.y, 1e-5f);
+    weather.wind_direction = {0.0f, 0.0f, 1.0f};
+    const auto after_turn = render(dt);
+    constexpr float max_step = 60.0f * 1.0f * dt * 1.01f;
+    EXPECT_LE(std::abs(after_turn.x - before_turn.x), max_step);
+    EXPECT_LE(std::abs(after_turn.y - before_turn.y), max_step);
+    EXPECT_NEAR(after_turn.x, before_turn.x, 1e-5f);
+    EXPECT_LT(after_turn.y, before_turn.y);
+    weather.wind_strength = 1.0f;
+    const auto after_speed_change = render(dt);
+    EXPECT_NEAR(after_speed_change.y - after_turn.y, -60.0f * dt, 1e-5f);
+    EXPECT_EQ(render(0.0f), after_speed_change);
+    weather.wind_direction = glm::vec3(0.0f);
+    weather.wind_strength = 0.0f;
+    const auto fallback = render(dt);
+    EXPECT_NEAR(fallback.x - after_speed_change.x, -60.0f * 0.12f * dt, 1e-5f);
+    EXPECT_FLOAT_EQ(fallback.y, after_speed_change.y);
+    clouds.enabled = false;
+    EXPECT_EQ(render(dt), fallback);
+    clouds.enabled = true;
+    weather.wind_direction = {0.0f, 0.0f, 4.0f};
+    weather.wind_strength = 0.5f;
+    Client::presentation_clock().set_capture_tick(18000, 30);
+    const auto captured = render(dt);
+    EXPECT_FLOAT_EQ(captured.x, 0.0f);
+    EXPECT_FLOAT_EQ(captured.y, -18000.0f);
+    EXPECT_EQ(render(dt), captured) << "repeated capture time ignores render history";
+    Client::presentation_clock().set_capture_tick(9000, 30);
+    EXPECT_FLOAT_EQ(render(0.0f).y, -9000.0f) << "capture time may move backwards";
+    EXPECT_EQ(pipeline.get_cloud_state().sun_travel_dir, pipeline.sun_direction());
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 

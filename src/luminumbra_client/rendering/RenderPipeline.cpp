@@ -7252,19 +7252,14 @@ void RenderPipeline::set_cloud_state(const CloudRenderState& state) {
 }
 
 void RenderPipeline::advance_cloud_phase(float deltaTime) {
-    // advance the wind-advection scroll. The phase accumulates the
-    // SAME tick-derived deltaTime that drives the sun (deterministic per tick in
-    // the headless/scenario stepping — no wall-clock), and the scroll offset is
-    // wind_direction * wind_strength * phase, so the entire coverage field (dome
-    // clouds AND the projected cast shadow) translates with the large-scale wind.
-    // Pure render accumulator: never hashed, never read back into the sim.
+    // Integrate live wind so changes in direction or strength keep the cloud
+    // field continuous. Captures instead resolve a pure clock-derived offset,
+    // independent of earlier renders. Shaders sample worldXZ + scroll_offset,
+    // so subtract wind to move the dome and its cast shadow downwind.
+    // Render-only: never hashed, never read back into the sim.
     if (!m_cloud_state.enabled) {
         return;
     }
-    if (const auto& seconds = Client::presentation_clock().capture_seconds())
-        m_cloud_phase = static_cast<float>(*seconds);
-    else
-        m_cloud_phase += deltaTime;
     // Wind comes from the replicated weather render state (one-way bridge). A
     // gentle base drift so clouds still move when no wind has been pushed yet.
     glm::vec2 wind_xz(m_weather_state.wind_direction.x, m_weather_state.wind_direction.z);
@@ -7279,7 +7274,13 @@ void RenderPipeline::advance_cloud_phase(float deltaTime) {
     // the few-second gate window while staying a believable high-altitude drift.
     constexpr float kCloudDriftMetersPerSec = 60.0f;
     const float speed = kCloudDriftMetersPerSec * std::max(0.12f, m_weather_state.wind_strength);
-    m_cloud_state.scroll_offset = wind_xz * (m_cloud_phase * speed);
+    if (const auto& seconds = Client::presentation_clock().capture_seconds()) {
+        m_cloud_phase = static_cast<float>(*seconds);
+        m_cloud_state.scroll_offset = -wind_xz * (m_cloud_phase * speed);
+    } else {
+        m_cloud_phase += deltaTime;
+        m_cloud_state.scroll_offset -= wind_xz * speed * deltaTime;
+    }
     m_cloud_state.sun_travel_dir = m_sun.direction;
 }
 
