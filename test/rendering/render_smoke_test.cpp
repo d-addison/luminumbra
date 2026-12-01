@@ -4061,6 +4061,76 @@ TEST(RenderSmokeTest, LightningChannelAndGlowRespectReversedSceneDepthAndRidges)
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+TEST(RenderSmokeTest, LightningGroundBloomRespectsSceneDepth) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    const auto vertex = (SourceRoot() / "res/shaders/lightning_overlay.vert").string();
+    const auto fragment = (SourceRoot() / "res/shaders/lightning_overlay.frag").string();
+    Luminumbra::Rendering::Shader shader(vertex.c_str(), fragment.c_str());
+    ASSERT_TRUE(shader.IsValid());
+    FullscreenFloatProbe probe;
+    shader.use();
+    shader.setInt("u_scene", 0);
+    shader.setInt("u_sceneDepth", 1);
+    shader.setVec2("u_jitter_ndc", {0, 0});
+    shader.setInt("u_active", 1);
+    shader.setFloat("u_pulse", 1);
+    shader.setFloat("u_aspect", 1);
+    shader.setInt("u_boltCount", 0);
+    shader.setInt("u_flashCount", 0);
+    constexpr int touchdown_pixel = FullscreenFloatProbe::width / 2;
+    const float touchdown_ndc =
+        (static_cast<float>(touchdown_pixel) + 0.5f) * 2.0f / FullscreenFloatProbe::width - 1.0f;
+    shader.setVec2("u_groundNdc", {touchdown_ndc, 0});
+    probe.texture(0, {glm::vec4(0.1f, 0.1f, 0.1f, 1)});
+    for (float far_plane : {3200.0f, 17408.0f}) {
+        const auto projection =
+            Luminumbra::Rendering::ReversedZPerspective(glm::radians(70.0f), 1.0f, 0.1f, far_plane);
+        shader.setMat4("u_gbufferInverseProjection", glm::inverse(projection));
+        const auto depth_at = [&](float distance) {
+            const glm::vec4 clip = projection * glm::vec4(0, 0, -distance, 1);
+            return clip.z / clip.w;
+        };
+        shader.setFloat("u_groundInverseDepth", 1.0f / 1000.0f);
+        shader.setFloat("u_groundFlash", 0);
+        probe.texture(1, {glm::vec4(0)});
+        const auto baseline = probe.draw();
+        shader.setFloat("u_groundFlash", 1);
+        const auto sky = probe.draw();
+        EXPECT_GT(sky[touchdown_pixel].r, baseline[touchdown_pixel].r + 0.5f);
+        // A foreground ridge hides the entire bloom, including the wash.
+        probe.texture(1, {glm::vec4(depth_at(25))});
+        const auto occluded = probe.draw();
+        probe.texture(1, {glm::vec4(depth_at(1000))});
+        const auto equal_depth = probe.draw();
+        shader.setFloat("u_groundInverseDepth", 0);
+        probe.texture(1, {glm::vec4(depth_at(25))});
+        const auto capture = probe.draw();
+        for (std::size_t i = 0; i < sky.size(); ++i) {
+            EXPECT_EQ(occluded[i], baseline[i]);
+            for (int channel = 0; channel < 3; ++channel) {
+                EXPECT_NEAR(equal_depth[i][channel], sky[i][channel], 0.0001f);
+            }
+            EXPECT_EQ(capture[i], sky[i]);
+        }
+        // Depth away from touchdown must not carve up an otherwise visible bloom.
+        shader.setFloat("u_groundInverseDepth", 1.0f / 1000.0f);
+        std::vector<glm::vec4> ridge_depth(FullscreenFloatProbe::width, glm::vec4(depth_at(25)));
+        ridge_depth[touchdown_pixel] = glm::vec4(0);
+        probe.texture(1, ridge_depth);
+        const auto visible_touchdown = probe.draw();
+        std::fill(ridge_depth.begin(), ridge_depth.end(), glm::vec4(0));
+        ridge_depth[touchdown_pixel] = glm::vec4(depth_at(25));
+        probe.texture(1, ridge_depth);
+        const auto hidden_touchdown = probe.draw();
+        for (std::size_t i = 0; i < sky.size(); ++i) {
+            EXPECT_EQ(visible_touchdown[i], sky[i]);
+            EXPECT_EQ(hidden_touchdown[i], baseline[i]);
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 TEST(RenderSmokeTest, LightningOverlayUploadsCurrentProjectionJitter) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -4080,6 +4150,7 @@ TEST(RenderSmokeTest, LightningOverlayUploadsCurrentProjectionJitter) {
     Luminumbra::Rendering::LightningRenderState lightning;
     lightning.active = true;
     lightning.pulse_intensity = 1;
+    lightning.ground_inverse_depth = 1.0f / 1000.0f;
     Luminumbra::Rendering::RenderContext ctx;
     ctx.screen_width = FullscreenFloatProbe::width;
     ctx.screen_height = 1;
@@ -4101,6 +4172,11 @@ TEST(RenderSmokeTest, LightningOverlayUploadsCurrentProjectionJitter) {
             glm::vec2 uploaded(0);
             glGetUniformfv(overlay, location, &uploaded.x);
             EXPECT_EQ(uploaded, jitter);
+            const GLint ground_location = glGetUniformLocation(overlay, "u_groundInverseDepth");
+            ASSERT_GE(ground_location, 0);
+            float uploaded_ground_depth = 0;
+            glGetUniformfv(overlay, ground_location, &uploaded_ground_depth);
+            EXPECT_FLOAT_EQ(uploaded_ground_depth, lightning.ground_inverse_depth);
         }
     }
     lighting.destroy_lighting_fbo(registry);
