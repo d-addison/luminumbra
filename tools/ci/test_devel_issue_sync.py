@@ -27,8 +27,19 @@ OTHER_SHA = "a" * 40
 NOW = datetime(2026, 11, 30, 12, tzinfo=timezone.utc)
 LOOKUP = "/pulls?state=closed&base=devel&sort=updated&direction=desc&per_page=100&page=1"
 COMMENTS = "/issues/1/comments?per_page=100&page=1"
+EVENTS = "/issues/1/events?per_page=100&page=1"
+OPEN_ISSUES = "/issues?state=open&per_page=100&page=1"
 MARKER = "<!-- devel-issue-sync:pr=70 -->"
 COMMENT = f"Landed on devel in #70 (1234567890).\n\n{MARKER}"
+LANDED_AT = "2026-11-30T12:00:00Z"
+
+
+def landing(body=COMMENT, login="github-actions[bot]", created_at=LANDED_AT):
+    return {"body": body, "user": {"login": login}, "created_at": created_at}
+
+
+def reopened(created_at="2026-11-30T12:30:00Z"):
+    return {"event": "reopened", "created_at": created_at}
 
 
 def setUpModule():
@@ -54,11 +65,12 @@ def issue(number=1, state="open", milestone=None):
 
 
 class FakeApi:
-    def __init__(self, issues=None, failures=None, pulls=None, comments=None):
+    def __init__(self, issues=None, failures=None, pulls=None, comments=None, events=None):
         self.issues = {1: issue()} if issues is None else issues
         self.failures = {} if failures is None else failures
         self.pulls = {LOOKUP: [pull()]} if pulls is None else pulls
         self.comments = {} if comments is None else comments
+        self.events = {} if events is None else events
         self.calls = []
 
     def request(self, method, path, data=None):
@@ -69,9 +81,16 @@ class FakeApi:
             return copy.deepcopy(self.pulls.get(path, []))
         if method == "GET" and "/comments?" in path:
             return copy.deepcopy(self.comments.get(path, []))
+        if method == "GET" and "/events?" in path:
+            return copy.deepcopy(self.events.get(path, []))
+        if method == "GET" and path.startswith("/issues?state=open"):
+            page = int(path.rsplit("=", 1)[1])
+            listed = [{"number": number} for number, item in self.issues.items()
+                      if not isinstance(item, dict) or item.get("state") != "closed"]
+            return listed[(page - 1) * 100:page * 100]
         if method == "POST":
             first_page = path + "?per_page=100&page=1"
-            self.comments.setdefault(first_page, []).append(copy.deepcopy(data))
+            self.comments.setdefault(first_page, []).append(landing(data["body"]))
         if method == "GET":
             return copy.deepcopy(self.issues[int(path.rsplit("/", 1)[1])])
         if method == "PATCH":
@@ -167,7 +186,8 @@ class ParsingTests(unittest.TestCase):
             for indentation, expected in (("   ", [42]), ("    ", [])):
                 with self.subTest(prefix=prefix, indentation=repr(indentation)):
                     self.assertEqual(sync.closing_issues(
-                        prefix + "```\n" + content_prefix + indentation + "```\ncloses #42"), expected)
+                        prefix + "```\n" + content_prefix + indentation + "```\n" + content_prefix
+                        + "closes #42"), expected)
         self.assertEqual(sync.closing_issues("```\n> ```\ncloses #42"), [])
 
     def test_blank_lines_end_paragraphs_before_inline_code_matching(self):
@@ -176,12 +196,35 @@ class ParsingTests(unittest.TestCase):
                 self.assertEqual(sync.closing_issues("`example" + blank_line + "closes #42 `"), [42])
         self.assertEqual(sync.closing_issues("`example\ncloses #42 `"), [])
 
+    def test_fences_end_with_their_quote_or_list_container(self):
+        cases = [
+            ("> ~~~\n> example\n\ncloses #42", [42]),
+            ("> ~~~\n> closes #1\ncloses #42", [42]),
+            ("> ~~~\n> closes #1\n\n> closes #2", [2]),
+            ("> ~~~\n>\n> closes #1\n> ~~~\ncloses #42", [42]),
+            ("> > ~~~\n> > example\n> closes #42", [42]),
+            ("> > ~~~\n> > closes #1\n> > closes #2", []),
+            ("- ~~~\n  example\ncloses #42", [42]),
+            ("- ~~~\n  closes #1\n\n  closes #2\n  ~~~\ncloses #3", [3]),
+            ("1. ```\n   closes #1\ncloses #42", [42]),
+            ("- - ~~~\n    closes #1\n  closes #42", [42]),
+            ("> - ~~~\n>   closes #1\n> closes #42", [42]),
+            ("> ~~~\n\n~~~\ncloses #1\n~~~\ncloses #42", [42]),
+            ("~~~\ncloses #1\n\n> closes #2\n~~~\ncloses #42", [42]),
+        ]
+        for body, expected in cases:
+            with self.subTest(body=body):
+                self.assertEqual(sync.closing_issues(body), expected)
+
     def test_cap_is_first_twenty_unique_references_in_body_order(self):
         for count in (0, 19, 20, 21, 25):
-            messages = []
             body = " ".join(f"fixes #{number} closes #{number}" for number in range(1, count + 1))
-            self.assertEqual(sync.closing_issues(body, messages.append), list(range(1, min(count, 20) + 1)))
-            self.assertEqual(bool(messages), count > 20)
+            if count > 20:
+                with self.assertRaises(sync.TooManyIssues) as raised:
+                    sync.closing_issues(body)
+                self.assertEqual(raised.exception.issues, list(range(1, 21)))
+            else:
+                self.assertEqual(sync.closing_issues(body), list(range(1, count + 1)))
 
     def test_invalid_numbers_are_refused_before_mutation(self):
         for digits in ("0", "000", str(1 << 63), "9" * 5000):
@@ -203,18 +246,19 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(api.calls, [
             ("GET", LOOKUP, None),
+            ("GET", OPEN_ISSUES, None),
             ("GET", "/issues/1", None),
             ("GET", COMMENTS, None),
             ("POST", "/issues/1/comments", {"body": COMMENT}),
             ("PATCH", "/issues/1", {"state": "closed"})])
         api.calls.clear()
         self.assertEqual(self.run_sync(api)[0], 0)
-        self.assertEqual(api.calls, [("GET", LOOKUP, None), ("GET", "/issues/1", None)])
+        self.assertEqual(api.calls, [("GET", LOOKUP, None), ("GET", OPEN_ISSUES, None)])
 
     def test_existing_marker_on_open_issue_retries_patch_without_second_comment(self):
         for existing, inherited in ((None, {"number": 4}), ({"number": 8}, {"number": 4})):
             api = FakeApi({1: issue(milestone=existing)}, pulls={LOOKUP: [pull(milestone=inherited)]},
-                          comments={COMMENTS: [{"body": COMMENT}]})
+                          comments={COMMENTS: [landing()]})
             result, api, _ = self.run_sync(api)
             self.assertEqual(result, 0)
             self.assertFalse(any(method == "POST" for method, _, _ in api.calls))
@@ -227,21 +271,141 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertIn("offline", " ".join(messages))
         self.assertEqual(api.issues[1]["state"], "open")
-        self.assertEqual(api.comments[COMMENTS], [{"body": COMMENT}])
+        self.assertEqual(api.comments[COMMENTS], [landing()])
         api.failures.clear()
         self.assertEqual(self.run_sync(api)[0], 0)
         self.assertEqual(api.issues[1]["state"], "closed")
         self.assertEqual(sum(method == "POST" for method, _, _ in api.calls), 1)
 
+    def test_deliberate_reopen_after_landing_is_left_open(self):
+        for events, closes in (([reopened()], False),
+                               ([{"event": "closed", "created_at": "2026-11-30T12:10:00Z"}, reopened(LANDED_AT)], False),
+                               ([reopened("2026-11-30T11:59:59Z")], True),
+                               ([{"event": "closed", "created_at": "2026-11-30T12:10:00Z"},
+                                 {"event": "labeled", "created_at": "2026-11-30T12:20:00Z"}], True),
+                               ([], True)):
+            with self.subTest(events=events):
+                api = FakeApi(comments={COMMENTS: [landing()]}, events={EVENTS: events})
+                result, api, messages = self.run_sync(api)
+                self.assertEqual(result, 0)
+                self.assertEqual(api.issues[1]["state"], "closed" if closes else "open")
+                self.assertEqual(any(method == "PATCH" for method, _, _ in api.calls), closes)
+                self.assertFalse(any(method == "POST" for method, _, _ in api.calls))
+                if not closes:
+                    self.assertIn("reopened after landing", " ".join(messages))
+
+    def test_reopen_search_reads_every_event_page_and_fails_closed_on_errors(self):
+        page_two = EVENTS.replace("&page=1", "&page=2")
+        api = FakeApi(comments={COMMENTS: [landing()]},
+                      events={EVENTS: [{"event": "labeled", "created_at": LANDED_AT}] * 100,
+                              page_two: [reopened()]})
+        result, api, _ = self.run_sync(api)
+        self.assertEqual(result, 0)
+        self.assertEqual(api.issues[1]["state"], "open")
+        self.assertIn(("GET", page_two, None), api.calls)
+        pages = {EVENTS.replace("&page=1", f"&page={page}"): [{"event": "labeled", "created_at": LANDED_AT}] * 100
+                 for page in range(1, sync.MAX_COMMENT_PAGES + 1)}
+        for events, failures in ((pages, {}), ({EVENTS: [None]}, {}), ({EVENTS: [{"event": "reopened"}]}, {}),
+                                 ({EVENTS: [{"event": "reopened", "created_at": "yesterday"}]}, {}),
+                                 ({}, {("GET", EVENTS): sync.ApiError("offline")})):
+            api = FakeApi(comments={COMMENTS: [landing()]}, events=events, failures=failures)
+            result, api, messages = self.run_sync(api)
+            self.assertEqual(result, 1)
+            self.assertEqual(api.issues[1]["state"], "open")
+            self.assertTrue(all(method == "GET" for method, _, _ in api.calls))
+            self.assertIn("ERROR issue #1", " ".join(messages))
+
+    def test_only_the_exact_bot_landing_comment_suppresses_the_explanation(self):
+        forged = [landing(login="someone"), landing(login="github-actions"),
+                  landing(body=COMMENT + "\nforged"), landing(body="quoted: " + COMMENT),
+                  {"body": COMMENT}, {"body": COMMENT, "user": None, "created_at": LANDED_AT}]
+        for comment in forged:
+            with self.subTest(comment=comment):
+                api = FakeApi(comments={COMMENTS: [comment]})
+                result, api, _ = self.run_sync(api)
+                self.assertEqual(result, 0)
+                self.assertEqual(sum(method == "POST" for method, _, _ in api.calls), 1)
+                self.assertEqual(api.issues[1]["state"], "closed")
+        for created_at in (None, "yesterday"):
+            api = FakeApi(comments={COMMENTS: [landing(created_at=created_at)]})
+            result, api, _ = self.run_sync(api)
+            self.assertEqual(result, 1)
+            self.assertEqual(api.issues[1]["state"], "open")
+
+    def test_milestone_or_state_changed_while_landing_is_preserved(self):
+        class Racing(FakeApi):
+            def __init__(self, change, **kwargs):
+                super().__init__(**kwargs)
+                self.change = change
+
+            def request(self, method, path, data=None):
+                result = super().request(method, path, data)
+                if method == "POST":
+                    self.issues[1].update(self.change)
+                return result
+
+        for change, patched in (({"milestone": {"number": 8}}, {"state": "closed"}),
+                                ({"state": "closed"}, None),
+                                ({"milestone": None}, {"state": "closed", "milestone": 4})):
+            with self.subTest(change=change):
+                api = Racing(change, pulls={LOOKUP: [pull(milestone={"number": 4})]})
+                result, api, _ = self.run_sync(api)
+                self.assertEqual(result, 0)
+                patches = [data for method, _, data in api.calls if method == "PATCH"]
+                self.assertEqual(patches, [] if patched is None else [patched])
+
+    def test_malformed_reference_fails_only_its_own_pull_request(self):
+        later = {**pull("closes #2"), "number": 71, "merge_commit_sha": OTHER_SHA}
+        for body in ("closes #0", "fixes #" + "9" * 5000):
+            api = FakeApi({1: issue(), 2: issue(2)}, pulls={LOOKUP: [pull(body), later]})
+            result, api, messages = self.run_sync(api)
+            self.assertEqual(result, 1)
+            self.assertTrue(messages[0].startswith("ERROR") and "#70" in messages[0])
+            self.assertEqual(api.issues[1]["state"], "open")
+            self.assertEqual(api.issues[2]["state"], "closed")
+            self.assertIn(("PATCH", "/issues/2", {"state": "closed"}), api.calls)
+
+    def test_closed_prefix_cannot_starve_outstanding_issues_within_budget(self):
+        issues = {number: issue(number, state="closed") for number in range(1, 40)}
+        issues[40] = issue(40)
+        later = {**pull(" ".join(f"closes #{number}" for number in range(20, 39)) + " closes #40"),
+                 "number": 71, "merge_commit_sha": OTHER_SHA}
+        first = pull(" ".join(f"closes #{number}" for number in range(1, 20)))
+        # Lookup, open list, issue, comments page, POST and PATCH; no request per closed issue.
+        with patch.object(sync, "MAX_REQUESTS", 6):
+            result, api, _ = self.run_sync(FakeApi(issues, pulls={LOOKUP: [first, later]}))
+        self.assertEqual(result, 0)
+        self.assertEqual(api.issues[40]["state"], "closed")
+        self.assertEqual(len(api.calls), 6)
+
+    def test_open_issue_list_is_paged_and_falls_back_to_reading_each_issue(self):
+        issues = {number: issue(number) for number in range(1, 151)}
+        api = FakeApi(issues, pulls={LOOKUP: [pull("closes #150")]})
+        result, api, _ = self.run_sync(api)
+        self.assertEqual(result, 0)
+        self.assertIn(("GET", OPEN_ISSUES.replace("&page=1", "&page=2"), None), api.calls)
+        self.assertEqual(api.issues[150]["state"], "closed")
+        for failures, pages in (({("GET", OPEN_ISSUES): sync.ApiError("offline")}, sync.MAX_ISSUE_PAGES),
+                                ({}, 1)):
+            with self.subTest(failures=failures, pages=pages), patch.object(sync, "MAX_ISSUE_PAGES", pages):
+                api = FakeApi({**{number: issue(number) for number in range(10, 120)},
+                               1: issue(), 2: issue(2, state="closed")},
+                              failures=failures, pulls={LOOKUP: [pull("closes #2 closes #1")]})
+                result, api, messages = self.run_sync(api)
+                self.assertEqual(result, 0)
+                self.assertIn("WARNING open issue list unavailable", " ".join(messages))
+                self.assertIn("Skipping #2: already closed.", messages)
+                self.assertEqual(api.issues[1]["state"], "closed")
+
     def test_comment_pagination_finds_marker_or_proves_it_absent(self):
         page_two = COMMENTS.replace("&page=1", "&page=2")
-        for second_page, posts in (([], 1), ([{"body": COMMENT}], 0),
+        for second_page, posts in (([], 1), ([landing()], 0),
                                    ([{"body": "<!-- devel-issue-sync:pr=700 -->"}], 1)):
             with self.subTest(second_page=second_page):
                 api = FakeApi(comments={COMMENTS: [{"body": "unrelated"}] * 100, page_two: second_page})
                 result, api, _ = self.run_sync(api)
                 self.assertEqual(result, 0)
-                self.assertEqual(api.calls[2:4], [("GET", COMMENTS, None), ("GET", page_two, None)])
+                self.assertEqual(api.calls[3:5], [("GET", COMMENTS, None), ("GET", page_two, None)])
                 self.assertEqual(sum(method == "POST" for method, _, _ in api.calls), posts)
                 self.assertEqual(api.issues[1]["state"], "closed")
 
@@ -262,10 +426,11 @@ class SyncTests(unittest.TestCase):
         for found in (False, True):
             pages = copy.deepcopy(comments)
             if found:
-                pages[COMMENTS.replace("&page=1", f"&page={sync.MAX_COMMENT_PAGES}")][-1] = {"body": COMMENT}
+                pages[COMMENTS.replace("&page=1", f"&page={sync.MAX_COMMENT_PAGES}")][-1] = landing()
             result, api, messages = self.run_sync(FakeApi(comments=pages))
             self.assertEqual(result, int(not found))
-            self.assertEqual(len(api.calls), 2 + sync.MAX_COMMENT_PAGES + int(found))
+            # Lookup, open list and issue, the comment pages, then events and PATCH.
+            self.assertEqual(len(api.calls), 3 + sync.MAX_COMMENT_PAGES + 2 * int(found))
             self.assertEqual(api.issues[1]["state"], "closed" if found else "open")
             self.assertFalse(any(method == "POST" for method, _, _ in api.calls))
             if not found:
@@ -275,7 +440,7 @@ class SyncTests(unittest.TestCase):
     def test_invalid_partial_or_oversized_comments_prevent_writes(self):
         for comments in (None, {}, [{}], [None], [{"body": None}], [{"body": 1}],
                          [{"body": "x" * (sync.MAX_BODY_CHARS + 1)}], [{"body": ""}] * 101,
-                         [{"body": COMMENT}, {}]):
+                         [landing(), {}]):
             with self.subTest(comments=str(comments)[:80]):
                 result, api, messages = self.run_sync(FakeApi(comments={COMMENTS: comments}))
                 self.assertEqual(result, 1)
@@ -291,7 +456,8 @@ class SyncTests(unittest.TestCase):
         result, api, messages = self.run_sync(api)
         self.assertEqual(result, 0)
         self.assertEqual([call[0] for call in api.calls], ["GET", "GET", "GET"])
-        self.assertIn("already closed", messages[0])
+        self.assertEqual(api.calls[2], ("GET", "/issues/2", None))
+        self.assertIn("not open", messages[0])
         self.assertIn("pull request", messages[1])
 
     def test_milestone_inheritance_preserves_existing_milestones(self):
@@ -304,7 +470,10 @@ class SyncTests(unittest.TestCase):
                     expected = {"state": "closed"}
                     if existing is None and inherited is not None:
                         expected["milestone"] = 4
-                    self.assertEqual(api.calls[4], ("PATCH", "/issues/1", expected))
+                    self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", expected))
+                    # Only an inheriting close re-reads the issue before its PATCH.
+                    rereads = [call for call in api.calls if call == ("GET", "/issues/1", None)]
+                    self.assertEqual(len(rereads), 1 + int(existing is None and inherited is not None))
 
     def test_dry_run_prints_conditional_actions_without_issue_api_calls(self):
         for milestone in (None, {"number": 4}):
@@ -322,19 +491,22 @@ class SyncTests(unittest.TestCase):
         body += " ".join(f"fixes #{number} closes #{number}" for number in range(1, 26))
         api = FakeApi({number: issue(number) for number in range(1, 21)}, pulls={LOOKUP: [pull(body)]})
         result, api, messages = self.run_sync(api)
-        self.assertEqual(result, 0)
-        self.assertEqual(len(api.calls), 81)
+        # Naming more than twenty issues fails the run after reconciling the first twenty.
+        self.assertEqual(result, 1)
+        self.assertEqual(len(api.calls), 82)
         self.assertEqual([path for method, path, _ in api.calls if method == "GET"],
-                         [LOOKUP] + [path for number in range(1, 21)
-                                     for path in (f"/issues/{number}",
-                                                  f"/issues/{number}/comments?per_page=100&page=1")])
-        self.assertIn("stopping after the first 20", messages[0])
+                         [LOOKUP, OPEN_ISSUES] + [path for number in range(1, 21)
+                                                  for path in (f"/issues/{number}",
+                                                               f"/issues/{number}/comments?per_page=100&page=1")])
+        self.assertEqual({number for number, item in api.issues.items() if item["state"] == "closed"},
+                         set(range(1, 21)))
+        self.assertIn("more than 20 closing issues", messages[0])
 
     def test_each_request_failure_fails_batch_but_other_issues_continue(self):
-        for method, path, calls_before_next in (("GET", "/issues/1", 2),
-                                               ("GET", COMMENTS, 3),
-                                               ("POST", "/issues/1/comments", 4),
-                                               ("PATCH", "/issues/1", 5)):
+        for method, path, calls_before_next in (("GET", "/issues/1", 3),
+                                               ("GET", COMMENTS, 4),
+                                               ("POST", "/issues/1/comments", 5),
+                                               ("PATCH", "/issues/1", 6)):
             with self.subTest(method=method):
                 api = FakeApi({1: issue(), 2: issue(2)}, {(method, path): sync.ApiError("network unavailable")},
                               pulls={LOOKUP: [pull("fixes #1 closes #2")]})
@@ -567,17 +739,15 @@ class PushTests(unittest.TestCase):
                     self.assertEqual(api.issues[1]["state"], "closed")
 
     def test_write_budget_is_shared_with_discovery(self):
-        for cap, expected_methods in ((1, ["GET"]), (2, ["GET", "GET"]),
-                                      (3, ["GET", "GET", "GET"]),
-                                      (4, ["GET", "GET", "GET", "POST"]),
-                                      (5, ["GET", "GET", "GET", "POST", "PATCH"])):
+        sequence = ["GET", "GET", "GET", "GET", "POST", "PATCH"]
+        for cap in range(1, 7):
             with self.subTest(cap=cap), patch.object(sync, "MAX_REQUESTS", cap):
                 result, api, messages = self.run_sync()
-                self.assertEqual(result, int(cap < 5))
-                if cap < 5:
+                self.assertEqual(result, int(cap < 6))
+                if cap < 6:
                     self.assertIn("request budget exhausted", " ".join(messages))
-                self.assertEqual([method for method, _, _ in api.calls], expected_methods)
-                self.assertEqual(api.issues[1]["state"], "closed" if cap == 5 else "open")
+                self.assertEqual([method for method, _, _ in api.calls], sequence[:cap])
+                self.assertEqual(api.issues[1]["state"], "closed" if cap == 6 else "open")
 
 
 class CapacityTests(unittest.TestCase):
@@ -639,7 +809,7 @@ class RestTests(unittest.TestCase):
             self.api.request("GET", "/issues/1")
 
     def test_rest_accepts_pull_and_comment_arrays_without_weakening_issue_shapes(self):
-        for path in (LOOKUP, COMMENTS):
+        for path in (LOOKUP, COMMENTS, EVENTS, OPEN_ISSUES):
             self.response(b"[]")
             self.assertEqual(self.api.request("GET", path), [])
             self.response(b"{}")
