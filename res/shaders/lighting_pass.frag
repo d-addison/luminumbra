@@ -172,7 +172,21 @@ const float PI = 3.14159265359;
 
 // ---  cloud coverage field (MUST match enhanced_skybox.frag verbatim) ---
 float cloud_hash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    // Integer lattice hash (pcg2d). The noise lattice is integer valued, so this is
+    // exact: the same corner always hashes to the same value whichever cell asks for
+    // it. The previous fract(sin(dot(p, k)) * 43758.5) hash was ill-conditioned: the
+    // same corner reached from two neighbouring cells could differ, and with every
+    // octave sharing the lattice line at p = 0 the errors stacked into a hard vertical
+    // seam in the dome clouds and zig-zag steps elsewhere (issue 1536).
+    uvec2 v = uvec2(ivec2(floor(p)));
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= v >> 16u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= v >> 16u;
+    return float(v.x >> 8u) * (1.0 / 16777216.0);
 }
 float cloud_noise(vec2 p) {
     vec2 i = floor(p);
