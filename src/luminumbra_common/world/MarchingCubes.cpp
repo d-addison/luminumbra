@@ -515,7 +515,7 @@ bool HasCompleteWaterGrid(const Chunk& chunk, int resolution) {
 }
 
 constexpr std::int32_t kMinRenderableWaterDepthMm = 50; // 5 cm, shared by sampling and culling
-// Blend only neighbours within this surface band of the emitting cell's own level.
+// Every blended corner stays within this band of each contributing surface.
 constexpr float kMaxWaterCornerBandM = 0.5f;
 
 float SampleChunkWaterLevel(
@@ -537,24 +537,15 @@ float SampleChunkWaterLevel(
     const float tx = std::clamp(sim_xf - static_cast<float>(x0), 0.0f, 1.0f);
     const float tz = std::clamp(sim_zf - static_cast<float>(z0), 0.0f, 1.0f);
 
-    const float h00 = chunk.water_level_data[static_cast<std::size_t>(z0 * resolution + x0)];
-    const float h10 = chunk.water_level_data[static_cast<std::size_t>(z0 * resolution + (x0 + 1))];
-    const float h01 = chunk.water_level_data[static_cast<std::size_t>((z0 + 1) * resolution + x0)];
-    const float h11 =
-        chunk.water_level_data[static_cast<std::size_t>((z0 + 1) * resolution + (x0 + 1))];
-
-    const float h_z0 = glm::mix(h00, h10, tx);
-    const float h_z1 = glm::mix(h01, h11, tx);
-    const float legacy_height = glm::mix(h_z0, h_z1, tz);
     const auto cells = static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution);
     const bool have_depth = chunk.water_depth_mm.size() == cells;
 
     // A dry cell's level is its BED height, not a water surface. Interpolating
     // that height into a wet cell stretches the surface up a dry bank (or down
     // an empty excavation), producing translucent triangles over land. Keep the
-    // bilinear footprint, but normalize only finite, in-band surface contributions
-    // that hold standing water when the depth grid is complete.
-    // Exactly four samples per corner; this changes render geometry only.
+    // bilinear footprint, but use only finite surfaces with positive weights
+    // that hold standing water when the depth grid is complete. Chunk-seam
+    // corners still see only this chunk's cells, as before.
     const std::array<std::size_t, 4> samples = {
         static_cast<std::size_t>(z0 * resolution + x0),
         static_cast<std::size_t>(z0 * resolution + x0 + 1),
@@ -562,26 +553,73 @@ float SampleChunkWaterLevel(
         static_cast<std::size_t>((z0 + 1) * resolution + x0 + 1)};
     const std::array<float, 4> weights = {
         (1.0f - tx) * (1.0f - tz), tx * (1.0f - tz), (1.0f - tx) * tz, tx * tz};
-    float surface_sum = 0.0f;
-    float weight_sum = 0.0f;
-    bool all_contribute = true;
+    struct Contributor {
+        float level;
+        float weight;
+    };
+    // At most four footprint cells; all sorting and clustering stay on the stack.
+    std::array<Contributor, 4> contributors{};
+    std::size_t contributor_count = 0;
     for (std::size_t corner = 0; corner < samples.size(); ++corner) {
         const auto index = samples[corner];
         const float level = chunk.water_level_data[index];
-        if (std::isfinite(level) &&
-            (!have_depth || chunk.water_depth_mm[index] > kMinRenderableWaterDepthMm) &&
-            std::abs(level - reference_surface) <= kMaxWaterCornerBandM) {
-            surface_sum += level * weights[corner];
-            weight_sum += weights[corner];
-        } else {
-            all_contribute = false;
+        if (weights[corner] > 0.0f && std::isfinite(level) &&
+            (!have_depth || chunk.water_depth_mm[index] > kMinRenderableWaterDepthMm)) {
+            contributors[contributor_count++] = {level, weights[corner]};
         }
     }
-    // Preserve unfiltered interpolation; an empty footprint stays at the cell's own surface.
-    if (all_contribute) {
-        return legacy_height;
+
+    // Stable insertion sort breaks level ties by the original footprint order.
+    for (std::size_t index = 1; index < contributor_count; ++index) {
+        const auto candidate = contributors[index];
+        std::size_t position = index;
+        while (position > 0 && contributors[position - 1].level > candidate.level) {
+            contributors[position] = contributors[position - 1];
+            --position;
+        }
+        contributors[position] = candidate;
     }
-    return weight_sum == 0.0f ? reference_surface : surface_sum / weight_sum;
+
+    std::size_t reference_index = contributor_count;
+    for (std::size_t index = 0; index < contributor_count; ++index) {
+        if (contributors[index].level == reference_surface) {
+            reference_index = index;
+            break;
+        }
+    }
+    if (reference_index == contributor_count) {
+        return reference_surface;
+    }
+
+    // Cluster by footprint alone so all quads touching a corner within a
+    // cluster share its height. Cells farther apart than two bands stay hard
+    // steps; comparing to the lowest member prevents transitive blending.
+    for (std::size_t begin = 0; begin < contributor_count;) {
+        std::size_t end = begin + 1;
+        const float cluster_min = contributors[begin].level;
+        while (end < contributor_count &&
+               contributors[end].level - cluster_min <= 2.0f * kMaxWaterCornerBandM) {
+            ++end;
+        }
+        if (reference_index >= begin && reference_index < end) {
+            if (end == begin + 1) {
+                return cluster_min;
+            }
+            float surface_sum = 0.0f;
+            float weight_sum = 0.0f;
+            for (std::size_t index = begin; index < end; ++index) {
+                surface_sum += contributors[index].level * contributors[index].weight;
+                weight_sum += contributors[index].weight;
+            }
+            const float height = surface_sum / weight_sum;
+            const float lower = contributors[end - 1].level - kMaxWaterCornerBandM;
+            const float upper = cluster_min + kMaxWaterCornerBandM;
+            // Rounding can invert an otherwise overlapping interval.
+            return lower <= upper ? std::clamp(height, lower, upper) : height;
+        }
+        begin = end;
+    }
+    return reference_surface;
 }
 
 u32 FallbackTransitionMaterial(const Chunk& chunk, TerrainTransitionFace face) {

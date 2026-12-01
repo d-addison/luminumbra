@@ -32,6 +32,7 @@ uniform float u_aspect = 1.777;          // framebuffer width/height
 // terrain. u_groundNdc is the projected ground terminus; u_groundFlash scales it.
 uniform vec2  u_groundNdc = vec2(0.0, -1.0);
 uniform float u_groundFlash = 0.0;       // 0 = no impact bloom
+uniform float u_groundInverseDepth = 0.0;
 // A finite flash footprint in aspect-corrected NDC. Scene luminance limits the
 // response in dark exposures; black pixels receive no ambient visibility floor.
 float flashResponse(float distanceToStrike, float sceneLuma) {
@@ -182,6 +183,10 @@ void main() {
         // and a much smaller, fainter, vertically-squashed wash so it lights the surface
         // immediately at the touchdown WITHOUT smearing across the water.
         if (u_groundFlash > 0.0) {
+            float groundVisibility = 1.0;
+            if (u_groundInverseDepth > 0.0) {
+                groundVisibility = boltVisibility(u_groundInverseDepth, sceneInverseDepth(u_groundNdc * 0.5 + 0.5));
+            }
             vec2 d = (ndc - u_groundNdc) * vec2(u_aspect, 1.0);
             // Vertical squash: the glow hugs the ground line (wider than it is tall),
             // so it does not read as a free-floating round disc.
@@ -197,8 +202,8 @@ void main() {
             // Cooler, less-white core so it does not clip to a white smear on water.
             vec3 coreCol = mix(u_color, vec3(1.0), 0.45);
             vec3 washCol = u_color;
-            color += coreCol * core * u_groundFlash * 0.65;
-            color += washCol * wash * u_groundFlash * 0.16;
+            color += coreCol * core * u_groundFlash * 0.65 * groundVisibility;
+            color += washCol * wash * u_groundFlash * 0.16 * groundVisibility;
         }
     }
     FragColor = vec4(color, 1.0);
