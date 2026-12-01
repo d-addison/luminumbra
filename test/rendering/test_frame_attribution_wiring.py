@@ -3770,6 +3770,11 @@ class WorldVisualSweepWiring(unittest.TestCase):
         cls.capture = block(read(CLIENT / "core/ScenarioRunnerCapture.cpp"),
                             "void ScenarioRunnerImpl::onPreRenderWorldSweep()")
 
+    def test_produced_sweep_cells_fail_when_expected_deck_metrics_are_unjudged(self):
+        source = re.sub(r"\s+", "", compact(self.sweep))
+        self.assertIn("if(c.produced&&SkyDeckMissed(c.deck,c.storm,c.angle,c.cloud_coverage))"
+                      '{failures.push_back("sky_deck_unjudged:"+c.file);}', source)
+
     def test_sweep_streams_at_camera_until_residency_with_water_initialization(self):
         main = read(CLIENT / "main_client.cpp")
         anchored = main.split("const bool cam_anchored =", 1)[1].split(";", 1)[0]
@@ -4335,10 +4340,12 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         cmake = read(ROOT / "test/CMakeLists.txt")
         self.assertRegex(cmake, r"add_executable\(octa_impostor_test\s+rendering/octa_impostor_test.cpp")
 
-    def test_live_capture_reports_menu_preview_as_preference(self):
+    def test_live_capture_reports_menu_preview_preference_with_schema_1_alias(self):
         live = compact(read(CLIENT / "rendering/CaptureManifestLive.cpp"))
         self.assertIn('{"live_menu_preview_preference", values.live_menu_preview}', live)
-        self.assertNotRegex(live, r'"live_menu_preview",')
+        self.assertIn('{"live_menu_preview", values.live_menu_preview}', live)
+        manifest = read(CLIENT / "rendering/CaptureManifest.cpp")
+        self.assertIn('document["schema"] = 1;', manifest)
 
     def test_readback_restores_transfer_state_and_uses_bounded_dsa(self):
         source = read(CLIENT / "rendering/ImpostorBake.cpp")
@@ -5015,15 +5022,42 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x66a3e6a2546dcc34)
+                         0xf8b91213a23a25aa)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
                          0x7289f9525f762361)
+
+    def test_twilight_mist_density_retains_one_day_envelope(self):
+        aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")
+        self.assertEqual(aerial.count("groundFog *= clamp(u_skyDayFactor, 0.0, 1.0);"), 1)
+        self.assertLess(aerial.index("groundFog *= clamp(u_skyDayFactor"),
+                        aerial.index("fog = max(fog, clamp(groundFog"))
+
+    def test_lunar_fill_uses_the_shipping_terrain_and_foliage_paths(self):
+        for path in ("lighting_pass.frag", "foliage.frag"):
+            shader = read(ROOT / "res/shaders" / path)
+            scale = re.search(r"const float kMoonKeyScale = ([0-9.]+);", shader)
+            self.assertIsNotNone(scale)
+            self.assertEqual(float(scale.group(1)), 0.16)
+            self.assertIn("kMoonAlbedoDesaturation * moonAmbientWeight", shader)
+        native = read(ROOT / "test/rendering/FarWorldFogGl_test.cpp")
+        self.assertIn("ProductionMoonlitGroundIsDimAndKeepsMaterialChroma", native)
+        self.assertIn("EXPECT_GE(luma, 28);", native)
+        self.assertIn("EXPECT_LE(luma, .40f * day_luma);", native)
+
+    def test_lunar_albedo_retains_material_chroma_in_both_shipping_paths(self):
+        for path in ("lighting_pass.frag", "foliage.frag"):
+            shader = read(ROOT / "res/shaders" / path)
+            self.assertIn("const float kMoonAlbedoDesaturation = 0.40;", shader)
+            self.assertIn("kMoonAlbedoDesaturation * moonAmbientWeight", shader)
+        native = read(ROOT / "test/rendering/FarWorldFogGl_test.cpp")
+        self.assertIn("EXPECT_GE(255 * (actual.g - std::max(actual.r, actual.b)), 6);", native)
 
     def test_compute_regression_source_pin_matches_the_production_shader(self):
         import hashlib
         inventory = json.loads(read(ROOT / "test/rendering/shader_scenes/scenes.json"))
         self.assertEqual(set(inventory["regression_inputs"]),
-                         {"res/shaders/froxel_inject.comp", "res/shaders/water.frag"})
+                         {"res/shaders/froxel_inject.comp", "res/shaders/water.frag",
+                          "res/shaders/volumetric_lighting.frag"})
         for path, expected in inventory["regression_inputs"].items():
             self.assertEqual(hashlib.sha256(read(ROOT / path).encode()).hexdigest(), expected)
 

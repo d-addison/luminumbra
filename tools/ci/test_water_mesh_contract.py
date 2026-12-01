@@ -147,7 +147,7 @@ class WaterMeshContract(unittest.TestCase):
                      "NonFiniteNeighboursCannotRemoveFiniteSurfaceQuads",
                      "WetGradientsAndIncompleteDepthGridsKeepBilinearHeights",
                      "MultiLevelGradientsShareOneHeightPerCorner",
-                     "RoundedBandIntersectionKeepsFiniteWeightedHeight"):
+                     "RoundedBandIntersectionCollapsesToSharedBoundary"):
             self.assertIn(f"TEST(WaterMesh, {name})", native)
         self.assertIn("shield/async_water_meshing_test.cpp", source("test/CMakeLists.txt"))
         spec = importlib.util.spec_from_file_location("water_ci_paths", ROOT / "tools/ci/ci_paths.py")

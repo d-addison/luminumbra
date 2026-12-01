@@ -614,8 +614,9 @@ float SampleChunkWaterLevel(
             const float height = surface_sum / weight_sum;
             const float lower = contributors[end - 1].level - kMaxWaterCornerBandM;
             const float upper = cluster_min + kMaxWaterCornerBandM;
-            // Rounding can invert an otherwise overlapping interval.
-            return lower <= upper ? std::clamp(height, lower, upper) : height;
+            // Rounding can invert the interval; its midpoint keeps the shared
+            // boundary within rounding tolerance of every contributor's band.
+            return lower <= upper ? std::clamp(height, lower, upper) : 0.5f * (lower + upper);
         }
         begin = end;
     }

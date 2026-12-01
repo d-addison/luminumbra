@@ -4,6 +4,7 @@
 #include "FieldCellTypes.h"
 #include "FoliageFieldPages.h"
 
+#include <algorithm>
 #include <array>
 #include <compare>
 #include <cstddef>
@@ -90,6 +91,19 @@ public:
     static constexpr std::uint64_t kWeatherSeedOffset = 40;
     static constexpr std::uint64_t kWeatherSpawnDomain = 0x535041574e000000ull;
     static constexpr std::uint64_t kWeatherStrikeDomain = 0x535452494b455300ull;
+    // Regional storm systems evolve over game hours, while wind remains in metres/second.
+    // Stretch the original 45/240 tick spawn/lifetime together: 45 game minutes / 4 hours.
+    static constexpr std::uint32_t kStormTimeScale = 1800;
+    static constexpr std::uint64_t kStormSpawnEpochTicks = 45ULL * kStormTimeScale;
+    static constexpr std::uint32_t kStormLifetimeTicks = 240U * kStormTimeScale;
+    // The original 240-tick storm rolls every 18 active ticks. Scale both together,
+    // retaining that minimum cadence for legacy and shorter persisted lifetimes.
+    static constexpr std::uint32_t kStormBaseStrikeInterval = 18;
+    [[nodiscard]] static constexpr std::uint32_t storm_strike_interval(std::uint32_t lifetime) {
+        return std::max(
+            kStormBaseStrikeInterval,
+            static_cast<std::uint32_t>(std::uint64_t{kStormBaseStrikeInterval} * lifetime / 240u));
+    }
     static constexpr unsigned kRelaxShift = 4;
     static constexpr std::size_t kMaxPages = 16384;
     static constexpr std::size_t kMaxStorms = 65536, kMaxStrikes = 65536, kMaxScentCells = 65536;
