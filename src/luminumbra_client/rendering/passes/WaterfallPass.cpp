@@ -259,19 +259,19 @@ void WaterfallPass::execute(const RenderContext& ctx) {
         for (std::size_t i = 0; i < m_sheet_sites.size(); ++i) {
             if (i % kSitesPerPage == 0)
                 glBindVertexArray(m_pages[i / kSitesPerPage].vao);
-            const WaterfallSite& s = m_sheet_sites[i];
+            const auto uniforms = sheet_uniforms(i);
             //  ( T.1): the LIVE upstream water scales the sheet —
             // a dammed/drained crest extinguishes its fall. Reads the live float
             // mirror (one-way from mm, legal after derived-state reclassification); stable within
             // the frame (the sim ticks outside render_frame), so dispatch stays bit-idempotent.
             // Unstreamed crests read neutral 1.0. Prepared before particle motion.
-            const float live = m_live_factors[i];
+            const float live = uniforms.live_factor;
             if (live < 0.02f) {
                 continue; // extinguished: no sheet, no plunge pool
             }
             glUniform1f(sheet_loc[kSheetLiveFactor], live);
-            glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);
-            glUniform1f(sheet_loc[kSheetFootY], s.foot.y);
+            glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);
+            glUniform1f(sheet_loc[kSheetFootY], uniforms.foot_y);
             if (auto* capture = GBufferDiagnosticCapture::Current()) {
                 // Separate the original six-vertex sheet and pool ranges in capture
                 // so pool-only coverage cannot certify a visible falling sheet.

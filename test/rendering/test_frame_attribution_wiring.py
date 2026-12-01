@@ -6059,6 +6059,9 @@ class PassCallerStateContract(unittest.TestCase):
             self.assertNotIn("GL_CULL_FACE", block(gbuffer, "void GBufferPass::" + entry))
         waterfall = compact(block(read(CLIENT / "rendering/passes/WaterfallPass.cpp"),
                                   "void WaterfallPass::execute("))
+        self.assertIn("const auto uniforms = sheet_uniforms(i);", waterfall)
+        self.assertIn("glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);", waterfall)
+        self.assertNotIn("glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);", waterfall)
         self.assertIn("const GLboolean cull_was = glIsEnabled(GL_CULL_FACE)", waterfall)
         self.assertIn("if (cull_was) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);", waterfall)
         for name, entry in (("Water", "WaterDrawStats WaterPass::execute("),

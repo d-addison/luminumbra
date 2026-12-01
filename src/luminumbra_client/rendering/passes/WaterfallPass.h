@@ -128,6 +128,20 @@ public:
                     site_index < m_live_factors.size() ? m_live_factors[site_index] : 0.0f,
                 .top_y = site_index < m_sheet_tops.size() ? m_sheet_tops[site_index].y : 0.0f};
     }
+    struct SheetUniforms {
+        float live_factor = 0.0f;
+        float crest_y = 0.0f;
+        float foot_y = 0.0f;
+    };
+    // Exact per-site values submitted by execute; no world queries or GL context.
+    // Uploaded geometry owns the crest height, including during partial adoption.
+    // Missing sites return zeros, matching sheet_diagnostic.
+    SheetUniforms sheet_uniforms(std::size_t site_index) const {
+        return {
+            .live_factor = site_index < m_live_factors.size() ? m_live_factors[site_index] : 0.0f,
+            .crest_y = site_index < m_sheet_tops.size() ? m_sheet_tops[site_index].y : 0.0f,
+            .foot_y = site_index < m_sheet_sites.size() ? m_sheet_sites[site_index].foot.y : 0.0f};
+    }
     WaterfallSiteCache& waterfall_cache() {
         return m_sites;
     }
