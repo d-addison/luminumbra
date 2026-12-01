@@ -297,6 +297,71 @@ TEST_P(FarVolumeResidencyMotion, MotionDoesNotChangeGeometricEvictionOrder) {
               FarVolumeEligibility::BudgetEvicted);
 }
 
+TEST_P(FarVolumeResidencyMotion, TightUploadHeadroomKeepsGeometricallyNearestReadyTile) {
+    JobSystem jobs;
+    jobs.startup(2);
+    const auto& motion = GetParam().motion;
+    const std::array parents{Wanted({5, -1, 0}), Wanted({5, 0, 0})};
+    const std::array children{Wanted({4, -1, 0}), Wanted({4, 1, 0})};
+    const double edge = static_cast<double>(FarTileEdgeMeters(4));
+    // Also exercise equal distances: the larger canonical key is farther.
+    for (const double camera_fraction : {0.4, 0.5}) {
+        SCOPED_TRACE(camera_fraction);
+        FarVolumeTierMemory memory(Budgets());
+        FarVolumeResidency owner(jobs, memory, Limits());
+        ASSERT_TRUE(owner.ReplaceWanted(parents));
+        ASSERT_TRUE(WaitReady(owner, parents, Producer()));
+        ASSERT_EQ(owner.AdvanceFrame(0, 0, {0, 2, 0}, {}, {}).uploaded, parents.size());
+        ASSERT_TRUE(
+            owner.ReplaceWanted(std::array{parents[0], parents[1], children[0], children[1]}));
+        ASSERT_TRUE(WaitReady(owner, children, Producer(true)));
+        const auto nearest = Observation(owner, children[0].identity.key);
+        const auto farther = Observation(owner, children[1].identity.key);
+        ASSERT_EQ(nearest.eligibility, FarVolumeEligibility::Ready);
+        ASSERT_EQ(farther.eligibility, FarVolumeEligibility::Ready);
+        ASSERT_EQ(nearest.gpu_bytes, 0u);
+        ASSERT_EQ(farther.gpu_bytes, 0u);
+        ASSERT_GT(nearest.ready_upload_bytes, 0u);
+        ASSERT_EQ(nearest.ready_upload_bytes, farther.ready_upload_bytes);
+        ASSERT_GE(farther.cpu_bytes, nearest.ready_upload_bytes);
+        ASSERT_GE(nearest.cpu_bytes, farther.ready_upload_bytes);
+        const double camera_x = camera_fraction * edge;
+        const double camera_z = 0.5 * edge;
+        ASSERT_LE(FarTileNearestDistance(children[0].identity.key, camera_x, camera_z),
+                  FarTileNearestDistance(children[1].identity.key, camera_x, camera_z));
+        ASSERT_TRUE(children[0].identity.key < children[1].identity.key);
+        const bool farther_first =
+            FarTilePriorityDistance(children[1].identity.key, camera_x, camera_z, motion) <
+            FarTilePriorityDistance(children[0].identity.key, camera_x, camera_z, motion);
+        EXPECT_EQ(farther_first, motion.velocity_x > kFarMotionMinSpeedMps);
+        auto* pool = memory.Pool(4);
+        ASSERT_NE(pool, nullptr);
+        FarVolumeMemoryLease pressure(*pool);
+        // Neither upload fits until one Ready completion releases its CPU charge.
+        ASSERT_TRUE(pressure.TryCharge(pool->limit() - pool->used()));
+        std::size_t calls = 0;
+        const auto frame = owner.AdvanceFrame(
+            camera_x, camera_z, {0, 2, 32ULL * 1024 * 1024, motion}, {}, Backend(calls));
+        CheckFrameWork(frame);
+        EXPECT_EQ(frame.uploaded, 1u);
+        EXPECT_EQ(calls, 1u);
+        EXPECT_NE(owner.Resource(children[0].identity.key), nullptr);
+        EXPECT_EQ(owner.Resource(children[1].identity.key), nullptr);
+        EXPECT_EQ(Observation(owner, children[0].identity.key).eligibility,
+                  FarVolumeEligibility::Settled);
+        EXPECT_TRUE(IsFarTileCovering(Observation(owner, children[0].identity.key).coverage));
+        EXPECT_EQ(Observation(owner, children[1].identity.key).eligibility,
+                  farther_first ? FarVolumeEligibility::RequestRejected
+                                : FarVolumeEligibility::BudgetEvicted);
+        EXPECT_EQ(frame.evicted, farther_first ? 0u : 1u);
+        EXPECT_EQ(frame.rejected, farther_first ? 1u : 0u);
+        const auto settled = owner.AdvanceFrame(camera_x, camera_z, {}, {}, {});
+        EXPECT_EQ(settled.evicted, 0u);
+        EXPECT_NE(owner.Resource(children[0].identity.key), nullptr);
+        EXPECT_EQ(owner.Resource(children[1].identity.key), nullptr);
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(CameraTravel,
                          FarVolumeResidencyMotion,
                          ::testing::Values(MotionOrder{{}, 0},
@@ -814,7 +879,7 @@ TEST(FarVolumeResidency, ProspectiveEvictionRequiresCurrentUnderlayAndKeepsKeyLa
     const auto* near_gpu = owner.Resource(near.identity.key);
     auto* pool = memory.Pool(4);
     ASSERT_TRUE(pool);
-    auto added = Wanted({4, 0, 1});
+    auto added = Wanted({4, 0, -1});
     added.build_headroom_bytes = pool->limit() - pool->used() + 1;
     auto wanted = std::array{parent, near, far, added};
     ASSERT_TRUE(owner.ReplaceWanted(wanted));
@@ -934,7 +999,8 @@ TEST(FarVolumeResidency, FailedAndBudgetEvictedChildrenRestoreArrivalFallbackNex
             const std::array pressured{
                 requests[0], requests[1], requests[2], requests[3], requests[4], pressure};
             ASSERT_TRUE(owner.ReplaceWanted(pressured));
-            EXPECT_GE(owner.AdvanceFrame(0, 0, {1, 0, 0}, Producer(true), {}).evicted, 1u);
+            const auto edge = static_cast<double>(FarTileEdgeMeters(1));
+            EXPECT_GE(owner.AdvanceFrame(2.0 * edge, 0, {1, 0, 0}, Producer(true), {}).evicted, 1u);
         } else {
             const auto* retained = owner.Resource(requests[4].identity.key);
             ASSERT_NE(retained, nullptr);

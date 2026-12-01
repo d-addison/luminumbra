@@ -567,6 +567,12 @@ target_include_directories(rendering_defaults_test PRIVATE ../src)
 target_link_libraries(rendering_defaults_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(rendering_defaults_test)
 
+# Native sweep deck scoring uses display pixels without a client or GL link.
+add_executable(sky_deck_metrics_test rendering/sky_deck_metrics_test.cpp)
+target_include_directories(sky_deck_metrics_test PRIVATE ../src)
+target_link_libraries(sky_deck_metrics_test PRIVATE gtest_main)
+luminumbra_configure_first_party_target(sky_deck_metrics_test)
+
 # Capture codecs, bounded draw registry, filesystem publication and modeled GL target lifecycle.
 add_executable(capture_manifest_test
     rendering/capture_manifest_test.cpp
@@ -2353,6 +2359,9 @@ find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_test(NAME JoltStartupPatchContract COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/ci/test_jolt_startup.py")
 set_tests_properties(JoltStartupPatchContract PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+add_test(NAME DevelIssueSyncContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/ci/test_devel_issue_sync.py")
+set_tests_properties(DevelIssueSyncContract PROPERTIES LABELS "ci;tools" TIMEOUT 30)
 add_test(NAME InlineTextureQualification COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/tools/test_inline_texture_qualification.py")
 set_tests_properties(InlineTextureQualification PROPERTIES LABELS "tools" TIMEOUT 30)
@@ -2420,6 +2429,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     skinned_test_assets_test
     tree_lod_test
     rendering_defaults_test
+    sky_deck_metrics_test
     capture_manifest_test
     diagnostic_bundle_test
     capture_feature_profile_test
