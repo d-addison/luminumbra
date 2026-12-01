@@ -163,8 +163,8 @@ struct TerrainGenParams {
     // the +10 noise selects the rivers where it falls in the VALLEYS band
     // [river_pv_min, river_pv_max] = [-1.0, -0.85] (research Area 1); the same
     // +10 noise modulates width/wobble. Carving lowers the terrain floor below
-    // SEA_LEVEL so the EXISTING global water plane fills the channel (no
-    // WaterSystem changes; regression review). Bank material is the biome filler.
+    // SEA_LEVEL where the carve cap permits; perched courses start with finite
+    // generated water bounded by the carved bank. Bank material is the biome filler.
     // Applied inside ComputeShapedHeight so near chunks AND far tiles agree at
     // the seam. With rivers_enabled false the height path is bit-identical to
     // pre-river generation (byte-zero drift).
@@ -172,15 +172,15 @@ struct TerrainGenParams {
     float river_frequency = 0.0016f;
     float river_pv_min = -1.0f;    // valleys band lower edge (folded PV)
     float river_pv_max = -0.85f;   // valleys band upper edge (folded PV)
-    float river_depth = 8.0f;      // metres the channel floor sits below SEA_LEVEL
+    float river_depth = 8.0f;      // metres of generated depth at full river influence
     float river_max_carve = 60.0f; // clamp on terrain lowered into the channel
     // Lakes (elevation lakes): where the lake field (smooth FBM, seed +11) exceeds
     // lake_threshold, the terrain is carved into a basin BELOW the LOCAL surface
     // level (ContinentalBaseHeight - lake_bank_offset), not below SEA_LEVEL — so a
     // basin on a mountain or in a valley gets a lake at THAT elevation (alpine
     // tarns, valley pools), held by its higher rim. WaterLevelAt returns that local
-    // surface for the water mesh + the WaterSystem rest level (which pins the lake
-    // so the flow sim can't drain it). Sea-level oceans still form wherever the
+    // surface for the water mesh + the WaterSystem initial rest level. Finite
+    // hydrology can drain it. Sea-level oceans still form wherever the
     // continental base dips below SEA_LEVEL. Disabled -> byte-zero drift.
     bool lakes_enabled = true;
     float lake_frequency = 0.0009f; // ~1100 m feature scale
@@ -549,10 +549,9 @@ public:
     SurfaceBreakInfo SurfaceBreakInCell(int cell_x, int cell_z) const;
     float SurfaceBreakCellSize() const;
     float SurfaceBreakMaxRadius() const;
-    // Elevation-aware water surface level at a column: the local lake surface
-    // inside a lake basin (held above the carved floor by its rim), or SEA_LEVEL
-    // elsewhere. The WaterSystem seeds + pins its per-cell rest level from this so
-    // lakes sit at their basin elevation (mountain/valley) and never drain. Pure.
+    // Generated initial surface: sea, lake, or river bed plus generated river
+    // depth, bounded by its carved bank. Pure; finite hydrology seeds this once
+    // and subsequently evolves saved integer volumes without restoring the surface.
     float WaterLevelAt(float world_x, float world_z) const;
     // Owner-thread, read-only volume query for presentation. Uses resident water
     // beds/depths (including edits and rainfall), with worldgen fallback before

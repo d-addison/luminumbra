@@ -2070,12 +2070,22 @@ float SHIELD_WorldSystem::LakeSurfaceLevel(float world_x,
 }
 
 float SHIELD_WorldSystem::WaterLevelAt(float world_x, float world_z) const {
-    // Sea level everywhere, RAISED to the local (flat) lake surface inside a lake
-    // basin so perched lakes sit at their basin elevation. max with SEA_LEVEL
-    // keeps lakes that dip below sea level merged with the ocean.
+    // Initial surfaces only: finite hydrology never restores these levels after
+    // seeding. Sea and lake surfaces retain precedence where they are deeper.
     float level = SEA_LEVEL;
     if (m_params.lakes_enabled && LakeInfluenceFromNoise(world_x, world_z) > 0.0f) {
         level = std::max(level, LakeSurfaceLevel(world_x, world_z));
+    }
+    const float influence = RiverInfluenceFromNoise(world_x, world_z);
+    if (influence > 0.0f) {
+        const auto shaped = ComputeShapedHeightSample(world_x, world_z);
+        // The generated depth is metres, scaled by the same course influence as
+        // the carve. Limit it to the actual carve so a shallow bank cannot spill.
+        // Later relief shifts bed and bank together; no terrain or RNG is changed.
+        const float bank_depth =
+            std::max(0.0f, RiverCarveAmount(shaped.pre_carve_height, influence));
+        const float depth = std::clamp(m_params.river_depth * influence, 0.0f, bank_depth);
+        level = std::max(level, shaped.final_height + depth);
     }
     return level;
 }

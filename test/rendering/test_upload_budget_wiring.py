@@ -2725,7 +2725,19 @@ class UploadBudgetWiring(unittest.TestCase):
         resize = compact(body(source, "bool WaterSystem::ResizeSimulationGrid("))
         self.assertIn("old_bed_mm = std::move(chunk.water_bed_mm)", resize)
         self.assertIn("sample_mm(old_bed_mm, x, z)", resize)
-        self.assertIn("sample_mm(old_depth_mm, x, z)", resize)
+        self.assertIn("ResampleWaterDepths(old_depth_mm, current_resolution, "
+                      "chunk.water_depth_mm, new_resolution)", resize)
+        depth_sampler = re.sub(r"//[^\n]*", "", body(
+            read(ROOT / "src/luminumbra_common/core/WaterSeedInputs.h"),
+            "inline bool ResampleWaterDepths("))
+        for forbidden in ("float", "floor", "lround"):
+            self.assertNotIn(forbidden, depth_sampler)
+        self.assertIn("sum / divisor", depth_sampler)
+        self.assertIn("remainder = sum % divisor", depth_sampler)
+        regional = compact(body(read(ROOT / "src/luminumbra_common/systems/RegionalWater.cpp"),
+                                "void Transaction::PrepareGrid("))
+        self.assertIn("ResampleWaterDepths(old_depth, old_resolution, "
+                      "grid.water_depth_mm, resolution)", regional)
         sampler = re.sub(r"//[^\n]*", "", body(body(source, "bool WaterSystem::ResizeSimulationGrid("), "const auto sample_mm ="))
         for forbidden in ("float", "floor", "lround"):
             self.assertNotIn(forbidden, sampler)
@@ -2746,6 +2758,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("EditedChannelAndDamSurviveMigrationAndSavedContinuation", native)
         self.assertIn("IntegerMigrationDoesNotRequireRenderMirrorsAndRefusesInvalidSourceResolution", native)
         self.assertIn("MigratedWaterOracle(beds, old_res, new_res)", native)
+        self.assertIn("MigratedDepthOracle(depths, old_res, new_res)", native)
         self.assertIn("-4000, 8", native)
         self.assertIn("4000, 8", native)
         self.assertIn("step < 4", native)

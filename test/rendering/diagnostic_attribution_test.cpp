@@ -4106,6 +4106,12 @@ TEST(DiagnosticAttribution, RecordDrawUsesAttributionAndOneErrorReadWithoutQueri
     Before(draw, "GBufferDiagnosticCapture::Current()", "AttributedGl::Submit(");
     Before(draw, "if (HasError())", "AttributedGl::Submit(");
     EXPECT_EQ(Count(draw, "HasError()"), 1u);
+    Contains(draw, "const bool after_draw = std::exchange(draw_since_error_read_, false);");
+    Contains(draw,
+             "if (HasError()) {\n        if (after_draw) {\n            ++drained_errors_;\n"
+             "        }\n        return false;\n    }");
+    Before(draw, "static_cast<GLuint>(record_index));", "draw_since_error_read_ = true;");
+    Before(draw, "draw_since_error_read_ = true;", "return true;");
     EXPECT_EQ(Count(draw, "glDrawElementsInstancedBaseVertexBaseInstance,"), 1u);
     EXPECT_EQ(draw.find("glGet"), std::string::npos);
     EXPECT_EQ(draw.find("glBind"), std::string::npos);
