@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Close local issues named by pull requests landed in a devel push."""
+"""Reconcile local issues named by pull requests recently merged into devel."""
 
 import argparse
+from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 import json
 import os
@@ -15,16 +16,27 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 # Bound event input to GitHub's 25 MiB payload limit, bodies to 65,536 characters,
-# and individual REST responses to 1 MiB. Each of at most 50 merged pull
-# requests can name 20 issues (60 requests). The shared 3,050-request budget
-# allows 50 initial commit lookups plus those writes; pagination also spends it.
+# and individual REST responses to 1 MiB. Each run reconciles merges from the last
+# 48 hours, so a run dropped by the one-pending concurrency group or a late hourly
+# schedule is covered by the next. Devel peaked at 55 merges in 48 hours (172 in
+# seven days, 2026-11-30); discovery scans at most 10 * 100 pulls and allows 300
+# merges. Each merge names at most 20 issues: one issue GET, then for open issues
+# up to 10 comment-page GETs, one POST, and one PATCH. Already-closed issues cost
+# one GET, so a steady-state run uses roughly one request per named issue. The
+# shared budget is a fixed 900 requests, under the GITHUB_TOKEN limit of 1,000
+# per hour per repository. Exhausting any page, merge, or request cap is an error,
+# never a successful partial scan; writes are idempotent, so the next run resumes.
 MAX_EVENT_BYTES = 25 * 1024 * 1024
 MAX_BODY_CHARS = 65536
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_ISSUES = 20
-MAX_COMMITS = 50
-MAX_REQUESTS = MAX_COMMITS * (1 + 3 * MAX_ISSUES)
+MAX_PULLS = 300
+MAX_PULL_PAGES = 10
+MAX_COMMENT_PAGES = 10
+MAX_REQUESTS = 900
 PULLS_PER_PAGE = 100
+COMMENTS_PER_PAGE = 100
+WINDOW_HOURS = 48
 MAX_NUMBER = (1 << 63) - 1
 KEYWORD = re.compile(r"\b(fixes|closes|resolves)(?:\s*:\s*|\s+)#(\d+)", re.IGNORECASE)
 
@@ -51,71 +63,62 @@ def milestone_number(value):
     return positive_number(value.get("number"))
 
 
-class PushContext(NamedTuple):
-    repository: str
-    shas: tuple[str, ...]
-
-
 def event_context(event, log=print):
     try:
-        repository = event["repository"]["full_name"]
+        if not isinstance(event, dict):
+            raise ValueError("invalid event metadata")
+        event_name = os.environ.get("GITHUB_EVENT_NAME", "push")
+        if event_name not in ("push", "schedule", "workflow_dispatch"):
+            raise ValueError("unsupported issue sync event")
+        repository = (event["repository"]["full_name"] if "repository" in event
+                      else os.environ["GITHUB_REPOSITORY"])
         if (not isinstance(repository, str)
                 or not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repository)
                 or repository.split("/")[1] in (".", "..")):
             raise ValueError("invalid event repository")
-        if event["ref"] != "refs/heads/devel":
-            log("Ignoring push outside refs/heads/devel.")
-            return None
-        if type(event["deleted"]) is not bool or type(event["forced"]) is not bool:
-            raise ValueError("invalid push flags")
-        if event["deleted"] or event["forced"]:
-            log("Ignoring deleted or forced push.")
-            return None
-        commits = event["commits"]
-        if not isinstance(commits, list):
-            raise ValueError("invalid push commits")
-        shas = []
-        seen = set()
-        # The event byte limit bounds even a list containing only duplicates.
-        for commit in commits:
-            add_sha(commit["id"], shas, seen)
-            if len(shas) > MAX_COMMITS:
-                log(f"Refusing push with more than {MAX_COMMITS} unique commit SHAs.")
+        if event_name == "push":
+            if event["ref"] != "refs/heads/devel":
+                log("Ignoring push outside refs/heads/devel.")
                 return None
-        add_sha(event["after"], shas, seen)
-        if len(shas) > MAX_COMMITS:
-            log(f"Refusing push with more than {MAX_COMMITS} unique commit SHAs.")
-            return None
-        return PushContext(repository, tuple(shas))
+            if type(event["deleted"]) is not bool or type(event["forced"]) is not bool:
+                raise ValueError("invalid push flags")
+            if event["deleted"] or event["forced"]:
+                log("Ignoring deleted or forced push.")
+                return None
+        return repository
     except (KeyError, TypeError) as error:
-        raise ValueError("missing or malformed push metadata") from error
+        raise ValueError("missing or malformed event metadata") from error
 
 
-def add_sha(value, shas, seen):
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", value):
-        raise ValueError("invalid commit SHA")
-    value = value.lower()
-    if value not in seen:
-        seen.add(value)
-        shas.append(value)
+def api_timestamp(value):
+    if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value):
+        raise ValueError("invalid pull-request timestamp")
+    return datetime.fromisoformat(value[:-1] + "+00:00")
 
 
-def pull_context(pull, repository, sha):
+def pull_context(pull, repository, cutoff, now):
     try:
         if not isinstance(pull, dict):
             raise ValueError("invalid pull-request metadata")
-        if (pull["merged_at"] is None or pull["state"] != "closed"
+        updated = api_timestamp(pull["updated_at"])
+        merged = None if pull["merged_at"] is None else api_timestamp(pull["merged_at"])
+        if merged is not None and (merged > updated or merged > now):
+            raise ValueError("inconsistent pull-request timestamps")
+        if (merged is None or merged < cutoff or pull["state"] != "closed"
                 or pull["base"]["ref"] != "devel"
-                or pull["base"]["repo"]["full_name"] != repository
-                or pull["merge_commit_sha"] != sha):
+                or pull["base"]["repo"]["full_name"] != repository):
             return None
         number = positive_number(pull["number"])
+        sha = pull["merge_commit_sha"]
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+            raise ValueError("invalid merge commit SHA")
         body = pull["body"]
         if body is None:
             body = ""
         if not isinstance(body, str) or len(body) > MAX_BODY_CHARS:
             raise ValueError("invalid or oversized pull-request body")
-        return Context(repository, number, body, sha, milestone_number(pull["milestone"]))
+        return Context(repository, number, body, sha.lower(), milestone_number(pull["milestone"]))
     except (KeyError, TypeError) as error:
         raise ValueError("missing or malformed pull-request metadata") from error
 
@@ -128,15 +131,28 @@ def visible_body(body):
     fence = None
     for line in body.splitlines(keepends=True):
         # Also mask fences nested in quotes, indentation and list items.
-        marker = re.match(r"^[ \t>]*(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)*"
+        marker = re.match(r"^([ \t>]*(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)*)"
                           r"(`{3,}|~{3,})([^\r\n]*)", line)
         if fence is not None:
-            if (marker and marker[1][0] == fence[0] and len(marker[1]) >= fence[1]
-                    and not marker[2].strip()):
-                fence = None
+            character, length, quote_depth, list_padding = fence
+            content = line.expandtabs(4)
+            quotes = re.match(r"(?: {0,3}> ?)*", content)
+            content = content[quotes.end():]
+            if quotes[0].count(">") == quote_depth and content.startswith(list_padding):
+                closer = re.fullmatch(r" {0,3}(`{3,}|~{3,})[ \t]*(?:\r\n?|\n)?",
+                                      content[len(list_padding):])
+                if closer and closer[1][0] == character and len(closer[1]) >= length:
+                    fence = None
             lines.append("\0\n")
-        elif marker and (marker[1][0] == "~" or "`" not in marker[2]):
-            fence = (marker[1][0], len(marker[1]))
+        elif marker and (marker[2][0] == "~" or "`" not in marker[3]):
+            # List indentation and quote prefixes belong to the container, not
+            # the fence's at-most-three-space closing indentation (GFM 4.5).
+            prefix = marker[1].expandtabs(4)
+            quotes = re.match(r"(?: {0,3}> ?)*", prefix)
+            list_prefix = prefix[quotes.end():]
+            list_indent = (len(list_prefix) if re.search(r"[-+*]|[0-9]{1,9}[.)]", list_prefix)
+                           else 0)
+            fence = (marker[2][0], len(marker[2]), quotes[0].count(">"), " " * list_indent)
             lines.append("\0\n")
         else:
             lines.append(line)
@@ -246,7 +262,7 @@ class GitHubApi:
                 raise ValueError("API response exceeds 1 MiB")
             result = json.loads(payload)
             expected = (list if method == "GET" and re.fullmatch(
-                r"/commits/[0-9a-f]{40}/pulls(?:\?[^#]*)?", path) else dict)
+                r"/(?:pulls|issues/[0-9]+/comments)(?:\?[^#]*)?", path) else dict)
             if not isinstance(result, expected):
                 raise ValueError(f"expected an API {expected.__name__}")
             return result
@@ -268,44 +284,51 @@ class RequestBudget:
         return self.api.request(method, path, data)
 
 
-def landed_contexts(push, api):
+def landed_contexts(repository, api, now):
     contexts = []
     seen = set()
-    for sha in push.shas:
-        # Pagination shares the batch request budget, including empty pages.
-        for page in range(1, MAX_REQUESTS + 1):
-            pulls = api.request("GET", f"/commits/{sha}/pulls?per_page={PULLS_PER_PAGE}&page={page}")
-            if not isinstance(pulls, list) or len(pulls) > PULLS_PER_PAGE:
-                raise ValueError("invalid commit pull-request response")
-            for pull in pulls:
-                context = pull_context(pull, push.repository, sha)
-                if context is None or context.number in seen:
-                    continue
-                if len(contexts) == MAX_COMMITS:
-                    raise ValueError("too many merged pull requests in push")
-                seen.add(context.number)
-                contexts.append(context)
-            if len(pulls) < PULLS_PER_PAGE:
-                break
-        else:
-            raise ApiError("issue sync pagination budget exhausted")
-    return contexts
+    cutoff = now - timedelta(hours=WINDOW_HOURS)
+    previous_updated = None
+    for page in range(1, MAX_PULL_PAGES + 1):
+        pulls = api.request("GET", "/pulls?state=closed&base=devel&sort=updated&direction=desc"
+                            f"&per_page={PULLS_PER_PAGE}&page={page}")
+        if not isinstance(pulls, list) or len(pulls) > PULLS_PER_PAGE:
+            raise ValueError("invalid pull-request list response")
+        for pull in pulls:
+            context = pull_context(pull, repository, cutoff, now)
+            updated = api_timestamp(pull["updated_at"])
+            if previous_updated is not None and updated > previous_updated:
+                raise ValueError("pull requests are not sorted by updated time")
+            previous_updated = updated
+            # A merge cannot follow its update. Older updates therefore prove
+            # the remaining sorted pages are outside the reconciliation window.
+            if updated < cutoff:
+                return contexts
+            if context is None or context.number in seen:
+                continue
+            if len(contexts) == MAX_PULLS:
+                raise ValueError(f"more than {MAX_PULLS} merged pull requests in the reconciliation window")
+            seen.add(context.number)
+            contexts.append(context)
+        if len(pulls) < PULLS_PER_PAGE:
+            return contexts
+    raise ApiError("pull-request pagination cap exhausted before completing the reconciliation window")
 
 
-def sync_issues(event, api, *, dry_run=False, log=print):
-    push = event_context(event, log)
-    if push is None:
+def sync_issues(event, api, *, dry_run=False, log=print, now=None):
+    repository = event_context(event, log)
+    if repository is None:
         return 0
     api = RequestBudget(api)
     try:
-        contexts = landed_contexts(push, api)
+        contexts = landed_contexts(repository, api, datetime.now(timezone.utc) if now is None else now)
         # Validate every body before the first write, including numeric bounds.
         batches = [(context, closing_issues(context.body, log)) for context in contexts]
     except (ApiError, ValueError) as error:
         log(f"ERROR discovering landed pull requests: {error}")
         return 1
     if not contexts:
-        log("No merged devel pull requests in push.")
+        log("No merged devel pull requests in the reconciliation window.")
     failed = False
     for context, issues in batches:
         if sync_pull_issues(context, issues, api, dry_run=dry_run, log=log):
@@ -313,8 +336,27 @@ def sync_issues(event, api, *, dry_run=False, log=print):
     return int(failed)
 
 
+def has_landing_comment(path, marker, api):
+    for page in range(1, MAX_COMMENT_PAGES + 1):
+        comments = api.request("GET", path + f"/comments?per_page={COMMENTS_PER_PAGE}&page={page}")
+        if not isinstance(comments, list) or len(comments) > COMMENTS_PER_PAGE:
+            raise ValueError("invalid issue comments response")
+        found = False
+        for comment in comments:
+            if (not isinstance(comment, dict) or not isinstance(comment.get("body"), str)
+                    or len(comment["body"]) > MAX_BODY_CHARS):
+                raise ValueError("missing, invalid or oversized issue comment body")
+            found = found or marker in comment["body"]
+        if found:
+            return True
+        if len(comments) < COMMENTS_PER_PAGE:
+            return False
+    raise ApiError("issue comments pagination cap exhausted before finding landing marker")
+
+
 def sync_pull_issues(context, issues, api, *, dry_run=False, log=print):
-    comment = f"Landed on devel in #{context.number} ({context.sha[:10]})."
+    marker = f"<!-- devel-issue-sync:pr={context.number} -->"
+    comment = f"Landed on devel in #{context.number} ({context.sha[:10]}).\n\n{marker}"
     failed = False
     for number in issues:
         path = f"/issues/{number}"
@@ -343,9 +385,10 @@ def sync_pull_issues(context, issues, api, *, dry_run=False, log=print):
             if existing_milestone is None and context.milestone is not None:
                 update["milestone"] = context.milestone
             # Publish the explanation before the final state/milestone update.
-            # REST cannot make these two writes atomic; a failed PATCH can leave
-            # the comment on an open issue, and is reported as a batch failure.
-            api.request("POST", path + "/comments", {"body": comment})
+            # A failed PATCH can leave the comment on an open issue. The stable
+            # marker makes the next reconciliation retry only the final update.
+            if not has_landing_comment(path, marker, api):
+                api.request("POST", path + "/comments", {"body": comment})
             api.request("PATCH", path, update)
             log(f"Closed #{number}: {comment}")
         except (ApiError, ValueError) as error:
@@ -381,7 +424,7 @@ def main(argv=None):
         context = event_context(event)
         if context is None:
             return 0
-        api = GitHubApi(context.repository, os.environ.get("GITHUB_TOKEN", ""))
+        api = GitHubApi(context, os.environ.get("GITHUB_TOKEN", ""))
         return sync_issues(event, api, dry_run=args.dry_run)
     except (OSError, KeyError, ValueError) as error:
         print(f"ERROR devel issue sync: {error}", file=sys.stderr)

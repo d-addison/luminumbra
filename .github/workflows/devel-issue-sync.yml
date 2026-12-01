@@ -3,6 +3,9 @@ name: Devel issue sync
 on:
   push:
     branches: [devel]
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
 
 permissions:
   issues: write
@@ -18,12 +21,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      # Run the pushed devel script. Event SHAs and fetched bodies are read as
-      # data by Python, never interpolated into shell code.
+      # Run the trusted devel script for every trigger. Event metadata and
+      # fetched bodies are data, never interpolated into shell code.
       - name: Check out devel sync script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: devel
           sparse-checkout: tools/ci/devel_issue_sync.py
           sparse-checkout-cone-mode: false
           persist-credentials: false

@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 import copy
+from datetime import datetime, timedelta, timezone
 from http.client import IncompleteRead
 import importlib.util
 import io
@@ -23,7 +24,17 @@ SPEC.loader.exec_module(sync)
 
 SHA = "1234567890abcdef" + "0" * 24
 OTHER_SHA = "a" * 40
-LOOKUP = f"/commits/{SHA}/pulls?per_page=100&page=1"
+NOW = datetime(2026, 11, 30, 12, tzinfo=timezone.utc)
+LOOKUP = "/pulls?state=closed&base=devel&sort=updated&direction=desc&per_page=100&page=1"
+COMMENTS = "/issues/1/comments?per_page=100&page=1"
+MARKER = "<!-- devel-issue-sync:pr=70 -->"
+COMMENT = f"Landed on devel in #70 (1234567890).\n\n{MARKER}"
+
+
+def setUpModule():
+    environment = patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push", "GITHUB_REPOSITORY": ""})
+    environment.start()
+    unittest.addModuleCleanup(environment.stop)
 
 
 def event():
@@ -32,7 +43,8 @@ def event():
 
 
 def pull(body="Closes #1", milestone=None):
-    return {"number": 70, "body": body, "merged_at": "2026-01-01T00:00:00Z", "state": "closed",
+    return {"number": 70, "body": body, "merged_at": "2026-11-30T12:00:00Z",
+            "updated_at": "2026-11-30T12:00:00Z", "state": "closed",
             "merge_commit_sha": SHA, "milestone": milestone,
             "base": {"ref": "devel", "repo": {"full_name": "owner/repository"}}}
 
@@ -42,18 +54,24 @@ def issue(number=1, state="open", milestone=None):
 
 
 class FakeApi:
-    def __init__(self, issues=None, failures=None, pulls=None):
+    def __init__(self, issues=None, failures=None, pulls=None, comments=None):
         self.issues = {1: issue()} if issues is None else issues
         self.failures = {} if failures is None else failures
         self.pulls = {LOOKUP: [pull()]} if pulls is None else pulls
+        self.comments = {} if comments is None else comments
         self.calls = []
 
     def request(self, method, path, data=None):
         self.calls.append((method, path, copy.deepcopy(data)))
         if (method, path) in self.failures:
             raise self.failures[method, path]
-        if method == "GET" and path.startswith("/commits/"):
+        if method == "GET" and path.startswith("/pulls?"):
             return copy.deepcopy(self.pulls.get(path, []))
+        if method == "GET" and "/comments?" in path:
+            return copy.deepcopy(self.comments.get(path, []))
+        if method == "POST":
+            first_page = path + "?per_page=100&page=1"
+            self.comments.setdefault(first_page, []).append(copy.deepcopy(data))
         if method == "GET":
             return copy.deepcopy(self.issues[int(path.rsplit("/", 1)[1])])
         if method == "PATCH":
@@ -125,6 +143,39 @@ class ParsingTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertEqual(sync.closing_issues(body), expected)
 
+    def test_closing_fence_requires_at_most_three_spaces_same_character_and_length(self):
+        for character in ("`", "~"):
+            for indentation, expected in (("", [42]), ("   ", [42]), ("    ", []), ("\t", [])):
+                for newline in ("\n", "\r\n", "\r"):
+                    body = (character * 3 + newline + indentation + character * 3
+                            + newline + "closes #42")
+                    with self.subTest(character=character, indentation=repr(indentation), newline=repr(newline)):
+                        self.assertEqual(sync.closing_issues(body), expected)
+            for closer, expected in ((character * 2, []), (character * 4, [42]),
+                                     (character * 3 + " trailing", []),
+                                     (("~" if character == "`" else "`") * 3, [])):
+                with self.subTest(closer=closer):
+                    self.assertEqual(sync.closing_issues(character * 3 + "\n" + closer + "\ncloses #42"), expected)
+
+    def test_fence_quote_spacing_and_container_indentation_are_independent(self):
+        for opening in ("> ", ">", "   > "):
+            for closing in ("> ", ">", "   >"):
+                with self.subTest(opening=opening, closing=closing):
+                    self.assertEqual(sync.closing_issues(
+                        opening + "```\n> closes #1\n" + closing + "```\ncloses #42"), [42])
+        for prefix, content_prefix in (("> > ", ">> "), ("> - ", ">   "), ("- - ", "    ")):
+            for indentation, expected in (("   ", [42]), ("    ", [])):
+                with self.subTest(prefix=prefix, indentation=repr(indentation)):
+                    self.assertEqual(sync.closing_issues(
+                        prefix + "```\n" + content_prefix + indentation + "```\ncloses #42"), expected)
+        self.assertEqual(sync.closing_issues("```\n> ```\ncloses #42"), [])
+
+    def test_blank_lines_end_paragraphs_before_inline_code_matching(self):
+        for blank_line in ("\n\n", "\n   \n", "\r\n\t\r\n"):
+            with self.subTest(blank_line=repr(blank_line)):
+                self.assertEqual(sync.closing_issues("`example" + blank_line + "closes #42 `"), [42])
+        self.assertEqual(sync.closing_issues("`example\ncloses #42 `"), [])
+
     def test_cap_is_first_twenty_unique_references_in_body_order(self):
         for count in (0, 19, 20, 21, 25):
             messages = []
@@ -136,7 +187,7 @@ class ParsingTests(unittest.TestCase):
         for digits in ("0", "000", str(1 << 63), "9" * 5000):
             api = FakeApi(pulls={LOOKUP: [pull("closes #1; fixes #" + digits)]})
             with self.subTest(digits=digits[:30]):
-                self.assertEqual(sync.sync_issues(event(), api, log=lambda _: None), 1)
+                self.assertEqual(sync.sync_issues(event(), api, log=lambda _: None, now=NOW), 1)
             self.assertEqual(api.calls, [("GET", LOOKUP, None)])
 
 
@@ -144,7 +195,7 @@ class SyncTests(unittest.TestCase):
     def run_sync(self, api=None, payload=None, **kwargs):
         api = FakeApi() if api is None else api
         messages = []
-        result = sync.sync_issues(event() if payload is None else payload, api, log=messages.append, **kwargs)
+        result = sync.sync_issues(event() if payload is None else payload, api, log=messages.append, now=NOW, **kwargs)
         return result, api, messages
 
     def test_close_comment_and_repeat_skip_are_idempotent(self):
@@ -153,11 +204,86 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(api.calls, [
             ("GET", LOOKUP, None),
             ("GET", "/issues/1", None),
-            ("POST", "/issues/1/comments", {"body": "Landed on devel in #70 (1234567890)."}),
+            ("GET", COMMENTS, None),
+            ("POST", "/issues/1/comments", {"body": COMMENT}),
             ("PATCH", "/issues/1", {"state": "closed"})])
         api.calls.clear()
         self.assertEqual(self.run_sync(api)[0], 0)
         self.assertEqual(api.calls, [("GET", LOOKUP, None), ("GET", "/issues/1", None)])
+
+    def test_existing_marker_on_open_issue_retries_patch_without_second_comment(self):
+        for existing, inherited in ((None, {"number": 4}), ({"number": 8}, {"number": 4})):
+            api = FakeApi({1: issue(milestone=existing)}, pulls={LOOKUP: [pull(milestone=inherited)]},
+                          comments={COMMENTS: [{"body": COMMENT}]})
+            result, api, _ = self.run_sync(api)
+            self.assertEqual(result, 0)
+            self.assertFalse(any(method == "POST" for method, _, _ in api.calls))
+            self.assertEqual(api.issues[1]["state"], "closed")
+            self.assertEqual(api.issues[1]["milestone"], 4 if existing is None else existing)
+
+    def test_failed_patch_rerun_reuses_persisted_marker(self):
+        api = FakeApi(failures={("PATCH", "/issues/1"): sync.ApiError("offline")})
+        result, api, messages = self.run_sync(api)
+        self.assertEqual(result, 1)
+        self.assertIn("offline", " ".join(messages))
+        self.assertEqual(api.issues[1]["state"], "open")
+        self.assertEqual(api.comments[COMMENTS], [{"body": COMMENT}])
+        api.failures.clear()
+        self.assertEqual(self.run_sync(api)[0], 0)
+        self.assertEqual(api.issues[1]["state"], "closed")
+        self.assertEqual(sum(method == "POST" for method, _, _ in api.calls), 1)
+
+    def test_comment_pagination_finds_marker_or_proves_it_absent(self):
+        page_two = COMMENTS.replace("&page=1", "&page=2")
+        for second_page, posts in (([], 1), ([{"body": COMMENT}], 0),
+                                   ([{"body": "<!-- devel-issue-sync:pr=700 -->"}], 1)):
+            with self.subTest(second_page=second_page):
+                api = FakeApi(comments={COMMENTS: [{"body": "unrelated"}] * 100, page_two: second_page})
+                result, api, _ = self.run_sync(api)
+                self.assertEqual(result, 0)
+                self.assertEqual(api.calls[2:4], [("GET", COMMENTS, None), ("GET", page_two, None)])
+                self.assertEqual(sum(method == "POST" for method, _, _ in api.calls), posts)
+                self.assertEqual(api.issues[1]["state"], "closed")
+
+    def test_later_comment_page_failure_never_posts_or_closes(self):
+        page_two = COMMENTS.replace("&page=1", "&page=2")
+        for response in (None, {}, [{}], sync.ApiError("partial read"), sync.ApiError("deadline expired")):
+            failures = {("GET", page_two): response} if isinstance(response, sync.ApiError) else {}
+            api = FakeApi(comments={COMMENTS: [{"body": "unrelated"}] * 100, page_two: response}, failures=failures)
+            result, api, messages = self.run_sync(api)
+            self.assertEqual(result, 1)
+            self.assertEqual(api.issues[1]["state"], "open")
+            self.assertTrue(all(method == "GET" for method, _, _ in api.calls))
+            self.assertIn("ERROR issue #1", " ".join(messages))
+
+    def test_comment_page_cap_is_visible_and_last_page_marker_is_accepted(self):
+        comments = {COMMENTS.replace("&page=1", f"&page={page}"): [{"body": "unrelated"}] * 100
+                    for page in range(1, sync.MAX_COMMENT_PAGES + 1)}
+        for found in (False, True):
+            pages = copy.deepcopy(comments)
+            if found:
+                pages[COMMENTS.replace("&page=1", f"&page={sync.MAX_COMMENT_PAGES}")][-1] = {"body": COMMENT}
+            result, api, messages = self.run_sync(FakeApi(comments=pages))
+            self.assertEqual(result, int(not found))
+            self.assertEqual(len(api.calls), 2 + sync.MAX_COMMENT_PAGES + int(found))
+            self.assertEqual(api.issues[1]["state"], "closed" if found else "open")
+            self.assertFalse(any(method == "POST" for method, _, _ in api.calls))
+            if not found:
+                self.assertIn("comments pagination cap exhausted", " ".join(messages))
+                self.assertTrue(all(method == "GET" for method, _, _ in api.calls))
+
+    def test_invalid_partial_or_oversized_comments_prevent_writes(self):
+        for comments in (None, {}, [{}], [None], [{"body": None}], [{"body": 1}],
+                         [{"body": "x" * (sync.MAX_BODY_CHARS + 1)}], [{"body": ""}] * 101,
+                         [{"body": COMMENT}, {}]):
+            with self.subTest(comments=str(comments)[:80]):
+                result, api, messages = self.run_sync(FakeApi(comments={COMMENTS: comments}))
+                self.assertEqual(result, 1)
+                self.assertTrue(all(method == "GET" for method, _, _ in api.calls))
+                self.assertEqual(api.issues[1]["state"], "open")
+                self.assertIn("ERROR issue #1", " ".join(messages))
+        api = FakeApi(comments={COMMENTS: [{"body": "x" * sync.MAX_BODY_CHARS}]})
+        self.assertEqual(self.run_sync(api)[0], 0)
 
     def test_closed_issues_and_pull_requests_never_get_writes(self):
         api = FakeApi({1: issue(state="closed"), 2: {**issue(2), "pull_request": {}}},
@@ -178,7 +304,7 @@ class SyncTests(unittest.TestCase):
                     expected = {"state": "closed"}
                     if existing is None and inherited is not None:
                         expected["milestone"] = 4
-                    self.assertEqual(api.calls[3], ("PATCH", "/issues/1", expected))
+                    self.assertEqual(api.calls[4], ("PATCH", "/issues/1", expected))
 
     def test_dry_run_prints_conditional_actions_without_issue_api_calls(self):
         for milestone in (None, {"number": 4}):
@@ -197,15 +323,18 @@ class SyncTests(unittest.TestCase):
         api = FakeApi({number: issue(number) for number in range(1, 21)}, pulls={LOOKUP: [pull(body)]})
         result, api, messages = self.run_sync(api)
         self.assertEqual(result, 0)
-        self.assertEqual(len(api.calls), 61)
+        self.assertEqual(len(api.calls), 81)
         self.assertEqual([path for method, path, _ in api.calls if method == "GET"],
-                         [LOOKUP] + [f"/issues/{number}" for number in range(1, 21)])
+                         [LOOKUP] + [path for number in range(1, 21)
+                                     for path in (f"/issues/{number}",
+                                                  f"/issues/{number}/comments?per_page=100&page=1")])
         self.assertIn("stopping after the first 20", messages[0])
 
     def test_each_request_failure_fails_batch_but_other_issues_continue(self):
         for method, path, calls_before_next in (("GET", "/issues/1", 2),
-                                               ("POST", "/issues/1/comments", 3),
-                                               ("PATCH", "/issues/1", 4)):
+                                               ("GET", COMMENTS, 3),
+                                               ("POST", "/issues/1/comments", 4),
+                                               ("PATCH", "/issues/1", 5)):
             with self.subTest(method=method):
                 api = FakeApi({1: issue(), 2: issue(2)}, {(method, path): sync.ApiError("network unavailable")},
                               pulls={LOOKUP: [pull("fixes #1 closes #2")]})
@@ -239,13 +368,12 @@ class SyncTests(unittest.TestCase):
 
     def test_invalid_event_metadata_refuses_all_writes(self):
         invalid = [None, [], {}, {**event(), "repository": {"full_name": "owner/../elsewhere"}}]
-        for key in event():
+        for key in ("ref", "repository", "deleted", "forced"):
             payload = event()
             del payload[key]
             invalid.append(payload)
         for key, value in (("repository", {"full_name": "owner/.."}), ("repository", {"full_name": 1}),
-                           ("deleted", 1), ("forced", None), ("commits", None), ("commits", [{}]),
-                           ("commits", [None]), ("commits", [{"id": "bad"}]), ("after", "abc")):
+                           ("deleted", 1), ("forced", None)):
             invalid.append({**event(), key: value})
         for payload in invalid:
             api = Mock()
@@ -264,10 +392,10 @@ class PushTests(unittest.TestCase):
     def run_sync(self, payload=None, api=None):
         api = FakeApi() if api is None else api
         messages = []
-        result = sync.sync_issues(event() if payload is None else payload, api, log=messages.append)
+        result = sync.sync_issues(event() if payload is None else payload, api, log=messages.append, now=NOW)
         return result, api, messages
 
-    def test_after_sha_closes_only_issues_in_landed_body(self):
+    def test_push_commit_messages_do_not_supply_closing_references(self):
         payload = {**event(), "head_commit": {"message": "Closes #2"},
                    "commits": [{"id": SHA, "message": "Closes #2"}]}
         api = FakeApi({1: issue(), 2: issue(2)}, pulls={LOOKUP: [pull("Closes #1; `fixes #2`")]})
@@ -280,18 +408,15 @@ class PushTests(unittest.TestCase):
     def test_non_landed_or_foreign_pull_requests_are_ignored(self):
         for key, value in (("state", "open"), ("merged_at", None),
                            ("base", {"ref": "main", "repo": {"full_name": "owner/repository"}}),
-                           ("base", {"ref": "devel", "repo": {"full_name": "other/repository"}}),
-                           ("merge_commit_sha", OTHER_SHA)):
+                           ("base", {"ref": "devel", "repo": {"full_name": "other/repository"}})):
             with self.subTest(key=key, value=value):
                 result, api, _ = self.run_sync(api=FakeApi(pulls={LOOKUP: [{**pull(), key: value}]}))
                 self.assertEqual(result, 0)
                 self.assertEqual(api.calls, [("GET", LOOKUP, None)])
 
-    def test_other_ref_deleted_forced_and_over_cap_pushes_are_logged_without_requests(self):
-        too_many = [{"id": f"{number:040x}"} for number in range(51)]
+    def test_other_ref_deleted_and_forced_pushes_are_logged_without_requests(self):
         cases = [{**event(), "ref": "refs/heads/main"}, {**event(), "deleted": True},
-                 {**event(), "forced": True}, {**event(), "commits": too_many},
-                 {**event(), "commits": too_many[:-1]}]  # after is the 51st unique SHA.
+                 {**event(), "forced": True}]
         for payload in cases:
             with self.subTest(payload=str(payload)[:150]):
                 result, api, messages = self.run_sync(payload)
@@ -299,26 +424,34 @@ class PushTests(unittest.TestCase):
                 self.assertEqual(api.calls, [])
                 self.assertTrue(messages)
 
-    def test_commit_deduplication_and_exact_cap_include_after(self):
-        commits = [{"id": f"{number:040x}"} for number in range(49)]
-        commits.extend([{"id": SHA}, {"id": SHA.upper()}])
-        result, api, _ = self.run_sync({**event(), "commits": commits})
-        self.assertEqual(result, 0)
-        self.assertEqual(len([call for call in api.calls if call[1].startswith("/commits/")]), 50)
-        self.assertEqual(api.issues[1]["state"], "closed")
-
-    def test_two_shas_and_repeated_pages_process_same_pull_once(self):
-        payload = {**event(), "commits": [{"id": OTHER_SHA}]}
-        other_lookup = f"/commits/{OTHER_SHA}/pulls?per_page=100&page=1"
-        api = FakeApi(pulls={other_lookup: [{**pull(), "merge_commit_sha": OTHER_SHA}],
-                            LOOKUP: [pull(), pull()]})
+    def test_burst_reconciles_all_three_merges_when_event_names_only_last(self):
+        pulls = [{**pull(f"closes #{number}"), "number": number + 70,
+                  "merge_commit_sha": f"{number:040x}"} for number in range(1, 4)]
+        payload = {**event(), "commits": [{"id": pulls[-1]["merge_commit_sha"]}],
+                   "after": pulls[-1]["merge_commit_sha"]}
+        api = FakeApi({number: issue(number) for number in range(1, 4)}, pulls={LOOKUP: pulls})
         result, api, _ = self.run_sync(payload, api)
         self.assertEqual(result, 0)
-        self.assertEqual(len([call for call in api.calls if call[0] == "POST"]), 1)
-        self.assertEqual(len([call for call in api.calls if call[1].startswith("/commits/")]), 2)
+        self.assertEqual([api.issues[number]["state"] for number in range(1, 4)], ["closed"] * 3)
+        self.assertEqual(sum(method == "POST" for method, _, _ in api.calls), 3)
+
+    def test_commit_count_and_contents_do_not_limit_reconciliation(self):
+        for commits in ([{"id": f"{number:040x}"} for number in range(100)], None, [{}]):
+            result, api, _ = self.run_sync({**event(), "commits": commits, "after": "unused"})
+            self.assertEqual(result, 0)
+            self.assertEqual(sum(path.startswith("/pulls?") for _, path, _ in api.calls), 1)
+            self.assertEqual(api.issues[1]["state"], "closed")
+
+    def test_repeated_pages_process_same_pull_once(self):
+        page_two = LOOKUP.replace("&page=1", "&page=2")
+        api = FakeApi(pulls={LOOKUP: [pull()] * 100, page_two: [pull()]})
+        result, api, _ = self.run_sync(api=api)
+        self.assertEqual(result, 0)
+        self.assertEqual(sum(method == "POST" for method, _, _ in api.calls), 1)
+        self.assertEqual(sum(path.startswith("/pulls?") for _, path, _ in api.calls), 2)
 
     def test_pagination_reads_later_pages_and_empty_results(self):
-        page_two = f"/commits/{SHA}/pulls?per_page=100&page=2"
+        page_two = LOOKUP.replace("&page=1", "&page=2")
         ignored = {**pull(), "merged_at": None}
         for second_page in ([], [pull()]):
             with self.subTest(second_page=second_page):
@@ -331,11 +464,61 @@ class PushTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(api.calls, [("GET", LOOKUP, None)])
 
+    def test_window_boundaries_and_old_merges_updated_recently(self):
+        cutoff = NOW - timedelta(hours=sync.WINDOW_HOURS)
+        for merged, expected in ((NOW, "closed"), (cutoff, "closed"),
+                                 (cutoff - timedelta(seconds=1), "open")):
+            timestamp = merged.strftime("%Y-%m-%dT%H:%M:%SZ")
+            with self.subTest(merged=timestamp):
+                api = FakeApi(pulls={LOOKUP: [{**pull(), "merged_at": timestamp}]})
+                result, api, _ = self.run_sync(api=api)
+                self.assertEqual(result, 0)
+                self.assertEqual(api.issues[1]["state"], expected)
+        old = {**pull(), "merged_at": (cutoff - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        api = FakeApi(pulls={LOOKUP: [old] * 100, LOOKUP.replace("&page=1", "&page=2"): [pull()]})
+        self.assertEqual(self.run_sync(api=api)[0], 0)
+        self.assertEqual(api.issues[1]["state"], "closed")
+
+    def test_old_updated_boundary_completes_even_a_full_last_page(self):
+        old = {**pull(), "merged_at": None, "updated_at": "2026-11-22T00:00:00Z"}
+        pages = {LOOKUP.replace("&page=1", f"&page={page}"): [{**pull(), "merged_at": None}] * 100
+                 for page in range(1, sync.MAX_PULL_PAGES + 1)}
+        pages[LOOKUP.replace("&page=1", f"&page={sync.MAX_PULL_PAGES}")][-1] = old
+        result, api, _ = self.run_sync(api=FakeApi(pulls=pages))
+        self.assertEqual(result, 0)
+        self.assertEqual(len(api.calls), sync.MAX_PULL_PAGES)
+        self.assertTrue(all(method == "GET" for method, _, _ in api.calls))
+
+    def test_full_pull_page_cap_cannot_succeed_with_incomplete_window(self):
+        pages = {LOOKUP.replace("&page=1", f"&page={page}"): [pull()] * 100
+                 for page in range(1, sync.MAX_PULL_PAGES + 1)}
+        result, api, messages = self.run_sync(api=FakeApi(pulls=pages))
+        self.assertEqual(result, 1)
+        self.assertEqual(len(api.calls), sync.MAX_PULL_PAGES)
+        self.assertIn("pagination cap exhausted", " ".join(messages))
+        self.assertTrue(all(method == "GET" for method, _, _ in api.calls))
+
+    def test_timestamp_failures_and_unsorted_results_prevent_writes(self):
+        bad = []
+        for key in ("updated_at", "merged_at"):
+            for value in (False, "", "2026-11-30", "2026-02-30T12:00:00Z", "2026-11-30T12:00:00+00:00"):
+                bad.append([{**pull(), key: value}])
+        bad.extend(([{**pull(), "merged_at": "2026-12-01T12:00:00Z", "updated_at": "2026-12-01T12:00:00Z"}],
+                    [{**pull(), "updated_at": "2026-11-29T12:00:00Z"}],
+                    [{**pull(), "merged_at": None, "updated_at": "2026-11-29T12:00:00Z"}, pull()]))
+        for pulls in bad:
+            with self.subTest(pulls=pulls):
+                result, api, messages = self.run_sync(api=FakeApi(pulls={LOOKUP: pulls}))
+                self.assertEqual(result, 1)
+                self.assertEqual(api.calls, [("GET", LOOKUP, None)])
+                self.assertIn("ERROR discovering", " ".join(messages))
+
     def test_lookup_failures_or_partial_metadata_prevent_all_writes(self):
         bad_pulls = [None, {}, {**pull(), "number": True}, {**pull(), "number": -1},
                      {**pull(), "body": []}, {**pull(), "body": "x" * 65537},
                      {**pull(), "milestone": {}}, {**pull(), "milestone": {"number": True}},
-                     {**pull(), "base": None}, {**pull(), "base": {"ref": "devel"}}]
+                     {**pull(), "base": None}, {**pull(), "base": {"ref": "devel"}},
+                     {**pull(), "merge_commit_sha": None}, {**pull(), "merge_commit_sha": "abc"}]
         for key in pull():
             partial = pull()
             del partial[key]
@@ -352,6 +535,17 @@ class PushTests(unittest.TestCase):
             self.assertEqual(self.run_sync(api=api)[0], 1)
             self.assertEqual(api.calls, [("GET", LOOKUP, None)])
 
+    def test_later_pull_page_failure_prevents_partial_reconciliation(self):
+        page_two = LOOKUP.replace("&page=1", "&page=2")
+        for response in (None, {}, [{}], sync.ApiError("partial read"), sync.ApiError("deadline expired")):
+            failures = {("GET", page_two): response} if isinstance(response, sync.ApiError) else {}
+            api = FakeApi(pulls={LOOKUP: [pull()] * 100, page_two: response}, failures=failures)
+            result, api, messages = self.run_sync(api=api)
+            self.assertEqual(result, 1)
+            self.assertEqual(api.calls, [("GET", LOOKUP, None), ("GET", page_two, None)])
+            self.assertEqual(api.issues[1]["state"], "open")
+            self.assertIn("ERROR discovering", " ".join(messages))
+
     def test_discovery_budget_and_context_cap_refuse_before_writes(self):
         for cap in (0, 1):
             with self.subTest(cap=cap), patch.object(sync, "MAX_REQUESTS", cap):
@@ -361,10 +555,12 @@ class PushTests(unittest.TestCase):
                 self.assertLessEqual(len(api.calls), cap)
                 self.assertTrue(messages)
         for count in (50, 51):
-            with self.subTest(merged_pulls=count):
+            with self.subTest(merged_pulls=count), patch.object(sync, "MAX_PULLS", 50):
                 pulls = [{**pull(), "number": number} for number in range(1, count + 1)]
-                result, api, _ = self.run_sync(api=FakeApi(pulls={LOOKUP: pulls}))
+                result, api, messages = self.run_sync(api=FakeApi(pulls={LOOKUP: pulls}))
                 self.assertEqual(result, int(count > 50))
+                if count > 50:
+                    self.assertIn("more than 50 merged pull requests", " ".join(messages))
                 if count > 50:
                     self.assertEqual(api.calls, [("GET", LOOKUP, None)])
                 else:
@@ -372,13 +568,29 @@ class PushTests(unittest.TestCase):
 
     def test_write_budget_is_shared_with_discovery(self):
         for cap, expected_methods in ((1, ["GET"]), (2, ["GET", "GET"]),
-                                      (3, ["GET", "GET", "POST"]),
-                                      (4, ["GET", "GET", "POST", "PATCH"])):
+                                      (3, ["GET", "GET", "GET"]),
+                                      (4, ["GET", "GET", "GET", "POST"]),
+                                      (5, ["GET", "GET", "GET", "POST", "PATCH"])):
             with self.subTest(cap=cap), patch.object(sync, "MAX_REQUESTS", cap):
-                result, api, _ = self.run_sync()
-                self.assertEqual(result, int(cap < 4))
+                result, api, messages = self.run_sync()
+                self.assertEqual(result, int(cap < 5))
+                if cap < 5:
+                    self.assertIn("request budget exhausted", " ".join(messages))
                 self.assertEqual([method for method, _, _ in api.calls], expected_methods)
-                self.assertEqual(api.issues[1]["state"], "closed" if cap == 4 else "open")
+                self.assertEqual(api.issues[1]["state"], "closed" if cap == 5 else "open")
+
+
+class CapacityTests(unittest.TestCase):
+    def test_caps_cover_observed_devel_landing_rate_within_the_token_limit(self):
+        # Devel merged 55 pull requests in 48 hours and 172 in seven days (2026-11-30).
+        # A cap below the real rate would make every scheduled run exit non-zero.
+        self.assertEqual(sync.WINDOW_HOURS, 48)
+        self.assertGreaterEqual(sync.MAX_PULLS, 5 * 55)
+        self.assertLessEqual(sync.MAX_PULLS, sync.MAX_PULL_PAGES * sync.PULLS_PER_PAGE)
+        # One issue GET per named issue at the observed peak fits the budget, and the
+        # budget stays under GITHUB_TOKEN's 1,000 requests per hour.
+        self.assertGreaterEqual(sync.MAX_REQUESTS, sync.MAX_PULL_PAGES + 2 * 55 * 2)
+        self.assertLess(sync.MAX_REQUESTS, 1000)
 
 
 class RestTests(unittest.TestCase):
@@ -426,18 +638,19 @@ class RestTests(unittest.TestCase):
         with self.assertRaises(sync.ApiError):
             self.api.request("GET", "/issues/1")
 
-    def test_rest_accepts_commit_pull_arrays_without_weakening_issue_shapes(self):
+    def test_rest_accepts_pull_and_comment_arrays_without_weakening_issue_shapes(self):
+        for path in (LOOKUP, COMMENTS):
+            self.response(b"[]")
+            self.assertEqual(self.api.request("GET", path), [])
+            self.response(b"{}")
+            with self.assertRaises(sync.ApiError):
+                self.api.request("GET", path)
         self.response(json.dumps([pull()]).encode("utf-8"))
         self.assertEqual(self.api.request("GET", LOOKUP), [pull()])
-        self.response(b"[]")
-        self.assertEqual(self.api.request("GET", LOOKUP), [])
         for method, path in (("GET", "/issues/1"), ("POST", "/issues/1/comments"), ("PATCH", "/issues/1")):
             with self.subTest(method=method), self.assertRaises(sync.ApiError):
                 self.response(b"[]")
                 self.api.request(method, path)
-        with self.assertRaises(sync.ApiError):
-            self.response(b"{}")
-            self.api.request("GET", LOOKUP)
 
     def test_response_limit_and_expired_deadline_refuse_further_work(self):
         self.response(b" " * (sync.MAX_RESPONSE_BYTES - 2) + b"{}")
@@ -466,6 +679,49 @@ class RestTests(unittest.TestCase):
 
 
 class EntryPointTests(unittest.TestCase):
+    def setUp(self):
+        clock = patch.object(sync, "datetime", wraps=datetime)
+        self.addCleanup(clock.stop)
+        clock.start().now.return_value = NOW
+
+    def test_schedule_dispatch_and_push_repository_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "event.json"
+            for name in ("push", "schedule", "workflow_dispatch"):
+                for from_event in (False, True):
+                    payload = event() if name == "push" else {"schedule": "0 * * * *"} if name == "schedule" else {"inputs": {}}
+                    if from_event:
+                        payload["repository"] = event()["repository"]
+                    else:
+                        payload.pop("repository", None)
+                    path.write_text(json.dumps(payload), encoding="utf-8")
+                    api = FakeApi()
+                    with self.subTest(name=name, from_event=from_event), patch.dict(
+                            os.environ, {"GITHUB_EVENT_PATH": str(path), "GITHUB_TOKEN": "test-token",
+                                         "GITHUB_REPOSITORY": "owner/repository", "GITHUB_EVENT_NAME": name},
+                            clear=True), patch.object(sync, "GitHubApi", return_value=api) as constructor, redirect_stdout(io.StringIO()):
+                        self.assertEqual(sync.main([]), 0)
+                    constructor.assert_called_once_with("owner/repository", "test-token")
+                    self.assertEqual(api.issues[1]["state"], "closed")
+
+    def test_unknown_event_and_missing_or_invalid_repository_refuse_api(self):
+        cases = [("pull_request", {}, "owner/repository"), ("schedule", {}, None),
+                 ("workflow_dispatch", {}, "owner/.."), ("schedule", {"repository": None}, "owner/repository"),
+                 ("schedule", {"repository": {}}, "owner/repository"),
+                 ("schedule", {"repository": {"full_name": ""}}, "owner/repository")]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "event.json"
+            for name, payload, repository in cases:
+                path.write_text(json.dumps(payload), encoding="utf-8")
+                environment = {"GITHUB_EVENT_PATH": str(path), "GITHUB_TOKEN": "test-token", "GITHUB_EVENT_NAME": name}
+                if repository is not None:
+                    environment["GITHUB_REPOSITORY"] = repository
+                with self.subTest(name=name, payload=payload, repository=repository), patch.dict(
+                        os.environ, environment, clear=True), patch.object(sync, "GitHubApi") as constructor, redirect_stderr(io.StringIO()) as output:
+                    self.assertEqual(sync.main([]), 1)
+                constructor.assert_not_called()
+                self.assertIn("ERROR devel issue sync", output.getvalue())
+
     def test_dry_run_cli_reads_event_and_only_looks_up_landed_pulls(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "event file \u03a9.json"
@@ -482,8 +738,7 @@ class EntryPointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "event.json"
             cases = [{**event(), "ref": "refs/heads/main"}, {**event(), "deleted": True},
-                     {**event(), "forced": True},
-                     {**event(), "commits": [{"id": f"{number:040x}"} for number in range(51)]}]
+                     {**event(), "forced": True}]
             for payload in cases:
                 path.write_text(json.dumps(payload), encoding="utf-8")
                 with self.subTest(payload=str(payload)[:100]), patch.dict(
@@ -547,7 +802,7 @@ class WiringTests(unittest.TestCase):
     def test_workflow_runs_only_trusted_base_with_exact_permissions_and_trigger(self):
         workflow = (ROOT / ".github/workflows/devel-issue-sync.yml").read_text(encoding="utf-8")
         trigger = workflow.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
-        self.assertEqual(trigger.strip(), "push:\n    branches: [devel]")
+        self.assertEqual(trigger.strip(), 'push:\n    branches: [devel]\n  schedule:\n    - cron: "0 * * * *"\n  workflow_dispatch:')
         permissions = workflow.split("\npermissions:\n", 1)[1].split("\nconcurrency:\n", 1)[0]
         self.assertEqual(permissions.strip(), "issues: write\n  pull-requests: read\n  contents: read")
         self.assertEqual(workflow.count("permissions:"), 1)
@@ -555,7 +810,7 @@ class WiringTests(unittest.TestCase):
         concurrency = workflow.split("\nconcurrency:\n", 1)[1].split("\njobs:\n", 1)[0]
         self.assertEqual(concurrency.strip(), "group: devel-issue-sync\n  cancel-in-progress: false")
         self.assertIn("    timeout-minutes: 5\n", workflow)
-        self.assertIn("          ref: ${{ github.sha }}\n", workflow)
+        self.assertIn("          ref: devel\n", workflow)
         self.assertIn("          sparse-checkout: tools/ci/devel_issue_sync.py\n", workflow)
         self.assertIn("          persist-credentials: false\n", workflow)
         self.assertIn("          sparse-checkout-cone-mode: false\n", workflow)
