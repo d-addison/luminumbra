@@ -62,6 +62,14 @@ class TemporalTests(unittest.TestCase):
         self.assertIn('TWILIGHT_CLIFF', tc.HARD_FLAGS)
         self.assertNotIn('TWILIGHT_CLIFF', tc.analyze_frames(sequence(values=(120, 100, 40, 40)))['flags'])
 
+    def test_twilight_slope_is_invariant_under_subdivision(self):
+        for frames in (sequence((30, -30), (120, 40)),
+                       sequence((30, 6, -18, -30), (120, 88, 56, 40)),
+                       sequence((-30, 30), (40, 120))):
+            result = tc.analyze_frames(frames)
+            # Frame luma is float32; retain its output precision in the comparison.
+            self.assertAlmostEqual(result['largest_twilight_drop_per_degree'], 80/60, places=6)
+
     def test_interpolation_rising_and_both_crossings(self):
         rising = tc.analyze_frames(sequence((-10, 0, 4), (10, 30, 90)))
         crossing = rising['twilight_crossings'][0]

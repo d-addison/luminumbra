@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -31,6 +32,19 @@ struct SkyDeckMetrics {
     }
 };
 
+inline constexpr bool SkyDeckExpected(bool storm, std::string_view angle, double cloud_coverage) {
+    return storm && (angle == "yaw120" || angle == "yaw240" || angle == "up25") &&
+           cloud_coverage >= kSkyDeckMinCloudCoverage &&
+           cloud_coverage <= (std::numeric_limits<double>::max)();
+}
+
+inline bool SkyDeckMissed(const SkyDeckMetrics& metrics,
+                          bool storm,
+                          std::string_view angle,
+                          double cloud_coverage) {
+    return SkyDeckExpected(storm, angle, cloud_coverage) && !metrics.judged;
+}
+
 // GL-free capture helper, like WaterVisibilityMask: tightly packed, bottom-up
 // RGB8 from glReadPixels, with Rec.709 luma in display-byte units (not linearized).
 // Fractions preserve the calibrated framing: low [0.36,0.49), high [0.05,0.30)
@@ -43,8 +57,7 @@ inline SkyDeckMetrics MeasureSkyDeck(std::span<const unsigned char> pixels,
                                      std::string_view angle,
                                      double cloud_coverage) {
     const bool horizon = angle == "yaw120" || angle == "yaw240";
-    if (!storm || (!horizon && angle != "up25") || !std::isfinite(cloud_coverage) ||
-        cloud_coverage < kSkyDeckMinCloudCoverage || width < 8 || height < 8 ||
+    if (!SkyDeckExpected(storm, angle, cloud_coverage) || width < 8 || height < 8 ||
         width > kSkyDeckMaxDimension || height > kSkyDeckMaxDimension) {
         return {};
     }

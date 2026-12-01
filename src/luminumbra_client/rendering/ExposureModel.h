@@ -93,7 +93,9 @@ inline float MoonLightFactor(float illumination, float moonUpFactor) {
 inline constexpr float kTwilightAmbientLuminance = 0.14f;
 
 inline float TwilightAmbientWeight(float sunUp) {
-    return glm::smoothstep(-0.30f, 0.04f, sunUp) * (1.0f - glm::smoothstep(0.10f, 0.30f, sunUp));
+    // Reach the full fill at sunset, then fade through astronomical twilight.
+    // The positive-elevation taper is preserved.
+    return glm::smoothstep(-0.32f, 0.0f, sunUp) * (1.0f - glm::smoothstep(0.10f, 0.30f, sunUp));
 }
 
 inline glm::vec3 TwilightAmbientFloor(float sunUp) {
@@ -106,16 +108,18 @@ inline glm::vec3 TwilightAmbientFloor(float sunUp) {
 // Gain targets mean frame luma 35 to 60 (8-bit sRGB) on a clear full-moon night
 // (illumination approximately 1, moon up factor >= 0.35), with readable terrain
 // and tree silhouettes. Moonless night stays darker; illumination scales in the shaders.
-inline constexpr float kMoonRadianceGain = 1.75f;
+// Keep the shared radiance gain modest; the lit shaders calibrate the lunar key.
+// The ambient below retains shaded detail alongside that directional light.
+inline constexpr float kMoonRadianceGain = 1.25f;
 
 inline glm::vec3 MoonKeyRadiance(const glm::vec3& base, float moonUpFactor) {
     return base * kMoonRadianceGain * MoonLightFactor(1.0f, moonUpFactor);
 }
 
 // Minimum ambient fraction supplied by starlight when the lunar key is absent.
-inline constexpr float kStarlightFillFloor = 0.06f;
-// Ambient gain keeps full-moon scene luminance around 0.06 before exposure.
-inline constexpr float kNightAmbientGain = 2.0f;
+inline constexpr float kStarlightFillFloor = 0.12f;
+// Full-moon ambient irradiance luminance is approximately 0.094 before albedo.
+inline constexpr float kNightAmbientGain = 3.0f;
 
 inline glm::vec3 NightAmbientColor(float illumination, float moonUpFactor) {
     const float fill =
@@ -137,7 +141,9 @@ inline float MoonScaledAutoExposure(float automaticExposure,
     const float nightCeiling = glm::mix(kNightExposureCeilingNewMoon,
                                         kNightExposureCeilingFullMoon,
                                         MoonLightFactor(illumination, moonUpFactor));
-    const float day = glm::smoothstep(-0.22f, 0.0f, sunUpFactor);
+    // Keep the analytic lift through civil twilight; introduce the night ceiling
+    // only after the sun passes -5.7 degrees, finishing at -17.5 degrees.
+    const float day = glm::smoothstep(-0.30f, -0.10f, sunUpFactor);
     return glm::mix(glm::min(automaticExposure, nightCeiling), automaticExposure, day);
 }
 

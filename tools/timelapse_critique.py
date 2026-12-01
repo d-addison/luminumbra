@@ -140,8 +140,10 @@ def summarize(frames):
                 delta = abs((after[key] - before[key] + 180) % 360 - 180)
             values.append(delta/minutes)
         e0, e1 = before["sun_elevation"], after["sun_elevation"]
-        # Compare brightness toward lower sun even in a rising sequence. Clip
-        # straddling segments to the twilight interval before taking the slope.
+        # A segment's linear interpolation has the same slope on any clipped
+        # sub-span. Any overlap with (-18, 6) therefore uses the full-segment
+        # slope; its sign makes a drop toward lower sun positive in both rising
+        # and setting sequences.
         if e0 != e1 and max(e0, e1) > -18 and min(e0, e1) < 6:
             slope = (after["mean_luma"] - before["mean_luma"])/(e1-e0)
             largest_drop = max(largest_drop, slope)

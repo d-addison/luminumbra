@@ -593,7 +593,7 @@ TEST_F(DiagnosticContributionsGl, FroxelTintIsIdentityOutsideEveryLightPlane) {
 TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte) {
     const auto lighting = Source("res/shaders/lighting_pass.frag");
     EXPECT_NE(lighting.find("#ifdef LUMIN_DIAG_CONTRIBUTIONS\n"), std::string::npos);
-    EXPECT_EQ(Hash(CaptureOff(lighting)), 0x66a3e6a2546dcc34ULL);
+    EXPECT_EQ(Hash(CaptureOff(lighting)), 0xf8b91213a23a25aaULL);
     // Pin the production source outside additive diagnostic instrumentation.
     EXPECT_EQ(Hash(CaptureOff(Source("res/shaders/g_buffer.frag"), "#ifdef LUMIN_DIAG_SURFACE\n")),
               0x7289f9525f762361ULL);
@@ -692,9 +692,14 @@ void CheckLightingContributionTerms(const std::array<GLuint, 9>& textures,
     moon_case = true;
     const auto moon = draw(diagnostic, Pass::DirectMoon, GL_COLOR_ATTACHMENT1);
     constexpr float pi = 3.14159265358979323846f;
+    // Lunar key 0.16; albedo loses 40% of its chroma before the cool Purkinje mix.
+    const float albedo_luma =
+        changed_albedo[0] * 0.2126f + changed_albedo[1] * 0.7152f + changed_albedo[2] * 0.0722f;
     std::array<float, 3> moon_lit{};
     for (std::size_t channel = 0; channel < moon_lit.size(); ++channel) {
-        moon_lit[channel] = changed_albedo[channel] * 0.12f * 0.85f + pi * 0.12f * 0.21f;
+        const float moon_albedo =
+            changed_albedo[channel] + (albedo_luma - changed_albedo[channel]) * 0.40f;
+        moon_lit[channel] = moon_albedo * 0.16f * 0.85f + pi * 0.16f * 0.21f;
     }
     const float moon_luma = moon_lit[0] * 0.2126f + moon_lit[1] * 0.7152f + moon_lit[2] * 0.0722f;
     constexpr std::array<float, 3> lunar_tint = {0.70f, 0.80f, 1.05f};
@@ -703,14 +708,14 @@ void CheckLightingContributionTerms(const std::array<GLuint, 9>& textures,
         EXPECT_NEAR(moon[channel],
                     moon_lit[channel] * 0.45f + moon_luma * lunar_tint[channel] * 0.55f,
                     0.000001f);
-        EXPECT_NEAR(lunar_irradiance[channel], 0.102f, 0.000001f);
+        EXPECT_NEAR(lunar_irradiance[channel], 0.136f, 0.000001f);
     }
     const auto lunar_specular = draw(diagnostic, Pass::Specular, GL_COLOR_ATTACHMENT1);
     point_case = true;
     const auto point_irradiance = draw(diagnostic, Pass::Lighting, GL_COLOR_ATTACHMENT1);
     const auto combined_specular = draw(diagnostic, Pass::Specular, GL_COLOR_ATTACHMENT1);
     for (std::size_t channel = 0; channel < moon_lit.size(); ++channel) {
-        EXPECT_NEAR(point_irradiance[channel], 0.102f + 1.0f / pi, 0.000001f);
+        EXPECT_NEAR(point_irradiance[channel], 0.136f + 1.0f / pi, 0.000001f);
         EXPECT_GT(combined_specular[channel], lunar_specular[channel]);
     }
 }
@@ -1629,7 +1634,8 @@ TEST_F(DiagnosticContributionsGl, FrameSkyDepthTestPreservesLitBitsAndGlState) {
     description.far_plane = camera.GetFarPlane();
     const auto projection = camera.GetProjectionMatrix(2, 2);
     for (std::size_t index = 0; index < description.projection.size(); ++index) {
-        description.projection[index] = projection[index / 4][index % 4];
+        description.projection[index] = projection[static_cast<glm::length_t>(index / 4)]
+                                                  [static_cast<glm::length_t>(index % 4)];
     }
     const auto view = RenderView::Validate(description);
     ctx.render_view = &view;

@@ -633,7 +633,8 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
     //   * foliage_draws > 0 in the down-pitched DAYTIME cells,
     //   * particle_draws > 0 AND lightning active in the STORM cells,
     //   * cloud coverage > 0 in the up-pitched STORM cells,
-    //   * depth-tested water pixels in the target region of every water-aimed cell.
+    //   * depth-tested water pixels in the target region of every water-aimed cell,
+    //   * sky-deck metrics judged for produced storm cells at selected angles and coverage.
     std::vector<std::string> failures;
     std::size_t produced = 0, non_black = 0;
     for (const SweepCell& c : cells) {
@@ -676,6 +677,9 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
         }
         if (c.deck.flat()) {
             failures.push_back("sky_deck_flat:" + c.file);
+        }
+        if (c.produced && SkyDeckMissed(c.deck, c.storm, c.angle, c.cloud_coverage)) {
+            failures.push_back("sky_deck_unjudged:" + c.file);
         }
     }
 
