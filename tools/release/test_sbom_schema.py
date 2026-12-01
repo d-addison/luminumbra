@@ -2,6 +2,8 @@
 """Explicit release-only schema tests; requires requirements-sbom.txt."""
 
 import copy
+import subprocess
+import tempfile
 import unittest
 
 import sys
@@ -9,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from generate_sbom import document_namespace
-from test_sbom import fixture_document
+from test_sbom import SCRIPT, fixture_document, write_archive
 from validate_sbom import validate_schema, validate_semantics
 
 
@@ -44,6 +46,36 @@ class SchemaTests(unittest.TestCase):
                 validate_schema(document)
                 with self.assertRaises(ValueError):
                     validate_semantics(document)
+
+
+class ValidatorCliTests(unittest.TestCase):
+    """The release validator entry point: schema, semantics and exact archive bytes together."""
+
+    def run_tool(self, script: Path, *args) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(script), *map(str, args)], capture_output=True, text=True,
+                              env={"SOURCE_DATE_EPOCH": "1788784496"})
+
+    def test_validator_cli_accepts_exact_archive_and_rejects_drift(self):
+        validator_script = SCRIPT.with_name("validate_sbom.py")
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            archive, sbom = base / "source.tar.gz", base / "source.spdx.json"
+            entries = [("pkg/a.txt", b"same"), ("pkg/b.txt", b"other")]
+            write_archive(archive, entries)
+            made = self.run_tool(SCRIPT, "--archive", archive, "--name", "luminumbra-source",
+                                 "--version", "1.2.3", "--output", sbom)
+            self.assertEqual(made.returncode, 0, made.stderr)
+            passed = self.run_tool(validator_script, sbom, "--archive", archive)
+            self.assertEqual(passed.returncode, 0, passed.stderr)
+            self.assertIn("2 archive files", passed.stdout)
+            for label, drift in (("digest", [("pkg/a.txt", b"samf"), entries[1]]),
+                                 ("member", [entries[0], ("pkg/z.txt", b"other")]),
+                                 ("count", entries[:1])):
+                write_archive(archive, drift)
+                with self.subTest(drift=label):
+                    failed = self.run_tool(validator_script, sbom, "--archive", archive)
+                    self.assertEqual(failed.returncode, 1)
+                    self.assertIn("archive/SBOM", failed.stderr)
 
 
 if __name__ == "__main__":
