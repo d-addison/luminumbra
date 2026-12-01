@@ -3274,6 +3274,40 @@ class StormLightningWiring(unittest.TestCase):
         self.assertLess(live.index("if (!view.visible)"),
                         live.index("g_app.audio.pendingThunder.push_back"))
 
+    def test_live_ground_bloom_carries_touchdown_depth(self):
+        live = read(CLIENT / "main_client.cpp")
+        self.assertIn("g_app.weather.liveBolt.ground_inverse_depth = ground_inverse_depth;",
+                      compact(live))
+        ground = block(live, "// Only the at most 56 frame candidates can light the ground.")
+        self.assertIn("const auto ndc = project(clip);", ground)
+        self.assertIn("const float inverse_depth = 1.0f / clip.w;", ground)
+        self.assertIn("continue;", block(ground, "if (!std::isfinite(inverse_depth)"))
+        self.assertIn("!(inverse_depth > 0.0f)", ground)
+        self.assertIn("ground_inverse_depth = inverse_depth;", ground)
+        frame = read(CLIENT / "rendering/RenderFrameTypes.h")
+        self.assertIn("float ground_inverse_depth = 0.0f;", frame)
+        lighting = read(CLIENT / "rendering/passes/LightingPass.cpp")
+        self.assertIn('setFloat("u_groundInverseDepth", lit.ground_inverse_depth)', lighting)
+
+    def test_live_weather_samples_camera_once_for_bridge_and_strikes(self):
+        live = read(CLIENT / "main_client.cpp")
+        guard = "if (g_systemConfig.enabled(luminumbra::core::SysKey::RenderLiveWeather))"
+        weather = block(live, guard)
+        self.assertEqual(live.count(guard), 1)
+        self.assertEqual(live.count("SampleAt(cam_pos)"), 1)
+        self.assertNotIn("lweather->SampleAt", live)
+        self.assertEqual(weather.count("GetWeatherSystem()"), 1)
+        self.assertEqual(weather.count("const Luminumbra::Vec3 cam_pos("), 1)
+        self.assertIn("const auto wsample = live_weather->SampleAt(cam_pos);", weather)
+        self.assertIn(".category = wsample.category", weather)
+        self.assertIn(".precip_intensity = wsample.precip_intensity", weather)
+        self.assertIn(".storm_intensity = wsample.storm_intensity", weather)
+        self.assertLess(weather.index("BuildWeatherRenderState("),
+                        weather.index("consumedStrikes.AdvanceTo(sim_tick)"))
+        self.assertLess(weather.index("BuildCloudRenderState("),
+                        weather.index("consumedStrikes.AdvanceTo(sim_tick)"))
+        self.assertNotIn("photoWeather.Restore", weather)
+
     def test_storm_does_not_add_a_night_visibility_floor(self):
         weather = read(ROOT / "res/shaders/weather_system.frag")
         sky = read(ROOT / "res/shaders/enhanced_skybox.frag")
