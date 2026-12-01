@@ -888,6 +888,7 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                                 .moon_illumination = renderPipeline.get_moon_illumination(),
                                 .cloud_coverage = clouds.enabled ? clouds.coverage_amount : 0.0,
                                 .mean_display_luma = health.mean_luminance * 255.0,
+                                .ground_band_luma = health.ground_band_mean_luminance * 255.0,
                                 .frame_health = health.verdict};
                             metrics.set_rendered_weather(renderPipeline.get_weather_state(),
                                                          renderPipeline.get_weather_type(),
@@ -2179,6 +2180,7 @@ int main(int argc, char* argv[]) {
         // The placeholder was written at the top of main(); the in-process verdict uses the
         // same mode (--survey) and overwrites it only once the run is evaluated.
         capture_verdict = std::make_unique<Luminumbra::Rendering::CaptureVerdict>(verdict_mode);
+        capture_verdict->set_weather_pin(pin_clear_weather);
         g_app.capture.verdict = capture_verdict.get();
     }
     const auto refuse_verdict_run = [&](std::string_view reason) {

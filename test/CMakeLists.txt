@@ -577,7 +577,8 @@ luminumbra_configure_first_party_target(sky_deck_metrics_test)
 # GL-free native capture verdict regressions; no renderer or GL runtime.
 add_executable(capture_verdict_test
     rendering/capture_verdict_test.cpp
-    ../src/luminumbra_client/rendering/CaptureVerdict.cpp)
+    ../src/luminumbra_client/rendering/CaptureVerdict.cpp
+    ../src/luminumbra_client/rendering/FrameHealth.cpp)
 target_include_directories(capture_verdict_test PRIVATE ../src ../src/luminumbra_client)
 target_link_libraries(capture_verdict_test PRIVATE gtest_main nlohmann_json::nlohmann_json luminumbra_common capture_launch_test_support)
 luminumbra_configure_first_party_target(capture_verdict_test)
