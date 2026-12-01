@@ -538,10 +538,10 @@ TEST(CaptureVerdict, EveryFrameFieldRoundTripsInCaptureOrderForBothModes) {
                 .wind_direction_degrees = -180.0 + static_cast<double>(index),
                 .weather_intensity = value + 0.625,
                 .mean_display_luma = 80.0 + static_cast<double>(index),
-                .frame_health = {.likely_black_frame = false,
-                                 .likely_unlit = false,
-                                 .likely_blown = false,
-                                 .anomalous = index == 1,
+                .frame_health = {.likely_black_frame = index == 0,
+                                 .likely_unlit = index == 1,
+                                 .likely_blown = index == 2,
+                                 .anomalous = true,
                                  .reason = "health \"" + std::to_string(index) + "\"\n"}};
             ASSERT_TRUE(verdict.append(frames[index]));
         }
@@ -554,7 +554,7 @@ TEST(CaptureVerdict, EveryFrameFieldRoundTripsInCaptureOrderForBothModes) {
         for (std::size_t index = 0; index < frames.size(); ++index) {
             const auto& frame = frames[index];
             const auto& record = records.at(index);
-            EXPECT_EQ(record.size(), 12); // The optional ground band is always present.
+            EXPECT_EQ(record.size(), 13); // The optional ground band is always present.
             EXPECT_TRUE(record.at("ground_band_luma").is_null());
             EXPECT_EQ(record.at("simulation_tick").get<std::uint64_t>(), frame.simulation_tick);
             EXPECT_DOUBLE_EQ(record.at("sun_elevation_degrees").get<double>(),
@@ -569,7 +569,45 @@ TEST(CaptureVerdict, EveryFrameFieldRoundTripsInCaptureOrderForBothModes) {
             EXPECT_DOUBLE_EQ(record.at("weather_intensity").get<double>(), frame.weather_intensity);
             EXPECT_DOUBLE_EQ(record.at("mean_display_luma").get<double>(), frame.mean_display_luma);
             EXPECT_EQ(record.at("frame_health"), frame.frame_health.reason);
+            const auto& flags = record.at("frame_health_flags");
+            ASSERT_TRUE(flags.is_object());
+            EXPECT_EQ(flags.size(), 4);
+            EXPECT_EQ(flags.at("anomalous"), frame.frame_health.anomalous);
+            EXPECT_EQ(flags.at("likely_black_frame"), frame.frame_health.likely_black_frame);
+            EXPECT_EQ(flags.at("likely_unlit"), frame.frame_health.likely_unlit);
+            EXPECT_EQ(flags.at("likely_blown"), frame.frame_health.likely_blown);
         }
+    }
+}
+
+TEST(CaptureVerdict, FrameRecordsCarryEveryVerdictFlagNextToReason) {
+    CaptureVerdict verdict(CaptureVerdictMode::Survey);
+    auto black_frame = Frame(0, 20, 0);
+    black_frame.frame_health = {.likely_black_frame = true,
+                                .likely_unlit = false,
+                                .likely_blown = false,
+                                .anomalous = true,
+                                .reason = "black \"buffer\"\n"};
+    auto clean_frame = Frame(1, 20, 80);
+    clean_frame.frame_health.reason = "healthy frame";
+    ASSERT_TRUE(verdict.append(black_frame));
+    ASSERT_TRUE(verdict.append(clean_frame));
+
+    const auto report = nlohmann::ordered_json::parse(verdict.evaluate().json);
+    const auto& records = report.at("frame_records");
+    ASSERT_EQ(records.size(), 2);
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        const auto& record = records.at(index);
+        EXPECT_EQ(record.at("frame_health"),
+                  index == 0 ? black_frame.frame_health.reason : clean_frame.frame_health.reason);
+        const auto& flags = record.at("frame_health_flags");
+        ASSERT_TRUE(flags.is_object());
+        EXPECT_EQ(flags.size(), 4);
+        EXPECT_EQ(flags.at("anomalous"), index == 0);
+        EXPECT_EQ(flags.at("likely_black_frame"), index == 0);
+        EXPECT_EQ(flags.at("likely_unlit"), false);
+        EXPECT_EQ(flags.at("likely_blown"), false);
+        EXPECT_EQ(std::next(record.find("frame_health")), record.find("frame_health_flags"));
     }
 }
 

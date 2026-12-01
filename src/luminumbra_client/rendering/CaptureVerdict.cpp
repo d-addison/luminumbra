@@ -401,7 +401,12 @@ CaptureVerdictResult CaptureVerdict::evaluate() const {
                            {"wind_direction_degrees", frame.wind_direction_degrees},
                            {"weather_intensity", frame.weather_intensity},
                            {"mean_display_luma", frame.mean_display_luma},
-                           {"frame_health", frame.frame_health.reason}});
+                           {"frame_health", frame.frame_health.reason},
+                           {"frame_health_flags",
+                            {{"anomalous", frame.frame_health.anomalous},
+                             {"likely_black_frame", frame.frame_health.likely_black_frame},
+                             {"likely_unlit", frame.frame_health.likely_unlit},
+                             {"likely_blown", frame.frame_health.likely_blown}}}});
         records.back()["ground_band_luma"] =
             frame.ground_band_luma.has_value() ? Json(*frame.ground_band_luma) : Json(nullptr);
     }

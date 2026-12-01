@@ -124,6 +124,33 @@ float fbm(vec2 p, int octaves) {
     return value;
 }
 
+// Value noise on an x-periodic lattice; period is a positive integer cell count.
+float noisePeriodicX(vec2 p, float period) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f*f*(3.0-2.0*f);
+    float x0 = mod(i.x, period);
+    float x1 = mod(i.x + 1.0, period);
+    float a = hash(vec2(x0, i.y));
+    float b = hash(vec2(x1, i.y));
+    float c = hash(vec2(x0, i.y + 1.0));
+    float d = hash(vec2(x1, i.y + 1.0));
+    return mix(mix(a,b,f.x), mix(c,d,f.x), f.y);
+}
+
+float fbmPeriodicX(vec2 p, int octaves, float period) {
+    float value = 0.0;
+    float amplitude = 0.5;
+    float frequency = 1.0;
+
+    for(int i = 0; i < octaves; i++) {
+        value += amplitude * noisePeriodicX(p * frequency, period * frequency);
+        amplitude *= 0.5;
+        frequency *= 2.0;
+    }
+    return value;
+}
+
 // the SHARED wind-advected cloud coverage field. Returns the cloud
 // optical density [0,1] at a world XZ position. This EXACT function is duplicated
 // verbatim in lighting_pass.frag (GLSL has no shared includes here); the dome
@@ -320,7 +347,8 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
     vec3 sunLight = sunTransmittance(u_sunCosZenith) * (2.4 * sunlight);
     vec3 ambient = mix(vec3(0.025, 0.028, 0.035), vec3(0.42, 0.47, 0.58), dayFactor);
     // Scattered twilight can illuminate the underside without direct sunlight.
-    ambient += twilightGlow(viewDir) * (1.0 - dayFactor) * structureWeight;
+    float twilightLightWeight = mix(0.6, 1.0, smoothstep(0.10, 0.80, u_cloudCoverageAmount));
+    ambient += twilightGlow(viewDir) * (1.0 - dayFactor) * twilightLightWeight;
     if (structureWeight > 0.0) {
         // An opaque slab integrates constant ambient to a flat colour even with
         // density erosion. Vary its incident fill on two wind-advected scales.
@@ -501,24 +529,19 @@ vec3 renderAurora(vec3 viewDir, float dayFactor) {
     // --- curtain placement: a few wandering vertical sheets in azimuth ---------
     // Warp the azimuth coordinate slowly so the sheets drape and flow rather than
     // sitting on fixed meridians. fbm of (azimuth, slow time) gives the meander.
-    // azu jumps from 1 back to 0 at az = +-pi, so every azimuth-driven noise term
-    // is cross-faded over the last 15% of the turn into the same term evaluated one
-    // full turn back (azu - 1, i.e. curtainCoord - 7). At azu = 1 the faded value
-    // equals the value at azu = 0, so the curtains are continuous across the wrap
-    // instead of showing a hard vertical edge at yaw 180 (issue 1536).
-    float wrapBlend = smoothstep(0.85, 1.0, azu);
-    float meander = mix(fbm(vec2(azu * 6.0, t * 1.3), 4),
-                        fbm(vec2((azu - 1.0) * 6.0, t * 1.3), 4), wrapBlend) - 0.5;  // [-0.5,0.5]
+    // azu jumps from 1 back to 0 at az = +-pi. A periodic domain makes every
+    // azimuth-driven noise term repeat after one turn, with curtainCoord advancing
+    // exactly seven sheets. This keeps the wrap continuous (issue 1536) with one
+    // evaluation per noise term instead of cross-fading duplicate evaluations.
+    float meander = fbmPeriodicX(vec2(azu * 6.0, t * 1.3), 4, 6.0) - 0.5;
     float curtainCoord = azu * 7.0 + meander * 2.2 + t * 0.35;    // sheets per dome
-    float wrapCoord = curtainCoord - 7.0;                         // same sheet, one turn back
 
     // RIDGE function: fract->triangular gives evenly-ish spaced sheets; sharpen
     // into narrow bright filaments (the curtain seen near edge-on). The width is
     // modulated by a second slow noise so some sheets are broad, some are thin.
     float ridgePhase = fract(curtainCoord);
     float ridge = abs(ridgePhase - 0.5) * 2.0;                    // 0 at sheet core, 1 between
-    float widthMod = 0.45 + 0.40 * mix(fbm(vec2(curtainCoord * 0.7, t), 3),
-                                       fbm(vec2(wrapCoord * 0.7, t), 3), wrapBlend);
+    float widthMod = 0.45 + 0.40 * fbmPeriodicX(vec2(curtainCoord * (5.0 / 7.0), t), 3, 5.0);
     float sheet = 1.0 - smoothstep(0.0, widthMod, ridge);         // bright sheet cores
 
     // Vary sheet brightness so the curtain breaks into separate draped panels
@@ -532,11 +555,10 @@ vec3 renderAurora(vec3 viewDir, float dayFactor) {
     // always present for the night-aurora-presence gate.
     float panelCell = floor(curtainCoord);
     float panelBlend = smoothstep(0.0, 1.0, fract(curtainCoord));
-    float panelForward = mix(fbm(vec2(panelCell * 1.7, t * 0.5), 3),
-                             fbm(vec2((panelCell + 1.0) * 1.7, t * 0.5), 3), panelBlend);
-    float panelWrapped = mix(fbm(vec2((panelCell - 7.0) * 1.7, t * 0.5), 3),
-                             fbm(vec2((panelCell - 6.0) * 1.7, t * 0.5), 3), panelBlend);
-    float panelNoise = mix(panelForward, panelWrapped, wrapBlend);
+    float cellA = mod(panelCell, 7.0);
+    float cellB = mod(panelCell + 1.0, 7.0);
+    float panelNoise = mix(fbm(vec2(cellA * 1.7, t * 0.5), 3),
+                           fbm(vec2(cellB * 1.7, t * 0.5), 3), panelBlend);
     float panel = 0.28 + 0.62 * smoothstep(0.30, 0.80, panelNoise);
     sheet *= panel;
 
@@ -545,9 +567,7 @@ vec3 renderAurora(vec3 viewDir, float dayFactor) {
     // upward slowly. Kept SMOOTH + low-contrast (lower amplitude + frequency) so the
     // aurora reads as soft luminous curtains rather than high-frequency green specks
     // sharp striations registered as firefly speckle in the up-view sky critique.
-    float striation = 0.82 + 0.18 * mix(fbm(vec2(curtainCoord * 3.0, height * 5.0 - t * 1.5), 3),
-                                        fbm(vec2(wrapCoord * 3.0, height * 5.0 - t * 1.5), 3),
-                                        wrapBlend);
+    float striation = 0.82 + 0.18 * fbmPeriodicX(vec2(curtainCoord * 3.0, height * 5.0 - t * 1.5), 3, 21.0);
     sheet *= striation;
 
     // --- height envelope: curtains hang from the upper dome --------------------
