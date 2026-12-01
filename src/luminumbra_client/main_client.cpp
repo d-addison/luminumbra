@@ -7385,7 +7385,7 @@ int main(int argc, char* argv[]) {
                         renderPipeline.enumerate_shaders(
                             [&](const char* name, Luminumbra::Rendering::Shader* shader) {
                                 if (shader && requested == name)
-                                    shader->Reload();
+                                    renderPipeline.reload_shader(name, shader);
                             });
                 }
                 developerShaderReloads.clear();

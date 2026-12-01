@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -25,6 +26,14 @@ class RenderResourceRegistry;
 inline constexpr int kTreeCasterCascades = 2;
 inline constexpr bool TreeCastersForPreset(luminumbra::core::GraphicsPreset preset) {
     return preset != luminumbra::core::GraphicsPreset::Low;
+}
+
+// Shared reload decision, also usable by GL-free schedule clients.
+inline void InvalidateShadowScheduleAfterReload(ShadowCascadeSchedule& schedule,
+                                                std::string_view name,
+                                                bool succeeded) noexcept {
+    if (succeeded && name == "shadow_caster")
+        schedule.invalidate();
 }
 
 // Cascaded shadow-map render pass extracted from RenderPipeline.
@@ -67,6 +76,9 @@ public:
     void destroy_shadow_map(RenderResourceRegistry& registry);
     void reset_shader();
 
+    void on_shader_reload(std::string_view name, bool succeeded) noexcept {
+        InvalidateShadowScheduleAfterReload(m_schedule, name, succeeded);
+    }
     void set_tree_casters_enabled(bool enabled) noexcept {
         if (m_tree_casters_enabled != enabled) {
             m_tree_casters_enabled = enabled;

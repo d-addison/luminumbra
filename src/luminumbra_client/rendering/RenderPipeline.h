@@ -670,6 +670,8 @@ public:
     };
     // Hot-reload every roster shader from res/shaders/ (the  crawl). Render-only.
     ShaderReloadReport reload_all_shaders();
+    // Reload a roster entry and invalidate dependent retained render outputs on success.
+    bool reload_shader(const char* name, Shader* shader);
 
     // replace the glass-pane draw list (translucent
     // occluders for the shadow tint cascade;  OIT reuses the same items).
