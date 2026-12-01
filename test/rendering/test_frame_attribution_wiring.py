@@ -6029,12 +6029,15 @@ class PassCallerStateContract(unittest.TestCase):
 class GlassUniformLocationWiring(unittest.TestCase):
     def test_pane_loops_resolve_the_drawing_program_before_uploads(self):
         pane_loop = "for (const GlassPaneItem& pane : *input.glass_items)"
-        for name, entry, cache, shader, names, locations, indices, count, resets in (
+        for name, entry, cache, cache_argument, local_cache, shader, names, locations, indices, count, resets in (
                 ("GlassOit", "void GlassOitPass::execute_accum(", "m_pane_locations",
+                 "draw_shader == m_accum_shader.get() ? m_pane_locations : diagnostic_pane_locations",
+                 "PassUniformLocations<3> diagnostic_pane_locations;",
                  "draw_shader", "kPaneUniformNames", "pane_loc",
                  ("kPaneModel", "kPaneTint", "kPaneThickness"), 3,
                  ("build_accum_shader", "destroy")),
                 ("Shadow", "ShadowPass::execute(", "m_tint_locations",
+                 "m_tint_locations", None,
                  "m_tint_shader", "kTintUniformNames", "tint_loc",
                  ("kTintModel", "kTintColor", "kTintThickness"), 4,
                  ("init_shader", "reset_shader"))):
@@ -6043,9 +6046,13 @@ class GlassUniformLocationWiring(unittest.TestCase):
                 header = read(CLIENT / f"rendering/passes/{name}Pass.h")
                 draw = block(source, entry)
                 panes = block(draw, pane_loop)
-                resolve = (f"ResolvePassUniformLocations( {cache}, *{shader}, {names}, "
+                resolve = (f"ResolvePassUniformLocations( {cache_argument}, *{shader}, {names}, "
                            "QueryUniformLocation)")
                 self.assertIn(resolve, compact(draw))
+                if local_cache is not None:
+                    self.assertIn(local_cache, draw)
+                    self.assertLess(draw.index(local_cache), draw.index("ResolvePassUniformLocations("))
+                    self.assertNotIn(f"ResolvePassUniformLocations( {cache}, *{shader}", compact(draw))
                 self.assertLess(draw.index("ResolvePassUniformLocations("), draw.index(pane_loop))
                 self.assertNotIn("ResolvePassUniformLocations(", panes)
                 for setter, uniform in (("setMat4", "u_model"), ("setVec3", "u_tint"),

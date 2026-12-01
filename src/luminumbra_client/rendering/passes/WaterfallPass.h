@@ -4,6 +4,10 @@
 #include "../WaterfallDetect.h"
 #include "PassUniformLocations.h"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
 #include <filesystem>
 #include <memory>
 #include <span>
@@ -13,6 +17,38 @@ namespace Luminumbra::Rendering {
 
 class ParticlePass;
 class Shader;
+
+struct SurveyWaterfallSelection {
+    std::array<std::size_t, 2> indices{};
+    std::size_t count = 0;
+};
+
+// Preserve baked indices for draw diagnostics. One bounded pass, no site copies;
+// equal drops retain baked order. Unused indices equal sites.size().
+inline SurveyWaterfallSelection SelectSurveyWaterfalls(std::span<const WaterfallSite> sites) {
+    SurveyWaterfallSelection selected{.indices = {sites.size(), sites.size()},
+                                      .count = std::min(std::size_t{2}, sites.size())};
+    for (std::size_t site_index = 0; site_index < sites.size(); ++site_index) {
+        for (std::size_t rank = 0; rank < selected.count; ++rank) {
+            if (selected.indices[rank] == sites.size() ||
+                sites[site_index].drop_height > sites[selected.indices[rank]].drop_height) {
+                if (rank == 0) {
+                    selected.indices[1] = selected.indices[0];
+                }
+                selected.indices[rank] = site_index;
+                break;
+            }
+        }
+    }
+    return selected;
+}
+
+// Stand downstream so the slope cannot hide a sheet viewed from upstream.
+inline glm::vec3 SurveyWaterfallDownstream(const WaterfallSite& site) {
+    const glm::vec3 delta(site.foot.x - site.crest.x, 0.0f, site.foot.z - site.crest.z);
+    const float run = glm::length(delta);
+    return run > 1e-3f && std::isfinite(run) ? delta / run : glm::vec3(1.0f, 0.0f, 0.0f);
+}
 
 // Waterfall dressing pass extracted from RenderPipeline. The world-deterministic
 // site cache, baked sheet geometry, shader, bake, and draw stay together under
@@ -70,6 +106,23 @@ public:
                                                       const WaterfallDetectParams& params = {}) {
         return m_sites.sites_for(world, params);
     }
+    // Owner-thread diagnostics: the exact baked order, even after the detection cache re-keys.
+    const std::vector<WaterfallSite>& waterfall_sites() const {
+        return m_sheet_sites;
+    }
+    struct SheetDiagnostic {
+        std::size_t frame_sheet_draws = 0;
+        unsigned sheet_draws = 0;
+        float live_factor = 0.0f;
+    };
+    // Most recent frame's submissions, excluding pool-only ranges. Zero after
+    // preparation until execute submits, including frames that bypass the pass.
+    SheetDiagnostic sheet_diagnostic(std::size_t site_index) const {
+        return {.frame_sheet_draws = m_frame_sheet_draws,
+                .sheet_draws = site_index < m_sheet_draws.size() ? m_sheet_draws[site_index] : 0u,
+                .live_factor =
+                    site_index < m_live_factors.size() ? m_live_factors[site_index] : 0.0f};
+    }
     WaterfallSiteCache& waterfall_cache() {
         return m_sites;
     }
@@ -78,6 +131,7 @@ public:
     }
 
 private:
+    void reset_draw_diagnostics();
     WaterfallSiteCache m_sites;
     std::unique_ptr<Shader> m_shader;
     // u_live_factor, u_crest_y, u_foot_y locations for the per-segment loop; diagnostic
@@ -96,6 +150,9 @@ private:
     std::vector<GeometryPage> m_pages;
     std::vector<WaterfallSite> m_sheet_sites;
     std::vector<float> m_live_factors;
+    // One byte per baked site, allocated only during adoption; no frame allocation.
+    std::vector<unsigned char> m_sheet_draws;
+    std::size_t m_frame_sheet_draws = 0;
     bool m_geometry_built = false;
     std::vector<float> m_pending_vertices;
     std::size_t m_uploaded_floats = 0;

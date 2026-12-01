@@ -96,14 +96,14 @@ class WaterMeshContract(unittest.TestCase):
         self.assertIn("const std::array<float, 4> weights", self.sampler)
         self.assertIn("corner < samples.size()", self.sampler)
         self.assertIn("const float level = chunk.water_level_data[index];", self.sampler)
-        self.assertRegex(self.sampler, r"if \(std::isfinite\(level\) && "
+        self.assertRegex(self.sampler, r"if \(weights\[corner\] > 0.0f && std::isfinite\(level\) && "
                          r"\(!have_depth \|\| chunk.water_depth_mm\[index\] > "
-                         r"kMinRenderableWaterDepthMm\) && "
-                         r"std::abs\(level - reference_surface\) <= kMaxWaterCornerBandM\) \{ "
-                         r"surface_sum \+= level \* weights\[corner\]; "
-                         r"weight_sum \+= weights\[corner\]; \} else \{ all_contribute = false; \}")
-        self.assertIn("return weight_sum == 0.0f ? reference_surface : surface_sum / weight_sum;",
+                         r"kMinRenderableWaterDepthMm\)\) \{ "
+                         r"contributors\[contributor_count\+\+\] = \{level, weights\[corner\]\}; \}")
+        # Clustering depends only on the footprint, so every quad at a corner agrees.
+        self.assertIn("contributors[end].level - cluster_min <= 2.0f * kMaxWaterCornerBandM",
                       self.sampler)
+        self.assertIn("std::clamp(height, lower, upper)", self.sampler)
         self.assertIn("int resolution, float reference_surface)", self.sampler)
         self.assertIn("constexpr float kMaxWaterCornerBandM = 0.5f;", self.mesh)
         calls = re.findall(r"SampleChunkWaterLevel\(([^;]+)\);", self.producer)
@@ -122,11 +122,10 @@ class WaterMeshContract(unittest.TestCase):
     def test_missing_partial_and_fully_wet_grids_preserve_legacy_interpolation(self):
         self.assertIn("const bool have_depth = chunk.water_depth_mm.size() == cells;",
                       self.sampler)
-        self.assertIn("const float legacy_height = glm::mix(h_z0, h_z1, tz);", self.sampler)
         self.assertLess(self.sampler.index("chunk.water_depth_mm.size() == cells"),
                         self.sampler.index("chunk.water_depth_mm[index]"))
-        self.assertIn("bool all_contribute = true;", self.sampler)
-        self.assertIn("if (all_contribute) { return legacy_height; }", self.sampler)
+        self.assertIn("if (reference_index == contributor_count) { return reference_surface; }",
+                      self.sampler)
         # Both inline and worker lanes copy the depth grid into their scratch chunk.
         world = source("src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
         # The worker snapshot copies depth from the shared column water source.
@@ -146,7 +145,9 @@ class WaterMeshContract(unittest.TestCase):
         for name in ("DryBedsCannotPullStandingWaterOntoBanksOrIntoExcavations",
                      "WetNeighboursOutsideTheSurfaceBandAreNotBlendedIntoCorners",
                      "NonFiniteNeighboursCannotRemoveFiniteSurfaceQuads",
-                     "WetGradientsAndIncompleteDepthGridsKeepBilinearHeights"):
+                     "WetGradientsAndIncompleteDepthGridsKeepBilinearHeights",
+                     "MultiLevelGradientsShareOneHeightPerCorner",
+                     "RoundedBandIntersectionKeepsFiniteWeightedHeight"):
             self.assertIn(f"TEST(WaterMesh, {name})", native)
         self.assertIn("shield/async_water_meshing_test.cpp", source("test/CMakeLists.txt"))
         spec = importlib.util.spec_from_file_location("water_ci_paths", ROOT / "tools/ci/ci_paths.py")

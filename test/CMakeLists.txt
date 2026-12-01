@@ -2933,6 +2933,9 @@ if(_vl_python)
     add_test(NAME VisualLintCaptures
         COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/gates/test_visual_lint.py)
     set_tests_properties(VisualLintCaptures PROPERTIES LABELS "visual;tools" TIMEOUT 60)
+    add_test(NAME TimelapseCritiqueFlags
+        COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_timelapse_critique.py)
+    set_tests_properties(TimelapseCritiqueFlags PROPERTIES LABELS "visual;critique" TIMEOUT 120)
 else()
     message(FATAL_ERROR "VisualLintCaptures requires a Python interpreter with Pillow and NumPy.")
 endif()

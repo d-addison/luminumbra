@@ -1,6 +1,7 @@
 """Check that presentation integration uses the tested clock-free policy."""
 from pathlib import Path
 import hashlib
+import json
 import math
 import re
 import unittest
@@ -56,6 +57,60 @@ class UploadBudgetWiring(unittest.TestCase):
         cls.pipeline = read(RENDERING / "RenderPipeline.cpp")
         cls.header = read(RENDERING / "RenderPipeline.h")
         cls.main = read(ROOT / "src/luminumbra_client/main_client.cpp")
+
+    def test_waterfall_survey_observes_baked_sites_and_actual_submissions(self):
+        survey = read(RENDERING / "SceneSurvey.cpp")
+        self.assertEqual(survey.count("DetectWaterfalls("), 0)
+        self.assertIn("const auto& sites = pipeline.waterfall_sites();", survey)
+        self.assertIn("t.waterfall_site = site_index;", survey)
+        self.assertIn("pipeline.waterfall_sheet_diagnostic(site_index)", survey)
+        for field in ("crest", "foot", "sheet_draws", "frame_sheet_draws", "live_factor",
+                      "session_ticked", "finite_hydrology", "crest_grid", "generated_depth_m"):
+            self.assertIn('"' + field + '"', survey)
+        self.assertIn('{"session_ticked", false}', survey)
+        self.assertIn("session was not ticked", survey)
+        self.assertIn("SceneSurveyWaterfall {}", survey)
+        self.assertLess(survey.index("if (!settle_uploads("),
+                        survey.index("pipeline.waterfall_sheet_diagnostic(site_index)"))
+        self.assertIn("cam = t.poi + t.downstream * t.back", survey)
+        source = read(RENDERING / "passes/WaterfallPass.cpp")
+        draw = compact(body(source, "void WaterfallPass::execute("))
+        update = compact(body(source, "void WaterfallPass::update_liveness("))
+        for stage in (draw, update):
+            self.assertIn("reset_draw_diagnostics();", stage)
+        # Both shipping and diagnostic submissions record one sheet (pool is excluded).
+        self.assertEqual(draw.count("m_sheet_draws[i] = 1;"), 2)
+        self.assertEqual(draw.count("++m_frame_sheet_draws;"), 2)
+        self.assertLess(draw.index("if (live < 0.02f)"), draw.index("m_sheet_draws[i] = 1;"))
+        header = read(RENDERING / "passes/WaterfallPass.h")
+        self.assertIn("return m_sheet_sites;", header)
+        self.assertIn("return m_waterfall_pass->waterfall_sites();", self.header)
+        self.assertIn("return m_waterfall_pass->sheet_diagnostic(site_index);", self.header)
+
+    def test_waterfall_survey_frames_from_the_downstream_side(self):
+        survey = read(RENDERING / "SceneSurvey.cpp")
+        self.assertEqual(survey.count("cam = t.poi + t.downstream * t.back"), 1)
+        self.assertIn("t.downstream = SurveyWaterfallDownstream(site);", survey)
+        self.assertIn("SelectSurveyWaterfalls(sites)", survey)
+
+    def test_waterfall_survey_depth_probe_labels_the_unticked_session(self):
+        survey = read(RENDERING / "SceneSurvey.cpp")
+        self.assertEqual(survey.count("session was not ticked"), 1)
+        self.assertIn('{"session_ticked", false}', survey)
+
+    def test_waterfall_submission_counters_cover_shipping_and_capture(self):
+        source = read(RENDERING / "passes/WaterfallPass.cpp")
+        draw = compact(body(source, "void WaterfallPass::execute("))
+        self.assertEqual(draw.count("m_sheet_draws[i] = 1;"), 2)
+        self.assertEqual(draw.count("++m_frame_sheet_draws;"), 2)
+
+    def test_waterfall_crest_foam_uses_defined_smoothstep_edges(self):
+        shader = compact(read(ROOT / "res/shaders/waterfall.frag"))
+        self.assertEqual(shader.count("smoothstep(0.18, 0.0, fall_t)"), 0)
+        self.assertIn("1.0 - smoothstep(0.0, 0.18, fall_t)", shader)
+        manifest = json.loads(read(ROOT / "test/rendering/shader_scenes/scenes.json"))
+        self.assertEqual(manifest["diagnostic_shader_sha256"]["res/shaders/waterfall.frag"],
+                         hashlib.sha256(read(ROOT / "res/shaders/waterfall.frag").encode()).hexdigest())
 
     def test_loading_allowance_is_explicit_and_shared_by_all_upload_lanes(self):
         preload = body(self.main, "auto wait_for_world_presentation =")

@@ -172,10 +172,57 @@ a[2 * H // 3:] = g
 res = check("clean", a, {"daytime": True, "pitched_down": True, "angle": "down35"},
             expect_absent=list(vc.HARD_FLAGS) + list(vc.FIDELITY_FLAGS))
 
+# --- straight sky steps persist at one column; silhouettes do not ---
+meta = {"angle": "yaw120", "tod": "noon", "weather": "clear"}
+a = frame((90, 130, 180))
+a[:, W//2:] += 20
+res = check("sky_seam", a, meta, expect_present=["SKY_VERTICAL_SEAM"])
+assert res["metrics"]["sky_seam_column"] == W//2
+assert res["metrics"]["sky_seam_run_fraction"] == 1.0
+assert res["metrics"]["sky_seam_column_ratio"] > vc.T["seam_column_ratio"]
+check("up_seam", a, dict(meta, angle="up25", pitched_up=True),
+      expect_present=["SKY_VERTICAL_SEAM"])
+for extra in ({"angle": "down35"}, {"pitched_down": True},
+              {"angle": "water"}, {"water_aimed": True}, {"angle": "unknown"}):
+    check("excluded_view", a, dict(meta, **extra), expect_absent=["SKY_VERTICAL_SEAM"])
+for column in (0, 1, 2, 3, W-4, W-3, W-2, W-1):
+    a = frame((90, 130, 180))
+    a[:, column] = (160, 190, 230)
+    check("edge_column", a, meta, expect_absent=["SKY_VERTICAL_SEAM"])
+a = frame((90, 130, 180)) + np.linspace(0, 50, W)[None, :, None]
+check("smooth_sky", a, meta, expect_absent=["SKY_VERTICAL_SEAM"])
+# Lightning glow: a broad, steep brightness bump; every column near the peak steps alike.
+glow = 160*np.exp(-((np.arange(W) - W/2)/6.0)**2)
+a = frame((90, 100, 110)) + glow[None, :, None]
+check("lightning_glow", a, dict(meta, weather="storm"), expect_absent=["SKY_VERTICAL_SEAM"])
+a[:, W//2 + 30:] += 20
+check("seam_beside_glow", a, dict(meta, weather="storm"), expect_present=["SKY_VERTICAL_SEAM"])
+a = frame((90, 130, 180))
+for y in range(H):
+    x = 15 + (y*3) % 80
+    a[y, x:x+8] = (20, 55, 15)
+check("tree_silhouette", a, meta, expect_absent=["SKY_VERTICAL_SEAM"])
+for shape in ((1, 12, 3), (10, 8, 3)):
+    assert vc.sky_step_metrics(np.zeros(shape))["sky_seam_score"] == 0
+
+# --- blue starvation across the dome, rather than a warm sunward third ---
+meta = {"angle": "up25", "tod": "dusk", "weather": "clear"}
+a = frame((180, 60, 10))
+res = check("red_dome", a, meta, expect_present=["DUSK_DOME_NO_BLUE"])
+assert res["metrics"]["dusk_blue_starved_thirds"] == 3
+a[:, W//3:2*W//3] = (120, 70, 80)
+check("two_starved_thirds", a, meta, expect_present=["DUSK_DOME_NO_BLUE"])
+a[:, 2*W//3:] = (90, 100, 130)
+check("warm_sun_blue_dome", a, meta, expect_absent=["DUSK_DOME_NO_BLUE"])
+a = frame((180, 60, 10))
+for extra in ({"angle": "down35"}, {"pitched_down": True}, {"angle": "water"},
+              {"tod": "noon"}, {"weather": "storm"}, {"storm": True}, {"weather": None}):
+    check("excluded_dome", a, dict(meta, **extra), expect_absent=["DUSK_DOME_NO_BLUE"])
+
 # --- the blocking-flag registry must cover every flag these fixtures raise ---
 raised = {"DEAD_BLACK_FRAME", "FLAT_DARK_NO_DETAIL", "WASHED_OUT", "GREEN_SKY_SPECKLE",
           "CLOUDS_FLAT_NO_STRUCTURE", "AURORA_AT_DUSK", "FOLIAGE_SPARSE",
-          "NIGHT_STORM_TOO_BLACK"}
+          "NIGHT_STORM_TOO_BLACK", "SKY_VERTICAL_SEAM", "DUSK_DOME_NO_BLUE"}
 missing = raised - vc.HARD_FLAGS
 if missing:
     _failures.append(f"HARD_FLAGS is missing blocking flags: {sorted(missing)}")
