@@ -1,10 +1,12 @@
 #include <gtest/gtest.h>
 
+#include "../fixtures/TerrainFixtureParams.h"
 #include "../support/GameSessionTestWorld.h"
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/CropLifecycleComponents.h"
 #include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/core/WaterSeedInputs.h"
 #include "luminumbra_common/persistence/SavedInputFile.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
@@ -4709,7 +4711,88 @@ TEST(RegionalWaterExecution, PhysicalSourcesPublishOnceAndOverflowDiscardsInject
     }
 }
 
-TEST(RegionalWaterExecution, GridPreparationPreservesIntegerCornersAndAccountsChangedVolume) {
+TEST(RegionalWaterExecution, GeneratedRiverDepthMatchesDirectPreparedAndRegionalSeeds) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.base_amplitude = 3.0f;
+    params.peaks_amplitude = 0.0f;
+    params.continental_spline = {{-1, 0}, {1, 0}};
+    params.rivers_enabled = true;
+    // A broad course keeps every sampled cell inside a river, above sea level.
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    params.river_depth = 4.0f;
+    params.river_max_carve = 10.0f;
+    params.hydro_enabled = true;
+    params.hydro_iterations = 1;
+    params.lakes_enabled = true;
+    params.lake_threshold = 2.0f; // No lake; retain the prepared-input shipping path.
+    for (const int resolution : {2, 4, 8, 16, 32}) {
+        SCOPED_TRACE(resolution);
+        SHIELD_WorldSystem shield(nullptr, nullptr, params, 777);
+        const std::vector chunks{std::make_shared<Chunk>(IVec3(0, 0, 0))};
+        auto ledger = PlanningLedger({{0, 0}});
+        Planning::Transaction stage;
+        stage.Begin(ledger, 0, chunks, {});
+        if (resolution >= 4) {
+            stage.PrepareGrid(chunks[0]->get_id(), shield, resolution);
+        }
+        // The legacy session supports 2..16; regional authority supports 4..32.
+        WaterSystem water(nullptr, &shield);
+        Chunk direct({0, 0, 0});
+        HighWaterSeedInputs inputs;
+        if (resolution <= 16) {
+            water.SetSimResolution(resolution);
+            water.InitializeGeneratedWater(direct);
+            const auto sampling_scope = shield.acquire_worldgen_sample_scope();
+            ComputeWaterSeedInputs(inputs, {0, 0, 0}, resolution, shield);
+            ASSERT_TRUE(inputs.ready_for(resolution));
+        }
+        const auto* regional = stage.staged(chunks[0]->get_id());
+        ASSERT_NE(regional, nullptr);
+        for (int z = 0; z < resolution; ++z) {
+            for (int x = 0; x < resolution; ++x) {
+                const float wx =
+                    (static_cast<float>(x) + 0.5f) * (16.0f / static_cast<float>(resolution));
+                const float wz =
+                    (static_cast<float>(z) + 0.5f) * (16.0f / static_cast<float>(resolution));
+                const float bed = shield.GetTerrainHeightAt(wx, wz);
+                const float generated = params.river_depth * shield.RiverInfluenceAt(wx, wz);
+                const auto expected = static_cast<std::int32_t>(std::round(generated * 1000.0f));
+                const auto cell = static_cast<std::size_t>(z * resolution + x);
+                ASSERT_GT(bed, SEA_LEVEL);
+                ASSERT_GT(expected, 20);
+                if (resolution >= 4) {
+                    EXPECT_NEAR(regional->water_depth_mm[cell], expected, 1);
+                }
+                if (resolution <= 16) {
+                    EXPECT_NEAR(direct.water_depth_mm[cell], expected, 1);
+                    const auto prepared_depth = static_cast<std::int32_t>(std::round(
+                        static_cast<double>(inputs.rest[cell] - inputs.terrain[cell]) * 1000.0));
+                    EXPECT_EQ(prepared_depth, direct.water_depth_mm[cell]);
+                    if (resolution >= 4) {
+                        EXPECT_EQ(regional->water_depth_mm[cell], direct.water_depth_mm[cell]);
+                        EXPECT_EQ(regional->water_bed_mm[cell], direct.water_bed_mm[cell]);
+                    }
+                }
+            }
+        }
+        if (resolution >= 4) {
+            stage.Publish(&shield);
+            // A saved/drained crest stays dry: preparation never seeds an existing grid.
+            chunks[0]->water_depth_mm.assign(chunks[0]->water_depth_mm.size(), 0);
+            const auto bed_before = chunks[0]->water_bed_mm;
+            Planning::Transaction restored;
+            restored.Begin(ledger, 0, chunks, {});
+            restored.PrepareGrid(chunks[0]->get_id(), shield, resolution == 32 ? 16 : 32);
+            restored.Publish(&shield);
+            EXPECT_EQ(Mass(*chunks[0]), 0);
+            EXPECT_FALSE(bed_before.empty());
+        }
+    }
+}
+
+TEST(RegionalWaterExecution, GridPreparationConservesDepthVolumeAndAccountsQuantisation) {
     SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 1337);
     for (const int resolution : {4, 8, 16, 32}) {
         auto ledger = PlanningLedger({{0, 0}});
@@ -4722,7 +4805,8 @@ TEST(RegionalWaterExecution, GridPreparationPreservesIntegerCornersAndAccountsCh
         stage.PrepareGrid(chunks[0]->get_id(), shield, resolution);
         const auto* grid = stage.staged(chunks[0]->get_id());
         ASSERT_NE(grid, nullptr);
-        EXPECT_EQ(grid->water_depth_mm.front(), 2000);
+        EXPECT_EQ(grid->water_depth_mm.front(), resolution == 4 ? 1250 : 2000);
+        EXPECT_EQ(Mass(*grid) * 64, Mass(*chunks[0]) * resolution * resolution);
         EXPECT_EQ(grid->water_bed_mm.back(), -7000);
         EXPECT_EQ(grid->water_depth_mm.size(), static_cast<std::size_t>(resolution * resolution));
         EXPECT_EQ(TransactionBytes(*chunks[0]), before);

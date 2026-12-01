@@ -1,6 +1,7 @@
 #include "RegionalWater.h"
 
 #include "../components/CoreComponents.h"
+#include "../core/WaterSeedInputs.h"
 #include "../persistence/WorldSaveService.h"
 #include "../world/Chunk.h"
 #include "SHIELD_WorldSystem.h"
@@ -933,8 +934,8 @@ std::int32_t SampleInteger(
     return static_cast<std::int32_t>(sum >= 0 ? sum / 65536 : -((-sum + 65535) / 65536));
 }
 
-std::int32_t RoundedMillimetres(double metres) {
-    const auto rounded = std::round(metres * 1000.0);
+std::int32_t RoundedWaterMm(double millimetres) {
+    const auto rounded = std::round(millimetres);
     if (!std::isfinite(rounded) || rounded < std::numeric_limits<std::int32_t>::min() ||
         rounded > std::numeric_limits<std::int32_t>::max()) {
         Refuse();
@@ -968,6 +969,10 @@ void Transaction::PrepareGrid(ChunkID id, SHIELD_WorldSystem& shield, int resolu
         grid.water_flow_data.assign(cells, Vec2(0.0f));
         grid.water_rest_level.resize(cells);
         grid.water_sim_terrain_height.resize(cells);
+        if (initialized &&
+            !ResampleWaterDepths(old_depth, old_resolution, grid.water_depth_mm, resolution)) {
+            Refuse();
+        }
         const auto coords = grid.get_coords();
         for (int z = 0; z < resolution; ++z) {
             for (int x = 0; x < resolution; ++x) {
@@ -985,13 +990,11 @@ void Transaction::PrepareGrid(ChunkID id, SHIELD_WorldSystem& shield, int resolu
                 if (initialized) {
                     grid.water_bed_mm[cell] =
                         SampleInteger(old_bed, old_resolution, resolution, x, z);
-                    grid.water_depth_mm[cell] =
-                        SampleInteger(old_depth, old_resolution, resolution, x, z);
                 } else {
                     const auto bed = shield.GetTerrainHeightAt(wx, wz);
-                    grid.water_bed_mm[cell] = RoundedMillimetres(bed);
+                    grid.water_bed_mm[cell] = RoundedWaterMm(bed * 1000.0f);
                     grid.water_depth_mm[cell] = std::max<std::int32_t>(
-                        0, RoundedMillimetres(static_cast<double>(rest) - bed));
+                        0, RoundedWaterMm(static_cast<double>(rest - bed) * 1000.0));
                 }
                 grid.water_rest_level[cell] = rest;
                 grid.water_sim_terrain_height[cell] =

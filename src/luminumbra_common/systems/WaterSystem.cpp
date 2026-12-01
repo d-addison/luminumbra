@@ -1180,7 +1180,7 @@ void WaterSystem::seed_chunk_water(Chunk* cp,
     cp->water_sim_terrain_height.resize(sim_size);
     cp->water_rest_level.assign(sim_size, SEA_LEVEL);
     // fixed-point flowing-water state (HASHED). bed = terrain, depth = standing water
-    // above bed; lakes/sea start filled, dry land + perched channels fill from the sources.
+    // above bed; sea, lakes and generated rivers start with finite water volumes.
     cp->water_depth_mm.assign(sim_size, 0);
     cp->water_bed_mm.assign(sim_size, 0);
     cp->water_edge_flux.assign(2 * sim_size, 0);
@@ -1221,8 +1221,8 @@ void WaterSystem::seed_chunk_water(Chunk* cp,
             const float world_x = cell_world_x(x);
             const float world_z = cell_world_z(z);
             const std::size_t cell = static_cast<std::size_t>(z * initial_resolution + x);
-            // Seed the resting surface from worldgen: sea level, raised to the local lake
-            // surface inside basins so perched lakes start (and stay) filled.
+            // Shared worldgen surface, including bank-bounded river depth. Prepared
+            // inputs use the identical query; finite hydrology does not refill it.
             const float rest =
                 inputs ? inputs->rest[cell] : m_shield_system->WaterLevelAt(world_x, world_z);
             // Reuse the mesher's heightmap (byte-identical) when the main thread provided it;
@@ -2265,11 +2265,9 @@ bool WaterSystem::ResizeSimulationGrid(Chunk& chunk, WaterDetailLevel new_level)
         const auto index = static_cast<std::size_t>(z * current_resolution + x);
         return index < old_flow_data.size() ? old_flow_data[index] : Vec2(0.0f);
     };
-    // fixed-point water: the HASHED depth interpolates NATIVELY in the mm
-    // domain from the OLD mm truth — integer bilinear with 1/256 fixed-point
-    // weights — killing the old float->mm feedback (the mirror was interpolated
-    // in float, then mm re-derived from it via lround, so the Render-class float
-    // mirror sat on the sim-truth path). The mirror now regenerates FROM mm.
+    // Remap hashed depth by covered area in integer mm. Beds retain their
+    // elevation interpolation. Neither operation reads the float mirrors;
+    // mirrors regenerate from the resulting integer state.
     const std::vector<std::int32_t> old_depth_mm = std::move(chunk.water_depth_mm);
     const std::vector<std::int32_t> old_bed_mm = std::move(chunk.water_bed_mm);
     // Endpoint-aligned bilinear sampling with 1/256 weights, all integer.
@@ -2373,6 +2371,10 @@ bool WaterSystem::ResizeSimulationGrid(Chunk& chunk, WaterDetailLevel new_level)
     chunk.water_depth_mm.assign(new_sim_size, 0);
     chunk.water_bed_mm.assign(new_sim_size, 0);
     chunk.water_edge_flux.assign(2 * new_sim_size, 0);
+    if (complete_integer_pair) {
+        // Source/destination sizes and supported resolutions were checked above.
+        ResampleWaterDepths(old_depth_mm, current_resolution, chunk.water_depth_mm, new_resolution);
+    }
     for (int z = 0; z < new_resolution; ++z) {
         for (int x = 0; x < new_resolution; ++x) {
             const std::size_t idx = static_cast<std::size_t>(z * new_resolution + x);
@@ -2381,9 +2383,7 @@ bool WaterSystem::ResizeSimulationGrid(Chunk& chunk, WaterDetailLevel new_level)
                 complete_integer_pair
                     ? sample_mm(old_bed_mm, x, z)
                     : QuantizedWaterMm(std::round(terr * static_cast<float>(MM_PER_M)));
-            if (complete_integer_pair) {
-                chunk.water_depth_mm[idx] = ClampWaterDepth(sample_mm(old_depth_mm, x, z));
-            } else {
+            if (!complete_integer_pair) {
                 // No old mm truth (fresh/legacy chunk): fall back to the resampled
                 // float surface minus terrain, retaining normal-range legacy rounding.
                 const auto d = QuantizedWaterMm(std::round((chunk.water_level_data[idx] - terr) *

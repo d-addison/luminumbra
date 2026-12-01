@@ -9,6 +9,49 @@
 
 namespace Luminumbra {
 
+// Area-conservative depth remap for the bounded power-of-two water grids (at
+// most 1,024 source/destination cells). Refinement replicates depth, not volume.
+// Coarsening averages covered cells, carrying remainders in z-major order so the
+// total rounds once to the nearest destination-cell mm volume (ties upward).
+// The unavoidable error is at most half that quantum; representable volumes are
+// exact. Beds are elevations and retain their separate interpolation rule.
+inline bool ResampleWaterDepths(std::span<const std::int32_t> source,
+                                int source_resolution,
+                                std::span<std::int32_t> destination,
+                                int destination_resolution) {
+    const auto supported = [](int resolution) {
+        return resolution > 1 && resolution <= 32 && 32 % resolution == 0;
+    };
+    if (!supported(source_resolution) || !supported(destination_resolution) ||
+        source.size() != static_cast<std::size_t>(source_resolution * source_resolution) ||
+        destination.size() !=
+            static_cast<std::size_t>(destination_resolution * destination_resolution)) {
+        return false;
+    }
+    const int ratio =
+        source_resolution > destination_resolution ? source_resolution / destination_resolution : 1;
+    const int divisor = ratio * ratio;
+    std::int64_t remainder = divisor / 2;
+    for (int z = 0; z < destination_resolution; ++z) {
+        for (int x = 0; x < destination_resolution; ++x) {
+            const int sx = x * source_resolution / destination_resolution;
+            const int sz = z * source_resolution / destination_resolution;
+            std::int64_t sum = remainder;
+            for (int dz = 0; dz < ratio; ++dz) {
+                for (int dx = 0; dx < ratio; ++dx) {
+                    const auto value =
+                        source[static_cast<std::size_t>((sz + dz) * source_resolution + sx + dx)];
+                    sum += value > 0 ? value : 0;
+                }
+            }
+            destination[static_cast<std::size_t>(z * destination_resolution + x)] =
+                static_cast<std::int32_t>(sum / divisor);
+            remainder = sum % divisor;
+        }
+    }
+    return true;
+}
+
 struct WaterSeedGeneration {
     std::uint64_t terrain = 0;
     std::uint64_t edit = 0;
