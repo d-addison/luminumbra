@@ -26,15 +26,17 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 # Devel peaked at 55 merges in 48 hours (172 in seven days, 2026-11-30); discovery
 # scans at most 10 * 100 pulls and allows 300 merges. Each merge names at most 20
 # issues; naming more fails the run after the first 20 are reconciled. One listing
-# of open issues (at most 20 pages) tells the run which named issues can still need
-# work, so already-closed issues cost no request. Each open issue costs one GET,
-# then for an issue without a landing comment up to 10 comment-page GETs and one
-# POST, or for one with it up to 10 event-page GETs; a milestone-inheriting close
-# re-reads the issue before its PATCH. If the listing is incomplete, every named
-# issue costs one GET instead. The shared budget is a fixed 900 requests, under the
-# GITHUB_TOKEN limit of 1,000 per hour per repository. Exhausting any page, merge,
-# or request cap is an error, never a successful partial scan; writes are
-# idempotent, so the next run resumes with only the outstanding issues.
+# of all issue states in creation order (at most 40 pages) tells the run which
+# named issues can still need work, so already-closed issues cost no request.
+# Each open issue costs one GET and up to 10 comment-page GETs. Without a landing
+# comment, it then costs up to 10 event-page GETs, one POST and up to 10 more
+# event-page GETs; with a landing comment, up to 10 event-page GETs suffice.
+# A milestone-inheriting close re-reads the issue before its PATCH. If the listing
+# is incomplete, every named issue costs one GET instead. The shared budget is a
+# fixed 900 requests, under the GITHUB_TOKEN limit of 1,000 per hour per repository.
+# Exhausting any page, merge, or request cap is an error, never a successful
+# partial scan; writes are idempotent, so the next run resumes with only the
+# outstanding issues.
 MAX_EVENT_BYTES = 25 * 1024 * 1024
 MAX_BODY_CHARS = 65536
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
@@ -42,7 +44,7 @@ MAX_ISSUES = 20
 MAX_PULLS = 300
 MAX_PULL_PAGES = 10
 MAX_COMMENT_PAGES = 10
-MAX_ISSUE_PAGES = 20
+MAX_ISSUE_PAGES = 40
 MAX_REQUESTS = 900
 PULLS_PER_PAGE = 100
 COMMENTS_PER_PAGE = 100
@@ -58,6 +60,7 @@ class Context(NamedTuple):
     body: str
     sha: str
     milestone: int | None
+    merged: datetime
 
 
 def positive_number(value):
@@ -129,7 +132,7 @@ def pull_context(pull, repository, cutoff, now):
             body = ""
         if not isinstance(body, str) or len(body) > MAX_BODY_CHARS:
             raise ValueError("invalid or oversized pull-request body")
-        return Context(repository, number, body, sha.lower(), milestone_number(pull["milestone"]))
+        return Context(repository, number, body, sha.lower(), milestone_number(pull["milestone"]), merged)
     except (KeyError, TypeError) as error:
         raise ValueError("missing or malformed pull-request metadata") from error
 
@@ -351,17 +354,25 @@ def landed_contexts(repository, api, now):
 
 
 def open_issue_numbers(api, log):
-    """Return every open issue or pull-request number, or None if the list is incomplete."""
+    """Collect open numbers from at most 40 pages of all states in creation order.
+
+    Closing or reopening entries cannot shift this traversal's page boundaries.
+    Return None if the list is incomplete so callers read each named issue.
+    """
     numbers = set()
     try:
         for page in range(1, MAX_ISSUE_PAGES + 1):
-            issues = api.request("GET", f"/issues?state=open&per_page={PULLS_PER_PAGE}&page={page}")
+            issues = api.request("GET", "/issues?state=all&sort=created&direction=asc"
+                                 f"&per_page={PULLS_PER_PAGE}&page={page}")
             if not isinstance(issues, list) or len(issues) > PULLS_PER_PAGE:
                 raise ValueError("invalid open issue list response")
             for item in issues:
                 if not isinstance(item, dict) or type(item.get("number")) is not int:
                     raise ValueError("open issue list entry has a missing or invalid number")
-                numbers.add(item["number"])
+                if item.get("state") not in ("open", "closed"):
+                    raise ValueError("open issue list entry has a missing or invalid state")
+                if item["state"] == "open":
+                    numbers.add(item["number"])
             if len(issues) < PULLS_PER_PAGE:
                 return numbers
         raise ApiError("open issue pagination cap exhausted")
@@ -444,6 +455,11 @@ def find_landing_comment(path, expected, api):
 
 
 def reopened_since(path, since, api):
+    """Return whether an issue was reopened at or after the merge cutoff.
+
+    GitHub timestamps have second precision, so a same-second tie with the merge
+    leaves the issue open on retries until a maintainer closes it.
+    """
     for events in comment_pages(api, path, "events"):
         for event in events:
             if not isinstance(event, dict):
@@ -456,6 +472,7 @@ def reopened_since(path, since, api):
 def sync_pull_issues(context, issues, api, *, dry_run=False, log=print, open_numbers=None):
     marker = f"<!-- devel-issue-sync:pr={context.number} -->"
     comment = f"Landed on devel in #{context.number} ({context.sha[:10]}).\n\n{marker}"
+    reopen_cutoff = context.merged
     failed = False
     for number in issues:
         path = f"/issues/{number}"
@@ -483,12 +500,15 @@ def sync_pull_issues(context, issues, api, *, dry_run=False, log=print, open_num
             # Publish the explanation before the final state/milestone update.
             # A failed PATCH can leave the comment on an open issue. The stable
             # marker makes the next reconciliation retry only the final update,
-            # unless a maintainer reopened the issue after the landing comment.
-            landed = find_landing_comment(path, comment, api)
-            if landed is None:
-                api.request("POST", path + "/comments", {"body": comment})
-            elif reopened_since(path, landed, api):
-                log(f"Skipping #{number}: reopened after landing.")
+            # unless a maintainer reopened the issue at or after the merge.
+            if find_landing_comment(path, comment, api) is None:
+                if reopened_since(path, reopen_cutoff, api):
+                    log(f"Skipping #{number}: reopened after merge.")
+                    continue
+                response = api.request("POST", path + "/comments", {"body": comment})
+                api_timestamp(response.get("created_at"))
+            if reopened_since(path, reopen_cutoff, api):
+                log(f"Skipping #{number}: reopened after merge.")
                 continue
             update = {"state": "closed"}
             if existing_milestone is None and context.milestone is not None:

@@ -3628,7 +3628,7 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
     EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_water_shader")),
               0xd67c8f18b2ac2e97ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x7de018e9af3b4856ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0xb05d6487dadc9f3eull);
     EXPECT_EQ(SourceHash(WithoutWhitespace(Body(source, "void WaterPass::generate_caustics("))),
               0x8c4337d5736a5069ull);
 }
@@ -3728,7 +3728,7 @@ TEST(WaterfallSurvey, BakedEndpointsAreaFacingAndDiagnosticIndicesStayTogether) 
             "features": {
                 "caves_enabled": false, "cave_frequency": 0.02,
                 "rivers_enabled": true, "river_pv_min": -0.5, "river_pv_max": -0.49,
-                "river_max_carve": 0.0
+                "river_max_carve": 1.0
             }
         }
     })");
@@ -3747,6 +3747,9 @@ TEST(WaterfallSurvey, BakedEndpointsAreaFacingAndDiagnosticIndicesStayTogether) 
         const auto& site = geometry.sites[index];
         EXPECT_EQ(site.crest, cached[index].crest);
         EXPECT_EQ(site.foot, cached[index].foot);
+        EXPECT_GE(world.WaterLevelAt(site.crest.x, site.crest.z) -
+                      world.GetTerrainHeightAt(site.crest.x, site.crest.z),
+                  Luminumbra::Rendering::WaterfallDetectParams{}.min_crest_water_depth);
         const auto vertex = [&](std::size_t offset) {
             const auto base = index * 72u + offset * 6u;
             return glm::vec3(
@@ -3756,8 +3759,7 @@ TEST(WaterfallSurvey, BakedEndpointsAreaFacingAndDiagnosticIndicesStayTogether) 
         const auto bottom = (vertex(1) + vertex(2)) * 0.5f;
         EXPECT_NEAR(top.x, site.crest.x, 0.001f);
         EXPECT_NEAR(top.z, site.crest.z, 0.001f);
-        EXPECT_FLOAT_EQ(top.y,
-                        std::max(site.crest.y, world.WaterLevelAt(site.crest.x, site.crest.z)));
+        EXPECT_FLOAT_EQ(top.y, world.GetTerrainHeightAt(site.crest.x, site.crest.z));
         EXPECT_NEAR(glm::length(bottom - site.foot), 0.0f, 0.001f);
         // A fall landing in a lake or the sea ends at that water surface.
         EXPECT_NEAR(bottom.y,
@@ -3770,10 +3772,12 @@ TEST(WaterfallSurvey, BakedEndpointsAreaFacingAndDiagnosticIndicesStayTogether) 
         EXPECT_GT(top.y, bottom.y);
     }
     const auto expected_crest = geometry.sites.front().crest;
+    const auto expected_top = geometry.vertices[1];
     const auto site_count = geometry.sites.size();
     pass.begin_adoption(std::move(geometry)); // No GL upload; inspection works during adoption.
     ASSERT_EQ(pass.waterfall_sites().size(), site_count);
     EXPECT_EQ(pass.waterfall_sites().front().crest, expected_crest);
+    EXPECT_FLOAT_EQ(pass.sheet_diagnostic(0).top_y, expected_top);
     const auto selected = Luminumbra::Rendering::SelectSurveyWaterfalls(pass.waterfall_sites());
     EXPECT_GT(selected.count, 0u);
     pass.waterfall_cache().clear();
@@ -3795,6 +3799,25 @@ TEST(WaterfallSurvey, BakedEndpointsAreaFacingAndDiagnosticIndicesStayTogether) 
     EXPECT_EQ(pass.sheet_diagnostic(0).sheet_draws, 0u);
     pass.destroy_geometry();
     EXPECT_EQ(pass.sheet_diagnostic(0).frame_sheet_draws, 0u);
+}
+
+TEST(WaterfallSurvey, TopUpdateAndDefectDiagnosticsStayOutsideDrawSubmission) {
+    const auto source = Read("src/luminumbra_client/rendering/passes/WaterfallPass.cpp");
+    Contains(Body(source, "void WaterfallPass::update_liveness("), "update_sheet_tops(world);");
+    Contains(Body(source, "void WaterfallPass::destroy_geometry()"), "m_sheet_tops.clear();");
+    const auto update = Body(source, "void WaterfallPass::update_sheet_tops(");
+    Contains(update, "std::min(std::size_t{16}, m_sheet_sites.size())");
+    Contains(update, "std::abs(top_y - state.y) > 0.05f");
+    Contains(update, "state.grid_present != grid_present");
+    Contains(update, "std::array<std::size_t, 3>{0, 3, 5}");
+    Contains(update, "glBufferSubData(");
+    EXPECT_EQ(Body(source, "void WaterfallPass::execute(").find("update_sheet_tops"),
+              std::string::npos);
+    const auto survey = Read("src/luminumbra_client/rendering/SceneSurvey.cpp");
+    Contains(survey, "ClassifyWaterfallSheet(diagnostic.top_y,");
+    for (const auto field : {"\"top_y\"", "\"bed_y\"", "\"crest_grid\"", "\"flags\""}) {
+        Contains(survey, field);
+    }
 }
 
 TEST(DiagnosticAttribution, WaterfallAttributesOnlySubmittedSheetPoolSlotsAndNonzeroAlpha) {

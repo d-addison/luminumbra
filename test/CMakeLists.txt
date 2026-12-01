@@ -798,6 +798,7 @@ add_executable(render_smoke_test
     rendering/FarWorldShadow_test.cpp
     rendering/FarWorldFogGl_test.cpp
     rendering/TerrainCoverageCaptureGl_test.cpp
+    rendering/WaterfallSiteSheetGl_test.cpp
     rendering/FarWorldWaterGl_test.cpp
     rendering/SkyAtmosphereLutGl_test.cpp
     rendering/TerrainCullingTestPeer.h
@@ -3168,6 +3169,10 @@ add_test(NAME GraphicsUiSourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
 # Win32 headers turn far/near/interface/... into macros; Windows-only build breaks.
 add_test(NAME Win32MacroIdentifierContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_win32_macro_identifiers.py)
+# Native-only changes (tests, shaders, data) skip the Python lane; ratchet names there too.
+add_test(NAME NamingConventionContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_check_naming.py)
+set_tests_properties(NamingConventionContract PROPERTIES TIMEOUT 60)
 add_test(NAME RenderCrashCapturePython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/perf/test_render_crash_capture.py)
 set_tests_properties(RenderCrashCapturePython PROPERTIES TIMEOUT 30)

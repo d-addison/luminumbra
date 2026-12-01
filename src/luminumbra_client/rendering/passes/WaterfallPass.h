@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -114,6 +115,9 @@ public:
         std::size_t frame_sheet_draws = 0;
         unsigned sheet_draws = 0;
         float live_factor = 0.0f;
+        // Actual adopted/uploaded height, never a world-state recomputation.
+        // Zero for absent sites; available during partial adoption as well.
+        float top_y = 0.0f;
     };
     // Most recent frame's submissions, excluding pool-only ranges. Zero after
     // preparation until execute submits, including frames that bypass the pass.
@@ -121,7 +125,8 @@ public:
         return {.frame_sheet_draws = m_frame_sheet_draws,
                 .sheet_draws = site_index < m_sheet_draws.size() ? m_sheet_draws[site_index] : 0u,
                 .live_factor =
-                    site_index < m_live_factors.size() ? m_live_factors[site_index] : 0.0f};
+                    site_index < m_live_factors.size() ? m_live_factors[site_index] : 0.0f,
+                .top_y = site_index < m_sheet_tops.size() ? m_sheet_tops[site_index].y : 0.0f};
     }
     WaterfallSiteCache& waterfall_cache() {
         return m_sites;
@@ -132,6 +137,7 @@ public:
 
 private:
     void reset_draw_diagnostics();
+    void update_sheet_tops(const Systems::SHIELD_WorldSystem& world);
     WaterfallSiteCache m_sites;
     std::unique_ptr<Shader> m_shader;
     // u_live_factor, u_crest_y, u_foot_y locations for the per-segment loop; diagnostic
@@ -150,6 +156,12 @@ private:
     std::vector<GeometryPage> m_pages;
     std::vector<WaterfallSite> m_sheet_sites;
     std::vector<float> m_live_factors;
+    struct SheetTop {
+        float y = 0.0f;
+        std::optional<bool> grid_present;
+    };
+    std::vector<SheetTop> m_sheet_tops;
+    std::size_t m_top_cursor = 0;
     // One byte per baked site, allocated only during adoption; no frame allocation.
     std::vector<unsigned char> m_sheet_draws;
     std::size_t m_frame_sheet_draws = 0;
