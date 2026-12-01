@@ -2241,6 +2241,7 @@ class FrameAttributionWiring(unittest.TestCase):
                         reload.index("enumerate_shaders("))
         self.assertIn("enumerate_layout_rejections(", reload)
         self.assertIn("report.add_failure(name, reason);", reload)
+        self.assertIn("++report.rejected;", reload)
         health = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),
                                "std::vector<RenderPipeline::ShaderHealthEntry> RenderPipeline::get_shader_health("))
         self.assertIn("enumerate_layout_rejections(", health)
@@ -2263,6 +2264,28 @@ class FrameAttributionWiring(unittest.TestCase):
                      "LightningLayoutRejectionIsLatchedUntilExplicitReload",
                      "ReloadReportAndHealthShowLayoutRejectedShaders"):
             self.assertIn(f"TEST(PassContext, {name})", native)
+
+    def test_shader_reload_report_counts_only_usable_previous_programs_as_kept(self):
+        reload = block(read(CLIENT / "rendering/RenderPipeline.cpp"),
+                       "RenderPipeline::ShaderReloadReport RenderPipeline::reload_all_shaders(")
+        roster = compact(block(reload, "enumerate_shaders("))
+        reload = compact(reload)
+        self.assertIn("if (!shader) return; ++report.attempted;", roster)
+        self.assertIn("if (shader->Reload()) { ++report.reloaded; } else { "
+                      "if (shader->IsValid()) { ++report.kept; } else { ++report.rejected; } "
+                      'report.failures.push_back(std::string(name) + ": " + shader->Diagnostic()); }', roster)
+        report = block(read(CLIENT / "rendering/RenderPipeline.h"), "struct ShaderReloadReport")
+        self.assertIn("int rejected = 0;", report)
+        failure = compact(block(report, "void add_failure("))
+        self.assertIn("++attempted; ++rejected;", failure)
+        self.assertNotIn("++kept", failure)
+        self.assertIn("Shader reload-all: {} attempted, {} swapped, {} kept prior program, {} rejected{}", reload)
+        self.assertIn("report.kept, report.rejected,", reload)
+        self.assertIn('LUMINUMBRA_CORE_WARN(" shader reload failed: {}", failure);', reload)
+        native = block(read(ROOT / "test/rendering/pass_context_test.cpp"),
+                       "TEST(PassContext, ReloadReportCountsRejectedShadersSeparatelyFromKept)")
+        self.assertNotIn("HiddenGlContext", native)
+        self.assertIn('report.add_failure("x", "layout rejected: y");', native)
 
     def test_job_callback_state_outlives_shutdown_on_returns_and_dispatch_exceptions(self):
         source = read(ROOT / "test/common/JobSystem_test.cpp")
@@ -2866,7 +2889,7 @@ class CloudRenderingWiring(unittest.TestCase):
         source = read(ROOT / "res/shaders/enhanced_skybox.frag")
         march = block(source, "vec3 renderClouds(")
         expression = re.search(r"float sunlight = (.*?);", march, re.S).group(1)
-        for elevation in (-1.0, -0.1, -0.08):
+        for elevation in (-1.0, -0.1, -0.08, -0.04, -0.001, 0.0):
             self.assertEqual(self.scalar(expression, u_sunCosZenith=elevation), 0.0)
         for elevation in (0.06, 0.5, 1.0):
             self.assertEqual(self.scalar(expression, u_sunCosZenith=elevation), 1.0)
@@ -2874,6 +2897,21 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("mix(vec3(0.025, 0.028, 0.035), vec3(0.42, 0.47, 0.58), dayFactor)", march)
         self.assertNotIn("cloudColor * 0.12", march)
         self.assertIn("pow(graded, mix(vec3(1.0), vec3(0.9, 0.95, 1.05), dayFactor))", source)
+
+    def test_daylight_lobe_hands_subhorizon_light_to_coloured_twilight(self):
+        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        main = block(source, "void main()")
+        expression = re.search(r"float solarVisibility = (.*?);", main, re.S).group(1)
+        for elevation in (-1.0, -0.422618, -0.309017, -0.207912, -0.035):
+            self.assertEqual(self.scalar(expression, u_sunCosZenith=elevation), 0.0)
+        for elevation in (0.0, 0.1, 1.0):
+            self.assertEqual(self.scalar(expression, u_sunCosZenith=elevation), 1.0)
+        self.assertIn("lutRadiance * dayFactor * solarVisibility", main)
+        self.assertIn("legacyGradient(viewDir, dayFactor * solarVisibility)", main)
+        self.assertIn("(sunMask + sunCorona + sunCore * 2.2) * solarVisibility", main)
+        clouds = block(source, "vec3 renderClouds(")
+        self.assertIn("dayFactor * sunlight", clouds)
+        self.assertIn("twilightGlow(viewDir) * (1.0 - dayFactor) * structureWeight", clouds)
 
     def test_taau_sky_bypass_precedes_history_and_sharpen_in_live_and_replay(self):
         shader = read(ROOT / "res/shaders/taau_resolve.frag")
@@ -3273,6 +3311,40 @@ class StormLightningWiring(unittest.TestCase):
         self.assertLess(live.index(evaluate), live.index("if (!view.visible)"))
         self.assertLess(live.index("if (!view.visible)"),
                         live.index("g_app.audio.pendingThunder.push_back"))
+
+    def test_live_ground_bloom_carries_touchdown_depth(self):
+        live = read(CLIENT / "main_client.cpp")
+        self.assertIn("g_app.weather.liveBolt.ground_inverse_depth = ground_inverse_depth;",
+                      compact(live))
+        ground = block(live, "// Only the at most 56 frame candidates can light the ground.")
+        self.assertIn("const auto ndc = project(clip);", ground)
+        self.assertIn("const float inverse_depth = 1.0f / clip.w;", ground)
+        self.assertIn("continue;", block(ground, "if (!std::isfinite(inverse_depth)"))
+        self.assertIn("!(inverse_depth > 0.0f)", ground)
+        self.assertIn("ground_inverse_depth = inverse_depth;", ground)
+        frame = read(CLIENT / "rendering/RenderFrameTypes.h")
+        self.assertIn("float ground_inverse_depth = 0.0f;", frame)
+        lighting = read(CLIENT / "rendering/passes/LightingPass.cpp")
+        self.assertIn('setFloat("u_groundInverseDepth", lit.ground_inverse_depth)', lighting)
+
+    def test_live_weather_samples_camera_once_for_bridge_and_strikes(self):
+        live = read(CLIENT / "main_client.cpp")
+        guard = "if (g_systemConfig.enabled(luminumbra::core::SysKey::RenderLiveWeather))"
+        weather = block(live, guard)
+        self.assertEqual(live.count(guard), 1)
+        self.assertEqual(live.count("SampleAt(cam_pos)"), 1)
+        self.assertNotIn("lweather->SampleAt", live)
+        self.assertEqual(weather.count("GetWeatherSystem()"), 1)
+        self.assertEqual(weather.count("const Luminumbra::Vec3 cam_pos("), 1)
+        self.assertIn("const auto wsample = live_weather->SampleAt(cam_pos);", weather)
+        self.assertIn(".category = wsample.category", weather)
+        self.assertIn(".precip_intensity = wsample.precip_intensity", weather)
+        self.assertIn(".storm_intensity = wsample.storm_intensity", weather)
+        self.assertLess(weather.index("BuildWeatherRenderState("),
+                        weather.index("consumedStrikes.AdvanceTo(sim_tick)"))
+        self.assertLess(weather.index("BuildCloudRenderState("),
+                        weather.index("consumedStrikes.AdvanceTo(sim_tick)"))
+        self.assertNotIn("photoWeather.Restore", weather)
 
     def test_storm_does_not_add_a_night_visibility_floor(self):
         weather = read(ROOT / "res/shaders/weather_system.frag")
@@ -4256,6 +4328,11 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         cmake = read(ROOT / "test/CMakeLists.txt")
         self.assertRegex(cmake, r"add_executable\(octa_impostor_test\s+rendering/octa_impostor_test.cpp")
 
+    def test_live_capture_reports_menu_preview_as_preference(self):
+        live = compact(read(CLIENT / "rendering/CaptureManifestLive.cpp"))
+        self.assertIn('{"live_menu_preview_preference", values.live_menu_preview}', live)
+        self.assertNotRegex(live, r'"live_menu_preview",')
+
     def test_readback_restores_transfer_state_and_uses_bounded_dsa(self):
         source = read(CLIENT / "rendering/ImpostorBake.cpp")
         guard = block(source, "struct BakeGlState")
@@ -4325,7 +4402,9 @@ class ComparisonAtmosphereWiring(unittest.TestCase):
         advance = block(pipeline, "void RenderPipeline::advance_cloud_phase(")
         self.assertIn("presentation_clock().capture_seconds()", advance)
         self.assertIn("m_cloud_phase = static_cast<float>(*seconds);", advance)
-        self.assertIn("m_cloud_state.scroll_offset = wind_xz * (m_cloud_phase * speed);", advance)
+        self.assertIn("m_cloud_state.scroll_offset = -wind_xz * (m_cloud_phase * speed);", advance)
+        self.assertIn("m_cloud_state.scroll_offset -= wind_xz * speed * deltaTime;", advance)
+        self.assertNotIn("m_cloud_state.scroll_offset = wind_xz * (m_cloud_phase * speed);", advance)
 
     def test_actual_inputs_are_snapshotted_with_every_comparison_capture(self):
         capture = read(CLIENT / "core/ScenarioRunnerCapture.cpp")
@@ -6029,12 +6108,15 @@ class PassCallerStateContract(unittest.TestCase):
 class GlassUniformLocationWiring(unittest.TestCase):
     def test_pane_loops_resolve_the_drawing_program_before_uploads(self):
         pane_loop = "for (const GlassPaneItem& pane : *input.glass_items)"
-        for name, entry, cache, shader, names, locations, indices, count, resets in (
+        for name, entry, cache, cache_argument, local_cache, shader, names, locations, indices, count, resets in (
                 ("GlassOit", "void GlassOitPass::execute_accum(", "m_pane_locations",
+                 "draw_shader == m_accum_shader.get() ? m_pane_locations : diagnostic_pane_locations",
+                 "PassUniformLocations<3> diagnostic_pane_locations;",
                  "draw_shader", "kPaneUniformNames", "pane_loc",
                  ("kPaneModel", "kPaneTint", "kPaneThickness"), 3,
                  ("build_accum_shader", "destroy")),
                 ("Shadow", "ShadowPass::execute(", "m_tint_locations",
+                 "m_tint_locations", None,
                  "m_tint_shader", "kTintUniformNames", "tint_loc",
                  ("kTintModel", "kTintColor", "kTintThickness"), 4,
                  ("init_shader", "reset_shader"))):
@@ -6043,9 +6125,13 @@ class GlassUniformLocationWiring(unittest.TestCase):
                 header = read(CLIENT / f"rendering/passes/{name}Pass.h")
                 draw = block(source, entry)
                 panes = block(draw, pane_loop)
-                resolve = (f"ResolvePassUniformLocations( {cache}, *{shader}, {names}, "
+                resolve = (f"ResolvePassUniformLocations( {cache_argument}, *{shader}, {names}, "
                            "QueryUniformLocation)")
                 self.assertIn(resolve, compact(draw))
+                if local_cache is not None:
+                    self.assertIn(local_cache, draw)
+                    self.assertLess(draw.index(local_cache), draw.index("ResolvePassUniformLocations("))
+                    self.assertNotIn(f"ResolvePassUniformLocations( {cache}, *{shader}", compact(draw))
                 self.assertLess(draw.index("ResolvePassUniformLocations("), draw.index(pane_loop))
                 self.assertNotIn("ResolvePassUniformLocations(", panes)
                 for setter, uniform in (("setMat4", "u_model"), ("setVec3", "u_tint"),

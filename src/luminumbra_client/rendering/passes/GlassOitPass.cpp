@@ -234,8 +234,13 @@ void GlassOitPass::execute_accum(const RenderContext& ctx, const GlassOitPassInp
         glm::vec2(static_cast<float>(ctx.internal_w()), static_cast<float>(ctx.internal_h())));
     draw_shader->setVec3("u_cameraPos", ctx.camera->Position);
     draw_shader->setFloat("u_refractionStrength", 0.35f);
+    // Capture-owned variants need call-local locations; the owned shader keeps its cache.
+    PassUniformLocations<3> diagnostic_pane_locations;
     const auto& pane_loc = ResolvePassUniformLocations(
-        m_pane_locations, *draw_shader, kPaneUniformNames, QueryUniformLocation);
+        draw_shader == m_accum_shader.get() ? m_pane_locations : diagnostic_pane_locations,
+        *draw_shader,
+        kPaneUniformNames,
+        QueryUniformLocation);
     glBindVertexArray(input.glass_vao);
     for (const GlassPaneItem& pane : *input.glass_items) {
         glUniformMatrix4fv(pane_loc[kPaneModel], 1, GL_FALSE, &pane.model[0][0]);

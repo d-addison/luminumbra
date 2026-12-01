@@ -10,6 +10,7 @@ asserts analyze_array() raises it. Run directly; exits non-zero on any failure.
   python tools/test_visual_critique.py
 """
 import os, sys
+from unittest.mock import patch
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -146,22 +147,162 @@ check("eye_level_vista_no_fidelity", a,
 # --- sun-elevation (raking) awareness: a modestly-textured ground that PASSES at noon
 #     (overhead light -> lower achievable micro-shadow -> scaled floor) would FAIL at
 #     dawn (raking light -> full floor). Same texture, different bar by sun elevation. ---
-def _modest_ground():
+def _modest_ground(texture_step=4.0):
     a = frame(110.0)
     g = np.full((H - 2 * H // 3, W, 3), (95.0, 135.0, 80.0), dtype=np.float32)
-    g[::2] += 4.0   # faint texture -> ground_relative_detail ~0.064 (between 0.056 and 0.08)
+    g[::2] += texture_step
     a[2 * H // 3:] = g
     return a
-res = check("noon_raking_ok", _modest_ground(),
+# The original 4-unit texture (~0.064) now clears all calibrated floors. Keep
+# that input pinned, and use 2.3 units (~0.037) to test the narrower raking gap.
+for tod in ("dawn", "noon", "dusk"):
+    check(f"modest_ground_{tod}", _modest_ground(),
+          {"daytime": True, "pitched_down": True, "angle": "down35", "tod": tod},
+          expect_absent=["LOW_TEXTURE_DETAIL"])
+raking_ground = _modest_ground(2.3)
+res = check("noon_raking_ok", raking_ground,
             {"daytime": True, "pitched_down": True, "storm": False, "angle": "down35", "tod": "noon"},
             expect_absent=["LOW_TEXTURE_DETAIL"])
 rd = res["metrics"]["ground_relative_detail"]
-if not (0.056 < rd < vc.T["fidelity_relative_detail_min"]):
+noon_floor = vc.T["fidelity_relative_detail_min"] * vc.T["raking_floor_scale"]["noon"]
+if not (noon_floor < rd < vc.T["fidelity_relative_detail_min"]):
     _failures.append(f"[noon_raking] fixture rel_detail {rd:.4f} must sit between noon floor "
-                     f"(0.056) and the full floor (0.08) to prove the raking scale")
-check("dawn_raking_flag", _modest_ground(),
+                     f"({noon_floor}) and the full floor "
+                     f"({vc.T['fidelity_relative_detail_min']}) to prove the raking scale")
+check("dawn_raking_flag", raking_ground,
       {"daytime": True, "pitched_down": True, "storm": False, "angle": "down35", "tod": "dawn"},
       expect_present=["LOW_TEXTURE_DETAIL"])
+
+terrain_meta = {"daytime": True, "pitched_down": True, "storm": False,
+                "angle": "down35", "tod": "noon"}
+
+def _gaussian_blur(plane, sigma):
+    """Separable Gaussian with replicated edges; no optional image library.
+
+    Each of two passes visits at most 6*sigma+1 taps per input pixel. Fixtures
+    use sigma <=10 and planes of 1600x640 pixels.
+    """
+    radius = int(3*sigma)
+    weights = np.exp(-np.arange(-radius, radius+1, dtype=np.float64)**2/(2*sigma*sigma))
+    weights /= weights.sum()
+    for axis in (0, 1):
+        padding = [(0, 0), (0, 0)]
+        padding[axis] = (radius, radius)
+        padded = np.pad(plane, padding, mode="edge")
+        blurred = np.zeros_like(plane)
+        for offset, weight in enumerate(weights):
+            section = [slice(None), slice(None)]
+            section[axis] = slice(offset, offset+plane.shape[axis])
+            blurred += weight*padded[tuple(section)]
+        plane = blurred
+    return plane
+
+
+# Native-height texture, not enlarged low-resolution pixels: fine seeded noise
+# rides over a broad terrain slope. At 90px the broad shape dominates and even
+# lost texture passes; at 400px the healthy signal is >=3x the sigma-4 blur.
+native_height, native_width = 1600, 640
+y, x = np.indices((native_height, native_width), dtype=np.float32)
+noise = np.random.default_rng(1521).normal(size=(native_height, native_width)).astype(np.float32)
+relief = (16*_gaussian_blur(noise, 1) + 14*np.sin(2*np.pi*x/130)
+          + 10*np.sin(2*np.pi*y/170) + 8*y/native_height)
+# Gaussian filtering is linear and preserves the constant base. Apply the
+# full-resolution blur before cropping ground, then light the same surface.
+surfaces = (relief, _gaussian_blur(relief, 4), _gaussian_blur(relief, 10))
+for tod, brightness, contrast in (("dawn", 0.65, 1.0), ("noon", 1.0, 0.86),
+                                  ("dusk", 0.40, 0.78)):
+    scores = []
+    meta = dict(terrain_meta, tod=tod)
+    for variant, surface in zip(("healthy", "blur4", "blur10"), surfaces):
+        lit = brightness*(120 + contrast*surface)
+        native_frame = np.repeat(lit[..., None], 3, axis=2)
+        assert 0 < native_frame.min() < native_frame.max() < 255
+        result = check(f"native_{tod}_{variant}", native_frame, meta,
+                       expect_absent=["LOW_TEXTURE_DETAIL"] if variant == "healthy" else (),
+                       expect_present=["LOW_TEXTURE_DETAIL"] if variant != "healthy" else ())
+        scores.append(result["metrics"]["ground_relative_detail"])
+        # The same blurred dusk input escapes the recalibrated floor if the
+        # reference regresses to 90px, demonstrating shape/texture confusion.
+        if tod == "dusk" and variant == "blur4":
+            with patch.object(vc, "DETAIL_REFERENCE_HEIGHT", 90):
+                check("coarse_reference_misses_blur", native_frame, meta,
+                      expect_absent=["LOW_TEXTURE_DETAIL"])
+    floor = vc.T["fidelity_relative_detail_min"] * vc.T["raking_floor_scale"][tod]
+    assert scores[0] >= 1.25*floor, (tod, scores, floor)
+    assert scores[0] >= 3*scores[1], (tod, scores)
+    print(f"native fixture {tod}: healthy={scores[0]:.6f} "
+          f"blur4={scores[1]:.6f} blur10={scores[2]:.6f} floor={floor:.4f}")
+
+# Native 3840x1600 down35 clear measurements at the 400px reference. Every
+# healthy cell must clear its floor by >=25%; both lost-texture variants fail.
+assert vc.DETAIL_REFERENCE_HEIGHT == 400
+assert np.isclose(vc.T["raking_floor_scale"]["noon"], 0.060/0.070, rtol=0.01)
+for tod, healthy, blur4, blur10 in (("dawn", 0.070, 0.014, 0.005),
+                                   ("noon", 0.060, 0.011, 0.003),
+                                   ("dusk", 0.055, 0.014, 0.006)):
+    floor = vc.T["fidelity_relative_detail_min"] * vc.T["raking_floor_scale"][tod]
+    assert healthy >= 1.25*floor, (tod, healthy, floor)
+    assert max(blur4, blur10) < floor, (tod, blur4, blur10, floor)
+
+# --- physical texture detail is invariant under capture resolution ---
+R = vc.DETAIL_REFERENCE_HEIGHT
+# Align the ground-third crop across captures; remainder-box coverage is below.
+aligned_height = R - R % 3
+reference = np.full((aligned_height, W, 3), 110.0, dtype=np.float32)
+reference[2*aligned_height//3:] = (95.0, 135.0, 80.0)
+reference[2*aligned_height//3::2] += 4.0
+reference_result = check("detail_reference", reference, terrain_meta,
+                         expect_absent=["LOW_TEXTURE_DETAIL"])
+enlarged = np.repeat(np.repeat(reference, 3, axis=0), 3, axis=1)
+enlarged_result = check("detail_three_times", enlarged, terrain_meta,
+                        expect_absent=["LOW_TEXTURE_DETAIL"])
+reference_detail = reference_result["metrics"]["ground_relative_detail"]
+enlarged_detail = enlarged_result["metrics"]["ground_relative_detail"]
+if not np.isclose(reference_detail, enlarged_detail, rtol=0.10, atol=0):
+    _failures.append(f"[detail_resolution] 1x {reference_detail:.6f} vs 3x {enlarged_detail:.6f}")
+native_ground = vc.luma(vc.region(enlarged, "ground"))
+assert enlarged_result["metrics"]["ground_detail_energy"] == vc.detail_energy(native_ground)
+assert enlarged_result["metrics"]["ground_luma"] == float(native_ground.mean())
+
+# Factor boundaries use the full image height. Below-reference inputs retain
+# their native Laplacian; incomplete boxes include their actual edge samples.
+plane = np.arange(35, dtype=np.float32).reshape(5, 7)**2
+for height in (1, H, 3*H, R - 1, R, R + R//2 - 1):
+    assert vc.reference_detail_energy(plane, height) == vc.detail_energy(plane)
+for height, factor in ((R + R//2, 2), (3*R, 3)):
+    boxes = np.array([[plane[y:y+factor, x:x+factor].mean(dtype=np.float64)
+                       for x in range(0, plane.shape[1], factor)]
+                      for y in range(0, plane.shape[0], factor)])
+    assert np.isclose(vc.reference_detail_energy(plane, height), vc.detail_energy(boxes))
+for shape in ((0, 7), (7, 0), (2, 7), (7, 2), (3, 3)):
+    for height in (R, 3*R):
+        assert vc.reference_detail_energy(np.zeros(shape), height) == 0
+
+# Heavy separable box blur of a deterministic texture, then the same physical
+# surface at 3840x2394. Nonzero residual detail must stay below the floor at both
+# sizes, rather than a resolution correction promoting a genuinely blurry view.
+blurry = np.full((H, 160, 3), (95.0, 135.0, 80.0), dtype=np.float32)
+texture = np.random.default_rng(1521).uniform(-30, 30, (H//3, 160)).astype(np.float32)
+for axis in (0, 1, 0, 1):
+    texture = sum(np.roll(texture, offset, axis=axis) for offset in range(-4, 5)) / 9
+blurry[2*H//3:] += texture[..., None]
+blurry_reference = check("blurry_reference", blurry, terrain_meta,
+                          expect_present=["LOW_TEXTURE_DETAIL"])
+# Keep the original 90px blurred input above, then compare physical texture at
+# the calibrated reference and 6x capture size (both use the same sample scale).
+blurry = np.full((aligned_height, 640, 3), (95.0, 135.0, 80.0), dtype=np.float32)
+texture = np.random.default_rng(1521).uniform(-30, 30, (aligned_height//3, 640)).astype(np.float32)
+for axis in (0, 1, 0, 1):
+    texture = sum(np.roll(texture, offset, axis=axis) for offset in range(-4, 5)) / 9
+blurry[2*aligned_height//3:] += texture[..., None]
+blurry_reference = check("blurry_calibrated_reference", blurry, terrain_meta,
+                          expect_present=["LOW_TEXTURE_DETAIL"])
+blurry_4k = check("blurry_4k", np.repeat(np.repeat(blurry, 6, axis=0), 6, axis=1),
+                  terrain_meta, expect_present=["LOW_TEXTURE_DETAIL"])
+blur_detail = blurry_reference["metrics"]["ground_relative_detail"]
+if not (blur_detail > 0 and np.isclose(
+        blur_detail, blurry_4k["metrics"]["ground_relative_detail"], rtol=0.10, atol=0)):
+    _failures.append("[blurry_resolution] nonzero blurred detail must agree within 10%")
 
 # --- CLEAN frame: a normal lit daytime scene raises NO blocking flags ---
 a = frame(90.0)
@@ -172,10 +313,57 @@ a[2 * H // 3:] = g
 res = check("clean", a, {"daytime": True, "pitched_down": True, "angle": "down35"},
             expect_absent=list(vc.HARD_FLAGS) + list(vc.FIDELITY_FLAGS))
 
+# --- straight sky steps persist at one column; silhouettes do not ---
+meta = {"angle": "yaw120", "tod": "noon", "weather": "clear"}
+a = frame((90, 130, 180))
+a[:, W//2:] += 20
+res = check("sky_seam", a, meta, expect_present=["SKY_VERTICAL_SEAM"])
+assert res["metrics"]["sky_seam_column"] == W//2
+assert res["metrics"]["sky_seam_run_fraction"] == 1.0
+assert res["metrics"]["sky_seam_column_ratio"] > vc.T["seam_column_ratio"]
+check("up_seam", a, dict(meta, angle="up25", pitched_up=True),
+      expect_present=["SKY_VERTICAL_SEAM"])
+for extra in ({"angle": "down35"}, {"pitched_down": True},
+              {"angle": "water"}, {"water_aimed": True}, {"angle": "unknown"}):
+    check("excluded_view", a, dict(meta, **extra), expect_absent=["SKY_VERTICAL_SEAM"])
+for column in (0, 1, 2, 3, W-4, W-3, W-2, W-1):
+    a = frame((90, 130, 180))
+    a[:, column] = (160, 190, 230)
+    check("edge_column", a, meta, expect_absent=["SKY_VERTICAL_SEAM"])
+a = frame((90, 130, 180)) + np.linspace(0, 50, W)[None, :, None]
+check("smooth_sky", a, meta, expect_absent=["SKY_VERTICAL_SEAM"])
+# Lightning glow: a broad, steep brightness bump; every column near the peak steps alike.
+glow = 160*np.exp(-((np.arange(W) - W/2)/6.0)**2)
+a = frame((90, 100, 110)) + glow[None, :, None]
+check("lightning_glow", a, dict(meta, weather="storm"), expect_absent=["SKY_VERTICAL_SEAM"])
+a[:, W//2 + 30:] += 20
+check("seam_beside_glow", a, dict(meta, weather="storm"), expect_present=["SKY_VERTICAL_SEAM"])
+a = frame((90, 130, 180))
+for y in range(H):
+    x = 15 + (y*3) % 80
+    a[y, x:x+8] = (20, 55, 15)
+check("tree_silhouette", a, meta, expect_absent=["SKY_VERTICAL_SEAM"])
+for shape in ((1, 12, 3), (10, 8, 3)):
+    assert vc.sky_step_metrics(np.zeros(shape))["sky_seam_score"] == 0
+
+# --- blue starvation across the dome, rather than a warm sunward third ---
+meta = {"angle": "up25", "tod": "dusk", "weather": "clear"}
+a = frame((180, 60, 10))
+res = check("red_dome", a, meta, expect_present=["DUSK_DOME_NO_BLUE"])
+assert res["metrics"]["dusk_blue_starved_thirds"] == 3
+a[:, W//3:2*W//3] = (120, 70, 80)
+check("two_starved_thirds", a, meta, expect_present=["DUSK_DOME_NO_BLUE"])
+a[:, 2*W//3:] = (90, 100, 130)
+check("warm_sun_blue_dome", a, meta, expect_absent=["DUSK_DOME_NO_BLUE"])
+a = frame((180, 60, 10))
+for extra in ({"angle": "down35"}, {"pitched_down": True}, {"angle": "water"},
+              {"tod": "noon"}, {"weather": "storm"}, {"storm": True}, {"weather": None}):
+    check("excluded_dome", a, dict(meta, **extra), expect_absent=["DUSK_DOME_NO_BLUE"])
+
 # --- the blocking-flag registry must cover every flag these fixtures raise ---
 raised = {"DEAD_BLACK_FRAME", "FLAT_DARK_NO_DETAIL", "WASHED_OUT", "GREEN_SKY_SPECKLE",
           "CLOUDS_FLAT_NO_STRUCTURE", "AURORA_AT_DUSK", "FOLIAGE_SPARSE",
-          "NIGHT_STORM_TOO_BLACK"}
+          "NIGHT_STORM_TOO_BLACK", "SKY_VERTICAL_SEAM", "DUSK_DOME_NO_BLUE"}
 missing = raised - vc.HARD_FLAGS
 if missing:
     _failures.append(f"HARD_FLAGS is missing blocking flags: {sorted(missing)}")

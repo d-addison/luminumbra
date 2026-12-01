@@ -23,6 +23,7 @@
 #include <array>
 #include <cmath>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -39,6 +40,8 @@ struct SurveyTarget {
     float up = 20.0f;    // height above the poi (m)
     float tod = 0.04f;
     bool eye_level = false; // grass: stand AT the poi at eye height and look across (sun behind)
+    std::optional<std::size_t> waterfall_site;
+    glm::vec3 downstream{0.0f};
 };
 
 // Central-difference terrain-gradient magnitude at (x,z): the "slope" (rise/run).
@@ -183,31 +186,31 @@ bool RunSceneSurvey(GLFWwindow* window,
 
     // --- WATERFALLS (framed from downstream, looking UP at the crest, daytime) -
     {
-        std::vector<WaterfallSite> sites = DetectWaterfalls(*w);
-        std::sort(sites.begin(), sites.end(), [](const WaterfallSite& a, const WaterfallSite& b) {
-            return a.drop_height > b.drop_height;
-        });
-        const int n = std::min<int>(2, static_cast<int>(sites.size()));
-        for (int i = 0; i < n; ++i) {
-            const glm::vec3 look = (sites[static_cast<std::size_t>(i)].crest +
-                                    sites[static_cast<std::size_t>(i)].foot) *
-                                   0.5f;
-            targets.push_back(
-                frame_target("waterfall_" + std::to_string(i),
-                             look,
-                             16.0f + sites[static_cast<std::size_t>(i)].drop_height * 1.1f,
-                             sites[static_cast<std::size_t>(i)].drop_height * 0.45f + 4.0f,
-                             kDayTod));
+        const auto& sites = pipeline.waterfall_sites();
+        const auto selected = SelectSurveyWaterfalls(sites);
+        for (std::size_t rank = 0; rank < selected.count; ++rank) {
+            const auto site_index = selected.indices[rank];
+            const auto& site = sites[site_index];
+            const glm::vec3 look = (site.crest + site.foot) * 0.5f;
+            auto t = frame_target("waterfall_" + std::to_string(rank),
+                                  look,
+                                  16.0f + site.drop_height * 1.1f,
+                                  site.drop_height * 0.45f + 4.0f,
+                                  kDayTod);
+            t.waterfall_site = site_index;
+            t.downstream = SurveyWaterfallDownstream(site);
+            targets.push_back(t);
             LUMINUMBRA_CORE_INFO(
                 "SceneSurvey waterfall {}: drop {:.1f}m at ({:.0f},{:.0f}) lake_outlet={}",
-                i,
-                sites[static_cast<std::size_t>(i)].drop_height,
-                sites[static_cast<std::size_t>(i)].crest.x,
-                sites[static_cast<std::size_t>(i)].crest.z,
-                sites[static_cast<std::size_t>(i)].lake_outlet);
+                rank,
+                site.drop_height,
+                site.crest.x,
+                site.crest.z,
+                site.lake_outlet);
         }
-        if (n == 0)
-            LUMINUMBRA_CORE_INFO("SceneSurvey: NO waterfall sites detected in this world");
+        if (selected.count == 0) {
+            LUMINUMBRA_CORE_INFO("SceneSurvey: NO baked waterfall sites in this world");
+        }
     }
 
     // --- ROCK / CLIFF (steepest high cell) -----------------------------------
@@ -254,9 +257,9 @@ bool RunSceneSurvey(GLFWwindow* window,
     nlohmann::json index = nlohmann::json::array();
 
     for (const SurveyTarget& t : targets) {
-        // Set tod first so the sun direction for THIS capture is current, then frame with the
-        // sun BEHIND the camera (lit faces toward us). u_sunDirection points the way light travels;
-        // toward-sun = -that. Stand on the toward-sun side and look back at the POI.
+        // Set tod first so this capture's sun direction is current. Terrain and grass
+        // use the sun side; waterfalls use the downstream side to expose the falling face.
+        // u_sunDirection points the way light travels; toward-sun = -that.
         pipeline.set_time_of_day(t.tod);
         glm::vec3 toward_sun = -pipeline.sun_direction();
         glm::vec3 ts_xz(toward_sun.x, 0.0f, toward_sun.z);
@@ -271,7 +274,11 @@ bool RunSceneSurvey(GLFWwindow* window,
             cam = t.poi + glm::vec3(0.0f, t.up, 0.0f);
             look = cam - ts_xz * 30.0f - glm::vec3(0.0f, 5.0f, 0.0f);
         } else {
-            cam = t.poi + ts_xz * t.back + glm::vec3(0.0f, t.up, 0.0f);
+            if (t.waterfall_site) {
+                cam = t.poi + t.downstream * t.back + glm::vec3(0.0f, t.up, 0.0f);
+            } else {
+                cam = t.poi + ts_xz * t.back + glm::vec3(0.0f, t.up, 0.0f);
+            }
             const float ground = w->GetTerrainHeightAt(cam.x, cam.z);
             cam.y = std::max(cam.y, ground + 2.5f);
             look = t.poi;
@@ -292,8 +299,8 @@ bool RunSceneSurvey(GLFWwindow* window,
             return false;
         }
         w->wait_for_streaming_jobs();
-        // Settle: render frames so foliage/water/atmosphere + mesh uploads catch up. Longer for
-        // water (a river needs ticks to source-fill + flow + the surface mesh to regenerate).
+        // Settle presentation and uploads. This loop does not tick GameSession;
+        // regional water authority therefore does not advance at these POIs.
         for (int i = 0; i < 130; ++i) {
             w->update(session.GetRegistry(), anchor, phys);
             pipeline.render_frame(session.GetRegistry(), *w, camera, 1.0f / 60.0f, wireframe);
@@ -321,9 +328,33 @@ bool RunSceneSurvey(GLFWwindow* window,
         }
         //  probe: report the live sim's max water depth (mm) so river-fill is verifiable by DATA
         // even when the dark survey scene / pixel heuristic can't show it.
-        LUMINUMBRA_CORE_INFO("SceneSurvey '{}': live max water depth = {} mm",
-                             t.label,
-                             w->debug_max_water_depth_mm());
+        LUMINUMBRA_CORE_INFO(
+            "SceneSurvey '{}': live max water depth = {} mm (session was not ticked)",
+            t.label,
+            w->debug_max_water_depth_mm());
+        if (t.waterfall_site) {
+            const auto site_index = *t.waterfall_site;
+            const auto& site = pipeline.waterfall_sites()[site_index];
+            const auto diagnostic = pipeline.waterfall_sheet_diagnostic(site_index);
+            // Draw counts require no GPU readback. Pixel coverage would require
+            // an attribution capture/query, so it is deliberately unavailable here.
+            const nlohmann::json waterfall = {
+                {"poi", t.label},
+                {"site_index", site_index},
+                {"crest", {site.crest.x, site.crest.y, site.crest.z}},
+                {"foot", {site.foot.x, site.foot.y, site.foot.z}},
+                {"sheet_draws", diagnostic.sheet_draws},
+                {"frame_sheet_draws", diagnostic.frame_sheet_draws},
+                {"live_factor", diagnostic.live_factor},
+                {"crest_grid", w->debug_water_grid_at(site.crest.x, site.crest.z)},
+                {"generated_depth_m",
+                 std::max(0.0f,
+                          w->WaterLevelAt(site.crest.x, site.crest.z) -
+                              w->GetTerrainHeightAt(site.crest.x, site.crest.z))},
+                {"finite_hydrology", session.FiniteHydrologyEnabled()},
+                {"session_ticked", false}};
+            LUMINUMBRA_CORE_INFO("SceneSurveyWaterfall {}", waterfall.dump());
+        }
 
         // The image and scan share a capture stem and one joint completion verdict.
         const bool captured = WithCaptureManifest(
