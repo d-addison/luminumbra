@@ -153,7 +153,15 @@ double FarTileNearestDistance(const FarTileKey& tile, double x, double z) {
 
 double
 FarTilePriorityDistance(const FarTileKey& tile, double x, double z, const FarCameraMotion& motion) {
-    const double distance = FarTileNearestDistance(tile, x, z);
+    return FarTilePriorityDistance(tile, x, z, motion, FarTileNearestDistance(tile, x, z));
+}
+
+double FarTilePriorityDistance(const FarTileKey& tile,
+                               double x,
+                               double z,
+                               const FarCameraMotion& motion,
+                               double nearest_distance) {
+    const double distance = nearest_distance;
     const double speed = std::hypot(motion.velocity_x, motion.velocity_z);
     if (!std::isfinite(motion.velocity_x) || !std::isfinite(motion.velocity_z) ||
         !std::isfinite(motion.view_x) || !std::isfinite(motion.view_z) || !std::isfinite(speed) ||

@@ -150,6 +150,8 @@ protected:
         pipeline.set_far_lod_enabled(false);
         pipeline.set_volumetric_quality(0);
         pipeline.set_terrain_coverage_diagnostics_enabled(true);
+        // Noon refreshes the shared sky LUT and daylight envelope before replay.
+        pipeline.set_time_of_day(0.0f);
         pipeline.render_frame(registry_, world, camera_, 0.0f, false, UploadPresentation::Settled);
         ASSERT_TRUE(pipeline.render_uploads_settled());
         ASSERT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));

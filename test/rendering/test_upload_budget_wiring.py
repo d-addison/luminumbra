@@ -3855,7 +3855,7 @@ class NightLightingSourceTests(unittest.TestCase):
     def test_forward_and_deferred_keys_use_the_scaled_radiance(self):
         for filename in ('lighting_pass.frag', 'foliage.frag'):
             source = (ROOT / 'res/shaders' / filename).read_text(encoding='utf-8')
-            self.assertIn('const float kMoonKeyScale = 0.12;', source)
+            self.assertIn('const float kMoonKeyScale = 0.16;', source)
             self.assertIn('u_moonRadiance *', source)
             self.assertIn('kMoonKeyScale * u_moonIllum * SUN_IRRADIANCE_SCALE', source)
             self.assertNotIn('const vec3 kMoonColor', source)
@@ -3867,6 +3867,17 @@ class NightLightingSourceTests(unittest.TestCase):
             self.assertIn(f'.{field} = glGetUniformLocation(program, "{uniform}")', source)
             self.assertIn(f'm_draw_uniforms.{field}', source)
             self.assertIn(f'ctx.{field}', source)
+
+    def test_foliage_retains_shared_twilight_and_starlight_ambient(self):
+        foliage = (ROOT / 'res/shaders/foliage.frag').read_text(encoding='utf-8')
+        deferred = (ROOT / 'res/shaders/lighting_pass.frag').read_text(encoding='utf-8')
+        self.assertIn('float ambientLum = max(dot(u_ambientColor, LUMA), 0.0);', foliage)
+        self.assertNotIn('ambient *= (1.0 - nightFactor);', foliage)
+        self.assertNotIn('ambient *= (1.0 - nightFactor);', deferred)
+        self.assertIn('ambient *= (1.0 - 0.9 * lightLoss);', foliage)
+        # Both paths consume the bounded CPU ambient; weather may attenuate it,
+        # but the disappearance of the solar key must never erase it entirely.
+        self.assertIn('vec3 ambient = (ambientDiffuse + ambientSpecular) * ao * skyVis;', deferred)
 
 
 
@@ -3913,6 +3924,51 @@ class UniformCacheWiring(unittest.TestCase):
         self.assertIn("m_sample_location.Reset();", body(ssao, "void SsaoPass::init_shaders("))
         self.assertIn("m_sample_location.Reset();", body(ssao, "void SsaoPass::reset_shaders("))
         self.assertEqual(ssao.count("glUniform3fv("), 1)
+
+
+class AerialIlluminationTests(unittest.TestCase):
+    """Pin the CPU mirror to the shipping mist and extinction expressions."""
+
+    def test_mist_density_and_colour_each_have_one_day_envelope(self):
+        shader = read(ROOT / 'res/shaders/volumetric_lighting.frag')
+        mirror = read(ROOT / 'src/luminumbra_client/rendering/FarWorldFog.h')
+        self.assertIn('vec3 litValleyMist(', shader)
+        mist = compact(body(shader, 'vec3 litValleyMist('))
+        self.assertEqual(mist, 'const vec3 weights = vec3(0.2126, 0.7152, 0.0722); '
+                         'vec3 pale = mix(vec3(0.82, 0.84, 0.90), hue, 0.35); '
+                         'float illumination = max(dot(inscatter, weights), 0.0); '
+                         'return pale * min(1.0, illumination / max(dot(pale, weights), 1e-4));')
+        self.assertEqual(compact(body(shader, 'float aerialLitOpacity(')),
+                         'return smoothstep(0.01, 0.08, skyLuminance);')
+        self.assertIn('illumination / std::max(glm::dot(pale, weights), 1e-4f)', mirror)
+        self.assertIn('(sky_luminance - 0.01f) / (0.08f - 0.01f)', mirror)
+        main = compact(body(shader, 'void main()'))
+        self.assertEqual(main.count('groundFog *= clamp(u_skyDayFactor, 0.0, 1.0);'), 1)
+        self.assertIn('std::clamp(sky_day_factor, 0.0f, 1.0f)', mirror)
+        self.assertEqual(main.count('inscatter *= clamp(u_skyDayFactor, 0.0, 1.0);'), 1)
+        self.assertIn('float skyLuminance = dot(inscatter, vec3(0.2126, 0.7152, 0.0722));', main)
+        self.assertIn('vec3 mistColor = litValleyMist(inscatter, aHue);', main)
+        self.assertEqual(main.count('fog *= aerialLitOpacity(skyLuminance);'), 1)
+        composition = main.index('FragColor = composeFinalFog(')
+        self.assertLess(main.index('fog *= aerialLitOpacity(skyLuminance);'), composition)
+        self.assertNotRegex(main[composition:], r'FragColor\s*(?:\.a)?\s*\*=')
+        self.assertNotIn('mediaLuminance', main)
+        compose = compact(body(mirror, 'inline glm::vec4 ComposeFinalFog('))
+        self.assertLess(compose.index('analytic_fog *= AerialLitOpacity(sky_luminance);'),
+                        compose.index('float fog = std::min(analytic_fog, cap);'))
+        self.assertLess(compose.index('fog = out_fog;'),
+                        compose.index('fog = 1.0f - (1.0f - fog) * AerialOuterFade(raw_ray_distance);'))
+        # Ensure the registered native tests consume the mirror and production
+        # shader, including both composition modes and depth conventions.
+        native = read(ROOT / 'test/rendering/render_capture_test.cpp')
+        gpu = read(ROOT / 'test/rendering/FarWorldFogGl_test.cpp')
+        self.assertIn('TEST(AerialIllumination, MistCannotAddLightAndUnlitCompositeIsNeutral)', native)
+        self.assertIn('R::LitValleyMist(', native)
+        self.assertIn('R::AerialLitOpacity(', native)
+        self.assertIn('ProductionMistUsesSkyLightAndNightExtinctionIsNeutral', gpu)
+        self.assertIn('AnalyticGatePrecedesFroxelCompositionAndOuterFade', native)
+        self.assertIn('ProductionNightRetainsOuterFadeAndFroxelOpacity', gpu)
+        self.assertIn('EXPECT_GE(twilight / sunset, .40f);', gpu)
 
 
 if __name__ == "__main__":

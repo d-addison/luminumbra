@@ -75,6 +75,14 @@ inline constexpr double kFarMotionTeleportSpeedMps = 2000.0;
 double
 FarTilePriorityDistance(const FarTileKey& tile, double x, double z, const FarCameraMotion& motion);
 
+// Cached-distance overload: nearest_distance must equal FarTileNearestDistance
+// for the same tile and camera coordinates (x, z).
+double FarTilePriorityDistance(const FarTileKey& tile,
+                               double x,
+                               double z,
+                               const FarCameraMotion& motion,
+                               double nearest_distance);
+
 class FarCameraMotionSmoother {
 public:
     void Reset();
