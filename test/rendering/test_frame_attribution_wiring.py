@@ -4402,7 +4402,9 @@ class ComparisonAtmosphereWiring(unittest.TestCase):
         advance = block(pipeline, "void RenderPipeline::advance_cloud_phase(")
         self.assertIn("presentation_clock().capture_seconds()", advance)
         self.assertIn("m_cloud_phase = static_cast<float>(*seconds);", advance)
-        self.assertIn("m_cloud_state.scroll_offset = wind_xz * (m_cloud_phase * speed);", advance)
+        self.assertIn("m_cloud_state.scroll_offset = -wind_xz * (m_cloud_phase * speed);", advance)
+        self.assertIn("m_cloud_state.scroll_offset -= wind_xz * speed * deltaTime;", advance)
+        self.assertNotIn("m_cloud_state.scroll_offset = wind_xz * (m_cloud_phase * speed);", advance)
 
     def test_actual_inputs_are_snapshotted_with_every_comparison_capture(self):
         capture = read(CLIENT / "core/ScenarioRunnerCapture.cpp")
