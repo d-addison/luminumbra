@@ -3691,7 +3691,7 @@ class SkyAppearanceWiring(unittest.TestCase):
         # Stars use one path after LUT/fallback selection, rather than a capture override.
         main = body(shader, "void main()")
         self.assertGreater(main.index("skyColor += renderStars("),
-                           main.index("skyColor = legacyGradient("))
+                           main.index("daylightSky = legacyGradient(viewDir);"))
 
     def test_stars_use_compact_radial_profiles_without_grid_noise_thresholds(self):
         shader = read(ROOT / "res/shaders/enhanced_skybox.frag")

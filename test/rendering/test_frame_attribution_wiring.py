@@ -2906,8 +2906,22 @@ class CloudRenderingWiring(unittest.TestCase):
             self.assertEqual(self.scalar(expression, u_sunCosZenith=elevation), 0.0)
         for elevation in (0.0, 0.1, 1.0):
             self.assertEqual(self.scalar(expression, u_sunCosZenith=elevation), 1.0)
-        self.assertIn("lutRadiance * dayFactor * solarVisibility", main)
-        self.assertIn("legacyGradient(viewDir, dayFactor * solarVisibility)", main)
+        self.assertIn("vec3 daylightSky;", main)
+        self.assertRegex(main, r"if \(u_useSkyLut != 0\) \{\s*"
+                               r"daylightSky = sampleSkyView\(viewDir\) \* u_skyExposure;")
+        self.assertIn("} else { daylightSky = legacyGradient(viewDir); }", compact(main))
+        self.assertEqual(main.count("sampleSkyView("), 1)
+        self.assertEqual(main.count("legacyGradient("), 1)
+        composition = ("skyColor = (daylightSky * dayFactor * solarVisibility + "
+                       "nightFloor * nightFactor) * u_atmosDensity;")
+        self.assertEqual(main.count(composition), 1)
+        self.assertIn("} vec3 nightFloor = nightSkyFloor(viewDir); " + composition,
+                      compact(main))
+        self.assertEqual(main.count("skyColor += twilightGlow(viewDir) * nightFactor * "
+                                    "u_atmosDensity;"), 1)
+        gradient = block(source, "vec3 legacyGradient(vec3 viewDir)")
+        self.assertNotIn("nightTop", gradient)
+        self.assertNotIn("nightBottom", gradient)
         self.assertIn("(sunMask + sunCorona + sunCore * 2.2) * solarVisibility", main)
         clouds = block(source, "vec3 renderClouds(")
         self.assertIn("dayFactor * sunlight", clouds)
