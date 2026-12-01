@@ -137,8 +137,9 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(cut.decide(**inputs(branch="main", version_text="0.3.2", tags=tags)).tag, "v0.3.2")
 
     def test_same_commit_is_not_cut_twice(self):
-        self.noop(inputs(tags={"v0.3.2-rc.3": HEAD.upper()}, gates=None),
-                  "this commit was already cut as v0.3.2-rc.3")
+        # The RC at this head is never re-cut; without promotion inputs nothing happens.
+        self.noop(inputs(tags={"v0.3.2-rc.3": HEAD.upper()}), "v0.3.2-rc.3 was cut from this commit")
+        self.noop(inputs(tags={"v0.3.2-rc.3": HEAD.upper()}, gates=None), "commit")
         for tag in ("v0.3.3-rc.3", "v0.3.2-rc.03", "v0.3.2-rc.0"):
             self.assertEqual(cut.decide(**inputs(tags={tag: HEAD})).tag, "v0.3.2-rc.1")
 
@@ -174,6 +175,82 @@ class DecisionTests(unittest.TestCase):
         values = inputs()
         values["gates"]["results"]["unrelated"] = "fail"
         self.assertEqual(cut.decide(**values).action, "CUT-RC")
+
+    def promotion(self, **changes):
+        values = inputs(tags={"v0.3.2-rc.2": HEAD}, main_version_text="0.3.1\n", branches=[], open_prs=[])
+        values.update(changes)
+        return values
+
+    def test_promote_after_rc_cut_from_this_head(self):
+        decision = cut.decide(**self.promotion())
+        self.assertEqual((decision.action, decision.tag, decision.sha), ("PROMOTE", "", HEAD))
+        self.assertEqual((decision.branch, decision.base, decision.version), ("release/v0.3.2", "main", "0.3.2"))
+        self.assertIn("v0.3.2-rc.2", decision.reason)
+        # Main without a VERSION file yet (explicit empty text) may be promoted to.
+        self.assertEqual(cut.decide(**self.promotion(main_version_text="")).action, "PROMOTE")
+
+    def test_promotion_is_red_without_its_prerequisites(self):
+        # No RC at this head: the decision is an RC cut, never a promotion.
+        self.assertEqual(cut.decide(**self.promotion(tags={"v0.3.2-rc.2": OTHER})).action, "CUT-RC")
+        for name in cut.REQUIRED_GATES:
+            values = self.promotion()
+            values["gates"]["results"][name] = "fail"
+            self.noop(values, name)
+        values = self.promotion()
+        values["milestones"][0]["open_issues"] = 1
+        self.noop(values, "open issues")
+        self.noop(self.promotion(gates={"commit": OTHER, "results": {n: "pass" for n in cut.REQUIRED_GATES}}), "stale")
+
+    def test_promotion_fails_closed_on_missing_or_bad_inputs(self):
+        self.noop(self.promotion(main_version_text=None), "main version input is missing")
+        for text in ("garbage", "0.3.2-rc.1", 5):
+            self.noop(self.promotion(main_version_text=text), "main version")
+        for branches, open_prs in ((None, []), ([], None), ("release/v0.3.2", []), ([], [None]), ([7], [])):
+            with self.subTest(branches=branches, open_prs=open_prs):
+                self.noop(self.promotion(branches=branches, open_prs=open_prs), "required")
+
+    def test_promotion_is_idempotent(self):
+        self.noop(self.promotion(branches=["release/v0.3.2"]), "already in flight")
+        self.noop(self.promotion(open_prs=["release/v0.3.2"]), "already in flight")
+        self.assertEqual(cut.decide(**self.promotion(branches=["release/v0.3.1", "other"])).action, "PROMOTE")
+        # Once main carries the version the promotion is over, even if the branch is gone.
+        for text in ("0.3.2", "0.3.2-dev"):
+            self.noop(self.promotion(main_version_text=text), "already promoted")
+        self.noop(self.promotion(main_version_text="0.4.0"), "newer")
+
+    def test_promotion_is_only_for_devel(self):
+        for branch, version in (("main", "0.3.2"), ("devel", "0.3.2")):
+            decision = cut.decide(**self.promotion(branch=branch, version_text=version))
+            self.assertNotEqual(decision.action, "PROMOTE")
+
+    def bump(self, **changes):
+        milestones = [dict(title="v0.3.2", state="open", open_issues=0, closed_issues=4),
+                      dict(title="v0.3.3 — next", state="open", open_issues=3, closed_issues=0),
+                      dict(title="v0.4.0", state="open", open_issues=1, closed_issues=0)]
+        values = inputs(tags={"v0.3.2": OTHER}, milestones=milestones, branches=[], open_prs=[], gates=None)
+        values.update(changes)
+        return values
+
+    def test_bump_devel_after_final_tag(self):
+        decision = cut.decide(**self.bump())
+        self.assertEqual((decision.action, decision.sha), ("BUMP-DEVEL", HEAD))
+        self.assertEqual((decision.branch, decision.base, decision.version),
+                         ("release/v0.3.3-dev", "devel", "0.3.3-dev"))
+        # The lowest later open milestone wins, regardless of list order or numeric width.
+        milestones = [dict(title=t, state="open", open_issues=0, closed_issues=0)
+                      for t in ("v0.10.0", "v0.4.0", "v0.3.9", "v0.3.1")]
+        self.assertEqual(cut.decide(**self.bump(milestones=milestones)).version, "0.3.9-dev")
+
+    def test_bump_devel_fails_closed(self):
+        later = dict(title="v0.3.3", state="closed", open_issues=0, closed_issues=0)
+        self.noop(self.bump(milestones=[later]), "already released")
+        self.noop(self.bump(milestones=[]), "already released")
+        self.noop(self.bump(branches=None), "required")
+        self.noop(self.bump(branches=["release/v0.3.3-dev"]), "already in flight")
+        self.noop(self.bump(open_prs=["release/v0.3.3-dev"]), "already in flight")
+        # Once devel carries the next VERSION the old final tag no longer matters.
+        self.assertEqual(cut.decide(**self.bump(version_text="0.3.3-dev", tags={"v0.3.2": OTHER},
+                                                gates=inputs()["gates"])).action, "NOOP")
 
     def test_input_objects_are_unchanged(self):
         values = inputs()
@@ -233,11 +310,33 @@ class CliTests(unittest.TestCase):
         result = self.decide_cli("--github-output", str(output))
         self.assertEqual(result.returncode, 0, result.stderr)
         decision = json.loads(result.stdout)
-        self.assertEqual(set(decision), {"action", "tag", "sha", "reason"})
+        self.assertEqual(set(decision), {"action", "tag", "sha", "reason", "branch", "base", "version"})
         self.assertEqual(decision["action"], "CUT-RC")
         lines = output.read_text(encoding="utf-8").splitlines()
         self.assertEqual(lines[0], "existing=value")
         self.assertEqual(dict(line.split("=", 1) for line in lines[1:]), decision)
+
+    def test_promotion_inputs_through_the_cli(self):
+        self.files["tags"].write_text(f"{HEAD}\trefs/tags/v0.3.2-rc.1\n", encoding="utf-8")
+        main = self.root / "main-version"
+        branches = self.root / "branches"
+        prs = self.root / "prs"
+        main.write_text("0.3.1\n", encoding="utf-8")
+        branches.write_text(f"{HEAD}\trefs/heads/release/v0.3.1\n{HEAD}\trefs/heads/devel\n", encoding="utf-8")
+        prs.write_text(json.dumps([{"headRefName": "feature/x"}]), encoding="utf-8")
+        extra = ("--main-version-file", str(main), "--branches", str(branches), "--open-prs", str(prs))
+        decision = json.loads(self.decide_cli(*extra).stdout)
+        self.assertEqual((decision["action"], decision["branch"], decision["base"], decision["version"]),
+                         ("PROMOTE", "release/v0.3.2", "main", "0.3.2"))
+        # Without the extra inputs the same state is a NOOP, never a promotion.
+        self.assertEqual(json.loads(self.decide_cli().stdout)["action"], "NOOP")
+        prs.write_text(json.dumps([{"headRefName": "release/v0.3.2"}]), encoding="utf-8")
+        self.assertEqual(json.loads(self.decide_cli(*extra).stdout)["action"], "NOOP")
+        prs.write_text("{garbage", encoding="utf-8")
+        result = self.decide_cli(*extra)
+        self.assertEqual(json.loads(result.stdout)["action"], "NOOP")
+        self.assertIn("::warning::input unreadable:", result.stderr)
+        self.assertEqual(cut.parse_ls_remote_heads(f"{HEAD}\trefs/heads/a/b\n{HEAD}\trefs/tags/t\njunk"), ["a/b"])
 
     def test_missing_and_unreadable_inputs_warn_and_noop(self):
         for name, path in self.files.items():
@@ -286,7 +385,7 @@ class CliTests(unittest.TestCase):
         output = self.root / "output"
         result = self.decide_cli("--github-output", str(output))
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(len(output.read_text(encoding="utf-8").splitlines()), 4)
+        self.assertEqual(len(output.read_text(encoding="utf-8").splitlines()), 7)
         self.assertEqual(json.loads(result.stdout)["action"], "NOOP")
 
     def test_output_failure_does_not_change_exit_status(self):
@@ -338,11 +437,11 @@ class WorkflowTests(unittest.TestCase):
 
     def test_decision_is_read_only_and_trusted(self):
         jobs = job_blocks(self.workflow)
-        self.assertEqual(set(jobs), {"decide", "cut", "publish"})
+        self.assertEqual(set(jobs), {"decide", "cut", "promote", "publish"})
         decision = jobs["decide"]
         permissions = decision.split("    permissions:\n", 1)[1].split("    outputs:", 1)[0]
         self.assertEqual(dict(re.findall(r"      ([a-z-]+): ([a-z]+)", permissions)),
-                         {"contents": "read", "issues": "read", "checks": "read", "statuses": "read"})
+                         {"contents": "read", "issues": "read", "pull-requests": "read", "checks": "read", "statuses": "read"})
         self.assertNotIn("secrets.", decision)
         self.assertIn("          ref: devel", decision)
         self.assertIn("          fetch-depth: 0", decision)
@@ -370,8 +469,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(re.findall(r"(?m)^      contents: write$", self.workflow)), 2)
         self.assertEqual(len(re.findall(r"(?m)^      actions: write$", self.workflow)), 1)
         self.assertIn("    environment: release-cut", job)
-        self.assertIn("needs.decide.outputs.action != ''", job)
-        self.assertIn("needs.decide.outputs.action != 'NOOP'", job)
+        self.assertIn("""contains(fromJSON('["CUT-RC","CUT-FINAL"]'), needs.decide.outputs.action)""", job)
         self.assertIn("github.event_name == 'schedule' || inputs.dry_run == false", job)
         self.assertIn('gh workflow run release.yml --ref "$TAG"\n', job)
         self.assertNotIn("publish=true", job)
@@ -398,6 +496,31 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("RELEASE_VERSION: ${{ steps.identity.outputs.gate_version }}", self.release)
         self.assertNotIn("publish", job_blocks(self.release))
         self.assertNotRegex(self.release, r"gh\s+release\s+edit\b")
+
+    def test_promotion_job_uses_a_token_that_triggers_required_checks(self):
+        promote = job_blocks(self.workflow)["promote"]
+        self.assertIn("""contains(fromJSON('["PROMOTE","BUMP-DEVEL"]'), needs.decide.outputs.action)""", promote)
+        self.assertIn("github.event_name == 'schedule' || inputs.dry_run == false", promote)
+        permissions = promote.split("    permissions:\n", 1)[1].split("    steps:", 1)[0]
+        self.assertEqual(dict(re.findall(r"      ([a-z-]+): ([a-z]+)", permissions)), {"contents": "read"})
+        # Pushes and pull requests by GITHUB_TOKEN do not start workflows: use the PAT for both.
+        self.assertIn("token: ${{ secrets.RELEASE_PR_TOKEN }}", promote)
+        self.assertIn("GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN }}", promote)
+        self.assertNotIn("github.token", promote)
+        shell = promote.split("        run: |\n", 1)[1]
+        self.assertNotIn("${{", shell)
+        self.assertNotIn("--force", shell)
+        self.assertNotIn("--admin", shell)
+        self.assertLess(shell.index("git ls-remote --exit-code --heads"), shell.index("git switch -c"))
+        self.assertLess(shell.index("gh pr list --state open --head"), shell.index("git switch -c"))
+        self.assertLess(shell.index("git push origin"), shell.index("gh pr create"))
+        self.assertLess(shell.index("gh pr create"), shell.index("gh pr merge"))
+        self.assertIn('git merge --no-edit -m "Merge main into $BRANCH" refs/remotes/origin/main', shell)
+        self.assertIn("git config commit.gpgsign true", shell)
+        self.assertIn("PROMOTE:main|BUMP-DEVEL:devel", shell)
+        for outputs in ("branch", "base", "version"):
+            self.assertIn(f"{outputs}: ${{{{ steps.decide.outputs.{outputs} }}}}", self.workflow)
+        self.assertIn("--main-version-file main-version.txt --branches branches.txt --open-prs open-prs.json", self.workflow)
 
     def test_cut_workflow_publishes_only_after_release_run_succeeds(self):
         publish = job_blocks(self.workflow)["publish"]

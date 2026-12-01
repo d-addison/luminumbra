@@ -325,7 +325,34 @@ missing evidence or an API failure prevents a cut. Existing finals prevent any
 further cuts for that version, an existing RC for the same commit prevents a
 repeat, and RC numbering advances past the highest existing number.
 
+### Promotion to main and the next development version
+
+The decision tool has two more actions, both fail closed and idempotent.
+
+- `PROMOTE`: on `devel`, when the milestone is empty, every gate passes for the
+  head, and an RC tag already points at that exact head, the `promote` job pushes
+  `release/vX.Y.Z` (the devel head plus one signed commit setting VERSION to
+  `X.Y.Z`) and opens a pull request to `main`. It enables auto-merge, so the pull
+  request merges only through the normal required checks; there is no ruleset
+  bypass. Once `main` carries plain `X.Y.Z`, the next run cuts the final tag. The
+  action is refused if main's VERSION already has this version or is newer, if the
+  branch exists, or if a pull request from that branch is open.
+- `BUMP-DEVEL`: on `devel`, once `vX.Y.Z` exists, the job pushes
+  `release/vN-dev` (a merge of `main`, then one signed commit setting VERSION to
+  the next version) and opens a pull request to `devel`. The next version is the
+  lowest open milestone version above the released one; with none, nothing
+  happens. Merging `main` first keeps the next promotion free of VERSION conflicts.
+
+Pushes and pull requests made with the default `GITHUB_TOKEN` never start other
+workflows, so required checks would not run on them. The `promote` job therefore
+pushes and opens pull requests with `RELEASE_PR_TOKEN`, and holds only `contents:
+read` on the workflow token. Repository auto-merge must be enabled; if it cannot
+be enabled for a pull request, a warning is logged and the pull request waits for
+the normal merge path.
+
 Configure the `release-cut` environment without a human approval requirement,
+the `RELEASE_PR_TOKEN` secret (a fine-grained personal access token for this
+repository only, with Contents and Pull requests read and write permission),
 the `RELEASE_SIGNING_KEY` secret (an SSH private signing key registered for
 GitHub signature verification), and `RELEASE_SIGNER_NAME` / `RELEASE_SIGNER_EMAIL`
 variables identifying that signer. Enable `ENABLE_BINARY_RELEASES=true` to allow
