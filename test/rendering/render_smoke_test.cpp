@@ -4029,8 +4029,11 @@ void main() {
                 previous = mean;
                 deck = mean;
             }
-            EXPECT_LT(largest_step, 2.0f) << "one-row horizon step in 8-bit luma";
-            EXPECT_LE(horizon_peak, deck + 1.0f) << "horizon band exceeds the cloud deck";
+            EXPECT_LT(largest_step, 2.0f) << "one-row horizon step in 8-bit luma"
+                                          << " sun=" << elevation << " coverage=" << coverage;
+            EXPECT_LE(horizon_peak, deck + 1.0f)
+                << "horizon band exceeds the cloud deck" << " sun=" << elevation
+                << " coverage=" << coverage;
         }
     }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);

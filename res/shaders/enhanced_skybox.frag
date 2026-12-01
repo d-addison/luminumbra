@@ -294,8 +294,8 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
     if (structureWeight > 0.0) {
         float cloudElevation = mix(viewDir.y, max(viewDir.y, 0.12), structureWeight);
         vec2 cloudHorizontal = viewDir.xz / max(length(viewDir.xz), 1e-4);
-        cloudRay = vec3(cloudHorizontal * sqrt(max(0.0, 1.0 - cloudElevation * cloudElevation)),
-                        cloudElevation);
+        cloudRay.xz = cloudHorizontal * sqrt(max(0.0, 1.0 - cloudElevation * cloudElevation));
+        cloudRay.y = cloudElevation;
     }
 
     // Eye at the origin of the (translation-stripped) sky cube. The slab spans
@@ -340,9 +340,11 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
         float baseLight = smoothstep(0.30, 0.70, baseMass * 0.65 + baseDetail * 0.35);
         ambient *= mix(1.0, mix(0.18, 4.0, baseLight), structureWeight);
         // Scattered twilight can illuminate the underside without direct sunlight.
-        ambient += twilightGlow(viewDir) * (1.0 - dayFactor) * structureWeight;
+        ambient += twilightGlow(cloudRay) * (1.0 - dayFactor) * structureWeight;
     }
-    float cosToSun = dot(viewDir, u_sunDirection);
+    // Shade the same bounded column throughout the horizon band. Using the
+    // original ray here would relight that column as the view crosses the band.
+    float cosToSun = dot(cloudRay, u_sunDirection);
     // Blend a forward (silver lining) and a near-isotropic lobe.
     float phase = mix(hgPhase(cosToSun, 0.20), hgPhase(cosToSun, 0.76), 0.5);
 
@@ -402,7 +404,7 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
     {
         vec3 warmSun = sunTransmittance(u_sunCosZenith);
         float lowSun = 1.0 - smoothstep(0.10, 0.55, u_sunCosZenith); // 0 noon -> 1 low sun
-        float lit = clamp(dot(viewDir, u_sunDirection) * 0.5 + 0.5, 0.0, 1.0); // sun-facing
+        float lit = clamp(dot(cloudRay, u_sunDirection) * 0.5 + 0.5, 0.0, 1.0); // sun-facing
         vec3 warmCloud = mix(cloudColor, cloudColor * (vec3(1.0) + warmSun * 1.6),
                              lowSun * (0.35 + 0.65 * lit) * dayFactor * sunlight);
         // Golden hour changes hue, not energy. Otherwise this second channel
