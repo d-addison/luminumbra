@@ -743,6 +743,12 @@ std::uint64_t SHIELD_WorldSystem::waterfall_crest_scan_count() const {
     return m_waterfall_crest_cache->scans.load(std::memory_order_relaxed);
 }
 
+void SHIELD_WorldSystem::debug_set_waterfall_crest_columns(std::vector<ChunkID> columns) {
+    auto cache = std::make_unique<WaterfallCrestCache>();
+    std::call_once(cache->once, [&] { cache->columns = std::move(columns); });
+    m_waterfall_crest_cache = std::move(cache);
+}
+
 SHIELD_WorldSystem::SHIELD_WorldSystem(JobSystem* job_system,
                                        WaterSystem* water_system,
                                        const TerrainGenParams& params,

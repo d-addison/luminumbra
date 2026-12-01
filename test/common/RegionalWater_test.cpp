@@ -1770,6 +1770,7 @@ void PrepareWaterSession(world::GameSession& session,
     session.SetActiveRegionsEnabled(true);
     session.SetWeatherRainEnabled(false);
     ASSERT_TRUE(session.CreateTransientWorld("Water events", "777", "default"));
+    session.GetWorldSystem()->debug_set_waterfall_crest_columns({});
     // All kSimulationRingColumns anchored columns fit the budget at this resolution,
     // so the source column is funded on both sides of the callback boundary.
     session.GetWorldSystem()->SetWaterSimResolution(8);

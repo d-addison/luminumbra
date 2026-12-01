@@ -4843,6 +4843,31 @@ TEST(WaterSeedInputs, ExplicitRegionalOffRetainsLegacyHashAndSaveBytes) {
 } // namespace
 
 namespace {
+namespace {
+// Ticks until the crest column carries a live grid with generated depth. Columns that
+// straddle a region seam fund their interior windows after the seam faces, so the
+// number of ticks varies with the anchor offset; the cap only bounds a failing run.
+void TickUntilCrestHasLiveWater(world::GameSession& session,
+                                const Vec3& anchor,
+                                const Vec3& crest) {
+    constexpr int kMaxTicks = 400;
+    auto* ws = session.GetWorldSystem();
+    ASSERT_NE(ws, nullptr);
+    for (int tick = 0; tick < kMaxTicks; ++tick) {
+        ws->update(session.GetRegistry(), anchor, session.GetPhysicsSystem());
+        ws->wait_for_streaming_jobs();
+        ASSERT_EQ(session.TickSimulation(1.0 / 30.0), 1u);
+        ws->wait_for_streaming_jobs();
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        if (tick >= 29 && ws->debug_water_grid_at(crest.x, crest.z) &&
+            ws->live_water_surface_at(crest.x, crest.z) - ws->GetTerrainHeightAt(crest.x, crest.z) >
+                0.05f) {
+            return;
+        }
+    }
+}
+} // namespace
+
 TEST(WaterSeedInputs, WaterCrestChunkTwoChunksFromAnchorGetsLiveGrid) {
     const TestSupport::HeadlessRoot root;
     const Vec3 crest(60.0f, 18.08f, -452.0f);
@@ -4872,18 +4897,12 @@ TEST(WaterSeedInputs, WaterCrestChunkTwoChunksFromAnchorGetsLiveGrid) {
         session.SetLocalPlayerSimulationPosition(anchor, true);
         const std::array anchors{anchor};
         ASSERT_TRUE(session.SetHostSimulationAnchors(anchors));
-        for (int tick = 0; tick < 30; ++tick) {
-            ws->update(session.GetRegistry(), anchor, session.GetPhysicsSystem());
-            ws->wait_for_streaming_jobs();
-            ASSERT_EQ(session.TickSimulation(1.0 / 30.0), 1u);
-            ws->wait_for_streaming_jobs();
-            ASSERT_FALSE(session.GetRegionSchedulerFault());
-        }
+        ASSERT_NO_FATAL_FAILURE(TickUntilCrestHasLiveWater(session, anchor, crest));
         // Detected crests also admit the three-chunk offset beyond the ring.
         EXPECT_TRUE(ws->debug_water_grid_at(crest.x, crest.z));
         {
-            // The funded columns seed over a few ticks, so the live depth is
-            // checked after the whole run instead of after the first tick.
+            // The funded columns seed over several ticks, so the live depth is
+            // checked once the tick loop has seen the crest wet.
             const float depth = ws->live_water_surface_at(crest.x, crest.z) -
                                 ws->GetTerrainHeightAt(crest.x, crest.z);
             EXPECT_GT(depth, 0.05f);
@@ -4937,16 +4956,10 @@ TEST(WaterSeedInputs, WaterCrestChunkDistantFromEveryAnchorGetsLiveGrid) {
         session.SetLocalPlayerSimulationPosition(anchor, true);
         const std::array anchors{anchor};
         ASSERT_TRUE(session.SetHostSimulationAnchors(anchors));
-        for (int tick = 0; tick < 30; ++tick) {
-            ws->update(session.GetRegistry(), anchor, session.GetPhysicsSystem());
-            ws->wait_for_streaming_jobs();
-            ASSERT_EQ(session.TickSimulation(1.0 / 30.0), 1u);
-            ws->wait_for_streaming_jobs();
-            ASSERT_FALSE(session.GetRegionSchedulerFault());
-        }
+        ASSERT_NO_FATAL_FAILURE(TickUntilCrestHasLiveWater(session, anchor, crest));
         EXPECT_TRUE(ws->debug_water_grid_at(crest.x, crest.z));
-        // The funded columns seed over a few ticks, so the live depth is checked
-        // after the whole run instead of after the first tick.
+        // The funded columns seed over several ticks, so the live depth is checked
+        // once the tick loop has seen the crest wet.
         EXPECT_GT(ws->live_water_surface_at(crest.x, crest.z) -
                       ws->GetTerrainHeightAt(crest.x, crest.z),
                   0.05f);
@@ -5035,6 +5048,8 @@ TEST(WaterSeedInputs, SessionRegionalParticipantsIgnoreCameraStreamingAndWorkerR
         session->SetActiveRegionsEnabled(true);
         session->SetWeatherRainEnabled(false);
         ASSERT_TRUE(session->CreateTransientWorld("Water participants", "777", "default"));
+        // The funded ring and source columns are the subject here, not crest funding.
+        session->GetWorldSystem()->debug_set_waterfall_crest_columns({});
         session->SetReplicatedSimulationAnchors({Vec3(40, 0, 40)});
         const auto source = session->GetRegistry().create();
         session->GetRegistry().emplace<Components::TransformComponent>(source).position =

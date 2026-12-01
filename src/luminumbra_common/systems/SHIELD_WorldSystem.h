@@ -693,6 +693,10 @@ public:
     [[nodiscard]] const std::vector<ChunkID>& waterfall_crest_columns() const;
     // Const diagnostic: completed default scans in the current generated identity.
     [[nodiscard]] std::uint64_t waterfall_crest_scan_count() const;
+    // Test seam: installs a sorted, unique crest list in place of the detected one
+    // until the next generated-identity reset. Call it on the owner thread before
+    // simulation reads the list, and do not hold references from the accessor across it.
+    void debug_set_waterfall_crest_columns(std::vector<ChunkID> columns);
 
     // --- API for WorldGenViewer ---
     const TerrainGenParams& get_params() const {

@@ -5430,6 +5430,7 @@ TEST(GameSessionHeadlessWorldTest, IdleRetentionMatchesWorkAndAllResidentOwnersh
         P::WorldSaveService::save_metadata_and_active_regions(metadata.dump(), staged, save));
     ASSERT_TRUE(session.LoadWorldStateFrom(save)) << session.GetWorldOpenError();
     ASSERT_EQ(session.GetActiveRegionLedger().records().size(), keys.size());
+    session.GetWorldSystem()->debug_set_waterfall_crest_columns({});
     session.SetReplicatedSimulationAnchors({});
 
     for (const auto key : {resident, pristine, loading, pristine_loading}) {
@@ -10373,6 +10374,9 @@ void LoadScheduledFieldFixture(GameSession& session,
     ASSERT_TRUE(session.LoadWorldStateFrom(input)) << session.GetWorldOpenError();
     ASSERT_EQ(session.GetFieldPages().serialize(), fields.serialize());
     session.SetReplicatedSimulationAnchors({});
+    // These fixtures prescribe their own owners and work counts, so detected crest
+    // columns must not add water participation.
+    session.GetWorldSystem()->debug_set_waterfall_crest_columns({});
 }
 
 void CheckScheduledFieldOrderAndCompletedWork() {
@@ -10423,6 +10427,7 @@ void CheckScheduledFieldOrderAndCompletedWork() {
     EnableSnapshotSession(reopened, root, jobs);
     ASSERT_TRUE(reopened.CreateTransientWorld("Field continuation", "1337", "default"));
     ASSERT_TRUE(reopened.LoadWorldStateFrom(save)) << reopened.GetWorldOpenError();
+    reopened.GetWorldSystem()->debug_set_waterfall_crest_columns({});
     reopened.SetReplicatedSimulationAnchors({});
     EXPECT_EQ(reopened.GetActiveRegionLedger().completed_work(), work);
     ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
@@ -10621,6 +10626,7 @@ TEST(GameSessionHeadlessWorldTest, FreshDueRegionCreatesAmbientAuthority) {
             GameSession session(profile, GameSession::AuthorityProfileTestOnly{});
             EnableSnapshotSession(session, root, jobs);
             ASSERT_TRUE(session.CreateTransientWorld("Ambient activation", seed, "default"));
+            session.GetWorldSystem()->debug_set_waterfall_crest_columns({});
             session.SetReplicatedSimulationAnchors({});
             session.PinActiveRegion(kFieldOwner, true);
             ASSERT_TRUE(session.GetFieldPages().empty());
@@ -10756,6 +10762,7 @@ TEST(GameSessionHeadlessWorldTest, FirstActivationRetainsSavedStormIdentity) {
     ASSERT_TRUE(loaded.LoadWorld(source.GetMetadata().worldId)) << loaded.GetWorldOpenError();
     ASSERT_TRUE(state_loaded.LoadWorldStateFrom(source.GetWorldSaveDir()));
     for (auto* session : {&source, &loaded, &state_loaded}) {
+        session->GetWorldSystem()->debug_set_waterfall_crest_columns({});
         session->SetReplicatedSimulationAnchors({});
         ASSERT_NO_FATAL_FAILURE(TickOnce(*session));
         ASSERT_FALSE(session->GetRegionSchedulerFault());
@@ -11189,6 +11196,7 @@ void ReopenSessionWeather(GameSession& original,
     EnableSnapshotSession(reopened, root, jobs);
     ASSERT_TRUE(reopened.CreateTransientWorld("Weather continuation", "1337", "default"));
     ASSERT_TRUE(reopened.LoadWorldStateFrom(save)) << reopened.GetWorldOpenError();
+    reopened.GetWorldSystem()->debug_set_waterfall_crest_columns({});
     reopened.SetReplicatedSimulationAnchors({});
     EXPECT_EQ(reopened.GetFieldPages().serialize(), fields);
     EXPECT_EQ(SessionWorldSubHashes(reopened), SessionWorldSubHashes(original));

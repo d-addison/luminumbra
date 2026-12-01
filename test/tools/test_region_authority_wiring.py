@@ -101,9 +101,12 @@ class RegionAuthorityWiring(unittest.TestCase):
             regression = function(native, "TEST(WaterSeedInputs, " + case + ")")
             self.assertLess(regression.index("jobs.startup(2);"),
                             regression.index("world::GameSession "))
-            self.assertIn("tick < 30", regression)
-            self.assertIn("TickSimulation(1.0 / 30.0)", regression)
+            self.assertIn("TickUntilCrestHasLiveWater(session, anchor, crest)", regression)
             self.assertIn("debug_water_grid_at(crest.x, crest.z)", regression)
+        ticker = function(native, "void TickUntilCrestHasLiveWater(")
+        for token in ("kMaxTicks = 400", "TickSimulation(1.0 / 30.0)",
+                      "debug_water_grid_at(crest.x, crest.z)"):
+            self.assertIn(token, ticker)
         cache = function(native, "TEST(WaterSeedInputs, "
                          "GeneratedCrestColumnsMatchUnfilteredSitesAndCacheAcrossReaders)")
         for token in ("{424242, 777}", "World::DetectWaterfalls(world)",

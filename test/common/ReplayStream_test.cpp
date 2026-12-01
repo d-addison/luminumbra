@@ -3816,6 +3816,7 @@ TEST_F(ReplayStreamTest, RegionalWaterRunsOncePerSimulationTick) {
         session->SetWeatherRainEnabled(false);
         ASSERT_TRUE(session->SimulationHostIntegrationEnabled());
         ASSERT_TRUE(session->CreateTransientWorld("Fixed water", "777", "default"));
+        session->GetWorldSystem()->debug_set_waterfall_crest_columns({});
         session->GetWorldSystem()->SetWaterSimResolution(8);
         session->SetReplicatedSimulationAnchors({Luminumbra::Vec3(40, 0, 40)});
         ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
