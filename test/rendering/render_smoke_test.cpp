@@ -11209,6 +11209,48 @@ TEST(RenderSmokeTest, UnterminatedBlockCommentRefusesCompilationAndRollsBackRelo
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+TEST(RenderSmokeTest, ReloadRejectedByLayoutStoresValidationDiagnosticAndSuccessClearsIt) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    Luminumbra::TestSupport::ScopedTempFile temporary("shader-reload-layout-", ".root");
+    const auto root = temporary.Path().parent_path();
+    const auto vertex = root / "reload_layout.vert";
+    const auto fragment = root / "reload_layout.frag";
+    ASSERT_TRUE(WriteLayoutShader(vertex, kLayoutVertex));
+    ASSERT_TRUE(WriteLayoutShader(fragment, LayoutFragment("u_probe_sampler", false)));
+    Shader shader(vertex.string().c_str(), fragment.string().c_str());
+    ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
+    const ExpectedLayout expected{.pass_name = "reload_layout",
+                                  .samplers = {{"u_probe_sampler", GL_SAMPLER_2D, -1}},
+                                  .uniform_blocks = {},
+                                  .storage_blocks = {}};
+    ASSERT_TRUE(shader.ValidateLayout(expected));
+    EXPECT_TRUE(shader.Diagnostic().empty());
+
+    ASSERT_TRUE(WriteLayoutShader(fragment, LayoutFragment("u_probe_sampler", true)));
+    Shader probe(vertex.string().c_str(), fragment.string().c_str());
+    ASSERT_TRUE(probe.IsValid()) << probe.Diagnostic();
+    const auto validation = ValidateReflectedLayout(probe.Reflected(), expected);
+    ASSERT_FALSE(validation.ok);
+    ASSERT_FALSE(validation.diagnostic.empty());
+    const auto id = shader.Id();
+    const auto generation = shader.ProgramGeneration();
+    EXPECT_FALSE(shader.Reload());
+    EXPECT_EQ(shader.Id(), id);
+    EXPECT_EQ(shader.ProgramGeneration(), generation);
+    EXPECT_TRUE(shader.IsValid());
+    EXPECT_FALSE(shader.Diagnostic().empty());
+    EXPECT_EQ(shader.Diagnostic(), validation.diagnostic);
+
+    ASSERT_TRUE(WriteLayoutShader(fragment, LayoutFragment("u_probe_sampler", false)));
+    EXPECT_TRUE(shader.Reload()) << shader.Diagnostic();
+    EXPECT_TRUE(shader.Diagnostic().empty());
+    EXPECT_TRUE(shader.IsValid());
+    EXPECT_NE(shader.Id(), id);
+    EXPECT_EQ(shader.ProgramGeneration(), generation + 1);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 TEST(RenderSmokeTest, PassesDiscardLayoutMismatchesAndKeepCompatiblePrograms) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
