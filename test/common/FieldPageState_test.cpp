@@ -556,6 +556,163 @@ TEST(FieldPageStateTest, SeedValueGoldensAreStable) {
     EXPECT_EQ(FieldPageState::seed_value(4294967295ULL, 2, 699050, -699051, 123456789ULL), 65535);
 }
 
+TEST(FieldPageStateTest, SeedValueMatchesAllChannelLatticeReference) {
+    const auto fin = [](std::uint64_t value) {
+        std::uint64_t z = value + 0x9E3779B97F4A7C15ULL;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+    const auto smooth = [](std::int64_t fraction) {
+        return (((fraction * fraction) >> 16) * ((3LL << 16) - 2 * fraction)) >> 16;
+    };
+    const auto lerp = [](std::int64_t a, std::int64_t b, std::int64_t weight) {
+        return a + (((b - a) * weight) >> 16);
+    };
+    const auto word = [](int channel, std::int64_t value) {
+        const auto stretched =
+            std::clamp(32768 + (value - 32768) * 2, std::int64_t{0}, std::int64_t{65535});
+        if (channel < 2) {
+            const auto wind = std::clamp(
+                ((stretched - 32768) * 53) >> 8, std::int64_t{-32768}, std::int64_t{32767});
+            return static_cast<std::uint16_t>(static_cast<std::int16_t>(wind));
+        }
+        return static_cast<std::uint16_t>(stretched);
+    };
+    const auto floor_div = [](std::int64_t value, std::int64_t divisor) {
+        std::int64_t quotient = value / divisor;
+        if (value % divisor != 0 && value < 0) {
+            --quotient;
+        }
+        return quotient;
+    };
+    // Retain the original four-channel prefixes, corners and interpolated rows.
+    const auto reference = [&](std::uint64_t world_seed,
+                               std::int32_t cell_x,
+                               std::int32_t cell_z,
+                               std::uint64_t epoch) {
+        const auto first = fin(world_seed + FieldPageState::kSeedOffset);
+        const auto charge = fin(first ^ 4);
+        const auto domain = fin(first ^ FieldPageState::kWeatherDomain);
+        std::array<std::uint64_t, 4> weather{};
+        for (std::size_t channel = 0; channel < weather.size(); ++channel) {
+            weather[channel] = fin(domain ^ channel);
+        }
+        const auto x = floor_div(cell_x, FieldPageState::kWeatherLatticeCells);
+        const auto z = floor_div(cell_z, FieldPageState::kWeatherLatticeCells);
+        const auto time_node = epoch / FieldPageState::kWeatherEpochSpan;
+        const auto weight =
+            smooth(static_cast<std::int64_t>(((epoch % FieldPageState::kWeatherEpochSpan) << 16) /
+                                             FieldPageState::kWeatherEpochSpan));
+        std::array<std::array<std::int64_t, 4>, 4> corners{};
+        for (std::size_t channel = 0; channel < weather.size(); ++channel) {
+            for (int dz = 0; dz < 2; ++dz) {
+                for (int dx = 0; dx < 2; ++dx) {
+                    const auto x_bits =
+                        static_cast<std::uint64_t>(static_cast<std::uint32_t>(x + dx));
+                    const auto z_bits =
+                        static_cast<std::uint64_t>(static_cast<std::uint32_t>(z + dz));
+                    const auto spatial = fin(fin(weather[channel] ^ x_bits) ^ z_bits);
+                    const auto a = static_cast<std::int64_t>(fin(spatial ^ time_node) >> 48);
+                    const auto b = static_cast<std::int64_t>(fin(spatial ^ (time_node + 1)) >> 48);
+                    corners[channel][static_cast<std::size_t>(dz * 2 + dx)] = lerp(a, b, weight);
+                }
+            }
+        }
+        const auto x_weight = smooth((cell_x - x * FieldPageState::kWeatherLatticeCells) << 10);
+        std::array<std::array<std::int64_t, 2>, 4> rows{};
+        for (std::size_t channel = 0; channel < weather.size(); ++channel) {
+            rows[channel] = {lerp(corners[channel][0], corners[channel][1], x_weight),
+                             lerp(corners[channel][2], corners[channel][3], x_weight)};
+        }
+        const auto z_weight = smooth((cell_z - z * FieldPageState::kWeatherLatticeCells) << 10);
+        std::array<std::uint16_t, 5> result{};
+        for (std::size_t channel = 0; channel < weather.size(); ++channel) {
+            result[channel] =
+                word(static_cast<int>(channel), lerp(rows[channel][0], rows[channel][1], z_weight));
+        }
+        const auto x_bits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(cell_x));
+        const auto z_bits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(cell_z));
+        result[4] =
+            static_cast<std::uint16_t>(fin(fin(fin(charge ^ x_bits) ^ z_bits) ^ epoch) >> 48);
+        return result;
+    };
+
+    constexpr auto span = static_cast<std::int32_t>(FieldPageState::kWeatherLatticeCells);
+    constexpr std::array<std::int32_t, 24> coordinates{std::numeric_limits<std::int32_t>::min(),
+                                                       std::numeric_limits<std::int32_t>::min() + 1,
+                                                       kMin,
+                                                       kMin + 1,
+                                                       -2 * span - 1,
+                                                       -2 * span,
+                                                       -2 * span + 1,
+                                                       -span - 1,
+                                                       -span,
+                                                       -span + 1,
+                                                       -1,
+                                                       0,
+                                                       1,
+                                                       span - 1,
+                                                       span,
+                                                       span + 1,
+                                                       2 * span - 1,
+                                                       2 * span,
+                                                       2 * span + 1,
+                                                       kMax - 1,
+                                                       kMax,
+                                                       std::numeric_limits<std::int32_t>::max() - 1,
+                                                       std::numeric_limits<std::int32_t>::max(),
+                                                       kMin - 1};
+    // 576 boundary pairs plus 512 deterministic generated pairs.
+    std::array<Cell, coordinates.size() * coordinates.size() + 512> cells{};
+    std::size_t count = 0;
+    for (const auto x : coordinates) {
+        for (const auto z : coordinates) {
+            cells[count++] = {x, z};
+        }
+    }
+    std::uint64_t state = 0;
+    const auto coordinate = [&] {
+        state += 0x9E3779B97F4A7C15ULL;
+        constexpr auto range =
+            static_cast<std::uint64_t>(static_cast<std::int64_t>(kMax) - kMin + 1);
+        return static_cast<std::int32_t>(static_cast<std::int64_t>(fin(state) % range) + kMin);
+    };
+    while (count < cells.size()) {
+        const auto x = coordinate();
+        const auto z = coordinate();
+        cells[count++] = {x, z};
+    }
+    constexpr std::array<std::uint64_t, 4> seeds{
+        0, 1337, 4294967295ULL, std::numeric_limits<std::uint64_t>::max()};
+    constexpr auto time_span = FieldPageState::kWeatherEpochSpan;
+    constexpr std::array<std::uint64_t, 12> epochs{0,
+                                                   1,
+                                                   time_span - 1,
+                                                   time_span,
+                                                   time_span + 1,
+                                                   2 * time_span - 1,
+                                                   2 * time_span,
+                                                   3 * time_span + 17,
+                                                   123456789,
+                                                   std::uint64_t{1} << 32,
+                                                   std::numeric_limits<std::uint64_t>::max() - 1,
+                                                   std::numeric_limits<std::uint64_t>::max()};
+    for (const auto seed : seeds) {
+        for (const auto epoch : epochs) {
+            SCOPED_TRACE(::testing::Message() << seed << ':' << epoch);
+            for (const auto& [x, z] : cells) {
+                const auto expected = reference(seed, x, z, epoch);
+                for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
+                    EXPECT_EQ(FieldPageState::seed_value(seed, channel, x, z, epoch),
+                              expected[static_cast<std::size_t>(channel)])
+                        << "channel=" << channel << " x=" << x << " z=" << z;
+                }
+            }
+        }
+    }
+}
+
 TEST(FieldPageStateTest, WeatherLatticeGoldensPinInterpolationAndSignedWind) {
     struct Golden {
         std::int32_t x, z;
