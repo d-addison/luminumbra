@@ -2,6 +2,7 @@
 
 #include "Camera.h"
 #include "CaptureManifestLive.h"
+#include "CaptureVerdict.h"
 #include "FrameScan.h"
 #include "PixelIo.h"
 #include "RenderPipeline.h"
@@ -78,7 +79,8 @@ bool RunSceneSurvey(GLFWwindow* window,
                     const std::filesystem::path& out_dir,
                     const std::filesystem::path& materials_json,
                     const luminumbra::core::ResolvedGraphics& graphics,
-                    bool wireframe) {
+                    bool wireframe,
+                    CaptureVerdict* capture_verdict) {
     if (!WriteCaptureText(out_dir / "survey.json",
                           "{\"status\":\"failed\",\"capture_complete\":false,"
                           "\"reason\":\"survey_capture_incomplete\"}\n")) {
@@ -371,6 +373,27 @@ bool RunSceneSurvey(GLFWwindow* window,
                     !WritePixelBufferPpm(out_dir / (t.label + ".ppm"), fbw, fbh, px) ||
                     !WriteFrameScanReport(rep, out_dir / (t.label + ".json")))
                     return false;
+                if (capture_verdict) {
+                    const auto health = AnalyzeFrameHealth(fbw, fbh, px);
+                    if (!health.ok) {
+                        capture_verdict->mark_unmeasured("frame health readback invalid");
+                        return false;
+                    }
+                    const auto& clouds = pipeline.get_cloud_state();
+                    CaptureVerdictFrame metrics{
+                        .simulation_tick = session.GetSimulationTickCount(),
+                        .sun_elevation_degrees = glm::degrees(pipeline.get_sun_elevation_rad()),
+                        .moon_illumination = pipeline.get_moon_illumination(),
+                        .cloud_coverage = clouds.enabled ? clouds.coverage_amount : 0.0,
+                        .mean_display_luma = health.mean_luminance * 255.0,
+                        .frame_health = health.verdict};
+                    metrics.set_rendered_weather(pipeline.get_weather_state(),
+                                                 pipeline.get_weather_type(),
+                                                 pipeline.get_weather_intensity());
+                    if (!capture_verdict->append(metrics)) {
+                        return false;
+                    }
+                }
                 return true;
             });
         if (!captured)

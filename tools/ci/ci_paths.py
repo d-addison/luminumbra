@@ -15,6 +15,7 @@ import sys
 PYTHON_TESTS = (
     "tools/test_visual_critique.py",
     "tools/test_timelapse_critique.py",
+    "tools/test_visual_critique_gate.py",
     "tools/gates/test_temporal_montages.py",
     "tools/gates/test_temporal_capture.py",
     "tools/blender/authoring/extension_tests/test_recipes.py",
@@ -198,8 +199,9 @@ AUTHORING_PYTHON_FILES = {
     "test/viewport/probe_windows_client.py",
 }
 PYTHON_SELF_CHECKS = {
-    "tools/visual_critique.py": ("tools/test_visual_critique.py",),
+    "tools/visual_critique.py": ("tools/test_visual_critique.py", "tools/test_visual_critique_gate.py"),
     "tools/test_visual_critique.py": ("tools/test_visual_critique.py",),
+    "tools/test_visual_critique_gate.py": ("tools/test_visual_critique_gate.py",),
     "tools/timelapse_critique.py": ("tools/test_timelapse_critique.py",),
     "tools/test_timelapse_critique.py": ("tools/test_timelapse_critique.py",),
     "tools/timelapse.py": ("tools/timelapse.py", "--selftest"),
@@ -212,6 +214,19 @@ PYTHON_SELF_CHECKS = {
     "tools/blender/validate_glb.py": ("tools/blender/test_validate_glb.py",),
     "tools/blender/test_validate_glb.py": ("tools/blender/test_validate_glb.py",),
 }
+
+
+def python_self_check_commands() -> set[tuple[str, ...]]:
+    """Split script-only registrations; preserve commands with option arguments."""
+    commands = set()
+    for command in PYTHON_SELF_CHECKS.values():
+        if all(argument.endswith(".py") for argument in command):
+            commands.update((path,) for path in command)
+        else:
+            commands.add(command)
+    return commands
+
+
 BUILD_PREFIXES = (
     "src/", "include/", "test/", "cmake/", "res/", "data/", "config/",
     "worlds/", "vendor/", "third_party/", "vcpkg/", "deps/", ".github/workflows/",
@@ -230,7 +245,7 @@ COVERED_PYTHON_FILES = (
 CI_PREFIXES = ("tools/ci/", ".github/workflows/", "scripts/")
 CI_ENTRYPOINTS = (
     set(PYTHON_TESTS)
-    | {command[0] for command in PYTHON_SELF_CHECKS.values()}
+    | {command[0] for command in python_self_check_commands()}
     | {
         "tools/gates/check-temporal-capture.py",
         "tools/gates/check-diagnostic-capture.py",
@@ -425,7 +440,7 @@ def classify_shader_scenes(root: Path, event: str, base: str, head: str) -> bool
 
 def python_test_commands(root: Path) -> list[tuple[str, ...]]:
     commands = [(test,) for test in PYTHON_TESTS]
-    commands.extend(sorted(set(PYTHON_SELF_CHECKS.values()) - set(commands)))
+    commands.extend(sorted(python_self_check_commands() - set(commands)))
     return commands
 
 

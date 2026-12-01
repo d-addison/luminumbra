@@ -165,6 +165,8 @@ TEST(SkyDeckMetrics, BoundsAreStrictAndUnjudgedMetricsCannotFail) {
 }
 
 TEST(SkyDeckMetrics, OnlyCoveredStormCellsAtSelectedAnglesAreJudged) {
+    static_assert(SkyDeckExpected(true, "yaw120", 0.85));
+    static_assert(!SkyDeckExpected(true, "yaw120", std::numeric_limits<double>::infinity()));
     const auto pixels = Frame(Deck::Flat);
     for (const std::string_view angle :
          {"yaw000", "yaw120", "yaw240", "up25", "down35", "water", "unknown", ""}) {
@@ -185,7 +187,9 @@ TEST(SkyDeckMetrics, OnlyCoveredStormCellsAtSelectedAnglesAreJudged) {
                 const auto score = MeasureSkyDeck(pixels, kWidth, kHeight, storm, angle, coverage);
                 const bool expected =
                     storm && selected && std::isfinite(coverage) && coverage >= 0.75;
+                EXPECT_EQ(SkyDeckExpected(storm, angle, coverage), expected);
                 EXPECT_EQ(score.judged, expected);
+                EXPECT_FALSE(SkyDeckMissed(score, storm, angle, coverage));
                 if (!expected) {
                     EXPECT_FALSE(score.streaks());
                     EXPECT_FALSE(score.flat());
@@ -200,6 +204,7 @@ TEST(SkyDeckMetrics, InvalidDimensionsAndPartialOrExtraBuffersAreNotJudged) {
     const auto check = [](std::span<const unsigned char> pixels, int width, int height) {
         const auto score = MeasureSkyDeck(pixels, width, height, true, "yaw120", 0.85);
         EXPECT_FALSE(score.judged);
+        EXPECT_TRUE(SkyDeckMissed(score, true, "yaw120", 0.85));
         EXPECT_FALSE(score.streaks());
         EXPECT_FALSE(score.flat());
     };
@@ -224,6 +229,27 @@ TEST(SkyDeckMetrics, InvalidDimensionsAndPartialOrExtraBuffersAreNotJudged) {
     pixels.push_back(96);
     pixels.push_back(96);
     check(pixels, kWidth, kHeight);
+}
+
+TEST(SkyDeckMetrics, ExpectedCellsWithOversizedOrMismatchedFramesAreMissed) {
+    // Bound the test buffer to 4100 x 64 RGB pixels for both orientations.
+    const std::vector<unsigned char> pixels(4100u * 64u * 3u, 96);
+    for (const auto dimensions : {std::array{4100, 64}, std::array{64, 4100}, std::array{64, 64}}) {
+        const auto score =
+            MeasureSkyDeck(pixels, dimensions[0], dimensions[1], true, "yaw120", 0.85);
+        EXPECT_FALSE(score.judged);
+        EXPECT_TRUE(SkyDeckExpected(true, "yaw120", 0.85));
+        EXPECT_TRUE(SkyDeckMissed(score, true, "yaw120", 0.85));
+    }
+    for (const bool storm : {false, true}) {
+        for (const std::string_view angle : {"yaw120", "down35"}) {
+            for (const double coverage : {0.74, 0.85}) {
+                const auto score = MeasureSkyDeck(pixels, 4100, 64, storm, angle, coverage);
+                const bool expected = storm && angle == "yaw120" && coverage >= 0.75;
+                EXPECT_EQ(SkyDeckMissed(score, storm, angle, coverage), expected);
+            }
+        }
+    }
 }
 
 TEST(SkyDeckMetrics, NonMultipleDimensionsDiscardIncompleteBlocks) {

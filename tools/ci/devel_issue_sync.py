@@ -22,14 +22,19 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 # (at most 256 KB as UTF-8), so 100 records stay under 28 MB.
 #
 # Each run reconciles merges from the last 48 hours, so a run dropped by the
-# one-pending concurrency group or a late hourly schedule is covered by the next. Devel peaked at 55 merges in 48 hours (172 in
-# seven days, 2026-11-30); discovery scans at most 10 * 100 pulls and allows 300
-# merges. Each merge names at most 20 issues: one issue GET, then for open issues
-# up to 10 comment-page GETs, one POST, and one PATCH. Already-closed issues cost
-# one GET, so a steady-state run uses roughly one request per named issue. The
-# shared budget is a fixed 900 requests, under the GITHUB_TOKEN limit of 1,000
-# per hour per repository. Exhausting any page, merge, or request cap is an error,
-# never a successful partial scan; writes are idempotent, so the next run resumes.
+# one-pending concurrency group or a late hourly schedule is covered by the next.
+# Devel peaked at 55 merges in 48 hours (172 in seven days, 2026-11-30); discovery
+# scans at most 10 * 100 pulls and allows 300 merges. Each merge names at most 20
+# issues; naming more fails the run after the first 20 are reconciled. One listing
+# of open issues (at most 20 pages) tells the run which named issues can still need
+# work, so already-closed issues cost no request. Each open issue costs one GET,
+# then for an issue without a landing comment up to 10 comment-page GETs and one
+# POST, or for one with it up to 10 event-page GETs; a milestone-inheriting close
+# re-reads the issue before its PATCH. If the listing is incomplete, every named
+# issue costs one GET instead. The shared budget is a fixed 900 requests, under the
+# GITHUB_TOKEN limit of 1,000 per hour per repository. Exhausting any page, merge,
+# or request cap is an error, never a successful partial scan; writes are
+# idempotent, so the next run resumes with only the outstanding issues.
 MAX_EVENT_BYTES = 25 * 1024 * 1024
 MAX_BODY_CHARS = 65536
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
@@ -37,11 +42,13 @@ MAX_ISSUES = 20
 MAX_PULLS = 300
 MAX_PULL_PAGES = 10
 MAX_COMMENT_PAGES = 10
+MAX_ISSUE_PAGES = 20
 MAX_REQUESTS = 900
 PULLS_PER_PAGE = 100
 COMMENTS_PER_PAGE = 100
 WINDOW_HOURS = 48
 MAX_NUMBER = (1 << 63) - 1
+LANDING_AUTHOR = "github-actions[bot]"
 KEYWORD = re.compile(r"\b(fixes|closes|resolves)(?:\s*:\s*|\s+)#(\d+)", re.IGNORECASE)
 
 
@@ -127,6 +134,20 @@ def pull_context(pull, repository, cutoff, now):
         raise ValueError("missing or malformed pull-request metadata") from error
 
 
+def fence_content(fence, line):
+    """Return a fenced line without its quote prefixes, or None once its container ended."""
+    quote_depth, list_padding = fence[2], fence[3]
+    content = line.expandtabs(4)
+    quotes = re.match(r"(?: {0,3}> ?){%d}" % quote_depth, content)
+    if quotes is None:
+        return None
+    content = content[quotes.end():]
+    # Blank lines stay inside a list item; other lines must keep its indentation.
+    if content.strip() and not content.startswith(list_padding):
+        return None
+    return content
+
+
 def visible_body(body):
     """Mask fenced blocks and exact-length backtick spans without joining words."""
     # Markdown replaces input NULs; reserve NUL exclusively for masked blocks.
@@ -138,17 +159,19 @@ def visible_body(body):
         marker = re.match(r"^([ \t>]*(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)*)"
                           r"(`{3,}|~{3,})([^\r\n]*)", line)
         if fence is not None:
-            character, length, quote_depth, list_padding = fence
-            content = line.expandtabs(4)
-            quotes = re.match(r"(?: {0,3}> ?)*", content)
-            content = content[quotes.end():]
-            if quotes[0].count(">") == quote_depth and content.startswith(list_padding):
+            content = fence_content(fence, line)
+            if content is not None:
+                character, length, _, list_padding = fence
                 closer = re.fullmatch(r" {0,3}(`{3,}|~{3,})[ \t]*(?:\r\n?|\n)?",
                                       content[len(list_padding):])
-                if closer and closer[1][0] == character and len(closer[1]) >= length:
+                if (closer and content.startswith(list_padding) and closer[1][0] == character
+                        and len(closer[1]) >= length):
                     fence = None
-            lines.append("\0\n")
-        elif marker and (marker[2][0] == "~" or "`" not in marker[3]):
+                lines.append("\0\n")
+                continue
+            # A fence ends with its container; reconsider this line outside it.
+            fence = None
+        if marker and (marker[2][0] == "~" or "`" not in marker[3]):
             # List indentation and quote prefixes belong to the container, not
             # the fence's at-most-three-space closing indentation (GFM 4.5).
             prefix = marker[1].expandtabs(4)
@@ -203,7 +226,15 @@ def visible_span_paragraph(text):
     return "".join(parts)
 
 
-def closing_issues(body, log=print):
+class TooManyIssues(ValueError):
+    """A pull request names more than MAX_ISSUES distinct issues."""
+
+    def __init__(self, issues):
+        super().__init__(f"more than {MAX_ISSUES} closing issues; reconciling only the first {MAX_ISSUES}")
+        self.issues = issues
+
+
+def closing_issues(body):
     issues = []
     seen = set()
     for match in KEYWORD.finditer(visible_body(body)):
@@ -214,8 +245,7 @@ def closing_issues(body, log=print):
         if number in seen:
             continue
         if len(issues) == MAX_ISSUES:
-            log("More than 20 closing issues; stopping after the first 20.")
-            break
+            raise TooManyIssues(issues)
         seen.add(number)
         issues.append(number)
     return issues
@@ -266,7 +296,8 @@ class GitHubApi:
                 raise ValueError(f"API response exceeds {MAX_RESPONSE_BYTES // (1024 * 1024)} MiB")
             result = json.loads(payload)
             expected = (list if method == "GET" and re.fullmatch(
-                r"/(?:pulls|issues/[0-9]+/comments)(?:\?[^#]*)?", path) else dict)
+                r"/(?:pulls|issues|issues/[0-9]+/(?:comments|events))(?:\?[^#]*)?", path)
+                        else dict)
             if not isinstance(result, expected):
                 raise ValueError(f"expected an API {expected.__name__}")
             return result
@@ -319,6 +350,26 @@ def landed_contexts(repository, api, now):
     raise ApiError("pull-request pagination cap exhausted before completing the reconciliation window")
 
 
+def open_issue_numbers(api, log):
+    """Return every open issue or pull-request number, or None if the list is incomplete."""
+    numbers = set()
+    try:
+        for page in range(1, MAX_ISSUE_PAGES + 1):
+            issues = api.request("GET", f"/issues?state=open&per_page={PULLS_PER_PAGE}&page={page}")
+            if not isinstance(issues, list) or len(issues) > PULLS_PER_PAGE:
+                raise ValueError("invalid open issue list response")
+            for item in issues:
+                if not isinstance(item, dict) or type(item.get("number")) is not int:
+                    raise ValueError("open issue list entry has a missing or invalid number")
+                numbers.add(item["number"])
+            if len(issues) < PULLS_PER_PAGE:
+                return numbers
+        raise ApiError("open issue pagination cap exhausted")
+    except (ApiError, ValueError) as error:
+        log(f"WARNING open issue list unavailable; reading each named issue: {error}")
+        return None
+
+
 def sync_issues(event, api, *, dry_run=False, log=print, now=None):
     repository = event_context(event, log)
     if repository is None:
@@ -326,39 +377,83 @@ def sync_issues(event, api, *, dry_run=False, log=print, now=None):
     api = RequestBudget(api)
     try:
         contexts = landed_contexts(repository, api, datetime.now(timezone.utc) if now is None else now)
-        # Validate every body before the first write, including numeric bounds.
-        batches = [(context, closing_issues(context.body, log)) for context in contexts]
     except (ApiError, ValueError) as error:
         log(f"ERROR discovering landed pull requests: {error}")
         return 1
+    # Validate every body before the first write, including numeric bounds. One
+    # malformed or oversized reference list fails the run but not the other pulls.
+    failed = False
+    batches = []
+    for context in contexts:
+        try:
+            batches.append((context, closing_issues(context.body)))
+        except TooManyIssues as error:
+            log(f"ERROR pull request #{context.number}: {error}")
+            batches.append((context, error.issues))
+            failed = True
+        except ValueError as error:
+            log(f"ERROR pull request #{context.number}: {error}")
+            failed = True
     if not contexts:
         log("No merged devel pull requests in the reconciliation window.")
-    failed = False
+    # Closed issues need no request: only open issues can still need work.
+    open_numbers = (open_issue_numbers(api, log)
+                    if not dry_run and any(issues for _, issues in batches) else None)
     for context, issues in batches:
-        if sync_pull_issues(context, issues, api, dry_run=dry_run, log=log):
+        if sync_pull_issues(context, issues, api, dry_run=dry_run, log=log,
+                            open_numbers=open_numbers):
             failed = True
     return int(failed)
 
 
-def has_landing_comment(path, marker, api):
+def read_issue(api, path, number):
+    issue = api.request("GET", path)
+    if (not isinstance(issue, dict) or type(issue.get("number")) is not int
+            or issue["number"] != number):
+        raise ValueError("issue response has missing or mismatched number")
+    return issue
+
+
+def comment_pages(api, path, kind):
     for page in range(1, MAX_COMMENT_PAGES + 1):
-        comments = api.request("GET", path + f"/comments?per_page={COMMENTS_PER_PAGE}&page={page}")
-        if not isinstance(comments, list) or len(comments) > COMMENTS_PER_PAGE:
-            raise ValueError("invalid issue comments response")
-        found = False
+        items = api.request("GET", path + f"/{kind}?per_page={COMMENTS_PER_PAGE}&page={page}")
+        if not isinstance(items, list) or len(items) > COMMENTS_PER_PAGE:
+            raise ValueError(f"invalid issue {kind} response")
+        yield items
+        if len(items) < COMMENTS_PER_PAGE:
+            return
+    raise ApiError(f"issue {kind} pagination cap exhausted before completing the scan")
+
+
+def find_landing_comment(path, expected, api):
+    """Return the creation time of the bot's own landing comment, or None."""
+    created = None
+    for comments in comment_pages(api, path, "comments"):
         for comment in comments:
             if (not isinstance(comment, dict) or not isinstance(comment.get("body"), str)
                     or len(comment["body"]) > MAX_BODY_CHARS):
                 raise ValueError("missing, invalid or oversized issue comment body")
-            found = found or marker in comment["body"]
-        if found:
-            return True
-        if len(comments) < COMMENTS_PER_PAGE:
-            return False
-    raise ApiError("issue comments pagination cap exhausted before finding landing marker")
+            user = comment.get("user")
+            # The marker is predictable, so only the exact bot comment counts.
+            if (created is None and comment["body"].strip() == expected
+                    and isinstance(user, dict) and user.get("login") == LANDING_AUTHOR):
+                created = api_timestamp(comment.get("created_at"))
+        if created is not None:
+            return created
+    return None
 
 
-def sync_pull_issues(context, issues, api, *, dry_run=False, log=print):
+def reopened_since(path, since, api):
+    for events in comment_pages(api, path, "events"):
+        for event in events:
+            if not isinstance(event, dict):
+                raise ValueError("invalid issue event")
+            if event.get("event") == "reopened" and api_timestamp(event.get("created_at")) >= since:
+                return True
+    return False
+
+
+def sync_pull_issues(context, issues, api, *, dry_run=False, log=print, open_numbers=None):
     marker = f"<!-- devel-issue-sync:pr={context.number} -->"
     comment = f"Landed on devel in #{context.number} ({context.sha[:10]}).\n\n{marker}"
     failed = False
@@ -370,11 +465,11 @@ def sync_pull_issues(context, issues, api, *, dry_run=False, log=print):
             log(f"DRY RUN {context.repository}#{number}: inspect; skip closed issues and pull requests; "
                 f"otherwise close{inheritance}; comment: {comment}")
             continue
+        if open_numbers is not None and number not in open_numbers:
+            log(f"Skipping #{number}: not open.")
+            continue
         try:
-            issue = api.request("GET", path)
-            if (not isinstance(issue, dict) or type(issue.get("number")) is not int
-                    or issue["number"] != number):
-                raise ValueError("issue response has missing or mismatched number")
+            issue = read_issue(api, path, number)
             if "pull_request" in issue:
                 log(f"Skipping #{number}: pull request.")
                 continue
@@ -385,14 +480,25 @@ def sync_pull_issues(context, issues, api, *, dry_run=False, log=print):
             if state != "open" or "milestone" not in issue:
                 raise ValueError("issue response has missing or invalid state or milestone")
             existing_milestone = milestone_number(issue["milestone"])
-            update = {"state": "closed"}
-            if existing_milestone is None and context.milestone is not None:
-                update["milestone"] = context.milestone
             # Publish the explanation before the final state/milestone update.
             # A failed PATCH can leave the comment on an open issue. The stable
-            # marker makes the next reconciliation retry only the final update.
-            if not has_landing_comment(path, marker, api):
+            # marker makes the next reconciliation retry only the final update,
+            # unless a maintainer reopened the issue after the landing comment.
+            landed = find_landing_comment(path, comment, api)
+            if landed is None:
                 api.request("POST", path + "/comments", {"body": comment})
+            elif reopened_since(path, landed, api):
+                log(f"Skipping #{number}: reopened after landing.")
+                continue
+            update = {"state": "closed"}
+            if existing_milestone is None and context.milestone is not None:
+                # Comment requests took time; keep a milestone assigned meanwhile.
+                fresh = read_issue(api, path, number)
+                if fresh.get("state") != "open" or "milestone" not in fresh:
+                    log(f"Skipping #{number}: changed while landing.")
+                    continue
+                if milestone_number(fresh["milestone"]) is None:
+                    update["milestone"] = context.milestone
             api.request("PATCH", path, update)
             log(f"Closed #{number}: {comment}")
         except (ApiError, ValueError) as error:

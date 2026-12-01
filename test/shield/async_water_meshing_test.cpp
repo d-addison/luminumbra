@@ -489,7 +489,7 @@ TEST(WaterMesh, MultiLevelGradientsShareOneHeightPerCorner) {
     }
 }
 
-TEST(WaterMesh, RoundedBandIntersectionKeepsFiniteWeightedHeight) {
+TEST(WaterMesh, RoundedBandIntersectionCollapsesToSharedBoundary) {
     auto params = Luminumbra::Test::SyntheticTerrainParams();
     params.base_amplitude = 0.0f;
     params.height_offset = 0.0f;
@@ -508,11 +508,33 @@ TEST(WaterMesh, RoundedBandIntersectionKeepsFiniteWeightedHeight) {
     ASSERT_EQ(chunk.water_mesh_vertices.size(), 16u);
     ASSERT_EQ(chunk.water_mesh_indices.size(), 24u);
     std::size_t centre_vertices = 0;
-    for (const auto& vertex : chunk.water_mesh_vertices) {
-        EXPECT_TRUE(std::isfinite(vertex.position.y));
-        if (vertex.position.x == static_cast<float>(CHUNK_SIZE_X) / 2.0f &&
-            vertex.position.z == static_cast<float>(CHUNK_SIZE_Z) / 2.0f) {
-            EXPECT_FLOAT_EQ(vertex.position.y, 0.75f);
+    for (std::size_t index = 0; index < chunk.water_mesh_vertices.size(); ++index) {
+        const auto& position = chunk.water_mesh_vertices[index].position;
+        EXPECT_TRUE(std::isfinite(position.y));
+        EXPECT_LE(std::abs(position.y - chunk.water_level_data[index / 4u]), 0.5f + 1e-5f);
+        if (position.x == static_cast<float>(CHUNK_SIZE_X) / 2.0f &&
+            position.z == static_cast<float>(CHUNK_SIZE_Z) / 2.0f) {
+            EXPECT_NEAR(position.y, 0.5f, 1e-6f);
+            ++centre_vertices;
+        }
+    }
+    EXPECT_EQ(centre_vertices, 4u);
+
+    ASSERT_FLOAT_EQ(1.001f - 0.001f, 1.0f);
+    ASSERT_GT(1.001f - 0.5f, 0.001f + 0.5f);
+    const float expected = 0.5f * ((1.001f - 0.5f) + (0.001f + 0.5f));
+    chunk.water_level_data = {0.001f, 1.001f, 1.001f, 1.001f};
+    World::MarchingCubes::GenerateWaterMesh(water, world, chunk);
+    ASSERT_EQ(chunk.water_mesh_vertices.size(), 16u);
+    ASSERT_EQ(chunk.water_mesh_indices.size(), 24u);
+    centre_vertices = 0;
+    for (std::size_t index = 0; index < chunk.water_mesh_vertices.size(); ++index) {
+        const auto& position = chunk.water_mesh_vertices[index].position;
+        EXPECT_TRUE(std::isfinite(position.y));
+        EXPECT_LE(std::abs(position.y - chunk.water_level_data[index / 4u]), 0.5f + 1e-5f);
+        if (position.x == static_cast<float>(CHUNK_SIZE_X) / 2.0f &&
+            position.z == static_cast<float>(CHUNK_SIZE_Z) / 2.0f) {
+            EXPECT_NEAR(position.y, expected, 1e-6f);
             ++centre_vertices;
         }
     }

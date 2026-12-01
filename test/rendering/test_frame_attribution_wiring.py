@@ -3763,6 +3763,11 @@ class WorldVisualSweepWiring(unittest.TestCase):
         cls.capture = block(read(CLIENT / "core/ScenarioRunnerCapture.cpp"),
                             "void ScenarioRunnerImpl::onPreRenderWorldSweep()")
 
+    def test_produced_sweep_cells_fail_when_expected_deck_metrics_are_unjudged(self):
+        source = re.sub(r"\s+", "", compact(self.sweep))
+        self.assertIn("if(c.produced&&SkyDeckMissed(c.deck,c.storm,c.angle,c.cloud_coverage))"
+                      '{failures.push_back("sky_deck_unjudged:"+c.file);}', source)
+
     def test_sweep_streams_at_camera_until_residency_with_water_initialization(self):
         main = read(CLIENT / "main_client.cpp")
         anchored = main.split("const bool cam_anchored =", 1)[1].split(";", 1)[0]
@@ -4328,10 +4333,12 @@ class TreeImpostorCoverageWiringTest(unittest.TestCase):
         cmake = read(ROOT / "test/CMakeLists.txt")
         self.assertRegex(cmake, r"add_executable\(octa_impostor_test\s+rendering/octa_impostor_test.cpp")
 
-    def test_live_capture_reports_menu_preview_as_preference(self):
+    def test_live_capture_reports_menu_preview_preference_with_schema_1_alias(self):
         live = compact(read(CLIENT / "rendering/CaptureManifestLive.cpp"))
         self.assertIn('{"live_menu_preview_preference", values.live_menu_preview}', live)
-        self.assertNotRegex(live, r'"live_menu_preview",')
+        self.assertIn('{"live_menu_preview", values.live_menu_preview}', live)
+        manifest = read(CLIENT / "rendering/CaptureManifest.cpp")
+        self.assertIn('document["schema"] = 1;', manifest)
 
     def test_readback_restores_transfer_state_and_uses_bounded_dsa(self):
         source = read(CLIENT / "rendering/ImpostorBake.cpp")

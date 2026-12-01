@@ -229,7 +229,9 @@ public:
     // Live weather owns at most one rain and one snow emitter. Changing intensity
     // stops/starts emission without clearing unrelated particles; in-flight drops
     // keep their world positions when the camera moves. Switching precipitation
-    // type retires the disabled type; disabling both lets drops age out naturally.
+    // type retires the disabled type at the next update(), from the final intensities
+    // of the frame, so layered overrides that call this again do not churn particles;
+    // disabling both lets drops age out naturally.
     // Reset by clear_emitters.
     void set_precipitation(const std::filesystem::path& particle_data_root,
                            const glm::vec3& camera_position,
@@ -335,6 +337,7 @@ private:
 
     void spawn_from_emitter(ActiveEmitter& emitter, float dt);
     void retire_emitter_particles(uint32_t emitter_index);
+    void retire_switched_precipitation();
     void map_instances_for_frame();
     //  spawn a small splash burst at world_pos using the registered
     // splash template emitter (no-op when none registered). Render-only.

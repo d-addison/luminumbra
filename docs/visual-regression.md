@@ -381,6 +381,10 @@ durability or coordinating multiple processes writing the same capture stem.
 | `started_utc`, `finished_utc` | UTC strings `YYYY-MM-DDTHH:MM:SS.sssZ` from an injectable clock. Finish is null while incomplete. The live clock is system UTC; fixed test clocks make serialization byte-identical. Wall-clock adjustments can affect timestamp order. |
 | `status`, `reason` | Explicit capture lifecycle verdict and reason described above. |
 
+In `render_settings`, `live_menu_preview_preference` is the saved menu-preview
+preference, not live state. `live_menu_preview` is a deprecated alias with the
+same value, kept for schema-1 readers until the next schema bump.
+
 Absent identities always have a sibling `<field>_unavailable` reason; a known
 identity omits that reason. Object keys are lexicographically ordered, arrays have
 fixed order, and documents end with one newline. The builder refuses nonfinite

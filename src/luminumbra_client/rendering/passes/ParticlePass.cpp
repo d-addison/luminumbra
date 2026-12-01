@@ -458,25 +458,43 @@ void ParticlePass::set_precipitation(const std::filesystem::path& particle_data_
         for (ActiveEmitter& emitter : m_active_emitters) {
             if (emitter.id == m_precip_emitters[i]) {
                 emitter.spawn_scale = intensity;
-                if (intensity > 0.0f) {
-                    emitter.precip_may_have_particles = true;
-                }
                 break;
             }
         }
     }
-    for (std::size_t i = 0; i < intensities.size(); ++i) {
-        if (intensities[i] != 0.0f || intensities[1 - i] <= 0.0f ||
-            m_precip_emitters[i] == kInvalidEmitter) {
+    // Retirement is decided in update() from the final per-frame state, so a layered
+    // override that calls this setter again in the same frame cannot churn particles.
+}
+
+void ParticlePass::retire_switched_precipitation() {
+    std::array<float, 2> scales{0.0f, 0.0f};
+    std::array<ActiveEmitter*, 2> emitters{nullptr, nullptr};
+    for (std::size_t i = 0; i < m_precip_emitters.size(); ++i) {
+        if (m_precip_emitters[i] == kInvalidEmitter) {
             continue;
         }
-        for (std::size_t index = 0; index < m_active_emitters.size(); ++index) {
-            auto& emitter = m_active_emitters[index];
-            if (emitter.id == m_precip_emitters[i] && emitter.precip_may_have_particles) {
-                retire_emitter_particles(static_cast<uint32_t>(index));
-                emitter.precip_may_have_particles = false;
+        for (ActiveEmitter& emitter : m_active_emitters) {
+            if (emitter.id == m_precip_emitters[i]) {
+                emitters[i] = &emitter;
+                scales[i] = emitter.spawn_scale;
                 break;
             }
+        }
+    }
+    for (std::size_t i = 0; i < emitters.size(); ++i) {
+        if (emitters[i] == nullptr) {
+            continue;
+        }
+        // A disabled type with live drops is retired only when the other type took over.
+        // Disabling both lets drops age out naturally.
+        if (scales[i] == 0.0f && scales[1 - i] > 0.0f && emitters[i]->precip_may_have_particles) {
+            retire_emitter_particles(static_cast<uint32_t>(emitters[i] - m_active_emitters.data()));
+            emitters[i]->precip_may_have_particles = false;
+        }
+    }
+    for (std::size_t i = 0; i < emitters.size(); ++i) {
+        if (emitters[i] != nullptr && scales[i] > 0.0f) {
+            emitters[i]->precip_may_have_particles = true;
         }
     }
 }
@@ -675,7 +693,9 @@ void ParticlePass::update(float dt) {
         return;
     }
 
-    // 1. Spawn (render-only).
+    // 1. Spawn (render-only). Retire switched-off precipitation first, from the state
+    // left by every set_precipitation call this frame.
+    retire_switched_precipitation();
     for (auto& emitter : m_active_emitters) {
         spawn_from_emitter(emitter, dt);
     }
