@@ -507,9 +507,6 @@ def sync_pull_issues(context, issues, api, *, dry_run=False, log=print, open_num
                     continue
                 response = api.request("POST", path + "/comments", {"body": comment})
                 api_timestamp(response.get("created_at"))
-            if reopened_since(path, reopen_cutoff, api):
-                log(f"Skipping #{number}: reopened after merge.")
-                continue
             update = {"state": "closed"}
             if existing_milestone is None and context.milestone is not None:
                 # Comment requests took time; keep a milestone assigned meanwhile.
@@ -519,6 +516,11 @@ def sync_pull_issues(context, issues, api, *, dry_run=False, log=print, open_num
                     continue
                 if milestone_number(fresh["milestone"]) is None:
                     update["milestone"] = context.milestone
+            # This is the last read before the close, so a maintainer reopen
+            # during the comment POST or the milestone re-read is not overwritten.
+            if reopened_since(path, reopen_cutoff, api):
+                log(f"Skipping #{number}: reopened after merge.")
+                continue
             api.request("PATCH", path, update)
             log(f"Closed #{number}: {comment}")
         except (ApiError, ValueError) as error:
