@@ -49,7 +49,14 @@ T = {
     # terrain -> ~0 at any time of day; a detailed surface carries visible relative
     # contrast. The floor is judged only on down-pitched daytime-clear cells because
     # eye-level horizon views legitimately minify distant terrain. Its fixture is pinned
-    # by tools/test_visual_critique.py.
+    # by tools/test_visual_critique.py. Calibration on native 3840x1600 down35 clear
+    # sweep captures (summer, 13 sweeps, 39 cells) gave healthy ground detail ranges:
+    # dawn 0.0692-0.0790, noon 0.0598-0.0611, dusk 0.0545-0.0555 (13 cells each).
+    # The old 0.08 floor would reject every healthy cell. Floors 0.04/0.0344/0.04
+    # retain at least 1.36x healthy margin. Gaussian blur on real full-size PNGs
+    # passes at sigma 1 output pixel and flags at sigma 2 for all three times.
+    # No real blurry capture existed: this value is bracketed rather than fitted.
+    # Real-capture scores are pinned by tools/test_visual_critique_gate.py.
     "fidelity_relative_detail_min": 0.04,  # |Laplacian|/luma floor (light-independent)
     # Per-time-of-day raking scale on the fidelity floor: overhead noon light casts less
     # micro-shadow than raking dawn/dusk light on the same texture, so noon's bar is lower
@@ -371,16 +378,21 @@ def analyze_array(a, m):
             "flags": flags}
 
 def analyze(sweep_dir):
-    man = json.load(open(os.path.join(sweep_dir, "world-visual-sweep-manifest.json"), encoding="utf-8"))
+    with open(os.path.join(sweep_dir, "world-visual-sweep-manifest.json"), encoding="utf-8") as source:
+        man = json.load(source)
     cells = man.get("cells") if isinstance(man, dict) else man
     png_dir = os.path.join(sweep_dir, "sweep", "png")
     out = []
+    missing = []
     for m in cells:
         f = os.path.basename(m["file"]).replace(".ppm",".png")
         p = os.path.join(png_dir, f)
-        if os.path.exists(p):
+        try:
             out.append(analyze_cell(p, m))
-    rep = {"sweep_dir": sweep_dir, "n_cells": len(out), "cells": out}
+        except FileNotFoundError:
+            missing.append(f)
+    rep = {"sweep_dir": sweep_dir, "n_expected": len(cells), "missing": missing,
+           "n_cells": len(out), "cells": out}
     rep["defects"] = [{"file": c["file"], "label": c["label"], "flags": c["flags"]}
                       for c in out if c["flags"]]
     rep["flag_counts"] = {}
@@ -392,6 +404,13 @@ def analyze(sweep_dir):
 def md(rep):
     lines = [f"# Objective visual critique — {rep['n_cells']} cells",
              "", f"**Defect cells: {len(rep['defects'])} / {rep['n_cells']}**", ""]
+    if rep["n_cells"] == 0:
+        lines += ["No capture cells were analysed.", ""]
+    missing = rep.get("missing", [])
+    if missing:
+        lines += [f"## Missing images ({len(missing)})"]
+        lines += [f"- `{name}`" for name in missing]
+        lines.append("")
     if rep["flag_counts"]:
         lines.append("## Flag tally")
         for k,v in sorted(rep["flag_counts"].items(), key=lambda x:-x[1]):
@@ -421,8 +440,13 @@ def combine(sweep_dir, ai_json):
     return {"objective": obj, "ai": ai, "high_confidence": high}
 
 def _strict_exit(rep):
-    """Exit 1 if any blocking objective flag was raised (gate mode). Blocking =
-    DEFECT flags (broken renders) + FIDELITY flags (sub-threshold visuals)."""
+    """Exit 1 for missing captures, empty sweeps or blocking objective flags.
+    Blocking = DEFECT flags (broken renders) + FIDELITY flags (sub-threshold visuals)."""
+    missing = rep.get("missing", [])
+    if missing or rep["n_cells"] == 0:
+        print(f"GATE FAIL (--strict): {len(missing)} missing image(s); "
+              f"{rep['n_cells']} capture cell(s) analysed.", file=sys.stderr)
+        sys.exit(1)
     blocking = HARD_FLAGS | FIDELITY_FLAGS
     hard = {fl: n for fl, n in rep["flag_counts"].items() if fl in blocking}
     if hard:
