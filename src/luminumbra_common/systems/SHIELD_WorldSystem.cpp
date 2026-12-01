@@ -230,6 +230,8 @@ std::size_t MeshingSnapshotBytes(const Luminumbra::Chunk& chunk,
         if (water_source.water_depth_mm.size() == cells) {
             bytes += cells * sizeof(std::int32_t);
         }
+        // The captured neighbour ring (at most 132 cells, about 1 KiB) is deliberately
+        // outside this budget; it is small beside the grids it accompanies.
     }
     return bytes;
 }
@@ -4642,6 +4644,10 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
             presentation.water_level_data = water_source.water_level_data;
             presentation.water_depth_mm = water_source.water_depth_mm;
             presentation.has_water_sim.store(true);
+            capture_water_mesh_ring(*chunk,
+                                    presentation.current_water_resolution.load(),
+                                    presentation.water_mesh_ring_level,
+                                    presentation.water_mesh_ring_depth_mm);
         } else {
             m_water_system->InitializeGeneratedWater(presentation);
         }
@@ -5950,6 +5956,36 @@ std::vector<Luminumbra::Chunk*> SHIELD_WorldSystem::get_renderable_chunks() {
     return snapshot;
 }
 
+namespace {
+// The column's water source: the complete Y=0 grid, else the lowest complete
+// resident grid. Null when no resident holds a usable grid.
+template<typename Column>
+const Chunk* SelectColumnWaterSource(const Column& column) {
+    const auto complete = [](const Chunk& layer) {
+        const int resolution = layer.current_water_resolution.load(std::memory_order_acquire);
+        return resolution > 1 && resolution <= 32 &&
+               layer.has_water_sim.load(std::memory_order_acquire) &&
+               layer.water_level_data.size() >=
+                   static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution);
+    };
+    // Sources in the column simulation target Y=0. Deep seabeds may never
+    // contain that layer, so use the lowest complete resident as the fallback.
+    const auto zero = column.water_layers.find(0);
+    if (zero != column.water_layers.end() && complete(*zero->second)) {
+        return zero->second.get();
+    }
+    // Bounded by the affected resident stack, in increasing Y order. A partial
+    // or unsupported grid cannot mask a complete layer. No live grid is modified.
+    for (const auto& [y, layer] : column.water_layers) {
+        (void)y;
+        if (complete(*layer)) {
+            return layer.get();
+        }
+    }
+    return nullptr;
+}
+} // namespace
+
 const Chunk& SHIELD_WorldSystem::column_water_mesh_source(const Chunk& chunk) const {
     const auto coords = chunk.get_coords();
     const auto column = m_activation_index.columns().find(horizontal_chunk_key(coords.x, coords.z));
@@ -5960,28 +5996,67 @@ const Chunk& SHIELD_WorldSystem::column_water_mesh_source(const Chunk& chunk) co
     if (resident == column->second.residents.end() || resident->second.get() != &chunk) {
         return chunk;
     }
-    const auto complete = [](const Chunk& layer) {
-        const int resolution = layer.current_water_resolution.load(std::memory_order_acquire);
-        return resolution > 1 && resolution <= 32 &&
-               layer.has_water_sim.load(std::memory_order_acquire) &&
-               layer.water_level_data.size() >=
-                   static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution);
-    };
-    // Sources in the column simulation target Y=0. Deep seabeds may never
-    // contain that layer, so use the lowest complete resident as the fallback.
-    const auto zero = column->second.water_layers.find(0);
-    if (zero != column->second.water_layers.end() && complete(*zero->second)) {
-        return *zero->second;
+    const Chunk* source = SelectColumnWaterSource(column->second);
+    return source != nullptr ? *source : chunk;
+}
+
+void SHIELD_WorldSystem::capture_water_mesh_ring(const Chunk& owner,
+                                                 int resolution,
+                                                 std::vector<float>& ring_level,
+                                                 std::vector<std::int32_t>& ring_depth_mm) const {
+    ring_level.clear();
+    ring_depth_mm.clear();
+    if (resolution <= 1 || resolution > 32) {
+        return;
     }
-    // Bounded by the affected resident stack, in increasing Y order. A partial
-    // or unsupported grid cannot mask a complete layer. No live grid is modified.
-    for (const auto& [y, layer] : column->second.water_layers) {
-        (void)y;
-        if (complete(*layer)) {
-            return *layer;
+    const auto count = World::MarchingCubes::WaterRingCellCount(resolution);
+    ring_level.assign(count, std::numeric_limits<float>::quiet_NaN());
+    ring_depth_mm.assign(count, 0);
+    const auto coords = owner.get_coords();
+    const auto cells = static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution);
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dz == 0) {
+                continue;
+            }
+            const auto column = m_activation_index.columns().find(
+                horizontal_chunk_key(coords.x + dx, coords.z + dz));
+            if (column == m_activation_index.columns().end()) {
+                continue;
+            }
+            const Chunk* source = SelectColumnWaterSource(column->second);
+            // Only a same-resolution neighbour shares cell boundaries with this grid.
+            if (source == nullptr ||
+                source->current_water_resolution.load(std::memory_order_acquire) != resolution) {
+                continue;
+            }
+            const bool have_depth = source->water_depth_mm.size() == cells;
+            // Ring cell (rx, rz) in [-1, resolution]. The neighbour's cell is the
+            // one across the shared border: the last along a negative step, the
+            // first along a positive step.
+            const int x_begin = dx < 0 ? -1 : (dx > 0 ? resolution : 0);
+            const int x_end = dx == 0 ? resolution : x_begin + 1;
+            const int z_begin = dz < 0 ? -1 : (dz > 0 ? resolution : 0);
+            const int z_end = dz == 0 ? resolution : z_begin + 1;
+            for (int rz = z_begin; rz < z_end; ++rz) {
+                for (int rx = x_begin; rx < x_end; ++rx) {
+                    const int source_x = dx < 0 ? resolution - 1 : (dx > 0 ? 0 : rx);
+                    const int source_z = dz < 0 ? resolution - 1 : (dz > 0 ? 0 : rz);
+                    const auto source_index =
+                        static_cast<std::size_t>(source_z) * static_cast<std::size_t>(resolution) +
+                        static_cast<std::size_t>(source_x);
+                    const auto ring_index =
+                        World::MarchingCubes::WaterRingIndex(resolution, rx, rz);
+                    ring_level[ring_index] = source->water_level_data[source_index];
+                    // A neighbour without a depth grid has no wet/dry evidence;
+                    // treat its finite cells as standing water like the mesher does.
+                    ring_depth_mm[ring_index] = have_depth
+                                                    ? source->water_depth_mm[source_index]
+                                                    : std::numeric_limits<std::int32_t>::max();
+                }
+            }
         }
     }
-    return chunk;
 }
 
 void SHIELD_WorldSystem::propagate_column_water_mesh_invalidations() {
@@ -6032,6 +6107,42 @@ void SHIELD_WorldSystem::propagate_column_water_mesh_invalidations() {
 void SHIELD_WorldSystem::invalidate_column_water_mesh(const Chunk& chunk) {
     const auto coords = chunk.get_coords();
     const auto column = m_activation_index.columns().find(horizontal_chunk_key(coords.x, coords.z));
+    const auto has_water = [](const auto& layers) {
+        return std::any_of(layers.begin(), layers.end(), [](const auto& entry) {
+            return entry.second->has_water_sim.load(std::memory_order_acquire);
+        });
+    };
+    // The eight adjacent columns copy this column's border cells for their
+    // shared edges, so they remesh too. Their own selection is unchanged and
+    // stays unacknowledged: a neighbour wake never propagates onward. At most
+    // eight further resident stacks per affected column. This also runs when this
+    // column just lost its last resident, which changes what the neighbours border.
+    // A column that is present but dry has no water cells to copy, so it wakes nobody.
+    if (column == m_activation_index.columns().end() || column->second.water_layers.empty() ||
+        has_water(column->second.water_layers)) {
+        for (int dz = -1; dz <= 1; ++dz) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dz == 0) {
+                    continue;
+                }
+                const auto neighbour = m_activation_index.columns().find(
+                    horizontal_chunk_key(coords.x + dx, coords.z + dz));
+                // A neighbour column without water simulation has no water mesh to change.
+                if (neighbour == m_activation_index.columns().end() ||
+                    !has_water(neighbour->second.water_layers)) {
+                    continue;
+                }
+                for (const auto& [y, layer] : neighbour->second.water_layers) {
+                    ++m_water_column_mesh_work.owner_visits;
+                    (void)y;
+                    layer->water_mesh_generated.store(false, std::memory_order_release);
+                    if (m_water_system) {
+                        m_water_system->retain_mesh_invalidation(layer->get_id());
+                    }
+                }
+            }
+        }
+    }
     if (column == m_activation_index.columns().end()) {
         return;
     }
@@ -6862,6 +6973,10 @@ SHIELD_WorldSystem::dispatch_meshing_jobs(std::span<const MeshingWorkItem> chunk
             }
             snapshot.has_water_sim.store(water_source.has_water_sim.load(std::memory_order_acquire),
                                          std::memory_order_release);
+            capture_water_mesh_ring(*chunk,
+                                    resolution,
+                                    snapshot.water_mesh_ring_level,
+                                    snapshot.water_mesh_ring_depth_mm);
         }
         const u32 voxel_revision = chunk->voxel_revision();
         if (terrain_mesh_required) {

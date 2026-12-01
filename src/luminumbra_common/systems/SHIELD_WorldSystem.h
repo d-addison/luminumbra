@@ -852,6 +852,16 @@ public:
     // before dispatch.
     // Unindexed chunks retain their own inputs. No simulation authority is changed.
     const Chunk& column_water_mesh_source(const Chunk& chunk) const;
+    // Owner-thread rendering only. Fills the ring of water cells (see
+    // MarchingCubes::WaterRingIndex) around the owner column's grid, copied from the eight
+    // XZ-adjacent columns' water sources, so neighbouring chunks derive
+    // bit-identical corner heights along their shared edge. Cells whose column
+    // is absent, incomplete or of a different resolution stay NaN and are
+    // ignored by the mesher, which then keeps the owner-only corner.
+    void capture_water_mesh_ring(const Chunk& owner,
+                                 int resolution,
+                                 std::vector<float>& ring_level,
+                                 std::vector<std::int32_t>& ring_depth_mm) const;
     void invalidate_column_water_mesh(const Chunk& chunk);
     struct WaterColumnMeshWork {
         std::uint64_t pending_visits = 0;

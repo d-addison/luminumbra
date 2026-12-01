@@ -509,6 +509,12 @@ public:
     double water_mesh_min_y = -std::numeric_limits<double>::infinity();
     double water_mesh_max_y = std::numeric_limits<double>::infinity();
     bool water_mesh_inputs_captured = false;
+    // Render-only capture of the water cells around this column's grid (layout:
+    // MarchingCubes::WaterRingIndex). Adjacent chunks read each other's border
+    // cells here, so a shared edge gets one height. Empty (or NaN cells) keep the
+    // chunk's own cells for that corner.
+    std::vector<f32> water_mesh_ring_level;
+    std::vector<std::int32_t> water_mesh_ring_depth_mm;
     u64 water_mesh_owner_version = 0;
     ChunkID water_mesh_source_id = 0;
     // Cadence stamps are render-only, including when regional water stages them.
