@@ -1039,7 +1039,8 @@ TEST(AsyncWaterMeshing, PendingMeshCannotRetireLaterNeighbourAdoptionWake) {
         gate.finish();
         EXPECT_FALSE(owner->water_mesh_generated.load());
         EXPECT_TRUE(water.mesh_invalidations().contains(owner->get_id()));
-        EXPECT_EQ(owner->water_mesh_version.load(), 0u);
+        // The dispatched mesh still publishes; only retirement waits.
+        EXPECT_EQ(owner->water_mesh_version.load(), 1u);
         // The next pass must retain the wake and use the new captured border.
         World::MarchingCubes::GenerateWaterMesh(water, world, *neighbour);
     }

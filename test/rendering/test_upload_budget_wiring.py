@@ -638,13 +638,19 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("const auto& water_source = column_water_mesh_source(*chunk);", publication)
         self.assertIn("water_source.water_level_data.begin()", publication)
 
-    def test_every_column_wake_supersedes_pending_owner_snapshots(self):
+    def test_neighbour_wakes_keep_pending_publication_dirty(self):
         world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
         wake = compact(body(world, "SHIELD_WorldSystem::invalidate_column_water_mesh("))
-        # Both the adjacent-stack and own-stack paths must stale captured jobs
-        # before clearing the generated flag. Publication already checks this stamp.
-        stores = "++layer->water_mesh_owner_version; layer->water_mesh_generated.store(false, "
-        self.assertEqual(wake.count(stores), 2)
+        # Adjacent-stack wakes stamp the ring version, which publication compares
+        # before setting the generated flag. Own-source wakes rely on the content
+        # compare, so they must not stamp the owner version and drop the result.
+        stores = "++layer->water_mesh_ring_version; layer->water_mesh_generated.store(false, "
+        self.assertEqual(wake.count(stores), 1)
+        self.assertNotIn("++layer->water_mesh_owner_version;", wake)
+        publication = compact(body(world, "bool SHIELD_WorldSystem::publish_front_meshing_batch("))
+        self.assertIn("chunk->water_mesh_ring_version == snapshot.water_mesh_ring_version", publication)
+        self.assertIn("water_unchanged && ring_unchanged &&", publication)
+        self.assertIn("snapshot.water_mesh_ring_version = chunk->water_mesh_ring_version;", compact(world))
 
     def test_column_border_loss_is_remembered_after_source_disappears(self):
         world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")

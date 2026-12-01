@@ -6191,7 +6191,7 @@ void SHIELD_WorldSystem::invalidate_column_water_mesh(const Chunk& chunk) {
                     ++m_water_column_mesh_work.owner_visits;
                     (void)y;
                     // Publication compares this captured stamp before retiring a wake.
-                    ++layer->water_mesh_owner_version;
+                    ++layer->water_mesh_ring_version;
                     layer->water_mesh_generated.store(false, std::memory_order_release);
                     if (m_water_system) {
                         m_water_system->retain_mesh_invalidation(layer->get_id());
@@ -6208,8 +6208,6 @@ void SHIELD_WorldSystem::invalidate_column_water_mesh(const Chunk& chunk) {
     for (const auto& [y, layer] : column->second.water_layers) {
         ++m_water_column_mesh_work.owner_visits;
         (void)y;
-        // Own-source and neighbour wakes share the same publication freshness.
-        ++layer->water_mesh_owner_version;
         layer->water_mesh_generated.store(false, std::memory_order_release);
         if (m_water_system) {
             m_water_system->retain_mesh_invalidation(layer->get_id());
@@ -7008,6 +7006,7 @@ SHIELD_WorldSystem::dispatch_meshing_jobs(std::span<const MeshingWorkItem> chunk
         snapshot.water_mesh_max_y = chunk->water_mesh_max_y;
         snapshot.water_mesh_inputs_captured = true;
         snapshot.water_mesh_owner_version = chunk->water_mesh_owner_version;
+        snapshot.water_mesh_ring_version = chunk->water_mesh_ring_version;
         snapshot.water_mesh_source_id = water_source.get_id();
         const int resolution =
             water_source.current_water_resolution.load(std::memory_order_acquire);
@@ -7294,11 +7293,14 @@ bool SHIELD_WorldSystem::publish_front_meshing_batch(bool force) {
                     std::equal(snapshot.water_depth_mm.begin(),
                                snapshot.water_depth_mm.end(),
                                water_source.water_depth_mm.begin());
+                // A neighbour border change after dispatch keeps the wake as well.
+                const bool ring_unchanged =
+                    chunk->water_mesh_ring_version == snapshot.water_mesh_ring_version;
                 chunk->water_mesh_generated.store(
-                    water_unchanged &&
+                    water_unchanged && ring_unchanged &&
                         chunk->pending_water_mesh_generated.load(std::memory_order_acquire),
                     std::memory_order_release);
-                if (water_unchanged) {
+                if (water_unchanged && ring_unchanged) {
                     chunk->water_mesh_dirty_ticks = 0;
                 }
             }
