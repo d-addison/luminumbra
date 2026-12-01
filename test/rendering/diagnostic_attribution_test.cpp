@@ -304,7 +304,7 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
               0x9032c0573230e766ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
-              0xd5876c01db56f7ecull);
+              0x04180522d66e8e10ull);
     EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xdcd35add9296eabaull);
     const auto create = Body((Read(kTargets) + Read(kPass)), "void CreateGBufferTargets(");
     Contains(create, "GL_COLOR_ATTACHMENT4");
@@ -3964,4 +3964,32 @@ TEST(DiagnosticAttribution, PooledAdapterRoutesBeforeLegacyErrorReads) {
     EXPECT_LT(draw.find("if (allocation->pooled())"),
               draw.find("if (driver.SubmissionStateOwned())"));
     EXPECT_LT(draw.find("driver.DrawPooledTile("), draw.find("if (driver.HasError())"));
+}
+
+TEST(DiagnosticAttribution, RecordDrawUsesAttributionAndOneErrorReadWithoutQueries) {
+    const auto source = Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp");
+    const auto draw = Body(source, "bool FarVolumeGlDriver::DrawOwnedPooledTileRecord(");
+    Contains(draw, "GBufferDiagnosticCapture::Current()");
+    Contains(draw, "!ownership_bound_ || !record_pass_bound_");
+    Contains(draw, "record_index >= pool_->uploaded_count");
+    Contains(draw, "AttributedGl::Submit(\n        glDrawElementsInstancedBaseVertexBaseInstance,");
+    Contains(draw, "GLsizei{1}");
+    Contains(draw, "static_cast<GLuint>(record_index)");
+    Before(draw, "GBufferDiagnosticCapture::Current()", "AttributedGl::Submit(");
+    Before(draw, "if (HasError())", "AttributedGl::Submit(");
+    EXPECT_EQ(Count(draw, "HasError()"), 1u);
+    EXPECT_EQ(Count(draw, "glDrawElementsInstancedBaseVertexBaseInstance,"), 1u);
+    EXPECT_EQ(draw.find("glGet"), std::string::npos);
+    EXPECT_EQ(draw.find("glBind"), std::string::npos);
+    const auto create = Body(source, "void FarVolumeGlDriver::CreateFarDrawRecords(");
+    for (const auto* entry : {"!glDrawElementsInstancedBaseVertexBaseInstance",
+                              "!glVertexAttribIPointer",
+                              "!glVertexAttribDivisor",
+                              "!glBindBufferBase"}) {
+        Contains(create, entry);
+    }
+    const auto upload = Body(source, "bool FarVolumeGlDriver::UploadFarDrawRecords(");
+    EXPECT_EQ(Count(upload, "glBufferSubData("), 1u);
+    Contains(upload, "pool_->staged_count * sizeof(FarDrawRecord)");
+    EXPECT_EQ(upload.find("glBufferData("), std::string::npos);
 }
