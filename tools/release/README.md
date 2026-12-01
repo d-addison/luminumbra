@@ -84,9 +84,10 @@ The requirements follow SPDX 2.3
 ## Publication gate record
 
 The release sequence is: six pre-publication gates in order, draft release
-creation and any enabled uploads, owner review of the gate record's referenced
-evidence and manual publication, then independent download verification after
-publication.
+creation and any enabled uploads, publication, then independent download
+verification after publication. Manual tag pushes require owner review of the
+gate record's referenced evidence and manual publication. Automatic cuts use
+the gate validation and publication path described below.
 
 Before tagging `vX.Y.Z`, qualify the final source revision and record each of the
 six pre-publication gates below in `docs/release-gates/vX.Y.Z.json`. Use schema
@@ -132,7 +133,7 @@ generic issue URLs, placeholder text, abbreviated or different SHAs, local paths
 and extra fields refuse draft creation. These offline evidence-syntax checks are
 a fail-closed precondition; they do not fetch URLs or inspect record contents.
 The workflow creates a **draft** GitHub release with `gh release create --draft`
-on both the notes-file and generated-notes paths. Before publication, the repository
+on both the notes-file and generated-notes paths. For manual tag pushes, the repository
 owner must review every gate record's referenced evidence, verify that it exists
 and substantiates the qualification results and coverage on the qualified revision,
 and manually publish the draft. That evidence review and manual publication are
@@ -269,14 +270,15 @@ uses `GH_REPO` to select the repository and an authenticated token with
 `gh release view "$GITHUB_REF_NAME" --json isDraft` with `GH_REPO` set and requires
 `isDraft` to be true. A query failure or any other result blocks upload, including
 asset replacement on a rerun after publication. All uploads must finish before
-the owner reviews the referenced evidence and manually publishes the draft; the
-workflow never publishes it automatically.
+publication. On manual tag pushes the owner reviews the referenced evidence and
+manually publishes the draft; `release.yml` itself never publishes. For automatic
+cuts, the publication job of the release-cut workflow does (see below).
 Independent release-download verification is a **post-publication** step using
 `verify_release.py` below from a fresh directory on an operator machine. Neither
 publication nor download verification is a pre-publication record entry. Keep the
 download verification report as evidence after publication; do not declare it passed
-in advance. The verifier deliberately refuses drafts, so run it only after the
-owner has published the release.
+in advance. The verifier deliberately refuses drafts and prereleases, so run it
+only after the final release has been published.
 
 ## Independent verification
 
@@ -305,3 +307,32 @@ The `--python` interpreter must have the pinned schema dependencies from
 writes `verify-report.json` with the SHA-256 of each asset. The script refuses, before any
 network work, an `--out` directory where `verify-report.json` already exists, including as
 a symlink; use a fresh or empty directory.
+
+## Automatic release cut
+
+`Release cut` runs every six hours at minute 23 and supports `workflow_dispatch`.
+Dispatch defaults to `dry_run: true`; set it to false to cut. Scheduled runs
+always cut when eligible. Keep an identical workflow on the default branch
+(`main`); the trusted decision scripts are checked out from `devel`.
+
+Root `VERSION` is authoritative: `X.Y.Z-dev` on `devel` produces signed
+`vX.Y.Z-rc.N` tags; plain `X.Y.Z` on `main` produces the final `vX.Y.Z` tag.
+The final candidate is considered first. Exactly one matching open milestone
+must have zero open issues and at least one closed issue. Both `release-gates`
+and `native-evidence` must pass for the exact candidate commit. The existing
+validator checks the committed native evidence record and all release gates;
+missing evidence or an API failure prevents a cut. Existing finals prevent any
+further cuts for that version, an existing RC for the same commit prevents a
+repeat, and RC numbering advances past the highest existing number.
+
+Configure the `release-cut` environment without a human approval requirement,
+the `RELEASE_SIGNING_KEY` secret (an SSH private signing key registered for
+GitHub signature verification), and `RELEASE_SIGNER_NAME` / `RELEASE_SIGNER_EMAIL`
+variables identifying that signer. Enable `ENABLE_BINARY_RELEASES=true` to allow
+automatic publication. The cut dispatches `release.yml` at the signed tag, so
+the run sees the tag as its ref exactly as for a tag push. A separate `publish`
+job in the release-cut workflow waits for that run and publishes the draft only
+after the source job and the binary package upload job both succeeded. RCs are
+prereleases and finals are marked latest. With binary releases disabled the
+release stays a draft. Manual tag pushes continue to create drafts for owner
+publication; `release.yml` never publishes.

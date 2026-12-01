@@ -1,0 +1,203 @@
+name: Release cut
+
+# GitHub runs schedule and workflow_dispatch only from the default branch
+# (main). An identical copy of this file is kept on main, so scheduled cuts
+# run there and still execute the trusted scripts from devel.
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Decide without creating a signed tag"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-cut
+  cancel-in-progress: false
+
+jobs:
+  decide:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: read
+      checks: read
+      statuses: read
+    outputs:
+      action: ${{ steps.decide.outputs.action }}
+      tag: ${{ steps.decide.outputs.tag }}
+      sha: ${{ steps.decide.outputs.sha }}
+      reason: ${{ steps.decide.outputs.reason }}
+    steps:
+      - name: Check out trusted devel scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: devel
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Decide release candidate
+        id: decide
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          set -euo pipefail
+          echo "action=NOOP" >> "$GITHUB_OUTPUT"
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main +refs/heads/devel:refs/remotes/origin/devel
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/milestones?state=all&per_page=100" --jq '.[]' | jq -s '.' > milestones.json
+          git ls-remote --tags origin 'refs/tags/v*' > tags.txt
+          for branch in main devel; do
+            head=$(git rev-parse "refs/remotes/origin/$branch")
+            git show "$head:VERSION" > version.txt || : > version.txt
+            version=$(tr -d '\r' < version.txt)
+            release_gate=fail
+            native_gate=fail
+            if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-dev)?$ ]]; then
+              core=${version%-dev}
+              if gh api --include --paginate "repos/${GITHUB_REPOSITORY}/rules/branches/main?per_page=100" > "${RUNNER_TEMP}/release-rules.json" &&
+                 gh api "repos/${GITHUB_REPOSITORY}/branches/main" > "${RUNNER_TEMP}/release-branch.json" &&
+                 gh api --include --paginate "repos/${GITHUB_REPOSITORY}/commits/$head/statuses?per_page=100" > "${RUNNER_TEMP}/release-statuses.json" &&
+                 gh api --include --paginate "repos/${GITHUB_REPOSITORY}/commits/$head/check-runs?filter=all&per_page=100" |
+                   python3 -I -B tools/release/validate_release_gates.py \
+                     --repository "$GITHUB_REPOSITORY" \
+                     --repository-id "$RELEASE_REPOSITORY_ID" \
+                     --version "$core" --tag-commit "$head" \
+                     --rules "${RUNNER_TEMP}/release-rules.json" \
+                     --branch "${RUNNER_TEMP}/release-branch.json" \
+                     --statuses "${RUNNER_TEMP}/release-statuses.json" > "${RUNNER_TEMP}/release-gates-$branch.log" 2>&1; then
+                release_gate=pass
+              fi
+              if git cat-file -e "$head:docs/release-gates/v${core}.json"; then
+                native_gate=pass
+              fi
+            fi
+            jq -n --arg head "$head" --arg release "$release_gate" --arg native "$native_gate" \
+              '{commit:$head,results:{"release-gates":$release,"native-evidence":$native}}' > gates.json
+            python3 -I -B tools/release/release_cut.py decide --branch "$branch" --head "$head" \
+              --version-file version.txt --milestones milestones.json --gates gates.json --tags tags.txt > decision.json
+            action=$(jq -r '.action' decision.json)
+            tag=$(jq -r '.tag' decision.json)
+            sha=$(jq -r '.sha' decision.json)
+            reason=$(jq -r '.reason' decision.json)
+            cat decision.json >> "$GITHUB_STEP_SUMMARY"
+            echo "reason=$reason" >> "$GITHUB_OUTPUT"
+            if test "$action" != NOOP; then
+              echo "action=$action" >> "$GITHUB_OUTPUT"
+              echo "tag=$tag" >> "$GITHUB_OUTPUT"
+              echo "sha=$sha" >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done
+
+  cut:
+    needs: decide
+    if: needs.decide.outputs.action != '' && needs.decide.outputs.action != 'NOOP' && (github.event_name == 'schedule' || inputs.dry_run == false)
+    runs-on: ubuntu-24.04
+    environment: release-cut
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Check out qualified commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.decide.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Sign tag and dispatch release
+        shell: bash
+        env:
+          TAG: ${{ needs.decide.outputs.tag }}
+          SHA: ${{ needs.decide.outputs.sha }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          SIGNER_NAME: ${{ vars.RELEASE_SIGNER_NAME }}
+          SIGNER_EMAIL: ${{ vars.RELEASE_SIGNER_EMAIL }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if test -z "$RELEASE_SIGNING_KEY" || test -z "$SIGNER_NAME" || test -z "$SIGNER_EMAIL"; then
+            echo "RELEASE_SIGNING_KEY, RELEASE_SIGNER_NAME and RELEASE_SIGNER_EMAIL must all be configured." >&2
+            exit 1
+          fi
+          umask 077
+          key=$(mktemp "${RUNNER_TEMP}/release-signing-key.XXXXXX")
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
+          chmod 600 "$key"
+          git config gpg.format ssh
+          git config user.signingkey "$key"
+          git config user.name "$SIGNER_NAME"
+          git config user.email "$SIGNER_EMAIL"
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG"; then
+            echo "Refusing to replace existing tag $TAG." >&2
+            exit 1
+          else
+            status=$?
+            if test "$status" -ne 2; then
+              echo "Could not verify that $TAG is absent; refusing to tag." >&2
+              exit 1
+            fi
+          fi
+          git tag -s -m "Luminumbra $TAG" "$TAG" "$SHA"
+          git push origin "refs/tags/$TAG"
+          # A tag pushed with the default GITHUB_TOKEN does not start tag-push workflows.
+          # workflow_call from this branch-ref workflow would give release.yml the branch
+          # as github.ref, breaking tag identity, tag verification, concurrency and
+          # attestations. Dispatch with --ref <tag> preserves the tag as github.ref,
+          # exactly as a tag push does. Publication happens in the publish job below,
+          # not in release.yml, which only ever creates drafts.
+          gh workflow run release.yml --ref "$TAG"
+          echo "Cut $TAG at $SHA and dispatched the release build." >> "$GITHUB_STEP_SUMMARY"
+
+  # release.yml only creates and fills a draft. Once that run has finished and its
+  # source and binary-package jobs succeeded, this job publishes the draft, with
+  # no human step. Without ENABLE_BINARY_RELEASES the binary job never runs and
+  # the release stays a draft.
+  publish:
+    needs: [decide, cut]
+    if: needs.cut.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Wait for the release run and publish the draft
+        shell: bash
+        env:
+          TAG: ${{ needs.decide.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          run_id=
+          for _ in $(seq 1 24); do
+            run_id=$(gh run list --workflow release.yml --branch "$TAG" --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            test -n "$run_id" && break
+            sleep 10
+          done
+          test -n "$run_id" || { echo "No release run found for $TAG." >&2; exit 1; }
+          gh run watch "$run_id" --exit-status --interval 60
+          for job in "Signed source release" "Publish enabled binary packages"; do
+            result=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100" --jq ".jobs[] | select(.name == \"$job\") | .conclusion")
+            if test "$result" != success; then
+              echo "Job '$job' did not succeed (${result:-missing}); the release stays a draft." >&2
+              exit 1
+            fi
+          done
+          is_draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft')
+          test "$is_draft" = true
+          if [[ "$TAG" == *-rc.* ]]; then
+            gh release edit "$TAG" --draft=false --prerelease
+          else
+            gh release edit "$TAG" --draft=false --latest
+          fi
+          echo "Published $TAG." >> "$GITHUB_STEP_SUMMARY"
