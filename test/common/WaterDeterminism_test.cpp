@@ -892,8 +892,8 @@ TEST(WaterDeterminism, WaterResolutionMigrationConvergesAtLoadBothWays) {
 }
 
 // PHYSICAL COMPARABILITY of the gated High resolution. The per-edge flow constants are
-// resolution-scaled (WaterSystem.cpp's derivation: K_ACCEL ∝ res^2, MIN_FLOW_MM ∝ 1/res,
-// FRICTION per-tick so unchanged), so per unit of SIMULATED-chunk-time High must reproduce
+// resolution-scaled (WaterSystem.cpp's derivation: K_ACCEL ∝ res^2 for overlapping columns,
+// ∝ res at free falls; MIN_FLOW_MM ∝ 1/res, FRICTION per-tick so unchanged), so High must reproduce
 // Medium's physics: a pit dug beside a settled water body fills with the same physical volume,
 // and a dam raised under it displaces the same physical volume out of the edit disc.
 //
@@ -902,20 +902,87 @@ TEST(WaterDeterminism, WaterResolutionMigrationConvergesAtLoadBothWays) {
 // constants), and the half-fill bound carries 2x safety for grid-discretization differences.
 //
 // Bands compare High(T)/Medium(T) area-normalized volumes:
-//   pit fill  [0.85, 1.30] — measured 0.97-1.04 tuned; the pre-scaling constants measured
-//     0.67-0.76, so the lower bound cleanly rejects a regression to unscaled constants while
-//     leaving ~15-30% for discretization differences (the 1 m grid resolves the pit rim and
-//     the seeded shoreline differently — exact equality is impossible across cell sizes).
+//   pit fill  [0.85, 1.30] — retain the scaling regression band. The old fixed 80-tick
+//     baseline concealed an excess: with 320 settling ticks, squared gain at free falls
+//     gave 1.64x on the historical seed and 1.82x with river seeding. A finite rim drop
+//     requires linear gain; changing the band would conceal that physics defect.
 //   dam displacement [0.15, 1.50] — at the same wall-clock horizon the priority scheduler keeps
 //     the response direction and a meaningful fraction of Medium's displacement while spending
 //     half its smaller window on starvation-free rotation. Unscaled constants measured a positive
 //     fill (the response was slower than river inflow), so the sign still separates sharply.
 // All-integer sim, one seed, capped streaming disc -> deterministic and bounded.
-constexpr int kCompareSettleTicks = 80;
+// Both discs must stay within these absolute physical-volume spans for 64 consecutive ticks.
+// 128 mm*m^2 over the 14 m disc is about 0.21 mm mean depth; 1024 over 48 m is about
+// 0.14 mm. Use the whole window's range, not just endpoint drift (oscillation must fail).
+// The 128-tick minimum also covers initial streaming/admission; the hard cap bounds runtime.
+constexpr int kCompareSettleWindowTicks = 64;
+constexpr int kCompareSettleMinTicks = 128;
+constexpr int kCompareSettleMaxTicks = 512;
+constexpr std::int64_t kCompareNearTolerance = 128;
+constexpr std::int64_t kCompareWideTolerance = 1024;
 constexpr int kCompareMedTicks = 128;
 constexpr int kCompareCadence = 1; // priority keeps the actively changing High front on cadence
 constexpr float kCompareEditRadiusM = 12.0f;
 constexpr float kCompareProbeRadiusM = 14.0f;
+constexpr float kCompareWideRadiusM = 48.0f;
+
+class CompareSettleWindow {
+public:
+    void Observe(std::int64_t near_volume, std::int64_t wide_volume) {
+        volumes_[next_] = {near_volume, wide_volume};
+        next_ = (next_ + 1) % volumes_.size();
+        count_ = std::min(count_ + 1, volumes_.size());
+    }
+
+    [[nodiscard]] std::array<std::int64_t, 2> Drift() const {
+        auto low = volumes_.front();
+        auto high = low;
+        for (std::size_t i = 0; i < count_; ++i) {
+            for (std::size_t disc = 0; disc < low.size(); ++disc) {
+                low[disc] = std::min(low[disc], volumes_[i][disc]);
+                high[disc] = std::max(high[disc], volumes_[i][disc]);
+            }
+        }
+        return {high[0] - low[0], high[1] - low[1]};
+    }
+
+    [[nodiscard]] bool Steady() const {
+        const auto drift = Drift();
+        return count_ == volumes_.size() && drift[0] <= kCompareNearTolerance &&
+               drift[1] <= kCompareWideTolerance;
+    }
+
+private:
+    // 65 samples span 64 tick intervals; storage and each scan are bounded by this window.
+    std::array<std::array<std::int64_t, 2>, kCompareSettleWindowTicks + 1> volumes_{};
+    std::size_t next_ = 0;
+    std::size_t count_ = 0;
+};
+
+TEST(WaterDeterminism, BedEditSettleWindowRejectsDriftInEitherDiscAndOscillation) {
+    CompareSettleWindow window;
+    EXPECT_FALSE(window.Steady());
+    for (int t = 0; t < kCompareSettleWindowTicks; ++t) {
+        window.Observe(0, 0);
+        EXPECT_FALSE(window.Steady());
+    }
+    window.Observe(0, 0);
+    EXPECT_TRUE(window.Steady()); // an empty, fully observed disc is steady
+    window.Observe(kCompareNearTolerance, kCompareWideTolerance);
+    EXPECT_TRUE(window.Steady()); // inclusive tolerance
+    window.Observe(kCompareNearTolerance + 1, kCompareWideTolerance);
+    EXPECT_FALSE(window.Steady()); // local drift alone must reject
+    for (int t = 0; t <= kCompareSettleWindowTicks; ++t) {
+        window.Observe(0, 0);
+    }
+    EXPECT_TRUE(window.Steady()); // expired samples no longer influence the window
+    window.Observe(0, kCompareWideTolerance + 1);
+    EXPECT_FALSE(window.Steady()); // wide drift alone must reject
+    for (int t = 0; t < kCompareSettleMaxTicks; ++t) {
+        window.Observe(0, t % 2 == 0 ? 0 : kCompareWideTolerance + 1);
+        EXPECT_FALSE(window.Steady()); // equal endpoints cannot conceal oscillation
+    }
+}
 
 struct PhysicsCompareResult {
     std::int64_t fill_at_probe = 0; // area-normalized volume delta at the probe tick (mm*m^2)
@@ -953,32 +1020,61 @@ PhysicsCompareResult run_bed_edit_compare(const std::string& root,
         auto tick = [&] {
             world->update(session.GetRegistry(), {anchor}, physics);
             world->wait_for_streaming_jobs();
-            if (!world->debug_water_mass_ok())
+            if (!world->debug_water_mass_ok()) {
                 r.mass_ok = false;
+            }
         };
-        for (int t = 0; t < kCompareSettleTicks; ++t)
-            tick();
         // Σdepth_mm is per CELL, so the same physical volume sums 4x higher on the 4x-denser
         // grid; scale by the cell area (2 m cells -> 4 m^2, 1 m cells -> 1 m^2) to compare
         // both resolutions in one mm*m^2 unit. Integer at every step.
         const int res = world->debug_water_sim_resolution();
         const std::int64_t cell_area = static_cast<std::int64_t>(16 / res) * (16 / res);
-        world->EditTerrainBed(anchor, delta_mm, kCompareEditRadiusM);
-        const std::int64_t v0 =
-            world->debug_water_volume_near(anchor, kCompareProbeRadiusM) * cell_area;
-        for (int t = 0; t < max_ticks; ++t) {
-            tick();
-            const std::int64_t fill =
-                world->debug_water_volume_near(anchor, kCompareProbeRadiusM) * cell_area - v0;
-            if (t + 1 == probe_ticks)
-                r.fill_at_probe = fill;
-            if (r.half_reach_tick < 0 && target_fill != 0 &&
-                ((target_fill > 0 && fill >= target_fill) ||
-                 (target_fill < 0 && fill <= target_fill)))
-                r.half_reach_tick = t + 1;
-            if (t + 1 >= probe_ticks && (target_fill == 0 || r.half_reach_tick >= 0))
-                break; // both samples collected — bounded early exit
-        }
+        // A fatal settle assertion exits only this lambda, so session/jobs still shut down.
+        const auto probe = [&] {
+            CompareSettleWindow window;
+            bool settled = false;
+            int settle_ticks = 0;
+            for (; settle_ticks < kCompareSettleMaxTicks;) {
+                tick();
+                ++settle_ticks;
+                window.Observe(
+                    world->debug_water_volume_near(anchor, kCompareProbeRadiusM) * cell_area,
+                    world->debug_water_volume_near(anchor, kCompareWideRadiusM) * cell_area);
+                if (settle_ticks >= kCompareSettleMinTicks && window.Steady()) {
+                    settled = true;
+                    break;
+                }
+            }
+            const auto drift = window.Drift();
+            ASSERT_TRUE(settled) << (high_res ? "High" : "Medium")
+                                 << " baseline did not settle before bed edit " << delta_mm
+                                 << " after " << settle_ticks
+                                 << " ticks; residual volume drift over "
+                                 << kCompareSettleWindowTicks << " ticks: near14=" << drift[0]
+                                 << " (tolerance " << kCompareNearTolerance
+                                 << "), wide48=" << drift[1] << " (tolerance "
+                                 << kCompareWideTolerance << ") mm*m^2";
+            world->EditTerrainBed(anchor, delta_mm, kCompareEditRadiusM);
+            const std::int64_t v0 =
+                world->debug_water_volume_near(anchor, kCompareProbeRadiusM) * cell_area;
+            for (int t = 0; t < max_ticks; ++t) {
+                tick();
+                const std::int64_t fill =
+                    world->debug_water_volume_near(anchor, kCompareProbeRadiusM) * cell_area - v0;
+                if (t + 1 == probe_ticks) {
+                    r.fill_at_probe = fill;
+                }
+                if (r.half_reach_tick < 0 && target_fill != 0 &&
+                    ((target_fill > 0 && fill >= target_fill) ||
+                     (target_fill < 0 && fill <= target_fill))) {
+                    r.half_reach_tick = t + 1;
+                }
+                if (t + 1 >= probe_ticks && (target_fill == 0 || r.half_reach_tick >= 0)) {
+                    break; // both samples collected — bounded early exit
+                }
+            }
+        };
+        probe();
     }
     jobs.shutdown();
     return r;
@@ -995,10 +1091,12 @@ TEST(WaterDeterminism, HighResWaterMatchesMediumPhysicsPerSimPass) {
     // PIT: dig the bed 4 m down beside the settled body; water must flow in.
     const PhysicsCompareResult pit_med = run_bed_edit_compare(
         root.root_string(), false, -4000, kCompareMedTicks, kCompareMedTicks, 0);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
     ASSERT_GT(pit_med.fill_at_probe, 0)
         << "the Medium pit never gained water — the comparability probe is vacuous";
     const PhysicsCompareResult pit_high = run_bed_edit_compare(
         root.root_string(), true, -4000, probe_high, max_high, pit_med.fill_at_probe / 2);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
     EXPECT_TRUE(pit_med.mass_ok && pit_high.mass_ok) << "mass invariant violated while probing";
     EXPECT_GE(pit_high.fill_at_probe * 100, pit_med.fill_at_probe * 85)
         << "High pit fill at the same wall-clock horizon is under 0.85x Medium's ("
@@ -1016,10 +1114,12 @@ TEST(WaterDeterminism, HighResWaterMatchesMediumPhysicsPerSimPass) {
     // DAM: raise the bed 4 m under the settled body; water must be displaced OUT of the disc.
     const PhysicsCompareResult dam_med = run_bed_edit_compare(
         root.root_string(), false, +4000, kCompareMedTicks, kCompareMedTicks, 0);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
     ASSERT_LT(dam_med.fill_at_probe, 0)
         << "the Medium dam displaced no water — the comparability probe is vacuous";
     const PhysicsCompareResult dam_high =
         run_bed_edit_compare(root.root_string(), true, +4000, probe_high, probe_high, 0);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
     EXPECT_TRUE(dam_med.mass_ok && dam_high.mass_ok) << "mass invariant violated while probing";
     EXPECT_LT(dam_high.fill_at_probe, 0)
         << "the High dam did not displace water out of the edit disc at the equal-sim-work "

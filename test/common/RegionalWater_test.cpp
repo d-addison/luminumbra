@@ -70,6 +70,107 @@ auto Snapshot(const Chunk& chunk) {
                            chunk.water_revision());
 }
 
+TEST(RegionalWater, PitRimDischargeScalesByFrontWidthForInteriorsAndSharedFaces) {
+    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 1337);
+    struct EdgeCase {
+        const char* name;
+        std::int32_t depth;
+        bool flat_bed;
+        std::int32_t medium_head, high_head;
+        std::int32_t medium_momentum, high_momentum;
+        std::int32_t medium_flux, high_flux;
+    };
+    // A 4096 mm drop makes both acceleration and friction exact integers. An 8-cell
+    // Medium front and a 16-cell High front are each 16 m wide. For an unlimited rim,
+    // 200*8*4 == 400*16*1 mm*m^2; the old squared rim gain instead gave 800 at High.
+    const std::array cases{
+        EdgeCase{"rim", 2000, false, 4096, 4096, 0, 0, 200, 400},
+        EdgeCase{"carried momentum", 2000, false, 4096, 4096, 64, 128, 250, 500},
+        EdgeCase{"opposed momentum", 2000, false, 4096, 4096, -512, -1024, -200, -400},
+        EdgeCase{"touching columns", 4096, false, 4096, 4096, 0, 0, 200, 400},
+        EdgeCase{"submerged rim", 4097, false, 4096, 4096, 0, 0, 200, 800},
+        EdgeCase{"donor limited", 32, false, 4096, 4096, 0, 0, 32, 32},
+        EdgeCase{"dry", 0, false, 4096, 4096, 0, 0, 0, 0},
+        EdgeCase{"smooth slope", 2000, true, 2048, 1024, 0, 0, 100, 200},
+        EdgeCase{"level", 2000, true, 0, 0, 0, 0, 0, 0}};
+
+    const auto check_edge = [&](const EdgeCase& edge_case,
+                                int resolution,
+                                bool shared,
+                                bool is_x,
+                                bool reverse,
+                                WaterKernels::OverflowPolicy policy) {
+        SCOPED_TRACE(::testing::Message()
+                     << edge_case.name << " res=" << resolution << " shared=" << shared << " x="
+                     << is_x << " reverse=" << reverse << " policy=" << static_cast<int>(policy));
+        Chunk owner({-1, 0, -1}), neighbor(is_x ? IVec3(0, 0, -1) : IVec3(-1, 0, 0));
+        FillWater(owner, resolution, edge_case.depth);
+        FillWater(neighbor, resolution, edge_case.depth);
+        const auto head = resolution == 8 ? edge_case.medium_head : edge_case.high_head;
+        const auto momentum = resolution == 8 ? edge_case.medium_momentum : edge_case.high_momentum;
+        const auto expected = resolution == 8 ? edge_case.medium_flux : edge_case.high_flux;
+        const int sign = reverse ? -1 : 1;
+        const int edge_axis = shared ? resolution - 1 : resolution / 2 - 1;
+        for (int z = 0; z < resolution; ++z) {
+            for (int x = 0; x < resolution; ++x) {
+                const auto cell = static_cast<std::size_t>(z * resolution + x);
+                const bool upper = shared || (is_x ? x : z) <= edge_axis;
+                for (Chunk* chunk : {&owner, &neighbor}) {
+                    const bool high_side = (chunk == &owner && upper) != reverse;
+                    if (edge_case.flat_bed) {
+                        chunk->water_bed_mm[cell] = 10000;
+                        chunk->water_depth_mm[cell] = edge_case.depth + (high_side ? head : 0);
+                    } else {
+                        chunk->water_bed_mm[cell] = high_side ? 10000 : 10000 - head;
+                    }
+                }
+            }
+        }
+        for (int t = 0; t < resolution; ++t) {
+            const auto cell = static_cast<std::size_t>(is_x ? t * resolution + edge_axis
+                                                            : edge_axis * resolution + t);
+            owner.water_edge_flux[2 * cell + (is_x ? 0u : 1u)] = sign * momentum;
+        }
+        const auto before = Mass(owner) + Mass(neighbor);
+        const auto result = shared ? WaterKernels::StepSharedFace(owner, neighbor, is_x, policy)
+                                   : WaterKernels::StepInterior(owner, shield, {}, policy);
+        ASSERT_TRUE(result.applied);
+        EXPECT_FALSE(result.saturated);
+        EXPECT_EQ(result.source_mm, 0);
+        EXPECT_EQ(result.sink_mm, 0);
+        EXPECT_EQ(Mass(owner) + Mass(neighbor), before);
+        std::int64_t transferred = 0;
+        for (int t = 0; t < resolution; ++t) {
+            const auto cell = static_cast<std::size_t>(is_x ? t * resolution + edge_axis
+                                                            : edge_axis * resolution + t);
+            const auto flux = owner.water_edge_flux[2 * cell + (is_x ? 0u : 1u)];
+            EXPECT_EQ(flux, sign * expected);
+            transferred += static_cast<std::int64_t>(sign) * flux;
+        }
+        const std::int64_t cell_area = (16 / resolution) * (16 / resolution);
+        EXPECT_EQ(transferred * cell_area,
+                  static_cast<std::int64_t>(expected) * resolution * cell_area);
+        if (edge_case.high_flux == 2 * edge_case.medium_flux) {
+            EXPECT_EQ(transferred * cell_area,
+                      static_cast<std::int64_t>(edge_case.medium_flux) * 8 * 4);
+        }
+    };
+    for (const auto& edge_case : cases) {
+        for (const int resolution : {8, 16}) {
+            for (const bool shared : {false, true}) {
+                for (const bool is_x : {false, true}) {
+                    for (const bool reverse : {false, true}) {
+                        for (const auto policy : {WaterKernels::OverflowPolicy::Refuse,
+                                                  WaterKernels::OverflowPolicy::Saturate}) {
+                            check_edge(edge_case, resolution, shared, is_x, reverse, policy);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST(RegionalWater, MissingAndPartialFluxReplacementPublishWaterChanges) {
     SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 1337);
     for (const bool partial : {false, true}) {

@@ -99,7 +99,15 @@ constexpr std::int64_t
 //    DEPTH-flux gain (volume gain / cell area) goes as 1/L^2. The same scaling preserves the
 //    slope-driven steady discharge: q_ss = k*f/(1-f)*dSurf with dSurf across one cell ∝
 //    slope*L, so the volume flux per metre of front, q_ss*L, goes as k*L^2 — invariant
-//    exactly when k ∝ 1/L^2. High (1 m cells): 4x Medium's K_ACCEL.
+//    exactly when k ∝ 1/L^2. High (1 m cells): 4x Medium's K_ACCEL for overlapping
+//    water columns. This derivation REQUIRES dSurf = slope*L.
+//  FREE FALL — when the lower surface is at or below the upper bed, the columns do not
+//    overlap: dSurf is a finite drop at a rim, not slope*L. Applying the smooth-slope gain
+//    here gives q*L ∝ dSurf/L, doubling High's discharge per metre of rim. Instead use
+//    k ∝ 1/L for these edges, so q*L is invariant for the same drop and carried momentum
+//    scales the same way. Medium retains its calibrated gain; High uses 2x, not 4x.
+//    This changes neither the donor's available-depth limit nor symmetric mass transfer.
+//    Once the lower surface submerges the upper bed, the overlapping-column law resumes.
 //  FRICTION — a per-TICK multiplicative damping (q *= 200/256 each tick) discretizing
 //    dq/dt = -gamma*q in TIME only; the tick length does not change with resolution, so the
 //    factor is resolution-INDEPENDENT and stays as calibrated.
@@ -122,6 +130,15 @@ constexpr std::int64_t KAccelForResolution(int res) {
     const std::int64_t r = res;
     const std::int64_t m = FLOW_CALIBRATION_RES;
     return (K_ACCEL * r * r) / (m * m); // k ∝ 1/L^2 == res^2 (exact at every legal res)
+}
+constexpr std::int64_t KAccelForEdge(int res,
+                                     std::int64_t surface_a,
+                                     std::int32_t bed_a,
+                                     std::int64_t surface_b,
+                                     std::int32_t bed_b) {
+    const bool free_fall = (surface_a > surface_b && surface_b <= bed_a) ||
+                           (surface_b > surface_a && surface_a <= bed_b);
+    return free_fall ? (K_ACCEL * res) / FLOW_CALIBRATION_RES : KAccelForResolution(res);
 }
 constexpr std::int32_t MinFlowForResolution(int res) {
     const auto scaled = static_cast<std::int32_t>(
@@ -461,10 +478,10 @@ void StepChunkWaterFixed(Chunk& c,
         surf[i] = static_cast<std::int64_t>(bed[i]) + depth[i];
     // Per-edge constants at THIS chunk's resolution (see the resolution-scaling block above).
     // At the Medium default these are the exact historical integers -> byte-identical.
-    const std::int64_t k_accel = KAccelForResolution(res);
     const std::int32_t min_flow_mm = MinFlowForResolution(res);
     auto compute_edge = [&](std::size_t i, std::size_t j, std::size_t eidx) {
         const std::int64_t dSurf = surf[i] - surf[j];
+        const auto k_accel = KAccelForEdge(res, surf[i], bed[i], surf[j], bed[j]);
         std::int64_t q =
             static_cast<std::int64_t>(flux[eidx]) + WaterFloorShift(k_accel * dSurf, FLOW_SHIFT);
         q = WaterFloorShift(q * FRICTION_NUM, FRICTION_SHIFT);
@@ -697,7 +714,6 @@ WaterKernels::StepSharedFace(Chunk& owner, Chunk& neighbor, bool is_x, OverflowP
     const bool isX = is_x;
     const bool have_mirror_A = A->water_level_data.size() == cells;
     const bool have_mirror_B = B->water_level_data.size() == cells;
-    const auto k_accel = KAccelForResolution(res);
     const auto min_flow_mm = MinFlowForResolution(res);
     // Mutations are recorded once per chunk after the face pass, not per sample.
     bool mutated_a = false;
@@ -721,6 +737,8 @@ WaterKernels::StepSharedFace(Chunk& owner, Chunk& neighbor, bool is_x, OverflowP
         const std::int64_t surfB =
             static_cast<std::int64_t>(B->water_bed_mm[bi]) + B->water_depth_mm[bi];
         const std::int64_t dSurf = surfA - surfB;
+        const auto k_accel =
+            KAccelForEdge(res, surfA, A->water_bed_mm[ai], surfB, B->water_bed_mm[bi]);
         std::int64_t q = static_cast<std::int64_t>(A->water_edge_flux[slot]) +
                          WaterFloorShift(k_accel * dSurf, FLOW_SHIFT);
         q = WaterFloorShift(q * FRICTION_NUM, FRICTION_SHIFT);
