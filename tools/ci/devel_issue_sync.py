@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Close local issues named in the body of a merged devel pull request."""
+"""Close local issues named by pull requests landed in a devel push."""
 
 import argparse
 from http.client import HTTPException
@@ -15,13 +15,18 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 # Bound event input to GitHub's 25 MiB payload limit, bodies to 65,536 characters,
-# and individual REST responses to 1 MiB. At most 20 issues make 60 requests.
+# and individual REST responses to 1 MiB. Each of at most 50 merged pull
+# requests can name 20 issues (60 requests). The shared 3,050-request budget
+# allows 50 initial commit lookups plus those writes; pagination also spends it.
 MAX_EVENT_BYTES = 25 * 1024 * 1024
 MAX_BODY_CHARS = 65536
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_ISSUES = 20
+MAX_COMMITS = 50
+MAX_REQUESTS = MAX_COMMITS * (1 + 3 * MAX_ISSUES)
+PULLS_PER_PAGE = 100
 MAX_NUMBER = (1 << 63) - 1
-KEYWORD = re.compile(r"\b(fixes|closes|resolves)\s+#(\d+)", re.IGNORECASE)
+KEYWORD = re.compile(r"\b(fixes|closes|resolves)(?:\s*:\s*|\s+)#(\d+)", re.IGNORECASE)
 
 
 class Context(NamedTuple):
@@ -46,30 +51,73 @@ def milestone_number(value):
     return positive_number(value.get("number"))
 
 
-def event_context(event):
+class PushContext(NamedTuple):
+    repository: str
+    shas: tuple[str, ...]
+
+
+def event_context(event, log=print):
     try:
-        pull = event["pull_request"]
         repository = event["repository"]["full_name"]
-        if (event["action"] != "closed" or pull["merged"] is not True
-                or pull["base"]["ref"] != "devel"
-                or pull["base"]["repo"]["full_name"] != repository):
-            raise ValueError("expected a merged pull request targeting this repository's devel")
         if (not isinstance(repository, str)
                 or not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repository)
                 or repository.split("/")[1] in (".", "..")):
             raise ValueError("invalid event repository")
+        if event["ref"] != "refs/heads/devel":
+            log("Ignoring push outside refs/heads/devel.")
+            return None
+        if type(event["deleted"]) is not bool or type(event["forced"]) is not bool:
+            raise ValueError("invalid push flags")
+        if event["deleted"] or event["forced"]:
+            log("Ignoring deleted or forced push.")
+            return None
+        commits = event["commits"]
+        if not isinstance(commits, list):
+            raise ValueError("invalid push commits")
+        shas = []
+        seen = set()
+        # The event byte limit bounds even a list containing only duplicates.
+        for commit in commits:
+            add_sha(commit["id"], shas, seen)
+            if len(shas) > MAX_COMMITS:
+                log(f"Refusing push with more than {MAX_COMMITS} unique commit SHAs.")
+                return None
+        add_sha(event["after"], shas, seen)
+        if len(shas) > MAX_COMMITS:
+            log(f"Refusing push with more than {MAX_COMMITS} unique commit SHAs.")
+            return None
+        return PushContext(repository, tuple(shas))
+    except (KeyError, TypeError) as error:
+        raise ValueError("missing or malformed push metadata") from error
+
+
+def add_sha(value, shas, seen):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", value):
+        raise ValueError("invalid commit SHA")
+    value = value.lower()
+    if value not in seen:
+        seen.add(value)
+        shas.append(value)
+
+
+def pull_context(pull, repository, sha):
+    try:
+        if not isinstance(pull, dict):
+            raise ValueError("invalid pull-request metadata")
+        if (pull["merged_at"] is None or pull["state"] != "closed"
+                or pull["base"]["ref"] != "devel"
+                or pull["base"]["repo"]["full_name"] != repository
+                or pull["merge_commit_sha"] != sha):
+            return None
         number = positive_number(pull["number"])
         body = pull["body"]
         if body is None:
             body = ""
         if not isinstance(body, str) or len(body) > MAX_BODY_CHARS:
             raise ValueError("invalid or oversized pull-request body")
-        sha = pull["merge_commit_sha"]
-        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
-            raise ValueError("invalid merge commit SHA")
         return Context(repository, number, body, sha, milestone_number(pull["milestone"]))
     except (KeyError, TypeError) as error:
-        raise ValueError("missing or malformed event metadata") from error
+        raise ValueError("missing or malformed pull-request metadata") from error
 
 
 def visible_body(body):
@@ -197,8 +245,10 @@ class GitHubApi:
             if len(payload) > MAX_RESPONSE_BYTES:
                 raise ValueError("API response exceeds 1 MiB")
             result = json.loads(payload)
-            if not isinstance(result, dict):
-                raise ValueError("expected an API object")
+            expected = (list if method == "GET" and re.fullmatch(
+                r"/commits/[0-9a-f]{40}/pulls(?:\?[^#]*)?", path) else dict)
+            if not isinstance(result, expected):
+                raise ValueError(f"expected an API {expected.__name__}")
             return result
         except (OSError, URLError, HTTPException, ValueError) as error:
             if isinstance(error, HTTPError):
@@ -206,9 +256,64 @@ class GitHubApi:
             raise ApiError(f"{method} {path} failed: {error}") from error
 
 
+class RequestBudget:
+    def __init__(self, api):
+        self.api = api
+        self.remaining = MAX_REQUESTS
+
+    def request(self, method, path, data=None):
+        if self.remaining == 0:
+            raise ApiError("issue sync request budget exhausted")
+        self.remaining -= 1
+        return self.api.request(method, path, data)
+
+
+def landed_contexts(push, api):
+    contexts = []
+    seen = set()
+    for sha in push.shas:
+        # Pagination shares the batch request budget, including empty pages.
+        for page in range(1, MAX_REQUESTS + 1):
+            pulls = api.request("GET", f"/commits/{sha}/pulls?per_page={PULLS_PER_PAGE}&page={page}")
+            if not isinstance(pulls, list) or len(pulls) > PULLS_PER_PAGE:
+                raise ValueError("invalid commit pull-request response")
+            for pull in pulls:
+                context = pull_context(pull, push.repository, sha)
+                if context is None or context.number in seen:
+                    continue
+                if len(contexts) == MAX_COMMITS:
+                    raise ValueError("too many merged pull requests in push")
+                seen.add(context.number)
+                contexts.append(context)
+            if len(pulls) < PULLS_PER_PAGE:
+                break
+        else:
+            raise ApiError("issue sync pagination budget exhausted")
+    return contexts
+
+
 def sync_issues(event, api, *, dry_run=False, log=print):
-    context = event_context(event)
-    issues = closing_issues(context.body, log)
+    push = event_context(event, log)
+    if push is None:
+        return 0
+    api = RequestBudget(api)
+    try:
+        contexts = landed_contexts(push, api)
+        # Validate every body before the first write, including numeric bounds.
+        batches = [(context, closing_issues(context.body, log)) for context in contexts]
+    except (ApiError, ValueError) as error:
+        log(f"ERROR discovering landed pull requests: {error}")
+        return 1
+    if not contexts:
+        log("No merged devel pull requests in push.")
+    failed = False
+    for context, issues in batches:
+        if sync_pull_issues(context, issues, api, dry_run=dry_run, log=log):
+            failed = True
+    return int(failed)
+
+
+def sync_pull_issues(context, issues, api, *, dry_run=False, log=print):
     comment = f"Landed on devel in #{context.number} ({context.sha[:10]})."
     failed = False
     for number in issues:
@@ -274,7 +379,9 @@ def main(argv=None):
     try:
         event = read_event(os.environ["GITHUB_EVENT_PATH"])
         context = event_context(event)
-        api = None if args.dry_run else GitHubApi(context.repository, os.environ.get("GITHUB_TOKEN", ""))
+        if context is None:
+            return 0
+        api = GitHubApi(context.repository, os.environ.get("GITHUB_TOKEN", ""))
         return sync_issues(event, api, dry_run=args.dry_run)
     except (OSError, KeyError, ValueError) as error:
         print(f"ERROR devel issue sync: {error}", file=sys.stderr)

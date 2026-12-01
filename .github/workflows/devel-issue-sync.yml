@@ -1,8 +1,7 @@
 name: Devel issue sync
 
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [devel]
 
 permissions:
@@ -10,18 +9,21 @@ permissions:
   pull-requests: read
   contents: read
 
+concurrency:
+  group: devel-issue-sync
+  cancel-in-progress: false
+
 jobs:
   sync:
-    if: github.event.pull_request.merged == true
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      # Only trusted base code runs with the issue-writing token. The body is
-      # read as data from the event file, never interpolated into shell code.
+      # Run the pushed devel script. Event SHAs and fetched bodies are read as
+      # data by Python, never interpolated into shell code.
       - name: Check out devel sync script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/heads/devel
+          ref: ${{ github.sha }}
           sparse-checkout: tools/ci/devel_issue_sync.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
