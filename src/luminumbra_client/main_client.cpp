@@ -2853,6 +2853,7 @@ int main(int argc, char* argv[]) {
                    ? 2
                    : -1;
     }
+    renderPipeline.set_gpu_pass_timing(HasCommandLineFlag(argc, argv, "--gpu-pass-timing"));
     // Render-optimization (cloud-raymarch-optimization): apply the reduced-res
     // sky-dome quality once the GL targets exist. No-op at 0 (full).
     renderPipeline.set_cloud_quality(cloud_quality); // default 1 (half); env can set 0
@@ -4160,6 +4161,7 @@ int main(int argc, char* argv[]) {
                 }
                 glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
                 const auto runtime_budget_begin = begin_budget_frame();
+                renderPipeline.begin_gpu_pass_timing_presentation();
                 renderPipeline.render_frame(gameSession->GetRegistry(),
                                             *gameSession->GetWorldSystem(),
                                             *g_camera,
@@ -4167,6 +4169,7 @@ int main(int argc, char* argv[]) {
                                             g_app.overlay.wireframe_mode);
                 finish_budget_frame(runtime_budget_begin);
                 runtime_boot_recorder.record_frame(capture_delta_time, renderPipeline);
+                renderPipeline.end_gpu_pass_timing_presentation();
                 LUMIN_PROFILE_WAIT("Client present wait", glfwSwapBuffers(window));
             }
         }
@@ -4907,11 +4910,6 @@ int main(int argc, char* argv[]) {
         frame_csv_enabled || HasCommandLineFlag(argc, argv, "--frame-attribution");
     renderPipeline.set_gpu_stage_attribution(frame_attribution_enabled ||
                                              !g_app.capture.render_benchmark_path.empty());
-    const bool gpu_pass_timing_enabled = HasCommandLineFlag(argc, argv, "--gpu-pass-timing");
-    renderPipeline.set_gpu_pass_timing(gpu_pass_timing_enabled);
-    Measurement::GpuPassTimingRecorder gpu_pass_recorder(gpu_pass_timing_enabled, "logs");
-    if (gpu_pass_timing_enabled && !gpu_pass_recorder.active())
-        LUMINUMBRA_CORE_ERROR("Cannot open logs/gpu-pass-timing.csv");
     Attribution::FrameRecorder frame_recorder(frame_csv_enabled, "logs");
     if (frame_csv_enabled && !frame_recorder.active())
         LUMINUMBRA_CORE_ERROR("Cannot open logs/frame-attribution.csv");
@@ -5050,8 +5048,7 @@ int main(int argc, char* argv[]) {
         frame_limiter.pace(pacing.frame_cap, frame_timing);
         LUMIN_PROFILE_ZONE_N("Client frame");
         const auto _frameStart = std::chrono::steady_clock::now();
-        if (gpu_pass_timing_enabled)
-            renderPipeline.set_gpu_pass_timing_frame(attribution_frame + 1);
+        renderPipeline.begin_gpu_pass_timing_presentation();
         entry_presentation_work = {};
         const Attribution::FoliageFrameScope foliage_scope(frame_attribution_enabled);
         const Luminumbra::WaterAttribution::FrameScope water_scope(frame_attribution_enabled);
@@ -6360,6 +6357,7 @@ int main(int argc, char* argv[]) {
                 // this exact point, before the per-frame render below.
                 if (scenario_runner && !timelapse_waiting) {
                     scenario_runner->onPreRenderWorldSweep();
+                    renderPipeline.begin_gpu_pass_timing_presentation();
                 }
                 if (gameSession->GetWorldSystem() && g_camera) {
                     // Release the previous photo hold before sampling live defaults.
@@ -7529,9 +7527,6 @@ int main(int argc, char* argv[]) {
         // queue, so its duration is the GPU/present wait.
         if (measuring_v3)
             benchmark_queries->end_frame();
-        if (g_rb_active)
-            g_rb_before_swap = std::chrono::steady_clock::now();
-        const auto _beforeSwap = std::chrono::steady_clock::now();
         // Resolve again after UI changes; settings callbacks only change the model.
         const int swap_interval =
             luminumbra::core::ResolveFramePacing(
@@ -7543,6 +7538,10 @@ int main(int argc, char* argv[]) {
             glfwSwapInterval(swap_interval);
             applied_swap_interval = swap_interval;
         }
+        renderPipeline.end_gpu_pass_timing_presentation();
+        if (g_rb_active)
+            g_rb_before_swap = std::chrono::steady_clock::now();
+        const auto _beforeSwap = std::chrono::steady_clock::now();
         LUMIN_PROFILE_WAIT("Client present wait", glfwSwapBuffers(window));
         if (currentState == GameState::WORLD_LOADING)
             world_entry.loading_painted();
@@ -7596,15 +7595,6 @@ int main(int argc, char* argv[]) {
                                            foliage_frame.uploads,
                                            water_scope.snapshot()))
                     LUMINUMBRA_CORE_ERROR("Frame attribution CSV write failed");
-            }
-            if (gpu_pass_timing_enabled) {
-                Measurement::GpuPassTimingFrame gpu_frame;
-                while (renderPipeline.pop_gpu_pass_timing(gpu_frame)) {
-                    if (!gpu_pass_recorder.record(gpu_frame)) {
-                        LUMINUMBRA_CORE_ERROR("GPU pass timing CSV write failed");
-                        break;
-                    }
-                }
             }
             if (_wallMs > 12.0 && g_app.telemetry.slowFrameCount++ < 400) {
                 const auto slow_far = renderPipeline.far_world_reporting_state();
@@ -8567,7 +8557,7 @@ int main(int argc, char* argv[]) {
         if (exit_code == 0)
             exit_code = 1;
     }
-    if (!gpu_pass_recorder.finish()) {
+    if (!renderPipeline.finish_gpu_pass_timing()) {
         LUMINUMBRA_CORE_ERROR("GPU pass timing CSV finalization failed");
         if (exit_code == 0)
             exit_code = 1;

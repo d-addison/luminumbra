@@ -652,16 +652,14 @@ class GpuStageAttributionWiring(unittest.TestCase):
 
 
     def test_continuous_gpu_pass_timing_is_opt_in_nonblocking_and_pix_is_honest(self):
-        self.assertIn('HasCommandLineFlag(argc, argv, "--gpu-pass-timing")', self.main)
-        self.assertIn('set_gpu_pass_timing(gpu_pass_timing_enabled)', self.main)
-        drains = [body for body in re.findall(
-            r'if \(gpu_pass_timing_enabled\)\s*\{(.*?)\n            \}', self.main, re.S)
-                  if 'pop_gpu_pass_timing' in body]
-        self.assertEqual(len(drains), 1)
-        self.assertIn('while (renderPipeline.pop_gpu_pass_timing(gpu_frame))', drains[0])
-        self.assertIn('gpu_pass_recorder.record(gpu_frame)', drains[0])
-        self.assertIn('set_gpu_pass_timing_frame(attribution_frame + 1)', self.main)
-        self.assertIn('gpu_pass_recorder.finish()', self.main)
+        self.assertIn('set_gpu_pass_timing(HasCommandLineFlag(argc, argv, "--gpu-pass-timing"))', self.main)
+        self.assertLess(self.main.index('set_gpu_pass_timing(HasCommandLineFlag('),
+                        self.main.index('glfwSwapBuffers(window)'))
+        drain = block(self.pipeline, 'void RenderPipeline::drain_gpu_pass_timing()')
+        self.assertIn('while (m_pass_timing->pop(frame))', drain)
+        self.assertIn('m_pass_timing_recorder->record(frame)', drain)
+        self.assertIn('renderPipeline.finish_gpu_pass_timing()', self.main)
+        self.assertNotIn('set_gpu_pass_timing_frame', self.main + self.pipeline)
         for action in ('begin', 'end'):
             body = compact(block(self.pipeline, f'void RenderPipeline::{action}_gpu_pass_timer('))
             self.assertIn('if (!stage_timers && !m_pass_timing)', body)
@@ -676,13 +674,11 @@ class GpuStageAttributionWiring(unittest.TestCase):
         prepare = block(self.pipeline, 'void RenderPipeline::prepare_frame(')
         early_return = block(prepare, 'if (!draw_upload_frame(')
         self.assertIn('return;', early_return)
-        begin = 'if (m_pass_timing) m_pass_timing->begin_frame(m_pass_timing_label);'
-        self.assertIn(begin, compact(prepare))
-        self.assertGreater(prepare.index('m_pass_timing->begin_frame('),
-                           prepare.index(early_return) + len(early_return))
-        self.assertEqual(self.pipeline.count('m_pass_timing->begin_frame('), 1)
-        finish = compact(block(self.pipeline, 'void RenderPipeline::finish_gpu_pass_timer_frame()'))
-        self.assertTrue(finish.startswith('if (m_pass_timing) m_pass_timing->end_frame();'))
+        self.assertNotIn('m_pass_timing->begin_frame(', self.pipeline)
+        self.assertNotIn('m_pass_timing->end_frame(', self.pipeline)
+        self.assertNotIn('m_pass_timing', prepare)
+        finish = block(self.pipeline, 'void RenderPipeline::finish_gpu_pass_timer_frame()')
+        self.assertNotIn('m_pass_timing', finish)
         header = read(CLIENT / 'app/GpuPassTiming.h')
         for forbidden in ('glFinish', 'glClientWaitSync', 'GL_QUERY_RESULT_NO_WAIT', '#include <glad'):
             self.assertNotIn(forbidden, header)
@@ -703,6 +699,70 @@ class GpuStageAttributionWiring(unittest.TestCase):
         available = block(capture, 'bool IsCaptureSdkAvailable(')
         pix_gate = available.split('case CaptureBackend::PIX:', 1)[1].split('case ', 1)[0]
         self.assertIn('return false;', pix_gate)
+
+    def test_cached_presentations_end_at_every_swap(self):
+        capture = read(CLIENT / 'core/ScenarioRunnerCapture.cpp')
+        for source, count in ((self.main, 2), (capture, 1)):
+            swaps = list(re.finditer(r'LUMIN_PROFILE_WAIT\("Client present wait", glfwSwapBuffers\(window\)\);', source))
+            self.assertEqual(len(swaps), count)
+            for swap in swaps:
+                boundary = source.rfind('renderPipeline.end_gpu_pass_timing_presentation();',
+                                        0, swap.start())
+                self.assertGreaterEqual(boundary, 0)
+                gap = source[boundary:swap.start()]
+                self.assertNotIn('renderPipeline.render_frame(', gap)
+                self.assertNotIn('glfwSwapBuffers(', gap)
+        # CSV draining belongs to CPU work, outside the measured present wait.
+        self.assertLess(self.main.rindex('renderPipeline.end_gpu_pass_timing_presentation();'),
+                        self.main.index('const auto _beforeSwap ='))
+        end = block(self.pipeline, 'void RenderPipeline::end_gpu_pass_timing_presentation()')
+        self.assertLess(end.index('m_pass_timing->end_presentation()'),
+                        end.index('drain_gpu_pass_timing()'))
+
+    def test_multiple_renders_share_the_presentation_boundary(self):
+        capture = block(read(CLIENT / 'core/ScenarioRunnerCapture.cpp'),
+                        'void ScenarioRunnerImpl::onPreRenderWorldSweep(')
+        begin = capture.index('renderPipeline.begin_gpu_pass_timing_presentation()')
+        render = capture.index('renderPipeline.render_frame(')
+        retry = capture.index('settle_uploads(')
+        end = capture.index('renderPipeline.end_gpu_pass_timing_presentation()')
+        self.assertLess(begin, render)
+        self.assertLess(render, retry)
+        self.assertLess(retry, end)
+        self.assertEqual(capture.count('begin_gpu_pass_timing_presentation()'), 1)
+        self.assertNotIn('m_pass_timing->begin_frame(', self.pipeline)
+        self.assertNotIn('m_pass_timing->end_frame(', self.pipeline)
+
+    def test_upload_early_return_is_inside_main_presentation(self):
+        loop = block(self.main, 'while (!glfwWindowShouldClose(window))')
+        begin = loop.index('renderPipeline.begin_gpu_pass_timing_presentation()')
+        self.assertLess(begin, loop.index('renderPipeline.render_frame('))
+        self.assertLess(begin, loop.index('onGameStateInGame(deltaTime)'))
+        prepare = block(self.pipeline, 'void RenderPipeline::prepare_frame(')
+        self.assertIn('return;', block(prepare, 'if (!draw_upload_frame('))
+        self.assertNotIn('m_pass_timing', prepare)
+
+    def test_mixed_presentations_use_one_counter_and_flush_on_exit(self):
+        header = read(CLIENT / 'app/GpuPassTiming.h')
+        begin = block(header, 'void begin_presentation()')
+        end = block(header, 'void end_presentation()')
+        self.assertIn('presentation_open_', begin)
+        self.assertNotIn('++presentation_count_', begin)
+        self.assertIn('begin_presentation()', end)
+        self.assertEqual(end.count('++presentation_count_'), 1)
+        finish = block(self.pipeline, 'bool RenderPipeline::finish_gpu_pass_timing()')
+        self.assertLess(finish.index('finish_presentations()'), finish.index('drain_gpu_pass_timing()'))
+        self.assertLess(finish.index('drain_gpu_pass_timing()'),
+                        finish.index('m_pass_timing_recorder->finish()'))
+        runtime = self.main[:self.main.index('const bool wrote_metrics = runtime_boot_recorder.write_artifacts()')]
+        self.assertLess(runtime.index('renderPipeline.begin_gpu_pass_timing_presentation()'),
+                        runtime.index('renderPipeline.render_frame('))
+        self.assertNotIn('set_gpu_pass_timing_frame', self.main + self.pipeline)
+        loop = block(self.main, 'while (!glfwWindowShouldClose(window))')
+        sweep = loop.index('scenario_runner->onPreRenderWorldSweep();')
+        resume = loop.index('renderPipeline.begin_gpu_pass_timing_presentation();', sweep)
+        render = loop.index('renderPipeline.render_frame(', sweep)
+        self.assertLess(resume, render)
 
 
 class RenderPassMetadataWiring(unittest.TestCase):

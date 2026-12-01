@@ -2772,10 +2772,12 @@ void RenderPipeline::destroy_gpu_pass_timers() {
             }
         }
     }
+    finish_gpu_pass_timing();
     if (m_pass_timing) {
         m_pass_timing->shutdown();
         m_pass_timing.reset();
     }
+    m_pass_timing_recorder.reset();
     m_gpu_timers = {};
 }
 
@@ -2800,6 +2802,8 @@ void RenderPipeline::set_gpu_stage_attribution(bool enabled) {
 
 void RenderPipeline::set_gpu_pass_timing(bool enabled) {
     if (!enabled) {
+        finish_gpu_pass_timing();
+        m_pass_timing_recorder.reset();
         if (m_pass_timing) {
             m_pass_timing->shutdown();
             m_pass_timing.reset();
@@ -2811,17 +2815,44 @@ void RenderPipeline::set_gpu_pass_timing(bool enabled) {
     m_pass_timing =
         std::make_unique<Client::Measurement::GpuPassTimingRing<GlBenchmarkTimestamps>>();
     m_pass_timing->initialize(true);
+    m_pass_timing_recorder =
+        std::make_unique<Client::Measurement::GpuPassTimingRecorder>(true, "logs");
+    if (!m_pass_timing_recorder->active())
+        LUMINUMBRA_CORE_ERROR("Cannot open logs/gpu-pass-timing.csv");
     if (!m_pass_timing->supported())
         LUMINUMBRA_CORE_WARN("Per-pass GPU timing unavailable: GL timestamp queries are "
                              "unsupported on this context");
 }
 
-void RenderPipeline::set_gpu_pass_timing_frame(std::uint64_t label) {
-    m_pass_timing_label = label;
+void RenderPipeline::begin_gpu_pass_timing_presentation() {
+    if (m_pass_timing)
+        m_pass_timing->begin_presentation();
 }
 
-bool RenderPipeline::pop_gpu_pass_timing(Client::Measurement::GpuPassTimingFrame& out) {
-    return m_pass_timing && m_pass_timing->pop(out);
+void RenderPipeline::end_gpu_pass_timing_presentation() {
+    if (!m_pass_timing)
+        return;
+    m_pass_timing->end_presentation();
+    drain_gpu_pass_timing();
+}
+
+void RenderPipeline::drain_gpu_pass_timing() {
+    if (!m_pass_timing || !m_pass_timing_recorder)
+        return;
+    Client::Measurement::GpuPassTimingFrame frame;
+    // The result FIFO contains at most 16 rows, independent of capture length.
+    while (m_pass_timing->pop(frame)) {
+        if (!m_pass_timing_recorder->record(frame))
+            LUMINUMBRA_CORE_ERROR("GPU pass timing CSV write failed");
+    }
+}
+
+bool RenderPipeline::finish_gpu_pass_timing() {
+    if (!m_pass_timing_recorder)
+        return true;
+    m_pass_timing->finish_presentations();
+    drain_gpu_pass_timing();
+    return m_pass_timing_recorder->finish();
 }
 
 GpuPassTimer RenderPipeline::gpu_pass_timer(GpuTimerPass pass) {
@@ -3014,8 +3045,6 @@ void RenderPipeline::collect_gpu_pass_timers() {
 }
 
 void RenderPipeline::finish_gpu_pass_timer_frame() {
-    if (m_pass_timing)
-        m_pass_timing->end_frame();
     if (!m_gpu_timers.supported) {
         return;
     }
@@ -3466,15 +3495,13 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
     if (!draw_upload_frame(presentation, render_uploads_settled())) {
         // No consumer is submitted while a hidden entry or capture wait drains.
         // Do not advance temporal history, far-world scheduling, particles or
-        // the GPU query ring.
+        // the legacy render-call GPU query ring.
         m_last_render_pass_stats.cpu_prepare_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                       m_cpu_frame_t0)
                 .count();
         return;
     }
-    if (m_pass_timing)
-        m_pass_timing->begin_frame(m_pass_timing_label);
     ensure_terrain_culling_hierarchy(renderable_chunk_snapshots);
     if (m_frame_far_selection.effective == FarWorldMode::Ladder) {
         m_far_world->BeginLiveOwnership(m_far_world_frame);
