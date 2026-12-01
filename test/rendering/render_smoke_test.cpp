@@ -16104,3 +16104,94 @@ TEST(RenderSmokeTest, GpuPassTimingRingProducesNonNegativeValuesOrUnavailable) {
     }
     ring.shutdown();
 }
+
+TEST(RenderSmokeTest, FullFrameNamesUntimedStagesAndRestoresDebugGroupStack) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    RenderPipeline pipeline;
+    pipeline.enable_static_model_content(false);
+    ASSERT_TRUE(pipeline.startup(32, 32, SourceRoot()));
+    pipeline.set_far_world_mode(FarWorldMode::Legacy);
+    pipeline.set_far_lod_enabled(false);
+    struct Cleanup {
+        RenderPipeline& pipeline;
+        ~Cleanup() {
+            pipeline.shutdown();
+        }
+    } cleanup{pipeline};
+    struct Groups {
+        // Fixed inventory: callback work and storage are bounded by these six names.
+        const std::array<std::string_view, 6> names{
+            "shadow", "plant_procgen", "ground_decals", "froxel_inject", "god_rays", "final_blit"};
+        std::array<bool, 6> seen{};
+        static void GLAPIENTRY Message(GLenum,
+                                       GLenum type,
+                                       GLuint,
+                                       GLenum,
+                                       GLsizei length,
+                                       const GLchar* message,
+                                       const void* user) {
+            if (type == GL_DEBUG_TYPE_ERROR) {
+                ADD_FAILURE() << "GL debug error: " << message;
+            }
+            if (type != GL_DEBUG_TYPE_PUSH_GROUP || length < 0 || !message) {
+                return;
+            }
+            auto& groups = *static_cast<Groups*>(const_cast<void*>(user));
+            const std::string_view label(message, static_cast<std::size_t>(length));
+            for (std::size_t index = 0; index < groups.names.size(); ++index) {
+                if (label == groups.names[index]) {
+                    groups.seen[index] = true;
+                }
+            }
+        }
+    } groups;
+    // This context belongs to this test. Restore the callback before its local storage dies.
+    struct CallbackCleanup {
+        GLDEBUGPROC previous = nullptr;
+        void* user = nullptr;
+        CallbackCleanup() {
+            if (glDebugMessageCallback) {
+                void* function = nullptr;
+                glGetPointerv(GL_DEBUG_CALLBACK_FUNCTION, &function);
+                glGetPointerv(GL_DEBUG_CALLBACK_USER_PARAM, &user);
+                previous = reinterpret_cast<GLDEBUGPROC>(function);
+            }
+        }
+        ~CallbackCleanup() {
+            if (glDebugMessageCallback) {
+                glDebugMessageCallback(previous, user);
+            }
+        }
+    } callback_cleanup;
+    const bool debug_supported =
+        glPushDebugGroup && glPopDebugGroup && glDebugMessageCallback && glDebugMessageControl;
+    if (debug_supported) {
+        glEnable(GL_DEBUG_OUTPUT);
+        glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+        glDebugMessageCallback(Groups::Message, &groups);
+        glDebugMessageControl(GL_DEBUG_SOURCE_APPLICATION,
+                              GL_DEBUG_TYPE_PUSH_GROUP,
+                              GL_DONT_CARE,
+                              0,
+                              nullptr,
+                              GL_TRUE);
+    }
+    Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    entt::registry registry;
+    Camera camera(glm::vec3(8, 56, 8));
+    pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Settled);
+    ASSERT_FALSE(pipeline.frame_stage_trace().empty());
+    if (debug_supported) {
+        GLint depth = 0;
+        glGetIntegerv(GL_DEBUG_GROUP_STACK_DEPTH, &depth);
+        EXPECT_EQ(depth, 1);
+        for (std::size_t index = 0; index < groups.names.size(); ++index) {
+            EXPECT_TRUE(groups.seen[index]) << groups.names[index];
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}

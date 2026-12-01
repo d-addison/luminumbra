@@ -1,4 +1,5 @@
 #include "GpuFrameArena.h"
+#include "passes/PassGlHelpers.h"
 
 #include <limits>
 #include <numeric>
@@ -32,6 +33,8 @@ bool GpuFrameArena::create_buffer(std::size_t buffer_index, std::size_t bytes) {
         return false;
     }
     glBindBuffer(GL_COPY_WRITE_BUFFER, m_buffers[buffer_index]);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_BUFFER, m_buffers[buffer_index], "gpu_frame_arena.buffer");
     glBufferStorage(GL_COPY_WRITE_BUFFER, static_cast<GLsizeiptr>(bytes), nullptr, flags);
     m_mappings[buffer_index] = static_cast<std::byte*>(
         glMapBufferRange(GL_COPY_WRITE_BUFFER, 0, static_cast<GLsizeiptr>(bytes), flags));

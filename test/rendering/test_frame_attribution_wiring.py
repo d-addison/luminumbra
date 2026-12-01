@@ -530,6 +530,31 @@ class NamedPassWiring(unittest.TestCase):
         self.assertIn('}', plant[group_at:plant.index('finish_gbuffer_stage();')],
                       'plant_procgen: close the nested group before finishing GBuffer')
 
+    def test_group_helpers_balance_and_labels_guard_missing_entry_points(self):
+        source = read(CLIENT / 'rendering/passes/PassGlHelpers.h')
+        push = block(source, 'inline void push_debug_group(')
+        pop = block(source, 'inline void pop_debug_group(')
+        self.assertIn('if (glPushDebugGroup && glPopDebugGroup)', push)
+        self.assertIn('++debug_group_depth()', push)
+        self.assertIn('glPopDebugGroup && debug_group_depth() > 0', pop)
+        self.assertIn('--debug_group_depth()', pop)
+        scope = block(source, 'struct ScopedDebugGroup')
+        self.assertIn('push_debug_group(label)', scope)
+        self.assertIn('pop_debug_group()', scope)
+        legacy = read(CLIENT / 'rendering/GlDebugOutput.cpp')
+        self.assertIn('if (glPushDebugGroup && glPopDebugGroup)',
+                      block(legacy, 'GlDebugGroup::GlDebugGroup('))
+        self.assertIn('if (m_pushed && glPopDebugGroup)',
+                      block(legacy, 'GlDebugGroup::~GlDebugGroup()'))
+        for helper in (source, read(CLIENT / 'rendering/RenderPipeline.cpp'),
+                       read(CLIENT / 'rendering/passes/ChunkGeometryPool.cpp')):
+            label = compact(block(helper, 'void label_gl_object('))
+            self.assertTrue(label.startswith('if (name == 0) { return; }'))
+            self.assertIn('if (glObjectLabel && is_valid_gl_object_name(identifier, name))', label)
+        label = compact(block(legacy, 'void LabelGlObject('))
+        self.assertTrue(label.startswith('if (name == 0) { return; }'))
+        self.assertIn('if (glObjectLabel)', label)
+
     def test_ui_group_covers_hud_menus_and_debug_overlay(self):
         ui = block(read(CLIENT / 'ui/Rml_UIManager.cpp'), 'void Rml_UIManager::Render()')
         self.assertIn('PassGl::ScopedDebugGroup group("rml_ui")', ui,
