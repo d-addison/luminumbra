@@ -894,6 +894,22 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check naming baseline against PR base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Trust the base checker so a PR cannot weaken its own ratchet. Bases
+          # predating the checker use the PR copy to seed it; pushes skip this step.
+          checker_entry=$(git ls-tree "$BASE" -- tools/ci/check_naming.py)
+          if [ -n "$checker_entry" ]; then
+            git show "$BASE:tools/ci/check_naming.py" > "$RUNNER_TEMP/check_naming_base.py"
+            python3 -I -B "$RUNNER_TEMP/check_naming_base.py" --root "$GITHUB_WORKSPACE" --target "$BASE"
+          else
+            python3 -I -B tools/ci/check_naming.py --root "$GITHUB_WORKSPACE" --target "$BASE"
+          fi
       - name: Validate publishable tree
         run: |
           python3 -I -B test/persistence/test_world_entry_filesystem_wiring.py
