@@ -651,6 +651,60 @@ class GpuStageAttributionWiring(unittest.TestCase):
             self.assertNotIn('glClientWaitSync', source)
 
 
+    def test_continuous_gpu_pass_timing_is_opt_in_nonblocking_and_pix_is_honest(self):
+        self.assertIn('HasCommandLineFlag(argc, argv, "--gpu-pass-timing")', self.main)
+        self.assertIn('set_gpu_pass_timing(gpu_pass_timing_enabled)', self.main)
+        drains = [body for body in re.findall(
+            r'if \(gpu_pass_timing_enabled\)\s*\{(.*?)\n            \}', self.main, re.S)
+                  if 'pop_gpu_pass_timing' in body]
+        self.assertEqual(len(drains), 1)
+        self.assertIn('while (renderPipeline.pop_gpu_pass_timing(gpu_frame))', drains[0])
+        self.assertIn('gpu_pass_recorder.record(gpu_frame)', drains[0])
+        self.assertIn('set_gpu_pass_timing_frame(attribution_frame + 1)', self.main)
+        self.assertIn('gpu_pass_recorder.finish()', self.main)
+        for action in ('begin', 'end'):
+            body = compact(block(self.pipeline, f'void RenderPipeline::{action}_gpu_pass_timer('))
+            self.assertIn('if (!stage_timers && !m_pass_timing)', body)
+            guarded = (f'if (m_pass_timing && !m_gpu_timers_suppressed) '
+                       f'm_pass_timing->{action}_pass(index);')
+            self.assertIn(guarded, body)
+            # All pointer uses are either a null test or this guarded dereference.
+            remaining = body.replace(guarded, '').replace('!m_pass_timing', '')
+            self.assertNotIn('m_pass_timing', remaining)
+            self.assertIn('if (stage_timers && !m_far_world_paired)', body)
+            self.assertIn('if (!stage_timers || !m_gpu_timers.supported || m_gpu_timers_suppressed)', body)
+        prepare = block(self.pipeline, 'void RenderPipeline::prepare_frame(')
+        early_return = block(prepare, 'if (!draw_upload_frame(')
+        self.assertIn('return;', early_return)
+        begin = 'if (m_pass_timing) m_pass_timing->begin_frame(m_pass_timing_label);'
+        self.assertIn(begin, compact(prepare))
+        self.assertGreater(prepare.index('m_pass_timing->begin_frame('),
+                           prepare.index(early_return) + len(early_return))
+        self.assertEqual(self.pipeline.count('m_pass_timing->begin_frame('), 1)
+        finish = compact(block(self.pipeline, 'void RenderPipeline::finish_gpu_pass_timer_frame()'))
+        self.assertTrue(finish.startswith('if (m_pass_timing) m_pass_timing->end_frame();'))
+        header = read(CLIENT / 'app/GpuPassTiming.h')
+        for forbidden in ('glFinish', 'glClientWaitSync', 'GL_QUERY_RESULT_NO_WAIT', '#include <glad'):
+            self.assertNotIn(forbidden, header)
+        poll = block(header, 'void poll()')
+        reads = list(re.finditer(r'backend_\.result\((\w+)\)', poll))
+        self.assertEqual(len(reads), 2)
+        for result in reads:
+            checked = poll.index(f'backend_.available({result.group(1)})')
+            self.assertLess(checked, result.start())
+            self.assertIn('continue;', poll[checked:result.start()])
+        capture = read(CLIENT / 'rendering/CaptureHooks.cpp')
+        pix = block(block(capture, 'FrameCaptureSession BeginFrameCapture('),
+                    'case CaptureBackend::PIX:')
+        self.assertNotIn('->BeginCapture(', pix)
+        self.assertNotIn('session.active = true', pix)
+        for diagnostic in ('D3D12 only', 'OpenGL', 'RenderDoc', 'Nsight'):
+            self.assertIn(diagnostic, pix)
+        available = block(capture, 'bool IsCaptureSdkAvailable(')
+        pix_gate = available.split('case CaptureBackend::PIX:', 1)[1].split('case ', 1)[0]
+        self.assertIn('return false;', pix_gate)
+
+
 class RenderPassMetadataWiring(unittest.TestCase):
     def test_frame_refresh_uses_retained_schema_and_exact_draw_totals(self):
         source = read(CLIENT / "rendering/RenderPipeline.cpp")

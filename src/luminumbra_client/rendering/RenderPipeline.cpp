@@ -2772,6 +2772,10 @@ void RenderPipeline::destroy_gpu_pass_timers() {
             }
         }
     }
+    if (m_pass_timing) {
+        m_pass_timing->shutdown();
+        m_pass_timing.reset();
+    }
     m_gpu_timers = {};
 }
 
@@ -2792,6 +2796,32 @@ void RenderPipeline::set_gpu_stage_attribution(bool enabled) {
         m_gpu_stage_queries_created = true;
     }
     refresh_scatter_gpu_timers();
+}
+
+void RenderPipeline::set_gpu_pass_timing(bool enabled) {
+    if (!enabled) {
+        if (m_pass_timing) {
+            m_pass_timing->shutdown();
+            m_pass_timing.reset();
+        }
+        return;
+    }
+    if (m_pass_timing)
+        return;
+    m_pass_timing =
+        std::make_unique<Client::Measurement::GpuPassTimingRing<GlBenchmarkTimestamps>>();
+    m_pass_timing->initialize(true);
+    if (!m_pass_timing->supported())
+        LUMINUMBRA_CORE_WARN("Per-pass GPU timing unavailable: GL timestamp queries are "
+                             "unsupported on this context");
+}
+
+void RenderPipeline::set_gpu_pass_timing_frame(std::uint64_t label) {
+    m_pass_timing_label = label;
+}
+
+bool RenderPipeline::pop_gpu_pass_timing(Client::Measurement::GpuPassTimingFrame& out) {
+    return m_pass_timing && m_pass_timing->pop(out);
 }
 
 GpuPassTimer RenderPipeline::gpu_pass_timer(GpuTimerPass pass) {
@@ -2817,8 +2847,10 @@ void RenderPipeline::refresh_scatter_gpu_timers() {
 }
 
 void RenderPipeline::begin_gpu_pass_timer(GpuTimerPass pass) {
-    if (static_cast<std::size_t>(pass) >= Client::Measurement::kLegacyPassCount &&
-        !m_gpu_stage_attribution) {
+    const auto index = static_cast<std::size_t>(pass);
+    const bool stage_timers =
+        index < Client::Measurement::kLegacyPassCount || m_gpu_stage_attribution;
+    if (!stage_timers && !m_pass_timing) {
         return;
     }
     // open a KHR_debug group named for the pass so Nsight/RenderDoc
@@ -2826,13 +2858,15 @@ void RenderPipeline::begin_gpu_pass_timer(GpuTimerPass pass) {
     // bracket the pass even on contexts without GL timestamp queries. Pure
     // command-stream annotation: zero effect on rendered pixels (RenderHealth
     // stays byte-stable). Paired with the pop in end_gpu_pass_timer.
-    if (!m_far_world_paired)
+    if (stage_timers && !m_far_world_paired)
         PassGl::push_debug_group(kGpuTimerPassNames[static_cast<size_t>(pass)]);
-    if (m_benchmark_gpu_queries && !m_gpu_timers_suppressed)
+    if (stage_timers && m_benchmark_gpu_queries && !m_gpu_timers_suppressed)
         m_benchmark_gpu_queries->begin_pass(static_cast<std::size_t>(pass));
+    if (m_pass_timing && !m_gpu_timers_suppressed)
+        m_pass_timing->begin_pass(index);
     // the harness's second dispatch suppresses timestamp queries (the
     // ring slot records once per frame); the debug-group markers stay balanced.
-    if (!m_gpu_timers.supported || m_gpu_timers_suppressed) {
+    if (!stage_timers || !m_gpu_timers.supported || m_gpu_timers_suppressed) {
         return;
     }
     GpuTimerFrameSlot& slot = m_gpu_timers.slots[m_gpu_timers.frame_index % kGpuTimerFrameRing];
@@ -2840,15 +2874,19 @@ void RenderPipeline::begin_gpu_pass_timer(GpuTimerPass pass) {
 }
 
 void RenderPipeline::end_gpu_pass_timer(GpuTimerPass pass) {
-    if (static_cast<std::size_t>(pass) >= Client::Measurement::kLegacyPassCount &&
-        !m_gpu_stage_attribution) {
+    const auto index = static_cast<std::size_t>(pass);
+    const bool stage_timers =
+        index < Client::Measurement::kLegacyPassCount || m_gpu_stage_attribution;
+    if (!stage_timers && !m_pass_timing) {
         return;
     }
-    if (m_benchmark_gpu_queries && !m_gpu_timers_suppressed)
+    if (stage_timers && m_benchmark_gpu_queries && !m_gpu_timers_suppressed)
         m_benchmark_gpu_queries->end_pass(static_cast<std::size_t>(pass));
-    if (!m_far_world_paired)
+    if (m_pass_timing && !m_gpu_timers_suppressed)
+        m_pass_timing->end_pass(index);
+    if (stage_timers && !m_far_world_paired)
         PassGl::pop_debug_group();
-    if (!m_gpu_timers.supported || m_gpu_timers_suppressed) {
+    if (!stage_timers || !m_gpu_timers.supported || m_gpu_timers_suppressed) {
         return;
     }
     GpuTimerFrameSlot& slot = m_gpu_timers.slots[m_gpu_timers.frame_index % kGpuTimerFrameRing];
@@ -2976,6 +3014,8 @@ void RenderPipeline::collect_gpu_pass_timers() {
 }
 
 void RenderPipeline::finish_gpu_pass_timer_frame() {
+    if (m_pass_timing)
+        m_pass_timing->end_frame();
     if (!m_gpu_timers.supported) {
         return;
     }
@@ -3433,6 +3473,8 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
                 .count();
         return;
     }
+    if (m_pass_timing)
+        m_pass_timing->begin_frame(m_pass_timing_label);
     ensure_terrain_culling_hierarchy(renderable_chunk_snapshots);
     if (m_frame_far_selection.effective == FarWorldMode::Ladder) {
         m_far_world->BeginLiveOwnership(m_far_world_frame);

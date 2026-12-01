@@ -1246,3 +1246,28 @@ an incomplete result, writes a failed capture record where applicable, and exits
 standalone captures with a nonzero status. The existing frame-scan watchdog remains
 in effect. AOV observations are capped at the requested warmup plus measured frames
 and one capture frame (at most 8192 records); settling retries do not append records.
+
+## Continuous per-pass GPU timing (issue #1413)
+
+`--gpu-pass-timing` enables opt-in per-pass GPU timing outside the benchmark. It is off by
+default; when off, no extra GL queries are issued and the render path is unchanged. When on,
+the renderer brackets each pass with GL timestamp queries held in a four-frame ring and reads
+results back without waiting: a result is read only after the driver reports it available, and
+a frame whose results are still pending when its slot is reused is dropped, never waited on.
+
+The process writes two files to `logs/` in its working directory:
+
+- `gpu-pass-timing.csv`: one row per presented frame, with `frame` matching the frame id in
+  `frame-attribution.csv`, a `sequence` counter, a `status` of `ok`, `dropped` or
+  `unsupported`, and one column per pass in milliseconds.
+- `gpu-pass-timing-summary.csv`: per pass, the frames with a value, unavailable frames, not-run frames, and p50 and p99 in
+  milliseconds over the run.
+
+A pass cell is a number only when its measurement is complete. `unavailable` means the
+timestamps were unsupported or not ready (it is never written as 0), `not_run` means the pass
+did not execute that frame, and `not_instrumented` marks the foliage sub-stage passes that this
+ring does not cover. The timing is a diagnostic: it adds a second set of timestamp queries, so
+compare frame times with and without the flag before reading absolute numbers.
+
+Frame capture with PIX is not available for the OpenGL client: the PIX leg reports unsupported
+and points to RenderDoc or Nsight Graphics instead of reporting a capture as started.
