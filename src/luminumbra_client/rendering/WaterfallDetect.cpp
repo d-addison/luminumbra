@@ -246,6 +246,11 @@ std::vector<WaterfallSite> DetectWaterfalls(const Luminumbra::Systems::SHIELD_Wo
     // NOTE: where the foot is dry we leave it at terrain — auto-creating a plunge
     // POOL (new standing water) would be a sim/world_hash-affecting change and is
     // DEFERRED (out of scope; do NOT modify WaterSystem). Render-only here.
+    std::erase_if(lips, [&](const LipCandidate& lip) {
+        const float crest_water = world.WaterLevelAt(lip.crest.x, lip.crest.z);
+        const float crest_bed = world.GetTerrainHeightAt(lip.crest.x, lip.crest.z);
+        return crest_water - crest_bed < params.min_crest_water_depth;
+    });
     for (LipCandidate& lip : lips) {
         const float crest_water = world.WaterLevelAt(lip.crest.x, lip.crest.z);
         lip.crest.y = std::max(lip.crest.y, crest_water);
@@ -360,6 +365,7 @@ WaterfallDetectKey MakeWaterfallDetectKey(const Luminumbra::Systems::SHIELD_Worl
     key.lattice_step_milli = quant_mm(params.lattice_step);
     key.min_drop_milli = quant_mm(params.min_drop);
     key.min_steepness_milli = quant_mm(params.min_steepness);
+    key.min_crest_water_depth_milli = quant_mm(params.min_crest_water_depth);
     key.water_epoch = world.water_epoch(); // terraform edits re-key
     return key;
 }
@@ -371,6 +377,7 @@ std::size_t WaterfallSiteCache::KeyHash::operator()(const WaterfallDetectKey& k)
     h = Core::Fnv1a64(&k.lattice_step_milli, sizeof(k.lattice_step_milli), h);
     h = Core::Fnv1a64(&k.min_drop_milli, sizeof(k.min_drop_milli), h);
     h = Core::Fnv1a64(&k.min_steepness_milli, sizeof(k.min_steepness_milli), h);
+    h = Core::Fnv1a64(&k.min_crest_water_depth_milli, sizeof(k.min_crest_water_depth_milli), h);
     h = Core::Fnv1a64(&k.water_epoch, sizeof(k.water_epoch), h); //
     return static_cast<std::size_t>(h);
 }
@@ -393,6 +400,23 @@ WaterfallSiteCache::sites_for(const Luminumbra::Systems::SHIELD_WorldSystem& wor
     auto [inserted, ok] = m_cache.emplace(key, DetectWaterfalls(world, params));
     (void)ok;
     return inserted->second;
+}
+
+WaterfallSheetDefects ClassifyWaterfallSheet(float top_y,
+                                             float bed_y,
+                                             float live_factor,
+                                             std::uint32_t sheet_draws,
+                                             bool crest_grid_present,
+                                             float live_surface_y) {
+    std::uint32_t defects = WATERFALL_SHEET_HEALTHY;
+    if (live_factor >= 0.02f && sheet_draws == 0) {
+        defects |= WATERFALL_NOT_DRAWN;
+    }
+    const float supported_y = crest_grid_present ? std::max(bed_y, live_surface_y) : bed_y;
+    if (top_y > supported_y + 0.15f) {
+        defects |= WATERFALL_SHEET_FLOATING;
+    }
+    return static_cast<WaterfallSheetDefects>(defects);
 }
 
 // the live upstream water factor (see the header contract).

@@ -154,6 +154,7 @@ struct SiteMeasurement {
     std::array<GeneratedSample, 4> generated_samples{};
     std::vector<TickDepthSample> crest_depth_by_tick;
     WaterfallPass::SheetDiagnostic first_diagnostic{}, ticked_diagnostic{};
+    WaterfallSheetDefects flags = WATERFALL_SHEET_HEALTHY;
     std::array<ChordSample, kChordSteps * 3> chord{};
     float buried_fraction = 0.0f;
     float max_burial_depth = 0.0f;
@@ -287,7 +288,10 @@ void SettleUploads(RenderPipeline& pipeline, world::GameSession& session, const 
                               false,
                               UploadPresentation::Settled);
         const auto& pending = pipeline.get_last_mesh_upload_stats();
-        if (pending.terrain_uploads_deferred == 0 && pending.water_uploads_deferred == 0 &&
+        // Let the bounded top updater visit every baked site after world changes.
+        const auto top_frames = (pipeline.waterfall_sites().size() + 15) / 16;
+        if (static_cast<std::size_t>(frame + 1) >= top_frames &&
+            pending.terrain_uploads_deferred == 0 && pending.water_uploads_deferred == 0 &&
             pending.asset_uploads_deferred == 0) {
             return;
         }
@@ -344,6 +348,9 @@ void MeasureCoverage(RenderPipeline& pipeline,
                      const Camera& camera,
                      int run,
                      SiteMeasurement& data) {
+    const float top_y = pipeline.waterfall_sheet_diagnostic(data.site_index).top_y;
+    data.corners[0].y = top_y;
+    data.corners[1].y = top_y;
     ASSERT_NO_FATAL_FAILURE(ProjectBounds(camera, data));
     const auto render = [&] {
         pipeline.render_frame(session.GetRegistry(),
@@ -358,6 +365,13 @@ void MeasureCoverage(RenderPipeline& pipeline,
     render();
     const auto with_sheet = ReadBackbuffer();
     data.ticked_diagnostic = pipeline.waterfall_sheet_diagnostic(data.site_index);
+    const auto& crest = data.ticked_depths[0];
+    data.flags = ClassifyWaterfallSheet(data.ticked_diagnostic.top_y,
+                                        crest.terrain_y,
+                                        data.ticked_diagnostic.live_factor,
+                                        data.ticked_diagnostic.sheet_draws,
+                                        crest.water_grid,
+                                        crest.surface_y);
     pipeline.cancel_waterfall_adoption();
     render();
     const auto without_sheet = ReadBackbuffer();
@@ -421,6 +435,7 @@ Json DepthData(const std::array<DepthSample, 4>& samples) {
 
 Json DiagnosticData(const WaterfallPass::SheetDiagnostic& diagnostic) {
     return {{"live_factor", diagnostic.live_factor},
+            {"top_y", diagnostic.top_y},
             {"sheet_draws", diagnostic.sheet_draws},
             {"frame_sheet_draws", diagnostic.frame_sheet_draws}};
 }
@@ -453,6 +468,10 @@ void PrintMeasurement(int run,
                 {"width", data.site.width},
                 {"run_length", data.site.run_length},
                 {"lake_outlet", data.site.lake_outlet},
+                {"top_y", data.ticked_diagnostic.top_y},
+                {"bed_y", data.ticked_depths[0].terrain_y},
+                {"crest_grid", data.ticked_depths[0].water_grid},
+                {"flags", static_cast<std::uint32_t>(data.flags)},
                 {"generated_samples_crest_upstream_4_8_16", generated},
                 {"crest_depth_by_tick", tick_depths},
                 {"ticks_advanced", data.ticks_advanced},
@@ -520,6 +539,9 @@ void RunScenario(int run, std::array<SiteMeasurement, 2>& results, SiteCensus& c
     ASSERT_FALSE(pipeline.waterfall_sites().empty());
     ASSERT_LE(pipeline.waterfall_sites().size(), 4096U);
     census = MeasureCensus(*world_system, pipeline.waterfall_sites());
+    EXPECT_EQ(census.seed_depth_ge_0_005, census.total);
+    EXPECT_EQ(census.seed_depth_ge_0_05, census.total);
+    EXPECT_EQ(census.seed_depth_ge_0_25, census.total);
     const auto selected = SelectSurveyWaterfalls(pipeline.waterfall_sites());
     ASSERT_EQ(selected.count, results.size());
     // Read the exact CPU bake, including its pool placement, without submitting
@@ -600,6 +622,11 @@ void RunScenario(int run, std::array<SiteMeasurement, 2>& results, SiteCensus& c
         EXPECT_GE(data.ticks_advanced, static_cast<std::uint64_t>(kTickCount));
         EXPECT_GT(data.ticked_diagnostic.sheet_draws, 0U);
         EXPECT_GT(data.sheet_pixel_coverage, 0U);
+        const auto& crest = data.ticked_depths[0];
+        const float supported_y =
+            crest.water_grid ? std::max(crest.terrain_y, crest.surface_y) : crest.terrain_y;
+        EXPECT_NEAR(data.ticked_diagnostic.top_y, supported_y, 0.15f);
+        EXPECT_EQ(data.flags, WATERFALL_SHEET_HEALTHY);
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     }
     world_system->wait_for_streaming_jobs();
@@ -629,6 +656,9 @@ TEST(WaterfallSiteSheetGl, TallestBakedSitesDrawAtTheirTerrainAfterSessionTicksD
         EXPECT_EQ(actual.ticked_diagnostic.frame_sheet_draws,
                   expected.ticked_diagnostic.frame_sheet_draws);
         EXPECT_EQ(actual.ticked_diagnostic.live_factor, expected.ticked_diagnostic.live_factor);
+        EXPECT_EQ(actual.first_diagnostic.top_y, expected.first_diagnostic.top_y);
+        EXPECT_EQ(actual.ticked_diagnostic.top_y, expected.ticked_diagnostic.top_y);
+        EXPECT_EQ(actual.flags, expected.flags);
         EXPECT_EQ(actual.first_depths, expected.first_depths);
         EXPECT_EQ(actual.ticked_depths, expected.ticked_depths);
         EXPECT_EQ(actual.generated_samples, expected.generated_samples);

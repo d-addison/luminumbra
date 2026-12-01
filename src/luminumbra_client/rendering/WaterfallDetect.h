@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <unordered_map>
 #include <vector>
 
@@ -96,6 +97,9 @@ struct WaterfallDetectParams {
     float lake_outlet_min_drop = 3.0f;       // min terrain fall below lake surface at the rim (m)
     float lake_outlet_min_steepness = 0.40f; // min drop/run slope of the rim dropoff
     float lake_outlet_max_run = 20.0f;       // longest downhill run scanned past the rim (m)
+    // Generated water depth required at the crest, equal to the live-factor full
+    // depth: a lip must be on a wet river or a lake that really holds water.
+    float min_crest_water_depth = 0.25f;
 };
 
 // Stable, hashable key for the per-world site cache: the world seed plus the
@@ -107,6 +111,7 @@ struct WaterfallDetectKey {
     int lattice_step_milli = 0;
     int min_drop_milli = 0;
     int min_steepness_milli = 0;
+    int min_crest_water_depth_milli = 0;
     // terraform bed edits advance the sim's water epoch; folding it
     // here makes a dammed/dug river trigger ONE bounded re-survey (a new cache
     // entry) instead of per-frame re-detection or a stale-forever site set.
@@ -115,7 +120,9 @@ struct WaterfallDetectKey {
     bool operator==(const WaterfallDetectKey& o) const {
         return seed == o.seed && half_extent == o.half_extent &&
                lattice_step_milli == o.lattice_step_milli && min_drop_milli == o.min_drop_milli &&
-               min_steepness_milli == o.min_steepness_milli && water_epoch == o.water_epoch;
+               min_steepness_milli == o.min_steepness_milli &&
+               min_crest_water_depth_milli == o.min_crest_water_depth_milli &&
+               water_epoch == o.water_epoch;
     }
 };
 
@@ -129,6 +136,22 @@ std::vector<WaterfallSite> DetectWaterfalls(const Luminumbra::Systems::SHIELD_Wo
 // FNV-1a hash of the quantized site fields, order-preserving. The determinism
 // surface the WaterfallVisual gate asserts (same seed -> same hash).
 uint64_t HashWaterfallSites(const std::vector<WaterfallSite>& sites);
+
+enum WaterfallSheetDefects : std::uint32_t {
+    WATERFALL_SHEET_HEALTHY = 0,
+    WATERFALL_NOT_DRAWN = 1u << 0,
+    WATERFALL_SHEET_FLOATING = 1u << 1,
+};
+
+// Survey-view sites only. The live surface must be supplied for a gridded crest;
+// the five-argument form diagnoses ungridded crests using the bed alone.
+WaterfallSheetDefects
+ClassifyWaterfallSheet(float top_y,
+                       float bed_y,
+                       float live_factor,
+                       std::uint32_t sheet_draws,
+                       bool crest_grid_present,
+                       float live_surface_y = std::numeric_limits<float>::lowest());
 
 // the LIVE upstream water factor for a site, [0,1]. Reads the live
 // water surface at the CREST (the render float mirror, one-way derived from the
