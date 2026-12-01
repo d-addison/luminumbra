@@ -96,7 +96,7 @@ CaptureManifestInput ObserveCaptureManifest(const world::GameSession& session,
         {"ui_overlay", ui_overlay},
         {"ui_msaa_samples", std::int64_t(values.ui_msaa_samples)},
         {"ui_blur", std::int64_t(runtime.ui_blur)},
-        {"live_menu_preview", values.live_menu_preview}};
+        {"live_menu_preview_preference", values.live_menu_preview}};
     for (std::size_t index = 0; index < values.shadow_splits_m.size(); ++index)
         input.render_settings.emplace("shadow_split_" + std::to_string(index) + "_m",
                                       values.shadow_splits_m[index]);
