@@ -378,6 +378,19 @@ RenderPipeline::RenderPipeline()
     , m_froxel_pass(std::make_unique<FroxelPass>())
     , m_waterfall_pass(std::make_unique<WaterfallPass>())
     , m_luminance_meter_pass(std::make_unique<LuminanceMeterPass>()) {
+    m_shadow_pass->set_tree_caster_draw(
+        [this,
+         lookup = decltype(GBufferPassInput::static_model_tex)([this](const std::string& path) {
+             return static_model_tex(path);
+         })](Shader& caster, int cascade) {
+            m_gbuffer_pass->draw_shadow_casters(
+                caster,
+                {.camera_position = m_shadow_pass->tree_caster_camera(),
+                 .time_seconds = m_shadow_pass->tree_caster_time(),
+                 .cascade = cascade,
+                 .static_model_texture_array = static_model_texture_array(),
+                 .static_model_tex = lookup});
+        });
     m_foliage_pass->begin_ground_frame();
     m_render_registry.track_backing_allocation("terrain_pool",
                                                m_chunk_geometry_pool.storage_bytes());
@@ -1953,6 +1966,9 @@ void RenderPipeline::enumerate_shaders(
     visit("lighting", m_lighting_pass->shader().get());
     visit("skybox", m_skybox_pass->shader().get());
     visit("shadow", m_shadow_pass->shader().get());
+    if (m_shadow_pass->tree_casters_enabled()) {
+        visit("shadow_caster", m_shadow_pass->caster_shader().get());
+    }
     visit("ssao", m_ssao_pass->ssao().ssaoShader.get());
     visit("ssao_blur", m_ssao_pass->ssao().blurShader.get());
     visit("water", m_water_pass->shader().get());
@@ -3717,6 +3733,7 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         RenderContext shadow_ctx;
         shadow_ctx.frozen_replay = m_far_world_paired;
         shadow_ctx.registry = &m_render_registry;
+        m_shadow_pass->set_tree_caster_frame(camera.Position, m_wall_clock_time);
         ShadowPassInput shadow_input;
         shadow_input.light_space_matrices = get_light_space_matrices(camera);
         shadow_input.submit_terrain = make_terrain_submitter();
@@ -4821,6 +4838,7 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
         return false;
     m_shadow_pass->set_cascade_update_intervals(
         resolved.values.shadow_cascade_update_interval_frames);
+    m_shadow_pass->set_tree_casters_enabled(TreeCastersForPreset(resolved.base_preset));
     m_sky_lut.discard_pending_readback();
     m_foliage_pass->set_enabled(config.grass_enabled);
     m_foliage_pass->set_density_scale(config.grass_density);

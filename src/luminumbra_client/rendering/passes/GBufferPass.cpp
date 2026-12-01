@@ -4,6 +4,7 @@
 #include "../GBufferInstanceData.h"
 #include "../GBufferTargets.h"
 #include "DebugViewPass.h"
+#include "ShadowPass.h"
 #include "StaticDrawPass.h"
 #include "core/Profiler.h"
 #include "rendering/AttributedGl.h"
@@ -63,6 +64,126 @@ namespace Luminumbra::Rendering {
 // (worst case ~84k); the GPU-driven path replaces this with a
 // per-instance SSBO sized for the total set + growth.
 static constexpr GLsizei kStaticInstanceCapacity = 131072;
+
+GBufferPass::ShadowCasterMaterial
+GBufferPass::classify_shadow_caster(const InstanceBatchCached& batch,
+                                    const ShadowCasterView& view) {
+    const auto* texture = view.static_model_tex ? view.static_model_tex(batch.basePath) : nullptr;
+    if (texture && view.static_model_texture_array != 0) {
+        return {.alpha_test = texture->alphaTest ? 3 : 0,
+                .albedo_layer = texture->albedoLayer,
+                .two_sided = texture->doubleSided,
+                .wind_strength = 1.0f};
+    }
+    // Match geometry_pass_static_meshes, including its procedural fallback when no array exists.
+    const bool isLeaf = batch.basePath.ends_with("_leaf");
+    const bool isBush = batch.basePath.starts_with("procgen://bush_");
+    const bool isFarLod = batch.drawPath.find(".lod") != std::string::npos;
+    const bool leafCards = isLeaf || (isBush && !isFarLod);
+    return {.alpha_test = leafCards ? 2 : 0,
+            .albedo_layer = -1,
+            .two_sided = leafCards,
+            .wind_strength = leafCards ? 0.85f : 0.0f};
+}
+
+void GBufferPass::draw_shadow_casters(Shader& caster, const ShadowCasterView& view) {
+    m_shadowCasterWork = {};
+    if (view.cascade < 0 || view.cascade >= kTreeCasterCascades || !caster.IsValid() ||
+        m_instanceMatrixVBO == 0)
+        return;
+    constexpr std::size_t kCascadeInstanceBudget = kTreeCasterInstanceBudget / kTreeCasterCascades;
+    static_assert(kCascadeInstanceBudget <= static_cast<std::size_t>(kStaticInstanceCapacity));
+    static_assert(kCascadeInstanceBudget <=
+                  static_cast<std::size_t>(std::numeric_limits<GLsizeiptr>::max()) /
+                      sizeof(glm::mat4));
+    m_shadowCasterGroups.clear();
+    m_shadowCasterGroups.reserve(kTreeCasterGroupBudget);
+    m_shadowCasterMatrices.reserve(kCascadeInstanceBudget);
+    const auto groupOrder = [](const auto& lhs, const auto& rhs) {
+        return lhs.first < rhs.first;
+    };
+    // Shadow precedes G-buffer: these are previous-frame camera-frustum groups. Off-camera
+    // casters and that one-frame lag are accepted here. Only group metadata is traversed;
+    // matrix visits below have a separate fixed bound, independent of forest population.
+    // Retain the lowest keys in a bounded heap so unordered-map iteration cannot pick winners.
+    for (const auto& [key, batch] : m_visibleGroups) {
+        if (!batch.active || !batch.mesh || batch.mats.empty() ||
+            batch.basePath.find("tree") == std::string::npos ||
+            batch.mesh->indexCount >
+                static_cast<std::uint32_t>(std::numeric_limits<GLsizei>::max()))
+            continue;
+        const auto group = std::pair{key, &batch};
+        if (m_shadowCasterGroups.size() < kTreeCasterGroupBudget) {
+            m_shadowCasterGroups.push_back(group);
+            std::push_heap(m_shadowCasterGroups.begin(), m_shadowCasterGroups.end(), groupOrder);
+        } else if (key < m_shadowCasterGroups.front().first) {
+            std::pop_heap(m_shadowCasterGroups.begin(), m_shadowCasterGroups.end(), groupOrder);
+            m_shadowCasterGroups.back() = group;
+            std::push_heap(m_shadowCasterGroups.begin(), m_shadowCasterGroups.end(), groupOrder);
+        }
+    }
+    std::sort_heap(m_shadowCasterGroups.begin(), m_shadowCasterGroups.end(), groupOrder);
+    caster.setFloat("u_time", view.time_seconds);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, view.static_model_texture_array);
+    std::size_t remaining = kCascadeInstanceBudget;
+    for (const auto& [key, batch] : m_shadowCasterGroups) {
+        (void)key;
+        if (remaining == 0 || m_shadowCasterWork.candidate_visits == kTreeCasterCandidateBudget)
+            break;
+        m_shadowCasterMatrices.clear();
+        // One cheap pass over existing matrices; only selected matrices are copied.
+        for (const glm::mat4& model : batch->mats) {
+            if (m_shadowCasterMatrices.size() == remaining ||
+                m_shadowCasterWork.candidate_visits == kTreeCasterCandidateBudget)
+                break;
+            ++m_shadowCasterWork.candidate_visits;
+            const float dx = model[3].x - view.camera_position.x;
+            const float dz = model[3].z - view.camera_position.z;
+            if (dx * dx + dz * dz <= kTreeCasterMaxDistance * kTreeCasterMaxDistance)
+                m_shadowCasterMatrices.push_back(model);
+        }
+        if (m_shadowCasterMatrices.empty())
+            continue;
+        const auto material = classify_shadow_caster(*batch, view);
+        caster.setInt("u_alphaTest", material.alpha_test);
+        caster.setInt("u_albedoLayer", material.albedo_layer);
+        caster.setFloat("u_windStrength", material.wind_strength);
+        if (material.two_sided)
+            glDisable(GL_CULL_FACE);
+        else
+            glEnable(GL_CULL_FACE);
+        glCullFace(GL_FRONT);
+        // Reuse the selected camera LOD; a coarser shadow LOD is a follow-up.
+        glBindVertexArray(batch->mesh->vao);
+        glBindBuffer(GL_ARRAY_BUFFER, m_instanceMatrixVBO);
+        glBufferSubData(GL_ARRAY_BUFFER,
+                        0,
+                        static_cast<GLsizeiptr>(m_shadowCasterMatrices.size() * sizeof(glm::mat4)),
+                        m_shadowCasterMatrices.data());
+        for (GLuint column = 0; column < 4; ++column) {
+            glEnableVertexAttribArray(3 + column);
+            glVertexAttribPointer(3 + column,
+                                  4,
+                                  GL_FLOAT,
+                                  GL_FALSE,
+                                  sizeof(glm::mat4),
+                                  reinterpret_cast<void*>(sizeof(glm::vec4) * column));
+            glVertexAttribDivisor(3 + column, 1);
+        }
+        AttributedGl::Submit(glDrawElementsInstanced,
+                             GLenum{GL_TRIANGLES},
+                             static_cast<GLsizei>(batch->mesh->indexCount),
+                             GLenum{GL_UNSIGNED_INT},
+                             nullptr,
+                             static_cast<GLsizei>(m_shadowCasterMatrices.size()));
+        remaining -= m_shadowCasterMatrices.size();
+        m_shadowCasterWork.submitted_instances += m_shadowCasterMatrices.size();
+    }
+    glBindVertexArray(0);
+    // ShadowPass restores its known caller enable state after this callback.
+    glEnable(GL_CULL_FACE);
+}
 
 namespace {
 // Registry-owned signal state survives either registry/pass destruction order.

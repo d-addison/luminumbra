@@ -1413,6 +1413,398 @@ TEST(PassContext, ShadowCascadesDiscardPreviousFrameDepth) {
     pass.destroy_shadow_map(registry);
 }
 
+TEST(PassContext, ShadowTreeCasterPresetGate) {
+    using luminumbra::core::GraphicsPreset;
+    using Luminumbra::Rendering::TreeCastersForPreset;
+    static_assert(!TreeCastersForPreset(GraphicsPreset::Low));
+    static_assert(TreeCastersForPreset(GraphicsPreset::Medium));
+    static_assert(TreeCastersForPreset(GraphicsPreset::High));
+    static_assert(TreeCastersForPreset(GraphicsPreset::Ultra));
+    EXPECT_FALSE(TreeCastersForPreset(GraphicsPreset::Low));
+    EXPECT_TRUE(TreeCastersForPreset(GraphicsPreset::Medium));
+    EXPECT_TRUE(TreeCastersForPreset(GraphicsPreset::High));
+    EXPECT_TRUE(TreeCastersForPreset(GraphicsPreset::Ultra));
+}
+
+TEST(PassContext, ShadowTreeCasterLeafCardCastsDappledShadowAndRespectsGates) {
+    HiddenGlContext gl;
+    if (!gl.ready()) {
+        GTEST_SKIP() << gl.error();
+    }
+    using namespace Luminumbra::Rendering;
+    RenderResourceRegistry registry;
+    ShadowPass pass;
+    constexpr int resolution = 16;
+    constexpr int layerPixels = resolution * resolution;
+    pass.shadow_map().resolution = resolution;
+    pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    ASSERT_TRUE(pass.init_shadow_map(registry));
+    auto mesh = MeshLoader::CreateFromArrays({{{-.5f, -.5f, 0}, {0, 0, 1}, {0, 0}},
+                                              {{.5f, -.5f, 0}, {0, 0, 1}, {1, 0}},
+                                              {{.5f, .5f, 0}, {0, 0, 1}, {1, 1}},
+                                              {{-.5f, .5f, 0}, {0, 0, 1}, {0, 1}}},
+                                             {0, 1, 2, 2, 3, 0});
+    ASSERT_NE(mesh, nullptr);
+    GLuint matrixVbo = 0, texture = 0;
+    glGenBuffers(1, &matrixVbo);
+    glGenTextures(1, &texture);
+    struct Cleanup {
+        ShadowPass& pass;
+        RenderResourceRegistry& registry;
+        GLuint matrix_vbo;
+        GLuint texture;
+        ~Cleanup() {
+            glDeleteBuffers(1, &matrix_vbo);
+            glDeleteTextures(1, &texture);
+            pass.destroy_shadow_map(registry);
+        }
+    } cleanup{pass, registry, matrixVbo, texture};
+    glm::mat4 model(1.0f);
+    glBindVertexArray(mesh->vao);
+    glBindBuffer(GL_ARRAY_BUFFER, matrixVbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(model), glm::value_ptr(model), GL_STATIC_DRAW);
+    for (GLuint column = 0; column < 4; ++column) {
+        glEnableVertexAttribArray(3 + column);
+        glVertexAttribPointer(3 + column,
+                              4,
+                              GL_FLOAT,
+                              GL_FALSE,
+                              sizeof(glm::mat4),
+                              reinterpret_cast<void*>(sizeof(glm::vec4) * column));
+        glVertexAttribDivisor(3 + column, 1);
+    }
+    glBindVertexArray(0);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+    const std::array<unsigned char, 8> pixels{255, 255, 255, 255, 255, 255, 255, 0};
+    glTexImage3D(
+        GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 2, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    std::array<int, ShadowMap::CASCADE_COUNT> casterCalls{};
+    int terrainCalls = 0;
+    int alphaTest = 2;
+    const auto drawCaster = [&](Shader& caster, int cascade) {
+        ASSERT_GE(cascade, 0);
+        ASSERT_LT(cascade, kTreeCasterCascades);
+        ++casterCalls[static_cast<std::size_t>(cascade)];
+        caster.setInt("u_alphaTest", alphaTest);
+        caster.setInt("u_albedoLayer", 0);
+        caster.setFloat("u_windStrength", 0.0f);
+        caster.setFloat("u_time", 0.0f);
+        glDisable(GL_CULL_FACE);
+        glBindVertexArray(mesh->vao);
+        glDrawElementsInstanced(GL_TRIANGLES, 6, GL_UNSIGNED_INT, nullptr, 1);
+        glBindVertexArray(0);
+    };
+    pass.set_tree_caster_draw(drawCaster);
+    ShadowPassInput input;
+    input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT, glm::mat4(1.0f));
+    input.submit_terrain = [&](const glm::vec4*) {
+        ++terrainCalls;
+        GLint program = 0, face = 0, depth = 0, clip = 0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        glGetIntegerv(GL_CULL_FACE_MODE, &face);
+        glGetIntegerv(GL_DEPTH_FUNC, &depth);
+        glGetIntegerv(GL_CLIP_DEPTH_MODE, &clip);
+        EXPECT_EQ(static_cast<GLuint>(program), pass.shader()->Id());
+        EXPECT_EQ(face, GL_FRONT);
+        EXPECT_EQ(glIsEnabled(GL_CULL_FACE), GL_TRUE);
+        EXPECT_EQ(depth, GL_LESS);
+        EXPECT_EQ(clip, GL_NEGATIVE_ONE_TO_ONE);
+        return TerrainSubmitStats{};
+    };
+    RenderContext ctx;
+    std::array<float, layerPixels * ShadowMap::CASCADE_COUNT> depths{};
+    const auto runFrame = [&](bool expectCasters) {
+        casterCalls.fill(0);
+        terrainCalls = 0;
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_BACK);
+        pass.execute_external(ctx, input);
+        EXPECT_EQ(terrainCalls, ShadowMap::CASCADE_COUNT);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, pass.shadow_map().depth_texture_array);
+        glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT, GL_FLOAT, depths.data());
+        // Reading the depth array replaced unit 3's alpha texture binding.
+        glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        for (int cascade = 0; cascade < ShadowMap::CASCADE_COUNT; ++cascade) {
+            SCOPED_TRACE(cascade);
+            const bool casts = expectCasters && cascade < kTreeCasterCascades;
+            EXPECT_EQ(casterCalls[static_cast<std::size_t>(cascade)], casts ? 1 : 0);
+            const auto begin = depths.begin() + cascade * layerPixels;
+            if (!casts) {
+                EXPECT_TRUE(
+                    std::all_of(begin, begin + layerPixels, [](float d) { return d == 1.0f; }));
+            } else if (alphaTest == 2) {
+                EXPECT_LT(begin[8 * resolution + 8], 1.0f);
+                EXPECT_FLOAT_EQ(begin[4 * resolution + 4], 1.0f);
+                EXPECT_FLOAT_EQ(begin[0], 1.0f);
+            } else if (alphaTest == 3) {
+                EXPECT_LT(begin[8 * resolution + 5], 1.0f);
+                EXPECT_FLOAT_EQ(begin[8 * resolution + 10], 1.0f);
+            } else {
+                EXPECT_LT(begin[8 * resolution + 5], 1.0f);
+                EXPECT_LT(begin[8 * resolution + 10], 1.0f);
+            }
+        }
+    };
+    EXPECT_FALSE(pass.tree_casters_enabled());
+    runFrame(false);
+    pass.set_tree_casters_enabled(true);
+    runFrame(true);
+    alphaTest = 3;
+    runFrame(true);
+    alphaTest = 0;
+    runFrame(true);
+    ctx.frozen_replay = true;
+    runFrame(false);
+    ctx.frozen_replay = false;
+    pass.set_tree_casters_enabled(false);
+    runFrame(false);
+    pass.set_tree_casters_enabled(true);
+    pass.set_cascade_update_intervals({1, 2, 8, 8});
+    input.frame_index = 101;
+    runFrame(true);
+    alphaTest = 3;
+    input.frame_index = 102;
+    casterCalls.fill(0);
+    terrainCalls = 0;
+    pass.execute_external(ctx, input);
+    EXPECT_EQ(terrainCalls, 1);
+    EXPECT_EQ(casterCalls, (std::array<int, ShadowMap::CASCADE_COUNT>{1, 0, 0, 0}));
+    glBindTexture(GL_TEXTURE_2D_ARRAY, pass.shadow_map().depth_texture_array);
+    glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT, GL_FLOAT, depths.data());
+    glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+    EXPECT_FLOAT_EQ(depths[8 * resolution + 10], 1.0f);
+    EXPECT_LT(depths[layerPixels + 8 * resolution + 10], 1.0f)
+        << "a skipped cascade retains its previous opaque caster depth";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    // Disabling the feature invalidates amortised layers so old casters disappear immediately.
+    pass.set_tree_casters_enabled(false);
+    runFrame(false);
+    // A missing callback leaves the terrain-only path intact.
+    pass.set_tree_casters_enabled(true);
+    pass.set_tree_caster_draw({});
+    runFrame(false);
+    ASSERT_NE(pass.caster_shader(), nullptr);
+    EXPECT_TRUE(pass.caster_shader()->IsValid());
+    pass.reset_shader();
+    EXPECT_EQ(pass.caster_shader(), nullptr);
+}
+
+TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
+    HiddenGlContext gl;
+    if (!gl.ready()) {
+        GTEST_SKIP() << gl.error();
+    }
+    using namespace Luminumbra::Rendering;
+    using namespace Luminumbra::Components;
+    RenderResourceRegistry resources;
+    GBufferPass pass;
+    pass.init_geometry_shader(LUMINUMBRA_SOURCE_ROOT);
+    pass.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
+    pass.init_skinned_mesh(LUMINUMBRA_SOURCE_ROOT);
+    pass.init_gbuffer(resources, 16, 16);
+    const GLuint material = MakeFloatTexture(1, 1, {.2f, .6f, .9f, 1});
+    GLuint array = 0, query = 0;
+    glGenTextures(1, &array);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, array);
+    const std::array<unsigned char, 4> white{255, 255, 255, 255};
+    glTexImage3D(
+        GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white.data());
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glGenQueries(1, &query);
+    struct Cleanup {
+        GBufferPass& pass;
+        RenderResourceRegistry& resources;
+        GLuint material;
+        GLuint array;
+        GLuint query;
+        ~Cleanup() {
+            glDisable(GL_RASTERIZER_DISCARD);
+            glDeleteQueries(1, &query);
+            glDeleteTextures(1, &array);
+            glDeleteTextures(1, &material);
+            pass.destroy_gbuffer(resources);
+            pass.destroy_instanced_static_mesh();
+            pass.destroy_skinned_mesh();
+        }
+    } cleanup{pass, resources, material, array, query};
+    for (const char* key : {"procgen://tree_shadow_leaf",
+                            "procgen://tree_shadow_bark",
+                            "procgen://bush_shadow",
+                            "procgen://prop_shadow"}) {
+        auto mesh = MeshLoader::CreateFromArrays({{{-.5f, -.5f, 0}, {0, 0, 1}, {0, 0}},
+                                                  {{.5f, -.5f, 0}, {0, 0, 1}, {1, 0}},
+                                                  {{0, .5f, 0}, {0, 0, 1}, {.5f, 1}}},
+                                                 {0, 1, 2});
+        ASSERT_NE(mesh, nullptr);
+        pass.register_cached_mesh(key, std::move(mesh));
+    }
+    Shader caster((std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "res/shaders/shadow_map.vert")
+                      .string()
+                      .c_str(),
+                  (std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "res/shaders/shadow_map.frag")
+                      .string()
+                      .c_str(),
+                  {},
+                  {"LUMIN_SHADOW_CASTER 1"});
+    ASSERT_TRUE(caster.IsValid());
+    entt::registry entities;
+    Camera camera({0, 0, 0}, {0, 1, 0}, -90, 0);
+    glm::vec4 planes[6];
+    std::fill_n(planes, 6, glm::vec4(0, 0, 0, 1));
+    Luminumbra::Client::ScenarioHarness::IsolationConfig isolation;
+    RenderContext ctx;
+    ctx.camera = &camera;
+    ctx.registry = &resources;
+    ctx.screen_width = ctx.screen_height = 16;
+    ctx.frustum_planes = planes;
+    ctx.isolation = &isolation;
+    ctx.material_lut = TextureHandle{material};
+    GBufferPassInput input;
+    input.root_path = LUMINUMBRA_SOURCE_ROOT;
+    input.submit_terrain_chunks = [](const glm::vec4(&)[6]) {
+        return TerrainSubmitStats{};
+    };
+    input.submit_ladder = [](const FarWorldPrepareDraw&) {
+        return FarWorldSubmitStats{};
+    };
+    StaticModelTex authored;
+    authored.albedoLayer = 0;
+    authored.alphaTest = true;
+    authored.doubleSided = true;
+    bool useAuthored = false;
+    input.static_model_tex = [&](const std::string&) -> const StaticModelTex* {
+        return useAuthored ? &authored : nullptr;
+    };
+    GBufferPass::ShadowCasterView view{.camera_position = glm::vec3(0),
+                                       .time_seconds = 42.25f,
+                                       .cascade = 0,
+                                       .static_model_texture_array = 0,
+                                       .static_model_tex = input.static_model_tex};
+    const auto populate = [&](const char* key, std::size_t count, const glm::vec3& position) {
+        entities.clear();
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto entity = entities.create();
+            entities.emplace<TransformComponent>(entity).position = position;
+            entities.emplace<StaticMeshComponent>(entity).meshPath = key;
+        }
+        input.static_model_texture_array = view.static_model_texture_array;
+        glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+        glCullFace(GL_BACK);
+        const auto stats = pass.execute_external(ctx, entities, input);
+        EXPECT_EQ(stats.invalid_program_refusals, 0u);
+    };
+    const auto countCasters = [&] {
+        caster.use();
+        caster.setMat4("u_lightSpaceMatrix", glm::mat4(1));
+        glEnable(GL_RASTERIZER_DISCARD);
+        glBeginQuery(GL_PRIMITIVES_GENERATED, query);
+        pass.draw_shadow_casters(caster, view);
+        glEndQuery(GL_PRIMITIVES_GENERATED);
+        glDisable(GL_RASTERIZER_DISCARD);
+        GLuint primitives = 0;
+        glGetQueryObjectuiv(query, GL_QUERY_RESULT, &primitives);
+        EXPECT_EQ(primitives, pass.shadow_caster_work().submitted_instances);
+        EXPECT_LE(pass.shadow_caster_work().candidate_visits,
+                  GBufferPass::kTreeCasterCandidateBudget);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return primitives;
+    };
+    const auto expectMaterial = [&](int alpha, float wind) {
+        GLint actualAlpha = -1, actualLayer = -2;
+        GLfloat actualWind = -1, actualTime = -1;
+        glGetUniformiv(caster.Id(), glGetUniformLocation(caster.Id(), "u_alphaTest"), &actualAlpha);
+        glGetUniformiv(
+            caster.Id(), glGetUniformLocation(caster.Id(), "u_albedoLayer"), &actualLayer);
+        glGetUniformfv(
+            caster.Id(), glGetUniformLocation(caster.Id(), "u_windStrength"), &actualWind);
+        glGetUniformfv(caster.Id(), glGetUniformLocation(caster.Id(), "u_time"), &actualTime);
+        EXPECT_EQ(actualAlpha, alpha);
+        EXPECT_EQ(actualLayer,
+                  useAuthored && view.static_model_texture_array != 0 ? authored.albedoLayer : -1);
+        EXPECT_FLOAT_EQ(actualWind, wind);
+        EXPECT_FLOAT_EQ(actualTime, view.time_seconds);
+    };
+    const auto expectCoverage = [&](bool covered) {
+        caster.use();
+        caster.setMat4("u_lightSpaceMatrix", glm::translate(glm::mat4(1), glm::vec3(0, 0, 3)));
+        glBindFramebuffer(GL_FRAMEBUFFER, pass.gbuffer().fbo_id);
+        glViewport(0, 0, 16, 16);
+        glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+        glDepthFunc(GL_LESS);
+        glClearDepth(1.0);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        pass.draw_shadow_casters(caster, view);
+        float depth = 1.0f;
+        glReadPixels(8, 8, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+        EXPECT_EQ(depth < 1.0f, covered);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    };
+    populate("procgen://tree_shadow_leaf", 0, {0, 0, -3});
+    EXPECT_EQ(countCasters(), 0u);
+    for (const char* key : {"procgen://bush_shadow", "procgen://prop_shadow"}) {
+        populate(key, 1, {0, 0, -3});
+        EXPECT_EQ(countCasters(), 0u);
+    }
+    populate("procgen://tree_shadow_leaf", 1, {0, 0, -3});
+    EXPECT_EQ(countCasters(), 1u);
+    expectMaterial(2, .85f);
+    expectCoverage(true);
+    populate("procgen://tree_shadow_bark", 1, {0, 0, -3});
+    EXPECT_EQ(countCasters(), 1u);
+    expectMaterial(0, 0.0f);
+    expectCoverage(false);
+    useAuthored = true;
+    view.static_model_texture_array = array;
+    populate("procgen://tree_shadow_leaf", 1, {0, 0, -3});
+    EXPECT_EQ(countCasters(), 1u);
+    expectMaterial(3, 1.0f);
+    expectCoverage(true);
+    authored.alphaTest = authored.doubleSided = false;
+    EXPECT_EQ(countCasters(), 1u);
+    expectMaterial(0, 1.0f);
+    expectCoverage(false);
+    view.static_model_texture_array = 0;
+    EXPECT_EQ(countCasters(), 1u);
+    expectMaterial(2, .85f);
+    expectCoverage(true);
+    // Empty metadata lookup is also a quiet procedural fallback for direct hosts.
+    input.static_model_tex = {};
+    EXPECT_EQ(countCasters(), 1u);
+    expectMaterial(2, .85f);
+    input.static_model_tex = [&](const std::string&) -> const StaticModelTex* {
+        return nullptr;
+    };
+    useAuthored = false;
+    populate("procgen://tree_shadow_leaf", 1, {40, 1000, 0});
+    EXPECT_EQ(countCasters(), 1u) << "distance is horizontal and inclusive at 40 m";
+    populate("procgen://tree_shadow_leaf", 1, {40.01f, 0, 0});
+    EXPECT_EQ(countCasters(), 0u);
+    populate("procgen://tree_shadow_leaf", GBufferPass::kTreeCasterCandidateBudget + 1, {41, 0, 0});
+    EXPECT_EQ(countCasters(), 0u);
+    EXPECT_EQ(pass.shadow_caster_work().candidate_visits, GBufferPass::kTreeCasterCandidateBudget);
+    populate("procgen://tree_shadow_leaf", GBufferPass::kTreeCasterInstanceBudget + 1, {0, 0, -3});
+    GLuint framePrimitives = 0;
+    for (int cascade = 0; cascade < ShadowMap::CASCADE_COUNT; ++cascade) {
+        view.cascade = cascade;
+        const auto primitives = countCasters();
+        EXPECT_EQ(primitives,
+                  cascade < kTreeCasterCascades
+                      ? GBufferPass::kTreeCasterInstanceBudget / kTreeCasterCascades
+                      : 0u);
+        framePrimitives += primitives;
+    }
+    EXPECT_EQ(framePrimitives, GBufferPass::kTreeCasterInstanceBudget);
+    view.cascade = -1;
+    EXPECT_EQ(countCasters(), 0u);
+}
+
 void ExpectShadowRasterState(const Luminumbra::Rendering::ShadowPass::CallerState& expected) {
     const auto actual = Luminumbra::Rendering::ShadowPass::CallerState::QueryExternal();
     EXPECT_EQ(actual.depth.function, expected.depth.function);

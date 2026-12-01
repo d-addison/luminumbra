@@ -6093,6 +6093,69 @@ class PassCallerStateContract(unittest.TestCase):
                         execute.index("glClipControl("))
         self.assertNotIn("glPolygonOffset", execute)
 
+    def test_tree_caster_gate_clock_and_scheduled_submission_are_wired(self):
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        settings = compact(block(pipeline, "bool RenderPipeline::apply_graphics("))
+        self.assertIn("m_shadow_pass->set_tree_casters_enabled("
+                      "TreeCastersForPreset(resolved.base_preset))", settings)
+        stage = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
+        self.assertIn("set_tree_caster_frame(camera.Position, m_wall_clock_time)", stage)
+        context = block(pipeline, "RenderContext RenderPipeline::make_gbuffer_context(")
+        self.assertIn("ctx.time_seconds = m_wall_clock_time", context)
+        constructor = block(pipeline, "RenderPipeline::RenderPipeline()")
+        self.assertEqual(pipeline.count("set_tree_caster_draw("), 1)
+        roster = block(pipeline, "void RenderPipeline::enumerate_shaders(")
+        enabled_roster = compact(block(roster, "if (m_shadow_pass->tree_casters_enabled())"))
+        self.assertIn('visit("shadow_caster", m_shadow_pass->caster_shader().get());', enabled_roster)
+        for binding in ("draw_shadow_casters(", "tree_caster_camera()", "tree_caster_time()",
+                        "return static_model_tex(path)",
+                        ".static_model_texture_array = static_model_texture_array()"):
+            self.assertIn(binding, constructor)
+        shadow = read(CLIENT / "rendering/passes/ShadowPass.cpp")
+        self.assertIn("m_caster_shader.reset()", block(shadow, "void ShadowPass::reset_shader()"))
+        execute = compact(block(shadow, "ShadowPass::execute("))
+        self.assertIn("if (m_tree_casters_enabled && !ctx.frozen_replay && "
+                      "i < kTreeCasterCascades && m_tree_caster_draw && m_caster_shader && "
+                      "m_caster_shader->IsValid())", execute)
+        self.assertLess(execute.index("if (!render_cascade["),
+                        execute.index("input.submit_terrain(cascade_planes)"))
+        self.assertLess(execute.index("input.submit_terrain(cascade_planes)"),
+                        execute.index("m_tree_caster_draw(*m_caster_shader, i)"))
+        self.assertIn("m_tree_caster_draw(*m_caster_shader, i); glCullFace(GL_FRONT);", execute)
+        self.assertLess(execute.index("m_tree_caster_draw(*m_caster_shader, i)"),
+                        execute.rindex("m_shadow_shader->use()"))
+        header = read(CLIENT / "rendering/passes/ShadowPass.h")
+        self.assertIn("kTreeCasterCascades = 2", header)
+        self.assertIn("m_tree_casters_enabled = false", header)
+        self.assertIn("m_schedule.invalidate()", block(header, "void set_tree_casters_enabled("))
+
+    def test_tree_caster_wind_matches_visible_mesh_shader(self):
+        vertex = read(ROOT / "res/shaders/shadow_map.vert")
+        visible = read(ROOT / "res/shaders/instanced_mesh.vert")
+        self.assertEqual(compact(block(vertex, "vec3 windSway(")),
+                         compact(block(visible, "vec3 windSway(")))
+        caster = vertex.split("#ifdef LUMIN_SHADOW_CASTER", 1)[1].split("#else", 1)[0]
+        self.assertNotIn("aOrigin", caster)
+        self.assertIn("layout (location = 3) in mat4 aInstanceMatrix", caster)
+        self.assertIn("windSway(undisplaced, u_time)", caster)
+        fragment = read(ROOT / "res/shaders/shadow_map.frag")
+        leaf = compact(block(fragment, "if (u_alphaTest == 2)"))
+        visible_leaf = compact(block(read(ROOT / "res/shaders/g_buffer.frag"),
+                                     "if (proceduralLeaf)"))
+        self.assertEqual(leaf, visible_leaf.replace("fs_in.UV", "casterUV"))
+
+    def test_tree_caster_variant_preserves_the_original_terrain_shader_sources(self):
+        expected = {
+            "vert": "1164ab20eb36b8cafa54d70eba427e22abc34b98e79666dc14c05aec5b1ce6fd",
+            "frag": "9da3257d1f28569784be077af23f60d5655529945ee93da78dfc3e611e871091",
+        }
+        for stage, digest in expected.items():
+            with self.subTest(stage=stage):
+                source = read(ROOT / f"res/shaders/shadow_map.{stage}")
+                prefix, variant = source.split("#ifdef LUMIN_SHADOW_CASTER\n", 1)
+                original = prefix + variant.split("#else\n", 1)[1].rsplit("\n#endif", 1)[0]
+                self.assertEqual(hashlib.sha256(original.encode()).hexdigest(), digest)
+
     def test_shadow_external_boundary_and_scene_values_are_explicit(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         shadow = read(CLIENT / "rendering/passes/ShadowPass.cpp")
