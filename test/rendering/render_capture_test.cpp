@@ -61,9 +61,14 @@ TEST(AerialIllumination, MistCannotAddLightAndUnlitCompositeIsNeutral) {
             EXPECT_GE(glm::dot(mist, weights), 0.0f);
             for (const bool froxel_on : {false, true}) {
                 for (const bool ladder : {false, true}) {
-                    auto fog = R::ComposeFinalFog(
-                        .9f, mist, froxel_on, glm::vec4(0, 0, 0, 1), 17000, ladder);
-                    fog.a *= R::AerialLitOpacity(illumination);
+                    const auto fog = R::ComposeFinalFog(.9f,
+                                                        mist,
+                                                        froxel_on,
+                                                        glm::vec4(0, 0, 0, 1),
+                                                        500,
+                                                        ladder,
+                                                        .94f,
+                                                        illumination);
                     EXPECT_GE(fog.a, 0.0f);
                     EXPECT_LE(fog.a, 1.0f);
                     if (illumination <= .01f) {
@@ -100,6 +105,43 @@ TEST(AerialIllumination, MistCannotAddLightAndUnlitCompositeIsNeutral) {
         return ground * (1.0f - opacity) + veil * opacity;
     };
     EXPECT_GE(composite(48.9f / 255.0f, .003f) / composite(100.0f / 255.0f, .1f), .40f);
+}
+
+TEST(AerialIllumination, AnalyticGatePrecedesFroxelCompositionAndOuterFade) {
+    namespace R = Luminumbra::Rendering;
+    const glm::vec3 color(.3f);
+    // Fixed product: three illumination states, two volume modes and both depth
+    // paths at midrange, the fade midpoint, the outer radius and beyond it.
+    for (const float illumination : {0.0f, .045f, .08f}) {
+        for (const bool froxel_on : {false, true}) {
+            for (const bool ladder : {false, true}) {
+                for (const float distance : {500.0f, .95f * 16384, 16384.0f, 17000.0f}) {
+                    const glm::vec4 volume(.001f, .001f, .001f, .5f);
+                    const auto fog = R::ComposeFinalFog(
+                        1, color, froxel_on, volume, distance, ladder, .94f, illumination);
+                    // Independent arithmetic: gate before the analytic cap,
+                    // preserve the volume's alpha, and apply the boundary last.
+                    float expected = std::min(R::AerialLitOpacity(illumination), .94f);
+                    if (froxel_on) {
+                        expected = std::min(expected * .5f + .5f, .94f);
+                    }
+                    if (ladder && distance > .9f * 16384) {
+                        expected = 1 - (1 - expected) * R::AerialOuterFade(distance);
+                    }
+                    EXPECT_NEAR(fog.a, expected, 1e-6f);
+                    if (ladder && distance >= 16384) {
+                        EXPECT_GE(fog.a, .95f);
+                    }
+                    if (illumination == 0 && distance == 500 && !froxel_on) {
+                        EXPECT_EQ(fog.a, 0);
+                    }
+                    if (illumination == .08f && distance == 500 && !froxel_on) {
+                        EXPECT_EQ(fog.a, .94f); // Unchanged devel analytic cap.
+                    }
+                }
+            }
+        }
+    }
 }
 
 TEST(AerialIllumination, TwilightMistDensityNeverExceedsTheDevelEnvelope) {

@@ -126,8 +126,7 @@ protected:
         shader->setMat4("u_inverseView", glm::mat4(1));
         shader->setVec3("u_viewPos", glm::vec3(0));
         if (std::string(fragment) == "volumetric_lighting.frag") {
-            // Composition/fade fixtures require lit media; black LUTs now
-            // correctly produce zero opacity rather than extinguishing terrain.
+            // Composition fixtures use fully lit analytic media by default.
             Input(*shader,
                   "u_skyViewLut",
                   GL_RGBA32F,
@@ -291,29 +290,68 @@ TEST_F(FarWorldFogGl, ProductionMistUsesSkyLightAndNightExtinctionIsNeutral) {
     }
     ASSERT_GT(sunset, 0);
     EXPECT_GE(twilight / sunset, .40f);
-    // The final Ladder fade must not reintroduce extinction after night has
-    // made the analytic medium unlit, even beyond the outer radius.
+    // Emitting media retain their own opacity even with very weak night light.
     shader.setFloat("u_skyDayFactor", 0);
     shader.setInt("u_farWorldLadder", 1);
-    shader.setMat4("u_inverseProjection",
-                   glm::inverse(ReversedZPerspective(glm::radians(45.0f), 1, .1f, 32768)));
-    Depth(shader, "gDepth", std::vector<float>(extent * extent, DepthAt(17000, 32768)));
-    for (const bool froxel_on : {false, true}) {
-        shader.setInt("u_volumetricMode", froxel_on ? 1 : 0);
-        EXPECT_EQ(Draw().a, 0);
-    }
-    // Emitting media retain their own illumination at night.
     shader.setInt("u_volumetricMode", 1);
     Bind(shader,
          "u_froxelIntegrated",
          Texture(GL_TEXTURE_3D,
                  GL_RGBA32F,
                  GL_RGBA,
-                 std::vector<glm::vec4>(extent * extent * 4, glm::vec4(.1f, .1f, .1f, .5f)).data()),
+                 std::vector<glm::vec4>(extent * extent * 4, glm::vec4(.001f, .001f, .001f, .5f))
+                     .data()),
          GL_TEXTURE_3D);
     const auto emitting = Draw();
-    EXPECT_GT(emitting.a, 0);
+    EXPECT_NEAR(emitting.a, .5f, 2e-5f);
     EXPECT_GT(emitting.r, 0);
+}
+
+TEST_F(FarWorldFogGl, ProductionNightRetainsOuterFadeAndFroxelOpacity) {
+    auto program = Production("volumetric_lighting.frag");
+    ASSERT_TRUE(program->IsValid());
+    auto& shader = *program;
+    shader.setFloat("u_skyDayFactor", 0);
+    shader.setFloat("u_aerialDensity", .002f);
+    shader.setMat4("u_inverseProjection",
+                   glm::inverse(ReversedZPerspective(glm::radians(45.0f), 1, .1f, 32768)));
+    // Bounded product: two volumes, both composition/depth paths, four ranges.
+    for (const float transmittance : {1.0f, .5f}) {
+        const glm::vec4 volume(.001f, .001f, .001f, transmittance);
+        Bind(shader,
+             "u_froxelIntegrated",
+             Texture(GL_TEXTURE_3D,
+                     GL_RGBA32F,
+                     GL_RGBA,
+                     std::vector<glm::vec4>(extent * extent * 4, volume).data()),
+             GL_TEXTURE_3D);
+        for (const bool froxel_on : {false, true}) {
+            shader.setInt("u_volumetricMode", froxel_on ? 1 : 0);
+            for (const bool ladder : {false, true}) {
+                shader.setInt("u_farWorldLadder", ladder ? 1 : 0);
+                for (const float distance : {500.0f, .95f * 16384, 16384.0f, 17000.0f}) {
+                    SCOPED_TRACE(::testing::Message() << transmittance << ' ' << froxel_on << ' '
+                                                      << ladder << ' ' << distance);
+                    Depth(shader,
+                          "gDepth",
+                          std::vector<float>(extent * extent, DepthAt(distance, 32768)));
+                    const auto actual = Draw();
+                    const auto expected = ComposeFinalFog(
+                        1, glm::vec3(0), froxel_on, volume, distance, ladder, .94f, 0);
+                    Near(actual, expected, 2e-4f);
+                    if (ladder && distance >= 16384) {
+                        EXPECT_GE(actual.a, .95f);
+                    }
+                    if (distance == 500 && !froxel_on) {
+                        EXPECT_EQ(actual.a, 0);
+                    }
+                    if (distance == 500 && froxel_on) {
+                        EXPECT_NEAR(actual.a, 1 - transmittance, 2e-5f);
+                    }
+                }
+            }
+        }
+    }
 }
 
 TEST_F(FarWorldFogGl, ProductionMoonlitGroundIsDimAndKeepsMaterialChroma) {
@@ -493,7 +531,9 @@ TEST_F(FarWorldFogGl, ProductionAerialMatchesCompleteCppCompositionAndRawRadialF
                                                         froxel_on,
                                                         froxel,
                                                         raw,
-                                                        ladder);
+                                                        ladder,
+                                                        .94f,
+                                                        6.0f);
                                     const auto actual = Draw();
                                     Near(actual, expected, 2e-4f);
                                     if (ladder && raw >= 16384) {

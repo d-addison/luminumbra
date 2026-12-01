@@ -3935,10 +3935,16 @@ class AerialIlluminationTests(unittest.TestCase):
         self.assertEqual(main.count('inscatter *= clamp(u_skyDayFactor, 0.0, 1.0);'), 1)
         self.assertIn('float skyLuminance = dot(inscatter, vec3(0.2126, 0.7152, 0.0722));', main)
         self.assertIn('vec3 mistColor = litValleyMist(inscatter, aHue);', main)
-        self.assertIn('max(skyLuminance, dot(fx.rgb, vec3(0.2126, 0.7152, 0.0722)))', main)
-        self.assertIn('FragColor.a *= aerialLitOpacity(mediaLuminance);', main)
-        self.assertLess(main.index('FragColor = composeFinalFog('),
-                        main.index('FragColor.a *= aerialLitOpacity('))
+        self.assertEqual(main.count('fog *= aerialLitOpacity(skyLuminance);'), 1)
+        composition = main.index('FragColor = composeFinalFog(')
+        self.assertLess(main.index('fog *= aerialLitOpacity(skyLuminance);'), composition)
+        self.assertNotRegex(main[composition:], r'FragColor\s*(?:\.a)?\s*\*=')
+        self.assertNotIn('mediaLuminance', main)
+        compose = compact(body(mirror, 'inline glm::vec4 ComposeFinalFog('))
+        self.assertLess(compose.index('analytic_fog *= AerialLitOpacity(sky_luminance);'),
+                        compose.index('float fog = std::min(analytic_fog, cap);'))
+        self.assertLess(compose.index('fog = out_fog;'),
+                        compose.index('fog = 1.0f - (1.0f - fog) * AerialOuterFade(raw_ray_distance);'))
         # Ensure the registered native tests consume the mirror and production
         # shader, including both composition modes and depth conventions.
         native = read(ROOT / 'test/rendering/render_capture_test.cpp')
@@ -3947,6 +3953,8 @@ class AerialIlluminationTests(unittest.TestCase):
         self.assertIn('R::LitValleyMist(', native)
         self.assertIn('R::AerialLitOpacity(', native)
         self.assertIn('ProductionMistUsesSkyLightAndNightExtinctionIsNeutral', gpu)
+        self.assertIn('AnalyticGatePrecedesFroxelCompositionAndOuterFade', native)
+        self.assertIn('ProductionNightRetainsOuterFadeAndFroxelOpacity', gpu)
         self.assertIn('EXPECT_GE(twilight / sunset, .40f);', gpu)
 
 

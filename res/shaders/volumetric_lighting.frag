@@ -107,7 +107,7 @@ vec3 litValleyMist(vec3 inscatter, vec3 hue) {
 // Extinction without illumination paints black over already-lit ground. Fade
 // opacity with the SAME sky radiance that lights both distance haze and mist;
 // these bounds are HDR radiance, before filmic mapping. Zero radiance is neutral,
-// including after the Ladder outer fade. Day radiance leaves opacity unchanged.
+// before composition and the mandatory Ladder fade. Day radiance is unchanged.
 float aerialLitOpacity(float skyLuminance) {
     return smoothstep(0.01, 0.08, skyLuminance);
 }
@@ -275,9 +275,8 @@ void main() {
         float w = clamp(log(dClamped / FROXEL_NEAR) / log(FROXEL_FAR / FROXEL_NEAR), 0.0, 1.0);
         fx = texture(u_froxelIntegrated, vec3(TexCoords, w));
     }
+    // Gate only analytic extinction; froxel emission lights its own medium.
+    fog *= aerialLitOpacity(skyLuminance);
     FragColor = composeFinalFog(fog, inscatter, u_volumetricMode == 1,
                                fx, rawRayDistance, u_farWorldLadder != 0);
-    // Froxel emission can illuminate its own medium even without solar light.
-    float mediaLuminance = max(skyLuminance, dot(fx.rgb, vec3(0.2126, 0.7152, 0.0722)));
-    FragColor.a *= aerialLitOpacity(mediaLuminance);
 }
