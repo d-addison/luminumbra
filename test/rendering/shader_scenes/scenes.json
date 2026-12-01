@@ -139,7 +139,6 @@
     "res/shaders/waterfall.frag": "7c9b2b63e40649aed2098ec093403fda0a693602be822cf2edd3b7abd10c610d"
   },
   "inputs": {
-    "res/shaders/enhanced_skybox.frag": "d9f2aa59233ea99409f406580dc37e1a10810249eecc8e806507f81b54b0ee2f",
     "res/shaders/foliage.frag": "e80ea87333f1c992f4205d7d46699fe7b50908d06dd1b352429a522fa2834b0e",
     "res/shaders/foliage.vert": "aba0d84c40685a71d6b332d8e3e72ff68144d2aa6b01a3a89abcd70bd6c2c20f",
     "res/shaders/g_buffer.frag": "6e07692ad1d04e3fdaa79184c03d31d4d61965ea0e4c77e8de48fa98b57a227d",
@@ -149,6 +148,7 @@
     "res/shaders/instanced_mesh.vert": "83198486e34bcb2d2ad4dcd5271efc9b4fd5deab5842768a8a85eac76d245d9c",
     "res/shaders/lighting_pass.frag": "b3086402e163db9431fd6da6af3ed97d33925e3d65c59e558672459fc5b0e7f5",
     "res/shaders/magical_particles.frag": "4b04d290eba44750b4c908a8195a9d5f94d14b9a00b4ff19e9eb5d862e6b4e2d",
+    "res/shaders/skybox.frag": "d9f2aa59233ea99409f406580dc37e1a10810249eecc8e806507f81b54b0ee2f",
     "res/shaders/ssao.vert": "f5c6db443362910b98714dd5dcfb5bc1c54e4e23e4a87f1cfc043f07ee01777c",
     "res/shaders/static_asset.frag": "38945ff338541c021f1b4d736648794cc556ce09183d520d76a28e7843e08d2c",
     "res/shaders/static_asset.vert": "3c6ca3b3154e0f28bbecd1c5fa2048b09e6623a1a58823b64d6a01e5f78e475d",
@@ -157,7 +157,7 @@
     "res/shaders/tree_impostor.vert": "6e69ff1391d2d6dd6ef93d7c72c3c387cc4009b3bccf317e5c050018f2e1d796",
     "src/luminumbra_client/rendering/Camera.h": "eccf0f45502d6a41b96833328a5c45258cf19599eb6a23aafd76dccf1009546c",
     "src/luminumbra_client/rendering/SkyAtmosphereLut.ipp": "1a5c9afa50b7b54ce14092847c2d4665a61c0743a595c2a80b1ab08763fd4da2",
-    "test/rendering/shader_scene_render_test.cpp": "e17c09a86db50d1bd4b3caade8f64762284542cb0d6567a1f4d8a8e769760d37"
+    "test/rendering/shader_scene_render_test.cpp": "a65c84290dd2bd1f9b81b5e7b86ed400f29257a0cfab49a845054092d7700b5f"
   },
   "reference_capture": {
     "material": {

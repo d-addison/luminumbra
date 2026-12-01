@@ -92,12 +92,6 @@
       "count": 3
     },
     {
-      "rule": "path-qualifier",
-      "path": "res/shaders/enhanced_skybox.frag",
-      "name": "enhanced_skybox",
-      "count": 1
-    },
-    {
       "rule": "test-file-suffix",
       "path": "test/shield/test_meshing_determinism.cpp",
       "name": "test_meshing_determinism",

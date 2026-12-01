@@ -865,7 +865,7 @@ std::vector<ShaderProgramSpec> PipelineProgramSpecs() {
         {"instanced_mesh_gbuffer", "instanced_mesh.vert", "g_buffer.frag"},
         {"skinned_mesh_gbuffer", "skinned_mesh.vert", "g_buffer.frag"},
         {"lighting_pass", "lighting_pass.vert", "lighting_pass.frag"},
-        {"skybox", "skybox.vert", "enhanced_skybox.frag"},
+        {"skybox", "skybox.vert", "skybox.frag"},
         {"shadow_map", "shadow_map.vert", "shadow_map.frag"},
         {"ssao", "ssao.vert", "ssao.frag"},
         {"post", "ssao.vert", "post.frag"},
@@ -3745,8 +3745,8 @@ void CompileSkyProbeSource(const std::string& probe, GLuint& program) {
 // drawn by FullscreenFloatProbe.
 void CompileSkyDomeProbe(const std::string& probeMain, GLuint& program) {
     const std::array<std::string, 4> spans = {
-        ShaderSpan("enhanced_skybox.frag", "float hash(vec2 p)", "// sample the sky-view LUT"),
-        ShaderSpan("enhanced_skybox.frag", "vec3 renderAurora(", "// Legacy authored gradient"),
+        ShaderSpan("skybox.frag", "float hash(vec2 p)", "// sample the sky-view LUT"),
+        ShaderSpan("skybox.frag", "vec3 renderAurora(", "// Legacy authored gradient"),
         ShaderSpan("lighting_pass.frag", "float cloud_hash(vec2 p)", "float cloud_noise("),
         ShaderSpan("foliage.frag", "float fol_cloud_hash(vec2 p)", "float fol_cloud_noise(")};
     std::string probe = R"(#version 450 core
@@ -3870,7 +3870,7 @@ void main() {
 // Feed explicit directions to the complete shipping fragment shader, including
 // cloud occlusion, display grade and gamma. Each draw reads only 32 float pixels.
 void CompileSkyDomeRenderProbe(const std::string& probeMain, GLuint& program) {
-    std::string source = ReadTextFile(SourceRoot() / "res/shaders/enhanced_skybox.frag");
+    std::string source = ReadTextFile(SourceRoot() / "res/shaders/skybox.frag");
     const auto input = source.find("in vec3 WorldPos;");
     const auto entry = source.find("void main()");
     ASSERT_NE(input, std::string::npos);
@@ -13643,7 +13643,7 @@ TEST(RenderSmokeTest, ShippingSkyGradePreservesColouredLuminanceAndGamut) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
     FullscreenFloatProbe probe;
-    const auto source = ReadTextFile(SourceRoot() / "res/shaders/enhanced_skybox.frag");
+    const auto source = ReadTextFile(SourceRoot() / "res/shaders/skybox.frag");
     const auto begin = source.find("vec3 preserveSkyLuminance(");
     ASSERT_NE(begin, std::string::npos);
     const auto end = source.find("void main()", begin);

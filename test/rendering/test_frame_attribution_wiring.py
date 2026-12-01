@@ -2835,7 +2835,7 @@ class CloudRenderingWiring(unittest.TestCase):
         return eval(compile(tree, "<cloud scalar>", "eval"), {"__builtins__": {}}, values)
 
     def test_cloud_horizon_is_continuous_for_clear_and_storm(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         fade = block(source, "float cloudHorizonFade(")
         expression = re.search(r"return (.*?);", fade, re.S).group(1)
         march = block(source, "vec3 renderClouds(")
@@ -2851,7 +2851,7 @@ class CloudRenderingWiring(unittest.TestCase):
             self.assertEqual(sample(1.0), 1.0)
 
     def test_cloud_volume_has_independent_height_and_advects_both_scales(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         noise = compact(block(source, "float cloudNoise3D("))
         self.assertIn("vec3 cell = floor(p)", noise)
         self.assertEqual(noise.count("hash("), 8)
@@ -2877,7 +2877,7 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("kLightSteps = 5", march)
 
     def test_cloud_opacity_is_applied_once_and_empty_volume_preserves_sky(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         march = compact(block(source, "vec3 renderClouds("))
         self.assertIn("vec3 stepColor = sunTerm + ambient;", march)
         self.assertIn("scatter += transmittance * stepColor * (1.0 - stepExt)", march)
@@ -2886,7 +2886,7 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("float alpha = clamp((1.0 - transmittance) * horizonFade, 0.0, 1.0)", march)
 
     def test_night_clouds_receive_no_sunlight_or_warm_power_grade(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         march = block(source, "vec3 renderClouds(")
         expression = re.search(r"float sunlight = (.*?);", march, re.S).group(1)
         for elevation in (-1.0, -0.1, -0.08, -0.04, -0.001, 0.0):
@@ -2899,7 +2899,7 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("pow(graded, mix(vec3(1.0), vec3(0.9, 0.95, 1.05), dayFactor))", source)
 
     def test_daylight_lobe_hands_subhorizon_light_to_coloured_twilight(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         main = block(source, "void main()")
         expression = re.search(r"float solarVisibility = (.*?);", main, re.S).group(1)
         for elevation in (-1.0, -0.422618, -0.309017, -0.207912, -0.035):
@@ -3348,7 +3348,7 @@ class StormLightningWiring(unittest.TestCase):
 
     def test_storm_does_not_add_a_night_visibility_floor(self):
         weather = read(ROOT / "res/shaders/weather_system.frag")
-        sky = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        sky = read(ROOT / "res/shaders/skybox.frag")
         self.assertNotIn("floorLift", weather)
         self.assertNotIn("stormMurk", sky)
         self.assertNotIn("nightStormFloor", sky)

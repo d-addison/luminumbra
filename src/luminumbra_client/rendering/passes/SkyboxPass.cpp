@@ -41,7 +41,7 @@ void SkyboxPass::init_shader(const std::filesystem::path& root_path) {
     // plus defaulted u_atmosDensity/u_cloudCoverage/u_skyTint uniforms.
     m_skybox_shader =
         std::make_unique<Shader>((root_path / "res/shaders/skybox.vert").string().c_str(),
-                                 (root_path / "res/shaders/enhanced_skybox.frag").string().c_str());
+                                 (root_path / "res/shaders/skybox.frag").string().c_str());
     PassGl::label_gl_object(
         GL_PROGRAM, m_skybox_shader ? m_skybox_shader->Id() : 0u, "shader.skybox");
     if (m_skybox_shader && m_skybox_shader->IsValid()) {
