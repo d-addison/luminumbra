@@ -72,12 +72,15 @@ void WaterfallPass::destroy_geometry() {
     m_replace_spray = false;
     m_sheet_sites.clear();
     m_live_factors.clear();
+    m_sheet_draws.clear();
+    m_frame_sheet_draws = 0;
     m_sites.clear();
     m_geometry_built = false;
 }
 
 void WaterfallPass::update_liveness(const Systems::SHIELD_WorldSystem& world,
                                     ParticlePass* particle_pass) {
+    reset_draw_diagnostics();
     // One query per baked site, including the existing two support anchors.
     // Adoption sizes the factor storage; incomplete adoption remains silent.
     if (m_geometry_built) {
@@ -89,6 +92,12 @@ void WaterfallPass::update_liveness(const Systems::SHIELD_WorldSystem& world,
     if (particle_pass) {
         particle_pass->set_waterfall_live_factors(m_live_factors);
     }
+}
+
+void WaterfallPass::reset_draw_diagnostics() {
+    // Bounded by the baked site set, just like the liveness and submission loops.
+    std::fill(m_sheet_draws.begin(), m_sheet_draws.end(), 0);
+    m_frame_sheet_draws = 0;
 }
 
 WaterfallPass::RoarSource WaterfallPass::SelectRoarSource(std::span<const WaterfallSite> sites,
@@ -115,6 +124,7 @@ WaterfallPass::RoarSource WaterfallPass::SelectRoarSource(std::span<const Waterf
 
 void WaterfallPass::execute(const RenderContext& ctx) {
     LUMIN_PROFILE_ZONE_N("GL WaterfallPass.execute");
+    reset_draw_diagnostics();
     // 7-W. WATERFALL SHEETS (, ): the animated falling-sheet veil drawn
     // over each detected waterfall site. Render-only dressing on a world-
     // deterministic site set (never hashed). Drawn after water, into the lit FBO,
@@ -243,6 +253,8 @@ void WaterfallPass::execute(const RenderContext& ctx) {
                         static_cast<GLint>((i % kSitesPerPage) * 12) + part * 6,
                         6);
                 }
+                m_sheet_draws[i] = 1;
+                ++m_frame_sheet_draws;
                 continue;
             }
             // 12 verts/site: the vertical sheet (0..5) + the horizontal plunge-pool quad (6..11).
@@ -251,6 +263,8 @@ void WaterfallPass::execute(const RenderContext& ctx) {
                 static_cast<GLenum>(GL_TRIANGLES),
                 static_cast<GLint>((i % kSitesPerPage) * 12),
                 12);
+            m_sheet_draws[i] = 1;
+            ++m_frame_sheet_draws;
         }
         glBindVertexArray(0);
 
@@ -399,11 +413,13 @@ void WaterfallPass::begin_adoption(PreparedGeometry geometry) {
     // The CPU preparation already surveyed this world. Replacing GPU geometry
     // must retain that cache for the first audio query after adoption.
     std::vector<float> live_factors(geometry.sites.size(), 0.0f);
+    std::vector<unsigned char> sheet_draws(geometry.sites.size(), 0);
     auto prepared_sites = std::move(m_sites);
     destroy_geometry();
     m_sites = std::move(prepared_sites);
     m_sheet_sites = std::move(geometry.sites);
     m_live_factors = std::move(live_factors);
+    m_sheet_draws = std::move(sheet_draws);
     m_pending_vertices = std::move(geometry.vertices);
     const auto page_count = m_sheet_sites.size() / kSitesPerPage +
                             (m_sheet_sites.size() % kSitesPerPage != 0 ? 1u : 0u);

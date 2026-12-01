@@ -3,6 +3,7 @@
 #include "FarVolumeUpload.h"
 #include "FarWorldOwnership.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -25,6 +26,43 @@ struct FarVolumePoolSlot {
         return vertex_bytes > 0 && index_bytes > 0;
     }
 };
+
+// Only the six per-tile values uploaded by FarWorldPassUniforms::Prepare.
+// Tier edge/radii/ray bias and pass mode/live-cell count stay pass uniforms.
+struct FarDrawRecordValues {
+    std::array<float, 3> relative_origin{}, world_origin{};
+    std::array<std::int32_t, 3> origin_chunk{};
+    std::array<float, 3> origin_remainder{};
+    std::array<std::array<float, 2>, 4> child_local_y_spans{};
+    std::int32_t arrival_eligible = 0;
+};
+
+// std430: 32-bit scalars align to 4, vec3/ivec3 to 16 (size 12),
+// vec2 to 8 (size/array stride 8). A scalar can fill a vec3's fourth word.
+// The struct aligns to 16 and its array stride is its size rounded to 16: 96.
+// Mirror these offsets in GLSL; the explicit reserved word is always zero.
+struct alignas(16) FarDrawRecord {
+    std::array<float, 3> relative_origin{};
+    std::int32_t arrival_eligible = 0;
+    std::array<float, 3> world_origin{};
+    std::uint32_t vertex_word_base = 0;
+    std::array<std::int32_t, 3> origin_chunk{};
+    std::uint32_t index_base = 0;
+    std::array<float, 3> origin_remainder{};
+    std::uint32_t reserved = 0;
+    std::array<std::array<float, 2>, 4> child_local_y_spans{};
+};
+static_assert(alignof(FarDrawRecord) == 16);
+static_assert(sizeof(FarDrawRecord) == 96);
+static_assert(offsetof(FarDrawRecord, relative_origin) == 0);
+static_assert(offsetof(FarDrawRecord, arrival_eligible) == 12);
+static_assert(offsetof(FarDrawRecord, world_origin) == 16);
+static_assert(offsetof(FarDrawRecord, vertex_word_base) == 28);
+static_assert(offsetof(FarDrawRecord, origin_chunk) == 32);
+static_assert(offsetof(FarDrawRecord, index_base) == 44);
+static_assert(offsetof(FarDrawRecord, origin_remainder) == 48);
+static_assert(offsetof(FarDrawRecord, reserved) == 60);
+static_assert(offsetof(FarDrawRecord, child_local_y_spans) == 64);
 
 // Only the operations used by the uploader. Attribute formats are fixed:
 // 0 position = 3 float, 1 normal = 3 float, 2 material = 1 unsigned integer.
@@ -66,6 +104,41 @@ public:
     virtual bool DrawPooledTile(const FarVolumePoolSlot& slot, std::int32_t index_count) noexcept {
         (void)slot;
         (void)index_count;
+        return false;
+    }
+    // Owner thread/current context only. Dormant until shaders and renderers opt in.
+    // Never use the record route while GBufferDiagnosticCapture::Current() is set;
+    // the renderer must select the per-tile route to preserve capture identities.
+    virtual bool FarDrawRecordsAvailable() const noexcept {
+        return false;
+    }
+    // Begin resets staging; append refuses without changing the output index.
+    virtual bool BeginFarDrawRecords() noexcept {
+        return false;
+    }
+    virtual bool AppendFarDrawRecord(const FarVolumePoolSlot& slot,
+                                     const FarDrawRecordValues& values,
+                                     std::uint32_t& record_index) noexcept {
+        (void)slot;
+        (void)values;
+        (void)record_index;
+        return false;
+    }
+    virtual bool UploadFarDrawRecords() noexcept {
+        return false;
+    }
+    // After BindLiveOwnership and upload: bind whole stores once. Ownership
+    // unbind restores all bindings, including the record SSBO, once per pass.
+    // Submit the record group before per-tile fallbacks change the VAO or 5/6.
+    virtual void BindFarDrawRecordPass() noexcept {}
+    // Requires an uploaded record for this slot and an owned record pass.
+    // One pre-draw error read; draw errors belong to the end-of-pass drain.
+    virtual bool DrawOwnedPooledTileRecord(const FarVolumePoolSlot& slot,
+                                           std::int32_t index_count,
+                                           std::uint32_t record_index) noexcept {
+        (void)slot;
+        (void)index_count;
+        (void)record_index;
         return false;
     }
     virtual void GetVertexArrayBinding(std::uint32_t& name) noexcept = 0;
