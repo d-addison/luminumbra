@@ -47,14 +47,10 @@ void ShadowPass::init_shader(const std::filesystem::path& root_path) {
     m_shadow_shader =
         std::make_unique<Shader>((root_path / "res/shaders/shadow_map.vert").string().c_str(),
                                  (root_path / "res/shaders/shadow_map.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_shadow_shader ? m_shadow_shader->Id() : 0u, "shader.shadow");
     // the tinted-transmission occluder shader.
     m_tint_shader =
         std::make_unique<Shader>((root_path / "res/shaders/shadow_tint.vert").string().c_str(),
                                  (root_path / "res/shaders/shadow_tint.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_tint_shader ? m_tint_shader->Id() : 0u, "shader.shadow_tint");
 }
 
 bool ShadowPass::init_shadow_map(RenderResourceRegistry& registry) {

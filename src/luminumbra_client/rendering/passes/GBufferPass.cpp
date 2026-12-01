@@ -435,8 +435,6 @@ void GBufferPass::init_geometry_shader(const std::filesystem::path& root_path) {
             m_geometry_ladder_shader.reset();
         }
     }
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_geometry_shader ? m_geometry_shader->Id() : 0u, "shader.geometry");
     // validate g_buffer.frag's sampler bindings against the registry.
     if (m_geometry_shader && m_geometry_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_geometry");
@@ -467,10 +465,6 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
             m_instanced_static_mesh_ladder_shader.reset();
         }
     }
-    PassGl::label_gl_object(GL_PROGRAM,
-                            m_instanced_static_mesh_shader ? m_instanced_static_mesh_shader->Id()
-                                                           : 0u,
-                            "shader.instanced_static_mesh");
     // Real mesh UVs retain the authored normal-map sampler.
     if (m_instanced_static_mesh_shader && m_instanced_static_mesh_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_static");
@@ -480,8 +474,9 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
         }
     }
     glGenBuffers(1, &m_instanceMatrixVBO);
-    PassGl::label_gl_object(GL_BUFFER, m_instanceMatrixVBO, "static_mesh.instance_matrices");
+
     glBindBuffer(GL_ARRAY_BUFFER, m_instanceMatrixVBO);
+    PassGl::label_gl_object(GL_BUFFER, m_instanceMatrixVBO, "static_mesh.instance_matrices");
     // capacity must cover the largest single (mesh, material) instance group
     // after frustum culling; glBufferSubData does NOT resize, so the draw path
     // also clamps to kStaticInstanceCapacity.
@@ -489,8 +484,9 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
         GL_ARRAY_BUFFER, kStaticInstanceCapacity * sizeof(glm::mat4), nullptr, GL_DYNAMIC_DRAW);
     // Per-instance albedo tint VBO (vast-forest genetic/seasonal leaf+bark colour variation).
     glGenBuffers(1, &m_instanceTintVBO);
-    PassGl::label_gl_object(GL_BUFFER, m_instanceTintVBO, "static_mesh.instance_tints");
+
     glBindBuffer(GL_ARRAY_BUFFER, m_instanceTintVBO);
+    PassGl::label_gl_object(GL_BUFFER, m_instanceTintVBO, "static_mesh.instance_tints");
     glBufferData(
         GL_ARRAY_BUFFER, kStaticInstanceCapacity * sizeof(glm::vec3), nullptr, GL_DYNAMIC_DRAW);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -502,9 +498,6 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
     m_tree_impostor_shader =
         std::make_unique<Shader>((root_path / "res/shaders/tree_impostor.vert").string().c_str(),
                                  (root_path / "res/shaders/tree_impostor.frag").string().c_str());
-    PassGl::label_gl_object(GL_PROGRAM,
-                            m_tree_impostor_shader ? m_tree_impostor_shader->Id() : 0u,
-                            "shader.tree_impostor");
     if (m_tree_impostor_shader && m_tree_impostor_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_impostor");
             layout && !m_tree_impostor_shader->ValidateLayout(*layout)) {
@@ -513,12 +506,16 @@ void GBufferPass::init_instanced_static_mesh(const std::filesystem::path& root_p
     }
     glGenBuffers(1, &m_impostorInstanceVBO);
     glBindBuffer(GL_ARRAY_BUFFER, m_impostorInstanceVBO);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_BUFFER, m_impostorInstanceVBO, "g_buffer_pass.impostorinstancevbo");
     glBufferData(GL_ARRAY_BUFFER,
                  kStaticInstanceCapacity * sizeof(ImpostorInstance),
                  nullptr,
                  GL_DYNAMIC_DRAW);
     glGenVertexArrays(1, &m_impostorVAO);
     glBindVertexArray(m_impostorVAO);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_VERTEX_ARRAY, m_impostorVAO, "g_buffer_pass.impostorvao");
     glBindBuffer(GL_ARRAY_BUFFER, m_impostorInstanceVBO);
     for (GLuint column = 0; column < 5; ++column) {
         glEnableVertexAttribArray(column);
@@ -555,9 +552,6 @@ void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path) {
             m_skinned_mesh_ladder_shader.reset();
         }
     }
-    PassGl::label_gl_object(GL_PROGRAM,
-                            m_skinned_mesh_shader ? m_skinned_mesh_shader->Id() : 0u,
-                            "shader.skinned_mesh");
     // Shares g_buffer.frag with the chunk geometry program -> same sampler layout.
     if (m_skinned_mesh_shader && m_skinned_mesh_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("gbuffer_skinned");
@@ -567,10 +561,11 @@ void GBufferPass::init_skinned_mesh(const std::filesystem::path& root_path) {
         }
     }
     glGenBuffers(1, &m_jointPaletteSSBO);
-    PassGl::label_gl_object(GL_BUFFER, m_jointPaletteSSBO, "skinned_mesh.joint_palette");
+
     // 256 joints (the LMS2 skeleton cap) of column-major mat4.
     m_jointPaletteSSBOCapacityBytes = 256u * sizeof(glm::mat4);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_jointPaletteSSBO);
+    PassGl::label_gl_object(GL_BUFFER, m_jointPaletteSSBO, "skinned_mesh.joint_palette");
     glBufferData(GL_SHADER_STORAGE_BUFFER,
                  static_cast<GLsizeiptr>(m_jointPaletteSSBOCapacityBytes),
                  nullptr,
