@@ -1,0 +1,282 @@
+#include "CaptureVerdict.h"
+
+#include "core/EngineVersion.h"
+#include "luminumbra_common/core/SystemConfig.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace Luminumbra::Rendering {
+namespace {
+using Json = nlohmann::json;
+
+bool Unit(double value) {
+    return std::isfinite(value) && value >= 0.0 && value <= 1.0;
+}
+
+bool Valid(const CaptureVerdictFrame& frame) {
+    return std::isfinite(frame.sun_elevation_degrees) &&
+           std::abs(frame.sun_elevation_degrees) <= 90.0 && Unit(frame.moon_illumination) &&
+           Unit(frame.cloud_coverage) && Unit(frame.storm_intensity) &&
+           Unit(frame.rain_intensity) && Unit(frame.wind_strength) &&
+           std::isfinite(frame.wind_direction_degrees) &&
+           std::abs(frame.wind_direction_degrees) <= 360.0 && Unit(frame.weather_intensity) &&
+           std::isfinite(frame.mean_display_luma) && frame.mean_display_luma >= 0.0 &&
+           frame.mean_display_luma <= 255.0 && frame.frame_health.reason.size() <= 512;
+}
+
+Json Check(std::string_view id,
+           Json measured,
+           Json limit,
+           std::string_view status,
+           std::string_view detail) {
+    return {{"id", id},
+            {"measured", std::move(measured)},
+            {"limit", std::move(limit)},
+            {"status", status},
+            {"detail", detail}};
+}
+
+bool Clear(const CaptureVerdictFrame& frame) {
+    return frame.cloud_coverage < 0.6 && frame.storm_intensity == 0.0 &&
+           frame.rain_intensity == 0.0;
+}
+
+double Interpolate(const std::vector<CaptureVerdictFrame>& frames,
+                   std::size_t first,
+                   std::size_t last,
+                   double elevation) {
+    for (std::size_t index = first; index < last; ++index) {
+        const auto& left = frames[index];
+        const auto& right = frames[index + 1];
+        const double delta = right.sun_elevation_degrees - left.sun_elevation_degrees;
+        if (delta != 0.0 &&
+            elevation >= std::min(left.sun_elevation_degrees, right.sun_elevation_degrees) &&
+            elevation <= std::max(left.sun_elevation_degrees, right.sun_elevation_degrees)) {
+            return left.mean_display_luma + (right.mean_display_luma - left.mean_display_luma) *
+                                                ((elevation - left.sun_elevation_degrees) / delta);
+        }
+    }
+    return 0.0; // Only called on a monotonic passage spanning the requested elevation.
+}
+
+Json Twilight(const std::vector<CaptureVerdictFrame>& frames) {
+    bool measured = false;
+    bool ineligible = false;
+    double minimum = 1.0e300;
+    const auto passage = [&](std::size_t first, std::size_t last) {
+        const double low =
+            std::min(frames[first].sun_elevation_degrees, frames[last].sun_elevation_degrees);
+        const double high =
+            std::max(frames[first].sun_elevation_degrees, frames[last].sun_elevation_degrees);
+        if (low > -5.0 || high < 2.0) {
+            return;
+        }
+        for (std::size_t index = first; index <= last; ++index) {
+            if (!Clear(frames[index])) {
+                ineligible = true;
+                return;
+            }
+        }
+        const double upper = Interpolate(frames, first, last, 2.0);
+        const double ratio = upper <= 0.0 ? 0.0 : Interpolate(frames, first, last, -5.0) / upper;
+        measured = true;
+        minimum = std::min(minimum, ratio);
+    };
+    std::size_t start = 0;
+    int direction = 0;
+    for (std::size_t index = 1; index < frames.size(); ++index) {
+        const double delta =
+            frames[index].sun_elevation_degrees - frames[index - 1].sun_elevation_degrees;
+        const int slope = (delta > 0.0) - (delta < 0.0);
+        if (slope == 0) {
+            continue;
+        }
+        if (direction != 0 && slope != direction) {
+            passage(start, index - 1);
+            start = index - 1; // A reversal shares its turning frame.
+        }
+        direction = slope;
+    }
+    if (!frames.empty()) {
+        passage(start, frames.size() - 1);
+    }
+    const auto status =
+        measured && minimum < 0.40 ? "fail" : (!measured || ineligible ? "unmeasured" : "pass");
+    return Check("twilight_cliff",
+                 measured ? Json(minimum) : Json(nullptr),
+                 0.40,
+                 status,
+                 ineligible
+                     ? "weather eligibility: passage has cloud coverage >= 0.6 or storm/rain > 0"
+                     : (measured ? "minimum luma(-5)/luma(+2) over clear monotonic passages"
+                                 : "no monotonic passage spans both -5 and +2 degrees"));
+}
+
+Json MoonNight(const std::vector<CaptureVerdictFrame>& frames) {
+    double minimum = 256.0;
+    for (const auto& frame : frames) {
+        if (frame.sun_elevation_degrees < -18.0 && frame.moon_illumination >= 0.9 && Clear(frame)) {
+            minimum = std::min(minimum, frame.mean_display_luma);
+        }
+    }
+    const bool measured = minimum <= 255.0;
+    return Check("clear_moon_night_underexposed",
+                 measured ? Json(minimum) : Json(nullptr),
+                 35.0,
+                 !measured ? "unmeasured" : (minimum < 35.0 ? "fail" : "pass"),
+                 "minimum display luma: sun < -18, moon >= 0.9, clouds < 0.6, storm/rain == 0");
+}
+
+Json Churn(const std::vector<CaptureVerdictFrame>& frames) {
+    constexpr std::array limits{1.0, 90.0, 0.5, 1.0};
+    constexpr std::array names{
+        "wind_strength", "wind_direction_degrees", "cloud_coverage", "weather_intensity"};
+    Json measured = Json::object();
+    Json bounds = Json::object();
+    bool failed = false;
+    for (std::size_t quantity = 0; quantity < limits.size(); ++quantity) {
+        std::vector<double> rates;
+        rates.reserve(frames.empty() ? 0 : frames.size() - 1);
+        std::size_t exceedances = 0;
+        for (std::size_t index = 1; index < frames.size(); ++index) {
+            const auto& left = frames[index - 1];
+            const auto& right = frames[index];
+            const std::array deltas{
+                std::abs(right.wind_strength - left.wind_strength),
+                std::abs(std::remainder(right.wind_direction_degrees - left.wind_direction_degrees,
+                                        360.0)),
+                std::abs(right.cloud_coverage - left.cloud_coverage),
+                std::abs(right.weather_intensity - left.weather_intensity)};
+            const double minutes =
+                static_cast<double>(right.simulation_tick - left.simulation_tick) / 1800.0;
+            const double rate = deltas[quantity] / minutes;
+            rates.push_back(rate);
+            if (rate > limits[quantity]) {
+                ++exceedances;
+            }
+        }
+        bounds[names[quantity]] = limits[quantity];
+        if (rates.empty()) {
+            measured[names[quantity]] = nullptr;
+            continue;
+        }
+        std::sort(rates.begin(), rates.end());
+        // NumPy's default linear percentile: index = (N-1)*0.9.
+        const double position = static_cast<double>(rates.size() - 1) * 0.9;
+        const auto lower = static_cast<std::size_t>(position);
+        const auto upper = std::min(lower + 1, rates.size() - 1);
+        const double percentile =
+            rates[lower] + (rates[upper] - rates[lower]) * (position - static_cast<double>(lower));
+        measured[names[quantity]] = {{"p90", percentile}, {"exceedances", exceedances}};
+        failed = failed || (percentile > limits[quantity] && exceedances >= 3);
+    }
+    return Check("weather_churn",
+                 std::move(measured),
+                 std::move(bounds),
+                 frames.size() < 2 ? "unmeasured" : (failed ? "fail" : "pass"),
+                 "rates/minute (1800 ticks); fail quantity iff p90 > bound and >= 3 exceedances; "
+                 "direction wraps");
+}
+
+Json Health(const std::vector<CaptureVerdictFrame>& frames) {
+    std::size_t anomalous = 0;
+    std::string detail = "no anomalous FrameHealth verdicts";
+    for (std::size_t index = 0; index < frames.size(); ++index) {
+        if (frames[index].frame_health.anomalous) {
+            if (anomalous == 0) {
+                detail = "first anomalous frame index " + std::to_string(index) + ": " +
+                         frames[index].frame_health.reason;
+            }
+            ++anomalous;
+        }
+    }
+    return Check("frame_health",
+                 frames.empty() ? Json(nullptr) : Json(anomalous),
+                 0,
+                 frames.empty() ? "unmeasured" : (anomalous > 0 ? "fail" : "pass"),
+                 detail);
+}
+} // namespace
+
+int CaptureVerdictResult::exit_code() const {
+    return status == CaptureVerdictStatus::Pass ? 0
+                                                : (status == CaptureVerdictStatus::Fail ? 2 : 3);
+}
+
+CaptureVerdict::CaptureVerdict(CaptureVerdictMode mode)
+    : mode_(mode) {
+    frames_.reserve(kMaxFrames);
+}
+
+bool CaptureVerdict::append(const CaptureVerdictFrame& frame) {
+    if (!refusal_.empty()) {
+        return false;
+    }
+    if (frames_.size() >= kMaxFrames) {
+        mark_unmeasured("frame limit exceeded (10000)");
+        return false;
+    }
+    if (!Valid(frame)) {
+        mark_unmeasured("invalid or nonfinite frame metrics");
+        return false;
+    }
+    if (mode_ == CaptureVerdictMode::Timelapse && !frames_.empty() &&
+        frame.simulation_tick <= frames_.back().simulation_tick) {
+        mark_unmeasured("simulation ticks must strictly increase");
+        return false;
+    }
+    frames_.push_back(frame);
+    return true;
+}
+
+void CaptureVerdict::mark_unmeasured(std::string_view reason) {
+    if (refusal_.empty()) {
+        // Bound diagnostic text as well as frame storage; even an empty reason latches refusal.
+        refusal_ = reason.empty() ? std::string_view("capture metrics unavailable")
+                                  : reason.substr(0, 512);
+    }
+}
+
+CaptureVerdictResult CaptureVerdict::evaluate() const {
+    Json checks = Json::array();
+    if (mode_ == CaptureVerdictMode::Timelapse) {
+        checks.push_back(Twilight(frames_));
+        checks.push_back(MoonNight(frames_));
+        checks.push_back(Churn(frames_));
+    }
+    checks.push_back(Health(frames_));
+    if (!refusal_.empty()) {
+        checks.push_back(Check("run_complete", nullptr, nullptr, "unmeasured", refusal_));
+    }
+    CaptureVerdictStatus status = CaptureVerdictStatus::Pass;
+    for (const auto& check : checks) {
+        if (check["status"] == "fail") {
+            status = CaptureVerdictStatus::Fail;
+        } else if (check["status"] == "unmeasured" && status != CaptureVerdictStatus::Fail) {
+            status = CaptureVerdictStatus::Unmeasured;
+        }
+    }
+    const Json report{
+        {"schema", "luminumbra.verdict.v1"},
+        {"engine_version", luminumbra::core::kEngineVersion},
+        {"git_sha", luminumbra::core::kEngineGitSha},
+        {"rules_revision", luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision},
+        {"mode", mode_ == CaptureVerdictMode::Timelapse ? "timelapse" : "survey"},
+        {"frames", frames_.size()},
+        {"checks", std::move(checks)},
+        {"verdict",
+         status == CaptureVerdictStatus::Pass
+             ? "pass"
+             : (status == CaptureVerdictStatus::Fail ? "fail" : "unmeasured")}};
+    return {report.dump(2) + "\n", status};
+}
+} // namespace Luminumbra::Rendering

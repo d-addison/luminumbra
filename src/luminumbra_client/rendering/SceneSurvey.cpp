@@ -2,6 +2,7 @@
 
 #include "Camera.h"
 #include "CaptureManifestLive.h"
+#include "CaptureVerdict.h"
 #include "FrameScan.h"
 #include "PixelIo.h"
 #include "RenderPipeline.h"
@@ -75,7 +76,8 @@ bool RunSceneSurvey(GLFWwindow* window,
                     const std::filesystem::path& out_dir,
                     const std::filesystem::path& materials_json,
                     const luminumbra::core::ResolvedGraphics& graphics,
-                    bool wireframe) {
+                    bool wireframe,
+                    CaptureVerdict* capture_verdict) {
     if (!WriteCaptureText(out_dir / "survey.json",
                           "{\"status\":\"failed\",\"capture_complete\":false,"
                           "\"reason\":\"survey_capture_incomplete\"}\n")) {
@@ -340,6 +342,19 @@ bool RunSceneSurvey(GLFWwindow* window,
                     !WritePixelBufferPpm(out_dir / (t.label + ".ppm"), fbw, fbh, px) ||
                     !WriteFrameScanReport(rep, out_dir / (t.label + ".json")))
                     return false;
+                if (capture_verdict) {
+                    const auto health = AnalyzeFrameHealth(fbw, fbh, px);
+                    if (!health.ok) {
+                        capture_verdict->mark_unmeasured("frame health readback invalid");
+                        return false;
+                    }
+                    CaptureVerdictFrame metrics;
+                    metrics.mean_display_luma = health.mean_luminance * 255.0;
+                    metrics.frame_health = health.verdict;
+                    if (!capture_verdict->append(metrics)) {
+                        return false;
+                    }
+                }
                 return true;
             });
         if (!captured)

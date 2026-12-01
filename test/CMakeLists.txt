@@ -568,6 +568,14 @@ target_link_libraries(rendering_defaults_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(rendering_defaults_test)
 
 # Capture codecs, bounded draw registry, filesystem publication and modeled GL target lifecycle.
+# GL-free native capture verdict regressions; no renderer or GL runtime.
+add_executable(capture_verdict_test
+    rendering/capture_verdict_test.cpp
+    ../src/luminumbra_client/rendering/CaptureVerdict.cpp)
+target_include_directories(capture_verdict_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(capture_verdict_test PRIVATE gtest_main nlohmann_json::nlohmann_json luminumbra_common capture_launch_test_support)
+luminumbra_configure_first_party_target(capture_verdict_test)
+
 add_executable(capture_manifest_test
     rendering/capture_manifest_test.cpp
     rendering/diagnostic_capture_test.cpp
@@ -2421,6 +2429,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     tree_lod_test
     rendering_defaults_test
     capture_manifest_test
+    capture_verdict_test
     diagnostic_bundle_test
     capture_feature_profile_test
     temporal_sweep_test

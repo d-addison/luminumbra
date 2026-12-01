@@ -40,6 +40,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace Luminumbra::Rendering {
+class CaptureVerdict;
+}
+
 namespace Luminumbra::Client::App {
 
 using Rendering::CaptureFeaturePolicy;
@@ -137,6 +141,8 @@ struct OverlayState {
 // timeScale. See main_client.cpp's CLI parse for each flag's contract.
 struct CaptureModes {
     CaptureFeaturePolicy feature_policy;
+    // Borrowed from ClientRuntimeState; the owner outlives this render-only context.
+    Luminumbra::Rendering::CaptureVerdict* verdict = nullptr;
     // host_timescale-style engine time control (Source/GMod-like). 1.0 = real
     // time, 0 = paused, <1 slow-mo, >1 fast-forward. Render/client playback
     // rate: scales how many FIXED 30 Hz sim ticks run per real frame, NOT the

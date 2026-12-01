@@ -1,0 +1,60 @@
+#pragma once
+
+#include "FrameHealth.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace Luminumbra::Rendering {
+
+enum class CaptureVerdictMode {
+    Timelapse,
+    Survey
+};
+enum class CaptureVerdictStatus {
+    Pass,
+    Fail,
+    Unmeasured
+};
+
+struct CaptureVerdictFrame {
+    std::uint64_t simulation_tick = 0;
+    double sun_elevation_degrees = 0.0;
+    double moon_illumination = 0.0;
+    double cloud_coverage = 0.0;
+    double storm_intensity = 0.0;
+    double rain_intensity = 0.0;
+    double wind_strength = 0.0;
+    double wind_direction_degrees = 0.0;
+    double weather_intensity = 0.0;
+    double mean_display_luma = 0.0; // Rec.709 RGB8 display luma, [0,255].
+    FrameHealthVerdict frame_health;
+};
+
+struct CaptureVerdictResult {
+    std::string json;
+    CaptureVerdictStatus status = CaptureVerdictStatus::Unmeasured;
+    int exit_code() const;
+};
+
+// GL-free, render-only run analysis. Never feeds simulation identity or saves.
+class CaptureVerdict {
+public:
+    // Storage and all end-of-run scans are bounded to 10,000 scalar records.
+    static constexpr std::size_t kMaxFrames = 10000;
+    explicit CaptureVerdict(CaptureVerdictMode mode = CaptureVerdictMode::Timelapse);
+    // O(1) amortized. Refusals retain accepted frames and latch an unmeasured check.
+    bool append(const CaptureVerdictFrame& frame);
+    void mark_unmeasured(std::string_view reason);
+    CaptureVerdictResult evaluate() const;
+
+private:
+    CaptureVerdictMode mode_;
+    std::vector<CaptureVerdictFrame> frames_;
+    std::string refusal_;
+};
+
+} // namespace Luminumbra::Rendering

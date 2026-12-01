@@ -83,6 +83,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/components/TerritoryComponents.h" // home-range homing
 #include "luminumbra_common/components/ThirstComponents.h" // ambient-wildlife thirst + water holes
 #include "luminumbra_common/core/Environment.h"
+#include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/SystemConfig.h" // user.* video/audio/controls settings
@@ -114,6 +115,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "player/PlayerController.h"
 #include "rendering/Camera.h"
 #include "rendering/CaptureManifestLive.h"
+#include "rendering/CaptureVerdict.h"
 #include "rendering/ExposureModel.h" //  rendering: lens EV -> render exposure multiplier
 #include "rendering/FarLodSystem.h"
 #include "rendering/FarWorldDiagnostics.h"
@@ -289,6 +291,7 @@ static void DrainWorldDressing(Luminumbra::JobSystem& jobs,
 struct ClientRuntimeState {
     std::unique_ptr<Luminumbra::Rendering::Camera> camera;
     std::unique_ptr<Luminumbra::Client::PlayerController> playerController;
+    std::unique_ptr<Luminumbra::Rendering::CaptureVerdict> capture_verdict;
     ClientAppContext app;
     Luminumbra::Client::CreatureBodyAttachmentCursor creatureBodyAttachmentCursor;
     luminumbra::core::SystemConfig systemConfig;
@@ -831,6 +834,7 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                                   Luminumbra::Rendering::RenderPipeline& renderPipeline,
                                   const luminumbra::core::ResolvedGraphics& graphics,
                                   ProcgenPlantState& g_procgen) {
+    auto* const capture_verdict = g_app.capture.verdict;
     // --timelapse: dump the rendered frame, then fast-forward sim-time (+ the day clock)
     // for the next one. Pair with --no-ui so no overlay is baked into the frame.
     if (g_app.capture.timelapse_frames > 0 && currentState == GameState::IN_GAME && gameSession) {
@@ -868,6 +872,33 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                         if (glGetError() != GL_NO_ERROR ||
                             !WritePixelBufferPpm(g_app.capture.timelapse_dir / nm, vw, vh, px))
                             return false;
+                        if (capture_verdict) {
+                            const auto health =
+                                Luminumbra::Rendering::AnalyzeFrameHealth(vw, vh, px);
+                            if (!health.ok) {
+                                capture_verdict->mark_unmeasured("frame health readback invalid");
+                                return false;
+                            }
+                            const auto& weather = renderPipeline.get_weather_state();
+                            const auto& clouds = renderPipeline.get_cloud_state();
+                            const Luminumbra::Rendering::CaptureVerdictFrame metrics{
+                                .simulation_tick = gameSession->GetSimulationTickCount(),
+                                .sun_elevation_degrees =
+                                    glm::degrees(renderPipeline.get_sun_elevation_rad()),
+                                .moon_illumination = renderPipeline.get_moon_illumination(),
+                                .cloud_coverage = clouds.enabled ? clouds.coverage_amount : 0.0,
+                                .storm_intensity = weather.storm_intensity,
+                                .rain_intensity = weather.rain_intensity,
+                                .wind_strength = weather.wind_strength,
+                                .wind_direction_degrees = glm::degrees(
+                                    std::atan2(weather.wind_direction.z, weather.wind_direction.x)),
+                                .weather_intensity = renderPipeline.get_weather_intensity(),
+                                .mean_display_luma = health.mean_luminance * 255.0,
+                                .frame_health = health.verdict};
+                            if (!capture_verdict->append(metrics)) {
+                                return false;
+                            }
+                        }
                         return true;
                     });
                 if (!captured)
@@ -2135,6 +2166,48 @@ int main(int argc, char* argv[]) {
                                           : (!scenario_config.artifact_dir.empty()
                                                  ? scenario_config.artifact_dir / "timelapse"
                                                  : std::filesystem::path("timelapse"));
+    }
+    const std::string verdict_out_arg = GetCommandLineOption(argc, argv, "--verdict-out", "");
+    const std::filesystem::path verdict_out = Luminumbra::Filesystem::PathFromUtf8(verdict_out_arg);
+    const std::string timelapse_weather =
+        GetCommandLineOption(argc, argv, "--timelapse-weather", "");
+    const bool pin_clear_weather = timelapse_weather == "clear";
+    auto& capture_verdict = runtime.capture_verdict;
+    if (HasCommandLineOption(argc, argv, "--verdict-out")) {
+        if (verdict_out.empty() || verdict_out_arg.starts_with("--")) {
+            LUMINUMBRA_CORE_ERROR("--verdict-out requires a path");
+            return 2;
+        }
+        capture_verdict = std::make_unique<Luminumbra::Rendering::CaptureVerdict>(
+            g_app.capture.survey_active ? Luminumbra::Rendering::CaptureVerdictMode::Survey
+                                        : Luminumbra::Rendering::CaptureVerdictMode::Timelapse);
+        g_app.capture.verdict = capture_verdict.get();
+    }
+    const auto refuse_verdict_run = [&](std::string_view reason) {
+        LUMINUMBRA_CORE_ERROR("Capture refused: {}", reason);
+        if (!capture_verdict) {
+            return 2;
+        }
+        capture_verdict->mark_unmeasured(reason);
+        const auto result = capture_verdict->evaluate();
+        LUMINUMBRA_CORE_INFO("Capture verdict: {}", result.json);
+        return Luminumbra::Rendering::WriteCaptureText(verdict_out, result.json)
+                   ? result.exit_code()
+                   : 2;
+    };
+    if (capture_verdict && ((g_app.capture.timelapse_frames <= 0 && !g_app.capture.survey_active) ||
+                            (g_app.capture.timelapse_frames > 0 && g_app.capture.survey_active))) {
+        return refuse_verdict_run("--verdict-out requires exactly one of timelapse or survey");
+    }
+    if (HasCommandLineOption(argc, argv, "--timelapse-weather") &&
+        (!pin_clear_weather || g_app.capture.timelapse_frames <= 0)) {
+        return refuse_verdict_run("--timelapse-weather accepts only clear in a timelapse run");
+    }
+    // The verdict records at most kMaxFrames; plain time-lapses keep their old limit.
+    if (capture_verdict &&
+        g_app.capture.timelapse_frames >
+            static_cast<int>(Luminumbra::Rendering::CaptureVerdict::kMaxFrames)) {
+        return refuse_verdict_run("frame limit exceeded (10000)");
     }
     if (g_app.capture.timelapse_frames > 0) {
         std::error_code _tl_ec;
@@ -6279,7 +6352,8 @@ int main(int argc, char* argv[]) {
                         // render.live_weather switch is enabled in the shipped config.
                         // Scenario/scene weather pins below override by frame order.
                         if (g_systemConfig.enabled(luminumbra::core::SysKey::RenderLiveWeather)) {
-                            if (const auto* live_weather = gameSession->GetWeatherSystem()) {
+                            if (const auto* live_weather =
+                                    pin_clear_weather ? nullptr : gameSession->GetWeatherSystem()) {
                                 const Luminumbra::Vec3 cam_pos(g_camera->Position.x,
                                                                g_camera->Position.y,
                                                                g_camera->Position.z);
@@ -6306,7 +6380,8 @@ int main(int argc, char* argv[]) {
                         // strikes use the camera view-projection and distance attenuation.
                         // Same flag as the weather bridge; never writes to the schedule.
                         if (g_systemConfig.enabled(luminumbra::core::SysKey::RenderLiveWeather)) {
-                            if (const auto* lweather = gameSession->GetWeatherSystem()) {
+                            if (const auto* lweather =
+                                    pin_clear_weather ? nullptr : gameSession->GetWeatherSystem()) {
                                 g_app.weather.consumedStrikes.AdvanceTo(sim_tick);
                                 const Luminumbra::Vec3 cam_pos(g_camera->Position.x,
                                                                g_camera->Position.y,
@@ -6487,7 +6562,8 @@ int main(int argc, char* argv[]) {
                         // live Snow-category precipitation, melt by sun elevation
                         // (SnowCoverModel.h). The switch is enabled in the shipped config.
                         if (g_systemConfig.enabled(luminumbra::core::SysKey::RenderSnowCover)) {
-                            if (const auto* snow_weather = gameSession->GetWeatherSystem()) {
+                            if (const auto* snow_weather =
+                                    pin_clear_weather ? nullptr : gameSession->GetWeatherSystem()) {
                                 // Snow on the ground follows ground weather. Sampling
                                 // the flying camera's colder altitude whitened warm
                                 // terrain simply because the player climbed above it.
@@ -6622,6 +6698,22 @@ int main(int argc, char* argv[]) {
                                 cs.shadow_strength = g_app.capture.scene_cloud_shadow_strength;
                                 renderPipeline.set_cloud_state(cs);
                             }
+                        }
+                    }
+                    if (pin_clear_weather) {
+                        // Render-side pin after every atmosphere override. No simulation writes.
+                        Luminumbra::Rendering::WeatherRenderState clear_weather;
+                        clear_weather.driven = true;
+                        renderPipeline.set_weather_state(clear_weather);
+                        Luminumbra::Rendering::CloudRenderState clear_clouds;
+                        clear_clouds.coverage_amount = 0.0f;
+                        renderPipeline.set_cloud_state(clear_clouds);
+                        renderPipeline.set_lightning_state({});
+                        renderPipeline.set_snow_cover(0.0f);
+                        if (auto* particles = renderPipeline.particles()) {
+                            particles->set_precipitation(
+                                root_dir / "data/common/particles", g_camera->Position, 0.0f, 0.0f);
+                            particles->set_wind(glm::vec3(0.0f));
                         }
                     }
                     // Apply functional foliage QA after all camera/time overrides.
@@ -6874,7 +6966,8 @@ int main(int argc, char* argv[]) {
                                     std::filesystem::path(g_app.capture.survey_dir),
                                     root_dir / "data/common/materials.json",
                                     resolved_graphics,
-                                    g_app.overlay.wireframe_mode)) {
+                                    g_app.overlay.wireframe_mode,
+                                    capture_verdict.get())) {
                                 exit_code = 2;
                                 const nlohmann::json failure{
                                     {"status", "failed"},
@@ -8537,5 +8630,20 @@ int main(int argc, char* argv[]) {
     });
     if (benchmark_v4 && Luminumbra::Filesystem::capture_content_paths().refused())
         exit_code = 2;
+    if (capture_verdict) {
+        if (exit_code != 0 || (g_app.capture.survey_active && !survey_complete) ||
+            (!g_app.capture.survey_active &&
+             g_app.capture.timelapse_captured != g_app.capture.timelapse_frames)) {
+            capture_verdict->mark_unmeasured("capture run incomplete");
+        }
+        const auto result = capture_verdict->evaluate();
+        LUMINUMBRA_CORE_INFO("Capture verdict: {}", result.json);
+        exit_code = result.exit_code();
+        if (!Luminumbra::Rendering::WriteCaptureText(verdict_out, result.json)) {
+            LUMINUMBRA_CORE_ERROR("Cannot write capture verdict to {}",
+                                  Luminumbra::Filesystem::GenericUtf8PathString(verdict_out));
+            exit_code = 2;
+        }
+    }
     return exit_code;
 }
