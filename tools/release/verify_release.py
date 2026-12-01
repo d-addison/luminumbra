@@ -494,12 +494,13 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
 
     # Binary packages fail closed: every package, checksum file and attestation is required.
     for platform, entry in binaries.items():
-        package_name, sums_name = entry["package"], entry["sums"]
+        package_name, spdx_name, sums_name = entry["package"], entry["spdx"], entry["sums"]
         checksum_check = f"binary-{platform}-checksum"
         try:
             entries: Optional[List[Tuple[str, str]]] = None
-            reason = f"{sums_name} or {package_name} missing, or checksum file not sha256sum format"
-            if present[sums_name] and present[package_name]:
+            reason = (f"{sums_name}, {package_name} or {spdx_name} missing, "
+                      "or checksum file not sha256sum format")
+            if present[sums_name] and present[package_name] and present[spdx_name]:
                 try:
                     entries = parse_sums(paths[sums_name].read_bytes().decode("utf-8"))
                 except UnicodeDecodeError:
@@ -513,9 +514,11 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
                 known = set(expected_assets)
                 unknown = [name for name in listed if name not in known]
                 add_check(checks, checksum_check,
-                          listed.count(package_name) == 1 and not mismatches and not unknown,
+                          listed.count(package_name) == 1 and listed.count(spdx_name) == 1
+                          and not mismatches and not unknown,
                           f"listed={sorted(listed)}; mismatched={mismatches or 'none'}; "
                           f"unlisted package={package_name not in listed}; "
+                          f"unlisted SPDX={spdx_name not in listed}; "
                           f"unknown={unknown or 'none'}")
         except Exception as exc:
             record_failure(checks, [checksum_check], exc)

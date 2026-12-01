@@ -94,10 +94,11 @@ def build_scenario(version: str = VERSION) -> Dict[str, object]:
             f"{hashlib.sha256(spdx).hexdigest()}  {spdx_name}\n").encode("utf-8")
     linux_package, windows_package = b"linux package bytes", b"windows package bytes"
     linux_spdx, windows_spdx = b'{"name": "luminumbra-linux"}\n', b'{"name": "luminumbra-windows"}\n'
-    # Mirrors release.yml: Linux lists package and SBOM, Windows lists only the package.
+    # Both platform manifests cover the package and its SPDX sidecar.
     linux_sums = (f"{hashlib.sha256(linux_package).hexdigest()}  {LINUX_PACKAGE}\n"
                   f"{hashlib.sha256(linux_spdx).hexdigest()}  {LINUX_SPDX}\n").encode("utf-8")
-    windows_sums = f"{hashlib.sha256(windows_package).hexdigest()}  {WINDOWS_PACKAGE}\n".encode("utf-8")
+    windows_sums = (f"{hashlib.sha256(windows_package).hexdigest()}  {WINDOWS_PACKAGE}\n"
+                    f"{hashlib.sha256(windows_spdx).hexdigest()}  {WINDOWS_SPDX}\n").encode("utf-8")
 
     def attestation(predicate_type: str, predicate: object) -> str:
         return attestation_json(predicate_type, predicate, cert)
@@ -215,10 +216,19 @@ def report_symlink(link: Path, target: Path):
 
 
 def native_verdict() -> dict:
-    """The fields of a passing luminumbra.verdict.v1 report that the verifier reads."""
+    """A passing native report with the engine writer's complete structure."""
+    frame = {"simulation_tick": 1, "sun_elevation_degrees": 10.0,
+             "moon_illumination": 0.0, "cloud_coverage": 0.0, "storm_intensity": 0.0,
+             "rain_intensity": 0.0, "wind_strength": 0.0, "wind_direction_degrees": 0.0,
+             "weather_intensity": 0.0, "mean_display_luma": 0.5, "frame_health": "healthy"}
     return {"schema": "luminumbra.verdict.v1", "engine_version": VERSION, "git_sha": COMMIT[:12],
-            "mode": "timelapse", "frames": 3, "verdict": "pass",
-            "checks": [{"id": "frame_health", "status": "pass"}]}
+            "rules_revision": 0, "mode": "timelapse", "frames": 3,
+            "frame_records": [dict(frame, simulation_tick=tick) for tick in (1, 2, 3)],
+            "verdict": "pass",
+            "checks": [{"id": name, "measured": 0.0, "limit": 1.0,
+                        "status": "pass", "detail": "within limit"}
+                       for name in ("twilight_cliff", "clear_moon_night_underexposed",
+                                    "weather_churn", "frame_health")]}
 
 
 class VerifyReleaseTests(unittest.TestCase):
@@ -661,6 +671,26 @@ class VerifyReleaseTests(unittest.TestCase):
         scenario["assets"][LINUX_SUMS] += b"0" * 64 + b"  unexpected.bin\n"
         self.assertFailed(self.run_with(scenario), "binary-linux-checksum")
 
+    def test_binary_checksum_requires_spdx_entry_and_matching_bytes(self):
+        for platform, spdx, sums in (("linux", LINUX_SPDX, LINUX_SUMS),
+                                      ("windows", WINDOWS_SPDX, WINDOWS_SUMS)):
+            for mutation in ("omitted", "tampered", "duplicate", "missing asset"):
+                with self.subTest(platform=platform, mutation=mutation):
+                    self.out = Path(self.tmp.name) / f"out-{platform}-{mutation}"
+                    scenario = copy.deepcopy(self.scenario)
+                    assets = scenario["assets"]
+                    if mutation == "omitted":
+                        assets[sums] = b"".join(line for line in assets[sums].splitlines(keepends=True)
+                                                if not line.endswith(spdx.encode() + b"\n"))
+                    elif mutation == "tampered":
+                        assets[spdx] += b"tampered"
+                    elif mutation == "duplicate":
+                        assets[sums] += next(line + b"\n" for line in assets[sums].splitlines()
+                                             if line.endswith(spdx.encode()))
+                    else:
+                        del assets[spdx]
+                    self.assertFailed(self.run_with(scenario), f"binary-{platform}-checksum")
+
     def test_invalid_binary_package_fails(self) -> None:
         scenario = copy.deepcopy(self.scenario)
         scenario["validators"][WINDOWS_PACKAGE] = (1, "forbidden package entry", "")
@@ -682,6 +712,39 @@ class VerifyReleaseTests(unittest.TestCase):
 
     def test_native_verdict_pass_is_reported(self) -> None:
         self.assertEqual(self.run_with()["native-verdicts"].status, "PASS")
+        self.write_verdict("survey.json", mode="survey", checks=[native_verdict()["checks"][-1]])
+        self.assertEqual(self.run_with()["native-verdicts"].status, "PASS")
+
+    def test_native_verdict_structure_is_required(self):
+        passing = native_verdict()
+        checks = passing["checks"]
+        cases = (
+            ("missing id", {"checks": [{k: v for k, v in checks[0].items() if k != "id"}, *checks[1:]]}),
+            ("duplicate id", {"checks": [*checks, checks[0]]}),
+            ("missing weather_churn", {"checks": [c for c in checks if c["id"] != "weather_churn"]}),
+            ("survey missing frame_health", {"mode": "survey", "checks": checks[:1]}),
+            ("frame count", {"frame_records": passing["frame_records"][:-1]}),
+            ("unknown mode", {"mode": "other"}),
+            ("bool revision", {"rules_revision": True}),
+            ("negative revision", {"rules_revision": -1}),
+            ("missing revision", {"rules_revision": None}),
+            ("invalid mode type", {"mode": []}),
+            ("invalid records", {"frame_records": {}}),
+            ("missing field", {"checks": [{k: v for k, v in checks[0].items() if k != "detail"}, *checks[1:]]}),
+            ("extra field", {"checks": [dict(checks[0], extra=True), *checks[1:]]}),
+            ("empty id", {"checks": [dict(checks[0], id=""), *checks[1:]]}),
+            ("invalid id type", {"checks": [dict(checks[0], id=1), *checks[1:]]}),
+            ("non-object check", {"checks": [None, *checks[1:]]}),
+            ("empty checks", {"checks": []}),
+            ("non-list checks", {"checks": {}}),
+            ("unmeasured check", {"checks": [dict(checks[0], status="unmeasured"), *checks[1:]]}),
+            ("failed check", {"checks": [dict(checks[0], status="fail"), *checks[1:]]}),
+        )
+        for label, overrides in cases:
+            report = dict(passing, **overrides)
+            with self.subTest(label=label):
+                self.write_verdict("timelapse.json", **report)
+                self.assertFailed(self.run_with(), "native-verdicts")
 
     def test_missing_native_verdicts_fail(self) -> None:
         shutil.rmtree(self.verdicts)

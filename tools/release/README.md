@@ -143,7 +143,8 @@ artifacts. Pending native coverage stays pending.
 Commit the completed record after qualification. The qualified commit must be an
 ancestor of (or equal to) the tagged commit, and both commits must lie on `main`'s
 first-parent history; their tree difference may contain only
-that version's record. Any other source, data, configuration or workflow change
+that version's record and direct JSON files in its native verdict directory.
+Any other source, data, configuration or workflow change
 requires qualification again. The validator reads the committed blob, ignoring local
 record edits. It refuses absent records, links, records larger than 64 KiB, malformed
 JSON, duplicate JSON keys, wrong types or versions, extra fields, and missing,
@@ -152,7 +153,8 @@ remain pending.
 
 The record reaches `main` through the normal promotion with strict required CI. Choose
 a first-parent `main` commit whose difference from the qualified first-parent revision
-contains only the record, wait for all required checks on that exact commit, then
+contains only the record and that version's native verdict JSON files, wait for all
+required checks on that exact commit, then
 create its signed annotated `vX.Y.Z` tag. The release
 workflow retains identity and public-tree checks, fetches `main` explicitly, and
 requires both commits on `origin/main`'s first-parent history before creating any
@@ -207,7 +209,7 @@ python3 -I -B tools/release/validate_release_gates.py \
   --repository OWNER/NAME --repository-id ID --version X.Y.Z \
   --tag-commit <40-hex tagged commit> --rules main-rules.json \
   --branch main-branch.json --checks check-pages.json --statuses status-pages.json \
-  --verdicts native-verdicts
+  --verdicts docs/release-gates/verdicts/vX.Y.Z
 python3 -I -B tools/release/test_validate_release_gates.py
 ```
 
@@ -298,8 +300,9 @@ Binary packages are never optional. For each of Linux and Windows the release mu
 the package named by CPack (`luminumbra-X.Y.Z-Linux-x86_64.tar.gz`,
 `luminumbra-X.Y.Z-Windows-AMD64.zip`; the name uses the numeric `X.Y.Z` even for a
 release candidate), `luminumbra-linux.spdx.json` or `luminumbra-windows.spdx.json`, and
-`SHA256SUMS-linux` or `SHA256SUMS-windows`. A missing or misnamed package, a package that is
-not listed exactly once in its checksum file, a checksum mismatch, an entry that is not a
+`SHA256SUMS-linux` or `SHA256SUMS-windows`. A missing or misnamed package, a package
+or SPDX sidecar that is not listed exactly once in its platform checksum file,
+a checksum mismatch, an entry that is not a
 release asset, a package that `validate_package.py` refuses, or a missing or foreign
 provenance attestation is a FAIL, never a skip. Pass `--verdicts DIR` with the native
 `luminumbra.verdict.v1` files written by the engine's capture runs; see below.
@@ -307,7 +310,7 @@ provenance attestation is a FAIL, never a skip. Pass `--verdicts DIR` with the n
 ```sh
 python3 tools/release/verify_release.py --repo OWNER/NAME --tag vX.Y.Z \
   --expected-commit <40-hex commit> --out verify-out \
-  --python /path/to/sbom-venv/bin/python
+  --python /path/to/sbom-venv/bin/python --verdicts docs/release-gates/verdicts/vX.Y.Z
 python3 tools/release/verify_release.py ... --dry-run-plan   # print commands only
 python3 tools/release/test_verify_release.py                 # offline, fake runner
 ```
@@ -333,8 +336,16 @@ schema `luminumbra.verdict.v1`, `"verdict": "pass"`, every check `pass`, at leas
 `engine_version` equal to the release version, and a `git_sha` that is a prefix of the tagged
 commit or of the qualified commit. A missing option, an unreadable or empty directory, or one
 file that fails, is `unmeasured`, or belongs to another build blocks the release. The
-release workflow does not supply this directory yet, so its existing gate invocation fails
-closed until the automatic cut provides the evidence.
+release workflow reads `docs/release-gates/verdicts/v<version>/` from the tagged tree,
+including the full `-rc.N` suffix for release candidates. Commit the unmodified engine
+reports through a reviewed PR alongside the gate record; that reviewed commit supplies
+their provenance. Gate records remain at `docs/release-gates/v<version>.json`.
+
+Reports must use mode `timelapse` or `survey`, a non-negative integer `rules_revision`,
+and a `frame_records` array with exactly `frames` entries. Checks must have exactly
+`id`, `measured`, `limit`, `status` and `detail`, with non-empty unique string IDs.
+Timelapse reports require `twilight_cliff`, `clear_moon_night_underexposed`, `weather_churn`
+and `frame_health`; survey reports require `frame_health`. Every check must pass.
 
 `docs/release-gates/v0.3.2.json` is a pending template, not a qualified record: every gate is
 `pending`, evidence is empty and `qualified_commit` is `null`, so `validate_record` refuses it.

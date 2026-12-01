@@ -34,6 +34,12 @@ NUMBER = r"(?:0|[1-9][0-9]*)"
 CORE_VERSION = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
 RELEASE_VERSION = re.compile(rf"({CORE_VERSION})(?:-(rc\.[1-9][0-9]*|dev))?")
 VERDICT_SCHEMA = "luminumbra.verdict.v1"
+VERDICT_REQUIRED_CHECK_IDS = {
+    "timelapse": frozenset({"twilight_cliff", "clear_moon_night_underexposed",
+                            "weather_churn", "frame_health"}),
+    "survey": frozenset({"frame_health"}),
+}
+VERDICT_CHECK_KEYS = frozenset({"id", "measured", "limit", "status", "detail"})
 VERDICT_LIMIT = 16 * 1024 * 1024
 VERDICT_FILE_LIMIT = 64
 VERDICT_SHA = re.compile(r"[0-9a-f]{12,40}")
@@ -346,10 +352,31 @@ def validate_verdict(data: bytes, name: str, version: str, commits: tuple[str, .
             f"native verdict {name} git_sha does not match the release commit")
     frames = report.get("frames")
     require(type(frames) is int and frames > 0, f"native verdict {name} has no frames")
+    mode = report.get("mode")
+    require(type(mode) is str and mode in VERDICT_REQUIRED_CHECK_IDS,
+            f"native verdict {name} has an unknown mode")
+    revision = report.get("rules_revision")
+    require(type(revision) is int and revision >= 0,
+            f"native verdict {name} rules_revision must be a non-negative integer")
+    records = report.get("frame_records")
+    require(type(records) is list and len(records) == frames,
+            f"native verdict {name} frame_records length must equal frames")
+    # Check structure and identity here; authenticity comes from the reviewed
+    # commit of the verdict directory.
     checks = report.get("checks")
-    require(type(checks) is list and bool(checks)
-            and all(type(check) is dict and check.get("status") == "pass" for check in checks),
-            f"native verdict {name} has a check that is not 'pass'")
+    require(type(checks) is list, f"native verdict {name} checks must be an array")
+    ids = set()
+    for check in checks:
+        require(type(check) is dict and set(check) == VERDICT_CHECK_KEYS,
+                f"native verdict {name} check must contain exactly id, measured, limit, status, detail")
+        check_id = check["id"]
+        require(type(check_id) is str and bool(check_id),
+                f"native verdict {name} check id must be a non-empty string")
+        require(check_id not in ids, f"native verdict {name} has duplicate check id {check_id}")
+        ids.add(check_id)
+        require(check["status"] == "pass", f"native verdict {name} has a check that is not 'pass'")
+    missing = VERDICT_REQUIRED_CHECK_IDS[mode] - ids
+    require(not missing, f"native verdict {name} is missing required checks: {', '.join(sorted(missing))}")
 
 
 def validate_native_verdicts(directory: object, version: str, commits: tuple[str, ...]) -> list[str]:
@@ -359,8 +386,8 @@ def validate_native_verdicts(directory: object, version: str, commits: tuple[str
     try:
         listing = sorted(entry for entry in os.listdir(root) if entry.endswith(".json"))
     except OSError as error:
-        raise GateError(f"native verdict directory is unreadable: {error.strerror or error}") from error
-    require(bool(listing), "native verdict directory contains no .json verdict files")
+        raise GateError(f"native verdict directory is unreadable: {root}: {error.strerror or error}") from error
+    require(bool(listing), f"native verdict directory {root} contains no .json verdict files")
     require(len(listing) <= VERDICT_FILE_LIMIT, "native verdict directory has too many files")
     for name in listing:
         path = root / name
@@ -611,8 +638,13 @@ def validate_qualified_tree(root: Path, qualified: str, commit: str, record_path
     git(root, "merge-base", "--is-ancestor", qualified, commit)
     changed = git(root, "diff", "--name-only", "--no-renames", "--no-ext-diff",
                   "--no-textconv", "--ignore-submodules=none", "-z", qualified, commit, "--")
-    require(all(path == record_path.encode() for path in changed.split(b"\0") if path),
-            "tag changes qualified content outside its gate record")
+    verdict_prefix = f"docs/release-gates/verdicts/{Path(record_path).stem}/".encode()
+    for path in changed.split(b"\0"):
+        if not path or path == record_path.encode():
+            continue
+        name = path.removeprefix(verdict_prefix)
+        require(path.startswith(verdict_prefix) and b"/" not in name and name.endswith(b".json"),
+                "tag changes qualified content outside its gate record and native verdict directory")
 
 
 def main_first_parent_history(root: Path) -> set[str]:

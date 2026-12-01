@@ -103,10 +103,19 @@ def repository_id_link(link: str, repository_id: str = REPOSITORY_ID) -> str:
 
 
 def verdict(commit: str = COMMIT, version: str = VERSION) -> dict:
-    """The fields of a passing luminumbra.verdict.v1 report that the gate reads."""
+    """A passing native report with the engine writer's complete structure."""
+    frame = {"simulation_tick": 1, "sun_elevation_degrees": 10.0,
+             "moon_illumination": 0.0, "cloud_coverage": 0.0, "storm_intensity": 0.0,
+             "rain_intensity": 0.0, "wind_strength": 0.0, "wind_direction_degrees": 0.0,
+             "weather_intensity": 0.0, "mean_display_luma": 0.5, "frame_health": "healthy"}
     return {"schema": "luminumbra.verdict.v1", "engine_version": version, "git_sha": commit[:12],
-            "mode": "timelapse", "frames": 3, "verdict": "pass",
-            "checks": [{"id": "frame_health", "status": "pass"}]}
+            "rules_revision": 0, "mode": "timelapse", "frames": 3,
+            "frame_records": [dict(frame, simulation_tick=tick) for tick in (1, 2, 3)],
+            "verdict": "pass",
+            "checks": [{"id": name, "measured": 0.0, "limit": 1.0,
+                        "status": "pass", "detail": "within limit"}
+                       for name in ("twilight_cliff", "clear_moon_night_underexposed",
+                                    "weather_churn", "frame_health")]}
 
 
 class RecordTests(unittest.TestCase):
@@ -353,14 +362,46 @@ class RecordTests(unittest.TestCase):
     def test_passing_native_verdicts_are_accepted(self):
         self.assertEqual(self.check_verdicts({"a.json": verdict(), "b.json": verdict(),
                                               "notes.txt": "ignored"}), ["a.json", "b.json"])
+        survey = dict(verdict(), mode="survey", checks=[verdict()["checks"][-1]])
+        self.assertEqual(self.check_verdicts({"survey.json": survey}), ["survey.json"])
         # A build of the qualified commit is accepted when the tag commit adds only the record.
         other = "89abcdef" * 5
         self.assertEqual(self.check_verdicts({"a.json": verdict(other)}, (COMMIT, other)), ["a.json"])
 
+    def test_native_verdict_structure_is_required(self):
+        passing = verdict()
+        checks = passing["checks"]
+        cases = (
+            ("missing id", {"checks": [{k: v for k, v in checks[0].items() if k != "id"}, *checks[1:]]}),
+            ("duplicate id", {"checks": [*checks, checks[0]]}),
+            ("missing weather_churn", {"checks": [c for c in checks if c["id"] != "weather_churn"]}),
+            ("survey missing frame_health", {"mode": "survey", "checks": checks[:1]}),
+            ("frame count", {"frame_records": passing["frame_records"][:-1]}),
+            ("unknown mode", {"mode": "other"}),
+            ("bool revision", {"rules_revision": True}),
+            ("negative revision", {"rules_revision": -1}),
+            ("missing revision", {"rules_revision": None}),
+            ("invalid mode type", {"mode": []}),
+            ("invalid records", {"frame_records": {}}),
+            ("missing field", {"checks": [{k: v for k, v in checks[0].items() if k != "detail"}, *checks[1:]]}),
+            ("extra field", {"checks": [dict(checks[0], extra=True), *checks[1:]]}),
+            ("empty id", {"checks": [dict(checks[0], id=""), *checks[1:]]}),
+            ("invalid id type", {"checks": [dict(checks[0], id=1), *checks[1:]]}),
+            ("non-object check", {"checks": [None, *checks[1:]]}),
+            ("empty checks", {"checks": []}),
+            ("non-list checks", {"checks": {}}),
+            ("unmeasured check", {"checks": [dict(checks[0], status="unmeasured"), *checks[1:]]}),
+            ("failed check", {"checks": [dict(checks[0], status="fail"), *checks[1:]]}),
+        )
+        for label, overrides in cases:
+            report = dict(passing, **overrides)
+            with self.subTest(label=label), self.assertRaises(gate.GateError):
+                self.check_verdicts({"a.json": report})
+
     def test_missing_native_verdicts_fail_closed(self):
         with self.assertRaisesRegex(gate.GateError, "required"):
             gate.validate_native_verdicts(None, VERSION, (COMMIT,))
-        with self.assertRaisesRegex(gate.GateError, "unreadable"):
+        with self.assertRaisesRegex(gate.GateError, "unreadable.*nonexistent-verdict-directory"):
             gate.validate_native_verdicts("/nonexistent-verdict-directory", VERSION, (COMMIT,))
         with self.assertRaisesRegex(gate.GateError, "no .json"):
             self.check_verdicts({})
@@ -1295,6 +1336,31 @@ class _GitFixture:
 
 
 class GitTests(_GitFixture, unittest.TestCase):
+    def test_version_verdicts_may_be_committed_alongside_gate_record(self):
+        directory = f"docs/release-gates/verdicts/v{VERSION}"
+        files = dict(self.base_files, **{
+            RECORD_PATH: ("100644", json.dumps(record(self.base)).encode()),
+            f"{directory}/timelapse.json": ("100644", json.dumps(verdict(self.base)).encode()),
+        })
+        candidate = self.commit(files, self.base)
+        self.promote(candidate)
+        self.validate(candidate)
+
+    def test_verdict_tree_allowance_is_limited_to_direct_version_json(self):
+        for path in ("docs/release-gates/verdicts/v1.2.3/capture.json",
+                     f"docs/release-gates/verdicts/v{VERSION}/nested/capture.json",
+                     f"docs/release-gates/verdicts/v{VERSION}/notes.txt",
+                     "docs/release-gates/verdicts/README.md"):
+            with self.subTest(path=path):
+                files = dict(self.base_files, **{
+                    RECORD_PATH: ("100644", json.dumps(record(self.base)).encode()),
+                    path: ("100644", b"{}"),
+                })
+                candidate = self.commit(files, self.base)
+                self.promote(candidate)
+                with self.assertRaisesRegex(gate.GateError, "outside"):
+                    self.validate(candidate)
+
     def test_committed_native_evidence_refusals_are_read_only(self):
         for index in range(1, len(EXPECTED_IDS)):
             for evidence in ("issue #123", f"{'f' * 40} https://github.com/owner/repository/actions/runs/123"):
@@ -1836,10 +1902,19 @@ class WiringTests(unittest.TestCase):
                      '--version "$RELEASE_VERSION" --tag-commit "$tag_commit"',
                      '--rules "${RUNNER_TEMP}/release-rules.json"',
                      '--branch "${RUNNER_TEMP}/release-branch.json"',
-                     '--statuses "${RUNNER_TEMP}/release-statuses.json"'):
+                     '--statuses "${RUNNER_TEMP}/release-statuses.json"',
+                     '--verdicts "docs/release-gates/verdicts/v${RELEASE_VERSION}"'):
             self.assertIn(text, step)
         self.assertNotIn("--slurp", step)
         self.assertIn("fetch-depth: 0", workflow[:verification])
+
+    def test_platform_checksum_manifests_include_package_and_spdx(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn("sha256sum luminumbra-*.tar.gz luminumbra-linux.spdx.json > SHA256SUMS-linux",
+                      workflow)
+        self.assertIn("Get-FileHash -Path $archive.FullName, build/package/luminumbra-windows.spdx.json",
+                      workflow)
+        self.assertIn("$([System.IO.Path]::GetFileName($_.Path))", workflow)
 
     def test_every_release_create_path_is_draft_and_workflow_never_publishes(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
