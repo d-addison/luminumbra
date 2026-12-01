@@ -242,7 +242,9 @@ RuntimePathOptions ParseRuntimePathOptions(int argc, char* argv[]) {
                                      "--ui-thumbs",
                                      "--scene-config",
                                      "--timelapse",
-                                     "--timelapse-frames"}) {
+                                     "--timelapse-frames",
+                                     "--verdict-out",
+                                     "--timelapse-weather"}) {
             if (HasCommandLineOption(argc, argv, producer)) {
                 throw std::invalid_argument(std::string("capture diagnostics refuse ") + producer +
                                             "; completed-frame adapter unavailable");
@@ -664,6 +666,8 @@ std::optional<RuntimeTemporalAudit> ParseTemporalAuditRuntimeOptions(int argc, c
                                      "--scene-config",
                                      "--timelapse",
                                      "--timelapse-frames",
+                                     "--verdict-out",
+                                     "--timelapse-weather",
                                      "--frame-scan",
                                      "--render-benchmark",
                                      "--survey",

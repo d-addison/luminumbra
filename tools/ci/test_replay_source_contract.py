@@ -942,7 +942,7 @@ class ReplaySourceContract(unittest.TestCase):
         self.assertEqual(consumers, {"capture_manifest_test", "capture_feature_profile_test",
                                      "diagnostic_bundle_test", "runtime_surface_options_test",
                                      "audio_disabled_test", "temporal_sweep_test",
-                                     "render_capture_test"})
+                                     "render_capture_test", "capture_verdict_test"})
         for target, retained in (
             ("capture_manifest_test", ("rendering/capture_manifest_test.cpp",
                                        "rendering/diagnostic_capture_test.cpp",
@@ -2934,6 +2934,46 @@ class ServerArtifactWriterContract(unittest.TestCase):
                 write = source.index("WriteJsonArtifact(out, artifact, options.artifact_path)")
                 self.assertLess(write, source.index("artifact written: {}", write))
                 self.assertNotIn("is_open()", source)
+
+
+def capture_refusals_before_verdict_placeholder(main_source):
+    """Return exits in main() that run before the --verdict-out placeholder is written.
+
+    The placeholder must precede every admission and option check (temporal, path,
+    benchmark, camera, scene and capture options). The only permitted earlier exits are
+    --version (first in main(), runs nothing) and a --verdict-out without a path."""
+    begin = main_source.index("int main(int argc, char* argv[])")
+    placeholder = main_source.index("IncompleteRunJson(", begin)
+    before = main_source[begin:placeholder]
+    early = re.findall(r"\breturn\b[^;]*;", before)
+    # --version prints and exits before anything runs; it must stay first in main().
+    if early[:1] == ["return 0;"] and "PrintEngineVersionIfRequested(" in before:
+        early = early[1:]
+    if early[:1] == ["return 2;"] and "--verdict-out requires a path" in before:
+        early = early[1:]
+    return early
+
+
+class CaptureVerdictPlaceholderContract(unittest.TestCase):
+    def test_placeholder_precedes_every_refusal_in_main(self):
+        main = read_source("src/luminumbra_client/main_client.cpp")
+        self.assertEqual(capture_refusals_before_verdict_placeholder(main), [])
+        self.assertEqual(main.count("IncompleteRunJson("), 1)
+        for option in ("--timelapse-daystep", "--timelapse-tod"):
+            self.assertIn(f'return refuse_verdict_run("invalid {option} value");', main)
+
+    def test_detects_a_refusal_ahead_of_the_placeholder(self):
+        regressed = ('int main(int argc, char* argv[]) {\n'
+                     'if (bad_yaw) { return 2; }\n'
+                     'if (none) { fprintf(stderr, "--verdict-out requires a path"); return 2; }\n'
+                     'WriteJson(out, IncompleteRunJson(mode));\n')
+        self.assertEqual(capture_refusals_before_verdict_placeholder(regressed), ["return 2;"])
+        version_then_temporal = ('int main(int argc, char* argv[]) {\n'
+                                 'if (PrintEngineVersionIfRequested()) { return 0; }\n'
+                                 'if (temporal_refused) { return 2; }\n'
+                                 'WriteJson(out, IncompleteRunJson(mode));\n')
+        self.assertEqual(capture_refusals_before_verdict_placeholder(version_then_temporal),
+                         ["return 2;"])
 
 
 def load_tests(loader, tests, pattern):
