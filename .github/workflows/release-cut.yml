@@ -3,6 +3,12 @@ name: Release cut
 # GitHub runs schedule and workflow_dispatch only from the default branch
 # (main). An identical copy of this file is kept on main, so scheduled cuts
 # run there and still execute the trusted scripts from devel.
+#
+# Release candidates live on main, because the release validator trusts only
+# commits on main's first-parent history. devel is promoted to main by a pull
+# request that sets VERSION to X.Y.Z-rc.N; main at X.Y.Z-rc.N is tagged
+# vX.Y.Z-rc.N; once that release is published a second pull request sets VERSION
+# to X.Y.Z and main is tagged vX.Y.Z. devel is never tagged.
 on:
   schedule:
     - cron: "23 */6 * * *"
@@ -59,46 +65,69 @@ jobs:
           git ls-remote --tags origin 'refs/tags/v*' > tags.txt
           git ls-remote --heads origin 'refs/heads/release/*' > branches.txt
           gh pr list --state open --limit 200 --json headRefName > open-prs.json
+          gh release list --limit 200 --json tagName,isDraft > releases.json
           git show refs/remotes/origin/main:VERSION > main-version.txt || : > main-version.txt
+          # Is the devel head already part of main (promoted)? Only 0 and 1 are answers.
+          if git merge-base --is-ancestor refs/remotes/origin/devel refs/remotes/origin/main; then
+            devel_in_main=true
+          else
+            test "$?" -eq 1 || { echo "Could not compare devel with main." >&2; exit 1; }
+            devel_in_main=false
+          fi
           for branch in main devel; do
             head=$(git rev-parse "refs/remotes/origin/$branch")
             git show "$head:VERSION" > version.txt || : > version.txt
             version=$(tr -d '\r' < version.txt)
             release_gate=fail
             native_gate=fail
-            if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-dev)?$ ]] &&
-               candidate=$(python3 -I -B tools/release/release_cut.py candidate --branch "$branch" --head "$head" \
-                 --version-file version.txt --tags tags.txt); then
-              # The validator needs a checkout of exactly the candidate commit; the
-              # trusted scripts stay in this devel checkout.
-              tree="${RUNNER_TEMP}/gate-$branch"
-              git worktree add --detach "$tree" "$head" > /dev/null
-              if gh api --include --paginate "repos/${GITHUB_REPOSITORY}/rules/branches/main?per_page=100" > "${RUNNER_TEMP}/release-rules.json" &&
-                 gh api "repos/${GITHUB_REPOSITORY}/branches/main" > "${RUNNER_TEMP}/release-branch.json" &&
-                 gh api --include --paginate "repos/${GITHUB_REPOSITORY}/commits/$head/statuses?per_page=100" > "${RUNNER_TEMP}/release-statuses.json" &&
-                 gh api --include --paginate "repos/${GITHUB_REPOSITORY}/commits/$head/check-runs?filter=all&per_page=100" |
-                   python3 -I -B tools/release/validate_release_gates.py \
-                     --repo-root "$tree" \
-                     --repository "$GITHUB_REPOSITORY" \
-                     --repository-id "$RELEASE_REPOSITORY_ID" \
-                     --version "$candidate" --tag-commit "$head" \
-                     --verdicts "$tree/docs/release-gates/verdicts/v${candidate}" \
-                     --rules "${RUNNER_TEMP}/release-rules.json" \
-                     --branch "${RUNNER_TEMP}/release-branch.json" \
-                     --statuses "${RUNNER_TEMP}/release-statuses.json" > "${RUNNER_TEMP}/release-gates-$branch.log" 2>&1; then
-                release_gate=pass
+            if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-dev|-rc\.[1-9][0-9]*)?$ ]]; then
+              if test "$branch" = main; then
+                # Only main is qualified for tagging: the validator needs a checkout of
+                # exactly the candidate commit, which must lie on main's history. The
+                # trusted scripts stay in this devel checkout.
+                if candidate=$(python3 -I -B tools/release/release_cut.py candidate --branch "$branch" --head "$head" \
+                     --version-file version.txt); then
+                  tree="${RUNNER_TEMP}/gate-$branch"
+                  git worktree add --detach "$tree" "$head" > /dev/null
+                  if gh api --include --paginate "repos/${GITHUB_REPOSITORY}/rules/branches/main?per_page=100" > "${RUNNER_TEMP}/release-rules.json" &&
+                     gh api "repos/${GITHUB_REPOSITORY}/branches/main" > "${RUNNER_TEMP}/release-branch.json" &&
+                     gh api --include --paginate "repos/${GITHUB_REPOSITORY}/commits/$head/statuses?per_page=100" > "${RUNNER_TEMP}/release-statuses.json" &&
+                     gh api --include --paginate "repos/${GITHUB_REPOSITORY}/commits/$head/check-runs?filter=all&per_page=100" |
+                       python3 -I -B tools/release/validate_release_gates.py \
+                         --repo-root "$tree" \
+                         --repository "$GITHUB_REPOSITORY" \
+                         --repository-id "$RELEASE_REPOSITORY_ID" \
+                         --version "$candidate" --tag-commit "$head" \
+                         --verdicts "$tree/docs/release-gates/verdicts/v${candidate}" \
+                         --rules "${RUNNER_TEMP}/release-rules.json" \
+                         --branch "${RUNNER_TEMP}/release-branch.json" \
+                         --statuses "${RUNNER_TEMP}/release-statuses.json" > "${RUNNER_TEMP}/release-gates-$branch.log" 2>&1; then
+                    release_gate=pass
+                  fi
+                  if git cat-file -e "$head:docs/release-gates/v${candidate}.json" &&
+                     git ls-tree --name-only "$head" "docs/release-gates/verdicts/v${candidate}/" | grep -q .; then
+                    native_gate=pass
+                  fi
+                  cat "${RUNNER_TEMP}/release-gates-$branch.log" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+                fi
+              else
+                # devel qualifies nothing for tagging; its record and native verdicts do
+                # not exist until the promoted version reaches main. Release gates are
+                # ready when every latest check run on the head completed and passed.
+                if gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/$head/check-runs?filter=latest&per_page=100" --jq '.check_runs[]' |
+                     jq -s -e 'length > 0 and all(.[]; .status == "completed" and (.conclusion | IN("success", "skipped", "neutral")))' > /dev/null &&
+                   gh api "repos/${GITHUB_REPOSITORY}/commits/$head/status" |
+                     jq -e '.total_count == 0 or .state == "success"' > /dev/null; then
+                  release_gate=pass
+                fi
               fi
-              if git cat-file -e "$head:docs/release-gates/v${candidate}.json" &&
-                 git ls-tree --name-only "$head" "docs/release-gates/verdicts/v${candidate}/" | grep -q .; then
-                native_gate=pass
-              fi
-              cat "${RUNNER_TEMP}/release-gates-$branch.log" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
             fi
             jq -n --arg head "$head" --arg release "$release_gate" --arg native "$native_gate" \
               '{commit:$head,results:{"release-gates":$release,"native-evidence":$native}}' > gates.json
             python3 -I -B tools/release/release_cut.py decide --branch "$branch" --head "$head" \
               --version-file version.txt --milestones milestones.json --gates gates.json --tags tags.txt \
-              --main-version-file main-version.txt --branches branches.txt --open-prs open-prs.json > decision.json
+              --main-version-file main-version.txt --branches branches.txt --open-prs open-prs.json \
+              --releases releases.json --devel-in-main "$devel_in_main" > decision.json
             action=$(jq -r '.action' decision.json)
             tag=$(jq -r '.tag' decision.json)
             sha=$(jq -r '.sha' decision.json)
@@ -177,23 +206,24 @@ jobs:
           gh workflow run release.yml --ref "$TAG"
           echo "Cut $TAG at $SHA and dispatched the release build." >> "$GITHUB_STEP_SUMMARY"
 
-  # Promotion: the final tag needs plain X.Y.Z on main, and devel must move to the
-  # next -dev afterwards. Both go through a pull request that the normal required
-  # checks gate; no ruleset bypass. Pushes and pull requests made with the default
+  # Version pull requests: devel reaches main as X.Y.Z-rc.N (PROMOTE), main moves from
+  # X.Y.Z-rc.N to X.Y.Z (FINALIZE, a VERSION-only change), and devel moves to the next
+  # -dev after the final tag (BUMP-DEVEL). Each goes through a pull request that the
+  # normal required checks gate; no ruleset bypass. Pushes and pull requests made with the default
   # GITHUB_TOKEN never start other workflows, so required checks would never run.
   # They are therefore made with RELEASE_PR_TOKEN, a fine-grained personal access
   # token (this repository only; Contents and Pull requests: read and write).
   # The job holds no other write permission.
   promote:
     needs: decide
-    if: contains(fromJSON('["PROMOTE","BUMP-DEVEL"]'), needs.decide.outputs.action) && (github.event_name == 'schedule' || inputs.dry_run == false)
+    if: contains(fromJSON('["PROMOTE","FINALIZE","BUMP-DEVEL"]'), needs.decide.outputs.action) && (github.event_name == 'schedule' || inputs.dry_run == false)
     runs-on: ubuntu-24.04
     environment: release-cut
     timeout-minutes: 15
     permissions:
       contents: read
     steps:
-      - name: Check out the decided devel head
+      - name: Check out the decided head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.decide.outputs.sha }}
@@ -218,10 +248,11 @@ jobs:
             echo "RELEASE_PR_TOKEN, RELEASE_SIGNING_KEY, RELEASE_SIGNER_NAME and RELEASE_SIGNER_EMAIL must all be configured." >&2
             exit 1
           fi
-          [[ "$BRANCH" =~ ^release/v[0-9]+\.[0-9]+\.[0-9]+(-dev)?$ ]] || { echo "Unexpected branch name." >&2; exit 1; }
-          [[ "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-dev)?$ ]] || { echo "Unexpected version." >&2; exit 1; }
+          [[ "$BRANCH" =~ ^release/v[0-9]+\.[0-9]+\.[0-9]+(-dev|-rc\.[1-9][0-9]*)?$ ]] || { echo "Unexpected branch name." >&2; exit 1; }
+          [[ "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-dev|-rc\.[1-9][0-9]*)?$ ]] || { echo "Unexpected version." >&2; exit 1; }
+          [[ "$BRANCH" == "release/v$NEW_VERSION" ]] || { echo "Branch does not match the version." >&2; exit 1; }
           case "$ACTION:$BASE" in
-            PROMOTE:main|BUMP-DEVEL:devel) ;;
+            PROMOTE:main|FINALIZE:main|BUMP-DEVEL:devel) ;;
             *) echo "Unexpected action/base pair." >&2; exit 1 ;;
           esac
           umask 077
@@ -251,10 +282,11 @@ jobs:
             exit 0
           fi
           git switch -c "$BRANCH"
-          if test "$ACTION" = BUMP-DEVEL; then
-            # Bring main (with the final VERSION) into devel first, so the next
-            # promotion does not conflict on VERSION. Only VERSION differs, so this
-            # merges cleanly; a real conflict fails the job.
+          if test "$ACTION" = PROMOTE || test "$ACTION" = BUMP-DEVEL; then
+            # Bring main into the devel-based branch first, so the pull request merges
+            # without a VERSION conflict: main carries the previous X.Y.Z-rc.N (or the
+            # final VERSION) that devel never saw. Only VERSION and the release record
+            # differ, so this merges cleanly; a real conflict fails the job.
             git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
             git merge --no-edit -m "Merge main into $BRANCH" refs/remotes/origin/main
           fi

@@ -380,44 +380,77 @@ Dispatch defaults to `dry_run: true`; set it to false to cut. Scheduled runs
 always cut when eligible. Keep an identical workflow on the default branch
 (`main`); the trusted decision scripts are checked out from `devel`.
 
-Root `VERSION` is authoritative: `X.Y.Z-dev` on `devel` produces signed
-`vX.Y.Z-rc.N` tags; plain `X.Y.Z` on `main` produces the final `vX.Y.Z` tag.
-The final candidate is considered first. Exactly one matching open milestone
-must have zero open issues and at least one closed issue. Both `release-gates`
-and `native-evidence` must pass for the exact candidate commit. The existing
-validator checks the committed gate record, the native verdict files and all
-release gates in a checkout of the exact candidate commit. The candidate version is
-`X.Y.Z` on `main`, and on `devel` the RC already tagged at the head or else the next
-`X.Y.Z-rc.N`; its record is `docs/release-gates/vX.Y.Z-rc.N.json` and its verdicts
-are `docs/release-gates/verdicts/vX.Y.Z-rc.N/`, both of which `native-evidence`
-requires. Missing evidence or an API failure prevents a cut. Existing finals prevent any
-further cuts for that version, an existing RC for the same commit prevents a
-repeat, and RC numbering advances past the highest existing number.
+### Release candidates live on main
 
-### Promotion to main and the next development version
+`validate_release_gates.py` accepts a tag commit and a qualified commit only on
+`origin/main`'s first-parent history and checks main's ruleset, so every tag is cut
+on `main`; `devel` is never tagged. Root `VERSION` is `X.Y.Z-dev` on `devel`,
+`X.Y.Z-rc.N` on `main` while a candidate is in progress, and `X.Y.Z` on `main` for the
+final. The release goes through these steps, each decided from captured inputs and each
+idempotent:
 
-The decision tool has two more actions, both fail closed and idempotent.
+1. `PROMOTE` (decided on `devel`): `devel` is at `X.Y.Z-dev`, the milestone is empty
+   (one open milestone, no open issues, at least one closed), every latest check run on
+   the `devel` head completed successfully, the `devel` head is not already part of
+   `main`, and no release pull request for `X.Y.Z` is open. The `promote` job pushes
+   `release/vX.Y.Z-rc.N` (the `devel` head, a merge of `main`, then one signed commit
+   setting VERSION to `X.Y.Z-rc.N`) and opens a pull request to `main` with auto-merge.
+   `N` is one more than the highest existing `vX.Y.Z-rc.*` tag, or than the RC already on
+   `main` when that was never tagged, and is 1 for the first. The `devel` readiness check
+   is deliberately CI only: the gate record and the native verdicts name the RC version
+   and are committed on `main` afterwards.
+2. `CUT-RC` (decided on `main`): `main` is at `X.Y.Z-rc.N`, the tag `vX.Y.Z-rc.N` does not
+   exist, the milestone is empty, and both `release-gates` and `native-evidence` pass for
+   the `main` head. The validator runs for the candidate version in `main`'s `VERSION`
+   (`X.Y.Z-rc.N`) in a checkout of exactly the `main` head: the committed record
+   `docs/release-gates/vX.Y.Z-rc.N.json` and the verdicts in
+   `docs/release-gates/verdicts/vX.Y.Z-rc.N/` are committed on `main` through a reviewed
+   pull request after the promotion lands, because the record's qualified commit must be
+   a `main` commit whose tree differs from the tagged commit only by the record and the
+   verdicts. Missing evidence or an API failure prevents a cut. The signed annotated tag
+   is created at the `main` head, `release.yml` builds a draft, and the `publish` job
+   publishes it as a prerelease.
+3. `FINALIZE` (decided on `main`): `main` is at `X.Y.Z-rc.N`, `vX.Y.Z-rc.N` points at
+   exactly the `main` head, that release is published (not a draft), the milestone is still
+   empty and both gates still pass at the head. The job opens a pull request to `main`
+   (`release/vX.Y.Z`) that changes only VERSION, to `X.Y.Z`. The final needs its own
+   record `docs/release-gates/vX.Y.Z.json` and verdicts, committed on `main` after that
+   pull request lands, as in step 2.
+4. `CUT-FINAL` (decided on `main`): `main` is at `X.Y.Z`, `vX.Y.Z` does not exist, the
+   milestone is empty and both gates pass at the head. The tag is cut at the `main` head
+   and published as the latest release.
+5. `BUMP-DEVEL` (decided on `devel`): once `vX.Y.Z` exists, the job pushes
+   `release/vN-dev` (a merge of `main`, then one signed commit setting VERSION to the next
+   version) and opens a pull request to `devel`. The next version is the lowest open
+   milestone version above the released one; with none, nothing happens. Merging `main`
+   first keeps the next promotion free of VERSION conflicts.
 
-- `PROMOTE`: on `devel`, when the milestone is empty, every gate passes for the
-  head, and an RC tag already points at that exact head, the `promote` job pushes
-  `release/vX.Y.Z` (the devel head plus one signed commit setting VERSION to
-  `X.Y.Z`) and opens a pull request to `main`. It enables auto-merge, so the pull
-  request merges only through the normal required checks; there is no ruleset
-  bypass. Once `main` carries plain `X.Y.Z`, the next run cuts the final tag. The
-  action is refused if main's VERSION already has this version or is newer, if the
-  branch exists, or if a pull request from that branch is open.
-- `BUMP-DEVEL`: on `devel`, once `vX.Y.Z` exists, the job pushes
-  `release/vN-dev` (a merge of `main`, then one signed commit setting VERSION to
-  the next version) and opens a pull request to `devel`. The next version is the
-  lowest open milestone version above the released one; with none, nothing
-  happens. Merging `main` first keeps the next promotion free of VERSION conflicts.
+A fix after an RC lands on `devel` as usual; the next run promotes it as
+`X.Y.Z-rc.N+1` through step 1, which merges `main` into the release branch first so the
+pull request has no VERSION conflict. Beyond VERSION and the release records and verdicts,
+`main` never carries anything that was not promoted from `devel`. `main` is decided
+first, so an RC in progress on `main` is never overtaken by the `devel` promotion. An
+existing final tag prevents any further cut for that version, an RC tag that points at
+another commit is never moved or repeated, and each pull request step is skipped when
+its branch exists, or a release pull request for the same version is open.
+
+The decision tool reads the `candidate` version only for `main` (its `VERSION`); `devel`
+has no candidate. In the `decide` job the validator, the committed record and the
+verdict directory are consulted only for `main`; `devel` reports readiness from the
+check-runs API. The job takes no secrets. `release.yml` verifies that the tag equals
+`v` plus `VERSION` through `release_cut.py check-tag`, which accepts `X.Y.Z-rc.N` and
+`X.Y.Z` and refuses `X.Y.Z-dev`; the CMake version module and the validator already
+accept `-rc.N` in VERSION.
+
+### Version pull requests
 
 Pushes and pull requests made with the default `GITHUB_TOKEN` never start other
 workflows, so required checks would not run on them. The `promote` job therefore
 pushes and opens pull requests with `RELEASE_PR_TOKEN`, and holds only `contents:
 read` on the workflow token. Repository auto-merge must be enabled; if it cannot
 be enabled for a pull request, a warning is logged and the pull request waits for
-the normal merge path.
+the normal merge path. A release branch left behind by a pull request that was closed
+without merging must be deleted before the same step can run again.
 
 Configure the `release-cut` environment without a human approval requirement,
 the `RELEASE_PR_TOKEN` secret (a fine-grained personal access token for this
