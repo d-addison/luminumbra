@@ -1634,7 +1634,8 @@ TEST_F(DiagnosticContributionsGl, FrameSkyDepthTestPreservesLitBitsAndGlState) {
     description.far_plane = camera.GetFarPlane();
     const auto projection = camera.GetProjectionMatrix(2, 2);
     for (std::size_t index = 0; index < description.projection.size(); ++index) {
-        description.projection[index] = projection[index / 4][index % 4];
+        description.projection[index] = projection[static_cast<glm::length_t>(index / 4)]
+                                                  [static_cast<glm::length_t>(index % 4)];
     }
     const auto view = RenderView::Validate(description);
     ctx.render_view = &view;
