@@ -1271,3 +1271,7 @@ compare frame times with and without the flag before reading absolute numbers.
 
 Frame capture with PIX is not available for the OpenGL client: the PIX leg reports unsupported
 and points to RenderDoc or Nsight Graphics instead of reporting a capture as started.
+
+For Windows OpenGL frame captures, named groups and resource labels, use the
+[GPU capture recipe](gpu-capture-recipe.md). It covers RenderDoc, Nsight Graphics,
+native evidence and comparison with the separate CPU-side PIX capture.
