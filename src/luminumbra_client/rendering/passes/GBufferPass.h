@@ -22,6 +22,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra {
@@ -58,6 +59,28 @@ class RenderResourceRegistry;
 // (the official entity/fwd.hpp header declares the registry alias).
 class GBufferPass {
 public:
+    // Two cascade submissions share a hard frame budget; no world traversal or LOD requests.
+    static constexpr std::size_t kTreeCasterInstanceBudget = 2048;
+    static constexpr float kTreeCasterMaxDistance = 40.0f;
+    static constexpr std::size_t kTreeCasterCandidateBudget = 8192;
+    static constexpr std::size_t kTreeCasterGroupBudget = 256;
+    struct ShadowCasterView {
+        glm::vec3 camera_position{0.0f};
+        float time_seconds = 0.0f;
+        int cascade = 0;
+        GLuint static_model_texture_array = 0;
+        const decltype(GBufferPassInput::static_model_tex)& static_model_tex;
+    };
+    void draw_shadow_casters(Shader& caster, const ShadowCasterView& view);
+    struct ShadowCasterWork {
+        std::size_t candidate_visits = 0;
+        std::size_t submitted_instances = 0;
+    };
+    // Last cascade submission, including empty/refused submissions; no GL queries.
+    const ShadowCasterWork& shadow_caster_work() const noexcept {
+        return m_shadowCasterWork;
+    }
+
     struct CallerState {
         GLboolean cull_enabled = GL_FALSE;
         static CallerState QueryExternal();
@@ -293,6 +316,18 @@ private:
         bool active = false; // appeared this frame
     };
     std::unordered_map<std::uint64_t, InstanceBatchCached> m_visibleGroups;
+    struct ShadowCasterMaterial {
+        int alpha_test = 0;
+        int albedo_layer = -1;
+        bool two_sided = false;
+        float wind_strength = 0.0f;
+    };
+    static ShadowCasterMaterial classify_shadow_caster(const InstanceBatchCached& batch,
+                                                       const ShadowCasterView& view);
+    // Bounds: 256 group references and 1,024 matrices, capacity retained across frames.
+    std::vector<std::pair<std::uint64_t, const InstanceBatchCached*>> m_shadowCasterGroups;
+    std::vector<glm::mat4> m_shadowCasterMatrices;
+    ShadowCasterWork m_shadowCasterWork;
     struct ResolvedMesh {
         Mesh* first = nullptr;
         std::string second;

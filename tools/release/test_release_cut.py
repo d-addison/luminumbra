@@ -316,6 +316,31 @@ class CliTests(unittest.TestCase):
         self.assertEqual(lines[0], "existing=value")
         self.assertEqual(dict(line.split("=", 1) for line in lines[1:]), decision)
 
+    def candidate_cli(self, branch, head=HEAD):
+        return self.run_cli("candidate", "--branch", branch, "--head", head,
+                            "--version-file", str(self.files["VERSION"]), "--tags", str(self.files["tags"]))
+
+    def test_candidate_is_the_rc_the_gates_must_qualify(self):
+        other = "b" * 40
+        result = self.candidate_cli("devel")
+        self.assertEqual((result.returncode, result.stdout), (0, "0.3.2-rc.1\n"))
+        self.files["tags"].write_text(f"{other}\trefs/tags/v0.3.2-rc.2\n", encoding="utf-8")
+        self.assertEqual(self.candidate_cli("devel").stdout, "0.3.2-rc.3\n")
+        self.files["tags"].write_text(
+            f"{HEAD}\trefs/tags/v0.3.2-rc.1\n{other}\trefs/tags/v0.3.2-rc.2\n", encoding="utf-8")
+        self.assertEqual(self.candidate_cli("devel").stdout, "0.3.2-rc.1\n")
+
+    def test_candidate_for_main_is_the_final_and_refuses_mismatches(self):
+        self.files["VERSION"].write_text("0.3.2\n", encoding="utf-8")
+        self.assertEqual(self.candidate_cli("main").stdout, "0.3.2\n")
+        self.assertEqual(self.candidate_cli("devel").returncode, 1)
+        self.files["VERSION"].write_text("0.3.2-dev\n", encoding="utf-8")
+        self.assertEqual(self.candidate_cli("main").returncode, 1)
+        self.assertEqual(self.candidate_cli("devel", "short").returncode, 1)
+        self.files["VERSION"].write_text("garbage\n", encoding="utf-8")
+        result = self.candidate_cli("devel")
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+
     def test_promotion_inputs_through_the_cli(self):
         self.files["tags"].write_text(f"{HEAD}\trefs/tags/v0.3.2-rc.1\n", encoding="utf-8")
         main = self.root / "main-version"
@@ -447,6 +472,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("          fetch-depth: 0", decision)
         self.assertIn("          persist-credentials: false", decision)
         self.assertIn("for branch in main devel; do", decision)
+        # Gates qualify the candidate version (final, or the devel RC) in a checkout of the head.
+        self.assertIn('release_cut.py candidate --branch "$branch" --head "$head"', decision)
+        self.assertIn('git worktree add --detach "$tree" "$head"', decision)
+        self.assertIn('--repo-root "$tree"', decision)
+        self.assertIn('--version "$candidate" --tag-commit "$head"', decision)
+        self.assertIn('--verdicts "$tree/docs/release-gates/verdicts/v${candidate}"', decision)
+        self.assertIn('"$head:docs/release-gates/v${candidate}.json"', decision)
         for output in ("action", "tag", "sha", "reason"):
             self.assertIn(f"{output}: ${{{{ steps.decide.outputs.{output} }}}}", decision)
         shell = decision.split("        run: |\n", 1)[1]
@@ -458,8 +490,6 @@ class WorkflowTests(unittest.TestCase):
             self.assertRegex(shell, r"gh api --include --paginate [^\n]*" + endpoint)
         self.assertIn('milestones?state=all&per_page=100', shell)
         self.assertIn('--repository-id "$RELEASE_REPOSITORY_ID"', shell)
-        self.assertIn('--version "$core" --tag-commit "$head"', shell)
-        self.assertIn('git cat-file -e "$head:docs/release-gates/v${core}.json"', shell)
 
     def test_only_cut_can_write_and_dispatch(self):
         job = job_blocks(self.workflow)["cut"]
@@ -492,8 +522,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('test "${GITHUB_REF_TYPE}" = tag', identity)
         self.assertIn('release_cut.py check-tag --tag "$GITHUB_REF_NAME" --version-file VERSION', identity)
         self.assertIn('echo "version=${GITHUB_REF_NAME#v}"', identity)
-        self.assertIn('echo "gate_version=${core}"', identity)
-        self.assertIn("RELEASE_VERSION: ${{ steps.identity.outputs.gate_version }}", self.release)
+        self.assertNotIn("gate_version", self.release)
+        # The validator and the verdict directory use the full version, including -rc.N.
+        self.assertIn("RELEASE_VERSION: ${{ steps.identity.outputs.version }}", self.release)
+        self.assertIn('--verdicts "docs/release-gates/verdicts/v${RELEASE_VERSION}"', self.release)
         self.assertNotIn("publish", job_blocks(self.release))
         self.assertNotRegex(self.release, r"gh\s+release\s+edit\b")
 

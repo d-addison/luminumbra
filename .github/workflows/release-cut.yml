@@ -66,24 +66,33 @@ jobs:
             version=$(tr -d '\r' < version.txt)
             release_gate=fail
             native_gate=fail
-            if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-dev)?$ ]]; then
-              core=${version%-dev}
+            if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-dev)?$ ]] &&
+               candidate=$(python3 -I -B tools/release/release_cut.py candidate --branch "$branch" --head "$head" \
+                 --version-file version.txt --tags tags.txt); then
+              # The validator needs a checkout of exactly the candidate commit; the
+              # trusted scripts stay in this devel checkout.
+              tree="${RUNNER_TEMP}/gate-$branch"
+              git worktree add --detach "$tree" "$head" > /dev/null
               if gh api --include --paginate "repos/${GITHUB_REPOSITORY}/rules/branches/main?per_page=100" > "${RUNNER_TEMP}/release-rules.json" &&
                  gh api "repos/${GITHUB_REPOSITORY}/branches/main" > "${RUNNER_TEMP}/release-branch.json" &&
                  gh api --include --paginate "repos/${GITHUB_REPOSITORY}/commits/$head/statuses?per_page=100" > "${RUNNER_TEMP}/release-statuses.json" &&
                  gh api --include --paginate "repos/${GITHUB_REPOSITORY}/commits/$head/check-runs?filter=all&per_page=100" |
                    python3 -I -B tools/release/validate_release_gates.py \
+                     --repo-root "$tree" \
                      --repository "$GITHUB_REPOSITORY" \
                      --repository-id "$RELEASE_REPOSITORY_ID" \
-                     --version "$core" --tag-commit "$head" \
+                     --version "$candidate" --tag-commit "$head" \
+                     --verdicts "$tree/docs/release-gates/verdicts/v${candidate}" \
                      --rules "${RUNNER_TEMP}/release-rules.json" \
                      --branch "${RUNNER_TEMP}/release-branch.json" \
                      --statuses "${RUNNER_TEMP}/release-statuses.json" > "${RUNNER_TEMP}/release-gates-$branch.log" 2>&1; then
                 release_gate=pass
               fi
-              if git cat-file -e "$head:docs/release-gates/v${core}.json"; then
+              if git cat-file -e "$head:docs/release-gates/v${candidate}.json" &&
+                 git ls-tree --name-only "$head" "docs/release-gates/verdicts/v${candidate}/" | grep -q .; then
                 native_gate=pass
               fi
+              cat "${RUNNER_TEMP}/release-gates-$branch.log" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
             fi
             jq -n --arg head "$head" --arg release "$release_gate" --arg native "$native_gate" \
               '{commit:$head,results:{"release-gates":$release,"native-evidence":$native}}' > gates.json

@@ -37,18 +37,17 @@ jobs:
         run: |
           set -euo pipefail
           test "${GITHUB_REF_TYPE}" = tag
-          core=$(python3 -I -B tools/release/release_cut.py check-tag --tag "$GITHUB_REF_NAME" --version-file VERSION)
+          python3 -I -B tools/release/release_cut.py check-tag --tag "$GITHUB_REF_NAME" --version-file VERSION > /dev/null
           tag_object=$(git rev-parse "${GITHUB_REF_NAME}^{tag}")
           test "$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_object}" --jq .verification.verified)" = true
           python3 tools/ci/validate_public_tree.py
           python3 tools/ci/validate_assets.py --check config/public-asset-inventory.json
           echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          echo "gate_version=${core}" >> "$GITHUB_OUTPUT"
       - name: Verify release gates
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ steps.identity.outputs.gate_version }}
+          RELEASE_VERSION: ${{ steps.identity.outputs.version }}
           RELEASE_REPOSITORY_ID: ${{ github.repository_id }}
         run: |
           set -euo pipefail
@@ -62,6 +61,7 @@ jobs:
               --repository "${GITHUB_REPOSITORY}" \
               --repository-id "$RELEASE_REPOSITORY_ID" \
               --version "$RELEASE_VERSION" --tag-commit "$tag_commit" \
+              --verdicts "docs/release-gates/verdicts/v${RELEASE_VERSION}" \
               --rules "${RUNNER_TEMP}/release-rules.json" \
               --branch "${RUNNER_TEMP}/release-branch.json" \
               --statuses "${RUNNER_TEMP}/release-statuses.json"
@@ -189,7 +189,7 @@ jobs:
           $archive = Get-ChildItem build/package/luminumbra-*.zip | Select-Object -First 1
           python tools/release/validate_package.py $archive.FullName
           python tools/release/generate_sbom.py --root build/stage --name luminumbra-windows --version $env:GITHUB_REF_NAME.TrimStart('v') --output build/package/luminumbra-windows.spdx.json
-          Get-FileHash $archive.FullName -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $($archive.Name)" } | Set-Content build/package/SHA256SUMS-windows
+          Get-FileHash -Path $archive.FullName, build/package/luminumbra-windows.spdx.json -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $([System.IO.Path]::GetFileName($_.Path))" } | Set-Content build/package/SHA256SUMS-windows
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: build/package/luminumbra-*.zip

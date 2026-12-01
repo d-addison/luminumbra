@@ -211,6 +211,35 @@ def _decide(version_text, branch, head_sha, milestones, gates, tags,
                     f"Milestone is empty and every required gate passed for {branch}.")
 
 
+def candidate_version(version_text, branch, head_sha, tags) -> str | None:
+    """Return the release version whose gate record and verdicts qualify this head.
+
+    main qualifies the final X.Y.Z. devel qualifies the RC already tagged at the
+    head (the highest one) or, when none is, the next X.Y.Z-rc.N.
+    """
+    version = _version(version_text)
+    if version is None or not isinstance(head_sha, str) or not SHA.fullmatch(head_sha):
+        return None
+    if not isinstance(tags, dict):
+        return None
+    development = version.endswith("-dev")
+    core = version[:-4] if development else version
+    if branch == "main" and not development:
+        return core
+    if branch != "devel" or not development:
+        return None
+    pattern = re.compile(re.escape("v" + core) + r"-rc\.([1-9]\d*)")
+    highest, at_head = 0, 0
+    for tag, sha in tags.items():
+        match = pattern.fullmatch(tag) if isinstance(tag, str) and isinstance(sha, str) else None
+        if match:
+            number = int(match[1])
+            highest = max(highest, number)
+            if sha.lower() == head_sha.lower():
+                at_head = max(at_head, number)
+    return f"{core}-rc.{at_head or highest + 1}"
+
+
 def parse_ls_remote(text) -> dict:
     """Read tag refs, with peeled annotated refs winning in either line order."""
     tags, peeled = {}, {}
@@ -280,7 +309,21 @@ def main(argv=None):
     check_parser = commands.add_parser("check-tag")
     check_parser.add_argument("--tag", required=True)
     check_parser.add_argument("--version-file", required=True)
+    candidate_parser = commands.add_parser("candidate")
+    for argument in ("branch", "head", "version-file", "tags"):
+        candidate_parser.add_argument("--" + argument, required=True)
     args = parser.parse_args(argv)
+    if args.command == "candidate":
+        try:
+            found = candidate_version(_read_text(args.version_file), args.branch, args.head,
+                                      parse_ls_remote(_read_text(args.tags)))
+        except (OSError, ValueError):
+            found = None
+        if found is None:
+            print("No release candidate version can be derived.", file=sys.stderr)
+            return 1
+        print(found)
+        return 0
     if args.command == "check-tag":
         try:
             core = tag_matches_version(args.tag, _read_text(args.version_file))
