@@ -2911,7 +2911,14 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("(sunMask + sunCorona + sunCore * 2.2) * solarVisibility", main)
         clouds = block(source, "vec3 renderClouds(")
         self.assertIn("dayFactor * sunlight", clouds)
-        self.assertIn("twilightGlow(viewDir) * (1.0 - dayFactor) * structureWeight", clouds)
+        self.assertIn("twilightGlow(viewDir) * (1.0 - dayFactor) * twilightLightWeight", clouds)
+        expression = re.search(r"float twilightLightWeight = (.*?);", clouds, re.S).group(1)
+        for coverage in (0.0, 0.1, 0.3, 0.5, 0.8, 0.9, 1.0):
+            weight = self.scalar(expression, u_cloudCoverageAmount=coverage)
+            self.assertGreaterEqual(weight, 0.6)
+            self.assertLessEqual(weight, 1.0)
+            if coverage >= 0.8:
+                self.assertEqual(weight, 1.0)
 
     def test_taau_sky_bypass_precedes_history_and_sharpen_in_live_and_replay(self):
         shader = read(ROOT / "res/shaders/taau_resolve.frag")
@@ -4759,8 +4766,12 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
 
     def test_shadow_footprint_rejects_every_incomplete_quad_with_the_existing_sentinel(self):
         validity = block(self.lighting, "bool diagnosticPositionAt(")
+        bounds = block(self.lighting, "bool diagnosticUvInsideTarget(")
+        self.assertIn("all(greaterThanEqual(uv, vec2(0.0))) && "
+                      "all(lessThanEqual(uv, vec2(1.0)))", bounds)
+        self.assertIn("diagnosticUvInsideTarget(uv) && reconstructed", validity)
         for statement in ("farWorldPosition(gPosition, u_sceneDepth, uv, position)",
-                          "reconstructed && !any(isnan(position)) && !any(isinf(position))",
+                          "reconstructed && !any(isnan(position)) &&",
                           "dot(position, position) >= 1e-8"):
             self.assertIn(statement, validity)
         main = block(self.lighting, "void main()")

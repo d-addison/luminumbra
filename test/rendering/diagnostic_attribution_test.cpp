@@ -3628,7 +3628,7 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
     EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_water_shader")),
               0xd67c8f18b2ac2e97ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x7de018e9af3b4856ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0xb05d6487dadc9f3eull);
     EXPECT_EQ(SourceHash(WithoutWhitespace(Body(source, "void WaterPass::generate_caustics("))),
               0x8c4337d5736a5069ull);
 }
@@ -4106,6 +4106,12 @@ TEST(DiagnosticAttribution, RecordDrawUsesAttributionAndOneErrorReadWithoutQueri
     Before(draw, "GBufferDiagnosticCapture::Current()", "AttributedGl::Submit(");
     Before(draw, "if (HasError())", "AttributedGl::Submit(");
     EXPECT_EQ(Count(draw, "HasError()"), 1u);
+    Contains(draw, "const bool after_draw = std::exchange(draw_since_error_read_, false);");
+    Contains(draw,
+             "if (HasError()) {\n        if (after_draw) {\n            ++drained_errors_;\n"
+             "        }\n        return false;\n    }");
+    Before(draw, "static_cast<GLuint>(record_index));", "draw_since_error_read_ = true;");
+    Before(draw, "draw_since_error_read_ = true;", "return true;");
     EXPECT_EQ(Count(draw, "glDrawElementsInstancedBaseVertexBaseInstance,"), 1u);
     EXPECT_EQ(draw.find("glGet"), std::string::npos);
     EXPECT_EQ(draw.find("glBind"), std::string::npos);

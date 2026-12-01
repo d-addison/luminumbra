@@ -588,6 +588,32 @@ MigratedWaterOracle(const std::vector<std::int32_t>& source, int old_res, int ne
     return result;
 }
 
+std::vector<std::int32_t>
+MigratedDepthOracle(const std::vector<std::int32_t>& source, int old_res, int new_res) {
+    std::vector<std::int32_t> result(static_cast<std::size_t>(new_res * new_res));
+    const int covered_side = std::max(1, old_res / new_res);
+    const int covered_area = covered_side * covered_side;
+    std::int64_t cumulative = 0;
+    std::int64_t rounded_previous = 0;
+    for (int z = 0; z < new_res; ++z) {
+        for (int x = 0; x < new_res; ++x) {
+            // Integrate each destination footprint, then difference rounded
+            // cumulative volume. Refinement's footprint lies in one source cell.
+            for (int sz = z * old_res / new_res; sz < z * old_res / new_res + covered_side; ++sz) {
+                for (int sx = x * old_res / new_res; sx < x * old_res / new_res + covered_side;
+                     ++sx) {
+                    cumulative += std::max(0, source[static_cast<std::size_t>(sz * old_res + sx)]);
+                }
+            }
+            const auto rounded = (cumulative + covered_area / 2) / covered_area;
+            result[static_cast<std::size_t>(z * new_res + x)] =
+                static_cast<std::int32_t>(rounded - rounded_previous);
+            rounded_previous = rounded;
+        }
+    }
+    return result;
+}
+
 TEST(WaterSeedInputs, MigrationKeepsInt32ExtremesInBothDirections) {
     constexpr std::int32_t kMax = std::numeric_limits<std::int32_t>::max();
     constexpr std::int32_t kMin = std::numeric_limits<std::int32_t>::min();
@@ -1177,7 +1203,14 @@ TEST(WaterSeedInputs, EditedChannelAndDamSurviveMigrationAndSavedContinuation) {
             EXPECT_EQ(fixture.water().MigrateChunksToSimResolution(fixture.chunks()),
                       old_res == new_res ? 0u : 1u);
             EXPECT_EQ(chunk.water_bed_mm, MigratedWaterOracle(beds, old_res, new_res));
-            EXPECT_EQ(chunk.water_depth_mm, MigratedWaterOracle(depths, old_res, new_res));
+            EXPECT_EQ(chunk.water_depth_mm, MigratedDepthOracle(depths, old_res, new_res));
+            const auto old_mass = std::accumulate(depths.begin(), depths.end(), std::int64_t{0});
+            const auto new_mass = std::accumulate(
+                chunk.water_depth_mm.begin(), chunk.water_depth_mm.end(), std::int64_t{0});
+            // Volume is depth times cell area. Only one destination-cell mm
+            // quantum can be rounded, regardless of the number of cells.
+            EXPECT_LE(std::abs(new_mass * old_res * old_res - old_mass * new_res * new_res),
+                      old_res * old_res / 2);
             if (old_res == new_res) {
                 EXPECT_EQ(chunk.water_edge_flux, flux);
             } else {
@@ -1240,7 +1273,7 @@ TEST(WaterSeedInputs,
     fixture.water().SetSimResolution(16);
     EXPECT_EQ(fixture.water().MigrateChunksToSimResolution(fixture.chunks()), 1u);
     EXPECT_EQ(chunk.water_bed_mm, MigratedWaterOracle(beds, old_res, 16));
-    EXPECT_EQ(chunk.water_depth_mm, MigratedWaterOracle(depths, old_res, 16));
+    EXPECT_EQ(chunk.water_depth_mm, MigratedDepthOracle(depths, old_res, 16));
     const auto complete_beds = chunk.water_bed_mm;
     const auto complete_depths = chunk.water_depth_mm;
     fixture.water().SetSimResolution(8);
@@ -3353,6 +3386,568 @@ TEST(WaterSeedInputs, AdmittedWakeAndStepClaimOnlyWaterOwnership) {
             EXPECT_EQ(chunk->water_edge_flux, std::vector<std::int32_t>(128, 0));
         }
     }
+}
+
+TEST(WaterSeedInputs, GeneratedRiverConsumesPreparedInputsAndSavedDryStateIsNotReseeded) {
+    SeedFixture prepared;
+    SeedFixture direct;
+    auto params = SeedParams();
+    params.height_offset = 200.0f;
+    params.rivers_enabled = true;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    params.lake_threshold = 2.0f;
+    prepared.world().set_params(params);
+    direct.world().set_params(params);
+    prepared.water().SetHydrology(true, 0, 0);
+    direct.water().SetHydrology(true, 0, 0);
+    auto& chunk = *prepared.chunks().begin()->second;
+    chunk.is_water_sleeping.store(true);
+    prepared.prepare(chunk);
+    prepared.tick();
+    ASSERT_EQ(prepared.water().dbg_seed_attribution().precomputed_columns, 1u);
+    direct.water().InitializeGeneratedWater(*direct.chunks().begin()->second);
+    ExpectSameWater(prepared, direct);
+    const float wx = static_cast<float>(chunk.get_coords().x * CHUNK_SIZE_X) + 0.5f;
+    const float wz = static_cast<float>(chunk.get_coords().z * CHUNK_SIZE_Z) + 0.5f;
+    const auto expected = static_cast<std::int32_t>(
+        std::lround(params.river_depth * prepared.world().RiverInfluenceAt(wx, wz) * 1000.0f));
+    ASSERT_GT(prepared.world().GetTerrainHeightAt(wx, wz), SEA_LEVEL);
+    ASSERT_GT(expected, 20);
+    EXPECT_NEAR(chunk.water_depth_mm[0], expected, 1);
+
+    // Persist an intentionally drained grid. The normal load/adopt/update path
+    // must retain the saved volume even though worldgen now supplies river water.
+    std::fill(chunk.water_depth_mm.begin(), chunk.water_depth_mm.end(), 0);
+    chunk.water_level_data = chunk.water_sim_terrain_height;
+    chunk.mark_water_data_dirty();
+    WorldStreamingState saved;
+    ASSERT_TRUE(saved.insert_chunk(prepared.chunks().begin()->second));
+    WorldStreamingState restored;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(Persistence::LoadWorldStreamingStateSnapshotJson(
+        Persistence::SerializeWorldStreamingStateSnapshotJson(saved), restored, errors));
+    ASSERT_TRUE(errors.empty());
+    const auto loaded = restored.snapshot_chunks();
+    ASSERT_EQ(loaded.size(), 1u);
+    ASSERT_TRUE(loaded[0]);
+    ASSERT_TRUE(loaded[0]->has_water_authority());
+    loaded[0]->is_water_sleeping.store(false);
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    WaterSystem water(nullptr, &world);
+    water.SetHydrology(true, 0, 0);
+    ASSERT_TRUE(world.adopt_streamed_chunk(loaded[0]));
+    const std::unordered_map<ChunkID, std::shared_ptr<Chunk>> chunks{
+        {loaded[0]->get_id(), loaded[0]}};
+    entt::registry registry;
+    water.update(registry, chunks);
+    EXPECT_EQ(loaded[0]->water_depth_mm, std::vector<std::int32_t>(256, 0));
+    EXPECT_EQ(water.cells_stepped_last_update(), 256u);
+    EXPECT_EQ(water.debug_source_injected_mm(), 0);
+}
+
+TEST(WaterSeedInputs, GeneratedRiverDepthIsNonnegativeAndBoundedByCarvedBank) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.base_amplitude = params.peaks_amplitude = 0.0f;
+    params.continental_spline = {{-1, 0}, {1, 0}};
+    params.rivers_enabled = true;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    for (const float depth : {-4.0f, 0.0f, 4.0f}) {
+        for (const float carve_limit : {0.0f, 1.0f, 10.0f}) {
+            params.river_depth = depth;
+            params.river_max_carve = carve_limit;
+            SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+            WaterSystem water(nullptr, &world);
+            Chunk chunk({0, 0, 0});
+            water.InitializeGeneratedWater(chunk);
+            const float influence = world.RiverInfluenceAt(0.5f, 0.5f);
+            const float expected =
+                std::min(std::max(0.0f, depth * influence), carve_limit * influence);
+            EXPECT_NEAR(chunk.water_depth_mm[0],
+                        static_cast<std::int32_t>(std::lround(expected * 1000.0f)),
+                        1);
+            EXPECT_LE(world.WaterLevelAt(0.5f, 0.5f), params.height_offset);
+        }
+    }
+    params.river_depth = 4.0f;
+    params.river_max_carve = 10.0f;
+    params.rivers_enabled = false;
+    SHIELD_WorldSystem disabled(nullptr, nullptr, params, 777);
+    EXPECT_EQ(disabled.WaterLevelAt(0.5f, 0.5f), SEA_LEVEL);
+    params.rivers_enabled = true;
+    params.height_offset = -100.0f;
+    SHIELD_WorldSystem ocean(nullptr, nullptr, params, 777);
+    EXPECT_EQ(ocean.WaterLevelAt(0.5f, 0.5f), SEA_LEVEL);
+    params.height_offset = 200.0f;
+    params.lakes_enabled = true;
+    params.lake_threshold = -2.0f;
+    SHIELD_WorldSystem lake(nullptr, nullptr, params, 777);
+    EXPECT_EQ(lake.WaterLevelAt(0.5f, 0.5f), params.height_offset - params.lake_bank_offset);
+}
+
+TEST(WaterSeedInputs, CanonicalSeedBatchMatchesScalarDepthBitsWithRiversAndHydro) {
+    auto params = SeedParams();
+    params.height_offset = 200.0f;
+    params.rivers_enabled = true;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    params.lake_threshold = 2.0f;
+    params.cliffs_enabled = true;
+    for (const bool hydro : {false, true}) {
+        SCOPED_TRACE(hydro);
+        params.hydro_enabled = hydro;
+        const SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+        // Independent oracle: the original scalar quadrature and integer remap.
+        const auto scalar_seed = [&world](std::span<std::int32_t> destination,
+                                          const IVec3& coords,
+                                          int resolution,
+                                          bool& river_bearing) {
+            std::array<std::int32_t, 256> depths{};
+            for (int z = 0; z < 16; ++z) {
+                for (int x = 0; x < 16; ++x) {
+                    const float wx =
+                        static_cast<float>(coords.x * CHUNK_SIZE_X) + static_cast<float>(x) + 0.5f;
+                    const float wz =
+                        static_cast<float>(coords.z * CHUNK_SIZE_Z) + static_cast<float>(z) + 0.5f;
+                    const float rest = world.WaterLevelAt(wx, wz);
+                    const float bed = world.GetTerrainHeightAt(wx, wz);
+                    river_bearing = river_bearing || rest > bed;
+                    const double depth = std::round(static_cast<double>(rest - bed) * 1000.0);
+                    // Match the inline initializer's saturating quantization boundary.
+                    depths[static_cast<std::size_t>(z * 16 + x)] =
+                        std::isnan(depth)
+                            ? 0
+                            : static_cast<std::int32_t>(std::clamp(
+                                  depth,
+                                  0.0,
+                                  static_cast<double>(std::numeric_limits<std::int32_t>::max())));
+                }
+            }
+            return ResampleWaterDepths(depths, 16, destination, resolution);
+        };
+        // Include negative chunks and both sides of hydro-region boundaries.
+        for (const IVec3 coords :
+             {IVec3(-1, 0, -1), IVec3(0), IVec3(31, 0, 31), IVec3(-33, 0, -33)}) {
+            SCOPED_TRACE(::testing::Message() << "x=" << coords.x << " z=" << coords.z);
+            bool river_bearing = false;
+            for (const int resolution : {8, 32, 64}) {
+                SCOPED_TRACE(resolution);
+                const auto cells = static_cast<std::size_t>(resolution * resolution);
+                std::vector<std::int32_t> scalar(cells, -1);
+                std::vector<std::int32_t> batched(cells, -1);
+                ASSERT_TRUE(scalar_seed(scalar, coords, resolution, river_bearing));
+                ASSERT_TRUE(ComputeConservativeWaterSeedDepths(batched, coords, resolution, world));
+                EXPECT_EQ(batched, scalar);
+            }
+            ASSERT_TRUE(river_bearing);
+        }
+    }
+}
+
+TEST(WaterSeedInputs, CanonicalSeedUsesOneHeightBatchAndNoScalarTerrainQueries) {
+    struct RecordingSampler {
+        mutable std::size_t batch_calls = 0;
+        mutable std::size_t scalar_calls = 0;
+        mutable std::vector<std::pair<float, float>> batch_positions;
+        mutable std::vector<std::pair<float, float>> water_positions;
+
+        float WaterLevelAt(float x, float z) const {
+            water_positions.emplace_back(x, z);
+            return 0.0f;
+        }
+        float GetTerrainHeightAt(float, float) const {
+            ++scalar_calls;
+            return -1.0f;
+        }
+        void ComputeShapedHeightsAtPositions(const float* xs,
+                                             const float* zs,
+                                             std::size_t count,
+                                             float* beds) const {
+            ++batch_calls;
+            EXPECT_TRUE(water_positions.empty());
+            ASSERT_EQ(count, 256u);
+            for (std::size_t cell = 0; cell < count; ++cell) {
+                batch_positions.emplace_back(xs[cell], zs[cell]);
+                beds[cell] = -1.0f;
+            }
+        }
+    };
+    const RecordingSampler sampler;
+    const IVec3 coords(-2, 0, 3);
+    std::array<std::int32_t, 64> depths{};
+    ASSERT_TRUE(ComputeConservativeWaterSeedDepths(depths, coords, 8, sampler));
+    EXPECT_EQ(sampler.batch_calls, 1u);
+    EXPECT_EQ(sampler.scalar_calls, 0u);
+    ASSERT_EQ(sampler.batch_positions.size(), 256u);
+    ASSERT_EQ(sampler.water_positions.size(), 256u);
+    for (std::size_t cell = 0; cell < 256; ++cell) {
+        const float wx =
+            static_cast<float>(coords.x * CHUNK_SIZE_X) + static_cast<float>(cell % 16) + 0.5f;
+        const float wz =
+            static_cast<float>(coords.z * CHUNK_SIZE_Z) + static_cast<float>(cell / 16) + 0.5f;
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(sampler.batch_positions[cell].first),
+                  std::bit_cast<std::uint32_t>(wx));
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(sampler.batch_positions[cell].second),
+                  std::bit_cast<std::uint32_t>(wz));
+        EXPECT_EQ(sampler.water_positions[cell], sampler.batch_positions[cell]);
+    }
+    EXPECT_TRUE(
+        std::all_of(depths.begin(), depths.end(), [](auto depth) { return depth == 1000; }));
+}
+
+TEST(WaterSeedInputs, CanonicalSeedRetainsSubCellChannelAndRoundsVolumeOnce) {
+    struct ChannelSampler {
+        mutable int water_queries = 0;
+        mutable int terrain_queries = 0;
+        float WaterLevelAt(float x, float z) const {
+            ++water_queries;
+            return x == -15.5f && z == -15.5f ? 201.001f : 200.0f;
+        }
+        float GetTerrainHeightAt(float, float) const {
+            ++terrain_queries;
+            return 200.0f;
+        }
+        void ComputeShapedHeightsAtPositions(const float* xs,
+                                             const float* zs,
+                                             std::size_t count,
+                                             float* beds) const {
+            for (std::size_t cell = 0; cell < count; ++cell) {
+                beds[cell] = GetTerrainHeightAt(xs[cell], zs[cell]);
+            }
+        }
+    };
+    const ChannelSampler sampler;
+    for (const int resolution : {2, 4, 8, 16, 32}) {
+        SCOPED_TRACE(resolution);
+        std::vector<std::int32_t> depths(static_cast<std::size_t>(resolution * resolution));
+        const int previous_water_queries = sampler.water_queries;
+        const int previous_terrain_queries = sampler.terrain_queries;
+        ASSERT_TRUE(ComputeConservativeWaterSeedDepths(depths, {-1, 0, -1}, resolution, sampler));
+        EXPECT_EQ(sampler.water_queries - previous_water_queries, 256);
+        EXPECT_EQ(sampler.terrain_queries - previous_terrain_queries, 256);
+        const auto sum = std::accumulate(depths.begin(), depths.end(), std::int64_t{0});
+        // Compare in quarter-mm*m^2 units, including regional's 0.5 m grid.
+        const std::int64_t area_quarters = 1024 / (resolution * resolution);
+        EXPECT_LE(std::abs(sum * area_quarters - 1001 * 4), area_quarters / 2);
+        EXPECT_GT(depths.front(), 0);
+        EXPECT_EQ(depths.back(), 0);
+    }
+    // A cell-centre probe on Medium misses this entire 1 m channel.
+    EXPECT_EQ(sampler.WaterLevelAt(-15.0f, -15.0f), 200.0f);
+}
+
+TEST(WaterSeedInputs, RiverShapesConserveCanonicalVolumeThrough64CellsPerSide) {
+    struct RiverSampler {
+        int shape;
+        float WaterLevelAt(float x, float z) const {
+            const int column = static_cast<int>(x + 16.0f);
+            const int row = static_cast<int>(z + 16.0f);
+            bool wet = false;
+            switch (shape) {
+                case 0:
+                    wet = column == 7 || column == 8;
+                    break;
+                case 1:
+                    wet = std::abs(column - row) <= 1;
+                    break;
+                case 2:
+                    wet = column == 0 || row == 15; // Channel touches two chunk edges.
+                    break;
+                default:
+                    wet = column == (row / 4) * 3;
+                    break;
+            }
+            return wet ? static_cast<float>(1001 + row * 37) / 1000.0f : 0.0f;
+        }
+        float GetTerrainHeightAt(float x, float) const {
+            // Include standing sea/lake water alongside each channel.
+            return x < -12.0f ? -0.125f : 0.0f;
+        }
+        void ComputeShapedHeightsAtPositions(const float* xs,
+                                             const float* zs,
+                                             std::size_t count,
+                                             float* beds) const {
+            for (std::size_t cell = 0; cell < count; ++cell) {
+                beds[cell] = GetTerrainHeightAt(xs[cell], zs[cell]);
+            }
+        }
+    };
+    for (const int shape : {0, 1, 2, 3}) {
+        SCOPED_TRACE(shape);
+        const RiverSampler sampler{shape};
+        std::int64_t canonical_volume = 0;
+        for (int z = 0; z < 16; ++z) {
+            for (int x = 0; x < 16; ++x) {
+                const float wx = -15.5f + static_cast<float>(x);
+                const float wz = -15.5f + static_cast<float>(z);
+                canonical_volume += static_cast<std::int32_t>(
+                    std::round(static_cast<double>(sampler.WaterLevelAt(wx, wz) -
+                                                   sampler.GetTerrainHeightAt(wx, wz)) *
+                               1000.0));
+            }
+        }
+        ASSERT_GT(canonical_volume, 0);
+        for (const int resolution : {8, 16, 32, 64}) {
+            SCOPED_TRACE(resolution);
+            std::vector<std::int32_t> depths(static_cast<std::size_t>(resolution * resolution), -1);
+            ASSERT_TRUE(
+                ComputeConservativeWaterSeedDepths(depths, {-1, 0, -1}, resolution, sampler));
+            const auto sum = std::accumulate(depths.begin(), depths.end(), std::int64_t{0});
+            // Sixteenth-mm*m^2 units represent even the 0.25 m grid exactly.
+            const std::int64_t area = 4096 / (resolution * resolution);
+            EXPECT_LE(std::abs(sum * area - canonical_volume * 16), area / 2);
+            EXPECT_TRUE(std::all_of(depths.begin(), depths.end(), [](auto d) { return d >= 0; }));
+        }
+    }
+}
+
+TEST(WaterSeedInputs, CanonicalSeedRejectsInvalidExtentWithoutQueriesOrWrites) {
+    struct RefusingSampler {
+        float WaterLevelAt(float, float) const {
+            ADD_FAILURE() << "invalid extent must be refused before sampling";
+            return 0;
+        }
+        float GetTerrainHeightAt(float, float) const {
+            ADD_FAILURE() << "invalid extent must be refused before sampling";
+            return 0;
+        }
+        void
+        ComputeShapedHeightsAtPositions(const float*, const float*, std::size_t, float*) const {
+            ADD_FAILURE() << "invalid extent must be refused before sampling";
+        }
+    };
+    const RefusingSampler sampler;
+    const std::vector<float> heightmap(17u * 17u, 1.0f);
+    for (const int resolution : {std::numeric_limits<int>::min(),
+                                 -1,
+                                 0,
+                                 1,
+                                 3,
+                                 17,
+                                 33,
+                                 65,
+                                 128,
+                                 std::numeric_limits<int>::max()}) {
+        std::array<std::int32_t, 64> depths;
+        depths.fill(42);
+        EXPECT_FALSE(ComputeConservativeWaterSeedDepths(depths, {0, 0, 0}, resolution, sampler));
+        EXPECT_TRUE(
+            std::all_of(depths.begin(), depths.end(), [](auto value) { return value == 42; }));
+        std::array<float, 64> terrain;
+        terrain.fill(42.0f);
+        EXPECT_FALSE(SampleWaterSeedHeightmap(terrain, heightmap, resolution));
+        EXPECT_EQ(terrain.front(), 42.0f);
+        EXPECT_EQ(terrain.back(), 42.0f);
+    }
+    for (const std::size_t cells : {0u, 63u, 65u}) {
+        std::vector<std::int32_t> depths(cells, 42);
+        EXPECT_FALSE(ComputeConservativeWaterSeedDepths(depths, {0, 0, 0}, 8, sampler));
+        EXPECT_EQ(depths, std::vector<std::int32_t>(cells, 42));
+        std::vector<float> terrain(cells, 42.0f);
+        EXPECT_FALSE(SampleWaterSeedHeightmap(terrain, heightmap, 8));
+        EXPECT_EQ(terrain, std::vector<float>(cells, 42.0f));
+    }
+    for (const std::size_t cells : {0u, 1u, 288u, 290u}) {
+        const std::vector<float> partial(cells, -1000.0f);
+        std::array<float, 64> terrain;
+        terrain.fill(42.0f);
+        EXPECT_FALSE(SampleWaterSeedHeightmap(terrain, partial, 8));
+        EXPECT_TRUE(std::all_of(terrain.begin(), terrain.end(), [](auto h) { return h == 42.0f; }));
+    }
+}
+
+TEST(WaterSeedInputs, GeneratedRiverSeedsConservePhysicalVolumeAcrossSessionResolutions) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.rivers_enabled = true;
+    params.river_frequency = 0.09f;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    WaterSystem water(nullptr, &world);
+    for (const IVec3 coords : {IVec3(-1, 0, -1), IVec3(0), IVec3(3, 0, 2)}) {
+        Chunk canonical(coords);
+        water.SetSimResolution(16);
+        water.InitializeGeneratedWater(canonical);
+        const auto canonical_volume = std::accumulate(
+            canonical.water_depth_mm.begin(), canonical.water_depth_mm.end(), std::int64_t{0});
+        ASSERT_GT(canonical_volume, 0);
+        for (const int resolution : {2, 4, 8}) {
+            SCOPED_TRACE(resolution);
+            Chunk seeded(coords);
+            water.SetSimResolution(resolution);
+            water.InitializeGeneratedWater(seeded);
+            std::vector<std::int32_t> expected(seeded.water_depth_mm.size());
+            ASSERT_TRUE(ResampleWaterDepths(canonical.water_depth_mm, 16, expected, resolution));
+            EXPECT_EQ(seeded.water_depth_mm, expected);
+            const auto volume = std::accumulate(
+                seeded.water_depth_mm.begin(), seeded.water_depth_mm.end(), std::int64_t{0});
+            const std::int64_t area = (16 / resolution) * (16 / resolution);
+            EXPECT_LE(std::abs(volume * area - canonical_volume), area / 2);
+        }
+    }
+}
+
+TEST(WaterSeedInputs, CanonicalSeedQuantizationMatchesInlineBoundary) {
+    struct ConstantSampler {
+        float surface;
+        float WaterLevelAt(float, float) const {
+            return surface;
+        }
+        float GetTerrainHeightAt(float, float) const {
+            return 0.0f;
+        }
+        void ComputeShapedHeightsAtPositions(const float* xs,
+                                             const float* zs,
+                                             std::size_t count,
+                                             float* beds) const {
+            for (std::size_t cell = 0; cell < count; ++cell) {
+                beds[cell] = GetTerrainHeightAt(xs[cell], zs[cell]);
+            }
+        }
+    };
+    const std::array cases{
+        std::pair{-std::numeric_limits<float>::infinity(), std::int32_t{0}},
+        std::pair{-1.0f, std::int32_t{0}},
+        std::pair{0.0f, std::int32_t{0}},
+        std::pair{0.001f, std::int32_t{1}},
+        std::pair{std::numeric_limits<float>::max(), std::numeric_limits<std::int32_t>::max()},
+        std::pair{std::numeric_limits<float>::infinity(), std::numeric_limits<std::int32_t>::max()},
+        std::pair{std::numeric_limits<float>::quiet_NaN(), std::int32_t{0}}};
+    for (const auto& [surface, expected] : cases) {
+        const ConstantSampler sampler{surface};
+        std::array<std::int32_t, 64> depths{};
+        ASSERT_TRUE(ComputeConservativeWaterSeedDepths(depths, {0, 0, 0}, 8, sampler));
+        for (const auto depth : depths) {
+            EXPECT_EQ(depth, expected);
+        }
+    }
+}
+
+TEST(WaterSeedInputs, RiverConservationPreservesSuppliedEditedBeds) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.rivers_enabled = true;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    WaterSystem water(nullptr, &world);
+    for (const int resolution : {8, 16}) {
+        water.SetSimResolution(resolution);
+        for (const float bed : {-100.0f, 10000.0f}) {
+            Chunk chunk({0, 0, 0});
+            chunk.mark_sdf_loaded_or_edited();
+            const std::vector<float> terrain(static_cast<std::size_t>(resolution * resolution),
+                                             bed);
+            water.InitializeGeneratedWater(chunk, terrain);
+            for (int z = 0; z < resolution; ++z) {
+                for (int x = 0; x < resolution; ++x) {
+                    const float wx =
+                        (static_cast<float>(x) + 0.5f) * (16.0f / static_cast<float>(resolution));
+                    const float wz =
+                        (static_cast<float>(z) + 0.5f) * (16.0f / static_cast<float>(resolution));
+                    const auto expected = std::max<std::int32_t>(
+                        0,
+                        static_cast<std::int32_t>(std::round(
+                            static_cast<double>(world.WaterLevelAt(wx, wz) - bed) * 1000.0)));
+                    const auto cell = static_cast<std::size_t>(z * resolution + x);
+                    EXPECT_EQ(chunk.water_depth_mm[cell], expected);
+                    EXPECT_EQ(chunk.water_bed_mm[cell], static_cast<std::int32_t>(bed * 1000.0f));
+                }
+            }
+        }
+    }
+}
+
+TEST(WaterSeedInputs, RiverConservationSkipsEditedOwnersWithCompleteOrPartialHeightmaps) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.rivers_enabled = true;
+    params.river_frequency = 0.09f;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    WaterSystem water(nullptr, &world);
+    for (const int resolution : {2, 4, 8, 16}) {
+        SCOPED_TRACE(resolution);
+        water.SetSimResolution(resolution);
+        for (const std::size_t heightmap_size : {0u, 1u, 288u, 289u, 290u}) {
+            SCOPED_TRACE(heightmap_size);
+            Chunk chunk({0, 0, 0});
+            chunk.mark_sdf_loaded_or_edited();
+            chunk.current_lod.store(2);
+            chunk.heightmap_data.assign(heightmap_size, 10000.0f);
+            if (heightmap_size == 289u) {
+                for (int z = 0; z < 17; ++z) {
+                    for (int x = 0; x < 17; ++x) {
+                        chunk.heightmap_data[static_cast<std::size_t>(z * 17 + x)] +=
+                            static_cast<float>(x) * 0.25f + static_cast<float>(z) * 0.5f;
+                    }
+                }
+            }
+            // A partial explicit bed cannot conceal a complete edited heightmap.
+            const std::vector<float> partial(static_cast<std::size_t>(resolution * resolution - 1),
+                                             -10000.0f);
+            water.InitializeGeneratedWater(chunk, partial);
+            for (int z = 0; z < resolution; ++z) {
+                for (int x = 0; x < resolution; ++x) {
+                    const float wx =
+                        (static_cast<float>(x) + 0.5f) * (16.0f / static_cast<float>(resolution));
+                    const float wz =
+                        (static_cast<float>(z) + 0.5f) * (16.0f / static_cast<float>(resolution));
+                    const float bed = heightmap_size == 289u ? 10000.0f + wx * 0.25f + wz * 0.5f
+                                                             : world.GetTerrainHeightAt(wx, wz);
+                    const auto cell = static_cast<std::size_t>(z * resolution + x);
+                    const auto expected = std::max<std::int32_t>(
+                        0,
+                        static_cast<std::int32_t>(std::round(
+                            static_cast<double>(world.WaterLevelAt(wx, wz) - bed) * 1000.0)));
+                    EXPECT_EQ(chunk.water_bed_mm[cell],
+                              static_cast<std::int32_t>(std::round(bed * 1000.0f)));
+                    EXPECT_EQ(chunk.water_depth_mm[cell], expected);
+                }
+            }
+        }
+    }
+}
+
+TEST(WaterSeedInputs, ResolutionChangesConserveRepresentableVolumeInsteadOfDepthInterpolation) {
+    for (const int source_resolution : {2, 4, 8, 16, 32}) {
+        for (const int destination_resolution : {2, 4, 8, 16}) {
+            SeedFixture fixture;
+            auto& chunk = *fixture.chunks().begin()->second;
+            const auto cells = static_cast<std::size_t>(source_resolution * source_resolution);
+            chunk.has_water_sim.store(true);
+            chunk.current_water_resolution.store(source_resolution);
+            chunk.water_bed_mm.assign(cells, 1000);
+            chunk.water_depth_mm.assign(cells, 0);
+            chunk.water_depth_mm[0] = 1024;
+            fixture.water().SetSimResolution(destination_resolution);
+            fixture.water().MigrateChunksToSimResolution(fixture.chunks());
+            const auto sum = std::accumulate(
+                chunk.water_depth_mm.begin(), chunk.water_depth_mm.end(), std::int64_t{0});
+            EXPECT_EQ(sum * source_resolution * source_resolution,
+                      1024 * destination_resolution * destination_resolution);
+        }
+    }
+    // Invalid/partial grids refuse before modifying any output storage.
+    const std::array<std::int32_t, 4> source{1, -1, 2, 3};
+    std::array<std::int32_t, 16> output{};
+    output.fill(123);
+    const auto unchanged = output;
+    for (const int resolution : {0, 1, 3, 64, std::numeric_limits<int>::max()}) {
+        EXPECT_FALSE(ResampleWaterDepths(source, resolution, output, 4));
+        EXPECT_FALSE(ResampleWaterDepths(source, 2, output, resolution));
+        EXPECT_EQ(output, unchanged);
+    }
+    EXPECT_FALSE(ResampleWaterDepths(source, 2, std::span(output).first(15), 4));
+    EXPECT_FALSE(ResampleWaterDepths(std::span(source).first(3), 2, output, 4));
+    EXPECT_FALSE(ResampleWaterDepths({}, 2, output, 4));
+    EXPECT_EQ(output, unchanged);
+    ASSERT_TRUE(ResampleWaterDepths(source, 2, output, 4));
+    EXPECT_EQ(std::accumulate(output.begin(), output.end(), 0), 24);
 }
 
 } // namespace

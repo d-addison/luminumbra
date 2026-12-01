@@ -1,10 +1,12 @@
 #include <gtest/gtest.h>
 
+#include "../fixtures/TerrainFixtureParams.h"
 #include "../support/GameSessionTestWorld.h"
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/CropLifecycleComponents.h"
 #include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/core/WaterSeedInputs.h"
 #include "luminumbra_common/persistence/SavedInputFile.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
@@ -66,6 +68,107 @@ auto Snapshot(const Chunk& chunk) {
                            chunk.is_water_state_dirty(),
                            chunk.has_water_authority(),
                            chunk.water_revision());
+}
+
+TEST(RegionalWater, PitRimDischargeScalesByFrontWidthForInteriorsAndSharedFaces) {
+    SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 1337);
+    struct EdgeCase {
+        const char* name;
+        std::int32_t depth;
+        bool flat_bed;
+        std::int32_t medium_head, high_head;
+        std::int32_t medium_momentum, high_momentum;
+        std::int32_t medium_flux, high_flux;
+    };
+    // A 4096 mm drop makes both acceleration and friction exact integers. An 8-cell
+    // Medium front and a 16-cell High front are each 16 m wide. For an unlimited rim,
+    // 200*8*4 == 400*16*1 mm*m^2; the old squared rim gain instead gave 800 at High.
+    const std::array cases{
+        EdgeCase{"rim", 2000, false, 4096, 4096, 0, 0, 200, 400},
+        EdgeCase{"carried momentum", 2000, false, 4096, 4096, 64, 128, 250, 500},
+        EdgeCase{"opposed momentum", 2000, false, 4096, 4096, -512, -1024, -200, -400},
+        EdgeCase{"touching columns", 4096, false, 4096, 4096, 0, 0, 200, 400},
+        EdgeCase{"submerged rim", 4097, false, 4096, 4096, 0, 0, 200, 800},
+        EdgeCase{"donor limited", 32, false, 4096, 4096, 0, 0, 32, 32},
+        EdgeCase{"dry", 0, false, 4096, 4096, 0, 0, 0, 0},
+        EdgeCase{"smooth slope", 2000, true, 2048, 1024, 0, 0, 100, 200},
+        EdgeCase{"level", 2000, true, 0, 0, 0, 0, 0, 0}};
+
+    const auto check_edge = [&](const EdgeCase& edge_case,
+                                int resolution,
+                                bool shared,
+                                bool is_x,
+                                bool reverse,
+                                WaterKernels::OverflowPolicy policy) {
+        SCOPED_TRACE(::testing::Message()
+                     << edge_case.name << " res=" << resolution << " shared=" << shared << " x="
+                     << is_x << " reverse=" << reverse << " policy=" << static_cast<int>(policy));
+        Chunk owner({-1, 0, -1}), neighbor(is_x ? IVec3(0, 0, -1) : IVec3(-1, 0, 0));
+        FillWater(owner, resolution, edge_case.depth);
+        FillWater(neighbor, resolution, edge_case.depth);
+        const auto head = resolution == 8 ? edge_case.medium_head : edge_case.high_head;
+        const auto momentum = resolution == 8 ? edge_case.medium_momentum : edge_case.high_momentum;
+        const auto expected = resolution == 8 ? edge_case.medium_flux : edge_case.high_flux;
+        const int sign = reverse ? -1 : 1;
+        const int edge_axis = shared ? resolution - 1 : resolution / 2 - 1;
+        for (int z = 0; z < resolution; ++z) {
+            for (int x = 0; x < resolution; ++x) {
+                const auto cell = static_cast<std::size_t>(z * resolution + x);
+                const bool upper = shared || (is_x ? x : z) <= edge_axis;
+                for (Chunk* chunk : {&owner, &neighbor}) {
+                    const bool high_side = (chunk == &owner && upper) != reverse;
+                    if (edge_case.flat_bed) {
+                        chunk->water_bed_mm[cell] = 10000;
+                        chunk->water_depth_mm[cell] = edge_case.depth + (high_side ? head : 0);
+                    } else {
+                        chunk->water_bed_mm[cell] = high_side ? 10000 : 10000 - head;
+                    }
+                }
+            }
+        }
+        for (int t = 0; t < resolution; ++t) {
+            const auto cell = static_cast<std::size_t>(is_x ? t * resolution + edge_axis
+                                                            : edge_axis * resolution + t);
+            owner.water_edge_flux[2 * cell + (is_x ? 0u : 1u)] = sign * momentum;
+        }
+        const auto before = Mass(owner) + Mass(neighbor);
+        const auto result = shared ? WaterKernels::StepSharedFace(owner, neighbor, is_x, policy)
+                                   : WaterKernels::StepInterior(owner, shield, {}, policy);
+        ASSERT_TRUE(result.applied);
+        EXPECT_FALSE(result.saturated);
+        EXPECT_EQ(result.source_mm, 0);
+        EXPECT_EQ(result.sink_mm, 0);
+        EXPECT_EQ(Mass(owner) + Mass(neighbor), before);
+        std::int64_t transferred = 0;
+        for (int t = 0; t < resolution; ++t) {
+            const auto cell = static_cast<std::size_t>(is_x ? t * resolution + edge_axis
+                                                            : edge_axis * resolution + t);
+            const auto flux = owner.water_edge_flux[2 * cell + (is_x ? 0u : 1u)];
+            EXPECT_EQ(flux, sign * expected);
+            transferred += static_cast<std::int64_t>(sign) * flux;
+        }
+        const std::int64_t cell_area = (16 / resolution) * (16 / resolution);
+        EXPECT_EQ(transferred * cell_area,
+                  static_cast<std::int64_t>(expected) * resolution * cell_area);
+        if (edge_case.high_flux == 2 * edge_case.medium_flux) {
+            EXPECT_EQ(transferred * cell_area,
+                      static_cast<std::int64_t>(edge_case.medium_flux) * 8 * 4);
+        }
+    };
+    for (const auto& edge_case : cases) {
+        for (const int resolution : {8, 16}) {
+            for (const bool shared : {false, true}) {
+                for (const bool is_x : {false, true}) {
+                    for (const bool reverse : {false, true}) {
+                        for (const auto policy : {WaterKernels::OverflowPolicy::Refuse,
+                                                  WaterKernels::OverflowPolicy::Saturate}) {
+                            check_edge(edge_case, resolution, shared, is_x, reverse, policy);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 TEST(RegionalWater, MissingAndPartialFluxReplacementPublishWaterChanges) {
@@ -4709,7 +4812,219 @@ TEST(RegionalWaterExecution, PhysicalSourcesPublishOnceAndOverflowDiscardsInject
     }
 }
 
-TEST(RegionalWaterExecution, GridPreparationPreservesIntegerCornersAndAccountsChangedVolume) {
+TEST(RegionalWaterExecution, GeneratedRiverDepthMatchesDirectPreparedAndRegionalSeeds) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.base_amplitude = 3.0f;
+    params.peaks_amplitude = 0.0f;
+    params.continental_spline = {{-1, 0}, {1, 0}};
+    params.rivers_enabled = true;
+    // A broad course keeps every sampled cell inside a river, above sea level.
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    params.river_depth = 4.0f;
+    params.river_max_carve = 10.0f;
+    params.hydro_enabled = true;
+    params.hydro_iterations = 1;
+    params.lakes_enabled = true;
+    params.lake_threshold = 2.0f; // No lake; retain the prepared-input shipping path.
+    for (const int resolution : {2, 4, 8, 16, 32}) {
+        SCOPED_TRACE(resolution);
+        SHIELD_WorldSystem shield(nullptr, nullptr, params, 777);
+        const std::vector chunks{std::make_shared<Chunk>(IVec3(0, 0, 0))};
+        auto ledger = PlanningLedger({{0, 0}});
+        Planning::Transaction stage;
+        stage.Begin(ledger, 0, chunks, {});
+        if (resolution >= 4) {
+            stage.PrepareGrid(chunks[0]->get_id(), shield, resolution);
+        }
+        // The legacy session supports 2..16; regional authority supports 4..32.
+        WaterSystem water(nullptr, &shield);
+        Chunk canonical({0, 0, 0});
+        water.SetSimResolution(16);
+        water.InitializeGeneratedWater(canonical);
+        std::vector<std::int32_t> expected_depths(
+            static_cast<std::size_t>(resolution * resolution));
+        ASSERT_TRUE(ResampleWaterDepths(canonical.water_depth_mm, 16, expected_depths, resolution));
+        Chunk direct({0, 0, 0});
+        HighWaterSeedInputs inputs;
+        if (resolution <= 16) {
+            water.SetSimResolution(resolution);
+            water.InitializeGeneratedWater(direct);
+            const auto sampling_scope = shield.acquire_worldgen_sample_scope();
+            ComputeWaterSeedInputs(inputs, {0, 0, 0}, resolution, shield);
+            ASSERT_TRUE(inputs.ready_for(resolution));
+        }
+        const auto* regional = stage.staged(chunks[0]->get_id());
+        ASSERT_NE(regional, nullptr);
+        for (int z = 0; z < resolution; ++z) {
+            for (int x = 0; x < resolution; ++x) {
+                const float wx =
+                    (static_cast<float>(x) + 0.5f) * (16.0f / static_cast<float>(resolution));
+                const float wz =
+                    (static_cast<float>(z) + 0.5f) * (16.0f / static_cast<float>(resolution));
+                const float bed = shield.GetTerrainHeightAt(wx, wz);
+                const auto cell = static_cast<std::size_t>(z * resolution + x);
+                const auto expected = expected_depths[cell];
+                ASSERT_GT(bed, SEA_LEVEL);
+                ASSERT_GT(expected, 20);
+                if (resolution >= 4) {
+                    EXPECT_EQ(regional->water_depth_mm[cell], expected);
+                }
+                if (resolution <= 16) {
+                    EXPECT_EQ(direct.water_depth_mm[cell], expected);
+                    EXPECT_EQ(inputs.rest[cell], direct.water_rest_level[cell]);
+                    EXPECT_EQ(inputs.terrain[cell], direct.water_sim_terrain_height[cell]);
+                    if (resolution == 16) {
+                        const float generated =
+                            params.river_depth * shield.RiverInfluenceAt(wx, wz);
+                        EXPECT_NEAR(expected,
+                                    static_cast<std::int32_t>(std::round(generated * 1000.0f)),
+                                    1);
+                        const auto prepared_depth = static_cast<std::int32_t>(std::round(
+                            static_cast<double>(inputs.rest[cell] - inputs.terrain[cell]) *
+                            1000.0));
+                        EXPECT_EQ(prepared_depth, direct.water_depth_mm[cell]);
+                    }
+                    if (resolution >= 4) {
+                        EXPECT_EQ(regional->water_depth_mm[cell], direct.water_depth_mm[cell]);
+                        EXPECT_EQ(regional->water_bed_mm[cell], direct.water_bed_mm[cell]);
+                    }
+                }
+            }
+        }
+        if (resolution >= 4) {
+            stage.Publish(&shield);
+            // A saved/drained crest stays dry: preparation never seeds an existing grid.
+            chunks[0]->water_depth_mm.assign(chunks[0]->water_depth_mm.size(), 0);
+            const auto bed_before = chunks[0]->water_bed_mm;
+            Planning::Transaction restored;
+            restored.Begin(ledger, 0, chunks, {});
+            restored.PrepareGrid(chunks[0]->get_id(), shield, resolution == 32 ? 16 : 32);
+            restored.Publish(&shield);
+            EXPECT_EQ(Mass(*chunks[0]), 0);
+            EXPECT_FALSE(bed_before.empty());
+        }
+    }
+}
+
+TEST(RegionalWaterExecution, RepeatedPreparationAndGeneratedInitializationPreserveEditedVolume) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.rivers_enabled = true;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    SHIELD_WorldSystem shield(nullptr, nullptr, params, 777);
+    WaterSystem water(nullptr, &shield);
+    for (const int resolution : {8, 16}) {
+        SCOPED_TRACE(resolution);
+        water.SetSimResolution(resolution);
+        auto ledger = PlanningLedger({{0, 0}});
+        const auto chunk = std::make_shared<Chunk>(IVec3(0, 0, 0));
+        const std::vector chunks{chunk};
+        Planning::Transaction stage;
+        stage.Begin(ledger, 0, chunks, {});
+        stage.PrepareGrid(chunk->get_id(), shield, resolution);
+        const auto* grid = stage.staged(chunk->get_id());
+        ASSERT_NE(grid, nullptr);
+        ASSERT_GT(Mass(*grid), 0);
+        const auto seeded = TransactionBytes(*grid);
+        stage.PrepareGrid(chunk->get_id(), shield, resolution);
+        EXPECT_EQ(TransactionBytes(*grid), seeded);
+        stage.Publish(&shield);
+
+        // A pit edit and partial drain must survive either initialization entry.
+        const std::unordered_map<ChunkID, std::shared_ptr<Chunk>> owners{{chunk->get_id(), chunk}};
+        ASSERT_GT(water.EditTerrainBed({8.0f, 0.0f, 8.0f}, -4000, 12.0f, &owners), 0);
+        for (auto& depth : chunk->water_depth_mm) {
+            depth /= 2;
+        }
+        const auto edited = TransactionBytes(*chunk);
+        Planning::Transaction prepared;
+        prepared.Begin(ledger, 0, chunks, {});
+        prepared.PrepareGrid(chunk->get_id(), shield, resolution);
+        prepared.Publish(&shield);
+        EXPECT_EQ(TransactionBytes(*chunk), edited);
+        water.InitializeGeneratedWater(*chunk);
+        EXPECT_EQ(TransactionBytes(*chunk), edited);
+
+        // Zero is also an initialized finite volume, never a request to refill.
+        std::fill(chunk->water_depth_mm.begin(), chunk->water_depth_mm.end(), 0);
+        const auto drained = TransactionBytes(*chunk);
+        water.InitializeGeneratedWater(*chunk);
+        EXPECT_EQ(TransactionBytes(*chunk), drained);
+    }
+}
+
+TEST(RegionalWaterExecution, EditedRiverBedsSkipGeneratedRemapAtEveryResolution) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.rivers_enabled = true;
+    params.river_frequency = 0.09f;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    SHIELD_WorldSystem shield(nullptr, nullptr, params, 777);
+    WaterSystem water(nullptr, &shield);
+    for (const int resolution : {4, 8, 16, 32}) {
+        SCOPED_TRACE(resolution);
+        for (const std::size_t heightmap_size : {0u, 1u, 288u, 289u, 290u}) {
+            SCOPED_TRACE(heightmap_size);
+            for (const float height : {-100.0f, 10000.0f}) {
+                SCOPED_TRACE(height);
+                auto ledger = PlanningLedger({{0, 0}});
+                const auto chunk = std::make_shared<Chunk>(IVec3(0, 0, 0));
+                chunk->mark_sdf_loaded_or_edited();
+                chunk->current_lod.store(2);
+                chunk->heightmap_data.assign(heightmap_size, height);
+                if (heightmap_size == 289u) {
+                    for (int z = 0; z < 17; ++z) {
+                        for (int x = 0; x < 17; ++x) {
+                            chunk->heightmap_data[static_cast<std::size_t>(z * 17 + x)] +=
+                                static_cast<float>(x) * 0.25f + static_cast<float>(z) * 0.5f;
+                        }
+                    }
+                }
+                const std::vector chunks{chunk};
+                const auto before = TransactionBytes(*chunk);
+                Planning::Transaction stage;
+                stage.Begin(ledger, 0, chunks, {});
+                stage.PrepareGrid(chunk->get_id(), shield, resolution);
+                EXPECT_EQ(TransactionBytes(*chunk), before);
+                stage.Publish(&shield);
+                for (int z = 0; z < resolution; ++z) {
+                    for (int x = 0; x < resolution; ++x) {
+                        const float wx = (static_cast<float>(x) + 0.5f) *
+                                         (16.0f / static_cast<float>(resolution));
+                        const float wz = (static_cast<float>(z) + 0.5f) *
+                                         (16.0f / static_cast<float>(resolution));
+                        const float bed = heightmap_size == 289u
+                                              ? height + wx * 0.25f + wz * 0.5f
+                                              : shield.GetTerrainHeightAt(wx, wz);
+                        const auto cell = static_cast<std::size_t>(z * resolution + x);
+                        const auto expected = std::max<std::int32_t>(
+                            0,
+                            static_cast<std::int32_t>(std::round(
+                                static_cast<double>(shield.WaterLevelAt(wx, wz) - bed) * 1000.0)));
+                        EXPECT_EQ(chunk->water_bed_mm[cell],
+                                  static_cast<std::int32_t>(std::round(bed * 1000.0f)));
+                        EXPECT_EQ(chunk->water_depth_mm[cell], expected);
+                    }
+                }
+                if (resolution <= 16) {
+                    water.SetSimResolution(resolution);
+                    Chunk direct({0, 0, 0});
+                    direct.mark_sdf_loaded_or_edited();
+                    direct.heightmap_data = chunk->heightmap_data;
+                    water.InitializeGeneratedWater(direct);
+                    EXPECT_EQ(direct.water_bed_mm, chunk->water_bed_mm);
+                    EXPECT_EQ(direct.water_depth_mm, chunk->water_depth_mm);
+                }
+            }
+        }
+    }
+}
+
+TEST(RegionalWaterExecution, GridPreparationConservesDepthVolumeAndAccountsQuantisation) {
     SHIELD_WorldSystem shield(nullptr, nullptr, TerrainGenParams{}, 1337);
     for (const int resolution : {4, 8, 16, 32}) {
         auto ledger = PlanningLedger({{0, 0}});
@@ -4722,7 +5037,8 @@ TEST(RegionalWaterExecution, GridPreparationPreservesIntegerCornersAndAccountsCh
         stage.PrepareGrid(chunks[0]->get_id(), shield, resolution);
         const auto* grid = stage.staged(chunks[0]->get_id());
         ASSERT_NE(grid, nullptr);
-        EXPECT_EQ(grid->water_depth_mm.front(), 2000);
+        EXPECT_EQ(grid->water_depth_mm.front(), resolution == 4 ? 1250 : 2000);
+        EXPECT_EQ(Mass(*grid) * 64, Mass(*chunks[0]) * resolution * resolution);
         EXPECT_EQ(grid->water_bed_mm.back(), -7000);
         EXPECT_EQ(grid->water_depth_mm.size(), static_cast<std::size_t>(resolution * resolution));
         EXPECT_EQ(TransactionBytes(*chunks[0]), before);
