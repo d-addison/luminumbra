@@ -2936,6 +2936,34 @@ class ServerArtifactWriterContract(unittest.TestCase):
                 self.assertNotIn("is_open()", source)
 
 
+def capture_refusals_before_verdict_placeholder(main_source):
+    """Return early exits between capture-option parsing and --verdict-out admission.
+
+    Only a missing --verdict-out path may refuse before the placeholder is written."""
+    begin = main_source.index('GetCommandLineIntOption(argc, argv, "--timelapse-frames"')
+    admission = main_source.index('GetCommandLineOption(argc, argv, "--verdict-out"', begin)
+    placeholder = main_source.index("IncompleteRunJson(", admission)
+    between = main_source[admission:placeholder]
+    early = re.findall(r"\breturn\b[^;]*;", main_source[begin:admission])
+    if len(re.findall(r"\breturn\b", between)) != 1 or "requires a path" not in between:
+        early.append("verdict admission refuses more than a missing path")
+    return early
+
+
+class CaptureVerdictPlaceholderContract(unittest.TestCase):
+    def test_placeholder_precedes_every_capture_option_refusal(self):
+        main = read_source("src/luminumbra_client/main_client.cpp")
+        self.assertEqual(capture_refusals_before_verdict_placeholder(main), [])
+        for option in ("--timelapse-daystep", "--timelapse-tod"):
+            self.assertIn(f'return refuse_verdict_run("invalid {option} value");', main)
+
+    def test_detects_a_refusal_ahead_of_the_placeholder(self):
+        regressed = ('GetCommandLineIntOption(argc, argv, "--timelapse-frames", 0);\n'
+                     'if (!ok) { return 2; }\nGetCommandLineOption(argc, argv, "--verdict-out", "");\n'
+                     'if (none) { "requires a path"; return 2; }\nWriteJson(out, IncompleteRunJson(mode));\n')
+        self.assertEqual(capture_refusals_before_verdict_placeholder(regressed), ["return 2;"])
+
+
 def load_tests(loader, tests, pattern):
     tests.addTests(loader.discover(str(ROOT / "test/tools"),
                                    pattern="test_region_authority_wiring.py",

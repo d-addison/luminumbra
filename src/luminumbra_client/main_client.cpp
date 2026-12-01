@@ -2146,28 +2146,6 @@ int main(int argc, char* argv[]) {
     g_app.capture.timelapse_rain = HasCommandLineFlag(argc, argv, "--timelapse-rain");
     g_app.capture.timelapse_rain_mm =
         GetCommandLineIntOption(argc, argv, "--timelapse-rain-mm", 18);
-    {
-        const std::string ds = GetCommandLineOption(argc, argv, "--timelapse-daystep", "");
-        if (!ds.empty()) {
-            if (!Luminumbra::Core::ParseNumber(ds, g_app.capture.timelapse_daystep)) {
-                LUMINUMBRA_CORE_ERROR("Invalid --timelapse-daystep value; refusing capture");
-                return 2;
-            }
-        }
-        const std::string t0 = GetCommandLineOption(argc, argv, "--timelapse-tod", "");
-        if (!t0.empty()) {
-            if (!Luminumbra::Core::ParseNumber(t0, g_app.capture.timelapse_tod)) {
-                LUMINUMBRA_CORE_ERROR("Invalid --timelapse-tod value; refusing capture");
-                return 2;
-            }
-        }
-        const std::string td = GetCommandLineOption(argc, argv, "--timelapse-dir", "");
-        g_app.capture.timelapse_dir = !td.empty()
-                                          ? std::filesystem::path(td)
-                                          : (!scenario_config.artifact_dir.empty()
-                                                 ? scenario_config.artifact_dir / "timelapse"
-                                                 : std::filesystem::path("timelapse"));
-    }
     const std::string verdict_out_arg = GetCommandLineOption(argc, argv, "--verdict-out", "");
     const std::filesystem::path verdict_out = Luminumbra::Filesystem::PathFromUtf8(verdict_out_arg);
     const std::string timelapse_weather =
@@ -2205,6 +2183,26 @@ int main(int argc, char* argv[]) {
                    ? result.exit_code()
                    : 2;
     };
+    {
+        const std::string ds = GetCommandLineOption(argc, argv, "--timelapse-daystep", "");
+        if (!ds.empty()) {
+            if (!Luminumbra::Core::ParseNumber(ds, g_app.capture.timelapse_daystep)) {
+                return refuse_verdict_run("invalid --timelapse-daystep value");
+            }
+        }
+        const std::string t0 = GetCommandLineOption(argc, argv, "--timelapse-tod", "");
+        if (!t0.empty()) {
+            if (!Luminumbra::Core::ParseNumber(t0, g_app.capture.timelapse_tod)) {
+                return refuse_verdict_run("invalid --timelapse-tod value");
+            }
+        }
+        const std::string td = GetCommandLineOption(argc, argv, "--timelapse-dir", "");
+        g_app.capture.timelapse_dir = !td.empty()
+                                          ? std::filesystem::path(td)
+                                          : (!scenario_config.artifact_dir.empty()
+                                                 ? scenario_config.artifact_dir / "timelapse"
+                                                 : std::filesystem::path("timelapse"));
+    }
     if (capture_verdict && ((g_app.capture.timelapse_frames <= 0 && !g_app.capture.survey_active) ||
                             (g_app.capture.timelapse_frames > 0 && g_app.capture.survey_active))) {
         return refuse_verdict_run("--verdict-out requires exactly one of timelapse or survey");
