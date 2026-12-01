@@ -60,6 +60,8 @@ inline bool ResampleWaterDepths(std::span<const std::int32_t> source,
 // cell's centre loses sub-cell channels. Remap integer depths instead: physical
 // volume differs by at most half a destination-cell mm per chunk. This runs only
 // at initialization; storage and sampling are bounded to 256 canonical cells.
+// Bed heights are batch-sampled with the scalar bits to avoid per-sample
+// hydro-cache locking and noise cost at boot.
 template<typename World>
 bool ComputeConservativeWaterSeedDepths(std::span<std::int32_t> destination,
                                         const IVec3& coords,
@@ -70,14 +72,28 @@ bool ComputeConservativeWaterSeedDepths(std::span<std::int32_t> destination,
         return false;
     }
     std::array<std::int32_t, 256> depths{};
+    std::array<float, 256> xs{};
+    std::array<float, 256> zs{};
+    std::array<float, 256> beds{};
     for (int z = 0; z < 16; ++z) {
         for (int x = 0; x < 16; ++x) {
             const float wx =
                 static_cast<float>(coords.x * CHUNK_SIZE_X) + static_cast<float>(x) + 0.5f;
             const float wz =
                 static_cast<float>(coords.z * CHUNK_SIZE_Z) + static_cast<float>(z) + 0.5f;
+            const auto cell = static_cast<std::size_t>(z * 16 + x);
+            xs[cell] = wx;
+            zs[cell] = wz;
+        }
+    }
+    world.ComputeShapedHeightsAtPositions(xs.data(), zs.data(), xs.size(), beds.data());
+    for (int z = 0; z < 16; ++z) {
+        for (int x = 0; x < 16; ++x) {
+            const auto cell = static_cast<std::size_t>(z * 16 + x);
+            const float wx = xs[cell];
+            const float wz = zs[cell];
             const float rest = world.WaterLevelAt(wx, wz);
-            const float bed = world.GetTerrainHeightAt(wx, wz);
+            const float bed = beds[cell];
             const double depth = std::round(static_cast<double>(rest - bed) * 1000.0);
             // Match the inline initializer's saturating quantization boundary.
             depths[static_cast<std::size_t>(z * 16 + x)] =

@@ -3487,6 +3487,116 @@ TEST(WaterSeedInputs, GeneratedRiverDepthIsNonnegativeAndBoundedByCarvedBank) {
     EXPECT_EQ(lake.WaterLevelAt(0.5f, 0.5f), params.height_offset - params.lake_bank_offset);
 }
 
+TEST(WaterSeedInputs, CanonicalSeedBatchMatchesScalarDepthBitsWithRiversAndHydro) {
+    auto params = SeedParams();
+    params.height_offset = 200.0f;
+    params.rivers_enabled = true;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    params.lake_threshold = 2.0f;
+    params.cliffs_enabled = true;
+    for (const bool hydro : {false, true}) {
+        SCOPED_TRACE(hydro);
+        params.hydro_enabled = hydro;
+        const SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+        // Independent oracle: the original scalar quadrature and integer remap.
+        const auto scalar_seed = [&world](std::span<std::int32_t> destination,
+                                          const IVec3& coords,
+                                          int resolution,
+                                          bool& river_bearing) {
+            std::array<std::int32_t, 256> depths{};
+            for (int z = 0; z < 16; ++z) {
+                for (int x = 0; x < 16; ++x) {
+                    const float wx =
+                        static_cast<float>(coords.x * CHUNK_SIZE_X) + static_cast<float>(x) + 0.5f;
+                    const float wz =
+                        static_cast<float>(coords.z * CHUNK_SIZE_Z) + static_cast<float>(z) + 0.5f;
+                    const float rest = world.WaterLevelAt(wx, wz);
+                    const float bed = world.GetTerrainHeightAt(wx, wz);
+                    river_bearing = river_bearing || rest > bed;
+                    const double depth = std::round(static_cast<double>(rest - bed) * 1000.0);
+                    // Match the inline initializer's saturating quantization boundary.
+                    depths[static_cast<std::size_t>(z * 16 + x)] =
+                        std::isnan(depth)
+                            ? 0
+                            : static_cast<std::int32_t>(std::clamp(
+                                  depth,
+                                  0.0,
+                                  static_cast<double>(std::numeric_limits<std::int32_t>::max())));
+                }
+            }
+            return ResampleWaterDepths(depths, 16, destination, resolution);
+        };
+        // Include negative chunks and both sides of hydro-region boundaries.
+        for (const IVec3 coords :
+             {IVec3(-1, 0, -1), IVec3(0), IVec3(31, 0, 31), IVec3(-33, 0, -33)}) {
+            SCOPED_TRACE(::testing::Message() << "x=" << coords.x << " z=" << coords.z);
+            bool river_bearing = false;
+            for (const int resolution : {8, 32, 64}) {
+                SCOPED_TRACE(resolution);
+                const auto cells = static_cast<std::size_t>(resolution * resolution);
+                std::vector<std::int32_t> scalar(cells, -1);
+                std::vector<std::int32_t> batched(cells, -1);
+                ASSERT_TRUE(scalar_seed(scalar, coords, resolution, river_bearing));
+                ASSERT_TRUE(ComputeConservativeWaterSeedDepths(batched, coords, resolution, world));
+                EXPECT_EQ(batched, scalar);
+            }
+            ASSERT_TRUE(river_bearing);
+        }
+    }
+}
+
+TEST(WaterSeedInputs, CanonicalSeedUsesOneHeightBatchAndNoScalarTerrainQueries) {
+    struct RecordingSampler {
+        mutable std::size_t batch_calls = 0;
+        mutable std::size_t scalar_calls = 0;
+        mutable std::vector<std::pair<float, float>> batch_positions;
+        mutable std::vector<std::pair<float, float>> water_positions;
+
+        float WaterLevelAt(float x, float z) const {
+            water_positions.emplace_back(x, z);
+            return 0.0f;
+        }
+        float GetTerrainHeightAt(float, float) const {
+            ++scalar_calls;
+            return -1.0f;
+        }
+        void ComputeShapedHeightsAtPositions(const float* xs,
+                                             const float* zs,
+                                             std::size_t count,
+                                             float* beds) const {
+            ++batch_calls;
+            EXPECT_TRUE(water_positions.empty());
+            ASSERT_EQ(count, 256u);
+            for (std::size_t cell = 0; cell < count; ++cell) {
+                batch_positions.emplace_back(xs[cell], zs[cell]);
+                beds[cell] = -1.0f;
+            }
+        }
+    };
+    const RecordingSampler sampler;
+    const IVec3 coords(-2, 0, 3);
+    std::array<std::int32_t, 64> depths{};
+    ASSERT_TRUE(ComputeConservativeWaterSeedDepths(depths, coords, 8, sampler));
+    EXPECT_EQ(sampler.batch_calls, 1u);
+    EXPECT_EQ(sampler.scalar_calls, 0u);
+    ASSERT_EQ(sampler.batch_positions.size(), 256u);
+    ASSERT_EQ(sampler.water_positions.size(), 256u);
+    for (std::size_t cell = 0; cell < 256; ++cell) {
+        const float wx =
+            static_cast<float>(coords.x * CHUNK_SIZE_X) + static_cast<float>(cell % 16) + 0.5f;
+        const float wz =
+            static_cast<float>(coords.z * CHUNK_SIZE_Z) + static_cast<float>(cell / 16) + 0.5f;
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(sampler.batch_positions[cell].first),
+                  std::bit_cast<std::uint32_t>(wx));
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(sampler.batch_positions[cell].second),
+                  std::bit_cast<std::uint32_t>(wz));
+        EXPECT_EQ(sampler.water_positions[cell], sampler.batch_positions[cell]);
+    }
+    EXPECT_TRUE(
+        std::all_of(depths.begin(), depths.end(), [](auto depth) { return depth == 1000; }));
+}
+
 TEST(WaterSeedInputs, CanonicalSeedRetainsSubCellChannelAndRoundsVolumeOnce) {
     struct ChannelSampler {
         mutable int water_queries = 0;
@@ -3498,6 +3608,14 @@ TEST(WaterSeedInputs, CanonicalSeedRetainsSubCellChannelAndRoundsVolumeOnce) {
         float GetTerrainHeightAt(float, float) const {
             ++terrain_queries;
             return 200.0f;
+        }
+        void ComputeShapedHeightsAtPositions(const float* xs,
+                                             const float* zs,
+                                             std::size_t count,
+                                             float* beds) const {
+            for (std::size_t cell = 0; cell < count; ++cell) {
+                beds[cell] = GetTerrainHeightAt(xs[cell], zs[cell]);
+            }
         }
     };
     const ChannelSampler sampler;
@@ -3547,6 +3665,14 @@ TEST(WaterSeedInputs, RiverShapesConserveCanonicalVolumeThrough64CellsPerSide) {
             // Include standing sea/lake water alongside each channel.
             return x < -12.0f ? -0.125f : 0.0f;
         }
+        void ComputeShapedHeightsAtPositions(const float* xs,
+                                             const float* zs,
+                                             std::size_t count,
+                                             float* beds) const {
+            for (std::size_t cell = 0; cell < count; ++cell) {
+                beds[cell] = GetTerrainHeightAt(xs[cell], zs[cell]);
+            }
+        }
     };
     for (const int shape : {0, 1, 2, 3}) {
         SCOPED_TRACE(shape);
@@ -3586,6 +3712,10 @@ TEST(WaterSeedInputs, CanonicalSeedRejectsInvalidExtentWithoutQueriesOrWrites) {
         float GetTerrainHeightAt(float, float) const {
             ADD_FAILURE() << "invalid extent must be refused before sampling";
             return 0;
+        }
+        void
+        ComputeShapedHeightsAtPositions(const float*, const float*, std::size_t, float*) const {
+            ADD_FAILURE() << "invalid extent must be refused before sampling";
         }
     };
     const RefusingSampler sampler;
@@ -3668,6 +3798,14 @@ TEST(WaterSeedInputs, CanonicalSeedQuantizationMatchesInlineBoundary) {
         }
         float GetTerrainHeightAt(float, float) const {
             return 0.0f;
+        }
+        void ComputeShapedHeightsAtPositions(const float* xs,
+                                             const float* zs,
+                                             std::size_t count,
+                                             float* beds) const {
+            for (std::size_t cell = 0; cell < count; ++cell) {
+                beds[cell] = GetTerrainHeightAt(xs[cell], zs[cell]);
+            }
         }
     };
     const std::array cases{
