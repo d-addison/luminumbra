@@ -20800,7 +20800,9 @@ TEST(GameSessionHeadlessWorldTest, BoundaryWaterAndFreezeIgnoreCameraFramesAndRe
     ASSERT_TRUE(resident.CreateWorld("Boundary resident", "1337", "default"));
     ASSERT_TRUE(moving.CreateWorld("Boundary moving", "1337", "default"));
     const std::array keys{RegionKey{0, 0}, RegionKey{1, 0}};
-    const std::array anchors{Vec3(504, 8, 8)};
+    // The 5x5 ring spans chunk rows 0 to 4, so the only cross-region seams are the five
+    // x=512 faces and the tested seam at row 0 sorts first in the funded seam list.
+    const std::array anchors{Vec3(504, 8, 40)};
     for (auto* session : {&resident, &moving}) {
         ASSERT_TRUE(session->SetHostSimulationAnchors(anchors));
         for (const auto coords : {IVec3(31, 0, 0), IVec3(32, 0, 0)}) {

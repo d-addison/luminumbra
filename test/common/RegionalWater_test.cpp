@@ -5679,7 +5679,7 @@ TEST(RegionalWaterAdmission, EightFractionallyFundedRegionsInitializeOnDetermini
             PlanningLedger({{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}, {6, 0}, {7, 0}});
         std::array<Vec3, 8> anchors{};
         for (std::size_t i = 0; i < anchors.size(); ++i) {
-            anchors[i] = Vec3(static_cast<float>(512 * i + 24), 0, 24);
+            anchors[i] = Vec3(static_cast<float>(512 * i + 40), 0, 40);
         }
         if (reverse) {
             std::reverse(anchors.begin(), anchors.end());
@@ -5696,7 +5696,8 @@ TEST(RegionalWaterAdmission, EightFractionallyFundedRegionsInitializeOnDetermini
             water.UpdateRegionalFromSimulation(registry, anchors, ledger, schedule, completed);
             const auto& visits = water.regional_work().visits;
             EXPECT_EQ(visits.size(), step == 0 ? 0u : 7u);
-            EXPECT_EQ(water.regional_work().residents_visited, 72u);
+            EXPECT_EQ(water.regional_work().residents_visited,
+                      Planning::kSimulationRingColumns * anchors.size());
             EXPECT_LE(water.regional_work().participants_visited, 7u);
             for (const auto id : visits) {
                 const auto chunk = shield.find_authoritative_chunk(Chunk::decode_id(id));
@@ -6478,13 +6479,17 @@ TEST(RegionalWaterAdmission, TerrainGenerationIsFundedBeforeResolvingSixtyFourAn
     shield.set_durable_residency(true);
     water.SetRegionalScheduling(true);
     water.SetSimResolution(16);
-    auto ledger = PlanningLedger({{0, 0}, {1, 0}, {0, 1}, {1, 1}});
+    auto ledger = PlanningLedger({{0, 0}, {1, 0}});
     std::array<Vec3, Planning::kMaxSimulationAnchors> anchors{};
+    // Each 5x5 ring stays inside its own region (80 m spacing, 36 anchors per region),
+    // so no cross-region seam competes with the funded terrain windows.
     for (std::size_t i = 0; i < anchors.size(); ++i) {
-        anchors[i] =
-            Vec3(static_cast<float>(40 + 96 * (i % 8)), 0, static_cast<float>(40 + 96 * (i / 8)));
+        const auto region = static_cast<float>(512 * (i / 36));
+        anchors[i] = Vec3(region + static_cast<float>(40 + 80 * ((i % 36) % 6)),
+                          0,
+                          static_cast<float>(40 + 80 * ((i % 36) / 6)));
     }
-    const auto schedule = ExecutionSchedule(0, {{0, 0}, {1, 0}, {0, 1}, {1, 1}});
+    const auto schedule = ExecutionSchedule(0, {{0, 0}, {1, 0}});
     entt::registry registry;
     std::vector<world::RegionWork> completed;
     water.UpdateRegionalFromSimulation(registry, anchors, ledger, schedule, completed);
