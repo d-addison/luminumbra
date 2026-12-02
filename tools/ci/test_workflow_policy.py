@@ -4808,7 +4808,14 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
                          "/jobs?filter=all&per_page=100"):
             self.assertIn(fragment, assembly)
         self.assertNotRegex(assembly, r"--evidence [\"']?owner-native-windows-smoke=")
-        self.assertNotRegex(assembly, r"\bsleep\b|gh run watch")
+        self.assertNotIn("gh run watch", assembly)
+        # request-evidence only dispatches the qualification capture, so assembly waits for a
+        # queued or running capture, with a bound, before it looks for successful evidence.
+        self.assertEqual(re.findall(r"\bsleep\b[^\n]*", assembly), ["sleep 60"])
+        wait = assembly.index("for attempt in $(seq 1 90); do")
+        self.assertLess(wait, assembly.index("&status=success&per_page=100"))
+        self.assertIn(r'.display_title == \"$qualification_title\" and .status != \"completed\"', assembly)
+        self.assertIn('if test "$attempt" -eq 90; then', assembly)
         self.assertIn("continue-on-error: true", next(step for step in steps(assembly) if "name: Download raw verdicts" in step))
         self.assertIn("release_records.py assemble", assembly)
         self.assertNotIn("/attempts/", assembly)

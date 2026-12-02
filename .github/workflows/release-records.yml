@@ -246,6 +246,19 @@ jobs:
               --jq '.jobs[] | select((.name | endswith("Windows / MSYS2 UCRT64")) and .conclusion == "success") | .id') || ucrt=''
             if test -n "$ucrt"; then evidence+=(--evidence "ucrt64-120-second-guard=$url"); fi
           fi
+          # request-evidence only dispatches the qualification capture. Wait (bounded) until no matching
+          # run is still queued or running, so a slow capture is not reported as missing evidence.
+          qualification_title="Qualification capture $QUALIFIED_COMMIT"
+          for attempt in $(seq 1 90); do
+            pending=$(gh api --paginate "repos/$GH_REPO/actions/workflows/performance.yml/runs?head_sha=$QUALIFIED_COMMIT&event=workflow_dispatch&branch=main&per_page=100" \
+              --jq ".workflow_runs[] | select(.head_sha == \"$QUALIFIED_COMMIT\" and .display_title == \"$qualification_title\" and .status != \"completed\") | .id") || pending=''
+            test -n "$pending" || break
+            if test "$attempt" -eq 90; then
+              echo "Qualification capture still running after the wait bound; assembling without it." >> "$GITHUB_STEP_SUMMARY"
+              break
+            fi
+            sleep 60
+          done
           captures=$(gh api --paginate "repos/$GH_REPO/actions/workflows/performance.yml/runs?head_sha=$QUALIFIED_COMMIT&event=workflow_dispatch&branch=main&status=success&per_page=100" \
             --jq ".workflow_runs[] | select(.head_sha == \"$QUALIFIED_COMMIT\" and .display_title == \"Qualification capture $QUALIFIED_COMMIT\") | .id") || captures=''
           qualification=''
