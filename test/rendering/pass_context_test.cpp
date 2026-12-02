@@ -28,6 +28,7 @@
 #include "luminumbra_client/rendering/passes/GlassOitPass.h"
 #include "luminumbra_client/rendering/passes/GroundDecalPass.h"
 #include "luminumbra_client/rendering/passes/LightingPass.h"
+#include "luminumbra_client/rendering/passes/LuminanceMeterPass.h"
 #include "luminumbra_client/rendering/passes/ParticlePass.h"
 #include "luminumbra_client/rendering/passes/PlantProcgenPass.h"
 #include "luminumbra_client/rendering/passes/ShadowPass.h"
@@ -4228,6 +4229,7 @@ public:
     ProgramCreations& operator=(const ProgramCreations&) = delete;
 
     int count = 0;
+    GLuint last_program = 0;
 
 private:
     static ProgramCreations*& current() {
@@ -4237,10 +4239,128 @@ private:
     static GLuint GLAPIENTRY Create() {
         auto& self = *current();
         ++self.count;
-        return self.create_program();
+        self.last_program = self.create_program();
+        return self.last_program;
     }
     PFNGLCREATEPROGRAMPROC create_program = glad_glCreateProgram;
 };
+
+struct LuminancePrewarmScene {
+    Luminumbra::Rendering::RenderResourceRegistry registry;
+    GLuint texture = MakeFloatTexture(2, 2, std::vector<float>(16, 1.0f));
+    RenderContext ctx;
+
+    LuminancePrewarmScene() {
+        ctx.registry = &registry;
+        ctx.lit_scene_color = registry.adopt_texture("lit_scene_color", texture);
+    }
+    ~LuminancePrewarmScene() {
+        glDeleteTextures(1, &texture);
+    }
+};
+
+TEST(PassContext,
+     LuminanceMeterPrewarmBuildsProgramBeforeFirstMeteredFrameAndFirstFrameCreatesNothing) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LuminancePrewarmScene scene;
+    ProgramCreations creations;
+    LuminanceMeterPass reference;
+    ASSERT_TRUE(reference.execute(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 1);
+    EXPECT_TRUE(reference.program_ready());
+    reference.destroy();
+
+    LuminanceMeterPass pass;
+    ASSERT_TRUE(pass.prewarm(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_TRUE(pass.program_ready());
+    EXPECT_FALSE(pass.initialized());
+    ASSERT_TRUE(pass.prewarm(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_FALSE(pass.initialized());
+    ASSERT_TRUE(pass.execute(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_TRUE(pass.initialized());
+    const void* result = nullptr;
+    std::size_t bytes = 0;
+    pass.consume(&result, &bytes);
+    pass.destroy();
+    EXPECT_FALSE(pass.program_ready());
+    EXPECT_FALSE(pass.initialized());
+    ASSERT_TRUE(pass.prewarm(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 3);
+    EXPECT_TRUE(pass.program_ready());
+    EXPECT_FALSE(pass.initialized());
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, LuminanceMeterPrewarmKeepsFrozenReplayAndLazyFallbackGates) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LuminancePrewarmScene scene;
+    ProgramCreations creations;
+    LuminanceMeterPass pass;
+    RenderContext frozen = scene.ctx;
+    frozen.frozen_replay = true;
+    EXPECT_FALSE(pass.prewarm(frozen, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 0);
+    EXPECT_FALSE(pass.program_ready());
+    EXPECT_FALSE(pass.initialized());
+
+    const std::filesystem::path missing = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "missing";
+    EXPECT_FALSE(pass.prewarm(scene.ctx, missing));
+    EXPECT_EQ(creations.count, 0);
+    EXPECT_FALSE(pass.program_ready());
+    EXPECT_FALSE(pass.initialized());
+    ASSERT_TRUE(pass.execute(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 1);
+    EXPECT_TRUE(pass.program_ready());
+    EXPECT_TRUE(pass.initialized());
+    // Frozen replay also refuses prewarm when the program already exists.
+    EXPECT_FALSE(pass.prewarm(frozen, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 1);
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, LuminanceMeterPrewarmBufferFailureLeavesNoProgramAndCanRetry) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LuminancePrewarmScene scene;
+    ProgramCreations creations;
+    LuminanceMeterPass pass;
+    {
+        struct BufferGenerationFailure {
+            PFNGLGENBUFFERSPROC original = glad_glGenBuffers;
+            BufferGenerationFailure() {
+                glad_glGenBuffers = Fail;
+            }
+            ~BufferGenerationFailure() {
+                glad_glGenBuffers = original;
+            }
+            static void GLAPIENTRY Fail(GLsizei count, GLuint* buffers) {
+                std::fill_n(buffers, count, GLuint{0});
+            }
+        } failure;
+        EXPECT_FALSE(pass.prewarm(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+        EXPECT_EQ(creations.count, 1);
+        EXPECT_NE(creations.last_program, 0u);
+        EXPECT_FALSE(glIsProgram(creations.last_program));
+        EXPECT_FALSE(pass.program_ready());
+        EXPECT_FALSE(pass.initialized());
+    }
+    ASSERT_TRUE(pass.prewarm(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_TRUE(pass.program_ready());
+    EXPECT_FALSE(pass.initialized());
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
 
 // One tinted pane in front of cleared sky over a lit scene, rendered through the glass
 // accumulation and resolve entries.
@@ -4652,6 +4772,27 @@ private:
         }
     }
 };
+
+TEST(PassContext, LuminanceMeterPrewarmCompileFailureLeavesNoProgramAndCanRetry) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LuminancePrewarmScene scene;
+    ScratchShaderRoot root({"luminance_reduce.comp"});
+    root.write("luminance_reduce.comp", "#version 450 core\ninvalid compute shader\n");
+    LuminanceMeterPass pass;
+    {
+        ExpectGlShaderErrors expected;
+        EXPECT_FALSE(pass.prewarm(scene.ctx, root.path()));
+        EXPECT_FALSE(pass.program_ready());
+        EXPECT_FALSE(pass.initialized());
+    }
+    ASSERT_TRUE(pass.execute(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_TRUE(pass.program_ready());
+    EXPECT_TRUE(pass.initialized());
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
 
 const std::vector<std::string> kGlassShaderFiles = {
     "glass_oit.vert", "glass_oit.frag", "volumetric_lighting.vert", "glass_oit_resolve.frag"};
