@@ -7373,6 +7373,10 @@ void RenderPipeline::set_weather_state(const WeatherRenderState& state) {
     m_weather_intensity = classification.intensity;
 }
 
+std::size_t RenderPipeline::live_precipitation_particle_count() const {
+    return m_particle_pass ? m_particle_pass->live_precipitation_particle_count() : 0;
+}
+
 void RenderPipeline::set_cloud_state(const CloudRenderState& state) {
     // render-only. Store the coverage parameters; the wind scroll
     // offset is advanced internally (advance_cloud_phase) from the pushed wind

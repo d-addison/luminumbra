@@ -2278,6 +2278,8 @@ TEST(PassContext, SnowSwitchRetiresStaleRainParticles) {
                 pass.update(0.1f);
             }
             ASSERT_GT(count_type(old_type), 0);
+            EXPECT_EQ(pass.live_precipitation_particle_count(),
+                      static_cast<std::size_t>(count_type(old_type)));
             const auto ambient_count = count_type(0u);
             ASSERT_GT(ambient_count, 0);
             if (clear_between) {
@@ -2295,6 +2297,7 @@ TEST(PassContext, SnowSwitchRetiresStaleRainParticles) {
                 << "prepared streaks must be invalidated";
             EXPECT_EQ(count_type(old_type), 0);
             EXPECT_EQ(count_type(0u), ambient_count);
+            EXPECT_EQ(pass.live_precipitation_particle_count(), 0u);
             pass.update(0.0f); // Nothing can age out or spawn at zero dt.
             EXPECT_EQ(count_type(old_type), 0);
             EXPECT_EQ(count_type(0u), ambient_count);
@@ -2302,6 +2305,8 @@ TEST(PassContext, SnowSwitchRetiresStaleRainParticles) {
             pass.update(0.1f);
             EXPECT_GT(count_type(new_type), 0);
             EXPECT_EQ(count_type(old_type), 0);
+            EXPECT_EQ(pass.live_precipitation_particle_count(),
+                      static_cast<std::size_t>(count_type(new_type)));
             const auto prepared = pass.frame_instance_count();
             pass.set_precipitation(root, camera, start_with_snow ? 1 : 0, start_with_snow ? 0 : 1);
             pass.update(0.0f);
@@ -2316,8 +2321,73 @@ TEST(PassContext, SnowSwitchRetiresStaleRainParticles) {
             pass.update(0.1f);
             EXPECT_GT(count_type(1u), 0);
             EXPECT_GT(count_type(2u), 0);
+            EXPECT_EQ(pass.live_precipitation_particle_count(),
+                      static_cast<std::size_t>(count_type(1u) + count_type(2u)));
         }
     }
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+    pass.destroy_buffers();
+}
+
+TEST(PassContext, LivePrecipitationParticleCountExcludesOtherEmittersAndDrains) {
+    HiddenGlContext gl;
+    if (!gl.ready()) {
+        GTEST_SKIP() << gl.error();
+    }
+    using Luminumbra::Rendering::ParticlePass;
+    ParticlePass pass;
+    EXPECT_EQ(pass.live_precipitation_particle_count(), 0u);
+    pass.init_buffers();
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "data/common/particles";
+    const glm::vec3 camera(0.0f);
+    ASSERT_NE(pass.add_waterfall_spray(root / "waterfall_spray.json", camera, 8.0f, 4.0f),
+              ParticlePass::kInvalidEmitter);
+    ASSERT_NE(pass.add_emitter(root / "fixture_sparkle.json", camera),
+              ParticlePass::kInvalidEmitter);
+    pass.update(0.1f);
+    EXPECT_GT(pass.live_particle_count(), 0u);
+    EXPECT_EQ(pass.live_precipitation_particle_count(), 0u);
+    pass.set_precipitation(root, camera, 1, 1);
+    const auto splash = pass.add_splash_emitter(root / "precip_splash.json");
+    ASSERT_NE(splash, ParticlePass::kInvalidEmitter);
+    // Exercise id-to-index resolution after removal, with another live spray retained below.
+    pass.clear_waterfall_spray();
+    ASSERT_NE(pass.add_waterfall_spray(root / "waterfall_spray.json", camera, 8.0f, 4.0f),
+              ParticlePass::kInvalidEmitter);
+    pass.rebuild_emitter_descriptors(1337, 0);
+    for (int frame = 0; frame < 10; ++frame) {
+        pass.update(0.1f);
+    }
+    const auto states = pass.live_particle_states();
+    std::size_t expected = 0;
+    std::size_t splashes = 0;
+    float longest_lifetime = 0.0f;
+    for (const auto& particle : states) {
+        const auto& descriptor = pass.emitter_descriptors().at(particle.emitter_index);
+        if (descriptor.type == 1u || descriptor.type == 2u || descriptor.id == splash) {
+            ++expected;
+            longest_lifetime = std::max(longest_lifetime, particle.lifetime);
+        }
+        if (descriptor.id == splash) {
+            ++splashes;
+        }
+    }
+    ASSERT_GT(splashes, 0u);
+    ASSERT_GT(expected, splashes);
+    EXPECT_EQ(pass.live_precipitation_particle_count(), expected);
+    EXPECT_EQ(pass.live_particle_count(), states.size());
+    EXPECT_LT(expected, pass.live_particle_count());
+    pass.set_precipitation(root, camera, 0, 0);
+    pass.update(0.1f);
+    EXPECT_GT(pass.live_precipitation_particle_count(), 0u);
+    const int drain_steps = static_cast<int>(std::ceil(longest_lifetime / 0.1f)) + 5;
+    for (int step = 0; step < drain_steps; ++step) {
+        pass.update(0.1f);
+    }
+    EXPECT_EQ(pass.live_precipitation_particle_count(), 0u);
+    EXPECT_GT(pass.live_particle_count(), 0u);
+    pass.clear_emitters();
+    EXPECT_EQ(pass.live_precipitation_particle_count(), 0u);
     EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
     pass.destroy_buffers();
 }
