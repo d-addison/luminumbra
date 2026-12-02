@@ -23,6 +23,10 @@ requires a present, non-Frozen ledger owner. Invalid crest columns are skipped.
 After that gate, crest entries consume the remaining `256 - sources.size()` slots;
 explicit sources retain priority, and duplicates consume slots before the final
 sort and unique. Boot projection and simulation ticks use this same crest list.
+A fresh regional boot settles every selected column as far as its funded windows reach,
+but readiness requires initialization only of columns that the anchor rings, explicit
+sources or executed work selected. A column selected solely through the crest list can
+leave the active set during boot, so it is counted separately and never fails readiness.
 
 Each admitted owner has a canonical candidate order. Budgeted preparation can
 initialize or resize a selected grid; kernels and seams consume the same bounded

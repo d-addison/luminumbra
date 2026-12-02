@@ -90,9 +90,15 @@ class RegionAuthorityWiring(unittest.TestCase):
         session = (ROOT / "src/luminumbra_common/world/GameSession.cpp").read_text(
             encoding="utf-8")
         boot = function(session, "bool GameSession::SettleInitialSimulation(")
+        # One lambda selects with the crest list, so the boot set equals the per-tick set,
+        # and a crest-free selection marks the columns that readiness requires.
+        self.assertIn("SelectColumns( boot_anchors, {}, ledger, ws->waterfall_crest_columns())",
+                      boot)
+        self.assertIn("SelectColumns(boot_anchors, {}, ledger)", boot)
         for anchors in ("projected_anchors", "settle_anchors"):
-            self.assertIn("SelectColumns( " + anchors +
-                          ", {}, boot_ledger, ws->waterfall_crest_columns())", boot)
+            self.assertIn("select_boot_columns(" + anchors + ", boot_ledger)", boot)
+        self.assertIn("count_uninited(water_snapshot(), crest_pending)", boot)
+        self.assertIn("crest-only columns not yet inited", boot)
 
     def test_crest_regressions_are_registered_in_existing_common_sources(self):
         native = (ROOT / "test/common/WaterSeedInputs_test.cpp").read_text(encoding="utf-8")

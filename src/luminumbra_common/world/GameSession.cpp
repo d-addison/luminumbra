@@ -378,6 +378,20 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
     ActiveRegionLedger boot_ledger;
     std::uint64_t boot_tick = 0;
     std::set<ChunkID> boot_water_columns;
+    // Anchor-ring and explicit-source columns of the same selections. A column that only
+    // the crest list selected can drop out again when its owner region leaves the active set
+    // during boot, so it never counts against fresh-boot readiness.
+    std::set<ChunkID> boot_anchor_columns;
+    const auto select_boot_columns = [&](std::span<const Vec3> boot_anchors,
+                                         const ActiveRegionLedger& ledger) {
+        const auto all = Systems::RegionalWater::SelectColumns(
+            boot_anchors, {}, ledger, ws->waterfall_crest_columns());
+        boot_water_columns.insert(all.ids.begin(),
+                                  all.ids.begin() + static_cast<std::ptrdiff_t>(all.size));
+        const auto ring = Systems::RegionalWater::SelectColumns(boot_anchors, {}, ledger);
+        boot_anchor_columns.insert(ring.ids.begin(),
+                                   ring.ids.begin() + static_cast<std::ptrdiff_t>(ring.size));
+    };
     const std::vector<Vec3> spawn_anchor{m_metadata.spawnPoint};
     const auto& settle_anchors = anchors.empty() ? spawn_anchor : anchors;
     if (regional_boot && water_loaded_from_save && m_worldClock.can_advance(1)) {
@@ -402,20 +416,14 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
                                  // hypothetical digests are never inspected or published by boot.
                                  return m_activeRegionLedger.records().at(key).frozen_digest;
                              });
-        const auto columns = Systems::RegionalWater::SelectColumns(
-            projected_anchors, {}, boot_ledger, ws->waterfall_crest_columns());
-        boot_water_columns.insert(columns.ids.begin(),
-                                  columns.ids.begin() + static_cast<std::ptrdiff_t>(columns.size));
+        select_boot_columns(projected_anchors, boot_ledger);
     }
     const auto settle_water = [&] {
         if (!regional_boot || !m_waterSystem)
             return;
         const auto schedule = boot_ledger.schedule(
             WorldClock(++boot_tick), std::optional<std::span<const Vec3>>(settle_anchors));
-        const auto columns = Systems::RegionalWater::SelectColumns(
-            settle_anchors, {}, boot_ledger, ws->waterfall_crest_columns());
-        boot_water_columns.insert(columns.ids.begin(),
-                                  columns.ids.begin() + static_cast<std::ptrdiff_t>(columns.size));
+        select_boot_columns(settle_anchors, boot_ledger);
         std::vector<RegionWork> completed;
         m_waterSystem->UpdateRegionalFromSimulation(
             m_registry, settle_anchors, boot_ledger, schedule, completed);
@@ -432,6 +440,34 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
         for (const auto id : boot_water_columns)
             columns.push_back(ws->inspect_water_column(Chunk::decode_id(id)));
         return columns;
+    };
+    // Crest-only columns are admitted opportunistically: they are settled as far as the
+    // funded windows reach, but a column whose owner region left the active set during boot
+    // is never initialized and must not fail readiness.
+    const auto is_boot_crest_only = [&](ChunkID id) {
+        const auto& crest = ws->waterfall_crest_columns();
+        return !boot_anchor_columns.contains(id) &&
+               std::binary_search(crest.begin(), crest.end(), id);
+    };
+    // Count the uninitialized columns that readiness requires. In a regional boot the
+    // snapshot lists boot_water_columns in order; crest-only entries go to `crest_pending`.
+    const auto count_uninited = [&](const std::vector<std::shared_ptr<Chunk>>& chunks,
+                                    std::size_t& crest_pending) {
+        std::size_t required = 0;
+        crest_pending = 0;
+        auto id_it = boot_water_columns.begin();
+        for (const auto& c : chunks) {
+            const bool crest_only = regional_boot && is_boot_crest_only(*id_it);
+            if (regional_boot)
+                ++id_it;
+            if (c && c->has_water_sim.load(std::memory_order_acquire))
+                continue;
+            if (crest_only)
+                ++crest_pending;
+            else
+                ++required;
+        }
+        return required;
     };
     const auto stream_once = [&] {
         if (anchors.empty()) {
@@ -480,11 +516,8 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
                 return false;
             stream_once();
             settle_water();
-            uninited_now = 0;
-            for (const auto& c : water_snapshot()) {
-                if (!c || !c->has_water_sim.load(std::memory_order_acquire))
-                    ++uninited_now;
-            }
+            std::size_t crest_pending = 0;
+            uninited_now = count_uninited(water_snapshot(), crest_pending);
             if (uninited_now == 0)
                 break;
         }
@@ -514,27 +547,23 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
     // (water paused, state preserved). awake > 0 is EXPECTED (the network flows
     // perpetually); reproducibility comes from the pause + persisted cursor.
     {
-        std::size_t water_chunks = 0, awake = 0, uninited = 0;
+        std::size_t water_chunks = 0, awake = 0, crest_pending = 0;
         const auto chunks = water_snapshot();
+        const std::size_t uninited = count_uninited(chunks, crest_pending);
         for (const auto& c : chunks) {
-            if (!c) {
-                ++uninited;
-                continue;
-            }
-            if (c->has_water_sim.load(std::memory_order_acquire)) {
+            if (c && c->has_water_sim.load(std::memory_order_acquire)) {
                 ++water_chunks;
                 if (!c->is_water_sleeping.load(std::memory_order_relaxed))
                     ++awake;
-            } else {
-                ++uninited;
             }
         }
         LUMINUMBRA_CORE_INFO(
             "Boot water settle exit: {} water-inited ({} awake), {} NOT water-inited, {} "
-            "chunks total, {} settle passes{}",
+            "crest-only columns not yet inited, {} chunks total, {} settle passes{}",
             water_chunks,
             awake,
             uninited,
+            crest_pending,
             chunks.size(),
             settle_iters,
             water_loaded_from_save ? " [loaded: water settle skipped, state preserved]" : "");

@@ -10339,6 +10339,12 @@ ActiveRegionLedger ScheduledFieldLedger(std::uint64_t tick,
     return ledger;
 }
 
+// Reopened and parallel sessions must run the same crest columns as the session they mirror.
+void MirrorCrestColumns(GameSession& from, GameSession& to) {
+    to.GetWorldSystem()->debug_set_waterfall_crest_columns(
+        from.GetWorldSystem()->waterfall_crest_columns());
+}
+
 void LoadScheduledFieldFixture(GameSession& session,
                                const HeadlessRoot& root,
                                JobSystem& jobs,
@@ -10815,6 +10821,7 @@ TEST(GameSessionHeadlessWorldTest, ActivatedPagesReopenWithoutCatchup) {
             EXPECT_FALSE(target->SaveWorldStateTo(export_path));
             EXPECT_EQ(target->GetFieldPages().serialize(), fields);
         }
+        MirrorCrestColumns(source, *target);
         target->SetReplicatedSimulationAnchors({});
     }
     // Enough active ticks to cross strike cadence; frozen owners and absolute storm
@@ -11196,7 +11203,7 @@ void ReopenSessionWeather(GameSession& original,
     EnableSnapshotSession(reopened, root, jobs);
     ASSERT_TRUE(reopened.CreateTransientWorld("Weather continuation", "1337", "default"));
     ASSERT_TRUE(reopened.LoadWorldStateFrom(save)) << reopened.GetWorldOpenError();
-    reopened.GetWorldSystem()->debug_set_waterfall_crest_columns({});
+    MirrorCrestColumns(original, reopened);
     reopened.SetReplicatedSimulationAnchors({});
     EXPECT_EQ(reopened.GetFieldPages().serialize(), fields);
     EXPECT_EQ(SessionWorldSubHashes(reopened), SessionWorldSubHashes(original));
@@ -13446,6 +13453,7 @@ void CheckActiveScentContinuation(bool moved_spawn) {
     ASSERT_TRUE(session.SaveWorld());
     EnableSnapshotSession(reopened, root, jobs);
     ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId)) << reopened.GetWorldOpenError();
+    MirrorCrestColumns(session, reopened);
     reopened.SetReplicatedSimulationAnchors({});
     ASSERT_NO_FATAL_FAILURE(CheckSpawnScentConsumers(reopened));
     ASSERT_NO_FATAL_FAILURE(CheckSessionScentProjection(reopened));
@@ -13518,6 +13526,7 @@ void CheckHistoricalSessionScent() {
     EXPECT_EQ(bytes, session.GetFieldPages().serialize());
     EnableSnapshotSession(reopened, root, jobs);
     ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId)) << reopened.GetWorldOpenError();
+    MirrorCrestColumns(session, reopened);
     EXPECT_EQ(SessionScentBits(reopened), live);
     EXPECT_EQ(reopened.GetFieldPages().scent_cells(), scent);
     EXPECT_EQ(reopened.ComputeScentSubHash(), hash);
@@ -13585,8 +13594,10 @@ void CheckScentOnlyWeatherContinuation(bool stored_scent) {
     EnableSnapshotSession(reopened, root, jobs);
     EnableSnapshotSession(control_reopened, root, jobs);
     ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId)) << reopened.GetWorldOpenError();
+    MirrorCrestColumns(session, reopened);
     ASSERT_TRUE(control_reopened.LoadWorld(control.GetMetadata().worldId))
         << control_reopened.GetWorldOpenError();
+    MirrorCrestColumns(control, control_reopened);
     reopened.SetReplicatedSimulationAnchors({});
     control_reopened.SetReplicatedSimulationAnchors({});
     EXPECT_EQ(reopened.GetFieldPages().serialize(), scent);
@@ -13906,6 +13917,7 @@ void CheckScentCallbackSpawnMove(float offset) {
     ASSERT_TRUE(session.SaveWorld());
     EnableSnapshotSession(reopened, root, jobs);
     ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId)) << reopened.GetWorldOpenError();
+    MirrorCrestColumns(session, reopened);
     reopened.SetReplicatedSimulationAnchors({});
     EXPECT_EQ(SessionScentBits(reopened), live);
     EXPECT_EQ(reopened.GetFieldPages().serialize(), session.GetFieldPages().serialize());
@@ -14224,6 +14236,7 @@ void CheckRegionalEnergyContinuation() {
     EnableSnapshotSession(reopened, root, jobs);
     reopened.SetAetherStateEnabled(true);
     ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId)) << reopened.GetWorldOpenError();
+    MirrorCrestColumns(session, reopened);
     reopened.SetReplicatedSimulationAnchors({});
     EXPECT_EQ(reopened.GetFieldPages().serialize(), session.GetFieldPages().serialize());
     EXPECT_EQ(reopened.GetActiveRegionLedger().energy_ages(), ages);
@@ -14277,6 +14290,7 @@ void CheckEmptyRegionalEnergyAge() {
     EnableSnapshotSession(reopened, root, jobs);
     reopened.SetAetherStateEnabled(true);
     ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId)) << reopened.GetWorldOpenError();
+    MirrorCrestColumns(session, reopened);
     reopened.SetReplicatedSimulationAnchors({});
     for (auto* current : {&session, &reopened}) {
         EXPECT_EQ(current->GetActiveRegionLedger().energy_ages().at(kFieldOwner), 7u);
@@ -14431,6 +14445,7 @@ void CheckLegacyEnergyCapacityAdmission(bool oversized) {
         reopened.SetAetherStateEnabled(true);
         ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId))
             << reopened.GetWorldOpenError();
+        MirrorCrestColumns(session, reopened);
         EXPECT_EQ(reopened.GetEnergyFieldState()->page_count(), pages);
         EXPECT_EQ(reopened.GetEnergyFieldState()->SerializeRegionalRecord(), record);
         EXPECT_EQ(reopened.GetActiveRegionLedger().energy_ages(),
@@ -14478,6 +14493,7 @@ void CheckDenseLegacyEnergyContinuation() {
         reopened.SetAetherStateEnabled(true);
         ASSERT_TRUE(reopened.LoadWorld(control.GetMetadata().worldId))
             << reopened.GetWorldOpenError();
+        MirrorCrestColumns(control, reopened);
         reopened.SetReplicatedSimulationAnchors({});
         EXPECT_TRUE(reopened.GetEnergyFieldState()->SerializeRegionalRecord() == expected);
     }
@@ -14601,6 +14617,7 @@ void CheckLegacyEnergyMigration(std::uint64_t remaining, bool empty, bool missin
             ASSERT_TRUE(control.SaveWorld());
             ASSERT_TRUE(reopened.LoadWorld(control.GetMetadata().worldId))
                 << reopened.GetWorldOpenError();
+            MirrorCrestColumns(control, reopened);
             reopened.SetReplicatedSimulationAnchors({});
         }
         for (auto* session : {&control, &reopened}) {
@@ -14663,6 +14680,7 @@ void CheckLegacyBoundaryEnergySaveReopen(bool in_world) {
     EnableSnapshotSession(reopened, root, jobs);
     reopened.SetAetherStateEnabled(true);
     ASSERT_TRUE(reopened.LoadWorld(session.GetMetadata().worldId)) << reopened.GetWorldOpenError();
+    MirrorCrestColumns(session, reopened);
     EXPECT_EQ(reopened.GetEnergyFieldState()->CanonicalRegionalBytes(), state);
     EXPECT_EQ(reopened.GetEnergyFieldState()->SerializeRegionalRecord(), expected);
     EXPECT_EQ(reopened.GetActiveRegionLedger().energy_ages(), ages);
