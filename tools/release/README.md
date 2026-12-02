@@ -530,3 +530,64 @@ after the source job and the binary package upload job both succeeded. RCs are
 prereleases and finals are marked latest. With binary releases disabled the
 release stays a draft. Manual tag pushes continue to create drafts for owner
 publication; `release.yml` never publishes.
+
+## Automatic release records
+
+`release-records.yml` starts when a promotion or finalization changes `VERSION`
+on main. Manual dispatch defaults to `dry_run=true`; setting it to false also
+allows a records pull request. Every job explicitly requires main. Planning
+qualifies the triggering commit, accepts only final or RC versions, and stops
+cleanly if main has moved or a complete record already exists.
+
+The workflow calls `windows-build.yml` for MSVC and UCRT64 evidence on the
+self-hosted Windows runner. A separate capture job builds only the client at the
+exact qualified commit, using the real GPU driver. All capture commands include
+`--hidden-window --no-audio` and write native verdicts through `--verdict-out`.
+`CAPTURE_RECIPES` in `release_records.py` is the single capture data table: the
+timelapse covers a full solar day with 97 frames, daystep 1/96, initial time 0,
+60 ticks per frame, clear weather and full moon through `LUMIN_MOON=1`. Survey
+measures frame health. Both create and enter a default world with isolated saves.
+The frame count, sampling, world choice, 120-second readiness timeout and
+1800-second capture deadlines remain unverified until a native dry run.
+
+| Gate | Automated evidence source |
+| --- | --- |
+| `required-ci-strict-promotion` | Successful `ci.yml` push run on main at the qualified commit. |
+| `final-revision-native-manual` | This release-records run after native captures pass; raw verdicts are uploaded as its artifact. |
+| `ucrt64-120-second-guard` | This run's successful called `windows-build.yml` UCRT64 result for the qualified commit. |
+| `server-load-qualification` | Successful `performance.yml` dispatch with `qualification_capture=true`, matching `expected_sha`, and successful qualification-capture job. |
+| `paired-performance-gates` | Successful `performance.yml` push run on main at the qualified commit. |
+| `owner-native-windows-smoke` | None here. An automated producer for the launch, create, edit, save, quit, reload, persistence and server smoke receipt is tracked in #1655; until it lands, no source exists. |
+
+The last gate comes from #1655, not from this workflow, and currently blocks
+record creation and pull requests. The workflow still gathers the other five
+sources and reports all six gates in its summary. It never substitutes a workflow
+URL or a placeholder record for the missing owner smoke. The 120-second UCRT64
+guard is the runaway horizon-preparation bound in
+`test/performance/initial_world_loading_perf_test.cpp` (`kRunawayPrepLimitMs`),
+which the UCRT64 lane runs in its required, non-manual suite; a successful UCRT64
+result therefore exercised it. It is separate from the lane's 360-second per-test
+leash in `tools/ci/ctest_shards.py`. `WiringTests` pins the bound, its gate ID and
+its required-suite registration.
+
+Qualification dispatch is idempotent: its run title identifies both capture
+inputs even while queued. Assembly does not poll. Missing or late performance
+evidence fails assembly; re-run the failed job after evidence succeeds, or
+dispatch again on the same main commit with `dry_run=false`. A failing,
+unmeasured, incomplete, stale-version or wrong-commit verdict writes no record
+and opens no pull request. Diagnostics name failing files and check ids.
+
+Assembly copies raw verdict bytes unchanged into the flat
+`docs/release-gates/verdicts/v<version>/` directory and validates the record and
+every evidence URL with the existing release validator. A records pull request
+may change only `docs/release-gates/v<version>.json` and direct verdict `*.json`
+children for that version. Apply and guard refuse other paths, links, renames
+and deletions. The branch starts at the qualified main commit, and publication
+rechecks that main still names that commit. Signed commits use the release-cut
+environment's existing signing secrets and signer variables; only publication
+receives the release pull request token. Normal main merge rules apply.
+
+After the records pull request merges, the existing six-hourly `release-cut.yml`
+schedule sees the record and verdicts at the main head and performs the release
+hand-off. A records merge does not change `VERSION`, so it does not start another
+records run. No release-cut trigger, required check or ruleset changes are needed.

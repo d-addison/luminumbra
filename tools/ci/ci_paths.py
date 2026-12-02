@@ -124,6 +124,7 @@ PYTHON_TESTS = (
     "tools/release/test_sbom_schema.py",
     "tools/release/test_verify_release.py",
     "tools/release/test_release_cut.py",
+    "tools/release/test_release_records.py",
     "tools/release/test_native_smoke.py",
     "tools/release/test_validate_release_gates.py",
     "tools/assets/test_acquire.py",
@@ -172,7 +173,7 @@ PYTHON_MODULES = {
     "tools/perf/validate_render_capture.py",
     "tools/release/generate_sbom.py", "tools/release/validate_sbom.py",
     "tools/release/verify_release.py", "tools/release/validate_release_gates.py",
-    "tools/release/release_cut.py",
+    "tools/release/release_cut.py", "tools/release/release_records.py",
     "tools/release/native_smoke.py",
     "tools/assets/acquire.py",
     "tools/audio/bank_validate.py", "tools/persistence/save_receipt.py",
@@ -269,7 +270,7 @@ CI_ENTRYPOINTS = (
         "tools/perf/report_sim_budget.py",
         "tools/release/generate_sbom.py", "tools/release/validate_package.py",
         "tools/release/validate_sbom.py", "tools/release/validate_release_gates.py",
-        "tools/release/release_cut.py",
+        "tools/release/release_cut.py", "tools/release/release_records.py",
         "tools/release/native_smoke.py",
     }
     | {path for path in AUTHORING_PYTHON_FILES
