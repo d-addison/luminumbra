@@ -19,11 +19,15 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Rendering {
 namespace {
 using Json = nlohmann::json;
+
+// Must equal MAX_VERDICT_BYTES in tools/timelapse_critique.py.
+constexpr std::size_t kPythonVerdictByteLimit = 54'525'952;
 
 CaptureVerdictFrame Frame(std::uint64_t tick, double elevation, double luma) {
     CaptureVerdictFrame frame;
@@ -347,6 +351,52 @@ TEST(CaptureVerdict, EqualElevationsAddNoSlopeAndZeroDenominatorFails) {
     EXPECT_EQ(FindCheck(verdict, "twilight_cliff").at("measured"), 0.0);
 }
 
+TEST(CaptureVerdict, RepeatedElevationsUseFirstContainingSegment) {
+    for (const bool rising : {true, false}) {
+        CaptureVerdict verdict(CaptureVerdictMode::Timelapse);
+        const auto elevations =
+            rising ? std::array{-6.0, -5.0, -5.0, 2.0} : std::array{2.0, -5.0, -5.0, -6.0};
+        const auto lumas =
+            rising ? std::array{50.0, 20.0, 80.0, 100.0} : std::array{100.0, 80.0, 20.0, 50.0};
+        constexpr std::array clouds{0.1, 0.2, 0.3, 0.4};
+        for (std::size_t index = 0; index < elevations.size(); ++index) {
+            auto frame = Frame(static_cast<std::uint64_t>(index), elevations[index], lumas[index]);
+            frame.ground_band_luma = lumas[index] * 0.5;
+            frame.cloud_coverage = clouds[index];
+            frame.weather_intensity = clouds[index] * 0.5;
+            ASSERT_TRUE(verdict.append(frame));
+        }
+        const auto check = FindCheck(verdict, "twilight_cliff");
+        const auto& passages = check.at("passages");
+        ASSERT_EQ(passages.size(), 1);
+        const auto& passage = passages.at(0);
+        // Rising first crosses -5 at frame 1: 20/100 = .2. Setting first
+        // crosses both elevations on segment 0: 80/100 = .8, including ground.
+        const double expected_ratio = rising ? 0.2 : 0.8;
+        EXPECT_DOUBLE_EQ(passage.at("whole_frame_ratio").get<double>(), expected_ratio);
+        EXPECT_DOUBLE_EQ(passage.at("ground_band_ratio").get<double>(), expected_ratio);
+        EXPECT_EQ(passage.at("direction"), rising ? "rising" : "setting");
+        const auto& minus = passage.at("weather_minus5");
+        const auto& plus = passage.at("weather_plus2");
+        EXPECT_DOUBLE_EQ(minus.at("cloud_coverage").get<double>(), 0.2);
+        EXPECT_DOUBLE_EQ(plus.at("cloud_coverage").get<double>(), rising ? 0.4 : 0.1);
+        EXPECT_DOUBLE_EQ(minus.at("weather_intensity").get<double>(), 0.1);
+        EXPECT_DOUBLE_EQ(plus.at("weather_intensity").get<double>(), rising ? 0.2 : 0.05);
+        for (const auto* weather : {&minus, &plus}) {
+            EXPECT_DOUBLE_EQ(weather->at("storm_intensity").get<double>(), 0.0);
+            EXPECT_DOUBLE_EQ(weather->at("rain_intensity").get<double>(), 0.0);
+        }
+        // Rising spans .1--.4 clouds and is ineligible; setting only .1--.2.
+        EXPECT_EQ(passage.at("weather_eligible"), !rising);
+        if (rising) {
+            EXPECT_EQ(passage.at("weather_ineligible_reason"),
+                      "cloud coverage change exceeds 0.20");
+        } else {
+            EXPECT_TRUE(passage.at("weather_ineligible_reason").is_null());
+        }
+    }
+}
+
 TEST(CaptureVerdict, WeatherAnywhereInPassageMakesTwilightUnmeasured) {
     for (int quantity = 0; quantity < 3; ++quantity) {
         CaptureVerdict verdict;
@@ -505,8 +555,27 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
     const auto report = Json::parse(complete.json);
     EXPECT_EQ(report.at("frame_records").size(), CaptureVerdict::kMaxFrames);
     EXPECT_EQ(report.at("frames"), report.at("frame_records").size());
-    // Compact scalar records: this 10,000-frame fixture must stay below 4 MB.
-    EXPECT_LT(complete.json.size(), 4'000'000U);
+    // The 10,000-frame fixture keeps the compact scalar records below 4 MB and the additive
+    // detector records below a separate 4 MB, so the whole document stays below 8 MB.
+    EXPECT_LT(complete.json.size(), 8'000'000U);
+    auto legacy = report;
+    Json detectors = Json::array();
+    for (auto& record : legacy.at("frame_records")) {
+        Json detector = Json::object();
+        for (const auto* key :
+             {"analysis_width", "analysis_height", "edge_black", "bright_specks"}) {
+            detector[key] = record.at(key);
+            record.erase(key);
+        }
+        auto& flags = record.at("frame_health_flags");
+        for (const auto* key : {"likely_edge_black_wedge", "likely_bright_specks"}) {
+            detector[key] = flags.at(key);
+            flags.erase(key);
+        }
+        detectors.push_back(std::move(detector));
+    }
+    EXPECT_LT(legacy.dump().size(), 4'000'000U);
+    EXPECT_LT(detectors.dump().size(), 4'000'000U);
     EXPECT_FALSE(verdict.append(Frame(0, 0, 80)));
     EXPECT_EQ(Json::parse(verdict.evaluate().json).at("frames"), 10000);
     EXPECT_EQ(verdict.evaluate().status, CaptureVerdictStatus::Unmeasured);
@@ -519,6 +588,43 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
     empty_reason.mark_unmeasured("");
     EXPECT_EQ(empty_reason.evaluate().exit_code(), 3);
     EXPECT_FALSE(empty_reason.append(Frame(0, 0, 80)));
+}
+
+TEST(CaptureVerdict, MaximumEncodedTimelapseFitsPythonVerdictByteLimit) {
+    CaptureVerdict verdict(CaptureVerdictMode::Timelapse);
+    // Positive unit/luma fields cannot use the 24-byte signed double extreme;
+    // spanning elevations cannot also be tiny exponent values. Shared extrema
+    // and zero churn rates shorten output, so the analytic bound is conservative.
+    constexpr double value = 1.2345678901234567e-300;
+    const std::string reason(512, '\x01');
+    for (std::size_t index = 0; index < CaptureVerdict::kMaxFrames; ++index) {
+        auto frame = Frame(std::numeric_limits<std::uint64_t>::max() -
+                               static_cast<std::uint64_t>(CaptureVerdict::kMaxFrames) +
+                               static_cast<std::uint64_t>(index),
+                           index % 2 == 0 ? -6.123456789012345 : 2.123456789012345,
+                           value);
+        frame.moon_illumination = value;
+        frame.cloud_coverage = value;
+        frame.storm_intensity = value;
+        frame.rain_intensity = value;
+        frame.wind_strength = value;
+        frame.wind_direction_degrees = -value;
+        frame.weather_intensity = value;
+        frame.ground_band_luma = value;
+        frame.frame_health.reason = reason;
+        frame.frame_health.anomalous = true;
+        ASSERT_TRUE(verdict.append(frame));
+    }
+    verdict.set_weather_pin(true);
+    verdict.mark_unmeasured(reason);
+    const auto result = verdict.evaluate();
+    EXPECT_LE(result.json.size(), kPythonVerdictByteLimit);
+    EXPECT_GE(result.json.size(), kPythonVerdictByteLimit / 2);
+    const auto report = Json::parse(result.json);
+    EXPECT_EQ(report.at("frames"), CaptureVerdict::kMaxFrames);
+    EXPECT_EQ(report.at("frame_records").size(), CaptureVerdict::kMaxFrames);
+    EXPECT_EQ(report.at("checks").at(0).at("passages").size(), CaptureVerdict::kMaxFrames - 1);
+    EXPECT_EQ(report.at("checks").back().at("id"), "run_complete");
 }
 
 TEST(CaptureVerdict, EveryFrameFieldRoundTripsInCaptureOrderForBothModes) {
@@ -554,7 +660,7 @@ TEST(CaptureVerdict, EveryFrameFieldRoundTripsInCaptureOrderForBothModes) {
         for (std::size_t index = 0; index < frames.size(); ++index) {
             const auto& frame = frames[index];
             const auto& record = records.at(index);
-            EXPECT_EQ(record.size(), 13); // The optional ground band is always present.
+            EXPECT_EQ(record.size(), 17); // The optional ground band is always present.
             EXPECT_TRUE(record.at("ground_band_luma").is_null());
             EXPECT_EQ(record.at("simulation_tick").get<std::uint64_t>(), frame.simulation_tick);
             EXPECT_DOUBLE_EQ(record.at("sun_elevation_degrees").get<double>(),
@@ -571,7 +677,7 @@ TEST(CaptureVerdict, EveryFrameFieldRoundTripsInCaptureOrderForBothModes) {
             EXPECT_EQ(record.at("frame_health"), frame.frame_health.reason);
             const auto& flags = record.at("frame_health_flags");
             ASSERT_TRUE(flags.is_object());
-            EXPECT_EQ(flags.size(), 4);
+            EXPECT_EQ(flags.size(), 6);
             EXPECT_EQ(flags.at("anomalous"), frame.frame_health.anomalous);
             EXPECT_EQ(flags.at("likely_black_frame"), frame.frame_health.likely_black_frame);
             EXPECT_EQ(flags.at("likely_unlit"), frame.frame_health.likely_unlit);
@@ -602,7 +708,7 @@ TEST(CaptureVerdict, FrameRecordsCarryEveryVerdictFlagNextToReason) {
                   index == 0 ? black_frame.frame_health.reason : clean_frame.frame_health.reason);
         const auto& flags = record.at("frame_health_flags");
         ASSERT_TRUE(flags.is_object());
-        EXPECT_EQ(flags.size(), 4);
+        EXPECT_EQ(flags.size(), 6);
         EXPECT_EQ(flags.at("anomalous"), index == 0);
         EXPECT_EQ(flags.at("likely_black_frame"), index == 0);
         EXPECT_EQ(flags.at("likely_unlit"), false);
@@ -785,7 +891,7 @@ TEST(CaptureVerdict, FirstAnomalyAndRollupPrecedenceAndSchema) {
               luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision);
     EXPECT_EQ(report.at("mode"), "timelapse");
     EXPECT_EQ(report.at("frames"), 3);
-    EXPECT_EQ(report.at("checks").size(), 4);
+    EXPECT_EQ(report.at("checks").size(), 6);
     EXPECT_EQ(report.at("verdict"), "pass");
     for (const auto& check : report.at("checks")) {
         EXPECT_TRUE(check.contains("id"));
@@ -815,6 +921,223 @@ TEST(CaptureVerdict, FirstAnomalyAndRollupPrecedenceAndSchema) {
     EXPECT_EQ(check.at("detail"), "first anomalous frame index 1: black buffer");
 }
 
+CaptureVerdictFrame DefectFrame() {
+    auto frame = Frame(0, 20, 100);
+    frame.defects = {.analysis_width = 1000,
+                     .analysis_height = 1000,
+                     .edge_black = {.pixels = 200,
+                                    .fraction = 0.0002,
+                                    .x0 = 980,
+                                    .y0 = 490,
+                                    .x1 = 999,
+                                    .y1 = 509,
+                                    .ring_luma = 0.25,
+                                    .left = false,
+                                    .right = true,
+                                    .top = false,
+                                    .bottom = false},
+                     .bright_speck_count = 9,
+                     .bright_speck_per_megapixel = 9.0,
+                     .brightest_speck_luma = 1.0};
+    return frame;
+}
+
+TEST(CaptureVerdict, DefectRecordsChecksAndDryEligibilityAreStable) {
+    CaptureVerdict empty(CaptureVerdictMode::Survey);
+    for (const auto* id : {"edge_black_wedge", "bright_specks"}) {
+        EXPECT_EQ(FindCheck(empty, id).at("status"), "unmeasured");
+        EXPECT_TRUE(FindCheck(empty, id).at("measured").is_null());
+    }
+    CaptureVerdict clean(CaptureVerdictMode::Survey);
+    ASSERT_TRUE(clean.append(Frame(0, 20, 100)));
+    for (const auto* id : {"edge_black_wedge", "bright_specks"}) {
+        EXPECT_EQ(FindCheck(clean, id).at("status"), "pass");
+        EXPECT_EQ(FindCheck(clean, id).at("measured"), 0);
+    }
+    CaptureVerdict defects(CaptureVerdictMode::Survey);
+    ASSERT_TRUE(defects.append(Frame(0, 20, 100)));
+    ASSERT_TRUE(defects.append(DefectFrame()));
+    ASSERT_TRUE(defects.append(DefectFrame()));
+    EXPECT_EQ(FindCheck(defects, "frame_health").at("status"), "pass");
+    for (const auto* id : {"edge_black_wedge", "bright_specks"}) {
+        const auto check = FindCheck(defects, id);
+        EXPECT_EQ(check.at("status"), "fail");
+        EXPECT_EQ(check.at("measured"), 2);
+        EXPECT_EQ(check.at("detail").get<std::string>().find("first flagged frame index 1:"), 0);
+    }
+    EXPECT_NE(
+        FindCheck(defects, "edge_black_wedge").at("detail").get<std::string>().find("pixels=200"),
+        std::string::npos);
+    EXPECT_NE(
+        FindCheck(defects, "bright_specks").at("detail").get<std::string>().find("per_megapixel=9"),
+        std::string::npos);
+    const auto result = defects.evaluate();
+    EXPECT_EQ(result.status, CaptureVerdictStatus::Fail);
+    EXPECT_EQ(result.json, defects.evaluate().json);
+    const auto report = Json::parse(result.json);
+    const auto& record = report.at("frame_records").at(1);
+    EXPECT_EQ(record.at("analysis_width"), 1000);
+    EXPECT_EQ(record.at("analysis_height"), 1000);
+    EXPECT_EQ(record.at("edge_black").at("pixels"), 200);
+    EXPECT_DOUBLE_EQ(record.at("edge_black").at("fraction"), 0.0002);
+    EXPECT_EQ(record.at("edge_black").at("bbox"), Json::array({980, 490, 999, 509}));
+    EXPECT_DOUBLE_EQ(record.at("edge_black").at("ring_luma"), 0.25);
+    EXPECT_EQ(record.at("edge_black").at("touches"),
+              (Json{{"left", false}, {"right", true}, {"top", false}, {"bottom", false}}));
+    EXPECT_EQ(record.at("bright_specks").at("count"), 9);
+    EXPECT_DOUBLE_EQ(record.at("bright_specks").at("per_megapixel"), 9.0);
+    EXPECT_DOUBLE_EQ(record.at("bright_specks").at("brightest_luma"), 1.0);
+    EXPECT_TRUE(record.at("bright_specks").at("evaluated"));
+    EXPECT_TRUE(record.at("frame_health_flags").at("likely_edge_black_wedge"));
+    EXPECT_TRUE(record.at("frame_health_flags").at("likely_bright_specks"));
+    EXPECT_EQ(report.at("checks").at(0).at("id"), "frame_health");
+    EXPECT_EQ(report.at("checks").at(1).at("id"), "edge_black_wedge");
+    EXPECT_EQ(report.at("checks").at(2).at("id"), "bright_specks");
+
+    auto wet = DefectFrame();
+    wet.defects.edge_black = {};
+    wet.rain_intensity = 0.1;
+    CaptureVerdict weather(CaptureVerdictMode::Survey);
+    ASSERT_TRUE(weather.append(wet));
+    EXPECT_EQ(FindCheck(weather, "bright_specks").at("status"), "unmeasured");
+    EXPECT_EQ(weather.evaluate().status, CaptureVerdictStatus::Unmeasured);
+    wet.rain_intensity = 0;
+    ASSERT_TRUE(weather.append(wet));
+    EXPECT_EQ(FindCheck(weather, "bright_specks").at("status"), "fail");
+    auto boundary = Frame(0, 20, 100);
+    boundary.defects = {.analysis_width = 1000,
+                        .analysis_height = 1000,
+                        .edge_black = {},
+                        .bright_speck_count = 8,
+                        .bright_speck_per_megapixel = 8,
+                        .brightest_speck_luma = 0.6};
+    EXPECT_TRUE(boundary.likely_bright_specks());
+    boundary.defects.bright_speck_count = 7;
+    boundary.defects.bright_speck_per_megapixel = 7;
+    EXPECT_FALSE(boundary.likely_bright_specks());
+}
+
+TEST(CaptureVerdict, InvalidDefectsRefuseWithoutLosingAcceptedRecords) {
+    for (int mutation = 0; mutation < 34; ++mutation) {
+        SCOPED_TRACE(mutation);
+        auto invalid = DefectFrame();
+        auto& metrics = invalid.defects;
+        auto& edge = metrics.edge_black;
+        switch (mutation) {
+            case 0:
+                metrics.analysis_width = -1;
+                break;
+            case 1:
+                metrics.analysis_height = -1;
+                break;
+            case 2:
+                edge.fraction = std::numeric_limits<double>::quiet_NaN();
+                break;
+            case 3:
+                edge.ring_luma = std::numeric_limits<double>::infinity();
+                break;
+            case 4:
+                metrics.bright_speck_per_megapixel = std::numeric_limits<double>::infinity();
+                break;
+            case 5:
+                metrics.brightest_speck_luma = std::numeric_limits<double>::quiet_NaN();
+                break;
+            case 6:
+                edge.pixels = 1000001;
+                break;
+            case 7:
+                metrics.bright_speck_count = 1000001;
+                break;
+            case 8:
+                edge.x0 = -1;
+                break;
+            case 9:
+                edge.y0 = -1;
+                break;
+            case 10:
+                edge.x1 = 1000;
+                break;
+            case 11:
+                edge.y1 = 1000;
+                break;
+            case 12:
+                edge.fraction = -0.1;
+                break;
+            case 13:
+                edge.ring_luma = 1.1;
+                break;
+            case 14:
+                metrics.bright_speck_per_megapixel = -1;
+                break;
+            case 15:
+                metrics.brightest_speck_luma = 1.1;
+                break;
+            case 16:
+                edge.x1 = edge.x0 - 1;
+                break;
+            case 17:
+                edge.y1 = edge.y0 - 1;
+                break;
+            case 18:
+                edge.right = false;
+                break;
+            case 19:
+                edge.fraction = 0.001;
+                break;
+            case 20:
+                edge.pixels = 0;
+                break;
+            case 21:
+                metrics.bright_speck_count = 0;
+                break;
+            case 22:
+                metrics.bright_speck_per_megapixel = 1e6 + 1;
+                break;
+            case 23:
+                edge.ring_luma = 0.09;
+                break;
+            case 24:
+                metrics.analysis_height = 0;
+                break;
+            case 25:
+                metrics.brightest_speck_luma = 0.59;
+                break;
+            case 26:
+                edge.pixels = std::numeric_limits<std::uint64_t>::max();
+                break;
+            case 27:
+                edge.fraction = 1.1;
+                break;
+            case 28:
+                edge.ring_luma = -0.1;
+                break;
+            case 29:
+                metrics.brightest_speck_luma = -0.1;
+                break;
+            case 30:
+                metrics.analysis_width = 0;
+                break;
+            case 31:
+                edge.x1 = 998;
+                break;
+            case 32:
+                metrics.bright_speck_count = 0;
+                metrics.bright_speck_per_megapixel = 0;
+                break;
+            case 33:
+                edge.x0 = 999;
+                break;
+        }
+        CaptureVerdict verdict(CaptureVerdictMode::Survey);
+        ASSERT_TRUE(verdict.append(Frame(0, 20, 100)));
+        EXPECT_FALSE(verdict.append(invalid));
+        EXPECT_FALSE(verdict.append(Frame(1, 20, 100)));
+        const auto report = Json::parse(verdict.evaluate().json);
+        EXPECT_EQ(report.at("frame_records").size(), 1);
+        EXPECT_EQ(verdict.evaluate().status, CaptureVerdictStatus::Unmeasured);
+    }
+}
+
 TEST(CaptureVerdict, EmptyAndSingleFrameAndSurveyScope) {
     CaptureVerdict empty;
     EXPECT_EQ(empty.evaluate().exit_code(), 3);
@@ -826,7 +1149,7 @@ TEST(CaptureVerdict, EmptyAndSingleFrameAndSurveyScope) {
     ASSERT_TRUE(survey.append(Frame(0, 0, 80)));
     const auto report = Json::parse(survey.evaluate().json);
     EXPECT_EQ(report.at("mode"), "survey");
-    EXPECT_EQ(report.at("checks").size(), 1);
+    EXPECT_EQ(report.at("checks").size(), 3);
     EXPECT_EQ(survey.evaluate().exit_code(), 0);
 }
 } // namespace

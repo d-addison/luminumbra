@@ -143,6 +143,42 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                 self.assertIn("LUMINUMBRA_CORE_ERROR(", failure)
                 self.assertIn(flag, failure)
 
+    def test_weather_pin_is_recorded_only_after_capture_run_acceptance(self):
+        source = self.client  # compact_cpp removes comments while preserving literal anchors.
+        # Mask literals before counting calls, so diagnostics cannot impersonate code.
+        code = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+                      lambda match: ' '*len(match[0]), source)
+        calls = list(re.finditer(r'\bset_weather_pin\(', code))
+        self.assertEqual(len(calls), 1)
+        pin_position = calls[0].start()
+        for message in (
+                'invalid --timelapse-daystep value', 'invalid --timelapse-tod value',
+                '--verdict-out requires exactly one of timelapse or survey',
+                '--timelapse-weather accepts only clear in a timelapse run',
+                'frame limit exceeded (10000)'):
+            with self.subTest(refusal=message):
+                refusal = compact_cpp(f'return refuse_verdict_run("{message}");')
+                self.assertEqual(source.count(refusal), 1)
+                self.assertGreater(pin_position, source.index(refusal),
+                                   'weather pin must follow every run-mode refusal')
+        self.assertGreater(pin_position, code.rindex('refuse_verdict_run('))
+        guard = 'if(capture_verdict&&pin_clear_weather)'
+        self.assertEqual(cpp_block(source, guard), '{capture_verdict->set_weather_pin(true);}')
+        # The last refusal returns before the guarded setter; accepted time-lapses
+        # then reach directory creation, and later incomplete runs retain the pin.
+        accepted = compact_cpp('''
+            return refuse_verdict_run("frame limit exceeded (10000)");
+            }
+            if (capture_verdict && pin_clear_weather) {
+                capture_verdict->set_weather_pin(true);
+            }
+            if (g_app.capture.timelapse_frames > 0) {
+        ''')
+        self.assertIn(accepted, source)
+        refusal_body = cpp_block(source, 'constautorefuse_verdict_run=')
+        self.assertNotIn('set_weather_pin(', refusal_body)
+        self.assertIn('g_app.capture.verdict=capture_verdict.get();', source)
+
     def test_preset_list_failures_have_process_bounded_diagnostics(self):
         body = cpp_block(self.client, "g_uiManager->SetWorldPresetList(")
         name_failure = cpp_block(body, "constautoreport_name_failure=")

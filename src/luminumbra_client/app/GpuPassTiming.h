@@ -81,6 +81,16 @@ public:
         if (supported_)
             begin_frame(presentation_count_ + 1);
     }
+    void discard_presentation() {
+        if (!enabled_ || !presentation_open_)
+            return;
+        active_ = nullptr;
+        presentation_open_ = false;
+        // The open slot is not pending. Reuse its sequence, preserving the pending FIFO
+        // even if acquiring this slot already dropped the oldest pending frame.
+        if (supported_)
+            --next_sequence_;
+    }
     void end_presentation() {
         if (!enabled_)
             return;
@@ -308,11 +318,17 @@ public:
                 std::isfinite(*frame.ms[pass]) && *frame.ms[pass] >= 0) {
                 ++stats.with_value;
                 if (stats.values.size() < kSampleLimit) {
-                    if (stats.values.empty())
+                    if (stats.values.empty()) {
                         stats.values.reserve(kSampleLimit);
+                        stats.random_state =
+                            0x6a09e667f3bcc909ULL ^ static_cast<std::uint64_t>(pass);
+                    }
                     stats.values.push_back(*frame.ms[pass]);
                 } else {
                     ++samples_not_stored_;
+                    const auto index = stats.sample_index(stats.with_value);
+                    if (index < kSampleLimit)
+                        stats.values[static_cast<std::size_t>(index)] = *frame.ms[pass];
                 }
             } else if (frame.status != GpuPassTimingStatus::Ok || frame.issued[pass]) {
                 ++stats.unavailable;
@@ -344,11 +360,20 @@ public:
     }
 
 private:
-    // Store at most 65536 values per pass; subsequent values only update counts.
+    // A uniform reservoir of at most 65536 values per pass represents the whole run.
+    // Values counted beyond capacity are reported, including reservoir replacements.
     static constexpr std::size_t kSampleLimit = 65536;
     struct PassStats {
         std::vector<double> values;
         std::uint64_t with_value = 0, unavailable = 0, not_run = 0;
+        std::uint64_t random_state = 0;
+        std::uint64_t sample_index(std::uint64_t count) {
+            // Splitmix64 uses specified unsigned arithmetic on every platform.
+            auto bits = (random_state += 0x9e3779b97f4a7c15ULL);
+            bits = (bits ^ (bits >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            bits = (bits ^ (bits >> 27)) * 0x94d049bb133111ebULL;
+            return (bits ^ (bits >> 31)) % count;
+        }
     };
     std::array<PassStats, kPassCount> passes_{};
     std::uint64_t samples_not_stored_ = 0;
