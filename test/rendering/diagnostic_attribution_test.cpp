@@ -3813,6 +3813,10 @@ TEST(WaterfallSurvey, TopUpdateAndDefectDiagnosticsStayOutsideDrawSubmission) {
     Contains(update, "glBufferSubData(");
     EXPECT_EQ(Body(source, "void WaterfallPass::execute(").find("update_sheet_tops"),
               std::string::npos);
+    const auto draw = Body(source, "void WaterfallPass::execute(");
+    Contains(draw, "const auto uniforms = sheet_uniforms(i);");
+    Contains(draw, "glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);");
+    EXPECT_EQ(draw.find("glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);"), std::string::npos);
     const auto survey = Read("src/luminumbra_client/rendering/SceneSurvey.cpp");
     Contains(survey, "ClassifyWaterfallSheet(diagnostic.top_y,");
     for (const auto field : {"\"top_y\"", "\"bed_y\"", "\"crest_grid\"", "\"flags\""}) {
@@ -3844,7 +3848,7 @@ TEST(DiagnosticAttribution, WaterfallAttributesOnlySubmittedSheetPoolSlotsAndNon
     EXPECT_LT(shader.find("alpha *= clamp(u_live_factor"), shader.find("discard;"));
     EXPECT_LT(shader.find("discard;"), shader.find("gDiagnosticIds ="));
     EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_shader")),
-              0xffa9b561ffddaea1ull);
+              0x86bf0adb30875df8ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x147d36562739dde9ull);
 }
 
