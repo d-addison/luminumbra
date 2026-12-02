@@ -122,8 +122,8 @@ bool Valid(const CaptureVerdictFrame& frame) {
            OptionalLuma(frame.sky_band_luma) && ValidGlow(frame.horizon_glow) &&
            OptionalFinite(frame.horizon_row_step_excess) &&
            OptionalFinite(frame.horizon_bright_band_excess) &&
-           ValidWater(frame.water_mesh_horizon) &&
-           frame.frame_health.reason.size() <= 512 && ValidDefects(frame.defects);
+           ValidWater(frame.water_mesh_horizon) && frame.frame_health.reason.size() <= 512 &&
+           ValidDefects(frame.defects);
 }
 
 Json Check(std::string_view id,

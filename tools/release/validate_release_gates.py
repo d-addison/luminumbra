@@ -35,20 +35,45 @@ NUMBER = r"(?:0|[1-9][0-9]*)"
 CORE_VERSION = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
 RELEASE_VERSION = re.compile(rf"({CORE_VERSION})(?:-(rc\.[1-9][0-9]*|dev))?")
 VERDICT_SCHEMA = "luminumbra.verdict.v1"
+DEFECT_CHECK_IDS = ("edge_black_wedge", "bright_specks")
 VERDICT_REQUIRED_CHECK_IDS = {
     "timelapse": frozenset({"twilight_cliff", "clear_moon_night_underexposed",
-                            "weather_churn", "frame_health"}),
-    "survey": frozenset({"frame_health"}),
+                            "weather_churn", "frame_health", *DEFECT_CHECK_IDS}),
+    "survey": frozenset({"frame_health", *DEFECT_CHECK_IDS}),
 }
 VERDICT_CHECK_KEYS = frozenset({"id", "measured", "limit", "status", "detail"})
 TWILIGHT_EXTRA_KEYS = frozenset({"weather_pin", "weather_eligible", "ground_band_ratio",
-                                "ground_band_below_limit", "passages"})
+                                "ground_band_below_limit", "sky_band_ratio",
+                                "sky_band_below_limit", "failed_layers", "passages"})
+TWILIGHT_PASSAGE_KEYS = frozenset({"direction", "first_frame", "last_frame", "whole_frame_ratio",
+                                   "ground_band_ratio", "sky_band_ratio", "weather_eligible",
+                                   "weather_ineligible_reason", "weather_plus2", "weather_minus5"})
+TWILIGHT_WEATHER_KEYS = frozenset({"cloud_coverage", "weather_intensity", "storm_intensity",
+                                   "rain_intensity"})
+MOON_NIGHT_EXTRA_KEYS = frozenset({"sky_band_min_luma", "ground_band_min_luma"})
+# Capture-only checks the engine emits in timelapse mode only when a frame carries their input.
+OPTIONAL_CHECK_EXTRA_KEYS = {
+    "predawn_glow": frozenset({"achromatic_frames", "max_chroma_ratio", "first_flagged_frame"}),
+    "night_horizon_row_step": frozenset({"bright_band_max_excess"}),
+    "water_above_horizon": frozenset({"max_above_horizon_triangles"}),
+    "water_near_vertical": frozenset(),
+}
+CHECK_EXTRA_KEYS = {"twilight_cliff": TWILIGHT_EXTRA_KEYS,
+                    "clear_moon_night_underexposed": MOON_NIGHT_EXTRA_KEYS,
+                    **OPTIONAL_CHECK_EXTRA_KEYS}
 VERDICT_LIMIT = 16 * 1024 * 1024
 VERDICT_FILE_LIMIT = 64
 VERDICT_SHA = re.compile(r"[0-9a-f]{12,40}")
 # Mirror CaptureVerdict.cpp's check limits and CaptureVerdict.h's frame bound.
 TWILIGHT_LIMIT = 0.40
 MOON_NIGHT_LIMIT = 35.0
+# Mirror SkyBandMetrics.h and WaterMeshAudit.h: horizon bounds and the night sun elevation.
+NIGHT_SUN_ELEVATION = -18.0
+HORIZON_GLOW_LIMIT = 2.0
+HORIZON_GLOW_ACHROMATIC_MAX_CHROMA = 0.35
+HORIZON_ROW_STEP_LIMIT = 0.75
+WATER_TRIANGLE_LIMIT = 0
+TWILIGHT_LAYER_LIMIT = 0.40
 CHURN_LIMITS = {"wind_strength": 1.0, "wind_direction_degrees": 90.0,
                 "cloud_coverage": 0.5, "weather_intensity": 1.0}
 FRAME_HEALTH_LIMIT = 0
@@ -62,9 +87,28 @@ FRAME_NUMBER_BOUNDS = {
     "wind_strength": (0, 1), "wind_direction_degrees": (-360, 360),
     "weather_intensity": (0, 1), "mean_display_luma": (0, 255),
 }
-FRAME_HEALTH_FLAGS = frozenset({"anomalous", "likely_black_frame", "likely_unlit", "likely_blown"})
+FRAME_HEALTH_FLAGS = frozenset({"anomalous", "likely_black_frame", "likely_unlit", "likely_blown",
+                                "likely_edge_black_wedge", "likely_bright_specks"})
+# Mirror FrameHealth.h's FrameHealthThresholds for the edge-black and bright-speck defects.
+EDGE_BLACK_MIN_FRACTION = 2e-5
+EDGE_BLACK_MAX_FRACTION = 0.02
+EDGE_BLACK_MIN_RING_LUMA = 0.10
+SPECK_MIN_LUMA = 0.6
+SPECK_FLAG_PER_MEGAPIXEL = 8.0
+EDGE_BLACK_KEYS = frozenset({"pixels", "fraction", "bbox", "ring_luma", "touches"})
+EDGE_BLACK_TOUCH_KEYS = frozenset({"left", "right", "top", "bottom"})
+BRIGHT_SPECK_KEYS = frozenset({"count", "per_megapixel", "brightest_luma", "evaluated"})
+INT32_MAX = (1 << 31) - 1
+UINT64_MAX = (1 << 64) - 1
+HORIZON_GLOW_KEYS = frozenset({"judged", "excess_rgb", "excess_luma", "chroma_ratio",
+                               "peak_column_fraction"})
+WATER_MESH_KEYS = frozenset({"above_horizon_triangles", "tilted_above_horizon_triangles",
+                             "near_vertical_triangles", "triangles", "unaudited_chunks"})
 FRAME_KEYS = frozenset(FRAME_NUMBER_BOUNDS) | {
-    "simulation_tick", "frame_health", "frame_health_flags", "ground_band_luma"}
+    "simulation_tick", "frame_health", "frame_health_flags", "ground_band_luma",
+    "sky_band_luma", "horizon_row_step_excess", "horizon_bright_band_excess",
+    "horizon_glow", "water_mesh_horizon", "analysis_width", "analysis_height",
+    "edge_black", "bright_specks"}
 RESULT_URL = re.compile(
     r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/"
     r"(?:actions/runs/[1-9][0-9]*(?:/artifacts/[1-9][0-9]*)?"
@@ -365,6 +409,94 @@ def finite_number(value: object) -> bool:
         return False
 
 
+def validate_horizon_glow(glow: object, context: str) -> None:
+    """Mirror CaptureVerdict.cpp's ValidGlow."""
+    if glow is None:
+        return
+    require(type(glow) is dict and set(glow) == HORIZON_GLOW_KEYS
+            and type(glow["judged"]) is bool,
+            f"{context} horizon_glow must be null or contain exactly the engine glow fields")
+    rgb = glow["excess_rgb"]
+    require(type(rgb) is list and len(rgb) == 3 and all(finite_number(value) for value in rgb)
+            and finite_number(glow["excess_luma"]) and finite_number(glow["chroma_ratio"])
+            and glow["chroma_ratio"] >= 0 and finite_number(glow["peak_column_fraction"])
+            and 0 <= glow["peak_column_fraction"] <= 1,
+            f"{context} horizon_glow values are out of bounds")
+
+
+def validate_water_mesh(water: object, context: str) -> None:
+    """Mirror ValidWater; a produced pass verdict never carries unaudited chunks."""
+    if water is None:
+        return
+    require(type(water) is dict and set(water) == WATER_MESH_KEYS
+            and all(type(value) is int and 0 <= value <= (1 << 64) - 1 for value in water.values()),
+            f"{context} water_mesh_horizon must be null or contain exactly the engine uint64 counts")
+    require(water["tilted_above_horizon_triangles"] <= water["above_horizon_triangles"]
+            <= water["triangles"] and water["near_vertical_triangles"] <= water["triangles"],
+            f"{context} water_mesh_horizon counts are inconsistent")
+    require(water["unaudited_chunks"] == 0,
+            f"{context} water_mesh_horizon has unaudited chunks")
+
+
+def validate_defects(frame: dict, context: str) -> None:
+    """Mirror ValidDefects and the writer's flag derivations for one frame record."""
+    width, height = frame["analysis_width"], frame["analysis_height"]
+    edge, specks, flags = frame["edge_black"], frame["bright_specks"], frame["frame_health_flags"]
+    require(type(width) is int and type(height) is int
+            and 0 <= width <= INT32_MAX and 0 <= height <= INT32_MAX,
+            f"{context} analysis_width and analysis_height must be non-negative int32 integers")
+    require(type(edge) is dict and set(edge) == EDGE_BLACK_KEYS
+            and type(edge["touches"]) is dict and set(edge["touches"]) == EDGE_BLACK_TOUCH_KEYS
+            and all(type(value) is bool for value in edge["touches"].values()),
+            f"{context} edge_black must contain exactly the engine edge fields")
+    require(type(specks) is dict and set(specks) == BRIGHT_SPECK_KEYS
+            and type(specks["evaluated"]) is bool,
+            f"{context} bright_specks must contain exactly the engine speck fields")
+    pixels, count = edge["pixels"], specks["count"]
+    bbox = edge["bbox"]
+    require(type(pixels) is int and 0 <= pixels <= UINT64_MAX
+            and type(count) is int and 0 <= count <= UINT64_MAX
+            and type(bbox) is list and len(bbox) == 4
+            and all(type(value) is int and -INT32_MAX - 1 <= value <= INT32_MAX for value in bbox),
+            f"{context} edge_black and bright_specks counts must be integers")
+    unit = (edge["fraction"], edge["ring_luma"], specks["brightest_luma"])
+    rate = specks["per_megapixel"]
+    require(all(finite_number(value) and 0 <= value <= 1 for value in unit)
+            and finite_number(rate) and 0 <= rate <= 1e6,
+            f"{context} defect measurements are out of bounds")
+    area = width * height
+    require(pixels <= area and count <= area and (area != 0 or (width == 0 and height == 0)),
+            f"{context} defect counts exceed the analysis image")
+    expected_rate = 0.0 if area == 0 else count * 1e6 / area
+    require(abs(rate - expected_rate) <= 1e-9
+            and (specks["brightest_luma"] == 0 if count == 0
+                 else specks["brightest_luma"] >= SPECK_MIN_LUMA),
+            f"{context} bright_specks values are inconsistent")
+    x0, y0, x1, y1 = bbox
+    touches = edge["touches"]
+    if pixels == 0:
+        require(edge["fraction"] == 0 and edge["ring_luma"] == 0 and not any(bbox)
+                and not any(touches.values()),
+                f"{context} an empty edge_black must be all zero")
+    else:
+        box = (x1 - x0 + 1) * (y1 - y0 + 1) if x0 >= 0 and y0 >= 0 and x1 >= x0 and y1 >= y0 else 0
+        require(x0 >= 0 and y0 >= 0 and x1 < width and y1 < height and pixels <= box
+                and EDGE_BLACK_MIN_FRACTION <= edge["fraction"] <= EDGE_BLACK_MAX_FRACTION
+                and abs(edge["fraction"] - pixels / area) <= 1e-12
+                and edge["ring_luma"] >= EDGE_BLACK_MIN_RING_LUMA
+                and touches["left"] == (x0 == 0) and touches["right"] == (x1 == width - 1)
+                and touches["top"] == (y0 == 0) and touches["bottom"] == (y1 == height - 1)
+                and any(touches.values()),
+                f"{context} edge_black values are inconsistent")
+    # CaptureVerdictFrame::bright_specks_evaluated and likely_bright_specks.
+    evaluated = (frame["weather_intensity"] <= 0 and frame["rain_intensity"] <= 0
+                 and frame["storm_intensity"] <= 0)
+    require(specks["evaluated"] == evaluated
+            and flags["likely_edge_black_wedge"] == (pixels != 0)
+            and flags["likely_bright_specks"] == (evaluated and rate >= SPECK_FLAG_PER_MEGAPIXEL),
+            f"{context} defect flags do not match the defect measurements")
+
+
 def validate_frame_records(records: list, mode: str, name: str) -> int:
     anomalous = 0
     previous_tick = -1
@@ -382,15 +514,22 @@ def validate_frame_records(records: list, mode: str, name: str) -> int:
             value = frame[field]
             require(finite_number(value) and low <= value <= high,
                     f"{context} {field} must be a finite number in [{low}, {high}]")
-        ground = frame["ground_band_luma"]
-        require(ground is None or (finite_number(ground) and 0 <= ground <= 255),
-                f"{context} ground_band_luma must be null or a finite number in [0, 255]")
+        for field in ("ground_band_luma", "sky_band_luma"):
+            luma = frame[field]
+            require(luma is None or (finite_number(luma) and 0 <= luma <= 255),
+                    f"{context} {field} must be null or a finite number in [0, 255]")
+        for field in ("horizon_row_step_excess", "horizon_bright_band_excess"):
+            require(frame[field] is None or finite_number(frame[field]),
+                    f"{context} {field} must be null or a finite number")
+        validate_horizon_glow(frame["horizon_glow"], context)
+        validate_water_mesh(frame["water_mesh_horizon"], context)
         require(type(frame["frame_health"]) is str and len(frame["frame_health"]) <= 512,
                 f"{context} frame_health must be a string of at most 512 characters")
         flags = frame["frame_health_flags"]
         require(type(flags) is dict and set(flags) == FRAME_HEALTH_FLAGS
                 and all(type(value) is bool for value in flags.values()),
                 f"{context} frame_health_flags must contain exactly the engine boolean flags")
+        validate_defects(frame, context)
         anomalous += flags["anomalous"]
     return anomalous
 
@@ -419,6 +558,22 @@ def interpolate(records: list, point: tuple[int, float], field: str) -> float:
     return left + (right - left) * fraction
 
 
+def band_ratio(records: list, first: int, last: int, plus2: tuple[int, float],
+               minus5: tuple[int, float], field: str) -> float | None:
+    """Mirror CaptureVerdict's BandRatio: null unless every passage frame has the band."""
+    if any(records[index][field] is None for index in range(first, last + 1)):
+        return None
+
+    def sample(point: tuple[int, float]) -> float:
+        left, right = records[point[0]][field], records[point[0] + 1][field]
+        if left is None or right is None:
+            return 0.0
+        return float(left) + (float(right) - float(left)) * point[1]
+
+    upper = sample(plus2)
+    return 0.0 if upper <= 0.0 else sample(minus5) / upper
+
+
 def weather_ineligible_reason(records: list, first: int, last: int,
                               plus2: tuple[int, float], minus5: tuple[int, float]) -> str | None:
     # CaptureVerdict's WeatherIneligibleReason checks Clear over the entire
@@ -441,12 +596,13 @@ def weather_ineligible_reason(records: list, first: int, last: int,
 
 def recompute_twilight(records: list) -> dict:
     """Mirror CaptureVerdict's Twilight and GroundRatio on validated records."""
-    minimum, ground_minimum = 1.0e300, 1.0e300
-    measured, ineligible, ground_available = False, False, True
+    minimum, ground_minimum, sky_minimum = 1.0e300, 1.0e300, 1.0e300
+    measured, ineligible, ground_available, sky_available = False, False, True, True
     passages = []
 
     def passage(first: int, last: int) -> None:
-        nonlocal minimum, ground_minimum, measured, ineligible, ground_available
+        nonlocal minimum, ground_minimum, sky_minimum, measured, ineligible
+        nonlocal ground_available, sky_available
         left = records[first]["sun_elevation_degrees"]
         right = records[last]["sun_elevation_degrees"]
         if min(left, right) > -5.0 or max(left, right) < 2.0:
@@ -455,17 +611,15 @@ def recompute_twilight(records: list) -> dict:
         minus5 = crossing(records, first, last, -5.0)
         upper = interpolate(records, plus2, "mean_display_luma")
         ratio = 0.0 if upper <= 0.0 else interpolate(records, minus5, "mean_display_luma") / upper
-        ground = None
-        if all(records[index]["ground_band_luma"] is not None for index in range(first, last + 1)):
-            upper_ground = interpolate(records, plus2, "ground_band_luma")
-            ground = (0.0 if upper_ground <= 0.0
-                      else interpolate(records, minus5, "ground_band_luma") / upper_ground)
+        ground = band_ratio(records, first, last, plus2, minus5, "ground_band_luma")
+        sky = band_ratio(records, first, last, plus2, minus5, "sky_band_luma")
         reason = weather_ineligible_reason(records, first, last, plus2, minus5)
         weather_fields = ("cloud_coverage", "weather_intensity", "storm_intensity", "rain_intensity")
         passages.append({
             "direction": "setting" if left > right else "rising",
             "first_frame": first, "last_frame": last, "whole_frame_ratio": ratio,
-            "ground_band_ratio": ground, "weather_eligible": reason is None,
+            "ground_band_ratio": ground, "sky_band_ratio": sky,
+            "weather_eligible": reason is None,
             "weather_ineligible_reason": reason,
             "weather_plus2": {field: interpolate(records, plus2, field) for field in weather_fields},
             "weather_minus5": {field: interpolate(records, minus5, field) for field in weather_fields},
@@ -475,6 +629,10 @@ def recompute_twilight(records: list) -> dict:
             return
         measured = True
         minimum = min(minimum, ratio)
+        if sky is None:
+            sky_available = False
+        else:
+            sky_minimum = min(sky_minimum, sky)
         if ground is None:
             ground_available = False
         else:
@@ -496,26 +654,109 @@ def recompute_twilight(records: list) -> dict:
     if records:
         passage(start, len(records) - 1)
     ground_measured = measured and ground_available
+    sky_measured = measured and sky_available
+    # Layer order is the engine's: whole_frame, ground_band, sky_band.
+    failed_layers = None
+    if measured:
+        failed_layers = [layer for layer, below in (
+            ("whole_frame", minimum < TWILIGHT_LAYER_LIMIT),
+            ("ground_band", ground_measured and ground_minimum < TWILIGHT_LAYER_LIMIT),
+            ("sky_band", sky_measured and sky_minimum < TWILIGHT_LAYER_LIMIT)) if below]
     return {"measured": minimum if measured else None,
             "status": ("fail" if measured and minimum < TWILIGHT_LIMIT
                        else "unmeasured" if not measured or ineligible else "pass"),
             "weather_eligible": not ineligible if passages else None,
             "ground_band_ratio": ground_minimum if ground_measured else None,
             "ground_band_below_limit": ground_minimum < TWILIGHT_LIMIT if ground_measured else None,
+            "sky_band_ratio": sky_minimum if sky_measured else None,
+            "sky_band_below_limit": sky_minimum < TWILIGHT_LAYER_LIMIT if sky_measured else None,
+            "failed_layers": failed_layers,
             "passages": passages}
 
 
 def recompute_moon_night(records: list) -> dict:
     """Mirror CaptureVerdict's MoonNight and Clear."""
-    minimum = 256.0
+    minimum, sky_minimum, ground_minimum = 256.0, 256.0, 256.0
+    sky_available, ground_available = True, True
     for frame in records:
-        if (frame["sun_elevation_degrees"] < -18.0 and frame["moon_illumination"] >= 0.9
+        if (frame["sun_elevation_degrees"] < NIGHT_SUN_ELEVATION and frame["moon_illumination"] >= 0.9
                 and clear_weather(frame)):
             minimum = min(minimum, float(frame["mean_display_luma"]))
+            if frame["sky_band_luma"] is None:
+                sky_available = False
+            else:
+                sky_minimum = min(sky_minimum, float(frame["sky_band_luma"]))
+            if frame["ground_band_luma"] is None:
+                ground_available = False
+            else:
+                ground_minimum = min(ground_minimum, float(frame["ground_band_luma"]))
     measured = minimum <= 255.0
     return {"measured": minimum if measured else None,
             "status": ("unmeasured" if not measured else "fail" if minimum < MOON_NIGHT_LIMIT
-                       else "pass")}
+                       else "pass"),
+            "sky_band_min_luma": sky_minimum if measured and sky_available else None,
+            "ground_band_min_luma": ground_minimum if measured and ground_available else None}
+
+
+def recompute_band_checks(records: list) -> dict[str, dict]:
+    """Mirror CaptureVerdict's AppendBandChecks; a check exists only if a frame carries its input."""
+    glow_input = step_input = water_input = False
+    glow_measured = step_measured = False
+    glow_max = step_max = bright_max = -math.inf
+    chroma_max = 0.0
+    achromatic = 0
+    first_flagged = None
+    above = tilted = vertical = 0
+    for index, frame in enumerate(records):
+        glow = frame["horizon_glow"]
+        step = frame["horizon_row_step_excess"]
+        glow_input = glow_input or glow is not None
+        step_input = step_input or step is not None
+        if frame["sun_elevation_degrees"] < NIGHT_SUN_ELEVATION:
+            if glow is not None and glow["judged"]:
+                glow_measured = True
+                glow_max = max(glow_max, float(glow["excess_luma"]))
+                chroma_max = max(chroma_max, float(glow["chroma_ratio"]))
+                flagged = glow["excess_luma"] > HORIZON_GLOW_LIMIT
+                if flagged and glow["chroma_ratio"] <= HORIZON_GLOW_ACHROMATIC_MAX_CHROMA:
+                    achromatic += 1
+                if flagged and first_flagged is None:
+                    first_flagged = index
+            if step is not None:
+                step_measured = True
+                step_max = max(step_max, float(step))
+                if frame["horizon_bright_band_excess"] is not None:
+                    bright_max = max(bright_max, float(frame["horizon_bright_band_excess"]))
+        water = frame["water_mesh_horizon"]
+        if water is not None:
+            water_input = True
+            above = max(above, water["above_horizon_triangles"])
+            tilted = max(tilted, water["tilted_above_horizon_triangles"])
+            vertical = max(vertical, water["near_vertical_triangles"])
+    checks = {}
+    if glow_input:
+        checks["predawn_glow"] = {
+            "measured": glow_max if glow_measured else None, "limit": HORIZON_GLOW_LIMIT,
+            "status": ("unmeasured" if not glow_measured
+                       else "fail" if glow_max > HORIZON_GLOW_LIMIT else "pass"),
+            "achromatic_frames": achromatic,
+            "max_chroma_ratio": chroma_max if glow_measured else None,
+            "first_flagged_frame": first_flagged}
+    if step_input:
+        checks["night_horizon_row_step"] = {
+            "measured": step_max if step_measured else None, "limit": HORIZON_ROW_STEP_LIMIT,
+            "status": ("unmeasured" if not step_measured
+                       else "fail" if step_max > HORIZON_ROW_STEP_LIMIT else "pass"),
+            "bright_band_max_excess": bright_max if math.isfinite(bright_max) else None}
+    if water_input:
+        checks["water_above_horizon"] = {
+            "measured": tilted, "limit": WATER_TRIANGLE_LIMIT,
+            "status": "fail" if tilted > WATER_TRIANGLE_LIMIT else "pass",
+            "max_above_horizon_triangles": above}
+        checks["water_near_vertical"] = {
+            "measured": vertical, "limit": WATER_TRIANGLE_LIMIT,
+            "status": "fail" if vertical > WATER_TRIANGLE_LIMIT else "pass"}
+    return checks
 
 
 def recompute_churn(records: list) -> dict:
@@ -546,6 +787,23 @@ def recompute_churn(records: list) -> dict:
         failed = failed or (percentile > bound and exceedances >= 3)
     return {"measured": measured,
             "status": "unmeasured" if len(records) < 2 else "fail" if failed else "pass"}
+
+
+def recompute_defect_checks(records: list) -> dict[str, dict]:
+    """Mirror CaptureVerdict's DefectCheck over the validated per-frame flags."""
+    checks = {}
+    for check_id, specks in (("edge_black_wedge", False), ("bright_specks", True)):
+        evaluated = flagged = 0
+        for frame in records:
+            if specks and not frame["bright_specks"]["evaluated"]:
+                continue
+            evaluated += 1
+            flagged += frame["frame_health_flags"][
+                "likely_bright_specks" if specks else "likely_edge_black_wedge"]
+        checks[check_id] = {
+            "measured": flagged if evaluated else None, "limit": 0,
+            "status": "unmeasured" if not evaluated else "fail" if flagged else "pass"}
+    return checks
 
 
 def matches_recomputed(reported: object, expected: object) -> bool:
@@ -601,7 +859,27 @@ def validate_check_values(check: dict, records: list, anomalous: int, name: str)
         for field, value in expected.items():
             require(matches_recomputed(check[field], value),
                     f"{context} {field} does not match the frame records")
-    if check_id == "weather_churn":
+    if check_id in DEFECT_CHECK_IDS:
+        expected = recompute_defect_checks(records)[check_id]
+        require(expected["status"] == check["status"] == "pass",
+                f"{context} status does not match the frame records ({expected['status']})")
+        require(matches_recomputed(measured, expected["measured"])
+                and matches_recomputed(limit, expected["limit"]),
+                f"{context} measured and limit do not match the frame records")
+        require(check["detail"] == "no flagged frames",
+                f"{context} detail must be the engine pass detail")
+        passed = True
+    elif check_id in OPTIONAL_CHECK_EXTRA_KEYS:
+        expected = recompute_band_checks(records).get(check_id)
+        require(expected is not None,
+                f"{context} has no input in the frame records")
+        require(expected["status"] == check["status"] == "pass",
+                f"{context} status does not match the frame records ({expected['status']})")
+        for field, value in expected.items():
+            require(matches_recomputed(check[field], value),
+                    f"{context} {field} does not match the frame records")
+        passed = True
+    elif check_id == "weather_churn":
         passed = churn_passes(measured, limit, len(records), context)
     else:
         bound = {"twilight_cliff": TWILIGHT_LIMIT,
@@ -663,7 +941,8 @@ def validate_verdict(data: bytes, name: str, version: str, commits: tuple[str, .
     ids = set()
     for check in checks:
         require(type(check) is dict, f"native verdict {name} check must be an object")
-        extra = TWILIGHT_EXTRA_KEYS if check.get("id") == "twilight_cliff" else frozenset()
+        identifier = check.get("id")
+        extra = CHECK_EXTRA_KEYS.get(identifier, frozenset()) if type(identifier) is str else frozenset()
         require(set(check) == VERDICT_CHECK_KEYS | extra,
                 f"native verdict {name} check {check.get('id')} must contain exactly the engine check fields")
         check_id = check["id"]
@@ -671,12 +950,18 @@ def validate_verdict(data: bytes, name: str, version: str, commits: tuple[str, .
                 f"native verdict {name} check id must be a non-empty string")
         require(check_id not in ids, f"native verdict {name} has duplicate check id {check_id}")
         ids.add(check_id)
-        require(check_id in VERDICT_REQUIRED_CHECK_IDS[mode],
+        require(check_id in VERDICT_REQUIRED_CHECK_IDS[mode]
+                or (mode == "timelapse" and check_id in OPTIONAL_CHECK_EXTRA_KEYS),
                 f"native verdict {name} has unknown check id {check_id} for {mode}")
         if check_id == "twilight_cliff":
             require(type(check["weather_pin"]) is str and check["weather_pin"] == weather_pin,
                     f"native verdict {name} check {check_id} weather_pin does not match the frame records report")
         validate_check_values(check, records, anomalous, name)
+    if mode == "timelapse":
+        optional = recompute_band_checks(records).keys()
+        stale = (ids & OPTIONAL_CHECK_EXTRA_KEYS.keys()) ^ optional
+        require(not stale, f"native verdict {name} band checks do not match the frame records: "
+                           f"{', '.join(sorted(stale))}")
     missing = VERDICT_REQUIRED_CHECK_IDS[mode] - ids
     require(not missing, f"native verdict {name} is missing required checks: {', '.join(sorted(missing))}")
 
