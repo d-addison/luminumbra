@@ -277,7 +277,7 @@ jobs:
           python3 tools/ci/ctest_shards.py plan --profile gcc --shard ${{ matrix.shard }} --directory build/release --require-suite SimBudgetWorldParity. --require-suite AmbientDeterminismReceipt. --require-suite PrefabRuntimeTest. --require-suite PrefabDigest. --needs-heavy "$CI_NEEDS_HEAVY"
           ctest --preset release --show-only=json-v1 > build/release/ctest-discovery.json
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
-            xvfb-run -a python3 tools/ci/ctest_shards.py run --profile gcc --directory build/release
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" python3 tools/ci/ctest_shards.py run --profile gcc --directory build/release
           # Inventory floor: checked on the full suite here and the shard union below.
           # It exists to catch whole suites silently vanishing (a CMake guard flipping,
           # discovery failing), not to be an exact inventory. Raise it when tests are
@@ -496,7 +496,7 @@ jobs:
           # target name, so a target-name regex matches nothing and --no-tests=error
           # then fails the lane while the backend is perfectly healthy.
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
-            xvfb-run -a ctest --preset release --no-tests=error \
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --preset release --no-tests=error \
               -R '^RhiDeviceBringupGpu\.' --parallel 1 --timeout 180 \
               --output-on-failure --output-junit ctest-bringup.junit.xml
           # check_ctest_junit.py rejects any skipped test: these suites GTEST_SKIP when no
@@ -504,7 +504,7 @@ jobs:
           # ctest's own non-zero exit still fails the step first (bash -e).
           python3 tools/ci/check_ctest_junit.py build/release/ctest-bringup.junit.xml --minimum-tests 3
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
-            xvfb-run -a ctest --preset release --no-tests=error \
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --preset release --no-tests=error \
               -R '^RhiPilotParityGpu\.' --parallel 1 --timeout 180 \
               --output-on-failure --output-junit ctest-pilot.junit.xml
           python3 tools/ci/check_ctest_junit.py build/release/ctest-pilot.junit.xml --minimum-tests 2
