@@ -2180,7 +2180,6 @@ int main(int argc, char* argv[]) {
         // The placeholder was written at the top of main(); the in-process verdict uses the
         // same mode (--survey) and overwrites it only once the run is evaluated.
         capture_verdict = std::make_unique<Luminumbra::Rendering::CaptureVerdict>(verdict_mode);
-        capture_verdict->set_weather_pin(pin_clear_weather);
         g_app.capture.verdict = capture_verdict.get();
     }
     const auto refuse_verdict_run = [&](std::string_view reason) {
@@ -2236,6 +2235,10 @@ int main(int argc, char* argv[]) {
         g_app.capture.timelapse_frames >
             static_cast<int>(Luminumbra::Rendering::CaptureVerdict::kMaxFrames)) {
         return refuse_verdict_run("frame limit exceeded (10000)");
+    }
+    // Record the pin label only once the run is accepted.
+    if (capture_verdict && pin_clear_weather) {
+        capture_verdict->set_weather_pin(true);
     }
     if (g_app.capture.timelapse_frames > 0) {
         std::error_code _tl_ec;
