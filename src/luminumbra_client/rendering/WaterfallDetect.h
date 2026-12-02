@@ -77,6 +77,10 @@ struct WaterfallSite {
     std::uint32_t terrain_anchors_known = 0;
 };
 
+// Crest water depth (m) at which a sheet reads as a full waterfall: the live-factor
+// ramp reaches 1 here, and the survey ranks crests at least this deep first.
+inline constexpr float kWaterfallFullCrestDepth = 0.25f;
+
 // Fixed detection parameters (PINNED — changing these changes the site set and
 // is a deliberate gate update the baseline, exactly like the river PV band). Defaults are
 // tuned for the shipped mountains preset (rivers enabled, channel carved toward
@@ -181,7 +185,7 @@ ClassifyWaterfallSheet(float top_y,
 // when either generated bank/landing anchor was removed. Pure; render-only.
 float LiveWaterFactorAt(const Luminumbra::Systems::SHIELD_WorldSystem& world,
                         const WaterfallSite& site,
-                        float full_depth = 0.25f);
+                        float full_depth = kWaterfallFullCrestDepth);
 
 // Per-world cache: detection is computed once per (seed, epoch, parameters) and
 // reused for every subsequent query (camera/frame independent — regression review). Render-side,

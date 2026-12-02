@@ -40,8 +40,84 @@ HARD_FLAGS = {"NATIVE_TWILIGHT_CLIFF", "TWILIGHT_CLIFF", "CLEAR_MOON_NIGHT_UNDER
 MAX_FRAMES = 10000
 MAX_PIXELS = 16777216
 MAX_MANIFEST_BYTES = 1048576
-MAX_VERDICT_BYTES = 4*1024*1024  # Bound the native JSON read to 4 MiB.
 MAX_DIRECTORY_ENTRIES = 4*MAX_FRAMES
+
+
+def _object_bytes(fields):
+    """Compact JSON object bytes: braces, quoted keys, colons and commas."""
+    return 2 + sum(len(key) + 3 + size for key, size in fields.items()) + max(0, len(fields)-1)
+
+
+def _check_bytes(identifier, measured, limit, detail):
+    return _object_bytes(dict(id=len(identifier)+2, measured=measured, limit=limit,
+                              status=len("unmeasured")+2, detail=detail))
+
+
+# CaptureVerdict::evaluate() in CaptureVerdict.cpp dumps compact JSON. Count every
+# field, including nullable values, using the longest possible representation.
+VERDICT_DOUBLE_BYTES = 24  # Shortest round-trip double, including sign/exponent.
+VERDICT_TICK_BYTES = 20  # uint64 decimal digits.
+VERDICT_COUNT_BYTES = len(str(MAX_FRAMES))
+VERDICT_INDEX_BYTES = len(str(MAX_FRAMES-1))
+VERDICT_REASON_BYTES = 2 + 6*512  # Quotes and worst-case escaped control bytes.
+VERDICT_FLAG_BYTES = _object_bytes({key: len("false") for key in (
+    "anomalous", "likely_black_frame", "likely_unlit", "likely_blown")})
+# Nine doubles plus tick, reason, four flags and optional ground double/null.
+VERDICT_FRAME_BYTES = _object_bytes({
+    **{key: VERDICT_DOUBLE_BYTES for key in (
+        "sun_elevation_degrees", "moon_illumination", "cloud_coverage",
+        "storm_intensity", "rain_intensity", "wind_strength",
+        "wind_direction_degrees", "weather_intensity", "mean_display_luma")},
+    "simulation_tick": VERDICT_TICK_BYTES, "frame_health": VERDICT_REASON_BYTES,
+    "frame_health_flags": VERDICT_FLAG_BYTES,
+    "ground_band_luma": max(len("null"), VERDICT_DOUBLE_BYTES)})
+VERDICT_WEATHER_BYTES = _object_bytes({key: VERDICT_DOUBLE_BYTES for key in (
+    "cloud_coverage", "weather_intensity", "storm_intensity", "rain_intensity")})
+VERDICT_PASSAGE_BYTES = _object_bytes(dict(
+    direction=len("setting")+2, first_frame=VERDICT_INDEX_BYTES,
+    last_frame=VERDICT_INDEX_BYTES, whole_frame_ratio=VERDICT_DOUBLE_BYTES,
+    ground_band_ratio=VERDICT_DOUBLE_BYTES, weather_eligible=len("false"),
+    weather_ineligible_reason=2+max(map(len, (
+        "cloud coverage >= 0.6 or storm/rain > 0",
+        "cloud coverage change exceeds 0.20", "weather intensity change exceeds 0.20"))),
+    weather_plus2=VERDICT_WEATHER_BYTES, weather_minus5=VERDICT_WEATHER_BYTES))
+# Turning frames are shared, so a zigzag can produce MAX_FRAMES-1 passages.
+VERDICT_MAX_PASSAGES = MAX_FRAMES-1
+VERDICT_TWILIGHT_BYTES = _check_bytes(
+    "twilight_cliff", VERDICT_DOUBLE_BYTES, VERDICT_DOUBLE_BYTES,
+    2+max(map(len, ("weather eligibility: one or more passages are ineligible",
+                    "minimum luma(-5)/luma(+2) over clear monotonic passages",
+                    "no monotonic passage spans both -5 and +2 degrees"))))
+VERDICT_TWILIGHT_BYTES += _object_bytes(dict(
+    weather_pin=len("clear")+2, weather_eligible=len("false"),
+    ground_band_ratio=VERDICT_DOUBLE_BYTES, ground_band_below_limit=len("false"),
+    passages=2+VERDICT_MAX_PASSAGES*(VERDICT_PASSAGE_BYTES+1)-1))-1
+VERDICT_MOON_BYTES = _check_bytes(
+    "clear_moon_night_underexposed", VERDICT_DOUBLE_BYTES, VERDICT_DOUBLE_BYTES,
+    2+len("minimum display luma: sun < -18, moon >= 0.9, clouds < 0.6, storm/rain == 0"))
+VERDICT_RATE_KEYS = ("wind_strength", "wind_direction_degrees", "cloud_coverage", "weather_intensity")
+VERDICT_CHURN_BYTES = _check_bytes(
+    "weather_churn", _object_bytes({key: _object_bytes(dict(
+        p90=VERDICT_DOUBLE_BYTES, exceedances=VERDICT_INDEX_BYTES)) for key in VERDICT_RATE_KEYS}),
+    _object_bytes({key: VERDICT_DOUBLE_BYTES for key in VERDICT_RATE_KEYS}),
+    2+len("rates/minute (1800 ticks); fail quantity iff p90 > bound and >= 3 exceedances; direction wraps"))
+VERDICT_HEALTH_BYTES = _check_bytes(
+    "frame_health", VERDICT_COUNT_BYTES, 1,
+    VERDICT_REASON_BYTES+len("first anomalous frame index ")+VERDICT_INDEX_BYTES+len(": "))
+VERDICT_REFUSAL_BYTES = _check_bytes("run_complete", len("null"), len("null"), VERDICT_REASON_BYTES)
+# Fixed envelope includes empty array brackets (contents added below), newline,
+# 12-byte git SHA, uint32 rules revision and a 512-byte reserve for build version.
+VERDICT_TOP_LEVEL_BYTES = 1+_object_bytes(dict(
+    schema=len("luminumbra.verdict.v1")+2, engine_version=512+2, git_sha=12+2,
+    rules_revision=10, mode=len("timelapse")+2, weather_pin=len("clear")+2,
+    frames=VERDICT_COUNT_BYTES, frame_records=2, checks=2, verdict=len("unmeasured")+2))
+VERDICT_PRODUCER_BYTES = (VERDICT_TOP_LEVEL_BYTES + MAX_FRAMES*(VERDICT_FRAME_BYTES+1)-1
+                          + VERDICT_TWILIGHT_BYTES + VERDICT_MOON_BYTES + VERDICT_CHURN_BYTES
+                          + VERDICT_HEALTH_BYTES + VERDICT_REFUSAL_BYTES + 4)  # Between five checks.
+VERDICT_SAFETY_PERCENT = 25  # Allow serialization growth beyond the counted schema.
+VERDICT_MIB = 1024*1024
+MAX_VERDICT_BYTES = ((VERDICT_PRODUCER_BYTES*(100+VERDICT_SAFETY_PERCENT)
+                      + 100*VERDICT_MIB-1)//(100*VERDICT_MIB))*VERDICT_MIB
 
 
 def number(mapping, key, low=None, high=None):
@@ -96,39 +172,38 @@ def twilight_crossings(frames):
     """Interpolate each monotonic passage through BOTH +2 and -5 degrees.
 
     Reversals share their turning frame; incomplete passages never join across
-    a day/night reversal. Equal-elevation adjacent frames add no slope.
+    a day/night reversal. Equal-elevation adjacent frames add no slope. All
+    interpolated series select the first containing segment in capture order.
     """
     elevations = np.array([f["sun_elevation"] for f in frames])
-    brightness = np.array([f["mean_luma"] for f in frames])
     start, previous = 0, 0
     passages = []
 
     def passage(first, last, direction):
-        xs, ys = elevations[first:last+1], brightness[first:last+1]
         subset = frames[first:last+1]
-        ground = np.array([f["ground_luma"] for f in subset])
-        if direction < 0:
-            xs, ys, ground = xs[::-1], ys[::-1], ground[::-1]
-        if not direction or xs[0] > -5 or xs[-1] < 2:
+        if (not direction or min(elevations[first], elevations[last]) > -5
+                or max(elevations[first], elevations[last]) < 2):
             return
-        low, high = float(np.interp(-5, xs, ys)), float(np.interp(2, xs, ys))
-        ground_low = float(np.interp(-5, xs, ground))
-        ground_high = float(np.interp(2, xs, ground))
 
         def crossing(elevation):
-            # First containing segment matches the native interpolation, including plateaus.
+            # Match Crossing()/Interpolate() in src/luminumbra_client/rendering/CaptureVerdict.cpp:
+            # every series uses the first containing segment in capture order.
             for index in range(first, last):
                 left, right = frames[index], frames[index+1]
                 delta = right["sun_elevation"] - left["sun_elevation"]
                 if delta and min(left["sun_elevation"], right["sun_elevation"]) <= elevation <= max(left["sun_elevation"], right["sun_elevation"]):
                     fraction = (elevation - left["sun_elevation"])/delta
-                    weather = {key: left[key] + (right[key] - left[key])*fraction
-                               for key in ("cloud_coverage", "weather_intensity", "storm_intensity", "rain_intensity")}
-                    return index, weather
+                    values = {key: left[key] + (right[key] - left[key])*fraction
+                              for key in ("mean_luma", "ground_luma", "cloud_coverage",
+                                          "weather_intensity", "storm_intensity", "rain_intensity")}
+                    return index, values
             raise ValueError("twilight crossing has no containing segment")
 
         plus_index, weather_plus2 = crossing(2)
         minus_index, weather_minus5 = crossing(-5)
+        high, low = weather_plus2.pop("mean_luma"), weather_minus5.pop("mean_luma")
+        ground_high = weather_plus2.pop("ground_luma")
+        ground_low = weather_minus5.pop("ground_luma")
         window = frames[min(plus_index, minus_index):max(plus_index, minus_index)+2]
         reason = None
         if any(f["cloud_coverage"] >= T["clear_cloud_max"] or f["storm_intensity"] > 0
