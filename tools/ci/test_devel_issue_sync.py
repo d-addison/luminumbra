@@ -275,6 +275,9 @@ class SyncTests(unittest.TestCase):
             self.assertFalse(any(method == "POST" for method, _, _ in api.calls))
             self.assertEqual(api.issues[1]["state"], "closed")
             self.assertEqual(api.issues[1]["milestone"], 4 if existing is None else existing)
+            self.assertEqual([data for method, _, data in api.calls if method == "PATCH"],
+                             ([{"milestone": 4}] if existing is None else []) + [{"state": "closed"}])
+            self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", {"state": "closed"}))
 
     def test_failed_patch_rerun_reuses_persisted_marker(self):
         api = FakeApi(failures={("PATCH", "/issues/1"): sync.ApiError("offline")})
@@ -367,7 +370,9 @@ class SyncTests(unittest.TestCase):
                     result, api, messages = self.run_sync(api)
                     self.assertEqual(result, 0)
                     self.assertEqual(api.issues[1]["state"], "closed" if closes else "open")
-                    self.assertEqual(any(method == "PATCH" for method, _, _ in api.calls), closes)
+                    self.assertEqual([data for method, _, data in api.calls if method == "PATCH"],
+                                     [{"milestone": 4}] + ([{"state": "closed"}] if closes else []))
+                    self.assertEqual(api.issues[1]["milestone"], 4)
                     self.assertEqual(api.calls[-1][0], "PATCH" if closes else "GET")
                     self.assertEqual(api.calls[-1][1], "/issues/1" if closes else EVENTS)
                     self.assertEqual(sum(method == "POST" for method, _, _ in api.calls),
@@ -533,15 +538,118 @@ class SyncTests(unittest.TestCase):
                     self.issues[1].update(self.change)
                 return result
 
-        for change, patched in (({"milestone": {"number": 8}}, {"state": "closed"}),
-                                ({"state": "closed"}, None),
-                                ({"milestone": None}, {"state": "closed", "milestone": 4})):
+        for change, patched in (({"milestone": {"number": 8}}, [{"state": "closed"}]),
+                                ({"state": "closed"}, []),
+                                ({"milestone": None}, [{"milestone": 4}, {"state": "closed"}])):
             with self.subTest(change=change):
                 api = Racing(change, pulls={LOOKUP: [pull(milestone={"number": 4})]})
                 result, api, _ = self.run_sync(api)
                 self.assertEqual(result, 0)
                 patches = [data for method, _, data in api.calls if method == "PATCH"]
-                self.assertEqual(patches, [] if patched is None else [patched])
+                self.assertEqual(patches, patched)
+
+    def test_maintainer_milestone_during_final_reopen_scan_is_preserved(self):
+        class Racing(FakeApi):
+            assigned_at = None
+
+            def request(self, method, path, data=None):
+                reads = sum(call[:2] == ("GET", "/issues/1") for call in self.calls)
+                if method == "GET" and path == EVENTS and reads == 2 and self.assigned_at is None:
+                    self.issues[1]["milestone"] = {"number": 8}
+                    self.assigned_at = len(self.calls)
+                return super().request(method, path, data)
+
+        for existing_comment in (False, True):
+            with self.subTest(existing_comment=existing_comment):
+                api = Racing(pulls={LOOKUP: [pull(milestone={"number": 4})]},
+                             comments={COMMENTS: [landing()]} if existing_comment else None)
+                result, api, _ = self.run_sync(api)
+                self.assertEqual(result, 0)
+                self.assertIsNotNone(api.assigned_at)
+                self.assertFalse(any(method == "PATCH" and data.get("milestone") == 4
+                                     for method, _, data in api.calls[api.assigned_at:]))
+                self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 8}))
+                self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", {"state": "closed"}))
+                self.assertEqual(sum(method == "POST" for method, _, _ in api.calls),
+                                 int(not existing_comment))
+
+    def test_maintainer_milestone_before_reread_is_preserved(self):
+        class Racing(FakeApi):
+            def request(self, method, path, data=None):
+                result = super().request(method, path, data)
+                if method == "GET" and path == "/issues/1":
+                    self.issues[1]["milestone"] = {"number": 8}
+                return result
+
+        for existing_comment in (False, True):
+            with self.subTest(existing_comment=existing_comment):
+                api = Racing(pulls={LOOKUP: [pull(milestone={"number": 4})]},
+                             comments={COMMENTS: [landing()]} if existing_comment else None)
+                result, api, _ = self.run_sync(api)
+                self.assertEqual(result, 0)
+                self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 8}))
+                self.assertEqual([data for method, _, data in api.calls if method == "PATCH"],
+                                 [{"state": "closed"}])
+                self.assertEqual(sum(call == ("GET", "/issues/1", None) for call in api.calls), 2)
+                self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", {"state": "closed"}))
+
+    def test_failed_milestone_patch_leaves_issue_open_and_retries(self):
+        class FailingMilestone(FakeApi):
+            fail_milestone = True
+
+            def request(self, method, path, data=None):
+                if method == "PATCH" and "milestone" in data and self.fail_milestone:
+                    self.calls.append((method, path, copy.deepcopy(data)))
+                    raise sync.ApiError("milestone unavailable")
+                return super().request(method, path, data)
+
+        api = FailingMilestone(pulls={LOOKUP: [pull(milestone={"number": 4})]})
+        result, api, messages = self.run_sync(api)
+        self.assertEqual(result, 1)
+        self.assertEqual(api.issues[1], issue())
+        self.assertEqual([data for method, _, data in api.calls if method == "PATCH"],
+                         [{"milestone": 4}])
+        self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", {"milestone": 4}))
+        self.assertEqual(messages, ["ERROR issue #1: milestone unavailable"])
+        self.assertEqual(api.comments[COMMENTS], [landing()])
+        api.fail_milestone = False
+        api.calls.clear()
+        self.assertEqual(self.run_sync(api)[0], 0)
+        self.assertEqual(api.issues[1], issue(state="closed", milestone=4))
+        self.assertEqual([data for method, _, data in api.calls if method == "PATCH"],
+                         [{"milestone": 4}, {"state": "closed"}])
+        self.assertFalse(any(method == "POST" for method, _, _ in api.calls))
+        self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", {"state": "closed"}))
+
+    def test_failed_close_retries_without_inheriting_milestone_again(self):
+        class FailingClose(FakeApi):
+            fail_close = True
+
+            def request(self, method, path, data=None):
+                if method == "PATCH" and data == {"state": "closed"} and self.fail_close:
+                    self.calls.append((method, path, copy.deepcopy(data)))
+                    raise sync.ApiError("close unavailable")
+                result = super().request(method, path, data)
+                if method == "PATCH" and "milestone" in data:
+                    # Issue GETs return a milestone object rather than the PATCH number.
+                    self.issues[1]["milestone"] = {"number": data["milestone"]}
+                return result
+
+        api = FailingClose(pulls={LOOKUP: [pull(milestone={"number": 4})]})
+        result, api, messages = self.run_sync(api)
+        self.assertEqual(result, 1)
+        self.assertEqual(api.issues[1], issue(milestone={"number": 4}))
+        self.assertEqual([data for method, _, data in api.calls if method == "PATCH"],
+                         [{"milestone": 4}, {"state": "closed"}])
+        self.assertEqual(messages, ["ERROR issue #1: close unavailable"])
+        api.fail_close = False
+        api.calls.clear()
+        self.assertEqual(self.run_sync(api)[0], 0)
+        self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 4}))
+        self.assertEqual([data for method, _, data in api.calls if method == "PATCH"],
+                         [{"state": "closed"}])
+        self.assertFalse(any(method == "POST" for method, _, _ in api.calls))
+        self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", {"state": "closed"}))
 
     def test_malformed_reference_fails_only_its_own_pull_request(self):
         later = {**pull("closes #2"), "number": 71, "merge_commit_sha": OTHER_SHA}
@@ -693,13 +801,19 @@ class SyncTests(unittest.TestCase):
                     api = FakeApi({1: issue(milestone=existing)}, pulls={LOOKUP: [pull(milestone=inherited)]})
                     result, api, _ = self.run_sync(api)
                     self.assertEqual(result, 0)
-                    expected = {"state": "closed"}
-                    if existing is None and inherited is not None:
-                        expected["milestone"] = 4
-                    self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", expected))
-                    # Only an inheriting close re-reads the issue before its PATCH.
+                    inherits = existing is None and inherited is not None
+                    self.assertEqual([data for method, _, data in api.calls if method == "PATCH"],
+                                     ([{"milestone": 4}] if inherits else []) + [{"state": "closed"}])
+                    self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", {"state": "closed"}))
+                    if inherits:
+                        self.assertEqual(api.calls[-4:], [
+                            ("GET", "/issues/1", None),
+                            ("PATCH", "/issues/1", {"milestone": 4}),
+                            ("GET", EVENTS, None),
+                            ("PATCH", "/issues/1", {"state": "closed"})])
+                    # Only inheritance re-reads the issue before its milestone PATCH.
                     rereads = [call for call in api.calls if call == ("GET", "/issues/1", None)]
-                    self.assertEqual(len(rereads), 1 + int(existing is None and inherited is not None))
+                    self.assertEqual(len(rereads), 1 + int(inherits))
 
     def test_dry_run_prints_conditional_actions_without_issue_api_calls(self):
         for milestone in (None, {"number": 4}):
@@ -983,15 +1097,22 @@ class PushTests(unittest.TestCase):
                     self.assertEqual(api.issues[1]["state"], "closed")
 
     def test_write_budget_is_shared_with_discovery(self):
-        sequence = ["GET", "GET", "GET", "GET", "GET", "POST", "GET", "PATCH"]
-        for cap in range(1, 9):
-            with self.subTest(cap=cap), patch.object(sync, "MAX_REQUESTS", cap):
-                result, api, messages = self.run_sync()
-                self.assertEqual(result, int(cap < 8))
-                if cap < 8:
-                    self.assertIn("request budget exhausted", " ".join(messages))
-                self.assertEqual([method for method, _, _ in api.calls], sequence[:cap])
-                self.assertEqual(api.issues[1]["state"], "closed" if cap == 8 else "open")
+        for milestone in (None, {"number": 4}):
+            sequence = ["GET", "GET", "GET", "GET", "GET", "POST"]
+            if milestone is not None:
+                sequence += ["GET", "PATCH"]
+            sequence += ["GET", "PATCH"]
+            for cap in range(1, len(sequence) + 1):
+                with self.subTest(milestone=milestone, cap=cap), patch.object(sync, "MAX_REQUESTS", cap):
+                    api = FakeApi(pulls={LOOKUP: [pull(milestone=milestone)]})
+                    result, api, messages = self.run_sync(api=api)
+                    self.assertEqual(result, int(cap < len(sequence)))
+                    if cap < len(sequence):
+                        self.assertIn("request budget exhausted", " ".join(messages))
+                    self.assertEqual([method for method, _, _ in api.calls], sequence[:cap])
+                    self.assertEqual(api.issues[1]["state"], "closed" if cap == len(sequence) else "open")
+                    self.assertEqual(api.issues[1]["milestone"],
+                                     4 if milestone is not None and cap >= 8 else None)
 
 
 class CapacityTests(unittest.TestCase):
@@ -1002,11 +1123,11 @@ class CapacityTests(unittest.TestCase):
         self.assertGreaterEqual(sync.MAX_PULLS, 5 * 55)
         self.assertLessEqual(sync.MAX_PULLS, sync.MAX_PULL_PAGES * sync.PULLS_PER_PAGE)
         # At the observed peak, allow two named issues per merge, each needing
-        # an issue GET, one comment page, two event pages, POST, milestone re-read
-        # and PATCH (seven requests), plus all discovery and listing pages.
+        # an issue GET, one comment page, two event pages, POST, milestone re-read,
+        # milestone PATCH and close PATCH (eight requests), plus discovery and listing pages.
         self.assertGreaterEqual(sync.MAX_ISSUE_PAGES, 40)
         self.assertGreaterEqual(sync.MAX_REQUESTS,
-                                sync.MAX_PULL_PAGES + sync.MAX_ISSUE_PAGES + 55 * 2 * 7)
+                                sync.MAX_PULL_PAGES + sync.MAX_ISSUE_PAGES + 55 * 2 * 8)
         self.assertLess(sync.MAX_REQUESTS, 1000)
 
 

@@ -76,7 +76,9 @@ constexpr std::size_t kHeightmapCells =
 // Reserving this maximum for stage A guarantees its entire stage-B handoff fits.
 constexpr std::size_t kMaxMeshingSnapshotBytes =
     kFullSdfLattice * (sizeof(float) + sizeof(Luminumbra::u8)) + kHeightmapCells * sizeof(float) +
-    std::size_t{32} * 32u * (2u * sizeof(float) + sizeof(Luminumbra::Vec2) + sizeof(std::int32_t));
+    std::size_t{32} * 32u * (2u * sizeof(float) + sizeof(Luminumbra::Vec2) + sizeof(std::int32_t)) +
+    Luminumbra::World::MarchingCubes::WaterRingCellCount(32) *
+        (sizeof(float) + sizeof(std::int32_t));
 static_assert(kMaxMeshingSnapshotBytes <=
               Luminumbra::Systems::SHIELD_WorldSystem::kMeshingSnapshotByteBudget);
 
@@ -230,8 +232,10 @@ std::size_t MeshingSnapshotBytes(const Luminumbra::Chunk& chunk,
         if (water_source.water_depth_mm.size() == cells) {
             bytes += cells * sizeof(std::int32_t);
         }
-        // The captured neighbour ring (at most 132 cells, about 1 KiB) is deliberately
-        // outside this budget; it is small beside the grids it accompanies.
+        // Every supported snapshot allocates the entire ring, even with absent neighbours.
+        // The checked resolution bounds it to 132 cells before allocation.
+        bytes += Luminumbra::World::MarchingCubes::WaterRingCellCount(resolution) *
+                 (sizeof(float) + sizeof(std::int32_t));
     }
     return bytes;
 }
@@ -4631,12 +4635,32 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
             }
         }
     }
+    // Prepare all grids before refreshing borders or capturing any mesh inputs.
+    // Chunks are contiguous by column; retain at most one changed source per column.
+    std::array<Chunk*, World::kMaxSurfaceColumns> initialized_columns{};
+    std::size_t initialized_column_count = 0;
+    if (initialize_capture_water) {
+        for (std::size_t index = 0; index < count; ++index) {
+            auto* chunk = chunks[index];
+            if (!chunk->has_water_sim.load()) {
+                m_water_system->InitializeGeneratedWater(*chunk);
+                chunk->mark_water_state_dirty();
+                const auto coords = chunk->get_coords();
+                if (initialized_column_count == 0 ||
+                    initialized_columns[initialized_column_count - 1]->get_coords().x != coords.x ||
+                    initialized_columns[initialized_column_count - 1]->get_coords().z != coords.z) {
+                    initialized_columns[initialized_column_count++] = chunk;
+                }
+            }
+        }
+    }
+    // Also wake owners outside this band that previously captured an absent grid.
+    // Own-column layers are presented below, without an additional self wake.
+    for (std::size_t index = 0; index < initialized_column_count; ++index) {
+        refresh_column_water_mesh_border(*initialized_columns[index]);
+    }
     for (std::size_t index = 0; index < count; ++index) {
         auto* chunk = chunks[index];
-        if (initialize_capture_water && !chunk->has_water_sim.load()) {
-            m_water_system->InitializeGeneratedWater(*chunk);
-            chunk->mark_water_state_dirty();
-        }
         if (chunk->water_mesh_generated.load()) {
             continue;
         }
@@ -4647,20 +4671,20 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
         const auto& water_source = column_water_mesh_source(*chunk);
         presentation.water_mesh_min_y = chunk->water_mesh_min_y;
         presentation.water_mesh_max_y = chunk->water_mesh_max_y;
-        presentation.water_mesh_inputs_captured = true;
         if (water_source.has_water_sim.load()) {
             presentation.current_water_resolution.store(
                 water_source.current_water_resolution.load());
             presentation.water_level_data = water_source.water_level_data;
             presentation.water_depth_mm = water_source.water_depth_mm;
             presentation.has_water_sim.store(true);
-            capture_water_mesh_ring(*chunk,
-                                    presentation.current_water_resolution.load(),
-                                    presentation.water_mesh_ring_level,
-                                    presentation.water_mesh_ring_depth_mm);
         } else {
             m_water_system->InitializeGeneratedWater(presentation);
         }
+        capture_water_mesh_ring(*chunk,
+                                presentation.current_water_resolution.load(),
+                                presentation.water_mesh_ring_level,
+                                presentation.water_mesh_ring_depth_mm);
+        presentation.water_mesh_inputs_captured = true;
         World::MarchingCubes::GenerateWaterMesh(*m_water_system, *this, presentation);
         if (!presentation.water_mesh_generated.load()) {
             return false;
@@ -6147,7 +6171,7 @@ void SHIELD_WorldSystem::propagate_column_water_mesh_invalidations() {
     }
 }
 
-void SHIELD_WorldSystem::invalidate_column_water_mesh(const Chunk& chunk) {
+void SHIELD_WorldSystem::refresh_column_water_mesh_border(const Chunk& chunk) {
     const auto coords = chunk.get_coords();
     const auto key = horizontal_chunk_key(coords.x, coords.z);
     const auto column = m_activation_index.columns().find(key);
@@ -6200,6 +6224,12 @@ void SHIELD_WorldSystem::invalidate_column_water_mesh(const Chunk& chunk) {
             }
         }
     }
+}
+
+void SHIELD_WorldSystem::invalidate_column_water_mesh(const Chunk& chunk) {
+    refresh_column_water_mesh_border(chunk);
+    const auto coords = chunk.get_coords();
+    const auto column = m_activation_index.columns().find(horizontal_chunk_key(coords.x, coords.z));
     if (column == m_activation_index.columns().end()) {
         return;
     }

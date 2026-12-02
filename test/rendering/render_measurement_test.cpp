@@ -926,6 +926,23 @@ std::string read_timing_file(const std::filesystem::path& path) {
     std::ifstream input(path);
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 }
+
+std::array<std::string, 6> timing_summary_cells(const std::string& csv, std::string_view pass) {
+    std::istringstream input(csv);
+    std::string row;
+    while (std::getline(input, row)) {
+        if (!row.starts_with(std::string(pass) + ','))
+            continue;
+        std::istringstream columns(row);
+        std::array<std::string, 6> cells;
+        for (auto& cell : cells)
+            require(static_cast<bool>(std::getline(columns, cell, ',')));
+        std::string extra;
+        require(!std::getline(columns, extra, ','));
+        return cells;
+    }
+    throw std::runtime_error("missing timing summary pass");
+}
 } // namespace
 
 // These TESTs run through the existing RenderReloadInterval CTest entry, whose
@@ -971,6 +988,177 @@ TEST(GpuPassTiming, TwoRenderCallsFoldIntoOnePresentation) {
     EXPECT_TRUE(frame.ms[2].has_value());
     EXPECT_EQ(timing_cells(frame)[6], "not_run");
     EXPECT_FALSE(ring.pop(frame));
+}
+
+TEST(GpuPassTiming, DiscardPresentationReusesLabelWithoutPublishingOrFoldingPasses) {
+    for (const bool supported : {false, true}) {
+        auto state = std::make_shared<FakeTimestampState>();
+        state->supported = supported;
+        GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+        ring.discard_presentation(); // Disabled is a no-op, including backend calls.
+        EXPECT_EQ(state->calls, 0);
+        ring.initialize(true);
+        ring.discard_presentation(); // Nothing open.
+        ring.begin_presentation();
+        ring.begin_pass(0);
+        ring.end_pass(0);
+        const auto calls_before_discard = state->calls;
+        ring.discard_presentation();
+        ring.discard_presentation();
+        EXPECT_EQ(state->calls, calls_before_discard);
+        GpuPassTimingFrame frame;
+        EXPECT_FALSE(ring.pop(frame));
+        ring.begin_pass(2); // Discard also detaches the active slot.
+        ring.end_pass(2);
+        ring.begin_presentation();
+        ring.begin_pass(1);
+        ring.end_pass(1);
+        ring.end_presentation();
+        ring.discard_presentation(); // An ended presentation cannot be discarded.
+        ASSERT_TRUE(ring.pop(frame));
+        EXPECT_EQ(frame.frame, 1u);
+        EXPECT_EQ(frame.sequence, 0u);
+        EXPECT_EQ(frame.status,
+                  supported ? GpuPassTimingStatus::Ok : GpuPassTimingStatus::Unsupported);
+        EXPECT_FALSE(frame.issued[0]);
+        EXPECT_FALSE(frame.issued[2]);
+        EXPECT_EQ(frame.issued[1], supported);
+        if (supported) {
+            EXPECT_TRUE(frame.ms[1].has_value());
+        }
+        EXPECT_FALSE(ring.pop(frame));
+        ring.begin_presentation();
+        ring.begin_pass(0);
+        ring.end_pass(0);
+        ring.discard_presentation();
+        ring.finish_presentations();
+        EXPECT_FALSE(ring.pop(frame));
+        EXPECT_EQ(state->invalid_reads, 0);
+    }
+}
+
+TEST(GpuPassTiming, DiscardPreservesPendingSequenceAcrossRingReuse) {
+    auto state = std::make_shared<FakeTimestampState>();
+    state->ready = false;
+    GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+    ring.initialize(true);
+    std::uint64_t rows = 0;
+    const auto drain = [&] {
+        GpuPassTimingFrame frame;
+        while (ring.pop(frame)) {
+            EXPECT_EQ(frame.sequence, rows);
+            EXPECT_EQ(frame.frame, ++rows);
+            EXPECT_EQ(frame.status, GpuPassTimingStatus::Dropped);
+            EXPECT_FALSE(frame.issued[0]);
+            EXPECT_TRUE(frame.issued[1]);
+        }
+    };
+    constexpr std::uint64_t presentations = 3 * kGpuPassTimingFrameRing;
+    for (std::uint64_t index = 0; index < presentations; ++index) {
+        ring.begin_presentation();
+        ring.begin_pass(0);
+        ring.end_pass(0);
+        ring.discard_presentation();
+        ring.discard_presentation();
+        drain(); // Acquiring a full ring slot may already have dropped its oldest row.
+        ring.begin_presentation();
+        ring.begin_pass(1);
+        ring.end_pass(1);
+        ring.end_presentation();
+        ring.discard_presentation();
+        drain();
+        EXPECT_EQ(state->reads, 0);
+        EXPECT_EQ(state->invalid_reads, 0);
+    }
+    EXPECT_EQ(rows, presentations - kGpuPassTimingFrameRing);
+    // Discard in a full ring still preserves the drop performed when acquiring its slot.
+    ring.begin_presentation();
+    ring.discard_presentation();
+    drain();
+    EXPECT_EQ(rows, presentations - kGpuPassTimingFrameRing + 1);
+    ring.finish_presentations();
+    drain();
+    EXPECT_EQ(rows, presentations);
+    EXPECT_EQ(ring.dropped_frames(), presentations);
+    EXPECT_EQ(ring.lost_results(), 0u);
+    EXPECT_EQ(state->reads, 0);
+    EXPECT_EQ(state->invalid_reads, 0);
+    // Resume after flushing: the discarded sequence must still be available.
+    state->ready = true;
+    ring.begin_presentation();
+    ring.begin_pass(2);
+    ring.end_pass(2);
+    ring.end_presentation();
+    GpuPassTimingFrame frame;
+    ASSERT_TRUE(ring.pop(frame));
+    EXPECT_EQ(frame.sequence, presentations);
+    EXPECT_EQ(frame.frame, presentations + 1);
+    EXPECT_EQ(frame.status, GpuPassTimingStatus::Ok);
+    EXPECT_FALSE(frame.issued[0]);
+    EXPECT_FALSE(frame.issued[1]);
+    EXPECT_TRUE(frame.ms[2].has_value());
+    EXPECT_FALSE(ring.pop(frame));
+}
+
+TEST(GpuPassTiming, DiscardAllowsPendingRowsToCompleteInOrder) {
+    auto state = std::make_shared<FakeTimestampState>();
+    state->ready = false;
+    GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+    ring.initialize(true);
+    ring.begin_presentation();
+    ring.begin_pass(1);
+    ring.end_pass(1);
+    ring.end_presentation();
+    ring.begin_presentation();
+    ring.begin_pass(0);
+    ring.end_pass(0);
+    ring.discard_presentation();
+    GpuPassTimingFrame frame;
+    EXPECT_FALSE(ring.pop(frame));
+    EXPECT_EQ(state->reads, 0);
+    EXPECT_EQ(state->invalid_reads, 0);
+    state->ready = true;
+    ring.begin_presentation();
+    ring.begin_pass(2);
+    ring.end_pass(2);
+    ring.end_presentation();
+    for (std::uint64_t sequence = 0; sequence < 2; ++sequence) {
+        ASSERT_TRUE(ring.pop(frame));
+        EXPECT_EQ(frame.sequence, sequence);
+        EXPECT_EQ(frame.frame, sequence + 1);
+        EXPECT_EQ(frame.status, GpuPassTimingStatus::Ok);
+        EXPECT_FALSE(frame.issued[0]);
+        EXPECT_TRUE(frame.ms[static_cast<std::size_t>(sequence + 1)].has_value());
+    }
+    EXPECT_FALSE(ring.pop(frame));
+    EXPECT_EQ(state->invalid_reads, 0);
+}
+
+TEST(GpuPassTiming, FailedCaptureFoldsIntoNextPresentationUnlessDiscarded) {
+    for (const bool discard : {false, true}) {
+        auto state = std::make_shared<FakeTimestampState>();
+        GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+        ring.initialize(true);
+        ring.begin_presentation();
+        ring.begin_pass(0);
+        ring.end_pass(0);
+        // Without discard, re-entering preserves the failed capture's open slot.
+        if (discard) {
+            ring.discard_presentation();
+        }
+        ring.begin_presentation();
+        ring.begin_pass(1);
+        ring.end_pass(1);
+        ring.end_presentation();
+        GpuPassTimingFrame frame;
+        ASSERT_TRUE(ring.pop(frame));
+        EXPECT_EQ(frame.frame, 1u);
+        EXPECT_EQ(frame.sequence, 0u);
+        EXPECT_EQ(frame.issued[0], !discard);
+        EXPECT_EQ(frame.ms[0].has_value(), !discard);
+        EXPECT_TRUE(frame.ms[1].has_value());
+        EXPECT_FALSE(ring.pop(frame));
+    }
 }
 
 TEST(GpuPassTiming, UploadSettlingEarlyReturnStillPresentsOneRow) {
@@ -1371,6 +1559,94 @@ TEST(GpuPassTiming, SummaryBoundsStoredSamplesAndCountsOverflow) {
     EXPECT_NE(output.str().find("shadow,65540,0,0,2.0000,2.0000\n"), std::string::npos);
     EXPECT_NE(output.str().find("samples_not_stored,4,0,0,unavailable,unavailable\n"),
               std::string::npos);
+}
+
+TEST(GpuPassTiming, SummaryReservoirRepresentsShiftedWholeRun) {
+    GpuPassTimingSummary summary;
+    GpuPassTimingFrame frame;
+    frame.issued[0] = true;
+    for (std::uint64_t index = 0; index < 262144; ++index) {
+        frame.ms[0] = index < 65536 ? 1.0 : 5.0;
+        summary.add(frame);
+    }
+    std::ostringstream output;
+    summary.write(output);
+    const auto cells = timing_summary_cells(output.str(), "shadow");
+    EXPECT_EQ(std::stoull(cells[1]), 262144u);
+    EXPECT_GT(std::stod(cells[4]), 4.0);
+    EXPECT_EQ(cells[5], "5.0000");
+    EXPECT_EQ(summary.samples_not_stored(), 196608u);
+    EXPECT_EQ(timing_summary_cells(output.str(), "samples_not_stored")[1], "196608");
+}
+
+TEST(GpuPassTiming, SummaryReservoirIsDeterministicAndIndependentPerPass) {
+    GpuPassTimingSummary first;
+    GpuPassTimingSummary second;
+    GpuPassTimingSummary isolated;
+    for (std::uint64_t index = 0; index < 196608; ++index) {
+        GpuPassTimingFrame frame;
+        frame.issued[0] = true;
+        frame.ms[0] = static_cast<double>((index * 17) % 32) + (index < 65536 ? 0.0 : 1000.0);
+        if (index % 5 != 0) {
+            frame.issued[1] = true;
+            frame.ms[1] = static_cast<double>((index * 31 + 7) % 4096) / 8.0;
+        }
+        if (index < 128) {
+            frame.issued[2] = true;
+            frame.ms[2] = static_cast<double>(index * 3 + 1);
+        }
+        first.add(frame);
+        second.add(frame);
+        frame.issued[0] = false;
+        frame.ms[0].reset();
+        isolated.add(frame);
+    }
+    std::ostringstream first_output, second_output, isolated_output;
+    first.write(first_output);
+    second.write(second_output);
+    isolated.write(isolated_output);
+    EXPECT_EQ(first_output.str(), second_output.str());
+    EXPECT_EQ(timing_summary_cells(first_output.str(), "gbuffer"),
+              timing_summary_cells(isolated_output.str(), "gbuffer"));
+    EXPECT_EQ(timing_summary_cells(first_output.str(), "ssao"),
+              timing_summary_cells(isolated_output.str(), "ssao"));
+    EXPECT_GT(std::stod(timing_summary_cells(first_output.str(), "shadow")[4]), 500.0);
+    EXPECT_GT(std::stoull(timing_summary_cells(first_output.str(), "gbuffer")[1]), 65536u);
+}
+
+TEST(GpuPassTiming, SummaryReservoirStartsOnlyBeyondCapacity) {
+    GpuPassTimingSummary summary;
+    GpuPassTimingFrame frame;
+    frame.issued[0] = true;
+    std::vector<double> durations;
+    durations.reserve(65536);
+    for (std::uint64_t index = 1; index <= 65536; ++index) {
+        frame.ms[0] = static_cast<double>(index);
+        durations.push_back(static_cast<double>(index));
+        summary.add(frame);
+    }
+    std::ostringstream output;
+    summary.write(output);
+    const auto cells = timing_summary_cells(output.str(), "shadow");
+    for (const auto& [column, fraction] : {std::pair{4u, 0.5}, std::pair{5u, 0.99}}) {
+        std::ostringstream expected;
+        write_gpu_pass_timing_number(expected, percentile(durations, fraction));
+        EXPECT_EQ(cells[column], expected.str());
+    }
+    EXPECT_EQ(cells[1], "65536");
+    EXPECT_EQ(summary.samples_not_stored(), 0u);
+    frame.ms[0] = 1000000.0;
+    summary.add(frame);
+    std::ostringstream overflow_output;
+    summary.write(overflow_output);
+    const auto overflow_cells = timing_summary_cells(overflow_output.str(), "shadow");
+    EXPECT_EQ(overflow_cells[1], "65537");
+    EXPECT_EQ(overflow_cells[2], "0");
+    EXPECT_EQ(overflow_cells[3], "0");
+    EXPECT_EQ(summary.samples_not_stored(), 1u);
+    // This seeded first replacement is above the median and below p99.
+    EXPECT_EQ(overflow_cells[4], cells[4]);
+    EXPECT_GT(std::stod(overflow_cells[5]), std::stod(cells[5]));
 }
 
 TEST(GpuPassTiming, OpenFramesIncompletePairsAndReversedTimestampsAreHonest) {
