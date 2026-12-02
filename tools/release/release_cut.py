@@ -392,7 +392,123 @@ def required_contexts(rules, branch=None):
     return tuple(dict.fromkeys(contexts))
 
 
-def devel_ready(check_runs, status, rules, branch=None) -> str | None:
+PULL_REQUEST_EVENTS = frozenset({"pull_request", "pull_request_target"})
+
+
+def _yaml_scalar(text) -> str:
+    """Return a YAML scalar with its trailing comment and quotes removed."""
+    text = text.strip()
+    if text[:1] in ("'", '"') and text.count(text[0]) >= 2:
+        return text[1:text.rindex(text[0])]
+    return re.sub(r"\s+#.*$", "", text).strip()
+
+
+def _block_lines(lines, start):
+    """Return the indented lines that follow lines[start], without blanks and comments."""
+    block = []
+    for line in lines[start + 1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line[:1].isspace():
+            break
+        block.append(line)
+    return block
+
+
+def _indent(line) -> int:
+    return len(line) - len(line.lstrip())
+
+
+def _workflow_events(lines):
+    """Return the set of trigger events a workflow declares, or None when unreadable."""
+    for number, line in enumerate(lines):
+        match = re.match(r"""^(?:on|"on"|'on'):(.*)$""", line)
+        if not match:
+            continue
+        inline = re.sub(r"\s+#.*$", "", match.group(1)).strip()
+        if inline.startswith("{"):
+            return None
+        if inline.startswith("["):
+            return {_yaml_scalar(item) for item in inline.strip("[]").split(",") if item.strip()}
+        if inline:
+            return {_yaml_scalar(inline)}
+        block = _block_lines(lines, number)
+        if not block:
+            return None
+        depth = min(_indent(entry) for entry in block)
+        events = set()
+        for entry in block:
+            if _indent(entry) != depth:
+                continue
+            item = entry.strip()
+            item = item[1:].strip() if item.startswith("-") else item
+            events.add(_yaml_scalar(item.split(":", 1)[0]))
+        return events
+    return None
+
+
+def _workflow_jobs(lines):
+    """Return (job id, job name or None) pairs of a workflow, or None when unreadable."""
+    for number, line in enumerate(lines):
+        if not re.match(r"^jobs:\s*(?:#.*)?$", line):
+            continue
+        block = _block_lines(lines, number)
+        if not block:
+            return None
+        depth = min(_indent(entry) for entry in block)
+        jobs = []
+        for position, entry in enumerate(block):
+            match = re.match(r"^([A-Za-z0-9_-]+):\s*(?:#.*)?$", entry.strip())
+            if _indent(entry) != depth or not match:
+                continue
+            name, child_depth = None, None
+            for child in block[position + 1:]:
+                if _indent(child) <= depth:
+                    break
+                child_depth = _indent(child) if child_depth is None else child_depth
+                if _indent(child) == child_depth and child.strip().startswith("name:"):
+                    name = _yaml_scalar(child.strip()[len("name:"):])
+            jobs.append((match.group(1), name))
+        return jobs
+    return None
+
+
+def pull_request_only_contexts(workflows_dir) -> frozenset:
+    """Return the check contexts of workflows that run only on pull requests.
+
+    Such a context has no check run on a push commit, so a required one is
+    expected to be absent on the devel head. A workflow counts only when every
+    trigger it declares is pull_request or pull_request_target. A job reports the
+    check name from its name:, or its id when it has no name; both that name and
+    "<workflow name> / <job name>" are returned. A job whose name is an
+    expression yields nothing, so an unreadable workflow never exempts a check.
+    """
+    contexts = set()
+    try:
+        files = sorted(Path(workflows_dir).glob("*.yml")) + sorted(Path(workflows_dir).glob("*.yaml"))
+    except OSError:
+        return frozenset()
+    for path in files:
+        try:
+            lines = _read_text(path).splitlines()
+        except (OSError, ValueError):
+            continue
+        events = _workflow_events(lines)
+        jobs = _workflow_jobs(lines)
+        if not events or jobs is None or not events <= PULL_REQUEST_EVENTS:
+            continue
+        workflow = next((_yaml_scalar(line[5:]) for line in lines if line.startswith("name:")), None)
+        for job_id, job_name in jobs:
+            name = job_id if job_name is None else job_name
+            if not name or "${{" in name:
+                continue
+            contexts.add(name)
+            if workflow and "${{" not in workflow:
+                contexts.add(f"{workflow} / {name}")
+    return frozenset(contexts)
+
+
+def devel_ready(check_runs, status, rules, branch=None, pull_request_only=()) -> str | None:
     """Return None when the devel head may be promoted, otherwise the reason it may not.
 
     Every required context must have succeeded: a required check that was skipped,
@@ -400,6 +516,10 @@ def devel_ready(check_runs, status, rules, branch=None) -> str | None:
     has to be completed without failing, because the ruleset does not require it, so
     a skipped optional check never blocks. No readable required context, no check
     runs, or a failing combined commit status is not ready.
+
+    pull_request_only lists the contexts of workflows that run only on pull
+    requests. Those produce no check run on a push commit, so a required one that
+    is absent is exempt; one that is present still has to succeed.
     """
     contexts = required_contexts(rules, branch)
     if contexts is None:
@@ -425,7 +545,9 @@ def devel_ready(check_runs, status, rules, branch=None) -> str | None:
         if runs:
             if any(run.get("conclusion") != "success" for run in runs):
                 return f"Required check {context} did not succeed."
-        elif not any(entry.get("context") == context and entry.get("state") == "success" for entry in statuses):
+        elif any(entry.get("context") == context and entry.get("state") == "success" for entry in statuses):
+            continue
+        elif context not in pull_request_only:
             return f"Required check {context} did not succeed."
     return None
 
@@ -556,6 +678,7 @@ def main(argv=None):
     for argument in ("check-runs", "status", "rules"):
         ready_parser.add_argument("--" + argument, required=True)
     ready_parser.add_argument("--branch")
+    ready_parser.add_argument("--workflows")
     drift_parser = commands.add_parser("workflow-drift")
     for argument in ("main-file", "devel-file"):
         drift_parser.add_argument("--" + argument, required=True)
@@ -579,7 +702,8 @@ def main(argv=None):
         try:
             reason = devel_ready(json.loads(_read_text(args.check_runs)), json.loads(_read_text(args.status)),
                                  json.loads(_read_text(args.rules)),
-                                 json.loads(_read_text(args.branch)) if args.branch else None)
+                                 json.loads(_read_text(args.branch)) if args.branch else None,
+                                 pull_request_only_contexts(args.workflows) if args.workflows else ())
         except (OSError, ValueError, RecursionError) as exc:
             reason = "input unreadable: " + " ".join(str(exc).splitlines())
         if reason:

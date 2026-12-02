@@ -414,7 +414,10 @@ idempotent:
    `main` when that was never tagged, and is 1 for the first. The `devel` readiness check
    is deliberately CI only (`release_cut.py devel-ready`): a required check that was skipped,
    neutral, missing or still running is not ready, while a skipped check the ruleset does
-   not require does not block. The gate record and the native verdicts name the RC version
+   not require does not block. The one exception is a required context of a workflow that
+   runs only on pull requests (derived from the checked-out `.github/workflows/*.yml`, never
+   listed by hand): it has no check run on a push commit, so it may be absent, but when it
+   is present it must succeed. The gate record and the native verdicts name the RC version
    and are committed on `main` afterwards.
 2. `CUT-RC` (decided on `main`): `main` is at `X.Y.Z-rc.N`, the tag `vX.Y.Z-rc.N` does not
    exist, the milestone is empty, and both `release-gates` and `native-evidence` pass for

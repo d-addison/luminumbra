@@ -611,6 +611,117 @@ class DevelReadinessTests(unittest.TestCase):
             self.assertIsNone(cut.required_contexts([], bad))
 
 
+class PullRequestOnlyReadinessTests(unittest.TestCase):
+    """Required contexts of pull-request-only workflows never run on a devel push commit."""
+    DEVEL_CONTEXTS = ("Linux / GCC", "Public tree / inventory honesty", "Format changed files",
+                      "Build Doxygen reference", "Runner contract / ubuntu-24.04",
+                      "Runner contract / windows-2025", "Runner contract / macos-15",
+                      "Preview frame / software OpenGL", "Static analysis / clang-tidy",
+                      "GNS transport / compile probe", "Diligent RHI / software GL",
+                      "Base retarget / fresh CI required")
+    WORKFLOWS = ROOT / ".github/workflows"
+
+    @classmethod
+    def devel_rules(cls):
+        return [dict(type="required_status_checks", parameters=dict(
+            required_status_checks=[dict(context=name) for name in cls.DEVEL_CONTEXTS]))]
+
+    @staticmethod
+    def green(names):
+        return [dict(name=name, status="completed", conclusion="success") for name in names]
+
+    def ready(self, runs, workflows=WORKFLOWS, rules=None, status=None):
+        status = dict(state="success", total_count=0, statuses=[]) if status is None else status
+        return cut.devel_ready(runs, status, self.devel_rules() if rules is None else rules, None,
+                               cut.pull_request_only_contexts(workflows))
+
+    def write(self, root, name, text):
+        (root / name).write_text(text, encoding="utf-8")
+
+    def test_real_devel_head_shape_is_ready(self):
+        # Eleven required contexts succeeded on the push commit; the pull-request-only one is absent.
+        runs = self.green(self.DEVEL_CONTEXTS[:-1] + ("Docs", "Windows"))
+        self.assertIsNone(self.ready(runs))
+        # The previous readiness rule, with no exemption, never promoted a real devel head.
+        self.assertIn("Base retarget", cut.devel_ready(runs, dict(state="success", total_count=0, statuses=[]),
+                                                       self.devel_rules()) or "")
+
+    def test_a_present_pull_request_only_context_must_still_succeed(self):
+        runs = self.green(self.DEVEL_CONTEXTS[:-1])
+        for conclusion in ("failure", "skipped", "neutral", None):
+            with self.subTest(conclusion=conclusion):
+                run = dict(name="Base retarget / fresh CI required", status="completed", conclusion=conclusion)
+                self.assertIn("Base retarget", self.ready(runs + [run]) or "")
+        self.assertIsNone(self.ready(runs + self.green(["Base retarget / fresh CI required"])))
+
+    def test_a_missing_context_of_a_push_workflow_is_still_not_ready(self):
+        for missing in self.DEVEL_CONTEXTS[:-1]:
+            runs = self.green([name for name in self.DEVEL_CONTEXTS[:-1] if name != missing])
+            with self.subTest(missing=missing):
+                self.assertIn(missing, self.ready(runs) or "")
+
+    def test_a_context_with_no_workflow_fails_closed_unless_a_status_succeeded(self):
+        runs = self.green(self.DEVEL_CONTEXTS[:-1])
+        rules = self.devel_rules()
+        rules[0]["parameters"]["required_status_checks"].append(dict(context="Third party / external"))
+        self.assertIn("Third party / external", self.ready(runs, rules=rules) or "")
+        status = dict(state="success", total_count=1,
+                      statuses=[dict(context="Third party / external", state="success")])
+        self.assertIsNone(self.ready(runs, rules=rules, status=status))
+        status["statuses"][0]["state"] = "pending"
+        status["state"] = "pending"
+        self.assertIsNotNone(self.ready(runs, rules=rules, status=status))
+
+    def test_exemption_needs_a_workflow_with_only_pull_request_triggers(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self.write(root, "a.yml", "name: Only\non: pull_request\njobs:\n  one:\n    runs-on: x\n")
+            self.write(root, "b.yml", "name: List\n'on': [pull_request, pull_request_target]\n"
+                       "jobs:\n  two:\n    name: Named two # c\n    runs-on: x\n")
+            self.write(root, "c.yml", "name: Mixed\non:\n  push:\n  pull_request:\njobs:\n  three:\n    runs-on: x\n")
+            self.write(root, "d.yml", "name: Reusable\non:\n  workflow_call:\njobs:\n  four:\n    runs-on: x\n")
+            self.write(root, "e.yml", "name: Dynamic\non:\n  pull_request_target:\n    types: [opened]\n"
+                       "jobs:\n  five:\n    name: ${{ matrix.os }}\n    runs-on: x\n  six:\n    runs-on: x\n")
+            self.write(root, "f.yml", "name: Flow\non: {pull_request: {}}\njobs:\n  seven:\n    runs-on: x\n")
+            self.write(root, "g.yml", "name: Nothing\njobs:\n  eight:\n    runs-on: x\n")
+            self.write(root, "h.yml", "name: Scheduled\non:\n  pull_request:\n  schedule:\n    - cron: '1 1 * * *'\n"
+                       "jobs:\n  nine:\n    runs-on: x\n")
+            found = cut.pull_request_only_contexts(root)
+            self.assertEqual(found, {"one", "Only / one", "Named two", "List / Named two", "six", "Dynamic / six"})
+            self.assertEqual(cut.pull_request_only_contexts(root / "missing"), frozenset())
+
+    def test_every_exempted_context_maps_to_a_pull_request_only_workflow_in_the_repo(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML is unavailable")
+        exempt = cut.pull_request_only_contexts(self.WORKFLOWS)
+        self.assertIn("Base retarget / fresh CI required", exempt)
+        mapped, pull_request_only = set(), set()
+        for path in sorted(self.WORKFLOWS.glob("*.yml")):
+            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+            triggers = document.get(True, document.get("on"))
+            events = {triggers} if isinstance(triggers, str) else set(triggers)
+            only = events <= {"pull_request", "pull_request_target"}
+            for job_id, job in document["jobs"].items():
+                name = job.get("name", job_id)
+                if only:
+                    pull_request_only.update((name, f"{document['name']} / {name}"))
+                mapped.add(name)
+        self.assertTrue(exempt <= pull_request_only, sorted(exempt - pull_request_only))
+        # Nothing a push workflow produces may be exempt, and the parser misses no pull-request-only job.
+        for path in sorted(self.WORKFLOWS.glob("*.yml")):
+            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+            triggers = document.get(True, document.get("on"))
+            events = {triggers} if isinstance(triggers, str) else set(triggers)
+            if not events <= {"pull_request", "pull_request_target"}:
+                for job_id, job in document["jobs"].items():
+                    name = job.get("name", job_id)
+                    if "${{" not in name:
+                        self.assertNotIn(name, exempt, path.name)
+        self.assertEqual({name for name in pull_request_only if "${{" not in name}, set(exempt))
+
+
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -729,6 +840,32 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.run_cli("devel-ready", "--check-runs", str(runs), "--status", str(status),
                                       "--rules", str(rules), "--branch", str(branch)).returncode, 1)
         self.assertEqual(self.run_cli("devel-ready", "--check-runs", str(runs)).returncode, 2)
+
+    def test_devel_ready_cli_exempts_only_pull_request_only_contexts(self):
+        runs, status, rules, workflows = (self.root / name for name in ("runs", "status", "rules", "workflows"))
+        workflows.mkdir()
+        (workflows / "pr.yml").write_text(
+            "name: PR gate\non:\n  pull_request:\njobs:\n  gate:\n    name: PR gate / fresh\n    runs-on: x\n",
+            encoding="utf-8")
+        (workflows / "push.yml").write_text(
+            "name: Push\non:\n  push:\njobs:\n  build:\n    runs-on: x\n", encoding="utf-8")
+        status.write_text(json.dumps(dict(state="success", total_count=0, statuses=[])), encoding="utf-8")
+        rules.write_text(json.dumps([dict(type="required_status_checks", parameters=dict(required_status_checks=[
+            dict(context="build"), dict(context="PR gate / fresh")]))]), encoding="utf-8")
+
+        def ready(names, *extra):
+            runs.write_text(json.dumps([dict(name=name, status="completed", conclusion="success")
+                                        for name in names]), encoding="utf-8")
+            return self.run_cli("devel-ready", "--check-runs", str(runs), "--status", str(status),
+                                "--rules", str(rules), *extra)
+
+        result = ready(["build"], "--workflows", str(workflows))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "ready\n", ""))
+        self.assertEqual(ready(["build"]).returncode, 1)
+        result = ready(["PR gate / fresh"], "--workflows", str(workflows))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("build", result.stderr)
+        self.assertEqual(ready(["build"], "--workflows", str(workflows / "missing")).returncode, 1)
 
     def test_resumption_inputs_through_the_cli(self):
         self.files["tags"].write_text(f"{OTHER}\trefs/tags/v0.3.2-rc.1\n", encoding="utf-8")
@@ -1193,6 +1330,9 @@ class WorkflowTests(unittest.TestCase):
         # Required contexts come from devel's own rules and must succeed; skipped is not enough.
         self.assertIn("rules/branches/devel", devel)
         self.assertIn("release_cut.py devel-ready", devel)
+        # Pull-request-only required contexts are derived from the checked-out workflows, never listed here.
+        self.assertIn("--workflows .github/workflows", devel.split("release_cut.py devel-ready", 1)[1])
+        self.assertNotIn("Base retarget", devel)
         self.assertNotIn("skipped", devel.split("release_cut.py devel-ready", 1)[1])
         self.assertNotIn('"skipped"', devel)
         self.assertNotIn("neutral", devel.replace("neutral required check", ""))

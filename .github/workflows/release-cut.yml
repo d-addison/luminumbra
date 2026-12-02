@@ -132,6 +132,7 @@ jobs:
                    python3 -I -B tools/release/release_cut.py devel-ready \
                      --check-runs "${RUNNER_TEMP}/devel-check-runs.json" --status "${RUNNER_TEMP}/devel-status.json" \
                      --rules "${RUNNER_TEMP}/devel-rules.json" --branch "${RUNNER_TEMP}/devel-branch.json" \
+                     --workflows .github/workflows \
                      >> "$GITHUB_STEP_SUMMARY" 2>&1; then
                   release_gate=pass
                 fi
