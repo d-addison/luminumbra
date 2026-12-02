@@ -171,7 +171,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
           cmake --preset release -B build/release-records -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
             "-DPython3_EXECUTABLE=$pythonExecutable" -DCMAKE_C_FLAGS=/Z7 '-DCMAKE_CXX_FLAGS=/Z7 /EHsc' `
-            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DGENERATE_DEBUG_SYMBOLS=OFF `
+            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DGENERATE_DEBUG_SYMBOLS=OFF -DBUILD_TESTING=OFF `
             '-DCMAKE_EXE_LINKER_FLAGS=/DEBUG /OPT:REF /OPT:ICF'
           if ($LASTEXITCODE -ne 0) { throw 'Client configure failed' }
           cmake --build build/release-records --target luminumbra_client_app --parallel 4

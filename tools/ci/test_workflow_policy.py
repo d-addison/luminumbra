@@ -4683,6 +4683,25 @@ class WorkflowAttributionPolicyTests(unittest.TestCase):
 
 
 
+class WorkflowTestingConfigurePolicyTests(unittest.TestCase):
+    """test/CMakeLists.txt stops configuration without NumPy and Pillow unless BUILD_TESTING is off."""
+
+    def test_testing_configures_provision_numpy_and_pillow(self):
+        configure = re.compile(r"\bcmake\s+(?:--preset|-S\b)")
+        checked = []
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for name, block in jobs(path.read_text(encoding="utf-8")).items():
+                if configure.search(block) is None or "-DBUILD_TESTING=OFF" in block:
+                    continue
+                checked.append(f"{path.name}:{name}")
+                lower = block.lower()
+                with self.subTest(job=checked[-1]):
+                    self.assertIn("numpy", lower, "configure with BUILD_TESTING on needs NumPy, or pass -DBUILD_TESTING=OFF")
+                    self.assertRegex(lower, r"pillow|python3-pil\b",
+                                     "configure with BUILD_TESTING on needs Pillow, or pass -DBUILD_TESTING=OFF")
+        self.assertTrue(checked, "no CMake configure found in any workflow")
+
+
 class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
     def setUp(self):
         self.workflow = (ROOT / ".github/workflows/release-records.yml").read_text(encoding="utf-8")
@@ -4919,6 +4938,7 @@ POLICY_CLASS_PARTITIONS = {
     "WorkflowCacheCleanupPolicyTests": "0",
     "WorkflowAttributionPolicyTests": "0",
     "WorkflowReleaseRecordsPolicyTests": "0",
+    "WorkflowTestingConfigurePolicyTests": "0",
     "WorkflowPartitionSelectionTests": "0",
     "WorkflowShellTests": "4",
     "WorkflowShellDiagnosticTests": "5",
