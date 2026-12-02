@@ -374,6 +374,19 @@ RenderPipeline::RenderPipeline()
     , m_froxel_pass(std::make_unique<FroxelPass>())
     , m_waterfall_pass(std::make_unique<WaterfallPass>())
     , m_luminance_meter_pass(std::make_unique<LuminanceMeterPass>()) {
+    m_shadow_pass->set_tree_caster_draw(
+        [this,
+         lookup = decltype(GBufferPassInput::static_model_tex)([this](const std::string& path) {
+             return static_model_tex(path);
+         })](Shader& caster, int cascade) {
+            m_gbuffer_pass->draw_shadow_casters(
+                caster,
+                {.camera_position = m_shadow_pass->tree_caster_camera(),
+                 .time_seconds = m_shadow_pass->tree_caster_time(),
+                 .cascade = cascade,
+                 .static_model_texture_array = static_model_texture_array(),
+                 .static_model_tex = lookup});
+        });
     m_foliage_pass->begin_ground_frame();
     m_render_registry.track_backing_allocation("terrain_pool",
                                                m_chunk_geometry_pool.storage_bytes());
@@ -1953,6 +1966,9 @@ void RenderPipeline::enumerate_shaders(
     visit("lighting", m_lighting_pass->shader().get());
     visit("skybox", m_skybox_pass->shader().get());
     visit("shadow", m_shadow_pass->shader().get());
+    if (m_shadow_pass->tree_casters_enabled()) {
+        visit("shadow_caster", m_shadow_pass->caster_shader().get());
+    }
     visit("ssao", m_ssao_pass->ssao().ssaoShader.get());
     visit("ssao_blur", m_ssao_pass->ssao().blurShader.get());
     visit("water", m_water_pass->shader().get());
@@ -2027,6 +2043,14 @@ std::vector<RenderPipeline::ShaderHealthEntry> RenderPipeline::get_shader_health
     return health;
 }
 
+bool RenderPipeline::reload_shader(const char* name, Shader* shader) {
+    if (!shader)
+        return false;
+    const bool succeeded = shader->Reload();
+    m_shadow_pass->on_shader_reload(name, succeeded);
+    return succeeded;
+}
+
 RenderPipeline::ShaderReloadReport RenderPipeline::reload_all_shaders() {
     //  (-1, the crawl): hot-reload every roster shader from
     // res/shaders/. Per-shader rollback safety is Shader::Reload's contract — a
@@ -2041,11 +2065,11 @@ RenderPipeline::ShaderReloadReport RenderPipeline::reload_all_shaders() {
     // The lightning overlay is latched after a layout rejection; an explicit reload is
     // the one thing that clears the latch and tries the build again.
     m_lighting_pass->reload_rejected_lightning_overlay(glass_ctx);
-    enumerate_shaders([&report](const char* name, Shader* shader) {
+    enumerate_shaders([this, &report](const char* name, Shader* shader) {
         if (!shader)
             return;
         ++report.attempted;
-        if (shader->Reload()) {
+        if (reload_shader(name, shader)) {
             ++report.reloaded;
         } else {
             if (shader->IsValid()) {
@@ -2772,10 +2796,12 @@ void RenderPipeline::destroy_gpu_pass_timers() {
             }
         }
     }
+    finish_gpu_pass_timing();
     if (m_pass_timing) {
         m_pass_timing->shutdown();
         m_pass_timing.reset();
     }
+    m_pass_timing_recorder.reset();
     m_gpu_timers = {};
 }
 
@@ -2800,6 +2826,8 @@ void RenderPipeline::set_gpu_stage_attribution(bool enabled) {
 
 void RenderPipeline::set_gpu_pass_timing(bool enabled) {
     if (!enabled) {
+        finish_gpu_pass_timing();
+        m_pass_timing_recorder.reset();
         if (m_pass_timing) {
             m_pass_timing->shutdown();
             m_pass_timing.reset();
@@ -2811,17 +2839,48 @@ void RenderPipeline::set_gpu_pass_timing(bool enabled) {
     m_pass_timing =
         std::make_unique<Client::Measurement::GpuPassTimingRing<GlBenchmarkTimestamps>>();
     m_pass_timing->initialize(true);
+    m_pass_timing_recorder =
+        std::make_unique<Client::Measurement::GpuPassTimingRecorder>(true, "logs");
+    m_pass_timing_csv_failed = false;
+    if (!m_pass_timing_recorder->active())
+        LUMINUMBRA_CORE_ERROR("Cannot open logs/gpu-pass-timing.csv");
     if (!m_pass_timing->supported())
         LUMINUMBRA_CORE_WARN("Per-pass GPU timing unavailable: GL timestamp queries are "
                              "unsupported on this context");
 }
 
-void RenderPipeline::set_gpu_pass_timing_frame(std::uint64_t label) {
-    m_pass_timing_label = label;
+void RenderPipeline::begin_gpu_pass_timing_presentation() {
+    if (m_pass_timing)
+        m_pass_timing->begin_presentation();
 }
 
-bool RenderPipeline::pop_gpu_pass_timing(Client::Measurement::GpuPassTimingFrame& out) {
-    return m_pass_timing && m_pass_timing->pop(out);
+void RenderPipeline::end_gpu_pass_timing_presentation() {
+    if (!m_pass_timing)
+        return;
+    m_pass_timing->end_presentation();
+    drain_gpu_pass_timing();
+}
+
+void RenderPipeline::drain_gpu_pass_timing() {
+    if (!m_pass_timing || !m_pass_timing_recorder)
+        return;
+    Client::Measurement::GpuPassTimingFrame frame;
+    // The result FIFO contains at most 16 rows, independent of capture length.
+    while (m_pass_timing->pop(frame)) {
+        // After the first write failure keep draining the ring so it cannot back up, but log once.
+        if (!m_pass_timing_csv_failed && !m_pass_timing_recorder->record(frame)) {
+            m_pass_timing_csv_failed = true;
+            LUMINUMBRA_CORE_ERROR("GPU pass timing CSV write failed");
+        }
+    }
+}
+
+bool RenderPipeline::finish_gpu_pass_timing() {
+    if (!m_pass_timing_recorder)
+        return true;
+    m_pass_timing->finish_presentations();
+    drain_gpu_pass_timing();
+    return m_pass_timing_recorder->finish();
 }
 
 GpuPassTimer RenderPipeline::gpu_pass_timer(GpuTimerPass pass) {
@@ -3009,8 +3068,6 @@ void RenderPipeline::collect_gpu_pass_timers() {
 }
 
 void RenderPipeline::finish_gpu_pass_timer_frame() {
-    if (m_pass_timing)
-        m_pass_timing->end_frame();
     if (!m_gpu_timers.supported) {
         return;
     }
@@ -3461,15 +3518,13 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
     if (!draw_upload_frame(presentation, render_uploads_settled())) {
         // No consumer is submitted while a hidden entry or capture wait drains.
         // Do not advance temporal history, far-world scheduling, particles or
-        // the GPU query ring.
+        // the legacy render-call GPU query ring.
         m_last_render_pass_stats.cpu_prepare_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                       m_cpu_frame_t0)
                 .count();
         return;
     }
-    if (m_pass_timing)
-        m_pass_timing->begin_frame(m_pass_timing_label);
     ensure_terrain_culling_hierarchy(renderable_chunk_snapshots);
     if (m_frame_far_selection.effective == FarWorldMode::Ladder) {
         m_far_world->BeginLiveOwnership(m_far_world_frame);
@@ -3754,6 +3809,14 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         RenderContext shadow_ctx;
         shadow_ctx.frozen_replay = m_far_world_paired;
         shadow_ctx.registry = &m_render_registry;
+        m_shadow_pass->set_tree_caster_frame(camera.Position, m_wall_clock_time);
+        if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired) {
+            RenderContext caster_ctx;
+            caster_ctx.camera = &camera;
+            caster_ctx.world_system = m_frame_prepared.world_system;
+            m_gbuffer_pass->prepare_shadow_casters(
+                caster_ctx, *m_frame_prepared.registry, tree_impostor_enabled());
+        }
         ShadowPassInput shadow_input;
         shadow_input.light_space_matrices = get_light_space_matrices(camera);
         shadow_input.submit_terrain = make_terrain_submitter();
@@ -4878,6 +4941,7 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
         return false;
     m_shadow_pass->set_cascade_update_intervals(
         resolved.values.shadow_cascade_update_interval_frames);
+    m_shadow_pass->set_tree_casters_enabled(TreeCastersForPreset(resolved.base_preset));
     m_sky_lut.discard_pending_readback();
     m_foliage_pass->set_enabled(config.grass_enabled);
     m_foliage_pass->set_density_scale(config.grass_density);

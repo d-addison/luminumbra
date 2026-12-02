@@ -362,6 +362,686 @@ TEST_P(FarVolumeResidencyMotion, TightUploadHeadroomKeepsGeometricallyNearestRea
     }
 }
 
+namespace {
+enum class ReplacementScenario {
+    BothUploads,
+    OneAttempt,
+    FrameBytes,
+    ReplacementRefused,
+    ReplacementHeadroomRefused
+};
+struct ReplacementFixture {
+    explicit ReplacementFixture(JobSystem& jobs)
+        : memory(Budgets())
+        , owner(jobs, memory, Limits()) {}
+
+    FarVolumeTierMemory memory;
+    FarVolumeResidency owner;
+    std::array<FarVolumeWantedRequest, 2> requests{Wanted({4, -1, 0}), Wanted({4, 1, 0})};
+    std::vector<FarVolumeWantedRequest> background;
+    std::size_t calls = 0;
+    const FarVolumeGpuAllocation* retained_nearer = nullptr;
+    const FarVolumeGpuAllocation* retained_farther = nullptr;
+    FarVolumeResidentObservation nearer{};
+    FarVolumeResidentObservation farther{};
+};
+bool ReplaceReplacementWanted(ReplacementFixture& state) {
+    auto wanted = state.background;
+    wanted.insert(wanted.end(), state.requests.begin(), state.requests.end());
+    return state.owner.ReplaceWanted(wanted);
+}
+void BuildEqualSizeReplacements(ReplacementFixture& state,
+                                const FarVolumeAuthorityProducer& producer) {
+    for (auto& request : state.requests) {
+        request.water = std::make_shared<const FarWorldConstantWaterObservation>(
+            request.identity.content_hash, true, 0.0f);
+        request.water_bound = FarWorldWaterBound{false, 0, 0};
+    }
+    ASSERT_TRUE(ReplaceReplacementWanted(state));
+    ASSERT_TRUE(WaitReady(state.owner, state.requests, producer));
+    const auto upload_budget =
+        Observation(state.owner, state.requests[0].identity.key).ready_upload_bytes +
+        Observation(state.owner, state.requests[1].identity.key).ready_upload_bytes;
+    const auto frame =
+        state.owner.AdvanceFrame(0, 0, {0, 2, upload_budget}, {}, Backend(state.calls));
+    CheckFrameWork(frame);
+    ASSERT_EQ(frame.uploaded, 2u);
+    state.retained_nearer = state.owner.Resource(state.requests[0].identity.key);
+    state.retained_farther = state.owner.Resource(state.requests[1].identity.key);
+    ASSERT_NE(state.retained_nearer, nullptr);
+    ASSERT_NE(state.retained_farther, nullptr);
+    for (auto& request : state.requests) {
+        ++request.identity.content_hash;
+        request.water = std::make_shared<const FarWorldConstantWaterObservation>(
+            request.identity.content_hash, true, 0.0f);
+    }
+    ASSERT_TRUE(ReplaceReplacementWanted(state));
+    ASSERT_TRUE(WaitReady(state.owner, state.requests, producer));
+    state.nearer = Observation(state.owner, state.requests[0].identity.key);
+    state.farther = Observation(state.owner, state.requests[1].identity.key);
+}
+void BuildRetainedReplacement(ReplacementFixture& state) {
+    auto& owner = state.owner;
+    auto& requests = state.requests;
+    // Water keeps the flat replacement nonempty while its terrain shrinks.
+    for (auto& request : requests) {
+        request.water = std::make_shared<const FarWorldConstantWaterObservation>(
+            request.identity.content_hash, true, 0.0f);
+        request.water_bound = FarWorldWaterBound{false, 0, 0};
+    }
+    ASSERT_TRUE(ReplaceReplacementWanted(state));
+    ASSERT_TRUE(WaitReady(owner, requests, Producer(true)));
+    auto& calls = state.calls;
+    ASSERT_EQ(owner.AdvanceFrame(0, 0, {0, 2, 32ULL * 1024 * 1024}, {}, Backend(calls)).uploaded,
+              2u);
+    state.retained_nearer = owner.Resource(requests[0].identity.key);
+    state.retained_farther = owner.Resource(requests[1].identity.key);
+    ASSERT_NE(state.retained_nearer, nullptr);
+    ASSERT_NE(state.retained_farther, nullptr);
+    ++requests[0].identity.content_hash;
+    requests[0].water = std::make_shared<const FarWorldConstantWaterObservation>(
+        requests[0].identity.content_hash, true, 0.0f);
+    ASSERT_TRUE(ReplaceReplacementWanted(state));
+    ASSERT_TRUE(WaitReady(owner, std::span(requests).first(1), Producer(false)));
+    ++requests[1].identity.content_hash;
+    requests[1].water = std::make_shared<const FarWorldConstantWaterObservation>(
+        requests[1].identity.content_hash, true, 0.0f);
+    ASSERT_TRUE(ReplaceReplacementWanted(state));
+    ASSERT_TRUE(WaitReady(owner, requests, Producer(true)));
+}
+void CheckReplacementReady(ReplacementFixture& state) {
+    const auto& owner = state.owner;
+    const auto& requests = state.requests;
+    state.nearer = Observation(owner, requests[0].identity.key);
+    state.farther = Observation(owner, requests[1].identity.key);
+    const auto& nearer = state.nearer;
+    const auto& farther = state.farther;
+    ASSERT_EQ(state.nearer.eligibility, FarVolumeEligibility::Ready);
+    ASSERT_EQ(state.farther.eligibility, FarVolumeEligibility::Ready);
+    ASSERT_GT(state.nearer.ready_upload_bytes, 0u);
+    ASSERT_LT(nearer.ready_upload_bytes, nearer.gpu_bytes);
+    ASSERT_GT(farther.ready_upload_bytes, nearer.ready_upload_bytes);
+    ASSERT_GT(farther.gpu_bytes, 0u);
+    ASSERT_EQ(state.farther.gpu_bytes, farther.ready_upload_bytes);
+    ASSERT_GE(nearer.cpu_bytes, nearer.ready_upload_bytes);
+    ASSERT_GT(farther.cpu_bytes, 0u);
+}
+void ChargeReplacementPressure(ReplacementFixture& state,
+                               FarVolumeMemoryLease& pressure,
+                               ReplacementScenario scenario) {
+    const auto& nearer = state.nearer;
+    const auto& farther = state.farther;
+    auto* pool = state.memory.Pool(4);
+    ASSERT_NE(pool, nullptr);
+    ASSERT_LE(pool->used(), pool->limit());
+    const auto free_bytes = scenario == ReplacementScenario::ReplacementHeadroomRefused
+                                ? std::uint64_t{0}
+                                : nearer.ready_upload_bytes;
+    ASSERT_GE(pool->limit() - pool->used(), free_bytes);
+    ASSERT_LT(free_bytes, farther.ready_upload_bytes);
+    // used() already includes both retained GPU allocations and both CPU
+    // completions. Upload reserves new GPU bytes before releasing the old
+    // allocation and CPU completion. F's old GPU and CPU remain charged here.
+    ASSERT_LE(nearer.gpu_bytes, pool->used());
+    ASSERT_LE(nearer.cpu_bytes, pool->used() - nearer.gpu_bytes);
+    const auto released_bytes = nearer.gpu_bytes + nearer.cpu_bytes;
+    ASSERT_LE(farther.gpu_bytes, pool->used() - released_bytes);
+    ASSERT_LE(farther.cpu_bytes, pool->used() - released_bytes - farther.gpu_bytes);
+    ASSERT_GE(released_bytes - nearer.ready_upload_bytes, farther.ready_upload_bytes);
+    ASSERT_TRUE(pressure.TryCharge(pool->limit() - pool->used() - free_bytes));
+}
+void CheckReplacementHeadroomRefused(const ReplacementFixture& state,
+                                     const FarVolumeFrameResult& frame,
+                                     bool farther_first) {
+    const auto& owner = state.owner;
+    const auto& requests = state.requests;
+    const auto refused_index = farther_first ? 0u : 1u;
+    const auto retry_index = farther_first ? 1u : 0u;
+    const auto& refused = farther_first ? state.nearer : state.farther;
+    const auto& retry = farther_first ? state.farther : state.nearer;
+    const auto calls = state.calls;
+    const auto* retained_refused = farther_first ? state.retained_nearer : state.retained_farther;
+    // Without any initial room, the pulled replacement itself is
+    // refused. Only its released CPU completion can admit the retry.
+    const bool retry_fits = refused.cpu_bytes >= retry.ready_upload_bytes;
+    EXPECT_EQ(frame.upload_attempts, 2u);
+    EXPECT_EQ(frame.uploaded, retry_fits ? 1u : 0u);
+    EXPECT_EQ(frame.rejected, retry_fits ? 1u : 2u);
+    EXPECT_EQ(calls, retry_fits ? 3u : 2u);
+    EXPECT_EQ(Observation(owner, requests[refused_index].identity.key).eligibility,
+              FarVolumeEligibility::RequestRejected);
+    EXPECT_EQ(owner.Resource(requests[refused_index].identity.key), retained_refused);
+    EXPECT_EQ(Observation(owner, requests[retry_index].identity.key).eligibility,
+              retry_fits ? FarVolumeEligibility::Settled : FarVolumeEligibility::RequestRejected);
+    EXPECT_NE(owner.Resource(requests[retry_index].identity.key), nullptr);
+}
+void CheckReplacementRefused(const ReplacementFixture& state, const FarVolumeFrameResult& frame) {
+    const auto& owner = state.owner;
+    const auto& requests = state.requests;
+    const auto calls = state.calls;
+    const auto* retained_nearer = state.retained_nearer;
+    const auto* retained_farther = state.retained_farther;
+    EXPECT_GE(calls, 3u);
+    EXPECT_EQ(frame.rejected, 2u);
+    EXPECT_EQ(frame.uploaded, 0u);
+    EXPECT_EQ(frame.upload_attempts, 2u);
+    EXPECT_EQ(owner.Resource(requests[0].identity.key), retained_nearer);
+    EXPECT_EQ(owner.Resource(requests[1].identity.key), retained_farther);
+    for (const auto& request : requests) {
+        EXPECT_EQ(Observation(owner, request.identity.key).eligibility,
+                  FarVolumeEligibility::RequestRejected);
+    }
+}
+void CheckReplacementUploaded(ReplacementFixture& state,
+                              const FarVolumeFrameResult& frame,
+                              ReplacementScenario scenario,
+                              const FarCameraMotion& motion) {
+    auto& owner = state.owner;
+    const auto& requests = state.requests;
+    const auto& farther = state.farther;
+    auto& calls = state.calls;
+    const auto* retained_nearer = state.retained_nearer;
+    const auto* retained_farther = state.retained_farther;
+    const auto edge = static_cast<double>(FarTileEdgeMeters(4));
+    const double camera_x = 0.4 * edge;
+    const double camera_z = 0.5 * edge;
+    EXPECT_EQ(frame.rejected, 0u);
+    const bool deferred = scenario != ReplacementScenario::BothUploads;
+    EXPECT_EQ(frame.uploaded, deferred ? 1u : 2u);
+    EXPECT_EQ(frame.upload_attempts, deferred ? 1u : 2u);
+    if (deferred) {
+        const auto pending = Observation(owner, requests[1].identity.key);
+        EXPECT_EQ(pending.eligibility, FarVolumeEligibility::Ready);
+        EXPECT_EQ(pending.cpu_bytes, farther.cpu_bytes);
+        EXPECT_EQ(pending.ready_upload_bytes, farther.ready_upload_bytes);
+        EXPECT_EQ(owner.Resource(requests[1].identity.key), retained_farther);
+        const auto retry = owner.AdvanceFrame(
+            camera_x, camera_z, {0, 1, 32ULL * 1024 * 1024, motion}, {}, Backend(calls));
+        CheckFrameWork(retry);
+        EXPECT_EQ(retry.uploaded, 1u);
+        EXPECT_EQ(retry.rejected, 0u);
+        EXPECT_EQ(retry.evicted, 0u);
+    }
+    EXPECT_EQ(calls, 4u);
+    EXPECT_NE(owner.Resource(requests[0].identity.key), retained_nearer);
+    for (const auto& request : requests) {
+        EXPECT_EQ(Observation(owner, request.identity.key).eligibility,
+                  FarVolumeEligibility::Settled);
+        EXPECT_NE(owner.Resource(request.identity.key), nullptr);
+    }
+}
+void RunReplacementScenario(JobSystem& jobs,
+                            ReplacementScenario scenario,
+                            const FarCameraMotion& motion) {
+    ReplacementFixture state(jobs);
+    ASSERT_NO_FATAL_FAILURE(BuildRetainedReplacement(state));
+    ASSERT_NO_FATAL_FAILURE(CheckReplacementReady(state));
+    FarVolumeMemoryLease pressure(*state.memory.Pool(4));
+    ASSERT_NO_FATAL_FAILURE(ChargeReplacementPressure(state, pressure, scenario));
+    const auto edge = static_cast<double>(FarTileEdgeMeters(4));
+    const double camera_x = 0.4 * edge;
+    const double camera_z = 0.5 * edge;
+    ASSERT_LT(FarTileNearestDistance(state.requests[0].identity.key, camera_x, camera_z),
+              FarTileNearestDistance(state.requests[1].identity.key, camera_x, camera_z));
+    const bool farther_first =
+        FarTilePriorityDistance(state.requests[1].identity.key, camera_x, camera_z, motion) <
+        FarTilePriorityDistance(state.requests[0].identity.key, camera_x, camera_z, motion);
+    ASSERT_EQ(farther_first, motion.velocity_x > kFarMotionMinSpeedMps);
+    const std::size_t attempts = scenario == ReplacementScenario::OneAttempt ? 1 : 2;
+    const auto upload_budget = scenario == ReplacementScenario::FrameBytes
+                                   ? state.farther.ready_upload_bytes
+                                   : 32ULL * 1024 * 1024;
+    const FarVolumeUploadBackend backend =
+        scenario == ReplacementScenario::ReplacementRefused
+            ? FarVolumeUploadBackend{[&state](
+                                         const auto&) -> std::unique_ptr<FarVolumeGpuAllocation> {
+                  ++state.calls;
+                  return {};
+              }}
+            : Backend(state.calls);
+    const auto frame = state.owner.AdvanceFrame(
+        camera_x, camera_z, {0, attempts, upload_budget, motion}, {}, backend);
+    CheckFrameWork(frame);
+    EXPECT_EQ(frame.evicted, 0u);
+    if (scenario == ReplacementScenario::ReplacementHeadroomRefused) {
+        CheckReplacementHeadroomRefused(state, frame, farther_first);
+    } else if (scenario == ReplacementScenario::ReplacementRefused) {
+        CheckReplacementRefused(state, frame);
+    } else {
+        CheckReplacementUploaded(state, frame, scenario, motion);
+    }
+}
+void BuildReplacementBackground(ReplacementFixture& state) {
+    ASSERT_TRUE(state.owner.ReplaceWanted(state.background));
+    ASSERT_TRUE(WaitReady(state.owner, state.background, Producer()));
+    const auto frame = state.owner.AdvanceFrame(
+        0, 0, {0, state.background.size(), 32ULL * 1024 * 1024}, {}, Backend(state.calls));
+    CheckFrameWork(frame);
+    ASSERT_EQ(frame.uploaded, state.background.size());
+    for (const auto& request : state.background) {
+        ASSERT_TRUE(IsFarTileCovering(Observation(state.owner, request.identity.key).coverage));
+    }
+}
+void CheckProtectedReplacementAdmission(ReplacementFixture& state, bool refuse) {
+    const auto& outer = state.requests[1];
+    const auto& replacement = state.requests[0];
+    const auto edge = static_cast<double>(FarTileEdgeMeters(4));
+    const double camera_x = 0.4 * edge;
+    const double camera_z = 0.5 * edge;
+    const FarCameraMotion motion{kFarMotionFullSpeedMps, 0.0, 1.0, 0.0};
+    ASSERT_LT(FarTileNearestDistance(replacement.identity.key, camera_x, camera_z),
+              FarTileNearestDistance(outer.identity.key, camera_x, camera_z));
+    ASSERT_LT(FarTilePriorityDistance(outer.identity.key, camera_x, camera_z, motion),
+              FarTilePriorityDistance(replacement.identity.key, camera_x, camera_z, motion));
+    const auto initial_calls = state.calls;
+    const FarVolumeUploadBackend backend =
+        [&](const FarVolumeRenderMesh& mesh) -> std::unique_ptr<FarVolumeGpuAllocation> {
+        // The unsafe pull was refused. Only the active entry's own failed
+        // admission may release its completion; its retained GPU stays paired.
+        EXPECT_EQ(Observation(state.owner, outer.identity.key).eligibility,
+                  FarVolumeEligibility::RequestRejected);
+        EXPECT_EQ(state.owner.Resource(outer.identity.key), state.retained_farther);
+        EXPECT_EQ(mesh.request.key, replacement.intent.key);
+        ++state.calls;
+        if (refuse) {
+            return {};
+        }
+        return std::make_unique<Gpu>(mesh.vertices.size() * sizeof(VoxelVertex) +
+                                     mesh.indices.size() * sizeof(std::uint32_t));
+    };
+    const auto frame = state.owner.AdvanceFrame(
+        camera_x, camera_z, {0, 2, 32ULL * 1024 * 1024, motion}, {}, backend);
+    CheckFrameWork(frame);
+    EXPECT_EQ(frame.evicted, 0u);
+    EXPECT_EQ(frame.upload_attempts, 2u);
+    EXPECT_EQ(frame.uploaded, refuse ? 0u : 1u);
+    EXPECT_EQ(frame.rejected, refuse ? 2u : 1u);
+    EXPECT_EQ(frame.tiers[3].evicted, 0u);
+    EXPECT_EQ(frame.tiers[3].upload_attempts, 2u);
+    EXPECT_EQ(frame.tiers[3].uploaded, refuse ? 0u : 1u);
+    EXPECT_EQ(frame.tiers[3].rejected, refuse ? 2u : 1u);
+    EXPECT_EQ(frame.upload_bytes, state.nearer.ready_upload_bytes);
+    EXPECT_EQ(frame.successful_upload_bytes, refuse ? 0u : state.nearer.ready_upload_bytes);
+    EXPECT_EQ(state.calls, initial_calls + 1);
+    EXPECT_EQ(Observation(state.owner, outer.identity.key).eligibility,
+              FarVolumeEligibility::RequestRejected);
+    EXPECT_EQ(Observation(state.owner, outer.identity.key).ready_upload_bytes, 0u);
+    EXPECT_EQ(state.owner.Resource(outer.identity.key), state.retained_farther);
+    EXPECT_EQ(Observation(state.owner, replacement.identity.key).eligibility,
+              refuse ? FarVolumeEligibility::RequestRejected : FarVolumeEligibility::Settled);
+}
+} // namespace
+
+TEST_P(FarVolumeResidencyMotion, EqualSizeRebuildReleasesCompletionForBlockedUpload) {
+    JobSystem jobs;
+    jobs.startup(2);
+    ReplacementFixture state(jobs);
+    const FarVolumeAuthorityProducer producer =
+        [nearer_key = state.requests[0].identity.key](const auto& request, auto&) {
+            return Authority(request, request.identity.key == nearer_key);
+        };
+    ASSERT_NO_FATAL_FAILURE(BuildEqualSizeReplacements(state, producer));
+    const auto& nearer = state.nearer;
+    const auto& farther = state.farther;
+    ASSERT_TRUE(state.background.empty());
+    ASSERT_EQ(nearer.eligibility, FarVolumeEligibility::Ready);
+    ASSERT_EQ(farther.eligibility, FarVolumeEligibility::Ready);
+    ASSERT_GT(farther.ready_upload_bytes, 0u);
+    ASSERT_GT(nearer.ready_upload_bytes, farther.ready_upload_bytes);
+    ASSERT_EQ(nearer.gpu_bytes, nearer.ready_upload_bytes);
+    ASSERT_EQ(farther.gpu_bytes, farther.ready_upload_bytes);
+    auto* pool = state.memory.Pool(4);
+    ASSERT_NE(pool, nullptr);
+    ASSERT_LE(pool->used(), pool->limit());
+    ASSERT_GE(pool->limit() - pool->used(), farther.ready_upload_bytes);
+    FarVolumeMemoryLease pressure(*pool);
+    ASSERT_TRUE(pressure.TryCharge(pool->limit() - pool->used() - farther.ready_upload_bytes));
+    const auto free_bytes = pool->limit() - pool->used();
+    ASSERT_EQ(free_bytes, farther.ready_upload_bytes);
+    ASSERT_GE(free_bytes, farther.ready_upload_bytes);
+    ASSERT_LT(free_bytes, nearer.ready_upload_bytes);
+    ASSERT_GE(farther.cpu_bytes, nearer.ready_upload_bytes - free_bytes);
+    const auto edge = static_cast<double>(FarTileEdgeMeters(4));
+    const double camera_x = 0.4 * edge;
+    const double camera_z = 0.5 * edge;
+    const auto& motion = GetParam().motion;
+    ASSERT_LT(FarTileNearestDistance(state.requests[0].identity.key, camera_x, camera_z),
+              FarTileNearestDistance(state.requests[1].identity.key, camera_x, camera_z));
+    const bool farther_first =
+        FarTilePriorityDistance(state.requests[1].identity.key, camera_x, camera_z, motion) <
+        FarTilePriorityDistance(state.requests[0].identity.key, camera_x, camera_z, motion);
+    ASSERT_EQ(farther_first, motion.velocity_x > kFarMotionMinSpeedMps);
+    const auto initial_calls = state.calls;
+    const auto frame = state.owner.AdvanceFrame(
+        camera_x,
+        camera_z,
+        {0, 2, nearer.ready_upload_bytes + farther.ready_upload_bytes, motion},
+        {},
+        Backend(state.calls));
+    CheckFrameWork(frame);
+    EXPECT_EQ(frame.rejected, 0u);
+    EXPECT_EQ(frame.evicted, 0u);
+    EXPECT_EQ(frame.uploaded, 2u);
+    EXPECT_EQ(frame.upload_attempts, 2u);
+    EXPECT_EQ(state.calls, initial_calls + 2);
+    EXPECT_NE(state.owner.Resource(state.requests[0].identity.key), state.retained_nearer);
+    EXPECT_NE(state.owner.Resource(state.requests[1].identity.key), state.retained_farther);
+    for (const auto& request : state.requests) {
+        EXPECT_EQ(Observation(state.owner, request.identity.key).eligibility,
+                  FarVolumeEligibility::Settled);
+        EXPECT_NE(state.owner.Resource(request.identity.key), nullptr);
+        EXPECT_EQ(Observation(state.owner, request.identity.key).cpu_bytes, 0u);
+        EXPECT_TRUE(IsFarTileCovering(Observation(state.owner, request.identity.key).coverage));
+    }
+}
+
+TEST_P(FarVolumeResidencyMotion, ShrinkingRetainedReplacementPreservesUploadCoverage) {
+    JobSystem jobs;
+    jobs.startup(2);
+    for (const auto scenario : {ReplacementScenario::BothUploads,
+                                ReplacementScenario::OneAttempt,
+                                ReplacementScenario::FrameBytes,
+                                ReplacementScenario::ReplacementRefused,
+                                ReplacementScenario::ReplacementHeadroomRefused}) {
+        SCOPED_TRACE(static_cast<int>(scenario));
+        ASSERT_NO_FATAL_FAILURE(RunReplacementScenario(jobs, scenario, GetParam().motion));
+    }
+}
+
+TEST(FarVolumeResidency, CoveredDetailAdmissionSettlesSameSetInBothMotionOrders) {
+    JobSystem jobs;
+    jobs.startup(2);
+    const std::array motions{FarCameraMotion{},
+                             FarCameraMotion{kFarMotionFullSpeedMps, 0.0, 1.0, 0.0}};
+    for (std::size_t order = 0; order < motions.size(); ++order) {
+        SCOPED_TRACE(order);
+        ReplacementFixture state(jobs);
+        auto covered = Wanted({4, 1, 1});
+        covered.water = std::make_shared<const FarWorldConstantWaterObservation>(
+            covered.identity.content_hash, true, 0.0f);
+        covered.water_bound = FarWorldWaterBound{false, 0, 0};
+        state.background = {Wanted({5, -1, 0}), Wanted({5, 0, 0}), covered};
+        ASSERT_NO_FATAL_FAILURE(BuildReplacementBackground(state));
+        const FarVolumeAuthorityProducer producer =
+            [nearer_key = state.requests[0].identity.key](const auto& request, auto&) {
+                return Authority(request, request.identity.key == nearer_key);
+            };
+        ASSERT_NO_FATAL_FAILURE(BuildEqualSizeReplacements(state, producer));
+        const auto& nearer = state.nearer;
+        const auto& farther = state.farther;
+        const auto detail = Observation(state.owner, covered.identity.key);
+        ASSERT_EQ(detail.gpu_bytes, farther.ready_upload_bytes);
+        ASSERT_GT(nearer.ready_upload_bytes, detail.gpu_bytes);
+        // Uploading the outer tile after evicting only detail releases enough
+        // retained GPU and completion bytes for the nearer tile, in either order.
+        ASSERT_EQ(farther.gpu_bytes, farther.ready_upload_bytes);
+        ASSERT_GE(farther.cpu_bytes + farther.gpu_bytes, nearer.ready_upload_bytes);
+        auto* pool = state.memory.Pool(4);
+        ASSERT_NE(pool, nullptr);
+        FarVolumeMemoryLease pressure(*pool);
+        ASSERT_TRUE(pressure.TryCharge(pool->limit() - pool->used()));
+        const auto edge = static_cast<double>(FarTileEdgeMeters(4));
+        const double camera_x = 0.4 * edge;
+        const double camera_z = 0.5 * edge;
+        const auto& motion = motions[order];
+        ASSERT_LT(FarTileNearestDistance(state.requests[0].identity.key, camera_x, camera_z),
+                  FarTileNearestDistance(state.requests[1].identity.key, camera_x, camera_z));
+        ASSERT_LT(FarTileNearestDistance(state.requests[1].identity.key, camera_x, camera_z),
+                  FarTileNearestDistance(covered.identity.key, camera_x, camera_z));
+        ASSERT_EQ(
+            FarTilePriorityDistance(state.requests[1].identity.key, camera_x, camera_z, motion) <
+                FarTilePriorityDistance(state.requests[0].identity.key, camera_x, camera_z, motion),
+            order != 0);
+        const auto initial_calls = state.calls;
+        const FarVolumeUploadBackend backend = [&](const FarVolumeRenderMesh& mesh) {
+            EXPECT_NE(Observation(state.owner, state.requests[1].identity.key).eligibility,
+                      FarVolumeEligibility::BudgetEvicted);
+            EXPECT_EQ(Observation(state.owner, covered.identity.key).eligibility,
+                      FarVolumeEligibility::BudgetEvicted);
+            EXPECT_EQ(mesh.request.key,
+                      state.requests[state.calls == initial_calls ? 1 : 0].intent.key);
+            ++state.calls;
+            return std::make_unique<Gpu>(mesh.vertices.size() * sizeof(VoxelVertex) +
+                                         mesh.indices.size() * sizeof(std::uint32_t));
+        };
+        const auto frame = state.owner.AdvanceFrame(
+            camera_x,
+            camera_z,
+            {0, 2, nearer.ready_upload_bytes + farther.ready_upload_bytes, motion},
+            {},
+            backend);
+        CheckFrameWork(frame);
+        EXPECT_EQ(frame.uploaded, 2u);
+        EXPECT_EQ(frame.upload_attempts, 2u);
+        EXPECT_EQ(frame.evicted, 1u);
+        EXPECT_EQ(frame.rejected, 0u);
+        EXPECT_EQ(frame.upload_bytes, nearer.ready_upload_bytes + farther.ready_upload_bytes);
+        EXPECT_EQ(frame.successful_upload_bytes, frame.upload_bytes);
+        EXPECT_EQ(state.calls, initial_calls + 2);
+        for (const auto& request : state.requests) {
+            const auto settled = Observation(state.owner, request.identity.key);
+            EXPECT_EQ(settled.eligibility, FarVolumeEligibility::Settled);
+            EXPECT_TRUE(IsFarTileCovering(settled.coverage));
+            EXPECT_EQ(settled.cpu_bytes, 0u);
+            EXPECT_NE(state.owner.Resource(request.identity.key), nullptr);
+        }
+        EXPECT_EQ(state.owner.Resource(covered.identity.key), nullptr);
+        const auto repeat = state.owner.AdvanceFrame(camera_x, camera_z, {}, {}, {});
+        CheckFrameWork(repeat);
+        EXPECT_EQ(repeat.upload_attempts, 0u);
+        EXPECT_EQ(repeat.evicted, 0u);
+        for (const auto& request : state.requests)
+            EXPECT_EQ(Observation(state.owner, request.identity.key).eligibility,
+                      FarVolumeEligibility::Settled);
+    }
+}
+
+TEST(FarVolumeResidency, ReplacementPreflightPreservesActiveCompletionUntilOwnAdmission) {
+    JobSystem jobs;
+    jobs.startup(2);
+    for (const bool refuse : {false, true}) {
+        SCOPED_TRACE(refuse);
+        ReplacementFixture state(jobs);
+        state.background = {Wanted({5, 0, 0})};
+        ASSERT_NO_FATAL_FAILURE(BuildReplacementBackground(state));
+        ASSERT_NO_FATAL_FAILURE(BuildRetainedReplacement(state));
+        ASSERT_NO_FATAL_FAILURE(CheckReplacementReady(state));
+        FarVolumeMemoryLease pressure(*state.memory.Pool(4));
+        ASSERT_NO_FATAL_FAILURE(ChargeReplacementPressure(
+            state, pressure, ReplacementScenario::ReplacementHeadroomRefused));
+        // No free bytes: pulling the nearer replacement would evict the active
+        // entry. Reject the active upload through its own admission instead.
+        ASSERT_GE(state.farther.gpu_bytes, state.nearer.ready_upload_bytes);
+        ASSERT_GE(state.farther.cpu_bytes, state.nearer.ready_upload_bytes);
+        ASSERT_NO_FATAL_FAILURE(CheckProtectedReplacementAdmission(state, refuse));
+    }
+}
+
+TEST(FarVolumeResidency, OneRemainingUploadAttemptUsesOwnCoveredDetailAdmission) {
+    JobSystem jobs;
+    jobs.startup(2);
+    ReplacementFixture state(jobs);
+    auto covered = Wanted({4, 3, 0});
+    covered.water = std::make_shared<const FarWorldConstantWaterObservation>(
+        covered.identity.content_hash, true, 0.0f);
+    covered.water_bound = FarWorldWaterBound{false, 0, 0};
+    state.background = {Wanted(FarTileParent(covered.identity.key)), covered};
+    ASSERT_NO_FATAL_FAILURE(BuildReplacementBackground(state));
+    const auto* retained_covered = state.owner.Resource(covered.identity.key);
+    ASSERT_NE(retained_covered, nullptr);
+    ASSERT_NO_FATAL_FAILURE(BuildRetainedReplacement(state));
+    ASSERT_NO_FATAL_FAILURE(CheckReplacementReady(state));
+    // Own admission succeeds by evicting detail. A single remaining attempt must
+    // upload the active entry instead of deferring it for a needless pull.
+    ASSERT_LT(state.nearer.ready_upload_bytes, state.farther.ready_upload_bytes);
+    ASSERT_GE(Observation(state.owner, covered.identity.key).gpu_bytes,
+              state.farther.ready_upload_bytes - state.nearer.ready_upload_bytes);
+    FarVolumeMemoryLease pressure(*state.memory.Pool(4));
+    ASSERT_NO_FATAL_FAILURE(
+        ChargeReplacementPressure(state, pressure, ReplacementScenario::OneAttempt));
+    const auto edge = static_cast<double>(FarTileEdgeMeters(4));
+    const double camera_x = 0.4 * edge;
+    const double camera_z = 0.5 * edge;
+    const FarCameraMotion motion{kFarMotionFullSpeedMps, 0.0, 1.0, 0.0};
+    ASSERT_LT(FarTileNearestDistance(state.requests[0].identity.key, camera_x, camera_z),
+              FarTileNearestDistance(state.requests[1].identity.key, camera_x, camera_z));
+    ASSERT_LT(FarTileNearestDistance(state.requests[1].identity.key, camera_x, camera_z),
+              FarTileNearestDistance(covered.identity.key, camera_x, camera_z));
+    ASSERT_LT(FarTilePriorityDistance(state.requests[1].identity.key, camera_x, camera_z, motion),
+              FarTilePriorityDistance(state.requests[0].identity.key, camera_x, camera_z, motion));
+    ASSERT_TRUE(
+        IsFarTileCovering(Observation(state.owner, FarTileParent(covered.identity.key)).coverage));
+    const auto initial_calls = state.calls;
+    const auto frame = state.owner.AdvanceFrame(camera_x,
+                                                camera_z,
+                                                {0, 1, state.farther.ready_upload_bytes, motion},
+                                                {},
+                                                Backend(state.calls));
+    CheckFrameWork(frame);
+    EXPECT_EQ(frame.upload_attempts, 1u);
+    EXPECT_EQ(frame.uploaded, 1u);
+    EXPECT_EQ(frame.rejected, 0u);
+    EXPECT_EQ(frame.evicted, 1u);
+    EXPECT_EQ(frame.upload_bytes, state.farther.ready_upload_bytes);
+    EXPECT_EQ(frame.successful_upload_bytes, state.farther.ready_upload_bytes);
+    EXPECT_EQ(state.calls, initial_calls + 1);
+    EXPECT_EQ(Observation(state.owner, state.requests[0].identity.key).eligibility,
+              FarVolumeEligibility::Ready);
+    EXPECT_EQ(state.owner.Resource(state.requests[0].identity.key), state.retained_nearer);
+    EXPECT_EQ(Observation(state.owner, state.requests[0].identity.key).cpu_bytes,
+              state.nearer.cpu_bytes);
+    EXPECT_EQ(state.owner.Resource(covered.identity.key), nullptr);
+    EXPECT_FALSE(IsFarTileCovering(Observation(state.owner, covered.identity.key).coverage));
+    EXPECT_EQ(Observation(state.owner, covered.identity.key).eligibility,
+              FarVolumeEligibility::BudgetEvicted);
+    EXPECT_EQ(Observation(state.owner, state.requests[1].identity.key).eligibility,
+              FarVolumeEligibility::Settled);
+    EXPECT_NE(state.owner.Resource(state.requests[1].identity.key), state.retained_farther);
+}
+
+TEST(FarVolumeResidency, PulledReplacementDefersBeforeEvictingCoveredDetailForFrameBytes) {
+    JobSystem jobs;
+    jobs.startup(2);
+    ReplacementFixture state(jobs);
+    const auto covered = Wanted({4, 3, 0});
+    state.background = {Wanted(FarTileParent(covered.identity.key)), covered};
+    const FarVolumeAuthorityProducer background_producer = [covered_key = covered.identity.key](
+                                                               const auto& request, auto&) {
+        auto authority = Authority(request);
+        if (request.identity.key == covered_key) {
+            const auto edge = static_cast<double>(FarTileEdgeMeters(covered_key.tier));
+            const double origin_x = double(covered_key.tx) * edge;
+            const double origin_z = double(covered_key.tz) * edge;
+            // One sample spacing makes a nonempty column narrower than the rebuild's.
+            const double column_edge = edge / 128;
+            authority.density = [origin_x, origin_z, column_edge](
+                                    const FarVolumePosition& p, float, std::uint32_t, FarCaveMode) {
+                const auto local_x = double(p.x) - origin_x;
+                const auto local_z = double(p.z) - origin_z;
+                const bool column = local_x >= 0 && local_x <= column_edge && local_z >= 0 &&
+                                    local_z <= column_edge;
+                return FarVolumeSample{column ? float(p.y) + .25f : 3.0f, 7};
+            };
+        }
+        return authority;
+    };
+    ASSERT_TRUE(state.owner.ReplaceWanted(state.background));
+    ASSERT_TRUE(WaitReady(state.owner, state.background, background_producer));
+    const auto background_budget =
+        Observation(state.owner, covered.identity.key).ready_upload_bytes +
+        Observation(state.owner, FarTileParent(covered.identity.key)).ready_upload_bytes;
+    const auto background_frame =
+        state.owner.AdvanceFrame(0, 0, {0, 2, background_budget}, {}, Backend(state.calls));
+    CheckFrameWork(background_frame);
+    ASSERT_EQ(background_frame.uploaded, state.background.size());
+    const auto covered_before = Observation(state.owner, covered.identity.key);
+    const auto* retained_covered = state.owner.Resource(covered.identity.key);
+    ASSERT_NE(retained_covered, nullptr);
+    ASSERT_EQ(covered_before.eligibility, FarVolumeEligibility::Settled);
+    ASSERT_TRUE(IsFarTileCovering(covered_before.coverage));
+    ASSERT_TRUE(covered_before.water_known_dry);
+    ASSERT_EQ(covered_before.water_indices, 0u);
+    ASSERT_GT(covered_before.gpu_bytes, 0u);
+    ASSERT_EQ(covered_before.cpu_bytes, 0u);
+    ASSERT_NO_FATAL_FAILURE(BuildRetainedReplacement(state));
+    ASSERT_NO_FATAL_FAILURE(CheckReplacementReady(state));
+    ASSERT_LT(covered_before.gpu_bytes,
+              state.farther.ready_upload_bytes - state.nearer.ready_upload_bytes);
+    FarVolumeMemoryLease pressure(*state.memory.Pool(4));
+    ASSERT_NO_FATAL_FAILURE(
+        ChargeReplacementPressure(state, pressure, ReplacementScenario::BothUploads));
+    const auto* pool = state.memory.Pool(4);
+    ASSERT_NE(pool, nullptr);
+    const auto free_bytes = pool->limit() - pool->used();
+    ASSERT_EQ(free_bytes, state.nearer.ready_upload_bytes);
+    ASSERT_LT(free_bytes + covered_before.gpu_bytes, state.farther.ready_upload_bytes);
+    ASSERT_GE(free_bytes + state.nearer.gpu_bytes + state.nearer.cpu_bytes -
+                  state.nearer.ready_upload_bytes,
+              state.farther.ready_upload_bytes);
+    const auto edge = static_cast<double>(FarTileEdgeMeters(4));
+    const double camera_x = 0.4 * edge;
+    const double camera_z = 0.5 * edge;
+    const FarCameraMotion motion{kFarMotionFullSpeedMps, 0.0, 1.0, 0.0};
+    ASSERT_LT(FarTileNearestDistance(state.requests[0].identity.key, camera_x, camera_z),
+              FarTileNearestDistance(state.requests[1].identity.key, camera_x, camera_z));
+    ASSERT_LT(FarTileNearestDistance(state.requests[1].identity.key, camera_x, camera_z),
+              FarTileNearestDistance(covered.identity.key, camera_x, camera_z));
+    ASSERT_LT(FarTilePriorityDistance(state.requests[1].identity.key, camera_x, camera_z, motion),
+              FarTilePriorityDistance(state.requests[0].identity.key, camera_x, camera_z, motion));
+    ASSERT_TRUE(
+        IsFarTileCovering(Observation(state.owner, FarTileParent(covered.identity.key)).coverage));
+    ASSERT_GT(state.nearer.ready_upload_bytes, 0u);
+    const auto initial_calls = state.calls;
+    const auto frame = state.owner.AdvanceFrame(camera_x,
+                                                camera_z,
+                                                {0, 2, state.farther.ready_upload_bytes, motion},
+                                                {},
+                                                Backend(state.calls));
+    CheckFrameWork(frame);
+    EXPECT_EQ(frame.evicted, 0u);
+    EXPECT_EQ(frame.rejected, 0u);
+    EXPECT_EQ(frame.uploaded, 1u);
+    EXPECT_EQ(frame.upload_attempts, 1u);
+    EXPECT_EQ(frame.upload_bytes, state.nearer.ready_upload_bytes);
+    EXPECT_EQ(state.calls, initial_calls + 1);
+    EXPECT_EQ(Observation(state.owner, state.requests[0].identity.key).eligibility,
+              FarVolumeEligibility::Settled);
+    EXPECT_NE(state.owner.Resource(state.requests[0].identity.key), nullptr);
+    EXPECT_NE(state.owner.Resource(state.requests[0].identity.key), state.retained_nearer);
+    const auto outer_after = Observation(state.owner, state.requests[1].identity.key);
+    EXPECT_EQ(outer_after.eligibility, FarVolumeEligibility::Ready);
+    if (outer_after.eligibility == FarVolumeEligibility::Ready) {
+        EXPECT_EQ(frame.evicted, 0u);
+    }
+    EXPECT_EQ(outer_after.cpu_bytes, state.farther.cpu_bytes);
+    EXPECT_EQ(outer_after.ready_upload_bytes, state.farther.ready_upload_bytes);
+    EXPECT_EQ(outer_after.gpu_bytes, state.farther.gpu_bytes);
+    EXPECT_EQ(state.owner.Resource(state.requests[1].identity.key), state.retained_farther);
+    EXPECT_EQ(state.owner.Resource(covered.identity.key), retained_covered);
+    EXPECT_EQ(Observation(state.owner, covered.identity.key).eligibility,
+              FarVolumeEligibility::Settled);
+    EXPECT_TRUE(IsFarTileCovering(Observation(state.owner, covered.identity.key).coverage));
+    const auto retry = state.owner.AdvanceFrame(camera_x,
+                                                camera_z,
+                                                {0, 2, state.farther.ready_upload_bytes, motion},
+                                                {},
+                                                Backend(state.calls));
+    CheckFrameWork(retry);
+    EXPECT_EQ(retry.uploaded, 1u);
+    EXPECT_EQ(retry.upload_attempts, 1u);
+    EXPECT_EQ(retry.evicted, 0u);
+    EXPECT_EQ(retry.rejected, 0u);
+    EXPECT_EQ(state.calls, initial_calls + 2);
+    EXPECT_EQ(Observation(state.owner, state.requests[1].identity.key).eligibility,
+              FarVolumeEligibility::Settled);
+    EXPECT_NE(state.owner.Resource(state.requests[1].identity.key), nullptr);
+    EXPECT_NE(state.owner.Resource(state.requests[1].identity.key), state.retained_farther);
+    EXPECT_EQ(state.owner.Resource(covered.identity.key), retained_covered);
+    EXPECT_EQ(Observation(state.owner, covered.identity.key).eligibility,
+              FarVolumeEligibility::Settled);
+    EXPECT_TRUE(IsFarTileCovering(Observation(state.owner, covered.identity.key).coverage));
+}
+
 INSTANTIATE_TEST_SUITE_P(CameraTravel,
                          FarVolumeResidencyMotion,
                          ::testing::Values(MotionOrder{{}, 0},

@@ -21,6 +21,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -541,6 +542,393 @@ TEST(WaterMesh, RoundedBandIntersectionCollapsesToSharedBoundary) {
     EXPECT_EQ(centre_vertices, 4u);
 }
 
+// A wet chunk adopted into the world so its neighbours are resident. Cell levels
+// are base + 0.0625 * x + 0.03125 * z, giving every border cell its own height.
+std::shared_ptr<Chunk> AdoptWetChunk(SHIELD_WorldSystem& world,
+                                     int chunk_x,
+                                     int chunk_z,
+                                     int resolution,
+                                     float base_level,
+                                     std::int32_t depth_mm = 2000) {
+    auto chunk = std::make_shared<Chunk>(IVec3(chunk_x, 0, chunk_z));
+    chunk->current_water_resolution.store(resolution);
+    chunk->has_water_sim.store(true);
+    const auto cells = static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution);
+    chunk->water_depth_mm.assign(cells, depth_mm);
+    chunk->water_level_data.resize(cells);
+    for (int z = 0; z < resolution; ++z) {
+        for (int x = 0; x < resolution; ++x) {
+            chunk->water_level_data[static_cast<std::size_t>(z * resolution + x)] =
+                base_level + 0.0625f * static_cast<float>(x) + 0.03125f * static_cast<float>(z);
+        }
+    }
+    EXPECT_TRUE(world.adopt_streamed_chunk(chunk));
+    return chunk;
+}
+
+// Heights of every vertex at one chunk-local position, as chunk-relative Y.
+std::vector<float> HeightsAt(const Chunk& chunk, float local_x, float local_z) {
+    std::vector<float> heights;
+    for (const auto& vertex : chunk.water_mesh_vertices) {
+        if (vertex.position.x == local_x && vertex.position.z == local_z) {
+            heights.push_back(vertex.position.y);
+        }
+    }
+    return heights;
+}
+
+TEST(WaterMesh, AdjacentChunksShareBitIdenticalEdgeAndCornerHeights) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.base_amplitude = 0.0f;
+    params.height_offset = 0.0f;
+    const float edge = static_cast<float>(CHUNK_SIZE_X);
+    for (const int resolution : {2, 4, 8}) {
+        SCOPED_TRACE(resolution);
+        SHIELD_WorldSystem world(nullptr, nullptr, params, 424242);
+        WaterSystem water(nullptr, &world);
+        // Levels differ by at most 0.25 m across each border, inside one band.
+        const auto west = AdoptWetChunk(world, 0, 0, resolution, 6.0f);
+        const auto east = AdoptWetChunk(world, 1, 0, resolution, 6.25f);
+        const auto north = AdoptWetChunk(world, 0, 1, resolution, 6.1f);
+        const auto diagonal = AdoptWetChunk(world, 1, 1, resolution, 6.2f);
+        for (const auto& chunk : {west, east, north, diagonal}) {
+            World::MarchingCubes::GenerateWaterMesh(water, world, *chunk);
+            ASSERT_EQ(chunk->water_mesh_vertices.size(),
+                      static_cast<std::size_t>(resolution * resolution) * 4u);
+        }
+        const float step = edge / static_cast<float>(resolution);
+        for (int index = 0; index <= resolution; ++index) {
+            const float along = static_cast<float>(index) * step;
+            // The x edge, corners included: west's max-x column against east's min-x column.
+            const auto left = HeightsAt(*west, edge, along);
+            const auto right = HeightsAt(*east, 0.0f, along);
+            ASSERT_FALSE(left.empty());
+            ASSERT_FALSE(right.empty());
+            for (const float height : left) {
+                EXPECT_EQ(height, right.front());
+            }
+            for (const float height : right) {
+                EXPECT_EQ(height, right.front());
+            }
+            // The z edge: west's max-z row against north's min-z row.
+            const auto lower = HeightsAt(*west, along, edge);
+            const auto upper = HeightsAt(*north, along, 0.0f);
+            ASSERT_FALSE(lower.empty());
+            ASSERT_FALSE(upper.empty());
+            for (const float height : lower) {
+                EXPECT_EQ(height, upper.front());
+            }
+            for (const float height : upper) {
+                EXPECT_EQ(height, upper.front());
+            }
+        }
+        // The point all four chunks meet at.
+        const std::array<std::vector<float>, 4> corner = {HeightsAt(*west, edge, edge),
+                                                          HeightsAt(*east, 0.0f, edge),
+                                                          HeightsAt(*north, edge, 0.0f),
+                                                          HeightsAt(*diagonal, 0.0f, 0.0f)};
+        for (const auto& heights : corner) {
+            ASSERT_FALSE(heights.empty());
+            for (const float height : heights) {
+                EXPECT_EQ(height, corner.front().front());
+            }
+        }
+        // The shared height still sits within the displacement band of every cell.
+        for (const auto& chunk : {west, east, north, diagonal}) {
+            for (std::size_t index = 0; index < chunk->water_mesh_vertices.size(); ++index) {
+                EXPECT_LE(std::abs(chunk->water_mesh_vertices[index].position.y -
+                                   chunk->water_level_data[index / 4u]),
+                          0.5f + 1e-5f);
+            }
+        }
+    }
+}
+
+TEST(WaterMesh, SeamBlendIgnoresDryAbsentAndMismatchedNeighbours) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.base_amplitude = 0.0f;
+    params.height_offset = 0.0f;
+    const float edge = static_cast<float>(CHUNK_SIZE_X);
+    struct Case {
+        const char* name;
+        int neighbour_resolution; // 0 = no neighbour resident
+        std::int32_t neighbour_depth_mm;
+    };
+    for (const Case& scenario : {Case{"absent", 0, 2000},
+                                 Case{"dry", 4, 0},
+                                 Case{"other resolution", 2, 2000},
+                                 Case{"far apart", 4, 2000}}) {
+        SCOPED_TRACE(scenario.name);
+        SHIELD_WorldSystem world(nullptr, nullptr, params, 424242);
+        WaterSystem water(nullptr, &world);
+        const auto owner = AdoptWetChunk(world, 0, 0, 4, 6.0f);
+        std::shared_ptr<Chunk> neighbour;
+        if (scenario.neighbour_resolution != 0) {
+            const bool far_apart = std::string_view(scenario.name) == "far apart";
+            neighbour = AdoptWetChunk(world,
+                                      1,
+                                      0,
+                                      scenario.neighbour_resolution,
+                                      far_apart ? 9.0f : 6.25f,
+                                      scenario.neighbour_depth_mm);
+        }
+        World::MarchingCubes::GenerateWaterMesh(water, world, *owner);
+        // Without a usable neighbour the border corner keeps the owner's own cells.
+        const auto heights = HeightsAt(*owner, edge, 0.0f);
+        ASSERT_FALSE(heights.empty());
+        EXPECT_EQ(heights.front(), owner->water_level_data[3]);
+        if (std::string_view(scenario.name) == "far apart") {
+            // Beyond two bands the cells stay a hard step instead of blending.
+            World::MarchingCubes::GenerateWaterMesh(water, world, *neighbour);
+            EXPECT_EQ(HeightsAt(*neighbour, 0.0f, 0.0f).front(), neighbour->water_level_data[0]);
+        }
+    }
+}
+
+TEST(WaterMesh, RingSlotsCoverEveryBorderCellExactlyOnce) {
+    for (int resolution = 2; resolution <= 32; ++resolution) {
+        SCOPED_TRACE(resolution);
+        const std::size_t count = World::MarchingCubes::WaterRingCellCount(resolution);
+        std::vector<int> hits(count, 0);
+        for (int z = -2; z <= resolution + 1; ++z) {
+            for (int x = -2; x <= resolution + 1; ++x) {
+                const std::size_t slot = World::MarchingCubes::WaterRingIndex(resolution, x, z);
+                const bool in_ring = x >= -1 && x <= resolution && z >= -1 && z <= resolution &&
+                                     (x < 0 || x >= resolution || z < 0 || z >= resolution);
+                if (!in_ring) {
+                    EXPECT_EQ(slot, World::MarchingCubes::kNoWaterRingCell);
+                    continue;
+                }
+                ASSERT_LT(slot, count);
+                ++hits[slot];
+            }
+        }
+        EXPECT_EQ(std::count(hits.begin(), hits.end(), 1), static_cast<std::ptrdiff_t>(count));
+    }
+}
+
+TEST(AsyncWaterMeshing, NeighbourWaterChangeRemeshesAdjacentColumnsOnly) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.base_amplitude = 0.0f;
+    params.height_offset = 0.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 424242);
+    WaterSystem water(nullptr, &world);
+    world.SetWaterSystem(&water);
+    const auto centre = AdoptWetChunk(world, 0, 0, 4, 6.0f);
+    const auto edge_neighbour = AdoptWetChunk(world, 1, 0, 4, 6.0f);
+    const auto diagonal_neighbour = AdoptWetChunk(world, 1, 1, 4, 6.0f);
+    const auto distant = AdoptWetChunk(world, 3, 0, 4, 6.0f);
+    for (const auto& chunk : {centre, edge_neighbour, diagonal_neighbour, distant}) {
+        chunk->water_mesh_generated.store(true);
+        // Adoption queues a first mesh for every chunk; only the wake under test may remain.
+        water.acknowledge_mesh_invalidation(chunk->get_id());
+    }
+    centre->water_level_data[0] += 0.125f;
+    world.invalidate_column_water_mesh(*centre);
+    EXPECT_FALSE(centre->water_mesh_generated.load());
+    EXPECT_FALSE(edge_neighbour->water_mesh_generated.load());
+    EXPECT_FALSE(diagonal_neighbour->water_mesh_generated.load());
+    EXPECT_TRUE(distant->water_mesh_generated.load());
+    EXPECT_TRUE(water.mesh_invalidations().contains(edge_neighbour->get_id()));
+    EXPECT_TRUE(water.mesh_invalidations().contains(diagonal_neighbour->get_id()));
+    EXPECT_FALSE(water.mesh_invalidations().contains(distant->get_id()));
+}
+
+TEST(AsyncWaterMeshing, InteriorOnlyCadencesDoNotWakeEightWetNeighbours) {
+    SHIELD_WorldSystem world(nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 424242);
+    WaterSystem water(nullptr, &world);
+    water.SetBootPaused(true);
+    world.SetWaterSystem(&water);
+    const auto centre = AdoptWetChunk(world, 0, 0, 4, 6.0f);
+    std::vector<std::shared_ptr<Chunk>> neighbours;
+    for (int z = -1; z <= 1; ++z) {
+        for (int x = -1; x <= 1; ++x) {
+            if (x != 0 || z != 0) {
+                neighbours.push_back(AdoptWetChunk(world, x, z, 4, 6.0f));
+            }
+        }
+    }
+    auto residents = neighbours;
+    residents.push_back(centre);
+    for (const auto& resident : residents) {
+        world.GenerateChunkData(*resident);
+        resident->current_lod.store(0);
+        resident->set_state(ChunkState::Ready);
+        World::MarchingCubes::GenerateWaterMesh(water, world, *resident);
+    }
+    entt::registry registry;
+    world.update(registry, std::vector<Vec3>{}, nullptr, false);
+    world.wait_for_streaming_jobs();
+    ASSERT_TRUE(water.mesh_invalidations().empty());
+    const auto before = world.water_column_mesh_work().owner_visits;
+    constexpr unsigned cadences = 16;
+    for (unsigned cadence = 0; cadence < cadences; ++cadence) {
+        // Queue the same cadence stamp/wake as legacy and regional publication.
+        // Only interior level/depth cells change; collection must not fan out.
+        centre->water_level_data[5] += 0.125f;
+        ++centre->water_depth_mm[10];
+        ++centre->water_mesh_invalidation_version;
+        water.retain_mesh_invalidation(centre->get_id());
+        world.update(registry, std::vector<Vec3>{}, nullptr, false);
+        world.wait_for_streaming_jobs();
+        EXPECT_TRUE(centre->water_mesh_generated.load());
+        EXPECT_EQ(world.water_column_mesh_work().owner_visits - before, cadence + 1u);
+        for (const auto& neighbour : neighbours) {
+            EXPECT_TRUE(neighbour->water_mesh_generated.load());
+            EXPECT_FALSE(water.mesh_invalidations().contains(neighbour->get_id()));
+        }
+    }
+}
+
+TEST(AsyncWaterMeshing, BorderMetadataChangesWakeNeighboursOnlyWhenCapturedCellsChange) {
+    for (const int resolution : {2, 4, 32}) {
+        SCOPED_TRACE(resolution);
+        SHIELD_WorldSystem world(
+            nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 424242);
+        WaterSystem water(nullptr, &world);
+        world.SetWaterSystem(&water);
+        const auto source = AdoptWetChunk(world, 0, 0, resolution, 6.0f);
+        const auto neighbour = AdoptWetChunk(world, 1, 0, resolution, 6.0f);
+        const auto check = [&](bool changed) {
+            neighbour->water_mesh_generated.store(true);
+            water.acknowledge_mesh_invalidation(neighbour->get_id());
+            world.invalidate_column_water_mesh(*source);
+            EXPECT_EQ(neighbour->water_mesh_generated.load(), !changed);
+            EXPECT_EQ(water.mesh_invalidations().contains(neighbour->get_id()), changed);
+        };
+        check(false);
+        const auto cells = source->water_depth_mm.size();
+        // Both outer rows and both outer columns participate, including corners.
+        for (const auto cell : {std::size_t{0},
+                                cells - 1u,
+                                static_cast<std::size_t>(resolution),
+                                static_cast<std::size_t>(2 * resolution - 1)}) {
+            source->water_level_data[cell] += 0.125f;
+            check(true);
+            ++source->water_depth_mm[cell];
+            check(true);
+            check(false);
+        }
+        source->water_depth_mm.clear();
+        check(true);
+        source->water_depth_mm.assign(cells - 1u, 7);
+        check(false); // Missing and partial depths capture the same fallback.
+        source->water_depth_mm.assign(cells + 1u, 8);
+        check(false); // Oversized depths use that fallback too.
+        source->water_depth_mm.assign(cells, 2000);
+        check(true);
+        source->water_level_data.push_back(100.0f);
+        check(false); // Unused level tails never enter the ring.
+        source->water_level_data.resize(cells - 1u);
+        check(true); // A partial level grid removes the usable source.
+        check(false);
+        source->water_level_data.assign(cells, 6.0f);
+        check(true);
+        source->current_water_resolution.store(33);
+        check(true);
+        check(false);
+        source->current_water_resolution.store(resolution);
+        check(true);
+        source->has_water_sim.store(false);
+        check(true);
+        check(false);
+    }
+}
+
+TEST(AsyncWaterMeshing, LosingLastUsableSourceWithDryResidentsWakesAdjacentWater) {
+    SHIELD_WorldSystem world(nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 424242);
+    WaterSystem water(nullptr, &world);
+    world.SetWaterSystem(&water);
+    const auto source = AdoptWetChunk(world, 0, 0, 4, 6.0f);
+    auto dry = std::make_shared<Chunk>(IVec3(0, 1, 0));
+    ASSERT_TRUE(world.adopt_streamed_chunk(dry));
+    const auto neighbour = AdoptWetChunk(world, 1, 0, 4, 6.0f);
+    neighbour->water_mesh_generated.store(true);
+    water.acknowledge_mesh_invalidation(neighbour->get_id());
+    source->has_water_sim.store(false);
+    source->water_level_data.clear();
+    world.invalidate_column_water_mesh(*source);
+    EXPECT_FALSE(neighbour->water_mesh_generated.load());
+    EXPECT_TRUE(water.mesh_invalidations().contains(neighbour->get_id()));
+    // Repeated loss is settled; a dry stack has no border left to remove.
+    neighbour->water_mesh_generated.store(true);
+    water.acknowledge_mesh_invalidation(neighbour->get_id());
+    world.invalidate_column_water_mesh(*dry);
+    EXPECT_TRUE(neighbour->water_mesh_generated.load());
+    EXPECT_FALSE(water.mesh_invalidations().contains(neighbour->get_id()));
+}
+
+TEST(AsyncWaterMeshing, EquivalentSourceReplacementAndWorldResetDoNotWakeNeighbours) {
+    SHIELD_WorldSystem world(nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 424242);
+    WaterSystem water(nullptr, &world);
+    world.SetWaterSystem(&water);
+    const auto source = AdoptWetChunk(world, 0, 0, 4, 6.0f);
+    const auto neighbour = AdoptWetChunk(world, 1, 0, 4, 6.0f);
+    auto replacement = std::make_shared<Chunk>(IVec3(0, 1, 0));
+    replacement->has_water_sim.store(true);
+    replacement->current_water_resolution.store(4);
+    replacement->water_level_data = source->water_level_data;
+    replacement->water_depth_mm = source->water_depth_mm;
+    neighbour->water_mesh_generated.store(true);
+    water.acknowledge_mesh_invalidation(neighbour->get_id());
+    ASSERT_TRUE(world.adopt_streamed_chunk(replacement));
+    EXPECT_TRUE(neighbour->water_mesh_generated.load());
+    source->has_water_sim.store(false);
+    world.invalidate_column_water_mesh(*source);
+    EXPECT_EQ(&world.column_water_mesh_source(*source), replacement.get());
+    EXPECT_TRUE(neighbour->water_mesh_generated.load());
+    EXPECT_FALSE(water.mesh_invalidations().contains(neighbour->get_id()));
+    world.clear_world(nullptr);
+    const auto fresh_neighbour = AdoptWetChunk(world, 1, 0, 4, 6.0f);
+    fresh_neighbour->water_mesh_generated.store(true);
+    water.acknowledge_mesh_invalidation(fresh_neighbour->get_id());
+    auto dry = std::make_shared<Chunk>(IVec3(0));
+    ASSERT_TRUE(world.adopt_streamed_chunk(dry));
+    EXPECT_TRUE(fresh_neighbour->water_mesh_generated.load());
+    EXPECT_FALSE(water.mesh_invalidations().contains(fresh_neighbour->get_id()));
+    // An absent column with no previous border is quiet too.
+    Chunk absent(IVec3(2, 0, 0));
+    world.invalidate_column_water_mesh(absent);
+    EXPECT_TRUE(fresh_neighbour->water_mesh_generated.load());
+}
+
+TEST(AsyncWaterMeshing, DirectRingCaptureRemembersSourceInitializedAfterAdoption) {
+    for (const bool cadence_before_loss : {false, true}) {
+        SCOPED_TRACE(cadence_before_loss);
+        SHIELD_WorldSystem world(
+            nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 424242);
+        WaterSystem water(nullptr, &world);
+        world.SetWaterSystem(&water);
+        auto source = std::make_shared<Chunk>(IVec3(0));
+        auto dry = std::make_shared<Chunk>(IVec3(0, 1, 0));
+        ASSERT_TRUE(world.adopt_streamed_chunk(source));
+        ASSERT_TRUE(world.adopt_streamed_chunk(dry));
+        const auto neighbour = AdoptWetChunk(world, 1, 0, 4, 6.0f);
+        source->has_water_sim.store(true);
+        source->current_water_resolution.store(4);
+        source->water_level_data.assign(16u, 6.0f);
+        source->water_depth_mm.assign(16u, 2000);
+        // The source has not reached a simulation invalidation cadence yet.
+        World::MarchingCubes::GenerateWaterMesh(water, world, *neighbour);
+        ASSERT_TRUE(neighbour->water_mesh_generated.load());
+        if (cadence_before_loss) {
+            // Capturing a new source must not acknowledge the initialization wake owed
+            // to other neighbours that can still hold an absent ring.
+            auto other = AdoptWetChunk(world, -1, 0, 4, 6.0f);
+            other->water_mesh_generated.store(true);
+            water.acknowledge_mesh_invalidation(other->get_id());
+            world.invalidate_column_water_mesh(*source);
+            EXPECT_FALSE(other->water_mesh_generated.load());
+        }
+        neighbour->water_mesh_generated.store(true);
+        water.acknowledge_mesh_invalidation(neighbour->get_id());
+        source->has_water_sim.store(false);
+        world.invalidate_column_water_mesh(*source);
+        EXPECT_FALSE(neighbour->water_mesh_generated.load());
+        EXPECT_TRUE(water.mesh_invalidations().contains(neighbour->get_id()));
+    }
+}
+
 TEST(WaterMesh, NonFiniteNeighboursCannotRemoveFiniteSurfaceQuads) {
     auto params = Luminumbra::Test::SyntheticTerrainParams();
     params.base_amplitude = 0.0f;
@@ -625,6 +1013,45 @@ private:
     std::promise<void> m_release;
     bool m_finished = false;
 };
+
+TEST(AsyncWaterMeshing, PendingMeshCannotRetireLaterNeighbourAdoptionWake) {
+    JobSystem jobs;
+    jobs.startup(1);
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.base_amplitude = 0.0f;
+    params.height_offset = 0.0f;
+    params.caves_enabled = false;
+    SHIELD_WorldSystem world(&jobs, nullptr, params, 424242);
+    WaterSystem water(&jobs, &world);
+    water.SetBootPaused(true);
+    world.SetWaterSystem(&water);
+    const auto owner = AdoptWetChunk(world, 0, 0, 4, 6.0f);
+    world.GenerateChunkData(*owner);
+    owner->current_lod.store(0);
+    owner->set_state(ChunkState::Ready);
+    entt::registry registry;
+    {
+        PendingMeshGate gate(jobs, world);
+        world.update(registry, std::vector<Vec3>{}, nullptr, false);
+        ASSERT_EQ(owner->pending_lod.load(), 0);
+        const auto neighbour = AdoptWetChunk(world, 1, 0, 4, 6.25f);
+        EXPECT_TRUE(water.mesh_invalidations().contains(owner->get_id()));
+        gate.finish();
+        EXPECT_FALSE(owner->water_mesh_generated.load());
+        EXPECT_TRUE(water.mesh_invalidations().contains(owner->get_id()));
+        // The dispatched mesh still publishes; only retirement waits.
+        EXPECT_EQ(owner->water_mesh_version.load(), 1u);
+        // The next pass must retain the wake and use the new captured border.
+        World::MarchingCubes::GenerateWaterMesh(water, world, *neighbour);
+    }
+    world.update(registry, std::vector<Vec3>{}, nullptr, false);
+    world.wait_for_streaming_jobs();
+    EXPECT_TRUE(owner->water_mesh_generated.load());
+    ASSERT_FALSE(owner->water_mesh_vertices.empty());
+    const auto border = HeightsAt(*owner, static_cast<float>(CHUNK_SIZE_X), 4.0f);
+    ASSERT_FALSE(border.empty());
+    EXPECT_GT(border.front(), owner->water_level_data[3]);
+}
 
 std::unique_ptr<Chunk>
 ReferenceMesh(SHIELD_WorldSystem& world, WaterSystem& water, const Chunk& live) {
@@ -2816,7 +3243,9 @@ TEST(AsyncWaterMeshing, DeferredAdmissionsCountOnlyCurrentCandidatesWithoutLosin
     world.begin_tick(2);
     world.update(registry, std::vector<Vec3>{}, nullptr);
     const auto& frame = world.get_last_streaming_budget_stats();
-    EXPECT_EQ(frame.meshing_candidates, 1u);
+    // The new chunk plus the two satisfied deferred chunks that border it: their
+    // shared edge now depends on the new chunk's water, so they remesh as well.
+    EXPECT_EQ(frame.meshing_candidates, 3u);
     EXPECT_GT(frame.scheduled_meshing, 1u);
     EXPECT_EQ(frame.submitted_meshing, 0u);
     EXPECT_EQ(extra->pending_lod.load(), -1);
