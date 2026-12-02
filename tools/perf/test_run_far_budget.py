@@ -362,6 +362,45 @@ class FarBudgetRunnerTests(unittest.TestCase):
             self.assertEqual(result['state'], 'invalid')
             self.assertIn('native build', result['reasons'][0])
 
+    def test_command_always_carries_hidden_window(self):
+        matrix = budget.load_matrix()
+        pose = dict(x=1.0, y=2.0, z=3.0, yaw=4.0, pitch=5.0)
+        seen = set()
+        for cell in budget.cells(matrix):
+            world = dict(matrix['worlds'][0], pose=pose)
+            with self.subTest(cell=cell['id']):
+                argv = runner.command(cell, world, matrix, 'client', 'capture', 'script')
+                self.assertEqual(argv.count('--hidden-window'), 1)
+                seen.add(cell['workload'])
+        self.assertIn('traversal', seen)
+        self.assertGreater(len(seen), 1)
+
+    def test_native_client_argv_without_hidden_window_is_refused_before_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = root / 'runtime'
+            (runtime / 'data/common').mkdir(parents=True)
+            (runtime / 'data/common/systems.json').write_text('{}')
+            native = root / 'luminumbra_client_app'
+            native.write_bytes(b'not a real client')
+            matrix = budget.load_matrix()
+            cell = budget.cells(matrix)[1]
+            out = root / 'out'
+            (out / 'cells').mkdir(parents=True)
+            build = runner.command
+
+            def without_flag(*args):
+                return [word for word in build(*args) if word != '--hidden-window']
+
+            with mock.patch.object(runner, 'command', side_effect=without_flag), \
+                    mock.patch.object(process, 'run_process') as launch:
+                errors = runner.launch_cell(out, matrix, cell, matrix['worlds'][0], client=native,
+                    runtime_root=runtime, build_manifest=None, timeout=1)
+            launch.assert_not_called()
+            self.assertEqual(len(errors), 1)
+            self.assertIn('--hidden-window', errors[0])
+            self.assertFalse(runner.paths(out, cell)['receipt'].exists())
+
     def test_launch_deadline_spawn_and_nonzero_exit_are_incomplete(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
