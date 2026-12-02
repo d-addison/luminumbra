@@ -307,7 +307,7 @@ std::uint64_t PendingReceiptBytes(const RetirementReceipt& receipt) {
 }
 
 struct JournalDocument {
-    bool modern = true;
+    bool current_schema = true;
     unsigned format_version = 6;
     std::string record = "entry";
     bool cleanup = false;
@@ -466,7 +466,7 @@ bool ParseJournalRecord(std::string_view bytes, JournalDocument& out, std::strin
         return false;
     }
     JournalDocument parsed;
-    parsed.modern = schema->get<std::string>() != "luminumbra.journal.v4";
+    parsed.current_schema = schema->get<std::string>() != "luminumbra.journal.v4";
     parsed.format_version = schema->get<std::string>() == kJournalSchema ? 6u : 5u;
     parsed.txn_id = txn_id->get<std::uint64_t>();
     parsed.base_generation = base->get<std::uint64_t>();
@@ -481,7 +481,7 @@ bool ParseJournalRecord(std::string_view bytes, JournalDocument& out, std::strin
         error = "journal generation identity invalid";
         return false;
     }
-    if (parsed.modern) {
+    if (parsed.current_schema) {
         const auto* kind = Field(root, "record");
         if (!kind || !kind->is_string()) {
             error = "journal record kind missing";
@@ -566,7 +566,7 @@ bool ParseJournalRecord(std::string_view bytes, JournalDocument& out, std::strin
     }
     std::unordered_set<std::string> paths;
     for (const nlohmann::json& item : *entries) {
-        if (parsed.modern && (!item.is_object() || item.size() != 14)) {
+        if (parsed.current_schema && (!item.is_object() || item.size() != 14)) {
             error = "journal entry fields invalid";
             return false;
         }
@@ -695,7 +695,8 @@ bool ApplyJournalRecords(std::string_view bytes,
             record.new_generation != out.new_generation ||
             record.journal_identity != out.journal_identity ||
             record.undo_directory_identity != out.undo_directory_identity ||
-            record.modern != out.modern || record.format_version < out.format_version ||
+            record.current_schema != out.current_schema ||
+            record.format_version < out.format_version ||
             (record.record == "entry" && record.entries.size() != 1)) {
             error = "journal record identity changed";
             return false;
@@ -849,10 +850,10 @@ std::string EncodeJournal(std::uint64_t txn_id,
                           const std::vector<JournalEntry>& entries,
                           const std::array<std::uint64_t, 3>& journal_identity,
                           const std::array<std::uint64_t, 3>& undo_directory_identity,
-                          bool modern = true) {
+                          bool current_schema = true) {
     nlohmann::json root = nlohmann::json::object();
-    root["schema"] = modern ? kJournalSchema : "luminumbra.journal.v4";
-    if (modern)
+    root["schema"] = current_schema ? kJournalSchema : "luminumbra.journal.v4";
+    if (current_schema)
         root["record"] = "entry";
     root["txn_id"] = txn_id;
     root["base_generation"] = base_generation;
@@ -1007,7 +1008,7 @@ bool AppendEntry(const fs::path& save_dir,
                                                                  {entry},
                                                                  document.journal_identity,
                                                                  document.undo_directory_identity,
-                                                                 document.modern),
+                                                                 document.current_schema),
                                                    control,
                                                    errors);
 }
@@ -1635,7 +1636,7 @@ bool CompleteRemoval(const fs::path& save_dir,
                      const RemovalJournalVerification* verification = nullptr) {
 #if !defined(_WIN32)
     const auto recorded_slot = stage ? stage->directory / stage->name : fs::path{};
-    if (document.modern &&
+    if (document.current_schema &&
         !HasReceipt(document,
                     Filesystem::GenericUtf8PathString(path.lexically_relative(save_dir))) &&
         (recorded_slot.empty() || !HasReceipt(document,
@@ -1695,7 +1696,7 @@ bool CompleteRemoval(const fs::path& save_dir,
         return true;
     }
 #endif
-    if (!document.modern) {
+    if (!document.current_schema) {
         if (verification && !verification->verify(errors))
             return false;
         ArtifactIdentity actual{};
@@ -1898,8 +1899,9 @@ bool RollbackEntries(const fs::path& save_dir,
         if (it->path != kSnapshotIndexRelativePath)
             order.push_back(&*it);
     for (auto* entry : order) {
-        if (document.modern && !SaveTransaction::recovery_versions(
-                                   save_dir / entry->path, control, entry->live_versions, errors))
+        if (document.current_schema &&
+            !SaveTransaction::recovery_versions(
+                save_dir / entry->path, control, entry->live_versions, errors))
             return false;
         ArtifactIdentity current{};
         bool missing = false;
@@ -1941,7 +1943,7 @@ bool RollbackEntries(const fs::path& save_dir,
             if (superseded.has_value()) {
                 if (!*superseded)
                     return false;
-            } else if (document.modern && identity == ArtifactIdentity{} &&
+            } else if (document.current_schema && identity == ArtifactIdentity{} &&
                        (kNeedsFileReceipts || HasReceipt(document, entry->path))) {
                 if (!PrepareReceipt(save_dir,
                                     document,
@@ -2012,7 +2014,8 @@ bool RollbackEntries(const fs::path& save_dir,
                 const auto retired_path = retired_stage.directory / retired_stage.name;
                 const auto retired_name =
                     Filesystem::GenericUtf8PathString(retired_path.lexically_relative(save_dir));
-                if (document.modern && (kNeedsFileReceipts || HasReceipt(document, retired_name)) &&
+                if (document.current_schema &&
+                    (kNeedsFileReceipts || HasReceipt(document, retired_name)) &&
                     !PrepareReceipt(save_dir,
                                     document,
                                     retired_path,
@@ -2040,7 +2043,7 @@ bool RollbackEntries(const fs::path& save_dir,
             }
             // A prior rename may have succeeded before its flush failed. Matching bytes
             // still require completion before any later (especially payload) entry changes.
-            if (document.modern && previous_bytes)
+            if (document.current_schema && previous_bytes)
                 report_snapshot_step("crash-before-restoration-completion", destination);
             if (previous_bytes &&
                 !WorldSaveService::complete_restoration(destination,
@@ -2052,7 +2055,7 @@ bool RollbackEntries(const fs::path& save_dir,
                                                         errors))
                 return false;
         }
-        if (document.modern && entry->action == "replace" &&
+        if (document.current_schema && entry->action == "replace" &&
             entry->rollback_retired_identity != ArtifactIdentity{} &&
             !CompleteRemoval(save_dir,
                              document,
@@ -2427,7 +2430,7 @@ bool FinishJournal(const fs::path& save_dir,
                    JournalDocument& document,
                    ArtifactIdentity control,
                    std::vector<std::string>* errors) {
-    if (!document.modern)
+    if (!document.current_schema)
         return FinishLegacyJournal(save_dir, document, control, errors);
     const auto journal = journal_directory(save_dir);
     std::map<fs::path, ArtifactIdentity> files;
@@ -2662,8 +2665,8 @@ bool RecoverReceiptCarriers(const fs::path& save_dir,
         ArtifactIdentity root_identity{};
         detail::StableVolumeIdentity current_volume{};
         bool root_missing = false;
-        if (!ParseJournal(bytes, document, error) || !document.modern || !document.cleanup ||
-            ReceiptCarrier(save_dir, document) != carrier ||
+        if (!ParseJournal(bytes, document, error) || !document.current_schema ||
+            !document.cleanup || ReceiptCarrier(save_dir, document) != carrier ||
             document.control_identity != identity ||
             !WorldSaveService::artifact_identity(save_dir,
                                                  root_identity,
@@ -4064,7 +4067,7 @@ bool SaveTransaction::read_live_journal(std::vector<std::string>* errors) {
         const auto byte_comparisons = state.document.byte_comparisons;
         const bool parsed = ParseJournal(bytes, state.document, error);
         state.document.byte_comparisons = byte_comparisons;
-        if (!parsed || !state.document.modern || state.document.cleanup ||
+        if (!parsed || !state.document.current_schema || state.document.cleanup ||
             state.document.txn_id != m_txn_id ||
             state.document.base_generation != m_previous.generation ||
             state.document.new_generation != m_new_generation ||
