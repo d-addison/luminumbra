@@ -57,11 +57,8 @@ void label_gl_object(GLenum identifier, GLuint name, const std::string& label) {
     if (name == 0) {
         return;
     }
-    if (!is_valid_gl_object_name(identifier, name)) {
-        return;
-    }
 #ifdef GL_VERSION_4_3
-    if (glObjectLabel) {
+    if (glObjectLabel && is_valid_gl_object_name(identifier, name)) {
         glObjectLabel(identifier, name, -1, label.c_str());
     }
 #else
