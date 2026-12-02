@@ -80,6 +80,7 @@
         "res/shaders/water_2.frag",
         "res/shaders/water_copy.frag",
         "sample.comp",
+        "sample.frag",
         "shared.glsl"
       ],
       "reason": "Naming-rule fixtures: invented and historical shader paths whose names are the input under test."
