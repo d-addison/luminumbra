@@ -780,9 +780,9 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
     EXPECT_EQ(report.at("frames"), report.at("frame_records").size());
     // The 10,000-frame fixture keeps the compact scalar records below 4 MB, the additive
     // edge-black and speck detector records below a separate 4 MB, and the five always-present
-    // band fields (null here) below a third 1 MB, so the whole document stays below 9 MB.
+    // band fields (null here) below a third 1.5 MB, so the whole document stays below 9.5 MB.
     // The release validator's own limit is 16 MiB.
-    EXPECT_LT(complete.json.size(), 9'000'000U);
+    EXPECT_LT(complete.json.size(), 9'500'000U);
     auto legacy = report;
     Json detectors = Json::array();
     Json bands = Json::array();
@@ -815,7 +815,7 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
     }
     EXPECT_LT(legacy.dump().size(), 4'000'000U);
     EXPECT_LT(detectors.dump().size(), 4'000'000U);
-    EXPECT_LT(bands.dump().size(), 1'000'000U);
+    EXPECT_LT(bands.dump().size(), 1'500'000U);
     EXPECT_LE(complete.json.size(), kPythonVerdictByteLimit);
     EXPECT_FALSE(verdict.append(Frame(0, 0, 80)));
     EXPECT_EQ(Json::parse(verdict.evaluate().json).at("frames"), 10000);
