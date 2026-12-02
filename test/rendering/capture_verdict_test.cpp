@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,9 @@
 namespace Luminumbra::Rendering {
 namespace {
 using Json = nlohmann::json;
+
+// Must equal MAX_VERDICT_BYTES in tools/timelapse_critique.py.
+constexpr std::size_t kPythonVerdictByteLimit = 54'525'952;
 
 CaptureVerdictFrame Frame(std::uint64_t tick, double elevation, double luma) {
     CaptureVerdictFrame frame;
@@ -92,6 +96,213 @@ TEST(CaptureVerdict, TemporalExecutionRefusesVerdictWriter) {
     }
 }
 
+TEST(CaptureVerdict, GroundBandUsesBottomUpRowsAndRec709Weights) {
+    for (const int height : {1, 2, 3, 7, 10}) {
+        constexpr int width = 2;
+        const int band_rows = std::max(1, static_cast<int>(0.40 * height));
+        std::vector<unsigned char> pixels(static_cast<std::size_t>(width * height * 3), 200);
+        for (int pixel = 0; pixel < width * band_rows; ++pixel) {
+            const auto offset = static_cast<std::size_t>(pixel * 3);
+            pixels[offset] = 10;
+            pixels[offset + 1] = 20;
+            pixels[offset + 2] = 30;
+        }
+        const auto health = AnalyzeFrameHealth(width, height, pixels);
+        ASSERT_TRUE(health.ok);
+        const double expected = (0.2126 * 10 + 0.7152 * 20 + 0.0722 * 30) / 255.0;
+        EXPECT_NEAR(health.ground_band_mean_luminance, expected, 1e-12);
+        if (height > 1) {
+            EXPECT_GT(health.mean_luminance, health.ground_band_mean_luminance);
+        }
+        const auto json = Json::parse(FrameHealthToJson(health));
+        EXPECT_DOUBLE_EQ(json.at("ground_band_mean_luminance").get<double>(),
+                         health.ground_band_mean_luminance);
+    }
+}
+
+TEST(CaptureVerdict, GroundBandCliffIsReportedWithoutGatingWholeFrame) {
+    CaptureVerdict verdict;
+    auto upper = Frame(0, 2, 100);
+    upper.ground_band_luma = 100;
+    auto lower = Frame(1800, -5, 60);
+    lower.ground_band_luma = 20;
+    ASSERT_TRUE(verdict.append(upper));
+    ASSERT_TRUE(verdict.append(lower));
+    const auto check = FindCheck(verdict, "twilight_cliff");
+    EXPECT_EQ(check.at("status"), "pass");
+    EXPECT_DOUBLE_EQ(check.at("measured").get<double>(), 0.6);
+    EXPECT_DOUBLE_EQ(check.at("limit").get<double>(), 0.4);
+    EXPECT_DOUBLE_EQ(check.at("ground_band_ratio").get<double>(), 0.2);
+    EXPECT_EQ(check.at("ground_band_below_limit"), true);
+    EXPECT_EQ(check.at("weather_eligible"), true);
+    const auto report = Json::parse(verdict.evaluate().json);
+    EXPECT_EQ(report.at("frame_records").at(0).at("ground_band_luma"), 100);
+    EXPECT_EQ(check.at("passages").at(0).at("ground_band_ratio"), 0.2);
+
+    CaptureVerdict zero;
+    upper.ground_band_luma = 0;
+    ASSERT_TRUE(zero.append(upper));
+    ASSERT_TRUE(zero.append(lower));
+    EXPECT_EQ(FindCheck(zero, "twilight_cliff").at("ground_band_ratio"), 0.0);
+}
+
+TEST(CaptureVerdict, MissingGroundBandIsNullAndInvalidValuesLatchRefusal) {
+    CaptureVerdict missing;
+    auto upper = Frame(0, 3, 100);
+    upper.ground_band_luma = 80;
+    ASSERT_TRUE(missing.append(upper));
+    ASSERT_TRUE(missing.append(Frame(1800, 0, 80)));
+    auto lower = Frame(3600, -6, 60);
+    lower.ground_band_luma = 20;
+    ASSERT_TRUE(missing.append(lower));
+    const auto check = FindCheck(missing, "twilight_cliff");
+    EXPECT_EQ(check.at("status"), "pass");
+    EXPECT_TRUE(check.at("ground_band_ratio").is_null());
+    EXPECT_TRUE(check.at("ground_band_below_limit").is_null());
+    EXPECT_TRUE(check.at("passages").at(0).at("ground_band_ratio").is_null());
+    const auto report = Json::parse(missing.evaluate().json);
+    EXPECT_EQ(report.at("frame_records").at(0).at("ground_band_luma"), 80);
+    EXPECT_TRUE(report.at("frame_records").at(1).at("ground_band_luma").is_null());
+    for (const double invalid : {-1.0,
+                                 256.0,
+                                 std::numeric_limits<double>::infinity(),
+                                 std::numeric_limits<double>::quiet_NaN()}) {
+        CaptureVerdict refused;
+        ASSERT_TRUE(refused.append(upper));
+        lower.ground_band_luma = invalid;
+        EXPECT_FALSE(refused.append(lower));
+        EXPECT_FALSE(refused.append(Frame(5400, -7, 60)));
+        EXPECT_EQ(Json::parse(refused.evaluate().json).at("frames"), 1);
+        EXPECT_EQ(FindCheck(refused, "run_complete").at("status"), "unmeasured");
+    }
+}
+
+TEST(CaptureVerdict, TwilightWeatherSpanBoundAndOutsideWindow) {
+    for (const auto member :
+         {&CaptureVerdictFrame::cloud_coverage, &CaptureVerdictFrame::weather_intensity}) {
+        for (const double span : {0.20, 0.30}) {
+            CaptureVerdict verdict;
+            auto upper = Frame(0, 2, 100);
+            auto lower = Frame(1800, -5, 20);
+            upper.*member = 0.1;
+            lower.*member = 0.1 + span;
+            ASSERT_TRUE(verdict.append(upper));
+            ASSERT_TRUE(verdict.append(lower));
+            const auto check = FindCheck(verdict, "twilight_cliff");
+            const bool eligible = span == 0.20;
+            EXPECT_EQ(check.at("weather_eligible"), eligible);
+            EXPECT_EQ(check.at("status"), eligible ? "fail" : "unmeasured");
+            const auto& reason = check.at("passages").at(0).at("weather_ineligible_reason");
+            if (eligible) {
+                EXPECT_TRUE(reason.is_null());
+            } else {
+                EXPECT_TRUE(check.at("measured").is_null());
+                EXPECT_NE(
+                    reason.get<std::string>().find(member == &CaptureVerdictFrame::cloud_coverage
+                                                       ? "cloud coverage change"
+                                                       : "weather intensity change"),
+                    std::string::npos);
+                EXPECT_NE(check.at("detail").get<std::string>().find("weather eligibility"),
+                          std::string::npos);
+            }
+        }
+        for (const bool rising : {false, true}) {
+            CaptureVerdict outside;
+            for (std::size_t index = 0; index < 5; ++index) {
+                constexpr std::array elevations{10.0, 6.0, 2.0, -5.0, -10.0};
+                const auto position = rising ? 4 - index : index;
+                auto frame = Frame(index * 1800, elevations[position], 80);
+                frame.*member = position == 0 ? 0.5 : 0.1;
+                ASSERT_TRUE(outside.append(frame));
+            }
+            EXPECT_EQ(FindCheck(outside, "twilight_cliff").at("weather_eligible"), true);
+            EXPECT_EQ(FindCheck(outside, "twilight_cliff").at("status"), "pass");
+        }
+    }
+    // Segment endpoints count even when the weather swing lies above +2.
+    CaptureVerdict endpoints;
+    auto endpoint = Frame(0, 4, 100);
+    endpoint.cloud_coverage = 0.5;
+    ASSERT_TRUE(endpoints.append(endpoint));
+    ASSERT_TRUE(endpoints.append(Frame(1800, 0, 80)));
+    ASSERT_TRUE(endpoints.append(Frame(3600, -6, 60)));
+    EXPECT_EQ(FindCheck(endpoints, "twilight_cliff").at("weather_eligible"), false);
+}
+
+TEST(CaptureVerdict, WeatherPinPassageKeysAndInterpolatedWeather) {
+    CaptureVerdict verdict;
+    EXPECT_EQ(Json::parse(verdict.evaluate().json).at("weather_pin"), "none");
+    auto empty = FindCheck(verdict, "twilight_cliff");
+    EXPECT_EQ(empty.at("weather_pin"), "none");
+    EXPECT_TRUE(empty.at("weather_eligible").is_null());
+    EXPECT_TRUE(empty.at("ground_band_ratio").is_null());
+    EXPECT_TRUE(empty.at("passages").empty());
+    verdict.set_weather_pin(true);
+    auto upper = Frame(0, 4, 100);
+    auto lower = Frame(1800, -10, 60);
+    upper.cloud_coverage = 0.2;
+    lower.cloud_coverage = 0.4;
+    lower.weather_intensity = 0.2;
+    upper.ground_band_luma = 100;
+    lower.ground_band_luma = 30;
+    ASSERT_TRUE(verdict.append(upper));
+    ASSERT_TRUE(verdict.append(lower));
+    EXPECT_EQ(Json::parse(verdict.evaluate().json).at("weather_pin"), "clear");
+    const auto check = FindCheck(verdict, "twilight_cliff");
+    EXPECT_EQ(check.at("weather_pin"), "clear");
+    const auto& passage = check.at("passages").at(0);
+    EXPECT_EQ(passage.size(), 9);
+    EXPECT_EQ(passage.at("direction"), "setting");
+    EXPECT_EQ(passage.at("first_frame"), 0);
+    EXPECT_EQ(passage.at("last_frame"), 1);
+    EXPECT_NEAR(passage.at("whole_frame_ratio").get<double>(),
+                (100.0 - 40.0 * 9 / 14) / (100.0 - 40.0 / 7),
+                1e-12);
+    EXPECT_NEAR(passage.at("ground_band_ratio").get<double>(), 55.0 / 90.0, 1e-12);
+    EXPECT_EQ(passage.at("weather_eligible"), true);
+    EXPECT_TRUE(passage.at("weather_ineligible_reason").is_null());
+    const auto& plus = passage.at("weather_plus2");
+    const auto& minus = passage.at("weather_minus5");
+    EXPECT_EQ(plus.size(), 4);
+    EXPECT_EQ(minus.size(), 4);
+    EXPECT_NEAR(plus.at("cloud_coverage").get<double>(), 0.2 + 0.2 / 7, 1e-12);
+    EXPECT_NEAR(minus.at("cloud_coverage").get<double>(), 0.2 + 0.2 * 9 / 14, 1e-12);
+    EXPECT_NEAR(plus.at("weather_intensity").get<double>(), 0.2 / 7, 1e-12);
+    EXPECT_NEAR(minus.at("weather_intensity").get<double>(), 0.2 * 9 / 14, 1e-12);
+    EXPECT_EQ(plus.at("storm_intensity"), 0.0);
+    EXPECT_EQ(minus.at("storm_intensity"), 0.0);
+    EXPECT_EQ(plus.at("rain_intensity"), 0.0);
+    EXPECT_EQ(minus.at("rain_intensity"), 0.0);
+    verdict.set_weather_pin(false);
+    EXPECT_EQ(Json::parse(verdict.evaluate().json).at("weather_pin"), "none");
+}
+
+TEST(CaptureVerdict, MixedPassagesKeepEligibleMinimumAndExistingStatusPrecedence) {
+    for (const double lower_luma : {20.0, 60.0}) {
+        CaptureVerdict verdict;
+        auto upper = Frame(0, 2, 100);
+        upper.ground_band_luma = 100;
+        auto lower = Frame(1800, -5, lower_luma);
+        lower.ground_band_luma = 10;
+        auto rainy = Frame(3600, 2, 100);
+        rainy.rain_intensity = 0.1;
+        ASSERT_TRUE(verdict.append(upper));
+        ASSERT_TRUE(verdict.append(lower));
+        ASSERT_TRUE(verdict.append(rainy));
+        const auto check = FindCheck(verdict, "twilight_cliff");
+        EXPECT_EQ(check.at("weather_eligible"), false);
+        EXPECT_EQ(check.at("status"), lower_luma < 40 ? "fail" : "unmeasured");
+        EXPECT_DOUBLE_EQ(check.at("measured").get<double>(), lower_luma / 100);
+        EXPECT_EQ(check.at("ground_band_ratio"), 0.1);
+        const auto& passages = check.at("passages");
+        ASSERT_EQ(passages.size(), 2);
+        EXPECT_EQ(passages.at(0).at("weather_eligible"), true);
+        EXPECT_EQ(passages.at(1).at("weather_eligible"), false);
+        EXPECT_EQ(passages.at(1).at("direction"), "rising");
+        EXPECT_TRUE(passages.at(1).at("ground_band_ratio").is_null());
+    }
+}
+
 TEST(CaptureVerdict, NativeTwilightBars) {
     for (const auto& pair : {std::array{125.3, 43.0}, std::array{97.7, 47.8}}) {
         CaptureVerdict verdict;
@@ -137,6 +348,52 @@ TEST(CaptureVerdict, EqualElevationsAddNoSlopeAndZeroDenominatorFails) {
     ASSERT_TRUE(verdict.append(Frame(2, -5, 20)));
     EXPECT_EQ(FindCheck(verdict, "twilight_cliff").at("status"), "fail");
     EXPECT_EQ(FindCheck(verdict, "twilight_cliff").at("measured"), 0.0);
+}
+
+TEST(CaptureVerdict, RepeatedElevationsUseFirstContainingSegment) {
+    for (const bool rising : {true, false}) {
+        CaptureVerdict verdict(CaptureVerdictMode::Timelapse);
+        const auto elevations =
+            rising ? std::array{-6.0, -5.0, -5.0, 2.0} : std::array{2.0, -5.0, -5.0, -6.0};
+        const auto lumas =
+            rising ? std::array{50.0, 20.0, 80.0, 100.0} : std::array{100.0, 80.0, 20.0, 50.0};
+        constexpr std::array clouds{0.1, 0.2, 0.3, 0.4};
+        for (std::size_t index = 0; index < elevations.size(); ++index) {
+            auto frame = Frame(static_cast<std::uint64_t>(index), elevations[index], lumas[index]);
+            frame.ground_band_luma = lumas[index] * 0.5;
+            frame.cloud_coverage = clouds[index];
+            frame.weather_intensity = clouds[index] * 0.5;
+            ASSERT_TRUE(verdict.append(frame));
+        }
+        const auto check = FindCheck(verdict, "twilight_cliff");
+        const auto& passages = check.at("passages");
+        ASSERT_EQ(passages.size(), 1);
+        const auto& passage = passages.at(0);
+        // Rising first crosses -5 at frame 1: 20/100 = .2. Setting first
+        // crosses both elevations on segment 0: 80/100 = .8, including ground.
+        const double expected_ratio = rising ? 0.2 : 0.8;
+        EXPECT_DOUBLE_EQ(passage.at("whole_frame_ratio").get<double>(), expected_ratio);
+        EXPECT_DOUBLE_EQ(passage.at("ground_band_ratio").get<double>(), expected_ratio);
+        EXPECT_EQ(passage.at("direction"), rising ? "rising" : "setting");
+        const auto& minus = passage.at("weather_minus5");
+        const auto& plus = passage.at("weather_plus2");
+        EXPECT_DOUBLE_EQ(minus.at("cloud_coverage").get<double>(), 0.2);
+        EXPECT_DOUBLE_EQ(plus.at("cloud_coverage").get<double>(), rising ? 0.4 : 0.1);
+        EXPECT_DOUBLE_EQ(minus.at("weather_intensity").get<double>(), 0.1);
+        EXPECT_DOUBLE_EQ(plus.at("weather_intensity").get<double>(), rising ? 0.2 : 0.05);
+        for (const auto* weather : {&minus, &plus}) {
+            EXPECT_DOUBLE_EQ(weather->at("storm_intensity").get<double>(), 0.0);
+            EXPECT_DOUBLE_EQ(weather->at("rain_intensity").get<double>(), 0.0);
+        }
+        // Rising spans .1--.4 clouds and is ineligible; setting only .1--.2.
+        EXPECT_EQ(passage.at("weather_eligible"), !rising);
+        if (rising) {
+            EXPECT_EQ(passage.at("weather_ineligible_reason"),
+                      "cloud coverage change exceeds 0.20");
+        } else {
+            EXPECT_TRUE(passage.at("weather_ineligible_reason").is_null());
+        }
+    }
 }
 
 TEST(CaptureVerdict, WeatherAnywhereInPassageMakesTwilightUnmeasured) {
@@ -313,6 +570,43 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
     EXPECT_FALSE(empty_reason.append(Frame(0, 0, 80)));
 }
 
+TEST(CaptureVerdict, MaximumEncodedTimelapseFitsPythonVerdictByteLimit) {
+    CaptureVerdict verdict(CaptureVerdictMode::Timelapse);
+    // Positive unit/luma fields cannot use the 24-byte signed double extreme;
+    // spanning elevations cannot also be tiny exponent values. Shared extrema
+    // and zero churn rates shorten output, so the analytic bound is conservative.
+    constexpr double value = 1.2345678901234567e-300;
+    const std::string reason(512, '\x01');
+    for (std::size_t index = 0; index < CaptureVerdict::kMaxFrames; ++index) {
+        auto frame = Frame(std::numeric_limits<std::uint64_t>::max() -
+                               static_cast<std::uint64_t>(CaptureVerdict::kMaxFrames) +
+                               static_cast<std::uint64_t>(index),
+                           index % 2 == 0 ? -6.123456789012345 : 2.123456789012345,
+                           value);
+        frame.moon_illumination = value;
+        frame.cloud_coverage = value;
+        frame.storm_intensity = value;
+        frame.rain_intensity = value;
+        frame.wind_strength = value;
+        frame.wind_direction_degrees = -value;
+        frame.weather_intensity = value;
+        frame.ground_band_luma = value;
+        frame.frame_health.reason = reason;
+        frame.frame_health.anomalous = true;
+        ASSERT_TRUE(verdict.append(frame));
+    }
+    verdict.set_weather_pin(true);
+    verdict.mark_unmeasured(reason);
+    const auto result = verdict.evaluate();
+    EXPECT_LE(result.json.size(), kPythonVerdictByteLimit);
+    EXPECT_GE(result.json.size(), kPythonVerdictByteLimit / 2);
+    const auto report = Json::parse(result.json);
+    EXPECT_EQ(report.at("frames"), CaptureVerdict::kMaxFrames);
+    EXPECT_EQ(report.at("frame_records").size(), CaptureVerdict::kMaxFrames);
+    EXPECT_EQ(report.at("checks").at(0).at("passages").size(), CaptureVerdict::kMaxFrames - 1);
+    EXPECT_EQ(report.at("checks").back().at("id"), "run_complete");
+}
+
 TEST(CaptureVerdict, EveryFrameFieldRoundTripsInCaptureOrderForBothModes) {
     for (const auto mode : {CaptureVerdictMode::Timelapse, CaptureVerdictMode::Survey}) {
         CaptureVerdict verdict(mode);
@@ -330,10 +624,10 @@ TEST(CaptureVerdict, EveryFrameFieldRoundTripsInCaptureOrderForBothModes) {
                 .wind_direction_degrees = -180.0 + static_cast<double>(index),
                 .weather_intensity = value + 0.625,
                 .mean_display_luma = 80.0 + static_cast<double>(index),
-                .frame_health = {.likely_black_frame = false,
-                                 .likely_unlit = false,
-                                 .likely_blown = false,
-                                 .anomalous = index == 1,
+                .frame_health = {.likely_black_frame = index == 0,
+                                 .likely_unlit = index == 1,
+                                 .likely_blown = index == 2,
+                                 .anomalous = true,
                                  .reason = "health \"" + std::to_string(index) + "\"\n"}};
             ASSERT_TRUE(verdict.append(frames[index]));
         }
@@ -346,7 +640,8 @@ TEST(CaptureVerdict, EveryFrameFieldRoundTripsInCaptureOrderForBothModes) {
         for (std::size_t index = 0; index < frames.size(); ++index) {
             const auto& frame = frames[index];
             const auto& record = records.at(index);
-            EXPECT_EQ(record.size(), 11);
+            EXPECT_EQ(record.size(), 13); // The optional ground band is always present.
+            EXPECT_TRUE(record.at("ground_band_luma").is_null());
             EXPECT_EQ(record.at("simulation_tick").get<std::uint64_t>(), frame.simulation_tick);
             EXPECT_DOUBLE_EQ(record.at("sun_elevation_degrees").get<double>(),
                              frame.sun_elevation_degrees);
@@ -360,7 +655,45 @@ TEST(CaptureVerdict, EveryFrameFieldRoundTripsInCaptureOrderForBothModes) {
             EXPECT_DOUBLE_EQ(record.at("weather_intensity").get<double>(), frame.weather_intensity);
             EXPECT_DOUBLE_EQ(record.at("mean_display_luma").get<double>(), frame.mean_display_luma);
             EXPECT_EQ(record.at("frame_health"), frame.frame_health.reason);
+            const auto& flags = record.at("frame_health_flags");
+            ASSERT_TRUE(flags.is_object());
+            EXPECT_EQ(flags.size(), 4);
+            EXPECT_EQ(flags.at("anomalous"), frame.frame_health.anomalous);
+            EXPECT_EQ(flags.at("likely_black_frame"), frame.frame_health.likely_black_frame);
+            EXPECT_EQ(flags.at("likely_unlit"), frame.frame_health.likely_unlit);
+            EXPECT_EQ(flags.at("likely_blown"), frame.frame_health.likely_blown);
         }
+    }
+}
+
+TEST(CaptureVerdict, FrameRecordsCarryEveryVerdictFlagNextToReason) {
+    CaptureVerdict verdict(CaptureVerdictMode::Survey);
+    auto black_frame = Frame(0, 20, 0);
+    black_frame.frame_health = {.likely_black_frame = true,
+                                .likely_unlit = false,
+                                .likely_blown = false,
+                                .anomalous = true,
+                                .reason = "black \"buffer\"\n"};
+    auto clean_frame = Frame(1, 20, 80);
+    clean_frame.frame_health.reason = "healthy frame";
+    ASSERT_TRUE(verdict.append(black_frame));
+    ASSERT_TRUE(verdict.append(clean_frame));
+
+    const auto report = nlohmann::ordered_json::parse(verdict.evaluate().json);
+    const auto& records = report.at("frame_records");
+    ASSERT_EQ(records.size(), 2);
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        const auto& record = records.at(index);
+        EXPECT_EQ(record.at("frame_health"),
+                  index == 0 ? black_frame.frame_health.reason : clean_frame.frame_health.reason);
+        const auto& flags = record.at("frame_health_flags");
+        ASSERT_TRUE(flags.is_object());
+        EXPECT_EQ(flags.size(), 4);
+        EXPECT_EQ(flags.at("anomalous"), index == 0);
+        EXPECT_EQ(flags.at("likely_black_frame"), index == 0);
+        EXPECT_EQ(flags.at("likely_unlit"), false);
+        EXPECT_EQ(flags.at("likely_blown"), false);
+        EXPECT_EQ(std::next(record.find("frame_health")), record.find("frame_health_flags"));
     }
 }
 

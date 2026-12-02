@@ -4,6 +4,7 @@
 #include "BenchmarkGpuQueries.h"
 #include "CaptureManifest.h"
 #include "DiagnosticCapture.h"
+#include "luminumbra_client/app/GpuPassTiming.h"
 #include "luminumbra_common/core/SimulationClock.h"
 #include "luminumbra_common/world/WorldClock.h"
 #include <optional>
@@ -503,6 +504,11 @@ public:
     // TAAU/backbuffer targets are untouched -- only the internal extent moved).
     void set_benchmark_gpu_queries(BenchmarkGpuQueries* queries);
     void set_gpu_stage_attribution(bool enabled);
+    void set_gpu_pass_timing(bool enabled);
+    // Call before any renders belonging to a presentation, and immediately before its swap.
+    void begin_gpu_pass_timing_presentation();
+    void end_gpu_pass_timing_presentation();
+    bool finish_gpu_pass_timing();
     void set_render_scale(float scale);
     // Render-thread startup/live application. Session overrides are resolved by
     // the host before entry. Unchanged values do not allocate or reset history.
@@ -670,6 +676,8 @@ public:
     };
     // Hot-reload every roster shader from res/shaders/ (the  crawl). Render-only.
     ShaderReloadReport reload_all_shaders();
+    // Reload a roster entry and invalidate dependent retained render outputs on success.
+    bool reload_shader(const char* name, Shader* shader);
 
     // replace the glass-pane draw list (translucent
     // occluders for the shadow tint cascade;  OIT reuses the same items).
@@ -1508,6 +1516,9 @@ private:
         std::array<double, kGpuTimerPassCount> last_gpu_ms{};
     };
     GpuPassTimers m_gpu_timers;
+    std::unique_ptr<Client::Measurement::GpuPassTimingRing<GlBenchmarkTimestamps>> m_pass_timing;
+    std::unique_ptr<Client::Measurement::GpuPassTimingRecorder> m_pass_timing_recorder;
+    void drain_gpu_pass_timing();
     BenchmarkGpuQueries* m_benchmark_gpu_queries = nullptr;
     bool m_gpu_stage_attribution = false;
     bool m_gpu_stage_queries_created = false;

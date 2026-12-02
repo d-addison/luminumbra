@@ -91,7 +91,8 @@ class UploadBudgetWiring(unittest.TestCase):
         survey = read(RENDERING / "SceneSurvey.cpp")
         self.assertEqual(survey.count("cam = t.poi + t.downstream * t.back"), 1)
         self.assertIn("t.downstream = SurveyWaterfallDownstream(site);", survey)
-        self.assertIn("SelectSurveyWaterfalls(sites)", survey)
+        self.assertIn("SelectSurveyWaterfalls(", survey)
+        self.assertIn("return WaterfallCrestDepth(*w, site);", survey)
 
     def test_waterfall_survey_depth_probe_labels_the_unticked_session(self):
         survey = read(RENDERING / "SceneSurvey.cpp")
@@ -243,7 +244,10 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertIn("world.GetTerrainHeightAt(lip.%s.x, lip.%s.z) - 0.5f" % (endpoint, endpoint), detect)
         draw = compact(body(read(RENDERING / "passes/WaterfallPass.cpp"),
                             "void WaterfallPass::execute("))
-        self.assertLess(draw.index("const float live = m_live_factors[i];"),
+        self.assertIn("const auto uniforms = sheet_uniforms(i);", draw)
+        self.assertIn("glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);", draw)
+        self.assertNotIn("glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);", draw)
+        self.assertLess(draw.index("const float live = uniforms.live_factor;"),
                         draw.index("if (live < 0.02f)"))
         update = compact(body(read(RENDERING / "passes/WaterfallPass.cpp"),
                               "void WaterfallPass::update_liveness("))
@@ -346,12 +350,13 @@ class UploadBudgetWiring(unittest.TestCase):
                       'bp.starts_with("procgen://bush_");', cache)
         draw = compact(body(source, "void GBufferPass::geometry_pass_static_meshes("))
         self.assertIn("cp.anchorSlot = slot->second;", cache)
-        # Each anchor chunk resolves once per frame; edited support drops the prop.
+        # Camera and bounded caster preparation share the same support query.
+        query = compact(body(source, "bool GBufferPass::static_prop_supported("))
+        prepare = compact(body(source, "void GBufferPass::prepare_shadow_casters("))
         lookup = "if (cp.anchorSlot < m_anchorChunks.size() && ctx.world_system) {"
         resolve = "auto chunk = ctx.world_system->find_streamed_chunk(slot.coords); if (chunk && chunk->has_terrain_authority()) {"
-        guard = "if (cp.supportRemoved) { continue; }"
-        # Support is re-evaluated only when the slot's chunk, revision or SDF storage changes.
-        changed = ("if (!same_owner || slot.supportRevision != revision || slot.supportSdf != sdf) {")
+        guard = "if (cp.supportRemoved) { return false; }"
+        changed = "if (!same_owner || slot.supportRevision != revision || slot.supportSdf != sdf) {"
         reeval = ("if (cp.supportGeneration != slot.supportGeneration) { cp.supportRemoved = "
                   "EditedTerrainRemovesAnchor(slot.chunk.get(), cp.position); "
                   "cp.supportGeneration = slot.supportGeneration; }")
@@ -360,19 +365,22 @@ class UploadBudgetWiring(unittest.TestCase):
                        "const float* const sdf = slot.chunk->sdf_data.data();",
                        "!slot.supportOwner.owner_before(slot.chunk) && !slot.chunk.owner_before(slot.supportOwner);",
                        changed, reeval):
-            self.assertIn(needle, draw)
-        self.assertLess(draw.index(resolve), draw.index(changed))
-        self.assertLess(draw.index(changed), draw.index(reeval))
-        self.assertLess(draw.index(reeval), draw.index(guard))
-        self.assertEqual(draw.count("EditedTerrainRemovesAnchor("), 1)
+            self.assertIn(needle, query)
+        self.assertLess(query.index(resolve), query.index(changed))
+        self.assertLess(query.index(changed), query.index(reeval))
+        self.assertLess(query.index(reeval), query.index(guard))
+        self.assertEqual(query.count("EditedTerrainRemovesAnchor("), 1)
         header = compact(read(RENDERING / "passes/GBufferPass.h"))
         for field in ("mutable std::uint32_t supportGeneration = 0; mutable bool supportRemoved = false;",
                       "std::weak_ptr<const ::Luminumbra::Chunk> supportOwner;",
                       "std::uint32_t supportGeneration = 1;"):
             self.assertIn(field, header)
-        self.assertLess(draw.index("if (culled)"), draw.index(lookup))
-        self.assertLess(draw.index(lookup), draw.index(guard))
-        self.assertLess(draw.index(guard), draw.index("batch.mats.push_back(cp.model)"))
+        for caller in (draw, prepare):
+            self.assertIn("if (!static_prop_supported(ctx, cp))", caller)
+            self.assertIn("release_anchor_chunks();", caller)
+        self.assertLess(draw.index("if (culled)"), draw.index("if (!static_prop_supported(ctx, cp))"))
+        self.assertLess(draw.index("if (!static_prop_supported(ctx, cp))"),
+                        draw.index("batch.mats.push_back(cp.model)"))
         support = compact(read(RENDERING / "TerrainAnchor.h"))
         for check in ("!chunk->has_terrain_authority()", "chunk->sdf_data.size() != volume",
                       "!std::isfinite(sample)", "density > 0.5f",
@@ -503,12 +511,14 @@ class UploadBudgetWiring(unittest.TestCase):
     def test_column_water_inputs_are_shared_before_owner_filtering(self):
         world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
         source = compact(body(world, "SHIELD_WorldSystem::column_water_mesh_source("))
-        self.assertIn("column->second.water_layers", source)
         self.assertIn("resident->second.get() != &chunk", source)
-        self.assertIn("resolution > 1 && resolution <= 32", source)
-        self.assertIn("return *layer;", source)
-        self.assertIn("water_layers.find(0)", source)
-        self.assertIn("complete(*zero->second)", source)
+        self.assertIn("SelectColumnWaterSource(column->second)", source)
+        selection = compact(body(world, "const Chunk* SelectColumnWaterSource("))
+        self.assertIn("column.water_layers", selection)
+        self.assertIn("resolution > 1 && resolution <= 32", selection)
+        self.assertIn("return layer.get();", selection)
+        self.assertIn("water_layers.find(0)", selection)
+        self.assertIn("complete(*zero->second)", selection)
         dispatch = compact(body(world, "SHIELD_WorldSystem::dispatch_meshing_jobs("))
         self.assertIn("const auto& water_source = column_water_mesh_source(*chunk);", dispatch)
         self.assertIn("snapshot.water_mesh_inputs_captured = true;", dispatch)
@@ -635,6 +645,45 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("const bool replaces_water = water_owner_current &&", publication)
         self.assertIn("const auto& water_source = column_water_mesh_source(*chunk);", publication)
         self.assertIn("water_source.water_level_data.begin()", publication)
+
+    def test_neighbour_wakes_keep_pending_publication_dirty(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        wake = compact(body(world, "SHIELD_WorldSystem::invalidate_column_water_mesh("))
+        # Adjacent-stack wakes stamp the ring version, which publication compares
+        # before setting the generated flag. Own-source wakes rely on the content
+        # compare, so they must not stamp the owner version and drop the result.
+        stores = "++layer->water_mesh_ring_version; layer->water_mesh_generated.store(false, "
+        self.assertEqual(wake.count(stores), 1)
+        self.assertNotIn("++layer->water_mesh_owner_version;", wake)
+        publication = compact(body(world, "bool SHIELD_WorldSystem::publish_front_meshing_batch("))
+        self.assertIn("chunk->water_mesh_ring_version == snapshot.water_mesh_ring_version", publication)
+        self.assertIn("water_unchanged && ring_unchanged &&", publication)
+        self.assertIn("snapshot.water_mesh_ring_version = chunk->water_mesh_ring_version;", compact(world))
+
+    def test_column_border_loss_is_remembered_after_source_disappears(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        wake = compact(body(world, "SHIELD_WorldSystem::invalidate_column_water_mesh("))
+        self.assertIn("SelectColumnWaterSource(column->second)", wake)
+        loss = body(wake, "else if (previous != m_water_mesh_borders.end())")
+        self.assertIn("border_changed = true;", loss)
+        self.assertIn("m_water_mesh_borders.erase(previous);", loss)
+        self.assertIn("m_water_mesh_borders.clear();", body(world, "void SHIELD_WorldSystem::clear_world("))
+        capture = compact(body(world, "SHIELD_WorldSystem::capture_water_mesh_ring("))
+        self.assertIn("m_water_mesh_borders.try_emplace(key);", capture)
+
+    def test_only_changed_perimeters_fan_out_to_adjacent_stacks(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        wake = compact(body(world, "SHIELD_WorldSystem::invalidate_column_water_mesh("))
+        self.assertIn("previous->second != border", wake)
+        fanout = body(wake, "if (border_changed)")
+        # The first branch updates the cache; the second branch does the fan-out.
+        self.assertIn("m_water_mesh_borders.insert_or_assign(key, border);", fanout)
+        self.assertRegex(wake, r"if \(border_changed\) \{ for \(int dz = -1; dz <= 1;")
+        perimeter = compact(body(world, "SHIELD_WorldSystem::capture_water_mesh_border("))
+        for capture in ("capture_cell(x, 0);", "capture_cell(x, border.resolution - 1);",
+                        "capture_cell(0, z);", "capture_cell(border.resolution - 1, z);"):
+            self.assertIn(capture, perimeter)
+        self.assertNotIn("for (int z = 0; z < border.resolution", perimeter)
 
     def test_water_only_regressions_use_registered_targets(self):
         cmake = read(ROOT / "test/CMakeLists.txt")
@@ -2723,7 +2772,19 @@ class UploadBudgetWiring(unittest.TestCase):
         resize = compact(body(source, "bool WaterSystem::ResizeSimulationGrid("))
         self.assertIn("old_bed_mm = std::move(chunk.water_bed_mm)", resize)
         self.assertIn("sample_mm(old_bed_mm, x, z)", resize)
-        self.assertIn("sample_mm(old_depth_mm, x, z)", resize)
+        self.assertIn("ResampleWaterDepths(old_depth_mm, current_resolution, "
+                      "chunk.water_depth_mm, new_resolution)", resize)
+        depth_sampler = re.sub(r"//[^\n]*", "", body(
+            read(ROOT / "src/luminumbra_common/core/WaterSeedInputs.h"),
+            "inline bool ResampleWaterDepths("))
+        for forbidden in ("float", "floor", "lround"):
+            self.assertNotIn(forbidden, depth_sampler)
+        self.assertIn("sum / divisor", depth_sampler)
+        self.assertIn("remainder = sum % divisor", depth_sampler)
+        regional = compact(body(read(ROOT / "src/luminumbra_common/systems/RegionalWater.cpp"),
+                                "void Transaction::PrepareGrid("))
+        self.assertIn("ResampleWaterDepths(old_depth, old_resolution, "
+                      "grid.water_depth_mm, resolution)", regional)
         sampler = re.sub(r"//[^\n]*", "", body(body(source, "bool WaterSystem::ResizeSimulationGrid("), "const auto sample_mm ="))
         for forbidden in ("float", "floor", "lround"):
             self.assertNotIn(forbidden, sampler)
@@ -2744,6 +2805,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("EditedChannelAndDamSurviveMigrationAndSavedContinuation", native)
         self.assertIn("IntegerMigrationDoesNotRequireRenderMirrorsAndRefusesInvalidSourceResolution", native)
         self.assertIn("MigratedWaterOracle(beds, old_res, new_res)", native)
+        self.assertIn("MigratedDepthOracle(depths, old_res, new_res)", native)
         self.assertIn("-4000, 8", native)
         self.assertIn("4000, 8", native)
         self.assertIn("step < 4", native)
@@ -3678,7 +3740,7 @@ class SkyAppearanceWiring(unittest.TestCase):
         # Stars use one path after LUT/fallback selection, rather than a capture override.
         main = body(shader, "void main()")
         self.assertGreater(main.index("skyColor += renderStars("),
-                           main.index("skyColor = legacyGradient("))
+                           main.index("daylightSky = legacyGradient(viewDir);"))
 
     def test_stars_use_compact_radial_profiles_without_grid_noise_thresholds(self):
         shader = read(ROOT / "res/shaders/skybox.frag")

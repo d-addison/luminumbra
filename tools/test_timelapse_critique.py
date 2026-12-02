@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -38,7 +39,257 @@ def sequence(elevations=(6, 2, -5, -18), values=(120, 100, 55, 40), ticks=1800):
             for i, (elevation, value) in enumerate(zip(elevations, values))]
 
 
+def worst_case_native_verdict():
+    # Stress the encoding budget with independent extrema. Negative unit metrics
+    # cannot coexist in a valid capture; the native size test covers real frames.
+    value = -1.2345678901234567e-300
+    assert len(json.dumps(value)) == 24
+    reason = '\x01'*512
+    weather = dict.fromkeys(('cloud_coverage', 'weather_intensity', 'storm_intensity',
+                             'rain_intensity'), value)
+    records = []
+    passages = []
+    for index in range(10000):
+        records.append(dict(
+            simulation_tick=2**64-10000+index,
+            sun_elevation_degrees=-6 if index % 2 == 0 else 2,
+            moon_illumination=value, cloud_coverage=value, storm_intensity=value,
+            rain_intensity=value, wind_strength=value, wind_direction_degrees=value,
+            weather_intensity=value, mean_display_luma=value, ground_band_luma=value,
+            frame_health=reason, frame_health_flags=dict.fromkeys(
+                ('anomalous', 'likely_black_frame', 'likely_unlit', 'likely_blown'), False)))
+        if index:
+            passages.append(dict(
+                direction='rising' if index % 2 else 'setting',
+                first_frame=index-1, last_frame=index, whole_frame_ratio=value,
+                ground_band_ratio=value, weather_eligible=False,
+                weather_ineligible_reason='cloud coverage >= 0.6 or storm/rain > 0',
+                weather_plus2=weather, weather_minus5=weather))
+    checks = [
+        dict(id='twilight_cliff', measured=value, limit=.4, status='unmeasured',
+             detail='weather eligibility: one or more passages are ineligible',
+             weather_pin='clear', weather_eligible=False, ground_band_ratio=value,
+             ground_band_below_limit=False, passages=passages),
+        dict(id='clear_moon_night_underexposed', measured=value, limit=35., status='unmeasured',
+             detail='minimum display luma: sun < -18, moon >= 0.9, clouds < 0.6, storm/rain == 0'),
+        dict(id='weather_churn', measured={key: dict(p90=value, exceedances=9999) for key in (
+            'wind_strength', 'wind_direction_degrees', 'cloud_coverage', 'weather_intensity')},
+             limit=dict(wind_strength=1., wind_direction_degrees=90., cloud_coverage=.5,
+                        weather_intensity=1.), status='unmeasured',
+             detail='rates/minute (1800 ticks); fail quantity iff p90 > bound and >= 3 exceedances; direction wraps'),
+        dict(id='frame_health', measured=10000, limit=0, status='fail',
+             detail='first anomalous frame index 9999: '+reason),
+        dict(id='run_complete', measured=None, limit=None, status='unmeasured', detail=reason)]
+    return dict(schema='luminumbra.verdict.v1', engine_version='0.3.2-dev', git_sha='0'*12,
+                rules_revision=2**32-1, mode='timelapse', weather_pin='clear', frames=10000,
+                frame_records=records, checks=checks, verdict='fail')
+
+
 class TemporalTests(unittest.TestCase):
+    def test_repeated_elevations_match_native_first_segment(self):
+        # Mirrors CaptureVerdict.RepeatedElevationsUseFirstContainingSegment.
+        self.assertEqual(tc.twilight_crossings([]), [])
+        for elevations, lumas, ratio, minus_cloud, plus_cloud in (
+                ((-6, -5, -5, 2), (50, 20, 80, 100), .2, .2, .4),
+                ((2, -5, -5, -6), (100, 80, 20, 50), .8, .2, .1)):
+            with self.subTest(elevations=elevations):
+                frames = []
+                for index, (elevation, luma) in enumerate(zip(elevations, lumas)):
+                    frames.append(dict(sun_elevation=elevation, mean_luma=luma,
+                                       ground_luma=luma*.5, cloud_coverage=(index+1)*.1,
+                                       weather_intensity=(index+1)*.05,
+                                       storm_intensity=0., rain_intensity=0.))
+                crossing, = tc.twilight_crossings(frames)
+                self.assertEqual(crossing['ratio'], ratio)
+                self.assertEqual(crossing['ground_ratio'], ratio)
+                self.assertEqual(crossing['luma_minus5'], lumas[1])
+                self.assertEqual(crossing['ground_luma_minus5'], lumas[1]*.5)
+                upper = 100
+                self.assertEqual(crossing['luma_plus2'], upper)
+                self.assertEqual(crossing['ground_luma_plus2'], upper*.5)
+                for key, cloud in (('weather_minus5', minus_cloud), ('weather_plus2', plus_cloud)):
+                    self.assertEqual(crossing[key], dict(cloud_coverage=cloud,
+                                                        weather_intensity=cloud*.5,
+                                                        storm_intensity=0., rain_intensity=0.))
+                self.assertEqual(crossing['direction'], 'rising' if elevations[0] < 0 else 'setting')
+                # Rising spans .1--.4 and is ineligible; setting crosses within .1--.2.
+                self.assertEqual(crossing['weather_eligible'], elevations[0] > 0)
+                self.assertEqual(crossing['weather_reason'], None if elevations[0] > 0
+                                 else 'cloud coverage change exceeds 0.20')
+
+    def test_native_verdict_byte_limit_matches_producer_test(self):
+        source = (Path(__file__).resolve().parents[1] /
+                  'test/rendering/capture_verdict_test.cpp').read_text(encoding='utf-8')
+        match = re.search(r'constexpr\s+std::size_t\s+kPythonVerdictByteLimit\s*=\s*([0-9\']+)\s*;', source)
+        self.assertIsNotNone(match)
+        self.assertEqual(int(match[1].replace("'", '')), tc.MAX_VERDICT_BYTES)
+
+    def test_maximum_native_verdict_is_read_and_analyzed(self):
+        payload = json.dumps(worst_case_native_verdict(), separators=(',', ':')).encode('utf-8')
+        self.assertGreaterEqual(len(payload), 5*4*1024*1024)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            verdict = root/'native.json'
+            verdict.write_bytes(payload)
+            with self.subTest(path='reader'):
+                self.assertEqual(tc.read_native_verdict(verdict)['verdict'], 'fail')
+                self.assertEqual(tc.read_native_verdict(verdict)['weather_pin'], 'clear')
+            with self.subTest(path='cli'):
+                Image.fromarray(image(80).astype(np.uint8)).save(root/'frame_0.ppm')
+                (root/'frame_0.manifest.json').write_text(json.dumps(manifest(0)), encoding='utf-8')
+                output = root/'report.json'
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as error:
+                    result = tc.main(['analyze', str(root), '--verdict', str(verdict), '--json', str(output)])
+                self.assertEqual(result, 0, error.getvalue())
+                native = json.loads(output.read_text(encoding='utf-8'))['native_verdict']
+                self.assertEqual((native['verdict'], native['weather_pin']), ('fail', 'clear'))
+        self.assertLessEqual(len(payload), tc.MAX_VERDICT_BYTES)
+
+    def test_native_verdict_exact_byte_boundary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            verdict = root/'native.json'
+            payload = json.dumps(dict(schema='luminumbra.verdict.v1', verdict='pass')).encode('utf-8')
+            verdict.write_bytes(payload + b' '*(tc.MAX_VERDICT_BYTES-len(payload)))
+            self.assertEqual(verdict.stat().st_size, tc.MAX_VERDICT_BYTES)
+            self.assertEqual(tc.read_native_verdict(verdict)['verdict'], 'pass')
+            Image.fromarray(image(80).astype(np.uint8)).save(root/'frame_0.ppm')
+            (root/'frame_0.manifest.json').write_text(json.dumps(manifest(0)), encoding='utf-8')
+            output = root/'report.json'
+            args = ['analyze', str(root), '--verdict', str(verdict), '--json', str(output)]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tc.main(args), 0)
+            saved = output.read_bytes()
+            with verdict.open('ab') as stream:
+                stream.write(b' ')
+            self.assertEqual(verdict.stat().st_size, tc.MAX_VERDICT_BYTES+1)
+            with self.assertRaisesRegex(ValueError, 'native verdict exceeds byte bound'):
+                tc.read_native_verdict(verdict)
+            with contextlib.redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(tc.main(args), 2)
+            self.assertIn('native verdict exceeds byte bound', error.getvalue())
+            self.assertEqual(output.read_bytes(), saved)
+
+    def test_ground_band_rows_and_crossing_report(self):
+        for rows in (1, 2, 3, 7, 10):
+            a = np.full((rows, 2, 3), 100, dtype=np.uint8)
+            count = max(1, int(rows*.40))
+            a[-count:] = (10, 20, 30)
+            result = tc.analyze_frame(a, manifest(2))
+            self.assertAlmostEqual(result['ground_luma'], .2126*10 + .7152*20 + .0722*30)
+        pairs = sequence((2, -5), (100, 60))
+        pairs[1][0][-4:] = 10
+        report = tc.analyze_frames(pairs)
+        crossing = report['twilight_crossings'][0]
+        self.assertAlmostEqual(crossing['ground_luma_plus2'], 100)
+        self.assertAlmostEqual(crossing['ground_luma_minus5'], 10)
+        self.assertAlmostEqual(crossing['ground_ratio'], .1)
+        self.assertAlmostEqual(report['ground_ratio_min'], .1)
+        self.assertNotIn('TWILIGHT_CLIFF', report['flags'])
+        self.assertTrue(report['twilight_weather_eligible'])
+        self.assertIn('Ground ratio', tc.md(report))
+        self.assertIn('Weather eligible', tc.md(report))
+        zero = tc.analyze_frames(sequence((2, -5), (0, 0)))
+        self.assertEqual(zero['ground_ratio_min'], 0)
+        single = tc.analyze_frames(sequence((0,), (50,)))
+        self.assertIsNone(single['twilight_weather_eligible'])
+        self.assertIsNone(single['ground_ratio_min'])
+
+    def test_twilight_weather_eligibility_and_span_boundaries(self):
+        self.assertNotIn('TWILIGHT_WEATHER_INELIGIBLE', tc.HARD_FLAGS)
+        for changes in (dict(cloud_coverage=.7), dict(rain_intensity=.1),
+                        dict(storm_intensity=.1), dict(cloud_coverage=.5),
+                        dict(weather_intensity=.3)):
+            pairs = sequence((2, -5), (100, 20))
+            pairs[1][1]['render_settings'].update(changes)
+            report = tc.analyze_frames(pairs)
+            self.assertIn('TWILIGHT_WEATHER_INELIGIBLE', report['flags'], changes)
+            self.assertNotIn('TWILIGHT_CLIFF', report['flags'], changes)
+            self.assertFalse(report['twilight_weather_eligible'])
+            self.assertIsNone(report['ground_ratio_min'])
+            crossing = report['twilight_crossings'][0]
+            self.assertFalse(crossing['weather_eligible'])
+            self.assertTrue(crossing['weather_reason'])
+        for key, baseline in (('cloud_coverage', .2), ('weather_intensity', 0)):
+            pairs = sequence((2, -5), (100, 20))
+            pairs[1][1]['render_settings'][key] = baseline + .2
+            report = tc.analyze_frames(pairs)
+            self.assertTrue(report['twilight_weather_eligible'])
+            self.assertIn('TWILIGHT_CLIFF', report['flags'])
+            self.assertIsNone(report['twilight_crossings'][0]['weather_reason'])
+        # Only the segment endpoints around the crossings enter the span test.
+        for elevations in ((10, 6, 2, -5, -10), (-10, -5, 2, 6, 10)):
+            pairs = sequence(elevations, (100, 100, 100, 100, 100))
+            pairs[0 if elevations[0] == 10 else -1][1]['render_settings']['cloud_coverage'] = .5
+            self.assertTrue(tc.analyze_frames(pairs)['twilight_weather_eligible'])
+        pairs = sequence((4, -10), (100, 20))
+        pairs[1][1]['render_settings'].update(cloud_coverage=.4, weather_intensity=.2)
+        crossing = tc.analyze_frames(pairs)['twilight_crossings'][0]
+        self.assertAlmostEqual(crossing['weather_plus2']['cloud_coverage'], .2 + .2/7)
+        self.assertAlmostEqual(crossing['weather_minus5']['weather_intensity'], .2*9/14)
+        self.assertEqual(set(crossing['weather_plus2']),
+                         {'cloud_coverage', 'weather_intensity', 'storm_intensity', 'rain_intensity'})
+        mixed = sequence((2, -5, 2), (100, 60, 100))
+        mixed[-1][1]['render_settings']['rain_intensity'] = .1
+        report = tc.analyze_frames(mixed)
+        self.assertFalse(report['twilight_weather_eligible'])
+        self.assertAlmostEqual(report['ground_ratio_min'], .6)
+
+    def test_native_verdict_cli_bounds_schema_and_strict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root/'report.json'
+            verdict = root/'native.json'
+            for i, (a, m) in enumerate(sequence()):
+                Image.fromarray(a.astype(np.uint8)).save(root/f'frame_{i}.ppm')
+                (root/f'frame_{i}.manifest.json').write_text(json.dumps(m), encoding='utf-8')
+            def run(*args):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    return tc.main(['analyze', str(root), '--verdict', str(verdict),
+                                    '--json', str(output), *args])
+            for status, expected in (('fail', 1), ('pass', 0)):
+                native = dict(schema='luminumbra.verdict.v1', verdict=status, weather_pin='clear',
+                              checks=[dict(id='twilight_cliff', status=status, measured=.5,
+                                           ground_band_ratio=.2, weather_eligible=True)])
+                verdict.write_text(json.dumps(native), encoding='utf-8')
+                self.assertEqual(run('--strict'), expected)
+                self.assertEqual(run(), 0)
+                report = json.loads(output.read_text())
+                self.assertEqual(report['native_verdict'],
+                                 dict(verdict=status, weather_pin='clear', twilight_status=status,
+                                      twilight_measured=.5, ground_band_ratio=.2, weather_eligible=True))
+                self.assertEqual('NATIVE_TWILIGHT_CLIFF' in report['flags'], status == 'fail')
+            # A native pass preserves the independent pixel gate; weather softness stays non-hard.
+            Image.fromarray(image(20).astype(np.uint8)).save(root/'frame_2.ppm')
+            self.assertEqual(run('--strict'), 1)
+            (root/'frame_2.manifest.json').write_text(json.dumps(manifest(-5, 3600, cloud_coverage=.7)), encoding='utf-8')
+            self.assertEqual(run('--strict'), 0)
+            self.assertIn('TWILIGHT_WEATHER_INELIGIBLE', json.loads(output.read_text())['flags'])
+            (root/'frame_2.manifest.json').write_text(json.dumps(manifest(-5, 3600)), encoding='utf-8')
+            Image.fromarray(image(55).astype(np.uint8)).save(root/'frame_2.ppm')
+            self.assertIn('NATIVE_TWILIGHT_CLIFF', tc.HARD_FLAGS)
+            for native in (dict(schema='luminumbra.verdict.v1'),
+                           dict(schema='luminumbra.verdict.v1', checks=[dict(id='twilight_cliff')]),
+                           dict(schema='luminumbra.verdict.v1', checks=[dict(id='weather_churn')])):
+                verdict.write_text(json.dumps(native), encoding='utf-8')
+                self.assertEqual(run('--strict'), 0)
+                self.assertTrue(all(value is None for value in json.loads(output.read_text())['native_verdict'].values()))
+            saved = output.read_bytes()
+            for payload in ('{"schema":"wrong"}', '{', '[]', '['*2000 + ']'*2000,
+                            '{"schema":"luminumbra.verdict.v1","checks":null}',
+                            '{"schema":"luminumbra.verdict.v1","checks":[null]}'):
+                verdict.write_text(payload, encoding='utf-8')
+                self.assertEqual(run('--strict'), 2)
+                self.assertEqual(output.read_bytes(), saved)
+            verdict.unlink()
+            self.assertEqual(run(), 2)
+            verdict.mkdir()
+            self.assertEqual(run(), 2)
+            verdict.rmdir()
+            if hasattr(os, 'mkfifo'):
+                os.mkfifo(verdict)
+                self.assertEqual(run(), 2)
+
     def test_sun_sign_and_frame_metrics(self):
         a = image(20)
         a[:3] = 100

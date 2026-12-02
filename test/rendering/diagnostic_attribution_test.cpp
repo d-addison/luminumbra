@@ -3628,7 +3628,7 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
     EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_water_shader")),
               0xd67c8f18b2ac2e97ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x7de018e9af3b4856ull);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0xb05d6487dadc9f3eull);
     EXPECT_EQ(SourceHash(WithoutWhitespace(Body(source, "void WaterPass::generate_caustics("))),
               0x8c4337d5736a5069ull);
 }
@@ -3676,25 +3676,130 @@ TEST(DiagnosticAttribution, GlassAttributesEachPaneBeforeOitResolveWithoutReplac
     EXPECT_EQ(SourceHash(WithoutWhitespace(resolve)), 0xb4c44ec97da4bb25ull);
 }
 
+namespace {
+// Synthetic sites carry their generated crest depth in crest.y; the selector
+// receives it through the same callback the survey uses for world queries.
+Luminumbra::Rendering::WaterfallSite SurveySite(float drop_height, float crest_depth) {
+    Luminumbra::Rendering::WaterfallSite site;
+    site.drop_height = drop_height;
+    site.crest.y = crest_depth;
+    return site;
+}
+
+constexpr auto kSurveyCrestDepth = [](const Luminumbra::Rendering::WaterfallSite& site) {
+    return site.crest.y;
+};
+} // namespace
+
 TEST(WaterfallSurvey, SelectionHandlesEmptySingleTiesAndBothRanksInBakedOrder) {
     using Luminumbra::Rendering::SelectSurveyWaterfalls;
-    EXPECT_EQ(SelectSurveyWaterfalls({}).count, 0u);
+    const auto empty = SelectSurveyWaterfalls({}, kSurveyCrestDepth);
+    EXPECT_EQ(empty.count, 0u);
+    EXPECT_EQ(empty.indices, (std::array<std::size_t, 2>{0, 0}));
     std::array<Luminumbra::Rendering::WaterfallSite, 5> sites{};
+    for (auto& site : sites) {
+        site.crest.y = 1.0f; // All deep: ranking falls back to drop height alone.
+    }
     sites[0].drop_height = 4;
     sites[1].drop_height = 3;
     sites[2].drop_height = 12;
     sites[3].drop_height = 12;
     sites[4].drop_height = 2;
-    const auto single = SelectSurveyWaterfalls(std::span(sites).first(1));
+    const auto single = SelectSurveyWaterfalls(std::span(sites).first(1), kSurveyCrestDepth);
     EXPECT_EQ(single.count, 1u);
     EXPECT_EQ(single.indices, (std::array<std::size_t, 2>{0, 1}));
-    const auto selected = SelectSurveyWaterfalls(sites);
+    const auto selected = SelectSurveyWaterfalls(sites, kSurveyCrestDepth);
     EXPECT_EQ(selected.count, 2u);
     EXPECT_EQ(selected.indices, (std::array<std::size_t, 2>{2, 3}));
-    EXPECT_EQ(SelectSurveyWaterfalls(sites).indices, selected.indices);
+    EXPECT_EQ(SelectSurveyWaterfalls(sites, kSurveyCrestDepth).indices, selected.indices);
     sites[4].drop_height = 10;
     sites[3].drop_height = 1;
-    EXPECT_EQ(SelectSurveyWaterfalls(sites).indices, (std::array<std::size_t, 2>{2, 4}));
+    EXPECT_EQ(SelectSurveyWaterfalls(sites, kSurveyCrestDepth).indices,
+              (std::array<std::size_t, 2>{2, 4}));
+}
+
+TEST(WaterfallSurvey, DeepCrestsOutrankShallowSitesWithTallerDrops) {
+    using Luminumbra::Rendering::kWaterfallFullCrestDepth;
+    using Luminumbra::Rendering::SelectSurveyWaterfalls;
+    EXPECT_FLOAT_EQ(kWaterfallFullCrestDepth, 0.25f);
+    // A 5 cm trickle with a tall drop loses to a real waterfall with a short drop.
+    const std::array sites{SurveySite(30.0f, 0.05f), SurveySite(6.0f, 0.4f)};
+    const auto selected = SelectSurveyWaterfalls(sites, kSurveyCrestDepth);
+    EXPECT_EQ(selected.count, 2u);
+    EXPECT_EQ(selected.indices, (std::array<std::size_t, 2>{1, 0}));
+    // The threshold is inclusive: exactly the full depth counts as deep.
+    const std::array edge{SurveySite(30.0f, 0.2499f), SurveySite(6.0f, kWaterfallFullCrestDepth)};
+    EXPECT_EQ(SelectSurveyWaterfalls(edge, kSurveyCrestDepth).indices,
+              (std::array<std::size_t, 2>{1, 0}));
+}
+
+TEST(WaterfallSurvey, ShallowSitesFillSurveyWhenNoDeepCrestExists) {
+    using Luminumbra::Rendering::SelectSurveyWaterfalls;
+    const std::array sites{SurveySite(5.0f, 0.06f),
+                           SurveySite(14.0f, 0.05f),
+                           SurveySite(9.0f, 0.2f),
+                           SurveySite(14.0f, 0.1f)};
+    const auto selected = SelectSurveyWaterfalls(sites, kSurveyCrestDepth);
+    EXPECT_EQ(selected.count, 2u);
+    EXPECT_EQ(selected.indices, (std::array<std::size_t, 2>{1, 3})); // Drop order, baked ties.
+}
+
+TEST(WaterfallSurvey, OneDeepSiteLeadsAndTheTallestShallowSiteFillsTheSecondSlot) {
+    using Luminumbra::Rendering::SelectSurveyWaterfalls;
+    const std::array sites{SurveySite(20.0f, 0.05f),
+                           SurveySite(25.0f, 0.1f),
+                           SurveySite(3.0f, 0.5f),
+                           SurveySite(18.0f, 0.2f)};
+    const auto selected = SelectSurveyWaterfalls(sites, kSurveyCrestDepth);
+    EXPECT_EQ(selected.count, 2u);
+    EXPECT_EQ(selected.indices, (std::array<std::size_t, 2>{2, 1}));
+    // Deep sites arriving late still displace shallow ones in both ranks.
+    const std::array late{SurveySite(40.0f, 0.05f),
+                          SurveySite(35.0f, 0.1f),
+                          SurveySite(4.0f, 0.3f),
+                          SurveySite(2.0f, 0.3f)};
+    EXPECT_EQ(SelectSurveyWaterfalls(late, kSurveyCrestDepth).indices,
+              (std::array<std::size_t, 2>{2, 3}));
+}
+
+TEST(WaterfallSurvey, EqualDropTiesKeepBakedOrderWithinEachDepthClass) {
+    using Luminumbra::Rendering::SelectSurveyWaterfalls;
+    const std::array deep{SurveySite(8.0f, 0.3f),
+                          SurveySite(8.0f, 0.5f),
+                          SurveySite(8.0f, 0.4f),
+                          SurveySite(8.0f, 0.9f)};
+    EXPECT_EQ(SelectSurveyWaterfalls(deep, kSurveyCrestDepth).indices,
+              (std::array<std::size_t, 2>{0, 1}));
+    const std::array shallow{
+        SurveySite(8.0f, 0.05f), SurveySite(8.0f, 0.1f), SurveySite(8.0f, 0.15f)};
+    EXPECT_EQ(SelectSurveyWaterfalls(shallow, kSurveyCrestDepth).indices,
+              (std::array<std::size_t, 2>{0, 1}));
+    // A deep tie leads a shallow tie of the same drop regardless of baked order.
+    const std::array mixed{SurveySite(8.0f, 0.05f), SurveySite(8.0f, 0.3f)};
+    EXPECT_EQ(SelectSurveyWaterfalls(mixed, kSurveyCrestDepth).indices,
+              (std::array<std::size_t, 2>{1, 0}));
+}
+
+TEST(WaterfallSurvey, DepthCallbackRunsOncePerSite) {
+    using Luminumbra::Rendering::SelectSurveyWaterfalls;
+    const std::array sites{SurveySite(1.0f, 0.1f),
+                           SurveySite(2.0f, 0.3f),
+                           SurveySite(3.0f, 0.05f),
+                           SurveySite(4.0f, 0.4f)};
+    std::size_t calls = 0;
+    const auto selected = SelectSurveyWaterfalls(sites, [&](const auto& site) {
+        ++calls;
+        return site.crest.y;
+    });
+    EXPECT_EQ(calls, sites.size());
+    EXPECT_EQ(selected.indices, (std::array<std::size_t, 2>{3, 1}));
+    calls = 0;
+    const auto none = SelectSurveyWaterfalls({}, [&](const auto&) {
+        ++calls;
+        return 1.0f;
+    });
+    EXPECT_EQ(none.count, 0u);
+    EXPECT_EQ(calls, 0u);
 }
 
 TEST(WaterfallSurvey, FramesDownstreamAndHandlesDegenerateRuns) {
@@ -3728,7 +3833,7 @@ TEST(WaterfallSurvey, BakedEndpointsAreaFacingAndDiagnosticIndicesStayTogether) 
             "features": {
                 "caves_enabled": false, "cave_frequency": 0.02,
                 "rivers_enabled": true, "river_pv_min": -0.5, "river_pv_max": -0.49,
-                "river_max_carve": 0.0
+                "river_max_carve": 1.0
             }
         }
     })");
@@ -3747,6 +3852,9 @@ TEST(WaterfallSurvey, BakedEndpointsAreaFacingAndDiagnosticIndicesStayTogether) 
         const auto& site = geometry.sites[index];
         EXPECT_EQ(site.crest, cached[index].crest);
         EXPECT_EQ(site.foot, cached[index].foot);
+        EXPECT_GE(world.WaterLevelAt(site.crest.x, site.crest.z) -
+                      world.GetTerrainHeightAt(site.crest.x, site.crest.z),
+                  Luminumbra::Rendering::WaterfallDetectParams{}.min_crest_water_depth);
         const auto vertex = [&](std::size_t offset) {
             const auto base = index * 72u + offset * 6u;
             return glm::vec3(
@@ -3756,8 +3864,7 @@ TEST(WaterfallSurvey, BakedEndpointsAreaFacingAndDiagnosticIndicesStayTogether) 
         const auto bottom = (vertex(1) + vertex(2)) * 0.5f;
         EXPECT_NEAR(top.x, site.crest.x, 0.001f);
         EXPECT_NEAR(top.z, site.crest.z, 0.001f);
-        EXPECT_FLOAT_EQ(top.y,
-                        std::max(site.crest.y, world.WaterLevelAt(site.crest.x, site.crest.z)));
+        EXPECT_FLOAT_EQ(top.y, world.GetTerrainHeightAt(site.crest.x, site.crest.z));
         EXPECT_NEAR(glm::length(bottom - site.foot), 0.0f, 0.001f);
         // A fall landing in a lake or the sea ends at that water surface.
         EXPECT_NEAR(bottom.y,
@@ -3770,11 +3877,14 @@ TEST(WaterfallSurvey, BakedEndpointsAreaFacingAndDiagnosticIndicesStayTogether) 
         EXPECT_GT(top.y, bottom.y);
     }
     const auto expected_crest = geometry.sites.front().crest;
+    const auto expected_top = geometry.vertices[1];
     const auto site_count = geometry.sites.size();
     pass.begin_adoption(std::move(geometry)); // No GL upload; inspection works during adoption.
     ASSERT_EQ(pass.waterfall_sites().size(), site_count);
     EXPECT_EQ(pass.waterfall_sites().front().crest, expected_crest);
-    const auto selected = Luminumbra::Rendering::SelectSurveyWaterfalls(pass.waterfall_sites());
+    EXPECT_FLOAT_EQ(pass.sheet_diagnostic(0).top_y, expected_top);
+    const auto selected = Luminumbra::Rendering::SelectSurveyWaterfalls(
+        pass.waterfall_sites(), [](const Luminumbra::Rendering::WaterfallSite&) { return 1.0f; });
     EXPECT_GT(selected.count, 0u);
     pass.waterfall_cache().clear();
     EXPECT_EQ(pass.waterfall_sites().size(), site_count); // Cache retirement retains baked sites.
@@ -3795,6 +3905,29 @@ TEST(WaterfallSurvey, BakedEndpointsAreaFacingAndDiagnosticIndicesStayTogether) 
     EXPECT_EQ(pass.sheet_diagnostic(0).sheet_draws, 0u);
     pass.destroy_geometry();
     EXPECT_EQ(pass.sheet_diagnostic(0).frame_sheet_draws, 0u);
+}
+
+TEST(WaterfallSurvey, TopUpdateAndDefectDiagnosticsStayOutsideDrawSubmission) {
+    const auto source = Read("src/luminumbra_client/rendering/passes/WaterfallPass.cpp");
+    Contains(Body(source, "void WaterfallPass::update_liveness("), "update_sheet_tops(world);");
+    Contains(Body(source, "void WaterfallPass::destroy_geometry()"), "m_sheet_tops.clear();");
+    const auto update = Body(source, "void WaterfallPass::update_sheet_tops(");
+    Contains(update, "std::min(std::size_t{16}, m_sheet_sites.size())");
+    Contains(update, "std::abs(top_y - state.y) > 0.05f");
+    Contains(update, "state.grid_present != grid_present");
+    Contains(update, "std::array<std::size_t, 3>{0, 3, 5}");
+    Contains(update, "glBufferSubData(");
+    EXPECT_EQ(Body(source, "void WaterfallPass::execute(").find("update_sheet_tops"),
+              std::string::npos);
+    const auto draw = Body(source, "void WaterfallPass::execute(");
+    Contains(draw, "const auto uniforms = sheet_uniforms(i);");
+    Contains(draw, "glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);");
+    EXPECT_EQ(draw.find("glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);"), std::string::npos);
+    const auto survey = Read("src/luminumbra_client/rendering/SceneSurvey.cpp");
+    Contains(survey, "ClassifyWaterfallSheet(diagnostic.top_y,");
+    for (const auto field : {"\"top_y\"", "\"bed_y\"", "\"crest_grid\"", "\"flags\""}) {
+        Contains(survey, field);
+    }
 }
 
 TEST(DiagnosticAttribution, WaterfallAttributesOnlySubmittedSheetPoolSlotsAndNonzeroAlpha) {
@@ -3821,7 +3954,7 @@ TEST(DiagnosticAttribution, WaterfallAttributesOnlySubmittedSheetPoolSlotsAndNon
     EXPECT_LT(shader.find("alpha *= clamp(u_live_factor"), shader.find("discard;"));
     EXPECT_LT(shader.find("discard;"), shader.find("gDiagnosticIds ="));
     EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_shader")),
-              0xffa9b561ffddaea1ull);
+              0x86bf0adb30875df8ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x147d36562739dde9ull);
 }
 
@@ -4106,6 +4239,12 @@ TEST(DiagnosticAttribution, RecordDrawUsesAttributionAndOneErrorReadWithoutQueri
     Before(draw, "GBufferDiagnosticCapture::Current()", "AttributedGl::Submit(");
     Before(draw, "if (HasError())", "AttributedGl::Submit(");
     EXPECT_EQ(Count(draw, "HasError()"), 1u);
+    Contains(draw, "const bool after_draw = std::exchange(draw_since_error_read_, false);");
+    Contains(draw,
+             "if (HasError()) {\n        if (after_draw) {\n            ++drained_errors_;\n"
+             "        }\n        return false;\n    }");
+    Before(draw, "static_cast<GLuint>(record_index));", "draw_since_error_read_ = true;");
+    Before(draw, "draw_since_error_read_ = true;", "return true;");
     EXPECT_EQ(Count(draw, "glDrawElementsInstancedBaseVertexBaseInstance,"), 1u);
     EXPECT_EQ(draw.find("glGet"), std::string::npos);
     EXPECT_EQ(draw.find("glBind"), std::string::npos);

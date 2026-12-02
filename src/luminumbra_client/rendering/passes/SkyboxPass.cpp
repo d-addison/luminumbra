@@ -36,7 +36,7 @@ SkyboxPass::~SkyboxPass() = default;
 
 void SkyboxPass::init_shader(const std::filesystem::path& root_path) {
     // the atmospheric skybox (scattering, clouds, stars, aurora)
-    // supersedes the original flat-gradient skybox.frag. It honors the same
+    // supersedes the original flat-gradient sky shader. It honors the same
     // uniform interface (u_sunDirection/u_moonDirection/u_sunIntensity/u_time)
     // plus defaulted u_atmosDensity/u_cloudCoverage/u_skyTint uniforms.
     m_skybox_shader =

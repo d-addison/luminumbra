@@ -327,11 +327,17 @@ vec3 diagnosticDpdy;
 bool diagnosticQuadValid;
 bool diagnosticShadowObserved = false;
 
+// A paired lane can sit one texel outside an odd-sized target. Clamped sampling
+// would make that lane look like a valid edge texel, so reject it by position.
+bool diagnosticUvInsideTarget(vec2 uv) {
+    return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)));
+}
+
 bool diagnosticPositionAt(vec2 uv, inout vec3 position) {
     bool reconstructed = farWorldPosition(gPosition, u_sceneDepth, uv, position);
     // Legacy storage reports success for cleared sky texels as well.
-    return reconstructed && !any(isnan(position)) && !any(isinf(position)) &&
-        dot(position, position) >= 1e-8;
+    return diagnosticUvInsideTarget(uv) && reconstructed && !any(isnan(position)) &&
+        !any(isinf(position)) && dot(position, position) >= 1e-8;
 }
 #endif
 // Interpolate visibility after comparison, never the stored depths. The

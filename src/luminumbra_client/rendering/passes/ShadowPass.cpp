@@ -49,6 +49,14 @@ void ShadowPass::init_shader(const std::filesystem::path& root_path) {
                                  (root_path / "res/shaders/shadow_map.frag").string().c_str());
     PassGl::label_gl_object(
         GL_PROGRAM, m_shadow_shader ? m_shadow_shader->Id() : 0u, "shader.shadow");
+    m_caster_shader =
+        std::make_unique<Shader>((root_path / "res/shaders/shadow_map.vert").string().c_str(),
+                                 (root_path / "res/shaders/shadow_map.frag").string().c_str(),
+                                 std::vector<std::string>{},
+                                 std::vector<std::string>{"LUMIN_SHADOW_CASTER 1"});
+    PassGl::label_gl_object(GL_PROGRAM,
+                            m_caster_shader->IsValid() ? m_caster_shader->Id() : 0u,
+                            "shader.shadow_caster");
     // the tinted-transmission occluder shader.
     m_tint_shader =
         std::make_unique<Shader>((root_path / "res/shaders/shadow_tint.vert").string().c_str(),
@@ -223,6 +231,7 @@ void ShadowPass::destroy_shadow_map(RenderResourceRegistry& registry) {
 void ShadowPass::reset_shader() {
     m_tint_locations.Reset();
     m_shadow_shader.reset();
+    m_caster_shader.reset();
     m_tint_shader.reset();
     // The reloaded shader renders every cascade again before any stale layer is trusted.
     m_schedule.invalidate();
@@ -263,8 +272,6 @@ ShadowPass::execute_external(const RenderContext& ctx, const ShadowPassInput& in
 std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
     const RenderContext& ctx, const ShadowPassInput& input, const CallerState& caller) {
     LUMIN_PROFILE_ZONE_N("GL ShadowPass.execute");
-    (void)
-        ctx; // Shadow reads no RenderContext fields; its inputs are m_shadow_map + ShadowPassInput.
     std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> cascade_stats{};
     if (!m_shadow_shader || m_shadow_map.fbo_id == 0 || m_shadow_map.depth_texture_array == 0) {
         LUMINUMBRA_CORE_ERROR("Shadow pass skipped because shadow resources are not initialized.");
@@ -331,6 +338,20 @@ std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
         // (reproduces CullHierarchical + draw_chunks_mdi exactly). Returns the
         // per-cascade counts; the call site folds them into stats with =/+=.
         cascade_stats[static_cast<std::size_t>(i)] = input.submit_terrain(cascade_planes);
+        // Frozen replay can swap the G-buffer group map; never cast from that replay's groups.
+        if (m_tree_casters_enabled && !ctx.frozen_replay && i < kTreeCasterCascades &&
+            m_tree_caster_draw && m_caster_shader && m_caster_shader->IsValid()) {
+            m_caster_shader->use();
+            m_caster_shader->setMat4("u_lightSpaceMatrix",
+                                     light_space_matrices[static_cast<std::size_t>(i)]);
+            m_tree_caster_draw(*m_caster_shader, i);
+            glCullFace(GL_FRONT);
+            if (caller.cull_enabled)
+                glEnable(GL_CULL_FACE);
+            else
+                glDisable(GL_CULL_FACE);
+            m_shadow_shader->use();
+        }
     }
     glCullFace(GL_BACK);
 
