@@ -22,6 +22,64 @@ class TerrainShaderContract(unittest.TestCase):
         self.main = self.shader.split("void main()", 1)[1]
         self.terrain = self.shader.split("void terrainSurface(", 1)[1].split("void main()", 1)[0]
 
+    def test_far_draw_record_std430_matches_cpp_layout_assertions(self):
+        header = source("src/luminumbra_client/rendering/FarVolumeGpuBackend.h")
+        cpp_record = re.search(r"struct alignas\(\d+\) FarDrawRecord \{ (.*?) \};", header)
+        self.assertIsNotNone(cpp_record)
+        self.assertEqual(cpp_record[1].split(";")[-1].strip(), "")
+        cpp_members = []
+        for declaration in cpp_record[1].split(";")[:-1]:
+            member = re.fullmatch(r".+?\s+(\w+)(?:\{\}| = 0)", declaration.strip())
+            self.assertIsNotNone(member, declaration)
+            cpp_members.append(member[1])
+        cpp_offsets = re.findall(
+            r"static_assert\(offsetof\(FarDrawRecord, (\w+)\) == (\d+)\);", header)
+        self.assertEqual([name for name, _ in cpp_offsets], cpp_members,
+                         "Every CPU member needs an offsetof assertion in declaration order")
+        cpp_size = re.search(r"static_assert\(sizeof\(FarDrawRecord\) == (\d+)\);", header)
+        cpp_alignment = re.search(r"static_assert\(alignof\(FarDrawRecord\) == (\d+)\);", header)
+        self.assertIsNotNone(cpp_size)
+        self.assertIsNotNone(cpp_alignment)
+
+        # std430 scalar/vector sizes and base alignments, in bytes. A vec3
+        # occupies 12 bytes; its following scalar can use the fourth word.
+        types = {"float": (4, 4), "int": (4, 4), "uint": (4, 4),
+                 "vec2": (8, 8), "vec3": (12, 16), "ivec3": (12, 16),
+                 "vec4": (16, 16)}
+
+        def aligned(value, alignment):
+            return (value + alignment - 1) // alignment * alignment
+
+        for path in ("res/shaders/g_buffer.vert", "res/shaders/g_buffer.frag"):
+            with self.subTest(shader=path):
+                shader = source(path)
+                self.assertRegex(shader, r"layout\(std430, binding = \d+\) readonly buffer "
+                                 r"\w+ \{ FarDrawRecord u_farRecords\[\]; \};")
+                record = re.search(r"struct FarDrawRecord \{ (.*?) \};", shader)
+                self.assertIsNotNone(record)
+                self.assertEqual(record[1].split(";")[-1].strip(), "")
+                offset, alignment = 0, 1
+                offsets = []
+                for declaration in record[1].split(";")[:-1]:
+                    member = re.fullmatch(r"(\w+) (\w+)(?:\[(\d+)\])?", declaration.strip())
+                    self.assertIsNotNone(member, declaration)
+                    self.assertIn(member[1], types, "Extend the std430 parser for new types")
+                    size, base_alignment = types[member[1]]
+                    offset = aligned(offset, base_alignment)
+                    offsets.append((member[2], offset))
+                    alignment = max(alignment, base_alignment)
+                    if member[3] is not None:
+                        count = int(member[3])
+                        self.assertGreater(count, 0)
+                        size = aligned(size, base_alignment) * count
+                    offset += size
+                stride = aligned(offset, alignment)
+                # Compare all three even when one differs, so the initial
+                # failure identifies both missing fields and a bad stride.
+                self.assertEqual((offsets, alignment, stride),
+                                 ([(name, int(value)) for name, value in cpp_offsets],
+                                  int(cpp_alignment[1]), int(cpp_size[1])))
+
     def test_refined_coverage_decodes_sixths_without_changing_flat_ids_or_plain_vertices(self):
         vertex = source("res/shaders/g_buffer.vert")
         self.assertIn("vs_out.MaterialID = aMaterialID;", vertex)
@@ -283,7 +341,9 @@ class TerrainShaderContract(unittest.TestCase):
         gate = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(gate)
         self.assertIn("tools/ci/test_terrain_shader_contract.py", gate.PYTHON_TESTS)
-        self.assertTrue(gate.needs_python("res/shaders/g_buffer.frag"))
+        for path in ("res/shaders/g_buffer.vert", "res/shaders/g_buffer.frag",
+                     "src/luminumbra_client/rendering/FarVolumeGpuBackend.h"):
+            self.assertTrue(gate.needs_python(path), path)
         cmake = source("tools/CMakeLists.txt")
         self.assertRegex(cmake, r"NAME TerrainShaderContract\s+COMMAND "
                          r'"\$\{Python3_EXECUTABLE\}" -I -B\s+'

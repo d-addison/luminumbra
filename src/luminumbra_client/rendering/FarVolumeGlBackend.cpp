@@ -277,7 +277,8 @@ bool FarVolumeGlDriver::AppendFarDrawRecord(const FarVolumePoolSlot& slot,
         .index_base = static_cast<std::uint32_t>(slot.index_offset / sizeof(std::uint32_t)),
         .origin_remainder = values.origin_remainder,
         .reserved = 0,
-        .child_local_y_spans = values.child_local_y_spans};
+        .child_local_y_spans = values.child_local_y_spans,
+        .tier_values = values.tier_values};
     record_index = static_cast<std::uint32_t>(pool_->staged_count++);
     pool_->uploaded_count = 0;
     return true;
