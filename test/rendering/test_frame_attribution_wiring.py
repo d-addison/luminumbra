@@ -651,6 +651,110 @@ class GpuStageAttributionWiring(unittest.TestCase):
             self.assertNotIn('glClientWaitSync', source)
 
 
+    def test_continuous_gpu_pass_timing_is_opt_in_and_nonblocking(self):
+        self.assertIn('set_gpu_pass_timing(HasCommandLineFlag(argc, argv, "--gpu-pass-timing"))', self.main)
+        self.assertLess(self.main.index('set_gpu_pass_timing(HasCommandLineFlag('),
+                        self.main.index('glfwSwapBuffers(window)'))
+        drain = block(self.pipeline, 'void RenderPipeline::drain_gpu_pass_timing()')
+        self.assertIn('while (m_pass_timing->pop(frame))', drain)
+        self.assertIn('m_pass_timing_recorder->record(frame)', drain)
+        self.assertIn('renderPipeline.finish_gpu_pass_timing()', self.main)
+        self.assertNotIn('set_gpu_pass_timing_frame', self.main + self.pipeline)
+        for action in ('begin', 'end'):
+            body = compact(block(self.pipeline, f'void RenderPipeline::{action}_gpu_pass_timer('))
+            self.assertIn('if (!stage_timers && !m_pass_timing)', body)
+            guarded = (f'if (m_pass_timing && !m_gpu_timers_suppressed) '
+                       f'm_pass_timing->{action}_pass(index);')
+            self.assertIn(guarded, body)
+            # All pointer uses are either a null test or this guarded dereference.
+            remaining = body.replace(guarded, '').replace('!m_pass_timing', '')
+            self.assertNotIn('m_pass_timing', remaining)
+            self.assertIn('if (stage_timers && !m_far_world_paired)', body)
+            self.assertIn('if (!stage_timers || !m_gpu_timers.supported || m_gpu_timers_suppressed)', body)
+        prepare = block(self.pipeline, 'void RenderPipeline::prepare_frame(')
+        early_return = block(prepare, 'if (!draw_upload_frame(')
+        self.assertIn('return;', early_return)
+        self.assertNotIn('m_pass_timing->begin_frame(', self.pipeline)
+        self.assertNotIn('m_pass_timing->end_frame(', self.pipeline)
+        self.assertNotIn('m_pass_timing', prepare)
+        finish = block(self.pipeline, 'void RenderPipeline::finish_gpu_pass_timer_frame()')
+        self.assertNotIn('m_pass_timing', finish)
+        header = read(CLIENT / 'app/GpuPassTiming.h')
+        for forbidden in ('glFinish', 'glClientWaitSync', 'GL_QUERY_RESULT_NO_WAIT', '#include <glad'):
+            self.assertNotIn(forbidden, header)
+        poll = block(header, 'void poll()')
+        reads = list(re.finditer(r'backend_\.result\((\w+)\)', poll))
+        self.assertEqual(len(reads), 2)
+        for result in reads:
+            checked = poll.index(f'backend_.available({result.group(1)})')
+            self.assertLess(checked, result.start())
+            self.assertIn('continue;', poll[checked:result.start()])
+
+    def test_cached_presentations_end_at_every_swap(self):
+        capture = read(CLIENT / 'core/ScenarioRunnerCapture.cpp')
+        for source, count in ((self.main, 2), (capture, 1)):
+            swaps = list(re.finditer(r'LUMIN_PROFILE_WAIT\("Client present wait", glfwSwapBuffers\(window\)\);', source))
+            self.assertEqual(len(swaps), count)
+            for swap in swaps:
+                boundary = source.rfind('renderPipeline.end_gpu_pass_timing_presentation();',
+                                        0, swap.start())
+                self.assertGreaterEqual(boundary, 0)
+                gap = source[boundary:swap.start()]
+                self.assertNotIn('renderPipeline.render_frame(', gap)
+                self.assertNotIn('glfwSwapBuffers(', gap)
+        # CSV draining belongs to CPU work, outside the measured present wait.
+        self.assertLess(self.main.rindex('renderPipeline.end_gpu_pass_timing_presentation();'),
+                        self.main.index('const auto _beforeSwap ='))
+        end = block(self.pipeline, 'void RenderPipeline::end_gpu_pass_timing_presentation()')
+        self.assertLess(end.index('m_pass_timing->end_presentation()'),
+                        end.index('drain_gpu_pass_timing()'))
+
+    def test_multiple_renders_share_the_presentation_boundary(self):
+        capture = block(read(CLIENT / 'core/ScenarioRunnerCapture.cpp'),
+                        'void ScenarioRunnerImpl::onPreRenderWorldSweep(')
+        begin = capture.index('renderPipeline.begin_gpu_pass_timing_presentation()')
+        render = capture.index('renderPipeline.render_frame(')
+        retry = capture.index('settle_uploads(')
+        end = capture.index('renderPipeline.end_gpu_pass_timing_presentation()')
+        self.assertLess(begin, render)
+        self.assertLess(render, retry)
+        self.assertLess(retry, end)
+        self.assertEqual(capture.count('begin_gpu_pass_timing_presentation()'), 1)
+        self.assertNotIn('m_pass_timing->begin_frame(', self.pipeline)
+        self.assertNotIn('m_pass_timing->end_frame(', self.pipeline)
+
+    def test_upload_early_return_is_inside_main_presentation(self):
+        loop = block(self.main, 'while (!glfwWindowShouldClose(window))')
+        begin = loop.index('renderPipeline.begin_gpu_pass_timing_presentation()')
+        self.assertLess(begin, loop.index('renderPipeline.render_frame('))
+        self.assertLess(begin, loop.index('onGameStateInGame(deltaTime)'))
+        prepare = block(self.pipeline, 'void RenderPipeline::prepare_frame(')
+        self.assertIn('return;', block(prepare, 'if (!draw_upload_frame('))
+        self.assertNotIn('m_pass_timing', prepare)
+
+    def test_mixed_presentations_use_one_counter_and_flush_on_exit(self):
+        header = read(CLIENT / 'app/GpuPassTiming.h')
+        begin = block(header, 'void begin_presentation()')
+        end = block(header, 'void end_presentation()')
+        self.assertIn('presentation_open_', begin)
+        self.assertNotIn('++presentation_count_', begin)
+        self.assertIn('begin_presentation()', end)
+        self.assertEqual(end.count('++presentation_count_'), 1)
+        finish = block(self.pipeline, 'bool RenderPipeline::finish_gpu_pass_timing()')
+        self.assertLess(finish.index('finish_presentations()'), finish.index('drain_gpu_pass_timing()'))
+        self.assertLess(finish.index('drain_gpu_pass_timing()'),
+                        finish.index('m_pass_timing_recorder->finish()'))
+        runtime = self.main[:self.main.index('const bool wrote_metrics = runtime_boot_recorder.write_artifacts()')]
+        self.assertLess(runtime.index('renderPipeline.begin_gpu_pass_timing_presentation()'),
+                        runtime.index('renderPipeline.render_frame('))
+        self.assertNotIn('set_gpu_pass_timing_frame', self.main + self.pipeline)
+        loop = block(self.main, 'while (!glfwWindowShouldClose(window))')
+        sweep = loop.index('scenario_runner->onPreRenderWorldSweep();')
+        resume = loop.index('renderPipeline.begin_gpu_pass_timing_presentation();', sweep)
+        render = loop.index('renderPipeline.render_frame(', sweep)
+        self.assertLess(resume, render)
+
+
 class RenderPassMetadataWiring(unittest.TestCase):
     def test_frame_refresh_uses_retained_schema_and_exact_draw_totals(self):
         source = read(CLIENT / "rendering/RenderPipeline.cpp")
@@ -2271,7 +2375,7 @@ class FrameAttributionWiring(unittest.TestCase):
         roster = compact(block(reload, "enumerate_shaders("))
         reload = compact(reload)
         self.assertIn("if (!shader) return; ++report.attempted;", roster)
-        self.assertIn("if (shader->Reload()) { ++report.reloaded; } else { "
+        self.assertIn("if (reload_shader(name, shader)) { ++report.reloaded; } else { "
                       "if (shader->IsValid()) { ++report.kept; } else { ++report.rejected; } "
                       'report.failures.push_back(std::string(name) + ": " + shader->Diagnostic()); }', roster)
         report = block(read(CLIENT / "rendering/RenderPipeline.h"), "struct ShaderReloadReport")
@@ -2906,8 +3010,22 @@ class CloudRenderingWiring(unittest.TestCase):
             self.assertEqual(self.scalar(expression, u_sunCosZenith=elevation), 0.0)
         for elevation in (0.0, 0.1, 1.0):
             self.assertEqual(self.scalar(expression, u_sunCosZenith=elevation), 1.0)
-        self.assertIn("lutRadiance * dayFactor * solarVisibility", main)
-        self.assertIn("legacyGradient(viewDir, dayFactor * solarVisibility)", main)
+        self.assertIn("vec3 daylightSky;", main)
+        self.assertRegex(main, r"if \(u_useSkyLut != 0\) \{\s*"
+                               r"daylightSky = sampleSkyView\(viewDir\) \* u_skyExposure;")
+        self.assertIn("} else { daylightSky = legacyGradient(viewDir); }", compact(main))
+        self.assertEqual(main.count("sampleSkyView("), 1)
+        self.assertEqual(main.count("legacyGradient("), 1)
+        composition = ("skyColor = (daylightSky * dayFactor * solarVisibility + "
+                       "nightFloor * nightFactor) * u_atmosDensity;")
+        self.assertEqual(main.count(composition), 1)
+        self.assertIn("} vec3 nightFloor = nightSkyFloor(viewDir); " + composition,
+                      compact(main))
+        self.assertEqual(main.count("skyColor += twilightGlow(viewDir) * nightFactor * "
+                                    "u_atmosDensity;"), 1)
+        gradient = block(source, "vec3 legacyGradient(vec3 viewDir)")
+        self.assertNotIn("nightTop", gradient)
+        self.assertNotIn("nightBottom", gradient)
         self.assertIn("(sunMask + sunCorona + sunCore * 2.2) * solarVisibility", main)
         clouds = block(source, "vec3 renderClouds(")
         self.assertIn("dayFactor * sunlight", clouds)
@@ -6142,6 +6260,37 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertIn("kTreeCasterCascades = 2", header)
         self.assertIn("m_tree_casters_enabled = false", header)
         self.assertIn("m_schedule.invalidate()", block(header, "void set_tree_casters_enabled("))
+
+    def test_tree_caster_selection_and_reload_paths_share_the_contract(self):
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        reload_one = block(pipeline, "bool RenderPipeline::reload_shader(")
+        self.assertIn("const bool succeeded = shader->Reload()", reload_one)
+        self.assertIn("m_shadow_pass->on_shader_reload(name, succeeded)", reload_one)
+        self.assertIn("reload_shader(name, shader)", read(CLIENT / "main_client.cpp"))
+        self.assertIn("reload_shader(sh_name, sh)", read(CLIENT / "app/DebugOverlays.cpp"))
+        header = read(CLIENT / "rendering/passes/ShadowPass.h")
+        decision = block(header, "inline void InvalidateShadowScheduleAfterReload(")
+        self.assertIn('succeeded && name == "shadow_caster"', decision)
+        self.assertIn("schedule.invalidate()", decision)
+        source = read(CLIENT / "rendering/passes/GBufferPass.cpp")
+        draw = block(source, "void GBufferPass::draw_shadow_casters(")
+        prepare = block(source, "void GBufferPass::prepare_shadow_casters(")
+        self.assertNotIn("m_visibleGroups", draw + prepare)
+        self.assertIn("m_treeCasterIndex->Visit(", prepare)
+        self.assertIn("kTreeCasterCandidateBudget", prepare)
+        self.assertIn("m_staticPropCache[index]", prepare)
+        self.assertIn("static_prop_supported(ctx, cp)", prepare)
+        for body in (draw, prepare):
+            self.assertNotIn("lookup_mesh(", body)
+            self.assertNotIn("request_mesh(", body)
+        stage = block(pipeline, "void RenderPipeline::execute_stage_shadow(")
+        self.assertLess(stage.index("prepare_shadow_casters("), stage.index("m_shadow_pass->execute("))
+        native = read(ROOT / "test/rendering/pass_context_test.cpp")
+        for name in ("ShadowCasterReloadInvalidatesOnlySuccessfulCasterSwaps",
+                     "ShadowTreeCasterContentOrderWinsAcrossDenseForestPermutations",
+                     "ShadowTreeCasterWorkCutoffAndResidentFallbacks",
+                     "ShadowTreeCasterSupportAndCacheChangesApplyOutsideTheView"):
+            self.assertIn(f"TEST(PassContext, {name})", native)
 
     def test_tree_caster_wind_matches_visible_mesh_shader(self):
         vertex = read(ROOT / "res/shaders/shadow_map.vert")

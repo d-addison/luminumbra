@@ -62,10 +62,11 @@ struct FrameHealthReport {
     int height = 0;
     std::uint64_t total_pixels = 0;
 
-    double mean_luminance = 0.0;     // whole-frame mean back-buffer luma [0,1]
-    double max_luminance = 0.0;      // brightest pixel luma [0,1]
-    double black_fraction = 0.0;     // fraction of fully-black (r==g==b==0) pixels
-    double white_fraction = 0.0;     // fraction of fully-white/blown (r==g==b==255) pixels
+    double ground_band_mean_luminance = 0.0; // bottom 40% of rows, mean luma [0,1]
+    double mean_luminance = 0.0;             // whole-frame mean back-buffer luma [0,1]
+    double max_luminance = 0.0;              // brightest pixel luma [0,1]
+    double black_fraction = 0.0;             // fraction of fully-black (r==g==b==0) pixels
+    double white_fraction = 0.0;             // fraction of fully-white/blown (r==g==b==255) pixels
     std::uint64_t nan_inf_count = 0; // count of NaN/inf channels (0 unless a float source given)
 
     bool have_coverage = false;    // a G-buffer position readback was supplied
@@ -107,9 +108,8 @@ struct FrameHealthThresholds {
 };
 
 // Analyze a final-color readback. `color_rgb8` MUST be width*height*3 bytes
-// (row-major, bottom-up as glReadPixels delivers — orientation is irrelevant to
-// the statistics). `gbuffer_position_rgb16f` is OPTIONAL: pass an empty vector to
-// skip coverage (have_coverage=false); when present it MUST be width*height*3
+// (row-major, bottom-up as glReadPixels delivers). `gbuffer_position_rgb16f` is OPTIONAL: pass an
+// empty vector to skip coverage (have_coverage=false); when present it MUST be width*height*3
 // floats. `gbuffer_albedo_rgb8` is OPTIONAL (width*height*3 bytes) and enables the
 // unlit-vs-correctly-dark discrimination. `color_rgbf` is OPTIONAL float color
 // (width*height*3 floats) used ONLY for NaN/inf counting; pass empty to skip.

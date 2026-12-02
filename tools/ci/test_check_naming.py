@@ -125,6 +125,49 @@ class ContentRuleTests(unittest.TestCase):
         self.assertEqual(MODULE.shader_findings("res/shaders/sky.frag", source),
                          [("uniform-prefix", "view"), ("uniform-prefix", "gDepth")])
 
+    def test_shared_shader_cannot_declare_compute_local_size(self):
+        path = "res/shaders/shared.glsl"
+        for axis in ("x", "y", "z"):
+            with self.subTest(axis=axis):
+                source = f"layout(local_size_{axis} = 8) in;\n"
+                self.assertEqual(MODULE.shader_findings(path, source),
+                                 [("shader-stage-extension", "shared.glsl")])
+        for source in ("", "vec3 shade() { return vec3(1.0); }\n",
+                       "// layout(local_size_x = 8) in;\n/* local_size_y */\n"):
+            with self.subTest(source=source):
+                self.assertEqual(MODULE.shader_findings(path, source), [])
+
+    def test_uniform_declaration_lists_check_each_name(self):
+        cases = (
+            ("uniform float u_valid, legacyName;", ["legacyName"]),
+            ("uniform float first, u_valid, last;", ["first", "last"]),
+            ("uniform highp float u_weights[2], weights[2][3], u_tail;", ["weights"]),
+            ("uniform vec2 u_valid = vec2(1.0, 2.0),\n"
+             " legacyName[2] = vec2[2](vec2(3.0, 4.0), vec2(5.0, 6.0)),\n"
+             " u_tail = vec2(7.0, 8.0);", ["legacyName"]),
+            ("uniform float u_valid[2] = {1.0, 2.0}, legacyName = (1.0, 2.0);",
+             ["legacyName"]),
+            ("uniform float u_valid = values[(1, 2)], legacyName;", ["legacyName"]),
+            ("uniform lowp float u_valid /* , commentName */ , legacyName; // otherName",
+             ["legacyName"]),
+            ("layout(location = 2) uniform mediump float legacyName = 1.0;", ["legacyName"]),
+            ("layout(location = 2) uniform float u_valid;", []),
+            ("uniform float u_valid;\nuniform float legacyName;", ["legacyName"]),
+            ("uniform Block { float member; } blockName;\n"
+             "layout(std140, binding = 0) uniform Other\n{ float field; } otherName;\n"
+             "uniform float u_valid, legacyName;", ["legacyName"]),
+            ("uniform Block { float member; } blockName;", []),
+            ("uniform float u_valid,", []),
+            ("uniform float u_valid, ;", []),
+            ("uniform float u_valid = vec2(1.0, 2.0;", []),
+        )
+        for suffix in sorted(MODULE.SHADER):
+            for source, names in cases:
+                with self.subTest(suffix=suffix, source=source):
+                    stage = [("shader-stage-extension", "sample.comp")] if suffix == ".comp" else []
+                    self.assertEqual(MODULE.shader_findings("res/shaders/sample" + suffix, source),
+                                     stage + [("uniform-prefix", name) for name in names])
+
     def test_identifiers_skip_comments_and_literals_but_read_flags(self):
         source = ('// EnhancedComment\n/* modern */ const char* s = "enhanced";\n'
                   'auto r = R"x(ImprovedRaw)x";\nbool modern = parse("--enhanced-mode");\n'
@@ -281,6 +324,68 @@ class RatchetTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("baseline grew identifier-qualifier: src/a/Ok.h: modern", err)
         self.assertEqual(self.run_main("--root", str(root), "--target", "no-such-ref")[0], 2)
+
+    def test_target_baseline_absence_and_readable_content(self):
+        root = self.repository({"src/a/Ok.h": "int modern;\n"})
+        self.assertIsNone(MODULE.target_baseline(root, "HEAD", False))
+        with self.assertRaisesRegex(MODULE.NamingError, "unknown target revision: HEAD"):
+            MODULE.target_baseline(root, "HEAD", True)
+        expected = MODULE.load_baseline(root)
+        present = self.commit(root)
+        self.assertEqual(MODULE.target_baseline(root, present, True), expected)
+        (root / MODULE.BASELINE).unlink()
+        absent = self.commit(root)
+        self.assertIsNone(MODULE.target_baseline(root, absent, True))
+        self.assertEqual(MODULE.target_baseline(root, present, True), expected)
+
+    def test_target_baseline_git_failures_are_not_absence(self):
+        root = self.repository({})
+        commit = self.commit(root)
+        run_git = subprocess.run
+        for command in ("ls-tree", "show"):
+            for partial in (b"", b"partial output"):
+                with self.subTest(command=command, partial=partial):
+                    def fail_git(args, **kwargs):
+                        if args[1] == command:
+                            return subprocess.CompletedProcess(args, 1, partial, b"read failed")
+                        return run_git(args, **kwargs)
+
+                    with patch.object(MODULE.subprocess, "run", side_effect=fail_git) as runner:
+                        with self.assertRaises(MODULE.NamingError) as error:
+                            MODULE.target_baseline(root, "HEAD", True)
+                    self.assertIn(f"HEAD:{MODULE.BASELINE}", str(error.exception))
+                    commands = [call.args[0] for call in runner.call_args_list]
+                    self.assertIn(["git", "ls-tree", "-z", commit, "--", MODULE.BASELINE], commands)
+                    if command == "show":
+                        self.assertIn(["git", "show", f"{commit}:{MODULE.BASELINE}"], commands)
+
+    def test_target_baseline_missing_blob_is_not_absence(self):
+        root = self.repository({})
+        commit = self.commit(root)
+        blob = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", f"{commit}:{MODULE.BASELINE}"], text=True).strip()
+        object_path = root / ".git/objects" / blob[:2] / blob[2:]
+        object_path.chmod(0o600)
+        object_path.unlink()
+        with self.assertRaises(MODULE.NamingError) as error:
+            MODULE.target_baseline(root, "HEAD", False)
+        self.assertIn(f"HEAD:{MODULE.BASELINE}", str(error.exception))
+        code, _, err = self.run_main("--root", str(root))
+        self.assertEqual(code, 2)
+        self.assertIn(f"HEAD:{MODULE.BASELINE}", err)
+
+    def test_target_baseline_invalid_content_has_revision_and_path(self):
+        root = self.repository({})
+        for payload in (b"", b"{", b"\xff", b"[]", b'{"schema": 2, "entries": []}',
+                        b'{"schema": true, "entries": []}', b'{"schema": 1, "entries": null}',
+                        b'{"schema": 1, "entries": {}}', b'{"schema": 1, "entries": ""}',
+                        b'{"schema": 1, "entries": [{"rule": "x"}]}'):
+            with self.subTest(payload=payload):
+                (root / MODULE.BASELINE).write_bytes(payload)
+                commit = self.commit(root)
+                with self.assertRaises(MODULE.NamingError) as error:
+                    MODULE.target_baseline(root, commit, True)
+                self.assertIn(f"{commit}:{MODULE.BASELINE}", str(error.exception))
 
     def test_workflow_uses_base_checker_even_when_worktree_checker_is_weakened(self):
         checker = "tools/ci/check_naming.py"

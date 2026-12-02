@@ -455,11 +455,10 @@ def find_landing_comment(path, expected, api):
 
 
 def reopened_since(path, since, api):
-    """Treat same-second reopens as later because their order is ambiguous.
+    """Return whether an issue was reopened at or after the merge cutoff.
 
-    GitHub timestamps have second precision and event/comment IDs cannot order
-    them. An ambiguous tie leaves the issue open on retries until a maintainer
-    closes it.
+    GitHub timestamps have second precision, so a same-second tie with the merge
+    leaves the issue open on retries until a maintainer closes it.
     """
     for events in comment_pages(api, path, "events"):
         for event in events:
@@ -473,6 +472,7 @@ def reopened_since(path, since, api):
 def sync_pull_issues(context, issues, api, *, dry_run=False, log=print, open_numbers=None):
     marker = f"<!-- devel-issue-sync:pr={context.number} -->"
     comment = f"Landed on devel in #{context.number} ({context.sha[:10]}).\n\n{marker}"
+    reopen_cutoff = context.merged
     failed = False
     for number in issues:
         path = f"/issues/{number}"
@@ -500,17 +500,13 @@ def sync_pull_issues(context, issues, api, *, dry_run=False, log=print, open_num
             # Publish the explanation before the final state/milestone update.
             # A failed PATCH can leave the comment on an open issue. The stable
             # marker makes the next reconciliation retry only the final update,
-            # unless a maintainer reopened the issue after the landing comment.
-            landed = find_landing_comment(path, comment, api)
-            if landed is None:
-                if reopened_since(path, context.merged, api):
+            # unless a maintainer reopened the issue at or after the merge.
+            if find_landing_comment(path, comment, api) is None:
+                if reopened_since(path, reopen_cutoff, api):
                     log(f"Skipping #{number}: reopened after merge.")
                     continue
                 response = api.request("POST", path + "/comments", {"body": comment})
-                landed = api_timestamp(response.get("created_at"))
-            if reopened_since(path, landed, api):
-                log(f"Skipping #{number}: reopened after landing.")
-                continue
+                api_timestamp(response.get("created_at"))
             update = {"state": "closed"}
             if existing_milestone is None and context.milestone is not None:
                 # Comment requests took time; keep a milestone assigned meanwhile.
@@ -520,6 +516,11 @@ def sync_pull_issues(context, issues, api, *, dry_run=False, log=print, open_num
                     continue
                 if milestone_number(fresh["milestone"]) is None:
                     update["milestone"] = context.milestone
+            # This is the last read before the close, so a maintainer reopen
+            # during the comment POST or the milestone re-read is not overwritten.
+            if reopened_since(path, reopen_cutoff, api):
+                log(f"Skipping #{number}: reopened after merge.")
+                continue
             api.request("PATCH", path, update)
             log(f"Closed #{number}: {comment}")
         except (ApiError, ValueError) as error:
