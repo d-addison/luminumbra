@@ -27,7 +27,9 @@ namespace {
 using Json = nlohmann::json;
 
 // Must equal MAX_VERDICT_BYTES in tools/timelapse_critique.py.
-constexpr std::size_t kPythonVerdictByteLimit = 54'525'952;
+constexpr std::size_t kPythonVerdictByteLimit = 60'817'408;
+// Must equal VERDICT_PRODUCER_BYTES in tools/timelapse_critique.py.
+constexpr std::size_t kPythonVerdictProducerBytes = 48'647'979;
 
 CaptureVerdictFrame Frame(std::uint64_t tick, double elevation, double luma) {
     CaptureVerdictFrame frame;
@@ -613,11 +615,33 @@ TEST(CaptureVerdict, MaximumEncodedTimelapseFitsPythonVerdictByteLimit) {
         frame.ground_band_luma = value;
         frame.frame_health.reason = reason;
         frame.frame_health.anomalous = true;
+        auto& defects = frame.defects;
+        defects.analysis_width = std::numeric_limits<int>::max();
+        defects.analysis_height = std::numeric_limits<int>::max();
+        const auto pixels = static_cast<std::uint64_t>(defects.analysis_width) *
+                            static_cast<std::uint64_t>(defects.analysis_height);
+        defects.edge_black = {.pixels = 98'765'432'109'876,
+                              .fraction = 98'765'432'109'876.0 / static_cast<double>(pixels),
+                              .x0 = 1'000'000'000,
+                              .y0 = 1'000'000'000,
+                              .x1 = defects.analysis_width - 1,
+                              .y1 = defects.analysis_height - 1,
+                              .ring_luma = 0.12345678901234568,
+                              .left = false,
+                              .right = true,
+                              .top = false,
+                              .bottom = true};
+        defects.bright_speck_count = 1'234'567'890'123'456'789;
+        defects.bright_speck_per_megapixel =
+            static_cast<double>(defects.bright_speck_count) * 1e6 / static_cast<double>(pixels);
+        defects.brightest_speck_luma = 0.9876543210987654;
+        frame.precipitation_particles = std::numeric_limits<std::uint64_t>::max();
         ASSERT_TRUE(verdict.append(frame));
     }
     verdict.set_weather_pin(true);
     verdict.mark_unmeasured(reason);
     const auto result = verdict.evaluate();
+    EXPECT_LE(result.json.size(), kPythonVerdictProducerBytes);
     EXPECT_LE(result.json.size(), kPythonVerdictByteLimit);
     EXPECT_GE(result.json.size(), kPythonVerdictByteLimit / 2);
     const auto report = Json::parse(result.json);
