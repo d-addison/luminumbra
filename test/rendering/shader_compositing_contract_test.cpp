@@ -773,7 +773,7 @@ TEST(FarWorldPositionContract, EveryGbufferDepthWriterConsumesTheSharedLadderPro
 }
 
 TEST(ShaderCompositingContract, CloudAndAuroraGatesCoverTheFullStormSlab) {
-    const std::string source = ReadShader("res/shaders/enhanced_skybox.frag");
+    const std::string source = ReadShader("res/shaders/skybox.frag");
     ASSERT_FALSE(source.empty());
 
     ExpectContains(source, "float lowCov = cloudCoverageAt(viewDir.xz * tEnter)");
@@ -784,7 +784,7 @@ TEST(ShaderCompositingContract, CloudAndAuroraGatesCoverTheFullStormSlab) {
 }
 
 TEST(ShaderCompositingContract, SkyGradesAllChannelsBeforeReservingDisplayWhiteForTheDisc) {
-    const auto source = ReadShader("res/shaders/enhanced_skybox.frag");
+    const auto source = ReadShader("res/shaders/skybox.frag");
     const auto main = ExtractBlock(source, "void main()");
     const auto clouds = ExtractBlock(source, "vec3 renderClouds(");
     ExpectContains(clouds, "dot(cloudColor, lumaWeights)");
@@ -812,7 +812,7 @@ TEST(ShaderCompositingContract, SkyGradesAllChannelsBeforeReservingDisplayWhiteF
 }
 
 TEST(ShaderCompositingContract, StarsAreGatedByNightAndComposedBeforeClouds) {
-    const std::string source = ReadShader("res/shaders/enhanced_skybox.frag");
+    const std::string source = ReadShader("res/shaders/skybox.frag");
     ASSERT_FALSE(source.empty());
 
     const std::string stars =
@@ -830,7 +830,7 @@ TEST(ShaderCompositingContract, StarsAreGatedByNightAndComposedBeforeClouds) {
 }
 
 TEST(ShaderCompositingContract, SkyDomeKeepsTwilightGradientAndSmoothNightHorizon) {
-    const auto source = ReadShader("res/shaders/enhanced_skybox.frag");
+    const auto source = ReadShader("res/shaders/skybox.frag");
     ASSERT_FALSE(source.empty());
     ExpectContains(source, "uniform float u_skyTwilight = 0.0;");
     ExpectContains(source, "uniform float u_skyTwilightWarmth = 0.0;");
@@ -864,6 +864,7 @@ TEST(ShaderCompositingContract, SkyDomeKeepsTwilightGradientAndSmoothNightHorizo
     ExpectContains(glow, "if (viewLen > 1e-4 && sunLen > 1e-4)");
     ExpectContains(glow, "0.12 + 0.88 * az * az * az");
     ExpectContains(glow, "1.0 - smoothstep(-0.25, 0.65, viewDir.y)");
+    ExpectContains(glow, "vec3 cool = vec3(0.030, 0.040, 0.110);");
     ExpectContains(main, "float lowSunAmount = 1.0 - smoothstep(0.10, 0.45, u_sunCosZenith);");
     ExpectContains(main, "duskWarm, lowSunAmount");
     ExpectContains(main, "pow(max(0.0, moonDot), 48.0)");
