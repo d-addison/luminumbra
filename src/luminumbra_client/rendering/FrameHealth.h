@@ -39,6 +39,9 @@ namespace Luminumbra::Rendering {
 // "nothing was drawn" (zero coverage => pipeline/clear bug).
 // ===========================================================================
 
+// Issue #1547 layer diagnostic: top 30% of display rows.
+inline constexpr double kFrameHealthSkyBandFraction = 0.30;
+
 // One bucket of the coarse luminance histogram. Buckets are uniform over [0,1].
 struct LumaHistogramBucket {
     double lo = 0.0; // inclusive lower luma bound
@@ -62,6 +65,7 @@ struct FrameHealthReport {
     int height = 0;
     std::uint64_t total_pixels = 0;
 
+    double sky_band_mean_luminance = 0.0;    // top 30% of rows, mean luma [0,1]
     double ground_band_mean_luminance = 0.0; // bottom 40% of rows, mean luma [0,1]
     double mean_luminance = 0.0;             // whole-frame mean back-buffer luma [0,1]
     double max_luminance = 0.0;              // brightest pixel luma [0,1]

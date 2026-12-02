@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <string>
 #include <string_view>
@@ -29,9 +30,36 @@ namespace Luminumbra::Rendering {
 namespace {
 using Json = nlohmann::ordered_json;
 constexpr double kTwilightWeatherSpanMax = 0.20;
+// Existing twilight_cliff limit, also used for informational layer attribution.
+constexpr double kTwilightLayerRatioMin = 0.40;
 
 bool Unit(double value) {
     return std::isfinite(value) && value >= 0.0 && value <= 1.0;
+}
+
+bool OptionalLuma(const std::optional<double>& value) {
+    return !value.has_value() || (std::isfinite(*value) && *value >= 0.0 && *value <= 255.0);
+}
+bool OptionalFinite(const std::optional<double>& value) {
+    return !value.has_value() || std::isfinite(*value);
+}
+bool ValidGlow(const std::optional<HorizonGlowFrame>& glow) {
+    if (!glow.has_value()) {
+        return true;
+    }
+    return std::all_of(glow->excess_rgb.begin(),
+                       glow->excess_rgb.end(),
+                       [](double v) { return std::isfinite(v); }) &&
+           std::isfinite(glow->excess_luma) && std::isfinite(glow->chroma_ratio) &&
+           glow->chroma_ratio >= 0.0 && Unit(glow->peak_column_fraction);
+}
+bool ValidWater(const std::optional<WaterMeshHorizonFrame>& water) {
+    if (!water.has_value()) {
+        return true;
+    }
+    return water->tilted_above_horizon_triangles <= water->above_horizon_triangles &&
+           water->above_horizon_triangles <= water->triangles &&
+           water->near_vertical_triangles <= water->triangles;
 }
 
 bool Valid(const CaptureVerdictFrame& frame) {
@@ -46,7 +74,10 @@ bool Valid(const CaptureVerdictFrame& frame) {
            (!frame.ground_band_luma.has_value() ||
             (std::isfinite(*frame.ground_band_luma) && *frame.ground_band_luma >= 0.0 &&
              *frame.ground_band_luma <= 255.0)) &&
-           frame.frame_health.reason.size() <= 512;
+           OptionalLuma(frame.sky_band_luma) && ValidGlow(frame.horizon_glow) &&
+           OptionalFinite(frame.horizon_row_step_excess) &&
+           OptionalFinite(frame.horizon_bright_band_excess) &&
+           ValidWater(frame.water_mesh_horizon) && frame.frame_health.reason.size() <= 512;
 }
 
 Json Check(std::string_view id,
@@ -106,19 +137,20 @@ Json CrossingWeather(const std::vector<CaptureVerdictFrame>& frames,
         {"rain_intensity", Interpolate(frames, crossing, &CaptureVerdictFrame::rain_intensity)}};
 }
 
-Json GroundRatio(const std::vector<CaptureVerdictFrame>& frames,
-                 std::size_t first,
-                 std::size_t last,
-                 const TwilightCrossing& plus2,
-                 const TwilightCrossing& minus5) {
+Json BandRatio(const std::vector<CaptureVerdictFrame>& frames,
+               std::size_t first,
+               std::size_t last,
+               const TwilightCrossing& plus2,
+               const TwilightCrossing& minus5,
+               std::optional<double> CaptureVerdictFrame::*member) {
     for (std::size_t index = first; index <= last; ++index) {
-        if (!frames[index].ground_band_luma.has_value()) {
+        if (!(frames[index].*member).has_value()) {
             return nullptr;
         }
     }
     const auto interpolate = [&](const TwilightCrossing& crossing) {
-        const auto& left = frames[crossing.segment].ground_band_luma;
-        const auto& right = frames[crossing.segment + 1].ground_band_luma;
+        const auto& left = frames[crossing.segment].*member;
+        const auto& right = frames[crossing.segment + 1].*member;
         if (left.has_value() && right.has_value()) {
             return *left + (*right - *left) * crossing.fraction;
         }
@@ -163,6 +195,8 @@ Json Twilight(const std::vector<CaptureVerdictFrame>& frames, std::string_view w
     bool measured = false;
     bool ineligible = false;
     bool ground_available = true;
+    bool sky_available = true;
+    double sky_minimum = 1.0e300;
     double minimum = 1.0e300;
     double ground_minimum = 1.0e300;
     Json passages = Json::array();
@@ -182,7 +216,10 @@ Json Twilight(const std::vector<CaptureVerdictFrame>& frames, std::string_view w
             upper <= 0.0
                 ? 0.0
                 : Interpolate(frames, minus5, &CaptureVerdictFrame::mean_display_luma) / upper;
-        const Json ground = GroundRatio(frames, first, last, plus2, minus5);
+        const Json ground =
+            BandRatio(frames, first, last, plus2, minus5, &CaptureVerdictFrame::ground_band_luma);
+        const Json sky =
+            BandRatio(frames, first, last, plus2, minus5, &CaptureVerdictFrame::sky_band_luma);
         const auto reason = WeatherIneligibleReason(frames, first, last, plus2, minus5);
         passages.push_back(
             {{"direction",
@@ -192,6 +229,7 @@ Json Twilight(const std::vector<CaptureVerdictFrame>& frames, std::string_view w
              {"last_frame", last},
              {"whole_frame_ratio", ratio},
              {"ground_band_ratio", ground},
+             {"sky_band_ratio", sky},
              {"weather_eligible", reason.empty()},
              {"weather_ineligible_reason", reason.empty() ? Json(nullptr) : Json(reason)},
              {"weather_plus2", CrossingWeather(frames, plus2)},
@@ -202,6 +240,11 @@ Json Twilight(const std::vector<CaptureVerdictFrame>& frames, std::string_view w
         }
         measured = true;
         minimum = std::min(minimum, ratio);
+        if (sky.is_null()) {
+            sky_available = false;
+        } else {
+            sky_minimum = std::min(sky_minimum, sky.get<double>());
+        }
         if (ground.is_null()) {
             ground_available = false;
         } else {
@@ -242,23 +285,151 @@ Json Twilight(const std::vector<CaptureVerdictFrame>& frames, std::string_view w
         measured && ground_available ? Json(ground_minimum) : Json(nullptr);
     check["ground_band_below_limit"] =
         measured && ground_available ? Json(ground_minimum < 0.40) : Json(nullptr);
+    check["sky_band_ratio"] = measured && sky_available ? Json(sky_minimum) : Json(nullptr);
+    check["sky_band_below_limit"] =
+        measured && sky_available ? Json(sky_minimum < kTwilightLayerRatioMin) : Json(nullptr);
+    Json layers = Json::array();
+    if (measured) {
+        if (minimum < kTwilightLayerRatioMin) {
+            layers.push_back("whole_frame");
+        }
+        if (ground_available && ground_minimum < kTwilightLayerRatioMin) {
+            layers.push_back("ground_band");
+        }
+        if (sky_available && sky_minimum < kTwilightLayerRatioMin) {
+            layers.push_back("sky_band");
+        }
+    }
+    check["failed_layers"] = measured ? layers : Json(nullptr);
     check["passages"] = std::move(passages);
     return check;
 }
 
 Json MoonNight(const std::vector<CaptureVerdictFrame>& frames) {
     double minimum = 256.0;
+    double sky_minimum = 256.0;
+    double ground_minimum = 256.0;
+    bool sky_available = true;
+    bool ground_available = true;
     for (const auto& frame : frames) {
         if (frame.sun_elevation_degrees < -18.0 && frame.moon_illumination >= 0.9 && Clear(frame)) {
             minimum = std::min(minimum, frame.mean_display_luma);
+            if (frame.sky_band_luma.has_value()) {
+                sky_minimum = std::min(sky_minimum, *frame.sky_band_luma);
+            } else {
+                sky_available = false;
+            }
+            if (frame.ground_band_luma.has_value()) {
+                ground_minimum = std::min(ground_minimum, *frame.ground_band_luma);
+            } else {
+                ground_available = false;
+            }
         }
     }
     const bool measured = minimum <= 255.0;
-    return Check("clear_moon_night_underexposed",
-                 measured ? Json(minimum) : Json(nullptr),
-                 35.0,
-                 !measured ? "unmeasured" : (minimum < 35.0 ? "fail" : "pass"),
-                 "minimum display luma: sun < -18, moon >= 0.9, clouds < 0.6, storm/rain == 0");
+    auto check =
+        Check("clear_moon_night_underexposed",
+              measured ? Json(minimum) : Json(nullptr),
+              35.0,
+              !measured ? "unmeasured" : (minimum < 35.0 ? "fail" : "pass"),
+              "minimum display luma: sun < -18, moon >= 0.9, clouds < 0.6, storm/rain == 0");
+    check["sky_band_min_luma"] = measured && sky_available ? Json(sky_minimum) : Json(nullptr);
+    check["ground_band_min_luma"] =
+        measured && ground_available ? Json(ground_minimum) : Json(nullptr);
+    return check;
+}
+
+// Four capture-only checks, emitted only when a producer supplies their input.
+void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& frames) {
+    bool glow_input = false;
+    bool step_input = false;
+    bool water_input = false;
+    bool glow_measured = false;
+    bool step_measured = false;
+    double glow_max = -std::numeric_limits<double>::infinity();
+    double step_max = -std::numeric_limits<double>::infinity();
+    double bright_max = -std::numeric_limits<double>::infinity();
+    double chroma_max = 0.0;
+    std::size_t achromatic = 0;
+    Json first_flagged = nullptr;
+    WaterMeshHorizonFrame maxima;
+    for (std::size_t index = 0; index < frames.size(); ++index) {
+        const auto& frame = frames[index];
+        glow_input = glow_input || frame.horizon_glow.has_value();
+        step_input = step_input || frame.horizon_row_step_excess.has_value();
+        if (frame.sun_elevation_degrees < kSkyBandNightSunElevationDegrees) {
+            if (frame.horizon_glow.has_value() && frame.horizon_glow->judged) {
+                const auto& glow = *frame.horizon_glow;
+                glow_measured = true;
+                glow_max = std::max(glow_max, glow.excess_luma);
+                chroma_max = std::max(chroma_max, glow.chroma_ratio);
+                if (glow.achromatic()) {
+                    ++achromatic;
+                }
+                if (glow.glow() && first_flagged.is_null()) {
+                    first_flagged = index;
+                }
+            }
+            if (frame.horizon_row_step_excess.has_value()) {
+                step_measured = true;
+                step_max = std::max(step_max, *frame.horizon_row_step_excess);
+                if (frame.horizon_bright_band_excess.has_value()) {
+                    bright_max = std::max(bright_max, *frame.horizon_bright_band_excess);
+                }
+            }
+        }
+        if (frame.water_mesh_horizon.has_value()) {
+            water_input = true;
+            const auto& water = *frame.water_mesh_horizon;
+            maxima.above_horizon_triangles =
+                std::max(maxima.above_horizon_triangles, water.above_horizon_triangles);
+            maxima.tilted_above_horizon_triangles = std::max(maxima.tilted_above_horizon_triangles,
+                                                             water.tilted_above_horizon_triangles);
+            maxima.near_vertical_triangles =
+                std::max(maxima.near_vertical_triangles, water.near_vertical_triangles);
+        }
+    }
+    if (glow_input) {
+        auto check =
+            Check("predawn_glow",
+                  glow_measured ? Json(glow_max) : Json(nullptr),
+                  kHorizonGlowMaxExcessLuma,
+                  !glow_measured ? "unmeasured"
+                                 : (glow_max > kHorizonGlowMaxExcessLuma ? "fail" : "pass"),
+                  "maximum judged horizon glow excess: sun < -18");
+        check["achromatic_frames"] = achromatic;
+        check["max_chroma_ratio"] = glow_measured ? Json(chroma_max) : Json(nullptr);
+        check["first_flagged_frame"] = first_flagged;
+        checks.push_back(std::move(check));
+    }
+    if (step_input) {
+        auto check = Check("night_horizon_row_step",
+                           step_measured ? Json(step_max) : Json(nullptr),
+                           kHorizonRowStepMaxExcess,
+                           !step_measured ? "unmeasured"
+                                          : (step_max > kHorizonRowStepMaxExcess ? "fail" : "pass"),
+                           "maximum judged horizon row step excess: sun < -18");
+        check["bright_band_max_excess"] =
+            std::isfinite(bright_max) ? Json(bright_max) : Json(nullptr);
+        checks.push_back(std::move(check));
+    }
+    if (water_input) {
+        auto check = Check(
+            "water_above_horizon",
+            maxima.tilted_above_horizon_triangles,
+            kWaterMaxTiltedAboveHorizonTriangles,
+            maxima.tilted_above_horizon_triangles > kWaterMaxTiltedAboveHorizonTriangles ? "fail"
+                                                                                         : "pass",
+            "tilted chunk water triangles entirely above the eye plane");
+        check["max_above_horizon_triangles"] = maxima.above_horizon_triangles;
+        checks.push_back(std::move(check));
+        checks.push_back(
+            Check("water_near_vertical",
+                  maxima.near_vertical_triangles,
+                  kWaterMaxNearVerticalTriangles,
+                  maxima.near_vertical_triangles > kWaterMaxNearVerticalTriangles ? "fail" : "pass",
+                  "near-vertical nondegenerate chunk water triangles"));
+    }
 }
 
 Json Churn(const std::vector<CaptureVerdictFrame>& frames) {
@@ -407,6 +578,34 @@ CaptureVerdictResult CaptureVerdict::evaluate() const {
                              {"likely_black_frame", frame.frame_health.likely_black_frame},
                              {"likely_unlit", frame.frame_health.likely_unlit},
                              {"likely_blown", frame.frame_health.likely_blown}}}});
+        auto& record = records.back();
+        record["sky_band_luma"] =
+            frame.sky_band_luma.has_value() ? Json(*frame.sky_band_luma) : Json(nullptr);
+        record["horizon_row_step_excess"] = frame.horizon_row_step_excess.has_value()
+                                                ? Json(*frame.horizon_row_step_excess)
+                                                : Json(nullptr);
+        record["horizon_bright_band_excess"] = frame.horizon_bright_band_excess.has_value()
+                                                   ? Json(*frame.horizon_bright_band_excess)
+                                                   : Json(nullptr);
+        record["horizon_glow"] = nullptr;
+        if (frame.horizon_glow.has_value()) {
+            const auto& glow = *frame.horizon_glow;
+            record["horizon_glow"] = {{"judged", glow.judged},
+                                      {"excess_rgb", glow.excess_rgb},
+                                      {"excess_luma", glow.excess_luma},
+                                      {"chroma_ratio", glow.chroma_ratio},
+                                      {"peak_column_fraction", glow.peak_column_fraction}};
+        }
+        record["water_mesh_horizon"] = nullptr;
+        if (frame.water_mesh_horizon.has_value()) {
+            const auto& water = *frame.water_mesh_horizon;
+            record["water_mesh_horizon"] = {
+                {"above_horizon_triangles", water.above_horizon_triangles},
+                {"tilted_above_horizon_triangles", water.tilted_above_horizon_triangles},
+                {"near_vertical_triangles", water.near_vertical_triangles},
+                {"triangles", water.triangles},
+                {"unaudited_chunks", water.unaudited_chunks}};
+        }
         records.back()["ground_band_luma"] =
             frame.ground_band_luma.has_value() ? Json(*frame.ground_band_luma) : Json(nullptr);
     }
@@ -415,6 +614,7 @@ CaptureVerdictResult CaptureVerdict::evaluate() const {
         checks.push_back(Twilight(frames_, weather_pin));
         checks.push_back(MoonNight(frames_));
         checks.push_back(Churn(frames_));
+        AppendBandChecks(checks, frames_);
     }
     checks.push_back(Health(frames_));
     if (!refusal_.empty()) {

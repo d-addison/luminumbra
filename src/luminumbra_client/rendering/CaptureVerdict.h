@@ -1,6 +1,8 @@
 #pragma once
 
 #include "FrameHealth.h"
+#include "SkyBandMetrics.h"
+#include "WaterMeshAudit.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -38,6 +40,11 @@ struct CaptureVerdictFrame {
     double mean_display_luma = 0.0;                        // Rec.709 RGB8 display luma, [0,255].
     std::optional<double> ground_band_luma = std::nullopt; // Rec.709 RGB8 [0,255], if measured.
     FrameHealthVerdict frame_health;
+    std::optional<double> sky_band_luma = std::nullopt;
+    std::optional<HorizonGlowFrame> horizon_glow = std::nullopt;
+    std::optional<double> horizon_row_step_excess = std::nullopt;
+    std::optional<double> horizon_bright_band_excess = std::nullopt;
+    std::optional<WaterMeshHorizonFrame> water_mesh_horizon = std::nullopt;
     // Match the overlay's driven-state / legacy type-and-intensity resolution.
     void set_rendered_weather(const WeatherRenderState& state, WeatherType type, float intensity);
 };
