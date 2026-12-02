@@ -126,6 +126,20 @@ vec3 world_pos_from_depth(float depth, vec2 screen_uv) {
     return world_pos.xyz;
 }
 
+// Blinn specular lobe. Both inputs point away from the surface (surface-to-light
+// and surface-to-eye). When they are opposite the sum is zero and normalize()
+// is undefined, so a near-zero half vector contributes no highlight instead of
+// a NaN or an arbitrary direction.
+float water_specular_power(vec3 surface_normal, vec3 to_light, vec3 to_eye)
+{
+    vec3 half_sum = to_light + to_eye;
+    if (dot(half_sum, half_sum) < 1e-6) {
+        return 0.0;
+    }
+    vec3 half_vector = normalize(half_sum);
+    return pow(max(0.0, dot(surface_normal, half_vector)), 64.0);
+}
+
 void main()
 {
     // --- 1. Prepare Base Vectors & UVs ---
@@ -319,8 +333,7 @@ void main()
 
     // --- 8. Specular Highlight ---
     // Both inputs point toward the surface; Blinn needs surface-to-light + surface-to-eye.
-    vec3 half_vector = normalize(-u_sun_direction - view_dir);
-    float specular_power = pow(max(0.0, dot(surface_normal, half_vector)), 64.0);
+    float specular_power = water_specular_power(surface_normal, -u_sun_direction, -view_dir);
     vec3 specular_highlight = u_sun_color * specular_power * fresnel * 2.0;
 
     // --- 9. Enhanced Caustics ---

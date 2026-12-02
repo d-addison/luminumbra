@@ -1038,7 +1038,7 @@ void UpdateShaderTools(ClientAppContext& app,
                         if (changed) {
                             LUMINUMBRA_CORE_INFO("Shader source changed on disk -> reloading {}",
                                                  sh_name);
-                            sh->Reload();
+                            renderPipeline.reload_shader(sh_name, sh);
                         }
                     });
             }
