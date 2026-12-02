@@ -1262,8 +1262,10 @@ The process writes two files to `logs/` in its working directory:
   counter starting at 1, independent of render calls and `frame-attribution.csv` (which counts
   only normal main-loop presentations). Rows also contain a query `sequence` counter, a
   `status` of `ok`, `dropped` or `unsupported`, and one column per pass in milliseconds.
-- `gpu-pass-timing-summary.csv`: per pass, the frames with a value, unavailable frames, not-run frames, and p50 and p99 in
-  milliseconds over the run.
+- `gpu-pass-timing-summary.csv`: per pass, the frames with a value, unavailable frames,
+  not-run frames, and p50 and p99 in milliseconds from a deterministic uniform reservoir
+  of at most 65,536 values per pass covering the whole run. The final `samples_not_stored`
+  row counts values beyond the reservoir capacity, including values that replace stored samples.
 
 A pass cell is a number only when its measurement is complete. `unavailable` means the
 timestamps were unsupported, not ready, incomplete or repeated within the presentation
@@ -1275,6 +1277,8 @@ are also `not_run`. Several render calls before a swap fold into that presentati
 row; repeated pass pairs remain `unavailable`, rather than reporting only the last render.
 `not_instrumented` marks the foliage sub-stage passes that this ring does not cover.
 Each present drains completed rows, including nested captures. On exit, unresolved presented
-frames become `dropped` without waiting; a render attempt abandoned before presentation does
-not produce a row. The timing is a diagnostic: it adds a second set of timestamp queries, so
+frames become `dropped` without waiting. A capture presentation abandoned by a failure is
+discarded without a row; its passes cannot enter the next presentation. A render attempt
+abandoned before presentation on exit also produces no row.
+The timing is a diagnostic: it adds a second set of timestamp queries, so
 compare frame times with and without the flag before reading absolute numbers.

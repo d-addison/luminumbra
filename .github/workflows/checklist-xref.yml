@@ -1,0 +1,41 @@
+name: Checklist cross-reference
+
+# Report only: lists unticked checklist items on open milestone issues whose
+# referenced pull request has merged into devel, or whose referenced issue is
+# closed. It reads issues and pull requests and never edits them. GitHub runs
+# schedule and workflow_dispatch only from the default branch (main), so the
+# schedule fires only once an identical copy of this file is on main; it then
+# executes the trusted devel script, like the devel issue sync.
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: read
+  pull-requests: read
+  contents: read
+
+concurrency:
+  group: checklist-xref
+  cancel-in-progress: false
+
+jobs:
+  report:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # Fetched issue text is data, never interpolated into shell code.
+      - name: Check out devel report script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: devel
+          sparse-checkout: |
+            tools/ci/checklist_xref.py
+            tools/ci/devel_issue_sync.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Report checklist drift
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -I -B tools/ci/checklist_xref.py

@@ -431,6 +431,8 @@ struct DebugViewPass::SurfaceState {
         // RGBA32F, <=16M pixels / 256 MiB; transactional resize peaks at 512 MiB.
         GLuint replacement = 0;
         glCreateTextures(GL_TEXTURE_2D, 1, &replacement);
+        Luminumbra::Rendering::PassGl::label_gl_object(
+            GL_TEXTURE, replacement, "debug_view_pass.replacement");
         if (replacement == 0) {
             return false;
         }
@@ -663,6 +665,8 @@ bool DebugViewPass::prepare_inspector_storage() {
                 return false;
             }
             glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_snapshot->sample_buffer);
+            Luminumbra::Rendering::PassGl::label_gl_object(
+                GL_BUFFER, m_snapshot->sample_buffer, "debug_view_pass.snapshot.sample_buffer");
             // One bounded 48-byte record is required even with inspection closed.
             const InspectorPixel empty{};
             glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(InspectorPixel), &empty, GL_STREAM_READ);
@@ -874,6 +878,8 @@ void DebugViewPass::finish_frame(const RenderContext& ctx) {
         return;
     }
     glBindBuffer(GL_TEXTURE_BUFFER, m_snapshot->metadata);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_BUFFER, m_snapshot->metadata, "debug_view_pass.snapshot.metadata");
     // A failed replacement must never pass the size check using an older store.
     glBufferData(GL_TEXTURE_BUFFER, 0, nullptr, GL_STATIC_DRAW);
     GLint64 metadata_bytes = -1;
@@ -894,6 +900,8 @@ void DebugViewPass::finish_frame(const RenderContext& ctx) {
     }
     glActiveTexture(GL_TEXTURE5);
     glBindTexture(GL_TEXTURE_BUFFER, m_snapshot->metadata_texture);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_TEXTURE, m_snapshot->metadata_texture, "debug_view_pass.snapshot.metadata_texture");
     glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, m_snapshot->metadata);
     m_snapshot->ready = true;
     control.status = m_snapshot->identity_complete ? "Identity snapshot (complete coverage)"
@@ -949,6 +957,8 @@ bool DebugViewPass::retain_images(const RenderContext& ctx) {
             }
         }
         glBindTexture(GL_TEXTURE_2D, m_snapshot->images[index]);
+        Luminumbra::Rendering::PassGl::label_gl_object(
+            GL_TEXTURE, m_snapshot->images[index], "debug_view_pass.snapshot.image");
         GLint immutable = 0;
         glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_IMMUTABLE_FORMAT, &immutable);
         if (immutable == GL_FALSE) {
@@ -1016,12 +1026,16 @@ void DebugViewPass::inspect_snapshot(const RenderContext& ctx) {
         }
         glActiveTexture(GL_TEXTURE4);
         glBindTexture(GL_TEXTURE_2D, m_snapshot->sample_texture);
+        Luminumbra::Rendering::PassGl::label_gl_object(
+            GL_TEXTURE, m_snapshot->sample_texture, "debug_view_pass.snapshot.sample_texture");
         // Zoom is fixed at 9 x 9 nearest texels (324 bytes GPU); only its
         // centre writes the existing 48-byte inspection record. No zoom readback.
         glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 9, 9);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_snapshot->sample_fbo);
+        Luminumbra::Rendering::PassGl::label_gl_object(
+            GL_FRAMEBUFFER, m_snapshot->sample_fbo, "debug_view_pass.snapshot.sample_fbo");
         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,
                                GL_COLOR_ATTACHMENT0,
                                GL_TEXTURE_2D,
@@ -1118,7 +1132,7 @@ void DebugViewPass::init_shader(const std::filesystem::path& root_path) {
 }
 
 void DebugViewPass::init_buffers() {
-    glGenVertexArrays(1, &m_vao); // empty; the VS builds the triangle from gl_VertexID
+    glCreateVertexArrays(1, &m_vao); // empty; the VS builds the triangle from gl_VertexID
     PassGl::label_gl_object(GL_VERTEX_ARRAY, m_vao, "debug_view.vao");
 }
 

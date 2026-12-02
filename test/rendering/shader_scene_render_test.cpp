@@ -345,7 +345,7 @@ void main() {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         }
         const GLuint vertex = CompileSource(GL_VERTEX_SHADER, vertexSource, "sky directions");
-        const GLuint fragment = Compile(GL_FRAGMENT_SHADER, "enhanced_skybox.frag");
+        const GLuint fragment = Compile(GL_FRAGMENT_SHADER, "skybox.frag");
         ASSERT_NE(vertex, 0u);
         ASSERT_NE(fragment, 0u);
         program = Link(vertex, fragment);

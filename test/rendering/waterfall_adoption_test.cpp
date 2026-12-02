@@ -1,6 +1,7 @@
 #include "../fixtures/TerrainFixtureParams.h"
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/FarLodStore.h"
 #include "rendering/WaterfallDetect.h"
 #include "rendering/passes/ParticlePass.h"
 #include "rendering/passes/WaterfallPass.h"
@@ -12,6 +13,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -156,6 +159,161 @@ TEST(WaterfallDetection, EveryFloatParameterRekeysCacheAtMillimetreResolution) {
         EXPECT_EQ(cache.cached_world_count(), 2u);
         EXPECT_EQ(&cache.sites_for(world, initial), original);
     }
+}
+
+TEST(WaterfallDetection, TerrainGenerationParametersRekeyCache) {
+    using namespace Luminumbra::Rendering;
+    using Luminumbra::Systems::SHIELD_WorldSystem;
+    using Luminumbra::Systems::TerrainGenParams;
+    auto terrain = Luminumbra::Test::SyntheticTerrainParams();
+    terrain.rivers_enabled = true;
+    terrain.lakes_enabled = true;
+    const SHIELD_WorldSystem world(nullptr, nullptr, terrain, 777);
+    WaterfallDetectParams detect;
+    detect.half_extent = 0; // Each cache miss surveys only one lattice cell.
+    const auto key = MakeWaterfallDetectKey(world, detect);
+    const auto identical = terrain;
+    const SHIELD_WorldSystem identical_world(nullptr, nullptr, identical, 777);
+    EXPECT_TRUE(key == MakeWaterfallDetectKey(identical_world, detect));
+    EXPECT_EQ(key.terrain_params_hash,
+              Luminumbra::World::ComputeTerrainParamsHash(world.get_params(), world.get_seed()));
+
+    struct FloatParameter {
+        const char* name;
+        float TerrainGenParams::*member;
+    };
+    // Keep the world-input pins alongside the detection-input table above.
+    // Each source is enabled so a changed tuning field is actually consumed.
+    constexpr std::array float_parameters{
+        FloatParameter{"river_frequency", &TerrainGenParams::river_frequency},
+        FloatParameter{"river_pv_min", &TerrainGenParams::river_pv_min},
+        FloatParameter{"river_pv_max", &TerrainGenParams::river_pv_max},
+        FloatParameter{"river_depth", &TerrainGenParams::river_depth},
+        FloatParameter{"river_max_carve", &TerrainGenParams::river_max_carve},
+        FloatParameter{"lake_frequency", &TerrainGenParams::lake_frequency},
+        FloatParameter{"lake_threshold", &TerrainGenParams::lake_threshold},
+        FloatParameter{"lake_depth", &TerrainGenParams::lake_depth},
+        FloatParameter{"lake_max_carve", &TerrainGenParams::lake_max_carve},
+        FloatParameter{"lake_bank_offset", &TerrainGenParams::lake_bank_offset},
+        FloatParameter{"base_amplitude", &TerrainGenParams::base_amplitude},
+        FloatParameter{"height_offset", &TerrainGenParams::height_offset}};
+    for (const auto& parameter : float_parameters) {
+        SCOPED_TRACE(parameter.name);
+        auto changed = terrain;
+        changed.*parameter.member += 0.001f;
+        const SHIELD_WorldSystem changed_world(nullptr, nullptr, changed, 777);
+        EXPECT_FALSE(key == MakeWaterfallDetectKey(changed_world, detect));
+        WaterfallSiteCache cache;
+        const auto* original = &cache.sites_for(world, detect);
+        EXPECT_EQ(&cache.sites_for(identical_world, detect), original);
+        EXPECT_NE(&cache.sites_for(changed_world, detect), original);
+        EXPECT_EQ(cache.cached_world_count(), 2u);
+        EXPECT_EQ(&cache.sites_for(world, detect), original);
+    }
+    struct GateParameter {
+        const char* name;
+        bool TerrainGenParams::*member;
+        bool WaterfallDetectKey::*key_member;
+    };
+    constexpr std::array gates{GateParameter{"rivers_enabled",
+                                             &TerrainGenParams::rivers_enabled,
+                                             &WaterfallDetectKey::rivers_enabled},
+                               GateParameter{"lakes_enabled",
+                                             &TerrainGenParams::lakes_enabled,
+                                             &WaterfallDetectKey::lakes_enabled}};
+    for (const auto& gate : gates) {
+        SCOPED_TRACE(gate.name);
+        auto changed = terrain;
+        changed.*gate.member = false;
+        const SHIELD_WorldSystem changed_world(nullptr, nullptr, changed, 777);
+        const auto changed_key = MakeWaterfallDetectKey(changed_world, detect);
+        EXPECT_TRUE(key.*gate.key_member);
+        EXPECT_FALSE(changed_key.*gate.key_member);
+        EXPECT_FALSE(key == changed_key);
+        // Exact scan gates still distinguish worlds if the terrain hashes collide.
+        auto colliding = changed_key;
+        colliding.terrain_params_hash = key.terrain_params_hash;
+        EXPECT_FALSE(key == colliding);
+    }
+}
+
+TEST(WaterfallDetection, BiomeReliefInputsSupplementSharedTerrainIdentity) {
+    using namespace Luminumbra::Rendering;
+    using Luminumbra::Systems::SHIELD_WorldSystem;
+    auto terrain = Luminumbra::Test::SyntheticTerrainParams();
+    // An empty table path loads no content, but enabling biomes still constructs
+    // the temperature generator consumed by the heightfield's relief modulation.
+    terrain.biomes_enabled = true;
+    terrain.biome_relief_enabled = true;
+    const SHIELD_WorldSystem world(nullptr, nullptr, terrain, 777);
+    WaterfallDetectParams detect;
+    detect.half_extent = 0;
+    const auto key = MakeWaterfallDetectKey(world, detect);
+
+    auto changed_frequency = terrain;
+    changed_frequency.temperature_frequency = std::nextafter(terrain.temperature_frequency, 1.0f);
+    const SHIELD_WorldSystem frequency_world(nullptr, nullptr, changed_frequency, 777);
+    const auto frequency_key = MakeWaterfallDetectKey(frequency_world, detect);
+    EXPECT_EQ(key.terrain_params_hash, frequency_key.terrain_params_hash);
+    EXPECT_EQ(frequency_key.temperature_frequency_bits,
+              std::bit_cast<std::uint32_t>(changed_frequency.temperature_frequency));
+    EXPECT_FALSE(key == frequency_key);
+
+    auto changed_gate = terrain;
+    changed_gate.biomes_enabled = false;
+    const SHIELD_WorldSystem biome_world(nullptr, nullptr, changed_gate, 777);
+    const auto biome_key = MakeWaterfallDetectKey(biome_world, detect);
+    EXPECT_EQ(key.terrain_params_hash, biome_key.terrain_params_hash);
+    EXPECT_TRUE(key.biomes_enabled);
+    EXPECT_FALSE(biome_key.biomes_enabled);
+    EXPECT_FALSE(key == biome_key);
+
+    WaterfallSiteCache cache;
+    const auto* original = &cache.sites_for(world, detect);
+    EXPECT_NE(&cache.sites_for(frequency_world, detect), original);
+    EXPECT_NE(&cache.sites_for(biome_world, detect), original);
+    EXPECT_EQ(cache.cached_world_count(), 3u);
+    EXPECT_EQ(&cache.sites_for(world, detect), original);
+}
+
+TEST(WaterfallDetection, LakeToggleResurveysSharedCacheInEitherOrder) {
+    using namespace Luminumbra::Rendering;
+    using Luminumbra::Systems::SHIELD_WorldSystem;
+    const auto preset = Luminumbra::world::LoadTerrainPreset(
+        std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "worlds/atlas/presets/mountains.json");
+    ASSERT_TRUE(preset.ok);
+    auto terrain = preset.params;
+    terrain.rivers_enabled = false;
+    terrain.lakes_enabled = true;
+    const SHIELD_WorldSystem lakes_on(nullptr, nullptr, terrain, 424242);
+    terrain.lakes_enabled = false; // The two worlds differ only in this scan gate.
+    const SHIELD_WorldSystem lakes_off(nullptr, nullptr, terrain, 424242);
+    const WaterfallDetectParams detect; // Bounded 385 by 385 lattice; same as the visual gate.
+    ASSERT_EQ(lakes_on.get_seed(), lakes_off.get_seed());
+    ASSERT_EQ(lakes_on.water_epoch(), lakes_off.water_epoch());
+    const auto expected = DetectWaterfalls(lakes_on, detect);
+    ASSERT_FALSE(expected.empty());
+    EXPECT_TRUE(std::all_of(
+        expected.begin(), expected.end(), [](const auto& site) { return site.lake_outlet; }));
+    EXPECT_TRUE(DetectWaterfalls(lakes_off, detect).empty());
+    EXPECT_FALSE(MakeWaterfallDetectKey(lakes_on, detect) ==
+                 MakeWaterfallDetectKey(lakes_off, detect));
+
+    WaterfallSiteCache enabled_first;
+    const auto& enabled = enabled_first.sites_for(lakes_on, detect);
+    ASSERT_FALSE(enabled.empty());
+    EXPECT_EQ(HashWaterfallSites(enabled), HashWaterfallSites(expected));
+    EXPECT_TRUE(enabled_first.sites_for(lakes_off, detect).empty());
+    EXPECT_EQ(enabled_first.cached_world_count(), 2u);
+    EXPECT_EQ(&enabled_first.sites_for(lakes_on, detect), &enabled);
+
+    WaterfallSiteCache disabled_first;
+    EXPECT_TRUE(disabled_first.sites_for(lakes_off, detect).empty());
+    const auto& resurveyed = disabled_first.sites_for(lakes_on, detect);
+    EXPECT_FALSE(resurveyed.empty());
+    EXPECT_EQ(HashWaterfallSites(resurveyed), HashWaterfallSites(expected));
+    EXPECT_EQ(disabled_first.cached_world_count(), 2u);
+    EXPECT_TRUE(disabled_first.sites_for(lakes_off, detect).empty());
 }
 
 TEST(WaterfallDetection, ChangedClusteringReturnsFreshSurveyInsteadOfCachedSites) {
