@@ -2854,6 +2854,11 @@ void RenderPipeline::begin_gpu_pass_timing_presentation() {
         m_pass_timing->begin_presentation();
 }
 
+void RenderPipeline::discard_gpu_pass_timing_presentation() {
+    if (m_pass_timing)
+        m_pass_timing->discard_presentation();
+}
+
 void RenderPipeline::end_gpu_pass_timing_presentation() {
     if (!m_pass_timing)
         return;
