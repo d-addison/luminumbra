@@ -56,6 +56,13 @@ float terrain_slope(SHIELD_WorldSystem& w, float x, float z, float step) {
     return std::sqrt(dx * dx + dz * dz);
 }
 
+// Generated water depth (m) at a waterfall crest; the survey prefers deep crests.
+float WaterfallCrestDepth(SHIELD_WorldSystem& w, const WaterfallSite& site) {
+    return std::max(0.0f,
+                    w.WaterLevelAt(site.crest.x, site.crest.z) -
+                        w.GetTerrainHeightAt(site.crest.x, site.crest.z));
+}
+
 // Record the framing INTENT for a POI (camera placed `back` m on the sun side, `up` m above,
 // looking at it). The actual sun-aware camera is computed in the capture loop once the sun
 // direction for this tod is known, so every face the camera sees is sun-lit.
@@ -187,7 +194,8 @@ bool RunSceneSurvey(GLFWwindow* window,
     // --- WATERFALLS (framed from downstream, looking UP at the crest, daytime) -
     {
         const auto& sites = pipeline.waterfall_sites();
-        const auto selected = SelectSurveyWaterfalls(sites);
+        const auto selected = SelectSurveyWaterfalls(
+            sites, [&](const WaterfallSite& site) { return WaterfallCrestDepth(*w, site); });
         for (std::size_t rank = 0; rank < selected.count; ++rank) {
             const auto site_index = selected.indices[rank];
             const auto& site = sites[site_index];
@@ -359,10 +367,7 @@ bool RunSceneSurvey(GLFWwindow* window,
                 {"top_y", diagnostic.top_y},
                 {"bed_y", bed_y},
                 {"flags", static_cast<std::uint32_t>(flags)},
-                {"generated_depth_m",
-                 std::max(0.0f,
-                          w->WaterLevelAt(site.crest.x, site.crest.z) -
-                              w->GetTerrainHeightAt(site.crest.x, site.crest.z))},
+                {"generated_depth_m", WaterfallCrestDepth(*w, site)},
                 {"finite_hydrology", session.FiniteHydrologyEnabled()},
                 {"session_ticked", false}};
             LUMINUMBRA_CORE_INFO("SceneSurveyWaterfall {}", waterfall.dump());

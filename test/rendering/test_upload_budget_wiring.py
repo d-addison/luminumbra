@@ -91,7 +91,8 @@ class UploadBudgetWiring(unittest.TestCase):
         survey = read(RENDERING / "SceneSurvey.cpp")
         self.assertEqual(survey.count("cam = t.poi + t.downstream * t.back"), 1)
         self.assertIn("t.downstream = SurveyWaterfallDownstream(site);", survey)
-        self.assertIn("SelectSurveyWaterfalls(sites)", survey)
+        self.assertIn("SelectSurveyWaterfalls(", survey)
+        self.assertIn("return WaterfallCrestDepth(*w, site);", survey)
 
     def test_waterfall_survey_depth_probe_labels_the_unticked_session(self):
         survey = read(RENDERING / "SceneSurvey.cpp")
@@ -243,7 +244,10 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertIn("world.GetTerrainHeightAt(lip.%s.x, lip.%s.z) - 0.5f" % (endpoint, endpoint), detect)
         draw = compact(body(read(RENDERING / "passes/WaterfallPass.cpp"),
                             "void WaterfallPass::execute("))
-        self.assertLess(draw.index("const float live = m_live_factors[i];"),
+        self.assertIn("const auto uniforms = sheet_uniforms(i);", draw)
+        self.assertIn("glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);", draw)
+        self.assertNotIn("glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);", draw)
+        self.assertLess(draw.index("const float live = uniforms.live_factor;"),
                         draw.index("if (live < 0.02f)"))
         update = compact(body(read(RENDERING / "passes/WaterfallPass.cpp"),
                               "void WaterfallPass::update_liveness("))
@@ -346,12 +350,13 @@ class UploadBudgetWiring(unittest.TestCase):
                       'bp.starts_with("procgen://bush_");', cache)
         draw = compact(body(source, "void GBufferPass::geometry_pass_static_meshes("))
         self.assertIn("cp.anchorSlot = slot->second;", cache)
-        # Each anchor chunk resolves once per frame; edited support drops the prop.
+        # Camera and bounded caster preparation share the same support query.
+        query = compact(body(source, "bool GBufferPass::static_prop_supported("))
+        prepare = compact(body(source, "void GBufferPass::prepare_shadow_casters("))
         lookup = "if (cp.anchorSlot < m_anchorChunks.size() && ctx.world_system) {"
         resolve = "auto chunk = ctx.world_system->find_streamed_chunk(slot.coords); if (chunk && chunk->has_terrain_authority()) {"
-        guard = "if (cp.supportRemoved) { continue; }"
-        # Support is re-evaluated only when the slot's chunk, revision or SDF storage changes.
-        changed = ("if (!same_owner || slot.supportRevision != revision || slot.supportSdf != sdf) {")
+        guard = "if (cp.supportRemoved) { return false; }"
+        changed = "if (!same_owner || slot.supportRevision != revision || slot.supportSdf != sdf) {"
         reeval = ("if (cp.supportGeneration != slot.supportGeneration) { cp.supportRemoved = "
                   "EditedTerrainRemovesAnchor(slot.chunk.get(), cp.position); "
                   "cp.supportGeneration = slot.supportGeneration; }")
@@ -360,19 +365,22 @@ class UploadBudgetWiring(unittest.TestCase):
                        "const float* const sdf = slot.chunk->sdf_data.data();",
                        "!slot.supportOwner.owner_before(slot.chunk) && !slot.chunk.owner_before(slot.supportOwner);",
                        changed, reeval):
-            self.assertIn(needle, draw)
-        self.assertLess(draw.index(resolve), draw.index(changed))
-        self.assertLess(draw.index(changed), draw.index(reeval))
-        self.assertLess(draw.index(reeval), draw.index(guard))
-        self.assertEqual(draw.count("EditedTerrainRemovesAnchor("), 1)
+            self.assertIn(needle, query)
+        self.assertLess(query.index(resolve), query.index(changed))
+        self.assertLess(query.index(changed), query.index(reeval))
+        self.assertLess(query.index(reeval), query.index(guard))
+        self.assertEqual(query.count("EditedTerrainRemovesAnchor("), 1)
         header = compact(read(RENDERING / "passes/GBufferPass.h"))
         for field in ("mutable std::uint32_t supportGeneration = 0; mutable bool supportRemoved = false;",
                       "std::weak_ptr<const ::Luminumbra::Chunk> supportOwner;",
                       "std::uint32_t supportGeneration = 1;"):
             self.assertIn(field, header)
-        self.assertLess(draw.index("if (culled)"), draw.index(lookup))
-        self.assertLess(draw.index(lookup), draw.index(guard))
-        self.assertLess(draw.index(guard), draw.index("batch.mats.push_back(cp.model)"))
+        for caller in (draw, prepare):
+            self.assertIn("if (!static_prop_supported(ctx, cp))", caller)
+            self.assertIn("release_anchor_chunks();", caller)
+        self.assertLess(draw.index("if (culled)"), draw.index("if (!static_prop_supported(ctx, cp))"))
+        self.assertLess(draw.index("if (!static_prop_supported(ctx, cp))"),
+                        draw.index("batch.mats.push_back(cp.model)"))
         support = compact(read(RENDERING / "TerrainAnchor.h"))
         for check in ("!chunk->has_terrain_authority()", "chunk->sdf_data.size() != volume",
                       "!std::isfinite(sample)", "density > 0.5f",
@@ -3732,7 +3740,7 @@ class SkyAppearanceWiring(unittest.TestCase):
         # Stars use one path after LUT/fallback selection, rather than a capture override.
         main = body(shader, "void main()")
         self.assertGreater(main.index("skyColor += renderStars("),
-                           main.index("skyColor = legacyGradient("))
+                           main.index("daylightSky = legacyGradient(viewDir);"))
 
     def test_stars_use_compact_radial_profiles_without_grid_noise_thresholds(self):
         shader = read(ROOT / "res/shaders/enhanced_skybox.frag")

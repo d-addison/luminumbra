@@ -34,8 +34,8 @@ std::vector<WaterfallSite> DetectWaterfalls(const Luminumbra::Systems::SHIELD_Wo
                                             const WaterfallDetectParams& params) {
     std::vector<WaterfallSite> sites;
 
-    // Rivers carve the drops; with no river course there are no waterfalls.
-    if (!world.get_params().rivers_enabled) {
+    // Rivers and lake outlets are independent sources of waterfall lips.
+    if (!world.get_params().rivers_enabled && !world.get_params().lakes_enabled) {
         return sites;
     }
 
@@ -50,87 +50,89 @@ std::vector<WaterfallSite> DetectWaterfalls(const Luminumbra::Systems::SHIELD_Wo
     // run. If the channel surface drops >= min_drop with slope >= min_steepness
     // over that run, the cell is a waterfall lip. PURE: every value is a
     // function of (seed, params) via RiverInfluenceAt + GetTerrainHeightAt.
-    for (int zi = 0; zi < side; ++zi) {
-        const float cz = static_cast<float>(-half) + static_cast<float>(zi) * step;
-        for (int xi = 0; xi < side; ++xi) {
-            const float cx = static_cast<float>(-half) + static_cast<float>(xi) * step;
+    if (world.get_params().rivers_enabled) {
+        for (int zi = 0; zi < side; ++zi) {
+            const float cz = static_cast<float>(-half) + static_cast<float>(zi) * step;
+            for (int xi = 0; xi < side; ++xi) {
+                const float cx = static_cast<float>(-half) + static_cast<float>(xi) * step;
 
-            const float influence = world.RiverInfluenceAt(cx, cz);
-            if (influence <= params.river_threshold) {
-                continue;
-            }
-
-            const float h0 = world.GetTerrainHeightAt(cx, cz);
-
-            // Downhill gradient (central difference over one lattice step). The
-            // flow heads toward the lower neighbour; a near-flat column has no
-            // fall.
-            const float hxp = world.GetTerrainHeightAt(cx + step, cz);
-            const float hxn = world.GetTerrainHeightAt(cx - step, cz);
-            const float hzp = world.GetTerrainHeightAt(cx, cz + step);
-            const float hzn = world.GetTerrainHeightAt(cx, cz - step);
-            glm::vec2 grad((hxp - hxn), (hzp - hzn)); // points uphill scaled by 2*step
-            const float grad_len = std::sqrt(grad.x * grad.x + grad.y * grad.y);
-            if (grad_len < 1e-4f) {
-                continue;
-            }
-            // Downhill unit direction.
-            const glm::vec2 down(-grad.x / grad_len, -grad.y / grad_len);
-
-            // Walk downstream until the cumulative drop qualifies, the river
-            // course ends, or we exceed max_run.
-            const int max_steps = std::max(1, static_cast<int>(params.max_run / step));
-            float run = 0.0f;
-            float prev_h = h0;
-            float best_drop = 0.0f;
-            float best_run = 0.0f;
-            glm::vec3 best_foot(cx, h0, cz);
-            for (int s = 1; s <= max_steps; ++s) {
-                const float sx = cx + down.x * step * static_cast<float>(s);
-                const float sz = cz + down.y * step * static_cast<float>(s);
-                const float hs = world.GetTerrainHeightAt(sx, sz);
-                // Must keep descending; an uphill sample ends the run.
-                if (hs > prev_h + 0.05f) {
-                    break;
+                const float influence = world.RiverInfluenceAt(cx, cz);
+                if (influence <= params.river_threshold) {
+                    continue;
                 }
-                run += step;
-                const float drop = h0 - hs;
-                if (drop > best_drop) {
-                    best_drop = drop;
-                    best_run = run;
-                    best_foot = glm::vec3(sx, hs, sz);
+
+                const float h0 = world.GetTerrainHeightAt(cx, cz);
+
+                // Downhill gradient (central difference over one lattice step). The
+                // flow heads toward the lower neighbour; a nearly flat column has no
+                // fall.
+                const float hxp = world.GetTerrainHeightAt(cx + step, cz);
+                const float hxn = world.GetTerrainHeightAt(cx - step, cz);
+                const float hzp = world.GetTerrainHeightAt(cx, cz + step);
+                const float hzn = world.GetTerrainHeightAt(cx, cz - step);
+                glm::vec2 grad((hxp - hxn), (hzp - hzn)); // points uphill scaled by 2*step
+                const float grad_len = std::sqrt(grad.x * grad.x + grad.y * grad.y);
+                if (grad_len < 1e-4f) {
+                    continue;
                 }
-                prev_h = hs;
-                // Stop scanning once we have a clearly qualifying drop so the
-                // run measures the cliff, not the whole valley descent.
-                if (best_drop >= params.min_drop && best_run > 0.0f) {
-                    const float slope_now = best_drop / std::max(best_run, step);
-                    if (slope_now >= params.min_steepness) {
+                // Downhill unit direction.
+                const glm::vec2 down(-grad.x / grad_len, -grad.y / grad_len);
+
+                // Walk downstream until the cumulative drop qualifies, the river
+                // course ends, or we exceed max_run.
+                const int max_steps = std::max(1, static_cast<int>(params.max_run / step));
+                float run = 0.0f;
+                float prev_h = h0;
+                float best_drop = 0.0f;
+                float best_run = 0.0f;
+                glm::vec3 best_foot(cx, h0, cz);
+                for (int s = 1; s <= max_steps; ++s) {
+                    const float sx = cx + down.x * step * static_cast<float>(s);
+                    const float sz = cz + down.y * step * static_cast<float>(s);
+                    const float hs = world.GetTerrainHeightAt(sx, sz);
+                    // Must keep descending; an uphill sample ends the run.
+                    if (hs > prev_h + 0.05f) {
                         break;
                     }
+                    run += step;
+                    const float drop = h0 - hs;
+                    if (drop > best_drop) {
+                        best_drop = drop;
+                        best_run = run;
+                        best_foot = glm::vec3(sx, hs, sz);
+                    }
+                    prev_h = hs;
+                    // Stop scanning once we have a clearly qualifying drop so the
+                    // run measures the cliff, not the whole valley descent.
+                    if (best_drop >= params.min_drop && best_run > 0.0f) {
+                        const float slope_now = best_drop / std::max(best_run, step);
+                        if (slope_now >= params.min_steepness) {
+                            break;
+                        }
+                    }
                 }
-            }
 
-            if (best_drop < params.min_drop || best_run <= 0.0f) {
-                continue;
-            }
-            const float steepness = best_drop / std::max(best_run, step);
-            if (steepness < params.min_steepness) {
-                continue;
-            }
+                if (best_drop < params.min_drop || best_run <= 0.0f) {
+                    continue;
+                }
+                const float steepness = best_drop / std::max(best_run, step);
+                if (steepness < params.min_steepness) {
+                    continue;
+                }
 
-            LipCandidate lip;
-            lip.crest = glm::vec3(cx, h0, cz);
-            lip.foot = best_foot;
-            lip.drop = best_drop;
-            lip.run = best_run;
-            lip.steepness = steepness;
-            lip.flow = down;
-            // Channel width estimate: the influence band scaled by the carve
-            // footprint (a centre column influence ~1 is the widest). Clamp to a
-            // sane visual range so the sheet stays a channel, not a wall.
-            lip.width = std::clamp(2.0f + influence * 6.0f, 2.0f, 12.0f);
-            lips.push_back(lip);
+                LipCandidate lip;
+                lip.crest = glm::vec3(cx, h0, cz);
+                lip.foot = best_foot;
+                lip.drop = best_drop;
+                lip.run = best_run;
+                lip.steepness = steepness;
+                lip.flow = down;
+                // Channel width estimate: the influence band scaled by the carve
+                // footprint (a centre column influence ~1 is the widest). Clamp to a
+                // sane visual range so the sheet stays a channel, not a wall.
+                lip.width = std::clamp(2.0f + influence * 6.0f, 2.0f, 12.0f);
+                lips.push_back(lip);
+            }
         }
     }
 
@@ -359,12 +361,23 @@ uint64_t HashWaterfallSites(const std::vector<WaterfallSite>& sites) {
 
 WaterfallDetectKey MakeWaterfallDetectKey(const Luminumbra::Systems::SHIELD_WorldSystem& world,
                                           const WaterfallDetectParams& params) {
+    // Eleven floats and one int have stable layout on the supported ABIs.
+    // Adding a parameter must update the key builder, equality/hash and table test.
+    static_assert(sizeof(WaterfallDetectParams) == 11 * sizeof(float) + sizeof(int),
+                  "Update the waterfall cache key and parameter coverage test");
     WaterfallDetectKey key;
     key.seed = world.get_seed();
     key.half_extent = params.half_extent;
     key.lattice_step_milli = quant_mm(params.lattice_step);
     key.min_drop_milli = quant_mm(params.min_drop);
     key.min_steepness_milli = quant_mm(params.min_steepness);
+    key.max_run_milli = quant_mm(params.max_run);
+    key.river_threshold_milli = quant_mm(params.river_threshold);
+    key.cluster_radius_milli = quant_mm(params.cluster_radius);
+    key.lake_surface_epsilon_milli = quant_mm(params.lake_surface_epsilon);
+    key.lake_outlet_min_drop_milli = quant_mm(params.lake_outlet_min_drop);
+    key.lake_outlet_min_steepness_milli = quant_mm(params.lake_outlet_min_steepness);
+    key.lake_outlet_max_run_milli = quant_mm(params.lake_outlet_max_run);
     key.min_crest_water_depth_milli = quant_mm(params.min_crest_water_depth);
     key.water_epoch = world.water_epoch(); // terraform edits re-key
     return key;
@@ -377,6 +390,14 @@ std::size_t WaterfallSiteCache::KeyHash::operator()(const WaterfallDetectKey& k)
     h = Core::Fnv1a64(&k.lattice_step_milli, sizeof(k.lattice_step_milli), h);
     h = Core::Fnv1a64(&k.min_drop_milli, sizeof(k.min_drop_milli), h);
     h = Core::Fnv1a64(&k.min_steepness_milli, sizeof(k.min_steepness_milli), h);
+    h = Core::Fnv1a64(&k.max_run_milli, sizeof(k.max_run_milli), h);
+    h = Core::Fnv1a64(&k.river_threshold_milli, sizeof(k.river_threshold_milli), h);
+    h = Core::Fnv1a64(&k.cluster_radius_milli, sizeof(k.cluster_radius_milli), h);
+    h = Core::Fnv1a64(&k.lake_surface_epsilon_milli, sizeof(k.lake_surface_epsilon_milli), h);
+    h = Core::Fnv1a64(&k.lake_outlet_min_drop_milli, sizeof(k.lake_outlet_min_drop_milli), h);
+    h = Core::Fnv1a64(
+        &k.lake_outlet_min_steepness_milli, sizeof(k.lake_outlet_min_steepness_milli), h);
+    h = Core::Fnv1a64(&k.lake_outlet_max_run_milli, sizeof(k.lake_outlet_max_run_milli), h);
     h = Core::Fnv1a64(&k.min_crest_water_depth_milli, sizeof(k.min_crest_water_depth_milli), h);
     h = Core::Fnv1a64(&k.water_epoch, sizeof(k.water_epoch), h); //
     return static_cast<std::size_t>(h);

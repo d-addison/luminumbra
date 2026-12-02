@@ -1,8 +1,10 @@
 name: Release cut
 
 # GitHub runs schedule and workflow_dispatch only from the default branch
-# (main). An identical copy of this file is kept on main, so scheduled cuts
-# run there and still execute the trusted scripts from devel.
+# (main). After this workflow lands on devel, a separate bootstrap pull request
+# must install a byte-identical copy on main before scheduled runs exist.
+# Later promotions carry the current copy to main; drift warns without blocking
+# the promotion that repairs it. Runs execute the trusted scripts from devel.
 #
 # Release candidates live on main, because the release validator trusts only
 # commits on main's first-parent history. devel is promoted to main by a pull
@@ -61,12 +63,18 @@ jobs:
           set -euo pipefail
           echo "action=NOOP" >> "$GITHUB_OUTPUT"
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main +refs/heads/devel:refs/remotes/origin/devel
+          main_workflow="${RUNNER_TEMP}/release-cut-main.yml"
+          git show refs/remotes/origin/main:.github/workflows/release-cut.yml > "$main_workflow" || rm -f "$main_workflow"
+          python3 -I -B tools/release/release_cut.py workflow-drift \
+            --main-file "$main_workflow" --devel-file .github/workflows/release-cut.yml \
+            --github-summary "$GITHUB_STEP_SUMMARY"
           gh api --paginate "repos/${GITHUB_REPOSITORY}/milestones?state=all&per_page=100" --jq '.[]' | jq -s '.' > milestones.json
           git ls-remote --tags origin 'refs/tags/v*' > tags.txt
           git ls-remote --heads origin 'refs/heads/release/*' > branches.txt
           gh pr list --state open --limit 200 --json headRefName > open-prs.json
           gh release list --limit 200 --json tagName,isDraft > releases.json
           git show refs/remotes/origin/main:VERSION > main-version.txt || : > main-version.txt
+          git show refs/remotes/origin/devel:VERSION > devel-version.txt || : > devel-version.txt
           # Is the devel head already part of main (promoted)? Only 0 and 1 are answers.
           if git merge-base --is-ancestor refs/remotes/origin/devel refs/remotes/origin/main; then
             devel_in_main=true
@@ -127,6 +135,7 @@ jobs:
             python3 -I -B tools/release/release_cut.py decide --branch "$branch" --head "$head" \
               --version-file version.txt --milestones milestones.json --gates gates.json --tags tags.txt \
               --main-version-file main-version.txt --branches branches.txt --open-prs open-prs.json \
+              --devel-version-file devel-version.txt \
               --releases releases.json --devel-in-main "$devel_in_main" > decision.json
             action=$(jq -r '.action' decision.json)
             tag=$(jq -r '.tag' decision.json)

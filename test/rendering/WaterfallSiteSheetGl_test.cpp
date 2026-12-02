@@ -1,12 +1,16 @@
+#include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
 #include "../support/WorldgenTestData.h"
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/PixelIo.h"
 #include "luminumbra_client/rendering/RenderPipeline.h"
+#include "luminumbra_client/rendering/Shader.h"
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/systems/WaterSystem.h"
+#include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/GameSession.h"
 
 #include <gtest/gtest.h>
@@ -22,7 +26,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -544,9 +550,32 @@ void RunScenario(int run, std::array<SiteMeasurement, 2>& results, SiteCensus& c
     census = MeasureCensus(*world_system, pipeline.waterfall_sites());
     EXPECT_EQ(census.seed_depth_ge_0_005, census.total);
     EXPECT_EQ(census.seed_depth_ge_0_05, census.total);
-    EXPECT_EQ(census.seed_depth_ge_0_25, census.total);
-    const auto selected = SelectSurveyWaterfalls(pipeline.waterfall_sites());
+    // Default admission is 5 cm; retain the former full-depth invariant on an
+    // explicitly strict survey rather than requiring every drawable lip to be full.
+    WaterfallDetectParams strict;
+    strict.min_crest_water_depth = 0.25f;
+    const auto strict_census =
+        MeasureCensus(*world_system, DetectWaterfalls(*world_system, strict));
+    EXPECT_GT(strict_census.total, 0U);
+    EXPECT_EQ(strict_census.seed_depth_ge_0_25, strict_census.total);
+    EXPECT_GE(census.total, strict_census.total);
+    // Admission now includes shallow (5 cm to 25 cm) crests whose generated water
+    // can legitimately drain once the simulation runs, retiring their sheet. This
+    // measurement asserts that a healthy sheet keeps drawing after ticks. The survey
+    // selection ranks full-depth crests first, so it must pick only those here.
+    const auto selected =
+        SelectSurveyWaterfalls(pipeline.waterfall_sites(), [&](const WaterfallSite& site) {
+            return std::max(0.0f,
+                            world_system->WaterLevelAt(site.crest.x, site.crest.z) -
+                                world_system->GetTerrainHeightAt(site.crest.x, site.crest.z));
+        });
     ASSERT_EQ(selected.count, results.size());
+    for (std::size_t rank = 0; rank < selected.count; ++rank) {
+        const auto& site = pipeline.waterfall_sites().at(selected.indices[rank]);
+        EXPECT_GE(world_system->WaterLevelAt(site.crest.x, site.crest.z) -
+                      world_system->GetTerrainHeightAt(site.crest.x, site.crest.z),
+                  kWaterfallFullCrestDepth);
+    }
     // Read the exact CPU bake, including its pool placement, without submitting
     // extra GL geometry. Retain it to restore the same dressing after cancellation.
     const auto geometry = pipeline.build_waterfall_geometry(*world_system);
@@ -633,6 +662,65 @@ void RunScenario(int run, std::array<SiteMeasurement, 2>& results, SiteCensus& c
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     }
     world_system->wait_for_streaming_jobs();
+}
+
+TEST(WaterfallSiteSheetGl, ExecuteSubmitsUploadedCrestAfterLiveTopMoves) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.base_amplitude = params.peaks_amplitude = 0.0f;
+    params.continental_spline = {{-1, 0}, {1, 0}};
+    params.rivers_enabled = true;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    Systems::SHIELD_WorldSystem world_system(nullptr, nullptr, params, 777);
+    Systems::WaterSystem water(nullptr, &world_system);
+    const auto chunk = std::make_shared<Chunk>(IVec3(0, 0, 0));
+    water.InitializeGeneratedWater(*chunk);
+    ASSERT_TRUE(world_system.adopt_streamed_chunk(chunk));
+    const float bed = world_system.GetTerrainHeightAt(0.5f, 0.5f);
+    WaterfallPass pass;
+    pass.init_shader(fs::path(LUMINUMBRA_SOURCE_ROOT));
+    ASSERT_TRUE(pass.shader());
+    ASSERT_TRUE(pass.shader()->IsValid());
+    WaterfallPass::PreparedGeometry geometry;
+    geometry.sites.resize(1);
+    geometry.sites[0].crest = {0.5f, bed + 3.82f, 0.5f};
+    geometry.sites[0].foot = {0.5f, bed - 3.0f, 4.5f};
+    geometry.vertices.resize(kFloatsPerSite, 0.0f);
+    for (const auto vertex : std::array<std::size_t, 3>{0, 3, 5}) {
+        geometry.vertices[vertex * 6 + 1] = bed + 0.4f;
+    }
+    pass.begin_adoption(std::move(geometry));
+    ASSERT_TRUE(pass.adopt_next(nullptr, {}));
+    Camera camera;
+    RenderContext draw_context;
+    draw_context.camera = &camera;
+    draw_context.screen_width = kWidth;
+    draw_context.screen_height = kHeight;
+    const auto program = pass.shader()->Id();
+    const GLint crest_location = glGetUniformLocation(program, "u_crest_y");
+    const GLint foot_location = glGetUniformLocation(program, "u_foot_y");
+    ASSERT_GE(crest_location, 0);
+    ASSERT_GE(foot_location, 0);
+    // Raising and lowering both exceed the upload threshold; the generated lip
+    // stays fixed, so reading GL catches the original misplaced foam band.
+    for (const float depth : {0.4f, 0.8f, 0.1f}) {
+        std::fill(chunk->water_level_data.begin(), chunk->water_level_data.end(), bed + depth);
+        pass.update_liveness(world_system, nullptr);
+        pass.execute(draw_context);
+        ASSERT_EQ(pass.sheet_diagnostic(0).sheet_draws, 1U);
+        float crest_y = 0.0f;
+        float foot_y = 0.0f;
+        glGetUniformfv(program, crest_location, &crest_y);
+        glGetUniformfv(program, foot_location, &foot_y);
+        EXPECT_FLOAT_EQ(crest_y, bed + depth);
+        EXPECT_FLOAT_EQ(crest_y, pass.sheet_diagnostic(0).top_y);
+        EXPECT_NE(crest_y, pass.waterfall_sites()[0].crest.y);
+        EXPECT_FLOAT_EQ(foot_y, pass.waterfall_sites()[0].foot.y);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 TEST(WaterfallSiteSheetGl, TallestBakedSitesDrawAtTheirTerrainAfterSessionTicksDeterministically) {

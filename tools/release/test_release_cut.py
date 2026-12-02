@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -294,7 +295,8 @@ class DecisionTests(unittest.TestCase):
     def finalization(self, **changes):
         """Main at 0.3.2-rc.1, tagged at its head, release published."""
         values = main_inputs(tags={"v0.3.2-rc.1": HEAD}, branches=[], open_prs=[],
-                             releases=published("v0.3.2-rc.1"), main_version_text="0.3.2-rc.1")
+                             releases=published("v0.3.2-rc.1"), main_version_text="0.3.2-rc.1",
+                             devel_version_text="0.3.2-dev", devel_in_main=True)
         values.update(changes)
         return values
 
@@ -303,6 +305,48 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual((decision.action, decision.tag, decision.sha), ("FINALIZE", "", HEAD))
         self.assertEqual((decision.branch, decision.base, decision.version), ("release/v0.3.2", "main", "0.3.2"))
         self.assertIn("v0.3.2-rc.1", decision.reason)
+
+    def test_finalize_waits_for_same_core_changes_to_be_repromoted(self):
+        values = self.finalization(devel_in_main=False)
+        self.noop(values, "re-promotion as rc.N+1")
+        for version in ("0.3.2", "0.3.2-rc.2"):
+            with self.subTest(version=version):
+                self.noop({**values, "devel_version_text": version}, "re-promotion as rc.N+1")
+        # Model the workflow's first non-NOOP decision: it must reach devel.
+        promotion = self.promotion(tags=values["tags"], main_version_text=values["version_text"])
+        decisions = [cut.decide(**state) for state in (values, promotion)]
+        first = next(decision for decision in decisions if decision.action != "NOOP")
+        self.assertEqual((first.action, first.version), ("PROMOTE", "0.3.2-rc.2"))
+        promotion["gates"]["results"]["release-gates"] = "fail"
+        self.assertEqual([cut.decide(**state).action for state in (values, promotion)], ["NOOP", "NOOP"])
+
+    def test_finalize_allows_same_core_already_in_main(self):
+        self.assertEqual(cut.decide(**self.finalization(devel_in_main=True)).action, "FINALIZE")
+
+    def test_finalize_allows_other_devel_cores(self):
+        for version in ("0.3.1-dev", "0.3.3-dev\r\n", "0.4.0-dev", "0.10.0-dev", "1.0.0-dev"):
+            for in_main in (False, True):
+                with self.subTest(version=version, in_main=in_main):
+                    self.assertEqual(cut.decide(**self.finalization(
+                        devel_version_text=version, devel_in_main=in_main)).action, "FINALIZE")
+
+    def test_finalize_refuses_missing_devel_version(self):
+        values = self.finalization()
+        del values["devel_version_text"]
+        self.noop(values, "devel VERSION")
+
+    def test_finalize_refuses_malformed_devel_version(self):
+        for version in (None, "", "0.3", "0.3.2-de", "0.3.2-dev\n0.3.3-dev", "00.3.2-dev",
+                        "0.3.2-rc.0", "garbage", 7, True, [], {}):
+            for in_main in (False, True):
+                with self.subTest(version=version, in_main=in_main):
+                    self.noop(self.finalization(devel_version_text=version, devel_in_main=in_main),
+                              "devel VERSION")
+
+    def test_finalize_refuses_unknown_ancestry(self):
+        for value in (None, "false", "true", 0, 1, [], {}):
+            with self.subTest(value=value):
+                self.noop(self.finalization(devel_in_main=value), "devel head is required")
 
     def test_finalize_needs_a_published_release_and_green_gates(self):
         for releases in (None, "x", [None], [{"tagName": "v0.3.2-rc.1"}], [{"tagName": "v0.3.2-rc.1", "isDraft": "no"}]):
@@ -492,14 +536,31 @@ class CliTests(unittest.TestCase):
     def test_finalization_inputs_through_the_cli(self):
         self.files["VERSION"].write_text("0.3.2-rc.1\n", encoding="utf-8")
         self.files["tags"].write_text(f"{HEAD}\trefs/tags/v0.3.2-rc.1\n", encoding="utf-8")
-        branches, prs, releases = (self.root / name for name in ("branches", "prs", "releases"))
+        branches, prs, releases, devel = (self.root / name for name in ("branches", "prs", "releases", "devel"))
         branches.write_text(f"{HEAD}\trefs/heads/release/v0.3.2-rc.1\n", encoding="utf-8")
         prs.write_text("[]", encoding="utf-8")
         releases.write_text(json.dumps([{"tagName": "v0.3.2-rc.1", "isDraft": False}]), encoding="utf-8")
-        extra = ("--branches", str(branches), "--open-prs", str(prs), "--releases", str(releases))
+        devel.write_bytes(b"0.3.2-dev\r\n")
+        extra = ("--branches", str(branches), "--open-prs", str(prs), "--releases", str(releases),
+                 "--devel-in-main", "true", "--devel-version-file", str(devel))
         decision = json.loads(self.decide_cli(*extra, branch="main").stdout)
         self.assertEqual((decision["action"], decision["branch"], decision["base"], decision["version"]),
                          ("FINALIZE", "release/v0.3.2", "main", "0.3.2"))
+        self.assertEqual(json.loads(self.decide_cli(*extra[:-4], "--devel-in-main", "true",
+                                                  branch="main").stdout)["action"], "NOOP")
+        for invalid in (b"", b"0.3.2-de", b"\xff"):
+            devel.write_bytes(invalid)
+            self.assertEqual(json.loads(self.decide_cli(*extra, branch="main").stdout)["action"], "NOOP")
+        devel.unlink()
+        for directory in (False, True):
+            if directory:
+                devel.mkdir()
+            result = self.decide_cli(*extra, branch="main")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["action"], "NOOP")
+            self.assertIn("::warning::input unreadable:", result.stderr)
+        devel.rmdir()
+        devel.write_text("0.3.2-dev", encoding="utf-8")
         releases.write_text(json.dumps([{"tagName": "v0.3.2-rc.1", "isDraft": True}]), encoding="utf-8")
         self.assertEqual(json.loads(self.decide_cli(*extra, branch="main").stdout)["action"], "NOOP")
         self.assertEqual(json.loads(self.decide_cli(branch="main").stdout)["action"], "NOOP")
@@ -588,6 +649,97 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.run_cli("decide").returncode, 2)
         self.assertEqual(self.run_cli("check-tag").returncode, 2)
 
+    def test_workflow_drift_cli_warns_and_summarizes_without_failing(self):
+        main, devel, summary = (self.root / name for name in ("main.yml", "devel.yml", "summary"))
+        devel.write_bytes(b"name: Release cut\n")
+        for content, status in ((None, "missing-on-main"), (b"old\n", "different"),
+                                (devel.read_bytes(), "identical")):
+            if content is not None:
+                main.write_bytes(content)
+            summary.write_text("", encoding="utf-8")
+            result = self.run_cli("workflow-drift", "--main-file", str(main), "--devel-file", str(devel),
+                                  "--github-summary", str(summary))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(status, result.stdout)
+            if status == "identical":
+                self.assertNotIn("::warning::", result.stdout)
+                self.assertEqual(summary.read_text(encoding="utf-8"), "")
+            else:
+                self.assertIn("::warning::", result.stdout)
+                self.assertIn(status, summary.read_text(encoding="utf-8"))
+                self.assertIn("promotion", summary.read_text(encoding="utf-8"))
+        devel.unlink()
+        result = self.run_cli("workflow-drift", "--main-file", str(main), "--devel-file", str(devel),
+                              "--github-summary", str(self.root))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("::warning::", result.stdout)
+        self.assertIn("unreadable", result.stdout)
+        self.assertIn("::warning::summary unwritable:", result.stderr)
+
+
+class WorkflowDriftTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.main = self.root / "main.yml"
+        self.devel = self.root / "devel.yml"
+        self.main.write_bytes(b"name: Release cut\n")
+        self.devel.write_bytes(self.main.read_bytes())
+
+    def test_identical(self):
+        self.assertEqual(cut.workflow_drift(self.main, self.devel), "identical")
+        self.main.write_bytes(b"")
+        self.devel.write_bytes(b"")
+        self.assertEqual(cut.workflow_drift(self.main, self.devel), "identical")
+
+    def test_differing_including_line_endings_and_partial_data(self):
+        for data in (b"name: Other\n", b"name: Release cut\r\n", b"name:", b"", b"\xff"):
+            with self.subTest(data=data):
+                self.main.write_bytes(data)
+                self.assertEqual(cut.workflow_drift(self.main, self.devel), "different")
+
+    def test_missing_on_main(self):
+        self.main.unlink()
+        self.assertEqual(cut.workflow_drift(self.main, self.devel), "missing-on-main")
+
+    def test_missing_devel_or_unreadable_files(self):
+        self.devel.unlink()
+        self.assertEqual(cut.workflow_drift(self.main, self.devel), "unreadable")
+        self.devel.mkdir()
+        self.assertEqual(cut.workflow_drift(self.main, self.devel), "unreadable")
+        self.devel.rmdir()
+        self.devel.write_bytes(b"name: Release cut\n")
+        self.main.unlink()
+        self.main.mkdir()
+        self.assertEqual(cut.workflow_drift(self.main, self.devel), "unreadable")
+        with patch.object(cut.os, "open", side_effect=PermissionError("denied")):
+            self.assertEqual(cut.workflow_drift(self.main, self.devel), "unreadable")
+
+    def test_oversize_and_special_files_are_bounded(self):
+        for path in (self.main, self.devel):
+            original = path.read_bytes()
+            path.write_bytes(b"x" * (1024 * 1024 + 1))
+            self.assertEqual(cut.workflow_drift(self.main, self.devel), "unreadable")
+            path.unlink()
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(path)
+                self.assertEqual(cut.workflow_drift(self.main, self.devel), "unreadable")
+                path.unlink()
+            path.write_bytes(original)
+
+    def test_growth_after_stat_is_bounded(self):
+        metadata = self.main.stat()
+        self.main.write_bytes(b"x" * (1024 * 1024 + 1))
+        with patch.object(cut.os, "fstat", return_value=metadata):
+            self.assertEqual(cut.workflow_drift(self.main, self.devel), "unreadable")
+
+    def test_main_read_errors_are_drift(self):
+        with patch.object(cut, "_read_workflow", side_effect=[b"workflow", PermissionError("denied")]):
+            self.assertEqual(cut.workflow_drift(self.main, self.devel), "unreadable")
+        with patch.object(cut, "_read_workflow", side_effect=[b"workflow", ValueError("invalid")]):
+            self.assertEqual(cut.workflow_drift(self.main, self.devel), "unreadable")
+
 
 class HistoryRuleTests(unittest.TestCase):
     """Every tag the cut would create must pass the validator's main-history rule.
@@ -667,7 +819,7 @@ class HistoryRuleTests(unittest.TestCase):
             values = inputs(branch=branch, version_text=version, head_sha=head, tags=dict(self.tags),
                             gates=dict(commit=head, results={name: "pass" for name in cut.REQUIRED_GATES}))
             values.update(main_version_text=main_version, branches=[], open_prs=[],
-                          devel_in_main=devel_in_main, **extra)
+                          devel_in_main=devel_in_main, devel_version_text=self.git("show", "devel:VERSION"), **extra)
             decision = cut.decide(**values)
             self.decisions.append((label, branch, decision))
             found[branch] = decision
@@ -693,6 +845,7 @@ class HistoryRuleTests(unittest.TestCase):
         self.git("add", "-A")
         self.commit("Fix after rc.1")
         found = self.decide_everywhere("fix on devel", releases=releases)
+        self.assertEqual(found["main"].action, "NOOP")
         self.assertEqual((found["devel"].action, found["devel"].version), ("PROMOTE", "0.3.2-rc.2"))
         rc2 = self.promote("0.3.2-rc.2")
         found = self.decide_everywhere("rc.2 on main", releases=releases)
@@ -775,6 +928,24 @@ class WorkflowTests(unittest.TestCase):
             self.assertRegex(shell, r"gh api --include --paginate [^\n]*" + endpoint)
         self.assertIn('milestones?state=all&per_page=100', shell)
         self.assertIn('--repository-id "$RELEASE_REPOSITORY_ID"', shell)
+
+    def test_decide_passes_devel_version_and_ancestry_before_the_loop(self):
+        shell = job_blocks(self.workflow)["decide"].split("        run: |\n", 1)[1]
+        before, loop = shell.split("for branch in main devel; do", 1)
+        self.assertIn('git show refs/remotes/origin/devel:VERSION > devel-version.txt || : > devel-version.txt', before)
+        self.assertIn('--devel-version-file devel-version.txt', loop)
+        self.assertIn('--devel-in-main "$devel_in_main"', loop)
+
+    def test_decide_reports_workflow_drift_after_fetch_without_a_failure_guard(self):
+        shell = job_blocks(self.workflow)["decide"].split("        run: |\n", 1)[1]
+        capture = 'git show refs/remotes/origin/main:.github/workflows/release-cut.yml'
+        compare = 'python3 -I -B tools/release/release_cut.py workflow-drift'
+        self.assertLess(shell.index("git fetch"), shell.index(capture))
+        self.assertLess(shell.index(capture), shell.index(compare))
+        self.assertLess(shell.index(compare), shell.index("for branch in main devel; do"))
+        self.assertIn('|| rm -f "$main_workflow"', shell)
+        self.assertIn('--main-file "$main_workflow" --devel-file .github/workflows/release-cut.yml', shell)
+        self.assertIn('--github-summary "$GITHUB_STEP_SUMMARY"', shell)
 
     @staticmethod
     def branch_blocks(shell):

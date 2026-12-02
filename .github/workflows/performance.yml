@@ -238,13 +238,13 @@ jobs:
         # and generated synthetic assets; the contract job needs neither.
         run: |
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
-            xvfb-run -a ctest --preset perf --no-tests=error \
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --preset perf --no-tests=error \
               -R '^(RenderTraversalIntegrated|RenderWorkloadSaveLoadIntegrated|RenderWorkloadNoAudioIntegrated|RenderBenchmarkStreamRadiusRefusal|RenderEscapingAudioRefusal|RenderAbsoluteTextureRefusal|RenderParentRelativeTextureRefusal|RenderSceneConfigSeparateRefusal|RenderSceneConfigAssignmentRefusal|RenderExistingWorldOptionFormsRefusal|RenderTraversalDurationOptionFormsRefusal|RenderCaptureOptionMissingValuesRefusal|RenderTraversalOwnerOptionFormsRefusal|RenderBenchmarkImplicitCreationFailure|RenderBenchmarkMeasuredFrameBounds|RenderBenchmarkIsolationSubmission|RenderBenchmarkOverrideCollection|RenderTraversalEmbeddedPresetRefusal)$' \
               --output-on-failure
       - name: Measure preview frame
         run: |
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
-            xvfb-run -a ctest --preset perf --no-tests=error \
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --preset perf --no-tests=error \
               -R '^WorldgenPreviewTest\.(PerFrameRenderProducesComparableObservation|ResolvedShippingHillsRendersWithDefaultTemporalPresentation)$' \
               --output-on-failure --output-junit performance.junit.xml
       - name: Validate measurement evidence
