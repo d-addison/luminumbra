@@ -810,7 +810,10 @@ TEST_P(FarVolumeResidencyMotion, ProtectedPreflightContinuesToPermittedSettledVi
     const auto victim = Observation(state.owner, state.requests[2].identity.key);
     ASSERT_EQ(victim.eligibility, FarVolumeEligibility::Settled);
     ASSERT_GT(a.ready_upload_bytes, b.ready_upload_bytes);
-    ASSERT_GE(victim.gpu_bytes, b.ready_upload_bytes);
+    ASSERT_EQ(a.gpu_bytes, a.ready_upload_bytes);
+    ASSERT_GT(a.cpu_bytes, 0u);
+    // Releasing the settled victim admits either motion-selected first upload.
+    ASSERT_GE(victim.gpu_bytes, a.ready_upload_bytes);
     ASSERT_GE(victim.gpu_bytes + b.gpu_bytes + b.cpu_bytes - b.ready_upload_bytes,
               a.ready_upload_bytes);
     const auto* retained_a = state.owner.Resource(state.requests[0].identity.key);
@@ -824,7 +827,7 @@ TEST_P(FarVolumeResidencyMotion, ProtectedPreflightContinuesToPermittedSettledVi
     const auto edge = static_cast<double>(FarTileEdgeMeters(4));
     const double camera_x = 0.4 * edge;
     const double camera_z = 0.5 * edge;
-    const auto& motion = GetParam().motion;
+    const auto& [motion, selected] = GetParam();
     const auto distance = [&](std::size_t index) {
         return FarTileNearestDistance(state.requests[index].identity.key, camera_x, camera_z);
     };
@@ -833,17 +836,22 @@ TEST_P(FarVolumeResidencyMotion, ProtectedPreflightContinuesToPermittedSettledVi
     ASSERT_EQ(
         FarTilePriorityDistance(state.requests[0].identity.key, camera_x, camera_z, motion) <
             FarTilePriorityDistance(state.requests[1].identity.key, camera_x, camera_z, motion),
-        motion.velocity_x > kFarMotionMinSpeedMps);
+        selected == 1);
     const auto initial_calls = state.calls;
     const FarVolumeUploadBackend backend = [&](const FarVolumeRenderMesh& mesh) {
-        if (state.calls == initial_calls) {
-            EXPECT_EQ(mesh.request.key, state.requests[1].intent.key);
+        // This fixture stores the positive tile first, reversing MotionOrder's keys.
+        const auto expected_index = state.calls == initial_calls ? 1 - selected : selected;
+        EXPECT_EQ(mesh.request.key, state.requests[expected_index].intent.key);
+        EXPECT_EQ(Observation(state.owner, state.requests[2].identity.key).eligibility,
+                  FarVolumeEligibility::BudgetEvicted);
+        EXPECT_EQ(state.owner.Resource(state.requests[2].identity.key), nullptr);
+        // A retains its resource and completion through its own admission,
+        // including B's preceding admission when motion puts B first.
+        if (state.calls == initial_calls || expected_index == 0) {
             const auto protected_state = Observation(state.owner, state.requests[0].identity.key);
             EXPECT_EQ(protected_state.eligibility, FarVolumeEligibility::Ready);
             EXPECT_EQ(protected_state.cpu_bytes, a.cpu_bytes);
             EXPECT_EQ(state.owner.Resource(state.requests[0].identity.key), retained_a);
-            EXPECT_EQ(Observation(state.owner, state.requests[2].identity.key).eligibility,
-                      FarVolumeEligibility::BudgetEvicted);
         }
         ++state.calls;
         return std::make_unique<Gpu>(mesh.vertices.size() * sizeof(VoxelVertex) +
@@ -856,10 +864,15 @@ TEST_P(FarVolumeResidencyMotion, ProtectedPreflightContinuesToPermittedSettledVi
     EXPECT_EQ(frame.upload_attempts, 2u);
     EXPECT_EQ(frame.rejected, 0u);
     EXPECT_EQ(frame.evicted, 1u);
+    EXPECT_EQ(frame.upload_bytes, a.ready_upload_bytes + b.ready_upload_bytes);
+    EXPECT_EQ(frame.successful_upload_bytes, frame.upload_bytes);
     EXPECT_EQ(state.calls, initial_calls + 2);
+    EXPECT_NE(state.owner.Resource(state.requests[0].identity.key), retained_a);
     for (std::size_t index = 0; index < 2; ++index) {
         EXPECT_EQ(Observation(state.owner, state.requests[index].identity.key).eligibility,
                   FarVolumeEligibility::Settled);
+        EXPECT_EQ(Observation(state.owner, state.requests[index].identity.key).cpu_bytes, 0u);
+        EXPECT_NE(state.owner.Resource(state.requests[index].identity.key), nullptr);
     }
     EXPECT_EQ(Observation(state.owner, state.requests[2].identity.key).eligibility,
               FarVolumeEligibility::BudgetEvicted);
