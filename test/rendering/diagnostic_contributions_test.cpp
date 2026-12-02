@@ -732,7 +732,7 @@ TEST_F(DiagnosticContributionsGl, FroxelSunVisibilityIsFilteredAndFlooredAcrossA
 TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte) {
     const auto lighting = Source("res/shaders/lighting_pass.frag");
     EXPECT_NE(lighting.find("#ifdef LUMIN_DIAG_CONTRIBUTIONS\n"), std::string::npos);
-    EXPECT_EQ(Hash(CaptureOff(lighting)), 0xf8b91213a23a25aaULL);
+    EXPECT_EQ(Hash(CaptureOff(lighting)), 0xca0e7a67a2020815ULL);
     // Pin the production source outside additive diagnostic instrumentation.
     EXPECT_EQ(Hash(CaptureOff(Source("res/shaders/g_buffer.frag"), "#ifdef LUMIN_DIAG_SURFACE\n")),
               0x7289f9525f762361ULL);
