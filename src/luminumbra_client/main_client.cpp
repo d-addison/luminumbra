@@ -124,7 +124,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/FoliageSurface.h" // Rendering::FoliageScatterContext / FoliageSurfaceQuery
 #include "rendering/FrameHealth.h" // auto frame-health anomaly verdict (black/unlit/blown), render-only
 #include "rendering/FrameScan.h" // framescan: deterministic what's-in-frame scan tool (render-only)
-#include "rendering/GlDebugOutput.h" // KHR_debug callback + debug groups/labels (env-gated LUMIN_GL_DEBUG)
+#include "rendering/GlDebugOutput.h" // KHR_debug annotations; callback opt-in via LUMIN_GL_DEBUG
 #include "rendering/ImpostorBake.h"  //  far-field tree impostor atlas bake (render-only)
 #include "rendering/LightningBolt.h" // Deterministic bolt geometry.
 #include "rendering/LiveStrikeComposer.h"
@@ -7408,23 +7408,26 @@ int main(int argc, char* argv[]) {
         // shows whatever in-game document is loaded (hud.rml on entry).
         const double ui_phases_before = Attribution::phase_total_ms();
         const auto _rb_ui_t0 = std::chrono::steady_clock::now(); //
-        if (currentState == GameState::IN_GAME && g_uiManager) {
-            g_uiManager->Render();
-        }
-
-        if (g_app.overlay.imgui_enabled) {
-            if (DeveloperUiAllowed(g_app)) {
-                Developer::DeveloperFrameAdapter developerFrame;
-                developerFrame.draw = [&](const Developer::WidgetDef& def,
-                                          const Developer::DrawFn& contents) {
-                    Developer::DrawDeveloperWidget(
-                        developerConsole.Widgets(), developerFrame, def, contents);
-                };
-                developerConsole.Draw(developerFrame);
+        {
+            Luminumbra::Rendering::GlDebug::GlDebugGroup ui_group("UI");
+            if (currentState == GameState::IN_GAME && g_uiManager) {
+                g_uiManager->Render();
             }
-            RefreshInputOwnership(window);
-            ImGui::Render();
-            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+
+            if (g_app.overlay.imgui_enabled) {
+                if (DeveloperUiAllowed(g_app)) {
+                    Developer::DeveloperFrameAdapter developerFrame;
+                    developerFrame.draw = [&](const Developer::WidgetDef& def,
+                                              const Developer::DrawFn& contents) {
+                        Developer::DrawDeveloperWidget(
+                            developerConsole.Widgets(), developerFrame, def, contents);
+                    };
+                    developerConsole.Draw(developerFrame);
+                }
+                RefreshInputOwnership(window);
+                ImGui::Render();
+                ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            }
         }
         if (g_rb_active || frame_attribution_enabled)
             rb_ui_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -

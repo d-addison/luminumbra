@@ -1518,6 +1518,7 @@ private:
     GpuPassTimers m_gpu_timers;
     std::unique_ptr<Client::Measurement::GpuPassTimingRing<GlBenchmarkTimestamps>> m_pass_timing;
     std::unique_ptr<Client::Measurement::GpuPassTimingRecorder> m_pass_timing_recorder;
+    bool m_pass_timing_csv_failed = false;
     void drain_gpu_pass_timing();
     BenchmarkGpuQueries* m_benchmark_gpu_queries = nullptr;
     bool m_gpu_stage_attribution = false;
