@@ -815,7 +815,7 @@ class VerifyReleaseTests(unittest.TestCase):
 
     def test_native_verdict_pass_is_reported(self) -> None:
         self.assertEqual(self.run_with()["native-verdicts"].status, "PASS")
-        self.write_verdict("survey.json", mode="survey", checks=[native_verdict()["checks"][-1]])
+        self.write_verdict("survey.json", mode="survey", checks=native_verdict()["checks"][3:])
         self.assertEqual(self.run_with()["native-verdicts"].status, "PASS")
 
     def test_native_verdict_structure_is_required(self):
