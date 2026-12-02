@@ -29,7 +29,7 @@ template<typename Gate>
 inline constexpr bool kNullableGate =
     std::is_pointer_v<std::remove_cvref_t<Gate>> ||
     IsStdFunctionGate<std::remove_cvref_t<Gate>>::value ||
-    requires { typename std::remove_cvref_t<Gate>::nullable_gate; };
+    requires { typename std::remove_cvref_t<Gate>::NullableGate; };
 
 struct ScalarDiffusionStep {
     std::size_t iteration = 0;
