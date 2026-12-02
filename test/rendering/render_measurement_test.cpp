@@ -1,7 +1,10 @@
+#include "../support/UniqueTempPath.h"
+#include "luminumbra_client/app/GpuPassTiming.h"
 #include "luminumbra_client/app/RenderMeasurement.h"
 #include "luminumbra_client/app/RenderWorkload.h"
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_client/rendering/FoliageCountObservation.h"
+#include "luminumbra_client/rendering/UploadBudget.h"
 
 #include <gtest/gtest.h>
 
@@ -850,4 +853,627 @@ int main(int argc, char** argv) {
         std::cerr << error.what() << '\n';
         return 1;
     }
+}
+
+namespace {
+struct FakeTimestampState {
+    std::uint32_t next_id = 0;
+    std::uint64_t clock = 0;
+    bool supported = true;
+    bool ready = true;
+    int calls = 0, creates = 0, stamps = 0, reads = 0, invalid_reads = 0, destroys = 0;
+    // The production ring allocates exactly four sets of 43 query names.
+    std::array<std::uint64_t, 1 + kGpuPassTimingFrameRing * (1 + 2 * kPassCount)> timestamps{};
+    std::array<bool, 1 + kGpuPassTimingFrameRing * (1 + 2 * kPassCount)> unavailable{};
+};
+
+struct FakeTimestamps {
+    std::shared_ptr<FakeTimestampState> state;
+    bool supported() const {
+        ++state->calls;
+        return state->supported;
+    }
+    void create(std::uint32_t* ids, std::size_t count) const {
+        ++state->calls;
+        ++state->creates;
+        for (std::size_t index = 0; index < count; ++index)
+            ids[index] = ++state->next_id;
+    }
+    void destroy(const std::uint32_t*, std::size_t) const {
+        ++state->calls;
+        ++state->destroys;
+    }
+    void stamp(std::uint32_t id) const {
+        ++state->calls;
+        ++state->stamps;
+        state->timestamps.at(id) = ++state->clock;
+    }
+    bool available(std::uint32_t id) const {
+        ++state->calls;
+        return state->ready && !state->unavailable.at(id);
+    }
+    std::uint64_t result(std::uint32_t id) const {
+        ++state->calls;
+        ++state->reads;
+        if (!state->ready || state->unavailable.at(id))
+            ++state->invalid_reads;
+        return state->timestamps.at(id);
+    }
+};
+
+std::size_t timing_pass(std::string_view name) {
+    const auto found = std::find(kPassNames.begin(), kPassNames.end(), name);
+    if (found == kPassNames.end())
+        throw std::runtime_error("unknown timing pass");
+    return static_cast<std::size_t>(found - kPassNames.begin());
+}
+
+std::vector<std::string> timing_cells(const GpuPassTimingFrame& frame) {
+    std::ostringstream output;
+    write_gpu_pass_timing_csv_row(output, frame);
+    std::istringstream input(output.str());
+    std::vector<std::string> cells;
+    std::string cell;
+    while (std::getline(input, cell, ',')) {
+        if (!cell.empty() && cell.back() == '\n')
+            cell.pop_back();
+        cells.push_back(cell);
+    }
+    return cells;
+}
+
+std::string read_timing_file(const std::filesystem::path& path) {
+    std::ifstream input(path);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+} // namespace
+
+// These TESTs run through the existing RenderReloadInterval CTest entry, whose
+// reload selector invokes RUN_ALL_TESTS without a suite filter.
+TEST(GpuPassTiming, CachedPresentationHasOneNotRunRow) {
+    auto state = std::make_shared<FakeTimestampState>();
+    GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+    ring.initialize(true);
+    ring.begin_presentation();
+    GpuPassTimingFrame frame;
+    EXPECT_FALSE(ring.pop(frame));
+    ring.end_presentation();
+    ASSERT_TRUE(ring.pop(frame));
+    EXPECT_EQ(frame.frame, 1u);
+    EXPECT_EQ(frame.status, GpuPassTimingStatus::Ok);
+    const auto cells = timing_cells(frame);
+    for (std::size_t pass = 0; pass < kPassCount; ++pass) {
+        EXPECT_FALSE(frame.issued[pass]);
+        EXPECT_EQ(cells[3 + pass], gpu_pass_timing_covered(pass) ? "not_run" : "not_instrumented");
+    }
+    EXPECT_FALSE(ring.pop(frame));
+}
+
+TEST(GpuPassTiming, TwoRenderCallsFoldIntoOnePresentation) {
+    auto state = std::make_shared<FakeTimestampState>();
+    GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+    ring.initialize(true);
+    for (int render = 0; render < 2; ++render) {
+        ring.begin_presentation(); // Nested entry must preserve the current slot.
+        ring.begin_pass(0);
+        ring.end_pass(0);
+        ring.begin_pass(static_cast<std::size_t>(render + 1));
+        ring.end_pass(static_cast<std::size_t>(render + 1));
+    }
+    GpuPassTimingFrame frame;
+    EXPECT_FALSE(ring.pop(frame));
+    ring.end_presentation();
+    ASSERT_TRUE(ring.pop(frame));
+    EXPECT_EQ(frame.frame, 1u);
+    EXPECT_TRUE(frame.issued[0]);
+    EXPECT_EQ(timing_cells(frame)[3], "unavailable"); // Repeated pair is not a duration.
+    EXPECT_TRUE(frame.ms[1].has_value());
+    EXPECT_TRUE(frame.ms[2].has_value());
+    EXPECT_EQ(timing_cells(frame)[6], "not_run");
+    EXPECT_FALSE(ring.pop(frame));
+}
+
+TEST(GpuPassTiming, UploadSettlingEarlyReturnStillPresentsOneRow) {
+    using Luminumbra::Rendering::draw_upload_frame;
+    using Luminumbra::Rendering::UploadPresentation;
+    auto state = std::make_shared<FakeTimestampState>();
+    GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+    ring.initialize(true);
+    std::uint64_t presentations = 0;
+    for (const auto policy : {UploadPresentation::Settled, UploadPresentation::Loading}) {
+        ring.begin_presentation();
+        const auto render = [&] {
+            if (!draw_upload_frame(policy, false))
+                return;
+            ring.begin_pass(0);
+            ring.end_pass(0);
+        };
+        render();
+        ring.end_presentation();
+        GpuPassTimingFrame frame;
+        ASSERT_TRUE(ring.pop(frame));
+        EXPECT_EQ(frame.frame, ++presentations);
+        EXPECT_EQ(timing_cells(frame)[3], "not_run");
+        EXPECT_FALSE(ring.pop(frame));
+    }
+}
+
+TEST(GpuPassTiming, MixedSequenceHasExactlyOneRowPerPresentation) {
+    auto state = std::make_shared<FakeTimestampState>();
+    GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+    ring.initialize(true);
+    constexpr std::array<int, 8> render_counts{0, 1, 2, 0, 3, 1, 0, 2};
+    std::uint64_t presentations = 0;
+    for (const int renders : render_counts) {
+        ring.begin_presentation();
+        for (int render = 0; render < renders; ++render) {
+            ring.begin_presentation();
+            ring.begin_pass(0);
+            ring.end_pass(0);
+        }
+        ring.end_presentation();
+        GpuPassTimingFrame frame;
+        ASSERT_TRUE(ring.pop(frame));
+        EXPECT_EQ(frame.frame, ++presentations);
+        EXPECT_EQ(frame.sequence, presentations - 1);
+        EXPECT_EQ(frame.issued[0], renders != 0);
+        EXPECT_FALSE(ring.pop(frame));
+    }
+    ring.finish_presentations();
+    GpuPassTimingFrame frame;
+    EXPECT_FALSE(ring.pop(frame));
+    EXPECT_EQ(presentations, render_counts.size());
+}
+
+TEST(GpuPassTiming, PresentationFailureAndExitNeverInventRowsOrWait) {
+    for (const bool supported : {false, true}) {
+        auto state = std::make_shared<FakeTimestampState>();
+        state->supported = supported;
+        state->ready = false;
+        GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+        ring.initialize(true);
+        ring.begin_presentation();
+        ring.begin_presentation(); // A capture retry/failure retains this presentation.
+        GpuPassTimingFrame frame;
+        EXPECT_FALSE(ring.pop(frame));
+        ring.end_presentation();
+        ring.begin_presentation(); // Aborted before swap; must not become a row on exit.
+        ring.finish_presentations();
+        ASSERT_TRUE(ring.pop(frame));
+        EXPECT_EQ(frame.frame, 1u);
+        EXPECT_EQ(frame.status,
+                  supported ? GpuPassTimingStatus::Dropped : GpuPassTimingStatus::Unsupported);
+        EXPECT_FALSE(ring.pop(frame));
+        ring.finish_presentations();
+        EXPECT_FALSE(ring.pop(frame));
+        EXPECT_EQ(state->invalid_reads, 0);
+        EXPECT_EQ(state->reads, 0);
+    }
+}
+
+TEST(GpuPassTiming, DelayedMixedPresentationsRetainEveryRowThroughExit) {
+    auto state = std::make_shared<FakeTimestampState>();
+    state->ready = false;
+    GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+    ring.initialize(true);
+    std::uint64_t rows = 0;
+    const auto drain = [&] {
+        GpuPassTimingFrame frame;
+        while (ring.pop(frame)) {
+            EXPECT_EQ(frame.frame, ++rows);
+            EXPECT_EQ(frame.status, GpuPassTimingStatus::Dropped);
+        }
+    };
+    // More presentations than the query ring and result FIFO; draining each swap is bounded.
+    constexpr std::uint64_t presentations = 24;
+    for (std::uint64_t present = 0; present < presentations; ++present) {
+        ring.begin_presentation();
+        if (present % 2 != 0) {
+            ring.begin_pass(0);
+            ring.end_pass(0);
+        }
+        ring.end_presentation();
+        drain();
+    }
+    ring.finish_presentations();
+    drain();
+    EXPECT_EQ(rows, presentations);
+    EXPECT_EQ(ring.dropped_frames(), presentations);
+    EXPECT_EQ(ring.lost_results(), 0u);
+    EXPECT_EQ(state->invalid_reads, 0);
+}
+
+TEST(GpuPassTiming, CachedPresentAfterNestedSwapAndDisabledPresentAreSafe) {
+    auto state = std::make_shared<FakeTimestampState>();
+    GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+    ring.begin_presentation();
+    ring.end_presentation();
+    ring.finish_presentations();
+    EXPECT_EQ(state->calls, 0);
+    ring.initialize(true);
+    ring.begin_presentation();
+    ring.begin_pass(0);
+    ring.end_pass(0);
+    ring.end_presentation(); // Nested capture consumes the open presentation.
+    ring.end_presentation(); // Outer swap reuses the last image without any render.
+    GpuPassTimingFrame frame;
+    ASSERT_TRUE(ring.pop(frame));
+    EXPECT_EQ(frame.frame, 1u);
+    EXPECT_TRUE(frame.ms[0].has_value());
+    ASSERT_TRUE(ring.pop(frame));
+    EXPECT_EQ(frame.frame, 2u);
+    EXPECT_EQ(timing_cells(frame)[3], "not_run");
+    EXPECT_FALSE(ring.pop(frame));
+}
+
+TEST(GpuPassTiming, RingNeverBlocksOnUnavailableResults) {
+    auto state = std::make_shared<FakeTimestampState>();
+    state->ready = false;
+    GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+    ring.initialize(true);
+    constexpr std::size_t frames = 4 * kGpuPassTimingFrameRing;
+    for (std::size_t index = 0; index < frames; ++index) {
+        ring.begin_frame(100 + index);
+        ring.begin_pass(0);
+        ring.end_pass(0);
+        ring.end_frame();
+    }
+    EXPECT_EQ(state->reads, 0);
+    EXPECT_EQ(ring.dropped_frames(), frames - kGpuPassTimingFrameRing);
+    GpuPassTimingFrame frame;
+    std::size_t dropped = 0;
+    while (ring.pop(frame)) {
+        EXPECT_EQ(frame.status, GpuPassTimingStatus::Dropped);
+        EXPECT_EQ(frame.frame, 100 + dropped);
+        EXPECT_EQ(frame.sequence, dropped);
+        EXPECT_TRUE(frame.issued[0]);
+        for (const auto& value : frame.ms)
+            EXPECT_FALSE(value.has_value());
+        ++dropped;
+    }
+    EXPECT_EQ(dropped, ring.dropped_frames());
+    EXPECT_EQ(state->invalid_reads, 0);
+}
+
+TEST(GpuPassTiming, NotReadySamplesReportUnavailableNeverZero) {
+    // Exercise missing begin and missing end availability independently.
+    for (const std::size_t unavailable_query : {std::size_t{2}, std::size_t{3}}) {
+        auto state = std::make_shared<FakeTimestampState>();
+        state->unavailable[unavailable_query] = true;
+        GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+        ring.initialize(true);
+        ring.begin_frame(91);
+        ring.begin_pass(0);
+        state->clock += 1999999;
+        ring.end_pass(0);
+        ring.begin_pass(1);
+        state->clock += 2999999;
+        ring.end_pass(1);
+        ring.end_frame();
+        GpuPassTimingFrame frame;
+        ASSERT_TRUE(ring.pop(frame));
+        EXPECT_EQ(frame.status, GpuPassTimingStatus::Ok);
+        EXPECT_FALSE(frame.ms[0].has_value());
+        ASSERT_TRUE(frame.ms[1].has_value());
+        const double milliseconds = frame.ms[1].value_or(-1.0);
+        EXPECT_DOUBLE_EQ(milliseconds, 3.0);
+        const auto cells = timing_cells(frame);
+        EXPECT_EQ(cells[3], "unavailable");
+        EXPECT_NE(cells[3], "0.0000");
+        EXPECT_EQ(cells[4], "3.0000");
+        EXPECT_EQ(state->reads, 2);
+        EXPECT_EQ(state->invalid_reads, 0);
+    }
+}
+
+TEST(GpuPassTiming, WraparoundMapsResultsToCorrectFramesAndPasses) {
+    auto state = std::make_shared<FakeTimestampState>();
+    state->ready = false;
+    GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+    ring.initialize(true);
+    const std::array passes{timing_pass("shadow"),
+                            timing_pass("gbuffer"),
+                            timing_pass("lighting"),
+                            timing_pass("final_blit")};
+    for (std::uint64_t index = 0; index < 12; ++index) {
+        ring.begin_frame(1000 + 7 * index);
+        for (const auto pass : passes) {
+            ring.begin_pass(pass);
+            state->clock += (100 * index + pass + 1) * 1000000 - 1;
+            ring.end_pass(pass);
+        }
+        ring.end_frame();
+        // Delay completion by up to three frames, across every ring slot.
+        state->ready = index % 3 == 2;
+        ring.poll();
+        state->ready = false;
+    }
+    GpuPassTimingFrame frame;
+    std::uint64_t count = 0;
+    while (ring.pop(frame)) {
+        EXPECT_EQ(frame.frame, 1000 + 7 * count);
+        EXPECT_EQ(frame.sequence, count);
+        EXPECT_EQ(frame.status, GpuPassTimingStatus::Ok);
+        std::ostringstream expected;
+        expected << frame.frame << ',' << count << ",ok";
+        for (std::size_t pass = 0; pass < kPassCount; ++pass) {
+            expected << ',';
+            if (std::find(passes.begin(), passes.end(), pass) != passes.end()) {
+                ASSERT_TRUE(frame.ms[pass].has_value());
+                const auto duration = 100 * count + pass + 1;
+                const double milliseconds = frame.ms[pass].value_or(-1.0);
+                EXPECT_DOUBLE_EQ(milliseconds, static_cast<double>(duration)) << kPassNames[pass];
+                expected << duration << ".0000";
+            } else {
+                EXPECT_FALSE(frame.ms[pass].has_value());
+                expected << (gpu_pass_timing_covered(pass) ? "not_run" : "not_instrumented");
+            }
+        }
+        expected << '\n';
+        std::ostringstream actual;
+        write_gpu_pass_timing_csv_row(actual, frame);
+        EXPECT_EQ(actual.str(), expected.str());
+        ++count;
+    }
+    EXPECT_EQ(count, 12u);
+    EXPECT_EQ(ring.dropped_frames(), 0u);
+    EXPECT_EQ(state->invalid_reads, 0);
+}
+
+TEST(GpuPassTiming, UnsupportedBackendReportsUnavailable) {
+    auto state = std::make_shared<FakeTimestampState>();
+    state->supported = false;
+    GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+    ring.initialize(true);
+    EXPECT_TRUE(ring.enabled());
+    EXPECT_FALSE(ring.supported());
+    GpuPassTimingSummary summary;
+    for (std::uint64_t label = 90; label < 93; ++label) {
+        ring.begin_frame(label);
+        ring.begin_pass(0);
+        ring.end_pass(0);
+        ring.end_frame();
+        GpuPassTimingFrame frame;
+        ASSERT_TRUE(ring.pop(frame));
+        EXPECT_EQ(frame.frame, label);
+        EXPECT_EQ(frame.sequence, 0u);
+        EXPECT_EQ(frame.status, GpuPassTimingStatus::Unsupported);
+        for (const auto& value : frame.ms)
+            EXPECT_FALSE(value.has_value());
+        const auto cells = timing_cells(frame);
+        EXPECT_EQ(cells[2], "unsupported");
+        EXPECT_EQ(cells[3], "unavailable");
+        summary.add(frame);
+    }
+    ring.shutdown();
+    EXPECT_EQ(state->calls, 1);
+    EXPECT_EQ(state->creates, 0);
+    EXPECT_EQ(state->stamps, 0);
+    std::ostringstream output;
+    summary.write(output);
+    EXPECT_NE(output.str().find("shadow,0,3,0,unavailable,unavailable\n"), std::string::npos);
+}
+
+TEST(GpuPassTiming, DisabledRingIssuesNoBackendCalls) {
+    auto state = std::make_shared<FakeTimestampState>();
+    {
+        GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+        ring.initialize(false);
+        EXPECT_FALSE(ring.enabled());
+        EXPECT_FALSE(ring.supported());
+        for (std::uint64_t label = 0; label < 20; ++label) {
+            ring.begin_frame(label);
+            ring.begin_pass(0);
+            ring.end_pass(0);
+            ring.end_frame();
+            ring.poll();
+            GpuPassTimingFrame frame;
+            EXPECT_FALSE(ring.pop(frame));
+            ring.shutdown();
+        }
+        EXPECT_EQ(ring.dropped_frames(), 0u);
+        EXPECT_EQ(ring.lost_results(), 0u);
+    }
+    EXPECT_EQ(state->calls, 0);
+}
+
+TEST(GpuPassTiming, RepeatedPassIsUnavailable) {
+    auto state = std::make_shared<FakeTimestampState>();
+    GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+    ring.initialize(true);
+    for (const bool repeat_begin : {false, true}) {
+        ring.begin_frame(50);
+        ring.begin_pass(0);
+        if (repeat_begin)
+            ring.begin_pass(0);
+        ring.end_pass(0);
+        if (!repeat_begin)
+            ring.end_pass(0);
+        ring.end_frame();
+        GpuPassTimingFrame frame;
+        ASSERT_TRUE(ring.pop(frame));
+        EXPECT_TRUE(frame.issued[0]);
+        EXPECT_FALSE(frame.ms[0].has_value());
+        EXPECT_EQ(timing_cells(frame)[3], "unavailable");
+    }
+    EXPECT_EQ(state->reads, 0);
+}
+
+TEST(GpuPassTiming, UncoveredFoliageSubstagesAreNotInstrumented) {
+    auto state = std::make_shared<FakeTimestampState>();
+    GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+    ring.initialize(true);
+    ring.begin_frame(1);
+    for (const std::string_view name : {"foliage_count", "foliage_prefix", "foliage_emit"}) {
+        const auto pass = timing_pass(name);
+        EXPECT_FALSE(gpu_pass_timing_covered(pass));
+        ring.begin_pass(pass);
+        ring.end_pass(pass);
+    }
+    ring.begin_pass(kPassCount);
+    ring.end_pass(std::numeric_limits<std::size_t>::max());
+    ring.end_frame();
+    GpuPassTimingFrame frame;
+    ASSERT_TRUE(ring.pop(frame));
+    const auto cells = timing_cells(frame);
+    for (const std::string_view name : {"foliage_count", "foliage_prefix", "foliage_emit"}) {
+        const auto pass = timing_pass(name);
+        EXPECT_FALSE(frame.issued[pass]);
+        EXPECT_FALSE(frame.ms[pass].has_value());
+        EXPECT_EQ(cells[3 + pass], "not_instrumented");
+    }
+    EXPECT_EQ(state->stamps, 1);
+}
+
+TEST(GpuPassTiming, SummaryReportsPercentilesPerPass) {
+    GpuPassTimingSummary summary;
+    const std::vector<double> durations{1, 2, 4, 8, 16};
+    for (const double duration : durations) {
+        GpuPassTimingFrame frame;
+        frame.issued[0] = true;
+        frame.ms[0] = duration;
+        frame.issued[1] = true;
+        frame.ms[1] = duration * 2;
+        summary.add(frame);
+    }
+    GpuPassTimingFrame missing;
+    missing.issued[0] = true;
+    summary.add(missing);
+    GpuPassTimingFrame dropped;
+    dropped.status = GpuPassTimingStatus::Dropped;
+    summary.add(dropped);
+    std::ostringstream output;
+    summary.write(output);
+    std::ostringstream expected;
+    expected << "shadow,5,2,0,";
+    write_gpu_pass_timing_number(expected, percentile(durations, 0.5));
+    expected << ',';
+    write_gpu_pass_timing_number(expected, percentile(durations, 0.99));
+    expected << '\n';
+    EXPECT_NE(output.str().find(expected.str()), std::string::npos);
+    EXPECT_NE(output.str().find("gbuffer,5,1,1,8.0000,31.3600\n"), std::string::npos);
+    EXPECT_NE(output.str().find("ssao,0,1,6,unavailable,unavailable\n"), std::string::npos);
+    EXPECT_TRUE(output.str().starts_with(
+        "pass,frames_with_value,frames_unavailable,frames_not_run,p50_ms,p99_ms\n"));
+    EXPECT_EQ(summary.samples_not_stored(), 0u);
+}
+
+TEST(GpuPassTiming, SummaryBoundsStoredSamplesAndCountsOverflow) {
+    GpuPassTimingSummary summary;
+    GpuPassTimingFrame frame;
+    frame.issued[0] = true;
+    frame.ms[0] = 2.0;
+    for (std::size_t index = 0; index < 65540; ++index)
+        summary.add(frame);
+    EXPECT_EQ(summary.samples_not_stored(), 4u);
+    std::ostringstream output;
+    summary.write(output);
+    EXPECT_NE(output.str().find("shadow,65540,0,0,2.0000,2.0000\n"), std::string::npos);
+    EXPECT_NE(output.str().find("samples_not_stored,4,0,0,unavailable,unavailable\n"),
+              std::string::npos);
+}
+
+TEST(GpuPassTiming, OpenFramesIncompletePairsAndReversedTimestampsAreHonest) {
+    auto state = std::make_shared<FakeTimestampState>();
+    GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+    ring.initialize(true);
+    ring.begin_pass(0);
+    ring.end_pass(0);
+    EXPECT_EQ(state->stamps, 0);
+    ring.begin_frame(1);
+    ring.begin_pass(0); // No end.
+    ring.end_pass(1);   // No begin.
+    ring.begin_pass(4);
+    state->clock = 0;
+    ring.end_pass(4);    // Clock moves backwards.
+    ring.begin_frame(2); // Implicitly closes frame 1.
+    ring.end_frame();
+    ring.end_frame(); // Idempotent.
+    GpuPassTimingFrame frame;
+    ASSERT_TRUE(ring.pop(frame));
+    EXPECT_EQ(frame.frame, 1u);
+    for (const std::size_t pass : {std::size_t{0}, std::size_t{1}, std::size_t{4}}) {
+        EXPECT_TRUE(frame.issued[pass]);
+        EXPECT_FALSE(frame.ms[pass].has_value());
+    }
+    ASSERT_TRUE(ring.pop(frame));
+    EXPECT_EQ(frame.frame, 2u);
+    EXPECT_FALSE(ring.pop(frame));
+    ring.shutdown();
+    ring.shutdown();
+    EXPECT_EQ(state->destroys, static_cast<int>(kGpuPassTimingFrameRing));
+    EXPECT_EQ(state->invalid_reads, 0);
+}
+
+TEST(GpuPassTiming, ResultFifoOverwritesOldestAndCountsLoss) {
+    auto state = std::make_shared<FakeTimestampState>();
+    state->supported = false;
+    GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+    ring.initialize(true);
+    for (std::uint64_t label = 0; label < 22; ++label)
+        ring.begin_frame(label);
+    EXPECT_EQ(ring.lost_results(), 6u);
+    GpuPassTimingFrame frame;
+    for (std::uint64_t label = 6; label < 22; ++label) {
+        ASSERT_TRUE(ring.pop(frame));
+        EXPECT_EQ(frame.frame, label);
+    }
+    EXPECT_FALSE(ring.pop(frame));
+}
+
+TEST(GpuPassTiming, RecorderDisabledCreatesNoFiles) {
+    const Luminumbra::TestSupport::ScopedTempFile temporary("gpu_timing_disabled_", ".csv");
+    const auto logs = temporary.Path().parent_path() / "logs";
+    GpuPassTimingRecorder recorder(false, logs);
+    EXPECT_FALSE(recorder.active());
+    EXPECT_TRUE(recorder.record(GpuPassTimingFrame{}));
+    EXPECT_TRUE(recorder.finish());
+    EXPECT_TRUE(recorder.finish());
+    EXPECT_FALSE(std::filesystem::exists(logs));
+}
+
+TEST(GpuPassTiming, RecorderWritesRowsAndSummary) {
+    const Luminumbra::TestSupport::ScopedTempFile temporary("gpu_timing_recorder_", ".csv");
+    const auto logs = temporary.Path().parent_path() / "logs";
+    GpuPassTimingRecorder recorder(true, logs);
+    ASSERT_TRUE(recorder.active());
+    GpuPassTimingFrame frame;
+    frame.frame = 1007;
+    frame.sequence = 1;
+    frame.issued[0] = true;
+    frame.ms[0] = 2.5;
+    EXPECT_TRUE(recorder.record(frame));
+    EXPECT_TRUE(recorder.finish());
+    EXPECT_TRUE(recorder.finish());
+    EXPECT_FALSE(recorder.active());
+    EXPECT_FALSE(recorder.record(frame));
+    std::ostringstream expected;
+    write_gpu_pass_timing_csv_header(expected);
+    write_gpu_pass_timing_csv_row(expected, frame);
+    EXPECT_EQ(read_timing_file(logs / "gpu-pass-timing.csv"), expected.str());
+    const auto summary = read_timing_file(logs / "gpu-pass-timing-summary.csv");
+    EXPECT_NE(summary.find("shadow,1,0,0,2.5000,2.5000\n"), std::string::npos);
+    EXPECT_NE(summary.find("gbuffer,0,0,1,unavailable,unavailable\n"), std::string::npos);
+}
+
+TEST(GpuPassTiming, RecorderReportsOpenAndSummaryFailures) {
+    const Luminumbra::TestSupport::ScopedTempFile temporary("gpu_timing_failure_", ".csv");
+    {
+        std::ofstream blocker(temporary.Path());
+        blocker << "block directory creation";
+    }
+    GpuPassTimingRecorder failed(false, temporary.Path());
+    EXPECT_TRUE(failed.finish());
+    GpuPassTimingRecorder blocked(true, temporary.Path());
+    EXPECT_FALSE(blocked.active());
+    EXPECT_FALSE(blocked.record(GpuPassTimingFrame{}));
+    EXPECT_FALSE(blocked.finish());
+    EXPECT_FALSE(blocked.finish());
+    const auto logs = temporary.Path().parent_path() / "logs";
+    GpuPassTimingRecorder recorder(true, logs);
+    ASSERT_TRUE(recorder.active());
+    EXPECT_TRUE(recorder.record(GpuPassTimingFrame{}));
+    std::filesystem::create_directory(logs / "gpu-pass-timing-summary.csv");
+    EXPECT_FALSE(recorder.finish());
+    EXPECT_FALSE(recorder.finish());
 }

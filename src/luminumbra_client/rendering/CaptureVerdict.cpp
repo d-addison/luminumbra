@@ -28,6 +28,7 @@
 namespace Luminumbra::Rendering {
 namespace {
 using Json = nlohmann::ordered_json;
+constexpr double kTwilightWeatherSpanMax = 0.20;
 
 bool Unit(double value) {
     return std::isfinite(value) && value >= 0.0 && value <= 1.0;
@@ -41,7 +42,11 @@ bool Valid(const CaptureVerdictFrame& frame) {
            std::isfinite(frame.wind_direction_degrees) &&
            std::abs(frame.wind_direction_degrees) <= 360.0 && Unit(frame.weather_intensity) &&
            std::isfinite(frame.mean_display_luma) && frame.mean_display_luma >= 0.0 &&
-           frame.mean_display_luma <= 255.0 && frame.frame_health.reason.size() <= 512;
+           frame.mean_display_luma <= 255.0 &&
+           (!frame.ground_band_luma.has_value() ||
+            (std::isfinite(*frame.ground_band_luma) && *frame.ground_band_luma >= 0.0 &&
+             *frame.ground_band_luma <= 255.0)) &&
+           frame.frame_health.reason.size() <= 512;
 }
 
 Json Check(std::string_view id,
@@ -61,10 +66,15 @@ bool Clear(const CaptureVerdictFrame& frame) {
            frame.rain_intensity == 0.0;
 }
 
-double Interpolate(const std::vector<CaptureVerdictFrame>& frames,
-                   std::size_t first,
-                   std::size_t last,
-                   double elevation) {
+struct TwilightCrossing {
+    std::size_t segment = 0;
+    double fraction = 0.0;
+};
+
+TwilightCrossing Crossing(const std::vector<CaptureVerdictFrame>& frames,
+                          std::size_t first,
+                          std::size_t last,
+                          double elevation) {
     for (std::size_t index = first; index < last; ++index) {
         const auto& left = frames[index];
         const auto& right = frames[index + 1];
@@ -72,17 +82,91 @@ double Interpolate(const std::vector<CaptureVerdictFrame>& frames,
         if (delta != 0.0 &&
             elevation >= std::min(left.sun_elevation_degrees, right.sun_elevation_degrees) &&
             elevation <= std::max(left.sun_elevation_degrees, right.sun_elevation_degrees)) {
-            return left.mean_display_luma + (right.mean_display_luma - left.mean_display_luma) *
-                                                ((elevation - left.sun_elevation_degrees) / delta);
+            return {index, (elevation - left.sun_elevation_degrees) / delta};
         }
     }
-    return 0.0; // Only called on a monotonic passage spanning the requested elevation.
+    return {}; // Only called on a monotonic passage spanning the requested elevation.
 }
 
-Json Twilight(const std::vector<CaptureVerdictFrame>& frames) {
+double Interpolate(const std::vector<CaptureVerdictFrame>& frames,
+                   const TwilightCrossing& crossing,
+                   double CaptureVerdictFrame::*member) {
+    const double left = frames[crossing.segment].*member;
+    const double right = frames[crossing.segment + 1].*member;
+    return left + (right - left) * crossing.fraction;
+}
+
+Json CrossingWeather(const std::vector<CaptureVerdictFrame>& frames,
+                     const TwilightCrossing& crossing) {
+    return {
+        {"cloud_coverage", Interpolate(frames, crossing, &CaptureVerdictFrame::cloud_coverage)},
+        {"weather_intensity",
+         Interpolate(frames, crossing, &CaptureVerdictFrame::weather_intensity)},
+        {"storm_intensity", Interpolate(frames, crossing, &CaptureVerdictFrame::storm_intensity)},
+        {"rain_intensity", Interpolate(frames, crossing, &CaptureVerdictFrame::rain_intensity)}};
+}
+
+Json GroundRatio(const std::vector<CaptureVerdictFrame>& frames,
+                 std::size_t first,
+                 std::size_t last,
+                 const TwilightCrossing& plus2,
+                 const TwilightCrossing& minus5) {
+    for (std::size_t index = first; index <= last; ++index) {
+        if (!frames[index].ground_band_luma.has_value()) {
+            return nullptr;
+        }
+    }
+    const auto interpolate = [&](const TwilightCrossing& crossing) {
+        const auto& left = frames[crossing.segment].ground_band_luma;
+        const auto& right = frames[crossing.segment + 1].ground_band_luma;
+        if (left.has_value() && right.has_value()) {
+            return *left + (*right - *left) * crossing.fraction;
+        }
+        return 0.0;
+    };
+    const double upper = interpolate(plus2);
+    return upper <= 0.0 ? 0.0 : interpolate(minus5) / upper;
+}
+
+std::string WeatherIneligibleReason(const std::vector<CaptureVerdictFrame>& frames,
+                                    std::size_t first,
+                                    std::size_t last,
+                                    const TwilightCrossing& plus2,
+                                    const TwilightCrossing& minus5) {
+    for (std::size_t index = first; index <= last; ++index) {
+        if (!Clear(frames[index])) {
+            return "cloud coverage >= 0.6 or storm/rain > 0";
+        }
+    }
+    const auto window_first = std::min(plus2.segment, minus5.segment);
+    const auto window_last = std::max(plus2.segment, minus5.segment) + 1;
+    double cloud_min = 1.0;
+    double cloud_max = 0.0;
+    double intensity_min = 1.0;
+    double intensity_max = 0.0;
+    for (std::size_t index = window_first; index <= window_last; ++index) {
+        cloud_min = std::min(cloud_min, frames[index].cloud_coverage);
+        cloud_max = std::max(cloud_max, frames[index].cloud_coverage);
+        intensity_min = std::min(intensity_min, frames[index].weather_intensity);
+        intensity_max = std::max(intensity_max, frames[index].weather_intensity);
+    }
+    if (cloud_max > cloud_min + kTwilightWeatherSpanMax) {
+        return "cloud coverage change exceeds 0.20";
+    }
+    if (intensity_max > intensity_min + kTwilightWeatherSpanMax) {
+        return "weather intensity change exceeds 0.20";
+    }
+    return {};
+}
+
+Json Twilight(const std::vector<CaptureVerdictFrame>& frames, std::string_view weather_pin) {
     bool measured = false;
     bool ineligible = false;
+    bool ground_available = true;
     double minimum = 1.0e300;
+    double ground_minimum = 1.0e300;
+    Json passages = Json::array();
+    // Passage scans share only turning endpoints; total work/storage is bounded by kMaxFrames.
     const auto passage = [&](std::size_t first, std::size_t last) {
         const double low =
             std::min(frames[first].sun_elevation_degrees, frames[last].sun_elevation_degrees);
@@ -91,16 +175,38 @@ Json Twilight(const std::vector<CaptureVerdictFrame>& frames) {
         if (low > -5.0 || high < 2.0) {
             return;
         }
-        for (std::size_t index = first; index <= last; ++index) {
-            if (!Clear(frames[index])) {
-                ineligible = true;
-                return;
-            }
+        const auto plus2 = Crossing(frames, first, last, 2.0);
+        const auto minus5 = Crossing(frames, first, last, -5.0);
+        const double upper = Interpolate(frames, plus2, &CaptureVerdictFrame::mean_display_luma);
+        const double ratio =
+            upper <= 0.0
+                ? 0.0
+                : Interpolate(frames, minus5, &CaptureVerdictFrame::mean_display_luma) / upper;
+        const Json ground = GroundRatio(frames, first, last, plus2, minus5);
+        const auto reason = WeatherIneligibleReason(frames, first, last, plus2, minus5);
+        passages.push_back(
+            {{"direction",
+              frames[first].sun_elevation_degrees > frames[last].sun_elevation_degrees ? "setting"
+                                                                                       : "rising"},
+             {"first_frame", first},
+             {"last_frame", last},
+             {"whole_frame_ratio", ratio},
+             {"ground_band_ratio", ground},
+             {"weather_eligible", reason.empty()},
+             {"weather_ineligible_reason", reason.empty() ? Json(nullptr) : Json(reason)},
+             {"weather_plus2", CrossingWeather(frames, plus2)},
+             {"weather_minus5", CrossingWeather(frames, minus5)}});
+        if (!reason.empty()) {
+            ineligible = true;
+            return;
         }
-        const double upper = Interpolate(frames, first, last, 2.0);
-        const double ratio = upper <= 0.0 ? 0.0 : Interpolate(frames, first, last, -5.0) / upper;
         measured = true;
         minimum = std::min(minimum, ratio);
+        if (ground.is_null()) {
+            ground_available = false;
+        } else {
+            ground_minimum = std::min(ground_minimum, ground.get<double>());
+        }
     };
     std::size_t start = 0;
     int direction = 0;
@@ -122,14 +228,22 @@ Json Twilight(const std::vector<CaptureVerdictFrame>& frames) {
     }
     const auto status =
         measured && minimum < 0.40 ? "fail" : (!measured || ineligible ? "unmeasured" : "pass");
-    return Check("twilight_cliff",
-                 measured ? Json(minimum) : Json(nullptr),
-                 0.40,
-                 status,
-                 ineligible
-                     ? "weather eligibility: passage has cloud coverage >= 0.6 or storm/rain > 0"
-                     : (measured ? "minimum luma(-5)/luma(+2) over clear monotonic passages"
-                                 : "no monotonic passage spans both -5 and +2 degrees"));
+    Json check =
+        Check("twilight_cliff",
+              measured ? Json(minimum) : Json(nullptr),
+              0.40,
+              status,
+              ineligible ? "weather eligibility: one or more passages are ineligible"
+                         : (measured ? "minimum luma(-5)/luma(+2) over clear monotonic passages"
+                                     : "no monotonic passage spans both -5 and +2 degrees"));
+    check["weather_pin"] = weather_pin;
+    check["weather_eligible"] = passages.empty() ? Json(nullptr) : Json(!ineligible);
+    check["ground_band_ratio"] =
+        measured && ground_available ? Json(ground_minimum) : Json(nullptr);
+    check["ground_band_below_limit"] =
+        measured && ground_available ? Json(ground_minimum < 0.40) : Json(nullptr);
+    check["passages"] = std::move(passages);
+    return check;
 }
 
 Json MoonNight(const std::vector<CaptureVerdictFrame>& frames) {
@@ -269,7 +383,12 @@ void CaptureVerdict::mark_unmeasured(std::string_view reason) {
     }
 }
 
+void CaptureVerdict::set_weather_pin(bool clear) {
+    pin_clear_weather_ = clear;
+}
+
 CaptureVerdictResult CaptureVerdict::evaluate() const {
+    const std::string_view weather_pin = pin_clear_weather_ ? "clear" : "none";
     Json records = Json::array();
     for (const auto& frame : frames_) {
         records.push_back({{"simulation_tick", frame.simulation_tick},
@@ -288,10 +407,12 @@ CaptureVerdictResult CaptureVerdict::evaluate() const {
                              {"likely_black_frame", frame.frame_health.likely_black_frame},
                              {"likely_unlit", frame.frame_health.likely_unlit},
                              {"likely_blown", frame.frame_health.likely_blown}}}});
+        records.back()["ground_band_luma"] =
+            frame.ground_band_luma.has_value() ? Json(*frame.ground_band_luma) : Json(nullptr);
     }
     Json checks = Json::array();
     if (mode_ == CaptureVerdictMode::Timelapse) {
-        checks.push_back(Twilight(frames_));
+        checks.push_back(Twilight(frames_, weather_pin));
         checks.push_back(MoonNight(frames_));
         checks.push_back(Churn(frames_));
     }
@@ -313,6 +434,7 @@ CaptureVerdictResult CaptureVerdict::evaluate() const {
         {"git_sha", luminumbra::core::kEngineGitSha},
         {"rules_revision", luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision},
         {"mode", mode_ == CaptureVerdictMode::Timelapse ? "timelapse" : "survey"},
+        {"weather_pin", weather_pin},
         {"frames", frames_.size()},
         {"frame_records", std::move(records)},
         {"checks", std::move(checks)},
