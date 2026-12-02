@@ -4718,6 +4718,65 @@ def policy_route_results(cases, workers):
                 pending.append((following, executor.submit(policy_run_route_case, following)))
 
 
+class WorkflowNativeSmokePolicyTests(unittest.TestCase):
+    def test_native_smoke_is_reusable_read_only_and_pinned(self):
+        workflow = (ROOT / ".github/workflows/native-smoke.yml").read_text(encoding="utf-8")
+        triggers = re.findall(r"^  ([a-z_]+):", workflow.split("\non:\n")[1].split("\npermissions:")[0], re.MULTILINE)
+        self.assertEqual(triggers, ["workflow_call", "workflow_dispatch"])
+        self.assertNotIn("secrets:", workflow)
+        self.assertNotIn("pull_request", workflow)
+        self.assertEqual(workflow.split("\npermissions:\n", 1)[1].split("\nconcurrency:", 1)[0].strip(),
+                         "contents: read")
+        self.assertEqual(workflow.count("permissions:"), 1)
+        self.assertEqual(value(workflow, "cancel-in-progress", 2), "false")
+        self.assertEqual(set(jobs(workflow)), {"smoke"})
+        job = jobs(workflow)["smoke"]
+        self.assertEqual(value(job, "runs-on", 4), "[self-hosted, windows, x64, lum-windows]")
+        self.assertEqual(value(job, "timeout-minutes", 4), "90")
+        self.assertIn("github.ref == 'refs/heads/main'", value(job, "if", 4))
+        self.assertIn("value: ${{ jobs.smoke.outputs.result }}", workflow)
+        items = steps(job)
+        used = [item for item in items if value(item, "uses", 8)]
+        self.assertEqual(len(used), 3)
+        for item in used:
+            self.assertRegex(value(item, "uses", 8), r"^[a-zA-Z0-9_/-]+@[0-9a-f]{40} # v[0-9.]+$")
+        checkout = next(item for item in used if "actions/checkout@" in item)
+        self.assertEqual(value(checkout, "persist-credentials", 10), "false")
+        self.assertEqual(value(checkout, "ref", 10), "${{ inputs.commit }}")
+        build = next(item for item in items if value(item, "id", 8) == "build")
+        for command in ("vswhere.exe", "Enter-VsDevShell", "rmlui_source.py init --root build/release",
+                        "cmake --preset release", "cmake --build --preset release --target luminumbra_client_qa_app --parallel 4"):
+            self.assertIn(command, value(build, "run", 8))
+        producer = next(item for item in items if "native_smoke.py run" in (value(item, "run", 8) or ""))
+        validator = next(item for item in items if "native_smoke.py validate" in (value(item, "run", 8) or ""))
+        shipping_factory = (ROOT / "src/luminumbra_client/core/ScenarioRunnerFactoryShipping.cpp").read_text(encoding="utf-8")
+        qa_factory = (ROOT / "src/luminumbra_client/core/ScenarioRunnerFactoryQa.cpp").read_text(encoding="utf-8")
+        self.assertIn("return nullptr;", shipping_factory)
+        self.assertIn("return &CreateScenarioRunner;", qa_factory)
+        self.assertLess(items.index(producer), items.index(validator))
+        self.assertIn("steps.build.outcome == 'success'", value(producer, "if", 8))
+        self.assertIn("always()", value(validator, "if", 8))
+        for option in ("--client build/release/bin/luminumbra_client_qa_app.exe", "--version", "--commit", "--out smoke-out"):
+            self.assertIn(option, value(producer, "run", 8))
+        for option in ("smoke-out/smoke.json", "--version", "--commit"):
+            self.assertIn(option, value(validator, "run", 8))
+        upload = next(item for item in used if "actions/upload-artifact@" in item)
+        self.assertEqual(value(upload, "if", 8), "always()")
+        self.assertEqual(value(upload, "name", 10), "windows-smoke-record")
+        self.assertIn("smoke-out/smoke.json", value(upload, "path", 10))
+        self.assertIn("smoke-out/**/*.log", value(upload, "path", 10))
+
+    def test_release_records_calls_native_smoke_when_present(self):
+        path = ROOT / ".github/workflows/release-records.yml"
+        try:
+            workflow = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            self.skipTest("release-records.yml is supplied by the separate records workflow lane")
+        self.assertTrue(any(value(job, "uses", 4) == "./.github/workflows/native-smoke.yml"
+                            for job in jobs(workflow).values()),
+                        "release-records.yml must call the reusable native smoke workflow")
+
+
 # Keep launch-heavy cases separate without changing any case or subtest.
 # Selection scans the finite unittest roster once; no subprocess is started here.
 POLICY_ROUTE_CASE = "WorkflowDraftPolicyTests.test_native_aggregates_preserve_route_checks"
@@ -4732,6 +4791,7 @@ POLICY_CASE_PARTITIONS = {
     "WorkflowUcrtClassifierPolicyTests.test_windows_intentional_skip_gate_uses_real_workflow_inputs_and_refuses_uncertainty": "12",
 }
 POLICY_CLASS_PARTITIONS = {
+    "WorkflowNativeSmokePolicyTests": "0",
     "WorkflowBaseEditPolicyTests": "0",
     "WorkflowDraftPolicyTests": "0",
     "WorkflowRequiredAggregatePolicyTests": "10",

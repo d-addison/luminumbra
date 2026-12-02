@@ -116,7 +116,7 @@ These IDs follow the pre-publication requirements in the
 Evidence must identify the results and coverage for the qualified revision, including
 the applicable native/manual results, the unchanged 120-second UCRT64 guard,
 server-load qualification, both performance gates,
-and the owner's complete native Windows client/save/reload/server smoke. Set each
+and the automated native Windows client/save/reload smoke. Set each
 status to exactly `passed`. Every gate, including each native gate, requires an
 evidence string of exactly two whitespace-separated fields: the full
 `qualified_commit` SHA and a concrete record URL. The SHA comparison ignores
@@ -484,3 +484,82 @@ after the source job and the binary package upload job both succeeded. RCs are
 prereleases and finals are marked latest. With binary releases disabled the
 release stays a draft. Manual tag pushes continue to create drafts for owner
 publication; `release.yml` never publishes.
+
+## Automated native Windows smoke (gate 6)
+
+`native_smoke.py` runs the build-tree client from the repository checkout. The
+package excludes audio directories needed by the runtime-root sentinel, so a
+packaged client is not suitable. Use `luminumbra_client_qa_app`: the shipping
+`luminumbra_client_app` rejects `--scenario` with exit code 6, while the existing
+QA target links the persistence harness. The workflow builds that QA target and
+the record names and hashes it. No C++ changes are required. For example:
+
+```powershell
+python -I -B tools/release/native_smoke.py run --client build/release/bin/luminumbra_client_qa_app.exe --version 0.3.2 --commit <qualified_commit> --out smoke-out
+python -I -B tools/release/native_smoke.py validate smoke-out/smoke.json --version 0.3.2 --commit <qualified_commit>
+```
+
+The four separate processes boot the menu, create and enter a default world and
+sweep time of day, save an edited persistence scenario, and reload the same
+session. Every process uses a hidden window, disabled audio, its own artifact,
+crash and save directories, a hang watchdog and a timeout. Menu screenshot mode
+requires UI enabled; only that process omits `--no-ui`. The remaining processes
+disable UI. Reload receives a copy of the successful save-phase artifact because
+the client reads edited chunk IDs from its own artifact directory. The sweep uses 97 frames, daystep 1/96, TOD 0, 60 ticks, clear weather
+and `LUMIN_MOON=1`, with diagnostic capture and visual sweep environment overrides
+removed. Save/load reuse the persistence session directory and must report equal
+world hashes with at least one saved edited chunk ID. Clean quit requires exit
+code zero and both `complete` and `jobs_drained` true in `shutdown.json`.
+
+The default total budget is 1500 seconds and the default step timeout is 360
+seconds; both are configurable. Use a fresh output directory. `--dry-print`
+prints argument arrays without launching the client. Production uses direct
+process arguments, without a shell. The runner writes `smoke.json` after success
+or failure, retains per-step stdout/stderr logs, stops on the first failure and
+marks later steps skipped. Exit status is zero only for pass. Results are `pass`,
+`crash`, `hang`, `nonzero-exit`, `unhealthy-frames`, `unclean-shutdown`,
+`world-mismatch`, `missing-artifact` and `internal-error`.
+
+The `luminumbra.smoke.v1` record identifies gate, version, full qualified commit,
+client SHA-256 and size, client-reported version identity, total duration and
+budget, and ordered step observations with durations, timeouts, exit codes and
+shutdown evidence. An initialization failure or deadline before hashing may
+have empty client hash and identity fields; it cannot qualify a pass. The record
+retains the original sweep verdict text, its SHA-256 and
+copied frame observations. The validator recomputes summaries and the verdict
+digest, checks frame observations against that verdict, checks strictly increasing
+simulation ticks, requires exactly 97 healthy sweep frames spanning at least 90
+degrees of sun elevation, and derives each step and overall result from evidence.
+It checks the client's version response, accounting for the display suffix on
+untagged builds, and requires its git prefix to match the qualified commit.
+It rejects unknown keys and contradictory claims. As with other native records,
+authenticity depends on the reviewed commit and Actions run; self-consistency
+alone is not an attestation.
+
+Commit the passing record as
+`docs/release-gates/verdicts/v<version>/smoke.json` alongside at least one native
+capture verdict. Release qualification calls `validate_native_verdicts` with
+`require_smoke=True`. Package verification validates smoke when present but does
+not require it. Smoke does not count toward the capture-verdict minimum and the
+64-file directory cap includes it. Gate 6 evidence remains the usual
+`<qualified_commit> <actions run URL>` string; the URL identifies the native-smoke
+run. Existing pending gate records remain pending until native qualification.
+
+`.github/workflows/native-smoke.yml` exposes `workflow_call` inputs `commit` and
+optional `version`, and output `result`. It builds on `lum-windows`, validates
+the record and always attempts to upload `windows-smoke-record` containing the
+record and step logs. The separate records workflow should add a job like:
+
+```yaml
+native-smoke:
+  uses: ./.github/workflows/native-smoke.yml
+  with:
+    commit: ${{ inputs.commit }}
+    version: ${{ inputs.version }}
+```
+
+The caller must require job success and `needs.native-smoke.outputs.result ==
+'pass'` before accepting gate 6. No secrets are required. Manual dispatch accepts
+`commit` and requires the workflow ref to be `main`. The workflow policy requires
+the records workflow to call this reusable workflow when that file is present;
+the policy is explicitly skipped while the separate records lane is absent.
