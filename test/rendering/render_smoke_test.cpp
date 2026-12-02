@@ -3,12 +3,14 @@
 #include "TerrainCullingTestPeer.h"
 #include "core/JobSystem.h"
 #include "luminumbra_client/app/ClientAppContext.h"
+#include "luminumbra_client/app/GpuPassTiming.h"
 #include "luminumbra_client/app/RuntimeStateRecorder.h"
 #include "luminumbra_client/core/IsolationConfig.h"
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_client/core/RuntimeScenarioHarness.h"
 #include "luminumbra_client/core/ScenarioRunner.h"
 #include "luminumbra_client/core/scenarios/ScenarioCommon.h"
+#include "luminumbra_client/rendering/BenchmarkGpuQueries.h"
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/DiagnosticDrawTable.h"
 #include "luminumbra_client/rendering/DiagnosticReadback.h"
@@ -4185,6 +4187,248 @@ void main() {
                     }
                 }
             }
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Issue 1518 probe: every pixel of a draw looks at one azimuth (u_probe.z) and at
+// sin(elevation) = u_probe.x + pixel * u_probe.y, through the complete shipping dome.
+void CompileSkyHorizonProbe(GLuint& program) {
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    float y = u_probe.x + floor(gl_FragCoord.x) * u_probe.y;
+    float az = u_probe.z;
+    WorldPos = vec3(sqrt(1.0 - y * y) * cos(az), y, sqrt(1.0 - y * y) * sin(az));
+    skyDomeMain();
+})",
+                              program);
+}
+
+// The sun sits at azimuth 0 (+X). The aurora gate is the CPU value from SkyboxPass.
+void SetSkyHorizonSun(GLuint program, float degrees) {
+    SetSkyProbeSun(program, degrees);
+    glUniform1f(glGetUniformLocation(program, "u_auroraStrength"),
+                glm::smoothstep(-0.22f, -0.42f, std::sin(glm::radians(degrees))));
+}
+
+// Mean display colour of 32 elevation rows (sin elevation first_y + row * step_y) over
+// `azimuths` evenly spaced azimuths starting at az_begin and covering az_span radians.
+std::array<glm::vec3, FullscreenFloatProbe::width>
+SkyHorizonRowMeans(GLuint program,
+                   const FullscreenFloatProbe& probe,
+                   float first_y,
+                   float step_y,
+                   float az_begin,
+                   float az_span,
+                   int azimuths) {
+    std::array<glm::vec3, FullscreenFloatProbe::width> rows{};
+    for (int index = 0; index < azimuths; ++index) {
+        const float az =
+            az_begin + az_span * (static_cast<float>(index) + 0.5f) / static_cast<float>(azimuths);
+        glUniform4f(glGetUniformLocation(program, "u_probe"), first_y, step_y, az, 0);
+        const auto pixels = probe.draw();
+        for (std::size_t row = 0; row < rows.size(); ++row) {
+            for (int channel = 0; channel < 3; ++channel) {
+                EXPECT_TRUE(std::isfinite(pixels[row][channel]));
+            }
+            rows[row] += glm::vec3(pixels[row]) / static_cast<float>(azimuths);
+        }
+    }
+    return rows;
+}
+
+glm::vec3 MeanOfRows(const std::array<glm::vec3, FullscreenFloatProbe::width>& rows) {
+    glm::vec3 total(0);
+    for (const glm::vec3& row : rows) {
+        total += row / static_cast<float>(rows.size());
+    }
+    return total;
+}
+
+// Row-to-row hard band rule. step_i is the luma change between rows i and i+1. A step
+// breaks the rule when it exceeds twice the largest neighbouring step (two rows either
+// side, where they exist) plus a quarter of an 8-bit level of slack for flat gradients.
+// Returns the worst excess over that limit; a result at or below zero obeys the rule.
+float WorstSingleRowStepExcess(const std::vector<float>& luma) {
+    std::vector<float> steps;
+    for (std::size_t row = 1; row < luma.size(); ++row) {
+        steps.push_back(std::abs(luma[row] - luma[row - 1]));
+    }
+    float worst = -1.0f;
+    for (std::size_t index = 0; index < steps.size(); ++index) {
+        float neighbours = 0.0f;
+        for (int offset = -2; offset <= 2; ++offset) {
+            const auto other = static_cast<std::ptrdiff_t>(index) + offset;
+            if (offset != 0 && other >= 0 && other < static_cast<std::ptrdiff_t>(steps.size())) {
+                neighbours = std::max(neighbours, steps[static_cast<std::size_t>(other)]);
+            }
+        }
+        worst = std::max(worst, steps[index] - (2.0f * neighbours + 0.25f / 255.0f));
+    }
+    return worst;
+}
+
+TEST(RenderSmokeTest, SkyDomeRowStepRuleFlagsOnlyAnIsolatedHardBand) {
+    std::vector<float> ramp;
+    for (int row = 0; row < 32; ++row) {
+        ramp.push_back(0.105f - 0.2f / 255.0f * static_cast<float>(row));
+    }
+    EXPECT_LE(WorstSingleRowStepExcess(ramp), 0.0f) << "a smooth ramp has no hard step";
+    std::vector<float> banded = ramp;
+    for (std::size_t row = 20; row < banded.size(); ++row) {
+        banded[row] += 2.0f / 255.0f;
+    }
+    EXPECT_GT(WorstSingleRowStepExcess(banded), 1.0f / 255.0f)
+        << "a two-level step at the horizon row must be reported";
+}
+
+// Issue 1518, first item. The dome composes only the night floor while the sun is below
+// -18 degrees, so the horizon band at -28, -20 and -18 degrees must match the one at -40.
+// The probe is exact: repeated renders agree to the last bit and the -60 degree render
+// agrees with the -40 degree one to 1e-6, so the allowance is the 8-bit display
+// quantum, half a level (0.5 / 255). Measured on the shipped shader, the worst excess
+// over the -40 degree band is 0; the -12 degree twilight sky is 0.026 (6.6 levels)
+// brighter, and a leaked twilight term at -28 degrees is checked below.
+TEST(RenderSmokeTest, SkyDomeHorizonBandStaysAtTheNightFloorBelowAstronomicalTwilight) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyHorizonProbe(program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    // A bright neutral daylight LUT exposes any daylight leak below the horizon.
+    probe.texture(0, {glm::vec4(20.0f)});
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    constexpr float tolerance = 0.5f / 255.0f;
+    for (const int use_lut : {0, 1}) {
+        glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), use_lut);
+        for (const float coverage : {0.0f, 0.45f}) {
+            glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+            // Band: sin elevation 0 to 0.155 (about 9 degrees), 64 azimuths round the dome.
+            const auto band = [&](float degrees) {
+                SetSkyHorizonSun(program, degrees);
+                return SkyProbeLuma(MeanOfRows(
+                    SkyHorizonRowMeans(program, probe, 0.0f, 0.005f, 0.0f, 6.2831853f, 64)));
+            };
+            SCOPED_TRACE(::testing::Message() << "lut=" << use_lut << " coverage=" << coverage);
+            const float reference = band(-40.0f);
+            EXPECT_GT(reference, 0.05f) << "the night dome must not be trivially black";
+            EXPECT_NEAR(band(-40.0f), reference, 1e-6f);
+            EXPECT_NEAR(band(-60.0f), reference, 1e-6f);
+            for (const float elevation : {-28.0f, -20.0f, -18.0f}) {
+                SCOPED_TRACE(::testing::Message() << "sun=" << elevation);
+                EXPECT_LE(band(elevation) - reference, tolerance)
+                    << "grey glow on the horizon while the sun is below astronomical twilight";
+            }
+            // Detector self-check: the CPU twilight uniforms the shader would receive from a
+            // leaking model must be visible to this measurement at -28 degrees.
+            SetSkyHorizonSun(program, -28.0f);
+            glUniform1f(glGetUniformLocation(program, "u_skyTwilight"), 0.25f);
+            glUniform1f(glGetUniformLocation(program, "u_skyTwilightWarmth"), 0.0f);
+            const float leaked = SkyProbeLuma(
+                MeanOfRows(SkyHorizonRowMeans(program, probe, 0.0f, 0.005f, 0.0f, 6.2831853f, 64)));
+            EXPECT_GT(leaked - reference, 4.0f * tolerance);
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Issue 1518, second item. Through nautical (-12 to -6 degrees) and civil twilight the
+// horizon under the sun is brighter and warmer (higher R/B) than the one 180 degrees
+// away, and the R/B ratio under the sun only grows as the sun rises: cool, then warm.
+// Both bands are 40 degrees wide and cover sin elevation 0.01 to 0.10. The sky-view LUT
+// is zero so the probe isolates the twilight model; the last two degrees below the
+// horizon belong to the daylight hand-over and are covered by the tests above and below.
+TEST(RenderSmokeTest, SkyDomeDawnGradientIsCoolThenWarmTowardTheSun) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyHorizonProbe(program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    probe.texture(0, {glm::vec4(0)});
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    for (const int use_lut : {0, 1}) {
+        glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), use_lut);
+        for (const float coverage : {0.0f, 0.45f}) {
+            glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+            SCOPED_TRACE(::testing::Message() << "lut=" << use_lut << " coverage=" << coverage);
+            float previous_ratio = 0.0f;
+            for (const float elevation :
+                 {-14.0f, -12.0f, -11.0f, -9.0f, -7.0f, -6.0f, -5.0f, -3.0f}) {
+                SCOPED_TRACE(::testing::Message() << "sun=" << elevation);
+                SetSkyHorizonSun(program, elevation);
+                const glm::vec3 sun = MeanOfRows(
+                    SkyHorizonRowMeans(program, probe, 0.01f, 0.003f, -0.349f, 0.698f, 16));
+                const glm::vec3 away = MeanOfRows(SkyHorizonRowMeans(
+                    program, probe, 0.01f, 0.003f, 3.1416f - 0.349f, 0.698f, 16));
+                const float sun_ratio = sun.r / sun.b;
+                const float away_ratio = away.r / away.b;
+                if (elevation >= -12.0f) {
+                    EXPECT_GT(SkyProbeLuma(sun), 1.1f * SkyProbeLuma(away));
+                    EXPECT_GT(sun_ratio, 1.05f * away_ratio)
+                        << "the sun side must be warmer than the opposite horizon";
+                }
+                EXPECT_GT(sun_ratio, previous_ratio + 0.005f)
+                    << "the sun-side horizon must only warm as the sun rises";
+                previous_ratio = sun_ratio;
+                if (elevation == -12.0f) {
+                    EXPECT_LT(sun.r, sun.b) << "nautical twilight begins cool";
+                }
+                if (elevation >= -6.0f) {
+                    EXPECT_GT(sun.r, sun.b) << "civil twilight is warm";
+                }
+            }
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Issue 1518, third item. Sun at -40 degrees: per-row mean luma over 128 azimuths for 32
+// rows from sin elevation -0.16 to 0.088 (row 20 is the horizon line), checked with
+// WorstSingleRowStepExcess. The window stops below the aurora feather (which starts at
+// 0.12 and is real structure). Measured on the shipped shader the row steps are 0.12 to
+// 0.24 of an 8-bit level and each is within 15 percent of its neighbours.
+TEST(RenderSmokeTest, SkyDomeNightHorizonRowsHaveNoSingleRowStep) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyHorizonProbe(program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    probe.texture(0, {glm::vec4(20.0f)});
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    for (const int use_lut : {0, 1}) {
+        glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), use_lut);
+        for (const float coverage : {0.0f, 0.45f}) {
+            glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+            SCOPED_TRACE(::testing::Message() << "lut=" << use_lut << " coverage=" << coverage);
+            SetSkyHorizonSun(program, -40.0f);
+            const auto rows =
+                SkyHorizonRowMeans(program, probe, -0.16f, 0.008f, 0.0f, 6.2831853f, 128);
+            std::vector<float> luma;
+            for (const glm::vec3& row : rows) {
+                luma.push_back(SkyProbeLuma(row));
+            }
+            EXPECT_GT(luma[20], 0.05f) << "the horizon row must be a lit night sky";
+            EXPECT_LE(WorstSingleRowStepExcess(luma), 0.0f)
+                << "a hard band crosses the night horizon";
         }
     }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
@@ -16361,4 +16605,77 @@ TEST(ScenarioGeometryMask, RemainingClassifiersRefusePartialColourEvidence) {
                      std::invalid_argument);
         EXPECT_THROW(AnalyzeWaterLuminance(bad_rgb, mask, width, height, 0), std::invalid_argument);
     }
+}
+
+TEST(RenderSmokeTest, GpuPassTimingRingProducesNonNegativeValuesOrUnavailable) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    namespace M = Luminumbra::Client::Measurement;
+    M::GpuPassTimingRing<Luminumbra::Rendering::GlBenchmarkTimestamps> ring;
+    ring.initialize(true);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, 64, 64);
+    for (std::uint64_t index = 0; index < 12; ++index) {
+        ring.begin_frame(1000 + 7 * index);
+        for (const std::string_view name : {"shadow", "gbuffer", "lighting", "final_blit"}) {
+            const auto found = std::find(M::kPassNames.begin(), M::kPassNames.end(), name);
+            ASSERT_NE(found, M::kPassNames.end());
+            const auto pass = static_cast<std::size_t>(found - M::kPassNames.begin());
+            ring.begin_pass(pass);
+            glClearColor(0.25f, 0.5f, 0.75f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glClear(GL_COLOR_BUFFER_BIT);
+            ring.end_pass(pass);
+        }
+        ring.end_frame();
+        glFlush();
+    }
+    // Only the test waits once; production readback always polls availability.
+    glFinish();
+    ring.poll();
+    M::GpuPassTimingFrame frame;
+    std::uint64_t previous_label = 0;
+    bool previous_known = false;
+    std::size_t count = 0, ok = 0;
+    while (ring.pop(frame)) {
+        EXPECT_GE(frame.frame, 1000u);
+        EXPECT_LE(frame.frame, 1077u);
+        EXPECT_EQ((frame.frame - 1000) % 7, 0u);
+        if (previous_known) {
+            EXPECT_GT(frame.frame, previous_label);
+        }
+        previous_label = frame.frame;
+        previous_known = true;
+        if (!ring.supported()) {
+            EXPECT_EQ(frame.status, M::GpuPassTimingStatus::Unsupported);
+        } else if (frame.status == M::GpuPassTimingStatus::Ok) {
+            ++ok;
+        } else {
+            EXPECT_EQ(frame.status, M::GpuPassTimingStatus::Dropped);
+        }
+        for (const auto& value : frame.ms) {
+            if (frame.status != M::GpuPassTimingStatus::Ok) {
+                EXPECT_FALSE(value.has_value());
+            }
+            if (value.has_value()) {
+                const double milliseconds = value.value_or(-1.0);
+                EXPECT_TRUE(std::isfinite(milliseconds));
+                EXPECT_GE(milliseconds, 0.0);
+            }
+        }
+        if (!ring.supported()) {
+            std::ostringstream csv;
+            M::write_gpu_pass_timing_csv_row(csv, frame);
+            EXPECT_NE(csv.str().find(",unsupported,unavailable,"), std::string::npos);
+            EXPECT_EQ(csv.str().find("0.0000"), std::string::npos);
+        }
+        ++count;
+    }
+    EXPECT_EQ(count, 12u);
+    if (ring.supported()) {
+        EXPECT_GT(ok, 0u);
+    }
+    ring.shutdown();
 }

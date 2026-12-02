@@ -448,6 +448,121 @@ class GameplayPhotoRelease(unittest.TestCase):
                                      (4.0, True, True, 0))
 
 
+
+class NamedPassWiring(unittest.TestCase):
+    """The inventory is derived from shipping enums and executors, not a fixed count."""
+
+    def test_every_timer_has_an_unconditional_group_and_name(self):
+        source = read(CLIENT / "rendering/RenderPipeline.cpp")
+        enum = re.sub(r"//[^\n]*", "", block(
+            read(CLIENT / "rendering/RenderPipeline.h"), "enum class GpuTimerPass"))
+        passes = [re.match(r"\s*(\w+)", entry).group(1)
+                  for entry in enum.split(",") if entry.strip()]
+        self.assertEqual(passes.pop(), "Count")
+        names = re.findall(r'"([^"\n]+)"', block(source, 'kGpuTimerPassNames[] ='))
+        for index, name in enumerate(passes):
+            with self.subTest(pass_name=name):
+                self.assertLess(index, len(names), f"{name}: add its kGpuTimerPassNames entry")
+                expected = re.sub(r"(?<!^)([A-Z])", r"_\1", name).lower()
+                self.assertEqual(names[index], {'Particle': 'particles', 'GBuffer': 'gbuffer'}.get(name, expected),
+                                 f"{name}: keep its capture name in enum order")
+                if name in ('FoliageCount', 'FoliagePrefix', 'FoliageEmit'):
+                    scatter = block(read(CLIENT / 'rendering/passes/FoliagePass.cpp'),
+                                    'void FoliagePass::dispatch_scatter()')
+                    self.assertIn(f'PassGl::ScopedDebugGroup group("{names[index]}")', scatter,
+                                  f"{name}: bracket the scatter sub-step independently of timers")
+                    label_at = scatter.index(f'PassGl::ScopedDebugGroup group("{names[index]}")')
+                    opening = scatter.rfind('{', 0, label_at)
+                    self.assertEqual(scatter[opening + 1:label_at].strip(), '',
+                                     f'{name}: open the group at the sub-step scope entry')
+                    before = scatter[:opening].rstrip()
+                    self.assertTrue(before.endswith(';') or before.endswith('}'),
+                                    f'{name}: the sub-step group must not depend on flags')
+                else:
+                    self.assertIn(f'begin_gpu_pass_timer(GpuTimerPass::{name})', source,
+                                  f"{name}: bracket execution with begin/end_gpu_pass_timer")
+                    self.assertIn(f'end_gpu_pass_timer(GpuTimerPass::{name})', source)
+                    for action, operation in (('begin', 'push'), ('end', 'pop')):
+                        body = block(source, f'void RenderPipeline::{action}_gpu_pass_timer(')
+                        body = re.sub(r'//[^\n]*|/\*.*?\*/', '', body, flags=re.S).strip()
+                        first = body.split(';', 1)[0]
+                        self.assertTrue(first.startswith(f'PassGl::{operation}_debug_group('),
+                                        f"{name}: {action} must {operation} before any flag or return")
+                        self.assertEqual(body.count(f'PassGl::{operation}_debug_group('), 1,
+                                         f"{name}: {action} must have exactly one unconditional {operation}")
+        self.assertEqual(len(names), len(passes), 'keep pass names and enum in lockstep')
+
+    def test_every_executor_is_named(self):
+        source = read(CLIENT / 'rendering/RenderPipeline.cpp')
+        table = block(source, 'RenderPipeline::stage_executor_table() {')
+        entries = re.findall(r'{\s*"([^"\n]+)"\s*,\s*&RenderPipeline::(execute_stage_\w+)\s*}', table)
+        self.assertTrue(entries)
+        for node, executor in entries:
+            with self.subTest(stage=node):
+                body = block(source, f'void RenderPipeline::{executor}(')
+                timed = re.search(r'begin_gpu_pass_timer\(GpuTimerPass::(\w+)\)', body)
+                direct = re.search(r'PassGl::ScopedDebugGroup \w+\("' + node + r'"\)', body)
+                self.assertTrue(timed or direct,
+                                f"{node}: add a GpuTimerPass bracket or ScopedDebugGroup to {executor}")
+                if timed:
+                    self.assertIsNone(direct, f"{node}: remove the duplicate stage group")
+                    for pass_name in re.findall(r'begin_gpu_pass_timer\(GpuTimerPass::(\w+)\)', body):
+                        if pass_name == 'GBuffer':
+                            finish = block(source, 'void RenderPipeline::finish_gbuffer_stage()')
+                            self.assertIn('end_gpu_pass_timer(GpuTimerPass::GBuffer)', finish)
+                        else:
+                            begin = f'begin_gpu_pass_timer(GpuTimerPass::{pass_name})'
+                            end = f'end_gpu_pass_timer(GpuTimerPass::{pass_name})'
+                            self.assertEqual(body.count(begin), body.count(end),
+                                             f'{node}: balance every {pass_name} bracket')
+                            interval = body[body.index(begin):body.index(end)]
+                            self.assertNotIn('return;', interval,
+                                             f'{node}: close {pass_name} before an early return')
+                if direct:
+                    prefix = re.sub(r'//[^\n]*|/\*.*?\*/', '', body[:direct.start()], flags=re.S)
+                    self.assertEqual(prefix.replace('{', '').strip(), '',
+                                     f'{node}: open the stage group before flags or early returns')
+        plant = block(source, 'void RenderPipeline::execute_stage_plant_procgen(')
+        # GBuffer spans two executors: the nested plant group must close first.
+        self.assertIn('PassGl::ScopedDebugGroup', plant,
+                      'plant_procgen: add a nested scoped group before finish_gbuffer_stage')
+        group_at = plant.index('PassGl::ScopedDebugGroup')
+        self.assertIn('}', plant[group_at:plant.index('finish_gbuffer_stage();')],
+                      'plant_procgen: close the nested group before finishing GBuffer')
+
+    def test_ui_group_covers_hud_menus_and_debug_overlay(self):
+        ui = block(read(CLIENT / 'ui/Rml_UIManager.cpp'), 'void Rml_UIManager::Render()')
+        self.assertIn('PassGl::ScopedDebugGroup group("rml_ui")', ui,
+                      'rml_ui: scope Rml_UIManager::Render so menus and HUD are named')
+        self.assertLess(ui.index('ScopedDebugGroup'), ui.index('BeginFrame('))
+        main = read(CLIENT / 'main_client.cpp')
+        group = main.index('GlDebugGroup ui_group("UI")')
+        end = main.index('if (g_rb_active || frame_attribution_enabled)', group)
+        self.assertIn('g_uiManager->Render()', main[group:end])
+        self.assertIn('ImGui_ImplOpenGL3_RenderDrawData', main[group:end])
+
+    def test_far_world_submission_is_named_where_gl_is_available(self):
+        pipeline = read(CLIENT / 'rendering/RenderPipeline.cpp')
+        lambda_at = pipeline.index('gbuffer_input.submit_ladder =')
+        body = pipeline[lambda_at:pipeline.index('};', lambda_at)]
+        self.assertIn('PassGl::ScopedDebugGroup group("far_world")', body)
+        self.assertLess(body.index('ScopedDebugGroup'), body.index('m_far_world->Submit('))
+        for name in ('FarWorldRenderer.cpp', 'FarWorldHandoffRenderer.cpp'):
+            self.assertNotIn('PassGlHelpers.h', read(CLIENT / 'rendering' / name),
+                             f'{name} builds without GL: name the group at the call site')
+
+    def test_csv_failure_latches_but_drains_to_empty(self):
+        pipeline = read(CLIENT / 'rendering/RenderPipeline.cpp')
+        header = read(CLIENT / 'rendering/RenderPipeline.h')
+        self.assertIn('bool m_pass_timing_csv_failed = false;', header)
+        drain = block(pipeline, 'while (m_pass_timing->pop(frame))')
+        failed = block(drain, 'if (!m_pass_timing_csv_failed && !m_pass_timing_recorder->record(frame))')
+        self.assertIn('m_pass_timing_csv_failed = true;', failed)
+        self.assertIn('"GPU pass timing CSV write failed"', failed)
+        self.assertNotIn('break;', drain)
+        self.assertNotIn('return', drain)
+
+
 class GpuStageAttributionWiring(unittest.TestCase):
     stages = (
         ('DepthBlitToLighting', 'depth_blit_to_lighting'),
@@ -649,6 +764,110 @@ class GpuStageAttributionWiring(unittest.TestCase):
         for source in (enable, handle, timer, collect):
             self.assertNotIn('glFinish', source)
             self.assertNotIn('glClientWaitSync', source)
+
+
+    def test_continuous_gpu_pass_timing_is_opt_in_and_nonblocking(self):
+        self.assertIn('set_gpu_pass_timing(HasCommandLineFlag(argc, argv, "--gpu-pass-timing"))', self.main)
+        self.assertLess(self.main.index('set_gpu_pass_timing(HasCommandLineFlag('),
+                        self.main.index('glfwSwapBuffers(window)'))
+        drain = block(self.pipeline, 'void RenderPipeline::drain_gpu_pass_timing()')
+        self.assertIn('while (m_pass_timing->pop(frame))', drain)
+        self.assertIn('m_pass_timing_recorder->record(frame)', drain)
+        self.assertIn('renderPipeline.finish_gpu_pass_timing()', self.main)
+        self.assertNotIn('set_gpu_pass_timing_frame', self.main + self.pipeline)
+        for action in ('begin', 'end'):
+            body = compact(block(self.pipeline, f'void RenderPipeline::{action}_gpu_pass_timer('))
+            self.assertIn('if (!stage_timers && !m_pass_timing)', body)
+            guarded = (f'if (m_pass_timing && !m_gpu_timers_suppressed) '
+                       f'm_pass_timing->{action}_pass(index);')
+            self.assertIn(guarded, body)
+            # All pointer uses are either a null test or this guarded dereference.
+            remaining = body.replace(guarded, '').replace('!m_pass_timing', '')
+            self.assertNotIn('m_pass_timing', remaining)
+            self.assertNotIn('if (stage_timers && !m_far_world_paired)', body)
+            self.assertIn('if (!stage_timers || !m_gpu_timers.supported || m_gpu_timers_suppressed)', body)
+        prepare = block(self.pipeline, 'void RenderPipeline::prepare_frame(')
+        early_return = block(prepare, 'if (!draw_upload_frame(')
+        self.assertIn('return;', early_return)
+        self.assertNotIn('m_pass_timing->begin_frame(', self.pipeline)
+        self.assertNotIn('m_pass_timing->end_frame(', self.pipeline)
+        self.assertNotIn('m_pass_timing', prepare)
+        finish = block(self.pipeline, 'void RenderPipeline::finish_gpu_pass_timer_frame()')
+        self.assertNotIn('m_pass_timing', finish)
+        header = read(CLIENT / 'app/GpuPassTiming.h')
+        for forbidden in ('glFinish', 'glClientWaitSync', 'GL_QUERY_RESULT_NO_WAIT', '#include <glad'):
+            self.assertNotIn(forbidden, header)
+        poll = block(header, 'void poll()')
+        reads = list(re.finditer(r'backend_\.result\((\w+)\)', poll))
+        self.assertEqual(len(reads), 2)
+        for result in reads:
+            checked = poll.index(f'backend_.available({result.group(1)})')
+            self.assertLess(checked, result.start())
+            self.assertIn('continue;', poll[checked:result.start()])
+
+    def test_cached_presentations_end_at_every_swap(self):
+        capture = read(CLIENT / 'core/ScenarioRunnerCapture.cpp')
+        for source, count in ((self.main, 2), (capture, 1)):
+            swaps = list(re.finditer(r'LUMIN_PROFILE_WAIT\("Client present wait", glfwSwapBuffers\(window\)\);', source))
+            self.assertEqual(len(swaps), count)
+            for swap in swaps:
+                boundary = source.rfind('renderPipeline.end_gpu_pass_timing_presentation();',
+                                        0, swap.start())
+                self.assertGreaterEqual(boundary, 0)
+                gap = source[boundary:swap.start()]
+                self.assertNotIn('renderPipeline.render_frame(', gap)
+                self.assertNotIn('glfwSwapBuffers(', gap)
+        # CSV draining belongs to CPU work, outside the measured present wait.
+        self.assertLess(self.main.rindex('renderPipeline.end_gpu_pass_timing_presentation();'),
+                        self.main.index('const auto _beforeSwap ='))
+        end = block(self.pipeline, 'void RenderPipeline::end_gpu_pass_timing_presentation()')
+        self.assertLess(end.index('m_pass_timing->end_presentation()'),
+                        end.index('drain_gpu_pass_timing()'))
+
+    def test_multiple_renders_share_the_presentation_boundary(self):
+        capture = block(read(CLIENT / 'core/ScenarioRunnerCapture.cpp'),
+                        'void ScenarioRunnerImpl::onPreRenderWorldSweep(')
+        begin = capture.index('renderPipeline.begin_gpu_pass_timing_presentation()')
+        render = capture.index('renderPipeline.render_frame(')
+        retry = capture.index('settle_uploads(')
+        end = capture.index('renderPipeline.end_gpu_pass_timing_presentation()')
+        self.assertLess(begin, render)
+        self.assertLess(render, retry)
+        self.assertLess(retry, end)
+        self.assertEqual(capture.count('begin_gpu_pass_timing_presentation()'), 1)
+        self.assertNotIn('m_pass_timing->begin_frame(', self.pipeline)
+        self.assertNotIn('m_pass_timing->end_frame(', self.pipeline)
+
+    def test_upload_early_return_is_inside_main_presentation(self):
+        loop = block(self.main, 'while (!glfwWindowShouldClose(window))')
+        begin = loop.index('renderPipeline.begin_gpu_pass_timing_presentation()')
+        self.assertLess(begin, loop.index('renderPipeline.render_frame('))
+        self.assertLess(begin, loop.index('onGameStateInGame(deltaTime)'))
+        prepare = block(self.pipeline, 'void RenderPipeline::prepare_frame(')
+        self.assertIn('return;', block(prepare, 'if (!draw_upload_frame('))
+        self.assertNotIn('m_pass_timing', prepare)
+
+    def test_mixed_presentations_use_one_counter_and_flush_on_exit(self):
+        header = read(CLIENT / 'app/GpuPassTiming.h')
+        begin = block(header, 'void begin_presentation()')
+        end = block(header, 'void end_presentation()')
+        self.assertIn('presentation_open_', begin)
+        self.assertNotIn('++presentation_count_', begin)
+        self.assertIn('begin_presentation()', end)
+        self.assertEqual(end.count('++presentation_count_'), 1)
+        finish = block(self.pipeline, 'bool RenderPipeline::finish_gpu_pass_timing()')
+        self.assertLess(finish.index('finish_presentations()'), finish.index('drain_gpu_pass_timing()'))
+        self.assertLess(finish.index('drain_gpu_pass_timing()'),
+                        finish.index('m_pass_timing_recorder->finish()'))
+        runtime = self.main[:self.main.index('const bool wrote_metrics = runtime_boot_recorder.write_artifacts()')]
+        self.assertLess(runtime.index('renderPipeline.begin_gpu_pass_timing_presentation()'),
+                        runtime.index('renderPipeline.render_frame('))
+        self.assertNotIn('set_gpu_pass_timing_frame', self.main + self.pipeline)
+        loop = block(self.main, 'while (!glfwWindowShouldClose(window))')
+        sweep = loop.index('scenario_runner->onPreRenderWorldSweep();')
+        resume = loop.index('renderPipeline.begin_gpu_pass_timing_presentation();', sweep)
+        render = loop.index('renderPipeline.render_frame(', sweep)
+        self.assertLess(resume, render)
 
 
 class RenderPassMetadataWiring(unittest.TestCase):
@@ -2354,7 +2573,8 @@ class FrameAttributionWiring(unittest.TestCase):
             self.assertIn(assignment, prefix)
         dispatch = compact(block(self.foliage, "void FoliagePass::dispatch_scatter()"))
         self.assertIn("glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, m_chunk_ssbo); "
-                      "m_scatter_gpu_timers[1].end(); m_scatter_gpu_timers[2].begin(); "
+                      'm_scatter_gpu_timers[1].end(); } { PassGl::ScopedDebugGroup group("foliage_emit"); '
+                      "m_scatter_gpu_timers[2].begin(); "
                       "Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_compute_prog); "
                       "glUniform1i(m_scatter_uniforms.emit, GL_TRUE);", dispatch)
 
@@ -6080,6 +6300,9 @@ class PassCallerStateContract(unittest.TestCase):
             self.assertNotIn("GL_CULL_FACE", block(gbuffer, "void GBufferPass::" + entry))
         waterfall = compact(block(read(CLIENT / "rendering/passes/WaterfallPass.cpp"),
                                   "void WaterfallPass::execute("))
+        self.assertIn("const auto uniforms = sheet_uniforms(i);", waterfall)
+        self.assertIn("glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);", waterfall)
+        self.assertNotIn("glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);", waterfall)
         self.assertIn("const GLboolean cull_was = glIsEnabled(GL_CULL_FACE)", waterfall)
         self.assertIn("if (cull_was) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);", waterfall)
         for name, entry in (("Water", "WaterDrawStats WaterPass::execute("),

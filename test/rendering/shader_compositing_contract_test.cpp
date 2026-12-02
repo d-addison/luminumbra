@@ -864,6 +864,7 @@ TEST(ShaderCompositingContract, SkyDomeKeepsTwilightGradientAndSmoothNightHorizo
     ExpectContains(glow, "if (viewLen > 1e-4 && sunLen > 1e-4)");
     ExpectContains(glow, "0.12 + 0.88 * az * az * az");
     ExpectContains(glow, "1.0 - smoothstep(-0.25, 0.65, viewDir.y)");
+    ExpectContains(glow, "vec3 cool = vec3(0.030, 0.040, 0.110);");
     ExpectContains(main, "float lowSunAmount = 1.0 - smoothstep(0.10, 0.45, u_sunCosZenith);");
     ExpectContains(main, "duskWarm, lowSunAmount");
     ExpectContains(main, "pow(max(0.0, moonDot), 48.0)");

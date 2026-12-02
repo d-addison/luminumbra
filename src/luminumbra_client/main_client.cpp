@@ -124,7 +124,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/FoliageSurface.h" // Rendering::FoliageScatterContext / FoliageSurfaceQuery
 #include "rendering/FrameHealth.h" // auto frame-health anomaly verdict (black/unlit/blown), render-only
 #include "rendering/FrameScan.h" // framescan: deterministic what's-in-frame scan tool (render-only)
-#include "rendering/GlDebugOutput.h" // KHR_debug callback + debug groups/labels (env-gated LUMIN_GL_DEBUG)
+#include "rendering/GlDebugOutput.h" // KHR_debug annotations; callback opt-in via LUMIN_GL_DEBUG
 #include "rendering/ImpostorBake.h"  //  far-field tree impostor atlas bake (render-only)
 #include "rendering/LightningBolt.h" // Deterministic bolt geometry.
 #include "rendering/LiveStrikeComposer.h"
@@ -889,7 +889,8 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                                 .cloud_coverage = clouds.enabled ? clouds.coverage_amount : 0.0,
                                 .mean_display_luma = health.mean_luminance * 255.0,
                                 .ground_band_luma = health.ground_band_mean_luminance * 255.0,
-                                .frame_health = health.verdict};
+                                .frame_health = health.verdict,
+                                .defects = health.defects};
                             metrics.set_rendered_weather(renderPipeline.get_weather_state(),
                                                          renderPipeline.get_weather_type(),
                                                          renderPipeline.get_weather_intensity());
@@ -2180,7 +2181,6 @@ int main(int argc, char* argv[]) {
         // The placeholder was written at the top of main(); the in-process verdict uses the
         // same mode (--survey) and overwrites it only once the run is evaluated.
         capture_verdict = std::make_unique<Luminumbra::Rendering::CaptureVerdict>(verdict_mode);
-        capture_verdict->set_weather_pin(pin_clear_weather);
         g_app.capture.verdict = capture_verdict.get();
     }
     const auto refuse_verdict_run = [&](std::string_view reason) {
@@ -2236,6 +2236,10 @@ int main(int argc, char* argv[]) {
         g_app.capture.timelapse_frames >
             static_cast<int>(Luminumbra::Rendering::CaptureVerdict::kMaxFrames)) {
         return refuse_verdict_run("frame limit exceeded (10000)");
+    }
+    // Record the pin label only once the run is accepted.
+    if (capture_verdict && pin_clear_weather) {
+        capture_verdict->set_weather_pin(true);
     }
     if (g_app.capture.timelapse_frames > 0) {
         std::error_code _tl_ec;
@@ -2855,6 +2859,7 @@ int main(int argc, char* argv[]) {
                    ? 2
                    : -1;
     }
+    renderPipeline.set_gpu_pass_timing(HasCommandLineFlag(argc, argv, "--gpu-pass-timing"));
     // Render-optimization (cloud-raymarch-optimization): apply the reduced-res
     // sky-dome quality once the GL targets exist. No-op at 0 (full).
     renderPipeline.set_cloud_quality(cloud_quality); // default 1 (half); env can set 0
@@ -4162,6 +4167,7 @@ int main(int argc, char* argv[]) {
                 }
                 glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
                 const auto runtime_budget_begin = begin_budget_frame();
+                renderPipeline.begin_gpu_pass_timing_presentation();
                 renderPipeline.render_frame(gameSession->GetRegistry(),
                                             *gameSession->GetWorldSystem(),
                                             *g_camera,
@@ -4169,6 +4175,7 @@ int main(int argc, char* argv[]) {
                                             g_app.overlay.wireframe_mode);
                 finish_budget_frame(runtime_budget_begin);
                 runtime_boot_recorder.record_frame(capture_delta_time, renderPipeline);
+                renderPipeline.end_gpu_pass_timing_presentation();
                 LUMIN_PROFILE_WAIT("Client present wait", glfwSwapBuffers(window));
             }
         }
@@ -5047,6 +5054,7 @@ int main(int argc, char* argv[]) {
         frame_limiter.pace(pacing.frame_cap, frame_timing);
         LUMIN_PROFILE_ZONE_N("Client frame");
         const auto _frameStart = std::chrono::steady_clock::now();
+        renderPipeline.begin_gpu_pass_timing_presentation();
         entry_presentation_work = {};
         const Attribution::FoliageFrameScope foliage_scope(frame_attribution_enabled);
         const Luminumbra::WaterAttribution::FrameScope water_scope(frame_attribution_enabled);
@@ -6355,6 +6363,7 @@ int main(int argc, char* argv[]) {
                 // this exact point, before the per-frame render below.
                 if (scenario_runner && !timelapse_waiting) {
                     scenario_runner->onPreRenderWorldSweep();
+                    renderPipeline.begin_gpu_pass_timing_presentation();
                 }
                 if (gameSession->GetWorldSystem() && g_camera) {
                     // Release the previous photo hold before sampling live defaults.
@@ -7217,6 +7226,22 @@ int main(int argc, char* argv[]) {
                                                 const auto health =
                                                     Luminumbra::Rendering::AnalyzeFrameHealth(
                                                         vw, vh, px, pos_rgb16f, albedo_rgb8);
+                                                Luminumbra::Rendering::CaptureVerdictFrame
+                                                    scan_metrics;
+                                                scan_metrics.defects = health.defects;
+                                                scan_metrics.set_rendered_weather(
+                                                    renderPipeline.get_weather_state(),
+                                                    renderPipeline.get_weather_type(),
+                                                    renderPipeline.get_weather_intensity());
+                                                if (health.defects.likely_edge_black_wedge() ||
+                                                    scan_metrics.likely_bright_specks()) {
+                                                    LUMINUMBRA_CORE_WARN(
+                                                        "Frame-health defects: edge pixels {}, "
+                                                        "bright specks {} ({:.2f}/MP)",
+                                                        health.defects.edge_black.pixels,
+                                                        health.defects.bright_speck_count,
+                                                        health.defects.bright_speck_per_megapixel);
+                                                }
                                                 {
                                                     std::filesystem::path hp(
                                                         g_app.capture.frame_scan_path);
@@ -7225,7 +7250,8 @@ int main(int argc, char* argv[]) {
                                                         hp, std::ios::binary | std::ios::trunc);
                                                     const std::string j =
                                                         Luminumbra::Rendering::FrameHealthToJson(
-                                                            health);
+                                                            health,
+                                                            scan_metrics.bright_specks_evaluated());
                                                     hf.write(
                                                         j.data(),
                                                         static_cast<std::streamsize>(j.size()));
@@ -7400,23 +7426,26 @@ int main(int argc, char* argv[]) {
         // shows whatever in-game document is loaded (hud.rml on entry).
         const double ui_phases_before = Attribution::phase_total_ms();
         const auto _rb_ui_t0 = std::chrono::steady_clock::now(); //
-        if (currentState == GameState::IN_GAME && g_uiManager) {
-            g_uiManager->Render();
-        }
-
-        if (g_app.overlay.imgui_enabled) {
-            if (DeveloperUiAllowed(g_app)) {
-                Developer::DeveloperFrameAdapter developerFrame;
-                developerFrame.draw = [&](const Developer::WidgetDef& def,
-                                          const Developer::DrawFn& contents) {
-                    Developer::DrawDeveloperWidget(
-                        developerConsole.Widgets(), developerFrame, def, contents);
-                };
-                developerConsole.Draw(developerFrame);
+        {
+            Luminumbra::Rendering::GlDebug::GlDebugGroup ui_group("UI");
+            if (currentState == GameState::IN_GAME && g_uiManager) {
+                g_uiManager->Render();
             }
-            RefreshInputOwnership(window);
-            ImGui::Render();
-            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+
+            if (g_app.overlay.imgui_enabled) {
+                if (DeveloperUiAllowed(g_app)) {
+                    Developer::DeveloperFrameAdapter developerFrame;
+                    developerFrame.draw = [&](const Developer::WidgetDef& def,
+                                              const Developer::DrawFn& contents) {
+                        Developer::DrawDeveloperWidget(
+                            developerConsole.Widgets(), developerFrame, def, contents);
+                    };
+                    developerConsole.Draw(developerFrame);
+                }
+                RefreshInputOwnership(window);
+                ImGui::Render();
+                ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            }
         }
         if (g_rb_active || frame_attribution_enabled)
             rb_ui_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
@@ -7524,9 +7553,6 @@ int main(int argc, char* argv[]) {
         // queue, so its duration is the GPU/present wait.
         if (measuring_v3)
             benchmark_queries->end_frame();
-        if (g_rb_active)
-            g_rb_before_swap = std::chrono::steady_clock::now();
-        const auto _beforeSwap = std::chrono::steady_clock::now();
         // Resolve again after UI changes; settings callbacks only change the model.
         const int swap_interval =
             luminumbra::core::ResolveFramePacing(
@@ -7538,6 +7564,10 @@ int main(int argc, char* argv[]) {
             glfwSwapInterval(swap_interval);
             applied_swap_interval = swap_interval;
         }
+        renderPipeline.end_gpu_pass_timing_presentation();
+        if (g_rb_active)
+            g_rb_before_swap = std::chrono::steady_clock::now();
+        const auto _beforeSwap = std::chrono::steady_clock::now();
         LUMIN_PROFILE_WAIT("Client present wait", glfwSwapBuffers(window));
         if (currentState == GameState::WORLD_LOADING)
             world_entry.loading_painted();
@@ -8550,6 +8580,11 @@ int main(int argc, char* argv[]) {
         exit_code = 1;
     if (!frame_recorder.finish()) {
         LUMINUMBRA_CORE_ERROR("Frame attribution CSV finalization failed");
+        if (exit_code == 0)
+            exit_code = 1;
+    }
+    if (!renderPipeline.finish_gpu_pass_timing()) {
+        LUMINUMBRA_CORE_ERROR("GPU pass timing CSV finalization failed");
         if (exit_code == 0)
             exit_code = 1;
     }
