@@ -198,11 +198,13 @@ TEST(CaptureVerdict, NewChecksAreAbsentForLegacyAndUnmeasuredOutsideNight) {
     CaptureVerdict legacy;
     ASSERT_TRUE(legacy.append(Frame(0, 0, 40)));
     const auto report = Json::parse(legacy.evaluate().json);
-    ASSERT_EQ(report.at("checks").size(), 4);
+    ASSERT_EQ(report.at("checks").size(), 6);
     EXPECT_EQ(report.at("checks").at(0).at("id"), "twilight_cliff");
     EXPECT_EQ(report.at("checks").at(1).at("id"), "clear_moon_night_underexposed");
     EXPECT_EQ(report.at("checks").at(2).at("id"), "weather_churn");
     EXPECT_EQ(report.at("checks").at(3).at("id"), "frame_health");
+    EXPECT_EQ(report.at("checks").at(4).at("id"), "edge_black_wedge");
+    EXPECT_EQ(report.at("checks").at(5).at("id"), "bright_specks");
     for (const auto* key : {"sky_band_luma",
                             "horizon_glow",
                             "horizon_row_step_excess",
