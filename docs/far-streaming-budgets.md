@@ -91,7 +91,7 @@ checkout and the runtime configuration required for Ladder far-tier observations
 
 ```sh
 mkdir -p /evidence/soak-YYYY-MM-DD
-/runtime/luminumbra_client --no-audio \
+/runtime/luminumbra_client_app --no-audio --hidden-window \
   --render-benchmark /evidence/soak-YYYY-MM-DD/capture.json \
   --render-benchmark-schema v3 \
   --traversal tools/perf/fixtures/soak.traversal \

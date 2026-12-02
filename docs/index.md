@@ -90,6 +90,7 @@ Run the client from the repository root, or exercise the same simulation
 without a window through the deterministic server smoke path:
 
 ```sh
+# hidden-window-lint: exempt (interactive play needs the window)
 build/debug/bin/luminumbra_client_app --no-audio
 build/debug/bin/luminumbra_server_app --smoke --root . --preset default --seed 1337 --ticks 90 --autosave-ticks 30
 ```
