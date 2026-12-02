@@ -1,4 +1,7 @@
 name: Performance observations
+# Bind qualification dispatch inputs before jobs exist, for idempotent release evidence requests.
+# Other events keep their default titles: pull request title, push commit message, workflow name.
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && format('Qualification capture {0}', inputs.expected_sha) || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
 
 on:
   pull_request:

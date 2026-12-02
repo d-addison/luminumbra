@@ -1,0 +1,358 @@
+name: Release records
+
+on:
+  push:
+    branches: [main]
+    paths: [VERSION]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Capture and validate without opening a records pull request'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-records
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      commit: ${{ steps.plan.outputs.commit }}
+      proceed: ${{ steps.plan.outputs.proceed }}
+    steps:
+      - name: Check out qualified main commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Plan records
+        id: plan
+        shell: bash
+        env:
+          QUALIFIED_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          echo 'proceed=false' >> "$GITHUB_OUTPUT"
+          remote=$(git ls-remote origin refs/heads/main)
+          if test "${remote%%[[:space:]]*}" != "$QUALIFIED_COMMIT"; then
+            echo 'Main moved beyond the qualified commit; a newer promotion restarts release records.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          version=$(python3 -I -B tools/release/release_cut.py candidate --branch main --head "$QUALIFIED_COMMIT" --version-file VERSION)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$QUALIFIED_COMMIT" >> "$GITHUB_OUTPUT"
+          export RECORD_VERSION="$version"
+          python3 -I -B - <<'PY'
+          import os
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, str(Path('tools/release').resolve()))
+          import validate_release_gates as gates
+          version = os.environ['RECORD_VERSION']
+          record = Path(f'docs/release-gates/v{version}.json')
+          complete = False
+          if record.is_file():
+              try:
+                  qualified = gates.validate_git_record(Path('.'), version, os.environ['QUALIFIED_COMMIT'])
+                  gates.validate_native_verdicts(f'docs/release-gates/verdicts/v{version}', version, (qualified,))
+                  complete = True
+              except (OSError, ValueError):
+                  pass
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'proceed={str(not complete).lower()}\n')
+          if complete:
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                  summary.write('A complete release record already exists; nothing to do.\n')
+          PY
+
+  request-evidence:
+    needs: plan
+    if: ${{ github.ref == 'refs/heads/main' && needs.plan.outputs.proceed == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Request qualification evidence once
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          QUALIFIED_COMMIT: ${{ needs.plan.outputs.commit }}
+        run: |
+          set -euo pipefail
+          # The run title binds both dispatch inputs, including while jobs are queued.
+          matches=$(gh api --paginate "repos/$GH_REPO/actions/workflows/performance.yml/runs?head_sha=$QUALIFIED_COMMIT&event=workflow_dispatch&branch=main&per_page=100" \
+            --jq ".workflow_runs[] | select(.head_sha == \"$QUALIFIED_COMMIT\" and .display_title == \"Qualification capture $QUALIFIED_COMMIT\") | select(.conclusion == \"success\" or .status != \"completed\") | .id")
+          if test -n "$matches"; then
+            echo 'Qualification capture already successful or in progress.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            gh workflow run performance.yml --ref main -f qualification_capture=true -f "expected_sha=$QUALIFIED_COMMIT"
+          fi
+
+  windows-build:
+    needs: plan
+    if: ${{ github.ref == 'refs/heads/main' && needs.plan.outputs.proceed == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/windows-build.yml
+    with:
+      runner: '["self-hosted","windows","x64","lum-windows"]'
+
+  capture:
+    needs: plan
+    if: ${{ github.ref == 'refs/heads/main' && needs.plan.outputs.proceed == 'true' }}
+    runs-on: [self-hosted, windows, x64, lum-windows]
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ''
+      CMAKE_CXX_COMPILER_LAUNCHER: ''
+    steps:
+      - name: Check out exact qualified commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          clean: true
+          persist-credentials: false
+      - name: Refresh frozen preset bytes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $files = @(git ls-files -- 'worlds/atlas/presets-rev6/*.json')
+          if ($LASTEXITCODE -ne 0 -or $files.Count -eq 0) { throw 'Frozen preset inventory unavailable' }
+          foreach ($file in $files) { Remove-Item -LiteralPath $file -Force }
+          git checkout-index --force -- $files
+          if ($LASTEXITCODE -ne 0) { throw 'Frozen preset refresh failed' }
+      - name: Select Python runtime
+        id: python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.8'
+          architecture: x64
+          check-latest: false
+          allow-prereleases: false
+          freethreaded: false
+          update-environment: true
+      - name: Build qualified client
+        shell: pwsh
+        env:
+          CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
+          QUALIFIED_COMMIT: ${{ needs.plan.outputs.commit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $sha -ne $env:QUALIFIED_COMMIT) { throw 'Checkout differs from qualified commit' }
+          $pythonExecutable = $env:CI_PYTHON_EXECUTABLE
+          $installPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
+            -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          if ($LASTEXITCODE -ne 0) { throw 'Visual Studio discovery failed' }
+          Import-Module "$installPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $installPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          Set-Alias -Name python -Value $pythonExecutable
+          python -I -B tools/ci/windows_runner_preflight.py --lane native
+          if ($LASTEXITCODE -ne 0) { throw 'Native prerequisites failed' }
+          # Use a separate build tree and the real GPU driver on this runner; do not stage Mesa.
+          python -I -B tools/ci/rmlui_source.py init --root build/release-records
+          if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
+          cmake --preset release -B build/release-records -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+            "-DPython3_EXECUTABLE=$pythonExecutable" -DCMAKE_C_FLAGS=/Z7 '-DCMAKE_CXX_FLAGS=/Z7 /EHsc' `
+            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DGENERATE_DEBUG_SYMBOLS=OFF `
+            '-DCMAKE_EXE_LINKER_FLAGS=/DEBUG /OPT:REF /OPT:ICF'
+          if ($LASTEXITCODE -ne 0) { throw 'Client configure failed' }
+          cmake --build build/release-records --target luminumbra_client_app --parallel 4
+          if ($LASTEXITCODE -ne 0) { throw 'Client build failed' }
+      - name: Capture hidden native verdicts
+        shell: pwsh
+        env:
+          VERDICT_DIR: ${{ runner.temp }}/release-verdicts-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          # Every luminumbra_client_app invocation uses --hidden-window --no-audio in CAPTURE_RECIPES.
+          python -I -B tools/release/release_records.py capture --client build/release-records/bin/luminumbra_client_app.exe --out "$env:VERDICT_DIR"
+          if ($LASTEXITCODE -ne 0) { throw 'Native verdict capture failed; see assembly check ids' }
+      - name: Upload unmodified native verdicts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-verdicts
+          path: ${{ runner.temp }}/release-verdicts-${{ github.run_id }}-${{ github.run_attempt }}/*.json
+          if-no-files-found: error
+          overwrite: true
+
+  assemble:
+    needs: [plan, windows-build, capture, request-evidence]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.plan.result == 'success' && needs.plan.outputs.proceed == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ needs.plan.outputs.version }}
+      commit: ${{ needs.plan.outputs.commit }}
+    steps:
+      - name: Check out assembly tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: Download raw verdicts
+        id: verdicts
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-verdicts
+          path: ${{ runner.temp }}/raw-verdicts
+      - name: Gather gate sources and assemble
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          QUALIFIED_COMMIT: ${{ needs.plan.outputs.commit }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          CAPTURE_RESULT: ${{ needs.capture.result }}
+          WINDOWS_RESULT: ${{ needs.windows-build.result }}
+        run: |
+          set -euo pipefail
+          evidence=()
+          url="https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID"
+          lookup_push() {
+            gh run list --workflow "$1" --commit "$QUALIFIED_COMMIT" --event push --branch main --status success --json databaseId,url,headSha \
+              --jq "map(select(.headSha == \"$QUALIFIED_COMMIT\")) | first | .databaseId // empty"
+          }
+          ci=$(lookup_push ci.yml) || ci=''
+          paired=$(lookup_push performance.yml) || paired=''
+          if test -n "$ci"; then evidence+=(--evidence "required-ci-strict-promotion=https://github.com/$GH_REPO/actions/runs/$ci"); fi
+          if test "$CAPTURE_RESULT" = success; then evidence+=(--evidence "final-revision-native-manual=$url"); fi
+          # A successful reusable call includes windows-ucrt64-result. Confirm its display name too.
+          if test "$WINDOWS_RESULT" = success; then
+            # Successful dependencies keep their earlier attempt when only assembly is rerun.
+            ucrt=$(gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
+              --jq '.jobs[] | select((.name | endswith("Windows / MSYS2 UCRT64")) and .conclusion == "success") | .id') || ucrt=''
+            if test -n "$ucrt"; then evidence+=(--evidence "ucrt64-120-second-guard=$url"); fi
+          fi
+          captures=$(gh api --paginate "repos/$GH_REPO/actions/workflows/performance.yml/runs?head_sha=$QUALIFIED_COMMIT&event=workflow_dispatch&branch=main&status=success&per_page=100" \
+            --jq ".workflow_runs[] | select(.head_sha == \"$QUALIFIED_COMMIT\" and .display_title == \"Qualification capture $QUALIFIED_COMMIT\") | .id") || captures=''
+          qualification=''
+          while IFS= read -r run; do
+            test -n "$run" || continue
+            jobs=$(gh api --paginate "repos/$GH_REPO/actions/runs/$run/jobs?filter=all&per_page=100" \
+              --jq '.jobs[] | select(.name == "Simulation budget qualification / candidate" and .conclusion == "success") | .id') || jobs=''
+            if test -n "$jobs"; then qualification="$run"; break; fi
+          done <<< "$captures"
+          if test -n "$qualification"; then evidence+=(--evidence "server-load-qualification=https://github.com/$GH_REPO/actions/runs/$qualification"); fi
+          if test -n "$paired"; then evidence+=(--evidence "paired-performance-gates=https://github.com/$GH_REPO/actions/runs/$paired"); fi
+          # owner-native-windows-smoke has no automated receipt producer. Never substitute this run.
+          python3 -I -B tools/release/release_records.py assemble --repo-root . --version "$VERSION" \
+            --qualified-commit "$QUALIFIED_COMMIT" --verdicts-in "$RUNNER_TEMP/raw-verdicts" \
+            "${evidence[@]}" --out "$RUNNER_TEMP/assembled" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload assembled records
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-records
+          path: ${{ runner.temp }}/assembled/
+          if-no-files-found: error
+          overwrite: true
+
+  open-pr:
+    needs: assemble
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.dry_run == false) }}
+    runs-on: ubuntu-24.04
+    environment: release-cut
+    permissions:
+      contents: read
+    steps:
+      - name: Check out qualified commit for signed records
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.assemble.outputs.commit }}
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_PR_TOKEN }}
+          persist-credentials: true
+      - name: Download assembled records
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-records
+          path: ${{ runner.temp }}/assembled
+      - name: Create signed records branch and pull request
+        shell: bash
+        env:
+          VERSION: ${{ needs.assemble.outputs.version }}
+          QUALIFIED_COMMIT: ${{ needs.assemble.outputs.commit }}
+          RELEASE_PR_TOKEN: ${{ secrets.RELEASE_PR_TOKEN }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          SIGNER_NAME: ${{ vars.RELEASE_SIGNER_NAME }}
+          SIGNER_EMAIL: ${{ vars.RELEASE_SIGNER_EMAIL }}
+          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$ ]] || { echo 'Unexpected release version.' >&2; exit 1; }
+          BRANCH="release-records/v$VERSION"
+          remote=$(git ls-remote origin refs/heads/main)
+          if test "${remote%%[[:space:]]*}" != "$QUALIFIED_COMMIT"; then
+            echo 'Main moved beyond the qualified commit; no records pull request will be opened.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if git ls-remote --exit-code --heads origin "refs/heads/$BRANCH"; then
+            echo "Branch $BRANCH already exists; nothing to do." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          else
+            status=$?
+            if test "$status" -ne 2; then echo 'Cannot verify branch absence.' >&2; exit 1; fi
+          fi
+          open=$(gh pr list --state open --head "$BRANCH" --json number --jq 'length')
+          if test "$open" != 0; then
+            echo "A pull request for $BRANCH is already open; nothing to do." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if test -z "$RELEASE_PR_TOKEN" || test -z "$RELEASE_SIGNING_KEY" || test -z "$SIGNER_NAME" || test -z "$SIGNER_EMAIL"; then
+            echo 'Release token, signing key and signer variables must be configured.' >&2
+            exit 1
+          fi
+          umask 077
+          key=$(mktemp "${RUNNER_TEMP}/release-records-key.XXXXXX")
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
+          chmod 600 "$key"
+          git config gpg.format ssh
+          git config user.signingkey "$key"
+          git config commit.gpgsign true
+          git config user.name "$SIGNER_NAME"
+          git config user.email "$SIGNER_EMAIL"
+          git switch -c "$BRANCH"
+          python3 -I -B tools/release/release_records.py apply --repo-root . --version "$VERSION" --from "$RUNNER_TEMP/assembled"
+          python3 -I -B tools/release/release_records.py guard --repo-root . --version "$VERSION"
+          git add -- "docs/release-gates/v$VERSION.json" "docs/release-gates/verdicts/v$VERSION/"
+          git commit -m "Record native release gates for v$VERSION"
+          python3 -I -B tools/release/release_records.py guard --repo-root . --version "$VERSION" --base "$QUALIFIED_COMMIT" --head "$(git rev-parse HEAD)"
+          # Recheck immediately before publishing; a later promotion starts its own run.
+          remote=$(git ls-remote origin refs/heads/main)
+          if test "${remote%%[[:space:]]*}" != "$QUALIFIED_COMMIT"; then
+            echo 'Main moved before publication; no records pull request will be opened.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git push origin "$BRANCH"
+          body="$RUNNER_TEMP/release-records-body.md"
+          printf 'Automated release step from the release-records workflow: records the native verdicts and gate evidence for %s at %s.\n\nOnly release records are changed. Normal main checks and merge rules apply. The six-hourly release-cut schedule picks up the merged records.\n' "$VERSION" "$QUALIFIED_COMMIT" > "$body"
+          remote=$(git ls-remote origin refs/heads/main)
+          if test "${remote%%[[:space:]]*}" != "$QUALIFIED_COMMIT"; then
+            echo 'Main moved before opening the pull request; stopping.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh pr create --base main --head "$BRANCH" --title "Record native release gates for v$VERSION" --body-file "$body"
+          gh pr merge "$BRANCH" --auto --merge || echo "::warning::Auto-merge could not be enabled for $BRANCH."
