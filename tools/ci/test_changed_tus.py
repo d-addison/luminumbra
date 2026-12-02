@@ -2491,8 +2491,10 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                 patch.object(tus.subprocess, "check_output", return_value=b"".join(
                     os.fsencode(p.relative_to(self.root)) + b"\0" for p in (tracked or [self.a]))), \
                 patch.object(tus.shutil, "which", side_effect=lambda name: None if name in missing_tools else "/bin/" + name), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            return tus.ci_checks(self.ci_args(**updates), self.root)
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as log:
+            code = tus.ci_checks(self.ci_args(**updates), self.root)
+        self.ci_log = log.getvalue()
+        return code
 
     def test_ci_tidy_retains_local_replay_and_configuration_admission(self):
         work = self.root / "tidy work"
@@ -2793,7 +2795,7 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.raw.append(self.raw_entry(self.a, ["-DENABLE_FEATURE"]))
         self.save_db()
         entries = self.entries()
-        def select(root, database, changed, jobs, build):
+        def select(root, database, changed, jobs, build, **options):
             count = getattr(select, "count", 0)
             select.count = count + 1
             return ([entries[0]] if count == 0 else [entries[1]]), {}
@@ -3252,6 +3254,151 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                 self.assertEqual(self.run_ci(full_selection=True, clang_build_dir=clang), 1)
             self.assertEqual(self.ci_evidence()["status"], "failed")
             self.assertIn("compile failed without budget deferral", self.ci_evidence()["error"])
+
+    def fake_clock(self, start=1000.0):
+        clock = SimpleNamespace(now=start)
+        patcher = patch.object(tus.time, "monotonic", side_effect=lambda: clock.now)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return clock
+
+    def slow_execute(self, clock, marker, seconds):
+        def slow(command, directory, check=True):
+            if marker(command):
+                clock.now += seconds
+            return self.fake_execute(command, directory, check)
+        return slow
+
+    def test_ci_over_budget_replay_ends_with_named_result_and_evidence(self):
+        clang = self.budget_databases(clang_variants=2)
+        clock = self.fake_clock()
+        slow = self.slow_execute(clock, lambda command: command[0] == "ccache", 60)
+        with patch.object(tus, "execute", side_effect=slow):
+            code = self.run_ci(full_selection=True, clang_build_dir=clang, jobs=1,
+                               time_budget_seconds=100)
+        self.assertEqual(code, 3)
+        report = self.ci_evidence()
+        self.assertEqual(report["status"], "budget_exceeded")
+        self.assertIn("time budget of 100s exhausted during compile", report["reason"])
+        self.assertEqual(len(report["unfinished"]["compile"]), 1)
+        self.assertEqual(report["progress"]["phases"]["compile"], {"total": 3, "finished": 2})
+        self.assertNotIn("tidy", report["progress"]["phases"])
+        self.assertFalse(any("-p" in c for c, _ in self.commands))
+        self.assertEqual(list((self.root / "scratch").glob("fast-checks-*")), [])
+        # The replay is never silent: one progress line per finished unit.
+        self.assertEqual(self.ci_log.count("compile 1/3 finished"), 1)
+        self.assertEqual(self.ci_log.count("compile 2/3 finished"), 1)
+        self.assertIn("budget_exceeded", self.ci_log)
+
+    def test_ci_over_budget_scan_ends_with_named_result_and_unfinished_scans(self):
+        clang = self.budget_databases()
+        clock = self.fake_clock()
+        slow = self.slow_execute(clock, lambda command: "-M" in command, 30)
+        with patch.object(tus, "execute", side_effect=slow):
+            code = self.run_ci(clang_build_dir=clang, jobs=1, time_budget_seconds=100)
+        self.assertEqual(code, 3)
+        report = self.ci_evidence()
+        self.assertEqual(report["status"], "budget_exceeded")
+        self.assertEqual(len(report["unfinished"]["scan-gcc"]), 1)
+        self.assertNotIn("scan-clang", report["progress"]["phases"])
+        self.assertFalse(any("-c" in c or "-p" in c for c, _ in self.commands))
+
+    def test_ci_over_budget_tidy_ends_with_named_result(self):
+        clang = self.budget_databases(clang_variants=2)
+        clock = self.fake_clock()
+        slow = self.slow_execute(clock, lambda command: "-p" in command, 120)
+        with patch.object(tus, "execute", side_effect=slow):
+            code = self.run_ci(full_selection=True, clang_build_dir=clang, jobs=1,
+                               time_budget_seconds=100)
+        self.assertEqual(code, 3)
+        report = self.ci_evidence()
+        self.assertEqual(report["status"], "budget_exceeded")
+        self.assertEqual(len(report["unfinished"]["tidy"]), 1)
+        self.assertEqual(report["progress"]["phases"]["compile"], {"total": 3, "finished": 3})
+
+    def test_ci_budget_kills_a_hung_tool_at_the_deadline(self):
+        clock = self.fake_clock()
+        timeouts = []
+        def hang(command, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        self.addCleanup(setattr, tus, "_ACTIVE_BUDGET", None)
+        with patch.object(tus._DEPS, "run_process", side_effect=hang):
+            tus._ACTIVE_BUDGET = None
+            with self.assertRaises(subprocess.TimeoutExpired):
+                EXECUTE(["tool"], self.root)
+            self.assertEqual(timeouts, [1800])
+            tus._ACTIVE_BUDGET = tus.CiBudget(100, clock.now)
+            clock.now += 40
+            with self.assertRaisesRegex(tus.BudgetExceeded, "exhausted while running tool"):
+                EXECUTE(["tool"], self.root)
+            self.assertEqual(timeouts[1], 60)
+            clock.now += 61
+            with self.assertRaisesRegex(tus.BudgetExceeded, "before starting tool"):
+                EXECUTE(["tool"], self.root)
+            self.assertEqual(len(timeouts), 2)
+
+    def test_ci_empty_selection_falls_back_without_scanning_a_deferred_tree(self):
+        clang = self.budget_databases()
+        with patch.object(tus, "CI_REPLAY_VARIANT_BUDGET", 1):
+            self.assertEqual(self.run_ci([], clang_build_dir=clang), 0)
+        report = self.ci_evidence()
+        self.assertEqual(report["status"], "deferred")
+        self.assertEqual(report["selection_reason"], "no changed paths; falling back to full selection")
+        self.assertFalse(any("-M" in c for c, _ in self.commands))
+        for label in ("gcc", "clang"):
+            self.assertTrue(report[label + "_selection"]["scan_skipped"])
+            self.assertEqual(report[label + "_selection"]["scan_variants"], 0)
+        self.assertIn("falling back to full selection", self.ci_log)
+        self.assertIn("scan_skipped=True", self.ci_log)
+
+    def test_ci_full_selection_scans_when_a_changed_source_needs_proof_or_replay_runs(self):
+        clang = self.budget_databases()
+        dormant = self.src / "dormant.cpp"
+        dormant.write_text("// unconfigured input\n")
+        with patch.object(tus, "CI_REPLAY_VARIANT_BUDGET", 1):
+            self.assertEqual(self.run_ci([dormant], full_selection=True, clang_build_dir=clang,
+                                         tracked=[self.a, dormant]), 1)
+        self.assertTrue(any("-M" in c for c, _ in self.commands))
+        self.assertIn("missing compile database entry", self.ci_evidence()["error"])
+        self.commands.clear()
+        self.assertEqual(self.run_ci(full_selection=True, clang_build_dir=clang), 0)
+        self.assertEqual(self.ci_evidence()["gcc_selection"]["scan_variants"], 3)
+
+    def test_ci_logs_selection_count_first_entries_and_route_disagreement(self):
+        clang = self.budget_databases(clang_variants=2)
+        self.assertEqual(self.run_ci(full_selection=True, clang_build_dir=clang), 0)
+        self.assertIn("selected 5 command variants (gcc 3, clang 2); replay budget 5; first entries: "
+                      "gcc:src/a with spaces.cpp", self.ci_log)
+        self.assertIn("full selection requested by the route step", self.ci_log)
+        self.assertIn("route step always reports selected []", self.ci_log)
+        for unit in ("compile 3/3", "tidy 2/2", "scan-gcc 3/3", "scan-clang 2/2"):
+            self.assertIn(unit + " finished", self.ci_log)
+        report = self.ci_evidence()
+        self.assertEqual(report["progress"]["phases"]["tidy"], {"total": 2, "finished": 2})
+        self.assertIn("full selection requested", report["selection_reason"])
+
+    def test_ci_route_summary_explains_why_selected_is_empty(self):
+        args = self.ci_args(output=self.root / "route.txt")
+        with patch.object(tus, "changed_paths", return_value={self.a}), redirect_stdout(io.StringIO()):
+            self.assertEqual(tus.ci_route(args, self.root), 0)
+        summary = args.summary_file.read_text()
+        self.assertIn('"selected": []', summary)
+        self.assertIn("never selects translation units", summary)
+
+    def test_ci_time_budget_stays_safely_below_the_fast_job_timeout(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = workflow.split("\n  fast-compile:\n", 1)[1].split("\n  tidy-shard:\n", 1)[0]
+        minutes = int(re.search(r"^    timeout-minutes: (\d+)$", job, re.M).group(1))
+        # Checkout, dependency restore and two configures precede the command.
+        self.assertLessEqual(tus.CI_TIME_BUDGET_SECONDS + 15 * 60, minutes * 60)
+        with patch.object(tus, "ci_checks", return_value=0) as ci:
+            self.assertEqual(tus.main(["ci", "--root", str(self.root), "--build-dir", str(self.build),
+                                       "--clang-build-dir", str(self.build)]), 0)
+            self.assertEqual(ci.call_args.args[0].time_budget_seconds, tus.CI_TIME_BUDGET_SECONDS)
+            tus.main(["ci", "--root", str(self.root), "--build-dir", str(self.build),
+                      "--clang-build-dir", str(self.build), "--time-budget-seconds", "7"])
+            self.assertEqual(ci.call_args.args[0].time_budget_seconds, 7)
 
     def test_ci_missing_cross_compiler_tu_and_malformed_db_fail_before_compile(self):
         entries = self.entries()

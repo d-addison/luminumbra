@@ -71,6 +71,9 @@ keeps a count. Line numbers are not part of the key.
 - The baseline may not grow compared with `HEAD`, or with `--target <ref>`. Run
   `python3 -B tools/ci/check_naming.py --target origin/devel` before submitting.
   Fix a new name instead of adding it to the baseline.
+- A shader with an unclosed `layout(` qualifier is reported as
+  `shader-layout-unclosed`. Close the qualifier; the checker keeps scanning the
+  rest of the file for uniform names either way.
 
 The registered `tools/ci/test_check_naming.py` runs the live check in the Python
 test lane (`python3 -B tools/ci/ci_paths.py python-tests`).
