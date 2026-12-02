@@ -22,7 +22,8 @@ namespace Luminumbra::Rendering {
 // every replay (regression review): detection is a PURE FUNCTION of the generated
 // world data — river courses (RiverInfluenceAt) and lake outlets (WaterLevelAt)
 // crossed with the heightfield (GetTerrainHeightAt) — computed once per region and CACHED,
-// independent of camera or frame. The same seed yields byte-identical sites.
+// independent of camera or frame. The same seed, terrain generation identity
+// and detection parameters yield byte-identical sites.
 //
 // ONE-WAY RULE (regression review / documented design): this reads world-gen queries only
 // and writes nothing back into any sim/world_hash input. world_hash stays
@@ -44,7 +45,8 @@ namespace Luminumbra::Rendering {
 //
 //   The detection lattice + thresholds are FIXED constants below, so the site
 //   SET is a stable function of (world seed, terrain params). The DetectionKey
-//   (seed, water epoch and all detection parameters) keys the per-world cache.
+//   (seed, terrain generation identity, water epoch and all detection parameters)
+//   keys the per-world cache.
 // ===========================================================================
 
 struct WaterfallSite {
@@ -77,12 +79,17 @@ struct WaterfallSite {
     std::uint32_t terrain_anchors_known = 0;
 };
 
+// Crest water depth (m) at which a sheet reads as a full waterfall: the live-factor
+// ramp reaches 1 here, and the survey ranks crests at least this deep first.
+inline constexpr float kWaterfallFullCrestDepth = 0.25f;
+
 // Fixed detection parameters (PINNED — changing these changes the site set and
 // is a deliberate gate update the baseline, exactly like the river PV band). Defaults are
 // tuned for the shipped mountains preset (rivers enabled, channel carved toward
 // SEA_LEVEL through sloped terrain).
 // Every new output-affecting field must also enter WaterfallDetectKey, its
-// equality/hash, and MakeWaterfallDetectKey. The builder guards the field count.
+// equality/hash, and MakeWaterfallDetectKey, alongside the world's terrain
+// generation identity. The builder guards the detection field count.
 struct WaterfallDetectParams {
     float lattice_step = 4.0f;     // sample spacing (m); matches the river atlas step
     float min_drop = 3.0f;         // minimum vertical drop (m) to count as a fall
@@ -107,11 +114,22 @@ struct WaterfallDetectParams {
     float min_crest_water_depth = 0.05f;
 };
 
-// Stable, hashable key for the per-world site cache: the world seed plus the
-// water epoch and all (quantized) detection parameters. Worlds built from the
-// same seed/terrain/detection parameters produce the same cached site set.
+// Stable, hashable key for the per-world site cache: seed, terrain generation
+// identity, water epoch and all (quantized) detection parameters. The terrain
+// identity uses ComputeTerrainParamsHash plus exact scan gates and relief inputs
+// omitted by that hash. This is an in-memory key, never serialized or hashed as
+// raw struct bytes. New output-affecting inputs must update the builder,
+// equality, member-wise hash and parameter coverage tables together; struct size
+// cannot guard completeness because padding varies across supported ABIs.
 struct WaterfallDetectKey {
     int seed = 0;
+    std::uint64_t terrain_params_hash = 0;
+    bool rivers_enabled = false;
+    bool lakes_enabled = false;
+    // Biome relief uses the temperature generator even if its table failed to
+    // load. The shared terrain hash omits this gate and temperature frequency.
+    bool biomes_enabled = false;
+    std::uint32_t temperature_frequency_bits = 0;
     int half_extent = 0;
     int lattice_step_milli = 0;
     int min_drop_milli = 0;
@@ -130,9 +148,13 @@ struct WaterfallDetectKey {
     std::uint64_t water_epoch = 0;
 
     bool operator==(const WaterfallDetectKey& o) const {
-        return seed == o.seed && half_extent == o.half_extent &&
-               lattice_step_milli == o.lattice_step_milli && min_drop_milli == o.min_drop_milli &&
-               min_steepness_milli == o.min_steepness_milli && max_run_milli == o.max_run_milli &&
+        return seed == o.seed && terrain_params_hash == o.terrain_params_hash &&
+               rivers_enabled == o.rivers_enabled && lakes_enabled == o.lakes_enabled &&
+               biomes_enabled == o.biomes_enabled &&
+               temperature_frequency_bits == o.temperature_frequency_bits &&
+               half_extent == o.half_extent && lattice_step_milli == o.lattice_step_milli &&
+               min_drop_milli == o.min_drop_milli && min_steepness_milli == o.min_steepness_milli &&
+               max_run_milli == o.max_run_milli &&
                river_threshold_milli == o.river_threshold_milli &&
                cluster_radius_milli == o.cluster_radius_milli &&
                lake_surface_epsilon_milli == o.lake_surface_epsilon_milli &&
@@ -181,9 +203,10 @@ ClassifyWaterfallSheet(float top_y,
 // when either generated bank/landing anchor was removed. Pure; render-only.
 float LiveWaterFactorAt(const Luminumbra::Systems::SHIELD_WorldSystem& world,
                         const WaterfallSite& site,
-                        float full_depth = 0.25f);
+                        float full_depth = kWaterfallFullCrestDepth);
 
-// Per-world cache: detection is computed once per (seed, epoch, parameters) and
+// Per-world cache: detection is computed once per (seed, terrain generation
+// identity, epoch, detection parameters) and
 // reused for every subsequent query (camera/frame independent — regression review). Render-side,
 // owned by the RenderPipeline; never hashed.
 class WaterfallSiteCache {
@@ -208,7 +231,8 @@ private:
 };
 
 // Builds the cache key for a world + params (PUBLIC so the gate can assert the
-// key derivation is a pure function of the seed, epoch and detection parameters).
+// key derivation is a pure function of seed, terrain generation identity, epoch
+// and detection parameters).
 WaterfallDetectKey MakeWaterfallDetectKey(const Luminumbra::Systems::SHIELD_WorldSystem& world,
                                           const WaterfallDetectParams& params);
 

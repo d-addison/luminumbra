@@ -139,7 +139,7 @@
     "res/shaders/waterfall.frag": "7c9b2b63e40649aed2098ec093403fda0a693602be822cf2edd3b7abd10c610d"
   },
   "inputs": {
-    "res/shaders/enhanced_skybox.frag": "981ae36532d9062c976bc1c4c1b12e3d1fff8ff91b3e30c39fdbb2e97eb207cd",
+    "res/shaders/enhanced_skybox.frag": "12f519cc8745d9549b131ec989da4f92ed8441d6d9410af3d5eb94b3d5825ff7",
     "res/shaders/foliage.frag": "e80ea87333f1c992f4205d7d46699fe7b50908d06dd1b352429a522fa2834b0e",
     "res/shaders/foliage.vert": "aba0d84c40685a71d6b332d8e3e72ff68144d2aa6b01a3a89abcd70bd6c2c20f",
     "res/shaders/g_buffer.frag": "6e07692ad1d04e3fdaa79184c03d31d4d61965ea0e4c77e8de48fa98b57a227d",
@@ -206,7 +206,7 @@
     "tree-cutout": "d2f7312235786b11c22e66a155d2f4699ab7112bd80a65e30e88558a89705e95"
   },
   "regression_inputs": {
-    "res/shaders/froxel_inject.comp": "64db4d491132c4aa1dffd9b11019d2d4241d276b4bf8cc4e64afd6edd11ee3b8",
+    "res/shaders/froxel_inject.comp": "cdfa28f437ff88ae7e61edfab0a5b43bafd856e43c6fe48d286d63b3c496e7d6",
     "res/shaders/water.frag": "623ba21f42805982705b44f089d1477f736a8a4b8d214b166fef660ba4eba83a",
     "res/shaders/volumetric_lighting.frag": "c6a88db55957fd663600a7f24f40d61c7e9dc6059e27927a4634cd7e407bf8a9"
   },

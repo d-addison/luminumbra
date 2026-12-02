@@ -160,9 +160,11 @@ class WaterMeshContract(unittest.TestCase):
         world = source("src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
         for capture in ("snapshot.water_mesh_ring_level,", "presentation.water_mesh_ring_level,"):
             self.assertIn(capture, world)
-        invalidate = world.split("void SHIELD_WorldSystem::invalidate_column_water_mesh(", 1)[1]
+        refresh = world.split("void SHIELD_WorldSystem::refresh_column_water_mesh_border(", 1)[1]
+        refresh, invalidate = refresh.split("void SHIELD_WorldSystem::invalidate_column_water_mesh(", 1)
+        self.assertIn("horizontal_chunk_key(coords.x + dx, coords.z + dz)", refresh)
         invalidate = invalidate.split("const std::vector<Luminumbra::Chunk*>&", 1)[0]
-        self.assertIn("horizontal_chunk_key(coords.x + dx, coords.z + dz)", invalidate)
+        self.assertIn("refresh_column_water_mesh_border(chunk);", invalidate)
 
     def test_native_and_source_regressions_are_registered(self):
         native = source("test/shield/async_water_meshing_test.cpp")
