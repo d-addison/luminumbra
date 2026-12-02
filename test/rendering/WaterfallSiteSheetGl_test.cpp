@@ -561,25 +561,20 @@ void RunScenario(int run, std::array<SiteMeasurement, 2>& results, SiteCensus& c
     EXPECT_GE(census.total, strict_census.total);
     // Admission now includes shallow (5 cm to 25 cm) crests whose generated water
     // can legitimately drain once the simulation runs, retiring their sheet. This
-    // measurement asserts that a healthy sheet keeps drawing after ticks, so rank
-    // only full-depth crests; the shallow ones are covered by the unit tests.
-    std::vector<WaterfallSite> full_depth_sites;
-    std::vector<std::size_t> full_depth_indices;
-    for (std::size_t site_index = 0; site_index < pipeline.waterfall_sites().size(); ++site_index) {
-        const auto& site = pipeline.waterfall_sites()[site_index];
-        const float depth =
-            std::max(0.0f,
-                     world_system->WaterLevelAt(site.crest.x, site.crest.z) -
-                         world_system->GetTerrainHeightAt(site.crest.x, site.crest.z));
-        if (depth >= 0.25f) {
-            full_depth_sites.push_back(site);
-            full_depth_indices.push_back(site_index);
-        }
-    }
-    auto selected = SelectSurveyWaterfalls(full_depth_sites);
+    // measurement asserts that a healthy sheet keeps drawing after ticks. The survey
+    // selection ranks full-depth crests first, so it must pick only those here.
+    const auto selected =
+        SelectSurveyWaterfalls(pipeline.waterfall_sites(), [&](const WaterfallSite& site) {
+            return std::max(0.0f,
+                            world_system->WaterLevelAt(site.crest.x, site.crest.z) -
+                                world_system->GetTerrainHeightAt(site.crest.x, site.crest.z));
+        });
     ASSERT_EQ(selected.count, results.size());
     for (std::size_t rank = 0; rank < selected.count; ++rank) {
-        selected.indices[rank] = full_depth_indices.at(selected.indices[rank]);
+        const auto& site = pipeline.waterfall_sites().at(selected.indices[rank]);
+        EXPECT_GE(world_system->WaterLevelAt(site.crest.x, site.crest.z) -
+                      world_system->GetTerrainHeightAt(site.crest.x, site.crest.z),
+                  kWaterfallFullCrestDepth);
     }
     // Read the exact CPU bake, including its pool placement, without submitting
     // extra GL geometry. Retain it to restore the same dressing after cancellation.

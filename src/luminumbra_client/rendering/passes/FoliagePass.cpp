@@ -192,7 +192,6 @@ void FoliagePass::init_shader(const std::filesystem::path& root_path) {
         (root_path / "res/shaders/foliage.vert").string().c_str(),
         (root_path / "res/shaders/foliage.frag").string().c_str(),
         std::vector<std::string>{"VS_OUT.worldPos", "VS_OUT.heightT", "gl_Position"});
-    PassGl::label_gl_object(GL_PROGRAM, m_shader ? m_shader->Id() : 0u, "shader.foliage");
     cache_draw_uniforms();
 }
 
@@ -237,8 +236,9 @@ void FoliagePass::init_buffers() {
     m_draw_instance_limit = 0;
 
     glGenVertexArrays(1, &m_vao);
-    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_vao, "foliage.vao");
+
     glBindVertexArray(m_vao);
+    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_vao, "foliage.vao");
 
     const GLbitfield storage_flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
     const GLsizeiptr bytes = static_cast<GLsizeiptr>(kMaxInstances * sizeof(InstanceRecord));
@@ -581,23 +581,33 @@ void FoliagePass::init_compute(const std::filesystem::path& root_path) {
         .pass = glGetUniformLocation(m_prefix_prog, "u_pass"),
     };
     PassGl::label_gl_object(GL_PROGRAM, m_compute_prog, "shader.grass_scatter");
-    glGenBuffers(1, &m_group_counts_ssbo);
-    glGenBuffers(1, &m_group_offsets_ssbo);
+    PassGl::label_gl_object(GL_PROGRAM, m_prefix_prog, "shader.grass_prefix");
+    // glCreateBuffers materialises the objects so the labels take effect immediately.
+    glCreateBuffers(1, &m_group_counts_ssbo);
+    glCreateBuffers(1, &m_group_offsets_ssbo);
+    PassGl::label_gl_object(GL_BUFFER, m_group_counts_ssbo, "grass.group_counts.ssbo");
+    PassGl::label_gl_object(GL_BUFFER, m_group_offsets_ssbo, "grass.group_offsets.ssbo");
     glGenBuffers(1, &m_block_scan_ssbo);
     // Fixed bound: 256 block sums and 256 exclusive block bases.
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_block_scan_ssbo);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_BUFFER, m_block_scan_ssbo, "foliage_pass.block_scan_ssbo");
     glBufferData(GL_SHADER_STORAGE_BUFFER, 512 * sizeof(GLuint), nullptr, GL_DYNAMIC_DRAW);
 
     glGenBuffers(1, &m_chunk_ssbo);
-    glGenBuffers(1, &m_surf_ssbo);
+    glCreateBuffers(1, &m_surf_ssbo);
+    PassGl::label_gl_object(GL_BUFFER, m_surf_ssbo, "grass.surface.ssbo");
     glGenBuffers(1, &m_blade_ssbo);
     glGenBuffers(1, &m_count_ssbo);
-    glGenBuffers(1, &m_arch_ssbo);
+    glCreateBuffers(1, &m_arch_ssbo);
+    PassGl::label_gl_object(GL_BUFFER, m_arch_ssbo, "grass.archetypes.ssbo");
 
     // Bounded metadata retains storage for all 512 logical columns and slots.
     static_assert(sizeof(GpuMetadata) ==
                   kMaxGpuChunks * (sizeof(GpuChunk) + sizeof(std::uint32_t)));
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_chunk_ssbo);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_BUFFER, m_chunk_ssbo, "foliage_pass.chunk_ssbo");
     glBufferData(GL_SHADER_STORAGE_BUFFER,
                  static_cast<GLsizeiptr>(sizeof(GpuMetadata)),
                  nullptr,
@@ -1824,49 +1834,59 @@ void FoliagePass::collect_input_hash() {
 }
 
 void FoliagePass::dispatch_scatter() {
-    m_scatter_gpu_timers[0].begin();
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_chunk_ssbo);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_surf_ssbo);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_blade_ssbo);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_count_ssbo);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, m_arch_ssbo);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, m_group_counts_ssbo);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, m_group_offsets_ssbo);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, m_chunk_ssbo);
+    PassGl::ScopedDebugGroup scatter_group("foliage");
     constexpr GLuint groups_x = (kMaxCandidatesPerChunk + 63) / 64;
-    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_compute_prog);
-    glUniform1i(m_scatter_uniforms.emit, GL_FALSE);
-    Luminumbra::Rendering::AttributedGl::Submit(
-        glDispatchCompute, groups_x, static_cast<GLuint>(m_uploaded_chunk_count), 1u);
-    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-    m_scatter_gpu_timers[0].end();
-    m_scatter_gpu_timers[1].begin();
-    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_prefix_prog);
-    const GLuint group_count = groups_x * static_cast<GLuint>(m_uploaded_chunk_count);
-    constexpr GLuint scan_width = 256;
-    static_assert(kMaxGpuChunks * groups_x <= scan_width * scan_width);
-    const GLuint block_count = (group_count + scan_width - 1) / scan_width;
-    glUniform1ui(m_prefix_uniforms.group_count, group_count);
-    glUniform1ui(m_prefix_uniforms.max_instances, kMaxInstances);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, m_block_scan_ssbo);
-    for (GLuint pass = 0; pass < 3; ++pass) {
-        glUniform1ui(m_prefix_uniforms.pass, pass);
+    {
+        PassGl::ScopedDebugGroup group("foliage_count");
+        m_scatter_gpu_timers[0].begin();
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_chunk_ssbo);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_surf_ssbo);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, m_blade_ssbo);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_count_ssbo);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, m_arch_ssbo);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, m_group_counts_ssbo);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, m_group_offsets_ssbo);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, m_chunk_ssbo);
+        Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_compute_prog);
+        glUniform1i(m_scatter_uniforms.emit, GL_FALSE);
         Luminumbra::Rendering::AttributedGl::Submit(
-            glDispatchCompute, pass == 1 ? 1u : block_count, 1u, 1u);
+            glDispatchCompute, groups_x, static_cast<GLuint>(m_uploaded_chunk_count), 1u);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        m_scatter_gpu_timers[0].end();
     }
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, m_chunk_ssbo);
-    m_scatter_gpu_timers[1].end();
-    m_scatter_gpu_timers[2].begin();
-    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_compute_prog);
-    glUniform1i(m_scatter_uniforms.emit, GL_TRUE);
-    glUniform2f(m_scatter_uniforms.wind_xz, m_wind_xz.x, m_wind_xz.y);
-    Luminumbra::Rendering::AttributedGl::Submit(
-        glDispatchCompute, groups_x, static_cast<GLuint>(m_uploaded_chunk_count), 1u);
-    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT |
-                    GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT | GL_COMMAND_BARRIER_BIT);
-    Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, 0);
-    m_scatter_gpu_timers[2].end();
+    {
+        PassGl::ScopedDebugGroup group("foliage_prefix");
+        m_scatter_gpu_timers[1].begin();
+        Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_prefix_prog);
+        const GLuint group_count = groups_x * static_cast<GLuint>(m_uploaded_chunk_count);
+        constexpr GLuint scan_width = 256;
+        static_assert(kMaxGpuChunks * groups_x <= scan_width * scan_width);
+        const GLuint block_count = (group_count + scan_width - 1) / scan_width;
+        glUniform1ui(m_prefix_uniforms.group_count, group_count);
+        glUniform1ui(m_prefix_uniforms.max_instances, kMaxInstances);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, m_block_scan_ssbo);
+        for (GLuint pass = 0; pass < 3; ++pass) {
+            glUniform1ui(m_prefix_uniforms.pass, pass);
+            Luminumbra::Rendering::AttributedGl::Submit(
+                glDispatchCompute, pass == 1 ? 1u : block_count, 1u, 1u);
+            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        }
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, m_chunk_ssbo);
+        m_scatter_gpu_timers[1].end();
+    }
+    {
+        PassGl::ScopedDebugGroup group("foliage_emit");
+        m_scatter_gpu_timers[2].begin();
+        Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_compute_prog);
+        glUniform1i(m_scatter_uniforms.emit, GL_TRUE);
+        glUniform2f(m_scatter_uniforms.wind_xz, m_wind_xz.x, m_wind_xz.y);
+        Luminumbra::Rendering::AttributedGl::Submit(
+            glDispatchCompute, groups_x, static_cast<GLuint>(m_uploaded_chunk_count), 1u);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT |
+                        GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT | GL_COMMAND_BARRIER_BIT);
+        Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, 0);
+        m_scatter_gpu_timers[2].end();
+    }
 }
 
 void FoliagePass::submit_foliage_readback() {
@@ -1961,6 +1981,7 @@ std::size_t FoliagePass::execute_external(const RenderContext& ctx, const Camera
 std::size_t
 FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const CallerState& caller) {
     LUMIN_PROFILE_ZONE_N("GL FoliagePass.execute");
+    PassGl::ScopedDebugGroup draw_group("foliage_draw");
     const auto saved_draws = m_last_draw_calls;
     const auto saved_time = m_last_draw_shader_time;
     ReplayRollback rollback([this, &ctx, saved_draws, saved_time]() noexcept {
@@ -2248,6 +2269,8 @@ bool FoliagePass::capture_vertices(const glm::mat4& view_projection) {
     if (!m_vertex_feedback_buffer) {
         glGenBuffers(1, &m_vertex_feedback_buffer);
         glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, m_vertex_feedback_buffer);
+        Luminumbra::Rendering::PassGl::label_gl_object(
+            GL_BUFFER, m_vertex_feedback_buffer, "foliage_pass.vertex_feedback_buffer");
         glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, vertex_bytes, nullptr, GL_STREAM_READ);
         glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, 0);
         glGenTransformFeedbacks(1, &m_vertex_feedback_object);

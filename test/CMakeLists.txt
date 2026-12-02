@@ -575,13 +575,23 @@ luminumbra_configure_first_party_target(sky_deck_metrics_test)
 
 # Capture codecs, bounded draw registry, filesystem publication and modeled GL target lifecycle.
 # GL-free native capture verdict regressions; no renderer or GL runtime.
-add_executable(capture_verdict_test
-    rendering/capture_verdict_test.cpp
-    ../src/luminumbra_client/rendering/CaptureVerdict.cpp
-    ../src/luminumbra_client/rendering/FrameHealth.cpp)
+add_library(frame_health_test_support STATIC
+    ../src/luminumbra_client/rendering/FrameHealth.cpp
+    ../src/luminumbra_client/rendering/CaptureVerdict.cpp)
+target_include_directories(frame_health_test_support PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(frame_health_test_support PUBLIC nlohmann_json::nlohmann_json luminumbra_common)
+luminumbra_configure_first_party_target(frame_health_test_support)
+
+add_executable(capture_verdict_test rendering/capture_verdict_test.cpp)
 target_include_directories(capture_verdict_test PRIVATE ../src ../src/luminumbra_client)
-target_link_libraries(capture_verdict_test PRIVATE gtest_main nlohmann_json::nlohmann_json luminumbra_common capture_launch_test_support)
+target_link_libraries(capture_verdict_test PRIVATE gtest_main nlohmann_json::nlohmann_json luminumbra_common capture_launch_test_support frame_health_test_support)
 luminumbra_configure_first_party_target(capture_verdict_test)
+
+# RGB8 defect analysis and verdict propagation require no GL context.
+add_executable(frame_health_test rendering/frame_health_test.cpp)
+target_include_directories(frame_health_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(frame_health_test PRIVATE gtest_main frame_health_test_support)
+luminumbra_configure_first_party_target(frame_health_test)
 
 add_executable(capture_manifest_test
     rendering/capture_manifest_test.cpp
@@ -2442,6 +2452,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     sky_deck_metrics_test
     capture_manifest_test
     capture_verdict_test
+    frame_health_test
     diagnostic_bundle_test
     capture_feature_profile_test
     temporal_sweep_test

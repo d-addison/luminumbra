@@ -209,7 +209,7 @@ void LabelGlObject(GLenum identifier, GLuint name, const std::string& label) {
 
 GlDebugGroup::GlDebugGroup(const std::string& label) {
 #ifdef GL_VERSION_4_3
-    if (glPushDebugGroup) {
+    if (glPushDebugGroup && glPopDebugGroup) {
         // GL_DEBUG_SOURCE_APPLICATION + a fixed id keeps these out of the driver's
         // own marker namespace. length=-1 => null-terminated string.
         glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0u, -1, label.c_str());
