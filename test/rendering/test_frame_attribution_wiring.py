@@ -5327,6 +5327,13 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         for path, expected in inventory["regression_inputs"].items():
             self.assertEqual(hashlib.sha256(read(ROOT / path).encode()).hexdigest(), expected)
 
+    def test_froxel_sun_visibility_filters_and_floors_comparisons(self):
+        shader = read(ROOT / "res/shaders/froxel_inject.comp")
+        self.assertIn("const float kSunVisibilityFloor = 0.25;", shader)
+        self.assertIn("kFilterRadiusFroxels", shader)
+        self.assertIn("kBiasTexels", shader)
+        self.assertNotIn("(proj.z - 0.002 > occDepth)", shader)
+
 
 class LaterDiagnosticSubmissionWiring(unittest.TestCase):
     """Guard original submissions, disabled rendering and continuation refusals."""
