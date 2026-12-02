@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -172,7 +173,7 @@ class FakeRunner(verifier.Runner):
         argv = list(argv)
         self.calls.append(argv)
         if argv[0] == "git":
-            if argv[:6] != ["git", "-c", "tar.umask=0002", "-c", "core.autocrlf=false", "archive"] or argv[-1] != COMMIT:
+            if argv[:8] != ["git", "-c", "tar.umask=0002", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive"] or argv[-1] != COMMIT:
                 return 1, "", f"git archive must target the expected commit: {argv}"
             output = [a for a in argv if a.startswith("--output=")]
             if len(output) != 1:
@@ -443,7 +444,7 @@ class VerifyReleaseTests(unittest.TestCase):
         ])
         checks = {c.name: c for c in verifier.run_checks(args, runner)[0]}
         self.assertEqual(checks["archive-regenerated"].status, "PASS", checks["archive-regenerated"].detail)
-        git_calls = [c for c in runner.calls if c[:6] == ["git", "-c", "tar.umask=0002", "-c", "core.autocrlf=false", "archive"]]
+        git_calls = [c for c in runner.calls if c[:8] == ["git", "-c", "tar.umask=0002", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive"]]
         self.assertEqual(len(git_calls), 1)
         self.assertEqual(git_calls[0][-1], COMMIT)
         self.assertIn([verifier.find_gzip(), "-n", "-c", git_calls[0][-2].split("=", 1)[1]], runner.calls)
@@ -470,7 +471,7 @@ class VerifyReleaseTests(unittest.TestCase):
             "--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", str(self.out),
         ])
         plan = [" ".join(cmd).replace("\\", "/") for cmd in verifier.plan_commands(args)]
-        self.assertIn(f"git -c tar.umask=0002 -c core.autocrlf=false archive --format=tar --prefix=luminumbra-{VERSION}/ "
+        self.assertIn(f"git -c tar.umask=0002 -c core.autocrlf=false -c core.eol=lf archive --format=tar --prefix=luminumbra-{VERSION}/ "
                       f"--output=<tmp>/source.tar {COMMIT}", plan)
         self.assertIn("gzip -n -c <tmp>/source.tar", plan)
 
@@ -1254,9 +1255,39 @@ class WindowsPortabilityTests(unittest.TestCase):
 
     def test_git_archive_pins_config_in_live_and_plan_commands(self):
         args = verifier.parse_args(["--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", "output"])
-        expected = ["git", "-c", "tar.umask=0002", "-c", "core.autocrlf=false", "archive"]
-        self.assertEqual(verifier.cmd_git_archive(Path("source.tar"), COMMIT, VERSION)[:6], expected)
-        self.assertTrue(any(cmd[:6] == expected for cmd in verifier.plan_commands(args)))
+        expected = ["git", "-c", "tar.umask=0002", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive"]
+        self.assertEqual(verifier.cmd_git_archive(Path("source.tar"), COMMIT, VERSION)[:8], expected)
+        self.assertTrue(any(cmd[:8] == expected for cmd in verifier.plan_commands(args)))
+
+    def test_git_archive_keeps_lf_under_windows_native_eol(self):
+        # 12-02 #1672: Git for Windows defaults core.eol=native (CRLF); with core.autocrlf=false
+        # alone, `git archive` still converted `* text=auto` files and archive-regenerated failed
+        # against a valid Linux-produced release. Repo config simulates that default on any host.
+        git = shutil.which("git")
+        if git is None:
+            self.skipTest("git is not installed")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, HOME=directory)
+
+            def run(*argv):
+                return subprocess.run([git, *argv], cwd=root, env=env, check=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+
+            run("init", "-q")
+            (root / ".gitattributes").write_bytes(b"* text=auto\n")
+            (root / "a.txt").write_bytes(b"hello\n")
+            run("add", ".")
+            run("-c", "user.name=Verify Test", "-c", "user.email=verify-test@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+            run("config", "core.eol", "crlf")
+            commit = run("rev-parse", "HEAD").decode().strip()
+            tar_path = Path(directory) / "source.tar"
+            run(*verifier.cmd_git_archive(tar_path, commit, VERSION)[1:])
+            with tarfile.open(tar_path) as stream:
+                self.assertEqual(stream.extractfile(f"luminumbra-{VERSION}/a.txt").read(), b"hello\n")
 
     def test_live_gzip_lookup_is_used_but_plan_stays_plain(self):
         with tempfile.TemporaryDirectory() as directory:
