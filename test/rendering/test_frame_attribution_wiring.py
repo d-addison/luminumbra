@@ -6577,5 +6577,59 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         self.assertLess(writer.index("if (!WritePixelBufferPpm("), writer.index("*out_lod_hole_stats = hole_stats"))
 
 
+class FarResidencyAdmissionWiring(unittest.TestCase):
+    def test_eviction_membership_is_committed_before_motion_orders_uploads(self):
+        source = read(CLIENT / "rendering/FarVolumeResidency.cpp")
+        advance = block(source, "FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(")
+        self.assertIn("PrepareAdmission(limits, bool(producer), result);", advance)
+        self.assertLess(advance.index("PrepareAdmission("), advance.index("const auto upload ="))
+        initial_order = block(advance, "std::sort(tier->order.begin()")
+        self.assertIn("eviction_distance", initial_order)
+        self.assertNotIn(".distance", initial_order)
+        prepare = block(source, "void FarVolumeResidency::PrepareAdmission(")
+        self.assertNotIn("limits.motion", prepare)
+        self.assertLess(prepare.index("entry.admission_protected ="),
+                        prepare.index("AdmissionMode::SelectVictims"))
+        self.assertLess(prepare.index("AdmissionMode::SelectVictims"),
+                        prepare.index("FarVolumeEligibility::BudgetEvicted"))
+        self.assertLess(prepare.index("FarVolumeEligibility::BudgetEvicted"),
+                        prepare.index("std::sort(tier.order.begin()"))
+        headroom = block(source, "FarVolumeResidency::Headroom(std::size_t")
+        self.assertIn("tier.admission_used : pool->used()", headroom)
+        self.assertNotIn("FarVolumeEligibility::BudgetEvicted;", headroom)
+        self.assertEqual(source.count("entry.eligibility = FarVolumeEligibility::BudgetEvicted;"), 1)
+        self.assertIn("upload_preflights < limits.uploads", prepare)
+        self.assertIn("build_preflights < limits.builds", prepare)
+        self.assertIn("*bytes <= remaining_upload_bytes", prepare)
+        self.assertIn("remaining_upload_bytes -= *bytes", prepare)
+        self.assertIn("tier.queue.ResultCapacity(held)", prepare)
+        self.assertIn("build_slots != 0", prepare)
+
+    def test_retained_rebuild_protection_handles_missing_and_boundary_bytes(self):
+        source = read(CLIENT / "rendering/FarVolumeResidency.cpp")
+        prepare = block(source, "void FarVolumeResidency::PrepareAdmission(")
+        predicate = re.search(r"entry\.admission_protected =\s*(bytes &&.*?);", prepare, re.S)
+        self.assertIsNotNone(predicate)
+        maximum = (1 << 64) - 1
+        for valid, uploaded, gpu, cpu, allowance, expected in (
+                (False, 0, 1, 1, 1, False),
+                (True, 0, 1, 0, 0, True),
+                (True, 1, 1, 0, 1, False),
+                (True, 1, 1, 1, 1, True),
+                (True, 2, 1, 1, 2, False),
+                (True, 2, 1, 2, 2, True),
+                (True, 2, 1, 2, 1, False),
+                (True, maximum, maximum, maximum, maximum, True)):
+            with self.subTest(valid=valid, uploaded=uploaded, gpu=gpu, cpu=cpu,
+                              allowance=allowance):
+                actual = cpp_expression(predicate.group(1), **{
+                    "bytes": valid, "*bytes": uploaded, "gpu": gpu,
+                    "entry.completion->retained_bytes()": cpu,
+                    "limits.upload_bytes": allowance,
+                })
+                self.assertEqual(actual, expected)
+
+
+
 if __name__ == "__main__":
     unittest.main()

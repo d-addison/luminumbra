@@ -156,6 +156,7 @@ private:
         std::optional<FarVolumeQueueCompletion> completion;
         FarVolumeUploadedTile uploaded;
         double distance = 0, eviction_distance = 0;
+        bool admission_protected = false, admission_victim = false;
     };
     struct Tier {
         static std::size_t IndexSize(std::size_t, const FarVolumeQueueLimits&);
@@ -175,20 +176,28 @@ private:
         std::pmr::vector<std::size_t> order;
         FarVolumeBuildQueue queue;
         std::size_t completion_slots;
+        std::uint64_t admission_used = 0;
     };
     class Guard;
     void CheckOwner() const;
     Entry* Find(const World::FarTileKey&, FarVolumeAdmissionWork* = nullptr);
     const Entry* Find(const World::FarTileKey&, FarVolumeAdmissionWork* = nullptr) const;
     struct HeadroomAdmission {
-        bool admitted = false, evicts_protected = false, evicts_ready = false;
+        bool admitted = false, evicts_protected = false;
     };
-    // A null result walks the same victims without changing entries or charges.
+    void PrepareAdmission(const FarVolumeFrameLimits&, bool, FarVolumeFrameResult&);
+    enum class AdmissionMode {
+        Upload,
+        Preflight,
+        SelectVictims
+    };
+    // Planning selects victims against a fixed snapshot of starting charges.
+    // Upload probes cannot select additional victims.
     HeadroomAdmission Headroom(std::size_t tier,
                                std::uint64_t bytes,
                                const World::FarTileKey& preserve,
-                               FarVolumeFrameResult* result,
-                               const Entry* protected_entry = nullptr);
+                               const Entry* protected_entry = nullptr,
+                               AdmissionMode mode = AdmissionMode::Upload);
     void Reject(Entry&, FarVolumeFrameResult&);
     World::FarVolumeTierMemory& memory_;
     const std::thread::id owner_ = std::this_thread::get_id();
