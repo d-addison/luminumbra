@@ -36,6 +36,7 @@ class Camera;
 class StaticDrawPass;
 class Shader;
 struct Mesh;
+class TreeShadowCasterIndex;
 
 // Uniform counts for the per-batch (static props) and per-creature (skinned) draw loops.
 inline constexpr std::size_t kStaticBatchUniformCount = 11;
@@ -71,11 +72,21 @@ public:
         GLuint static_model_texture_array = 0;
         const decltype(GBufferPassInput::static_model_tex)& static_model_tex;
     };
+    // Prepare once before ShadowPass using this frame's camera, then share both cascades.
+    // Bounded cache selection and support checks; resident meshes only, independent of frustum.
+    void prepare_shadow_casters(const RenderContext& ctx, entt::registry& registry, bool impostors);
     void draw_shadow_casters(Shader& caster, const ShadowCasterView& view);
     struct ShadowCasterWork {
-        std::size_t candidate_visits = 0;
+        std::size_t candidate_visits = 0; // BVH nodes, including internal nodes and refused leaves
         std::size_t submitted_instances = 0;
     };
+    // Last prepared selection in distance/content order; clock-free render diagnostics.
+    const std::vector<glm::vec3>& shadow_caster_positions() const noexcept {
+        return m_shadowCasterPositions;
+    }
+    std::size_t shadow_caster_prepared_visits() const noexcept {
+        return m_shadowCasterPreparedVisits;
+    }
     // Last cascade submission, including empty/refused submissions; no GL queries.
     const ShadowCasterWork& shadow_caster_work() const noexcept {
         return m_shadowCasterWork;
@@ -297,7 +308,9 @@ private:
         std::uint32_t supportGeneration = 1; // never 0, so new props evaluate once
     };
     std::vector<AnchorChunkSlot> m_anchorChunks;
-    std::vector<std::uint32_t> m_resolvedAnchorSlots;   // capacity reserved at cache build
+    std::vector<std::uint32_t> m_resolvedAnchorSlots; // capacity reserved at cache build
+    // Four resident-cache lookup paths per distinct base path, prepared only on cache rebuild.
+    std::vector<std::array<std::string, kTreeLodCount>> m_propLodPaths;
     std::vector<std::string> m_propMeshPaths;           // interned unique mesh paths
     std::size_t m_staticPropCachePopulation = SIZE_MAX; // invalidation signal
     void build_static_prop_cache(entt::registry& registry);
@@ -324,9 +337,13 @@ private:
     };
     static ShadowCasterMaterial classify_shadow_caster(const InstanceBatchCached& batch,
                                                        const ShadowCasterView& view);
-    // Bounds: 256 group references and 1,024 matrices, capacity retained across frames.
-    std::vector<std::pair<std::uint64_t, const InstanceBatchCached*>> m_shadowCasterGroups;
-    std::vector<glm::mat4> m_shadowCasterMatrices;
+    // At most 256 batches and 1,024 selected matrices total; query pops are capped at 8,192 nodes.
+    std::unique_ptr<TreeShadowCasterIndex> m_treeCasterIndex;
+    std::vector<InstanceBatchCached> m_shadowCasterGroups;
+    std::size_t m_shadowCasterPreparedVisits = 0;
+    std::vector<glm::vec3> m_shadowCasterPositions;
+    bool static_prop_supported(const RenderContext& ctx, const CachedStaticProp& cp);
+    void release_anchor_chunks();
     ShadowCasterWork m_shadowCasterWork;
     struct ResolvedMesh {
         Mesh* first = nullptr;

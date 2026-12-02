@@ -346,6 +346,35 @@ class SyncTests(unittest.TestCase):
                 if not closes:
                     self.assertEqual(messages, ["Skipping #1: reopened after merge."])
 
+    def test_reopen_during_milestone_reread_is_left_open(self):
+        # The re-read happens after the last event scan of the earlier phases.
+        # The final scan must follow it, immediately before the close.
+        class Reopening(FakeApi):
+            def request(self, method, path, data=None):
+                result = super().request(method, path, data)
+                if method == "GET" and path == "/issues/1":
+                    reads = sum(call[:2] == ("GET", "/issues/1") for call in self.calls)
+                    if reads == 2:
+                        self.events.setdefault(EVENTS, []).append(reopened(timestamp))
+                return result
+
+        for existing_comment in (False, True):
+            for timestamp, closes in (("2026-11-30T12:00:01Z", False), (LANDED_AT, False),
+                                      ("2026-11-30T11:59:59Z", True)):
+                with self.subTest(existing_comment=existing_comment, timestamp=timestamp):
+                    api = Reopening(pulls={LOOKUP: [pull(milestone={"number": 4})]},
+                                    comments={COMMENTS: [landing()]} if existing_comment else None)
+                    result, api, messages = self.run_sync(api)
+                    self.assertEqual(result, 0)
+                    self.assertEqual(api.issues[1]["state"], "closed" if closes else "open")
+                    self.assertEqual(any(method == "PATCH" for method, _, _ in api.calls), closes)
+                    self.assertEqual(api.calls[-1][0], "PATCH" if closes else "GET")
+                    self.assertEqual(api.calls[-1][1], "/issues/1" if closes else EVENTS)
+                    self.assertEqual(sum(method == "POST" for method, _, _ in api.calls),
+                                     int(not existing_comment))
+                    if not closes:
+                        self.assertEqual(messages, ["Skipping #1: reopened after merge."])
+
     def test_invalid_post_timestamp_fails_closed_and_retry_reuses_comment(self):
         class InvalidTimestamp(FakeApi):
             def request(self, method, path, data=None):
