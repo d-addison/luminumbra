@@ -511,11 +511,12 @@ The frame count, sampling, world choice, 120-second readiness timeout and
 | `ucrt64-120-second-guard` | This run's successful called `windows-build.yml` UCRT64 result for the qualified commit. |
 | `server-load-qualification` | Successful `performance.yml` dispatch with `qualification_capture=true`, matching `expected_sha`, and successful qualification-capture job. |
 | `paired-performance-gates` | Successful `performance.yml` push run on main at the qualified commit. |
-| `owner-native-windows-smoke` | None. No automated producer writes a verifiable receipt for launch, create, edit, save, quit, reload, persistence confirmation and server smoke on the Windows runner. |
+| `owner-native-windows-smoke` | None here. An automated producer for the launch, create, edit, save, quit, reload, persistence and server smoke receipt is tracked in #1655; until it lands, no source exists. |
 
-The last gate currently blocks record creation and pull requests. The workflow
-still gathers the other five sources and reports all six gates in its summary.
-It never substitutes a workflow URL for the missing owner smoke. Although
+The last gate comes from #1655, not from this workflow, and currently blocks
+record creation and pull requests. The workflow still gathers the other five
+sources and reports all six gates in its summary. It never substitutes a workflow
+URL or a placeholder record for the missing owner smoke. Although
 `docs/v0.3-acceptance.md` describes the UCRT64 guard as 120 seconds, the workflow
 implements a 360-second leash; this automation preserves that guard.
 
