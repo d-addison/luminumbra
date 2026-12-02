@@ -198,11 +198,13 @@ TEST(CaptureVerdict, NewChecksAreAbsentForLegacyAndUnmeasuredOutsideNight) {
     CaptureVerdict legacy;
     ASSERT_TRUE(legacy.append(Frame(0, 0, 40)));
     const auto report = Json::parse(legacy.evaluate().json);
-    ASSERT_EQ(report.at("checks").size(), 4);
+    ASSERT_EQ(report.at("checks").size(), 6);
     EXPECT_EQ(report.at("checks").at(0).at("id"), "twilight_cliff");
     EXPECT_EQ(report.at("checks").at(1).at("id"), "clear_moon_night_underexposed");
     EXPECT_EQ(report.at("checks").at(2).at("id"), "weather_churn");
     EXPECT_EQ(report.at("checks").at(3).at("id"), "frame_health");
+    EXPECT_EQ(report.at("checks").at(4).at("id"), "edge_black_wedge");
+    EXPECT_EQ(report.at("checks").at(5).at("id"), "bright_specks");
     for (const auto* key : {"sky_band_luma",
                             "horizon_glow",
                             "horizon_row_step_excess",
@@ -777,11 +779,13 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
     EXPECT_EQ(report.at("frame_records").size(), CaptureVerdict::kMaxFrames);
     EXPECT_EQ(report.at("frames"), report.at("frame_records").size());
     // The 10,000-frame fixture keeps the compact scalar records below 4 MB, the additive
-    // detector records below a separate 4 MB, and the whole document below 8 MB. The five
-    // always-present null band fields are part of the compact scalar budget's complement.
-    EXPECT_LT(complete.json.size(), 8'000'000U);
+    // edge-black and speck detector records below a separate 4 MB, and the five always-present
+    // band fields (null here) below a third 1 MB, so the whole document stays below 9 MB.
+    // The release validator's own limit is 16 MiB.
+    EXPECT_LT(complete.json.size(), 9'000'000U);
     auto legacy = report;
     Json detectors = Json::array();
+    Json bands = Json::array();
     for (auto& record : legacy.at("frame_records")) {
         Json detector = Json::object();
         for (const auto* key :
@@ -795,19 +799,23 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
             flags.erase(key);
         }
         // Keep the existing 4 MB budget for legacy scalar records; the band fields are
-        // five required null fields per legacy frame.
+        // five required null fields per legacy frame with their own budget.
+        Json band = Json::object();
         for (const auto* key : {"sky_band_luma",
                                 "horizon_glow",
                                 "horizon_row_step_excess",
                                 "horizon_bright_band_excess",
                                 "water_mesh_horizon"}) {
             EXPECT_TRUE(record.at(key).is_null());
+            band[key] = record.at(key);
             EXPECT_EQ(record.erase(key), 1);
         }
         detectors.push_back(std::move(detector));
+        bands.push_back(std::move(band));
     }
     EXPECT_LT(legacy.dump().size(), 4'000'000U);
     EXPECT_LT(detectors.dump().size(), 4'000'000U);
+    EXPECT_LT(bands.dump().size(), 1'000'000U);
     EXPECT_LE(complete.json.size(), kPythonVerdictByteLimit);
     EXPECT_FALSE(verdict.append(Frame(0, 0, 80)));
     EXPECT_EQ(Json::parse(verdict.evaluate().json).at("frames"), 10000);
