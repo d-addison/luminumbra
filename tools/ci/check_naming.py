@@ -70,12 +70,15 @@ PY_FLAG = re.compile(r'[rRuU]?(["\'])(--[a-z0-9][a-z0-9-]*)\1')
 # A declaration starts at a statement boundary: line start, or right after
 # ``;``, ``{`` or ``}`` (so a second declaration on the same line is seen).
 # Comments and literals are blanked by strip_c before this runs.
-UNIFORM = re.compile(r"(?:^|(?<=[;{}]))\s*(?:layout\s*\([^)]*\)\s*)?uniform\s+"
-                     r"(?:(?:highp|mediump|lowp)\s+)?"
-                     r"\w+\s+([A-Za-z_]\w*)(?=\s*(?:\[|[=,;]))", re.MULTILINE)
+BOUNDARY = re.compile(r"(?:^|(?<=[;{}]))\s*", re.MULTILINE)
 LAYOUT = re.compile(r"\blayout\s*\(")
-# A compute stage declares its work-group size inside a layout qualifier.
-LOCAL_SIZE = re.compile(r"\blocal_size_[xyz](?:_id)?\s*=")
+UNIFORM = re.compile(r"\s*uniform\s+"
+                     r"(?:(?:highp|mediump|lowp)\s+)?"
+                     r"\w+\s+([A-Za-z_]\w*)(?=\s*(?:\[|[=,;]))")
+# One token stream for the compute check: a layout opener, a bare parenthesis,
+# or a work-group size assignment (``local_size_x = 8``, ``local_size_x_id = 3``).
+LAYOUT_TOKENS = re.compile(r"(?P<layout>\blayout\s*\()|(?P<paren>[()])"
+                           r"|(?P<size>\blocal_size_[xyz](?:_id)?\s*=)")
 CMAKE_TARGET = re.compile(r"\b(?:add_executable|add_library|add_custom_target)\s*\(\s*([A-Za-z0-9_.-]+)"
                           r"|\badd_test\s*\(\s*NAME\s+([A-Za-z0-9_.-]+)", re.IGNORECASE)
 
@@ -181,15 +184,33 @@ def casing_findings(path: str, stem: str, suffix: str) -> list[tuple[str, str]]:
 
 
 def uniform_names(code: str):
-    """Split declarations at commas outside array suffixes and initializers."""
-    position = 0
-    while declaration := UNIFORM.search(code, position):
+    """Split declarations at commas outside array suffixes and initializers.
+
+    A layout qualifier ends at the first ``)`` after its opener. That position
+    is looked up once and reused until the scan passes it, and a failed
+    candidate resumes after the whitespace it consumed, so neither many
+    unclosed ``layout(`` openers nor long blank runs rescan the same text.
+    """
+    position, close = 0, -1
+    while position <= len(code) and (boundary := BOUNDARY.search(code, position)):
+        start = boundary.end()
+        position = start + 1
+        layout = LAYOUT.match(code, start)
+        if layout:
+            if close < layout.end():
+                close = code.find(")", layout.end())
+                if close == -1:
+                    close = len(code)
+            start = close + 1
+        declaration = UNIFORM.match(code, start)
+        if not declaration:
+            continue
         end = code.find(";", declaration.end())
         if end == -1:
             return  # Incomplete shader syntax is owned by the shader compiler.
         declarators = code[declaration.start(1):end]
         position = end + 1
-        depth, start = 0, 0
+        depth, first = 0, 0
         # Each declaration is bounded by the source file's MAX_INPUT limit.
         for index, char in enumerate(declarators + ","):
             if char in "([{":
@@ -197,21 +218,31 @@ def uniform_names(code: str):
             elif char in ")]}":
                 depth = max(0, depth - 1)
             elif char == "," and depth == 0:
-                name = re.match(r"\s*([A-Za-z_]\w*)", declarators[start:index])
+                name = re.match(r"\s*([A-Za-z_]\w*)", declarators[first:index])
                 if name:
                     yield name[1]
-                start = index + 1
+                first = index + 1
 
 
 def declares_local_size(code: str) -> bool:
-    """True when a layout(...) qualifier assigns local_size_x, _y or _z."""
-    for layout in LAYOUT.finditer(code):
-        depth, index = 1, layout.end()
-        while index < len(code) and depth:
-            depth += (code[index] == "(") - (code[index] == ")")
-            index += 1
-        if LOCAL_SIZE.search(code, layout.end(), index):
-            return True
+    """True when a layout(...) qualifier assigns local_size_x, _y or _z.
+
+    One pass over the parentheses: a work-group size counts when at least one
+    enclosing parenthesis group was opened by ``layout(``. Unclosed qualifiers
+    stay open to the end of the text, as before.
+    """
+    groups: list[bool] = []
+    layouts = 0
+    for token in LAYOUT_TOKENS.finditer(code):
+        if token["size"]:
+            if layouts:
+                return True
+        elif token["paren"] == ")":
+            if groups:
+                layouts -= groups.pop()
+        else:
+            groups.append(bool(token["layout"]))
+            layouts += bool(token["layout"])
     return False
 
 

@@ -8,12 +8,14 @@ import io
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shlex
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest.mock import patch
 
@@ -246,6 +248,99 @@ class ContentRuleTests(unittest.TestCase):
         self.assertEqual(MODULE.identifiers("config/a.json", '{"modern_sky": {"x": 1}}'), ["x", "modern_sky"])
         self.assertEqual(MODULE.identifiers("docs/a.json", '{"modern_sky": 1}'), [])
         self.assertEqual(MODULE.identifiers("config/a.json", "{not json"), [])
+
+
+def reference_declares_local_size(code):
+    """The original quadratic scan, kept as the oracle for small inputs."""
+    for layout in re.finditer(r"\blayout\s*\(", code):
+        depth, index = 1, layout.end()
+        while index < len(code) and depth:
+            depth += (code[index] == "(") - (code[index] == ")")
+            index += 1
+        if re.search(r"\blocal_size_[xyz](?:_id)?\s*=", code[layout.end():index]):
+            return True
+    return False
+
+
+def reference_uniform_names(code):
+    """The original single-regex declaration scan, kept as the oracle for small inputs."""
+    pattern = re.compile(r"(?:^|(?<=[;{}]))\s*(?:layout\s*\([^)]*\)\s*)?uniform\s+"
+                         r"(?:(?:highp|mediump|lowp)\s+)?"
+                         r"\w+\s+([A-Za-z_]\w*)(?=\s*(?:\[|[=,;]))", re.MULTILINE)
+    position = 0
+    while declaration := pattern.search(code, position):
+        end = code.find(";", declaration.end())
+        if end == -1:
+            return
+        declarators = code[declaration.start(1):end]
+        position = end + 1
+        depth, start = 0, 0
+        for index, char in enumerate(declarators + ","):
+            if char in "([{":
+                depth += 1
+            elif char in ")]}":
+                depth = max(0, depth - 1)
+            elif char == "," and depth == 0:
+                name = re.match(r"\s*([A-Za-z_]\w*)", declarators[start:index])
+                if name:
+                    yield name[1]
+                start = index + 1
+
+
+class ShaderScanCostTests(unittest.TestCase):
+    """Shader text is PR-controlled, so the shader scans must stay linear."""
+
+    # Each quadratic scan below takes 10 s or more on these sizes; the linear
+    # scans take milliseconds, so the bound sits well clear of both.
+    BOUND_SECONDS = 3.0
+
+    def timed(self, scan, source):
+        started = time.perf_counter()
+        result = scan(source)
+        return result, time.perf_counter() - started
+
+    def uniform_names(self, source):
+        return self.timed(lambda text: list(MODULE.uniform_names(text)), source)
+
+    def test_many_unclosed_layout_openers_scan_in_linear_time(self):
+        for source, expected in (("layout(" * 4000, False),
+                                 ("layout(" * 4000 + "local_size_x = 8", True),
+                                 ("layout(x, (" * 4000, False)):
+            with self.subTest(source=source[:24]):
+                result, seconds = self.timed(MODULE.declares_local_size, source)
+                self.assertEqual(result, expected)
+                self.assertLess(seconds, self.BOUND_SECONDS)
+
+    def test_many_unclosed_layouts_before_uniforms_scan_in_linear_time(self):
+        source = ";layout(" * 60000
+        result, seconds = self.uniform_names(source)
+        self.assertEqual(result, [])
+        self.assertLess(seconds, self.BOUND_SECONDS)
+        # One closing parenthesis ends every one of those qualifiers at once.
+        result, seconds = self.uniform_names(source + ") uniform float legacyName;")
+        self.assertEqual(result, ["legacyName"])
+        self.assertLess(seconds, self.BOUND_SECONDS)
+
+    def test_long_blank_runs_before_a_uniform_scan_in_linear_time(self):
+        for blank in ("\n", " \n", "\n\t"):
+            with self.subTest(blank=blank):
+                result, seconds = self.uniform_names(blank * 20000 + "float legacyName;")
+                self.assertEqual(result, [])
+                self.assertLess(seconds, self.BOUND_SECONDS)
+                result, seconds = self.uniform_names(blank * 20000 + "uniform float legacyName;")
+                self.assertEqual(result, ["legacyName"])
+                self.assertLess(seconds, self.BOUND_SECONDS)
+
+    def test_linear_scans_match_the_original_scans_on_random_shader_text(self):
+        atoms = ("layout", "layout(", "layout (", "(", ")", "uniform", "uniform ", "highp ", "float ",
+                 "vec3 ", "a", "u_b", " ", "\n", "\n\n", "\t", ";", "{", "}", ",", "[", "]", "=",
+                 "local_size_x", "local_size_y_id", " = ", "8", "binding = 1", "x")
+        rng = random.Random(1634)
+        for _ in range(20000):
+            code = "".join(rng.choice(atoms) for _ in range(rng.randint(1, 24)))
+            with self.subTest(code=code):
+                self.assertEqual(MODULE.declares_local_size(code), reference_declares_local_size(code))
+                self.assertEqual(list(MODULE.uniform_names(code)), list(reference_uniform_names(code)))
 
 
 class RatchetTests(unittest.TestCase):
