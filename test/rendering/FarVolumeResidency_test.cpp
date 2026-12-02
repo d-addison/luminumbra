@@ -670,7 +670,291 @@ void CheckProtectedReplacementAdmission(ReplacementFixture& state, bool refuse) 
     EXPECT_EQ(Observation(state.owner, replacement.identity.key).eligibility,
               refuse ? FarVolumeEligibility::RequestRejected : FarVolumeEligibility::Settled);
 }
+
+FarVolumeResidencyLimits ProtectedAdmissionLimits() {
+    auto limits = Limits();
+    limits.queues[3].result_slots = limits.entry_slots[3];
+    return limits;
+}
+struct ProtectedAdmissionFixture {
+    explicit ProtectedAdmissionFixture(JobSystem& jobs)
+        : memory(Budgets())
+        , owner(jobs, memory, ProtectedAdmissionLimits()) {}
+
+    FarVolumeTierMemory memory;
+    FarVolumeResidency owner;
+    std::vector<FarVolumeWantedRequest> requests;
+    std::vector<FarVolumeWantedRequest> parents;
+    std::size_t calls = 0;
+};
+void BuildProtectedAdmissionState(ProtectedAdmissionFixture& state,
+                                  std::size_t rebuild_count,
+                                  std::optional<std::size_t> shrinking_index) {
+    ASSERT_LE(rebuild_count, state.requests.size());
+    for (auto& request : state.requests) {
+        request.water = std::make_shared<const FarWorldConstantWaterObservation>(
+            request.identity.content_hash, true, 0.0f);
+        request.water_bound = FarWorldWaterBound{false, 0, 0};
+    }
+    auto wanted = state.parents;
+    wanted.insert(wanted.end(), state.requests.begin(), state.requests.end());
+    ASSERT_TRUE(state.owner.ReplaceWanted(wanted));
+    const FarVolumeAuthorityProducer initial = [](const auto& request, auto&) {
+        return Authority(request, request.identity.key.tier == 4);
+    };
+    ASSERT_TRUE(WaitReady(state.owner, wanted, initial));
+    const auto uploaded = state.owner.AdvanceFrame(
+        0, 0, {0, wanted.size(), 32ULL * 1024 * 1024}, {}, Backend(state.calls));
+    CheckFrameWork(uploaded);
+    ASSERT_EQ(uploaded.uploaded, wanted.size());
+    for (const auto& request : state.parents) {
+        ASSERT_TRUE(IsFarTileCovering(Observation(state.owner, request.identity.key).coverage));
+    }
+    for (auto& request : std::span(state.requests).first(rebuild_count)) {
+        ++request.identity.content_hash;
+        request.water = std::make_shared<const FarWorldConstantWaterObservation>(
+            request.identity.content_hash, true, 0.0f);
+    }
+    wanted = state.parents;
+    wanted.insert(wanted.end(), state.requests.begin(), state.requests.end());
+    ASSERT_TRUE(state.owner.ReplaceWanted(wanted));
+    if (shrinking_index) {
+        ASSERT_LT(*shrinking_index, rebuild_count);
+    }
+    const FarVolumeAuthorityProducer rebuild = [&](const auto& request, auto&) {
+        return Authority(request,
+                         !shrinking_index ||
+                             request.identity.key != state.requests[*shrinking_index].identity.key);
+    };
+    ASSERT_TRUE(WaitReady(state.owner, std::span(state.requests).first(rebuild_count), rebuild));
+}
 } // namespace
+
+TEST(FarVolumeResidency, ReplacementSearchPassesRefusedEqualRebuildForShrinkingThirdCompletion) {
+    JobSystem jobs;
+    jobs.startup(2);
+    const std::array motions{FarCameraMotion{},
+                             FarCameraMotion{kFarMotionFullSpeedMps, 0.0, 1.0, 0.0}};
+    for (const auto& motion : motions) {
+        SCOPED_TRACE(motion.velocity_x);
+        ProtectedAdmissionFixture state(jobs);
+        state.requests = {Wanted({4, 1, 0}), Wanted({4, -1, 0}), Wanted({4, -1, 1})};
+        state.parents = {Wanted(FarTileParent(state.requests[0].identity.key))};
+        ASSERT_NO_FATAL_FAILURE(BuildProtectedAdmissionState(state, 3, 2));
+        const auto a = Observation(state.owner, state.requests[0].identity.key);
+        const auto b = Observation(state.owner, state.requests[1].identity.key);
+        const auto c = Observation(state.owner, state.requests[2].identity.key);
+        ASSERT_EQ(a.gpu_bytes, a.ready_upload_bytes);
+        ASSERT_EQ(b.gpu_bytes, b.ready_upload_bytes);
+        ASSERT_EQ(a.ready_upload_bytes, b.ready_upload_bytes);
+        ASSERT_GT(c.gpu_bytes, c.ready_upload_bytes);
+        ASSERT_GE(c.cpu_bytes, c.ready_upload_bytes);
+        ASSERT_GE(c.gpu_bytes + c.cpu_bytes, a.ready_upload_bytes);
+        auto* pool = state.memory.Pool(4);
+        ASSERT_NE(pool, nullptr);
+        ASSERT_GE(pool->limit() - pool->used(), c.ready_upload_bytes);
+        FarVolumeMemoryLease pressure(*pool);
+        ASSERT_TRUE(pressure.TryCharge(pool->limit() - pool->used() - c.ready_upload_bytes));
+        ASSERT_LT(pool->limit() - pool->used(), a.ready_upload_bytes);
+        const auto edge = static_cast<double>(FarTileEdgeMeters(4));
+        const double camera_x = 0.4 * edge;
+        const double camera_z = 0.5 * edge;
+        const auto priority = [&](std::size_t index) {
+            return FarTilePriorityDistance(
+                state.requests[index].identity.key, camera_x, camera_z, motion);
+        };
+        const bool moving = motion.velocity_x > kFarMotionMinSpeedMps;
+        ASSERT_EQ(priority(0) < priority(1), moving);
+        ASSERT_LT(std::max(priority(0), priority(1)), priority(2));
+        const auto initial_calls = state.calls;
+        const FarVolumeUploadBackend backend = [&](const FarVolumeRenderMesh& mesh) {
+            if (state.calls == initial_calls) {
+                EXPECT_EQ(mesh.request.key, state.requests[2].intent.key);
+                for (std::size_t index = 0; index < 2; ++index) {
+                    EXPECT_EQ(
+                        Observation(state.owner, state.requests[index].identity.key).eligibility,
+                        FarVolumeEligibility::Ready);
+                }
+            }
+            ++state.calls;
+            return std::make_unique<Gpu>(mesh.vertices.size() * sizeof(VoxelVertex) +
+                                         mesh.indices.size() * sizeof(std::uint32_t));
+        };
+        const auto frame = state.owner.AdvanceFrame(
+            camera_x, camera_z, {0, 3, 32ULL * 1024 * 1024, motion}, {}, backend);
+        CheckFrameWork(frame);
+        EXPECT_EQ(frame.uploaded, 3u);
+        EXPECT_EQ(frame.upload_attempts, 3u);
+        EXPECT_EQ(frame.rejected, 0u);
+        EXPECT_EQ(frame.evicted, 0u);
+        EXPECT_EQ(state.calls, initial_calls + 3);
+        for (const auto& request : state.requests) {
+            const auto settled = Observation(state.owner, request.identity.key);
+            EXPECT_EQ(settled.eligibility, FarVolumeEligibility::Settled);
+            EXPECT_EQ(settled.cpu_bytes, 0u);
+            EXPECT_NE(state.owner.Resource(request.identity.key), nullptr);
+            EXPECT_TRUE(IsFarTileCovering(settled.coverage));
+        }
+    }
+}
+
+TEST(FarVolumeResidency, ProtectedPreflightContinuesToPermittedSettledVictim) {
+    JobSystem jobs;
+    jobs.startup(2);
+    ProtectedAdmissionFixture state(jobs);
+    state.requests = {Wanted({4, 1, 0}), Wanted({4, -1, 0}), Wanted({4, 0, 1})};
+    state.parents = {Wanted(FarTileParent(state.requests[0].identity.key))};
+    ASSERT_EQ(FarTileParent(state.requests[2].identity.key), state.parents[0].identity.key);
+    ASSERT_NO_FATAL_FAILURE(BuildProtectedAdmissionState(state, 2, 1));
+    const auto a = Observation(state.owner, state.requests[0].identity.key);
+    const auto b = Observation(state.owner, state.requests[1].identity.key);
+    const auto victim = Observation(state.owner, state.requests[2].identity.key);
+    ASSERT_EQ(victim.eligibility, FarVolumeEligibility::Settled);
+    ASSERT_GT(a.ready_upload_bytes, b.ready_upload_bytes);
+    ASSERT_GE(victim.gpu_bytes, b.ready_upload_bytes);
+    ASSERT_GE(victim.gpu_bytes + b.gpu_bytes + b.cpu_bytes - b.ready_upload_bytes,
+              a.ready_upload_bytes);
+    const auto* retained_a = state.owner.Resource(state.requests[0].identity.key);
+    const auto* retained_victim = state.owner.Resource(state.requests[2].identity.key);
+    ASSERT_NE(retained_a, nullptr);
+    ASSERT_NE(retained_victim, nullptr);
+    auto* pool = state.memory.Pool(4);
+    ASSERT_NE(pool, nullptr);
+    FarVolumeMemoryLease pressure(*pool);
+    ASSERT_TRUE(pressure.TryCharge(pool->limit() - pool->used()));
+    const auto edge = static_cast<double>(FarTileEdgeMeters(4));
+    const double camera_x = 0.4 * edge;
+    const double camera_z = 0.5 * edge;
+    const FarCameraMotion motion{kFarMotionFullSpeedMps, 0.0, 1.0, 0.0};
+    const auto distance = [&](std::size_t index) {
+        return FarTileNearestDistance(state.requests[index].identity.key, camera_x, camera_z);
+    };
+    ASSERT_GT(distance(0), distance(2));
+    ASSERT_GT(distance(2), distance(1));
+    ASSERT_LT(FarTilePriorityDistance(state.requests[0].identity.key, camera_x, camera_z, motion),
+              FarTilePriorityDistance(state.requests[1].identity.key, camera_x, camera_z, motion));
+    const auto initial_calls = state.calls;
+    const FarVolumeUploadBackend backend = [&](const FarVolumeRenderMesh& mesh) {
+        if (state.calls == initial_calls) {
+            EXPECT_EQ(mesh.request.key, state.requests[1].intent.key);
+            const auto protected_state = Observation(state.owner, state.requests[0].identity.key);
+            EXPECT_EQ(protected_state.eligibility, FarVolumeEligibility::Ready);
+            EXPECT_EQ(protected_state.cpu_bytes, a.cpu_bytes);
+            EXPECT_EQ(state.owner.Resource(state.requests[0].identity.key), retained_a);
+            EXPECT_EQ(Observation(state.owner, state.requests[2].identity.key).eligibility,
+                      FarVolumeEligibility::BudgetEvicted);
+        }
+        ++state.calls;
+        return std::make_unique<Gpu>(mesh.vertices.size() * sizeof(VoxelVertex) +
+                                     mesh.indices.size() * sizeof(std::uint32_t));
+    };
+    const auto frame = state.owner.AdvanceFrame(
+        camera_x, camera_z, {0, 2, 32ULL * 1024 * 1024, motion}, {}, backend);
+    CheckFrameWork(frame);
+    EXPECT_EQ(frame.uploaded, 2u);
+    EXPECT_EQ(frame.upload_attempts, 2u);
+    EXPECT_EQ(frame.rejected, 0u);
+    EXPECT_EQ(frame.evicted, 1u);
+    EXPECT_EQ(state.calls, initial_calls + 2);
+    for (std::size_t index = 0; index < 2; ++index) {
+        EXPECT_EQ(Observation(state.owner, state.requests[index].identity.key).eligibility,
+                  FarVolumeEligibility::Settled);
+    }
+    EXPECT_EQ(Observation(state.owner, state.requests[2].identity.key).eligibility,
+              FarVolumeEligibility::BudgetEvicted);
+    EXPECT_EQ(state.owner.Resource(state.requests[2].identity.key), nullptr);
+}
+
+TEST(FarVolumeResidency, ReplacementSearchCapsVictimWalksBeforeFifthCandidate) {
+    JobSystem jobs;
+    jobs.startup(2);
+    for (const std::size_t blockers : {3u, 4u}) {
+        SCOPED_TRACE(blockers);
+        ProtectedAdmissionFixture state(jobs);
+        state.requests = {
+            Wanted({4, 1, 1}), Wanted({4, -1, 0}), Wanted({4, 0, -1}), Wanted({4, -1, 1})};
+        if (blockers == 4) {
+            state.requests.push_back(Wanted({4, 1, -1}));
+        }
+        state.requests.push_back(Wanted({4, -2, 0}));
+        state.parents = {Wanted(FarTileParent(state.requests[0].identity.key))};
+        ASSERT_NO_FATAL_FAILURE(
+            BuildProtectedAdmissionState(state, state.requests.size(), state.requests.size() - 1));
+        const auto active = Observation(state.owner, state.requests[0].identity.key);
+        const auto shrinking = Observation(state.owner, state.requests.back().identity.key);
+        ASSERT_GT(active.ready_upload_bytes, shrinking.ready_upload_bytes);
+        ASSERT_GE(active.cpu_bytes, active.ready_upload_bytes);
+        ASSERT_GE(shrinking.gpu_bytes + shrinking.cpu_bytes, active.ready_upload_bytes);
+        auto* pool = state.memory.Pool(4);
+        ASSERT_NE(pool, nullptr);
+        ASSERT_GE(pool->limit() - pool->used(), shrinking.ready_upload_bytes);
+        FarVolumeMemoryLease pressure(*pool);
+        ASSERT_TRUE(
+            pressure.TryCharge(pool->limit() - pool->used() - shrinking.ready_upload_bytes));
+        const auto edge = static_cast<double>(FarTileEdgeMeters(4));
+        const double camera_x = 0.4 * edge;
+        const double camera_z = 0.4 * edge;
+        const FarCameraMotion motion{kFarMotionFullSpeedMps, kFarMotionFullSpeedMps, 1.0, 1.0};
+        const auto priority = [&](const FarVolumeWantedRequest& request) {
+            return FarTilePriorityDistance(request.identity.key, camera_x, camera_z, motion);
+        };
+        const auto active_distance =
+            FarTileNearestDistance(state.requests[0].identity.key, camera_x, camera_z);
+        for (std::size_t index = 1; index <= blockers; ++index) {
+            ASSERT_GT(priority(state.requests[index]), priority(state.requests[0]));
+            ASSERT_LT(priority(state.requests[index]), priority(state.requests.back()));
+            ASSERT_LT(
+                FarTileNearestDistance(state.requests[index].identity.key, camera_x, camera_z),
+                active_distance);
+            ASSERT_EQ(
+                Observation(state.owner, state.requests[index].identity.key).ready_upload_bytes,
+                active.ready_upload_bytes);
+        }
+        const auto* retained_active = state.owner.Resource(state.requests[0].identity.key);
+        ASSERT_NE(retained_active, nullptr);
+        // With the walk cap exhausted, the first upload is the highest-priority blocker.
+        const auto first_blocker =
+            std::min_element(state.requests.begin() + 1,
+                             state.requests.begin() + 1 + static_cast<std::ptrdiff_t>(blockers),
+                             [&](const FarVolumeWantedRequest& a, const FarVolumeWantedRequest& b) {
+                                 return priority(a) != priority(b)
+                                            ? priority(a) < priority(b)
+                                            : a.identity.key < b.identity.key;
+                             });
+        const auto initial_calls = state.calls;
+        const FarVolumeUploadBackend backend = [&](const FarVolumeRenderMesh& mesh) {
+            if (state.calls == initial_calls) {
+                EXPECT_EQ(mesh.request.key,
+                          blockers == 3 ? state.requests.back().intent.key
+                                        : first_blocker->intent.key);
+            }
+            ++state.calls;
+            return std::make_unique<Gpu>(mesh.vertices.size() * sizeof(VoxelVertex) +
+                                         mesh.indices.size() * sizeof(std::uint32_t));
+        };
+        const auto frame =
+            state.owner.AdvanceFrame(camera_x,
+                                     camera_z,
+                                     {0, state.requests.size(), 32ULL * 1024 * 1024, motion},
+                                     {},
+                                     backend);
+        CheckFrameWork(frame);
+        EXPECT_EQ(frame.evicted, 0u);
+        EXPECT_EQ(frame.rejected, blockers == 3 ? 0u : 1u);
+        EXPECT_EQ(frame.uploaded, state.requests.size() - (blockers == 3 ? 0u : 1u));
+        EXPECT_EQ(frame.upload_attempts, state.requests.size());
+        EXPECT_EQ(Observation(state.owner, state.requests[0].identity.key).eligibility,
+                  blockers == 3 ? FarVolumeEligibility::Settled
+                                : FarVolumeEligibility::RequestRejected);
+        if (blockers == 4) {
+            EXPECT_EQ(state.owner.Resource(state.requests[0].identity.key), retained_active);
+        }
+        for (std::size_t index = 1; index < state.requests.size(); ++index) {
+            EXPECT_EQ(Observation(state.owner, state.requests[index].identity.key).eligibility,
+                      FarVolumeEligibility::Settled);
+        }
+    }
+}
 
 TEST_P(FarVolumeResidencyMotion, EqualSizeRebuildReleasesCompletionForBlockedUpload) {
     JobSystem jobs;

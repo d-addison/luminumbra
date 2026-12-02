@@ -27,6 +27,9 @@
 
 namespace Luminumbra::Rendering {
 namespace {
+// Cap additional victim walks per active upload without allocating search state.
+constexpr std::size_t kReplacementPreflightLimit = 4;
+
 // Construction and residency selection guarantee these values are present.
 template<typename Optional>
 auto& RequireEngaged(Optional& value) {
@@ -323,6 +326,13 @@ FarVolumeResidency::Headroom(std::size_t number,
                              const World::FarTileKey& preserve,
                              FarVolumeFrameResult* result,
                              const Entry* protected_entry) {
+    if (result && protected_entry) {
+        // Recheck current worker reservations before changing any victim.
+        // Recursion stops at the pure walk because its result is null.
+        const auto preflight = Headroom(number, bytes, preserve, nullptr, protected_entry);
+        if (!preflight.admitted)
+            return preflight;
+    }
     auto* pool = memory_.Pool(number);
     auto used = pool->used();
     const auto fits = [&] {
@@ -348,6 +358,7 @@ FarVolumeResidency::Headroom(std::size_t number,
                          RequireEngaged(b.desired).identity.key;
     };
     const Entry* previous = nullptr;
+    bool skipped_protected = false;
     // Both admission modes visit at most entry_slots candidates, each selected
     // by one entry_slots scan. The cursor needs no allocated victim list.
     for (std::size_t step = 0; step < tier.entries.size(); ++step) {
@@ -370,9 +381,11 @@ FarVolumeResidency::Headroom(std::size_t number,
         }
         if (!candidate)
             break;
-        if (candidate == protected_entry)
-            return {false, true, admission.evicts_ready};
         previous = candidate;
+        if (candidate == protected_entry) {
+            skipped_protected = true;
+            continue;
+        }
         auto& entry = *candidate;
         admission.evicts_ready |=
             entry.eligibility == FarVolumeEligibility::Ready && entry.completion.has_value();
@@ -394,6 +407,7 @@ FarVolumeResidency::Headroom(std::size_t number,
         if (fits())
             return {true, false, admission.evicts_ready};
     }
+    admission.evicts_protected = skipped_protected;
     return admission;
 }
 FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
@@ -511,6 +525,8 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
             const auto find_replacement = [&] {
                 // Bounded by this tier's entry_slots; pull at most one replacement,
                 // with no recursive pulls or allocation of a deferred work list.
+                std::size_t preflights = 0;
+                auto fallback = tier.order.size();
                 for (std::size_t next = position + 1; next < tier.order.size(); ++next) {
                     auto& replacement = tier.entries[tier.order[next]];
                     if (replacement.eligibility != FarVolumeEligibility::Ready ||
@@ -523,20 +539,23 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
                                 replacement.completion->retained_bytes() <=
                             *replacement_bytes)
                         continue;
-                    // Only the first candidate is preflighted, bounding this to one
-                    // additional victim walk per active entry, even on refusal.
+                    // Refused candidates cannot hide an independently admissible
+                    // rebuild within the fixed additional victim-walk budget.
                     const auto replacement_admission =
                         Headroom(n,
                                  *replacement_bytes,
                                  RequireEngaged(replacement.desired).identity.key,
                                  nullptr,
                                  &entry);
-                    if (replacement_admission.evicts_protected ||
-                        (own_admission.admitted && !replacement_admission.admitted))
-                        return tier.order.size();
-                    return next;
+                    if (replacement_admission.admitted)
+                        return next;
+                    if (!replacement_admission.evicts_protected && !own_admission.admitted &&
+                        fallback == tier.order.size())
+                        fallback = next;
+                    if (++preflights == kReplacementPreflightLimit)
+                        break;
                 }
-                return tier.order.size();
+                return fallback;
             };
             // A ready victim that can upload independently must get that chance in
             // either motion order. Settled victims alone admit the active entry first.
