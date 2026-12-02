@@ -243,7 +243,10 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertIn("world.GetTerrainHeightAt(lip.%s.x, lip.%s.z) - 0.5f" % (endpoint, endpoint), detect)
         draw = compact(body(read(RENDERING / "passes/WaterfallPass.cpp"),
                             "void WaterfallPass::execute("))
-        self.assertLess(draw.index("const float live = m_live_factors[i];"),
+        self.assertIn("const auto uniforms = sheet_uniforms(i);", draw)
+        self.assertIn("glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);", draw)
+        self.assertNotIn("glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);", draw)
+        self.assertLess(draw.index("const float live = uniforms.live_factor;"),
                         draw.index("if (live < 0.02f)"))
         update = compact(body(read(RENDERING / "passes/WaterfallPass.cpp"),
                               "void WaterfallPass::update_liveness("))
