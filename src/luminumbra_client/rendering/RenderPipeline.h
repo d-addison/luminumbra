@@ -1,4 +1,6 @@
 #pragma once
+
+#include "WaterMeshAudit.h"
 #include <luminumbra/rendering/RenderView.h>
 
 #include "BenchmarkGpuQueries.h"
@@ -175,6 +177,7 @@ struct WaterRenderData {
     std::optional<u32> ladder_upload_version;
     // Sorted world Y cells of that upload, bounded by kFarWorldLiveCellLimit.
     std::vector<std::int32_t> water_surface_cells;
+    std::optional<WaterMeshSummary> water_mesh_summary;
 
     bool LadderUploadValid() const noexcept {
         return vao_id != 0 && vbo_id != 0 && ebo_id != 0 && ladder_upload_version == mesh_version;
@@ -224,6 +227,11 @@ struct WaterRenderData {
 
 class RenderPipeline {
 public:
+    void set_water_mesh_audit(bool enabled) {
+        m_water_mesh_audit = enabled;
+    }
+    WaterMeshHorizonFrame measure_water_horizon(const glm::vec3& eye) const;
+
     struct MeshUploadFrameStats {
         UploadWorkStats terrain_budget{};
         UploadWorkStats water_budget{};
@@ -1786,6 +1794,7 @@ public:
 
 private:
     std::unordered_map<ChunkID, ChunkRenderData> m_chunk_render_data;
+    bool m_water_mesh_audit = false;
     std::unordered_map<ChunkID, WaterRenderData> m_water_render_data;
     std::vector<ChunkRenderData> m_free_chunk_render_slots;
     std::vector<WaterRenderData> m_free_water_render_slots;
