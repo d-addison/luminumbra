@@ -6,6 +6,7 @@
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/FramePacing.h"
 #include "rendering/PixelIo.h"
+#include "rendering/passes/PassGlHelpers.h"
 #include <GLFW/glfw3.h>
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/Elements/ElementFormControl.h>
@@ -373,6 +374,7 @@ void Rml_UIManager::Update() {
 }
 
 void Rml_UIManager::Render() {
+    Luminumbra::Rendering::PassGl::ScopedDebugGroup group("rml_ui");
     const Luminumbra::Client::Attribution::PhaseScope phase_scope(
         Luminumbra::Client::Attribution::Phase::UiRender);
     if (!m_context)

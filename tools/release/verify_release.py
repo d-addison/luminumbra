@@ -6,6 +6,8 @@ operator machine or through the Verify published release workflow.
 External commands (gh, git, and the release validators) go through an injectable
 Runner so the logic can be exercised with fakes. The exit status is 0 only when
 every check passes. A JSON report and a text table are written to --out.
+The required --verdicts directory must match the native verdict files in the
+expected tagged commit, including file names and every byte of their contents.
 """
 
 from __future__ import annotations
@@ -306,6 +308,61 @@ def qualified_commit(args: argparse.Namespace, runner: Runner, source_root: Path
         raise gates.GateError(f"{record_path}: {exc}") from exc
 
 
+def tagged_verdict_files(args: argparse.Namespace, runner: Runner, source_root: Path,
+                         version: str) -> dict[str, bytes]:
+    """Read regular verdict blobs from the expected commit, probing sizes first."""
+    prefix = f"docs/release-gates/verdicts/v{version}/"
+    prefix_bytes = prefix.encode("utf-8")
+    try:
+        rc, listing, err = runner.run_bytes(
+            ["git", "--no-replace-objects", "ls-tree", "-z", args.expected_commit, "--", prefix],
+            cwd=source_root)
+        gates.require(rc == 0, f"cannot read tagged tree (exit {rc}): {err.strip()[:200]}")
+        gates.require(not listing or listing.endswith(b"\0"), "incomplete tagged tree listing")
+        blobs = {}
+        for entry in listing.split(b"\0")[:-1]:
+            metadata, path = entry.split(b"\t", 1)
+            gates.require(path.startswith(prefix_bytes), "unexpected tagged verdict path")
+            name = os.fsdecode(path[len(prefix_bytes):])
+            gates.require(bool(name) and "/" not in name, "verdict must be a direct child")
+            if not name.endswith(".json"):
+                continue
+            fields = metadata.split()
+            gates.require(len(fields) == 3 and fields[0] in (b"100644", b"100755")
+                          and fields[1] == b"blob", f"native verdict {name} must be a regular committed file")
+            blob = fields[2].decode("ascii")
+            gates.require(SHA40_PATTERN.fullmatch(blob) is not None, f"native verdict {name} invalid blob ID")
+            gates.require(name not in blobs, f"duplicate tagged verdict {name}")
+            blobs[name] = blob
+            gates.require(len(blobs) <= gates.VERDICT_FILE_LIMIT, "native verdict directory has too many files")
+        gates.require(bool(blobs), "tagged tree contains no .json verdict files")
+        files = {}
+        for name, blob in sorted(blobs.items()):
+            rc, size_text, err = runner.run_bytes(cmd_git_blob("-s", blob), cwd=source_root)
+            gates.require(rc == 0, f"native verdict {name} cannot read size (exit {rc}): {err.strip()[:200]}")
+            gates.require(re.fullmatch(rb"[0-9]{1,20}(?:\r?\n)?", size_text) is not None,
+                          f"native verdict {name} invalid blob size")
+            size = int(size_text)
+            # Each immutable blob is bounded to VERDICT_LIMIT before allocation.
+            gates.require(size <= gates.VERDICT_LIMIT, f"native verdict {name} exceeds size limit")
+            rc, data, err = runner.run_bytes(cmd_git_blob("blob", blob), cwd=source_root)
+            gates.require(rc == 0, f"native verdict {name} cannot read blob (exit {rc}): {err.strip()[:200]}")
+            gates.require(len(data) == size, f"native verdict {name} blob size mismatch")
+            files[name] = data
+        return files
+    except (ValueError, OSError) as exc:
+        raise gates.GateError(f"{prefix}: {exc}") from exc
+
+
+def require_matching_verdicts(supplied: dict[str, bytes], tagged: dict[str, bytes]) -> None:
+    missing = sorted(tagged.keys() - supplied.keys())
+    extra = sorted(supplied.keys() - tagged.keys())
+    differing = sorted(name for name in supplied.keys() & tagged.keys() if supplied[name] != tagged[name])
+    gates.require(not (missing or extra or differing),
+                  f"native verdict directory does not match tagged tree: missing={missing}, "
+                  f"extra={extra}, differing={differing}")
+
+
 def cmd_attest(repo: str, subject: Path, predicate: str, signer_workflow: bool,
                commit: str) -> List[str]:
     argv = ["gh", "attestation", "verify", str(subject), "--repo", repo,
@@ -370,6 +427,9 @@ def plan_commands(args: argparse.Namespace) -> List[List[str]]:
         plan.append(cmd_attest(args.repo, package, SLSA_PREDICATE, True, commit))
     plan += [cmd_gate_record(commit, version), cmd_git_blob("-s", "<gate-record-blob>"),
              cmd_git_blob("blob", "<gate-record-blob>")]
+    plan += [["git", "--no-replace-objects", "ls-tree", "-z", commit, "--",
+              f"docs/release-gates/verdicts/v{version}/"],
+             cmd_git_blob("-s", "<verdict-blob>"), cmd_git_blob("blob", "<verdict-blob>")]
     return plan
 
 
@@ -631,7 +691,10 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
     # Native engine verdicts: at least one, and every one must pass for this release.
     try:
         accepted = (expected, qualified_commit(args, runner, source_root, version))
-        names = gates.validate_native_verdicts(args.verdicts, version, accepted)
+        supplied = gates.read_verdict_directory(args.verdicts)
+        tagged = tagged_verdict_files(args, runner, source_root, version)
+        require_matching_verdicts(supplied, tagged)
+        names = gates.validate_verdict_files(tagged, version, accepted)
         add_check(checks, "native-verdicts", True, f"{len(names)} passing verdict file(s): {', '.join(names)}")
     except gates.GateError as exc:
         add_check(checks, "native-verdicts", False, str(exc))
@@ -708,8 +771,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         help="require only source assets and refuse every binary asset; "
                              "default: require Linux and Windows binaries")
     parser.add_argument("--verdicts", type=Path, default=None,
-                        help="directory of native luminumbra.verdict.v1 files; a missing or "
-                             "failing verdict fails the verification")
+                        help="required real directory of native luminumbra.verdict.v1 files; "
+                             "names and bytes must match docs/release-gates/verdicts/v<VERSION>/ "
+                             "in the expected tagged commit, and every verdict must pass")
     parser.add_argument("--qualified-commit", default=None, type=_pattern(SHA40_PATTERN, "40 lowercase hex"),
                         help="assert the qualified_commit in the tagged gate record; "
                              "resolved from that record when omitted")

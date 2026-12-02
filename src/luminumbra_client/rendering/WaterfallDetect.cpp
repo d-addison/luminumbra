@@ -1,8 +1,10 @@
 #include "WaterfallDetect.h"
 #include "TerrainAnchor.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
+#include "luminumbra_common/world/FarLodStore.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 
@@ -367,6 +369,12 @@ WaterfallDetectKey MakeWaterfallDetectKey(const Luminumbra::Systems::SHIELD_Worl
                   "Update the waterfall cache key and parameter coverage test");
     WaterfallDetectKey key;
     key.seed = world.get_seed();
+    const auto& terrain = world.get_params();
+    key.terrain_params_hash = World::ComputeTerrainParamsHash(terrain, key.seed);
+    key.rivers_enabled = terrain.rivers_enabled;
+    key.lakes_enabled = terrain.lakes_enabled;
+    key.biomes_enabled = terrain.biomes_enabled;
+    key.temperature_frequency_bits = std::bit_cast<std::uint32_t>(terrain.temperature_frequency);
     key.half_extent = params.half_extent;
     key.lattice_step_milli = quant_mm(params.lattice_step);
     key.min_drop_milli = quant_mm(params.min_drop);
@@ -386,6 +394,12 @@ WaterfallDetectKey MakeWaterfallDetectKey(const Luminumbra::Systems::SHIELD_Worl
 std::size_t WaterfallSiteCache::KeyHash::operator()(const WaterfallDetectKey& k) const noexcept {
     uint64_t h = Core::kFnv1a64StandardBasis;
     h = Core::Fnv1a64(&k.seed, sizeof(k.seed), h);
+    h = Core::Fnv1a64(&k.terrain_params_hash, sizeof(k.terrain_params_hash), h);
+    const std::uint8_t gates[]{static_cast<std::uint8_t>(k.rivers_enabled),
+                               static_cast<std::uint8_t>(k.lakes_enabled),
+                               static_cast<std::uint8_t>(k.biomes_enabled)};
+    h = Core::Fnv1a64(gates, sizeof(gates), h);
+    h = Core::Fnv1a64(&k.temperature_frequency_bits, sizeof(k.temperature_frequency_bits), h);
     h = Core::Fnv1a64(&k.half_extent, sizeof(k.half_extent), h);
     h = Core::Fnv1a64(&k.lattice_step_milli, sizeof(k.lattice_step_milli), h);
     h = Core::Fnv1a64(&k.min_drop_milli, sizeof(k.min_drop_milli), h);

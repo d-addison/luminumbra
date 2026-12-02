@@ -176,11 +176,8 @@ void label_gl_object(GLenum identifier, GLuint name, const std::string& label) {
     if (name == 0) {
         return;
     }
-    if (!is_valid_gl_object_name(identifier, name)) {
-        return;
-    }
 #ifdef GL_VERSION_4_3
-    if (glObjectLabel) {
+    if (glObjectLabel && is_valid_gl_object_name(identifier, name)) {
         glObjectLabel(identifier, name, -1, label.c_str());
     }
 #else
@@ -248,7 +245,6 @@ public:
         const auto* layout = FindPassExpectedLayout("post");
         if (!m_shader->IsValid() || !layout || !m_shader->ValidateLayout(*layout))
             throw std::runtime_error("Post shader initialization failed");
-        PassGl::label_gl_object(GL_PROGRAM, m_shader->Id(), "shader.post");
 
         // Fixed bound: 32^3 RGBA texels (512 KiB of CPU float upload data).
         constexpr u32 size = 32;
@@ -879,11 +875,13 @@ bool RenderPipeline::capture_frame_parity(const Camera& camera,
     auto make_target = [&](GLuint& fbo, GLuint& tex) {
         glGenTextures(1, &tex);
         glBindTexture(GL_TEXTURE_2D, tex);
+        label_gl_object(GL_TEXTURE, tex, "render_pipeline.tex");
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glGenFramebuffers(1, &fbo);
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        label_gl_object(GL_FRAMEBUFFER, fbo, "render_pipeline.fbo");
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
     };
     GLuint fboA = 0, texA = 0, fboB = 0, texB = 0;
@@ -1020,11 +1018,13 @@ bool RenderPipeline::capture_upscale_seam_parity(const Camera& camera,
     auto make_target = [&](GLuint& fbo, GLuint& tex) {
         glGenTextures(1, &tex);
         glBindTexture(GL_TEXTURE_2D, tex);
+        label_gl_object(GL_TEXTURE, tex, "render_pipeline.tex");
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glGenFramebuffers(1, &fbo);
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        label_gl_object(GL_FRAMEBUFFER, fbo, "render_pipeline.fbo");
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
     };
     auto read_rgba = [&](GLuint fbo, std::vector<std::uint8_t>& px) {
@@ -2841,6 +2841,7 @@ void RenderPipeline::set_gpu_pass_timing(bool enabled) {
     m_pass_timing->initialize(true);
     m_pass_timing_recorder =
         std::make_unique<Client::Measurement::GpuPassTimingRecorder>(true, "logs");
+    m_pass_timing_csv_failed = false;
     if (!m_pass_timing_recorder->active())
         LUMINUMBRA_CORE_ERROR("Cannot open logs/gpu-pass-timing.csv");
     if (!m_pass_timing->supported())
@@ -2851,6 +2852,11 @@ void RenderPipeline::set_gpu_pass_timing(bool enabled) {
 void RenderPipeline::begin_gpu_pass_timing_presentation() {
     if (m_pass_timing)
         m_pass_timing->begin_presentation();
+}
+
+void RenderPipeline::discard_gpu_pass_timing_presentation() {
+    if (m_pass_timing)
+        m_pass_timing->discard_presentation();
 }
 
 void RenderPipeline::end_gpu_pass_timing_presentation() {
@@ -2866,8 +2872,11 @@ void RenderPipeline::drain_gpu_pass_timing() {
     Client::Measurement::GpuPassTimingFrame frame;
     // The result FIFO contains at most 16 rows, independent of capture length.
     while (m_pass_timing->pop(frame)) {
-        if (!m_pass_timing_recorder->record(frame))
+        // After the first write failure keep draining the ring so it cannot back up, but log once.
+        if (!m_pass_timing_csv_failed && !m_pass_timing_recorder->record(frame)) {
+            m_pass_timing_csv_failed = true;
             LUMINUMBRA_CORE_ERROR("GPU pass timing CSV write failed");
+        }
     }
 }
 
@@ -2902,19 +2911,15 @@ void RenderPipeline::refresh_scatter_gpu_timers() {
 }
 
 void RenderPipeline::begin_gpu_pass_timer(GpuTimerPass pass) {
+    PassGl::push_debug_group(kGpuTimerPassNames[static_cast<size_t>(pass)]);
+    // Paired far-world redispatch suppresses queries, not command-stream annotations.
+    // Every execution pushes here and pops before any end-helper early return.
     const auto index = static_cast<std::size_t>(pass);
     const bool stage_timers =
         index < Client::Measurement::kLegacyPassCount || m_gpu_stage_attribution;
     if (!stage_timers && !m_pass_timing) {
         return;
     }
-    // open a KHR_debug group named for the pass so Nsight/RenderDoc
-    // captures show a labelled span. Pushed BEFORE the support-guard so markers
-    // bracket the pass even on contexts without GL timestamp queries. Pure
-    // command-stream annotation: zero effect on rendered pixels (RenderHealth
-    // stays byte-stable). Paired with the pop in end_gpu_pass_timer.
-    if (stage_timers && !m_far_world_paired)
-        PassGl::push_debug_group(kGpuTimerPassNames[static_cast<size_t>(pass)]);
     if (stage_timers && m_benchmark_gpu_queries && !m_gpu_timers_suppressed)
         m_benchmark_gpu_queries->begin_pass(static_cast<std::size_t>(pass));
     if (m_pass_timing && !m_gpu_timers_suppressed)
@@ -2929,6 +2934,7 @@ void RenderPipeline::begin_gpu_pass_timer(GpuTimerPass pass) {
 }
 
 void RenderPipeline::end_gpu_pass_timer(GpuTimerPass pass) {
+    PassGl::pop_debug_group();
     const auto index = static_cast<std::size_t>(pass);
     const bool stage_timers =
         index < Client::Measurement::kLegacyPassCount || m_gpu_stage_attribution;
@@ -2939,8 +2945,6 @@ void RenderPipeline::end_gpu_pass_timer(GpuTimerPass pass) {
         m_benchmark_gpu_queries->end_pass(static_cast<std::size_t>(pass));
     if (m_pass_timing && !m_gpu_timers_suppressed)
         m_pass_timing->end_pass(index);
-    if (stage_timers && !m_far_world_paired)
-        PassGl::pop_debug_group();
     if (!stage_timers || !m_gpu_timers.supported || m_gpu_timers_suppressed) {
         return;
     }
@@ -3936,6 +3940,8 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
             gbuffer_input.ladder_terrain_coverage = &m_far_world->TerrainCoverage();
         if (m_frame_far_selection.effective == FarWorldMode::Ladder)
             gbuffer_input.submit_ladder = [this, &camera](const FarWorldPrepareDraw& prepare) {
+                // The renderer is GL-free, so its debug group lives at the call site.
+                PassGl::ScopedDebugGroup group("far_world");
                 return m_far_world->Submit(
                     {camera.Position.x, camera.Position.y, camera.Position.z}, prepare);
             };
@@ -3981,33 +3987,38 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
 }
 
 void RenderPipeline::execute_stage_plant_procgen(const Camera& camera) {
-    // 2a.  (render.plant_procgen): draw the procedural plants into the
-    // SAME G-buffer the static meshes just wrote. The combined world-space mesh
-    // is baked + pushed by the client (set_plants); OFF by default, so this is a
-    // no-op (zero GL work) and the render is byte-identical. Bind the G-buffer
-    // FBO + its 4 draw buffers and depth-test (GL_GREATER) so the plants occlude /
-    // are occluded correctly, mirroring the far-field injection below.
-    // NOTE : the GBuffer GPU-timer bracket spans gbuffer -> plant_procgen (it
-    // opened in execute_stage_gbuffer and closes here) — preserved verbatim.
-    record_frame_stage("plant_procgen");
-    if (m_plant_procgen_pass && m_plant_procgen_pass->enabled() &&
-        m_plant_procgen_pass->index_count() > 0) {
-        glBindFramebuffer(GL_FRAMEBUFFER, m_gbuffer_pass->gbuffer().fbo_id);
-        const GLenum pp_bufs[4] = {
-            GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3};
-        PreserveReplayObject(ReplayObjectKind::Framebuffer, m_gbuffer_pass->gbuffer().fbo_id);
-        glDrawBuffers(4, pp_bufs);
-        glViewport(0,
-                   0,
-                   static_cast<GLsizei>(m_internal_width),
-                   static_cast<GLsizei>(m_internal_height)); // into internal G-buffer
-        glEnable(GL_DEPTH_TEST);
-        glDepthFunc(GL_GREATER);
-        glDepthMask(GL_TRUE);
-        glDisable(GL_CULL_FACE); // procgen branches/leaves are 2-sided
-        RenderContext plant_ctx = make_plant_context();
-        m_plant_procgen_pass->execute(plant_ctx, camera);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    {
+        PassGl::ScopedDebugGroup group("plant_procgen");
+        // 2a.  (render.plant_procgen): draw the procedural plants into the
+        // SAME G-buffer the static meshes just wrote. The combined world-space mesh
+        // is baked + pushed by the client (set_plants); OFF by default, so this is a
+        // no-op (zero GL work) and the render is byte-identical. Bind the G-buffer
+        // FBO + its 4 draw buffers and depth-test (GL_GREATER) so the plants occlude /
+        // are occluded correctly, mirroring the far-field injection below.
+        // NOTE : the GBuffer GPU-timer bracket spans gbuffer -> plant_procgen (it
+        // opened in execute_stage_gbuffer and closes here) — preserved verbatim.
+        record_frame_stage("plant_procgen");
+        if (m_plant_procgen_pass && m_plant_procgen_pass->enabled() &&
+            m_plant_procgen_pass->index_count() > 0) {
+            glBindFramebuffer(GL_FRAMEBUFFER, m_gbuffer_pass->gbuffer().fbo_id);
+            const GLenum pp_bufs[4] = {GL_COLOR_ATTACHMENT0,
+                                       GL_COLOR_ATTACHMENT1,
+                                       GL_COLOR_ATTACHMENT2,
+                                       GL_COLOR_ATTACHMENT3};
+            PreserveReplayObject(ReplayObjectKind::Framebuffer, m_gbuffer_pass->gbuffer().fbo_id);
+            glDrawBuffers(4, pp_bufs);
+            glViewport(0,
+                       0,
+                       static_cast<GLsizei>(m_internal_width),
+                       static_cast<GLsizei>(m_internal_height)); // into internal G-buffer
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(GL_GREATER);
+            glDepthMask(GL_TRUE);
+            glDisable(GL_CULL_FACE); // procgen branches/leaves are 2-sided
+            RenderContext plant_ctx = make_plant_context();
+            m_plant_procgen_pass->execute(plant_ctx, camera);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        }
     }
     finish_gbuffer_stage();
 }
@@ -4019,6 +4030,7 @@ void RenderPipeline::finish_gbuffer_stage() {
 }
 
 void RenderPipeline::execute_stage_ground_decals(const Camera& camera) {
+    PassGl::ScopedDebugGroup group("ground_decals");
     // 2c. PHEROMONE GROUND DECALS (, render-only sim->render mirror).
     // Additively tint the ALBEDO attachment where forager food/home scent trails
     // exist, AFTER the G-buffer is fully populated but BEFORE SSAO + lighting, so the
@@ -4294,6 +4306,7 @@ const WaterVisibilityMask& RenderPipeline::water_visibility_mask() const {
 }
 
 void RenderPipeline::execute_stage_waterfall(const Camera& camera) {
+    PassGl::ScopedDebugGroup group("waterfall");
     record_frame_stage("waterfall");
     const RenderContext ctx = make_waterfall_context(camera);
     m_waterfall_pass->execute(ctx);
@@ -4367,6 +4380,7 @@ void RenderPipeline::refresh_transient_target_plan() {
 }
 
 void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
+    PassGl::ScopedDebugGroup group("glass_oit_accum");
     record_frame_stage("glass_oit_accum");
     refresh_transient_target_plan();
     RenderContext ctx = make_glass_oit_context(camera);
@@ -4389,6 +4403,7 @@ void RenderPipeline::execute_stage_glass_oit_accum(const Camera& camera) {
 }
 
 void RenderPipeline::execute_stage_glass_oit_resolve(const Camera& camera) {
+    PassGl::ScopedDebugGroup group("glass_oit_resolve");
     record_frame_stage("glass_oit_resolve");
     RenderContext ctx = make_glass_oit_context(camera);
     const Rendering::RenderGraphPlan plan = plan_frame_passes();
@@ -4403,6 +4418,7 @@ void RenderPipeline::execute_stage_glass_oit_resolve(const Camera& camera) {
 }
 
 void RenderPipeline::execute_stage_weather_opaque_snapshot(const Camera& camera) {
+    PassGl::ScopedDebugGroup group("weather_opaque_snapshot");
     LUMIN_PROFILE_ZONE_N("GL weather_opaque_snapshot");
     // Snapshot the resolved scene including rays and grass for the common weather grade.
     // The snapshot and overlay use the same frame-stable activation conditions.
@@ -4419,6 +4435,7 @@ void RenderPipeline::execute_stage_weather_opaque_snapshot(const Camera& camera)
 }
 
 void RenderPipeline::execute_stage_god_rays_opaque_snapshot(const Camera& camera) {
+    PassGl::ScopedDebugGroup group("god_rays_opaque_snapshot");
     LUMIN_PROFILE_ZONE_N("GL god_rays_opaque_snapshot");
     record_frame_stage("god_rays_opaque_snapshot");
     RenderContext ctx = make_god_rays_context(camera);
@@ -4433,6 +4450,7 @@ void RenderPipeline::execute_stage_god_rays_opaque_snapshot(const Camera& camera
 }
 
 void RenderPipeline::execute_stage_weather_overlay(const Camera& camera) {
+    PassGl::ScopedDebugGroup group("weather_overlay");
     // 7a. WEATHER OVERLAY (owned by SkyboxPass): defer until after water so
     // screen-space rain/fog remains a full-scene composite while sky/cloud/aurora
     // still render before water.
@@ -4498,6 +4516,7 @@ void RenderPipeline::execute_stage_aerial(const Camera& camera) {
 }
 
 void RenderPipeline::execute_stage_god_rays(const Camera& camera) {
+    PassGl::ScopedDebugGroup group("god_rays");
     // 7b2. GOD RAYS (screen-space crepuscular rays): additive shafts fanning from the
     // sun around occluders (clouds/terrain). Only when the sun is above the horizon
     // and on screen (zero cost otherwise). Reads the post-sky opaque snapshot.
@@ -4560,6 +4579,7 @@ void RenderPipeline::execute_stage_taau_resolve(const Camera& camera) {
 }
 
 void RenderPipeline::execute_stage_luminance_meter(const Camera& camera) {
+    PassGl::ScopedDebugGroup group("luminance_meter");
     (void)camera;
     //  (/,  ): mean-log-luminance of the resolved
     // lit scene -> a 1-float SSBO -> the AsyncReadbackRing. Submit-only here (the
@@ -4604,6 +4624,7 @@ void RenderPipeline::execute_stage_particles(const Camera& camera) {
 }
 
 void RenderPipeline::execute_stage_lightning_overlay(const Camera& camera) {
+    PassGl::ScopedDebugGroup group("lightning_overlay");
     (void)camera;
     // 8b. LIGHTNING OVERLAY (, ): the full-scene light-pulse + screen-space
     // bolt, composited over the lit terrain AND the sky (drawn after the skybox).
@@ -4648,6 +4669,7 @@ void RenderPipeline::execute_stage_final_blit(const Camera& camera) {
 }
 
 void RenderPipeline::execute_stage_debug_view(const Camera& camera) {
+    PassGl::ScopedDebugGroup group("debug_view");
     const GLuint draw_fbo = m_offscreen_target_active ? m_offscreen_target_fbo : 0u;
     const u32 dst_w = m_offscreen_target_active ? m_offscreen_target_w : m_screen_width;
     const u32 dst_h = m_offscreen_target_active ? m_offscreen_target_h : m_screen_height;
@@ -4684,6 +4706,7 @@ void RenderPipeline::update_aether_field(const std::vector<float>& cells,
         }
         glGenTextures(1, &m_aetherFieldTexture);
         glBindTexture(GL_TEXTURE_2D, m_aetherFieldTexture);
+        label_gl_object(GL_TEXTURE, m_aetherFieldTexture, "render_pipeline.aetherfieldtexture");
         glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, extent, extent, 0, GL_RED, GL_FLOAT, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -4728,6 +4751,7 @@ void RenderPipeline::update_aether_field_dual(const std::vector<float>& energy_c
         }
         glGenTextures(1, &m_aetherFieldTexture);
         glBindTexture(GL_TEXTURE_2D, m_aetherFieldTexture);
+        label_gl_object(GL_TEXTURE, m_aetherFieldTexture, "render_pipeline.aetherfieldtexture");
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RG32F, extent, extent, 0, GL_RG, GL_FLOAT, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -5035,9 +5059,6 @@ void RenderPipeline::init_shaders() {
     m_cloud_composite_shader = std::make_unique<Shader>(
         (m_root_path / "res/shaders/ssao.vert").string().c_str(),
         (m_root_path / "res/shaders/cloud_composite.frag").string().c_str());
-    label_gl_object(GL_PROGRAM,
-                    m_cloud_composite_shader ? m_cloud_composite_shader->Id() : 0u,
-                    "shader.cloud_composite");
     m_god_rays_pass->init_shader(m_root_path);
     m_taau_pass->init_shader(m_root_path);
 }
@@ -5223,9 +5244,9 @@ void RenderPipeline::init_halfres_cloud() {
     destroy_halfres_cloud();
     glGenFramebuffers(1, &m_halfres_cloud.fbo);
     glGenTextures(1, &m_halfres_cloud.color_texture);
-    label_gl_object(GL_FRAMEBUFFER, m_halfres_cloud.fbo, "cloud_halfres.fbo");
-    label_gl_object(GL_TEXTURE, m_halfres_cloud.color_texture, "cloud_halfres.color");
+
     glBindTexture(GL_TEXTURE_2D, m_halfres_cloud.color_texture);
+    label_gl_object(GL_TEXTURE, m_halfres_cloud.color_texture, "cloud_halfres.color");
     // RGBA16F to match the HDR lighting target the dome normally writes into; LINEAR
     // so the composite gets a free bilinear upsample.
     glTexImage2D(GL_TEXTURE_2D,
@@ -5242,6 +5263,7 @@ void RenderPipeline::init_halfres_cloud() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glBindFramebuffer(GL_FRAMEBUFFER, m_halfres_cloud.fbo);
+    label_gl_object(GL_FRAMEBUFFER, m_halfres_cloud.fbo, "cloud_halfres.fbo");
     glFramebufferTexture2D(
         GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_halfres_cloud.color_texture, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -5259,10 +5281,11 @@ void RenderPipeline::init_screen_quad() {
     };
     glGenVertexArrays(1, &m_screen_quad_vao);
     glGenBuffers(1, &m_screen_quad_vbo);
-    label_gl_object(GL_VERTEX_ARRAY, m_screen_quad_vao, "screen_quad.vao");
-    label_gl_object(GL_BUFFER, m_screen_quad_vbo, "screen_quad.vbo");
+
     glBindVertexArray(m_screen_quad_vao);
+    label_gl_object(GL_VERTEX_ARRAY, m_screen_quad_vao, "screen_quad.vao");
     glBindBuffer(GL_ARRAY_BUFFER, m_screen_quad_vbo);
+    label_gl_object(GL_BUFFER, m_screen_quad_vbo, "screen_quad.vbo");
     glBufferData(GL_ARRAY_BUFFER, sizeof(quadVertices), quadVertices, GL_STATIC_DRAW);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)nullptr);
@@ -5295,10 +5318,11 @@ void RenderPipeline::init_screen_quad() {
     };
     glGenVertexArrays(1, &m_glass_quad_vao);
     glGenBuffers(1, &m_glass_quad_vbo);
-    label_gl_object(GL_VERTEX_ARRAY, m_glass_quad_vao, "glass_quad.vao");
-    label_gl_object(GL_BUFFER, m_glass_quad_vbo, "glass_quad.vbo");
+
     glBindVertexArray(m_glass_quad_vao);
+    label_gl_object(GL_VERTEX_ARRAY, m_glass_quad_vao, "glass_quad.vao");
     glBindBuffer(GL_ARRAY_BUFFER, m_glass_quad_vbo);
+    label_gl_object(GL_BUFFER, m_glass_quad_vbo, "glass_quad.vbo");
     glBufferData(GL_ARRAY_BUFFER, sizeof(glassQuad), glassQuad, GL_STATIC_DRAW);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)nullptr);
@@ -5933,10 +5957,6 @@ void RenderPipeline::upload_water_mesh(const ChunkMeshSnapshot& chunk,
         glGenVertexArrays(1, &data.vao_id);
         glGenBuffers(1, &data.vbo_id);
         glGenBuffers(1, &data.ebo_id);
-        const std::string label_prefix = "water.chunk." + std::to_string(chunk.id);
-        label_gl_object(GL_VERTEX_ARRAY, data.vao_id, label_prefix + ".vao");
-        label_gl_object(GL_BUFFER, data.vbo_id, label_prefix + ".vbo");
-        label_gl_object(GL_BUFFER, data.ebo_id, label_prefix + ".ebo");
         slot_created = true;
     }
 
@@ -5956,8 +5976,19 @@ void RenderPipeline::upload_water_mesh(const ChunkMeshSnapshot& chunk,
                (!needs_growth || actual == static_cast<GLint64>(bytes));
     };
 
+    // Names are reserved but only become objects once bound, so label after the
+    // binds. Pooled slots are relabeled because they now belong to this chunk.
+    const bool relabel = slot_created || slot_from_pool;
+    const std::string label_prefix =
+        relabel ? "water.chunk." + std::to_string(chunk.id) : std::string();
     glBindVertexArray(data.vao_id);
+    if (relabel) {
+        label_gl_object(GL_VERTEX_ARRAY, data.vao_id, label_prefix + ".vao");
+    }
     glBindBuffer(GL_ARRAY_BUFFER, data.vbo_id);
+    if (relabel) {
+        label_gl_object(GL_BUFFER, data.vbo_id, label_prefix + ".vbo");
+    }
     if (needs_growth) {
         glBufferData(GL_ARRAY_BUFFER,
                      static_cast<GLsizeiptr>(checked_sizes.vertex_bytes),
@@ -5973,6 +6004,9 @@ void RenderPipeline::upload_water_mesh(const ChunkMeshSnapshot& chunk,
 
     const bool vertex_uploaded = validate_upload(GL_ARRAY_BUFFER, checked_sizes.vertex_bytes);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, data.ebo_id);
+    if (relabel) {
+        label_gl_object(GL_BUFFER, data.ebo_id, label_prefix + ".ebo");
+    }
     if (needs_growth) {
         glBufferData(GL_ELEMENT_ARRAY_BUFFER,
                      static_cast<GLsizeiptr>(checked_sizes.index_bytes),
@@ -6289,8 +6323,9 @@ void RenderPipeline::init_terrain_textures() {
 
     // --- Albedo array (sRGB) ---
     glGenTextures(1, &m_terrainTextureArray);
-    label_gl_object(GL_TEXTURE, m_terrainTextureArray, "terrain.texture_array");
+
     glBindTexture(GL_TEXTURE_2D_ARRAY, m_terrainTextureArray);
+    label_gl_object(GL_TEXTURE, m_terrainTextureArray, "terrain.texture_array");
     glTexImage3D(GL_TEXTURE_2D_ARRAY,
                  0,
                  GL_SRGB8_ALPHA8,
@@ -6316,8 +6351,9 @@ void RenderPipeline::init_terrain_textures() {
 
     // --- Normal-map array (linear RGBA8, tangent space) ---
     glGenTextures(1, &m_terrainNormalArray);
-    label_gl_object(GL_TEXTURE, m_terrainNormalArray, "terrain.normal_array");
+
     glBindTexture(GL_TEXTURE_2D_ARRAY, m_terrainNormalArray);
+    label_gl_object(GL_TEXTURE, m_terrainNormalArray, "terrain.normal_array");
     glTexImage3D(GL_TEXTURE_2D_ARRAY,
                  0,
                  GL_RGBA8,
@@ -6355,8 +6391,9 @@ void RenderPipeline::init_terrain_textures() {
         "data/textures/terrain/deepslate/deepslate_roughness_1024.ltex",
     }};
     glGenTextures(1, &m_terrainRoughnessArray);
-    label_gl_object(GL_TEXTURE, m_terrainRoughnessArray, "terrain.roughness_array");
+
     glBindTexture(GL_TEXTURE_2D_ARRAY, m_terrainRoughnessArray);
+    label_gl_object(GL_TEXTURE, m_terrainRoughnessArray, "terrain.roughness_array");
     glTexImage3D(GL_TEXTURE_2D_ARRAY,
                  0,
                  GL_RGBA8,
@@ -6437,8 +6474,9 @@ void RenderPipeline::init_skinned_texture_array() {
     constexpr int layer_count = 2;
 
     glGenTextures(1, &m_skinnedTextureArray);
-    label_gl_object(GL_TEXTURE, m_skinnedTextureArray, "skinned.texture_array");
+
     glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
+    label_gl_object(GL_TEXTURE, m_skinnedTextureArray, "skinned.texture_array");
     glTexImage3D(GL_TEXTURE_2D_ARRAY,
                  0,
                  GL_SRGB8_ALPHA8,
@@ -6553,12 +6591,13 @@ void RenderPipeline::init_static_model_texture_array() {
                             ? m_staticModelTextureArray
                             : (kind == 1 ? m_staticModelNormalArray : m_staticModelSurfaceArray);
         glGenTextures(1, &texture);
+
+        glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
         label_gl_object(
             GL_TEXTURE,
             texture,
             kind == 0 ? "static_model.albedo_array"
                       : (kind == 1 ? "static_model.normal_array" : "static_model.surface_array"));
-        glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
         glTexStorage3D(
             GL_TEXTURE_2D_ARRAY, 10, kind == 0 ? GL_SRGB8_ALPHA8 : GL_RGBA8, res, res, layers);
         std::vector<unsigned char> fill(static_cast<size_t>(res) * res * 4u);
@@ -6907,8 +6946,9 @@ void RenderPipeline::init_material_lut() {
     }
 
     glGenTextures(1, &m_materialLUT);
-    label_gl_object(GL_TEXTURE, m_materialLUT, "terrain.material_lut");
+
     glBindTexture(GL_TEXTURE_2D, m_materialLUT);
+    label_gl_object(GL_TEXTURE, m_materialLUT, "terrain.material_lut");
     glTexImage2D(GL_TEXTURE_2D,
                  0,
                  GL_RGBA8,
