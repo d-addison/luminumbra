@@ -134,8 +134,8 @@ set_source_files_properties("${ASSET_PROCESSOR_SOURCE}" PROPERTIES
 )
 
 add_executable(asset_processor_round_trip_test
-    tools/test_asset_processor_round_trip.cpp
-    tools/test_skeletal_asset_round_trip.cpp
+    tools/asset_processor_round_trip_test.cpp
+    tools/skeletal_asset_round_trip_test.cpp
     "${ASSET_PROCESSOR_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../tools/morph_asset_processor.cpp"
 )
@@ -187,7 +187,7 @@ luminumbra_pin_fp_determinism(asset_processor_round_trip_test)
 
 # This geometry-only compiler/runtime target does not build or start the client.
 add_executable(morph_asset_test
-    tools/test_morph_asset.cpp
+    tools/morph_asset_test.cpp
     "${ASSET_PROCESSOR_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../tools/morph_asset_processor.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/MorphMesh.cpp"

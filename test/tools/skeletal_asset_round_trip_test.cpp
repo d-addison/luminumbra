@@ -728,7 +728,7 @@ TEST(SkeletalSceneImport, DecomposesRotatedScaledAndMirroredMatrixBinds) {
         for (size_t i = 0; i < palette.size(); ++i)
             EXPECT_NEAR(palette[i], expected[i % 16], 2e-6f);
         EXPECT_NEAR(mesh.header.boundingSphere[0], 3.5f, 2e-6f);
-        EXPECT_NEAR(mesh.header.boundingSphere[1], 6 + scale / 2.0f, 2e-6f);
+        EXPECT_NEAR(mesh.header.boundingSphere[1], 6.0f + static_cast<float>(scale) / 2.0f, 2e-6f);
     }
 }
 
