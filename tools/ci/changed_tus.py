@@ -13,6 +13,7 @@ import functools
 import hashlib
 import importlib.util
 import json
+import math
 import ntpath
 import os
 from os import walk as walk_header_directories
@@ -43,12 +44,16 @@ HEADER_SUFFIXES = {".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".inc"}
 # each compiler database. Dependency scans remain exhaustive.
 CI_REPLAY_VARIANT_BUDGET = 5
 # Wall-clock budget for the whole `ci` command (dependency scans, replay and
-# tidy). The fast-compile job has timeout-minutes 35 and spends several minutes
-# on checkout, dependency restore and two CMake configures before this command
-# starts, so the budget stays well under the job limit: when it runs out the
-# command stops, publishes its evidence and fails with a named result instead of
-# being cancelled by the job timeout with nothing recorded.
+# tidy). The fast-compile job has timeout-minutes 35 (CI_JOB_TIMEOUT_SECONDS,
+# pinned to the workflow by a test) and spends an unpredictable time on
+# checkout, dependency restore and two CMake configures before this command
+# starts. The workflow therefore passes the job start time, and the command
+# shortens its own budget so it stops CI_JOB_RESERVE_SECONDS before the job
+# timeout: when it runs out the command stops, publishes its evidence and fails
+# with a named result instead of being cancelled with nothing recorded.
 CI_TIME_BUDGET_SECONDS = 1200
+CI_JOB_TIMEOUT_SECONDS = 35 * 60
+CI_JOB_RESERVE_SECONDS = 180
 CI_BUDGET_RESULT = "budget_exceeded"
 CI_BUDGET_EXIT_STATUS = 3
 _EXECUTE_TIMEOUT_SECONDS = 1800
@@ -275,6 +280,8 @@ def read_database(root: Path, build_dir: Path) -> list[dict]:
                 raise SelectionError(f"command must compile exactly one database source: {source}")
             first_party_warning_policy({"arguments": args})
             validate_textual_includes(cleaned, directory)
+        except BudgetExceeded:
+            raise
         except (_DEPS.CacheMiss, ValueError, TypeError) as error:
             raise SelectionError(str(error)) from error
         entries.append({"file": source, "directory": directory, "arguments": args})
@@ -382,10 +389,10 @@ def compiler_header_roots(arguments: list[str], directory: Path) -> tuple[Path, 
 def _compiler_header_roots(probe: tuple[str, ...], directory: Path,
                            environment: tuple[tuple[str, str], ...]) -> tuple[Path, ...]:
     try:
-        result = _DEPS.run_process(list(probe), cwd=directory, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, timeout=1800,
-                                env=dict(environment))
+        # Replay admission probes count against the `ci` time budget too.
+        result = run_bounded(list(probe), directory, dict(environment))
+    except BudgetExceeded:
+        raise
     except (OSError, subprocess.SubprocessError) as error:
         raise SelectionError(f"cannot query compiler header search paths: {error}") from error
     roots, scanning, complete = [], False, False
@@ -674,7 +681,8 @@ def diagnostic_environment() -> dict[str, str]:
 _ACTIVE_BUDGET: CiBudget | None = None
 
 
-def execute(command, directory: Path, check=True):
+def run_bounded(command, directory: Path, env) -> subprocess.CompletedProcess:
+    """Run one external tool, never past the active `ci` time budget."""
     timeout, limited = _EXECUTE_TIMEOUT_SECONDS, False
     if _ACTIVE_BUDGET is not None:
         remaining = _ACTIVE_BUDGET.remaining()
@@ -684,14 +692,18 @@ def execute(command, directory: Path, check=True):
         if remaining < timeout:
             timeout, limited = remaining, True
     try:
-        completed = _DEPS.run_process(command, cwd=directory, stdin=subprocess.DEVNULL,
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                      text=True, timeout=timeout, env=diagnostic_environment())
+        return _DEPS.run_process(command, cwd=directory, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired as error:
         if limited:
             raise BudgetExceeded(f"time budget of {_ACTIVE_BUDGET.seconds:g}s exhausted while running "
                                  f"{shlex.join(map(str, command))}") from error
         raise
+
+
+def execute(command, directory: Path, check=True):
+    completed = run_bounded(command, directory, diagnostic_environment())
     if check and completed.returncode:
         raise SelectionError(f"command failed ({completed.returncode}): {shlex.join(map(str, command))}\n"
                              + completed.stdout + completed.stderr)
@@ -857,6 +869,7 @@ def select(root: Path, entries: list[dict], changed: set[Path], jobs=2,
     """
     by_file = {entry["file"] for entry in entries}
     sources, headers = set(), set()
+    deleted_sources = set()
     full = False
     for path in sorted(changed):
         relative = path.relative_to(root)
@@ -866,7 +879,9 @@ def select(root: Path, entries: list[dict], changed: set[Path], jobs=2,
                 resolved = checked_resolve(path)
                 sources.add(resolved)
             else:
-                # A removed TU has nothing to compile, but can invalidate targets.
+                # A removed TU has nothing to compile, but can invalidate targets
+                # and may be included by other TUs, so the scans must still run.
+                deleted_sources.add(path)
                 full = True
         elif suffix in HEADER_SUFFIXES:
             headers.add(checked_resolve(path))
@@ -876,7 +891,7 @@ def select(root: Path, entries: list[dict], changed: set[Path], jobs=2,
     if (full or headers) and not entries:
         raise SelectionError("incomplete selection: no first-party compile database entries")
     scans = []
-    skip_scans = full and not (sources or headers) and not scan_full
+    skip_scans = full and not (sources or headers or deleted_sources) and not scan_full
     if (full or headers or sources) and not skip_scans:
         scans = (scan_runner or parallel)(dependencies, entries, jobs)
     matched_sources = set().union(*scans) if scans else set()
@@ -1449,11 +1464,23 @@ def _ci_checks(args, root: Path) -> int:
                   "ASan and optional backend coverage remain with existing full lanes."],
               "cache": "runner-local ccache only; 250 MB; no remote restore or save"}
     phase, started = "scan_seconds", time.monotonic()
-    budget = CiBudget(getattr(args, "time_budget_seconds", CI_TIME_BUDGET_SECONDS), started)
+    seconds = getattr(args, "time_budget_seconds", CI_TIME_BUDGET_SECONDS)
+    job_started = getattr(args, "job_started_epoch", None)
+    if job_started is not None:
+        # Setup before this command (checkout, dependencies, configures) already
+        # used part of the job timeout; never plan past it.
+        job_elapsed = max(0.0, time.time() - job_started)
+        seconds = max(0.0, min(seconds, CI_JOB_TIMEOUT_SECONDS - CI_JOB_RESERVE_SECONDS - job_elapsed))
+    budget = CiBudget(seconds, started)
     global _ACTIVE_BUDGET
     _ACTIVE_BUDGET = budget
     namespace_before = os.environ.get("CCACHE_NAMESPACE")
     try:
+        if job_started is not None:
+            budget.log(f"{job_elapsed:.0f}s of the job already used; time budget {seconds:g}s")
+            if seconds <= 0:
+                raise BudgetExceeded("the job's own setup used the time left before its timeout; "
+                                     "nothing was started")
         if not 1 <= args.jobs <= 4:
             raise SelectionError("CI --jobs must be between 1 and 4")
         if not args.build_dir or not args.clang_build_dir:
@@ -1615,6 +1642,17 @@ def _ci_checks(args, root: Path) -> int:
             raise _CiPublicationError from error
 
 
+def positive_finite_seconds(text: str) -> float:
+    """Parse a duration option; `nan`, `inf` and non-positive values never expire."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number greater than zero: {text!r}")
+    return value
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("compile", "tidy", "route", "ci"))
@@ -1625,8 +1663,11 @@ def main(argv=None) -> int:
     parser.add_argument("--summary-file", type=Path)
     parser.add_argument("--evidence-file", type=Path,
                         help="atomically publish the CI selection and replay result as JSON")
-    parser.add_argument("--time-budget-seconds", type=float, default=CI_TIME_BUDGET_SECONDS,
+    parser.add_argument("--time-budget-seconds", type=positive_finite_seconds, default=CI_TIME_BUDGET_SECONDS,
                         help="ci only: stop with the named budget_exceeded result after this many seconds")
+    parser.add_argument("--job-started-epoch", type=positive_finite_seconds,
+                        help="ci only: Unix time the CI job started; the budget then also stops "
+                             f"{CI_JOB_RESERVE_SECONDS}s before the {CI_JOB_TIMEOUT_SECONDS}s job timeout")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--base-ref", default=os.environ.get("LUMINUMBRA_BASE_REF") or "origin/devel",
                         help="override LUMINUMBRA_BASE_REF (unset or empty defaults to origin/devel)")

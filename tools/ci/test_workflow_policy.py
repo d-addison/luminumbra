@@ -1567,14 +1567,14 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         named = {value(step, "- name", 6): step for step in steps(fast)}
         # Pull-request diffs use the merge commit's first parent: GitHub can merge a
         # newer base than the payload records, which would select base-only changes.
-        compare = steps(fast)[1]
+        compare = steps(fast)[2]
         self.assertEqual(value(compare, "- name", 6), "Resolve the merged comparison base")
         self.assertIn("CI_PAYLOAD_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}", compare)
         self.assertIn("CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}", compare)
         self.assertIn("""if [ "$(git rev-parse -q --verify 'HEAD^2' || true)" = "$CI_PR_HEAD" ]; then""", compare)
         self.assertIn('base="$(git rev-parse \'HEAD^1\')"', compare)
         self.assertIn('echo "sha=$base" >> "$GITHUB_OUTPUT"', compare)
-        route = steps(fast)[2]
+        route = steps(fast)[3]
         self.assertIn("changed_tus.py route", route)
         for name in ("Route explicit non-native paths or conservative validation",
                      "Classify software shader scenes",
@@ -1599,6 +1599,14 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertIn("path: build/fast-checks-evidence.json", evidence)
         self.assertIn("if-no-files-found: error", evidence)
         self.assertIn("--evidence-file build/fast-checks-evidence.json",
+                      native_steps["Replay selected compiles and both tidy configurations"])
+        # The replay budget derives from the job's elapsed time, so the start is recorded
+        # before anything else runs and handed to the replay command.
+        start = steps(fast)[0]
+        self.assertEqual(value(start, "- name", 6), "Record the job start for the replay time budget")
+        self.assertIn('echo "CI_JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"', start)
+        self.assertIsNone(value(start, "if", 8))
+        self.assertIn('--job-started-epoch "$CI_JOB_STARTED_EPOCH"',
                       native_steps["Replay selected compiles and both tidy configurations"])
         for compiler in ("gcc", "clang"):
             self.assertIn(f"cmake -C scratch/fast-{compiler}-init.cmake -S . -B build/fast-{compiler}", fast)
@@ -1643,7 +1651,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             if path.is_file() and any(word in path.name for word in ("ruleset", "required")):
                 self.assertNotIn("Fast compile / GCC + clang-tidy", path.read_text())
         inventory = blocks["public-tree"]
-        contracts = steps(fast)[3]
+        contracts = steps(fast)[4]
         self.assertIn("python3 -I -B tools/ci/test_changed_tus.py", contracts)
         self.assertIsNone(value(contracts, "if", 8))
         for suite in ("test_tidy_shard.py", "test_workflow_policy.py"):
