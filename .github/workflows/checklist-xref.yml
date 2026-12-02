@@ -3,9 +3,9 @@ name: Checklist cross-reference
 # Report only: lists unticked checklist items on open milestone issues whose
 # referenced pull request has merged into devel, or whose referenced issue is
 # closed. It reads issues and pull requests and never edits them. GitHub runs
-# schedule and workflow_dispatch only from the default branch (main), so an
-# identical copy of this file is kept on main; it executes the trusted devel
-# script, like the devel issue sync.
+# schedule and workflow_dispatch only from the default branch (main), so the
+# schedule fires only once an identical copy of this file is on main; it then
+# executes the trusted devel script, like the devel issue sync.
 on:
   schedule:
     - cron: "23 6 * * *"
