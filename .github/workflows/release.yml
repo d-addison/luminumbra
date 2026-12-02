@@ -3,6 +3,8 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # The automated release cut dispatches this workflow with a tag as the ref.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -34,13 +36,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version=$(tr -d '\r' < VERSION)
-          test "${GITHUB_REF_NAME}" = "v${version}"
+          test "${GITHUB_REF_TYPE}" = tag
+          python3 -I -B tools/release/release_cut.py check-tag --tag "$GITHUB_REF_NAME" --version-file VERSION > /dev/null
           tag_object=$(git rev-parse "${GITHUB_REF_NAME}^{tag}")
           test "$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_object}" --jq .verification.verified)" = true
           python3 tools/ci/validate_public_tree.py
           python3 tools/ci/validate_assets.py --check config/public-asset-inventory.json
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
       - name: Verify release gates
         shell: bash
         env:
@@ -110,6 +112,7 @@ jobs:
         run: |
           set -euo pipefail
           # The owner reviews the gate record's evidence and publishes manually.
+          # The automated cut publishes the finished draft from its own workflow.
           notes="docs/release-notes-${GITHUB_REF_NAME}.md"
           if test -f "$notes"; then
             gh release create "${GITHUB_REF_NAME}" dist/* --draft --verify-tag --notes-file "$notes" --title "Luminumbra ${GITHUB_REF_NAME}"
@@ -223,7 +226,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         # contents: write allows uploads to the draft by tag. The owner publishes
-        # manually after reviewing the gate record's referenced evidence.
+        # manually after reviewing the gate record's referenced evidence, or the
+        # automated cut publishes after this job succeeds.
         shell: bash
         run: |
           set -euo pipefail

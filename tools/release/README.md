@@ -84,9 +84,10 @@ The requirements follow SPDX 2.3
 ## Publication gate record
 
 The release sequence is: six pre-publication gates in order, draft release
-creation and any enabled uploads, owner review of the gate record's referenced
-evidence and manual publication, then independent download verification after
-publication.
+creation and any enabled uploads, publication, then independent download
+verification after publication. Manual tag pushes require owner review of the
+gate record's referenced evidence and manual publication. Automatic cuts use
+the gate validation and publication path described below.
 
 Before tagging `vX.Y.Z`, qualify the final source revision and record each of the
 six pre-publication gates below in `docs/release-gates/vX.Y.Z.json`. Use schema
@@ -132,7 +133,7 @@ generic issue URLs, placeholder text, abbreviated or different SHAs, local paths
 and extra fields refuse draft creation. These offline evidence-syntax checks are
 a fail-closed precondition; they do not fetch URLs or inspect record contents.
 The workflow creates a **draft** GitHub release with `gh release create --draft`
-on both the notes-file and generated-notes paths. Before publication, the repository
+on both the notes-file and generated-notes paths. For manual tag pushes, the repository
 owner must review every gate record's referenced evidence, verify that it exists
 and substantiates the qualification results and coverage on the qualified revision,
 and manually publish the draft. That evidence review and manual publication are
@@ -272,14 +273,15 @@ uses `GH_REPO` to select the repository and an authenticated token with
 `gh release view "$GITHUB_REF_NAME" --json isDraft` with `GH_REPO` set and requires
 `isDraft` to be true. A query failure or any other result blocks upload, including
 asset replacement on a rerun after publication. All uploads must finish before
-the owner reviews the referenced evidence and manually publishes the draft; the
-workflow never publishes it automatically.
+publication. On manual tag pushes the owner reviews the referenced evidence and
+manually publishes the draft; `release.yml` itself never publishes. For automatic
+cuts, the publication job of the release-cut workflow does (see below).
 Independent release-download verification is a **post-publication** step using
 `verify_release.py` below from a fresh directory on an operator machine. Neither
 publication nor download verification is a pre-publication record entry. Keep the
 download verification report as evidence after publication; do not declare it passed
-in advance. The verifier deliberately refuses drafts, so run it only after the
-owner has published the release.
+in advance. The verifier deliberately refuses drafts and prereleases, so run it
+only after the final release has been published.
 
 ## Independent verification
 
@@ -370,3 +372,115 @@ and `frame_health`; survey reports require `frame_health`. Every check must pass
 `docs/release-gates/v0.3.2.json` is a pending template, not a qualified record: every gate is
 `pending`, evidence is empty and `qualified_commit` is `null`, so `validate_record` refuses it.
 Replace it with the completed record described above when qualifying the release.
+
+## Automatic release cut
+
+`Release cut` runs every six hours at minute 23 and supports `workflow_dispatch`.
+Dispatch defaults to `dry_run: true`; set it to false to cut. Scheduled runs
+always cut when eligible. GitHub runs the schedule and dispatch from the default
+branch (`main`); the trusted decision scripts are checked out from `devel`.
+
+### One-time rollout
+
+After the release-cut change lands on `devel`, land a separate pull request against
+`main` that adds a byte-identical copy of `.github/workflows/release-cut.yml` from
+`devel`. Until that bootstrap copy lands on `main`, the scheduled run does not
+exist. Every subsequent promotion pull request merges `devel` into `main`, carrying
+the current workflow copy automatically.
+
+After fetching, the decide job compares the workflow captured from `origin/main`
+with the checked-out `devel` copy using `release_cut.py workflow-drift`. A missing
+copy or byte difference emits a warning and a step-summary entry, without failing
+the job: the promotion pull request it opens brings `main` up to date. Unreadable
+inputs also warn; comparison reads at most 1 MiB plus one overflow byte per file.
+
+### Release candidates live on main
+
+`validate_release_gates.py` accepts a tag commit and a qualified commit only on
+`origin/main`'s first-parent history and checks main's ruleset, so every tag is cut
+on `main`; `devel` is never tagged. Root `VERSION` is `X.Y.Z-dev` on `devel`,
+`X.Y.Z-rc.N` on `main` while a candidate is in progress, and `X.Y.Z` on `main` for the
+final. The release goes through these steps, each decided from captured inputs and each
+idempotent:
+
+1. `PROMOTE` (decided on `devel`): `devel` is at `X.Y.Z-dev`, the milestone is empty
+   (one open milestone, no open issues, at least one closed), every latest check run on
+   the `devel` head completed successfully, the `devel` head is not already part of
+   `main`, and no release pull request for `X.Y.Z` is open. The `promote` job pushes
+   `release/vX.Y.Z-rc.N` (the `devel` head, a merge of `main`, then one signed commit
+   setting VERSION to `X.Y.Z-rc.N`) and opens a pull request to `main` with auto-merge.
+   `N` is one more than the highest existing `vX.Y.Z-rc.*` tag, or than the RC already on
+   `main` when that was never tagged, and is 1 for the first. The `devel` readiness check
+   is deliberately CI only: the gate record and the native verdicts name the RC version
+   and are committed on `main` afterwards.
+2. `CUT-RC` (decided on `main`): `main` is at `X.Y.Z-rc.N`, the tag `vX.Y.Z-rc.N` does not
+   exist, the milestone is empty, and both `release-gates` and `native-evidence` pass for
+   the `main` head. The validator runs for the candidate version in `main`'s `VERSION`
+   (`X.Y.Z-rc.N`) in a checkout of exactly the `main` head: the committed record
+   `docs/release-gates/vX.Y.Z-rc.N.json` and the verdicts in
+   `docs/release-gates/verdicts/vX.Y.Z-rc.N/` are committed on `main` through a reviewed
+   pull request after the promotion lands, because the record's qualified commit must be
+   a `main` commit whose tree differs from the tagged commit only by the record and the
+   verdicts. Missing evidence or an API failure prevents a cut. The signed annotated tag
+   is created at the `main` head, `release.yml` builds a draft, and the `publish` job
+   publishes it as a prerelease.
+3. `FINALIZE` (decided on `main`): `main` is at `X.Y.Z-rc.N`, `vX.Y.Z-rc.N` points at
+   exactly the `main` head, that release is published (not a draft), the milestone is still
+   empty and both gates still pass at the head. Devel's VERSION must be readable and
+   valid, and whether its head is already in `main` must be known. If that head is
+   absent from `main` and its VERSION core equals `X.Y.Z`, finalization returns NOOP
+   and waits for re-promotion as `rc.N+1`. A later devel core does not block finalization.
+   The job opens a pull request to `main`
+   (`release/vX.Y.Z`) that changes only VERSION, to `X.Y.Z`. The final needs its own
+   record `docs/release-gates/vX.Y.Z.json` and verdicts, committed on `main` after that
+   pull request lands, as in step 2.
+4. `CUT-FINAL` (decided on `main`): `main` is at `X.Y.Z`, `vX.Y.Z` does not exist, the
+   milestone is empty and both gates pass at the head. The tag is cut at the `main` head
+   and published as the latest release.
+5. `BUMP-DEVEL` (decided on `devel`): once `vX.Y.Z` exists, the job pushes
+   `release/vN-dev` (a merge of `main`, then one signed commit setting VERSION to the next
+   version) and opens a pull request to `devel`. The next version is the lowest open
+   milestone version above the released one; with none, nothing happens. Merging `main`
+   first keeps the next promotion free of VERSION conflicts.
+
+A fix after an RC lands on `devel` as usual; the next run promotes it as
+`X.Y.Z-rc.N+1` through step 1, which merges `main` into the release branch first so the
+pull request has no VERSION conflict. Beyond VERSION and the release records and verdicts,
+`main` never carries anything that was not promoted from `devel`. `main` is decided
+first; a published RC with unpromoted same-version changes returns NOOP so the loop
+can reach `devel` and promote `rc.N+1` when its gates pass. An
+existing final tag prevents any further cut for that version, an RC tag that points at
+another commit is never moved or repeated, and each pull request step is skipped when
+its branch exists, or a release pull request for the same version is open.
+
+The decision tool reads the `candidate` version only for `main` (its `VERSION`); `devel`
+has no candidate. In the `decide` job the validator, the committed record and the
+verdict directory are consulted only for `main`; `devel` reports readiness from the
+check-runs API. The job takes no secrets. `release.yml` verifies that the tag equals
+`v` plus `VERSION` through `release_cut.py check-tag`, which accepts `X.Y.Z-rc.N` and
+`X.Y.Z` and refuses `X.Y.Z-dev`; the CMake version module and the validator already
+accept `-rc.N` in VERSION.
+
+### Version pull requests
+
+Pushes and pull requests made with the default `GITHUB_TOKEN` never start other
+workflows, so required checks would not run on them. The `promote` job therefore
+pushes and opens pull requests with `RELEASE_PR_TOKEN`, and holds only `contents:
+read` on the workflow token. Repository auto-merge must be enabled; if it cannot
+be enabled for a pull request, a warning is logged and the pull request waits for
+the normal merge path. A release branch left behind by a pull request that was closed
+without merging must be deleted before the same step can run again.
+
+Configure the `release-cut` environment without a human approval requirement,
+the `RELEASE_PR_TOKEN` secret (a fine-grained personal access token for this
+repository only, with Contents and Pull requests read and write permission),
+the `RELEASE_SIGNING_KEY` secret (an SSH private signing key registered for
+GitHub signature verification), and `RELEASE_SIGNER_NAME` / `RELEASE_SIGNER_EMAIL`
+variables identifying that signer. Enable `ENABLE_BINARY_RELEASES=true` to allow
+automatic publication. The cut dispatches `release.yml` at the signed tag, so
+the run sees the tag as its ref exactly as for a tag push. A separate `publish`
+job in the release-cut workflow waits for that run and publishes the draft only
+after the source job and the binary package upload job both succeeded. RCs are
+prereleases and finals are marked latest. With binary releases disabled the
+release stays a draft. Manual tag pushes continue to create drafts for owner
+publication; `release.yml` never publishes.
