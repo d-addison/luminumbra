@@ -264,29 +264,9 @@ def report_symlink(link: Path, target: Path):
 
 
 def native_verdict() -> dict:
-    """A passing native report with the engine writer's complete structure."""
-    frame = {"simulation_tick": 1, "sun_elevation_degrees": 10.0,
-             "moon_illumination": 1.0, "cloud_coverage": 0.0, "storm_intensity": 0.0,
-             "rain_intensity": 0.0, "wind_strength": 0.0, "wind_direction_degrees": 0.0,
-             "weather_intensity": 0.0, "mean_display_luma": 60.0, "frame_health": "healthy",
-             "frame_health_flags": {"anomalous": False, "likely_black_frame": False,
-                                    "likely_unlit": False, "likely_blown": False}}
-    quantities = ("wind_strength", "wind_direction_degrees", "cloud_coverage", "weather_intensity")
-    values = ((0.8, 0.40), (60.0, 35.0),
-              ({key: {"p90": 0.0, "exceedances": 0} for key in quantities},
-               dict(zip(quantities, (1.0, 90.0, 0.5, 1.0)))), (0, 0))
-    return {"schema": "luminumbra.verdict.v1", "engine_version": VERSION, "git_sha": COMMIT[:12],
-            "rules_revision": 0, "mode": "timelapse", "frames": 4,
-            "frame_records": [dict(copy.deepcopy(frame), simulation_tick=tick,
-                                   sun_elevation_degrees=elevation, mean_display_luma=luma)
-                              for tick, (elevation, luma) in enumerate(
-                                  ((2, 75), (-5, 60), (-19, 60), (-20, 60)), 1)],
-            "verdict": "pass",
-            "checks": [{"id": name, "measured": measured, "limit": limit,
-                        "status": "pass", "detail": "within limit"}
-                       for name, (measured, limit) in zip(
-                           ("twilight_cliff", "clear_moon_night_underexposed",
-                            "weather_churn", "frame_health"), values)]}
+    """Use the shared hand-computed native report fixture."""
+    from test_validate_release_gates import verdict
+    return verdict(COMMIT, VERSION)
 
 
 class VerifyReleaseTests(unittest.TestCase):

@@ -12,3 +12,14 @@ verdict directories. Missing or empty verdict directories refuse release.
 The external verifier requires a real, non-symlink verdict directory whose JSON
 file names and bytes exactly match this version's directory in the expected tagged
 commit, and validates those tagged reports against the engine's frame and check schema.
+
+The validator recomputes twilight, clear moon-night luma and weather churn from
+the frame records with the engine's math, including the twilight passages,
+weather eligibility and ground-band diagnostics. Reports require `weather_pin`
+(`clear` or `none`), matching the twilight check's pin in timelapse mode, and each
+frame requires `ground_band_luma` (null or a finite number in [0, 255]).
+Reported values and twilight passage fields must match the recomputed values;
+floating measurements use relative and absolute `math.isclose` tolerance `1e-9`
+to allow decimal rounding. Integers, booleans, strings and nulls match exactly by
+type. Statuses come from exact recomputed values and must all be `pass`. Values
+outside that tolerance or differing statuses refuse release.

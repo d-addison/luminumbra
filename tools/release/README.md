@@ -373,13 +373,18 @@ entries. Each record has exactly `simulation_tick` (uint64 integer),
 `sun_elevation_degrees` ([-90, 90]), `moon_illumination`, `cloud_coverage`,
 `storm_intensity`, `rain_intensity`, `wind_strength`, `weather_intensity` (all [0, 1]),
 `wind_direction_degrees` ([-360, 360]), `mean_display_luma` ([0, 255]),
+`ground_band_luma` (null or a finite number in [0, 255]),
 `frame_health` (string of at most 512 characters), and `frame_health_flags`.
 The flags object has exactly the boolean fields `anomalous`, `likely_black_frame`,
 `likely_unlit`, and `likely_blown`. Numeric fields require finite JSON numbers;
 booleans are refused. Timelapse ticks must strictly increase; survey ticks need not.
 
 Checks have exactly `id`, `measured`, `limit`, `status` and string `detail`, with
-non-empty unique string IDs. Timelapse has exactly `twilight_cliff`,
+non-empty unique string IDs. The `twilight_cliff` check additionally requires exactly
+`weather_pin`, `weather_eligible`, `ground_band_ratio`, `ground_band_below_limit`
+and `passages`. Every report requires `weather_pin` equal to `clear` or `none`;
+in timelapse mode it must match the twilight check's pin.
+Timelapse has exactly `twilight_cliff`,
 `clear_moon_night_underexposed`, `weather_churn` and `frame_health`; survey has exactly
 `frame_health`. Each status must be `pass` and its measured values must pass the
 engine's fixed limits: twilight ratio >= 0.40; moon luma in [0, 255] and >= 35.0;
@@ -390,6 +395,15 @@ Churn measured and limit objects have exactly `wind_strength`,
 non-negative `p90` and integer `exceedances` in [0, frames-1]. Churn fails if any
 quantity has `p90` above its limit and at least three exceedances. Null measurements
 cannot pass. Every reported limit must equal the corresponding engine constant.
+The validator recomputes twilight, clear moon-night luma and weather churn from
+`frame_records` with the engine's math, including twilight passage splitting,
+crossing interpolation, weather eligibility and ground-band diagnostics. Reported
+measurements and twilight passage fields must match those recomputed values.
+Floating measurements use `math.isclose` with both relative and absolute tolerance
+`1e-9`, solely to allow decimal rounding of the engine's round-trip doubles.
+Integers, booleans, strings and nulls match exactly by type. Statuses are derived
+from the exact recomputed values: every check must recompute to `pass`. A report
+whose values differ beyond that tolerance or whose statuses differ is refused.
 
 `docs/release-gates/v0.3.2.json` is a pending template, not a qualified record: every gate is
 `pending`, evidence is empty and `qualified_commit` is `null`, so `validate_record` refuses it.
