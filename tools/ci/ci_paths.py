@@ -57,6 +57,7 @@ PYTHON_TESTS = (
     "tools/ci/test_ctest_shards.py",
     "tools/ci/test_workflow_policy.py",
     "tools/ci/test_devel_issue_sync.py",
+    "tools/ci/test_checklist_xref.py",
     "tools/ci/test_self_hosted_admission.py",
     "tools/ci/test_subprocess_env_inherit.py",
     "tools/ci/test_replay_source_contract.py",
@@ -124,6 +125,7 @@ PYTHON_TESTS = (
     "tools/release/test_sbom_schema.py",
     "tools/release/test_verify_release.py",
     "tools/release/test_release_cut.py",
+    "tools/release/test_release_records.py",
     "tools/release/test_validate_release_gates.py",
     "tools/assets/test_acquire.py",
     "tools/audio/test_bank_validate.py",
@@ -146,6 +148,7 @@ PYTHON_MODULES = {
     "tools/ci/ci_paths.py", "tools/ci/ci_shell.py", "tools/ci/check_docs.py",
     "tools/ci/self_hosted_admission.py",
     "tools/ci/devel_issue_sync.py",
+    "tools/ci/checklist_xref.py",
     "tools/ci/ratchet.py", "tools/ci/check_naming.py", "tools/ci/check_shader_refs.py",
     "tools/ci/changed_tus.py", "tools/ci/offline_deps.py", "tools/ci/path_safety.py",
     "tools/ci/check_ctest_junit.py", "tools/ci/slowest_tests.py",
@@ -170,7 +173,7 @@ PYTHON_MODULES = {
     "tools/perf/validate_render_capture.py",
     "tools/release/generate_sbom.py", "tools/release/validate_sbom.py",
     "tools/release/verify_release.py", "tools/release/validate_release_gates.py",
-    "tools/release/release_cut.py",
+    "tools/release/release_cut.py", "tools/release/release_records.py",
     "tools/assets/acquire.py",
     "tools/audio/bank_validate.py", "tools/persistence/save_receipt.py",
     "tools/persistence/recovery_durability_evidence.py",
@@ -266,7 +269,7 @@ CI_ENTRYPOINTS = (
         "tools/perf/report_sim_budget.py",
         "tools/release/generate_sbom.py", "tools/release/validate_package.py",
         "tools/release/validate_sbom.py", "tools/release/validate_release_gates.py",
-        "tools/release/release_cut.py",
+        "tools/release/release_cut.py", "tools/release/release_records.py",
     }
     | {path for path in AUTHORING_PYTHON_FILES
        if "/tests/" in path or "/extension_tests/" in path or "/test_" in path}
