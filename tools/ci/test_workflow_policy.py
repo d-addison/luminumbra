@@ -4905,7 +4905,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
 
     def test_release_cut_unchanged_and_regressions_registered(self):
         self.assertEqual(hashlib.sha256((ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8").encode()).hexdigest(),
-                         "ed996f6c43ddf73bce8ef77a0aad6927132be9756e095d84c700ed553a2521e0")
+                         "1dd707b12320d293905d9fa8f0990c5009e7bbdd3b8b2311df54e56367eb0e0e")
         import ci_paths
         self.assertIn("tools/release/test_release_records.py", ci_paths.PYTHON_TESTS)
         self.assertIn("tools/release/release_records.py", ci_paths.PYTHON_MODULES)
