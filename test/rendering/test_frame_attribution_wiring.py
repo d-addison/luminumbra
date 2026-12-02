@@ -448,6 +448,146 @@ class GameplayPhotoRelease(unittest.TestCase):
                                      (4.0, True, True, 0))
 
 
+
+class NamedPassWiring(unittest.TestCase):
+    """The inventory is derived from shipping enums and executors, not a fixed count."""
+
+    def test_every_timer_has_an_unconditional_group_and_name(self):
+        source = read(CLIENT / "rendering/RenderPipeline.cpp")
+        enum = re.sub(r"//[^\n]*", "", block(
+            read(CLIENT / "rendering/RenderPipeline.h"), "enum class GpuTimerPass"))
+        passes = [re.match(r"\s*(\w+)", entry).group(1)
+                  for entry in enum.split(",") if entry.strip()]
+        self.assertEqual(passes.pop(), "Count")
+        names = re.findall(r'"([^"\n]+)"', block(source, 'kGpuTimerPassNames[] ='))
+        for index, name in enumerate(passes):
+            with self.subTest(pass_name=name):
+                self.assertLess(index, len(names), f"{name}: add its kGpuTimerPassNames entry")
+                expected = re.sub(r"(?<!^)([A-Z])", r"_\1", name).lower()
+                self.assertEqual(names[index], {'Particle': 'particles', 'GBuffer': 'gbuffer'}.get(name, expected),
+                                 f"{name}: keep its capture name in enum order")
+                if name in ('FoliageCount', 'FoliagePrefix', 'FoliageEmit'):
+                    scatter = block(read(CLIENT / 'rendering/passes/FoliagePass.cpp'),
+                                    'void FoliagePass::dispatch_scatter()')
+                    self.assertIn(f'PassGl::ScopedDebugGroup group("{names[index]}")', scatter,
+                                  f"{name}: bracket the scatter sub-step independently of timers")
+                    label_at = scatter.index(f'PassGl::ScopedDebugGroup group("{names[index]}")')
+                    opening = scatter.rfind('{', 0, label_at)
+                    self.assertEqual(scatter[opening + 1:label_at].strip(), '',
+                                     f'{name}: open the group at the sub-step scope entry')
+                    before = scatter[:opening].rstrip()
+                    self.assertTrue(before.endswith(';') or before.endswith('}'),
+                                    f'{name}: the sub-step group must not depend on flags')
+                else:
+                    self.assertIn(f'begin_gpu_pass_timer(GpuTimerPass::{name})', source,
+                                  f"{name}: bracket execution with begin/end_gpu_pass_timer")
+                    self.assertIn(f'end_gpu_pass_timer(GpuTimerPass::{name})', source)
+                    for action, operation in (('begin', 'push'), ('end', 'pop')):
+                        body = block(source, f'void RenderPipeline::{action}_gpu_pass_timer(')
+                        body = re.sub(r'//[^\n]*|/\*.*?\*/', '', body, flags=re.S).strip()
+                        first = body.split(';', 1)[0]
+                        self.assertTrue(first.startswith(f'PassGl::{operation}_debug_group('),
+                                        f"{name}: {action} must {operation} before any flag or return")
+                        self.assertEqual(body.count(f'PassGl::{operation}_debug_group('), 1,
+                                         f"{name}: {action} must have exactly one unconditional {operation}")
+        self.assertEqual(len(names), len(passes), 'keep pass names and enum in lockstep')
+
+    def test_every_executor_is_named(self):
+        source = read(CLIENT / 'rendering/RenderPipeline.cpp')
+        table = block(source, 'RenderPipeline::stage_executor_table() {')
+        entries = re.findall(r'{\s*"([^"\n]+)"\s*,\s*&RenderPipeline::(execute_stage_\w+)\s*}', table)
+        self.assertTrue(entries)
+        for node, executor in entries:
+            with self.subTest(stage=node):
+                body = block(source, f'void RenderPipeline::{executor}(')
+                timed = re.search(r'begin_gpu_pass_timer\(GpuTimerPass::(\w+)\)', body)
+                direct = re.search(r'PassGl::ScopedDebugGroup \w+\("' + node + r'"\)', body)
+                self.assertTrue(timed or direct,
+                                f"{node}: add a GpuTimerPass bracket or ScopedDebugGroup to {executor}")
+                if timed:
+                    self.assertIsNone(direct, f"{node}: remove the duplicate stage group")
+                    for pass_name in re.findall(r'begin_gpu_pass_timer\(GpuTimerPass::(\w+)\)', body):
+                        if pass_name == 'GBuffer':
+                            finish = block(source, 'void RenderPipeline::finish_gbuffer_stage()')
+                            self.assertIn('end_gpu_pass_timer(GpuTimerPass::GBuffer)', finish)
+                        else:
+                            begin = f'begin_gpu_pass_timer(GpuTimerPass::{pass_name})'
+                            end = f'end_gpu_pass_timer(GpuTimerPass::{pass_name})'
+                            self.assertEqual(body.count(begin), body.count(end),
+                                             f'{node}: balance every {pass_name} bracket')
+                            interval = body[body.index(begin):body.index(end)]
+                            self.assertNotIn('return;', interval,
+                                             f'{node}: close {pass_name} before an early return')
+                if direct:
+                    prefix = re.sub(r'//[^\n]*|/\*.*?\*/', '', body[:direct.start()], flags=re.S)
+                    self.assertEqual(prefix.replace('{', '').strip(), '',
+                                     f'{node}: open the stage group before flags or early returns')
+        plant = block(source, 'void RenderPipeline::execute_stage_plant_procgen(')
+        # GBuffer spans two executors: the nested plant group must close first.
+        self.assertIn('PassGl::ScopedDebugGroup', plant,
+                      'plant_procgen: add a nested scoped group before finish_gbuffer_stage')
+        group_at = plant.index('PassGl::ScopedDebugGroup')
+        self.assertIn('}', plant[group_at:plant.index('finish_gbuffer_stage();')],
+                      'plant_procgen: close the nested group before finishing GBuffer')
+
+    def test_group_helpers_balance_and_labels_guard_missing_entry_points(self):
+        source = read(CLIENT / 'rendering/passes/PassGlHelpers.h')
+        push = block(source, 'inline void push_debug_group(')
+        pop = block(source, 'inline void pop_debug_group(')
+        self.assertIn('if (glPushDebugGroup && glPopDebugGroup)', push)
+        self.assertIn('++debug_group_depth()', push)
+        self.assertIn('glPopDebugGroup && debug_group_depth() > 0', pop)
+        self.assertIn('--debug_group_depth()', pop)
+        scope = block(source, 'struct ScopedDebugGroup')
+        self.assertIn('push_debug_group(label)', scope)
+        self.assertIn('pop_debug_group()', scope)
+        legacy = read(CLIENT / 'rendering/GlDebugOutput.cpp')
+        self.assertIn('if (glPushDebugGroup && glPopDebugGroup)',
+                      block(legacy, 'GlDebugGroup::GlDebugGroup('))
+        self.assertIn('if (m_pushed && glPopDebugGroup)',
+                      block(legacy, 'GlDebugGroup::~GlDebugGroup()'))
+        for helper in (source, read(CLIENT / 'rendering/RenderPipeline.cpp'),
+                       read(CLIENT / 'rendering/passes/ChunkGeometryPool.cpp')):
+            label = compact(block(helper, 'void label_gl_object('))
+            self.assertTrue(label.startswith('if (name == 0) { return; }'))
+            self.assertIn('if (glObjectLabel && is_valid_gl_object_name(identifier, name))', label)
+        label = compact(block(legacy, 'void LabelGlObject('))
+        self.assertTrue(label.startswith('if (name == 0) { return; }'))
+        self.assertIn('if (glObjectLabel)', label)
+
+    def test_ui_group_covers_hud_menus_and_debug_overlay(self):
+        ui = block(read(CLIENT / 'ui/Rml_UIManager.cpp'), 'void Rml_UIManager::Render()')
+        self.assertIn('PassGl::ScopedDebugGroup group("rml_ui")', ui,
+                      'rml_ui: scope Rml_UIManager::Render so menus and HUD are named')
+        self.assertLess(ui.index('ScopedDebugGroup'), ui.index('BeginFrame('))
+        main = read(CLIENT / 'main_client.cpp')
+        group = main.index('GlDebugGroup ui_group("UI")')
+        end = main.index('if (g_rb_active || frame_attribution_enabled)', group)
+        self.assertIn('g_uiManager->Render()', main[group:end])
+        self.assertIn('ImGui_ImplOpenGL3_RenderDrawData', main[group:end])
+
+    def test_far_world_submission_is_named_where_gl_is_available(self):
+        pipeline = read(CLIENT / 'rendering/RenderPipeline.cpp')
+        lambda_at = pipeline.index('gbuffer_input.submit_ladder =')
+        body = pipeline[lambda_at:pipeline.index('};', lambda_at)]
+        self.assertIn('PassGl::ScopedDebugGroup group("far_world")', body)
+        self.assertLess(body.index('ScopedDebugGroup'), body.index('m_far_world->Submit('))
+        for name in ('FarWorldRenderer.cpp', 'FarWorldHandoffRenderer.cpp'):
+            self.assertNotIn('PassGlHelpers.h', read(CLIENT / 'rendering' / name),
+                             f'{name} builds without GL: name the group at the call site')
+
+    def test_csv_failure_latches_but_drains_to_empty(self):
+        pipeline = read(CLIENT / 'rendering/RenderPipeline.cpp')
+        header = read(CLIENT / 'rendering/RenderPipeline.h')
+        self.assertIn('bool m_pass_timing_csv_failed = false;', header)
+        drain = block(pipeline, 'while (m_pass_timing->pop(frame))')
+        failed = block(drain, 'if (!m_pass_timing_csv_failed && !m_pass_timing_recorder->record(frame))')
+        self.assertIn('m_pass_timing_csv_failed = true;', failed)
+        self.assertIn('"GPU pass timing CSV write failed"', failed)
+        self.assertNotIn('break;', drain)
+        self.assertNotIn('return', drain)
+
+
 class GpuStageAttributionWiring(unittest.TestCase):
     stages = (
         ('DepthBlitToLighting', 'depth_blit_to_lighting'),
@@ -669,7 +809,7 @@ class GpuStageAttributionWiring(unittest.TestCase):
             # All pointer uses are either a null test or this guarded dereference.
             remaining = body.replace(guarded, '').replace('!m_pass_timing', '')
             self.assertNotIn('m_pass_timing', remaining)
-            self.assertIn('if (stage_timers && !m_far_world_paired)', body)
+            self.assertNotIn('if (stage_timers && !m_far_world_paired)', body)
             self.assertIn('if (!stage_timers || !m_gpu_timers.supported || m_gpu_timers_suppressed)', body)
         prepare = block(self.pipeline, 'void RenderPipeline::prepare_frame(')
         early_return = block(prepare, 'if (!draw_upload_frame(')
@@ -731,6 +871,34 @@ class GpuStageAttributionWiring(unittest.TestCase):
         prepare = block(self.pipeline, 'void RenderPipeline::prepare_frame(')
         self.assertIn('return;', block(prepare, 'if (!draw_upload_frame('))
         self.assertNotIn('m_pass_timing', prepare)
+
+    def test_failed_capture_discards_each_abandoned_presentation(self):
+        capture = block(read(CLIENT / 'core/ScenarioRunnerCapture.cpp'),
+                        'deps.render_and_read =')
+        begin = capture.index('renderPipeline.begin_gpu_pass_timing_presentation();')
+        end = capture.index('renderPipeline.end_gpu_pass_timing_presentation();')
+        open_presentation = capture[begin:end]
+        failures = list(re.finditer(r'\breturn false;', open_presentation))
+        discard = 'renderPipeline.discard_gpu_pass_timing_presentation();'
+        self.assertEqual(len(failures), 3)
+        self.assertEqual(capture.count(discard), 3)
+        for failure in failures:
+            branch = open_presentation[open_presentation.rfind('{', 0, failure.start()):
+                                       failure.start()]
+            self.assertEqual(branch.count(discard), 1)
+            if 'renderPipeline.end_diagnostic_capture();' in branch:
+                self.assertLess(branch.index(discard),
+                                branch.index('renderPipeline.end_diagnostic_capture();'))
+
+    def test_discard_presentation_wrapper_only_forwards_when_enabled(self):
+        wrapper = block(self.pipeline,
+                        'void RenderPipeline::discard_gpu_pass_timing_presentation()')
+        self.assertEqual(compact(wrapper),
+                         'if (m_pass_timing) m_pass_timing->discard_presentation();')
+        self.assertNotIn('drain_gpu_pass_timing', wrapper)
+        self.assertNotIn('end_presentation', wrapper)
+        self.assertIn('void discard_gpu_pass_timing_presentation();',
+                      read(CLIENT / 'rendering/RenderPipeline.h'))
 
     def test_mixed_presentations_use_one_counter_and_flush_on_exit(self):
         header = read(CLIENT / 'app/GpuPassTiming.h')
@@ -2458,7 +2626,8 @@ class FrameAttributionWiring(unittest.TestCase):
             self.assertIn(assignment, prefix)
         dispatch = compact(block(self.foliage, "void FoliagePass::dispatch_scatter()"))
         self.assertIn("glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, m_chunk_ssbo); "
-                      "m_scatter_gpu_timers[1].end(); m_scatter_gpu_timers[2].begin(); "
+                      'm_scatter_gpu_timers[1].end(); } { PassGl::ScopedDebugGroup group("foliage_emit"); '
+                      "m_scatter_gpu_timers[2].begin(); "
                       "Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_compute_prog); "
                       "glUniform1i(m_scatter_uniforms.emit, GL_TRUE);", dispatch)
 
@@ -2939,7 +3108,7 @@ class CloudRenderingWiring(unittest.TestCase):
         return eval(compile(tree, "<cloud scalar>", "eval"), {"__builtins__": {}}, values)
 
     def test_cloud_horizon_is_continuous_for_clear_and_storm(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         fade = block(source, "float cloudHorizonFade(")
         expression = re.search(r"return (.*?);", fade, re.S).group(1)
         march = block(source, "vec3 renderClouds(")
@@ -2955,7 +3124,7 @@ class CloudRenderingWiring(unittest.TestCase):
             self.assertEqual(sample(1.0), 1.0)
 
     def test_cloud_volume_has_independent_height_and_advects_both_scales(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         noise = compact(block(source, "float cloudNoise3D("))
         self.assertIn("vec3 cell = floor(p)", noise)
         self.assertEqual(noise.count("hash("), 8)
@@ -2981,7 +3150,7 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("kLightSteps = 5", march)
 
     def test_cloud_opacity_is_applied_once_and_empty_volume_preserves_sky(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         march = compact(block(source, "vec3 renderClouds("))
         self.assertIn("vec3 stepColor = sunTerm + ambient;", march)
         self.assertIn("scatter += transmittance * stepColor * (1.0 - stepExt)", march)
@@ -2990,7 +3159,7 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("float alpha = clamp((1.0 - transmittance) * horizonFade, 0.0, 1.0)", march)
 
     def test_night_clouds_receive_no_sunlight_or_warm_power_grade(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         march = block(source, "vec3 renderClouds(")
         expression = re.search(r"float sunlight = (.*?);", march, re.S).group(1)
         for elevation in (-1.0, -0.1, -0.08, -0.04, -0.001, 0.0):
@@ -3003,7 +3172,7 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("pow(graded, mix(vec3(1.0), vec3(0.9, 0.95, 1.05), dayFactor))", source)
 
     def test_daylight_lobe_hands_subhorizon_light_to_coloured_twilight(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         main = block(source, "void main()")
         expression = re.search(r"float solarVisibility = (.*?);", main, re.S).group(1)
         for elevation in (-1.0, -0.422618, -0.309017, -0.207912, -0.035):
@@ -3473,7 +3642,7 @@ class StormLightningWiring(unittest.TestCase):
 
     def test_storm_does_not_add_a_night_visibility_floor(self):
         weather = read(ROOT / "res/shaders/weather_system.frag")
-        sky = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        sky = read(ROOT / "res/shaders/skybox.frag")
         self.assertNotIn("floorLift", weather)
         self.assertNotIn("stormMurk", sky)
         self.assertNotIn("nightStormFloor", sky)
@@ -5182,6 +5351,13 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                           "res/shaders/volumetric_lighting.frag"})
         for path, expected in inventory["regression_inputs"].items():
             self.assertEqual(hashlib.sha256(read(ROOT / path).encode()).hexdigest(), expected)
+
+    def test_froxel_sun_visibility_filters_and_floors_comparisons(self):
+        shader = read(ROOT / "res/shaders/froxel_inject.comp")
+        self.assertIn("const float kSunVisibilityFloor = 0.25;", shader)
+        self.assertIn("kFilterRadiusFroxels", shader)
+        self.assertIn("kBiasTexels", shader)
+        self.assertNotIn("(proj.z - 0.002 > occDepth)", shader)
 
 
 class LaterDiagnosticSubmissionWiring(unittest.TestCase):
