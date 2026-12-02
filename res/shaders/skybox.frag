@@ -259,6 +259,8 @@ float cloudHorizonFade(float elevation, float structureWeight) {
 // Azimuth-weighted twilight gradient: cool deep blue at nautical twilight, warming toward the
 // sun's azimuth as the sun nears the horizon. Strongest at the horizon, fading smoothly with
 // height and across the horizon row. Exactly zero when u_skyTwilight is zero (sun below -18 degrees).
+// The cool tint keeps a red-to-blue ratio above the night floor's (0.20), so even the first
+// nautical glow reads warmer toward the sun than the sky 180 degrees away.
 vec3 twilightGlow(vec3 viewDir) {
     if (u_skyTwilight <= 0.0) {
         return vec3(0.0);
@@ -273,7 +275,7 @@ vec3 twilightGlow(vec3 viewDir) {
     }
     float lobe = 0.12 + 0.88 * az * az * az;
     float height = 1.0 - smoothstep(-0.25, 0.65, viewDir.y);
-    vec3 cool = vec3(0.020, 0.040, 0.110);
+    vec3 cool = vec3(0.030, 0.040, 0.110);
     vec3 warm = vec3(0.42, 0.17, 0.07);
     return mix(cool, warm, clamp(u_skyTwilightWarmth, 0.0, 1.0)) * (u_skyTwilight * lobe * height);
 }

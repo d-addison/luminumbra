@@ -3676,25 +3676,130 @@ TEST(DiagnosticAttribution, GlassAttributesEachPaneBeforeOitResolveWithoutReplac
     EXPECT_EQ(SourceHash(WithoutWhitespace(resolve)), 0xb4c44ec97da4bb25ull);
 }
 
+namespace {
+// Synthetic sites carry their generated crest depth in crest.y; the selector
+// receives it through the same callback the survey uses for world queries.
+Luminumbra::Rendering::WaterfallSite SurveySite(float drop_height, float crest_depth) {
+    Luminumbra::Rendering::WaterfallSite site;
+    site.drop_height = drop_height;
+    site.crest.y = crest_depth;
+    return site;
+}
+
+constexpr auto kSurveyCrestDepth = [](const Luminumbra::Rendering::WaterfallSite& site) {
+    return site.crest.y;
+};
+} // namespace
+
 TEST(WaterfallSurvey, SelectionHandlesEmptySingleTiesAndBothRanksInBakedOrder) {
     using Luminumbra::Rendering::SelectSurveyWaterfalls;
-    EXPECT_EQ(SelectSurveyWaterfalls({}).count, 0u);
+    const auto empty = SelectSurveyWaterfalls({}, kSurveyCrestDepth);
+    EXPECT_EQ(empty.count, 0u);
+    EXPECT_EQ(empty.indices, (std::array<std::size_t, 2>{0, 0}));
     std::array<Luminumbra::Rendering::WaterfallSite, 5> sites{};
+    for (auto& site : sites) {
+        site.crest.y = 1.0f; // All deep: ranking falls back to drop height alone.
+    }
     sites[0].drop_height = 4;
     sites[1].drop_height = 3;
     sites[2].drop_height = 12;
     sites[3].drop_height = 12;
     sites[4].drop_height = 2;
-    const auto single = SelectSurveyWaterfalls(std::span(sites).first(1));
+    const auto single = SelectSurveyWaterfalls(std::span(sites).first(1), kSurveyCrestDepth);
     EXPECT_EQ(single.count, 1u);
     EXPECT_EQ(single.indices, (std::array<std::size_t, 2>{0, 1}));
-    const auto selected = SelectSurveyWaterfalls(sites);
+    const auto selected = SelectSurveyWaterfalls(sites, kSurveyCrestDepth);
     EXPECT_EQ(selected.count, 2u);
     EXPECT_EQ(selected.indices, (std::array<std::size_t, 2>{2, 3}));
-    EXPECT_EQ(SelectSurveyWaterfalls(sites).indices, selected.indices);
+    EXPECT_EQ(SelectSurveyWaterfalls(sites, kSurveyCrestDepth).indices, selected.indices);
     sites[4].drop_height = 10;
     sites[3].drop_height = 1;
-    EXPECT_EQ(SelectSurveyWaterfalls(sites).indices, (std::array<std::size_t, 2>{2, 4}));
+    EXPECT_EQ(SelectSurveyWaterfalls(sites, kSurveyCrestDepth).indices,
+              (std::array<std::size_t, 2>{2, 4}));
+}
+
+TEST(WaterfallSurvey, DeepCrestsOutrankShallowSitesWithTallerDrops) {
+    using Luminumbra::Rendering::kWaterfallFullCrestDepth;
+    using Luminumbra::Rendering::SelectSurveyWaterfalls;
+    EXPECT_FLOAT_EQ(kWaterfallFullCrestDepth, 0.25f);
+    // A 5 cm trickle with a tall drop loses to a real waterfall with a short drop.
+    const std::array sites{SurveySite(30.0f, 0.05f), SurveySite(6.0f, 0.4f)};
+    const auto selected = SelectSurveyWaterfalls(sites, kSurveyCrestDepth);
+    EXPECT_EQ(selected.count, 2u);
+    EXPECT_EQ(selected.indices, (std::array<std::size_t, 2>{1, 0}));
+    // The threshold is inclusive: exactly the full depth counts as deep.
+    const std::array edge{SurveySite(30.0f, 0.2499f), SurveySite(6.0f, kWaterfallFullCrestDepth)};
+    EXPECT_EQ(SelectSurveyWaterfalls(edge, kSurveyCrestDepth).indices,
+              (std::array<std::size_t, 2>{1, 0}));
+}
+
+TEST(WaterfallSurvey, ShallowSitesFillSurveyWhenNoDeepCrestExists) {
+    using Luminumbra::Rendering::SelectSurveyWaterfalls;
+    const std::array sites{SurveySite(5.0f, 0.06f),
+                           SurveySite(14.0f, 0.05f),
+                           SurveySite(9.0f, 0.2f),
+                           SurveySite(14.0f, 0.1f)};
+    const auto selected = SelectSurveyWaterfalls(sites, kSurveyCrestDepth);
+    EXPECT_EQ(selected.count, 2u);
+    EXPECT_EQ(selected.indices, (std::array<std::size_t, 2>{1, 3})); // Drop order, baked ties.
+}
+
+TEST(WaterfallSurvey, OneDeepSiteLeadsAndTheTallestShallowSiteFillsTheSecondSlot) {
+    using Luminumbra::Rendering::SelectSurveyWaterfalls;
+    const std::array sites{SurveySite(20.0f, 0.05f),
+                           SurveySite(25.0f, 0.1f),
+                           SurveySite(3.0f, 0.5f),
+                           SurveySite(18.0f, 0.2f)};
+    const auto selected = SelectSurveyWaterfalls(sites, kSurveyCrestDepth);
+    EXPECT_EQ(selected.count, 2u);
+    EXPECT_EQ(selected.indices, (std::array<std::size_t, 2>{2, 1}));
+    // Deep sites arriving late still displace shallow ones in both ranks.
+    const std::array late{SurveySite(40.0f, 0.05f),
+                          SurveySite(35.0f, 0.1f),
+                          SurveySite(4.0f, 0.3f),
+                          SurveySite(2.0f, 0.3f)};
+    EXPECT_EQ(SelectSurveyWaterfalls(late, kSurveyCrestDepth).indices,
+              (std::array<std::size_t, 2>{2, 3}));
+}
+
+TEST(WaterfallSurvey, EqualDropTiesKeepBakedOrderWithinEachDepthClass) {
+    using Luminumbra::Rendering::SelectSurveyWaterfalls;
+    const std::array deep{SurveySite(8.0f, 0.3f),
+                          SurveySite(8.0f, 0.5f),
+                          SurveySite(8.0f, 0.4f),
+                          SurveySite(8.0f, 0.9f)};
+    EXPECT_EQ(SelectSurveyWaterfalls(deep, kSurveyCrestDepth).indices,
+              (std::array<std::size_t, 2>{0, 1}));
+    const std::array shallow{
+        SurveySite(8.0f, 0.05f), SurveySite(8.0f, 0.1f), SurveySite(8.0f, 0.15f)};
+    EXPECT_EQ(SelectSurveyWaterfalls(shallow, kSurveyCrestDepth).indices,
+              (std::array<std::size_t, 2>{0, 1}));
+    // A deep tie leads a shallow tie of the same drop regardless of baked order.
+    const std::array mixed{SurveySite(8.0f, 0.05f), SurveySite(8.0f, 0.3f)};
+    EXPECT_EQ(SelectSurveyWaterfalls(mixed, kSurveyCrestDepth).indices,
+              (std::array<std::size_t, 2>{1, 0}));
+}
+
+TEST(WaterfallSurvey, DepthCallbackRunsOncePerSite) {
+    using Luminumbra::Rendering::SelectSurveyWaterfalls;
+    const std::array sites{SurveySite(1.0f, 0.1f),
+                           SurveySite(2.0f, 0.3f),
+                           SurveySite(3.0f, 0.05f),
+                           SurveySite(4.0f, 0.4f)};
+    std::size_t calls = 0;
+    const auto selected = SelectSurveyWaterfalls(sites, [&](const auto& site) {
+        ++calls;
+        return site.crest.y;
+    });
+    EXPECT_EQ(calls, sites.size());
+    EXPECT_EQ(selected.indices, (std::array<std::size_t, 2>{3, 1}));
+    calls = 0;
+    const auto none = SelectSurveyWaterfalls({}, [&](const auto&) {
+        ++calls;
+        return 1.0f;
+    });
+    EXPECT_EQ(none.count, 0u);
+    EXPECT_EQ(calls, 0u);
 }
 
 TEST(WaterfallSurvey, FramesDownstreamAndHandlesDegenerateRuns) {
@@ -3778,7 +3883,8 @@ TEST(WaterfallSurvey, BakedEndpointsAreaFacingAndDiagnosticIndicesStayTogether) 
     ASSERT_EQ(pass.waterfall_sites().size(), site_count);
     EXPECT_EQ(pass.waterfall_sites().front().crest, expected_crest);
     EXPECT_FLOAT_EQ(pass.sheet_diagnostic(0).top_y, expected_top);
-    const auto selected = Luminumbra::Rendering::SelectSurveyWaterfalls(pass.waterfall_sites());
+    const auto selected = Luminumbra::Rendering::SelectSurveyWaterfalls(
+        pass.waterfall_sites(), [](const Luminumbra::Rendering::WaterfallSite&) { return 1.0f; });
     EXPECT_GT(selected.count, 0u);
     pass.waterfall_cache().clear();
     EXPECT_EQ(pass.waterfall_sites().size(), site_count); // Cache retirement retains baked sites.

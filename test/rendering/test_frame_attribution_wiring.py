@@ -872,6 +872,34 @@ class GpuStageAttributionWiring(unittest.TestCase):
         self.assertIn('return;', block(prepare, 'if (!draw_upload_frame('))
         self.assertNotIn('m_pass_timing', prepare)
 
+    def test_failed_capture_discards_each_abandoned_presentation(self):
+        capture = block(read(CLIENT / 'core/ScenarioRunnerCapture.cpp'),
+                        'deps.render_and_read =')
+        begin = capture.index('renderPipeline.begin_gpu_pass_timing_presentation();')
+        end = capture.index('renderPipeline.end_gpu_pass_timing_presentation();')
+        open_presentation = capture[begin:end]
+        failures = list(re.finditer(r'\breturn false;', open_presentation))
+        discard = 'renderPipeline.discard_gpu_pass_timing_presentation();'
+        self.assertEqual(len(failures), 3)
+        self.assertEqual(capture.count(discard), 3)
+        for failure in failures:
+            branch = open_presentation[open_presentation.rfind('{', 0, failure.start()):
+                                       failure.start()]
+            self.assertEqual(branch.count(discard), 1)
+            if 'renderPipeline.end_diagnostic_capture();' in branch:
+                self.assertLess(branch.index(discard),
+                                branch.index('renderPipeline.end_diagnostic_capture();'))
+
+    def test_discard_presentation_wrapper_only_forwards_when_enabled(self):
+        wrapper = block(self.pipeline,
+                        'void RenderPipeline::discard_gpu_pass_timing_presentation()')
+        self.assertEqual(compact(wrapper),
+                         'if (m_pass_timing) m_pass_timing->discard_presentation();')
+        self.assertNotIn('drain_gpu_pass_timing', wrapper)
+        self.assertNotIn('end_presentation', wrapper)
+        self.assertIn('void discard_gpu_pass_timing_presentation();',
+                      read(CLIENT / 'rendering/RenderPipeline.h'))
+
     def test_mixed_presentations_use_one_counter_and_flush_on_exit(self):
         header = read(CLIENT / 'app/GpuPassTiming.h')
         begin = block(header, 'void begin_presentation()')
@@ -3080,7 +3108,7 @@ class CloudRenderingWiring(unittest.TestCase):
         return eval(compile(tree, "<cloud scalar>", "eval"), {"__builtins__": {}}, values)
 
     def test_cloud_horizon_is_continuous_for_clear_and_storm(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         fade = block(source, "float cloudHorizonFade(")
         expression = re.search(r"return (.*?);", fade, re.S).group(1)
         march = block(source, "vec3 renderClouds(")
@@ -3096,7 +3124,7 @@ class CloudRenderingWiring(unittest.TestCase):
             self.assertEqual(sample(1.0), 1.0)
 
     def test_cloud_volume_has_independent_height_and_advects_both_scales(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         noise = compact(block(source, "float cloudNoise3D("))
         self.assertIn("vec3 cell = floor(p)", noise)
         self.assertEqual(noise.count("hash("), 8)
@@ -3122,7 +3150,7 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("kLightSteps = 5", march)
 
     def test_cloud_opacity_is_applied_once_and_empty_volume_preserves_sky(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         march = compact(block(source, "vec3 renderClouds("))
         self.assertIn("vec3 stepColor = sunTerm + ambient;", march)
         self.assertIn("scatter += transmittance * stepColor * (1.0 - stepExt)", march)
@@ -3131,7 +3159,7 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("float alpha = clamp((1.0 - transmittance) * horizonFade, 0.0, 1.0)", march)
 
     def test_night_clouds_receive_no_sunlight_or_warm_power_grade(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         march = block(source, "vec3 renderClouds(")
         expression = re.search(r"float sunlight = (.*?);", march, re.S).group(1)
         for elevation in (-1.0, -0.1, -0.08, -0.04, -0.001, 0.0):
@@ -3144,7 +3172,7 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("pow(graded, mix(vec3(1.0), vec3(0.9, 0.95, 1.05), dayFactor))", source)
 
     def test_daylight_lobe_hands_subhorizon_light_to_coloured_twilight(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         main = block(source, "void main()")
         expression = re.search(r"float solarVisibility = (.*?);", main, re.S).group(1)
         for elevation in (-1.0, -0.422618, -0.309017, -0.207912, -0.035):
@@ -3614,7 +3642,7 @@ class StormLightningWiring(unittest.TestCase):
 
     def test_storm_does_not_add_a_night_visibility_floor(self):
         weather = read(ROOT / "res/shaders/weather_system.frag")
-        sky = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        sky = read(ROOT / "res/shaders/skybox.frag")
         self.assertNotIn("floorLift", weather)
         self.assertNotIn("stormMurk", sky)
         self.assertNotIn("nightStormFloor", sky)
@@ -5323,6 +5351,13 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                           "res/shaders/volumetric_lighting.frag"})
         for path, expected in inventory["regression_inputs"].items():
             self.assertEqual(hashlib.sha256(read(ROOT / path).encode()).hexdigest(), expected)
+
+    def test_froxel_sun_visibility_filters_and_floors_comparisons(self):
+        shader = read(ROOT / "res/shaders/froxel_inject.comp")
+        self.assertIn("const float kSunVisibilityFloor = 0.25;", shader)
+        self.assertIn("kFilterRadiusFroxels", shader)
+        self.assertIn("kBiasTexels", shader)
+        self.assertNotIn("(proj.z - 0.002 > occDepth)", shader)
 
 
 class LaterDiagnosticSubmissionWiring(unittest.TestCase):

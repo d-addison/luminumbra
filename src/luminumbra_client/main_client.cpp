@@ -889,7 +889,8 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                                 .cloud_coverage = clouds.enabled ? clouds.coverage_amount : 0.0,
                                 .mean_display_luma = health.mean_luminance * 255.0,
                                 .ground_band_luma = health.ground_band_mean_luminance * 255.0,
-                                .frame_health = health.verdict};
+                                .frame_health = health.verdict,
+                                .defects = health.defects};
                             metrics.set_rendered_weather(renderPipeline.get_weather_state(),
                                                          renderPipeline.get_weather_type(),
                                                          renderPipeline.get_weather_intensity());
@@ -2180,7 +2181,6 @@ int main(int argc, char* argv[]) {
         // The placeholder was written at the top of main(); the in-process verdict uses the
         // same mode (--survey) and overwrites it only once the run is evaluated.
         capture_verdict = std::make_unique<Luminumbra::Rendering::CaptureVerdict>(verdict_mode);
-        capture_verdict->set_weather_pin(pin_clear_weather);
         g_app.capture.verdict = capture_verdict.get();
     }
     const auto refuse_verdict_run = [&](std::string_view reason) {
@@ -2236,6 +2236,10 @@ int main(int argc, char* argv[]) {
         g_app.capture.timelapse_frames >
             static_cast<int>(Luminumbra::Rendering::CaptureVerdict::kMaxFrames)) {
         return refuse_verdict_run("frame limit exceeded (10000)");
+    }
+    // Record the pin label only once the run is accepted.
+    if (capture_verdict && pin_clear_weather) {
+        capture_verdict->set_weather_pin(true);
     }
     if (g_app.capture.timelapse_frames > 0) {
         std::error_code _tl_ec;
@@ -7222,6 +7226,22 @@ int main(int argc, char* argv[]) {
                                                 const auto health =
                                                     Luminumbra::Rendering::AnalyzeFrameHealth(
                                                         vw, vh, px, pos_rgb16f, albedo_rgb8);
+                                                Luminumbra::Rendering::CaptureVerdictFrame
+                                                    scan_metrics;
+                                                scan_metrics.defects = health.defects;
+                                                scan_metrics.set_rendered_weather(
+                                                    renderPipeline.get_weather_state(),
+                                                    renderPipeline.get_weather_type(),
+                                                    renderPipeline.get_weather_intensity());
+                                                if (health.defects.likely_edge_black_wedge() ||
+                                                    scan_metrics.likely_bright_specks()) {
+                                                    LUMINUMBRA_CORE_WARN(
+                                                        "Frame-health defects: edge pixels {}, "
+                                                        "bright specks {} ({:.2f}/MP)",
+                                                        health.defects.edge_black.pixels,
+                                                        health.defects.bright_speck_count,
+                                                        health.defects.bright_speck_per_megapixel);
+                                                }
                                                 {
                                                     std::filesystem::path hp(
                                                         g_app.capture.frame_scan_path);
@@ -7230,7 +7250,8 @@ int main(int argc, char* argv[]) {
                                                         hp, std::ios::binary | std::ios::trunc);
                                                     const std::string j =
                                                         Luminumbra::Rendering::FrameHealthToJson(
-                                                            health);
+                                                            health,
+                                                            scan_metrics.bright_specks_evaluated());
                                                     hf.write(
                                                         j.data(),
                                                         static_cast<std::streamsize>(j.size()));
