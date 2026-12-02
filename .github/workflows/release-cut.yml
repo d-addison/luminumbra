@@ -111,10 +111,13 @@ jobs:
                          --branch "${RUNNER_TEMP}/release-branch.json" \
                          --statuses "${RUNNER_TEMP}/release-statuses.json" > "${RUNNER_TEMP}/release-gates-$branch.log" 2>&1; then
                     release_gate=pass
-                  fi
-                  if git cat-file -e "$head:docs/release-gates/v${candidate}.json" &&
-                     git ls-tree --name-only "$head" "docs/release-gates/verdicts/v${candidate}/" | grep -q .; then
-                    native_gate=pass
+                    # Native evidence labels the same validator run (it validates the
+                    # verdicts): it can pass only when that run succeeded and the record and
+                    # verdict files exist. A failed run leaves native_gate=fail.
+                    if git cat-file -e "$head:docs/release-gates/v${candidate}.json" &&
+                       git ls-tree --name-only "$head" "docs/release-gates/verdicts/v${candidate}/" | grep -q .; then
+                      native_gate=pass
+                    fi
                   fi
                   cat "${RUNNER_TEMP}/release-gates-$branch.log" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
                 fi

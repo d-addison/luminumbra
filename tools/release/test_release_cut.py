@@ -1281,6 +1281,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('milestones?state=all&per_page=100', shell)
         self.assertIn('--repository-id "$RELEASE_REPOSITORY_ID"', shell)
 
+    def test_native_evidence_passes_only_after_the_validator_run_succeeded(self):
+        # native-evidence is a label for the same validate_release_gates.py run that sets
+        # release-gates: record and verdict files alone must never mark it pass.
+        shell = job_blocks(self.workflow)["decide"].split("        run: |\n", 1)[1]
+        main = self.branch_blocks(shell)[0]
+        self.assertEqual(main.count("native_gate=pass"), 1)
+        success = re.search(r"(?m)^( +)release_gate=pass\n", main)
+        self.assertIsNotNone(success, "main must set release_gate=pass when the validator succeeds")
+        closing = re.search(rf"(?m)^{success[1][:-2]}fi\n", main[success.end():])
+        self.assertIsNotNone(closing)
+        success_body = main[success.end():success.end() + closing.start()]
+        self.assertIn("native_gate=pass", success_body)
+        self.assertEqual(main.count("validate_release_gates.py"), 1)
+
     def test_decide_passes_devel_version_and_ancestry_before_the_loop(self):
         shell = job_blocks(self.workflow)["decide"].split("        run: |\n", 1)[1]
         before, loop = shell.split("for branch in main devel; do", 1)
