@@ -494,6 +494,31 @@ database entries, unreadable or malformed inputs, publication failures and
 compiler/tidy failures remain failures. At or below 5 variants replay proceeds.
 Dependency scans remain exhaustive; the budget bounds replay work only.
 
+Dependency scans stay exhaustive whenever they prove something: a changed
+source or header, or a full selection that fits the replay budget. A full
+selection with no changed source or header (an empty or uncertain diff, or a
+non-C++ input) selects every variant regardless of scans, so when a compiler's
+database alone exceeds the replay budget the deferral is certain and the scans
+are skipped. The report records `scan_skipped` and the
+`*_unconfigured_sources` field says it was not evaluated.
+
+The `route` step never selects translation units: its summary always shows
+`selected: []` and carries a `selection_note` saying so. The `ci` step prints
+why it selected (changed paths, or the full-selection reason), the selected
+count and its first entries, and one progress line per finished scan, compile
+and tidy unit on stderr.
+
+The `ci` command also owns a wall-clock budget, `CI_TIME_BUDGET_SECONDS`
+(1200, overridable with `--time-budget-seconds`), covering scans, compiles and
+tidy. The fast-compile job has `timeout-minutes: 35` and spends several
+minutes on checkout, dependency restore and two configures first, so the budget
+stays at least 15 minutes below the job limit. Units that have not started
+when the budget ends are skipped, and any external tool still running is killed
+at the deadline. The command then publishes evidence with
+`status: budget_exceeded`, a `reason`, the `unfinished` units per phase and a
+`progress` snapshot, and exits with status 3 instead of being cancelled by the
+job timeout with no evidence.
+
 The sizing estimate is 60 CPU-seconds per GCC compile and 90 CPU-seconds per
 tidy configuration, with two tidy configurations per Clang variant. Five total
 variants allow at most 7 replay minutes on two vCPUs, including partially
