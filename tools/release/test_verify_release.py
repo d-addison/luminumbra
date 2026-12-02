@@ -800,6 +800,17 @@ class VerifyReleaseTests(unittest.TestCase):
         self.write_verdict("survey.json", mode="survey", checks=[native_verdict()["checks"][-1]])
         self.assertEqual(self.run_with()["native-verdicts"].status, "PASS")
 
+    def test_smoke_is_optional_but_validated_when_present(self):
+        from test_native_smoke import smoke_record
+        self.assertEqual(self.run_with()["native-verdicts"].status, "PASS")
+        report = smoke_record(VERSION, COMMIT)
+        path = self.verdicts / "smoke.json"
+        path.write_text(json.dumps(report), encoding="utf-8")
+        self.assertEqual(self.run_with()["native-verdicts"].status, "PASS")
+        report["frames"]["count"] = 1
+        path.write_text(json.dumps(report), encoding="utf-8")
+        self.assertFailed(self.run_with(), "native-verdicts")
+
     def test_native_verdict_structure_is_required(self):
         passing = native_verdict()
         checks = passing["checks"]

@@ -19,6 +19,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import validate_release_gates as gate
+from test_native_smoke import smoke_record
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1265,6 +1266,7 @@ class _GitFixture:
         self.verdicts_path = self.root / "verdicts"
         self.verdicts_path.mkdir()
         self.write_verdict("timelapse.json")
+        (self.verdicts_path / "smoke.json").write_text(json.dumps(smoke_record(VERSION, self.base)), encoding="utf-8")
 
     def write_verdict(self, name: str, **overrides) -> None:
         report = verdict(self.tag)
@@ -1335,12 +1337,111 @@ class _GitFixture:
                                                stderr.getvalue().encode())
 
 
+class SmokeRecordTests(unittest.TestCase):
+    def validate(self, report):
+        return gate.validate_smoke_record(json.dumps(report).encode(), "smoke.json", VERSION, (COMMIT,))
+
+    def test_honest_smoke(self):
+        self.validate(smoke_record(VERSION, COMMIT))
+
+    def test_claimed_pass_contradictions_are_rejected(self):
+        cases = (
+            ("steps.boot-menu", lambda r: r["steps"][0].update(status="fail", failure="nonzero-exit", exit_code=1)),
+            ("unhealthy", lambda r: r["frames"]["records"][0].update(anomalous=True)),
+            ("sun_elevation_min", lambda r: r["frames"].update(sun_elevation_min=0)),
+            ("sun_elevation_max", lambda r: r["frames"].update(sun_elevation_max=0)),
+            ("count", lambda r: r["frames"].update(count=96)),
+            ("world-mismatch", lambda r: r["steps"][3]["evidence"]["phase"].update(world_hash="b" * 16)),
+            ("id/order", lambda r: r["steps"].reverse()),
+            ("duration_ms", lambda r: r["steps"][0].update(duration_ms=999999)),
+            ("elapsed_ms", lambda r: r.update(elapsed_ms=1503000)),
+            ("elapsed_ms", lambda r: r.update(elapsed_ms=0)),
+            ("commit", lambda r: r.update(commit="f" * 40)),
+            ("client.git_sha", lambda r: r["client"].update(git_sha="f" * 12)),
+            ("client.version", lambda r: r["client"].update(version="1.2.3")),
+            ("version_json", lambda r: r["steps"][0]["evidence"].update(version_json="")),
+            ("UTF-8", lambda r: r["steps"][1]["evidence"].update(verdict_json="\ud800")),
+            ("finite", lambda r: r.update(time_budget_seconds=10**1000)),
+            ("exit_code", lambda r: r["steps"][0].update(exit_code=None)),
+            ("keys", lambda r: r.update(extra=True)),
+            ("keys", lambda r: r["steps"][0]["evidence"].update(extra=True)),
+            ("keys", lambda r: r["frames"]["records"][0].update(extra=True)),
+            ("four steps", lambda r: r["steps"].pop()),
+            ("clean_quit", lambda r: r["steps"][0].update(clean_quit=False)),
+            ("client.sha256", lambda r: r["client"].update(sha256="A" * 64)),
+            ("client.size", lambda r: r["client"].update(size=True)),
+            ("verdict_sha256", lambda r: r["frames"].update(verdict_sha256="b" * 64)),
+            ("simulation_tick", lambda r: r["frames"]["records"][1].update(simulation_tick=0)),
+            ("finite", lambda r: r["frames"]["records"][0].update(sun_elevation_degrees=1e309)),
+            ("edited_chunk_ids", lambda r: r["steps"][2]["evidence"]["phase"].update(edited_chunk_ids=[True])),
+            ("missing-artifact", lambda r: r["steps"][2]["evidence"].update(phase=None)),
+            ("failure", lambda r: r.update(failure="forged failure")),
+        )
+        for field, mutate in cases:
+            report = smoke_record(VERSION, COMMIT)
+            mutate(report)
+            with self.subTest(field=field), self.assertRaisesRegex(gate.GateError, field + "|invalid JSON constant"):
+                self.validate(report)
+
+    def test_native_verdict_is_cross_checked_instead_of_trusting_copied_frames(self):
+        report = smoke_record(VERSION, COMMIT)
+        raw = json.loads(report["steps"][1]["evidence"]["verdict_json"])
+        raw["frame_records"][0]["anomalous"] = True
+        report["steps"][1]["evidence"]["verdict_json"] = json.dumps(raw)
+        report["frames"]["verdict_sha256"] = gate.hashlib.sha256(json.dumps(raw).encode()).hexdigest()
+        with self.assertRaisesRegex(gate.GateError, "records contradict verdict"):
+            self.validate(report)
+
+    def test_directory_refuses_changed_opened_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.json"
+            path.write_text(json.dumps(verdict()), encoding="utf-8")
+            identity = os.lstat(path)
+            other = Path(directory) / "other.txt"
+            other.write_text("replacement", encoding="utf-8")
+            replacement = os.lstat(other)
+            self.assertNotEqual(identity.st_ino, replacement.st_ino)
+            with mock.patch.object(gate.os, "lstat", return_value=replacement), \
+                    self.assertRaisesRegex(gate.GateError, "identity changed"):
+                gate.validate_native_verdicts(directory, VERSION, (COMMIT,))
+
+    def test_directory_requires_smoke_and_capture_separately(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "capture.json").write_text(json.dumps(verdict()), encoding="utf-8")
+            gate.validate_native_verdicts(root, VERSION, (COMMIT,))
+            with self.assertRaisesRegex(gate.GateError, "requires smoke.json"):
+                gate.validate_native_verdicts(root, VERSION, (COMMIT,), require_smoke=True)
+            (root / "smoke.json").write_text(json.dumps(smoke_record(VERSION, COMMIT)), encoding="utf-8")
+            gate.validate_native_verdicts(root, VERSION, (COMMIT,), require_smoke=True)
+            (root / "duplicate.json").write_bytes((root / "smoke.json").read_bytes())
+            with self.assertRaisesRegex(gate.GateError, "named smoke.json"):
+                gate.validate_native_verdicts(root, VERSION, (COMMIT,), require_smoke=True)
+            (root / "duplicate.json").unlink()
+            (root / "capture.json").unlink()
+            with self.assertRaisesRegex(gate.GateError, "no capture verdicts"):
+                gate.validate_native_verdicts(root, VERSION, (COMMIT,))
+            (root / "capture.json").write_text(json.dumps(verdict()), encoding="utf-8")
+            failed = smoke_record(VERSION, COMMIT)
+            failed["steps"][3].update(status="fail", failure="world-mismatch")
+            failed["steps"][3]["evidence"]["phase"]["world_hash"] = "b" * 16
+            failed.update(result="world-mismatch", failure="reload: world-mismatch")
+            self.validate(failed)
+            (root / "smoke.json").write_text(json.dumps(failed), encoding="utf-8")
+            with self.assertRaisesRegex(gate.GateError, "result is not pass"):
+                gate.validate_native_verdicts(root, VERSION, (COMMIT,), require_smoke=True)
+            (root / "smoke.json").write_text(json.dumps(verdict()), encoding="utf-8")
+            with self.assertRaisesRegex(gate.GateError, "smoke schema"):
+                gate.validate_native_verdicts(root, VERSION, (COMMIT,))
+
+
 class GitTests(_GitFixture, unittest.TestCase):
     def test_version_verdicts_may_be_committed_alongside_gate_record(self):
         directory = f"docs/release-gates/verdicts/v{VERSION}"
         files = dict(self.base_files, **{
             RECORD_PATH: ("100644", json.dumps(record(self.base)).encode()),
             f"{directory}/timelapse.json": ("100644", json.dumps(verdict(self.base)).encode()),
+            f"{directory}/smoke.json": ("100644", json.dumps(smoke_record(VERSION, self.base)).encode()),
         })
         candidate = self.commit(files, self.base)
         self.promote(candidate)
@@ -1648,6 +1749,12 @@ class CliTests(_GitFixture, unittest.TestCase):
         checks = rule_stream(*pages(run(head_sha=self.tag)))
         result = self.invoke_gate([*args, "--verdicts", str(self.verdicts_path)], input=checks)
         self.assertEqual(result.returncode, 0, result.stderr)
+        saved_smoke = (self.verdicts_path / "smoke.json").read_bytes()
+        (self.verdicts_path / "smoke.json").unlink()
+        missing_smoke = self.invoke_gate([*args, "--verdicts", str(self.verdicts_path)], input=checks)
+        self.assertEqual(missing_smoke.returncode, 1)
+        self.assertIn(b"requires smoke.json", missing_smoke.stderr)
+        (self.verdicts_path / "smoke.json").write_bytes(saved_smoke)
         # No directory argument, a missing directory and an empty directory all fail closed.
         empty = self.root / "empty-verdicts"
         empty.mkdir()
@@ -1851,7 +1958,7 @@ class WiringTests(unittest.TestCase):
             r'"\$\{CMAKE_CURRENT_SOURCE_DIR\}/release/test_validate_release_gates.py"\s+([^)]*)\)',
             cmake)
         expected = {
-            "ReleaseGatesScriptContract": "RecordTests ApiTests StatusTests GitCommandTests WiringTests",
+            "ReleaseGatesScriptContract": "RecordTests ApiTests StatusTests GitCommandTests WiringTests SmokeRecordTests",
             "ReleaseGatesGitContract": "GitTests",
             "ReleaseGatesCliContract": "CliTests",
             "ReleaseGatesProtectionContract": "ProtectionTests",
