@@ -4605,6 +4605,41 @@ class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
         self.assertIn("--format=tar", verify)
         self.assertIn("fetch-depth: 0", verify)
 
+    def test_windows_git_archive_keeps_committed_line_endings(self):
+        # #1672 review: Git for Windows converts `* text=auto` files to CRLF in `git archive`
+        # unless core.autocrlf=false and core.eol=lf are set, so archived verdicts stop
+        # matching their committed blobs.
+        workflows = {path.name: path.read_text(encoding="utf-8")
+                     for path in sorted((ROOT / ".github/workflows").glob("*.yml"))}
+        self.assertEqual(windows_git_archive_violations(workflows), [])
+        bad = ("name: x\njobs:\n  verify:\n    runs-on: [self-hosted, windows, x64]\n    steps:\n"
+               "      - name: Extract\n        run: |\n          git archive --format=tar HEAD docs\n"
+               "  linux:\n    runs-on: ubuntu-24.04\n    steps:\n"
+               "      - name: Source\n        run: git archive --format=tar HEAD\n")
+        self.assertEqual(windows_git_archive_violations({"bad.yml": bad}),
+                         [("bad.yml", "verify", "git archive --format=tar HEAD docs")])
+        good = bad.replace("git archive --format=tar HEAD docs",
+                           "git -c core.autocrlf=false -c core.eol=lf archive --format=tar HEAD docs")
+        self.assertEqual(windows_git_archive_violations({"good.yml": good}), [])
+
+
+def windows_git_archive_violations(workflows):
+    """`git archive` lines in Windows jobs that do not pin LF output."""
+    found = []
+    for name, workflow in sorted(workflows.items()):
+        if "\njobs:\n" not in workflow:
+            continue
+        for job_id, block in jobs(workflow).items():
+            if "windows" not in (value(block, "runs-on", 4) or "").lower():
+                continue
+            for line in block.splitlines():
+                text = line.strip()
+                if text.startswith("#") or not re.search(r"\bgit\b(?:\s+-c\s+\S+)*\s+archive\b", text):
+                    continue
+                if "core.autocrlf=false" not in text or "core.eol=lf" not in text:
+                    found.append((name, job_id, text))
+    return found
+
 
 class WorkflowCacheCleanupPolicyTests(unittest.TestCase):
     @classmethod

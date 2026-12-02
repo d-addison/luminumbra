@@ -136,7 +136,7 @@ jobs:
         run: |
           set -euo pipefail
           verdict_path="docs/release-gates/verdicts/$RELEASE_TAG"
-          git archive --format=tar --output="$VERIFY_ROOT/verdicts.tar" "$EXPECTED_COMMIT" "$verdict_path"
+          git -c core.autocrlf=false -c core.eol=lf archive --format=tar --output="$VERIFY_ROOT/verdicts.tar" "$EXPECTED_COMMIT" "$verdict_path"
           python -I -B - <<'PY'
           import os
           from pathlib import Path
