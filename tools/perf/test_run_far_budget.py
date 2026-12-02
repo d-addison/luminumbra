@@ -18,7 +18,123 @@ import far_budget as budget
 import render_runner_process as process
 import run_far_budget as runner
 import qualification_matrix as matrix_lib
+import render_contract as contract
 from test_far_budget import synthetic_capture
+from test_plan_qualification import committed, with_pose
+from test_render_contract import artifact as synthetic_artifact
+
+
+def client_cli_overrides(command):
+    """Model the recorder using its source lists, so new runner flags fail closed.
+
+    Native recorder tests cover the parsing semantics; this device-free check
+    binds both runners' actual launch argv to the same classification lists.
+    """
+    source = (budget.ROOT / 'src/luminumbra_client/app/RenderBenchmarkReport.h').read_text(
+        encoding='utf-8').split('inline nlohmann::json render_overrides(', 1)[1]
+    lists = {name: set(re.findall(r'"([^"\\]*)"', body)) for name, body in re.findall(
+        r'const(?:expr)? std::(?:vector|array)<[^;]+?> (\w+) = \{([^}]+)\};', source)}
+    flags = lists['flags'] | lists.get('window_control_flags', set())
+    options = lists['options']
+    result = {}
+    index = 1
+    while index < len(command):
+        name, assigned, value = command[index].partition('=')
+        index += 1
+        if not assigned and name in flags:
+            continue
+        has_value = not assigned and index < len(command) and not command[index].startswith('--')
+        if has_value:
+            value = command[index]
+            index += 1
+        if name not in options:
+            result['cli:' + name] = value if assigned or has_value else 'true'
+    return result
+
+
+class RunnerOverrideContractTests(unittest.TestCase):
+    class LaunchChecked(Exception):
+        """Stop after inspecting launch arguments, before any process executes."""
+
+    def check_launch(self, command, **kwargs):
+        declaration = Path(command[command.index('--declare-render-overrides') + 1])
+        declared = json.loads(declaration.read_text(encoding='utf-8'))
+        active = client_cli_overrides(command)
+        if kwargs['environment'].get('LUMIN_GL_DEBUG') == '1':
+            active['env:LUMIN_GL_DEBUG'] = '1'
+        data = synthetic_artifact()
+        data['settings']['effective_render'].update(window_mode='headless', window_visible=False)
+        data['debug_overrides'] = dict(active=active, declared=declared)
+        contract.validate(data, qualified_renderer=data['adapter']['renderer'])
+        raise self.LaunchChecked
+
+    def test_qualification_and_debug_launch_argv_match_declarations(self):
+        qualification = runner.qualification
+        matrix = with_pose(committed())
+        seen = set()
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            for cell in matrix_lib.cells(matrix):
+                if matrix_lib.readiness(cell, budget.ROOT)[0] != 'ready':
+                    continue
+                with self.subTest(cell=cell['id']):
+                    with mock.patch.object(qualification, 'run_client_process',
+                                           side_effect=self.check_launch) as launch:
+                        with self.assertRaises(self.LaunchChecked):
+                            qualification.run_cell(cell, matrix, client='client', out_dir=out,
+                                root=budget.ROOT, python=sys.executable, checker='checker',
+                                timeout_seconds=1, environment={}, checker_canonical=True,
+                                matrix_canonical=True, build_manifest=None, runtime_root=budget.ROOT)
+                        command = launch.call_args.args[0]
+                        work = out / 'work' / cell['id']
+                        with self.assertRaises(self.LaunchChecked):
+                            qualification.run_gl_debug_pass(cell, command, client='client',
+                                build_manifest=None, systems_config=budget.ROOT / 'data/common/systems.json',
+                                runtime_root=budget.ROOT, out_dir=out, work=work, environment={},
+                                timeout_seconds=1, performance_data={}, performance_client={},
+                                performance_receipt={})
+                        self.assertEqual(launch.call_count, 2)
+                    seen.add(cell['kind'])
+        self.assertEqual(seen, {'fixed_view', 'traversal'})
+
+    def test_far_budget_launch_argv_match_declarations(self):
+        matrix = budget.load_matrix()
+        seen = set()
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            for cell in budget.cells(matrix):
+                world = dict(next(world for world in matrix['worlds'] if world['id'] == cell['world']),
+                             pose=dict(x=1.0, y=2.0, z=3.0, yaw=4.0, pitch=5.0))
+                with self.subTest(cell=cell['id']), \
+                        mock.patch.object(runner.qualification, 'run_client_process',
+                                          side_effect=self.check_launch) as launch, \
+                        mock.patch.object(runner, 'snapshot_script', return_value=out / 'script'):
+                    with self.assertRaises(self.LaunchChecked):
+                        runner.launch_cell(out, matrix, cell, world, client=Path('client'),
+                            runtime_root=budget.ROOT, build_manifest=None, timeout=1)
+                    launch.assert_called_once()
+                    seen.add(cell['workload'])
+        self.assertEqual(seen, {'settled', 'traversal'})
+
+    def test_undeclared_runner_flags_are_refused(self):
+        for arguments, expected in (([], {}), (['--render-scale', '0'], {'cli:--render-scale': '0'}),
+                                    (['--unknown'], {'cli:--unknown': 'true'}),
+                                    (['--hidden-window', 'successor'], {'cli:successor': 'true'}),
+                                    (['--hidden-window', '--hidden-window'], {}),
+                                    (['--hidden-window', '--window-mode', 'headless'], {}),
+                                    (['--hidden-window', '--window-mode=windowed'], {}),
+                                    (['--hidden-window='], {'cli:--hidden-window': ''}),
+                                    (['--hidden-window=0'], {'cli:--hidden-window': '0'})):
+            with self.subTest(arguments=arguments):
+                active = client_cli_overrides(['client'] + arguments)
+                self.assertEqual(active, expected)
+                data = synthetic_artifact()
+                data['debug_overrides'] = dict(active=active, declared={})
+                if expected:
+                    with self.assertRaisesRegex(ValueError, 'undeclared or mismatched'):
+                        contract.validate(data, qualified_renderer=data['adapter']['renderer'])
+                else:
+                    contract.validate(data, qualified_renderer=data['adapter']['renderer'])
 
 
 def write_evidence(root, cell, data):
