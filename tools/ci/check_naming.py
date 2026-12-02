@@ -67,8 +67,15 @@ C_TOKENS = re.compile(
 )
 FLAG = re.compile(r'"(--[a-z0-9][a-z0-9-]*)"')
 PY_FLAG = re.compile(r'[rRuU]?(["\'])(--[a-z0-9][a-z0-9-]*)\1')
-UNIFORM = re.compile(r"^\s*(?:layout\s*\([^)]*\)\s*)?uniform\s+(?:(?:highp|mediump|lowp)\s+)?"
+# A declaration starts at a statement boundary: line start, or right after
+# ``;``, ``{`` or ``}`` (so a second declaration on the same line is seen).
+# Comments and literals are blanked by strip_c before this runs.
+UNIFORM = re.compile(r"(?:^|(?<=[;{}]))\s*(?:layout\s*\([^)]*\)\s*)?uniform\s+"
+                     r"(?:(?:highp|mediump|lowp)\s+)?"
                      r"\w+\s+([A-Za-z_]\w*)(?=\s*(?:\[|[=,;]))", re.MULTILINE)
+LAYOUT = re.compile(r"\blayout\s*\(")
+# A compute stage declares its work-group size inside a layout qualifier.
+LOCAL_SIZE = re.compile(r"\blocal_size_[xyz](?:_id)?\s*=")
 CMAKE_TARGET = re.compile(r"\b(?:add_executable|add_library|add_custom_target)\s*\(\s*([A-Za-z0-9_.-]+)"
                           r"|\badd_test\s*\(\s*NAME\s+([A-Za-z0-9_.-]+)", re.IGNORECASE)
 
@@ -196,12 +203,24 @@ def uniform_names(code: str):
                 start = index + 1
 
 
+def declares_local_size(code: str) -> bool:
+    """True when a layout(...) qualifier assigns local_size_x, _y or _z."""
+    for layout in LAYOUT.finditer(code):
+        depth, index = 1, layout.end()
+        while index < len(code) and depth:
+            depth += (code[index] == "(") - (code[index] == ")")
+            index += 1
+        if LOCAL_SIZE.search(code, layout.end(), index):
+            return True
+    return False
+
+
 def shader_findings(path: str, text: str) -> list[tuple[str, str]]:
     name = PurePosixPath(path).name
     _, suffix = split_name(path)
     found = []
     code = strip_c(text)
-    if suffix in SHADER and ("local_size_" in code) != (suffix == ".comp"):
+    if suffix in SHADER and declares_local_size(code) != (suffix == ".comp"):
         found.append(("shader-stage-extension", name))
     if suffix in SHADER:
         found.extend(("uniform-prefix", uniform) for uniform in uniform_names(code)

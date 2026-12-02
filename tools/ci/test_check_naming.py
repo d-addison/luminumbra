@@ -137,6 +137,55 @@ class ContentRuleTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(MODULE.shader_findings(path, source), [])
 
+    def test_local_size_identifiers_are_not_compute_layouts(self):
+        helper = ("const int k_local_size_limit = 64;\n"
+                  "int local_size_x_budget(int local_size_y) { return k_local_size_limit; }\n"
+                  'const string note = "layout(local_size_x = 8) in;";\n')
+        self.assertEqual(MODULE.shader_findings("res/shaders/limits.glsl", helper), [])
+        self.assertEqual(MODULE.shader_findings("res/shaders/limits.frag", helper), [])
+        self.assertEqual(MODULE.shader_findings("res/shaders/limits.comp", helper),
+                         [("shader-stage-extension", "limits.comp")])
+
+    def test_compute_layouts_are_detected_across_formatting(self):
+        layouts = (
+            "layout(local_size_x = 8) in;",
+            "layout ( local_size_y=4 ) in;",
+            "layout(std430, local_size_z = 2) in;",
+            "layout(local_size_x_id = 1) in;",
+            "layout(\n    local_size_x = 8,\n    local_size_y = 8,\n    local_size_z = 1\n) in;",
+            "layout(/* tile */ local_size_x = (4 + 4)) in;",
+            "layout(local_size_x = 8) // comment ) with paren\nin;",
+        )
+        for layout in layouts:
+            with self.subTest(layout=layout):
+                source = "#version 460\n" + layout + "\nconst int k_local_size_limit = 64;\n"
+                self.assertEqual(MODULE.shader_findings("res/shaders/shared.glsl", source),
+                                 [("shader-stage-extension", "shared.glsl")])
+                self.assertEqual(MODULE.shader_findings("res/shaders/reduce.comp", source), [])
+                self.assertEqual(MODULE.shader_findings("res/shaders/reduce.frag", source),
+                                 [("shader-stage-extension", "reduce.frag")])
+
+    def test_uniforms_after_a_statement_boundary_on_one_line_are_checked(self):
+        cases = (
+            ("uniform float u_valid; uniform float legacyName;", ["legacyName"]),
+            ("uniform float legacyName; uniform float u_valid;", ["legacyName"]),
+            ("uniform float first; uniform float second; uniform float u_ok;", ["first", "second"]),
+            ("uniform float u_valid;uniform float legacyName;", ["legacyName"]),
+            ("uniform float u_valid; layout(binding = 1) uniform sampler2D legacyTex;", ["legacyTex"]),
+            ("uniform float u_a, b; uniform float c, u_d;", ["b", "c"]),
+            ("uniform float u_valid; /* uniform int hidden; */ uniform float legacyName;", ["legacyName"]),
+            ("uniform float u_valid; // uniform int hidden; uniform int other;\n", []),
+            ('uniform float u_valid; const string s = "; uniform float inString;";', []),
+            ("uniform Block { float member; } blockName; uniform float legacyName;", ["legacyName"]),
+            ("void f() {} uniform float legacyName;", ["legacyName"]),
+            ("uniform float u_valid; uniform Block { float member; } blockName;", []),
+            ("float not_uniform; int xuniform; float uniformity = 1.0;", []),
+        )
+        for source, names in cases:
+            with self.subTest(source=source):
+                self.assertEqual(MODULE.shader_findings("res/shaders/sample.frag", source),
+                                 [("uniform-prefix", name) for name in names])
+
     def test_uniform_declaration_lists_check_each_name(self):
         cases = (
             ("uniform float u_valid, legacyName;", ["legacyName"]),
