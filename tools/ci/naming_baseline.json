@@ -99,18 +99,6 @@
     },
     {
       "rule": "test-file-suffix",
-      "path": "test/shield/test_meshing_determinism.cpp",
-      "name": "test_meshing_determinism",
-      "count": 1
-    },
-    {
-      "rule": "test-file-suffix",
-      "path": "test/shield/test_world_generation.cpp",
-      "name": "test_world_generation",
-      "count": 1
-    },
-    {
-      "rule": "test-file-suffix",
       "path": "test/shield/test_worldgen_layer_snapshots.cpp",
       "name": "test_worldgen_layer_snapshots",
       "count": 1
