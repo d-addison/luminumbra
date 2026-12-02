@@ -5718,6 +5718,7 @@ TEST(RegionalWaterAdmission, InvalidCrestWordsAreSkippedWithoutThrowing) {
 TerrainGenParams AdmissionTerrainParams() {
     TerrainGenParams params;
     params.rivers_enabled = false;
+    params.lakes_enabled = false;
     return params;
 }
 

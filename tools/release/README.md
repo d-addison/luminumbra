@@ -84,9 +84,10 @@ The requirements follow SPDX 2.3
 ## Publication gate record
 
 The release sequence is: six pre-publication gates in order, draft release
-creation and any enabled uploads, owner review of the gate record's referenced
-evidence and manual publication, then independent download verification after
-publication.
+creation and any enabled uploads, publication, then independent download
+verification after publication. Manual tag pushes require owner review of the
+gate record's referenced evidence and manual publication. Automatic cuts use
+the gate validation and publication path described below.
 
 Before tagging `vX.Y.Z`, qualify the final source revision and record each of the
 six pre-publication gates below in `docs/release-gates/vX.Y.Z.json`. Use schema
@@ -132,7 +133,7 @@ generic issue URLs, placeholder text, abbreviated or different SHAs, local paths
 and extra fields refuse draft creation. These offline evidence-syntax checks are
 a fail-closed precondition; they do not fetch URLs or inspect record contents.
 The workflow creates a **draft** GitHub release with `gh release create --draft`
-on both the notes-file and generated-notes paths. Before publication, the repository
+on both the notes-file and generated-notes paths. For manual tag pushes, the repository
 owner must review every gate record's referenced evidence, verify that it exists
 and substantiates the qualification results and coverage on the qualified revision,
 and manually publish the draft. That evidence review and manual publication are
@@ -143,7 +144,8 @@ artifacts. Pending native coverage stays pending.
 Commit the completed record after qualification. The qualified commit must be an
 ancestor of (or equal to) the tagged commit, and both commits must lie on `main`'s
 first-parent history; their tree difference may contain only
-that version's record. Any other source, data, configuration or workflow change
+that version's record and direct JSON files in its native verdict directory.
+Any other source, data, configuration or workflow change
 requires qualification again. The validator reads the committed blob, ignoring local
 record edits. It refuses absent records, links, records larger than 64 KiB, malformed
 JSON, duplicate JSON keys, wrong types or versions, extra fields, and missing,
@@ -152,7 +154,8 @@ remain pending.
 
 The record reaches `main` through the normal promotion with strict required CI. Choose
 a first-parent `main` commit whose difference from the qualified first-parent revision
-contains only the record, wait for all required checks on that exact commit, then
+contains only the record and that version's native verdict JSON files, wait for all
+required checks on that exact commit, then
 create its signed annotated `vX.Y.Z` tag. The release
 workflow retains identity and public-tree checks, fetches `main` explicitly, and
 requires both commits on `origin/main`'s first-parent history before creating any
@@ -206,7 +209,8 @@ To evaluate captured API responses offline (Python standard library and Git):
 python3 -I -B tools/release/validate_release_gates.py \
   --repository OWNER/NAME --repository-id ID --version X.Y.Z \
   --tag-commit <40-hex tagged commit> --rules main-rules.json \
-  --branch main-branch.json --checks check-pages.json --statuses status-pages.json
+  --branch main-branch.json --checks check-pages.json --statuses status-pages.json \
+  --verdicts docs/release-gates/verdicts/vX.Y.Z
 python3 -I -B tools/release/test_validate_release_gates.py
 ```
 
@@ -269,22 +273,24 @@ uses `GH_REPO` to select the repository and an authenticated token with
 `gh release view "$GITHUB_REF_NAME" --json isDraft` with `GH_REPO` set and requires
 `isDraft` to be true. A query failure or any other result blocks upload, including
 asset replacement on a rerun after publication. All uploads must finish before
-the owner reviews the referenced evidence and manually publishes the draft; the
-workflow never publishes it automatically.
+publication. On manual tag pushes the owner reviews the referenced evidence and
+manually publishes the draft; `release.yml` itself never publishes. For automatic
+cuts, the publication job of the release-cut workflow does (see below).
 Independent release-download verification is a **post-publication** step using
 `verify_release.py` below from a fresh directory on an operator machine. Neither
 publication nor download verification is a pre-publication record entry. Keep the
 download verification report as evidence after publication; do not declare it passed
-in advance. The verifier deliberately refuses drafts, so run it only after the
-owner has published the release.
+in advance. The verifier deliberately refuses drafts and prereleases, so run it
+only after the final release has been published.
 
 ## Independent verification
 
-`verify_release.py` checks a published source release from a fresh directory on an
+`verify_release.py` checks a published release from a fresh directory on an
 operator machine, not on the release runner. It requires the tag to be annotated, to
-point at the expected commit, and to be GitHub-verified; the release must be neither
-a draft nor a prerelease and must contain exactly the archive, the SPDX document, and
-`SHA256SUMS`. It downloads those assets, checks `SHA256SUMS`, regenerates the archive
+point at the expected commit, and to be GitHub-verified; the release must not be a
+draft, must be a prerelease exactly when the tag is `vX.Y.Z-rc.N`, and must contain
+exactly the source files and, by default, both binary packages described below.
+It downloads those assets, checks `SHA256SUMS`, regenerates the archive
 with `git archive` and deterministic gzip, runs the package and SBOM validators, and
 verifies the provenance and SBOM attestations with `gh attestation verify --source-digest
 <commit>`. The certificate's `buildSignerURI` must equal
@@ -292,16 +298,189 @@ verifies the provenance and SBOM attestations with `gh attestation verify --sour
 `sourceRepositoryDigest` must equal the expected commit, and `buildSignerDigest` must
 equal it when present. Malformed responses are reported as FAIL checks.
 
+The default mode requires binary packages and matches the release workflow when
+`vars.ENABLE_BINARY_RELEASES == 'true'`. Project policy requires Windows and Linux
+binaries for every release, so use this strict default for normal releases. For each
+of Linux and Windows the release must hold
+the package named by CPack (`luminumbra-X.Y.Z-Linux-x86_64.tar.gz`,
+`luminumbra-X.Y.Z-Windows-AMD64.zip`; the name uses the numeric `X.Y.Z` even for a
+release candidate), `luminumbra-linux.spdx.json` or `luminumbra-windows.spdx.json`, and
+`SHA256SUMS-linux` or `SHA256SUMS-windows`. A missing or misnamed package, a package
+or SPDX sidecar that is not listed exactly once in its platform checksum file,
+a checksum mismatch, an entry that is not a
+release asset, a package that `validate_package.py` refuses, or a missing or foreign
+provenance attestation is a FAIL, never a skip. Pass `--verdicts DIR` with the native
+`luminumbra.verdict.v1` files written by the engine's capture runs; see below.
+
+Use `--source-only` only to verify the source-only output produced when
+`ENABLE_BINARY_RELEASES` is not `'true'`. This explicit mode requires exactly the
+source archive, source SPDX file and `SHA256SUMS`, with the same source checksum,
+package and attestation checks. Any binary package, platform SPDX file, platform
+checksum file or other unexpected asset fails verification, including partial
+binary uploads. Unknown assets fail in both modes.
+
 ```sh
 python3 tools/release/verify_release.py --repo OWNER/NAME --tag vX.Y.Z \
   --expected-commit <40-hex commit> --out verify-out \
-  --python /path/to/sbom-venv/bin/python
+  --python /path/to/sbom-venv/bin/python --verdicts docs/release-gates/verdicts/vX.Y.Z
 python3 tools/release/verify_release.py ... --dry-run-plan   # print commands only
+python3 tools/release/verify_release.py ... --source-only    # binary jobs disabled
 python3 tools/release/test_verify_release.py                 # offline, fake runner
 ```
+
+The verifier reads `docs/release-gates/v<version>.json` from the expected tag commit
+in `--source-root` (the checkout containing the script by default), validates the
+record with `validate_release_gates.validate_record`, and automatically accepts native
+verdicts from its `qualified_commit` as well as the tag commit. The checkout's current
+files cannot override that committed record. No `--qualified-commit` option is needed;
+if supplied, it must match the record. A missing, unreadable, pending-template or
+invalid record fails `native-verdicts` even when the option is supplied or the verdict
+matches the tag commit. The diagnostic names the record path.
 
 The `--python` interpreter must have the pinned schema dependencies from
 `requirements-sbom.txt` installed. The script exits 0 only when every check passes and
 writes `verify-report.json` with the SHA-256 of each asset. The script refuses, before any
 network work, an `--out` directory where `verify-report.json` already exists, including as
 a symlink; use a fresh or empty directory.
+
+## Release versions, native verdicts and the v0.3.2 record
+
+Both scripts accept exactly these version forms: `X.Y.Z` for a final release and
+`X.Y.Z-rc.N` (positive `N`, no leading zeros) for a release candidate, each tagged
+`v` plus the version. `X.Y.Z-dev` is the form of the root `VERSION` file between
+releases; it is refused as a release version, as are build metadata and every other
+pre-release label. A release candidate's gate record is
+`docs/release-gates/vX.Y.Z-rc.N.json` and its version field is `X.Y.Z-rc.N`.
+
+`validate_release_gates.py` and `verify_release.py` both require native verdict files
+through `--verdicts DIR`. Every `*.json` file in the directory must be a regular file with
+schema `luminumbra.verdict.v1`, `"verdict": "pass"`, every check `pass`, at least one frame,
+`engine_version` equal to the release version, and a `git_sha` that is a prefix of the tagged
+commit or of the qualified commit. A missing option, an unreadable or empty directory, or one
+file that fails, is `unmeasured`, or belongs to another build blocks the release. The
+release workflow reads `docs/release-gates/verdicts/v<version>/` from the tagged tree,
+including the full `-rc.N` suffix for release candidates. Commit the unmodified engine
+reports through a reviewed PR alongside the gate record; that reviewed commit supplies
+their provenance. Gate records remain at `docs/release-gates/v<version>.json`.
+
+Reports must use mode `timelapse` or `survey`, a non-negative integer `rules_revision`,
+and a `frame_records` array with exactly `frames` entries. Checks must have exactly
+`id`, `measured`, `limit`, `status` and `detail`, with non-empty unique string IDs.
+Timelapse reports require `twilight_cliff`, `clear_moon_night_underexposed`, `weather_churn`
+and `frame_health`; survey reports require `frame_health`. Every check must pass.
+
+`docs/release-gates/v0.3.2.json` is a pending template, not a qualified record: every gate is
+`pending`, evidence is empty and `qualified_commit` is `null`, so `validate_record` refuses it.
+Replace it with the completed record described above when qualifying the release.
+
+## Automatic release cut
+
+`Release cut` runs every six hours at minute 23 and supports `workflow_dispatch`.
+Dispatch defaults to `dry_run: true`; set it to false to cut. Scheduled runs
+always cut when eligible. GitHub runs the schedule and dispatch from the default
+branch (`main`); the trusted decision scripts are checked out from `devel`.
+
+### One-time rollout
+
+After the release-cut change lands on `devel`, land a separate pull request against
+`main` that adds a byte-identical copy of `.github/workflows/release-cut.yml` from
+`devel`. Until that bootstrap copy lands on `main`, the scheduled run does not
+exist. Every subsequent promotion pull request merges `devel` into `main`, carrying
+the current workflow copy automatically.
+
+After fetching, the decide job compares the workflow captured from `origin/main`
+with the checked-out `devel` copy using `release_cut.py workflow-drift`. A missing
+copy or byte difference emits a warning and a step-summary entry, without failing
+the job: the promotion pull request it opens brings `main` up to date. Unreadable
+inputs also warn; comparison reads at most 1 MiB plus one overflow byte per file.
+
+### Release candidates live on main
+
+`validate_release_gates.py` accepts a tag commit and a qualified commit only on
+`origin/main`'s first-parent history and checks main's ruleset, so every tag is cut
+on `main`; `devel` is never tagged. Root `VERSION` is `X.Y.Z-dev` on `devel`,
+`X.Y.Z-rc.N` on `main` while a candidate is in progress, and `X.Y.Z` on `main` for the
+final. The release goes through these steps, each decided from captured inputs and each
+idempotent:
+
+1. `PROMOTE` (decided on `devel`): `devel` is at `X.Y.Z-dev`, the milestone is empty
+   (one open milestone, no open issues, at least one closed), every latest check run on
+   the `devel` head completed successfully, the `devel` head is not already part of
+   `main`, and no release pull request for `X.Y.Z` is open. The `promote` job pushes
+   `release/vX.Y.Z-rc.N` (the `devel` head, a merge of `main`, then one signed commit
+   setting VERSION to `X.Y.Z-rc.N`) and opens a pull request to `main` with auto-merge.
+   `N` is one more than the highest existing `vX.Y.Z-rc.*` tag, or than the RC already on
+   `main` when that was never tagged, and is 1 for the first. The `devel` readiness check
+   is deliberately CI only: the gate record and the native verdicts name the RC version
+   and are committed on `main` afterwards.
+2. `CUT-RC` (decided on `main`): `main` is at `X.Y.Z-rc.N`, the tag `vX.Y.Z-rc.N` does not
+   exist, the milestone is empty, and both `release-gates` and `native-evidence` pass for
+   the `main` head. The validator runs for the candidate version in `main`'s `VERSION`
+   (`X.Y.Z-rc.N`) in a checkout of exactly the `main` head: the committed record
+   `docs/release-gates/vX.Y.Z-rc.N.json` and the verdicts in
+   `docs/release-gates/verdicts/vX.Y.Z-rc.N/` are committed on `main` through a reviewed
+   pull request after the promotion lands, because the record's qualified commit must be
+   a `main` commit whose tree differs from the tagged commit only by the record and the
+   verdicts. Missing evidence or an API failure prevents a cut. The signed annotated tag
+   is created at the `main` head, `release.yml` builds a draft, and the `publish` job
+   publishes it as a prerelease.
+3. `FINALIZE` (decided on `main`): `main` is at `X.Y.Z-rc.N`, `vX.Y.Z-rc.N` points at
+   exactly the `main` head, that release is published (not a draft), the milestone is still
+   empty and both gates still pass at the head. Devel's VERSION must be readable and
+   valid, and whether its head is already in `main` must be known. If that head is
+   absent from `main` and its VERSION core equals `X.Y.Z`, finalization returns NOOP
+   and waits for re-promotion as `rc.N+1`. A later devel core does not block finalization.
+   The job opens a pull request to `main`
+   (`release/vX.Y.Z`) that changes only VERSION, to `X.Y.Z`. The final needs its own
+   record `docs/release-gates/vX.Y.Z.json` and verdicts, committed on `main` after that
+   pull request lands, as in step 2.
+4. `CUT-FINAL` (decided on `main`): `main` is at `X.Y.Z`, `vX.Y.Z` does not exist, the
+   milestone is empty and both gates pass at the head. The tag is cut at the `main` head
+   and published as the latest release.
+5. `BUMP-DEVEL` (decided on `devel`): once `vX.Y.Z` exists, the job pushes
+   `release/vN-dev` (a merge of `main`, then one signed commit setting VERSION to the next
+   version) and opens a pull request to `devel`. The next version is the lowest open
+   milestone version above the released one; with none, nothing happens. Merging `main`
+   first keeps the next promotion free of VERSION conflicts.
+
+A fix after an RC lands on `devel` as usual; the next run promotes it as
+`X.Y.Z-rc.N+1` through step 1, which merges `main` into the release branch first so the
+pull request has no VERSION conflict. Beyond VERSION and the release records and verdicts,
+`main` never carries anything that was not promoted from `devel`. `main` is decided
+first; a published RC with unpromoted same-version changes returns NOOP so the loop
+can reach `devel` and promote `rc.N+1` when its gates pass. An
+existing final tag prevents any further cut for that version, an RC tag that points at
+another commit is never moved or repeated, and each pull request step is skipped when
+its branch exists, or a release pull request for the same version is open.
+
+The decision tool reads the `candidate` version only for `main` (its `VERSION`); `devel`
+has no candidate. In the `decide` job the validator, the committed record and the
+verdict directory are consulted only for `main`; `devel` reports readiness from the
+check-runs API. The job takes no secrets. `release.yml` verifies that the tag equals
+`v` plus `VERSION` through `release_cut.py check-tag`, which accepts `X.Y.Z-rc.N` and
+`X.Y.Z` and refuses `X.Y.Z-dev`; the CMake version module and the validator already
+accept `-rc.N` in VERSION.
+
+### Version pull requests
+
+Pushes and pull requests made with the default `GITHUB_TOKEN` never start other
+workflows, so required checks would not run on them. The `promote` job therefore
+pushes and opens pull requests with `RELEASE_PR_TOKEN`, and holds only `contents:
+read` on the workflow token. Repository auto-merge must be enabled; if it cannot
+be enabled for a pull request, a warning is logged and the pull request waits for
+the normal merge path. A release branch left behind by a pull request that was closed
+without merging must be deleted before the same step can run again.
+
+Configure the `release-cut` environment without a human approval requirement,
+the `RELEASE_PR_TOKEN` secret (a fine-grained personal access token for this
+repository only, with Contents and Pull requests read and write permission),
+the `RELEASE_SIGNING_KEY` secret (an SSH private signing key registered for
+GitHub signature verification), and `RELEASE_SIGNER_NAME` / `RELEASE_SIGNER_EMAIL`
+variables identifying that signer. Enable `ENABLE_BINARY_RELEASES=true` to allow
+automatic publication. The cut dispatches `release.yml` at the signed tag, so
+the run sees the tag as its ref exactly as for a tag push. A separate `publish`
+job in the release-cut workflow waits for that run and publishes the draft only
+after the source job and the binary package upload job both succeeded. RCs are
+prereleases and finals are marked latest. With binary releases disabled the
+release stays a draft. Manual tag pushes continue to create drafts for owner
+publication; `release.yml` never publishes.

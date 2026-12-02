@@ -864,6 +864,16 @@ public:
     // before dispatch.
     // Unindexed chunks retain their own inputs. No simulation authority is changed.
     const Chunk& column_water_mesh_source(const Chunk& chunk) const;
+    // Owner-thread rendering only. Fills the ring of water cells (see
+    // MarchingCubes::WaterRingIndex) around the owner column's grid, copied from the eight
+    // XZ-adjacent columns' water sources, so neighbouring chunks derive
+    // bit-identical corner heights along their shared edge. Cells whose column
+    // is absent, incomplete or of a different resolution stay NaN and are
+    // ignored by the mesher, which then keeps the owner-only corner.
+    void capture_water_mesh_ring(const Chunk& owner,
+                                 int resolution,
+                                 std::vector<float>& ring_level,
+                                 std::vector<std::int32_t>& ring_depth_mm) const;
     void invalidate_column_water_mesh(const Chunk& chunk);
     struct WaterColumnMeshWork {
         std::uint64_t pending_visits = 0;
@@ -1576,6 +1586,18 @@ private:
     void publish_generated_column_span(const ::Luminumbra::Chunk& chunk);
     void propagate_column_water_mesh_invalidations();
     WaterColumnMeshWork m_water_column_mesh_work;
+    struct WaterMeshBorder {
+        // Zero records capture of a usable source before its first invalidation.
+        int resolution = 0;
+        // Exact level/depth bits for at most 4*32-4 perimeter cells. Render-only;
+        // retaining the last usable border also detects loss to a dry stack.
+        std::array<u64, 124> cells{};
+        bool operator==(const WaterMeshBorder&) const = default;
+    };
+    static WaterMeshBorder capture_water_mesh_border(const Chunk& source);
+    // Owner-thread cache, including const presentation capture. One entry per
+    // resident column observed with a usable source; erased on loss or reset.
+    mutable std::unordered_map<u64, WaterMeshBorder> m_water_mesh_borders;
     World::ActivationResidencyIndex m_activation_index;
     bool m_activation_plan_valid = false;
     int m_activation_plan_radius = -1;

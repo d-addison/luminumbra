@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <unordered_map>
 #include <vector>
 
@@ -13,33 +14,68 @@
 namespace Luminumbra::Rendering {
 
 using World::DetectWaterfalls;
+using World::kWaterfallFullCrestDepth;
 using World::WaterfallDetectParams;
 using World::WaterfallSite;
 
 // Stable, hashable key for the per-world site cache: the world seed plus the
-// (quantized) detection window. Two SHIELD_WorldSystems built from the same
-// seed/params produce the same key -> the same cached site set.
+// resolved terrain settings, water epoch and all (quantized) detection parameters. Worlds built
+// from the same seed/terrain/detection parameters produce the same cached site set.
 struct WaterfallDetectKey {
     int seed = 0;
+    std::uint64_t terrain_params_hash = 0;
     int half_extent = 0;
     int lattice_step_milli = 0;
     int min_drop_milli = 0;
     int min_steepness_milli = 0;
+    int max_run_milli = 0;
+    int river_threshold_milli = 0;
+    int cluster_radius_milli = 0;
+    int lake_surface_epsilon_milli = 0;
+    int lake_outlet_min_drop_milli = 0;
+    int lake_outlet_min_steepness_milli = 0;
+    int lake_outlet_max_run_milli = 0;
+    int min_crest_water_depth_milli = 0;
     // terraform bed edits advance the sim's water epoch; folding it
     // here makes a dammed/dug river trigger ONE bounded re-survey (a new cache
     // entry) instead of per-frame re-detection or a stale-forever site set.
     std::uint64_t water_epoch = 0;
 
     bool operator==(const WaterfallDetectKey& o) const {
-        return seed == o.seed && half_extent == o.half_extent &&
-               lattice_step_milli == o.lattice_step_milli && min_drop_milli == o.min_drop_milli &&
-               min_steepness_milli == o.min_steepness_milli && water_epoch == o.water_epoch;
+        return seed == o.seed && terrain_params_hash == o.terrain_params_hash &&
+               half_extent == o.half_extent && lattice_step_milli == o.lattice_step_milli &&
+               min_drop_milli == o.min_drop_milli && min_steepness_milli == o.min_steepness_milli &&
+               max_run_milli == o.max_run_milli &&
+               river_threshold_milli == o.river_threshold_milli &&
+               cluster_radius_milli == o.cluster_radius_milli &&
+               lake_surface_epsilon_milli == o.lake_surface_epsilon_milli &&
+               lake_outlet_min_drop_milli == o.lake_outlet_min_drop_milli &&
+               lake_outlet_min_steepness_milli == o.lake_outlet_min_steepness_milli &&
+               lake_outlet_max_run_milli == o.lake_outlet_max_run_milli &&
+               min_crest_water_depth_milli == o.min_crest_water_depth_milli &&
+               water_epoch == o.water_epoch;
     }
 };
 
 // FNV-1a hash of the quantized site fields, order-preserving. The determinism
 // surface the WaterfallVisual gate asserts (same seed -> same hash).
 uint64_t HashWaterfallSites(const std::vector<WaterfallSite>& sites);
+
+enum WaterfallSheetDefects : std::uint32_t {
+    WATERFALL_SHEET_HEALTHY = 0,
+    WATERFALL_NOT_DRAWN = 1u << 0,
+    WATERFALL_SHEET_FLOATING = 1u << 1,
+};
+
+// Survey-view sites only. The live surface must be supplied for a gridded crest;
+// the five-argument form diagnoses ungridded crests using the bed alone.
+WaterfallSheetDefects
+ClassifyWaterfallSheet(float top_y,
+                       float bed_y,
+                       float live_factor,
+                       std::uint32_t sheet_draws,
+                       bool crest_grid_present,
+                       float live_surface_y = std::numeric_limits<float>::lowest());
 
 // the LIVE upstream water factor for a site, [0,1]. Reads the live
 // water surface at the CREST (the render float mirror, one-way derived from the
@@ -51,10 +87,10 @@ uint64_t HashWaterfallSites(const std::vector<WaterfallSite>& sites);
 // when either generated bank/landing anchor was removed. Pure; render-only.
 float LiveWaterFactorAt(const Luminumbra::Systems::SHIELD_WorldSystem& world,
                         const WaterfallSite& site,
-                        float full_depth = 0.25f);
+                        float full_depth = kWaterfallFullCrestDepth);
 
-// Per-world cache: detection is computed once per (seed, window) and reused for
-// every subsequent query (camera/frame independent — regression review). Render-side,
+// Per-world cache: detection is computed once per (seed, epoch, parameters) and
+// reused for every subsequent query (camera/frame independent — regression review). Render-side,
 // owned by the RenderPipeline; never hashed.
 class WaterfallSiteCache {
 public:
@@ -78,7 +114,7 @@ private:
 };
 
 // Builds the cache key for a world + params (PUBLIC so the gate can assert the
-// key derivation is a pure function of the seed/window).
+// key derivation is a pure function of the seed, epoch and detection parameters).
 WaterfallDetectKey MakeWaterfallDetectKey(const Luminumbra::Systems::SHIELD_WorldSystem& world,
                                           const WaterfallDetectParams& params);
 

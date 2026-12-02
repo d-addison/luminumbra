@@ -15,6 +15,7 @@ and unittest discovery retain the complete suite.
 """
 
 import argparse
+import ast
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import closing
@@ -750,6 +751,108 @@ def value(block, key, indent):
     return " ".join(body.split()) if result == ">-" else body
 
 
+def workflow_run_scripts(workflow):
+    # Like value(), this reads the repository's indented YAML layout, including
+    # unnamed steps. Do not inspect comments, names, env or other scalar values.
+    for match in re.finditer(r"^( *)(- )?run: *(.*)$", workflow, re.MULTILINE):
+        indent = len(match[1]) + len(match[2] or "")
+        scalar = match[3]
+        if scalar in ("|", "|-", "|+", ">", ">-", ">+"):
+            lines = []
+            for line in workflow[match.end():].splitlines()[1:]:
+                if line.strip() and len(line) - len(line.lstrip()) <= indent:
+                    break
+                lines.append(line)
+            body = textwrap.dedent("\n".join(lines))
+            yield " ".join(body.splitlines()) if scalar.startswith(">") else body
+        else:
+            yield scalar[1:-1] if scalar.startswith(("'", '"')) else scalar
+
+
+def xvfb_run_commands(script):
+    # Keep shell command boundaries so a later command's -s cannot satisfy an
+    # earlier invocation. Quoted server arguments remain one token.
+    lexer = shlex.shlex(script.replace("\\\n", ""), posix=True, punctuation_chars=";&|()\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    tokens = list(lexer)
+    for index, token in enumerate(tokens):
+        if token.rsplit("/", 1)[-1] == "xvfb-run":
+            end = index + 1
+            while end < len(tokens) and not all(char in ";&|()\n" for char in tokens[end]):
+                end += 1
+            yield tokens[index:end]
+
+
+def xvfb_run_has_noreset(command):
+    server_args = ""
+    index = 1
+    valued_options = {"-e", "--error-file", "-f", "--auth-file", "-n", "--server-num",
+                      "-p", "--xauth-protocol", "-s", "--server-args", "-w", "--wait"}
+    while index < len(command):
+        option = command[index]
+        if not option.startswith("-") or option == "--":
+            break  # Remaining arguments belong to the client, not xvfb-run.
+        if option in valued_options:
+            if index + 1 == len(command):
+                return False
+            if option in ("-s", "--server-args"):
+                server_args = command[index + 1]
+            index += 2
+        else:
+            if option.startswith("--server-args="):
+                server_args = option.split("=", 1)[1]
+            elif option.startswith("-s"):
+                server_args = option[2:]
+            index += 1
+    return "-noreset" in shlex.split(server_args)
+
+
+def python_xvfb_commands(source):
+    tree = ast.parse(source)
+    modules = {"subprocess"}
+    starters = set()
+    methods = {"Popen", "run", "call", "check_call", "check_output"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(alias.asname or alias.name for alias in node.names if alias.name == "subprocess")
+        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+            starters.update(alias.asname or alias.name for alias in node.names if alias.name in methods)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        function = node.func
+        starts = (isinstance(function, ast.Attribute) and isinstance(function.value, ast.Name)
+                  and function.value.id in modules and function.attr in methods)
+        starts = starts or (isinstance(function, ast.Name) and function.id in starters)
+        if not starts:
+            continue
+        argv = node.args[0] if node.args else next(
+            (keyword.value for keyword in node.keywords if keyword.arg == "args"), None)
+        if isinstance(argv, (ast.List, ast.Tuple)) and argv.elts:
+            executable = argv.elts[0]
+            # Covers literal paths and the owned launchers' args.xvfb / str(args.xvfb).
+            if "xvfb" in ast.unparse(executable).lower():
+                yield node.lineno, [item.value if isinstance(item, ast.Constant) else None for item in argv.elts]
+
+
+def cmake_xvfb_commands(source):
+    # add_test COMMAND argv is flat in this tree. Match only registrations,
+    # never a wrapper's --xvfb argument or a find_program declaration alone.
+    source = re.sub(r"(?m)#.*$", "", source)
+    for match in re.finditer(r"\badd_test\s*\(([^)]*)\)", source, re.IGNORECASE):
+        tokens = shlex.split(match[1])
+        if not tokens:
+            continue
+        index = tokens.index("COMMAND") + 1 if "COMMAND" in tokens else 1
+        if index >= len(tokens):
+            continue
+        command = tokens[index:]
+        executable = command[0].rsplit("/", 1)[-1]
+        if executable in ("Xvfb", "xvfb-run") or (executable.startswith("${") and "XVFB" in executable.upper()):
+            yield command
+
+
 def aggregate_invalid_expression(producer):
     expression = ("needs.changes.result != 'success' || "
                   f"(needs.{producer}.result != 'success' && needs.{producer}.result != 'skipped')")
@@ -884,6 +987,100 @@ class WorkflowPolicyFixture:
 
 
 class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
+    def test_xvfb_workflow_servers_do_not_reset_between_clients(self):
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for script in workflow_run_scripts(path.read_text(encoding="utf-8")):
+                if "xvfb-run" not in script:
+                    continue
+                for command in xvfb_run_commands(script):
+                    with self.subTest(path=path.name, command=command):
+                        self.assertTrue(xvfb_run_has_noreset(command), "xvfb-run server args require -noreset")
+
+    def test_xvfb_owned_python_servers_do_not_reset_between_clients(self):
+        for directory in ("tools", "test"):
+            for path in sorted((ROOT / directory).rglob("*.py")):
+                source = path.read_text(encoding="utf-8")
+                if "xvfb" not in source.lower():
+                    continue
+                for line, command in python_xvfb_commands(source):
+                    with self.subTest(path=path.relative_to(ROOT), line=line):
+                        self.assertIn("-noreset", command, "owned Xvfb requires -noreset in its argv")
+
+    def test_xvfb_cmake_servers_do_not_reset_between_clients(self):
+        paths = sorted(ROOT.rglob("CMakeLists.txt")) + sorted((ROOT / "cmake").rglob("*.cmake"))
+        for path in paths:
+            source = path.read_text(encoding="utf-8")
+            if "xvfb" not in source.lower():
+                continue
+            for command in cmake_xvfb_commands(source):
+                with self.subTest(path=path.relative_to(ROOT), command=command):
+                    if command[0].rsplit("/", 1)[-1] == "xvfb-run":
+                        self.assertTrue(xvfb_run_has_noreset(command))
+                    else:
+                        self.assertIn("-noreset", command)
+
+    def test_xvfb_detector_checks_server_arguments_per_invocation(self):
+        good = '-screen 0 1280x1024x24 -noreset'
+        for option in (f'-s "{good}"', f"-s '{good}'", f'--server-args="{good}"',
+                       f'--server-args "{good}"', f'-s"{good}"'):
+            command, = xvfb_run_commands(f'env A=1 /usr/bin/xvfb-run -a {option} ctest')
+            self.assertTrue(xvfb_run_has_noreset(command))
+        for bad in ('', '-s "-screen 0 1280x1024x24"', '-s "-noreset-other"',
+                    '-s "-noreset" -s "-screen 0 1280x1024x24"', '-s', '--server-args='):
+            command, = xvfb_run_commands(f'xvfb-run -a {bad} ctest -noreset')
+            self.assertFalse(xvfb_run_has_noreset(command))
+        for separator in ('\n', '; ', ' && ', ' | '):
+            commands = list(xvfb_run_commands('xvfb-run -a ctest' + separator +
+                                             f'xvfb-run -a \\\n -s "{good}" ctest # xvfb-run ignored'))
+            self.assertEqual([xvfb_run_has_noreset(command) for command in commands], [False, True])
+        self.assertEqual(list(xvfb_run_commands('# xvfb-run -a ctest\ntrue')), [])
+        self.assertFalse(xvfb_run_has_noreset(['xvfb-run', '-s']))
+        self.assertFalse(xvfb_run_has_noreset(['xvfb-run', '--', 'ctest', '-s', '-noreset']))
+        with self.assertRaises(ValueError):
+            list(xvfb_run_commands('xvfb-run -s "unfinished'))
+
+    def test_xvfb_detector_reads_only_workflow_run_scalars(self):
+        for scalar in ('|', '|-', '|+', '>', '>-', '>+'):
+            source = f'      - name: xvfb-run ignored\n        run: {scalar}\n          xvfb-run -a ctest\n        env:\n          OTHER: xvfb-run ignored\n'
+            script, = workflow_run_scripts(source)
+            self.assertEqual(script.strip(), 'xvfb-run -a ctest')
+        for scalar in ('xvfb-run -a ctest', "'xvfb-run -a ctest'", '"xvfb-run -a ctest"'):
+            self.assertEqual(list(workflow_run_scripts(f'      - run: {scalar}\n')), ['xvfb-run -a ctest'])
+        script, = workflow_run_scripts('      - run: >-\n          xvfb-run -a\n          -s "-noreset" ctest\n')
+        command, = xvfb_run_commands(script)
+        self.assertTrue(xvfb_run_has_noreset(command))
+        self.assertEqual(list(workflow_run_scripts('env:\n  OTHER: xvfb-run\n')), [])
+
+    def test_xvfb_detector_checks_python_subprocess_argv_only(self):
+        for executable in ("'/usr/bin/Xvfb'", 'args.xvfb', 'str(args.xvfb)'):
+            for start in ('subprocess.Popen', 'subprocess.run', 'sp.check_call', 'launch'):
+                imports = 'import subprocess as sp\nfrom subprocess import Popen as launch\n'
+                for flag in ('', ", '-noreset'"):
+                    source = imports + f"{start}(args=[{executable}, '-screen', '0'{flag}])"
+                    command, = python_xvfb_commands(source)
+                    self.assertEqual('-noreset' in command[1], bool(flag))
+        for source in ("subprocess.Popen(['ctest', '-noreset'])", "subprocess.Popen([])",
+                       "subprocess.Popen()", "other.Popen(['Xvfb'])", "text = 'Xvfb -noreset'"):
+            self.assertEqual(list(python_xvfb_commands(source)), [])
+        command, = python_xvfb_commands("subprocess.Popen(['Xvfb'], env={'OTHER': '-noreset'})")
+        self.assertNotIn('-noreset', command[1])
+        with self.assertRaises(SyntaxError):
+            list(python_xvfb_commands('subprocess.Popen(['))
+
+    def test_xvfb_detector_checks_cmake_registrations_only(self):
+        for executable in ('Xvfb', '/usr/bin/Xvfb', '${STATIC_PREVIEW_XVFB}'):
+            for flag in ('', ' -noreset'):
+                command, = cmake_xvfb_commands(f'add_test(NAME display COMMAND "{executable}" :1{flag})')
+                self.assertEqual('-noreset' in command, bool(flag))
+        command, = cmake_xvfb_commands('add_test(display Xvfb :1 -noreset)')
+        self.assertIn('-noreset', command)
+        for source in ('find_program(STATIC_PREVIEW_XVFB Xvfb REQUIRED)',
+                       'add_test(NAME display COMMAND python3 wrapper.py --xvfb "${STATIC_PREVIEW_XVFB}")',
+                       '# add_test(NAME display COMMAND Xvfb :1)\n', 'add_test()', 'add_test(NAME empty COMMAND)'):
+            self.assertEqual(list(cmake_xvfb_commands(source)), [])
+        command, = cmake_xvfb_commands('add_test(NAME display COMMAND xvfb-run -a -s "-noreset" ctest)')
+        self.assertTrue(xvfb_run_has_noreset(command))
+
     def test_daily_windows_trigger_security_permissions_and_concurrency(self):
         daily = (ROOT / ".github/workflows/windows-daily.yml").read_text(encoding="utf-8")
         reusable = self.workflows["windows-build.yml"]
@@ -1554,14 +1751,14 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         expected = {
             "changes": "ee44cbd3bd4de35af5c4fe902e02b3db0aaafdde796dfa739e30f22b4122e833",
             # Standalone Python contracts run separately from the GCC shards.
-            "linux": "6087a732015ac4c46e1e4f85667fa27c4cff1f0d9e9041bcfcf01c43213c6998",
+            "linux": "efe82135778139db6fc4eadc2f70a5afde6ad8fb55d488fc39d8c44a6672911f",
             "gns-compile-probe": "526ac5338e887912d62da8f29aea39ff6869e9d313a9cf00cdc5b4c64d452d40",
-            "diligent-rhi": "72949e423c04585d5acfd6674165985741a8283719ce8affdd4182f8afb4ff8d",
+            "diligent-rhi": "2701e961c96d0ed1334fd2c90062af8d636bc3f827cdfa1e95b9dc5a6fa4e13c",
             "linux-result": "228cc43d8a28508ea867d65da54cc02068767080a91b88600c9ae1fd5e4738c9",
             "lint": "dd5aa1be75b2a7139dc2fc676293422207c80c6b031b5df0d21e60dc615faa32",
             "tidy-shard": "46faf8410f18629a107172a8dcc148e88f7df8b693541835fccfe53c3c34307a",
             "tidy": "9c7e37ba07488aefd7232a216a927229f1a0a7b83820f4439187f1972f057ad8",
-            "public-tree": "d3cfdd450c2ea85d89c4945441db64963945f07c4e817f706b61dbe266be09b4",
+            "public-tree": "090cf928287b0dc2fccd4ca02a02432e3396f6eb8acdb35f2560e1e1042f82ee",
         }
         actual = jobs(self.workflows["ci.yml"])
         self.assertTrue(all(not key.startswith("windows-") for key in actual))
@@ -1933,7 +2130,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                          'python3 tools/ci/ctest_shards.py plan --profile asan --shard ${{ matrix.shard }} --directory build/debug-asan --timings tools/ci/asan_timings.json --require-suite SimBudgetWorldParity. --require-suite AmbientDeterminismReceipt. --needs-heavy "$CI_NEEDS_HEAVY"\n'
                          '# Recheck the ordered roster in the same context immediately before CTest.\n'
                          'env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \\\n'
-                         '  xvfb-run -a python3 tools/ci/ctest_shards.py run --profile asan --directory build/debug-asan')
+                         '  xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" python3 tools/ci/ctest_shards.py run --profile asan --directory build/debug-asan')
         self.assertNotIn("check_ctest_junit.py", shard)
         self.assertNotIn("compare_ambient_receipts.py", shard)
         check = aggregate_steps["Merge shard JUnit and check inventory"]

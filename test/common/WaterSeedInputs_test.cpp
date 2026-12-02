@@ -5024,6 +5024,7 @@ TEST(WaterSeedInputs, GeneratedCrestColumnsMatchUnfilteredSitesAndCacheAcrossRea
         EXPECT_EQ(world.waterfall_crest_scan_count(), 1u);
         auto params = world.get_params();
         params.rivers_enabled = false;
+        params.lakes_enabled = false; // An empty survey requires both sources to be disabled.
         world.set_params(params);
         EXPECT_EQ(world.waterfall_crest_scan_count(), 0u);
         EXPECT_TRUE(world.waterfall_crest_columns().empty());

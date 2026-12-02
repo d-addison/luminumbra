@@ -6,11 +6,15 @@
 #include "../ShadowMap.h"
 #include "PassDepthState.h"
 #include "PassUniformLocations.h"
+#include "core/GraphicsPresets.h"
 
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Rendering {
@@ -18,6 +22,19 @@ namespace Luminumbra::Rendering {
 class Camera;
 class Shader;
 class RenderResourceRegistry;
+
+inline constexpr int kTreeCasterCascades = 2;
+inline constexpr bool TreeCastersForPreset(luminumbra::core::GraphicsPreset preset) {
+    return preset != luminumbra::core::GraphicsPreset::Low;
+}
+
+// Shared reload decision, also usable by GL-free schedule clients.
+inline void InvalidateShadowScheduleAfterReload(ShadowCascadeSchedule& schedule,
+                                                std::string_view name,
+                                                bool succeeded) noexcept {
+    if (succeeded && name == "shadow_caster")
+        schedule.invalidate();
+}
 
 // Cascaded shadow-map render pass extracted from RenderPipeline.
 // Owns the shadow depth FBO/texture array and the shadow shader. The pipeline
@@ -59,6 +76,32 @@ public:
     void destroy_shadow_map(RenderResourceRegistry& registry);
     void reset_shader();
 
+    void on_shader_reload(std::string_view name, bool succeeded) noexcept {
+        InvalidateShadowScheduleAfterReload(m_schedule, name, succeeded);
+    }
+    void set_tree_casters_enabled(bool enabled) noexcept {
+        if (m_tree_casters_enabled != enabled) {
+            m_tree_casters_enabled = enabled;
+            m_schedule.invalidate();
+        }
+    }
+    bool tree_casters_enabled() const noexcept {
+        return m_tree_casters_enabled;
+    }
+    void set_tree_caster_draw(std::function<void(Shader&, int)> draw) {
+        m_tree_caster_draw = std::move(draw);
+    }
+    void set_tree_caster_frame(const glm::vec3& camera_position, float time_seconds) noexcept {
+        m_tree_caster_camera = camera_position;
+        m_tree_caster_time = time_seconds;
+    }
+    const glm::vec3& tree_caster_camera() const noexcept {
+        return m_tree_caster_camera;
+    }
+    float tree_caster_time() const noexcept {
+        return m_tree_caster_time;
+    }
+
     // Per-cascade re-render intervals in frames (1 = every frame). A change, a resize, a
     // shader reset and resource recreation all force the next execute to render every
     // cascade. Cascades the schedule skips keep their depth layer and light-space matrix.
@@ -88,6 +131,9 @@ public:
     const std::unique_ptr<Shader>& shader() const {
         return m_shadow_shader;
     }
+    const std::unique_ptr<Shader>& caster_shader() const {
+        return m_caster_shader;
+    }
     const std::unique_ptr<Shader>& tint_shader() const {
         return m_tint_shader;
     }
@@ -102,6 +148,11 @@ private:
     void clear_tint();
     ShadowMap m_shadow_map;
     std::unique_ptr<Shader> m_shadow_shader;
+    std::unique_ptr<Shader> m_caster_shader;
+    std::function<void(Shader&, int)> m_tree_caster_draw;
+    glm::vec3 m_tree_caster_camera{0.0f};
+    float m_tree_caster_time = 0.0f;
+    bool m_tree_casters_enabled = false;
     //  the tint cascade + its per-cascade FBO (color = tint layer,
     // depth = the SAME opaque depth layer, depth-test on / write off) + shader.
     std::unique_ptr<Shader> m_tint_shader;

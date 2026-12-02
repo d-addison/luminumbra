@@ -44,14 +44,20 @@ struct WaterfallSite {
     std::uint32_t terrain_anchors_known = 0;
 };
 
+// Crest water depth (m) at which a sheet reads as a full waterfall: the live-factor
+// ramp reaches 1 here, and the survey ranks crests at least this deep first.
+inline constexpr float kWaterfallFullCrestDepth = 0.25f;
+
 // Fixed detection parameters (PINNED — changing these changes the site set and
 // is a deliberate gate update the baseline, exactly like the river PV band). Defaults are
 // tuned for the shipped mountains preset (rivers enabled, channel carved toward
 // SEA_LEVEL through sloped terrain).
+// Every new output-affecting field must also enter WaterfallDetectKey, its
+// equality/hash, and MakeWaterfallDetectKey. The builder guards the field count.
 struct WaterfallDetectParams {
     float lattice_step = 4.0f;     // sample spacing (m); matches the river atlas step
     float min_drop = 3.0f;         // minimum vertical drop (m) to count as a fall
-    float min_steepness = 0.45f;   // minimum drop/run slope (a cliff in the channel)
+    float min_steepness = 0.45f;   // minimum drop/run slope (a near-cliff in the channel)
     float max_run = 16.0f;         // longest downstream run scanned for a drop (m)
     float river_threshold = 0.05f; // RiverInfluenceAt above this == on the river course
     float cluster_radius = 24.0f;  // de-dup radius (m): lips within this collapse to one site
@@ -67,6 +73,9 @@ struct WaterfallDetectParams {
     float lake_outlet_min_drop = 3.0f;       // min terrain fall below lake surface at the rim (m)
     float lake_outlet_min_steepness = 0.40f; // min drop/run slope of the rim dropoff
     float lake_outlet_max_run = 20.0f;       // longest downhill run scanned past the rim (m)
+    // Admission requires 0.05 m of generated crest water; the separate live-factor
+    // ramp still reaches full strength at 0.25 m. Shallow wet lips remain drawable.
+    float min_crest_water_depth = 0.05f;
 };
 
 // Returns the full unfiltered site vector in quantised (x, z, y) order.

@@ -1,6 +1,7 @@
 #include "WaterfallDetect.h"
 #include "TerrainAnchor.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
+#include "luminumbra_common/world/FarLodStore.h"
 
 #include <algorithm>
 #include <cmath>
@@ -45,12 +46,34 @@ uint64_t HashWaterfallSites(const std::vector<WaterfallSite>& sites) {
 
 WaterfallDetectKey MakeWaterfallDetectKey(const Luminumbra::Systems::SHIELD_WorldSystem& world,
                                           const WaterfallDetectParams& params) {
+    // Eleven floats and one int have stable layout on the supported ABIs.
+    // Adding a parameter must update the key builder, equality/hash and table test.
+    static_assert(sizeof(WaterfallDetectParams) == 11 * sizeof(float) + sizeof(int),
+                  "Update the waterfall cache key and parameter coverage test");
     WaterfallDetectKey key;
     key.seed = world.get_seed();
+    const auto& terrain = world.get_params();
+    key.terrain_params_hash = World::ComputeTerrainParamsHash(terrain, key.seed);
+    // Climate-driven relief also affects the heightfield. Fold resolved inputs,
+    // without changing the terrain/save identity used by other consumers.
+    const auto biomes_enabled = static_cast<std::uint8_t>(terrain.biomes_enabled);
+    key.terrain_params_hash =
+        Core::Fnv1a64(&biomes_enabled, sizeof(biomes_enabled), key.terrain_params_hash);
+    key.terrain_params_hash = Core::Fnv1a64(&terrain.temperature_frequency,
+                                            sizeof(terrain.temperature_frequency),
+                                            key.terrain_params_hash);
     key.half_extent = params.half_extent;
     key.lattice_step_milli = quant_mm(params.lattice_step);
     key.min_drop_milli = quant_mm(params.min_drop);
     key.min_steepness_milli = quant_mm(params.min_steepness);
+    key.max_run_milli = quant_mm(params.max_run);
+    key.river_threshold_milli = quant_mm(params.river_threshold);
+    key.cluster_radius_milli = quant_mm(params.cluster_radius);
+    key.lake_surface_epsilon_milli = quant_mm(params.lake_surface_epsilon);
+    key.lake_outlet_min_drop_milli = quant_mm(params.lake_outlet_min_drop);
+    key.lake_outlet_min_steepness_milli = quant_mm(params.lake_outlet_min_steepness);
+    key.lake_outlet_max_run_milli = quant_mm(params.lake_outlet_max_run);
+    key.min_crest_water_depth_milli = quant_mm(params.min_crest_water_depth);
     key.water_epoch = world.water_epoch(); // terraform edits re-key
     return key;
 }
@@ -58,10 +81,20 @@ WaterfallDetectKey MakeWaterfallDetectKey(const Luminumbra::Systems::SHIELD_Worl
 std::size_t WaterfallSiteCache::KeyHash::operator()(const WaterfallDetectKey& k) const noexcept {
     uint64_t h = Core::kFnv1a64StandardBasis;
     h = Core::Fnv1a64(&k.seed, sizeof(k.seed), h);
+    h = Core::Fnv1a64(&k.terrain_params_hash, sizeof(k.terrain_params_hash), h);
     h = Core::Fnv1a64(&k.half_extent, sizeof(k.half_extent), h);
     h = Core::Fnv1a64(&k.lattice_step_milli, sizeof(k.lattice_step_milli), h);
     h = Core::Fnv1a64(&k.min_drop_milli, sizeof(k.min_drop_milli), h);
     h = Core::Fnv1a64(&k.min_steepness_milli, sizeof(k.min_steepness_milli), h);
+    h = Core::Fnv1a64(&k.max_run_milli, sizeof(k.max_run_milli), h);
+    h = Core::Fnv1a64(&k.river_threshold_milli, sizeof(k.river_threshold_milli), h);
+    h = Core::Fnv1a64(&k.cluster_radius_milli, sizeof(k.cluster_radius_milli), h);
+    h = Core::Fnv1a64(&k.lake_surface_epsilon_milli, sizeof(k.lake_surface_epsilon_milli), h);
+    h = Core::Fnv1a64(&k.lake_outlet_min_drop_milli, sizeof(k.lake_outlet_min_drop_milli), h);
+    h = Core::Fnv1a64(
+        &k.lake_outlet_min_steepness_milli, sizeof(k.lake_outlet_min_steepness_milli), h);
+    h = Core::Fnv1a64(&k.lake_outlet_max_run_milli, sizeof(k.lake_outlet_max_run_milli), h);
+    h = Core::Fnv1a64(&k.min_crest_water_depth_milli, sizeof(k.min_crest_water_depth_milli), h);
     h = Core::Fnv1a64(&k.water_epoch, sizeof(k.water_epoch), h); //
     return static_cast<std::size_t>(h);
 }
@@ -84,6 +117,23 @@ WaterfallSiteCache::sites_for(const Luminumbra::Systems::SHIELD_WorldSystem& wor
     auto [inserted, ok] = m_cache.emplace(key, DetectWaterfalls(world, params));
     (void)ok;
     return inserted->second;
+}
+
+WaterfallSheetDefects ClassifyWaterfallSheet(float top_y,
+                                             float bed_y,
+                                             float live_factor,
+                                             std::uint32_t sheet_draws,
+                                             bool crest_grid_present,
+                                             float live_surface_y) {
+    std::uint32_t defects = WATERFALL_SHEET_HEALTHY;
+    if (live_factor >= 0.02f && sheet_draws == 0) {
+        defects |= WATERFALL_NOT_DRAWN;
+    }
+    const float supported_y = crest_grid_present ? std::max(bed_y, live_surface_y) : bed_y;
+    if (top_y > supported_y + 0.15f) {
+        defects |= WATERFALL_SHEET_FLOATING;
+    }
+    return static_cast<WaterfallSheetDefects>(defects);
 }
 
 // the live upstream water factor (see the header contract).
