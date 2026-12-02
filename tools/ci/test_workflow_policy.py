@@ -4515,6 +4515,42 @@ class WorkflowCacheCleanupPolicyTests(unittest.TestCase):
                             self.assertEqual(eval(actual, {"__builtins__": {}}), expected)
 
 
+class WorkflowChecklistXrefPolicyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = (ROOT / ".github/workflows/checklist-xref.yml").read_text(encoding="utf-8")
+
+    def test_scheduled_and_manual_runs_only_with_read_only_permissions(self):
+        trigger = self.workflow.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
+        events = "\n".join(line for line in trigger.splitlines() if not line.lstrip().startswith("#"))
+        self.assertEqual(events.strip(), 'schedule:\n    - cron: "23 6 * * *"\n  workflow_dispatch:')
+        permissions = self.workflow.split("\npermissions:\n", 1)[1].split("\nconcurrency:\n", 1)[0]
+        self.assertEqual(permissions.strip(), "issues: read\n  pull-requests: read\n  contents: read")
+        self.assertEqual(self.workflow.count("permissions:"), 1)
+        self.assertNotRegex(self.workflow, r"(?m)^\s+[\w-]+: write\b")
+        for event in ("push", "pull_request", "pull_request_target", "workflow_run"):
+            self.assertNotIn(event, trigger)
+        self.assertEqual(value(self.workflow, "group", 2), "checklist-xref")
+        self.assertEqual(value(self.workflow, "cancel-in-progress", 2), "false")
+
+    def test_job_runs_only_the_trusted_devel_report_script_without_credentials(self):
+        self.assertEqual(list(jobs(self.workflow)), ["report"])
+        self.assertIn("    timeout-minutes: 5\n", self.workflow)
+        self.assertEqual(re.findall(r"^\s+run: (.+)$", self.workflow, re.MULTILINE),
+                         ["python3 -I -B tools/ci/checklist_xref.py"])
+        for line in ("ref: devel", "persist-credentials: false", "sparse-checkout-cone-mode: false",
+                     "sparse-checkout: |\n            tools/ci/checklist_xref.py\n"
+                     "            tools/ci/devel_issue_sync.py\n"):
+            self.assertIn("          " + line, self.workflow)
+        actions = re.findall(r"uses: (\S+)", self.workflow)
+        self.assertEqual(len(actions), 1)
+        self.assertRegex(actions[0], r"^actions/checkout@[0-9a-f]{40}$")
+        self.assertIn("uses: " + actions[0],
+                      (ROOT / ".github/workflows/devel-issue-sync.yml").read_text(encoding="utf-8"))
+        self.assertNotIn("${{ github.event.", self.workflow)
+        self.assertIn("          GITHUB_TOKEN: ${{ github.token }}", self.workflow)
+
+
 class WorkflowAttributionPolicyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -4738,6 +4774,7 @@ POLICY_CLASS_PARTITIONS = {
     "WorkflowUcrtClassifierPolicyTests": "11",
     "WorkflowExpressionPolicyTests": "0",
     "WorkflowCacheCleanupPolicyTests": "0",
+    "WorkflowChecklistXrefPolicyTests": "0",
     "WorkflowAttributionPolicyTests": "0",
     "WorkflowPartitionSelectionTests": "0",
     "WorkflowShellTests": "4",
