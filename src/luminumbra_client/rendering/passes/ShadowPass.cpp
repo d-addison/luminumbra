@@ -52,10 +52,6 @@ void ShadowPass::init_shader(const std::filesystem::path& root_path) {
                                  (root_path / "res/shaders/shadow_map.frag").string().c_str(),
                                  std::vector<std::string>{},
                                  std::vector<std::string>{"LUMIN_SHADOW_CASTER 1"});
-    // The caster variant shares the central shadow_map name, so it keeps a distinct label.
-    PassGl::label_gl_object(GL_PROGRAM,
-                            m_caster_shader->IsValid() ? m_caster_shader->Id() : 0u,
-                            "shader.shadow_caster");
     // the tinted-transmission occluder shader.
     m_tint_shader =
         std::make_unique<Shader>((root_path / "res/shaders/shadow_tint.vert").string().c_str(),
