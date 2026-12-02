@@ -4903,6 +4903,113 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         self.assertEqual(self.workflow.count("git ls-remote origin refs/heads/main"), 4)
         self.assertNotRegex(publish, r"git (?:merge |rebase |reset )")
 
+    @unittest.skipUnless(BASH and shutil.which("git"), "Bash and Git are required")
+    def test_retry_reuses_pushed_records_branch(self):
+        step, = [step for step in steps(self.jobs["open-pr"])
+                 if value(step, "- name", 6) == "Create signed records branch and pull request"]
+        script = value(step, "run", 8)
+        version = "0.3.2"
+        branch = f"release-records/v{version}"
+        record = f"docs/release-gates/v{version}.json"
+        with tempfile.TemporaryDirectory(prefix="release records retry ") as directory:
+            base = Path(directory)
+            environment = dict(
+                os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="Test",
+                GIT_AUTHOR_EMAIL="test@example.invalid", GIT_COMMITTER_NAME="Test",
+                GIT_COMMITTER_EMAIL="test@example.invalid")
+
+            def git(*arguments, cwd, **kwargs):
+                return subprocess.run(["git", "-c", "commit.gpgsign=false", *arguments], cwd=cwd, env=environment,
+                                      check=True, capture_output=True, text=True, timeout=30, **kwargs).stdout.strip()
+
+            origin, work = base / "origin.git", base / "work"
+            git("init", "--bare", "-b", "main", str(origin), cwd=base)
+            git("init", "-b", "main", str(work), cwd=base)
+            git("remote", "add", "origin", str(origin), cwd=work)
+            shutil.copytree(ROOT / "tools/release", work / "tools/release", ignore=shutil.ignore_patterns("__pycache__"))
+            (work / "README.md").write_text("base\n")
+            git("add", "-A", cwd=work)
+            git("commit", "-m", "Qualified commit", cwd=work)
+            qualified = git("rev-parse", "HEAD", cwd=work)
+            git("push", "origin", "main", cwd=work)
+
+            def push_branch(files, parent=qualified):
+                git("switch", "-q", "--detach", parent, cwd=work)
+                for name, text in files.items():
+                    (work / name).parent.mkdir(parents=True, exist_ok=True)
+                    (work / name).write_text(text)
+                git("add", "-A", cwd=work)
+                git("commit", "-m", "Record native release gates", cwd=work)
+                git("push", "-f", "origin", f"HEAD:refs/heads/{branch}", cwd=work)
+                git("switch", "-q", "--detach", qualified, cwd=work)
+
+            git("switch", "-q", "--detach", qualified, cwd=work)
+            orphan = git("commit-tree", "-m", "Unrelated history", git("rev-parse", "HEAD^{tree}", cwd=work), cwd=work)
+            records = {record: "{}\n", f"docs/release-gates/verdicts/v{version}/a.json": "{}\n"}
+            bin_dir = base / "bin"
+            bin_dir.mkdir()
+            gh = bin_dir / "gh"
+            gh.write_text('#!/usr/bin/env bash\n'
+                          'printf \'%s\\n\' "$*" >> "$GH_CALLS"\n'
+                          'if test "$1 $2" = "pr list"; then printf \'%s\\n\' "$GH_OPEN"; fi\n')
+            gh.chmod(0o755)
+
+            def run(open_pull_requests):
+                calls, summary = base / "gh-calls", base / "summary"
+                calls.write_text("")
+                summary.write_text("")
+                (base / "temp").mkdir(exist_ok=True)
+                result = subprocess.run(
+                    [BASH, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script], cwd=work, capture_output=True,
+                    text=True, timeout=60, env=dict(
+                        environment, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", GH_CALLS=str(calls),
+                        GH_OPEN=str(open_pull_requests), GITHUB_STEP_SUMMARY=str(summary), RUNNER_TEMP=str(base / "temp"),
+                        VERSION=version, QUALIFIED_COMMIT=qualified, RELEASE_PR_TOKEN="", RELEASE_SIGNING_KEY="",
+                        SIGNER_NAME="", SIGNER_EMAIL="", GH_TOKEN=""))
+                return result, [line for line in calls.read_text().splitlines() if line.startswith("pr ")], summary.read_text()
+
+            def create_calls(calls):
+                return [call for call in calls if call.startswith("pr create ")]
+
+            with self.subTest(case="branch exists, no open pull request"):
+                push_branch(records)
+                result, calls, summary = run(0)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(create_calls(calls)), 1, calls)
+                self.assertIn(f"--head {branch}", create_calls(calls)[0])
+                self.assertIn(f"pr merge {branch} --auto --merge", calls)
+                self.assertIn("opening it", summary)
+
+            with self.subTest(case="branch exists, pull request already open"):
+                result, calls, summary = run(1)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(create_calls(calls), [])
+                self.assertIn("already open", summary)
+
+            refused = {
+                "records plus a change outside the records paths": lambda: push_branch({**records, "README.md": "changed\n"}),
+                "records plus an extra file under tools": lambda: push_branch({**records, "tools/release/extra.py": "x\n"}),
+                "commit without this version's record": lambda: push_branch({"docs/release-gates/verdicts/v0.3.2/a.json": "{}\n"}),
+                "branch at the qualified commit": lambda: git("push", "-f", "origin", f"{qualified}:refs/heads/{branch}", cwd=work),
+                "history unrelated to the qualified commit": lambda: (
+                    git("push", "-f", "origin", f"{orphan}:refs/heads/{branch}", cwd=work)),
+            }
+            for case, prepare in refused.items():
+                for open_pull_requests in (0, 1):
+                    with self.subTest(case=case, open_pull_requests=open_pull_requests):
+                        prepare()
+                        result, calls, _ = run(open_pull_requests)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("refusing to reuse", result.stderr)
+                        self.assertEqual(calls, [])
+
+            with self.subTest(case="no branch, pull request already open"):
+                git("push", "origin", f":refs/heads/{branch}", cwd=work)
+                result, calls, summary = run(1)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(create_calls(calls), [])
+                self.assertIn("already open", summary)
+
     def test_release_cut_unchanged_and_regressions_registered(self):
         self.assertEqual(hashlib.sha256((ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8").encode()).hexdigest(),
                          "ed996f6c43ddf73bce8ef77a0aad6927132be9756e095d84c700ed553a2521e0")
