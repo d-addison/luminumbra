@@ -841,8 +841,12 @@ TEST(ShaderCompositingContract, SkyDomeKeepsTwilightGradientAndSmoothNightHorizo
     ExpectContains(floor, "vec3(0.004, 0.009, 0.028)");
 
     const auto main = ExtractBlock(source, "void main()");
-    EXPECT_EQ(main.find("vec3(0.006, 0.012, 0.03), vec3(0.002, 0.004, 0.012)"), std::string::npos);
+    EXPECT_EQ(source.find("vec3(0.006, 0.012, 0.03)"), std::string::npos);
+    EXPECT_EQ(source.find("vec3(0.002, 0.004, 0.012)"), std::string::npos);
     ExpectContains(main, "vec3 nightFloor = nightSkyFloor(viewDir);");
+    ExpectContains(main,
+                   "skyColor = (daylightSky * dayFactor * solarVisibility + nightFloor * "
+                   "nightFactor) * u_atmosDensity;");
     const auto twilight_pos =
         main.find("skyColor += twilightGlow(viewDir) * nightFactor * u_atmosDensity;");
     const auto stars_pos = main.find("skyColor += renderStars(viewDir, nightFactor);");

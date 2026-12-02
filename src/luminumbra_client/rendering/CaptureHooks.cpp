@@ -199,8 +199,7 @@ bool IsCaptureSdkAvailable(CaptureBackend backend) {
         case CaptureBackend::RenderDoc:
             return get_renderdoc_api() != nullptr;
         case CaptureBackend::PIX:
-            // A D3D12 backend must flip this gate before enabling PIX GPU capture.
-            return false;
+            return get_pix_api() != nullptr;
         case CaptureBackend::Nsight:
             return get_nsight_api() != nullptr;
         case CaptureBackend::MarkerOnly:
@@ -235,9 +234,33 @@ FrameCaptureSession BeginFrameCapture(const CaptureRequest& request,
             return session;
         }
         case CaptureBackend::PIX: {
-            session.diagnostic =
-                "PIX GPU capture supports D3D12 only; capture the OpenGL client with "
-                "RenderDoc or Nsight Graphics; emitted capture-ready marker";
+            PixCaptureApi* api = get_pix_api();
+            if (api == nullptr || api->BeginCapture == nullptr || api->EndCapture == nullptr) {
+                break;
+            }
+            // PIX reports no capture path back at End (unlike RenderDoc GetCapture):
+            // the target handed to Begin is the only record of it.
+            const std::string capture_file =
+                (capture_dir.empty() ? scenario : (capture_dir + "/" + scenario)) + ".wpix";
+            // ASCII-by-construction widening (the scenario is sanitized; capture
+            // dirs are repo/artifact paths). PIX copies the params at the call.
+            const std::wstring wide_path(capture_file.begin(), capture_file.end());
+            PixCaptureParameters params;
+            params.gpu_capture_file_name = wide_path.c_str();
+            // 1ul == PIX_CAPTURE_GPU (pix3.h). PIX GPU capture targets D3D -- on the
+            // GL client a real WinPixGpuCapturer fails this HRESULT, reported
+            // honestly below (a real capture needs the DX12 backend,  ).
+            const long begin_hr = api->BeginCapture(1ul, &params);
+            if (begin_hr != 0) {
+                session.diagnostic = "PIXBeginCapture failed (hr=" + std::to_string(begin_hr) +
+                                     "); emitted capture-ready marker";
+                return session;
+            }
+            session.active = true;
+            session.sdk_backend = CaptureBackend::PIX;
+            session.backend = "PIX";
+            session.requested_capture_file = capture_file;
+            session.diagnostic = "PIX programmatic GPU capture started";
             return session;
         }
         case CaptureBackend::Nsight: {

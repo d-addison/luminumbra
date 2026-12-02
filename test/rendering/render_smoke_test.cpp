@@ -3767,6 +3767,90 @@ uniform vec4 u_probe;
     CompileSkyProbeSource(probe, program);
 }
 
+// Compiles one shipping shader function span inside a minimal fragment probe.
+void CompileShaderFunctionProbe(const std::string& span,
+                                const std::string& probeMain,
+                                GLuint& program) {
+    ASSERT_FALSE(span.empty()) << "the probed shader function moved; update the probe";
+    CompileSkyProbeSource("#version 450 core\nout vec4 FragColor;\n" + span + probeMain, program);
+}
+
+// Water specular: surface-to-light exactly opposite surface-to-eye (camera under the
+// surface looking toward the sun) makes the half vector zero. The shipping function
+// must return a finite zero there and must keep the ordinary highlight elsewhere.
+TEST(RenderSmokeTest, WaterSpecularStaysFiniteWhenTheHalfVectorVanishes) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    GLuint program = 0;
+    CompileShaderFunctionProbe(
+        ShaderSpan("water.frag", "float water_specular_power(", "void main()"),
+        R"(
+void main() {
+    int i = int(floor(gl_FragCoord.x));
+    vec3 n = vec3(0.0, 1.0, 0.0);
+    vec3 to_light = vec3(0.0, 1.0, 0.0);
+    vec3 to_eye = vec3(0.0, -1.0, 0.0);
+    if (i == 1) to_eye = vec3(0.0, -1.0 + 1e-5, 0.0);
+    if (i == 2) { to_light = normalize(vec3(1.0, 1.0, 0.0)); to_eye = normalize(vec3(-1.0, 1.0, 0.0)); }
+    if (i == 3) to_eye = vec3(0.0, 1.0, 0.0);
+    if (i == 4) { n = vec3(1.0, 0.0, 0.0); to_light = vec3(1.0, 0.0, 0.0); to_eye = vec3(-1.0, 0.0, 0.0); }
+    FragColor = vec4(water_specular_power(n, to_light, to_eye), 0.0, 0.0, 1.0);
+})",
+        program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    const auto pixels = probe.draw();
+    for (int i = 0; i < 5; ++i) {
+        SCOPED_TRACE(::testing::Message() << "case=" << i);
+        const float value = pixels[static_cast<std::size_t>(i)].r;
+        EXPECT_TRUE(std::isfinite(value));
+        EXPECT_GE(value, 0.0f);
+        EXPECT_LE(value, 1.0f);
+    }
+    EXPECT_EQ(pixels[0].r, 0.0f) << "an exactly opposed light and eye has no defined highlight";
+    EXPECT_EQ(pixels[4].r, 0.0f) << "a vanishing half vector must not leak a highlight";
+    EXPECT_NEAR(pixels[2].r, 1.0f, 1e-4f) << "a mirror configuration keeps the full highlight";
+    EXPECT_NEAR(pixels[3].r, 1.0f, 1e-4f) << "light and eye along the normal keep the highlight";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Lighting diagnostic quad pairing: on an odd-sized target the paired lane of the last
+// row is one texel outside the image, where clamp-to-edge sampling would look valid.
+// The shipping bounds predicate must reject exactly the rows that are outside.
+TEST(RenderSmokeTest, DiagnosticPairedLaneRejectsRowsOutsideAnOddSizedTarget) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    GLuint program = 0;
+    CompileShaderFunctionProbe(ShaderSpan("lighting_pass.frag",
+                                          "bool diagnosticUvInsideTarget(",
+                                          "bool diagnosticPositionAt("),
+                               R"(
+void main() {
+    // Five-row target: row r has centre (r + 0.5) / 5. Pixels 0..31 probe rows -16..15.
+    int row = int(floor(gl_FragCoord.x)) - 16;
+    vec2 uv = vec2(0.5, (float(row) + 0.5) / 5.0);
+    FragColor = vec4(diagnosticUvInsideTarget(uv) ? 1.0 : 0.0, 0.0, 0.0, 1.0);
+})",
+                               program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    const auto pixels = probe.draw();
+    for (int row = -16; row < 16; ++row) {
+        SCOPED_TRACE(::testing::Message() << "row=" << row);
+        const bool inside = row >= 0 && row < 5;
+        EXPECT_EQ(pixels[static_cast<std::size_t>(row + 16)].r, inside ? 1.0f : 0.0f);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
 // Issue 1536: the dome clouds showed a hard vertical edge on a world axis, and zig-zag
 // steps elsewhere. The cloud field hash was fract(sin(dot(p, k)) * 43758.5), which
 // amplifies the rounding of the lattice corner coordinate: the same corner reached from
@@ -3821,6 +3905,84 @@ void main() {
     EXPECT_EQ(largest_in_cell_difference, 0.0f)
         << "the cloud hash changes inside a lattice cell, so rounding of a corner coordinate "
            "changes the cloud field: a vertical seam in the dome clouds";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+TEST(RenderSmokeTest, SkyDomeAuroraUsesFiveFbmSamplesWithoutWrapCrossfades) {
+    const std::string source =
+        ShaderSpan("enhanced_skybox.frag", "vec3 renderAurora(", "// Legacy authored gradient");
+    ASSERT_FALSE(source.empty());
+    std::size_t calls = 0;
+    // Both searches are bounded by the aurora source span and advance past each call.
+    for (const std::string_view token : {"fbm(", "fbmPeriodicX("}) {
+        std::size_t position = 0;
+        while ((position = source.find(token, position)) != std::string::npos) {
+            ++calls;
+            position += token.size();
+        }
+    }
+    EXPECT_EQ(calls, 5u);
+    EXPECT_EQ(source.find("wrapBlend"), std::string::npos);
+    EXPECT_EQ(source.find("wrapCoord"), std::string::npos);
+}
+
+TEST(RenderSmokeTest, SkyDomeAuroraNoiseIsPeriodicAcrossTheAzimuthTurn) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeProbe(R"(
+void main() {
+    float pixel = floor(gl_FragCoord.x);
+    float x = u_probe.x + pixel * 0.37;
+    float y = u_probe.y;
+    float period = u_probe.z;
+    int octaves = int(u_probe.w);
+    float k = floor(u_probe.x) + pixel;
+    FragColor = vec4(fbmPeriodicX(vec2(x, y), octaves, period),
+                     fbmPeriodicX(vec2(x + period, y), octaves, period),
+                     fbmPeriodicX(vec2(k - 1e-4, y), octaves, period),
+                     fbmPeriodicX(vec2(k + 1e-4, y), octaves, period));
+})",
+                        program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    // 72 bounded draws include negative/fractional x, just below zero, and every
+    // lattice boundary in each period, including the wrap at k = period.
+    for (const float period : {6.0f, 5.0f, 21.0f}) {
+        float largest_period_difference = 0, largest_boundary_step = 0;
+        for (const int octaves : {3, 4}) {
+            for (const float y : {-0.37f, 0.0f, 1.19f}) {
+                float lowest = 1, highest = 0;
+                for (const float origin : {-43.25f, -1e-4f, 17.375f, 0.0f}) {
+                    glUniform4f(glGetUniformLocation(program, "u_probe"),
+                                origin,
+                                y,
+                                period,
+                                static_cast<float>(octaves));
+                    for (const glm::vec4& sample : probe.draw()) {
+                        for (int channel = 0; channel < 4; ++channel) {
+                            EXPECT_TRUE(std::isfinite(sample[channel]));
+                        }
+                        lowest = std::min(lowest, sample.r);
+                        highest = std::max(highest, sample.r);
+                        largest_period_difference =
+                            std::max(largest_period_difference, std::abs(sample.r - sample.g));
+                        largest_boundary_step =
+                            std::max(largest_boundary_step, std::abs(sample.b - sample.a));
+                    }
+                }
+                SCOPED_TRACE(::testing::Message()
+                             << "period=" << period << " octaves=" << octaves << " y=" << y);
+                EXPECT_GT(highest - lowest, 0.1f) << "periodic noise must vary across x";
+            }
+        }
+        SCOPED_TRACE(::testing::Message() << "period=" << period);
+        EXPECT_LE(largest_period_difference, 1e-5f);
+        EXPECT_LT(largest_boundary_step, 1e-3f);
+    }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     glUseProgram(0);
     glDeleteProgram(program);
@@ -3901,6 +4063,67 @@ void SetSkyProbeSun(GLuint program, float degrees) {
                 Luminumbra::Rendering::SkyTwilightWarmth(sun_y));
 }
 
+TEST(RenderSmokeTest, SkyDomeFairWeatherCloudsReceiveTwilightTint) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    float pixel = u_probe.x + floor(gl_FragCoord.x);
+    float az = mod(pixel, 16.0) * (2.0 * PI_SKY / 16.0);
+    float y = 0.30 + 0.60 * floor(pixel / 16.0) / 5.0;
+    vec3 dir = vec3(sqrt(1.0 - y * y) * cos(az), y,
+                    sqrt(1.0 - y * y) * sin(az));
+    FragColor = vec4(renderClouds(dir, vec3(0.0), u_skyDayFactor), 1.0);
+})",
+                              program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    probe.texture(0, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 0);
+    glUniform1f(glGetUniformLocation(program, "u_cloudPlaneHeight"), 900.0f);
+    glUniform1f(glGetUniformLocation(program, "u_cloudBiomeVariation"), 0.0f);
+    glUniform2f(glGetUniformLocation(program, "u_cloudScrollOffset"), 0.0f, 0.0f);
+    for (const float coverage : {0.5f, 0.9f}) {
+        glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+        float total_gain = 0;
+        std::size_t cloudy_pixels = 0;
+        // Three 32-pixel batches cover 16 azimuths at six elevations, 0.3 to 0.9.
+        for (int offset = 0; offset < 96; offset += FullscreenFloatProbe::width) {
+            glUniform4f(
+                glGetUniformLocation(program, "u_probe"), static_cast<float>(offset), 0, 0, 0);
+            SetSkyProbeSun(program, -8.0f);
+            const auto twilight = probe.draw();
+            glUniform1f(glGetUniformLocation(program, "u_skyTwilight"), 0.0f);
+            glUniform1f(glGetUniformLocation(program, "u_skyTwilightWarmth"), 0.0f);
+            const auto unlit_cool = probe.draw();
+            glUniform1f(glGetUniformLocation(program, "u_skyTwilightWarmth"), 1.0f);
+            const auto unlit_warm = probe.draw();
+            for (std::size_t i = 0; i < twilight.size(); ++i) {
+                for (int channel = 0; channel < 3; ++channel) {
+                    EXPECT_TRUE(std::isfinite(twilight[i][channel]));
+                    EXPECT_TRUE(std::isfinite(unlit_cool[i][channel]));
+                    EXPECT_EQ(unlit_cool[i][channel], unlit_warm[i][channel])
+                        << "zero twilight must ignore warmth";
+                }
+                if (SkyProbeLuma(glm::vec3(unlit_cool[i])) > 1e-5f) {
+                    ++cloudy_pixels;
+                    total_gain += SkyProbeLuma(glm::vec3(twilight[i] - unlit_cool[i]));
+                }
+            }
+        }
+        SCOPED_TRACE(::testing::Message() << "coverage=" << coverage);
+        ASSERT_GT(cloudy_pixels, 0u) << "the probe must sample cloud bodies";
+        // CPU reference means: 0.00070623 at coverage 0.5, 0.00130314 at 0.9.
+        // Leave margin for raymarch rounding while rejecting absent twilight tint.
+        EXPECT_GT(total_gain / static_cast<float>(cloudy_pixels), 0.0003f);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
 TEST(RenderSmokeTest, SkyDomeSubhorizonSunHasOnlyColouredTwilight) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -3971,6 +4194,72 @@ void main() {
     glDeleteProgram(program);
 }
 
+TEST(RenderSmokeTest, SkyDomeLegacyFallbackMatchesLutPathAtTwilightAndNight) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    int pixel = int(gl_FragCoord.x);
+    float az = float(pixel % 8) * (2.0 * PI_SKY / 8.0);
+    const float elevations[4] = float[4](-0.1, 0.0, 0.45, 0.9);
+    float y = elevations[pixel / 8];
+    WorldPos = vec3(sqrt(1.0 - y * y) * cos(az), y,
+                    sqrt(1.0 - y * y) * sin(az));
+    skyDomeMain();
+})",
+                              program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    // Bright neutral daylight exposes any leak below the horizon. Each draw
+    // covers eight azimuths at four elevations, including the horizon and upper dome.
+    probe.texture(0, {glm::vec4(20.0f)});
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    glUniform1f(glGetUniformLocation(program, "u_atmosDensity"), 1.0f);
+    glUniform1f(glGetUniformLocation(program, "u_skyExposure"), 1.0f);
+    glUniform1f(glGetUniformLocation(program, "u_auroraStrength"), 0.0f);
+    // Fixed bounds: 7 sun elevations x 2 coverages x 2 moon states x 2 paths,
+    // with 32 float pixels per draw and no image-sized allocations.
+    for (const float elevation : {-25.0f, -18.0f, -12.0f, -8.0f, -6.0f, -4.0f, -2.0f}) {
+        for (const float coverage : {0.0f, 0.85f}) {
+            glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+            for (const bool moon_above : {false, true}) {
+                SetSkyProbeSun(program, elevation);
+                if (moon_above) {
+                    glUniform3f(glGetUniformLocation(program, "u_moonDirection"), 0.6f, 0.8f, 0.0f);
+                }
+                SCOPED_TRACE(::testing::Message() << "sun=" << elevation << " coverage=" << coverage
+                                                  << " moon=" << (moon_above ? "above" : "below"));
+                glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), 1);
+                const auto lut_pixels = probe.draw();
+                glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), 0);
+                const auto legacy_pixels = probe.draw();
+                float mean_luma = 0.0f;
+                for (std::size_t pixel_index = 0; pixel_index < lut_pixels.size(); ++pixel_index) {
+                    SCOPED_TRACE(::testing::Message() << "pixel=" << pixel_index);
+                    for (int channel = 0; channel < 4; ++channel) {
+                        EXPECT_LT(std::abs(lut_pixels[pixel_index][channel] -
+                                           legacy_pixels[pixel_index][channel]),
+                                  1.0f / 255.0f)
+                            << "channel=" << channel;
+                    }
+                    mean_luma += SkyProbeLuma(glm::vec3(lut_pixels[pixel_index])) /
+                                 static_cast<float>(lut_pixels.size());
+                }
+                if (elevation == -25.0f) {
+                    EXPECT_GT(mean_luma, 0.02f) << "the night dome must not be trivially black";
+                }
+            }
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
 TEST(RenderSmokeTest, SkyDomeAuroraHasSoftPanelsThroughoutTheAzimuth) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -4013,7 +4302,7 @@ void main() {
     }
     EXPECT_GT(brightest, 0.02f);
     // CPU evaluation of the base shader gives 0.00203411 at time 400,
-    // column 3302/4096; interpolated panels give a maximum of 0.00174765.
+    // column 3302/4096; periodic noise and panels give a CPU maximum of 0.00153877.
     EXPECT_LT(largest_step, 0.0019f) << "adjacent-column aurora luma step";
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     glUseProgram(0);
@@ -8643,6 +8932,50 @@ private:
     std::uint32_t scripted_errors_ = 0;
 };
 
+} // namespace
+
+TEST(RenderSmokeTest, FarDrawRecordErrorsAfterSubmissionInvalidateThePass) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    FarVolumeGlDriver driver({65536, 32768, 4});
+    const auto meshes = TilePoolMeshes();
+    auto allocation = UploadFarVolumeGpu(meshes[0], driver);
+    const auto* tile = dynamic_cast<const FarVolumeGlAllocation*>(allocation.get());
+    ASSERT_NE(tile, nullptr);
+    ASSERT_TRUE(tile->pooled());
+    ASSERT_TRUE(driver.BeginFarDrawRecords());
+    std::uint32_t record_index = 0;
+    ASSERT_TRUE(driver.AppendFarDrawRecord(tile->pool_slot(), {}, record_index));
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    const auto discard_enabled = glIsEnabled(GL_RASTERIZER_DISCARD);
+    for (const bool prior_draw : {true, false}) {
+        SCOPED_TRACE(prior_draw);
+        ASSERT_TRUE(driver.BindLiveOwnership({}));
+        driver.BindFarDrawRecordPass();
+        glEnable(GL_RASTERIZER_DISCARD);
+        if (prior_draw) {
+            EXPECT_TRUE(driver.DrawOwnedPooledTileRecord(
+                tile->pool_slot(), tile->index_count(), record_index));
+        }
+        {
+            GlErrorReadScope reads(1);
+            EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(
+                tile->pool_slot(), tile->index_count(), record_index));
+            EXPECT_EQ(reads.calls(), 1u);
+        }
+        driver.UnbindLiveOwnership();
+        EXPECT_EQ(driver.TakeDrainedErrorCount(), prior_draw ? 1u : 0u);
+        if (!discard_enabled) {
+            glDisable(GL_RASTERIZER_DISCARD);
+        }
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+namespace {
 // Production programs + checked uploaded allocations; full float attachments
 // expose depth, view position, motion and the unchanged material path directly.
 class SubmissionFixture final : public FarWorldPristineFixture {

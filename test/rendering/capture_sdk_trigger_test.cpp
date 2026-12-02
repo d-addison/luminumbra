@@ -23,7 +23,8 @@ std::string ArtifactDir() {
     return (fs::path(LUMINUMBRA_TEST_ARTIFACT_DIR) / "capture_sdk_trigger").string();
 }
 
-// PIX double: OpenGL must refuse capture even with a successful injected API.
+// --- PIX double: implements the exact PixCaptureApi ABI the production leg
+// calls through (the header's minimal local declaration IS the shared ABI). ---
 
 struct FakePixState {
     int begin_calls = 0;
@@ -82,7 +83,7 @@ unsigned int FakeNsightEndCapture() {
 
 } // namespace
 
-TEST(RenderCaptureSdkTrigger, PixLegReportsUnsupportedOnOpenGL) {
+TEST(RenderCaptureSdkTrigger, PixTriggerLive) {
     namespace R = Luminumbra::Rendering;
     FakePix() = FakePixState{};
     R::PixCaptureApi fake;
@@ -93,7 +94,7 @@ TEST(RenderCaptureSdkTrigger, PixLegReportsUnsupportedOnOpenGL) {
     const bool available = R::IsCaptureSdkAvailable(R::CaptureBackend::PIX);
 
     R::CaptureRequest request;
-    request.scenario = "pix unsupported";
+    request.scenario = "pix trigger live";
     request.preferred_backend = R::CaptureBackend::PIX;
     R::FrameCaptureSession session = R::BeginFrameCapture(request, ArtifactDir());
     const bool began_active = session.active;
@@ -105,17 +106,23 @@ TEST(RenderCaptureSdkTrigger, PixLegReportsUnsupportedOnOpenGL) {
     // leave a dangling injected pointer.
     R::detail::SetPixApiForTesting(nullptr);
 
-    EXPECT_FALSE(available);
-    EXPECT_FALSE(began_active);
+    EXPECT_TRUE(available) << "injected API should report the SDK available";
+    EXPECT_TRUE(began_active);
     EXPECT_EQ(began_backend, "PIX");
-    EXPECT_FALSE(result.capture_started);
+    EXPECT_TRUE(result.capture_started);
     EXPECT_EQ(result.backend, "PIX");
-    EXPECT_EQ(FakePix().begin_calls, 0);
-    EXPECT_EQ(FakePix().end_calls, 0);
-    EXPECT_TRUE(result.capture_file.empty());
-    EXPECT_NE(result.diagnostic.find("OpenGL"), std::string::npos);
-    EXPECT_NE(result.diagnostic.find("RenderDoc"), std::string::npos);
-    EXPECT_NE(result.diagnostic.find("Nsight"), std::string::npos);
+    EXPECT_EQ(FakePix().begin_calls, 1);
+    EXPECT_EQ(FakePix().end_calls, 1);
+    EXPECT_EQ(FakePix().last_flags, 1ul); // PIX_CAPTURE_GPU
+    EXPECT_EQ(FakePix().last_discard, 0); // keep the capture, don't discard
+    // The reported capture file is the sanitized.wpix target handed to Begin
+    // (PIX reports no path back at End), and the widened filename PIX saw
+    // matches it 1:1.
+    EXPECT_NE(result.capture_file.find("pix_trigger_live"), std::string::npos)
+        << result.capture_file;
+    EXPECT_NE(result.capture_file.find(".wpix"), std::string::npos) << result.capture_file;
+    EXPECT_EQ(FakePix().last_file,
+              std::wstring(result.capture_file.begin(), result.capture_file.end()));
 }
 
 TEST(RenderCaptureSdkTrigger, NsightTriggerLive) {
@@ -173,11 +180,6 @@ TEST(RenderCaptureSdkTrigger, FallbackWhenAbsent) {
         R::FrameCaptureResult result = R::EndFrameCapture(session);
         EXPECT_FALSE(result.capture_started) << name;
         EXPECT_TRUE(result.capture_file.empty()) << name;
-        if (backend == R::CaptureBackend::PIX) {
-            // PIX refuses OpenGL even when its SDK is injected.
-            EXPECT_NE(result.diagnostic.find("D3D12 only"), std::string::npos);
-        } else {
-            EXPECT_NE(result.diagnostic.find("not linked"), std::string::npos) << result.diagnostic;
-        }
+        EXPECT_NE(result.diagnostic.find("not linked"), std::string::npos) << result.diagnostic;
     }
 }

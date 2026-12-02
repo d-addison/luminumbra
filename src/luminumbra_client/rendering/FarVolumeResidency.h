@@ -180,10 +180,15 @@ private:
     void CheckOwner() const;
     Entry* Find(const World::FarTileKey&, FarVolumeAdmissionWork* = nullptr);
     const Entry* Find(const World::FarTileKey&, FarVolumeAdmissionWork* = nullptr) const;
-    bool Headroom(std::size_t tier,
-                  std::uint64_t bytes,
-                  const World::FarTileKey& preserve,
-                  FarVolumeFrameResult& result);
+    struct HeadroomAdmission {
+        bool admitted = false, evicts_protected = false, evicts_ready = false;
+    };
+    // A null result walks the same victims without changing entries or charges.
+    HeadroomAdmission Headroom(std::size_t tier,
+                               std::uint64_t bytes,
+                               const World::FarTileKey& preserve,
+                               FarVolumeFrameResult* result,
+                               const Entry* protected_entry = nullptr);
     void Reject(Entry&, FarVolumeFrameResult&);
     World::FarVolumeTierMemory& memory_;
     const std::thread::id owner_ = std::this_thread::get_id();

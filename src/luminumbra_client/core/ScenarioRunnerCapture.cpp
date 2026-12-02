@@ -506,6 +506,7 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
                                                       Luminumbra::Vec3(g_camera->Position),
                                                       gameSession->GetPhysicsSystem());
             }
+            renderPipeline.begin_gpu_pass_timing_presentation();
             renderPipeline.render_frame(gameSession->GetRegistry(),
                                         *gameSession->GetWorldSystem(),
                                         *g_camera,
@@ -550,6 +551,7 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
                 !renderPipeline.capture_terrain_coverage(attribution_dir)) {
                 return false;
             }
+            renderPipeline.end_gpu_pass_timing_presentation();
             LUMIN_PROFILE_WAIT("Client present wait", glfwSwapBuffers(window));
             glfwPollEvents();
             frame_cleanup.retain();
