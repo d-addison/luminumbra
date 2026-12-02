@@ -3095,6 +3095,11 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         inventory = jobs(self.workflows["ci.yml"])["public-tree"]
         self.assertIn("python3 tools/ci/test_workflow_policy.py", inventory)
 
+    def test_docs_job_lints_client_command_lines_for_hidden_window(self):
+        # Docs-only pull requests skip the Python lane; the required doxygen job runs on all of them.
+        doxygen = jobs((ROOT / ".github/workflows/docs.yml").read_text(encoding="utf-8"))["doxygen"]
+        self.assertIn("python3 -I -B tools/ci/check_client_hidden_window.py", doxygen)
+
     def test_freeze_audit_comment_is_identical_in_every_workflow(self):
         expected = {
             "ci.yml", "asan.yml", "performance.yml", "docs.yml",
