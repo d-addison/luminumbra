@@ -1655,13 +1655,13 @@ class SessionUsabilitySourceContract(unittest.TestCase):
     def assert_transaction_receipt_integration(self, source):
         parse = self.function(source, "ParseJournalRecord", "")
         self.assertIn('schema->get<std::string>() != "luminumbra.journal.v4"', parse)
-        self.assertIn('parsed.modern = schema->get<std::string>() != "luminumbra.journal.v4";', parse)
+        self.assertIn('parsed.current_schema = schema->get<std::string>() != "luminumbra.journal.v4";', parse)
         self.assertIn('root.size() != expected_fields', parse)
         self.assertIn('phase->get<std::uint64_t>() > 3', parse)
         stream = self.function(source, "ApplyJournalRecords", "")
         self.assertIn('ApplyJournalRecords(bytes, out, error, true)',
                       self.function(source, "ParseJournal", ""))
-        self.assertIn('record.modern != out.modern', stream)
+        self.assertIn('record.current_schema != out.current_schema', stream)
         self.assertIn('journal receipt transition invalid', stream)
         completion = self.function(source, "CompleteReceipts", "")
         self.assertIn('!detail::QualifiesNamespaceFlush(receipt.completion.stable_volume, latest_flush)', completion)
@@ -1692,7 +1692,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertLess(finish.index('PrepareReceipts('), finish.index('WorldSaveService::publish_restoration('))
         self.assertLess(finish.index('document.external_control = true;'), finish.index('bool all_retired'))
         self.assertLess(finish.index('if (!all_retired)'), finish.index('"crash-before-receipt-retirement"'))
-        self.assertIn('if (!document.modern)', finish)
+        self.assertIn('if (!document.current_schema)', finish)
         self.assertIn('return FinishLegacyJournal(', finish)
         aliases = self.function(source, "ControlAliasLinks", "")
         self.assertIn('"undo/cleanup.txn.json"', aliases)
@@ -1954,7 +1954,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
     def test_transaction_v5_receipts_survive_control_cleanup_and_complete_absent_retries(self):
         source = read_source("src/luminumbra_common/persistence/SaveTransaction.cpp")
         self.assert_transaction_receipt_integration(source)
-        for token in ('record.modern != out.modern',
+        for token in ('record.current_schema != out.current_schema',
                       '"crash-receipt-before-publication"',
                       'root.size() != expected_fields',
                       'phase->get<std::uint64_t>() > 3',
