@@ -875,6 +875,12 @@ public:
                                  std::vector<float>& ring_level,
                                  std::vector<std::int32_t>& ring_depth_mm) const;
     void invalidate_column_water_mesh(const Chunk& chunk);
+
+private:
+    // Refresh the shared perimeter and wake adjacent owners only, on the owner thread.
+    void refresh_column_water_mesh_border(const Chunk& chunk);
+
+public:
     struct WaterColumnMeshWork {
         std::uint64_t pending_visits = 0;
         std::uint64_t owner_visits = 0;

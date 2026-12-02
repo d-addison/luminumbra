@@ -18,12 +18,22 @@ using World::kWaterfallFullCrestDepth;
 using World::WaterfallDetectParams;
 using World::WaterfallSite;
 
-// Stable, hashable key for the per-world site cache: the world seed plus the
-// resolved terrain settings, water epoch and all (quantized) detection parameters. Worlds built
-// from the same seed/terrain/detection parameters produce the same cached site set.
+// Stable, hashable key for the per-world site cache: seed, terrain generation
+// identity, water epoch and all (quantized) detection parameters. The terrain
+// identity uses ComputeTerrainParamsHash plus exact scan gates and relief inputs
+// omitted by that hash. This is an in-memory key, never serialized or hashed as
+// raw struct bytes. New output-affecting inputs must update the builder,
+// equality, member-wise hash and parameter coverage tables together; struct size
+// cannot guard completeness because padding varies across supported ABIs.
 struct WaterfallDetectKey {
     int seed = 0;
     std::uint64_t terrain_params_hash = 0;
+    bool rivers_enabled = false;
+    bool lakes_enabled = false;
+    // Biome relief uses the temperature generator even if its table failed to
+    // load. The shared terrain hash omits this gate and temperature frequency.
+    bool biomes_enabled = false;
+    std::uint32_t temperature_frequency_bits = 0;
     int half_extent = 0;
     int lattice_step_milli = 0;
     int min_drop_milli = 0;
@@ -43,6 +53,9 @@ struct WaterfallDetectKey {
 
     bool operator==(const WaterfallDetectKey& o) const {
         return seed == o.seed && terrain_params_hash == o.terrain_params_hash &&
+               rivers_enabled == o.rivers_enabled && lakes_enabled == o.lakes_enabled &&
+               biomes_enabled == o.biomes_enabled &&
+               temperature_frequency_bits == o.temperature_frequency_bits &&
                half_extent == o.half_extent && lattice_step_milli == o.lattice_step_milli &&
                min_drop_milli == o.min_drop_milli && min_steepness_milli == o.min_steepness_milli &&
                max_run_milli == o.max_run_milli &&
@@ -89,7 +102,8 @@ float LiveWaterFactorAt(const Luminumbra::Systems::SHIELD_WorldSystem& world,
                         const WaterfallSite& site,
                         float full_depth = kWaterfallFullCrestDepth);
 
-// Per-world cache: detection is computed once per (seed, epoch, parameters) and
+// Per-world cache: detection is computed once per (seed, terrain generation
+// identity, epoch, detection parameters) and
 // reused for every subsequent query (camera/frame independent — regression review). Render-side,
 // owned by the RenderPipeline; never hashed.
 class WaterfallSiteCache {
@@ -114,7 +128,8 @@ private:
 };
 
 // Builds the cache key for a world + params (PUBLIC so the gate can assert the
-// key derivation is a pure function of the seed, epoch and detection parameters).
+// key derivation is a pure function of seed, terrain generation identity, epoch
+// and detection parameters).
 WaterfallDetectKey MakeWaterfallDetectKey(const Luminumbra::Systems::SHIELD_WorldSystem& world,
                                           const WaterfallDetectParams& params);
 

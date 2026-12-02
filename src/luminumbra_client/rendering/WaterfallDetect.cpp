@@ -4,6 +4,7 @@
 #include "luminumbra_common/world/FarLodStore.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 
@@ -54,14 +55,10 @@ WaterfallDetectKey MakeWaterfallDetectKey(const Luminumbra::Systems::SHIELD_Worl
     key.seed = world.get_seed();
     const auto& terrain = world.get_params();
     key.terrain_params_hash = World::ComputeTerrainParamsHash(terrain, key.seed);
-    // Climate-driven relief also affects the heightfield. Fold resolved inputs,
-    // without changing the terrain/save identity used by other consumers.
-    const auto biomes_enabled = static_cast<std::uint8_t>(terrain.biomes_enabled);
-    key.terrain_params_hash =
-        Core::Fnv1a64(&biomes_enabled, sizeof(biomes_enabled), key.terrain_params_hash);
-    key.terrain_params_hash = Core::Fnv1a64(&terrain.temperature_frequency,
-                                            sizeof(terrain.temperature_frequency),
-                                            key.terrain_params_hash);
+    key.rivers_enabled = terrain.rivers_enabled;
+    key.lakes_enabled = terrain.lakes_enabled;
+    key.biomes_enabled = terrain.biomes_enabled;
+    key.temperature_frequency_bits = std::bit_cast<std::uint32_t>(terrain.temperature_frequency);
     key.half_extent = params.half_extent;
     key.lattice_step_milli = quant_mm(params.lattice_step);
     key.min_drop_milli = quant_mm(params.min_drop);
@@ -82,6 +79,11 @@ std::size_t WaterfallSiteCache::KeyHash::operator()(const WaterfallDetectKey& k)
     uint64_t h = Core::kFnv1a64StandardBasis;
     h = Core::Fnv1a64(&k.seed, sizeof(k.seed), h);
     h = Core::Fnv1a64(&k.terrain_params_hash, sizeof(k.terrain_params_hash), h);
+    const std::uint8_t gates[]{static_cast<std::uint8_t>(k.rivers_enabled),
+                               static_cast<std::uint8_t>(k.lakes_enabled),
+                               static_cast<std::uint8_t>(k.biomes_enabled)};
+    h = Core::Fnv1a64(gates, sizeof(gates), h);
+    h = Core::Fnv1a64(&k.temperature_frequency_bits, sizeof(k.temperature_frequency_bits), h);
     h = Core::Fnv1a64(&k.half_extent, sizeof(k.half_extent), h);
     h = Core::Fnv1a64(&k.lattice_step_milli, sizeof(k.lattice_step_milli), h);
     h = Core::Fnv1a64(&k.min_drop_milli, sizeof(k.min_drop_milli), h);
