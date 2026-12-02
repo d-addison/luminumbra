@@ -25,6 +25,9 @@ namespace Luminumbra::Rendering {
 namespace {
 using Json = nlohmann::json;
 
+// Must equal MAX_VERDICT_BYTES in tools/timelapse_critique.py.
+constexpr std::size_t kPythonVerdictByteLimit = 54'525'952;
+
 CaptureVerdictFrame Frame(std::uint64_t tick, double elevation, double luma) {
     CaptureVerdictFrame frame;
     frame.simulation_tick = tick;
@@ -347,6 +350,52 @@ TEST(CaptureVerdict, EqualElevationsAddNoSlopeAndZeroDenominatorFails) {
     EXPECT_EQ(FindCheck(verdict, "twilight_cliff").at("measured"), 0.0);
 }
 
+TEST(CaptureVerdict, RepeatedElevationsUseFirstContainingSegment) {
+    for (const bool rising : {true, false}) {
+        CaptureVerdict verdict(CaptureVerdictMode::Timelapse);
+        const auto elevations =
+            rising ? std::array{-6.0, -5.0, -5.0, 2.0} : std::array{2.0, -5.0, -5.0, -6.0};
+        const auto lumas =
+            rising ? std::array{50.0, 20.0, 80.0, 100.0} : std::array{100.0, 80.0, 20.0, 50.0};
+        constexpr std::array clouds{0.1, 0.2, 0.3, 0.4};
+        for (std::size_t index = 0; index < elevations.size(); ++index) {
+            auto frame = Frame(static_cast<std::uint64_t>(index), elevations[index], lumas[index]);
+            frame.ground_band_luma = lumas[index] * 0.5;
+            frame.cloud_coverage = clouds[index];
+            frame.weather_intensity = clouds[index] * 0.5;
+            ASSERT_TRUE(verdict.append(frame));
+        }
+        const auto check = FindCheck(verdict, "twilight_cliff");
+        const auto& passages = check.at("passages");
+        ASSERT_EQ(passages.size(), 1);
+        const auto& passage = passages.at(0);
+        // Rising first crosses -5 at frame 1: 20/100 = .2. Setting first
+        // crosses both elevations on segment 0: 80/100 = .8, including ground.
+        const double expected_ratio = rising ? 0.2 : 0.8;
+        EXPECT_DOUBLE_EQ(passage.at("whole_frame_ratio").get<double>(), expected_ratio);
+        EXPECT_DOUBLE_EQ(passage.at("ground_band_ratio").get<double>(), expected_ratio);
+        EXPECT_EQ(passage.at("direction"), rising ? "rising" : "setting");
+        const auto& minus = passage.at("weather_minus5");
+        const auto& plus = passage.at("weather_plus2");
+        EXPECT_DOUBLE_EQ(minus.at("cloud_coverage").get<double>(), 0.2);
+        EXPECT_DOUBLE_EQ(plus.at("cloud_coverage").get<double>(), rising ? 0.4 : 0.1);
+        EXPECT_DOUBLE_EQ(minus.at("weather_intensity").get<double>(), 0.1);
+        EXPECT_DOUBLE_EQ(plus.at("weather_intensity").get<double>(), rising ? 0.2 : 0.05);
+        for (const auto* weather : {&minus, &plus}) {
+            EXPECT_DOUBLE_EQ(weather->at("storm_intensity").get<double>(), 0.0);
+            EXPECT_DOUBLE_EQ(weather->at("rain_intensity").get<double>(), 0.0);
+        }
+        // Rising spans .1--.4 clouds and is ineligible; setting only .1--.2.
+        EXPECT_EQ(passage.at("weather_eligible"), !rising);
+        if (rising) {
+            EXPECT_EQ(passage.at("weather_ineligible_reason"),
+                      "cloud coverage change exceeds 0.20");
+        } else {
+            EXPECT_TRUE(passage.at("weather_ineligible_reason").is_null());
+        }
+    }
+}
+
 TEST(CaptureVerdict, WeatherAnywhereInPassageMakesTwilightUnmeasured) {
     for (int quantity = 0; quantity < 3; ++quantity) {
         CaptureVerdict verdict;
@@ -519,6 +568,43 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
     empty_reason.mark_unmeasured("");
     EXPECT_EQ(empty_reason.evaluate().exit_code(), 3);
     EXPECT_FALSE(empty_reason.append(Frame(0, 0, 80)));
+}
+
+TEST(CaptureVerdict, MaximumEncodedTimelapseFitsPythonVerdictByteLimit) {
+    CaptureVerdict verdict(CaptureVerdictMode::Timelapse);
+    // Positive unit/luma fields cannot use the 24-byte signed double extreme;
+    // spanning elevations cannot also be tiny exponent values. Shared extrema
+    // and zero churn rates shorten output, so the analytic bound is conservative.
+    constexpr double value = 1.2345678901234567e-300;
+    const std::string reason(512, '\x01');
+    for (std::size_t index = 0; index < CaptureVerdict::kMaxFrames; ++index) {
+        auto frame = Frame(std::numeric_limits<std::uint64_t>::max() -
+                               static_cast<std::uint64_t>(CaptureVerdict::kMaxFrames) +
+                               static_cast<std::uint64_t>(index),
+                           index % 2 == 0 ? -6.123456789012345 : 2.123456789012345,
+                           value);
+        frame.moon_illumination = value;
+        frame.cloud_coverage = value;
+        frame.storm_intensity = value;
+        frame.rain_intensity = value;
+        frame.wind_strength = value;
+        frame.wind_direction_degrees = -value;
+        frame.weather_intensity = value;
+        frame.ground_band_luma = value;
+        frame.frame_health.reason = reason;
+        frame.frame_health.anomalous = true;
+        ASSERT_TRUE(verdict.append(frame));
+    }
+    verdict.set_weather_pin(true);
+    verdict.mark_unmeasured(reason);
+    const auto result = verdict.evaluate();
+    EXPECT_LE(result.json.size(), kPythonVerdictByteLimit);
+    EXPECT_GE(result.json.size(), kPythonVerdictByteLimit / 2);
+    const auto report = Json::parse(result.json);
+    EXPECT_EQ(report.at("frames"), CaptureVerdict::kMaxFrames);
+    EXPECT_EQ(report.at("frame_records").size(), CaptureVerdict::kMaxFrames);
+    EXPECT_EQ(report.at("checks").at(0).at("passages").size(), CaptureVerdict::kMaxFrames - 1);
+    EXPECT_EQ(report.at("checks").back().at("id"), "run_complete");
 }
 
 TEST(CaptureVerdict, EveryFrameFieldRoundTripsInCaptureOrderForBothModes) {
