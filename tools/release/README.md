@@ -141,6 +141,14 @@ the approval gate; passing syntax checks does not establish qualification or own
 approval. Keep evidence available for review, including archiving expiring CI
 artifacts. Pending native coverage stays pending.
 
+Native Windows smoke reports use `luminumbra.smoke.v2`. The runner and validator
+require a `platform` object with `system` equal to `Windows` and nonempty `release`
+and `machine` strings, each at most 256 characters. A host that cannot supply this
+qualification produces a failing diagnostic report before launching the client;
+the validator refuses reports with missing or invalid platform metadata, including
+older smoke schemas. Offline fixtures inject Windows metadata to test the report
+contract; native qualification remains pending until a Windows run succeeds.
+
 Commit the completed record after qualification. The qualified commit must be an
 ancestor of (or equal to) the tagged commit, and both commits must lie on `main`'s
 first-parent history; their tree difference may contain only

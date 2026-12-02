@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import subprocess
 import sys
@@ -19,6 +20,10 @@ import validate_release_gates as gates
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def host_platform() -> dict:
+    return {"system": platform.system(), "release": platform.release(), "machine": platform.machine()}
 
 
 def read_regular(path: Path, limit: int) -> bytes:
@@ -134,8 +139,9 @@ def observe(record: dict, index: int, directory: Path) -> None:
 
 
 def run_smoke(client: Path, version: str, commit: str, out: Path, time_budget_seconds=1500,
-              step_timeout_seconds=360, *, client_launcher=(), dry_print=False) -> dict:
-    """client_launcher is an argv prefix for public API callers, including Python fixtures."""
+              step_timeout_seconds=360, *, client_launcher=(), dry_print=False,
+              platform_probe=host_platform) -> dict:
+    """Accept an argv prefix and a platform metadata callable for offline fixtures."""
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     client = client.resolve()
@@ -153,6 +159,7 @@ def run_smoke(client: Path, version: str, commit: str, out: Path, time_budget_se
     started = time.monotonic()
     report = {"schema": gates.SMOKE_SCHEMA, "gate": gates.GATE_IDS[-1], "version": version,
               "commit": commit.lower(), "result": "internal-error", "failure": "",
+              "platform": dict.fromkeys(gates.SMOKE_PLATFORM_KEYS, ""),
               "time_budget_seconds": time_budget_seconds, "elapsed_ms": 0,
               "client": {"name": client.name, "sha256": "", "size": 0,
                          "version": "", "numeric": "", "git_sha": ""},
@@ -168,6 +175,11 @@ def run_smoke(client: Path, version: str, commit: str, out: Path, time_budget_se
     env.pop("LUMINUMBRA_VISUAL_SWEEP", None)
     env["LUMIN_MOON"] = "1"
     try:
+        host = platform_probe()
+        gates.require(type(host) is dict and set(host) == set(gates.SMOKE_PLATFORM_KEYS)
+                      and all(type(value) is str for value in host.values()), "smoke platform metadata")
+        report["platform"] = dict(host)
+        gates.validate_smoke_platform(host)
         # Reusing an output tree would admit stale session markers. Refuse it.
         gates.require(not os.path.lexists(session) and not any(os.path.lexists(out / name) for name in gates.SMOKE_STEP_IDS),
                       "output must be fresh")
@@ -250,6 +262,8 @@ def run_smoke(client: Path, version: str, commit: str, out: Path, time_budget_se
         report["result"] = gates.derive_smoke_result(report)
         report["failure"] = next((f"{step['id']}: {step['failure']}" for step in report["steps"]
                                   if step["status"] == "fail"), "")
+        if report["result"] == "internal-error":
+            report["failure"] += ": " + report["steps"][index]["evidence"]["internal_error"]
         payload = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
         (out / "smoke.json").write_text(payload, encoding="utf-8")
     return report

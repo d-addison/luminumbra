@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Offline native-smoke regressions; every launched client is a Python fixture."""
 
+import ast
 import contextlib
 import io
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -18,6 +20,104 @@ import validate_release_gates as gates
 
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 VERSION = "9.8.7"
+WINDOWS_PLATFORM = {"system": "Windows", "release": "11", "machine": "AMD64"}
+
+
+class FrameWriterContractTests(unittest.TestCase):
+    def writer_paths(self):
+        source = (smoke.ROOT / "src/luminumbra_client/rendering/CaptureVerdict.cpp").read_text(encoding="utf-8")
+        evaluate = source.split("CaptureVerdictResult CaptureVerdict::evaluate() const {", 1)[1].split("\n}", 1)[0]
+        entries = re.findall(r"records\.push_back\((\{.*?\})\);", evaluate, re.DOTALL)
+        self.assertTrue(entries, "native writer frame initializer not found")
+        entries_paths = []
+        for entry in entries:
+            paths = set()
+            stack = []
+            for token in re.finditer(r'\{\s*"([^"]+)"\s*,|\{|\}', entry):
+                if token.group() == "}":
+                    stack.pop()
+                else:
+                    key = token.group(1)
+                    if key is not None:
+                        paths.add(tuple(item for item in stack if item is not None) + (key,))
+                    stack.append(key)
+            self.assertEqual(stack, [])
+            paths.update((key,) for key in re.findall(r'records\.back\(\)\["([^"]+)"\]', evaluate))
+            entries_paths.append(paths)
+        paths = set.intersection(*entries_paths)
+        self.assertIn(("frame_health_flags", "anomalous"), paths)
+        return paths
+
+    def test_parser_paths_exist_in_native_writer(self):
+        self.assertLessEqual(set(gates.SMOKE_FRAME_PATHS), self.writer_paths())
+
+    def test_raw_fixture_paths_exist_in_native_writer(self):
+        # Inspect all literal frame keys, including mutations inside the subprocess
+        # fixture string. Normalized report records intentionally keep flat flags.
+        paths = self.writer_paths()
+        fixtures = ("test_native_smoke.py", "test_validate_release_gates.py")
+
+        def inspect_dict(node, prefix=()):
+            for key, value in zip(node.keys, node.values):
+                if isinstance(key, ast.Constant):
+                    self.assertIn(prefix + (key.value,), paths)
+                    if isinstance(value, ast.Dict):
+                        inspect_dict(value, prefix + (key.value,))
+
+        def inspect_tree(tree):
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "FAKE"
+                                                        for target in node.targets)):
+                    inspect_tree(ast.parse(ast.literal_eval(node.value)))
+                if isinstance(node, ast.FunctionDef) and node.name in ("sweep_verdict", "verdict"):
+                    for literal in ast.walk(node):
+                        if isinstance(literal, ast.Dict) and any(
+                                isinstance(key, ast.Constant) and key.value == "simulation_tick" for key in literal.keys):
+                            inspect_dict(literal)
+                if isinstance(node, ast.Subscript):
+                    chain = []
+                    base = node
+                    while isinstance(base, ast.Subscript):
+                        chain.append(base.slice.value if isinstance(base.slice, ast.Constant) else None)
+                        base = base.value
+                    chain.reverse()
+                    if "frame_records" in chain:
+                        offset = chain.index("frame_records") + 2  # skip the array index
+                        key_path = tuple(chain[offset:])
+                        if key_path:
+                            self.assertIn(key_path, paths)
+
+        for fixture in fixtures:
+            with self.subTest(fixture=fixture):
+                inspect_tree(ast.parse((Path(__file__).parent / fixture).read_text(encoding="utf-8")))
+        from test_validate_release_gates import verdict
+        def check(value, prefix=()):
+            for key, child in value.items():
+                self.assertIn(prefix + (key,), paths)
+                if isinstance(child, dict):
+                    check(child, prefix + (key,))
+
+        for raw in (sweep_verdict(), verdict()):
+            for frame in raw["frame_records"]:
+                check(frame)
+
+    def test_real_nested_frames_are_normalized_and_malformed_frames_refused(self):
+        frame = {"simulation_tick": 0, "sun_elevation_degrees": -90,
+                 "frame_health_flags": {"anomalous": False}}
+        raw = lambda frames: json.dumps({"frame_records": frames}).encode()
+        self.assertEqual(gates.smoke_frame_records(raw([frame])), [
+            {"simulation_tick": 0, "sun_elevation_degrees": -90, "anomalous": False}])
+        for flags in (None, {}, {"anomalous": 0}, {"anomalous": "false"}, []):
+            with self.subTest(flags=flags):
+                self.assertEqual(gates.smoke_frame_records(raw([dict(frame, frame_health_flags=flags)])), [])
+        for frames in ([], None, [None], [dict(frame, simulation_tick=-1)], [frame, frame],
+                       [dict(frame, sun_elevation_degrees=91)], [frame] * 98):
+            with self.subTest(frames=frames):
+                self.assertEqual(gates.smoke_frame_records(raw(frames)), [])
+        for payload in (b"", b"{", b'{}'):
+            self.assertEqual(gates.smoke_frame_records(payload), [])
+        self.assertEqual(gates.smoke_frame_records(raw([
+            {"simulation_tick": 0, "sun_elevation_degrees": -90, "anomalous": False}])), [])
 
 
 def sweep_verdict(version=VERSION, commit=COMMIT):
@@ -26,12 +126,13 @@ def sweep_verdict(version=VERSION, commit=COMMIT):
             "checks": [{"id": key, "measured": 0, "limit": 1, "status": "pass", "detail": ""}
                        for key in sorted(gates.VERDICT_REQUIRED_CHECK_IDS["timelapse"])],
             "frame_records": [{"simulation_tick": i * 60, "sun_elevation_degrees": -90 + i * 180 / 96,
-                               "anomalous": False} for i in range(97)]}
+                               "frame_health_flags": {"anomalous": False}} for i in range(97)]}
 
 
 def smoke_record(version=VERSION, commit=COMMIT):
     identity = {"version": version, "numeric": version.split("-")[0], "git_sha": commit[:12]}
     report = {"schema": gates.SMOKE_SCHEMA, "gate": gates.GATE_IDS[-1], "version": version,
+              "platform": dict(WINDOWS_PLATFORM),
               "commit": commit, "result": "pass", "failure": "", "time_budget_seconds": 1500,
               "elapsed_ms": 40, "client": {"name": "fixture.py", "sha256": "a" * 64, "size": 123,
                                             **identity}, "steps": []}
@@ -107,9 +208,9 @@ if "--ui-screenshot" in args and mode != "missing-menu":
 if "--verdict-out" in args:
     verdict = config["verdict"]
     if mode == "unhealthy-frames":
-        verdict["frame_records"][2]["anomalous"] = True
+        verdict["frame_records"][2]["frame_health_flags"]["anomalous"] = True
     if mode == "invalid-frames":
-        verdict["frame_records"][2]["anomalous"] = 1
+        verdict["frame_records"][2]["frame_health_flags"]["anomalous"] = 1
     if mode == "short-sweep":
         for frame in verdict["frame_records"]:
             frame["sun_elevation_degrees"] = 1
@@ -168,7 +269,8 @@ class NativeSmokeTests(unittest.TestCase):
         self.client.with_suffix(".json").write_text(json.dumps({"mode": mode, "target": target,
                                                                "verdict": sweep_verdict()}), encoding="utf-8")
         report = smoke.run_smoke(self.client, VERSION, COMMIT, self.out,
-                                 client_launcher=[sys.executable, "-I", "-B"], **options)
+                                 client_launcher=[sys.executable, "-I", "-B"],
+                                 platform_probe=lambda: dict(WINDOWS_PLATFORM), **options)
         data = (self.out / "smoke.json").read_bytes()
         self.assertEqual(json.loads(data), report)
         self.assertEqual(gates.validate_smoke_record(data, "fixture", VERSION, (COMMIT,)), report)
@@ -178,6 +280,7 @@ class NativeSmokeTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"LUMIN_CAPTURE_DIAGNOSTICS": "1", "LUMINUMBRA_VISUAL_SWEEP": "1"}):
             report = self.run_fixture()
         self.assertEqual(report["result"], "pass")
+        self.assertEqual(report["platform"], WINDOWS_PLATFORM)
         self.assertEqual(report["client"]["version"], VERSION)
         for name in gates.SMOKE_STEP_IDS:
             observation = json.loads((self.out / name / "artifacts" / "argv.json").read_text())
@@ -194,6 +297,42 @@ class NativeSmokeTests(unittest.TestCase):
                               ("--timelapse-tod", "0"), ("--timelapse-ticks", "60"),
                               ("--timelapse-weather", "clear"), ("--readiness-timeout", "120")):
             self.assertEqual(args[args.index(key) + 1], expected)
+
+    def test_non_windows_probe_refuses_before_launch(self):
+        self.client.with_suffix(".json").write_text(json.dumps({"verdict": sweep_verdict()}), encoding="utf-8")
+        for system in ("Linux", "Darwin", "", "windows"):
+            with self.subTest(system=system):
+                self.out = self.root / ("platform-" + system)
+                host = dict(WINDOWS_PLATFORM, system=system)
+                report = smoke.run_smoke(self.client, VERSION, COMMIT, self.out,
+                                         platform_probe=lambda: host,
+                                         client_launcher=[sys.executable, "-I", "-B"])
+                self.assertNotEqual(report["result"], "pass")
+                self.assertEqual(report["platform"], host)
+                self.assertIn("Windows", report["steps"][0]["evidence"]["internal_error"])
+                self.assertTrue(all(step["exit_code"] is None for step in report["steps"]))
+                self.assertFalse((self.out / "boot-menu").exists())
+                with self.assertRaises(gates.GateError):
+                    gates.validate_smoke_record((self.out / "smoke.json").read_bytes(), "fixture", VERSION, (COMMIT,))
+
+    def test_missing_or_unreadable_platform_metadata_fails_before_launch(self):
+        cases = (None, {}, "Windows", dict(WINDOWS_PLATFORM, release=""),
+                 dict(WINDOWS_PLATFORM, machine=" "), dict(WINDOWS_PLATFORM, machine=None),
+                 dict(WINDOWS_PLATFORM, release="x" * 257), dict(WINDOWS_PLATFORM, extra="unknown"))
+        for index, host in enumerate(cases):
+            with self.subTest(host=host):
+                self.out = self.root / f"metadata-{index}"
+                report = smoke.run_smoke(self.client, VERSION, COMMIT, self.out, platform_probe=lambda: host)
+                self.assertEqual(report["result"], "internal-error")
+                self.assertIn("platform", report["failure"])
+                self.assertFalse((self.out / "boot-menu").exists())
+                self.assertEqual(json.loads((self.out / "smoke.json").read_bytes()), report)
+        probe = mock.Mock(side_effect=OSError("platform unavailable"))
+        self.out = self.root / "probe-error"
+        report = smoke.run_smoke(self.client, VERSION, COMMIT, self.out, platform_probe=probe)
+        self.assertEqual(report["result"], "internal-error")
+        self.assertIn("platform unavailable", report["failure"])
+        self.assertFalse((self.out / "boot-menu").exists())
 
     def test_named_failures_write_structurally_valid_records_and_skip(self):
         cases = [("crash", "boot-menu", "crash"),

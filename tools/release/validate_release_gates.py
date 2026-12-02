@@ -382,7 +382,8 @@ def validate_verdict(data: bytes, name: str, version: str, commits: tuple[str, .
     require(not missing, f"native verdict {name} is missing required checks: {', '.join(sorted(missing))}")
 
 
-SMOKE_SCHEMA = "luminumbra.smoke.v1"
+SMOKE_SCHEMA = "luminumbra.smoke.v2"
+SMOKE_PLATFORM_KEYS = ("system", "release", "machine")
 SMOKE_STEP_IDS = ("boot-menu", "world-and-time-of-day-sweep", "save", "reload")
 SMOKE_RESULTS = frozenset({"pass", "crash", "hang", "nonzero-exit", "unhealthy-frames",
                            "unclean-shutdown", "world-mismatch", "missing-artifact", "internal-error"})
@@ -393,6 +394,15 @@ SMOKE_SUN_SPAN = 90
 SMOKE_SLACK_MS = 2000
 SMOKE_HASH = re.compile(r"[0-9a-f]{64}")
 SMOKE_PHASE_SCHEMA = "luminumbra.persistence_runtime_roundtrip_phase.v1"
+# Three fields with at most two lookups each, over at most 97 sweep frames.
+SMOKE_FRAME_PATHS = (("simulation_tick",), ("sun_elevation_degrees",), ("frame_health_flags", "anomalous"))
+
+
+def validate_smoke_platform(host: object) -> None:
+    require(type(host) is dict and set(host) == set(SMOKE_PLATFORM_KEYS), "smoke platform keys")
+    require(host["system"] == "Windows", "smoke platform requires a Windows host")
+    require(all(type(value) is str and 0 < len(value) <= 256 and bool(value.strip())
+                for value in host.values()), "smoke platform metadata must be nonempty strings up to 256 characters")
 
 
 def smoke_frames(records: list, verdict_sha256: str = "") -> dict:
@@ -413,7 +423,13 @@ def smoke_frame_records(raw: bytes) -> list:
         records = []
         previous = -1
         for frame in source:
-            tick, sun, anomalous = (frame[key] for key in ("simulation_tick", "sun_elevation_degrees", "anomalous"))
+            values = []
+            for path in SMOKE_FRAME_PATHS:
+                value = frame
+                for key in path:
+                    value = value[key]
+                values.append(value)
+            tick, sun, anomalous = values
             require(type(tick) is int and previous < tick <= 2**64 - 1 and type(sun) in (int, float)
                     and -90 <= sun <= 90 and math.isfinite(sun) and type(anomalous) is bool,
                     "sweep frame types/order")
@@ -513,9 +529,10 @@ def validate_smoke_record(data: bytes, name: str, version: str, commits: tuple[s
         require(type(value) in (int, float) and abs(value) <= 2**53 and math.isfinite(value)
                 and (minimum is None or value >= minimum), f"smoke {field} finite number")
 
-    keys(report, "schema gate version commit result failure time_budget_seconds elapsed_ms client steps frames", "record")
+    keys(report, "schema gate version commit platform result failure time_budget_seconds elapsed_ms client steps frames", "record")
     require(report["schema"] == SMOKE_SCHEMA, "smoke schema")
     require(report["gate"] == GATE_IDS[-1], "smoke gate")
+    validate_smoke_platform(report["platform"])
     require(report["version"] == version, "smoke version")
     commit = report["commit"]
     require(type(commit) is str and re.fullmatch(r"[0-9a-f]{40}", commit) is not None

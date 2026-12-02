@@ -109,6 +109,8 @@ def verdict(commit: str = COMMIT, version: str = VERSION) -> dict:
              "moon_illumination": 0.0, "cloud_coverage": 0.0, "storm_intensity": 0.0,
              "rain_intensity": 0.0, "wind_strength": 0.0, "wind_direction_degrees": 0.0,
              "weather_intensity": 0.0, "mean_display_luma": 0.5, "frame_health": "healthy"}
+    frame["frame_health_flags"] = {"anomalous": False, "likely_black_frame": False,
+                                   "likely_unlit": False, "likely_blown": False}
     return {"schema": "luminumbra.verdict.v1", "engine_version": version, "git_sha": commit[:12],
             "rules_revision": 0, "mode": "timelapse", "frames": 3,
             "frame_records": [dict(frame, simulation_tick=tick) for tick in (1, 2, 3)],
@@ -1344,6 +1346,29 @@ class SmokeRecordTests(unittest.TestCase):
     def test_honest_smoke(self):
         self.validate(smoke_record(VERSION, COMMIT))
 
+    def test_windows_platform_qualification_is_mandatory(self):
+        report = smoke_record(VERSION, COMMIT)
+        report.pop("platform", None)
+        with self.assertRaises(gate.GateError):
+            self.validate(report)
+        report = smoke_record(VERSION, COMMIT)
+        report["schema"] = "luminumbra.smoke.v1"
+        with self.assertRaisesRegex(gate.GateError, "schema"):
+            self.validate(report)
+
+    def test_other_or_malformed_platforms_are_refused(self):
+        for platform in (None, {}, "Windows", {"system": "Windows"},
+                         {"system": "Linux", "release": "6", "machine": "x86_64"},
+                         {"system": "windows", "release": "11", "machine": "AMD64"},
+                         {"system": "Windows", "release": "", "machine": "AMD64"},
+                         {"system": "Windows", "release": 11, "machine": "AMD64"},
+                         {"system": "Windows", "release": "11", "machine": None},
+                         {"system": "Windows", "release": "11", "machine": "x" * 257}):
+            with self.subTest(platform=platform), self.assertRaises(gate.GateError):
+                report = smoke_record(VERSION, COMMIT)
+                report["platform"] = platform
+                self.validate(report)
+
     def test_claimed_pass_contradictions_are_rejected(self):
         cases = (
             ("steps.boot-menu", lambda r: r["steps"][0].update(status="fail", failure="nonzero-exit", exit_code=1)),
@@ -1386,7 +1411,7 @@ class SmokeRecordTests(unittest.TestCase):
     def test_native_verdict_is_cross_checked_instead_of_trusting_copied_frames(self):
         report = smoke_record(VERSION, COMMIT)
         raw = json.loads(report["steps"][1]["evidence"]["verdict_json"])
-        raw["frame_records"][0]["anomalous"] = True
+        raw["frame_records"][0]["frame_health_flags"]["anomalous"] = True
         report["steps"][1]["evidence"]["verdict_json"] = json.dumps(raw)
         report["frames"]["verdict_sha256"] = gate.hashlib.sha256(json.dumps(raw).encode()).hexdigest()
         with self.assertRaisesRegex(gate.GateError, "records contradict verdict"):
