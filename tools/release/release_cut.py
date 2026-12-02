@@ -70,7 +70,7 @@ def tag_matches_version(tag, version_text) -> str | None:
 
 def decide(version_text, branch, head_sha, milestones, gates, tags, *,
            main_version_text=None, branches=None, open_prs=None,
-           devel_in_main=None, releases=None) -> Decision:
+           devel_in_main=None, releases=None, devel_version_text=None) -> Decision:
     """Fail closed on incomplete inputs, in the documented decision order.
 
     Every tag is cut on main, because the release validator only qualifies commits
@@ -79,15 +79,18 @@ def decide(version_text, branch, head_sha, milestones, gates, tags, *,
     VERSION to the next X.Y.Z-rc.N), and BUMP-DEVEL (move devel to the next -dev)
     once the final tag exists. main at X.Y.Z-rc.N yields CUT-RC, then FINALIZE
     (a pull request that sets VERSION to X.Y.Z, once that RC's release is
-    published and its gates still pass at the head), and main at X.Y.Z yields
+    published and its gates still pass at the head), unless same-core devel
+    changes are absent from main: those require re-promotion as rc.N+1 first.
+    A later devel core does not block finalization. main at X.Y.Z yields
     CUT-FINAL. The pull request actions need main_version_text (empty text means
     main has no VERSION file yet), the remote branch names, the head branches of
     open pull requests, devel_in_main (is the devel head already in main) and,
-    for FINALIZE, the releases list.
+    for FINALIZE, the releases list and a valid devel_version_text. Missing or
+    malformed devel VERSION or unknown ancestry refuses finalization.
     """
     try:
         return _decide(version_text, branch, head_sha, milestones, gates, tags,
-                       main_version_text, branches, open_prs, devel_in_main, releases)
+                       main_version_text, branches, open_prs, devel_in_main, releases, devel_version_text)
     except Exception:
         # Malformed captured data must never turn a scheduled decision into a cut.
         return _noop("Malformed release input prevents a cut.")
@@ -158,7 +161,14 @@ def _promote(core, head_sha, tags, main_version_text, branches, open_prs, devel_
                     f"release/v{version}", "main", version)
 
 
-def _finalize(core, rc_tag, head_sha, releases, branches, open_prs):
+def _finalize(core, rc_tag, head_sha, releases, branches, open_prs, devel_in_main, devel_version_text):
+    devel_version = _version(devel_version_text)
+    if devel_version is None:
+        return _noop("Devel VERSION is missing or malformed; finalization refused.")
+    if type(devel_in_main) is not bool:
+        return _noop("Whether main already contains the devel head is required to finalize.")
+    if not devel_in_main and _core(devel_version)[0] == core:
+        return _noop(f"Devel has {core} changes absent from main; finalization waits for re-promotion as rc.N+1.")
     if not isinstance(releases, list) or any(
             not isinstance(release, dict) or not isinstance(release.get("tagName"), str)
             or type(release.get("isDraft")) is not bool for release in releases):
@@ -191,7 +201,7 @@ def _bump_devel(core, head_sha, entries, branches, open_prs):
 
 def _decide(version_text, branch, head_sha, milestones, gates, tags,
             main_version_text=None, branches=None, open_prs=None,
-            devel_in_main=None, releases=None):
+            devel_in_main=None, releases=None, devel_version_text=None):
     version = _version(version_text)
     if version is None:
         return _noop("VERSION must be X.Y.Z, X.Y.Z-rc.N or X.Y.Z-dev.")
@@ -262,7 +272,7 @@ def _decide(version_text, branch, head_sha, milestones, gates, tags,
     if rc_tag in tags:
         if tags[rc_tag].lower() != head_sha:
             return _noop(f"{rc_tag} already exists at another commit.")
-        return _finalize(core, rc_tag, head_sha, releases, branches, open_prs)
+        return _finalize(core, rc_tag, head_sha, releases, branches, open_prs, devel_in_main, devel_version_text)
     return Decision("CUT-RC", rc_tag, head_sha,
                     "Milestone is empty and every required gate passed for main.")
 
@@ -338,6 +348,40 @@ def _read_text(path):
         return stream.read()
 
 
+def _read_workflow(path):
+    # Bound each captured workflow to 1 MiB, including reads after fstat.
+    limit = 1024 * 1024
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > limit:
+            raise ValueError("workflow input must be a regular file of at most 1 MiB")
+        stream = os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("workflow input exceeds 1 MiB")
+    return data
+
+
+def workflow_drift(main_path, devel_path):
+    """Compare captured workflow bytes; missing or unreadable inputs are drift."""
+    try:
+        devel = _read_workflow(devel_path)
+    except (OSError, ValueError):
+        return "unreadable"
+    try:
+        main_workflow = _read_workflow(main_path)
+    except FileNotFoundError:
+        return "missing-on-main"
+    except (OSError, ValueError):
+        return "unreadable"
+    return "identical" if main_workflow == devel else "different"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -345,7 +389,7 @@ def main(argv=None):
     for argument in ("branch", "head", "version-file", "milestones", "gates", "tags"):
         decision_parser.add_argument("--" + argument, required=True)
     decision_parser.add_argument("--github-output")
-    for argument in ("main-version-file", "branches", "open-prs", "releases"):
+    for argument in ("main-version-file", "devel-version-file", "branches", "open-prs", "releases"):
         decision_parser.add_argument("--" + argument)
     decision_parser.add_argument("--devel-in-main", choices=("true", "false"))
     check_parser = commands.add_parser("check-tag")
@@ -354,7 +398,25 @@ def main(argv=None):
     candidate_parser = commands.add_parser("candidate")
     for argument in ("branch", "head", "version-file"):
         candidate_parser.add_argument("--" + argument, required=True)
+    drift_parser = commands.add_parser("workflow-drift")
+    for argument in ("main-file", "devel-file"):
+        drift_parser.add_argument("--" + argument, required=True)
+    drift_parser.add_argument("--github-summary")
     args = parser.parse_args(argv)
+    if args.command == "workflow-drift":
+        status = workflow_drift(args.main_file, args.devel_file)
+        if status == "identical":
+            print(status)
+            return 0
+        reason = f"Release-cut workflow drift: {status}; a promotion pull request brings main up to date."
+        print("::warning::" + reason)
+        if args.github_summary:
+            try:
+                with Path(args.github_summary).open("a", encoding="utf-8") as output:
+                    output.write(reason + "\n")
+            except (OSError, UnicodeError) as exc:
+                print(f"::warning::summary unwritable: {exc}", file=sys.stderr)
+        return 0
     if args.command == "candidate":
         try:
             found = candidate_version(_read_text(args.version_file), args.branch, args.head)
@@ -383,6 +445,8 @@ def main(argv=None):
         extra = {}
         if args.main_version_file:
             extra["main_version_text"] = _read_text(args.main_version_file)
+        if args.devel_version_file:
+            extra["devel_version_text"] = _read_text(args.devel_version_file)
         if args.branches:
             extra["branches"] = parse_ls_remote_heads(_read_text(args.branches))
         if args.open_prs:

@@ -377,8 +377,22 @@ Replace it with the completed record described above when qualifying the release
 
 `Release cut` runs every six hours at minute 23 and supports `workflow_dispatch`.
 Dispatch defaults to `dry_run: true`; set it to false to cut. Scheduled runs
-always cut when eligible. Keep an identical workflow on the default branch
-(`main`); the trusted decision scripts are checked out from `devel`.
+always cut when eligible. GitHub runs the schedule and dispatch from the default
+branch (`main`); the trusted decision scripts are checked out from `devel`.
+
+### One-time rollout
+
+After the release-cut change lands on `devel`, land a separate pull request against
+`main` that adds a byte-identical copy of `.github/workflows/release-cut.yml` from
+`devel`. Until that bootstrap copy lands on `main`, the scheduled run does not
+exist. Every subsequent promotion pull request merges `devel` into `main`, carrying
+the current workflow copy automatically.
+
+After fetching, the decide job compares the workflow captured from `origin/main`
+with the checked-out `devel` copy using `release_cut.py workflow-drift`. A missing
+copy or byte difference emits a warning and a step-summary entry, without failing
+the job: the promotion pull request it opens brings `main` up to date. Unreadable
+inputs also warn; comparison reads at most 1 MiB plus one overflow byte per file.
 
 ### Release candidates live on main
 
@@ -412,7 +426,11 @@ idempotent:
    publishes it as a prerelease.
 3. `FINALIZE` (decided on `main`): `main` is at `X.Y.Z-rc.N`, `vX.Y.Z-rc.N` points at
    exactly the `main` head, that release is published (not a draft), the milestone is still
-   empty and both gates still pass at the head. The job opens a pull request to `main`
+   empty and both gates still pass at the head. Devel's VERSION must be readable and
+   valid, and whether its head is already in `main` must be known. If that head is
+   absent from `main` and its VERSION core equals `X.Y.Z`, finalization returns NOOP
+   and waits for re-promotion as `rc.N+1`. A later devel core does not block finalization.
+   The job opens a pull request to `main`
    (`release/vX.Y.Z`) that changes only VERSION, to `X.Y.Z`. The final needs its own
    record `docs/release-gates/vX.Y.Z.json` and verdicts, committed on `main` after that
    pull request lands, as in step 2.
@@ -429,7 +447,8 @@ A fix after an RC lands on `devel` as usual; the next run promotes it as
 `X.Y.Z-rc.N+1` through step 1, which merges `main` into the release branch first so the
 pull request has no VERSION conflict. Beyond VERSION and the release records and verdicts,
 `main` never carries anything that was not promoted from `devel`. `main` is decided
-first, so an RC in progress on `main` is never overtaken by the `devel` promotion. An
+first; a published RC with unpromoted same-version changes returns NOOP so the loop
+can reach `devel` and promote `rc.N+1` when its gates pass. An
 existing final tag prevents any further cut for that version, an RC tag that points at
 another commit is never moved or repeated, and each pull request step is skipped when
 its branch exists, or a release pull request for the same version is open.
