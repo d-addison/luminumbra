@@ -404,14 +404,17 @@ final. The release goes through these steps, each decided from captured inputs a
 idempotent:
 
 1. `PROMOTE` (decided on `devel`): `devel` is at `X.Y.Z-dev`, the milestone is empty
-   (one open milestone, no open issues, at least one closed), every latest check run on
-   the `devel` head completed successfully, the `devel` head is not already part of
+   (one open milestone, no open issues, at least one closed), every check the `devel`
+   ruleset (or classic branch protection) requires succeeded on the `devel` head, no other
+   latest check run failed or is unfinished, the `devel` head is not already part of
    `main`, and no release pull request for `X.Y.Z` is open. The `promote` job pushes
    `release/vX.Y.Z-rc.N` (the `devel` head, a merge of `main`, then one signed commit
    setting VERSION to `X.Y.Z-rc.N`) and opens a pull request to `main` with auto-merge.
    `N` is one more than the highest existing `vX.Y.Z-rc.*` tag, or than the RC already on
    `main` when that was never tagged, and is 1 for the first. The `devel` readiness check
-   is deliberately CI only: the gate record and the native verdicts name the RC version
+   is deliberately CI only (`release_cut.py devel-ready`): a required check that was skipped,
+   neutral, missing or still running is not ready, while a skipped check the ruleset does
+   not require does not block. The gate record and the native verdicts name the RC version
    and are committed on `main` afterwards.
 2. `CUT-RC` (decided on `main`): `main` is at `X.Y.Z-rc.N`, the tag `vX.Y.Z-rc.N` does not
    exist, the milestone is empty, and both `release-gates` and `native-evidence` pass for
@@ -443,6 +446,23 @@ idempotent:
    milestone version above the released one; with none, nothing happens. Merging `main`
    first keeps the next promotion free of VERSION conflicts.
 
+Two resumptions repair a run that failed after its first irreversible step, without
+repeating that step:
+
+- `RESUME-CUT` (decided on `main`): the tag `vX.Y.Z-rc.N` (or `vX.Y.Z`) already points at
+  exactly the `main` head, both gates pass at the head, and the release list shows no
+  published release for the tag (the dispatch failed after the tag push, or publication
+  never finished). The milestone no longer gates it, because it cannot undo the cut.
+  The `cut` job never creates or moves a tag in this case: it fetches the tag, refuses
+  unless it points at the decided commit, dispatches `release.yml` only when no release
+  run exists for the tag and its release is not already published, and the `publish` job
+  then waits for that run as usual. An unreadable release list resumes nothing.
+- `RESUME-PR` (decided on `devel` or `main`): the exact release branch exists with no
+  pull request in any state, its tip carries exactly its own version in `VERSION` and
+  contains the head the decision was made for, and no release pull request for the same
+  version is open. The `promote` job creates only the pull request and enables auto-merge;
+  it does not push or recreate the branch, and re-verifies the same conditions first.
+
 A fix after an RC lands on `devel` as usual; the next run promotes it as
 `X.Y.Z-rc.N+1` through step 1, which merges `main` into the release branch first so the
 pull request has no VERSION conflict. Beyond VERSION and the release records and verdicts,
@@ -451,12 +471,13 @@ first; a published RC with unpromoted same-version changes returns NOOP so the l
 can reach `devel` and promote `rc.N+1` when its gates pass. An
 existing final tag prevents any further cut for that version, an RC tag that points at
 another commit is never moved or repeated, and each pull request step is skipped when
-its branch exists, or a release pull request for the same version is open.
+its branch exists and cannot be resumed (it has, or had, a pull request, or does not
+match), or a release pull request for the same version is open.
 
 The decision tool reads the `candidate` version only for `main` (its `VERSION`); `devel`
 has no candidate. In the `decide` job the validator, the committed record and the
 verdict directory are consulted only for `main`; `devel` reports readiness from the
-check-runs API. The job takes no secrets. `release.yml` verifies that the tag equals
+check-runs API and its own required status checks. The job takes no secrets. `release.yml` verifies that the tag equals
 `v` plus `VERSION` through `release_cut.py check-tag`, which accepts `X.Y.Z-rc.N` and
 `X.Y.Z` and refuses `X.Y.Z-dev`; the CMake version module and the validator already
 accept `-rc.N` in VERSION.

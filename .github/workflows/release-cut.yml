@@ -121,22 +121,44 @@ jobs:
               else
                 # devel qualifies nothing for tagging; its record and native verdicts do
                 # not exist until the promoted version reaches main. Release gates are
-                # ready when every latest check run on the head completed and passed.
+                # ready when every check the devel ruleset requires succeeded (a skipped or
+                # neutral required check is not ready) and no other latest check run failed.
                 if gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/$head/check-runs?filter=latest&per_page=100" --jq '.check_runs[]' |
-                     jq -s -e 'length > 0 and all(.[]; .status == "completed" and (.conclusion | IN("success", "skipped", "neutral")))' > /dev/null &&
-                   gh api "repos/${GITHUB_REPOSITORY}/commits/$head/status" |
-                     jq -e '.total_count == 0 or .state == "success"' > /dev/null; then
+                     jq -s '.' > "${RUNNER_TEMP}/devel-check-runs.json" &&
+                   gh api "repos/${GITHUB_REPOSITORY}/commits/$head/status" > "${RUNNER_TEMP}/devel-status.json" &&
+                   gh api --paginate "repos/${GITHUB_REPOSITORY}/rules/branches/devel?per_page=100" --jq '.[]' |
+                     jq -s '.' > "${RUNNER_TEMP}/devel-rules.json" &&
+                   gh api "repos/${GITHUB_REPOSITORY}/branches/devel" > "${RUNNER_TEMP}/devel-branch.json" &&
+                   python3 -I -B tools/release/release_cut.py devel-ready \
+                     --check-runs "${RUNNER_TEMP}/devel-check-runs.json" --status "${RUNNER_TEMP}/devel-status.json" \
+                     --rules "${RUNNER_TEMP}/devel-rules.json" --branch "${RUNNER_TEMP}/devel-branch.json" \
+                     >> "$GITHUB_STEP_SUMMARY" 2>&1; then
                   release_gate=pass
                 fi
               fi
             fi
+            # A release branch left behind by a run that failed before its pull request is
+            # resumable when it has no pull request in any state, its tip carries exactly
+            # its own version, and it contains the head this decision was made for.
+            : > resumable.txt
+            while read -r _ ref; do
+              name=${ref#refs/heads/}
+              [[ "$name" =~ ^release/v[0-9]+\.[0-9]+\.[0-9]+(-dev|-rc\.[1-9][0-9]*)?$ ]] || continue
+              tip="refs/remotes/origin/$name"
+              git rev-parse --verify --quiet "$tip" > /dev/null || continue
+              tip_version=$(git show "$tip:VERSION" | tr -d '\r\n') || continue
+              test "$tip_version" = "${name#release/v}" || continue
+              git merge-base --is-ancestor "$head" "$tip" || continue
+              pulls=$(gh pr list --state all --head "$name" --json number --jq 'length') || continue
+              if test "$pulls" = 0; then echo "$name" >> resumable.txt; fi
+            done < branches.txt
             jq -n --arg head "$head" --arg release "$release_gate" --arg native "$native_gate" \
               '{commit:$head,results:{"release-gates":$release,"native-evidence":$native}}' > gates.json
             python3 -I -B tools/release/release_cut.py decide --branch "$branch" --head "$head" \
               --version-file version.txt --milestones milestones.json --gates gates.json --tags tags.txt \
               --main-version-file main-version.txt --branches branches.txt --open-prs open-prs.json \
               --devel-version-file devel-version.txt \
-              --releases releases.json --devel-in-main "$devel_in_main" > decision.json
+              --releases releases.json --resumable-branches resumable.txt --devel-in-main "$devel_in_main" > decision.json
             action=$(jq -r '.action' decision.json)
             tag=$(jq -r '.tag' decision.json)
             sha=$(jq -r '.sha' decision.json)
@@ -156,7 +178,7 @@ jobs:
 
   cut:
     needs: decide
-    if: contains(fromJSON('["CUT-RC","CUT-FINAL"]'), needs.decide.outputs.action) && (github.event_name == 'schedule' || inputs.dry_run == false)
+    if: contains(fromJSON('["CUT-RC","CUT-FINAL","RESUME-CUT"]'), needs.decide.outputs.action) && (github.event_name == 'schedule' || inputs.dry_run == false)
     runs-on: ubuntu-24.04
     environment: release-cut
     timeout-minutes: 10
@@ -173,6 +195,7 @@ jobs:
       - name: Sign tag and dispatch release
         shell: bash
         env:
+          ACTION: ${{ needs.decide.outputs.action }}
           TAG: ${{ needs.decide.outputs.tag }}
           SHA: ${{ needs.decide.outputs.sha }}
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
@@ -194,26 +217,60 @@ jobs:
           git config user.signingkey "$key"
           git config user.name "$SIGNER_NAME"
           git config user.email "$SIGNER_EMAIL"
+          # RESUME-CUT repairs a cut that failed after the tag push (the release dispatch
+          # failed, or publication never finished). It never creates or moves a tag: the
+          # existing tag must already point at the qualified commit.
+          resume=false
           if git ls-remote --exit-code --tags origin "refs/tags/$TAG"; then
-            echo "Refusing to replace existing tag $TAG." >&2
-            exit 1
+            if test "$ACTION" != RESUME-CUT; then
+              echo "Refusing to replace existing tag $TAG." >&2
+              exit 1
+            fi
+            git fetch --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG"
+            target=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+            if test "$target" != "$SHA"; then
+              echo "Existing tag $TAG points at $target, not the qualified $SHA; refusing to resume." >&2
+              exit 1
+            fi
+            resume=true
           else
             status=$?
             if test "$status" -ne 2; then
               echo "Could not verify that $TAG is absent; refusing to tag." >&2
               exit 1
             fi
+            if test "$ACTION" = RESUME-CUT; then
+              echo "Tag $TAG to resume is missing; refusing to create it." >&2
+              exit 1
+            fi
           fi
-          git tag -s -m "Luminumbra $TAG" "$TAG" "$SHA"
-          git push origin "refs/tags/$TAG"
+          if test "$resume" = false; then
+            git tag -s -m "Luminumbra $TAG" "$TAG" "$SHA"
+            git push origin "refs/tags/$TAG"
+          fi
           # A tag pushed with the default GITHUB_TOKEN does not start tag-push workflows.
           # workflow_call from this branch-ref workflow would give release.yml the branch
           # as github.ref, breaking tag identity, tag verification, concurrency and
           # attestations. Dispatch with --ref <tag> preserves the tag as github.ref,
           # exactly as a tag push does. Publication happens in the publish job below,
           # not in release.yml, which only ever creates drafts.
-          gh workflow run release.yml --ref "$TAG"
-          echo "Cut $TAG at $SHA and dispatched the release build." >> "$GITHUB_STEP_SUMMARY"
+          # When resuming, dispatch only if no release run exists for the tag and its
+          # release is not already published; otherwise the publish job picks up the
+          # existing run.
+          dispatch=true
+          if test "$resume" = true; then
+            existing=$(gh run list --workflow release.yml --branch "$TAG" --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null || true)
+            if test -n "$existing" || test "$draft" = false; then
+              dispatch=false
+            fi
+          fi
+          if test "$dispatch" = true; then
+            gh workflow run release.yml --ref "$TAG"
+            echo "Cut $TAG at $SHA and dispatched the release build." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Resumed $TAG at $SHA; the release build already exists." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # Version pull requests: devel reaches main as X.Y.Z-rc.N (PROMOTE), main moves from
   # X.Y.Z-rc.N to X.Y.Z (FINALIZE, a VERSION-only change), and devel moves to the next
@@ -225,7 +282,7 @@ jobs:
   # The job holds no other write permission.
   promote:
     needs: decide
-    if: contains(fromJSON('["PROMOTE","FINALIZE","BUMP-DEVEL"]'), needs.decide.outputs.action) && (github.event_name == 'schedule' || inputs.dry_run == false)
+    if: contains(fromJSON('["PROMOTE","FINALIZE","BUMP-DEVEL","RESUME-PR"]'), needs.decide.outputs.action) && (github.event_name == 'schedule' || inputs.dry_run == false)
     runs-on: ubuntu-24.04
     environment: release-cut
     timeout-minutes: 15
@@ -243,6 +300,7 @@ jobs:
         shell: bash
         env:
           ACTION: ${{ needs.decide.outputs.action }}
+          SHA: ${{ needs.decide.outputs.sha }}
           BRANCH: ${{ needs.decide.outputs.branch }}
           BASE: ${{ needs.decide.outputs.base }}
           NEW_VERSION: ${{ needs.decide.outputs.version }}
@@ -261,7 +319,7 @@ jobs:
           [[ "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-dev|-rc\.[1-9][0-9]*)?$ ]] || { echo "Unexpected version." >&2; exit 1; }
           [[ "$BRANCH" == "release/v$NEW_VERSION" ]] || { echo "Branch does not match the version." >&2; exit 1; }
           case "$ACTION:$BASE" in
-            PROMOTE:main|FINALIZE:main|BUMP-DEVEL:devel) ;;
+            PROMOTE:main|FINALIZE:main|BUMP-DEVEL:devel|RESUME-PR:main|RESUME-PR:devel) ;;
             *) echo "Unexpected action/base pair." >&2; exit 1 ;;
           esac
           umask 077
@@ -274,10 +332,24 @@ jobs:
           git config commit.gpgsign true
           git config user.name "$SIGNER_NAME"
           git config user.email "$SIGNER_EMAIL"
-          # Idempotence: never reuse or replace an existing branch or open pull request.
+          # Idempotence: never replace an existing branch or open pull request. A branch
+          # that a failed run left without any pull request is resumed, not abandoned:
+          # it must carry exactly this version and contain the decided head, and only
+          # its pull request is created.
+          resume=false
           if git ls-remote --exit-code --heads origin "refs/heads/$BRANCH"; then
-            echo "Branch $BRANCH already exists; nothing to do." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            pulls=$(gh pr list --state all --head "$BRANCH" --json number --jq 'length')
+            if test "$pulls" != 0; then
+              echo "A pull request for $BRANCH already exists; nothing to do." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            git fetch --no-tags origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+            tip_version=$(git show "refs/remotes/origin/$BRANCH:VERSION" | tr -d '\r\n' || true)
+            if test "$tip_version" != "$NEW_VERSION" || ! git merge-base --is-ancestor "$SHA" "refs/remotes/origin/$BRANCH"; then
+              echo "Branch $BRANCH exists but does not match this release step; nothing to do." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            resume=true
           else
             status=$?
             if test "$status" -ne 2; then
@@ -285,24 +357,26 @@ jobs:
               exit 1
             fi
           fi
-          open=$(gh pr list --state open --head "$BRANCH" --json number --jq 'length')
-          if test "$open" != 0; then
-            echo "A pull request for $BRANCH is already open; nothing to do." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+          if test "$resume" = false; then
+            open=$(gh pr list --state open --head "$BRANCH" --json number --jq 'length')
+            if test "$open" != 0; then
+              echo "A pull request for $BRANCH is already open; nothing to do." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            git switch -c "$BRANCH"
+            if test "$ACTION" = PROMOTE || test "$ACTION" = BUMP-DEVEL; then
+              # Bring main into the devel-based branch first, so the pull request merges
+              # without a VERSION conflict: main carries the previous X.Y.Z-rc.N (or the
+              # final VERSION) that devel never saw. Only VERSION and the release record
+              # differ, so this merges cleanly; a real conflict fails the job.
+              git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+              git merge --no-edit -m "Merge main into $BRANCH" refs/remotes/origin/main
+            fi
+            printf '%s\n' "$NEW_VERSION" > VERSION
+            git add VERSION
+            git commit -m "Set VERSION to $NEW_VERSION"
+            git push origin "refs/heads/$BRANCH"
           fi
-          git switch -c "$BRANCH"
-          if test "$ACTION" = PROMOTE || test "$ACTION" = BUMP-DEVEL; then
-            # Bring main into the devel-based branch first, so the pull request merges
-            # without a VERSION conflict: main carries the previous X.Y.Z-rc.N (or the
-            # final VERSION) that devel never saw. Only VERSION and the release record
-            # differ, so this merges cleanly; a real conflict fails the job.
-            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-            git merge --no-edit -m "Merge main into $BRANCH" refs/remotes/origin/main
-          fi
-          printf '%s\n' "$NEW_VERSION" > VERSION
-          git add VERSION
-          git commit -m "Set VERSION to $NEW_VERSION"
-          git push origin "refs/heads/$BRANCH"
           gh pr create --base "$BASE" --head "$BRANCH" --title "Set VERSION to $NEW_VERSION" \
             --body "Automated release step from the release-cut workflow: sets VERSION to $NEW_VERSION on $BASE. It merges only through the required checks."
           # Merge when the required checks pass. If auto-merge is unavailable the pull
@@ -331,6 +405,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          # A resumed cut can find the release already published: nothing is left to do.
+          state=$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null || true)
+          if test "$state" = false; then
+            echo "$TAG is already published." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           run_id=
           for _ in $(seq 1 24); do
             run_id=$(gh run list --workflow release.yml --branch "$TAG" --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId // empty')

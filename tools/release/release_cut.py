@@ -70,7 +70,8 @@ def tag_matches_version(tag, version_text) -> str | None:
 
 def decide(version_text, branch, head_sha, milestones, gates, tags, *,
            main_version_text=None, branches=None, open_prs=None,
-           devel_in_main=None, releases=None, devel_version_text=None) -> Decision:
+           devel_in_main=None, releases=None, devel_version_text=None,
+           resumable_branches=None) -> Decision:
     """Fail closed on incomplete inputs, in the documented decision order.
 
     Every tag is cut on main, because the release validator only qualifies commits
@@ -87,10 +88,19 @@ def decide(version_text, branch, head_sha, milestones, gates, tags, *,
     open pull requests, devel_in_main (is the devel head already in main) and,
     for FINALIZE, the releases list and a valid devel_version_text. Missing or
     malformed devel VERSION or unknown ancestry refuses finalization.
+
+    Two resumptions repair a run that failed after its first irreversible step.
+    RESUME-CUT: the release tag already exists at the qualified main head but its
+    release is not published (dispatch failed after the tag push, or publication
+    never finished); the tag is not touched again. RESUME-PR: the exact release
+    branch exists, with no pull request of any state, and resumable_branches names
+    it as matching (its tip contains this head and carries the version); only the
+    pull request is created.
     """
     try:
         return _decide(version_text, branch, head_sha, milestones, gates, tags,
-                       main_version_text, branches, open_prs, devel_in_main, releases, devel_version_text)
+                       main_version_text, branches, open_prs, devel_in_main, releases, devel_version_text,
+                       resumable_branches)
     except Exception:
         # Malformed captured data must never turn a scheduled decision into a cut.
         return _noop("Malformed release input prevents a cut.")
@@ -100,24 +110,42 @@ def _parts(core):
     return tuple(int(piece) for piece in core.split("."))
 
 
-def _in_flight(branches, open_prs, *, name, core=None):
+# Returned by _in_flight when the exact branch exists but its pull request was never created.
+RESUME_BRANCH = "resume-branch"
+
+
+def _in_flight(branches, open_prs, *, name, core=None, resumable=()):
     """Return a refusal reason unless no branch or open pull request uses this name.
 
     With core, an open pull request from any release branch of that X.Y.Z (RC or
     final) also counts, so a promotion never races a finalization of the same
     version. Merged branches may persist, so only the exact name checks branches.
+    An exact-name branch that has no open pull request and is listed in resumable
+    (verified against the head, with no pull request of any state) is not a
+    refusal: RESUME_BRANCH asks the caller to resume its pull request instead.
     """
     for values in (branches, open_prs):
         if not isinstance(values, (list, set, tuple, frozenset)) or any(
                 not isinstance(value, str) for value in values):
             return "Branch and pull request lists are required to promote."
-    for value in (*branches, *open_prs):
-        if value == name:
-            return f"Promotion branch {name} is already in flight."
+    refusal = f"Promotion branch {name} is already in flight."
+    if name in open_prs:
+        return refusal
+    resume = False
+    if name in branches:
+        if not (isinstance(resumable, (list, set, tuple, frozenset)) and name in resumable):
+            return refusal
+        resume = True
     for value in open_prs:
         if core is not None and (value == f"release/v{core}" or value.startswith(f"release/v{core}-rc.")):
             return f"Pull request {value} for {core} is already in flight."
-    return None
+    return RESUME_BRANCH if resume else None
+
+
+def _resume_pr(head_sha, branch, base, version):
+    return Decision("RESUME-PR", "", head_sha,
+                    f"Branch {branch} exists without a pull request; resuming its pull request for {version}.",
+                    branch, base, version)
 
 
 def _next_number(numbers):
@@ -128,7 +156,7 @@ def _next_number(numbers):
     return (prefix[:-1] + str(int(prefix[-1]) + 1) if prefix else "1") + "0" * (len(highest) - len(prefix))
 
 
-def _promote(core, head_sha, tags, main_version_text, branches, open_prs, devel_in_main):
+def _promote(core, head_sha, tags, main_version_text, branches, open_prs, devel_in_main, resumable):
     if not isinstance(main_version_text, str):
         return _noop("Release gates pass for devel, but main VERSION input is missing.")
     if type(devel_in_main) is not bool:
@@ -153,7 +181,9 @@ def _promote(core, head_sha, tags, main_version_text, branches, open_prs, devel_
             # An RC on main that was never tagged is superseded, not repeated.
             numbers.append(number)
     version = f"{core}-rc.{_next_number(numbers)}"
-    refusal = _in_flight(branches, open_prs, name=f"release/v{version}", core=core)
+    refusal = _in_flight(branches, open_prs, name=f"release/v{version}", core=core, resumable=resumable)
+    if refusal is RESUME_BRANCH:
+        return _resume_pr(head_sha, f"release/v{version}", "main", version)
     if refusal:
         return _noop(refusal)
     return Decision("PROMOTE", "", head_sha,
@@ -161,7 +191,7 @@ def _promote(core, head_sha, tags, main_version_text, branches, open_prs, devel_
                     f"release/v{version}", "main", version)
 
 
-def _finalize(core, rc_tag, head_sha, releases, branches, open_prs, devel_in_main, devel_version_text):
+def _finalize(core, rc_tag, head_sha, releases, branches, open_prs, devel_in_main, devel_version_text, resumable):
     devel_version = _version(devel_version_text)
     if devel_version is None:
         return _noop("Devel VERSION is missing or malformed; finalization refused.")
@@ -175,7 +205,9 @@ def _finalize(core, rc_tag, head_sha, releases, branches, open_prs, devel_in_mai
         return _noop("The release list is required to finalize.")
     if not any(release["tagName"] == rc_tag and not release["isDraft"] for release in releases):
         return _noop(f"Release {rc_tag} is not published yet; finalization waits for it.")
-    refusal = _in_flight(branches, open_prs, name=f"release/v{core}", core=core)
+    refusal = _in_flight(branches, open_prs, name=f"release/v{core}", core=core, resumable=resumable)
+    if refusal is RESUME_BRANCH:
+        return _resume_pr(head_sha, f"release/v{core}", "main", core)
     if refusal:
         return _noop(refusal)
     return Decision("FINALIZE", "", head_sha,
@@ -183,7 +215,25 @@ def _finalize(core, rc_tag, head_sha, releases, branches, open_prs, devel_in_mai
                     f"release/v{core}", "main", core)
 
 
-def _bump_devel(core, head_sha, entries, branches, open_prs):
+def _resume_cut(tag, head_sha, releases):
+    """Return RESUME-CUT when the tag exists at the qualified head with no published release.
+
+    The caller has already checked that the tag's commit is the head and that the
+    gates pass for it. A missing or draft release means dispatch or publication did
+    not finish; a published release, or an unreadable release list, resumes nothing.
+    """
+    if not isinstance(releases, list) or any(
+            not isinstance(release, dict) or not isinstance(release.get("tagName"), str)
+            or type(release.get("isDraft")) is not bool for release in releases):
+        return None
+    if any(release["tagName"] == tag and not release["isDraft"] for release in releases):
+        return None
+    return Decision("RESUME-CUT", tag, head_sha,
+                    f"{tag} exists at the qualified head but its release is not published; "
+                    "resuming the release build and publication without retagging.")
+
+
+def _bump_devel(core, head_sha, entries, branches, open_prs, resumable):
     current = _parts(core)
     later = sorted({_parts(found) for found, milestone in entries
                     if milestone.get("state") == "open" and _parts(found) > current})
@@ -191,7 +241,9 @@ def _bump_devel(core, head_sha, entries, branches, open_prs):
         return _noop(f"VERSION {core} is already released as v{core}; "
                      "no later open milestone to move devel to.")
     following = ".".join(str(piece) for piece in later[0]) + "-dev"
-    refusal = _in_flight(branches, open_prs, name=f"release/v{following}")
+    refusal = _in_flight(branches, open_prs, name=f"release/v{following}", resumable=resumable)
+    if refusal is RESUME_BRANCH:
+        return _resume_pr(head_sha, f"release/v{following}", "devel", following)
     if refusal:
         return _noop(refusal)
     return Decision("BUMP-DEVEL", "", head_sha,
@@ -199,9 +251,32 @@ def _bump_devel(core, head_sha, entries, branches, open_prs):
                     "devel", following)
 
 
+def _milestone_refusal(entries, core):
+    """Return a NOOP unless the single milestone for core is open, empty and had closed work."""
+    matches = [milestone for found, milestone in entries if found == core]
+    if not matches:
+        return _noop(f"VERSION {core} has no milestone (mismatch).")
+    if len(matches) != 1:
+        return _noop(f"VERSION {core} has multiple matching milestones.")
+    milestone = matches[0]
+    if milestone.get("state") != "open":
+        return _noop("Release milestone must be open.")
+    open_issues = milestone.get("open_issues")
+    if type(open_issues) is not int or open_issues < 0:
+        return _noop("Milestone has invalid open issues count.")
+    if open_issues != 0:
+        return _noop(f"Milestone has {open_issues} open issues.")
+    closed_issues = milestone.get("closed_issues")
+    if type(closed_issues) is not int or closed_issues < 1:
+        return _noop("Milestone must have at least 1 closed issue.")
+    return None
+
+
 def _decide(version_text, branch, head_sha, milestones, gates, tags,
             main_version_text=None, branches=None, open_prs=None,
-            devel_in_main=None, releases=None, devel_version_text=None):
+            devel_in_main=None, releases=None, devel_version_text=None, resumable_branches=None):
+    resumable = resumable_branches if isinstance(resumable_branches, (list, set, tuple, frozenset)) and all(
+        isinstance(name, str) for name in resumable_branches) else ()
     version = _version(version_text)
     if version is None:
         return _noop("VERSION must be X.Y.Z, X.Y.Z-rc.N or X.Y.Z-dev.")
@@ -236,24 +311,18 @@ def _decide(version_text, branch, head_sha, milestones, gates, tags,
     final_tag = "v" + core
     if final_tag in tags:
         if branch == "devel":
-            return _bump_devel(core, head_sha, entries, branches, open_prs)
-        return _noop(f"VERSION {core} is already released as {final_tag}.")
-    matches = [milestone for found, milestone in entries if found == core]
-    if not matches:
-        return _noop(f"VERSION {core} has no milestone (mismatch).")
-    if len(matches) != 1:
-        return _noop(f"VERSION {core} has multiple matching milestones.")
-    milestone = matches[0]
-    if milestone.get("state") != "open":
-        return _noop("Release milestone must be open.")
-    open_issues = milestone.get("open_issues")
-    if type(open_issues) is not int or open_issues < 0:
-        return _noop("Milestone has invalid open issues count.")
-    if open_issues != 0:
-        return _noop(f"Milestone has {open_issues} open issues.")
-    closed_issues = milestone.get("closed_issues")
-    if type(closed_issues) is not int or closed_issues < 1:
-        return _noop("Milestone must have at least 1 closed issue.")
+            return _bump_devel(core, head_sha, entries, branches, open_prs, resumable)
+        # A final tag at the qualified head may still need its release built and published.
+        if kind != "final" or tags[final_tag].lower() != head_sha:
+            return _noop(f"VERSION {core} is already released as {final_tag}.")
+    rc_tag = f"{final_tag}-rc.{_core(version)[2]}"
+    # A tag already cut at this head is resumed or finalized after the gates, and a
+    # resumed release is not gated on the milestone, which cannot undo the cut.
+    cut_at_head = (final_tag in tags) if kind == "final" else str(tags.get(rc_tag, "")).lower() == head_sha
+    if not cut_at_head:
+        refusal = _milestone_refusal(entries, core)
+        if refusal:
+            return refusal
 
     if not isinstance(gates, dict) or not isinstance(gates.get("commit"), str):
         return _noop("Gate results must identify their commit.")
@@ -264,17 +333,101 @@ def _decide(version_text, branch, head_sha, milestones, gates, tags,
         if not isinstance(results, dict) or results.get(name) != "pass":
             return _noop(f"Required gate {name} is missing or not pass.")
     if branch == "devel":
-        return _promote(core, head_sha, tags, main_version_text, branches, open_prs, devel_in_main)
+        return _promote(core, head_sha, tags, main_version_text, branches, open_prs, devel_in_main, resumable)
     if kind == "final":
+        if final_tag in tags:
+            return _resume_cut(final_tag, head_sha, releases) or _noop(f"VERSION {core} is already released as {final_tag}.")
         return Decision("CUT-FINAL", final_tag, head_sha,
                         "Milestone is empty and every required gate passed for main.")
-    rc_tag = f"{final_tag}-rc.{_core(version)[2]}"
     if rc_tag in tags:
         if tags[rc_tag].lower() != head_sha:
             return _noop(f"{rc_tag} already exists at another commit.")
-        return _finalize(core, rc_tag, head_sha, releases, branches, open_prs, devel_in_main, devel_version_text)
+        resumed = _resume_cut(rc_tag, head_sha, releases)
+        if resumed:
+            return resumed
+        refusal = _milestone_refusal(entries, core)
+        if refusal:
+            return refusal
+        return _finalize(
+            core, rc_tag, head_sha, releases, branches, open_prs, devel_in_main, devel_version_text, resumable)
     return Decision("CUT-RC", rc_tag, head_sha,
                     "Milestone is empty and every required gate passed for main.")
+
+
+def required_contexts(rules, branch=None):
+    """Return the status-check contexts a branch ruleset or classic protection requires.
+
+    rules is the list of rule objects `rules/branches/<name>` returns; branch is the
+    optional `branches/<name>` object, whose protection lists classic contexts.
+    Returns None when the input is malformed, so the caller fails closed.
+    """
+    if not isinstance(rules, list):
+        return None
+    contexts = []
+    for rule in rules:
+        if not isinstance(rule, dict):
+            return None
+        if rule.get("type") != "required_status_checks":
+            continue
+        parameters = rule.get("parameters")
+        checks = parameters.get("required_status_checks") if isinstance(parameters, dict) else None
+        if not isinstance(checks, list):
+            return None
+        for check in checks:
+            if not isinstance(check, dict) or not isinstance(check.get("context"), str) or not check["context"]:
+                return None
+            contexts.append(check["context"])
+    if branch is not None:
+        protection = branch.get("protection") if isinstance(branch, dict) else None
+        classic = protection.get("required_status_checks") if isinstance(protection, dict) else None
+        if isinstance(classic, dict):
+            names = classic.get("contexts", [])
+            bound = classic.get("checks", [])
+            if not isinstance(names, list) or not isinstance(bound, list):
+                return None
+            for entry in (*names, *(check.get("context") if isinstance(check, dict) else None for check in bound)):
+                if not isinstance(entry, str) or not entry:
+                    return None
+                contexts.append(entry)
+    return tuple(dict.fromkeys(contexts))
+
+
+def devel_ready(check_runs, status, rules, branch=None) -> str | None:
+    """Return None when the devel head may be promoted, otherwise the reason it may not.
+
+    Every required context must have succeeded: a required check that was skipped,
+    neutral, missing or still running is not ready. Any other latest check run only
+    has to be completed without failing, because the ruleset does not require it, so
+    a skipped optional check never blocks. No readable required context, no check
+    runs, or a failing combined commit status is not ready.
+    """
+    contexts = required_contexts(rules, branch)
+    if contexts is None:
+        return "Required status checks could not be read for devel."
+    if not contexts:
+        return "No required status-check contexts could be read for devel."
+    if not isinstance(check_runs, list) or not check_runs or not all(isinstance(run, dict) for run in check_runs):
+        return "No check runs were found for the devel head."
+    if not isinstance(status, dict):
+        return "Commit status could not be read for the devel head."
+    statuses = status.get("statuses", [])
+    if not isinstance(statuses, list) or not all(isinstance(entry, dict) for entry in statuses):
+        return "Commit status could not be read for the devel head."
+    if status.get("total_count") != 0 and status.get("state") != "success":
+        return f"Commit status is {status.get('state')!r}, not success."
+    for run in check_runs:
+        if run.get("status") != "completed":
+            return f"Check run {run.get('name')} has not completed."
+        if run.get("conclusion") not in ("success", "skipped", "neutral"):
+            return f"Check run {run.get('name')} concluded {run.get('conclusion')!r}."
+    for context in contexts:
+        runs = [run for run in check_runs if run.get("name") == context]
+        if runs:
+            if any(run.get("conclusion") != "success" for run in runs):
+                return f"Required check {context} did not succeed."
+        elif not any(entry.get("context") == context and entry.get("state") == "success" for entry in statuses):
+            return f"Required check {context} did not succeed."
+    return None
 
 
 def candidate_version(version_text, branch, head_sha) -> str | None:
@@ -389,7 +542,8 @@ def main(argv=None):
     for argument in ("branch", "head", "version-file", "milestones", "gates", "tags"):
         decision_parser.add_argument("--" + argument, required=True)
     decision_parser.add_argument("--github-output")
-    for argument in ("main-version-file", "devel-version-file", "branches", "open-prs", "releases"):
+    for argument in ("main-version-file", "devel-version-file", "branches", "open-prs", "releases",
+                     "resumable-branches"):
         decision_parser.add_argument("--" + argument)
     decision_parser.add_argument("--devel-in-main", choices=("true", "false"))
     check_parser = commands.add_parser("check-tag")
@@ -398,6 +552,10 @@ def main(argv=None):
     candidate_parser = commands.add_parser("candidate")
     for argument in ("branch", "head", "version-file"):
         candidate_parser.add_argument("--" + argument, required=True)
+    ready_parser = commands.add_parser("devel-ready")
+    for argument in ("check-runs", "status", "rules"):
+        ready_parser.add_argument("--" + argument, required=True)
+    ready_parser.add_argument("--branch")
     drift_parser = commands.add_parser("workflow-drift")
     for argument in ("main-file", "devel-file"):
         drift_parser.add_argument("--" + argument, required=True)
@@ -416,6 +574,18 @@ def main(argv=None):
                     output.write(reason + "\n")
             except (OSError, UnicodeError) as exc:
                 print(f"::warning::summary unwritable: {exc}", file=sys.stderr)
+        return 0
+    if args.command == "devel-ready":
+        try:
+            reason = devel_ready(json.loads(_read_text(args.check_runs)), json.loads(_read_text(args.status)),
+                                 json.loads(_read_text(args.rules)),
+                                 json.loads(_read_text(args.branch)) if args.branch else None)
+        except (OSError, ValueError, RecursionError) as exc:
+            reason = "input unreadable: " + " ".join(str(exc).splitlines())
+        if reason:
+            print(reason, file=sys.stderr)
+            return 1
+        print("ready")
         return 0
     if args.command == "candidate":
         try:
@@ -451,6 +621,9 @@ def main(argv=None):
             extra["branches"] = parse_ls_remote_heads(_read_text(args.branches))
         if args.open_prs:
             extra["open_prs"] = parse_open_prs(json.loads(_read_text(args.open_prs)))
+        if args.resumable_branches:
+            extra["resumable_branches"] = [line.strip() for line in _read_text(args.resumable_branches).splitlines()
+                                           if line.strip()]
         if args.releases:
             extra["releases"] = json.loads(_read_text(args.releases))
         if args.devel_in_main:
