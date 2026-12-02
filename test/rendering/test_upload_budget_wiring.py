@@ -91,7 +91,8 @@ class UploadBudgetWiring(unittest.TestCase):
         survey = read(RENDERING / "SceneSurvey.cpp")
         self.assertEqual(survey.count("cam = t.poi + t.downstream * t.back"), 1)
         self.assertIn("t.downstream = SurveyWaterfallDownstream(site);", survey)
-        self.assertIn("SelectSurveyWaterfalls(sites)", survey)
+        self.assertIn("SelectSurveyWaterfalls(", survey)
+        self.assertIn("return WaterfallCrestDepth(*w, site);", survey)
 
     def test_waterfall_survey_depth_probe_labels_the_unticked_session(self):
         survey = read(RENDERING / "SceneSurvey.cpp")
