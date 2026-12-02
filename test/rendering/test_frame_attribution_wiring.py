@@ -732,6 +732,34 @@ class GpuStageAttributionWiring(unittest.TestCase):
         self.assertIn('return;', block(prepare, 'if (!draw_upload_frame('))
         self.assertNotIn('m_pass_timing', prepare)
 
+    def test_failed_capture_discards_each_abandoned_presentation(self):
+        capture = block(read(CLIENT / 'core/ScenarioRunnerCapture.cpp'),
+                        'deps.render_and_read =')
+        begin = capture.index('renderPipeline.begin_gpu_pass_timing_presentation();')
+        end = capture.index('renderPipeline.end_gpu_pass_timing_presentation();')
+        open_presentation = capture[begin:end]
+        failures = list(re.finditer(r'\breturn false;', open_presentation))
+        discard = 'renderPipeline.discard_gpu_pass_timing_presentation();'
+        self.assertEqual(len(failures), 3)
+        self.assertEqual(capture.count(discard), 3)
+        for failure in failures:
+            branch = open_presentation[open_presentation.rfind('{', 0, failure.start()):
+                                       failure.start()]
+            self.assertEqual(branch.count(discard), 1)
+            if 'renderPipeline.end_diagnostic_capture();' in branch:
+                self.assertLess(branch.index(discard),
+                                branch.index('renderPipeline.end_diagnostic_capture();'))
+
+    def test_discard_presentation_wrapper_only_forwards_when_enabled(self):
+        wrapper = block(self.pipeline,
+                        'void RenderPipeline::discard_gpu_pass_timing_presentation()')
+        self.assertEqual(compact(wrapper),
+                         'if (m_pass_timing) m_pass_timing->discard_presentation();')
+        self.assertNotIn('drain_gpu_pass_timing', wrapper)
+        self.assertNotIn('end_presentation', wrapper)
+        self.assertIn('void discard_gpu_pass_timing_presentation();',
+                      read(CLIENT / 'rendering/RenderPipeline.h'))
+
     def test_mixed_presentations_use_one_counter_and_flush_on_exit(self):
         header = read(CLIENT / 'app/GpuPassTiming.h')
         begin = block(header, 'void begin_presentation()')
