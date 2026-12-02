@@ -293,7 +293,7 @@ TEST(WaterfallVisualTest, SiteDetectionDeterministicAndDressed) {
     EXPECT_EQ(hash_a1, hash_b1) << "same seed must yield the same sites for every replay";
     EXPECT_EQ(sites_a1.size(), sites_b1.size());
 
-    // The cache keys on (seed, window) and returns the same set.
+    // The cache keys on (seed, epoch, all detection parameters) and returns the same set.
     WaterfallSiteCache cache;
     const std::vector<WaterfallSite>& cached = cache.sites_for(world_a, dp);
     EXPECT_EQ(HashWaterfallSites(cached), hash_a1);
@@ -326,6 +326,22 @@ TEST(WaterfallVisualTest, SiteDetectionDeterministicAndDressed) {
     }
     EXPECT_GT(river_lips, 0u);
     EXPECT_GT(lake_outlets, 0u);
+
+    // Lake outlets remain detectable when river carving is disabled (issue #1623).
+    ASSERT_TRUE(params.lakes_enabled);
+    auto lake_params = params;
+    lake_params.rivers_enabled = false;
+    const SHIELD_WorldSystem lake_world(nullptr, nullptr, lake_params, kSeed);
+    const auto lake_sites = DetectWaterfalls(lake_world, dp);
+    ASSERT_FALSE(lake_sites.empty());
+    for (const auto& site : lake_sites) {
+        EXPECT_TRUE(site.lake_outlet);
+    }
+    lake_params.lakes_enabled = false;
+    const SHIELD_WorldSystem dry_world(nullptr, nullptr, lake_params, kSeed);
+    EXPECT_TRUE(DetectWaterfalls(dry_world, dp).empty());
+    // Independent scans preserve the original rivers-on traversal and site ordering.
+    EXPECT_EQ(HashWaterfallSites(DetectWaterfalls(world_a, dp)), hash_a1);
 
     // Pick the steepest+tallest site for the dressing capture.
     const WaterfallSite* best = &sites_a1.front();

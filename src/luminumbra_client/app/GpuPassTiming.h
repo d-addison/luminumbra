@@ -72,6 +72,41 @@ public:
     bool supported() const {
         return supported_;
     }
+    // Presentation ownership is independent of render calls, including cached frames.
+    // Re-entering before a swap keeps all submissions in the same bounded slot.
+    void begin_presentation() {
+        if (!enabled_ || presentation_open_)
+            return;
+        presentation_open_ = true;
+        if (supported_)
+            begin_frame(presentation_count_ + 1);
+    }
+    void end_presentation() {
+        if (!enabled_)
+            return;
+        begin_presentation();
+        if (!supported_)
+            begin_frame(presentation_count_ + 1);
+        end_frame();
+        presentation_open_ = false;
+        ++presentation_count_;
+    }
+    // Finalize only completed presentations. Never wait for the GPU on exit.
+    void finish_presentations() {
+        active_ = nullptr;
+        presentation_open_ = false;
+        poll();
+        // At most four unresolved presentations remain in the query ring.
+        while (pending_count_ != 0) {
+            auto& slot = slots_[read_sequence_ % slots_.size()];
+            slot.frame.status = GpuPassTimingStatus::Dropped;
+            publish(slot.frame);
+            slot.pending = false;
+            ++dropped_frames_;
+            ++read_sequence_;
+            --pending_count_;
+        }
+    }
     void begin_frame(std::uint64_t label) {
         if (!enabled_)
             return;
@@ -174,6 +209,8 @@ public:
         enabled_ = false;
         supported_ = false;
         active_ = nullptr;
+        presentation_open_ = false;
+        presentation_count_ = 0;
         slots_ = {};
         pending_count_ = 0;
         next_sequence_ = 0;
@@ -206,6 +243,8 @@ private:
     };
     Backend backend_;
     bool enabled_ = false, supported_ = false;
+    bool presentation_open_ = false;
+    std::uint64_t presentation_count_ = 0;
     std::array<Slot, kGpuPassTimingFrameRing> slots_{};
     Slot* active_ = nullptr;
     std::uint64_t next_sequence_ = 0, read_sequence_ = 0;

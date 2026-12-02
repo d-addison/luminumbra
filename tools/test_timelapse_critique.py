@@ -39,6 +39,130 @@ def sequence(elevations=(6, 2, -5, -18), values=(120, 100, 55, 40), ticks=1800):
 
 
 class TemporalTests(unittest.TestCase):
+    def test_ground_band_rows_and_crossing_report(self):
+        for rows in (1, 2, 3, 7, 10):
+            a = np.full((rows, 2, 3), 100, dtype=np.uint8)
+            count = max(1, int(rows*.40))
+            a[-count:] = (10, 20, 30)
+            result = tc.analyze_frame(a, manifest(2))
+            self.assertAlmostEqual(result['ground_luma'], .2126*10 + .7152*20 + .0722*30)
+        pairs = sequence((2, -5), (100, 60))
+        pairs[1][0][-4:] = 10
+        report = tc.analyze_frames(pairs)
+        crossing = report['twilight_crossings'][0]
+        self.assertAlmostEqual(crossing['ground_luma_plus2'], 100)
+        self.assertAlmostEqual(crossing['ground_luma_minus5'], 10)
+        self.assertAlmostEqual(crossing['ground_ratio'], .1)
+        self.assertAlmostEqual(report['ground_ratio_min'], .1)
+        self.assertNotIn('TWILIGHT_CLIFF', report['flags'])
+        self.assertTrue(report['twilight_weather_eligible'])
+        self.assertIn('Ground ratio', tc.md(report))
+        self.assertIn('Weather eligible', tc.md(report))
+        zero = tc.analyze_frames(sequence((2, -5), (0, 0)))
+        self.assertEqual(zero['ground_ratio_min'], 0)
+        single = tc.analyze_frames(sequence((0,), (50,)))
+        self.assertIsNone(single['twilight_weather_eligible'])
+        self.assertIsNone(single['ground_ratio_min'])
+
+    def test_twilight_weather_eligibility_and_span_boundaries(self):
+        self.assertNotIn('TWILIGHT_WEATHER_INELIGIBLE', tc.HARD_FLAGS)
+        for changes in (dict(cloud_coverage=.7), dict(rain_intensity=.1),
+                        dict(storm_intensity=.1), dict(cloud_coverage=.5),
+                        dict(weather_intensity=.3)):
+            pairs = sequence((2, -5), (100, 20))
+            pairs[1][1]['render_settings'].update(changes)
+            report = tc.analyze_frames(pairs)
+            self.assertIn('TWILIGHT_WEATHER_INELIGIBLE', report['flags'], changes)
+            self.assertNotIn('TWILIGHT_CLIFF', report['flags'], changes)
+            self.assertFalse(report['twilight_weather_eligible'])
+            self.assertIsNone(report['ground_ratio_min'])
+            crossing = report['twilight_crossings'][0]
+            self.assertFalse(crossing['weather_eligible'])
+            self.assertTrue(crossing['weather_reason'])
+        for key, baseline in (('cloud_coverage', .2), ('weather_intensity', 0)):
+            pairs = sequence((2, -5), (100, 20))
+            pairs[1][1]['render_settings'][key] = baseline + .2
+            report = tc.analyze_frames(pairs)
+            self.assertTrue(report['twilight_weather_eligible'])
+            self.assertIn('TWILIGHT_CLIFF', report['flags'])
+            self.assertIsNone(report['twilight_crossings'][0]['weather_reason'])
+        # Only the segment endpoints around the crossings enter the span test.
+        for elevations in ((10, 6, 2, -5, -10), (-10, -5, 2, 6, 10)):
+            pairs = sequence(elevations, (100, 100, 100, 100, 100))
+            pairs[0 if elevations[0] == 10 else -1][1]['render_settings']['cloud_coverage'] = .5
+            self.assertTrue(tc.analyze_frames(pairs)['twilight_weather_eligible'])
+        pairs = sequence((4, -10), (100, 20))
+        pairs[1][1]['render_settings'].update(cloud_coverage=.4, weather_intensity=.2)
+        crossing = tc.analyze_frames(pairs)['twilight_crossings'][0]
+        self.assertAlmostEqual(crossing['weather_plus2']['cloud_coverage'], .2 + .2/7)
+        self.assertAlmostEqual(crossing['weather_minus5']['weather_intensity'], .2*9/14)
+        self.assertEqual(set(crossing['weather_plus2']),
+                         {'cloud_coverage', 'weather_intensity', 'storm_intensity', 'rain_intensity'})
+        mixed = sequence((2, -5, 2), (100, 60, 100))
+        mixed[-1][1]['render_settings']['rain_intensity'] = .1
+        report = tc.analyze_frames(mixed)
+        self.assertFalse(report['twilight_weather_eligible'])
+        self.assertAlmostEqual(report['ground_ratio_min'], .6)
+
+    def test_native_verdict_cli_bounds_schema_and_strict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root/'report.json'
+            verdict = root/'native.json'
+            for i, (a, m) in enumerate(sequence()):
+                Image.fromarray(a.astype(np.uint8)).save(root/f'frame_{i}.ppm')
+                (root/f'frame_{i}.manifest.json').write_text(json.dumps(m), encoding='utf-8')
+            def run(*args):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    return tc.main(['analyze', str(root), '--verdict', str(verdict),
+                                    '--json', str(output), *args])
+            for status, expected in (('fail', 1), ('pass', 0)):
+                native = dict(schema='luminumbra.verdict.v1', verdict=status, weather_pin='clear',
+                              checks=[dict(id='twilight_cliff', status=status, measured=.5,
+                                           ground_band_ratio=.2, weather_eligible=True)])
+                verdict.write_text(json.dumps(native), encoding='utf-8')
+                self.assertEqual(run('--strict'), expected)
+                self.assertEqual(run(), 0)
+                report = json.loads(output.read_text())
+                self.assertEqual(report['native_verdict'],
+                                 dict(verdict=status, weather_pin='clear', twilight_status=status,
+                                      twilight_measured=.5, ground_band_ratio=.2, weather_eligible=True))
+                self.assertEqual('NATIVE_TWILIGHT_CLIFF' in report['flags'], status == 'fail')
+            # A native pass preserves the independent pixel gate; weather softness stays non-hard.
+            Image.fromarray(image(20).astype(np.uint8)).save(root/'frame_2.ppm')
+            self.assertEqual(run('--strict'), 1)
+            (root/'frame_2.manifest.json').write_text(json.dumps(manifest(-5, 3600, cloud_coverage=.7)), encoding='utf-8')
+            self.assertEqual(run('--strict'), 0)
+            self.assertIn('TWILIGHT_WEATHER_INELIGIBLE', json.loads(output.read_text())['flags'])
+            (root/'frame_2.manifest.json').write_text(json.dumps(manifest(-5, 3600)), encoding='utf-8')
+            Image.fromarray(image(55).astype(np.uint8)).save(root/'frame_2.ppm')
+            self.assertIn('NATIVE_TWILIGHT_CLIFF', tc.HARD_FLAGS)
+            for native in (dict(schema='luminumbra.verdict.v1'),
+                           dict(schema='luminumbra.verdict.v1', checks=[dict(id='twilight_cliff')]),
+                           dict(schema='luminumbra.verdict.v1', checks=[dict(id='weather_churn')])):
+                verdict.write_text(json.dumps(native), encoding='utf-8')
+                self.assertEqual(run('--strict'), 0)
+                self.assertTrue(all(value is None for value in json.loads(output.read_text())['native_verdict'].values()))
+            payload = json.dumps(dict(schema='luminumbra.verdict.v1'))
+            verdict.write_text(payload + ' '*(4*1024*1024 - len(payload)), encoding='utf-8')
+            self.assertEqual(run('--strict'), 0)
+            saved = output.read_bytes()
+            for payload in ('{"schema":"wrong"}', '{', '[]', '['*2000 + ']'*2000,
+                            '{"schema":"luminumbra.verdict.v1","checks":null}',
+                            '{"schema":"luminumbra.verdict.v1","checks":[null]}',
+                            ' '*(4*1024*1024 + 1)):
+                verdict.write_text(payload, encoding='utf-8')
+                self.assertEqual(run('--strict'), 2)
+                self.assertEqual(output.read_bytes(), saved)
+            verdict.unlink()
+            self.assertEqual(run(), 2)
+            verdict.mkdir()
+            self.assertEqual(run(), 2)
+            verdict.rmdir()
+            if hasattr(os, 'mkfifo'):
+                os.mkfifo(verdict)
+                self.assertEqual(run(), 2)
+
     def test_sun_sign_and_frame_metrics(self):
         a = image(20)
         a[:3] = 100
