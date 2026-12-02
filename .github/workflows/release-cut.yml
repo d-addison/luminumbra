@@ -390,8 +390,8 @@ jobs:
 
   # release.yml only creates and fills a draft. Once that run has finished and its
   # source and binary-package jobs succeeded, this job publishes the draft, with
-  # no human step. Without ENABLE_BINARY_RELEASES the binary job never runs and
-  # the release stays a draft.
+  # no human step. Without ENABLE_BINARY_RELEASES the binary job is skipped, and a
+  # skipped binary job is accepted only then; the source job must always succeed.
   publish:
     needs: [decide, cut]
     if: needs.cut.result == 'success'
@@ -407,6 +407,7 @@ jobs:
           TAG: ${{ needs.decide.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          ENABLE_BINARY_RELEASES: ${{ vars.ENABLE_BINARY_RELEASES }}
         run: |
           set -euo pipefail
           # A resumed cut can find the release already published: nothing is left to do.
@@ -425,10 +426,16 @@ jobs:
           gh run watch "$run_id" --exit-status --interval 60
           for job in "Signed source release" "Publish enabled binary packages"; do
             result=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100" --jq ".jobs[] | select(.name == \"$job\") | .conclusion")
-            if test "$result" != success; then
-              echo "Job '$job' did not succeed (${result:-missing}); the release stays a draft." >&2
-              exit 1
+            if test "$result" = success; then continue; fi
+            # The binary job is skipped by design when binaries are disabled (the same
+            # condition release.yml gates it on); the source job must always succeed.
+            if test "$job" = "Publish enabled binary packages" && test "$result" = skipped &&
+               test "${ENABLE_BINARY_RELEASES:-}" != true; then
+              echo "Binary releases are disabled; '$job' was skipped." >> "$GITHUB_STEP_SUMMARY"
+              continue
             fi
+            echo "Job '$job' did not succeed (${result:-missing}); the release stays a draft." >&2
+            exit 1
           done
           is_draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft')
           test "$is_draft" = true
