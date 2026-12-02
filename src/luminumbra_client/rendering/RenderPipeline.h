@@ -507,6 +507,7 @@ public:
     void set_gpu_pass_timing(bool enabled);
     // Call before any renders belonging to a presentation, and immediately before its swap.
     void begin_gpu_pass_timing_presentation();
+    void discard_gpu_pass_timing_presentation();
     void end_gpu_pass_timing_presentation();
     bool finish_gpu_pass_timing();
     void set_render_scale(float scale);
