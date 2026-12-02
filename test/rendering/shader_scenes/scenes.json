@@ -206,7 +206,7 @@
     "tree-cutout": "d2f7312235786b11c22e66a155d2f4699ab7112bd80a65e30e88558a89705e95"
   },
   "regression_inputs": {
-    "res/shaders/froxel_inject.comp": "64db4d491132c4aa1dffd9b11019d2d4241d276b4bf8cc4e64afd6edd11ee3b8",
+    "res/shaders/froxel_inject.comp": "cdfa28f437ff88ae7e61edfab0a5b43bafd856e43c6fe48d286d63b3c496e7d6",
     "res/shaders/water.frag": "623ba21f42805982705b44f089d1477f736a8a4b8d214b166fef660ba4eba83a",
     "res/shaders/volumetric_lighting.frag": "c6a88db55957fd663600a7f24f40d61c7e9dc6059e27927a4634cd7e407bf8a9"
   },
