@@ -3,12 +3,14 @@
 #include "TerrainCullingTestPeer.h"
 #include "core/JobSystem.h"
 #include "luminumbra_client/app/ClientAppContext.h"
+#include "luminumbra_client/app/GpuPassTiming.h"
 #include "luminumbra_client/app/RuntimeStateRecorder.h"
 #include "luminumbra_client/core/IsolationConfig.h"
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_client/core/RuntimeScenarioHarness.h"
 #include "luminumbra_client/core/ScenarioRunner.h"
 #include "luminumbra_client/core/scenarios/ScenarioCommon.h"
+#include "luminumbra_client/rendering/BenchmarkGpuQueries.h"
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/DiagnosticDrawTable.h"
 #include "luminumbra_client/rendering/DiagnosticReadback.h"
@@ -16361,4 +16363,77 @@ TEST(ScenarioGeometryMask, RemainingClassifiersRefusePartialColourEvidence) {
                      std::invalid_argument);
         EXPECT_THROW(AnalyzeWaterLuminance(bad_rgb, mask, width, height, 0), std::invalid_argument);
     }
+}
+
+TEST(RenderSmokeTest, GpuPassTimingRingProducesNonNegativeValuesOrUnavailable) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    namespace M = Luminumbra::Client::Measurement;
+    M::GpuPassTimingRing<Luminumbra::Rendering::GlBenchmarkTimestamps> ring;
+    ring.initialize(true);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, 64, 64);
+    for (std::uint64_t index = 0; index < 12; ++index) {
+        ring.begin_frame(1000 + 7 * index);
+        for (const std::string_view name : {"shadow", "gbuffer", "lighting", "final_blit"}) {
+            const auto found = std::find(M::kPassNames.begin(), M::kPassNames.end(), name);
+            ASSERT_NE(found, M::kPassNames.end());
+            const auto pass = static_cast<std::size_t>(found - M::kPassNames.begin());
+            ring.begin_pass(pass);
+            glClearColor(0.25f, 0.5f, 0.75f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glClear(GL_COLOR_BUFFER_BIT);
+            ring.end_pass(pass);
+        }
+        ring.end_frame();
+        glFlush();
+    }
+    // Only the test waits once; production readback always polls availability.
+    glFinish();
+    ring.poll();
+    M::GpuPassTimingFrame frame;
+    std::uint64_t previous_label = 0;
+    bool previous_known = false;
+    std::size_t count = 0, ok = 0;
+    while (ring.pop(frame)) {
+        EXPECT_GE(frame.frame, 1000u);
+        EXPECT_LE(frame.frame, 1077u);
+        EXPECT_EQ((frame.frame - 1000) % 7, 0u);
+        if (previous_known) {
+            EXPECT_GT(frame.frame, previous_label);
+        }
+        previous_label = frame.frame;
+        previous_known = true;
+        if (!ring.supported()) {
+            EXPECT_EQ(frame.status, M::GpuPassTimingStatus::Unsupported);
+        } else if (frame.status == M::GpuPassTimingStatus::Ok) {
+            ++ok;
+        } else {
+            EXPECT_EQ(frame.status, M::GpuPassTimingStatus::Dropped);
+        }
+        for (const auto& value : frame.ms) {
+            if (frame.status != M::GpuPassTimingStatus::Ok) {
+                EXPECT_FALSE(value.has_value());
+            }
+            if (value.has_value()) {
+                const double milliseconds = value.value_or(-1.0);
+                EXPECT_TRUE(std::isfinite(milliseconds));
+                EXPECT_GE(milliseconds, 0.0);
+            }
+        }
+        if (!ring.supported()) {
+            std::ostringstream csv;
+            M::write_gpu_pass_timing_csv_row(csv, frame);
+            EXPECT_NE(csv.str().find(",unsupported,unavailable,"), std::string::npos);
+            EXPECT_EQ(csv.str().find("0.0000"), std::string::npos);
+        }
+        ++count;
+    }
+    EXPECT_EQ(count, 12u);
+    if (ring.supported()) {
+        EXPECT_GT(ok, 0u);
+    }
+    ring.shutdown();
 }

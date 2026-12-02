@@ -2796,6 +2796,12 @@ void RenderPipeline::destroy_gpu_pass_timers() {
             }
         }
     }
+    finish_gpu_pass_timing();
+    if (m_pass_timing) {
+        m_pass_timing->shutdown();
+        m_pass_timing.reset();
+    }
+    m_pass_timing_recorder.reset();
     m_gpu_timers = {};
 }
 
@@ -2816,6 +2822,61 @@ void RenderPipeline::set_gpu_stage_attribution(bool enabled) {
         m_gpu_stage_queries_created = true;
     }
     refresh_scatter_gpu_timers();
+}
+
+void RenderPipeline::set_gpu_pass_timing(bool enabled) {
+    if (!enabled) {
+        finish_gpu_pass_timing();
+        m_pass_timing_recorder.reset();
+        if (m_pass_timing) {
+            m_pass_timing->shutdown();
+            m_pass_timing.reset();
+        }
+        return;
+    }
+    if (m_pass_timing)
+        return;
+    m_pass_timing =
+        std::make_unique<Client::Measurement::GpuPassTimingRing<GlBenchmarkTimestamps>>();
+    m_pass_timing->initialize(true);
+    m_pass_timing_recorder =
+        std::make_unique<Client::Measurement::GpuPassTimingRecorder>(true, "logs");
+    if (!m_pass_timing_recorder->active())
+        LUMINUMBRA_CORE_ERROR("Cannot open logs/gpu-pass-timing.csv");
+    if (!m_pass_timing->supported())
+        LUMINUMBRA_CORE_WARN("Per-pass GPU timing unavailable: GL timestamp queries are "
+                             "unsupported on this context");
+}
+
+void RenderPipeline::begin_gpu_pass_timing_presentation() {
+    if (m_pass_timing)
+        m_pass_timing->begin_presentation();
+}
+
+void RenderPipeline::end_gpu_pass_timing_presentation() {
+    if (!m_pass_timing)
+        return;
+    m_pass_timing->end_presentation();
+    drain_gpu_pass_timing();
+}
+
+void RenderPipeline::drain_gpu_pass_timing() {
+    if (!m_pass_timing || !m_pass_timing_recorder)
+        return;
+    Client::Measurement::GpuPassTimingFrame frame;
+    // The result FIFO contains at most 16 rows, independent of capture length.
+    while (m_pass_timing->pop(frame)) {
+        if (!m_pass_timing_recorder->record(frame))
+            LUMINUMBRA_CORE_ERROR("GPU pass timing CSV write failed");
+    }
+}
+
+bool RenderPipeline::finish_gpu_pass_timing() {
+    if (!m_pass_timing_recorder)
+        return true;
+    m_pass_timing->finish_presentations();
+    drain_gpu_pass_timing();
+    return m_pass_timing_recorder->finish();
 }
 
 GpuPassTimer RenderPipeline::gpu_pass_timer(GpuTimerPass pass) {
@@ -2841,8 +2902,10 @@ void RenderPipeline::refresh_scatter_gpu_timers() {
 }
 
 void RenderPipeline::begin_gpu_pass_timer(GpuTimerPass pass) {
-    if (static_cast<std::size_t>(pass) >= Client::Measurement::kLegacyPassCount &&
-        !m_gpu_stage_attribution) {
+    const auto index = static_cast<std::size_t>(pass);
+    const bool stage_timers =
+        index < Client::Measurement::kLegacyPassCount || m_gpu_stage_attribution;
+    if (!stage_timers && !m_pass_timing) {
         return;
     }
     // open a KHR_debug group named for the pass so Nsight/RenderDoc
@@ -2850,13 +2913,15 @@ void RenderPipeline::begin_gpu_pass_timer(GpuTimerPass pass) {
     // bracket the pass even on contexts without GL timestamp queries. Pure
     // command-stream annotation: zero effect on rendered pixels (RenderHealth
     // stays byte-stable). Paired with the pop in end_gpu_pass_timer.
-    if (!m_far_world_paired)
+    if (stage_timers && !m_far_world_paired)
         PassGl::push_debug_group(kGpuTimerPassNames[static_cast<size_t>(pass)]);
-    if (m_benchmark_gpu_queries && !m_gpu_timers_suppressed)
+    if (stage_timers && m_benchmark_gpu_queries && !m_gpu_timers_suppressed)
         m_benchmark_gpu_queries->begin_pass(static_cast<std::size_t>(pass));
+    if (m_pass_timing && !m_gpu_timers_suppressed)
+        m_pass_timing->begin_pass(index);
     // the harness's second dispatch suppresses timestamp queries (the
     // ring slot records once per frame); the debug-group markers stay balanced.
-    if (!m_gpu_timers.supported || m_gpu_timers_suppressed) {
+    if (!stage_timers || !m_gpu_timers.supported || m_gpu_timers_suppressed) {
         return;
     }
     GpuTimerFrameSlot& slot = m_gpu_timers.slots[m_gpu_timers.frame_index % kGpuTimerFrameRing];
@@ -2864,15 +2929,19 @@ void RenderPipeline::begin_gpu_pass_timer(GpuTimerPass pass) {
 }
 
 void RenderPipeline::end_gpu_pass_timer(GpuTimerPass pass) {
-    if (static_cast<std::size_t>(pass) >= Client::Measurement::kLegacyPassCount &&
-        !m_gpu_stage_attribution) {
+    const auto index = static_cast<std::size_t>(pass);
+    const bool stage_timers =
+        index < Client::Measurement::kLegacyPassCount || m_gpu_stage_attribution;
+    if (!stage_timers && !m_pass_timing) {
         return;
     }
-    if (m_benchmark_gpu_queries && !m_gpu_timers_suppressed)
+    if (stage_timers && m_benchmark_gpu_queries && !m_gpu_timers_suppressed)
         m_benchmark_gpu_queries->end_pass(static_cast<std::size_t>(pass));
-    if (!m_far_world_paired)
+    if (m_pass_timing && !m_gpu_timers_suppressed)
+        m_pass_timing->end_pass(index);
+    if (stage_timers && !m_far_world_paired)
         PassGl::pop_debug_group();
-    if (!m_gpu_timers.supported || m_gpu_timers_suppressed) {
+    if (!stage_timers || !m_gpu_timers.supported || m_gpu_timers_suppressed) {
         return;
     }
     GpuTimerFrameSlot& slot = m_gpu_timers.slots[m_gpu_timers.frame_index % kGpuTimerFrameRing];
@@ -3450,7 +3519,7 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
     if (!draw_upload_frame(presentation, render_uploads_settled())) {
         // No consumer is submitted while a hidden entry or capture wait drains.
         // Do not advance temporal history, far-world scheduling, particles or
-        // the GPU query ring.
+        // the legacy render-call GPU query ring.
         m_last_render_pass_stats.cpu_prepare_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                       m_cpu_frame_t0)
