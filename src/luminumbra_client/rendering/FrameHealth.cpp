@@ -301,6 +301,10 @@ FrameHealthReport AnalyzeFrameHealth(int width,
     }
 
     // --- 1. Whole-frame color stats (exact-byte black/white, luma histogram) ---
+    // The ground band is bounded by the image and shares the existing pixel scan.
+    const auto ground_rows = std::max(std::size_t{1}, static_cast<std::size_t>(0.40 * height));
+    const std::size_t ground_pixels = ground_rows * static_cast<std::size_t>(width);
+    double ground_luma_sum = 0.0;
     double luma_sum = 0.0;
     double luma_max = 0.0;
     std::uint64_t black_px = 0;
@@ -315,6 +319,9 @@ FrameHealthReport AnalyzeFrameHealth(int width,
             ++white_px;
         const double luma = LumaOf(r, g, b);
         luma_sum += luma;
+        if (p < ground_pixels) {
+            ground_luma_sum += luma;
+        }
         if (luma > luma_max)
             luma_max = luma;
         int bi = static_cast<int>(luma * static_cast<double>(buckets));
@@ -326,6 +333,7 @@ FrameHealthReport AnalyzeFrameHealth(int width,
     }
     const double inv_total = 1.0 / static_cast<double>(pixel_count);
     report.mean_luminance = luma_sum * inv_total;
+    report.ground_band_mean_luminance = ground_luma_sum / static_cast<double>(ground_pixels);
     report.max_luminance = luma_max;
     report.black_fraction = static_cast<double>(black_px) * inv_total;
     report.white_fraction = static_cast<double>(white_px) * inv_total;
@@ -464,6 +472,7 @@ std::string FrameHealthToJson(const FrameHealthReport& report, bool bright_speck
     j["height"] = report.height;
     j["total_pixels"] = report.total_pixels;
     j["mean_luminance"] = report.mean_luminance;
+    j["ground_band_mean_luminance"] = report.ground_band_mean_luminance;
     j["max_luminance"] = report.max_luminance;
     j["black_fraction"] = report.black_fraction;
     j["white_fraction"] = report.white_fraction;

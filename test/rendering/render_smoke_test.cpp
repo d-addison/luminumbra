@@ -3,12 +3,14 @@
 #include "TerrainCullingTestPeer.h"
 #include "core/JobSystem.h"
 #include "luminumbra_client/app/ClientAppContext.h"
+#include "luminumbra_client/app/GpuPassTiming.h"
 #include "luminumbra_client/app/RuntimeStateRecorder.h"
 #include "luminumbra_client/core/IsolationConfig.h"
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_client/core/RuntimeScenarioHarness.h"
 #include "luminumbra_client/core/ScenarioRunner.h"
 #include "luminumbra_client/core/scenarios/ScenarioCommon.h"
+#include "luminumbra_client/rendering/BenchmarkGpuQueries.h"
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/DiagnosticDrawTable.h"
 #include "luminumbra_client/rendering/DiagnosticReadback.h"
@@ -4183,6 +4185,72 @@ void main() {
                     } else {
                         EXPECT_GT(excess.r, excess.b);
                     }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+TEST(RenderSmokeTest, SkyDomeLegacyFallbackMatchesLutPathAtTwilightAndNight) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    int pixel = int(gl_FragCoord.x);
+    float az = float(pixel % 8) * (2.0 * PI_SKY / 8.0);
+    const float elevations[4] = float[4](-0.1, 0.0, 0.45, 0.9);
+    float y = elevations[pixel / 8];
+    WorldPos = vec3(sqrt(1.0 - y * y) * cos(az), y,
+                    sqrt(1.0 - y * y) * sin(az));
+    skyDomeMain();
+})",
+                              program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    // Bright neutral daylight exposes any leak below the horizon. Each draw
+    // covers eight azimuths at four elevations, including the horizon and upper dome.
+    probe.texture(0, {glm::vec4(20.0f)});
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    glUniform1f(glGetUniformLocation(program, "u_atmosDensity"), 1.0f);
+    glUniform1f(glGetUniformLocation(program, "u_skyExposure"), 1.0f);
+    glUniform1f(glGetUniformLocation(program, "u_auroraStrength"), 0.0f);
+    // Fixed bounds: 7 sun elevations x 2 coverages x 2 moon states x 2 paths,
+    // with 32 float pixels per draw and no image-sized allocations.
+    for (const float elevation : {-25.0f, -18.0f, -12.0f, -8.0f, -6.0f, -4.0f, -2.0f}) {
+        for (const float coverage : {0.0f, 0.85f}) {
+            glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+            for (const bool moon_above : {false, true}) {
+                SetSkyProbeSun(program, elevation);
+                if (moon_above) {
+                    glUniform3f(glGetUniformLocation(program, "u_moonDirection"), 0.6f, 0.8f, 0.0f);
+                }
+                SCOPED_TRACE(::testing::Message() << "sun=" << elevation << " coverage=" << coverage
+                                                  << " moon=" << (moon_above ? "above" : "below"));
+                glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), 1);
+                const auto lut_pixels = probe.draw();
+                glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), 0);
+                const auto legacy_pixels = probe.draw();
+                float mean_luma = 0.0f;
+                for (std::size_t pixel_index = 0; pixel_index < lut_pixels.size(); ++pixel_index) {
+                    SCOPED_TRACE(::testing::Message() << "pixel=" << pixel_index);
+                    for (int channel = 0; channel < 4; ++channel) {
+                        EXPECT_LT(std::abs(lut_pixels[pixel_index][channel] -
+                                           legacy_pixels[pixel_index][channel]),
+                                  1.0f / 255.0f)
+                            << "channel=" << channel;
+                    }
+                    mean_luma += SkyProbeLuma(glm::vec3(lut_pixels[pixel_index])) /
+                                 static_cast<float>(lut_pixels.size());
+                }
+                if (elevation == -25.0f) {
+                    EXPECT_GT(mean_luma, 0.02f) << "the night dome must not be trivially black";
                 }
             }
         }
@@ -16295,4 +16363,77 @@ TEST(ScenarioGeometryMask, RemainingClassifiersRefusePartialColourEvidence) {
                      std::invalid_argument);
         EXPECT_THROW(AnalyzeWaterLuminance(bad_rgb, mask, width, height, 0), std::invalid_argument);
     }
+}
+
+TEST(RenderSmokeTest, GpuPassTimingRingProducesNonNegativeValuesOrUnavailable) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    namespace M = Luminumbra::Client::Measurement;
+    M::GpuPassTimingRing<Luminumbra::Rendering::GlBenchmarkTimestamps> ring;
+    ring.initialize(true);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, 64, 64);
+    for (std::uint64_t index = 0; index < 12; ++index) {
+        ring.begin_frame(1000 + 7 * index);
+        for (const std::string_view name : {"shadow", "gbuffer", "lighting", "final_blit"}) {
+            const auto found = std::find(M::kPassNames.begin(), M::kPassNames.end(), name);
+            ASSERT_NE(found, M::kPassNames.end());
+            const auto pass = static_cast<std::size_t>(found - M::kPassNames.begin());
+            ring.begin_pass(pass);
+            glClearColor(0.25f, 0.5f, 0.75f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glClear(GL_COLOR_BUFFER_BIT);
+            ring.end_pass(pass);
+        }
+        ring.end_frame();
+        glFlush();
+    }
+    // Only the test waits once; production readback always polls availability.
+    glFinish();
+    ring.poll();
+    M::GpuPassTimingFrame frame;
+    std::uint64_t previous_label = 0;
+    bool previous_known = false;
+    std::size_t count = 0, ok = 0;
+    while (ring.pop(frame)) {
+        EXPECT_GE(frame.frame, 1000u);
+        EXPECT_LE(frame.frame, 1077u);
+        EXPECT_EQ((frame.frame - 1000) % 7, 0u);
+        if (previous_known) {
+            EXPECT_GT(frame.frame, previous_label);
+        }
+        previous_label = frame.frame;
+        previous_known = true;
+        if (!ring.supported()) {
+            EXPECT_EQ(frame.status, M::GpuPassTimingStatus::Unsupported);
+        } else if (frame.status == M::GpuPassTimingStatus::Ok) {
+            ++ok;
+        } else {
+            EXPECT_EQ(frame.status, M::GpuPassTimingStatus::Dropped);
+        }
+        for (const auto& value : frame.ms) {
+            if (frame.status != M::GpuPassTimingStatus::Ok) {
+                EXPECT_FALSE(value.has_value());
+            }
+            if (value.has_value()) {
+                const double milliseconds = value.value_or(-1.0);
+                EXPECT_TRUE(std::isfinite(milliseconds));
+                EXPECT_GE(milliseconds, 0.0);
+            }
+        }
+        if (!ring.supported()) {
+            std::ostringstream csv;
+            M::write_gpu_pass_timing_csv_row(csv, frame);
+            EXPECT_NE(csv.str().find(",unsupported,unavailable,"), std::string::npos);
+            EXPECT_EQ(csv.str().find("0.0000"), std::string::npos);
+        }
+        ++count;
+    }
+    EXPECT_EQ(count, 12u);
+    if (ring.supported()) {
+        EXPECT_GT(ok, 0u);
+    }
+    ring.shutdown();
 }

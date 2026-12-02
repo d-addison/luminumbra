@@ -604,17 +604,13 @@ vec3 renderAurora(vec3 viewDir, float dayFactor) {
     return auroraColor * auroraIntensity;
 }
 
-// Legacy authored gradient (kept as the u_useSkyLut == 0 fallback so the dome is
-// never blank if the LUT is unavailable).
-vec3 legacyGradient(vec3 viewDir, float dayFactor) {
+// Legacy authored gradient supplies daylight when the LUT is unavailable.
+// Twilight and the night floor are composed in main() for both paths.
+vec3 legacyGradient(vec3 viewDir) {
     vec3 dayTopColor = vec3(0.22, 0.45, 0.92) * u_skyTint;
     vec3 dayBottomColor = vec3(0.9, 0.95, 1.0) * u_skyTint;
-    vec3 nightTop = vec3(0.002, 0.004, 0.012);
-    vec3 nightBottom = vec3(0.006, 0.012, 0.03);
-    vec3 topColor = mix(nightTop, dayTopColor, dayFactor);
-    vec3 bottomColor = mix(nightBottom, dayBottomColor, dayFactor);
     float horizonBlend = smoothstep(-0.2, 0.6, viewDir.y);
-    return mix(bottomColor, topColor, horizonBlend);
+    return mix(dayBottomColor, dayTopColor, horizonBlend);
 }
 
 // Night base colour. A wide, smooth horizon-to-zenith blend (no step across the horizon row),
@@ -728,8 +724,9 @@ void main()
     // supplies the night-darkening brightness envelope so the dome still goes
     // genuinely dark at night and stars/moon read against it.
     vec3 skyColor;
+    vec3 daylightSky;
     if (u_useSkyLut != 0) {
-        vec3 lutRadiance = sampleSkyView(viewDir) * u_skyExposure;
+        daylightSky = sampleSkyView(viewDir) * u_skyExposure;
         //  FIX: the night envelope must DARKEN the warm scattering, not
         // CROSS-FADE it to a fixed blue base. The old `mix(nightBase, lut,
         // dayFactor)` blended ~57% deep-blue base into the dusk dome (dayFactor
@@ -758,13 +755,12 @@ void main()
         // does NOT darken the HDR scattering here (a pre-tonemap multiply by the
         // sub-unit warm hue dimmed the dome and broke the noon>dusk luminance
         // ordering). The LUT radiance feeds the tonemap at full brightness.
-        vec3 nightFloor = nightSkyFloor(viewDir);
-        skyColor = (lutRadiance * dayFactor * solarVisibility + nightFloor * nightFactor) * u_atmosDensity;
-        skyColor += twilightGlow(viewDir) * nightFactor * u_atmosDensity;
     } else {
-        skyColor = legacyGradient(viewDir, dayFactor * solarVisibility) * u_atmosDensity;
-        skyColor += twilightGlow(viewDir) * nightFactor * u_atmosDensity;
+        daylightSky = legacyGradient(viewDir);
     }
+    vec3 nightFloor = nightSkyFloor(viewDir);
+    skyColor = (daylightSky * dayFactor * solarVisibility + nightFloor * nightFactor) * u_atmosDensity;
+    skyColor += twilightGlow(viewDir) * nightFactor * u_atmosDensity;
 
     // --- 2. SUN DISC (colored by the transmittance toward the sun) ---
     float sunDot = dot(viewDir, u_sunDirection);
@@ -831,6 +827,8 @@ void main()
     skyColor = clamp(skyColor * (2.51 * skyColor + 0.03)
                      / (skyColor * (2.43 * skyColor + 0.59) + 0.14), 0.0, 1.0);
     vec3 graded = skyColor;
+    // The fallback intentionally has no aerial grade: its gradient has no scattering hue.
+    // Both paths share the twilight and night composition above.
     if (u_useSkyLut != 0) {
         vec3 tint = mix(vec3(1.0), aerialHue, clamp(aerialWarm, 0.0, 1.0));
         graded *= tint;

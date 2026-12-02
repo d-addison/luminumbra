@@ -1246,3 +1246,35 @@ an incomplete result, writes a failed capture record where applicable, and exits
 standalone captures with a nonzero status. The existing frame-scan watchdog remains
 in effect. AOV observations are capped at the requested warmup plus measured frames
 and one capture frame (at most 8192 records); settling retries do not append records.
+
+## Continuous per-pass GPU timing (issue #1413)
+
+`--gpu-pass-timing` enables opt-in per-pass GPU timing outside the benchmark. It is off by
+default; when off, no extra GL queries are issued and the render path is unchanged. When on,
+the renderer brackets each pass with GL timestamp queries held in a four-frame ring and reads
+results back without waiting: a result is read only after the driver reports it available, and
+a frame whose results are still pending when its slot is reused is dropped, never waited on.
+
+The process writes two files to `logs/` in its working directory:
+
+- `gpu-pass-timing.csv`: exactly one row per `glfwSwapBuffers` presentation, including boot
+  capture and nested scenario capture presentations. `frame` is a process-local presentation
+  counter starting at 1, independent of render calls and `frame-attribution.csv` (which counts
+  only normal main-loop presentations). Rows also contain a query `sequence` counter, a
+  `status` of `ok`, `dropped` or `unsupported`, and one column per pass in milliseconds.
+- `gpu-pass-timing-summary.csv`: per pass, the frames with a value, unavailable frames, not-run frames, and p50 and p99 in
+  milliseconds over the run.
+
+A pass cell is a number only when its measurement is complete. `unavailable` means the
+timestamps were unsupported, not ready, incomplete or repeated within the presentation
+(it is never written as 0). `not_run` means no instrumented submission of that pass occurred
+between the previous present and this present. Cached menu presentations and upload-settling
+or hidden-entry drain presentations still produce a row: every covered pass is `not_run`
+when no passes execute and the row status is `ok`. Passes skipped inside a rendered frame
+are also `not_run`. Several render calls before a swap fold into that presentation's single
+row; repeated pass pairs remain `unavailable`, rather than reporting only the last render.
+`not_instrumented` marks the foliage sub-stage passes that this ring does not cover.
+Each present drains completed rows, including nested captures. On exit, unresolved presented
+frames become `dropped` without waiting; a render attempt abandoned before presentation does
+not produce a row. The timing is a diagnostic: it adds a second set of timestamp queries, so
+compare frame times with and without the flag before reading absolute numbers.

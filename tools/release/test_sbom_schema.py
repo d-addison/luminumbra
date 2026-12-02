@@ -2,6 +2,7 @@
 """Explicit release-only schema tests; requires requirements-sbom.txt."""
 
 import copy
+import os
 import subprocess
 import tempfile
 import unittest
@@ -53,7 +54,7 @@ class ValidatorCliTests(unittest.TestCase):
 
     def run_tool(self, script: Path, *args) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, str(script), *map(str, args)], capture_output=True, text=True,
-                              env={"SOURCE_DATE_EPOCH": "1788784496"})
+                              env={**os.environ, "SOURCE_DATE_EPOCH": "1788784496"})
 
     def test_validator_cli_accepts_exact_archive_and_rejects_drift(self):
         validator_script = SCRIPT.with_name("validate_sbom.py")
