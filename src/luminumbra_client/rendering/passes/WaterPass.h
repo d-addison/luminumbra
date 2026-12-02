@@ -52,7 +52,7 @@ public:
     static constexpr int kCausticsResolution = 256;
 
     // Approximate sky reflection color for SSR rays that leave the screen
-    // without hitting geometry. Tracks the enhanced skybox day
+    // without hitting geometry. Tracks the skybox day
     // gradient, faded toward the night sky by the sun intensity. Exposed
     // statically so the water visual analysis can use the exact same
     // reference when correlating reflected water hue against the sky.
