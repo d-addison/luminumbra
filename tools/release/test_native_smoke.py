@@ -59,7 +59,7 @@ class FrameWriterContractTests(unittest.TestCase):
 
         def inspect_dict(node, prefix=()):
             for key, value in zip(node.keys, node.values):
-                if isinstance(key, ast.Constant):
+                if isinstance(key, ast.Constant) and isinstance(key.value, str):
                     self.assertIn(prefix + (key.value,), paths)
                     if isinstance(value, ast.Dict):
                         inspect_dict(value, prefix + (key.value,))
@@ -86,7 +86,7 @@ class FrameWriterContractTests(unittest.TestCase):
                         key_path = tuple(chain[offset:])
                         # A computed key (a loop variable) cannot be checked statically;
                         # every literal key path is still checked.
-                        if key_path and None not in key_path:
+                        if key_path and all(isinstance(key, str) for key in key_path):
                             self.assertIn(key_path, paths)
 
         for fixture in fixtures:
@@ -102,6 +102,38 @@ class FrameWriterContractTests(unittest.TestCase):
         for raw in (sweep_verdict(), verdict()):
             for frame in raw["frame_records"]:
                 check(frame)
+
+    def test_validator_keys_match_native_writer(self):
+        self.assertEqual(set(gates.FRAME_KEYS), {path[0] for path in self.writer_paths()})
+        paths = {(key,) for key in gates.FRAME_KEYS}
+        for parent, keys in (("frame_health_flags", gates.FRAME_HEALTH_FLAGS),
+                             ("edge_black", gates.EDGE_BLACK_KEYS),
+                             ("bright_specks", gates.BRIGHT_SPECK_KEYS)):
+            paths.update((parent, key) for key in keys)
+        paths.update(("edge_black", "touches", key) for key in gates.EDGE_TOUCH_KEYS)
+        self.assertEqual(paths, self.writer_paths())
+        source = (smoke.ROOT / "src/luminumbra_client/rendering/CaptureVerdict.cpp").read_text(encoding="utf-8")
+        check = source.split("Json Check(", 1)[1].split("bool Clear(", 1)[0]
+        self.assertEqual(set(re.findall(r'\{\s*"([^"\n]+)"\s*,', check)), gates.VERDICT_CHECK_KEYS)
+        twilight = source.split("Json Twilight(", 1)[1].split("Json MoonNight(", 1)[0]
+        self.assertEqual(set(re.findall(r'check\["([^"\n]+)"\]', twilight)), gates.TWILIGHT_EXTRA_KEYS)
+        report = source.split("const Json report{", 1)[1].split("return {report.dump()", 1)[0]
+        self.assertEqual(set(re.findall(r'\{\s*"([^"\n]+)"\s*,', report)), gates.VERDICT_KEYS)
+        check_ids = set(re.findall(r'Check\(\s*"([^"\n]+)"', source)) - {"run_complete"}
+        defect_ids = set(re.findall(r'Check\(specks \? "([^"\n]+)" : "([^"\n]+)"', source)[0])
+        self.assertEqual(check_ids | defect_ids, gates.VERDICT_REQUIRED_CHECK_IDS["timelapse"])
+        self.assertEqual({"frame_health"} | defect_ids, gates.VERDICT_REQUIRED_CHECK_IDS["survey"])
+        from test_validate_release_gates import verdict
+        for fixture in (verdict(), sweep_verdict()):
+            frame_paths = set()
+            def collect(value, prefix=()):
+                for key, child in value.items():
+                    frame_paths.add(prefix + (key,))
+                    if isinstance(child, dict):
+                        collect(child, prefix + (key,))
+            collect(fixture["frame_records"][0])
+            self.assertEqual(frame_paths, self.writer_paths())
+            gates.validate_verdict(json.dumps(fixture).encode(), "fixture", VERSION, (COMMIT,))
 
     def test_real_nested_frames_are_normalized_and_malformed_frames_refused(self):
         frame = {"simulation_tick": 0, "sun_elevation_degrees": -90,
@@ -173,7 +205,7 @@ def arg(key):
 def write(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value), encoding="utf-8")
-config = json.loads(Path(__file__).with_suffix(".json").read_text())
+config = json.loads(Path(CONFIG_PATH).read_text())
 mode = config.get("mode", "pass")
 if "--version-json" in args:
     if mode == "identity-hang":
@@ -271,7 +303,7 @@ class NativeSmokeTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.client = self.root / "fake client.py"
-        self.client.write_text(FAKE, encoding="utf-8")
+        self.client.write_text(FAKE.replace("CONFIG_PATH", repr(str(self.client.with_suffix(".json")))), encoding="utf-8")
         self.out = self.root / "smoke out"
 
     def run_fixture(self, mode="pass", target="boot-menu", **options):
@@ -306,6 +338,119 @@ class NativeSmokeTests(unittest.TestCase):
                               ("--timelapse-tod", "0"), ("--timelapse-ticks", "60"),
                               ("--timelapse-weather", "clear"), ("--readiness-timeout", "120")):
             self.assertEqual(args[args.index(key) + 1], expected)
+
+    def test_launch_uses_hashed_copy_after_original_replacement(self):
+        original = self.client.read_bytes()
+        library = self.root / "runtime.DLL"
+        library.write_bytes(b"fixture runtime")
+        real_invoke = smoke.invoke
+        launches = []
+        def replace_then_invoke(command, directory, timeout, env):
+            if not launches:
+                replacement = self.root / "replacement.py"
+                replacement.write_text("raise RuntimeError('replaced original')", encoding="utf-8")
+                replacement.replace(self.client)
+                library.write_bytes(b"replaced runtime")
+            launched = Path(command[3])
+            self.assertNotEqual(launched, self.client)
+            self.assertTrue(launched.is_relative_to(self.out))
+            self.assertEqual(launched.read_bytes(), original)
+            self.assertEqual((launched.parent / library.name).read_bytes(), b"fixture runtime")
+            launches.append(launched)
+            return real_invoke(command, directory, timeout, env)
+        with mock.patch.object(smoke, "invoke", side_effect=replace_then_invoke):
+            report = self.run_fixture()
+        self.assertEqual(report["result"], "pass", report["failure"])
+        self.assertEqual(len(launches), 5)
+        self.assertEqual(len(set(launches)), 1)
+        self.assertEqual(report["client"]["sha256"], smoke.hashlib.sha256(original).hexdigest())
+        self.assertEqual(report["client"]["size"], len(original))
+
+    def test_snapshot_refusals_never_launch(self):
+        for case in ("empty-client", "directory-client", "empty-dll", "directory-dll", "existing-copy"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                client = root / "client.exe"
+                client.write_bytes(b"fixture")
+                out = root / "out"
+                if case == "empty-client":
+                    client.write_bytes(b"")
+                elif case == "directory-client":
+                    client.unlink()
+                    client.mkdir()
+                elif case == "empty-dll":
+                    (root / "library.dll").write_bytes(b"")
+                elif case == "directory-dll":
+                    (root / "library.dll").mkdir()
+                else:
+                    (out / "client").mkdir(parents=True)
+                    (out / "client" / client.name).write_bytes(b"previous")
+                with mock.patch.object(smoke, "invoke") as launch:
+                    report = smoke.run_smoke(client, VERSION, COMMIT, out,
+                                             platform_probe=lambda: dict(WINDOWS_PLATFORM))
+                launch.assert_not_called()
+                self.assertEqual(report["result"], "internal-error")
+                self.assertEqual(report["client"]["sha256"], "")
+                self.assertTrue(all(step["exit_code"] is None for step in report["steps"]))
+                if case == "existing-copy":
+                    self.assertEqual((out / "client" / client.name).read_bytes(), b"previous")
+
+    def test_copy_refuses_partial_growing_unreadable_and_unwritable_files(self):
+        destination = self.root / "copy.py"
+        info = os.stat(self.client)
+        original = self.client.read_bytes()
+        # Model size changes through the actual opened stream, without replacing
+        # an open file (which Windows refuses).
+        for data in (original[:-1], original + b"x"):
+            @contextlib.contextmanager
+            def opened(path):
+                yield io.BytesIO(data), info
+            with self.subTest(size=len(data)), mock.patch.object(gates, "open_regular_file", opened):
+                with self.assertRaisesRegex(ValueError, "changed during copy|grew during copy"):
+                    smoke.copy_runtime_file(self.client, destination, smoke.time.monotonic(), 10)
+            destination.unlink()
+        with mock.patch.object(gates, "open_regular_file", side_effect=PermissionError("unreadable")):
+            with self.assertRaises(PermissionError):
+                smoke.copy_runtime_file(self.client, destination, smoke.time.monotonic(), 10)
+        with mock.patch.object(Path, "open", side_effect=PermissionError("unwritable")):
+            with self.assertRaises(PermissionError):
+                smoke.copy_runtime_file(self.client, destination, smoke.time.monotonic(), 10)
+        target = mock.MagicMock()
+        target.__enter__.return_value = target
+        for failure in ("write", "flush"):
+            target.write.side_effect = OSError("write failed") if failure == "write" else None
+            target.__exit__.side_effect = OSError("flush failed") if failure == "flush" else None
+            with self.subTest(failure=failure), mock.patch.object(Path, "open", return_value=target):
+                with self.assertRaisesRegex(OSError, "failed"):
+                    smoke.copy_runtime_file(self.client, destination, smoke.time.monotonic(), 10)
+        target.__exit__.side_effect = None
+        target.write.side_effect = None
+        target.write.return_value = len(original) - 1
+        with mock.patch.object(Path, "open", return_value=target):
+            with self.assertRaisesRegex(ValueError, "partial runtime copy"):
+                smoke.copy_runtime_file(self.client, destination, smoke.time.monotonic(), 10)
+        self.assertFalse(destination.exists())
+
+    def test_snapshot_scan_bound_and_deadlines(self):
+        # The entry cap counts ignored files, so a non-DLL directory cannot
+        # bypass the bound. Use names only; production never trusts DirEntry.stat.
+        entries = [mock.Mock(name="entry") for _ in range(4097)]
+        for entry in entries:
+            entry.name = "ignored.txt"
+        listing = mock.MagicMock()
+        listing.__enter__.return_value = iter(entries)
+        with mock.patch.object(smoke.os, "scandir", return_value=listing):
+            with self.assertRaisesRegex(ValueError, "too many entries"):
+                smoke.snapshot_client(self.client, self.root / "bounded", smoke.time.monotonic(), 10)
+        for phase in ("scan", "dll"):
+            destination = self.root / phase
+            (self.root / "runtime.dll").write_bytes(b"runtime")
+            def now():
+                expired = (destination / self.client.name).exists() if phase == "scan" else (destination / "runtime.dll").exists()
+                return 2 if expired else 0
+            with self.subTest(phase=phase), mock.patch.object(smoke.time, "monotonic", side_effect=now):
+                with self.assertRaisesRegex(TimeoutError, "exceeded time budget"):
+                    smoke.snapshot_client(self.client, destination, 0, 1)
 
     def test_non_windows_probe_refuses_before_launch(self):
         self.client.with_suffix(".json").write_text(json.dumps({"verdict": sweep_verdict()}), encoding="utf-8")

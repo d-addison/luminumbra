@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -138,6 +139,48 @@ def observe(record: dict, index: int, directory: Path) -> None:
             evidence["phase"] = {key: artifact[key] for key in keys}
 
 
+def copy_runtime_file(source: Path, destination: Path, started: float, budget: float) -> tuple[str, int]:
+    """Hash the bytes written to an exclusively created private copy, in 1 MiB blocks."""
+    with gates.open_regular_file(source) as (stream, info):
+        gates.require(info.st_size > 0, "runtime file must be a nonempty regular file")
+        digest = hashlib.sha256()
+        remaining = info.st_size
+        with destination.open("xb") as target:
+            while remaining:
+                if time.monotonic() - started >= budget:
+                    raise TimeoutError("client copying exceeded time budget")
+                block = stream.read(min(1024 * 1024, remaining))
+                gates.require(bool(block), "runtime file changed during copy")
+                gates.require(target.write(block) == len(block), "partial runtime copy")
+                digest.update(block)
+                remaining -= len(block)
+            gates.require(not stream.read(1), "runtime file grew during copy")
+        os.chmod(destination, stat.S_IMODE(info.st_mode))
+        return digest.hexdigest(), info.st_size
+
+
+def snapshot_client(client: Path, directory: Path, started: float, budget: float) -> tuple[Path, str, int]:
+    # mkdir is exclusive; never adopt an existing directory or link. Only this
+    # run writes these files. No handles remain open when Windows launches them.
+    directory.mkdir(mode=0o700)
+    executable = directory / client.name
+    digest, size = copy_runtime_file(client, executable, started, budget)
+    # CMake stages app-local Windows dependencies beside the executable. Resource
+    # trees still use --runtime-root and cwd=ROOT. Scan at most 4096 sibling entries
+    # (including non-DLLs); copy sequentially under the run's existing deadline.
+    libraries = []
+    with os.scandir(client.parent) as entries:
+        for count, entry in enumerate(entries, 1):
+            gates.require(count <= 4096, "runtime directory has too many entries")
+            if time.monotonic() - started >= budget:
+                raise TimeoutError("runtime directory scan exceeded time budget")
+            if entry.name.lower().endswith(".dll") and entry.name != client.name:
+                libraries.append(entry.name)
+    for name in sorted(libraries):
+        copy_runtime_file(client.parent / name, directory / name, started, budget)
+    return executable, digest, size
+
+
 def run_smoke(client: Path, version: str, commit: str, out: Path, time_budget_seconds=1500,
               step_timeout_seconds=360, *, client_launcher=(), dry_print=False,
               platform_probe=host_platform) -> dict:
@@ -183,19 +226,9 @@ def run_smoke(client: Path, version: str, commit: str, out: Path, time_budget_se
         # Reusing an output tree would admit stale session markers. Refuse it.
         gates.require(not os.path.lexists(session) and not any(os.path.lexists(out / name) for name in gates.SMOKE_STEP_IDS),
                       "output must be fresh")
-        # Stream executable hashing through one regular-file handle, in 1 MiB blocks.
-        with gates.open_regular_file(client) as (stream, info):
-            gates.require(info.st_size > 0, "client must be a nonempty regular file")
-            digest = hashlib.sha256()
-            remaining = info.st_size
-            while remaining:
-                if time.monotonic() - started >= time_budget_seconds:
-                    raise TimeoutError("client hashing exceeded time budget")
-                block = stream.read(min(1024 * 1024, remaining))
-                gates.require(bool(block), "client changed during hash")
-                digest.update(block)
-                remaining -= len(block)
-            report["client"].update(sha256=digest.hexdigest(), size=info.st_size)
+        executable, digest, size = snapshot_client(client, out / "client", started, time_budget_seconds)
+        report["client"].update(sha256=digest, size=size)
+        command = [*map(str, client_launcher), str(executable)]
         for index, step in enumerate(report["steps"]):
             step_started = time.monotonic()
             step["status"] = "fail"

@@ -39,9 +39,14 @@ RELEASE_VERSION = re.compile(rf"({CORE_VERSION})(?:-(rc\.[1-9][0-9]*|dev))?")
 VERDICT_SCHEMA = "luminumbra.verdict.v1"
 VERDICT_REQUIRED_CHECK_IDS = {
     "timelapse": frozenset({"twilight_cliff", "clear_moon_night_underexposed",
-                            "weather_churn", "frame_health"}),
-    "survey": frozenset({"frame_health"}),
+                            "weather_churn", "frame_health", "edge_black_wedge", "bright_specks"}),
+    "survey": frozenset({"frame_health", "edge_black_wedge", "bright_specks"}),
 }
+VERDICT_KEYS = frozenset({"schema", "engine_version", "git_sha", "rules_revision", "mode",
+                          "weather_pin", "frames", "frame_records", "checks", "verdict"})
+EDGE_BLACK_KEYS = frozenset({"pixels", "fraction", "bbox", "ring_luma", "touches"})
+EDGE_TOUCH_KEYS = frozenset({"left", "right", "top", "bottom"})
+BRIGHT_SPECK_KEYS = frozenset({"count", "per_megapixel", "brightest_luma", "evaluated"})
 VERDICT_CHECK_KEYS = frozenset({"id", "measured", "limit", "status", "detail"})
 TWILIGHT_EXTRA_KEYS = frozenset({"weather_pin", "weather_eligible", "ground_band_ratio",
                                 "ground_band_below_limit", "passages"})
@@ -64,9 +69,11 @@ FRAME_NUMBER_BOUNDS = {
     "wind_strength": (0, 1), "wind_direction_degrees": (-360, 360),
     "weather_intensity": (0, 1), "mean_display_luma": (0, 255),
 }
-FRAME_HEALTH_FLAGS = frozenset({"anomalous", "likely_black_frame", "likely_unlit", "likely_blown"})
+FRAME_HEALTH_FLAGS = frozenset({"anomalous", "likely_black_frame", "likely_unlit", "likely_blown",
+                                "likely_edge_black_wedge", "likely_bright_specks"})
 FRAME_KEYS = frozenset(FRAME_NUMBER_BOUNDS) | {
-    "simulation_tick", "frame_health", "frame_health_flags", "ground_band_luma"}
+    "simulation_tick", "frame_health", "frame_health_flags", "ground_band_luma",
+    "analysis_width", "analysis_height", "edge_black", "bright_specks"}
 RESULT_URL = re.compile(
     r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/"
     r"(?:actions/runs/[1-9][0-9]*(?:/artifacts/[1-9][0-9]*)?"
@@ -367,6 +374,55 @@ def finite_number(value: object) -> bool:
         return False
 
 
+def validate_frame_defects(frame: dict, context: str) -> None:
+    """Mirror ValidDefects and the two derived flags in CaptureVerdict.cpp."""
+    width, height = frame["analysis_width"], frame["analysis_height"]
+    require(all(type(value) is int and 0 <= value <= 2**31 - 1 for value in (width, height)),
+            f"{context} analysis dimensions must be non-negative int32 integers")
+    pixels = width * height
+    require(pixels != 0 or width == height == 0, f"{context} analysis dimensions must both be zero or positive")
+    edge, specks = frame["edge_black"], frame["bright_specks"]
+    require(type(edge) is dict and set(edge) == EDGE_BLACK_KEYS, f"{context} edge_black fields")
+    require(type(specks) is dict and set(specks) == BRIGHT_SPECK_KEYS, f"{context} bright_specks fields")
+    for label, count in (("edge_black", edge["pixels"]), ("bright_specks", specks["count"])):
+        require(type(count) is int and 0 <= count <= pixels, f"{context} {label} pixel count")
+    for label, value in (("fraction", edge["fraction"]), ("ring_luma", edge["ring_luma"]),
+                         ("brightest_luma", specks["brightest_luma"])):
+        require(finite_number(value) and 0 <= value <= 1, f"{context} {label} must be in [0, 1]")
+    rate = specks["per_megapixel"]
+    expected_rate = specks["count"] * 1e6 / pixels if pixels else 0.0
+    require(finite_number(rate) and 0 <= rate <= 1e6 and abs(rate - expected_rate) <= 1e-9,
+            f"{context} bright_specks per_megapixel must match count and dimensions")
+    require((specks["brightest_luma"] == 0 if specks["count"] == 0 else specks["brightest_luma"] >= 0.6),
+            f"{context} bright_specks brightest_luma must match count")
+    bbox, touches = edge["bbox"], edge["touches"]
+    require(type(bbox) is list and len(bbox) == 4
+            and all(type(value) is int and -(2**31) <= value <= 2**31 - 1 for value in bbox),
+            f"{context} edge_black bbox must contain four int32 integers")
+    require(type(touches) is dict and set(touches) == EDGE_TOUCH_KEYS
+            and all(type(value) is bool for value in touches.values()), f"{context} edge_black touches flags")
+    if edge["pixels"] == 0:
+        require(edge["fraction"] == edge["ring_luma"] == 0 and bbox == [0, 0, 0, 0]
+                and not any(touches.values()), f"{context} empty edge_black must have zero metrics")
+    else:
+        x0, y0, x1, y1 = bbox
+        require(0 <= x0 <= x1 < width and 0 <= y0 <= y1 < height
+                and edge["pixels"] <= (x1 - x0 + 1) * (y1 - y0 + 1)
+                and 2e-5 <= edge["fraction"] <= 0.02
+                and abs(edge["fraction"] - edge["pixels"] / pixels) <= 1e-12
+                and edge["ring_luma"] >= 0.10
+                and touches == {"left": x0 == 0, "right": x1 == width - 1,
+                                "top": y0 == 0, "bottom": y1 == height - 1}
+                and any(touches.values()), f"{context} edge_black metrics must match bbox and dimensions")
+    evaluated = all(frame[field] <= 0 for field in ("weather_intensity", "rain_intensity", "storm_intensity"))
+    require(type(specks["evaluated"]) is bool and specks["evaluated"] == evaluated,
+            f"{context} bright_specks evaluated must match rendered weather")
+    flags = frame["frame_health_flags"]
+    require(flags["likely_edge_black_wedge"] == (edge["pixels"] != 0)
+            and flags["likely_bright_specks"] == (evaluated and rate >= 8.0),
+            f"{context} frame_health_flags defect flags must match metrics")
+
+
 def validate_frame_records(records: list, mode: str, name: str) -> int:
     anomalous = 0
     previous_tick = -1
@@ -393,6 +449,7 @@ def validate_frame_records(records: list, mode: str, name: str) -> int:
         require(type(flags) is dict and set(flags) == FRAME_HEALTH_FLAGS
                 and all(type(value) is bool for value in flags.values()),
                 f"{context} frame_health_flags must contain exactly the engine boolean flags")
+        validate_frame_defects(frame, context)
         anomalous += flags["anomalous"]
     return anomalous
 
@@ -608,14 +665,20 @@ def validate_check_values(check: dict, records: list, anomalous: int, name: str)
     else:
         bound = {"twilight_cliff": TWILIGHT_LIMIT,
                  "clear_moon_night_underexposed": MOON_NIGHT_LIMIT,
-                 "frame_health": FRAME_HEALTH_LIMIT}[check_id]
+                 "frame_health": FRAME_HEALTH_LIMIT, "edge_black_wedge": 0, "bright_specks": 0}[check_id]
         require(finite_number(limit) and limit == bound,
                 f"{context} limit must equal engine limit {bound}")
         require(finite_number(measured), f"{context} measured must be a finite number")
-        if check_id == "frame_health":
+        if check_id in ("frame_health", "edge_black_wedge", "bright_specks"):
             require(type(measured) is int and measured >= 0,
                     f"{context} measured must be a non-negative integer")
-            require(measured == anomalous, f"{context} measured must equal anomalous frame count")
+            expected_count = anomalous
+            if check_id != "frame_health":
+                eligible = [frame for frame in records
+                            if check_id != "bright_specks" or frame["bright_specks"]["evaluated"]]
+                require(bool(eligible), f"{context} has no evaluated frames")
+                expected_count = sum(frame["frame_health_flags"]["likely_" + check_id] for frame in eligible)
+            require(measured == expected_count, f"{context} measured must equal flagged frame count")
             passed = measured <= limit
         else:
             require(check_id != "clear_moon_night_underexposed" or 0 <= measured <= 255,
@@ -631,6 +694,8 @@ def validate_verdict(data: bytes, name: str, version: str, commits: tuple[str, .
     except GateError as error:
         raise GateError(f"native verdict {name}: {error}") from error
     require(type(report) is dict, f"native verdict {name} must be a JSON object")
+    require(set(report) == VERDICT_KEYS, f"native verdict {name} must contain exactly the engine report fields; "
+            f"missing: {sorted(VERDICT_KEYS - set(report))}; unknown: {sorted(set(report) - VERDICT_KEYS)}")
     require(report.get("schema") == VERDICT_SCHEMA,
             f"native verdict {name} must have schema {VERDICT_SCHEMA}")
     require(report.get("verdict") == "pass",
