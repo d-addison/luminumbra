@@ -1,0 +1,680 @@
+#include "../support/UniqueTempPath.h"
+#include "../support/WorldgenTestData.h"
+#include "luminumbra_client/core/PresentationClock.h"
+#include "luminumbra_client/rendering/Camera.h"
+#include "luminumbra_client/rendering/PixelIo.h"
+#include "luminumbra_client/rendering/RenderPipeline.h"
+#include "luminumbra_common/core/FilesystemPath.h"
+#include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/GameSession.h"
+
+#include <gtest/gtest.h>
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
+#include <glad/glad.h>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace Luminumbra;
+using namespace Luminumbra::Rendering;
+namespace fs = std::filesystem;
+using Json = nlohmann::json;
+
+constexpr int kWidth = 320;
+constexpr int kHeight = 180;
+constexpr std::size_t kPixelCount = std::size_t{kWidth} * kHeight;
+constexpr std::size_t kPixelBytes = kPixelCount * 3;
+constexpr int kChannelThreshold = 6;
+constexpr int kTickCount = 30;
+constexpr std::array kDepthTicks{1, 2, 3, 5, 10, 20, 30};
+// Surface admission covers up to 625 columns; settled presentation retains the
+// game's eight-upload lane budgets and may need several frames per column.
+constexpr int kSettleFrames = 256;
+constexpr std::size_t kChordSteps = 16;
+constexpr std::size_t kFloatsPerSite = 72;
+
+class HiddenGlContext {
+public:
+    HiddenGlContext() {
+        if (!glfwInit()) {
+            error_ = "glfwInit failed";
+            return;
+        }
+        initialized_ = true;
+        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
+        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+        window_ = glfwCreateWindow(kWidth, kHeight, "waterfall site sheet", nullptr, nullptr);
+        if (!window_) {
+            error_ = "glfwCreateWindow failed";
+            return;
+        }
+        glfwMakeContextCurrent(window_);
+        if (!gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress))) {
+            error_ = "gladLoadGLLoader failed";
+            return;
+        }
+        glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+        ready_ = true;
+    }
+    ~HiddenGlContext() {
+        if (window_) {
+            glfwDestroyWindow(window_);
+        }
+        if (initialized_) {
+            glfwTerminate();
+        }
+    }
+    bool ready() const {
+        return ready_;
+    }
+    const std::string& error() const {
+        return error_;
+    }
+
+private:
+    GLFWwindow* window_ = nullptr;
+    bool initialized_ = false;
+    bool ready_ = false;
+    std::string error_;
+};
+
+struct PresentationClockGuard {
+    Client::PresentationClock saved = Client::presentation_clock();
+    PresentationClockGuard() {
+        Client::presentation_clock().set_capture_tick(0, 30);
+    }
+    ~PresentationClockGuard() {
+        Client::presentation_clock() = saved;
+    }
+};
+
+struct DepthSample {
+    glm::vec3 position{0.0f};
+    float terrain_y = 0.0f;
+    float surface_y = 0.0f;
+    float depth = 0.0f;
+    bool water_grid = false;
+    bool operator==(const DepthSample&) const = default;
+};
+
+struct GeneratedSample {
+    glm::vec3 position{0.0f};
+    float river_influence = 0.0f;
+    float seed_depth = 0.0f;
+    bool operator==(const GeneratedSample&) const = default;
+};
+
+struct TickDepthSample {
+    int tick = 0;
+    DepthSample crest{};
+    bool operator==(const TickDepthSample&) const = default;
+};
+
+struct SiteCensus {
+    std::size_t total = 0;
+    std::size_t seed_depth_ge_0_005 = 0;
+    std::size_t seed_depth_ge_0_05 = 0;
+    std::size_t seed_depth_ge_0_25 = 0;
+    float influence_min = 0.0f;
+    float influence_median = 0.0f;
+    float influence_max = 0.0f;
+    bool operator==(const SiteCensus&) const = default;
+};
+
+struct ChordSample {
+    glm::vec3 position{0.0f};
+    float terrain_y = 0.0f;
+};
+
+struct PixelBounds {
+    int x_begin = kWidth;
+    int y_begin = kHeight;
+    int x_end = 0;
+    int y_end = 0;
+};
+
+struct SiteMeasurement {
+    std::size_t site_index = 0;
+    WaterfallSite site{};
+    std::array<glm::vec3, 8> corners{};
+    std::array<DepthSample, 4> first_depths{}, ticked_depths{};
+    std::array<GeneratedSample, 4> generated_samples{};
+    std::vector<TickDepthSample> crest_depth_by_tick;
+    WaterfallPass::SheetDiagnostic first_diagnostic{}, ticked_diagnostic{};
+    WaterfallSheetDefects flags = WATERFALL_SHEET_HEALTHY;
+    std::array<ChordSample, kChordSteps * 3> chord{};
+    float buried_fraction = 0.0f;
+    float max_burial_depth = 0.0f;
+    float max_center_burial_depth = 0.0f;
+    PixelBounds bounds{};
+    std::size_t control_pixel_difference = 0;
+    std::size_t cancelled_pixel_difference = 0;
+    std::size_t sheet_pixel_coverage = 0;
+    std::uint64_t ticks_advanced = 0;
+    bool artifacts_written = false;
+};
+
+DepthSample SampleLiveDepth(const Systems::SHIELD_WorldSystem& world, const glm::vec3& position) {
+    DepthSample sample;
+    sample.position = position;
+    sample.terrain_y = world.GetTerrainHeightAt(position.x, position.z);
+    sample.surface_y = world.live_water_surface_at(position.x, position.z);
+    sample.depth = std::max(0.0f, sample.surface_y - sample.terrain_y);
+    sample.water_grid = world.debug_water_grid_at(position.x, position.z);
+    return sample;
+}
+
+std::array<DepthSample, 4> SampleDepths(const Systems::SHIELD_WorldSystem& world,
+                                        const WaterfallSite& site) {
+    const glm::vec3 flow(site.flow_dir.x, 0.0f, site.flow_dir.y);
+    const std::array positions{
+        site.crest, site.crest - flow * 8.0f, site.crest - flow * 16.0f, site.foot + flow * 8.0f};
+    std::array<DepthSample, 4> samples{};
+    for (std::size_t index = 0; index < samples.size(); ++index) {
+        samples[index] = SampleLiveDepth(world, positions[index]);
+    }
+    return samples;
+}
+
+std::array<GeneratedSample, 4> SampleGeneratedDepths(const Systems::SHIELD_WorldSystem& world,
+                                                     const WaterfallSite& site) {
+    const glm::vec3 flow(site.flow_dir.x, 0.0f, site.flow_dir.y);
+    constexpr std::array distances{0.0f, 4.0f, 8.0f, 16.0f};
+    std::array<GeneratedSample, 4> samples{};
+    for (std::size_t index = 0; index < samples.size(); ++index) {
+        auto& sample = samples[index];
+        sample.position = site.crest - flow * distances[index];
+        const float x = sample.position.x;
+        const float z = sample.position.z;
+        sample.river_influence = world.RiverInfluenceAt(x, z);
+        sample.seed_depth =
+            std::max(0.0f, world.WaterLevelAt(x, z) - world.GetTerrainHeightAt(x, z));
+    }
+    return samples;
+}
+
+SiteCensus MeasureCensus(const Systems::SHIELD_WorldSystem& world,
+                         const std::vector<WaterfallSite>& sites) {
+    SiteCensus census;
+    census.total = sites.size();
+    // The caller bounds the baked set to 4096 sites before this CPU-only scan.
+    std::vector<float> influences;
+    influences.reserve(sites.size());
+    for (const auto& site : sites) {
+        const float x = site.crest.x;
+        const float z = site.crest.z;
+        const float depth =
+            std::max(0.0f, world.WaterLevelAt(x, z) - world.GetTerrainHeightAt(x, z));
+        census.seed_depth_ge_0_005 += depth >= 0.005f ? 1U : 0U;
+        census.seed_depth_ge_0_05 += depth >= 0.05f ? 1U : 0U;
+        census.seed_depth_ge_0_25 += depth >= 0.25f ? 1U : 0U;
+        influences.push_back(world.RiverInfluenceAt(x, z));
+    }
+    if (!influences.empty()) {
+        std::sort(influences.begin(), influences.end());
+        census.influence_min = influences.front();
+        census.influence_max = influences.back();
+        const std::size_t midpoint = influences.size() / 2;
+        census.influence_median = influences[midpoint];
+        if (influences.size() % 2 == 0) {
+            census.influence_median = (influences[midpoint - 1] + influences[midpoint]) * 0.5f;
+        }
+    }
+    return census;
+}
+
+void MeasureChord(const Systems::SHIELD_WorldSystem& world, SiteMeasurement& data) {
+    // The first four corners are the baked sheet, the last four its pool.
+    // Sample exactly 16 points on each of the centre, left and right chords.
+    const auto& points = data.corners;
+    const std::array tops{(points[0] + points[1]) * 0.5f, points[0], points[1]};
+    const std::array bottoms{(points[2] + points[3]) * 0.5f, points[2], points[3]};
+    std::size_t buried = 0;
+    for (std::size_t edge = 0; edge < tops.size(); ++edge) {
+        for (std::size_t step = 0; step < kChordSteps; ++step) {
+            const float fraction = static_cast<float>(step) / static_cast<float>(kChordSteps - 1);
+            auto& sample = data.chord[edge * kChordSteps + step];
+            sample.position = glm::mix(tops[edge], bottoms[edge], fraction);
+            sample.terrain_y = world.GetTerrainHeightAt(sample.position.x, sample.position.z);
+            const float burial = std::max(0.0f, sample.terrain_y - sample.position.y);
+            data.max_burial_depth = std::max(data.max_burial_depth, burial);
+            if (edge == 0) {
+                data.max_center_burial_depth = std::max(data.max_center_burial_depth, burial);
+                if (burial > 0.25f) {
+                    ++buried;
+                }
+            }
+        }
+    }
+    data.buried_fraction = static_cast<float>(buried) / static_cast<float>(kChordSteps);
+}
+
+Camera SurveyCamera(const Systems::SHIELD_WorldSystem& world, const WaterfallSite& site) {
+    const glm::vec3 midpoint = (site.crest + site.foot) * 0.5f;
+    Camera camera;
+    camera.Position = midpoint +
+                      SurveyWaterfallDownstream(site) * (16.0f + site.drop_height * 1.1f) +
+                      glm::vec3(0.0f, site.drop_height * 0.45f + 4.0f, 0.0f);
+    camera.Position.y = std::max(
+        camera.Position.y, world.GetTerrainHeightAt(camera.Position.x, camera.Position.z) + 2.5f);
+    const glm::vec3 direction = glm::normalize(midpoint - camera.Position);
+    camera.Yaw = glm::degrees(std::atan2(direction.z, direction.x));
+    camera.Pitch = glm::degrees(std::asin(glm::clamp(direction.y, -1.0f, 1.0f)));
+    camera.updateCameraVectors();
+    return camera;
+}
+
+void SettleUploads(RenderPipeline& pipeline, world::GameSession& session, const Camera& camera) {
+    // No simulation or world updates in this variable-length presentation loop.
+    // Thus upload throughput cannot change how much water evolution is measured.
+    // Settled presentation draws (and so reaches the bounded top updater) only
+    // after a frame whose uploads were all submitted; count those frames.
+    const auto top_frames = (pipeline.waterfall_sites().size() + 15) / 16;
+    std::size_t visiting_frames = 0;
+    for (int frame = 0; frame < kSettleFrames; ++frame) {
+        if (pipeline.render_uploads_settled()) {
+            ++visiting_frames;
+        }
+        pipeline.render_frame(session.GetRegistry(),
+                              *session.GetWorldSystem(),
+                              camera,
+                              0.0f,
+                              false,
+                              UploadPresentation::Settled);
+        // Let the bounded top updater visit every baked site after world changes.
+        if (visiting_frames >= top_frames && pipeline.render_uploads_settled()) {
+            return;
+        }
+    }
+    FAIL() << "Mesh uploads did not settle in " << kSettleFrames << " frames";
+}
+
+void ProjectBounds(const Camera& camera, SiteMeasurement& data) {
+    // TAAU is disabled and render scale is 1: these are the pipeline's unjittered
+    // output-sized matrices, with finite reversed Z and GL_ZERO_TO_ONE depth.
+    const auto transform = camera.GetProjectionMatrix(kWidth, kHeight) * camera.GetViewMatrix();
+    for (const auto& corner : data.corners) {
+        const glm::vec4 clip = transform * glm::vec4(corner, 1.0f);
+        ASSERT_TRUE(std::isfinite(clip.x) && std::isfinite(clip.y) && std::isfinite(clip.w));
+        ASSERT_GT(clip.w, 0.0f) << "Survey sheet/pool corner is behind the camera";
+        const float x = (std::clamp(clip.x / clip.w, -1.0f, 1.0f) + 1.0f) * 0.5f * kWidth;
+        const float y = (std::clamp(clip.y / clip.w, -1.0f, 1.0f) + 1.0f) * 0.5f * kHeight;
+        data.bounds.x_begin = std::min(data.bounds.x_begin, static_cast<int>(std::floor(x)));
+        data.bounds.y_begin = std::min(data.bounds.y_begin, static_cast<int>(std::floor(y)));
+        data.bounds.x_end = std::max(data.bounds.x_end, static_cast<int>(std::ceil(x)));
+        data.bounds.y_end = std::max(data.bounds.y_end, static_cast<int>(std::ceil(y)));
+    }
+}
+
+std::vector<unsigned char> ReadBackbuffer() {
+    // Fixed 320x180 RGB8 buffers: 172800 bytes per readback, without size products
+    // derived from runtime input. glReadPixels waits for completion before use.
+    std::vector<unsigned char> pixels(kPixelBytes);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glReadBuffer(GL_BACK);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    glReadPixels(0, 0, kWidth, kHeight, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+    return pixels;
+}
+
+int PixelDifference(const std::vector<unsigned char>& first,
+                    const std::vector<unsigned char>& second,
+                    std::size_t offset) {
+    int difference = 0;
+    for (std::size_t channel = 0; channel < 3; ++channel) {
+        difference = std::max(difference,
+                              std::abs(static_cast<int>(first[offset + channel]) -
+                                       static_cast<int>(second[offset + channel])));
+    }
+    return difference;
+}
+
+void MeasureCoverage(RenderPipeline& pipeline,
+                     world::GameSession& session,
+                     const Camera& camera,
+                     int run,
+                     SiteMeasurement& data) {
+    const float top_y = pipeline.waterfall_sheet_diagnostic(data.site_index).top_y;
+    data.corners[0].y = top_y;
+    data.corners[1].y = top_y;
+    ASSERT_NO_FATAL_FAILURE(ProjectBounds(camera, data));
+    const auto render = [&] {
+        pipeline.render_frame(session.GetRegistry(),
+                              *session.GetWorldSystem(),
+                              camera,
+                              0.0f,
+                              false,
+                              UploadPresentation::Settled);
+    };
+    render();
+    const auto control = ReadBackbuffer();
+    render();
+    const auto with_sheet = ReadBackbuffer();
+    data.ticked_diagnostic = pipeline.waterfall_sheet_diagnostic(data.site_index);
+    const auto& crest = data.ticked_depths[0];
+    data.flags = ClassifyWaterfallSheet(data.ticked_diagnostic.top_y,
+                                        crest.terrain_y,
+                                        data.ticked_diagnostic.live_factor,
+                                        data.ticked_diagnostic.sheet_draws,
+                                        crest.water_grid,
+                                        crest.surface_y);
+    pipeline.cancel_waterfall_adoption();
+    render();
+    const auto without_sheet = ReadBackbuffer();
+    render();
+    const auto cancelled_control = ReadBackbuffer();
+    std::vector<unsigned char> difference(kPixelBytes, 0);
+    // At most 320x180 pixels, three channels each. A pixel counts only if both
+    // controls are stable and its removal delta exceeds both noise and 6 RGB8.
+    for (int y = data.bounds.y_begin; y < data.bounds.y_end; ++y) {
+        for (int x = data.bounds.x_begin; x < data.bounds.x_end; ++x) {
+            const auto offset =
+                (static_cast<std::size_t>(y) * kWidth + static_cast<std::size_t>(x)) * 3;
+            const int noise = std::max(PixelDifference(control, with_sheet, offset),
+                                       PixelDifference(without_sheet, cancelled_control, offset));
+            const int delta = PixelDifference(with_sheet, without_sheet, offset);
+            if (noise > kChannelThreshold) {
+                ++data.control_pixel_difference;
+            }
+            if (delta > kChannelThreshold) {
+                ++data.cancelled_pixel_difference;
+            }
+            if (noise <= kChannelThreshold && delta > kChannelThreshold + noise) {
+                ++data.sheet_pixel_coverage;
+                for (std::size_t channel = 0; channel < 3; ++channel) {
+                    difference[offset + channel] = 255;
+                }
+            }
+        }
+    }
+    const auto directory = fs::path(LUMINUMBRA_TEST_ARTIFACT_DIR) / "waterfall_site_sheet";
+    const auto stem = "run_" + std::to_string(run) + "_site_" + std::to_string(data.site_index);
+    // Do not assert until the site's measurements have been printed by the caller.
+    const bool wrote_with =
+        WritePixelBufferPpm(directory / (stem + "_with.ppm"), kWidth, kHeight, with_sheet);
+    const bool wrote_without =
+        WritePixelBufferPpm(directory / (stem + "_without.ppm"), kWidth, kHeight, without_sheet);
+    const bool wrote_difference =
+        WritePixelBufferPpm(directory / (stem + "_difference.ppm"), kWidth, kHeight, difference);
+    data.artifacts_written = wrote_with && wrote_without && wrote_difference;
+}
+
+Json VectorData(const glm::vec3& value) {
+    return Json::array({value.x, value.y, value.z});
+}
+
+Json DepthData(const DepthSample& sample) {
+    return {{"position", VectorData(sample.position)},
+            {"terrain_y", sample.terrain_y},
+            {"live_surface_y", sample.surface_y},
+            {"depth", sample.depth},
+            {"water_grid", sample.water_grid}};
+}
+
+Json DepthData(const std::array<DepthSample, 4>& samples) {
+    Json result = Json::array();
+    for (const auto& sample : samples) {
+        result.push_back(DepthData(sample));
+    }
+    return result;
+}
+
+Json DiagnosticData(const WaterfallPass::SheetDiagnostic& diagnostic) {
+    return {{"live_factor", diagnostic.live_factor},
+            {"top_y", diagnostic.top_y},
+            {"sheet_draws", diagnostic.sheet_draws},
+            {"frame_sheet_draws", diagnostic.frame_sheet_draws}};
+}
+
+void PrintMeasurement(int run,
+                      const SiteMeasurement& data,
+                      const SiteCensus& census,
+                      bool include_census) {
+    Json chord = Json::array();
+    for (const auto& sample : data.chord) {
+        chord.push_back({{"chord_position", VectorData(sample.position)},
+                         {"chord_y", sample.position.y},
+                         {"terrain_y", sample.terrain_y}});
+    }
+    Json generated = Json::array();
+    for (const auto& sample : data.generated_samples) {
+        generated.push_back({{"position", VectorData(sample.position)},
+                             {"river_influence", sample.river_influence},
+                             {"seed_depth", sample.seed_depth}});
+    }
+    Json tick_depths = Json::array();
+    for (const auto& sample : data.crest_depth_by_tick) {
+        tick_depths.push_back({{"tick", sample.tick}, {"crest", DepthData(sample.crest)}});
+    }
+    Json output{{"run", run},
+                {"site_index", data.site_index},
+                {"crest", VectorData(data.site.crest)},
+                {"foot", VectorData(data.site.foot)},
+                {"drop", data.site.drop_height},
+                {"width", data.site.width},
+                {"run_length", data.site.run_length},
+                {"lake_outlet", data.site.lake_outlet},
+                {"top_y", data.ticked_diagnostic.top_y},
+                {"bed_y", data.ticked_depths[0].terrain_y},
+                {"crest_grid", data.ticked_depths[0].water_grid},
+                {"flags", static_cast<std::uint32_t>(data.flags)},
+                {"generated_samples_crest_upstream_4_8_16", generated},
+                {"crest_depth_by_tick", tick_depths},
+                {"ticks_advanced", data.ticks_advanced},
+                {"first",
+                 {{"diagnostic", DiagnosticData(data.first_diagnostic)},
+                  {"depth_samples", DepthData(data.first_depths)}}},
+                {"ticked",
+                 {{"diagnostic", DiagnosticData(data.ticked_diagnostic)},
+                  {"depth_samples", DepthData(data.ticked_depths)}}},
+                {"buried_fraction", data.buried_fraction},
+                {"max_burial_depth", data.max_burial_depth},
+                {"max_center_burial_depth", data.max_center_burial_depth},
+                {"chord_center_left_right", chord},
+                {"pixel_bounds",
+                 {data.bounds.x_begin, data.bounds.y_begin, data.bounds.x_end, data.bounds.y_end}},
+                {"control_pixel_difference", data.control_pixel_difference},
+                {"cancelled_pixel_difference", data.cancelled_pixel_difference},
+                {"artifacts_written", data.artifacts_written},
+                {"sheet_pixel_coverage", data.sheet_pixel_coverage}};
+    if (include_census) {
+        output["site_census"] = {{"total", census.total},
+                                 {"seed_depth_ge_0_005", census.seed_depth_ge_0_005},
+                                 {"seed_depth_ge_0_05", census.seed_depth_ge_0_05},
+                                 {"seed_depth_ge_0_25", census.seed_depth_ge_0_25},
+                                 {"crest_influence_min", census.influence_min},
+                                 {"crest_influence_median", census.influence_median},
+                                 {"crest_influence_max", census.influence_max}};
+    }
+    std::cout << "WaterfallSiteSheetGl " << output.dump() << std::endl;
+}
+
+void RunScenario(int run, std::array<SiteMeasurement, 2>& results, SiteCensus& census) {
+    TestSupport::ScopedTempFile temporary("waterfall-sheet-", ".root");
+    const auto root = temporary.Path().parent_path();
+    const fs::path source(LUMINUMBRA_SOURCE_ROOT);
+    const fs::path preset("worlds/atlas/presets/default.json");
+    fs::create_directories((root / preset).parent_path());
+    fs::copy_file(source / preset, root / preset);
+    TestSupport::CopyWorldgenTestData(source, root);
+    JobSystem jobs;
+    jobs.startup(2);
+    world::GameSession session;
+    session.SetJobSystem(&jobs);
+    session.SetRootPath(Filesystem::GenericPathString(root) + "/");
+    ASSERT_TRUE(session.CreateWorld("WaterfallSheet", "424242", "default"));
+    ASSERT_TRUE(session.FiniteHydrologyEnabled());
+    auto* world_system = session.GetWorldSystem();
+    ASSERT_NE(world_system, nullptr);
+    world_system->debug_set_streaming_radius_cap(8);
+    RenderPipeline pipeline;
+    pipeline.enable_static_model_content(false);
+    luminumbra::core::ResolvedGraphics graphics;
+    graphics.values.shadow_resolution = 1024;
+    graphics.values.volumetric_quality = 0;
+    graphics.values.grass_enabled = false;
+    ASSERT_TRUE(pipeline.apply_graphics(graphics));
+    ASSERT_TRUE(pipeline.startup(kWidth, kHeight, source));
+    pipeline.set_far_world_mode(FarWorldMode::Legacy);
+    pipeline.set_far_lod_enabled(false);
+    pipeline.set_taau_enabled(false);
+    pipeline.set_render_scale(1.0f);
+    pipeline.set_auto_exposure_metered(false);
+    pipeline.set_time_of_day(0.14f);
+    pipeline.prepare_waterfalls(*world_system);
+    ASSERT_FALSE(pipeline.waterfall_sites().empty());
+    ASSERT_LE(pipeline.waterfall_sites().size(), 4096U);
+    census = MeasureCensus(*world_system, pipeline.waterfall_sites());
+    EXPECT_EQ(census.seed_depth_ge_0_005, census.total);
+    EXPECT_EQ(census.seed_depth_ge_0_05, census.total);
+    EXPECT_EQ(census.seed_depth_ge_0_25, census.total);
+    const auto selected = SelectSurveyWaterfalls(pipeline.waterfall_sites());
+    ASSERT_EQ(selected.count, results.size());
+    // Read the exact CPU bake, including its pool placement, without submitting
+    // extra GL geometry. Retain it to restore the same dressing after cancellation.
+    const auto geometry = pipeline.build_waterfall_geometry(*world_system);
+    ASSERT_EQ(geometry.sites.size(), pipeline.waterfall_sites().size());
+    ASSERT_EQ(geometry.vertices.size() % kFloatsPerSite, 0U);
+    ASSERT_EQ(geometry.vertices.size() / kFloatsPerSite, geometry.sites.size());
+    for (std::size_t rank = 0; rank < selected.count; ++rank) {
+        auto& data = results[rank];
+        data.site_index = selected.indices[rank];
+        data.site = pipeline.waterfall_sites().at(data.site_index);
+        data.generated_samples = SampleGeneratedDepths(*world_system, data.site);
+        // Triangles: TL, BL, BR, TL, BR, TR for sheet, then pool. Eight corners.
+        constexpr std::array<std::size_t, 8> vertex_indices{0, 5, 1, 2, 6, 11, 7, 8};
+        for (std::size_t corner = 0; corner < vertex_indices.size(); ++corner) {
+            const auto offset = data.site_index * kFloatsPerSite + vertex_indices[corner] * 6;
+            data.corners[corner] = {geometry.vertices.at(offset),
+                                    geometry.vertices.at(offset + 1),
+                                    geometry.vertices.at(offset + 2)};
+        }
+        MeasureChord(*world_system, data);
+    }
+    // Default detection has fewer than 4096 sites; bound restore work to 64
+    // adoption calls (at most 19 geometry pages and 24 spray emitters).
+    ASSERT_LE(geometry.sites.size(), 4096U);
+    for (std::size_t rank = 0; rank < selected.count; ++rank) {
+        auto& data = results[rank];
+        SCOPED_TRACE(data.site_index);
+        if (rank != 0) {
+            // A bounded copy preserves the reference bake for repeated adoption.
+            pipeline.begin_waterfall_adoption(geometry);
+            bool adopted = false;
+            for (int attempt = 0; attempt < 64 && !adopted; ++attempt) {
+                adopted = pipeline.adopt_waterfalls();
+            }
+            ASSERT_TRUE(adopted);
+        }
+        Camera camera = SurveyCamera(*world_system, data.site);
+        const Vec3 anchor(camera.Position);
+        // The 128 m resident radius contains camera, crest, foot and all probes.
+        for (const auto& sample : SampleDepths(*world_system, data.site)) {
+            const glm::vec2 delta(sample.position.x - anchor.x, sample.position.z - anchor.z);
+            ASSERT_LT(glm::length(delta), 7.0f * CHUNK_SIZE_X);
+        }
+        world_system->update(session.GetRegistry(), anchor, session.GetPhysicsSystem());
+        ASSERT_TRUE(
+            world_system->EnsureSurfaceReadyNear(anchor, session.GetPhysicsSystem(), 12, 4));
+        world_system->wait_for_streaming_jobs();
+        ASSERT_NO_FATAL_FAILURE(SettleUploads(pipeline, session, camera));
+        data.first_depths = SampleDepths(*world_system, data.site);
+        data.first_diagnostic = pipeline.waterfall_sheet_diagnostic(data.site_index);
+        session.SetLocalPlayerSimulationPosition(anchor, true);
+        const std::array anchors{anchor};
+        ASSERT_TRUE(session.SetHostSimulationAnchors(anchors));
+        const auto tick_before = session.GetSimulationTickCount();
+        // Exactly seven samples per site; sampling adds no simulation or world updates.
+        data.crest_depth_by_tick.reserve(kDepthTicks.size());
+        for (int tick = 0; tick < kTickCount; ++tick) {
+            world_system->update(session.GetRegistry(), anchor, session.GetPhysicsSystem());
+            world_system->wait_for_streaming_jobs();
+            session.TickSimulation(1.0 / 30.0);
+            world_system->wait_for_streaming_jobs();
+            if (std::find(kDepthTicks.begin(), kDepthTicks.end(), tick + 1) != kDepthTicks.end()) {
+                data.crest_depth_by_tick.push_back(
+                    {.tick = tick + 1, .crest = SampleLiveDepth(*world_system, data.site.crest)});
+            }
+        }
+        const auto tick_after = session.GetSimulationTickCount();
+        data.ticks_advanced = tick_after >= tick_before ? tick_after - tick_before : 0;
+        ASSERT_NO_FATAL_FAILURE(SettleUploads(pipeline, session, camera));
+        data.ticked_depths = SampleDepths(*world_system, data.site);
+        ASSERT_NO_FATAL_FAILURE(MeasureCoverage(pipeline, session, camera, run, data));
+        PrintMeasurement(run, data, census, rank == 0);
+        EXPECT_EQ(data.crest_depth_by_tick.size(), kDepthTicks.size());
+        EXPECT_TRUE(data.artifacts_written) << "Could not write waterfall coverage artifacts";
+        EXPECT_FALSE(session.GetRegionSchedulerFault().has_value());
+        EXPECT_GE(data.ticks_advanced, static_cast<std::uint64_t>(kTickCount));
+        EXPECT_GT(data.ticked_diagnostic.sheet_draws, 0U);
+        EXPECT_GT(data.sheet_pixel_coverage, 0U);
+        const auto& crest = data.ticked_depths[0];
+        const float supported_y =
+            crest.water_grid ? std::max(crest.terrain_y, crest.surface_y) : crest.terrain_y;
+        EXPECT_NEAR(data.ticked_diagnostic.top_y, supported_y, 0.15f);
+        EXPECT_EQ(data.flags, WATERFALL_SHEET_HEALTHY);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+    world_system->wait_for_streaming_jobs();
+}
+
+TEST(WaterfallSiteSheetGl, TallestBakedSitesDrawAtTheirTerrainAfterSessionTicksDeterministically) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    PresentationClockGuard clock;
+    std::array<SiteMeasurement, 2> first{}, replay{};
+    SiteCensus first_census{}, replay_census{};
+    ASSERT_NO_FATAL_FAILURE(RunScenario(0, first, first_census));
+    ASSERT_NO_FATAL_FAILURE(RunScenario(1, replay, replay_census));
+    EXPECT_EQ(replay_census, first_census);
+    for (std::size_t rank = 0; rank < first.size(); ++rank) {
+        SCOPED_TRACE(rank);
+        const auto& expected = first[rank];
+        const auto& actual = replay[rank];
+        EXPECT_EQ(actual.site_index, expected.site_index);
+        EXPECT_EQ(actual.site.crest, expected.site.crest);
+        EXPECT_EQ(actual.site.foot, expected.site.foot);
+        EXPECT_EQ(actual.first_diagnostic.sheet_draws, expected.first_diagnostic.sheet_draws);
+        EXPECT_EQ(actual.first_diagnostic.frame_sheet_draws,
+                  expected.first_diagnostic.frame_sheet_draws);
+        EXPECT_EQ(actual.first_diagnostic.live_factor, expected.first_diagnostic.live_factor);
+        EXPECT_EQ(actual.ticked_diagnostic.sheet_draws, expected.ticked_diagnostic.sheet_draws);
+        EXPECT_EQ(actual.ticked_diagnostic.frame_sheet_draws,
+                  expected.ticked_diagnostic.frame_sheet_draws);
+        EXPECT_EQ(actual.ticked_diagnostic.live_factor, expected.ticked_diagnostic.live_factor);
+        EXPECT_EQ(actual.first_diagnostic.top_y, expected.first_diagnostic.top_y);
+        EXPECT_EQ(actual.ticked_diagnostic.top_y, expected.ticked_diagnostic.top_y);
+        EXPECT_EQ(actual.flags, expected.flags);
+        EXPECT_EQ(actual.first_depths, expected.first_depths);
+        EXPECT_EQ(actual.ticked_depths, expected.ticked_depths);
+        EXPECT_EQ(actual.generated_samples, expected.generated_samples);
+        EXPECT_EQ(actual.crest_depth_by_tick, expected.crest_depth_by_tick);
+        EXPECT_EQ(actual.buried_fraction, expected.buried_fraction);
+        EXPECT_EQ(actual.max_burial_depth, expected.max_burial_depth);
+        EXPECT_EQ(actual.max_center_burial_depth, expected.max_center_burial_depth);
+        EXPECT_EQ(actual.ticks_advanced, expected.ticks_advanced);
+        // Driver rasterization need not be bit-identical; both complete runs
+        // must independently exceed the same stable-pixel threshold of zero.
+        EXPECT_GT(expected.sheet_pixel_coverage, 0U);
+        EXPECT_GT(actual.sheet_pixel_coverage, 0U);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+} // namespace

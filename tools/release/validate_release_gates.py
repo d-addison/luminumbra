@@ -8,8 +8,10 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
+from typing import NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -28,7 +30,19 @@ DEPTH_LIMIT = 32
 MAIN_HISTORY_LIMIT = 100_000
 GIT_STDERR_LIMIT = 4096
 SHA = re.compile(r"[0-9a-fA-F]{40}")
-VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+NUMBER = r"(?:0|[1-9][0-9]*)"
+CORE_VERSION = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
+RELEASE_VERSION = re.compile(rf"({CORE_VERSION})(?:-(rc\.[1-9][0-9]*|dev))?")
+VERDICT_SCHEMA = "luminumbra.verdict.v1"
+VERDICT_REQUIRED_CHECK_IDS = {
+    "timelapse": frozenset({"twilight_cliff", "clear_moon_night_underexposed",
+                            "weather_churn", "frame_health"}),
+    "survey": frozenset({"frame_health"}),
+}
+VERDICT_CHECK_KEYS = frozenset({"id", "measured", "limit", "status", "detail"})
+VERDICT_LIMIT = 16 * 1024 * 1024
+VERDICT_FILE_LIMIT = 64
+VERDICT_SHA = re.compile(r"[0-9a-f]{12,40}")
 RESULT_URL = re.compile(
     r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/"
     r"(?:actions/runs/[1-9][0-9]*(?:/artifacts/[1-9][0-9]*)?"
@@ -289,6 +303,105 @@ def parse_check_response_pages(data: bytes, commit: str, repository: str, reposi
     return parse_http_pages(data, CHECKS_LIMIT, "check runs", endpoint, object_pages=True)
 
 
+class ReleaseVersion(NamedTuple):
+    """A release version split into its numeric core and pre-release part."""
+
+    text: str
+    core: str
+    prerelease: str
+
+    @property
+    def is_prerelease(self) -> bool:
+        return bool(self.prerelease)
+
+
+def parse_release_version(value: object, form: str = "tag") -> ReleaseVersion:
+    """Accept X.Y.Z and X.Y.Z-rc.N; the VERSION file form also accepts X.Y.Z-dev."""
+    require(form in ("tag", "file"), "version form must be tag or file")
+    require(type(value) is str, "release version must be a string")
+    match = RELEASE_VERSION.fullmatch(value)
+    require(match is not None,
+            f"release version must be X.Y.Z or X.Y.Z-rc.N (X.Y.Z-dev in the VERSION file): {value!r}")
+    version = ReleaseVersion(value, match.group(1), match.group(2) or "")
+    require(form == "file" or version.prerelease != "dev",
+            f"X.Y.Z-dev is a development version and cannot be released: {value!r}")
+    return version
+
+
+def binary_package_names(version: str) -> dict[str, str]:
+    """Package file names from CPACK_PACKAGE_FILE_NAME, which uses the numeric core."""
+    core = parse_release_version(version).core
+    return {"linux": f"luminumbra-{core}-Linux-x86_64.tar.gz",
+            "windows": f"luminumbra-{core}-Windows-AMD64.zip"}
+
+
+def validate_verdict(data: bytes, name: str, version: str, commits: tuple[str, ...]) -> None:
+    """Require one native luminumbra.verdict.v1 report that passed for this release."""
+    report = parse_json(data, VERDICT_LIMIT)
+    require(type(report) is dict, f"native verdict {name} must be a JSON object")
+    require(report.get("schema") == VERDICT_SCHEMA,
+            f"native verdict {name} must have schema {VERDICT_SCHEMA}")
+    require(report.get("verdict") == "pass",
+            f"native verdict {name} is {report.get('verdict')!r}, not 'pass'")
+    require(report.get("engine_version") == version,
+            f"native verdict {name} was produced by engine {report.get('engine_version')!r}, "
+            f"not {version}")
+    sha = report.get("git_sha")
+    require(type(sha) is str and VERDICT_SHA.fullmatch(sha) is not None
+            and any(commit.lower().startswith(sha) for commit in commits),
+            f"native verdict {name} git_sha does not match the release commit")
+    frames = report.get("frames")
+    require(type(frames) is int and frames > 0, f"native verdict {name} has no frames")
+    mode = report.get("mode")
+    require(type(mode) is str and mode in VERDICT_REQUIRED_CHECK_IDS,
+            f"native verdict {name} has an unknown mode")
+    revision = report.get("rules_revision")
+    require(type(revision) is int and revision >= 0,
+            f"native verdict {name} rules_revision must be a non-negative integer")
+    records = report.get("frame_records")
+    require(type(records) is list and len(records) == frames,
+            f"native verdict {name} frame_records length must equal frames")
+    # Check structure and identity here; authenticity comes from the reviewed
+    # commit of the verdict directory.
+    checks = report.get("checks")
+    require(type(checks) is list, f"native verdict {name} checks must be an array")
+    ids = set()
+    for check in checks:
+        require(type(check) is dict and set(check) == VERDICT_CHECK_KEYS,
+                f"native verdict {name} check must contain exactly id, measured, limit, status, detail")
+        check_id = check["id"]
+        require(type(check_id) is str and bool(check_id),
+                f"native verdict {name} check id must be a non-empty string")
+        require(check_id not in ids, f"native verdict {name} has duplicate check id {check_id}")
+        ids.add(check_id)
+        require(check["status"] == "pass", f"native verdict {name} has a check that is not 'pass'")
+    missing = VERDICT_REQUIRED_CHECK_IDS[mode] - ids
+    require(not missing, f"native verdict {name} is missing required checks: {', '.join(sorted(missing))}")
+
+
+def validate_native_verdicts(directory: object, version: str, commits: tuple[str, ...]) -> list[str]:
+    """Fail closed unless the directory holds at least one .json file and all of them pass."""
+    require(directory is not None, "native verdict directory is required (--verdicts)")
+    root = Path(directory)
+    try:
+        listing = sorted(entry for entry in os.listdir(root) if entry.endswith(".json"))
+    except OSError as error:
+        raise GateError(f"native verdict directory is unreadable: {root}: {error.strerror or error}") from error
+    require(bool(listing), f"native verdict directory {root} contains no .json verdict files")
+    require(len(listing) <= VERDICT_FILE_LIMIT, "native verdict directory has too many files")
+    for name in listing:
+        path = root / name
+        try:
+            require(stat.S_ISREG(os.lstat(path).st_mode),
+                    f"native verdict {name} must be a regular file")
+            with open(path, "rb") as stream:
+                data = stream.read(VERDICT_LIMIT + 1)
+        except OSError as error:
+            raise GateError(f"native verdict {name} is unreadable: {error.strerror or error}") from error
+        validate_verdict(data, name, version, commits)
+    return listing
+
+
 def validate_evidence(evidence: str, qualified: str, gate_id: str) -> None:
     fields = evidence.strip().split()
     require(len(fields) == 2 and fields[0].lower() == qualified.lower(),
@@ -299,6 +412,7 @@ def validate_evidence(evidence: str, qualified: str, gate_id: str) -> None:
 
 
 def validate_record(record: object, version: str) -> str:
+    parse_release_version(version)
     require(type(record) is dict and set(record) == {
         "schema_version", "version", "qualified_commit", "gates",
     }, "record must contain exactly schema_version, version, qualified_commit, gates")
@@ -323,6 +437,31 @@ def validate_record(record: object, version: str) -> str:
                 f"gate lacks evidence: {expected}")
         validate_evidence(gate["evidence"], qualified, expected)
     return qualified.lower()
+
+
+def validate_record_template(record: object, version: str) -> None:
+    """Check the shape of a not-yet-qualified record committed ahead of the release.
+
+    A template names every gate in order with status "pending", no evidence and no
+    qualified commit. It never satisfies validate_record, so it cannot publish anything.
+    """
+    parse_release_version(version)
+    require(type(record) is dict and set(record) == {
+        "schema_version", "version", "qualified_commit", "gates",
+    }, "record must contain exactly schema_version, version, qualified_commit, gates")
+    require(type(record["schema_version"]) is int and record["schema_version"] == 1,
+            "unsupported schema_version")
+    require(record["version"] == version, "record version does not match release version")
+    require(record["qualified_commit"] is None, "a template has no qualified_commit yet")
+    gates = record["gates"]
+    require(type(gates) is list and len(gates) == len(GATE_IDS),
+            "record must contain every pre-publication gate")
+    for expected, gate in zip(GATE_IDS, gates):
+        require(type(gate) is dict and set(gate) == {"id", "status", "evidence"},
+                f"invalid gate entry: {expected}")
+        require(gate["id"] == expected, f"expected gate in order: {expected}")
+        require(gate["status"] == "pending" and gate["evidence"] == "",
+                f"template gate must be pending without evidence: {expected}")
 
 
 def check_requirement(check: object, app_field: str) -> tuple[str, int | None]:
@@ -499,8 +638,13 @@ def validate_qualified_tree(root: Path, qualified: str, commit: str, record_path
     git(root, "merge-base", "--is-ancestor", qualified, commit)
     changed = git(root, "diff", "--name-only", "--no-renames", "--no-ext-diff",
                   "--no-textconv", "--ignore-submodules=none", "-z", qualified, commit, "--")
-    require(all(path == record_path.encode() for path in changed.split(b"\0") if path),
-            "tag changes qualified content outside its gate record")
+    verdict_prefix = f"docs/release-gates/verdicts/{Path(record_path).stem}/".encode()
+    for path in changed.split(b"\0"):
+        if not path or path == record_path.encode():
+            continue
+        name = path.removeprefix(verdict_prefix)
+        require(path.startswith(verdict_prefix) and b"/" not in name and name.endswith(b".json"),
+                "tag changes qualified content outside its gate record and native verdict directory")
 
 
 def main_first_parent_history(root: Path) -> set[str]:
@@ -513,8 +657,9 @@ def main_first_parent_history(root: Path) -> set[str]:
     return set(history)
 
 
-def validate_git_record(root: Path, version: str, commit: str) -> None:
-    require(VERSION.fullmatch(version) is not None, "version must be X.Y.Z")
+def validate_git_record(root: Path, version: str, commit: str) -> str:
+    """Validate the committed gate record and return its qualified commit."""
+    parse_release_version(version)
     require(SHA.fullmatch(commit) is not None, "tag commit must be a full 40-hex SHA")
     commit = commit.lower()
     # Use a brace-free peel: MSYS2 runtimes brace-expand argv ("HEAD^{commit}" -> "HEAD^commit").
@@ -537,6 +682,7 @@ def validate_git_record(root: Path, version: str, commit: str) -> None:
     qualified = validate_record(record, version)
     require(qualified in history, "qualified_commit must lie on main first-parent history")
     validate_qualified_tree(root, qualified, commit, record_path)
+    return qualified
 
 
 def main() -> int:
@@ -551,13 +697,17 @@ def main() -> int:
     parser.add_argument("--checks", default="-", help="check-run HTTP header/JSON page stream file or stdin")
     parser.add_argument("--statuses", required=True,
                         help="commit-status HTTP header/JSON page stream file")
+    parser.add_argument("--verdicts",
+                        help="directory of native luminumbra.verdict.v1 files; required, and "
+                             "every file must pass")
     args = parser.parse_args()
     try:
         repository_endpoint(args.repository, args.repository_id, "rules/branches/main")
         require(args.rules != "-", "rules must be a file; stdin is reserved for check runs")
         require(args.branch != "-", "branch must be a file; stdin is reserved for check runs")
         require(args.statuses != "-", "statuses must be a file; stdin is reserved for check runs")
-        validate_git_record(args.repo_root, args.version, args.tag_commit)
+        qualified = validate_git_record(args.repo_root, args.version, args.tag_commit)
+        validate_native_verdicts(args.verdicts, args.version, (args.tag_commit, qualified))
         contexts = required_contexts(parse_rules_pages(read_bytes(args.rules, RULES_LIMIT),
                                                      args.repository, args.repository_id),
                                      classic_required_contexts(read_json(args.branch, RULES_LIMIT)))

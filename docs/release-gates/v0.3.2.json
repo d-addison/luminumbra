@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "version": "0.3.2",
+  "qualified_commit": null,
+  "gates": [
+    {
+      "id": "required-ci-strict-promotion",
+      "status": "pending",
+      "evidence": ""
+    },
+    {
+      "id": "final-revision-native-manual",
+      "status": "pending",
+      "evidence": ""
+    },
+    {
+      "id": "ucrt64-120-second-guard",
+      "status": "pending",
+      "evidence": ""
+    },
+    {
+      "id": "server-load-qualification",
+      "status": "pending",
+      "evidence": ""
+    },
+    {
+      "id": "paired-performance-gates",
+      "status": "pending",
+      "evidence": ""
+    },
+    {
+      "id": "owner-native-windows-smoke",
+      "status": "pending",
+      "evidence": ""
+    }
+  ]
+}

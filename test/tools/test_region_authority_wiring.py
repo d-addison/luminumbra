@@ -831,7 +831,10 @@ class RegionAuthorityWiring(unittest.TestCase):
         self.assertNotIn("authority_hash_revision", water)
         self.assertNotIn("voxel_revision", water)
         self.assertNotIn("current_lod", water)
-        self.assertIn("water_unchanged && "
+        # A neighbour ring change after dispatch keeps the wake as well (#1591).
+        self.assertIn("const bool ring_unchanged = "
+                      "chunk->water_mesh_ring_version == snapshot.water_mesh_ring_version;", water)
+        self.assertIn("water_unchanged && ring_unchanged && "
                       "chunk->pending_water_mesh_generated.load(std::memory_order_acquire)", water)
         for write in ("chunk->water_mesh_vertices = std::move(chunk->pending_water_mesh_vertices);",
                       "chunk->water_mesh_indices = std::move(chunk->pending_water_mesh_indices);",

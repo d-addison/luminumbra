@@ -1078,7 +1078,9 @@ TEST_F(DiagnosticContributionsGl,
         shader.setVec3("u_moonRadiance", glm::vec3(0));
         shader.setFloat("u_moonIllum", 0);
     };
-    glViewport(0, 0, 1, 1);
+    // A two-by-two target gives every lane an in-image paired neighbour; a one-pixel
+    // target has none, which the dedicated rejection check below covers.
+    glViewport(0, 0, 2, 2);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
     bool moon_case = false;
@@ -1168,6 +1170,20 @@ TEST_F(DiagnosticContributionsGl,
         EXPECT_FLOAT_EQ(draw(normal, Pass::None, GL_COLOR_ATTACHMENT0)[3], 1);
         EXPECT_FLOAT_EQ(draw(diagnostic, Pass::ShadowFactor, GL_COLOR_ATTACHMENT1)[0],
                         selected % 2 == 0 ? 0.0f : 1.0f);
+    }
+    {
+        // The paired lane of a one-pixel target lies outside it. Clamped sampling would
+        // make that lane look valid, so the footprint must stay on the unsupported sentinel.
+        const std::array<float, 4> edge_position = {0, 0, -2.0f, 1};
+        glTextureSubImage2D(textures[0], 0, 0, 0, 1, 1, GL_RGBA, GL_FLOAT, edge_position.data());
+        const auto supported = draw(diagnostic, Pass::ShadowFootprint, GL_COLOR_ATTACHMENT1);
+        EXPECT_NEAR(supported[0], 0.6f, 0.00001f);
+        glViewport(0, 0, 1, 1);
+        for (Shader* variant : {&diagnostic, &ladder}) {
+            const auto rejected = draw(*variant, Pass::ShadowFootprint, GL_COLOR_ATTACHMENT1);
+            EXPECT_EQ(rejected, (std::array<float, 4>{-2, -2, -2, 1}));
+        }
+        glViewport(0, 0, 2, 2);
     }
     const std::array<float, 4> near_position = {0, 0, -0.5f, 1};
     glTextureSubImage2D(textures[0], 0, 0, 0, 1, 1, GL_RGBA, GL_FLOAT, near_position.data());

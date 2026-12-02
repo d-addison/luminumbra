@@ -577,7 +577,8 @@ luminumbra_configure_first_party_target(sky_deck_metrics_test)
 # GL-free native capture verdict regressions; no renderer or GL runtime.
 add_executable(capture_verdict_test
     rendering/capture_verdict_test.cpp
-    ../src/luminumbra_client/rendering/CaptureVerdict.cpp)
+    ../src/luminumbra_client/rendering/CaptureVerdict.cpp
+    ../src/luminumbra_client/rendering/FrameHealth.cpp)
 target_include_directories(capture_verdict_test PRIVATE ../src ../src/luminumbra_client)
 target_link_libraries(capture_verdict_test PRIVATE gtest_main nlohmann_json::nlohmann_json luminumbra_common capture_launch_test_support)
 luminumbra_configure_first_party_target(capture_verdict_test)
@@ -798,6 +799,7 @@ add_executable(render_smoke_test
     rendering/FarWorldShadow_test.cpp
     rendering/FarWorldFogGl_test.cpp
     rendering/TerrainCoverageCaptureGl_test.cpp
+    rendering/WaterfallSiteSheetGl_test.cpp
     rendering/FarWorldWaterGl_test.cpp
     rendering/SkyAtmosphereLutGl_test.cpp
     rendering/TerrainCullingTestPeer.h
@@ -2514,11 +2516,11 @@ set(LUMINUMBRA_GTEST_TARGETS
     isolation_config_test
 )
 
-# CTest discovers each GoogleTest case as a separate process. On headless Linux,
-# several of the binaries below would otherwise initialize GLFW/Mesa concurrently
-# against the same Xvfb server. That can make an otherwise healthy context creation
-# fail transiently and turn a required test into a skip. Keep CPU-only tests parallel,
-# while admitting one hidden-GL test at a time.
+# CTest discovers each GoogleTest case as a separate process. Without -noreset,
+# Xvfb resets when its last client disconnects; a new connection during that reset
+# window can fail XOpenDisplay / glfwInit. Launch Xvfb with -noreset to keep the
+# server up between clients. Admit one hidden-GL test at a time to limit Mesa
+# memory use, while keeping CPU-only tests parallel.
 set(LUMINUMBRA_GL_GTEST_TARGETS
     render_smoke_test
     render_capture_test
@@ -3168,6 +3170,10 @@ add_test(NAME GraphicsUiSourceContract COMMAND "${Python3_EXECUTABLE}" -I -B
 # Win32 headers turn far/near/interface/... into macros; Windows-only build breaks.
 add_test(NAME Win32MacroIdentifierContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/test/tools/test_win32_macro_identifiers.py)
+# Native-only changes (tests, shaders, data) skip the Python lane; ratchet names there too.
+add_test(NAME NamingConventionContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_check_naming.py)
+set_tests_properties(NamingConventionContract PROPERTIES TIMEOUT 60)
 add_test(NAME RenderCrashCapturePython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/perf/test_render_crash_capture.py)
 set_tests_properties(RenderCrashCapturePython PROPERTIES TIMEOUT 30)
