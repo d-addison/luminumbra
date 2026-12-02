@@ -573,6 +573,16 @@ target_include_directories(sky_deck_metrics_test PRIVATE ../src)
 target_link_libraries(sky_deck_metrics_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(sky_deck_metrics_test)
 
+add_executable(sky_band_metrics_test rendering/sky_band_metrics_test.cpp)
+target_include_directories(sky_band_metrics_test PRIVATE ../src)
+target_link_libraries(sky_band_metrics_test PRIVATE gtest_main)
+luminumbra_configure_first_party_target(sky_band_metrics_test)
+
+add_executable(water_mesh_audit_test rendering/water_mesh_audit_test.cpp)
+target_include_directories(water_mesh_audit_test PRIVATE ../src)
+target_link_libraries(water_mesh_audit_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(water_mesh_audit_test)
+
 # Capture codecs, bounded draw registry, filesystem publication and modeled GL target lifecycle.
 # GL-free native capture verdict regressions; no renderer or GL runtime.
 add_library(frame_health_test_support STATIC
@@ -2382,6 +2392,9 @@ set_tests_properties(JoltStartupPatchContract PROPERTIES LABELS "ci;tools" TIMEO
 add_test(NAME DevelIssueSyncContract COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/ci/test_devel_issue_sync.py")
 set_tests_properties(DevelIssueSyncContract PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+add_test(NAME ChecklistXrefContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/ci/test_checklist_xref.py")
+set_tests_properties(ChecklistXrefContract PROPERTIES LABELS "ci;tools" TIMEOUT 30)
 add_test(NAME InlineTextureQualification COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/tools/test_inline_texture_qualification.py")
 set_tests_properties(InlineTextureQualification PROPERTIES LABELS "tools" TIMEOUT 30)
@@ -2450,6 +2463,8 @@ set(LUMINUMBRA_GTEST_TARGETS
     tree_lod_test
     rendering_defaults_test
     sky_deck_metrics_test
+    sky_band_metrics_test
+    water_mesh_audit_test
     capture_manifest_test
     capture_verdict_test
     frame_health_test

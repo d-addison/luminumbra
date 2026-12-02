@@ -530,6 +530,31 @@ class NamedPassWiring(unittest.TestCase):
         self.assertIn('}', plant[group_at:plant.index('finish_gbuffer_stage();')],
                       'plant_procgen: close the nested group before finishing GBuffer')
 
+    def test_group_helpers_balance_and_labels_guard_missing_entry_points(self):
+        source = read(CLIENT / 'rendering/passes/PassGlHelpers.h')
+        push = block(source, 'inline void push_debug_group(')
+        pop = block(source, 'inline void pop_debug_group(')
+        self.assertIn('if (glPushDebugGroup && glPopDebugGroup)', push)
+        self.assertIn('++debug_group_depth()', push)
+        self.assertIn('glPopDebugGroup && debug_group_depth() > 0', pop)
+        self.assertIn('--debug_group_depth()', pop)
+        scope = block(source, 'struct ScopedDebugGroup')
+        self.assertIn('push_debug_group(label)', scope)
+        self.assertIn('pop_debug_group()', scope)
+        legacy = read(CLIENT / 'rendering/GlDebugOutput.cpp')
+        self.assertIn('if (glPushDebugGroup && glPopDebugGroup)',
+                      block(legacy, 'GlDebugGroup::GlDebugGroup('))
+        self.assertIn('if (m_pushed && glPopDebugGroup)',
+                      block(legacy, 'GlDebugGroup::~GlDebugGroup()'))
+        for helper in (source, read(CLIENT / 'rendering/RenderPipeline.cpp'),
+                       read(CLIENT / 'rendering/passes/ChunkGeometryPool.cpp')):
+            label = compact(block(helper, 'void label_gl_object('))
+            self.assertTrue(label.startswith('if (name == 0) { return; }'))
+            self.assertIn('if (glObjectLabel && is_valid_gl_object_name(identifier, name))', label)
+        label = compact(block(legacy, 'void LabelGlObject('))
+        self.assertTrue(label.startswith('if (name == 0) { return; }'))
+        self.assertIn('if (glObjectLabel)', label)
+
     def test_ui_group_covers_hud_menus_and_debug_overlay(self):
         ui = block(read(CLIENT / 'ui/Rml_UIManager.cpp'), 'void Rml_UIManager::Render()')
         self.assertIn('PassGl::ScopedDebugGroup group("rml_ui")', ui,
@@ -896,6 +921,20 @@ class GpuStageAttributionWiring(unittest.TestCase):
         resume = loop.index('renderPipeline.begin_gpu_pass_timing_presentation();', sweep)
         render = loop.index('renderPipeline.render_frame(', sweep)
         self.assertLess(resume, render)
+
+
+class PixCaptureLegWiring(unittest.TestCase):
+    def test_pix_leg_is_honest_on_opengl(self):
+        capture = read(CLIENT / 'rendering/CaptureHooks.cpp')
+        pix = block(block(capture, 'FrameCaptureSession BeginFrameCapture('),
+                    'case CaptureBackend::PIX:')
+        self.assertNotIn('->BeginCapture(', pix)
+        self.assertNotIn('session.active = true', pix)
+        for diagnostic in ('D3D12 only', 'OpenGL', 'RenderDoc', 'Nsight'):
+            self.assertIn(diagnostic, pix)
+        available = block(capture, 'bool IsCaptureSdkAvailable(')
+        pix_gate = available.split('case CaptureBackend::PIX:', 1)[1].split('case ', 1)[0]
+        self.assertIn('return false;', pix_gate)
 
 
 class RenderPassMetadataWiring(unittest.TestCase):
@@ -3083,7 +3122,7 @@ class CloudRenderingWiring(unittest.TestCase):
         return eval(compile(tree, "<cloud scalar>", "eval"), {"__builtins__": {}}, values)
 
     def test_cloud_horizon_is_continuous_for_clear_and_storm(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         fade = block(source, "float cloudHorizonFade(")
         expression = re.search(r"return (.*?);", fade, re.S).group(1)
         march = block(source, "vec3 renderClouds(")
@@ -3099,7 +3138,7 @@ class CloudRenderingWiring(unittest.TestCase):
             self.assertEqual(sample(1.0), 1.0)
 
     def test_cloud_volume_has_independent_height_and_advects_both_scales(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         noise = compact(block(source, "float cloudNoise3D("))
         self.assertIn("vec3 cell = floor(p)", noise)
         self.assertEqual(noise.count("hash("), 8)
@@ -3125,7 +3164,7 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("kLightSteps = 5", march)
 
     def test_cloud_opacity_is_applied_once_and_empty_volume_preserves_sky(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         march = compact(block(source, "vec3 renderClouds("))
         self.assertIn("vec3 stepColor = sunTerm + ambient;", march)
         self.assertIn("scatter += transmittance * stepColor * (1.0 - stepExt)", march)
@@ -3134,7 +3173,7 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("float alpha = clamp((1.0 - transmittance) * horizonFade, 0.0, 1.0)", march)
 
     def test_night_clouds_receive_no_sunlight_or_warm_power_grade(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         march = block(source, "vec3 renderClouds(")
         expression = re.search(r"float sunlight = (.*?);", march, re.S).group(1)
         for elevation in (-1.0, -0.1, -0.08, -0.04, -0.001, 0.0):
@@ -3147,7 +3186,7 @@ class CloudRenderingWiring(unittest.TestCase):
         self.assertIn("pow(graded, mix(vec3(1.0), vec3(0.9, 0.95, 1.05), dayFactor))", source)
 
     def test_daylight_lobe_hands_subhorizon_light_to_coloured_twilight(self):
-        source = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        source = read(ROOT / "res/shaders/skybox.frag")
         main = block(source, "void main()")
         expression = re.search(r"float solarVisibility = (.*?);", main, re.S).group(1)
         for elevation in (-1.0, -0.422618, -0.309017, -0.207912, -0.035):
@@ -3617,7 +3656,7 @@ class StormLightningWiring(unittest.TestCase):
 
     def test_storm_does_not_add_a_night_visibility_floor(self):
         weather = read(ROOT / "res/shaders/weather_system.frag")
-        sky = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        sky = read(ROOT / "res/shaders/skybox.frag")
         self.assertNotIn("floorLift", weather)
         self.assertNotIn("stormMurk", sky)
         self.assertNotIn("nightStormFloor", sky)
@@ -5326,6 +5365,13 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
                           "res/shaders/volumetric_lighting.frag"})
         for path, expected in inventory["regression_inputs"].items():
             self.assertEqual(hashlib.sha256(read(ROOT / path).encode()).hexdigest(), expected)
+
+    def test_froxel_sun_visibility_filters_and_floors_comparisons(self):
+        shader = read(ROOT / "res/shaders/froxel_inject.comp")
+        self.assertIn("const float kSunVisibilityFloor = 0.25;", shader)
+        self.assertIn("kFilterRadiusFroxels", shader)
+        self.assertIn("kBiasTexels", shader)
+        self.assertNotIn("(proj.z - 0.002 > occDepth)", shader)
 
 
 class LaterDiagnosticSubmissionWiring(unittest.TestCase):
