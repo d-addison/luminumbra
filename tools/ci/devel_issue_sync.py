@@ -31,9 +31,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 # Each open issue costs one GET and up to 10 comment-page GETs. Without a landing
 # comment, it then costs up to 10 event-page GETs, one POST and up to 10 more
 # event-page GETs; with a landing comment, up to 10 event-page GETs suffice.
-# A milestone-inheriting close re-reads the issue before its PATCH. If the listing
-# is incomplete, every named issue costs one GET instead. The shared budget is a
-# fixed 900 requests, under the GITHUB_TOKEN limit of 1,000 per hour per repository.
+# Milestone inheritance adds an issue re-read and a milestone-only PATCH before
+# the final event scan and state-only close. If the listing is incomplete, every
+# named issue costs one GET instead. The shared budget is a
+# fixed 930 requests, under the GITHUB_TOKEN limit of 1,000 per hour per repository.
 # Exhausting any page, merge, or request cap is an error, never a successful
 # partial scan; writes are idempotent, so the next run resumes with only the
 # outstanding issues.
@@ -45,7 +46,7 @@ MAX_PULLS = 300
 MAX_PULL_PAGES = 10
 MAX_COMMENT_PAGES = 10
 MAX_ISSUE_PAGES = 40
-MAX_REQUESTS = 900
+MAX_REQUESTS = 930
 PULLS_PER_PAGE = 100
 COMMENTS_PER_PAGE = 100
 WINDOW_HOURS = 48
@@ -497,9 +498,9 @@ def sync_pull_issues(context, issues, api, *, dry_run=False, log=print, open_num
             if state != "open" or "milestone" not in issue:
                 raise ValueError("issue response has missing or invalid state or milestone")
             existing_milestone = milestone_number(issue["milestone"])
-            # Publish the explanation before the final state/milestone update.
+            # Publish the explanation before inheriting a milestone or closing.
             # A failed PATCH can leave the comment on an open issue. The stable
-            # marker makes the next reconciliation retry only the final update,
+            # marker makes the next reconciliation retry the remaining updates,
             # unless a maintainer reopened the issue at or after the merge.
             if find_landing_comment(path, comment, api) is None:
                 if reopened_since(path, reopen_cutoff, api):
@@ -507,21 +508,22 @@ def sync_pull_issues(context, issues, api, *, dry_run=False, log=print, open_num
                     continue
                 response = api.request("POST", path + "/comments", {"body": comment})
                 api_timestamp(response.get("created_at"))
-            update = {"state": "closed"}
             if existing_milestone is None and context.milestone is not None:
-                # Comment requests took time; keep a milestone assigned meanwhile.
+                # Keep the milestone check adjacent to its write so an assignment
+                # during the final event scan cannot be overwritten by the close.
                 fresh = read_issue(api, path, number)
                 if fresh.get("state") != "open" or "milestone" not in fresh:
                     log(f"Skipping #{number}: changed while landing.")
                     continue
                 if milestone_number(fresh["milestone"]) is None:
-                    update["milestone"] = context.milestone
+                    api.request("PATCH", path, {"milestone": context.milestone})
             # This is the last read before the close, so a maintainer reopen
-            # during the comment POST or the milestone re-read is not overwritten.
+            # during landing is not overwritten. A reopened issue may keep the
+            # inherited milestone, which is harmless.
             if reopened_since(path, reopen_cutoff, api):
                 log(f"Skipping #{number}: reopened after merge.")
                 continue
-            api.request("PATCH", path, update)
+            api.request("PATCH", path, {"state": "closed"})
             log(f"Closed #{number}: {comment}")
         except (ApiError, ValueError) as error:
             log(f"ERROR issue #{number}: {error}")

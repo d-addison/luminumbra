@@ -6,7 +6,7 @@
 //  / DIAGNOSTIC. None of this touches sim state, the registry, or the
 // world_hash. Installing the debug callback only changes how the *driver* reports
 // errors/warnings to us (it routes them to the engine logger); it never alters a
-// rendered pixel and never feeds determinism. The whole module is a no-op unless
+// rendered pixel and never feeds determinism. Callback installation is a no-op unless
 // the player opts in via the LUMIN_GL_DEBUG=1 environment variable, because
 // GL_DEBUG_OUTPUT_SYNCHRONOUS forces a CPU/GPU sync at every GL call and is far
 // too slow to leave on by default.
@@ -24,9 +24,10 @@
 //                               human names in capture tools instead of bare ids.
 //
 // Everything degrades to a silent no-op on contexts that lack KHR_debug (the entry
-// points are null) or when the install was never requested, so it is safe to call
-// the markers unconditionally from the render passes.
+// points are null). Markers and labels work independently of callback installation,
+// so captures can name passes without enabling synchronous debug output.
 
+#include "GlObjectLabel.h"
 #include <glad/glad.h>
 
 #include <string>
@@ -74,12 +75,7 @@ struct GlDebugCounters {
 };
 GlDebugCounters GetGlDebugCounters();
 
-// ---------------------------------------------------------------------------
-// LabelGlObject — name a GL object for capture tools (no-op pre-4.3 / null entry).
-// identifier is the GL namespace enum: GL_TEXTURE, GL_FRAMEBUFFER, GL_BUFFER,
-// GL_VERTEX_ARRAY, GL_PROGRAM, GL_RENDERBUFFER, GL_QUERY,... `name` is the id.
-// ---------------------------------------------------------------------------
-void LabelGlObject(GLenum identifier, GLuint name, const std::string& label);
+// LabelGlObject is declared in GlObjectLabel.h for callers with a separate GL loader.
 
 // ---------------------------------------------------------------------------
 // GlDebugGroup — RAII glPushDebugGroup on construct, glPopDebugGroup on destruct.

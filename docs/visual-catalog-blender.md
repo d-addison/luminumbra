@@ -516,7 +516,7 @@ Fixture: Bounded static morph compilation, validation and CPU evaluation are imp
 
 Source links:
 
-- [test/tools/test_morph_asset.cpp](https://github.com/d-addison/luminumbra/blob/6b5f955d928bc6c443fc79cc0ac4a06a38765b55/test/tools/test_morph_asset.cpp)
+- [test/tools/morph_asset_test.cpp](https://github.com/d-addison/luminumbra/blob/6b5f955d928bc6c443fc79cc0ac4a06a38765b55/test/tools/morph_asset_test.cpp)
 - [src/luminumbra_common/animation/MorphMesh.cpp](https://github.com/d-addison/luminumbra/blob/6b5f955d928bc6c443fc79cc0ac4a06a38765b55/src/luminumbra_common/animation/MorphMesh.cpp)
 
 Required variants:

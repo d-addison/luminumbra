@@ -84,7 +84,9 @@ class FrameWriterContractTests(unittest.TestCase):
                     if "frame_records" in chain:
                         offset = chain.index("frame_records") + 2  # skip the array index
                         key_path = tuple(chain[offset:])
-                        if key_path:
+                        # A computed key (a loop variable) cannot be checked statically;
+                        # every literal key path is still checked.
+                        if key_path and None not in key_path:
                             self.assertIn(key_path, paths)
 
         for fixture in fixtures:
@@ -121,12 +123,19 @@ class FrameWriterContractTests(unittest.TestCase):
 
 
 def sweep_verdict(version=VERSION, commit=COMMIT):
-    return {"schema": gates.VERDICT_SCHEMA, "verdict": "pass", "engine_version": version,
-            "git_sha": commit[:12], "frames": 97, "mode": "timelapse", "rules_revision": 1,
-            "checks": [{"id": key, "measured": 0, "limit": 1, "status": "pass", "detail": ""}
-                       for key in sorted(gates.VERDICT_REQUIRED_CHECK_IDS["timelapse"])],
-            "frame_records": [{"simulation_tick": i * 60, "sun_elevation_degrees": -90 + i * 180 / 96,
-                               "frame_health_flags": {"anomalous": False}} for i in range(97)]}
+    """A 97-frame -90..90 degree sweep with the native writer's complete verdict structure.
+
+    Built from the release validator's writer-complete fixture so the strict
+    verdict validation (recomputed checks, twilight passages) accepts it.
+    """
+    import copy
+    import test_validate_release_gates as release_fixture  # lazy: that module imports this one
+    report = release_fixture.verdict(commit, version)
+    template = report["frame_records"][0]
+    report["frame_records"] = [dict(copy.deepcopy(template), simulation_tick=i * 60,
+                                    sun_elevation_degrees=-90 + i * 180 / 96) for i in range(97)]
+    release_fixture.derive_checks(report)
+    return report
 
 
 def smoke_record(version=VERSION, commit=COMMIT):
