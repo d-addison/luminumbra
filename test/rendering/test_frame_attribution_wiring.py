@@ -59,6 +59,84 @@ def cpp_expression(expression, **bindings):
     return eval(compile(tree, "<production predicate>", "eval"), {"__builtins__": {}}, names)
 
 
+GL_GEN_KINDS = {'Buffers': 'GL_BUFFER', 'Textures': 'GL_TEXTURE', 'Framebuffers': 'GL_FRAMEBUFFER',
+                'VertexArrays': 'GL_VERTEX_ARRAY', 'Renderbuffers': 'GL_RENDERBUFFER',
+                'Queries': 'GL_QUERY'}
+
+
+def mask_cpp(text):
+    return re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"',
+                  lambda match: ' ' * len(match.group()), text, flags=re.S)
+
+
+def call_arguments(text, open_at):
+    depth = 0
+    for index in range(open_at, len(text)):
+        depth += (text[index] == '(') - (text[index] == ')')
+        if depth == 0:
+            return text[open_at + 1:index]
+    return text[open_at + 1:]
+
+
+def unbound_gen_labels(sources):
+    """Keys of glGen* names that are labelled before any bind creates the object.
+
+    glGen* only reserves a name: glIs* stays false and label_gl_object skips it
+    until a bind (or glBeginQuery / glQueryCounter) creates the object. glCreate*
+    objects exist at once and are not looked at. A bind counts when it names the
+    object directly, or when a helper that binds receives the object or its owner.
+    Labels issued from another function are pinned by the allocation test.
+    """
+    masked_sources = {name: mask_cpp(text) for name, text in sources.items()}
+    bind = r'\bgl(?:Bind\w*|BeginQuery\w*|QueryCounter)\('
+
+    def binding_offsets(text, destination):
+        alternatives = [re.escape(destination)]
+        owner = re.split(r'\.|->', destination)[:-1]
+        if owner:
+            alternatives.append(r'(?:\.|->)'.join(re.escape(part) for part in owner))
+        token = r'(?<![\w.>])(?:' + '|'.join(alternatives) + r')(?![\w.\[])'
+        found = [m.start() for m in re.finditer(bind + r'[^;]*?' + token, text)]
+        for call in re.finditer(r'\b(\w+)\s*\(', text):
+            callee = call.group(1)
+            if callee.startswith('gl') or callee in ('if', 'while', 'for', 'switch', 'sizeof'):
+                continue
+            if not re.search(token, call_arguments(text, call.end() - 1)):
+                continue
+            for other_name, other in sources.items():
+                for definition in re.finditer(r'\b' + callee + r'\s*\([^;{}]*\)\s*(?:const\s*)?\{',
+                                              masked_sources[other_name]):
+                    if re.search(bind, block(other, definition.group())):
+                        found.append(call.start())
+        return found
+
+    def leaves_scope(text, begin):
+        depth = 0
+        for char in text[begin:]:
+            depth += (char == '{') - (char == '}')
+            if depth < 0:
+                return True
+        return False
+
+    unbound = set()
+    for name, masked in masked_sources.items():
+        for site in re.finditer(r'glGen(Buffers|Textures|Framebuffers|VertexArrays|Renderbuffers|Queries)'
+                                r'\(([^;]+)\);', masked):
+            kind, arguments = site.groups()
+            destination = compact(arguments.split(',')[-1]).removeprefix('&')
+            end = masked.find('\n}\n', site.end())
+            end = end if end >= 0 else len(masked)
+            label = re.search(r'(?:label_gl_object|LabelGlObject)\(\s*(?:' + GL_GEN_KINDS[kind] +
+                              r'|(?:\w+::)*kLabel\w+),\s*' + re.escape(destination) + r'\s*,',
+                              masked[site.end():end])
+            if not label:
+                continue
+            before = masked[site.end():site.end() + label.start()]
+            if not [at for at in binding_offsets(before, destination) if not leaves_scope(before, at)]:
+                unbound.add((name, kind, destination))
+    return unbound
+
+
 class CaptureGateEvaluation:
     """Interpret the shipping scalar gate; this does not execute C++ or GL."""
 
@@ -638,6 +716,41 @@ class NamedPassWiring(unittest.TestCase):
                                  r'(?:GL_PROGRAM|(?:\w+::)*kLabelProgram),\s*' + program.group(1) + r'\s*,',
                                  f'{relative}: label program {program.group(1)} after creation')
         self.assertEqual(used, set(deferred), 'remove stale deferred-label exceptions')
+
+    def test_gen_names_are_labelled_after_their_first_bind(self):
+        sources = {}
+        for path in sorted((CLIENT / 'rendering').rglob('*')) + sorted((CLIENT / 'ui/gl3').rglob('*')):
+            if path.suffix in ('.h', '.cpp', '.ipp'):
+                sources[path.relative_to(CLIENT).as_posix()] = read(path)
+        # The sky LUT labels wait for the shader-scene reference manifest (its source
+        # is a gate input hash); drop this set when that change lands.
+        pending = {('rendering/SkyAtmosphereLut.ipp', 'Textures', 'tex')}
+        unbound = unbound_gen_labels(sources)
+        self.assertEqual(unbound - pending, set(),
+                         'glObjectLabel is skipped before the first bind: label after the bind or use glCreate*')
+        self.assertEqual(pending - unbound, set(), 'remove the stale pending first-bind exception')
+
+    def test_first_bind_pin_tells_bound_helper_and_dsa_labels_from_early_ones(self):
+        early = 'void f() { glGenTextures(1, &tex); label_gl_object(GL_TEXTURE, tex, "a"); glBindTexture(GL_TEXTURE_2D, tex); }'
+        bound = 'void f() { glGenTextures(1, &tex); glBindTexture(GL_TEXTURE_2D, tex); label_gl_object(GL_TEXTURE, tex, "a"); }'
+        branch = ('void f() { glGenBuffers(1, &b); if (x) { glBindBuffer(GL_ARRAY_BUFFER, b); }'
+                  ' label_gl_object(GL_BUFFER, b, "a"); }')
+        direct = 'void f() { glCreateTextures(GL_TEXTURE_2D, 1, &tex); label_gl_object(GL_TEXTURE, tex, "a"); }'
+        helper = ('static void fill(unsigned id) { glBindBuffer(GL_ARRAY_BUFFER, id); }\n'
+                  'void f() { glGenBuffers(1, &b); fill(b); label_gl_object(GL_BUFFER, b, "a"); }')
+        owner = ('void Owner::attach(Item& item) { glBindFramebuffer(GL_FRAMEBUFFER, item.id); }\n'
+                 'void f() { glGenFramebuffers(1, &item.id); attach(item); label_gl_object(GL_FRAMEBUFFER, item.id, "a"); }')
+        commented = ('void f() { glGenTextures(1, &tex); label_gl_object(GL_TEXTURE, tex, "a");'
+                     ' // glBindTexture(GL_TEXTURE_2D, tex);\n}')
+        for name, text, expected in (('early', early, {('x', 'Textures', 'tex')}),
+                                     ('bound', bound, set()),
+                                     ('conditional bind', branch, {('x', 'Buffers', 'b')}),
+                                     ('glCreate', direct, set()),
+                                     ('helper', helper, set()),
+                                     ('owner helper', owner, set()),
+                                     ('commented bind', commented, {('x', 'Textures', 'tex')})):
+            with self.subTest(case=name):
+                self.assertEqual(unbound_gen_labels({'x': text}), expected)
 
     def test_shader_program_names_survive_cache_hits_and_reload(self):
         shader = read(CLIENT / 'rendering/Shader.cpp')
