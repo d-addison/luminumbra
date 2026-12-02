@@ -867,7 +867,7 @@ std::vector<ShaderProgramSpec> PipelineProgramSpecs() {
         {"instanced_mesh_gbuffer", "instanced_mesh.vert", "g_buffer.frag"},
         {"skinned_mesh_gbuffer", "skinned_mesh.vert", "g_buffer.frag"},
         {"lighting_pass", "lighting_pass.vert", "lighting_pass.frag"},
-        {"skybox", "skybox.vert", "enhanced_skybox.frag"},
+        {"skybox", "skybox.vert", "skybox.frag"},
         {"shadow_map", "shadow_map.vert", "shadow_map.frag"},
         {"ssao", "ssao.vert", "ssao.frag"},
         {"post", "ssao.vert", "post.frag"},
@@ -3747,8 +3747,8 @@ void CompileSkyProbeSource(const std::string& probe, GLuint& program) {
 // drawn by FullscreenFloatProbe.
 void CompileSkyDomeProbe(const std::string& probeMain, GLuint& program) {
     const std::array<std::string, 4> spans = {
-        ShaderSpan("enhanced_skybox.frag", "float hash(vec2 p)", "// sample the sky-view LUT"),
-        ShaderSpan("enhanced_skybox.frag", "vec3 renderAurora(", "// Legacy authored gradient"),
+        ShaderSpan("skybox.frag", "float hash(vec2 p)", "// sample the sky-view LUT"),
+        ShaderSpan("skybox.frag", "vec3 renderAurora(", "// Legacy authored gradient"),
         ShaderSpan("lighting_pass.frag", "float cloud_hash(vec2 p)", "float cloud_noise("),
         ShaderSpan("foliage.frag", "float fol_cloud_hash(vec2 p)", "float fol_cloud_noise(")};
     std::string probe = R"(#version 450 core
@@ -3912,7 +3912,7 @@ void main() {
 
 TEST(RenderSmokeTest, SkyDomeAuroraUsesFiveFbmSamplesWithoutWrapCrossfades) {
     const std::string source =
-        ShaderSpan("enhanced_skybox.frag", "vec3 renderAurora(", "// Legacy authored gradient");
+        ShaderSpan("skybox.frag", "vec3 renderAurora(", "// Legacy authored gradient");
     ASSERT_FALSE(source.empty());
     std::size_t calls = 0;
     // Both searches are bounded by the aurora source span and advance past each call.
@@ -4034,7 +4034,7 @@ void main() {
 // Feed explicit directions to the complete shipping fragment shader, including
 // cloud occlusion, display grade and gamma. Each draw reads only 32 float pixels.
 void CompileSkyDomeRenderProbe(const std::string& probeMain, GLuint& program) {
-    std::string source = ReadTextFile(SourceRoot() / "res/shaders/enhanced_skybox.frag");
+    std::string source = ReadTextFile(SourceRoot() / "res/shaders/skybox.frag");
     const auto input = source.find("in vec3 WorldPos;");
     const auto entry = source.find("void main()");
     ASSERT_NE(input, std::string::npos);
@@ -14224,7 +14224,7 @@ TEST(RenderSmokeTest, ShippingSkyGradePreservesColouredLuminanceAndGamut) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
     FullscreenFloatProbe probe;
-    const auto source = ReadTextFile(SourceRoot() / "res/shaders/enhanced_skybox.frag");
+    const auto source = ReadTextFile(SourceRoot() / "res/shaders/skybox.frag");
     const auto begin = source.find("vec3 preserveSkyLuminance(");
     ASSERT_NE(begin, std::string::npos);
     const auto end = source.find("void main()", begin);
@@ -16682,4 +16682,95 @@ TEST(RenderSmokeTest, GpuPassTimingRingProducesNonNegativeValuesOrUnavailable) {
         EXPECT_GT(ok, 0u);
     }
     ring.shutdown();
+}
+
+TEST(RenderSmokeTest, FullFrameNamesUntimedStagesAndRestoresDebugGroupStack) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    RenderPipeline pipeline;
+    pipeline.enable_static_model_content(false);
+    ASSERT_TRUE(pipeline.startup(32, 32, SourceRoot()));
+    pipeline.set_far_world_mode(FarWorldMode::Legacy);
+    pipeline.set_far_lod_enabled(false);
+    struct Cleanup {
+        RenderPipeline& pipeline;
+        ~Cleanup() {
+            pipeline.shutdown();
+        }
+    } cleanup{pipeline};
+    struct Groups {
+        // Fixed inventory: callback work and storage are bounded by these six names.
+        const std::array<std::string_view, 6> names{
+            "shadow", "plant_procgen", "ground_decals", "froxel_inject", "god_rays", "final_blit"};
+        std::array<bool, 6> seen{};
+        static void GLAPIENTRY Message(GLenum,
+                                       GLenum type,
+                                       GLuint,
+                                       GLenum,
+                                       GLsizei length,
+                                       const GLchar* message,
+                                       const void* user) {
+            if (type == GL_DEBUG_TYPE_ERROR) {
+                ADD_FAILURE() << "GL debug error: " << message;
+            }
+            if (type != GL_DEBUG_TYPE_PUSH_GROUP || length < 0 || !message) {
+                return;
+            }
+            auto& groups = *static_cast<Groups*>(const_cast<void*>(user));
+            const std::string_view label(message, static_cast<std::size_t>(length));
+            for (std::size_t index = 0; index < groups.names.size(); ++index) {
+                if (label == groups.names[index]) {
+                    groups.seen[index] = true;
+                }
+            }
+        }
+    } groups;
+    // This context belongs to this test. Restore the callback before its local storage dies.
+    struct CallbackCleanup {
+        GLDEBUGPROC previous = nullptr;
+        void* user = nullptr;
+        CallbackCleanup() {
+            if (glDebugMessageCallback) {
+                void* function = nullptr;
+                glGetPointerv(GL_DEBUG_CALLBACK_FUNCTION, &function);
+                glGetPointerv(GL_DEBUG_CALLBACK_USER_PARAM, &user);
+                previous = reinterpret_cast<GLDEBUGPROC>(function);
+            }
+        }
+        ~CallbackCleanup() {
+            if (glDebugMessageCallback) {
+                glDebugMessageCallback(previous, user);
+            }
+        }
+    } callback_cleanup;
+    const bool debug_supported =
+        glPushDebugGroup && glPopDebugGroup && glDebugMessageCallback && glDebugMessageControl;
+    if (debug_supported) {
+        glEnable(GL_DEBUG_OUTPUT);
+        glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+        glDebugMessageCallback(Groups::Message, &groups);
+        glDebugMessageControl(GL_DEBUG_SOURCE_APPLICATION,
+                              GL_DEBUG_TYPE_PUSH_GROUP,
+                              GL_DONT_CARE,
+                              0,
+                              nullptr,
+                              GL_TRUE);
+    }
+    Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    entt::registry registry;
+    Camera camera(glm::vec3(8, 56, 8));
+    pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Settled);
+    ASSERT_FALSE(pipeline.frame_stage_trace().empty());
+    if (debug_supported) {
+        GLint depth = 0;
+        glGetIntegerv(GL_DEBUG_GROUP_STACK_DEPTH, &depth);
+        EXPECT_EQ(depth, 1);
+        for (std::size_t index = 0; index < groups.names.size(); ++index) {
+            EXPECT_TRUE(groups.seen[index]) << groups.names[index];
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }

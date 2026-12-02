@@ -200,7 +200,7 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                      }()});
 
         // --- SkyboxPass -----------------------------------------------------
-        v.push_back({"skybox", "res/shaders/skybox.vert", "res/shaders/enhanced_skybox.frag", [] {
+        v.push_back({"skybox", "res/shaders/skybox.vert", "res/shaders/skybox.frag", [] {
                          ExpectedLayout e;
                          e.pass_name = "skybox";
                          e.samplers = {

@@ -7,6 +7,7 @@
 #include "core/Profiler.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/FilesystemPath.h"
+#include "passes/PassGlHelpers.h"
 #include "rendering/AttributedGl.h"
 #include <algorithm>
 #include <exception>
@@ -92,6 +93,7 @@ AttributedGl::Program LoadProgramBinary(const BinaryCacheContext& cache) noexcep
                 BinaryCache::DecodeStatus::Ok) {
             program = AttributedGl::CreateProgram(glCreateProgram);
             if (program != 0) {
+                PassGl::label_gl_object(GL_PROGRAM, program, "shader.cached");
                 glProgramBinary(program,
                                 entry.binary_format,
                                 entry.payload.data(),
@@ -252,11 +254,14 @@ AttributedGl::Program Shader::buildProgram(const char* vertexPath, const char* f
                         "lumin_diagnostic_zero = uvec4(0); }\n";
     }
 
+    const auto label =
+        "shader." + Filesystem::GenericPathString(std::filesystem::path(fragmentPath).stem());
     const auto cache = PrepareBinaryCache(
         BinaryCache::StageDomain::Graphics, vertexCode, fragmentCode, m_feedback_varyings);
     if (cache) {
         const auto cached_program = LoadProgramBinary(*cache);
         if (cached_program != 0) {
+            PassGl::label_gl_object(GL_PROGRAM, cached_program, label);
             return cached_program;
         }
     }
@@ -319,6 +324,7 @@ AttributedGl::Program Shader::buildProgram(const char* vertexPath, const char* f
     if (cache) {
         StoreProgramBinary(*cache, program);
     }
+    PassGl::label_gl_object(GL_PROGRAM, program, label);
     return program;
 }
 
@@ -354,6 +360,7 @@ ComputeProgramResult CreateCachedComputeProgram(std::string_view compute_source)
     if (cache) {
         result.program = LoadProgramBinary(*cache);
         if (result.program != 0) {
+            PassGl::label_gl_object(GL_PROGRAM, result.program, "shader.compute");
             return result;
         }
     }
@@ -395,6 +402,7 @@ ComputeProgramResult CreateCachedComputeProgram(std::string_view compute_source)
     if (cache) {
         StoreProgramBinary(*cache, program);
     }
+    PassGl::label_gl_object(GL_PROGRAM, program, "shader.compute");
     result.program = program;
     return result;
 }

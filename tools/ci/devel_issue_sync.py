@@ -3,6 +3,7 @@
 
 import argparse
 from datetime import datetime, timedelta, timezone
+import hashlib
 from http.client import HTTPException
 import json
 import os
@@ -31,9 +32,18 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 # Each open issue costs one GET and up to 10 comment-page GETs. Without a landing
 # comment, it then costs up to 10 event-page GETs, one POST and up to 10 more
 # event-page GETs; with a landing comment, up to 10 event-page GETs suffice.
-# A milestone-inheriting close re-reads the issue before its PATCH. If the listing
-# is incomplete, every named issue costs one GET instead. The shared budget is a
-# fixed 900 requests, under the GITHUB_TOKEN limit of 1,000 per hour per repository.
+# Milestone inheritance adds an issue re-read and a milestone-only PATCH before
+# the final event scan and state-only close. The write's event baseline comes
+# from the pre-comment event scan; with a landing comment already present it
+# costs a further scan of up to 10 event pages. GitHub has no conditional issue
+# update, so verification after the write reuses that final scan, which accepts
+# only events newer than the baseline. An overwrite adds up to 10 comment-page GETs for restoration
+# markers, up to 3 milestone-page GETs when the event names no milestone number,
+# one marker POST, an issue re-read, the restore PATCH (whose response verifies
+# it) and up to 10 event-page GETs to refresh the reopen check. If the listing is
+# incomplete, every named issue costs one GET instead.
+# The shared budget is a fixed 960 requests, under the GITHUB_TOKEN limit of
+# 1,000 per hour per repository.
 # Exhausting any page, merge, or request cap is an error, never a successful
 # partial scan; writes are idempotent, so the next run resumes with only the
 # outstanding issues.
@@ -45,13 +55,15 @@ MAX_PULLS = 300
 MAX_PULL_PAGES = 10
 MAX_COMMENT_PAGES = 10
 MAX_ISSUE_PAGES = 40
-MAX_REQUESTS = 900
+MAX_MILESTONE_PAGES = 3
+MAX_REQUESTS = 960
 PULLS_PER_PAGE = 100
 COMMENTS_PER_PAGE = 100
 WINDOW_HOURS = 48
 MAX_NUMBER = (1 << 63) - 1
 LANDING_AUTHOR = "github-actions[bot]"
 KEYWORD = re.compile(r"\b(fixes|closes|resolves)(?:\s*:\s*|\s+)#(\d+)", re.IGNORECASE)
+RESTORE_MARKER = re.compile(r"<!-- devel-issue-sync:restore pr=[0-9]+ after=([0-9]+) title=([0-9a-f]{16}) -->")
 
 
 class Context(NamedTuple):
@@ -61,6 +73,7 @@ class Context(NamedTuple):
     sha: str
     milestone: int | None
     merged: datetime
+    milestone_title: str | None
 
 
 def positive_number(value):
@@ -132,7 +145,11 @@ def pull_context(pull, repository, cutoff, now):
             body = ""
         if not isinstance(body, str) or len(body) > MAX_BODY_CHARS:
             raise ValueError("invalid or oversized pull-request body")
-        return Context(repository, number, body, sha.lower(), milestone_number(pull["milestone"]), merged)
+        milestone = milestone_number(pull["milestone"])
+        title = None if milestone is None else pull["milestone"].get("title")
+        if milestone is not None and not isinstance(title, str):
+            raise ValueError("invalid pull-request milestone title")
+        return Context(repository, number, body, sha.lower(), milestone, merged, title)
     except (KeyError, TypeError) as error:
         raise ValueError("missing or malformed pull-request metadata") from error
 
@@ -299,7 +316,7 @@ class GitHubApi:
                 raise ValueError(f"API response exceeds {MAX_RESPONSE_BYTES // (1024 * 1024)} MiB")
             result = json.loads(payload)
             expected = (list if method == "GET" and re.fullmatch(
-                r"/(?:pulls|issues|issues/[0-9]+/(?:comments|events))(?:\?[^#]*)?", path)
+                r"/(?:pulls|issues|milestones|issues/[0-9]+/(?:comments|events))(?:\?[^#]*)?", path)
                         else dict)
             if not isinstance(result, expected):
                 raise ValueError(f"expected an API {expected.__name__}")
@@ -454,19 +471,224 @@ def find_landing_comment(path, expected, api):
     return None
 
 
-def reopened_since(path, since, api):
-    """Return whether an issue was reopened at or after the merge cutoff.
+def event_reopened_since(event, since):
+    if not isinstance(event, dict):
+        raise ValueError("invalid issue event")
+    return event.get("event") == "reopened" and api_timestamp(event.get("created_at")) >= since
+
+
+def reopen_scan(path, since, api, track=False):
+    """Return (reopened, newest event ID) for an issue's events.
+
+    An issue reopened at or after the merge cutoff stops the scan at once; its ID
+    is then None. The newest ID is tracked only on request, as the baseline of a
+    pending write, and is 0 for an issue without events.
 
     GitHub timestamps have second precision, so a same-second tie with the merge
     leaves the issue open on retries until a maintainer closes it.
     """
+    latest = 0
+    for events in comment_pages(api, path, "events"):
+        for event in events:
+            if event_reopened_since(event, since):
+                return True, None
+            if track:
+                if not isinstance(event, dict):
+                    raise ValueError("invalid issue event")
+                latest = max(latest, event_id(event))
+    return False, latest
+
+
+def event_id(event):
+    """Return an event's unique, increasing GitHub event ID."""
+    return positive_number(event.get("id"))
+
+
+def latest_event_id(path, api):
+    """Return the newest event ID, or 0 for an issue without events."""
+    latest = 0
     for events in comment_pages(api, path, "events"):
         for event in events:
             if not isinstance(event, dict):
                 raise ValueError("invalid issue event")
-            if event.get("event") == "reopened" and api_timestamp(event.get("created_at")) >= since:
-                return True
-    return False
+            latest = max(latest, event_id(event))
+    return latest
+
+
+def title_digest(title):
+    return hashlib.sha256(title.encode("utf-8")).hexdigest()[:16]
+
+
+def restoration_comment(pull, after, title):
+    """Explain a restoration and record its provenance for later reconciliations.
+
+    The marker names the newest event the sync had seen and the restored title.
+    The first later sync milestone event for that title is the restoration itself,
+    never an inheritance. The comment is posted before the restoring PATCH, so
+    the marker survives a failure between the write and the close.
+    """
+    return (f"Restored the milestone that the devel issue sync in #{pull} overwrote.\n\n"
+            f"<!-- devel-issue-sync:restore pr={pull} after={after} title={title_digest(title)} -->")
+
+
+def restoration_markers(path, api):
+    """Return (after, title digest) pairs from the bot's restoration comments."""
+    markers = []
+    for comments in comment_pages(api, path, "comments"):
+        for comment in comments:
+            if (not isinstance(comment, dict) or not isinstance(comment.get("body"), str)
+                    or len(comment["body"]) > MAX_BODY_CHARS):
+                raise ValueError("missing, invalid or oversized issue comment body")
+            user = comment.get("user")
+            if isinstance(user, dict) and user.get("login") == LANDING_AUTHOR:
+                markers.extend((int(match[1]), match[2])
+                               for match in RESTORE_MARKER.finditer(comment["body"]))
+    return markers
+
+
+def sync_milestoned(event, title):
+    actor = event.get("actor")
+    return (event.get("event") == "milestoned" and isinstance(actor, dict)
+            and actor.get("login") == LANDING_AUTHOR and event["milestone"]["title"] == title)
+
+
+def sync_write(event, title, baseline):
+    """Return whether an event is a sync assignment of title newer than the baseline."""
+    return sync_milestoned(event, title) and (baseline is None or event_id(event) > baseline)
+
+
+def replaced_milestone(events, title, baseline=None, restorations=()):
+    """Replay ordered events and return the milestone our last surviving write replaced.
+
+    The result holds the replaced milestone's title and, when the event names it,
+    its number. With a baseline, only assignments newer than it count as the
+    current write. A restoration (see restoration_comment) is never a write.
+    """
+    pending = list(restorations)
+    current = None
+    removed = None
+    replaced = None
+    for event in events:
+        if not isinstance(event, dict) or not isinstance(event.get("event"), str):
+            raise ValueError("invalid issue event")
+        kind = event["event"]
+        if kind not in ("milestoned", "demilestoned"):
+            continue
+        milestone = event.get("milestone")
+        if not isinstance(milestone, dict) or not isinstance(milestone.get("title"), str):
+            raise ValueError("invalid issue milestone event")
+        changed = {"title": milestone["title"]}
+        if "number" in milestone:
+            changed["number"] = positive_number(milestone["number"])
+        replaced = None
+        if kind == "milestoned":
+            if sync_milestoned(event, title):
+                digest = title_digest(milestone["title"])
+                restoring = next((index for index, (after, marked) in enumerate(pending)
+                                  if marked == digest and event_id(event) > after), None)
+                if restoring is not None:
+                    del pending[restoring]
+                elif baseline is None or event_id(event) > baseline:
+                    previous = removed if removed is not None else current
+                    if previous is not None and previous["title"] != title:
+                        replaced = previous
+            current = changed
+            removed = None
+        else:
+            actor = event.get("actor")
+            removed = (current if current is not None and current["title"] == changed["title"]
+                       and isinstance(actor, dict) and actor.get("login") == LANDING_AUTHOR
+                       else None)
+            current = None
+    return replaced
+
+
+class EventScan(NamedTuple):
+    reopened: bool
+    replaced: dict | None
+    write_seen: bool
+    latest: int
+    markers: list
+
+
+def final_event_scan(path, since, api, milestone_title, baseline=None):
+    # At most MAX_COMMENT_PAGES * COMMENTS_PER_PAGE events are retained/replayed.
+    history = []
+    reopened = False
+    for events in comment_pages(api, path, "events"):
+        for event in events:
+            if event_reopened_since(event, since):
+                reopened = True
+                if milestone_title is None:
+                    # Without a milestone nothing needs verifying, so a busy
+                    # issue cannot fail the run by paginating past the reopen.
+                    return EventScan(True, None, False, 0, [])
+            history.append(event)
+    if milestone_title is None:
+        return EventScan(reopened, None, False, 0, [])
+    replaced = replaced_milestone(history, milestone_title, baseline)
+    markers = []
+    latest = 0
+    if replaced is not None:
+        # A restoration by an earlier run looks like an inheritance, so consult
+        # its recorded provenance before treating the claim as ours.
+        markers = restoration_markers(path, api)
+        replaced = replaced_milestone(history, milestone_title, baseline, markers)
+        if replaced is not None:
+            latest = max(event_id(event) for event in history)
+    write_seen = any(sync_write(event, milestone_title, baseline) for event in history)
+    return EventScan(reopened, replaced, write_seen, latest, markers)
+
+
+def milestone_by_title(api, title):
+    """Return the one milestone number with this title; refuse an ambiguous title."""
+    matches = []
+    for page in range(1, MAX_MILESTONE_PAGES + 1):
+        milestones = api.request("GET", f"/milestones?state=all&per_page=100&page={page}")
+        if not isinstance(milestones, list) or len(milestones) > 100:
+            raise ValueError("invalid milestone list response")
+        for milestone in milestones:
+            if not isinstance(milestone, dict) or not isinstance(milestone.get("title"), str):
+                raise ValueError("invalid milestone list entry")
+            number = positive_number(milestone.get("number"))
+            if milestone["title"] == title:
+                matches.append(number)
+        if len(matches) > 1:
+            raise ApiError(f'milestone "{title}" is ambiguous; refusing to restore by title')
+        if len(milestones) < 100:
+            if not matches:
+                raise ApiError(f'milestone "{title}" not found')
+            return matches[0]
+    raise ApiError("milestone pagination cap exhausted before finding the replaced milestone")
+
+
+def restore_replaced(path, number, context, scan, api, log):
+    """Restore the replaced milestone if the issue still carries the inherited one.
+
+    Return False, leaving the issue open, when the milestone changed meanwhile.
+    """
+    replaced = scan.replaced
+    title = replaced["title"]
+    # The event's number identifies the milestone exactly; a title can be shared.
+    target = replaced["number"] if "number" in replaced else milestone_by_title(api, title)
+    marker = (scan.latest, title_digest(title))
+    if marker not in scan.markers:
+        api.request("POST", path + "/comments",
+                    {"body": restoration_comment(context.number, scan.latest, title)})
+    # The lookup and comment above leave a window: re-read right before writing.
+    fresh = read_issue(api, path, number)
+    if (fresh.get("state") != "open" or "milestone" not in fresh
+            or milestone_number(fresh["milestone"]) != context.milestone):
+        log(f'WARNING #{number}: milestone changed before restoring "{title}"; '
+            "leaving the issue open for the next run")
+        return False
+    # The PATCH response is the stored issue, so it verifies the write for free.
+    verified = api.request("PATCH", path, {"milestone": target})
+    if (verified.get("number") != number or verified.get("state") != "open"
+            or "milestone" not in verified or milestone_number(verified["milestone"]) != target):
+        raise ApiError("restored milestone cannot be verified; issue left open for the next run")
+    log(f'WARNING #{number}: restored maintainer milestone "{title}" overwritten by the sync')
+    return True
 
 
 def sync_pull_issues(context, issues, api, *, dry_run=False, log=print, open_numbers=None):
@@ -497,31 +719,51 @@ def sync_pull_issues(context, issues, api, *, dry_run=False, log=print, open_num
             if state != "open" or "milestone" not in issue:
                 raise ValueError("issue response has missing or invalid state or milestone")
             existing_milestone = milestone_number(issue["milestone"])
-            # Publish the explanation before the final state/milestone update.
+            # Publish the explanation before inheriting a milestone or closing.
             # A failed PATCH can leave the comment on an open issue. The stable
-            # marker makes the next reconciliation retry only the final update,
+            # marker makes the next reconciliation retry the remaining updates,
             # unless a maintainer reopened the issue at or after the merge.
+            earlier = None
             if find_landing_comment(path, comment, api) is None:
-                if reopened_since(path, reopen_cutoff, api):
+                reopened, earlier = reopen_scan(path, reopen_cutoff, api, context.milestone is not None)
+                if reopened:
                     log(f"Skipping #{number}: reopened after merge.")
                     continue
                 response = api.request("POST", path + "/comments", {"body": comment})
                 api_timestamp(response.get("created_at"))
-            update = {"state": "closed"}
+            inherited = False
+            baseline = None
             if existing_milestone is None and context.milestone is not None:
-                # Comment requests took time; keep a milestone assigned meanwhile.
+                # Keep the milestone check adjacent to its write so an assignment
+                # during the final event scan cannot be overwritten by the close.
                 fresh = read_issue(api, path, number)
                 if fresh.get("state") != "open" or "milestone" not in fresh:
                     log(f"Skipping #{number}: changed while landing.")
                     continue
                 if milestone_number(fresh["milestone"]) is None:
-                    update["milestone"] = context.milestone
-            # This is the last read before the close, so a maintainer reopen
-            # during the comment POST or the milestone re-read is not overwritten.
-            if reopened_since(path, reopen_cutoff, api):
+                    # Event IDs increase, so only events newer than this baseline
+                    # can belong to the write below. The scan before the landing
+                    # comment already supplies it; otherwise read the events now.
+                    baseline = earlier if earlier is not None else latest_event_id(path, api)
+                    api.request("PATCH", path, {"milestone": context.milestone})
+                    inherited = True
+            # A maintainer can assign between the re-read and PATCH; GitHub has
+            # no conditional issue update, so verify through the final event scan.
+            # Another workflow using the same token has the same actor and cannot
+            # be distinguished from this sync. Retries also verify earlier writes.
+            scan = final_event_scan(path, reopen_cutoff, api, context.milestone_title, baseline)
+            if inherited and not scan.write_seen:
+                raise ApiError("milestone write cannot be verified; issue left open for the next run")
+            reopened = scan.reopened
+            if scan.replaced is not None:
+                if not restore_replaced(path, number, context, scan, api, log):
+                    continue
+                # Restoring took several requests; a maintainer may have reopened meanwhile.
+                reopened = reopened or reopen_scan(path, reopen_cutoff, api)[0]
+            if reopened:
                 log(f"Skipping #{number}: reopened after merge.")
                 continue
-            api.request("PATCH", path, update)
+            api.request("PATCH", path, {"state": "closed"})
             log(f"Closed #{number}: {comment}")
         except (ApiError, ValueError) as error:
             log(f"ERROR issue #{number}: {error}")

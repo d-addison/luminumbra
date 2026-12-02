@@ -10,6 +10,7 @@
 #include "rendering/passes/LightingPass.h"
 #include "rendering/passes/PassGlHelpers.h"
 #include <glad/glad.h>
+#include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/packing.hpp>
 #include <glm/vec2.hpp>
 
@@ -588,6 +589,144 @@ TEST_F(DiagnosticContributionsGl, FroxelTintIsIdentityOutsideEveryLightPlane) {
     glUseProgram(0);
     glDeleteProgram(program);
     glDeleteTextures(static_cast<GLsizei>(textures.size()), textures.data());
+}
+
+TEST_F(DiagnosticContributionsGl, FroxelSunVisibilityIsFilteredAndFlooredAcrossAShadowEdge) {
+    const auto source = Source("res/shaders/froxel_inject.comp");
+    EXPECT_NE(source.find("const float kSunVisibilityFloor = 0.25;"), std::string::npos);
+    const char* text = source.c_str();
+    const GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
+    glShaderSource(shader, 1, &text, nullptr);
+    glCompileShader(shader);
+    GLint compiled = GL_FALSE;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+    ASSERT_EQ(compiled, GL_TRUE);
+    const GLuint program = glCreateProgram();
+    glAttachShader(program, shader);
+    glDeleteShader(shader);
+    glLinkProgram(program);
+    GLint linked = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    ASSERT_EQ(linked, GL_TRUE);
+    glUseProgram(program);
+
+    std::array<GLuint, 3> textures{};
+    glGenTextures(static_cast<GLsizei>(textures.size()), textures.data());
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_R32F, 256, 256, 4);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, textures[1]);
+    const std::array<float, 12> tint = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGB32F, 1, 1, 4, 0, GL_RGB, GL_FLOAT, tint.data());
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_3D, textures[2]);
+    glTexStorage3D(GL_TEXTURE_3D, 1, GL_RGBA16F, 160, 90, 64);
+    glBindImageTexture(0, textures[2], 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+    glUniform1i(glGetUniformLocation(program, "u_shadowCascades"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_shadowTintCascades"), 1);
+    glUniform1i(glGetUniformLocation(program, "u_shadowTintEnabled"), 0);
+    glm::mat4 inverse_view(1);
+    inverse_view[3][0] = 0.25f;
+    glUniformMatrix4fv(
+        glGetUniformLocation(program, "u_inverseView"), 1, GL_FALSE, &inverse_view[0][0]);
+    glUniform3f(glGetUniformLocation(program, "u_cameraPos"), 0.25f, 0, 0);
+    glUniform3f(glGetUniformLocation(program, "u_sunDirection"), 0, 0, 1);
+    glUniform3f(glGetUniformLocation(program, "u_sunColor"), 1, 1, 1);
+    glUniform3f(glGetUniformLocation(program, "u_ambientColor"), 0, 0, 0);
+    glUniform1f(glGetUniformLocation(program, "u_tanHalfFovY"), 0.5f);
+    glUniform1f(glGetUniformLocation(program, "u_aspect"), 1.6f);
+    glUniform1f(glGetUniformLocation(program, "u_baseDensity"), 1);
+    glUniform1f(glGetUniformLocation(program, "u_densityFalloff"), 0);
+    glUniform1f(glGetUniformLocation(program, "u_baseHeight"), 0);
+    glUniform4f(glGetUniformLocation(program, "u_cascadeSplits"), 1e6f, 1e6f, 1e6f, 1e6f);
+    const glm::mat4 light = glm::ortho(-100.f, 100.f, -100.f, 100.f, -1000.f, 1000.f);
+    for (int index = 0; index < 4; ++index) {
+        const auto name = "u_lightSpaceMatrices[" + std::to_string(index) + "]";
+        glUniformMatrix4fv(glGetUniformLocation(program, name.c_str()), 1, GL_FALSE, &light[0][0]);
+    }
+
+    // Fixed bounds: 1 MiB of depths and three 160*90*64 RGBA readbacks (42.2 MiB).
+    constexpr std::size_t depth_count = std::size_t{256} * 256 * 4;
+    constexpr std::size_t sample_count = std::size_t{160} * 90 * 64 * 4;
+    std::vector<float> depths(depth_count);
+    std::array<std::vector<float>, 3> samples{};
+    for (std::size_t run = 0; run < samples.size(); ++run) {
+        SCOPED_TRACE(run);
+        for (std::size_t texel = 0; texel < depths.size(); ++texel) {
+            depths[texel] = (run == 0 || (run == 2 && texel % 256 >= 128)) ? 1.0f : 0.0f;
+        }
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+        glTexSubImage3D(
+            GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 256, 256, 4, GL_RED, GL_FLOAT, depths.data());
+        glDispatchCompute(20, 12, 64);
+        glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+        samples[run].resize(sample_count);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_3D, textures[2]);
+        glGetTexImage(GL_TEXTURE_3D, 0, GL_RGBA, GL_FLOAT, samples[run].data());
+    }
+
+    constexpr std::size_t slice = 52;
+    constexpr std::size_t row = 45;
+    constexpr float visibility_floor = 0.25f;
+    constexpr float tolerance = 0.004f;
+    const float distance = 0.5f * std::pow(160.0f / 0.5f, (52.0f + 0.5f) / 64.0f);
+    float previous_ratio = visibility_floor;
+    int examined = 0;
+    int intermediate = 0;
+    for (std::size_t x = 0; x < 160; ++x) {
+        SCOPED_TRACE(x);
+        const float ndc_x = (static_cast<float>(x) + 0.5f) / 160.0f * 2.0f - 1.0f;
+        const float ndc_y = (static_cast<float>(row) + 0.5f) / 90.0f * 2.0f - 1.0f;
+        const glm::vec3 ray = glm::normalize(glm::vec3(ndc_x * 0.5f * 1.6f, ndc_y * 0.5f, -1));
+        const glm::vec4 world = inverse_view * glm::vec4(ray * distance, 1);
+        const glm::vec4 light_position = light * world;
+        const glm::vec3 projected = glm::vec3(light_position) / light_position.w * 0.5f + 0.5f;
+        if (std::abs(world.x) > 90.0f || projected.x < 0 || projected.x > 1 || projected.y < 0 ||
+            projected.y > 1 || projected.z < 0 || projected.z > 1) {
+            continue;
+        }
+        const std::size_t texel = ((slice * 90 + row) * 160 + x) * 4;
+        for (const auto& sample : samples) {
+            for (std::size_t channel = 0; channel < 4; ++channel) {
+                EXPECT_TRUE(std::isfinite(sample[texel + channel])) << channel;
+            }
+        }
+        const float lit = samples[0][texel];
+        EXPECT_TRUE(std::isfinite(lit));
+        EXPECT_GT(lit, 0);
+        if (!std::isfinite(lit) || lit <= 0) {
+            continue;
+        }
+        const float blocked_ratio = samples[1][texel] / lit;
+        const float edge_ratio = samples[2][texel] / lit;
+        EXPECT_GE(blocked_ratio, visibility_floor - tolerance);
+        EXPECT_LE(blocked_ratio, visibility_floor + tolerance);
+        EXPECT_GE(edge_ratio, visibility_floor - tolerance);
+        EXPECT_LE(edge_ratio, 1.0f + tolerance);
+        EXPECT_GE(edge_ratio, previous_ratio - tolerance);
+        if (examined == 0) {
+            EXPECT_NEAR(edge_ratio, visibility_floor, tolerance);
+        }
+        if (edge_ratio > visibility_floor + 0.05f && edge_ratio < 1.0f - 0.05f) {
+            ++intermediate;
+        }
+        previous_ratio = edge_ratio;
+        ++examined;
+    }
+    EXPECT_GT(examined, 0);
+    EXPECT_NEAR(previous_ratio, 1.0f, tolerance);
+    EXPECT_GE(intermediate, 2);
+    glUseProgram(0);
+    glDeleteProgram(program);
+    glDeleteTextures(static_cast<GLsizei>(textures.size()), textures.data());
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
 TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte) {

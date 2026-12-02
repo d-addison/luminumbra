@@ -43,8 +43,6 @@ void GlassOitPass::build_accum_shader(const std::filesystem::path& root_path) {
     m_accum_shader =
         std::make_unique<Shader>((root_path / "res/shaders/glass_oit.vert").string().c_str(),
                                  (root_path / "res/shaders/glass_oit.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_accum_shader ? m_accum_shader->Id() : 0u, "shader.glass_oit");
     // The expectation is registered even when the program failed to build, so a later
     // Shader::Reload re-validates against it instead of adopting an unchecked layout.
     ExpectedLayout layout;
@@ -63,8 +61,6 @@ void GlassOitPass::build_resolve_shader(const std::filesystem::path& root_path) 
     m_resolve_shader = std::make_unique<Shader>(
         (root_path / "res/shaders/volumetric_lighting.vert").string().c_str(),
         (root_path / "res/shaders/glass_oit_resolve.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_resolve_shader ? m_resolve_shader->Id() : 0u, "shader.glass_oit_resolve");
     ExpectedLayout layout;
     layout.pass_name = "glass_oit_resolve";
     layout.samplers = {{"u_accum", GL_SAMPLER_2D, -1}, {"u_reveal", GL_SAMPLER_2D, -1}};
