@@ -62,6 +62,51 @@ bool ValidWater(const std::optional<WaterMeshHorizonFrame>& water) {
            water->near_vertical_triangles <= water->triangles;
 }
 
+bool ValidDefects(const FrameDefectMetrics& metrics) {
+    const auto& edge = metrics.edge_black;
+    if (metrics.analysis_width < 0 || metrics.analysis_height < 0 || !Unit(edge.fraction) ||
+        !Unit(edge.ring_luma) || !Unit(metrics.brightest_speck_luma) ||
+        !std::isfinite(metrics.bright_speck_per_megapixel) ||
+        metrics.bright_speck_per_megapixel < 0.0 || metrics.bright_speck_per_megapixel > 1e6) {
+        return false;
+    }
+    const auto pixels = static_cast<std::uint64_t>(metrics.analysis_width) *
+                        static_cast<std::uint64_t>(metrics.analysis_height);
+    if (edge.pixels > pixels || metrics.bright_speck_count > pixels ||
+        (pixels == 0 && (metrics.analysis_width != 0 || metrics.analysis_height != 0))) {
+        return false;
+    }
+    const double rate = pixels == 0 ? 0.0
+                                    : static_cast<double>(metrics.bright_speck_count) * 1e6 /
+                                          static_cast<double>(pixels);
+    if (std::abs(metrics.bright_speck_per_megapixel - rate) > 1e-9 ||
+        (metrics.bright_speck_count == 0
+             ? metrics.brightest_speck_luma != 0.0
+             : metrics.brightest_speck_luma < FrameHealthThresholds::speck_min_luma)) {
+        return false;
+    }
+    if (edge.pixels == 0) {
+        return edge.fraction == 0.0 && edge.ring_luma == 0.0 && edge.x0 == 0 && edge.y0 == 0 &&
+               edge.x1 == 0 && edge.y1 == 0 && !edge.left && !edge.right && !edge.top &&
+               !edge.bottom;
+    }
+    const auto box_pixels =
+        edge.x0 >= 0 && edge.y0 >= 0 && edge.x1 >= edge.x0 && edge.y1 >= edge.y0
+            ? (static_cast<std::uint64_t>(edge.x1) - static_cast<std::uint64_t>(edge.x0) + 1) *
+                  (static_cast<std::uint64_t>(edge.y1) - static_cast<std::uint64_t>(edge.y0) + 1)
+            : 0;
+    return edge.x0 >= 0 && edge.y0 >= 0 && edge.x1 < metrics.analysis_width &&
+           edge.y1 < metrics.analysis_height && edge.pixels <= box_pixels &&
+           edge.fraction >= FrameHealthThresholds::edge_black_min_fraction &&
+           edge.fraction <= FrameHealthThresholds::edge_black_max_fraction &&
+           std::abs(edge.fraction -
+                    static_cast<double>(edge.pixels) / static_cast<double>(pixels)) <= 1e-12 &&
+           edge.ring_luma >= FrameHealthThresholds::edge_black_min_ring_luma &&
+           edge.left == (edge.x0 == 0) && edge.right == (edge.x1 == metrics.analysis_width - 1) &&
+           edge.top == (edge.y0 == 0) && edge.bottom == (edge.y1 == metrics.analysis_height - 1) &&
+           (edge.left || edge.right || edge.top || edge.bottom);
+}
+
 bool Valid(const CaptureVerdictFrame& frame) {
     return std::isfinite(frame.sun_elevation_degrees) &&
            std::abs(frame.sun_elevation_degrees) <= 90.0 && Unit(frame.moon_illumination) &&
@@ -77,7 +122,8 @@ bool Valid(const CaptureVerdictFrame& frame) {
            OptionalLuma(frame.sky_band_luma) && ValidGlow(frame.horizon_glow) &&
            OptionalFinite(frame.horizon_row_step_excess) &&
            OptionalFinite(frame.horizon_bright_band_excess) &&
-           ValidWater(frame.water_mesh_horizon) && frame.frame_health.reason.size() <= 512;
+           ValidWater(frame.water_mesh_horizon) && frame.frame_health.reason.size() <= 512 &&
+           ValidDefects(frame.defects);
 }
 
 Json Check(std::string_view id,
@@ -501,7 +547,50 @@ Json Health(const std::vector<CaptureVerdictFrame>& frames) {
                  frames.empty() ? "unmeasured" : (anomalous > 0 ? "fail" : "pass"),
                  detail);
 }
+Json DefectCheck(const std::vector<CaptureVerdictFrame>& frames, bool specks) {
+    std::size_t evaluated = 0, flagged = 0;
+    std::string detail = "no flagged frames";
+    for (std::size_t index = 0; index < frames.size(); ++index) {
+        const auto& frame = frames[index];
+        if (specks && !frame.bright_specks_evaluated()) {
+            continue;
+        }
+        ++evaluated;
+        if (specks ? frame.likely_bright_specks() : frame.defects.likely_edge_black_wedge()) {
+            if (flagged == 0) {
+                detail =
+                    "first flagged frame index " + std::to_string(index) +
+                    (specks
+                         ? ": count=" + std::to_string(frame.defects.bright_speck_count) +
+                               ", per_megapixel=" +
+                               std::to_string(frame.defects.bright_speck_per_megapixel)
+                         : ": pixels=" + std::to_string(frame.defects.edge_black.pixels) +
+                               ", fraction=" + std::to_string(frame.defects.edge_black.fraction) +
+                               ", ring_luma=" + std::to_string(frame.defects.edge_black.ring_luma));
+            }
+            ++flagged;
+        }
+    }
+    if (evaluated == 0) {
+        detail = specks ? "no dry frames evaluated" : "no frames";
+    }
+    return Check(specks ? "bright_specks" : "edge_black_wedge",
+                 evaluated == 0 ? Json(nullptr) : Json(flagged),
+                 0,
+                 evaluated == 0 ? "unmeasured" : (flagged > 0 ? "fail" : "pass"),
+                 detail);
+}
+
 } // namespace
+
+bool CaptureVerdictFrame::bright_specks_evaluated() const {
+    return weather_intensity <= 0.0 && rain_intensity <= 0.0 && storm_intensity <= 0.0;
+}
+
+bool CaptureVerdictFrame::likely_bright_specks() const {
+    return bright_specks_evaluated() &&
+           defects.bright_speck_per_megapixel >= FrameHealthThresholds::speck_flag_per_megapixel;
+}
 
 void CaptureVerdictFrame::set_rendered_weather(const WeatherRenderState& state,
                                                WeatherType type,
@@ -577,7 +666,30 @@ CaptureVerdictResult CaptureVerdict::evaluate() const {
                             {{"anomalous", frame.frame_health.anomalous},
                              {"likely_black_frame", frame.frame_health.likely_black_frame},
                              {"likely_unlit", frame.frame_health.likely_unlit},
-                             {"likely_blown", frame.frame_health.likely_blown}}}});
+                             {"likely_blown", frame.frame_health.likely_blown},
+                             {"likely_edge_black_wedge", frame.defects.likely_edge_black_wedge()},
+                             {"likely_bright_specks", frame.likely_bright_specks()}}},
+                           {"analysis_width", frame.defects.analysis_width},
+                           {"analysis_height", frame.defects.analysis_height},
+                           {"edge_black",
+                            {{"pixels", frame.defects.edge_black.pixels},
+                             {"fraction", frame.defects.edge_black.fraction},
+                             {"bbox",
+                              {frame.defects.edge_black.x0,
+                               frame.defects.edge_black.y0,
+                               frame.defects.edge_black.x1,
+                               frame.defects.edge_black.y1}},
+                             {"ring_luma", frame.defects.edge_black.ring_luma},
+                             {"touches",
+                              {{"left", frame.defects.edge_black.left},
+                               {"right", frame.defects.edge_black.right},
+                               {"top", frame.defects.edge_black.top},
+                               {"bottom", frame.defects.edge_black.bottom}}}}},
+                           {"bright_specks",
+                            {{"count", frame.defects.bright_speck_count},
+                             {"per_megapixel", frame.defects.bright_speck_per_megapixel},
+                             {"brightest_luma", frame.defects.brightest_speck_luma},
+                             {"evaluated", frame.bright_specks_evaluated()}}}});
         auto& record = records.back();
         record["sky_band_luma"] =
             frame.sky_band_luma.has_value() ? Json(*frame.sky_band_luma) : Json(nullptr);
@@ -617,6 +729,8 @@ CaptureVerdictResult CaptureVerdict::evaluate() const {
         AppendBandChecks(checks, frames_);
     }
     checks.push_back(Health(frames_));
+    checks.push_back(DefectCheck(frames_, false));
+    checks.push_back(DefectCheck(frames_, true));
     if (!refusal_.empty()) {
         checks.push_back(Check("run_complete", nullptr, nullptr, "unmeasured", refusal_));
     }

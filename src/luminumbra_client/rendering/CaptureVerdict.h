@@ -45,6 +45,9 @@ struct CaptureVerdictFrame {
     std::optional<double> horizon_row_step_excess = std::nullopt;
     std::optional<double> horizon_bright_band_excess = std::nullopt;
     std::optional<WaterMeshHorizonFrame> water_mesh_horizon = std::nullopt;
+    FrameDefectMetrics defects{};
+    bool bright_specks_evaluated() const;
+    bool likely_bright_specks() const;
     // Match the overlay's driven-state / legacy type-and-intensity resolution.
     void set_rendered_weather(const WeatherRenderState& state, WeatherType type, float intensity);
 };

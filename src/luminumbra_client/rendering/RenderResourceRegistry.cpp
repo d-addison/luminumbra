@@ -358,9 +358,8 @@ TextureHandle RenderResourceRegistry::create_texture(std::string_view name,
         glDeleteTextures(1, &owned.gl_id);
         return TextureHandle{};
     }
-    if (desc.debug_label != nullptr) {
-        PassGl::label_gl_object(GL_TEXTURE, owned.gl_id, desc.debug_label);
-    }
+    PassGl::label_gl_object(
+        GL_TEXTURE, owned.gl_id, desc.debug_label ? desc.debug_label : ("resource." + key));
     owned.allocation_bytes = texture_allocation_bytes(owned.desc);
     const TextureHandle handle{owned.gl_id};
     m_owned_textures.emplace(key, owned);
@@ -398,9 +397,8 @@ RenderbufferHandle RenderResourceRegistry::create_renderbuffer(std::string_view 
         glDeleteRenderbuffers(1, &owned.gl_id);
         return RenderbufferHandle{};
     }
-    if (desc.debug_label != nullptr) {
-        PassGl::label_gl_object(GL_RENDERBUFFER, owned.gl_id, desc.debug_label);
-    }
+    PassGl::label_gl_object(
+        GL_RENDERBUFFER, owned.gl_id, desc.debug_label ? desc.debug_label : ("resource." + key));
     const RenderbufferHandle handle{owned.gl_id};
     m_owned_renderbuffers.emplace(key, owned);
     return handle;
@@ -471,9 +469,8 @@ FboHandle RenderResourceRegistry::create_fbo(std::string_view name, const FboDes
         glDeleteFramebuffers(1, &owned.gl_id);
         return FboHandle{};
     }
-    if (desc.debug_label != nullptr) {
-        PassGl::label_gl_object(GL_FRAMEBUFFER, owned.gl_id, desc.debug_label);
-    }
+    PassGl::label_gl_object(
+        GL_FRAMEBUFFER, owned.gl_id, desc.debug_label ? desc.debug_label : ("resource." + key));
     const FboHandle handle{owned.gl_id, true};
     m_owned_fbos.emplace(key, std::move(owned));
     return handle;

@@ -92,12 +92,6 @@
       "count": 3
     },
     {
-      "rule": "path-qualifier",
-      "path": "res/shaders/enhanced_skybox.frag",
-      "name": "enhanced_skybox",
-      "count": 1
-    },
-    {
       "rule": "test-file-suffix",
       "path": "test/shield/test_meshing_determinism.cpp",
       "name": "test_meshing_determinism",
@@ -113,24 +107,6 @@
       "rule": "test-file-suffix",
       "path": "test/shield/test_worldgen_layer_snapshots.cpp",
       "name": "test_worldgen_layer_snapshots",
-      "count": 1
-    },
-    {
-      "rule": "test-file-suffix",
-      "path": "test/tools/test_asset_processor_round_trip.cpp",
-      "name": "test_asset_processor_round_trip",
-      "count": 1
-    },
-    {
-      "rule": "test-file-suffix",
-      "path": "test/tools/test_morph_asset.cpp",
-      "name": "test_morph_asset",
-      "count": 1
-    },
-    {
-      "rule": "test-file-suffix",
-      "path": "test/tools/test_skeletal_asset_round_trip.cpp",
-      "name": "test_skeletal_asset_round_trip",
       "count": 1
     },
     {

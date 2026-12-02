@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DiagnosticCapture.h"
+#include "passes/PassGlHelpers.h"
 
 #include <glad/glad.h>
 
@@ -133,6 +134,8 @@ public:
         bool complete = false;
         if (texture != 0 && framebuffer != 0) {
             glBindTexture(GL_TEXTURE_2D, texture);
+            Luminumbra::Rendering::PassGl::label_gl_object(
+                GL_TEXTURE, texture, "diagnostic_targets.texture");
             glTexStorage2D(GL_TEXTURE_2D,
                            1,
                            GL_RGBA32UI,
@@ -143,6 +146,8 @@ public:
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
+            Luminumbra::Rendering::PassGl::label_gl_object(
+                GL_FRAMEBUFFER, framebuffer, "diagnostic_targets.framebuffer");
             glFramebufferTexture2D(
                 GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
             glDrawBuffer(GL_COLOR_ATTACHMENT0);
