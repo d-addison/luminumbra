@@ -124,7 +124,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/FoliageSurface.h" // Rendering::FoliageScatterContext / FoliageSurfaceQuery
 #include "rendering/FrameHealth.h" // auto frame-health anomaly verdict (black/unlit/blown), render-only
 #include "rendering/FrameScan.h" // framescan: deterministic what's-in-frame scan tool (render-only)
-#include "rendering/GlDebugOutput.h" // KHR_debug callback + debug groups/labels (env-gated LUMIN_GL_DEBUG)
+#include "rendering/GlDebugOutput.h" // KHR_debug annotations; callback opt-in via LUMIN_GL_DEBUG
 #include "rendering/ImpostorBake.h"  //  far-field tree impostor atlas bake (render-only)
 #include "rendering/LightningBolt.h" // Deterministic bolt geometry.
 #include "rendering/LiveStrikeComposer.h"
@@ -889,7 +889,8 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                                 .cloud_coverage = clouds.enabled ? clouds.coverage_amount : 0.0,
                                 .mean_display_luma = health.mean_luminance * 255.0,
                                 .ground_band_luma = health.ground_band_mean_luminance * 255.0,
-                                .frame_health = health.verdict};
+                                .frame_health = health.verdict,
+                                .defects = health.defects};
                             metrics.sky_band_luma = health.sky_band_mean_luminance * 255.0;
                             const double pitch = std::asin(std::clamp(
                                 static_cast<double>(capture_observation.forward[1]), -1.0, 1.0));
@@ -7254,6 +7255,22 @@ int main(int argc, char* argv[]) {
                                                 const auto health =
                                                     Luminumbra::Rendering::AnalyzeFrameHealth(
                                                         vw, vh, px, pos_rgb16f, albedo_rgb8);
+                                                Luminumbra::Rendering::CaptureVerdictFrame
+                                                    scan_metrics;
+                                                scan_metrics.defects = health.defects;
+                                                scan_metrics.set_rendered_weather(
+                                                    renderPipeline.get_weather_state(),
+                                                    renderPipeline.get_weather_type(),
+                                                    renderPipeline.get_weather_intensity());
+                                                if (health.defects.likely_edge_black_wedge() ||
+                                                    scan_metrics.likely_bright_specks()) {
+                                                    LUMINUMBRA_CORE_WARN(
+                                                        "Frame-health defects: edge pixels {}, "
+                                                        "bright specks {} ({:.2f}/MP)",
+                                                        health.defects.edge_black.pixels,
+                                                        health.defects.bright_speck_count,
+                                                        health.defects.bright_speck_per_megapixel);
+                                                }
                                                 {
                                                     std::filesystem::path hp(
                                                         g_app.capture.frame_scan_path);
@@ -7262,7 +7279,8 @@ int main(int argc, char* argv[]) {
                                                         hp, std::ios::binary | std::ios::trunc);
                                                     const std::string j =
                                                         Luminumbra::Rendering::FrameHealthToJson(
-                                                            health);
+                                                            health,
+                                                            scan_metrics.bright_specks_evaluated());
                                                     hf.write(
                                                         j.data(),
                                                         static_cast<std::streamsize>(j.size()));
@@ -7437,23 +7455,26 @@ int main(int argc, char* argv[]) {
         // shows whatever in-game document is loaded (hud.rml on entry).
         const double ui_phases_before = Attribution::phase_total_ms();
         const auto _rb_ui_t0 = std::chrono::steady_clock::now(); //
-        if (currentState == GameState::IN_GAME && g_uiManager) {
-            g_uiManager->Render();
-        }
-
-        if (g_app.overlay.imgui_enabled) {
-            if (DeveloperUiAllowed(g_app)) {
-                Developer::DeveloperFrameAdapter developerFrame;
-                developerFrame.draw = [&](const Developer::WidgetDef& def,
-                                          const Developer::DrawFn& contents) {
-                    Developer::DrawDeveloperWidget(
-                        developerConsole.Widgets(), developerFrame, def, contents);
-                };
-                developerConsole.Draw(developerFrame);
+        {
+            Luminumbra::Rendering::GlDebug::GlDebugGroup ui_group("UI");
+            if (currentState == GameState::IN_GAME && g_uiManager) {
+                g_uiManager->Render();
             }
-            RefreshInputOwnership(window);
-            ImGui::Render();
-            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+
+            if (g_app.overlay.imgui_enabled) {
+                if (DeveloperUiAllowed(g_app)) {
+                    Developer::DeveloperFrameAdapter developerFrame;
+                    developerFrame.draw = [&](const Developer::WidgetDef& def,
+                                              const Developer::DrawFn& contents) {
+                        Developer::DrawDeveloperWidget(
+                            developerConsole.Widgets(), developerFrame, def, contents);
+                    };
+                    developerConsole.Draw(developerFrame);
+                }
+                RefreshInputOwnership(window);
+                ImGui::Render();
+                ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            }
         }
         if (g_rb_active || frame_attribution_enabled)
             rb_ui_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -

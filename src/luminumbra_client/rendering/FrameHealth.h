@@ -60,6 +60,36 @@ struct FrameHealthVerdict {
     std::string reason;              // why (e.g. "zero gbuffer coverage at near-zero luminance")
 };
 
+// Coordinates use the readback row order; bbox endpoints are inclusive.
+// Top/bottom name the first/last analysis rows, respectively.
+// Analysis averages complete square RGB blocks with factor max(1, (height+400)/800).
+struct EdgeBlackMetrics {
+    std::uint64_t pixels = 0;
+    double fraction = 0.0;
+    int x0 = 0;
+    int y0 = 0;
+    int x1 = 0;
+    int y1 = 0;
+    double ring_luma = 0.0;
+    bool left = false;
+    bool right = false;
+    bool top = false;
+    bool bottom = false;
+};
+
+struct FrameDefectMetrics {
+    int analysis_width = 0;
+    int analysis_height = 0;
+    EdgeBlackMetrics edge_black{};
+    std::uint64_t bright_speck_count = 0;
+    double bright_speck_per_megapixel = 0.0;
+    double brightest_speck_luma = 0.0;
+
+    bool likely_edge_black_wedge() const {
+        return edge_black.pixels != 0;
+    }
+};
+
 struct FrameHealthReport {
     int width = 0;
     int height = 0;
@@ -81,6 +111,7 @@ struct FrameHealthReport {
 
     std::vector<LumaHistogramBucket> histogram; // coarse luma histogram (default 8 buckets)
 
+    FrameDefectMetrics defects{};
     FrameHealthVerdict verdict;
     bool ok = false;
 };
@@ -90,6 +121,18 @@ struct FrameHealthReport {
 // units [0,1] unless noted. Exposed so the gate / scene can override per-context.
 struct FrameHealthThresholds {
     int histogram_buckets = 8;
+
+    static constexpr int analysis_reference_height = 800;
+    static constexpr int downsample_rounding_height = 400;
+    static constexpr double edge_black_max_channel = 8.0;
+    static constexpr double edge_black_min_fraction = 2e-5;
+    static constexpr double edge_black_max_fraction = 0.02;
+    static constexpr double edge_black_min_ring_luma = 0.10;
+    static constexpr double speck_min_luma = 0.6;
+    static constexpr double speck_min_contrast = 0.25;
+    static constexpr double speck_max_background_std = 0.05;
+    static constexpr std::uint64_t speck_max_area = 36;
+    static constexpr double speck_flag_per_megapixel = 8.0;
 
     // "near-zero luminance" — below this the frame is suspiciously dark.
     double near_black_mean_luma = 0.012;
@@ -128,6 +171,8 @@ FrameHealthReport AnalyzeFrameHealth(int width,
 // Serialize the report (metrics + verdict) to a JSON string in FrameScan's style
 // (schema-tagged, libm doubles ok — this is a client diagnostic). Caller writes
 // the string, or folds it into render-health-analysis.json (see integration spec).
+// Weather eligibility belongs to the verdict consumer, rather than the RGB analyzer.
 std::string FrameHealthToJson(const FrameHealthReport& report);
+std::string FrameHealthToJson(const FrameHealthReport& report, bool bright_specks_evaluated);
 
 } // namespace Luminumbra::Rendering
