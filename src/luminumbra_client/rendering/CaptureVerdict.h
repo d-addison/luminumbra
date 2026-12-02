@@ -38,6 +38,9 @@ struct CaptureVerdictFrame {
     double mean_display_luma = 0.0;                        // Rec.709 RGB8 display luma, [0,255].
     std::optional<double> ground_band_luma = std::nullopt; // Rec.709 RGB8 [0,255], if measured.
     FrameHealthVerdict frame_health;
+    FrameDefectMetrics defects{};
+    bool bright_specks_evaluated() const;
+    bool likely_bright_specks() const;
     // Match the overlay's driven-state / legacy type-and-intensity resolution.
     void set_rendered_weather(const WeatherRenderState& state, WeatherType type, float intensity);
 };

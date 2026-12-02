@@ -8,12 +8,14 @@ import io
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shlex
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest.mock import patch
 
@@ -137,6 +139,55 @@ class ContentRuleTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(MODULE.shader_findings(path, source), [])
 
+    def test_local_size_identifiers_are_not_compute_layouts(self):
+        helper = ("const int k_local_size_limit = 64;\n"
+                  "int local_size_x_budget(int local_size_y) { return k_local_size_limit; }\n"
+                  'const string note = "layout(local_size_x = 8) in;";\n')
+        self.assertEqual(MODULE.shader_findings("res/shaders/limits.glsl", helper), [])
+        self.assertEqual(MODULE.shader_findings("res/shaders/limits.frag", helper), [])
+        self.assertEqual(MODULE.shader_findings("res/shaders/limits.comp", helper),
+                         [("shader-stage-extension", "limits.comp")])
+
+    def test_compute_layouts_are_detected_across_formatting(self):
+        layouts = (
+            "layout(local_size_x = 8) in;",
+            "layout ( local_size_y=4 ) in;",
+            "layout(std430, local_size_z = 2) in;",
+            "layout(local_size_x_id = 1) in;",
+            "layout(\n    local_size_x = 8,\n    local_size_y = 8,\n    local_size_z = 1\n) in;",
+            "layout(/* tile */ local_size_x = (4 + 4)) in;",
+            "layout(local_size_x = 8) // comment ) with paren\nin;",
+        )
+        for layout in layouts:
+            with self.subTest(layout=layout):
+                source = "#version 460\n" + layout + "\nconst int k_local_size_limit = 64;\n"
+                self.assertEqual(MODULE.shader_findings("res/shaders/shared.glsl", source),
+                                 [("shader-stage-extension", "shared.glsl")])
+                self.assertEqual(MODULE.shader_findings("res/shaders/reduce.comp", source), [])
+                self.assertEqual(MODULE.shader_findings("res/shaders/reduce.frag", source),
+                                 [("shader-stage-extension", "reduce.frag")])
+
+    def test_uniforms_after_a_statement_boundary_on_one_line_are_checked(self):
+        cases = (
+            ("uniform float u_valid; uniform float legacyName;", ["legacyName"]),
+            ("uniform float legacyName; uniform float u_valid;", ["legacyName"]),
+            ("uniform float first; uniform float second; uniform float u_ok;", ["first", "second"]),
+            ("uniform float u_valid;uniform float legacyName;", ["legacyName"]),
+            ("uniform float u_valid; layout(binding = 1) uniform sampler2D legacyTex;", ["legacyTex"]),
+            ("uniform float u_a, b; uniform float c, u_d;", ["b", "c"]),
+            ("uniform float u_valid; /* uniform int hidden; */ uniform float legacyName;", ["legacyName"]),
+            ("uniform float u_valid; // uniform int hidden; uniform int other;\n", []),
+            ('uniform float u_valid; const string s = "; uniform float inString;";', []),
+            ("uniform Block { float member; } blockName; uniform float legacyName;", ["legacyName"]),
+            ("void f() {} uniform float legacyName;", ["legacyName"]),
+            ("uniform float u_valid; uniform Block { float member; } blockName;", []),
+            ("float not_uniform; int xuniform; float uniformity = 1.0;", []),
+        )
+        for source, names in cases:
+            with self.subTest(source=source):
+                self.assertEqual(MODULE.shader_findings("res/shaders/sample.frag", source),
+                                 [("uniform-prefix", name) for name in names])
+
     def test_uniform_declaration_lists_check_each_name(self):
         cases = (
             ("uniform float u_valid, legacyName;", ["legacyName"]),
@@ -168,6 +219,65 @@ class ContentRuleTests(unittest.TestCase):
                     self.assertEqual(MODULE.shader_findings("res/shaders/sample" + suffix, source),
                                      stage + [("uniform-prefix", name) for name in names])
 
+    def test_memory_qualifiers_before_the_uniform_type_are_checked(self):
+        cases = (
+            ("uniform writeonly image3D outputImage;", ["outputImage"]),
+            ("uniform readonly image3D u_ok;", []),
+            ("uniform coherent volatile restrict image2D legacyImage;", ["legacyImage"]),
+            ("uniform restrict volatile coherent writeonly readonly image2D legacyImage;",
+             ["legacyImage"]),
+            ("uniform highp writeonly image2D legacyImage;", ["legacyImage"]),
+            ("uniform writeonly highp image2D legacyImage;", ["legacyImage"]),
+            ("layout(rgba16f, binding = 0) uniform readonly image3D legacyImage;", ["legacyImage"]),
+            ("layout(rgba16f, binding = 0) readonly uniform image3D legacyImage;", ["legacyImage"]),
+            ("writeonly layout(rgba16f) uniform image3D legacyImage;", ["legacyImage"]),
+            ("readonly uniform image3D legacyImage;", ["legacyImage"]),
+            ("uniform layout(rgba16f) writeonly image3D legacyImage;", ["legacyImage"]),
+            ("uniform readonly image3D u_a, legacyName;", ["legacyName"]),
+            ("uniform writeonly image3D u_a; uniform readonly image3D legacyImage;",
+             ["legacyImage"]),
+            ("uniform readonly_image image3D notAQualifier;", []),
+            ("uniform writeonly;", []),
+        )
+        for source, names in cases:
+            with self.subTest(source=source):
+                self.assertEqual(MODULE.shader_findings("res/shaders/sample.frag", source),
+                                 [("uniform-prefix", name) for name in names])
+
+    def test_layout_qualifiers_close_at_the_balanced_parenthesis(self):
+        cases = (
+            ("layout(location = (2)) uniform float legacyName;", ["legacyName"]),
+            ("layout(location = ((2))) uniform float legacyName;", ["legacyName"]),
+            ("layout(location = (2)) uniform float u_ok;", []),
+            ("layout(location = (1 + 1), binding = (2)) uniform float legacyName;", ["legacyName"]),
+            ("layout(location = (2)) readonly uniform float legacyName;", ["legacyName"]),
+            ("layout(location = (2)) layout(binding = (3)) uniform float legacyName;",
+             ["legacyName"]),
+            ("uniform float u_a; layout(location = (2)) uniform float legacyName;", ["legacyName"]),
+        )
+        for source, names in cases:
+            with self.subTest(source=source):
+                self.assertEqual(MODULE.shader_findings("res/shaders/sample.frag", source),
+                                 [("uniform-prefix", name) for name in names])
+
+    def test_unclosed_layout_qualifiers_are_reported_and_do_not_hide_later_uniforms(self):
+        unclosed = ("shader-layout-unclosed", "sample.frag")
+        cases = (
+            ("layout(location = 2;\nuniform float legacyName;", [unclosed, ("uniform-prefix", "legacyName")]),
+            ("layout(location = 2", [unclosed]),
+            ("uniform float u_a; layout(", [unclosed]),
+            ("layout(a;\nlayout(b;\nuniform float legacyName;",
+             [unclosed, ("uniform-prefix", "legacyName")]),
+            ("layout(location = (2) uniform float legacyName;", [unclosed]),
+            ("layout(location = 2;\nlayout(binding = 0) uniform float legacyName;",
+             [unclosed, ("uniform-prefix", "legacyName")]),
+            ("layout(binding = 0) uniform float legacyName;", [("uniform-prefix", "legacyName")]),
+            ("layout(location = 2) uniform float u_ok;", []),
+        )
+        for source, expected in cases:
+            with self.subTest(source=source):
+                self.assertEqual(MODULE.shader_findings("res/shaders/sample.frag", source), expected)
+
     def test_identifiers_skip_comments_and_literals_but_read_flags(self):
         source = ('// EnhancedComment\n/* modern */ const char* s = "enhanced";\n'
                   'auto r = R"x(ImprovedRaw)x";\nbool modern = parse("--enhanced-mode");\n'
@@ -197,6 +307,171 @@ class ContentRuleTests(unittest.TestCase):
         self.assertEqual(MODULE.identifiers("config/a.json", '{"modern_sky": {"x": 1}}'), ["x", "modern_sky"])
         self.assertEqual(MODULE.identifiers("docs/a.json", '{"modern_sky": 1}'), [])
         self.assertEqual(MODULE.identifiers("config/a.json", "{not json"), [])
+
+
+def reference_declares_local_size(code):
+    """The original quadratic scan, kept as the oracle for small inputs."""
+    for layout in re.finditer(r"\blayout\s*\(", code):
+        depth, index = 1, layout.end()
+        while index < len(code) and depth:
+            depth += (code[index] == "(") - (code[index] == ")")
+            index += 1
+        if re.search(r"\blocal_size_[xyz](?:_id)?\s*=", code[layout.end():index]):
+            return True
+    return False
+
+
+REFERENCE_WORD = re.compile(r"\s*(highp|mediump|lowp|readonly|writeonly|coherent|volatile|restrict)(?=\s)")
+REFERENCE_LAYOUT = re.compile(r"\s*layout\s*\(")
+REFERENCE_UNIFORM = re.compile(r"\s*uniform(?=\s)")
+REFERENCE_TYPED_NAME = re.compile(r"\s*\w+\s+([A-Za-z_]\w*)(?=\s*(?:\[|[=,;]))")
+
+
+def reference_layout_end(code, position):
+    """Index after the balanced parenthesis opened just before position, or None."""
+    depth = 1
+    for index in range(position, len(code)):
+        if code[index] in ";{}":
+            return None
+        if code[index] == "(":
+            depth += 1
+        elif code[index] == ")":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    return None
+
+
+def reference_declaration(code, start):
+    """One candidate, scanned from scratch: qualifiers, uniform, qualifiers, type, name."""
+    position, seen_uniform = start, False
+    while True:
+        if match := REFERENCE_LAYOUT.match(code, position):
+            position = reference_layout_end(code, match.end())
+            if position is None:
+                return None
+        elif match := REFERENCE_WORD.match(code, position):
+            position = match.end()
+        elif not seen_uniform and (match := REFERENCE_UNIFORM.match(code, position)):
+            position, seen_uniform = match.end(), True
+        else:
+            return REFERENCE_TYPED_NAME.match(code, position) if seen_uniform else None
+
+
+def reference_unclosed_layout(code):
+    for match in re.finditer(r"\blayout\s*\(", code):
+        if reference_layout_end(code, match.end()) is None:
+            return True
+    return False
+
+
+def reference_uniform_names(code):
+    """Every statement start scanned independently: the oracle for small inputs."""
+    boundary = re.compile(r"(?:^|(?<=[;{}]))\s*", re.MULTILINE)
+    position = 0
+    while position <= len(code) and (candidate := boundary.search(code, position)):
+        position = candidate.end() + 1
+        declaration = reference_declaration(code, candidate.end())
+        if not declaration:
+            continue
+        end = code.find(";", declaration.end())
+        if end == -1:
+            return
+        declarators = code[declaration.start(1):end]
+        position = end + 1
+        depth, start = 0, 0
+        for index, char in enumerate(declarators + ","):
+            if char in "([{":
+                depth += 1
+            elif char in ")]}":
+                depth = max(0, depth - 1)
+            elif char == "," and depth == 0:
+                name = re.match(r"\s*([A-Za-z_]\w*)", declarators[start:index])
+                if name:
+                    yield name[1]
+                start = index + 1
+
+
+class ShaderScanCostTests(unittest.TestCase):
+    """Shader text is PR-controlled, so the shader scans must stay linear."""
+
+    # Each quadratic scan below takes 10 s or more on these sizes; the linear
+    # scans take milliseconds, so the bound sits well clear of both.
+    BOUND_SECONDS = 3.0
+
+    def timed(self, scan, source):
+        started = time.perf_counter()
+        result = scan(source)
+        return result, time.perf_counter() - started
+
+    def uniform_names(self, source):
+        return self.timed(lambda text: list(MODULE.uniform_names(text)), source)
+
+    def test_many_unclosed_layout_openers_scan_in_linear_time(self):
+        for source, expected in (("layout(" * 4000, False),
+                                 ("layout(" * 4000 + "local_size_x = 8", True),
+                                 ("layout(x, (" * 4000, False)):
+            with self.subTest(source=source[:24]):
+                result, seconds = self.timed(MODULE.declares_local_size, source)
+                self.assertEqual(result, expected)
+                self.assertLess(seconds, self.BOUND_SECONDS)
+
+    def test_many_unclosed_layouts_before_uniforms_scan_in_linear_time(self):
+        source = ";layout(" * 60000
+        result, seconds = self.uniform_names(source)
+        self.assertEqual(result, [])
+        self.assertLess(seconds, self.BOUND_SECONDS)
+        # One closing parenthesis ends every one of those qualifiers at once.
+        result, seconds = self.uniform_names(source + ") uniform float legacyName;")
+        self.assertEqual(result, ["legacyName"])
+        self.assertLess(seconds, self.BOUND_SECONDS)
+
+    def test_reused_layout_close_does_not_rematch_the_same_suffix(self):
+        size = 100000  # The quadratic rematch takes over 10 s here; the linear scan, milliseconds.
+        source = ";layout(" * size + ")" + " " * size + "float x;"
+        result, seconds = self.uniform_names(source)
+        self.assertEqual(result, [])
+        self.assertLess(seconds, self.BOUND_SECONDS)
+        result, seconds = self.uniform_names(source.replace("float x;", "uniform float x;"))
+        self.assertEqual(result, ["x"])
+        self.assertLess(seconds, self.BOUND_SECONDS)
+
+    def test_long_qualifier_chains_scan_in_linear_time(self):
+        for chain in ("readonly\n", "layout(a) ", "coherent ", "layout(a)\n"):
+            with self.subTest(chain=chain):
+                result, seconds = self.uniform_names(chain * 40000 + "float x;")
+                self.assertEqual(result, [])
+                self.assertLess(seconds, self.BOUND_SECONDS)
+                result, seconds = self.uniform_names(chain * 40000 + "uniform float x;")
+                self.assertEqual(result, ["x"])
+                self.assertLess(seconds, self.BOUND_SECONDS)
+        source = "layout(" + "readonly\n" * 40000 + ")" + " float x;"
+        result, seconds = self.uniform_names(source)
+        self.assertEqual(result, [])
+        self.assertLess(seconds, self.BOUND_SECONDS)
+
+    def test_long_blank_runs_before_a_uniform_scan_in_linear_time(self):
+        for blank in ("\n", " \n", "\n\t"):
+            with self.subTest(blank=blank):
+                result, seconds = self.uniform_names(blank * 20000 + "float legacyName;")
+                self.assertEqual(result, [])
+                self.assertLess(seconds, self.BOUND_SECONDS)
+                result, seconds = self.uniform_names(blank * 20000 + "uniform float legacyName;")
+                self.assertEqual(result, ["legacyName"])
+                self.assertLess(seconds, self.BOUND_SECONDS)
+
+    def test_linear_scans_match_the_per_candidate_oracle_on_random_shader_text(self):
+        atoms = ("layout", "layout(", "layout (", "(", ")", "uniform", "uniform ", "highp ", "float ",
+                 "readonly ", "writeonly ", "coherent ", "restrict ", "image2D ",
+                 "vec3 ", "a", "u_b", " ", "\n", "\n\n", "\t", ";", "{", "}", ",", "[", "]", "=",
+                 "local_size_x", "local_size_y_id", " = ", "8", "binding = 1", "x")
+        rng = random.Random(1634)
+        for _ in range(20000):
+            code = "".join(rng.choice(atoms) for _ in range(rng.randint(1, 24)))
+            with self.subTest(code=code):
+                self.assertEqual(MODULE.declares_local_size(code), reference_declares_local_size(code))
+                self.assertEqual(list(MODULE.uniform_names(code)), list(reference_uniform_names(code)))
+                self.assertEqual(MODULE.layout_groups(code)[1], reference_unclosed_layout(code))
 
 
 class RatchetTests(unittest.TestCase):

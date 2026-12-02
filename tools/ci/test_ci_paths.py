@@ -647,7 +647,8 @@ class PathGateTests(unittest.TestCase):
                 ("pull_request", "push", "workflow_dispatch", "schedule"), ("main", "devel"),
                 ("true", "false", "", "unknown"), (False, True, None), (False, True),
                 ("true", "false", "", "unknown", "TRUE")):
-            enabled = cpp != "false" and event in ("pull_request", "workflow_dispatch", "schedule")
+            enabled = cpp != "false" and (event in ("pull_request", "workflow_dispatch", "schedule")
+                                         or (event == "push" and base == "main"))
             authorized = event != "pull_request" or label
             ready = event != "pull_request" or draft is False
             context = {

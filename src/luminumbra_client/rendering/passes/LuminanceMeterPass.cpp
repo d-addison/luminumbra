@@ -33,11 +33,11 @@ AttributedGl::Program create_compute_program(const char* compute_source) {
 LuminanceMeterPass::LuminanceMeterPass() = default;
 LuminanceMeterPass::~LuminanceMeterPass() = default;
 
-bool LuminanceMeterPass::execute(const RenderContext& ctx, const std::filesystem::path& root_path) {
-    LUMIN_PROFILE_ZONE_N("GL LuminanceMeterPass.execute");
+bool LuminanceMeterPass::ensure_reduce_program(const std::filesystem::path& root_path) {
     if (m_reduce_program == 0) {
         const Client::Attribution::PhaseScope shader_phase(Client::Attribution::Phase::ShaderLoad);
-        // Lazy init: compile the reduce kernel + the 1-float SSBO on first use.
+        // Build the reduce kernel and 1-float SSBO during world-entry prewarm, or
+        // lazily on the first metered frame when prewarm did not run.
         Filesystem::ContentInput file(root_path / "res/shaders/luminance_reduce.comp");
         if (!file) {
             LUMINUMBRA_CORE_ERROR("luminance_meter: missing res/shaders/luminance_reduce.comp");
@@ -52,10 +52,30 @@ bool LuminanceMeterPass::execute(const RenderContext& ctx, const std::filesystem
         }
         PassGl::label_gl_object(GL_PROGRAM, m_reduce_program, "shader.luminance_reduce");
         glGenBuffers(1, &m_reduce_ssbo);
+        if (m_reduce_ssbo == 0) {
+            Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, m_reduce_program);
+            m_reduce_program = {};
+            return false;
+        }
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_reduce_ssbo);
         glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(float), nullptr, GL_DYNAMIC_COPY);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
         PassGl::label_gl_object(GL_BUFFER, m_reduce_ssbo, "luminance_reduce.ssbo");
+    }
+    return true;
+}
+
+bool LuminanceMeterPass::prewarm(const RenderContext& ctx, const std::filesystem::path& root_path) {
+    if (ctx.frozen_replay) {
+        return false;
+    }
+    return ensure_reduce_program(root_path);
+}
+
+bool LuminanceMeterPass::execute(const RenderContext& ctx, const std::filesystem::path& root_path) {
+    LUMIN_PROFILE_ZONE_N("GL LuminanceMeterPass.execute");
+    if (!ensure_reduce_program(root_path)) {
+        return false;
     }
     Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_reduce_program);
     glActiveTexture(GL_TEXTURE0);
