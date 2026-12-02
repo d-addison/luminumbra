@@ -1,8 +1,7 @@
 # OpenGL GPU capture recipe (issue #1413)
 
 This recipe collects GPU-side evidence for the OpenGL client on the Windows host.
-Use RenderDoc or Nsight Graphics for GPU work. PIX cannot capture OpenGL GPU work;
-the client's PIX capture leg reports unsupported and points to these tools.
+Use RenderDoc or Nsight Graphics for GPU work. PIX cannot capture OpenGL GPU work.
 CPU timing in PIX is a separate capture, tracked by issue #1409.
 
 ## Scene and run settings
