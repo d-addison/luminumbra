@@ -1,5 +1,6 @@
 # Changelog
 
+## v0.3.2 — in preparation
 
 - Stream plain-JSON terrain snapshot samples into native arrays while preserving fallback decoding and complete-load validation.
 - Make terminal Hello refusals stop input admission and simulation while allowing pending connected handshakes to retry.

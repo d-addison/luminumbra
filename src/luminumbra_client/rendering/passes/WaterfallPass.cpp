@@ -36,6 +36,13 @@ static_assert(kSheetFootY + 1 == kSheetUniformNames.size());
 GLint QueryUniformLocation(std::uint32_t program, const char* name) {
     return glGetUniformLocation(program, name);
 }
+
+float SheetTopAt(const Systems::SHIELD_WorldSystem& world, const WaterfallSite& site) {
+    const float bed = world.GetTerrainHeightAt(site.crest.x, site.crest.z);
+    return world.debug_water_grid_at(site.crest.x, site.crest.z)
+               ? std::max(bed, world.live_water_surface_at(site.crest.x, site.crest.z))
+               : bed;
+}
 } // namespace
 
 WaterfallPass::WaterfallPass() = default;
@@ -72,6 +79,8 @@ void WaterfallPass::destroy_geometry() {
     m_replace_spray = false;
     m_sheet_sites.clear();
     m_live_factors.clear();
+    m_sheet_tops.clear();
+    m_top_cursor = 0;
     m_sheet_draws.clear();
     m_frame_sheet_draws = 0;
     m_sites.clear();
@@ -84,6 +93,7 @@ void WaterfallPass::update_liveness(const Systems::SHIELD_WorldSystem& world,
     // One query per baked site, including the existing two support anchors.
     // Adoption sizes the factor storage; incomplete adoption remains silent.
     if (m_geometry_built) {
+        update_sheet_tops(world);
         for (std::size_t i = 0; i < m_sheet_sites.size(); ++i) {
             const float live = Rendering::LiveWaterFactorAt(world, m_sheet_sites[i]);
             m_live_factors[i] = std::isfinite(live) ? std::clamp(live, 0.0f, 1.0f) : 0.0f;
@@ -91,6 +101,39 @@ void WaterfallPass::update_liveness(const Systems::SHIELD_WorldSystem& world,
     }
     if (particle_pass) {
         particle_pass->set_waterfall_live_factors(m_live_factors);
+    }
+}
+
+void WaterfallPass::update_sheet_tops(const Systems::SHIELD_WorldSystem& world) {
+    // Round-robin inspection AND uploads are bounded to 16 sites/frame. Only the
+    // two top corners (three triangle occurrences) change; foot/pool stay intact.
+    const auto count = std::min(std::size_t{16}, m_sheet_sites.size());
+    for (std::size_t checked = 0; checked < count; ++checked) {
+        const auto index = m_top_cursor;
+        m_top_cursor = (m_top_cursor + 1) % m_sheet_sites.size();
+        const auto& site = m_sheet_sites[index];
+        auto& state = m_sheet_tops[index];
+        const bool grid_present = world.debug_water_grid_at(site.crest.x, site.crest.z);
+        const float top_y = SheetTopAt(world, site);
+        // Adoption already uploaded this height. Learn the initial grid state
+        // without another write when the world still supports that exact top.
+        if (!state.grid_present.has_value() && top_y == state.y) {
+            state.grid_present = grid_present;
+            continue;
+        }
+        if (!(state.grid_present != grid_present || std::abs(top_y - state.y) > 0.05f)) {
+            continue;
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, m_pages[index / kSitesPerPage].vbo);
+        for (const auto vertex : std::array<std::size_t, 3>{0, 3, 5}) {
+            const auto offset = ((index % kSitesPerPage) * 72 + vertex * 6 + 1) * sizeof(float);
+            glBufferSubData(GL_ARRAY_BUFFER,
+                            static_cast<GLintptr>(offset),
+                            static_cast<GLsizeiptr>(sizeof(float)),
+                            &top_y);
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        state = {.y = top_y, .grid_present = grid_present};
     }
 }
 
@@ -216,19 +259,19 @@ void WaterfallPass::execute(const RenderContext& ctx) {
         for (std::size_t i = 0; i < m_sheet_sites.size(); ++i) {
             if (i % kSitesPerPage == 0)
                 glBindVertexArray(m_pages[i / kSitesPerPage].vao);
-            const WaterfallSite& s = m_sheet_sites[i];
+            const auto uniforms = sheet_uniforms(i);
             //  ( T.1): the LIVE upstream water scales the sheet —
             // a dammed/drained crest extinguishes its fall. Reads the live float
             // mirror (one-way from mm, legal after derived-state reclassification); stable within
             // the frame (the sim ticks outside render_frame), so dispatch stays bit-idempotent.
             // Unstreamed crests read neutral 1.0. Prepared before particle motion.
-            const float live = m_live_factors[i];
+            const float live = uniforms.live_factor;
             if (live < 0.02f) {
                 continue; // extinguished: no sheet, no plunge pool
             }
             glUniform1f(sheet_loc[kSheetLiveFactor], live);
-            glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);
-            glUniform1f(sheet_loc[kSheetFootY], s.foot.y);
+            glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);
+            glUniform1f(sheet_loc[kSheetFootY], uniforms.foot_y);
             if (auto* capture = GBufferDiagnosticCapture::Current()) {
                 // Separate the original six-vertex sheet and pool ranges in capture
                 // so pool-only coverage cannot certify a visible falling sheet.
@@ -341,11 +384,9 @@ WaterfallPass::build_geometry(const Systems::SHIELD_WorldSystem& world) {
         const float run = std::max(s.run_length, kMinRun);
 
         // Lip (top) at the crest XZ; foot (bottom) advanced downstream by the run.
-        // CONNECT-TO-WATER: anchor the lip to the upstream WATER surface where the river/lake
-        // actually carries water (WaterLevelAt > terrain), so the sheet starts AT the water
-        // instead of floating on dry rock. Falls back to the terrain crest on perched/dry drops.
-        const float crest_water = world.WaterLevelAt(s.crest.x, s.crest.z);
-        const float top_y = std::max(s.crest.y, crest_water);
+        // Generated water is not visible support. Follow the bed until live
+        // water exists at the crest; subsequent changes update the existing page.
+        const float top_y = SheetTopAt(world, s);
         const float bot_y = s.foot.y;
         const glm::vec3 top_center(s.crest.x, top_y, s.crest.z);
         const glm::vec3 bot_center =
@@ -414,12 +455,17 @@ void WaterfallPass::begin_adoption(PreparedGeometry geometry) {
     // must retain that cache for the first audio query after adoption.
     std::vector<float> live_factors(geometry.sites.size(), 0.0f);
     std::vector<unsigned char> sheet_draws(geometry.sites.size(), 0);
+    std::vector<SheetTop> sheet_tops(geometry.sites.size());
+    for (std::size_t i = 0; i < sheet_tops.size(); ++i) {
+        sheet_tops[i].y = geometry.vertices[i * kFloatsPerSite + 1];
+    }
     auto prepared_sites = std::move(m_sites);
     destroy_geometry();
     m_sites = std::move(prepared_sites);
     m_sheet_sites = std::move(geometry.sites);
     m_live_factors = std::move(live_factors);
     m_sheet_draws = std::move(sheet_draws);
+    m_sheet_tops = std::move(sheet_tops);
     m_pending_vertices = std::move(geometry.vertices);
     const auto page_count = m_sheet_sites.size() / kSitesPerPage +
                             (m_sheet_sites.size() % kSitesPerPage != 0 ? 1u : 0u);

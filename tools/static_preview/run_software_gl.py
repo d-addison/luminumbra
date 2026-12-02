@@ -92,7 +92,7 @@ def main():
             # (a read-only WSLg mount on WSL). TCP remains disabled.
             transport = ['-nolisten', 'unix', '-listen', 'local'] if sys.platform == 'linux' else []
             server = subprocess.Popen([args.xvfb, '-displayfd', str(write_fd), '-screen', '0',
-                                       '1280x720x24', '-nolisten', 'tcp', *transport],
+                                       '1280x720x24', '-noreset', '-nolisten', 'tcp', *transport],
                                       pass_fds=(write_fd,), stdout=log, stderr=log,
                                       start_new_session=True, env=env)
             os.close(write_fd)

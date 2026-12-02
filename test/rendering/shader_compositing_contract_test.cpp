@@ -841,8 +841,12 @@ TEST(ShaderCompositingContract, SkyDomeKeepsTwilightGradientAndSmoothNightHorizo
     ExpectContains(floor, "vec3(0.004, 0.009, 0.028)");
 
     const auto main = ExtractBlock(source, "void main()");
-    EXPECT_EQ(main.find("vec3(0.006, 0.012, 0.03), vec3(0.002, 0.004, 0.012)"), std::string::npos);
+    EXPECT_EQ(source.find("vec3(0.006, 0.012, 0.03)"), std::string::npos);
+    EXPECT_EQ(source.find("vec3(0.002, 0.004, 0.012)"), std::string::npos);
     ExpectContains(main, "vec3 nightFloor = nightSkyFloor(viewDir);");
+    ExpectContains(main,
+                   "skyColor = (daylightSky * dayFactor * solarVisibility + nightFloor * "
+                   "nightFactor) * u_atmosDensity;");
     const auto twilight_pos =
         main.find("skyColor += twilightGlow(viewDir) * nightFactor * u_atmosDensity;");
     const auto stars_pos = main.find("skyColor += renderStars(viewDir, nightFactor);");
@@ -860,6 +864,7 @@ TEST(ShaderCompositingContract, SkyDomeKeepsTwilightGradientAndSmoothNightHorizo
     ExpectContains(glow, "if (viewLen > 1e-4 && sunLen > 1e-4)");
     ExpectContains(glow, "0.12 + 0.88 * az * az * az");
     ExpectContains(glow, "1.0 - smoothstep(-0.25, 0.65, viewDir.y)");
+    ExpectContains(glow, "vec3 cool = vec3(0.030, 0.040, 0.110);");
     ExpectContains(main, "float lowSunAmount = 1.0 - smoothstep(0.10, 0.45, u_sunCosZenith);");
     ExpectContains(main, "duskWarm, lowSunAmount");
     ExpectContains(main, "pow(max(0.0, moonDot), 48.0)");
