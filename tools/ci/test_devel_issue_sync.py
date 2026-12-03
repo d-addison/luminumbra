@@ -655,14 +655,14 @@ class MilestoneVerificationTests(unittest.TestCase):
         return [(int(match[1]), match[2]) for body in self.restore_comments(api)
                 for match in [sync.RESTORE_MARKER.search(body)]]
 
-    def window_race(self, action, hooks=(), **kwargs):
+    def window_race(self, action, hooks=(), milestones=None, **kwargs):
         """A maintainer acts between the re-read and the restore PATCH."""
         def at_restore(method, path, data):
             return method == "PATCH" and data == {"milestone": 8}
 
-        return MilestoneRaceApi(
-            milestones=[{"number": 8, "title": "maintainer"}, {"number": 9, "title": "later"}],
-            hooks=[(at_restore, action), *hooks], **kwargs)
+        if milestones is None:
+            milestones = [{"number": 8, "title": "maintainer"}, {"number": 9, "title": "later"}]
+        return MilestoneRaceApi(milestones=milestones, hooks=[(at_restore, action), *hooks], **kwargs)
 
     def test_assignment_between_the_re_read_and_restore_is_put_back(self):
         for numbered in (False, True):
@@ -703,16 +703,59 @@ class MilestoneVerificationTests(unittest.TestCase):
         self.assertEqual(sync.replaced_milestone(history, "other"), {"title": "maintainer"})
         self.assertIsNone(sync.replaced_milestone(history, "other", None, markers))
 
-    def test_a_second_assignment_while_putting_it_back_fails_loudly(self):
-        def again(method, path, data):
+    def final_race(self, again, hooks=()):
+        """Two maintainer assignments: one before the restore, one before the put-back."""
+        def at_put_back(method, path, data):
             return method == "PATCH" and data == {"milestone": 9}
 
-        api = self.window_race(lambda api: api.maintainer_assigns(9, "later"),
-                               hooks=[(again, lambda api: api.maintainer_assigns(10, "third"))])
+        return self.window_race(
+            lambda api: api.maintainer_assigns(9, "later"),
+            hooks=[(at_put_back, again), *hooks],
+            milestones=[{"number": 8, "title": "maintainer"}, {"number": 9, "title": "later"},
+                        {"number": 10, "title": "third"}])
+
+    def test_a_second_assignment_while_putting_it_back_fails_loudly(self):
+        api = self.final_race(lambda api: api.maintainer_assigns(10, "third"))
+        result, messages = self.run_sync(api)
+        self.assert_left_open(api, result, messages)
+        self.assertIn("maintainer changed the milestone again", " ".join(messages))
+        # The final write must not leave the sync's own value over the maintainer's
+        # last choice: it puts "third" back, with a marker, and keeps the issue open.
+        self.assertEqual(self.patches(api), [
+            {"milestone": 4}, {"milestone": 8}, {"milestone": 9}, {"milestone": 10}])
+        self.assertEqual(api.issues[1], issue(milestone={"number": 10}))
+        self.assertIn("put back the maintainer's last milestone", " ".join(messages))
+        self.assertEqual(self.restore_markers(api)[-1][1], sync.title_digest("third"))
+        # The next run sees the maintainer's choice end the claim and closes.
+        api.hooks.clear()
+        api.calls.clear()
+        self.assertEqual(self.run_sync(api)[0], 0)
+        self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 10}))
+        self.assertEqual(self.patches(api), [{"state": "closed"}])
+
+    def test_a_removal_while_putting_it_back_is_kept(self):
+        api = self.final_race(lambda api: api.maintainer_clears())
+        result, messages = self.run_sync(api)
+        self.assert_left_open(api, result, messages)
+        self.assertEqual(self.patches(api), [
+            {"milestone": 4}, {"milestone": 8}, {"milestone": 9}, {"milestone": None}])
+        self.assertEqual(api.issues[1], issue(milestone=None))
+        # The marker names the milestone whose removal the write produces.
+        self.assertEqual(self.restore_markers(api)[-1][1], sync.title_digest("later"))
+
+    def test_the_final_put_back_leaves_a_newer_maintainer_choice_alone(self):
+        def after_marker(method, path, data):
+            return (method == "POST" and "devel-issue-sync:restore" in data["body"]
+                    and sync.title_digest("third") in data["body"])
+
+        api = self.final_race(lambda api: api.maintainer_assigns(10, "third"),
+                              hooks=[(after_marker, lambda api: api.maintainer_assigns(8, "maintainer"))])
         result, messages = self.run_sync(api)
         self.assert_left_open(api, result, messages)
         self.assertEqual(self.patches(api), [{"milestone": 4}, {"milestone": 8}, {"milestone": 9}])
-        self.assertIn("maintainer changed the milestone again", " ".join(messages))
+        self.assertEqual(api.issues[1], issue(milestone={"number": 8}))
+        self.assertIn("WARNING #1: milestone changed again before it was put back; leaving it as it is",
+                      messages)
 
     def test_a_refused_restore_leaves_a_marker_that_explains_nothing_later(self):
         api = MilestoneRaceApi(hooks=[(
@@ -1938,47 +1981,90 @@ class FullPagesApi(MilestoneRaceApi):
 
 class CapacityTests(unittest.TestCase):
     def test_overwrite_allowance_is_the_measured_worst_case(self):
-        # Every list the overwrite reads is at its page limit, and a maintainer
-        # assigns between the re-read and the restore PATCH, so the sync puts that
-        # assignment back too.
+        # Every list the overwrite reads is at its page limit, a maintainer assigns
+        # between the re-read and the restore PATCH, and again before the put-back,
+        # so the sync puts the last assignment back with its final write and fails.
         pages = {COMMENTS.replace("&page=1", f"&page={page}"): [landing(f"x{page}", "someone")] * 100
                  for page in range(2, sync.MAX_COMMENT_PAGES)}
         pages[COMMENTS] = [landing()] + [landing("y", "someone")] * 99
         milestones = [{"number": number, "title": "other"} for number in range(100, 300)]
-        milestones += [{"number": 8, "title": "maintainer"}, {"number": 9, "title": "later"}]
+        milestones += [{"number": 8, "title": "maintainer"}, {"number": 9, "title": "later"},
+                       {"number": 10, "title": "third"}]
         self.assertLess(len(milestones), sync.MAX_MILESTONE_PAGES * 100)
         api = FullPagesApi(comments=pages, milestones=milestones,
                            events={EVENTS: [{"event": "labeled"}] * 990},
                            hooks=[(lambda m, p, d: m == "PATCH" and d == {"milestone": 8},
-                                   lambda api: api.maintainer_assigns(9, "later"))])
+                                   lambda api: api.maintainer_assigns(9, "later")),
+                                  (lambda m, p, d: m == "PATCH" and d == {"milestone": 9},
+                                   lambda api: api.maintainer_assigns(10, "third"))])
         messages = []
-        self.assertEqual(sync.sync_issues(event(), api, log=messages.append, now=NOW), 0)
-        self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 9}))
+        self.assertEqual(sync.sync_issues(event(), api, log=messages.append, now=NOW), 1)
+        self.assertEqual(api.issues[1], issue(milestone={"number": 10}))
         patched = api.calls.index(("PATCH", "/issues/1", {"milestone": 4}))
         # Past the final event scan, which every inheritance pays for: the marker
-        # scan starts the overwrite and the close PATCH ends the issue's work.
+        # scan starts the overwrite and the put-back PATCH ends the issue's work.
         start = next(index for index in range(patched, len(api.calls))
                      if api.calls[index][1].startswith("/issues/1/comments"))
-        self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", {"state": "closed"}))
-        self.assertEqual(len(api.calls) - 1 - start, sync.MAX_OVERWRITE_REQUESTS)
+        self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", {"milestone": 10}))
+        self.assertEqual(len(api.calls) - start, sync.MAX_OVERWRITE_REQUESTS)
         self.assertLessEqual(len(api.calls), sync.MAX_REQUESTS)
 
+    MILESTONE = {"number": 4, "title": "v0.3.2"}
+
+    def run_landings(self, merges, issues_per_merge):
+        """Run the real sync over merges that each name open issues needing inheritance."""
+        pulls, issues = [], {}
+        for merge in range(merges):
+            numbers = [1 + merge * issues_per_merge + offset for offset in range(issues_per_merge)]
+            pulls.append({**pull("\n".join(f"Closes #{number}" for number in numbers),
+                                 milestone=self.MILESTONE), "number": 70 + merge})
+            issues.update({number: issue(number) for number in numbers})
+        api = FakeApi(issues, pulls={LOOKUP: pulls})
+        result = sync.sync_issues(event(), api, log=lambda message: None, now=NOW)
+        return result, api
+
+    def test_an_inheriting_issue_costs_the_measured_eight_requests(self):
+        # The pull page and the issue listing are the only discovery requests when
+        # every list fits one page; each issue then adds its own requests, however
+        # the issues are spread over merges.
+        for merges, per_merge in ((1, 1), (3, 1), (2, 2)):
+            with self.subTest(merges=merges, per_merge=per_merge):
+                result, api = self.run_landings(merges, per_merge)
+                self.assertEqual(result, 0)
+                self.assertTrue(all(item["state"] == "closed" for item in api.issues.values()))
+                self.assertEqual(len(api.calls), 2 + merges * per_merge * self.INHERITING_ISSUE_REQUESTS)
+
+    # Devel merged 55 pull requests in 48 hours and 172 in seven days (2026-11-30).
+    # The supported volume is that peak with one named open issue per merge and
+    # three overwrites at their full worst case. Two open issues per merge are not
+    # supported: the run stops at the request cap and the next run resumes.
+    SUPPORTED_MERGES = 55
+    SUPPORTED_ISSUES_PER_MERGE = 1
+    SUPPORTED_OVERWRITES = 3
+    # An issue GET, one comment page, two event pages, the landing POST, the
+    # milestone re-read, the milestone PATCH and the close PATCH.
+    INHERITING_ISSUE_REQUESTS = 8
+
+    def worst_case_requests(self, issues_per_merge, overwrites):
+        return (sync.MAX_PULL_PAGES + sync.MAX_ISSUE_PAGES
+                + self.SUPPORTED_MERGES * issues_per_merge * self.INHERITING_ISSUE_REQUESTS
+                + overwrites * sync.MAX_OVERWRITE_REQUESTS)
+
     def test_caps_cover_observed_devel_landing_rate_within_the_token_limit(self):
-        # Devel merged 55 pull requests in 48 hours and 172 in seven days (2026-11-30).
         # A cap below the real rate would make every scheduled run exit non-zero.
         self.assertEqual(sync.WINDOW_HOURS, 48)
-        self.assertGreaterEqual(sync.MAX_PULLS, 5 * 55)
+        self.assertGreaterEqual(sync.MAX_PULLS, 5 * self.SUPPORTED_MERGES)
         self.assertLessEqual(sync.MAX_PULLS, sync.MAX_PULL_PAGES * sync.PULLS_PER_PAGE)
-        # At the observed peak, allow one named open issue per merge, each needing
-        # an issue GET, one comment page, two event pages, POST, milestone re-read,
-        # milestone PATCH and close PATCH (eight requests), plus discovery/listing.
-        # Also allow three overwrites at their full worst case, derived from the page
-        # limits (see test_overwrite_allowance_is_the_measured_worst_case).
         self.assertGreaterEqual(sync.MAX_ISSUE_PAGES, 40)
-        self.assertGreaterEqual(sync.MAX_REQUESTS,
-                                sync.MAX_PULL_PAGES + sync.MAX_ISSUE_PAGES + 55 * 8
-                                + 3 * sync.MAX_OVERWRITE_REQUESTS)
+        # The supported volume fits the budget, which stays under the token limit
+        # (see test_overwrite_allowance_is_the_measured_worst_case for the overwrites).
+        supported = self.worst_case_requests(self.SUPPORTED_ISSUES_PER_MERGE, self.SUPPORTED_OVERWRITES)
+        self.assertLessEqual(supported, sync.MAX_REQUESTS)
         self.assertLess(sync.MAX_REQUESTS, 1000)
+        # The bound is real: the next step up needs more than the budget, so
+        # raising the supported volume means changing this test and the module note.
+        self.assertGreater(self.worst_case_requests(self.SUPPORTED_ISSUES_PER_MERGE + 1,
+                                                    self.SUPPORTED_OVERWRITES), sync.MAX_REQUESTS)
 
 
 class RestTests(unittest.TestCase):
