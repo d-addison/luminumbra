@@ -4763,8 +4763,12 @@ TEST_F(WorldOpenRefusal, LoadedRegionalBootCountsCanonicalWaterColumnsWithoutSet
     EXPECT_TRUE(Server::HeavyBootSettleContract(
         stats.water_chunks, stats.uninited, stats.water_settle_skipped, true));
     // Render layers are resident but do not own canonical water payloads.
-    EXPECT_GT(restored.Session()->GetWorldSystem()->snapshot_streamed_chunks().size(),
-              stats.water_chunks);
+    const auto resident_chunks = restored.Session()->GetWorldSystem()->snapshot_streamed_chunks();
+    EXPECT_TRUE(std::any_of(
+        resident_chunks.begin(), resident_chunks.end(), [&loaded_observation](const auto& chunk) {
+            return chunk->get_coords().y != 0 &&
+                   !loaded_observation.columns.contains(chunk->get_id());
+        }));
     EXPECT_EQ(restored.Session()->GetActiveRegionLedger().canonical_bytes(), ledger);
     EXPECT_EQ(restored.Session()->GetWorldClock().canonical_bytes(), clock);
     ExpectSameServerSimulationHashes(ReadServerWaterHashes(restored), expected);
