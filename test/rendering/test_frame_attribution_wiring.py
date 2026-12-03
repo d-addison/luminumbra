@@ -1075,6 +1075,33 @@ class GpuStageAttributionWiring(unittest.TestCase):
             self.assertNotIn('glClientWaitSync', source)
 
 
+    def test_gpu_pass_timers_reject_non_advancing_timestamps(self):
+        init = block(self.pipeline, 'void RenderPipeline::init_gpu_pass_timers()')
+        self.assertIn('!GlBenchmarkTimestamps::supported()', init)
+        backend = read(CLIENT / 'rendering/BenchmarkGpuQueries.h')
+        supported = block(backend, 'static bool supported()')
+        self.assertIn('glGetQueryiv && glQueryCounter && glGetQueryObjectui64v', supported)
+        self.assertIn('glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits)', supported)
+        self.assertIn('bits > 0', supported)
+        collect = block(self.pipeline, 'void RenderPipeline::collect_gpu_pass_timers()')
+        self.assertIn('gpu_timestamp_pair_ms(begin_ns, end_ns)', collect)
+        self.assertNotIn('end_ns >= begin_ns', collect)
+        invalid = block(collect, 'if (!duration)')
+        self.assertIn('m_gpu_timers.last_gpu_ms[pass] = 0.0;', invalid)
+        self.assertIn('++m_gpu_timers.non_advancing_pairs;', invalid)
+        self.assertIn('m_gpu_timers.non_advancing_pairs == 0', invalid)
+        self.assertIn('treated as unavailable.', invalid)
+        self.assertIn('continue;', invalid)
+        self.assertNotIn('resolved_sample_this_frame = true', invalid)
+        self.assertLess(collect.index('read_slot.issued[pass] = false;'),
+                        collect.index('if (!duration)'))
+        header = read(CLIENT / 'app/GpuPassTiming.h')
+        self.assertIn('gpu_timestamp_pair_ms(begin, end)', block(header, 'void poll()'))
+        helper = block(header, 'inline std::optional<double> gpu_timestamp_pair_ms(')
+        self.assertIn('end <= begin', helper)
+        measurement = read(CLIENT / 'app/RenderMeasurement.h')
+        self.assertIn('end <= begin', block(measurement, 'std::optional<double> read_interval('))
+
     def test_continuous_gpu_pass_timing_is_opt_in_and_nonblocking(self):
         self.assertIn('set_gpu_pass_timing(HasCommandLineFlag(argc, argv, "--gpu-pass-timing"))', self.main)
         self.assertLess(self.main.index('set_gpu_pass_timing(HasCommandLineFlag('),
