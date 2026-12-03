@@ -5661,6 +5661,163 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertNotIn("(proj.z - 0.002 > occDepth)", shader)
 
 
+class FroxelShadowFetchBudget(unittest.TestCase):
+    MAX_SHADOW_FETCHES_PER_FROXEL = 6
+    FETCH_BUDGET = {"u_shadowCascades": 5, "u_shadowTintCascades": 1}
+    PROFILE_BUDGET = {0: 0, 1: 6}
+    GUARD = "if (sigma * sunPeak * kPhaseHGPeak >= kShadowSkipError) {"
+
+    @staticmethod
+    def strip_comments(source):
+        return re.sub(r"//[^\n]*|/\*.*?\*/", lambda match: " " * len(match.group()),
+                      source, flags=re.S)
+
+    def brace_end(self, source, start):
+        self.assertEqual(source[start], "{")
+        depth = 1
+        for index in range(start + 1, len(source)):
+            depth += (source[index] == "{") - (source[index] == "}")
+            if depth == 0:
+                return index
+        self.fail("Unclosed GLSL block")
+
+    def analyse(self, source):
+        """Count worst-case fetches, following the one gated depth-helper call."""
+        source = self.strip_comments(source)
+        functions = {}
+        for match in re.finditer(r"\b(?:void|float|vec[234])\s+(\w+)\s*\([^;{}]*\)\s*\{", source):
+            start = match.end() - 1
+            functions[match[1]] = (start, self.brace_end(source, start))
+        self.assertIn("main", functions)
+        self.assertIn("froxelSunVisibility", functions)
+        main_start, main_end = functions["main"]
+        helper_start, helper_end = functions["froxelSunVisibility"]
+        self.assertEqual(source.count(self.GUARD), 1, "Missing unique shadow contribution gate")
+        gate_start = source.index(self.GUARD) + len(self.GUARD) - 1
+        gate_end = self.brace_end(source, gate_start)
+        self.assertTrue(main_start < gate_start < gate_end < main_end)
+        calls = list(re.finditer(r"\bfroxelSunVisibility\s*\(", source))
+        main_calls = [call for call in calls if main_start < call.start() < main_end]
+        self.assertEqual(len(main_calls), 1, "Depth helper must be called exactly once from main")
+        self.assertEqual(len(calls), 2, "Only the definition and main's call are allowed")
+        self.assertTrue(gate_start < main_calls[0].start() < gate_end,
+                        "Depth helper call escaped the shadow gate")
+        self.assertIn("textureSize(u_shadowCascades, 0)", source[gate_start:gate_end])
+        self.assertEqual(source.count("textureSize(u_shadowCascades, 0)"), 1)
+
+        constants = dict(re.findall(r"\bconst\s+int\s+(\w+)\s*=\s*(\d+)\s*;", source))
+        loops = []
+        for match in re.finditer(
+                r"\bfor\s*\(\s*int\s+tap\s*=\s*0\s*;\s*tap\s*<\s*(\w+)\s*;"
+                r"\s*\+\+tap\s*\)\s*\{", source):
+            bound = match[1]
+            self.assertTrue(bound.isdecimal() or bound in constants, "Unresolved tap bound")
+            count = int(bound if bound.isdecimal() else constants[bound])
+            self.assertGreater(count, 0)
+            start = match.end() - 1
+            loops.append((start, self.brace_end(source, start), count))
+        # Refuse unmodelled loops rather than silently undercounting their fetches.
+        self.assertEqual(len(loops), len(re.findall(r"\b(?:for|while|do)\b", source)))
+
+        def multiplier(position):
+            return math.prod(count for start, end, count in loops if start < position < end)
+
+        self.assertEqual(multiplier(main_calls[0].start()), 1)
+        fetches = dict.fromkeys(self.FETCH_BUDGET, 0)
+        # Size/query operations inspect metadata, not shadow samples. Include all
+        # texture/gather/projected/offset/gradient and texelFetch overload families.
+        sampler_calls = re.finditer(
+            r"\b(?:texture(?!Size\b|Query\w*\b)\w*|texelFetch\w*)\s*\(\s*(u_shadow\w*)\b",
+            source)
+        for call in sampler_calls:
+            self.assertIn(call[1], fetches, "Unbudgeted shadow sampler")
+            in_helper = helper_start < call.start() < helper_end
+            if not in_helper:
+                self.assertTrue(gate_start < call.start() < gate_end,
+                                "Shadow fetch escaped the contribution gate")
+            fetches[call[1]] += multiplier(call.start())
+        for sampler, budget in self.FETCH_BUDGET.items():
+            self.assertLessEqual(fetches[sampler], budget, f"{sampler} fetch budget exceeded")
+        self.assertLessEqual(sum(fetches.values()), self.MAX_SHADOW_FETCHES_PER_FROXEL)
+
+        def scalar(name):
+            match = re.search(r"\bconst float " + name + r"\s*=\s*([\d.eE+-]+)\s*;", source)
+            self.assertIsNotNone(match, name)
+            return float(match[1])
+
+        self.assertEqual(scalar("kShadowSkipError"), 1.0e-5)
+        self.assertEqual(scalar("kSkippedSunVisibility"), 0.625)
+        peak = scalar("kPhaseHGPeak")
+        self.assertEqual(peak, 0.2112)
+        phase = block(source, "float phaseHG(")
+        g = float(re.search(r"const float g\s*=\s*([\d.]+);", phase)[1])
+        actual_peak = (1 - g * g) / (4 * math.pi * (1 - g) ** 3)
+        self.assertGreaterEqual(peak, actual_peak)
+        self.assertLess(peak - actual_peak, 1e-3)
+        return fetches
+
+    def test_shipping_fetch_budget_and_zero_fetch_skip_path(self):
+        source = read(ROOT / "res/shaders/froxel_inject.comp")
+        self.assertEqual(self.analyse(source), self.FETCH_BUDGET)
+
+    def test_profile_budget_covers_every_accepted_quality(self):
+        self.assertEqual(self.PROFILE_BUDGET, {0: 0, 1: self.MAX_SHADOW_FETCHES_PER_FROXEL})
+        inject = block(read(CLIENT / "rendering/passes/FroxelPass.cpp"),
+                       "bool FroxelPass::execute_inject(")
+        disabled = "if (ctx.volumetric_quality <= 0)"
+        self.assertEqual(compact(block(inject, disabled)), "return true;")
+        self.assertLess(inject.index(disabled), inject.index("glDispatchCompute"))
+        # The disabled profile returns before initialization or any GL work.
+        self.assertLess(inject.index(disabled), inject.index("ensure_initialized"))
+        self.assertNotRegex(inject[:inject.index(disabled)], r"\bgl[A-Z]\w*\s*\(")
+        presets = self.strip_comments(read(ROOT / "src/luminumbra_common/core/GraphicsPresets.cpp"))
+        ultra = block(presets, "constexpr GraphicsValues kUltraRevision1")
+        self.assertRegex(ultra, r"\.volumetric_quality\s*=\s*1,")
+        revision1 = block(presets, "constexpr auto kRevision1")
+        self.assertRegex(revision1, r"std::array values\{kUltraRevision1, kUltraRevision1, "
+                         r"kUltraRevision1, kUltraRevision1\};")
+        self.assertEqual(re.findall(r"values\[(\d+)\]\.volumetric_quality\s*=\s*(\d+);",
+                                    revision1), [("0", "0"), ("1", "0")])
+        revision4 = block(presets, "constexpr auto kRevision4")
+        self.assertRegex(revision4, r"auto values\s*=\s*kRevision1;")
+        self.assertNotIn("volumetric_quality", revision4)
+        header = read(ROOT / "src/luminumbra_common/core/GraphicsPresets.h")
+        self.assertRegex(header, r"kGraphicsPresetRevision\s*=\s*4;")
+        validation = re.findall(r'if \(key == "volumetric_quality" && (.*?)\)\s*\{', presets)
+        self.assertEqual(validation, ["(*number == 0.0 || *number == 1.0)"],
+                         "A new volumetric quality level needs its own row in the froxel "
+                         "shadow-fetch budget")
+
+    def test_budget_and_gate_reject_mutations(self):
+        source = read(ROOT / "res/shaders/froxel_inject.comp")
+        tint_fetch = "sunTint = texture(u_shadowTintCascades, vec3(proj.xy, ci)).rgb;"
+        mutations = {
+            "sixth tap": source.replace("tap < 5", "tap < 6"),
+            "nine taps": source.replace("tap < 5", "tap < 9"),
+            "gather": source.replace(tint_fetch, tint_fetch +
+                                    "\ntextureGather(u_shadowCascades, vec3(proj.xy, ci));"),
+            "extra tint": source.replace(tint_fetch, tint_fetch + "\n" + tint_fetch),
+            "escaped fetch": source.replace(tint_fetch, "").replace(
+                self.GUARD, "texture(u_shadowTintCascades, vec3(0.5));\n" + self.GUARD),
+            "missing gate": source.replace(self.GUARD, "{"),
+        }
+        for name, mutated in mutations.items():
+            with self.subTest(mutation=name):
+                self.assertNotEqual(source, mutated)
+                with self.assertRaises(AssertionError):
+                    self.analyse(mutated)
+
+    def test_analyser_resolves_constant_loop_bounds_and_ignores_comments(self):
+        source = read(ROOT / "res/shaders/froxel_inject.comp")
+        source = source.replace("tap < 5", "tap < kTapCount")
+        source = "const int kTapCount = 5;\n" + source
+        source += "\n// textureGather(u_shadowCascades, vec3(0.5));\n"
+        source += "/* texture(u_shadowTintCascades, vec3(0.5)); */\n"
+        self.assertEqual(self.analyse(source), self.FETCH_BUDGET)
+        with self.assertRaises(AssertionError):
+            self.analyse(source.replace("kTapCount = 5", "kTapCount = 9"))
+
+
 class LaterDiagnosticSubmissionWiring(unittest.TestCase):
     """Guard original submissions, disabled rendering and continuation refusals."""
 

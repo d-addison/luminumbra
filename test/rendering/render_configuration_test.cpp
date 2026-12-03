@@ -1239,6 +1239,39 @@ void workload_options() {
             }
         }
     }
+    // Boolean window controls never consume their successor. Assigned forms
+    // are not accepted flags and remain observable overrides, even if empty.
+    for (const std::vector<std::string>& window_arguments :
+         {std::vector<std::string>{},
+          std::vector<std::string>{"--hidden-window"},
+          std::vector<std::string>{"--hidden-window", "--hidden-window"},
+          std::vector<std::string>{"--hidden-window", "--window-mode", "headless"},
+          std::vector<std::string>{"--hidden-window", "--window-mode=windowed"},
+          std::vector<std::string>{"--hidden-window="},
+          std::vector<std::string>{"--hidden-window=0"}}) {
+        std::vector<std::string> arguments = {"client"};
+        arguments.insert(arguments.end(), window_arguments.begin(), window_arguments.end());
+        arguments.insert(
+            arguments.end(),
+            {"successor", "--systems-config", "systems.json", "--render-scale=0", "--unknown"});
+        std::vector<char*> argv;
+        argv.reserve(arguments.size());
+        for (auto& argument : arguments)
+            argv.push_back(argument.data());
+        const auto overrides = render_overrides(static_cast<int>(argv.size()), argv.data());
+        json cli = json::object();
+        for (const auto& item : overrides.items())
+            if (item.key().rfind("cli:", 0) == 0)
+                cli[item.key()] = item.value();
+        json expected = {{"cli:successor", "true"},
+                         {"cli:--systems-config", "systems.json"},
+                         {"cli:--render-scale", "0"},
+                         {"cli:--unknown", "true"}};
+        for (const auto& argument : window_arguments)
+            if (argument.starts_with("--hidden-window="))
+                expected["cli:--hidden-window"] = argument.substr(argument.find('=') + 1);
+        require(cli == expected);
+    }
 }
 
 json path_diagnostics(const std::filesystem::path& path) {

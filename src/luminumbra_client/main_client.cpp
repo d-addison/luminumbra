@@ -891,9 +891,11 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                                 .ground_band_luma = health.ground_band_mean_luminance * 255.0,
                                 .frame_health = health.verdict,
                                 .defects = health.defects};
-                            metrics.set_rendered_weather(renderPipeline.get_weather_state(),
-                                                         renderPipeline.get_weather_type(),
-                                                         renderPipeline.get_weather_intensity());
+                            metrics.set_rendered_weather(
+                                renderPipeline.get_weather_state(),
+                                renderPipeline.get_weather_type(),
+                                renderPipeline.get_weather_intensity(),
+                                renderPipeline.live_precipitation_particle_count());
                             if (!capture_verdict->append(metrics)) {
                                 return false;
                             }
@@ -7232,7 +7234,9 @@ int main(int argc, char* argv[]) {
                                                 scan_metrics.set_rendered_weather(
                                                     renderPipeline.get_weather_state(),
                                                     renderPipeline.get_weather_type(),
-                                                    renderPipeline.get_weather_intensity());
+                                                    renderPipeline.get_weather_intensity(),
+                                                    renderPipeline
+                                                        .live_precipitation_particle_count());
                                                 if (health.defects.likely_edge_black_wedge() ||
                                                     scan_metrics.likely_bright_specks()) {
                                                     LUMINUMBRA_CORE_WARN(

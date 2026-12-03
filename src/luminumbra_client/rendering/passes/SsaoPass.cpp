@@ -48,15 +48,6 @@ void SsaoPass::init_shaders(const std::filesystem::path& root_path) {
     m_ssao.upsampleShader = std::make_unique<Shader>(
         (root_path / "res/shaders/ssao.vert").string().c_str(),
         (root_path / "res/shaders/ssao_bilateral_upsample.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_ssao.ssaoShader ? m_ssao.ssaoShader->Id() : 0u, "shader.ssao");
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_ssao.blurShader ? m_ssao.blurShader->Id() : 0u, "shader.ssao_blur");
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_ssao.gtaoShader ? m_ssao.gtaoShader->Id() : 0u, "shader.ssao_gtao");
-    PassGl::label_gl_object(GL_PROGRAM,
-                            m_ssao.upsampleShader ? m_ssao.upsampleShader->Id() : 0u,
-                            "shader.ssao_bilateral_upsample");
 
     // validate each AO program's sampler bindings against the registry.
     const auto validate = [](std::unique_ptr<Shader>& s, const char* name) {
@@ -143,8 +134,9 @@ void SsaoPass::init_ssao(RenderResourceRegistry& registry, u32 width, u32 height
             randomFloats(generator) * 2.0 - 1.0, randomFloats(generator) * 2.0 - 1.0, 0.0f));
     }
     glGenTextures(1, &m_ssao.noiseTexture);
-    PassGl::label_gl_object(GL_TEXTURE, m_ssao.noiseTexture, "ssao.noise");
+
     glBindTexture(GL_TEXTURE_2D, m_ssao.noiseTexture);
+    PassGl::label_gl_object(GL_TEXTURE, m_ssao.noiseTexture, "ssao.noise");
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, 4, 4, 0, GL_RGB, GL_FLOAT, &ssaoNoise[0]);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
