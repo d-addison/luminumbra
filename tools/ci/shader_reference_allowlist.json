@@ -49,6 +49,8 @@
       "names": [
         "cache_parity.frag",
         "cache_parity.vert",
+        "label_probe.frag",
+        "label_probe.vert",
         "line-check.frag",
         "line-check.vert",
         "reload_layout.frag",
@@ -56,7 +58,7 @@
         "versionless.frag",
         "versionless.vert"
       ],
-      "reason": "Fake shader files the test writes into its own temporary directory to exercise the shader cache, reload and diagnostics."
+      "reason": "Fake shader files the test writes into its own temporary directory to exercise the shader cache, reload, diagnostics and program labels."
     },
     {
       "file": "tools/ci/test_check_naming.py",
