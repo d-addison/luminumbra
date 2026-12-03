@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -37,9 +39,15 @@ RELEASE_VERSION = re.compile(rf"({CORE_VERSION})(?:-(rc\.[1-9][0-9]*|dev))?")
 VERDICT_SCHEMA = "luminumbra.verdict.v1"
 VERDICT_REQUIRED_CHECK_IDS = {
     "timelapse": frozenset({"twilight_cliff", "clear_moon_night_underexposed",
-                            "weather_churn", "frame_health"}),
-    "survey": frozenset({"frame_health"}),
+                            "weather_churn", "frame_health", "edge_black_wedge", "bright_specks"}),
+    "survey": frozenset({"frame_health", "edge_black_wedge", "bright_specks"}),
 }
+VERDICT_KEYS = frozenset({"schema", "engine_version", "git_sha", "rules_revision", "mode",
+                          "weather_pin", "frames", "frame_records", "checks", "verdict"})
+EDGE_BLACK_KEYS = frozenset({"pixels", "fraction", "bbox", "ring_luma", "touches"})
+EDGE_TOUCH_KEYS = frozenset({"left", "right", "top", "bottom"})
+BRIGHT_SPECK_KEYS = frozenset({"count", "per_megapixel", "brightest_luma", "precipitation_particles",
+                               "evaluated"})
 VERDICT_CHECK_KEYS = frozenset({"id", "measured", "limit", "status", "detail"})
 TWILIGHT_EXTRA_KEYS = frozenset({"weather_pin", "weather_eligible", "ground_band_ratio",
                                 "ground_band_below_limit", "passages"})
@@ -62,9 +70,11 @@ FRAME_NUMBER_BOUNDS = {
     "wind_strength": (0, 1), "wind_direction_degrees": (-360, 360),
     "weather_intensity": (0, 1), "mean_display_luma": (0, 255),
 }
-FRAME_HEALTH_FLAGS = frozenset({"anomalous", "likely_black_frame", "likely_unlit", "likely_blown"})
+FRAME_HEALTH_FLAGS = frozenset({"anomalous", "likely_black_frame", "likely_unlit", "likely_blown",
+                                "likely_edge_black_wedge", "likely_bright_specks"})
 FRAME_KEYS = frozenset(FRAME_NUMBER_BOUNDS) | {
-    "simulation_tick", "frame_health", "frame_health_flags", "ground_band_luma"}
+    "simulation_tick", "frame_health", "frame_health_flags", "ground_band_luma",
+    "analysis_width", "analysis_height", "edge_black", "bright_specks"}
 RESULT_URL = re.compile(
     r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/"
     r"(?:actions/runs/[1-9][0-9]*(?:/artifacts/[1-9][0-9]*)?"
@@ -365,6 +375,60 @@ def finite_number(value: object) -> bool:
         return False
 
 
+def validate_frame_defects(frame: dict, context: str) -> None:
+    """Mirror ValidDefects and the two derived flags in CaptureVerdict.cpp."""
+    width, height = frame["analysis_width"], frame["analysis_height"]
+    require(all(type(value) is int and 0 <= value <= 2**31 - 1 for value in (width, height)),
+            f"{context} analysis dimensions must be non-negative int32 integers")
+    pixels = width * height
+    require(pixels != 0 or width == height == 0, f"{context} analysis dimensions must both be zero or positive")
+    edge, specks = frame["edge_black"], frame["bright_specks"]
+    require(type(edge) is dict and set(edge) == EDGE_BLACK_KEYS, f"{context} edge_black fields")
+    require(type(specks) is dict and set(specks) == BRIGHT_SPECK_KEYS, f"{context} bright_specks fields")
+    for label, count in (("edge_black", edge["pixels"]), ("bright_specks", specks["count"])):
+        require(type(count) is int and 0 <= count <= pixels, f"{context} {label} pixel count")
+    for label, value in (("fraction", edge["fraction"]), ("ring_luma", edge["ring_luma"]),
+                         ("brightest_luma", specks["brightest_luma"])):
+        require(finite_number(value) and 0 <= value <= 1, f"{context} {label} must be in [0, 1]")
+    rate = specks["per_megapixel"]
+    expected_rate = specks["count"] * 1e6 / pixels if pixels else 0.0
+    require(finite_number(rate) and 0 <= rate <= 1e6 and abs(rate - expected_rate) <= 1e-9,
+            f"{context} bright_specks per_megapixel must match count and dimensions")
+    require((specks["brightest_luma"] == 0 if specks["count"] == 0 else specks["brightest_luma"] >= 0.6),
+            f"{context} bright_specks brightest_luma must match count")
+    particles = specks["precipitation_particles"]
+    require(type(particles) is int and 0 <= particles <= 2**64 - 1,
+            f"{context} bright_specks precipitation_particles must be a non-negative uint64 integer")
+    bbox, touches = edge["bbox"], edge["touches"]
+    require(type(bbox) is list and len(bbox) == 4
+            and all(type(value) is int and -(2**31) <= value <= 2**31 - 1 for value in bbox),
+            f"{context} edge_black bbox must contain four int32 integers")
+    require(type(touches) is dict and set(touches) == EDGE_TOUCH_KEYS
+            and all(type(value) is bool for value in touches.values()), f"{context} edge_black touches flags")
+    if edge["pixels"] == 0:
+        require(edge["fraction"] == edge["ring_luma"] == 0 and bbox == [0, 0, 0, 0]
+                and not any(touches.values()), f"{context} empty edge_black must have zero metrics")
+    else:
+        x0, y0, x1, y1 = bbox
+        require(0 <= x0 <= x1 < width and 0 <= y0 <= y1 < height
+                and edge["pixels"] <= (x1 - x0 + 1) * (y1 - y0 + 1)
+                and 2e-5 <= edge["fraction"] <= 0.02
+                and abs(edge["fraction"] - edge["pixels"] / pixels) <= 1e-12
+                and edge["ring_luma"] >= 0.10
+                and touches == {"left": x0 == 0, "right": x1 == width - 1,
+                                "top": y0 == 0, "bottom": y1 == height - 1}
+                and any(touches.values()), f"{context} edge_black metrics must match bbox and dimensions")
+    # CaptureVerdictFrame::bright_specks_evaluated(): no rendered weather and no live particles.
+    evaluated = (all(frame[field] <= 0 for field in ("weather_intensity", "rain_intensity", "storm_intensity"))
+                 and particles == 0)
+    require(type(specks["evaluated"]) is bool and specks["evaluated"] == evaluated,
+            f"{context} bright_specks evaluated must match rendered weather")
+    flags = frame["frame_health_flags"]
+    require(flags["likely_edge_black_wedge"] == (edge["pixels"] != 0)
+            and flags["likely_bright_specks"] == (evaluated and rate >= 8.0),
+            f"{context} frame_health_flags defect flags must match metrics")
+
+
 def validate_frame_records(records: list, mode: str, name: str) -> int:
     anomalous = 0
     previous_tick = -1
@@ -391,6 +455,7 @@ def validate_frame_records(records: list, mode: str, name: str) -> int:
         require(type(flags) is dict and set(flags) == FRAME_HEALTH_FLAGS
                 and all(type(value) is bool for value in flags.values()),
                 f"{context} frame_health_flags must contain exactly the engine boolean flags")
+        validate_frame_defects(frame, context)
         anomalous += flags["anomalous"]
     return anomalous
 
@@ -606,14 +671,20 @@ def validate_check_values(check: dict, records: list, anomalous: int, name: str)
     else:
         bound = {"twilight_cliff": TWILIGHT_LIMIT,
                  "clear_moon_night_underexposed": MOON_NIGHT_LIMIT,
-                 "frame_health": FRAME_HEALTH_LIMIT}[check_id]
+                 "frame_health": FRAME_HEALTH_LIMIT, "edge_black_wedge": 0, "bright_specks": 0}[check_id]
         require(finite_number(limit) and limit == bound,
                 f"{context} limit must equal engine limit {bound}")
         require(finite_number(measured), f"{context} measured must be a finite number")
-        if check_id == "frame_health":
+        if check_id in ("frame_health", "edge_black_wedge", "bright_specks"):
             require(type(measured) is int and measured >= 0,
                     f"{context} measured must be a non-negative integer")
-            require(measured == anomalous, f"{context} measured must equal anomalous frame count")
+            expected_count = anomalous
+            if check_id != "frame_health":
+                eligible = [frame for frame in records
+                            if check_id != "bright_specks" or frame["bright_specks"]["evaluated"]]
+                require(bool(eligible), f"{context} has no evaluated frames")
+                expected_count = sum(frame["frame_health_flags"]["likely_" + check_id] for frame in eligible)
+            require(measured == expected_count, f"{context} measured must equal flagged frame count")
             passed = measured <= limit
         else:
             require(check_id != "clear_moon_night_underexposed" or 0 <= measured <= 255,
@@ -629,6 +700,8 @@ def validate_verdict(data: bytes, name: str, version: str, commits: tuple[str, .
     except GateError as error:
         raise GateError(f"native verdict {name}: {error}") from error
     require(type(report) is dict, f"native verdict {name} must be a JSON object")
+    require(set(report) == VERDICT_KEYS, f"native verdict {name} must contain exactly the engine report fields; "
+            f"missing: {sorted(VERDICT_KEYS - set(report))}; unknown: {sorted(set(report) - VERDICT_KEYS)}")
     require(report.get("schema") == VERDICT_SCHEMA,
             f"native verdict {name} must have schema {VERDICT_SCHEMA}")
     require(report.get("verdict") == "pass",
@@ -681,6 +754,315 @@ def validate_verdict(data: bytes, name: str, version: str, commits: tuple[str, .
     require(not missing, f"native verdict {name} is missing required checks: {', '.join(sorted(missing))}")
 
 
+SMOKE_SCHEMA = "luminumbra.smoke.v2"
+SMOKE_PLATFORM_KEYS = ("system", "release", "machine")
+SMOKE_STEP_IDS = ("boot-menu", "world-and-time-of-day-sweep", "save", "reload")
+SMOKE_RESULTS = frozenset({"pass", "crash", "hang", "nonzero-exit", "unhealthy-frames",
+                           "unclean-shutdown", "world-mismatch", "missing-artifact", "internal-error"})
+# Retained verdict text can double when JSON-escaped; leave room for frame copies.
+SMOKE_LIMIT = 4 * VERDICT_LIMIT
+SMOKE_EXPECTED_FRAMES = 97
+SMOKE_SUN_SPAN = 90
+SMOKE_SLACK_MS = 2000
+SMOKE_HASH = re.compile(r"[0-9a-f]{64}")
+SMOKE_PHASE_SCHEMA = "luminumbra.persistence_runtime_roundtrip_phase.v1"
+# Three fields with at most two lookups each, over at most 97 sweep frames.
+SMOKE_FRAME_PATHS = (("simulation_tick",), ("sun_elevation_degrees",), ("frame_health_flags", "anomalous"))
+
+
+def validate_smoke_platform(host: object) -> None:
+    require(type(host) is dict and set(host) == set(SMOKE_PLATFORM_KEYS), "smoke platform keys")
+    require(host["system"] == "Windows", "smoke platform requires a Windows host")
+    require(all(type(value) is str and 0 < len(value) <= 256 and bool(value.strip())
+                for value in host.values()), "smoke platform metadata must be nonempty strings up to 256 characters")
+
+
+def smoke_frames(records: list, verdict_sha256: str = "") -> dict:
+    """Compute summaries from observations, shared by producer and consumer."""
+    elevations = [frame["sun_elevation_degrees"] for frame in records]
+    return {"count": len(records), "unhealthy": sum(frame["anomalous"] for frame in records),
+            "sun_elevation_min": min(elevations) if elevations else None,
+            "sun_elevation_max": max(elevations) if elevations else None,
+            "verdict_sha256": verdict_sha256, "records": records}
+
+
+def smoke_frame_records(raw: bytes) -> list:
+    """Malformed native frame observations remain an unhealthy, empty measurement."""
+    try:
+        verdict = parse_json(raw, VERDICT_LIMIT)
+        source = verdict["frame_records"]
+        require(type(source) is list and len(source) <= SMOKE_EXPECTED_FRAMES, "sweep frames bound")
+        records = []
+        previous = -1
+        for frame in source:
+            values = []
+            for path in SMOKE_FRAME_PATHS:
+                value = frame
+                for key in path:
+                    value = value[key]
+                values.append(value)
+            tick, sun, anomalous = values
+            require(type(tick) is int and previous < tick <= 2**64 - 1 and type(sun) in (int, float)
+                    and -90 <= sun <= 90 and math.isfinite(sun) and type(anomalous) is bool,
+                    "sweep frame types/order")
+            previous = tick
+            records.append({"simulation_tick": tick, "sun_elevation_degrees": sun, "anomalous": anomalous})
+        return records
+    except (ValueError, KeyError, TypeError):
+        return []
+
+
+def smoke_client_version(identity: dict, version: str) -> str:
+    """Check the client's real --version-json display string, including untagged builds.
+
+    EngineVersion adds an implicit dev suffix and git metadata before a release tag
+    exists. The numeric core and requested prerelease still identify VERSION.
+    """
+    require(type(identity) is dict and all(type(identity.get(key)) is str
+            for key in ("version", "numeric", "git_sha")), "client.version_json identity")
+    core = parse_release_version(version).core
+    suffix = version[len(core):] or "-dev"
+    display = f"{core}{suffix}+{identity['git_sha']}"
+    require(identity["numeric"] == core and identity["version"] in (version, display),
+            "client.version does not match version")
+    return version
+
+
+def smoke_step_result(record: dict, index: int) -> str:
+    step = record["steps"][index]
+    evidence = step["evidence"]
+    if evidence["internal_error"]:
+        return "internal-error"
+    if evidence["timed_out"]:
+        return "hang"
+    code = step["exit_code"]
+    if evidence["crash_files"] or (code is not None and (code < 0 or code >= 0x80000000)):
+        return "crash"
+    if code != 0:
+        return "nonzero-exit"
+    shutdown = evidence["shutdown"]
+    if not shutdown or shutdown != {"schema": "luminumbra.shutdown.v1",
+                                   "complete": True, "jobs_drained": True}:
+        return "unclean-shutdown"
+    if index == 0 and not evidence["menu_captured"]:
+        return "missing-artifact"
+    if index == 1:
+        try:
+            raw = evidence["verdict_json"].encode("utf-8")
+            verdict = parse_json(raw, VERDICT_LIMIT)
+            validate_verdict(raw, "smoke sweep", record["version"], (record["commit"],))
+            frames = record["frames"]
+            if (verdict["mode"] != "timelapse" or frames["count"] != SMOKE_EXPECTED_FRAMES
+                    or frames["unhealthy"] or frames["sun_elevation_min"] is None
+                    or frames["sun_elevation_max"] - frames["sun_elevation_min"] < SMOKE_SUN_SPAN):
+                return "unhealthy-frames"
+        except (GateError, KeyError, TypeError, ValueError):
+            return "unhealthy-frames"
+    if index in (2, 3):
+        artifact = evidence["phase"]
+        phase = "save" if index == 2 else "load"
+        if (not artifact or artifact["schema"] != SMOKE_PHASE_SCHEMA or artifact["phase"] != phase
+                or re.fullmatch(r"[0-9a-f]{16}", artifact["world_hash"]) is None
+                or (index == 2 and not artifact["edited_chunk_ids"])):
+            return "missing-artifact"
+        if index == 3 and artifact["world_hash"] != record["steps"][2]["evidence"]["phase"]["world_hash"]:
+            return "world-mismatch"
+    return "pass"
+
+
+def derive_smoke_result(record: dict) -> str:
+    for index, step in enumerate(record["steps"]):
+        if step["status"] == "skipped":
+            return "missing-artifact"
+        result = smoke_step_result(record, index)
+        if result != "pass":
+            return result
+    return "pass"
+
+
+def validate_smoke_record(data: bytes, name: str, version: str, commits: tuple[str, ...]) -> dict:
+    """Validate successful or failed observations; callers decide whether pass is required."""
+    report = parse_json(data, SMOKE_LIMIT)
+
+    def keys(value, expected, field):
+        require(type(value) is dict and set(value) == set(expected.split()),
+                f"smoke {name} {field} keys")
+
+    def utf8(value, field):
+        try:
+            return value.encode("utf-8")
+        except UnicodeError as error:
+            raise GateError(f"smoke {field} UTF-8") from error
+
+    def integer(value, field, minimum=0):
+        require(type(value) is int and value >= minimum, f"smoke {field} integer")
+
+    def number(value, field, minimum=None):
+        require(type(value) in (int, float) and abs(value) <= 2**53 and math.isfinite(value)
+                and (minimum is None or value >= minimum), f"smoke {field} finite number")
+
+    keys(report, "schema gate version commit platform result failure time_budget_seconds elapsed_ms client steps frames", "record")
+    require(report["schema"] == SMOKE_SCHEMA, "smoke schema")
+    require(report["gate"] == GATE_IDS[-1], "smoke gate")
+    validate_smoke_platform(report["platform"])
+    require(report["version"] == version, "smoke version")
+    commit = report["commit"]
+    require(type(commit) is str and re.fullmatch(r"[0-9a-f]{40}", commit) is not None
+            and commit in {item.lower() for item in commits}, "smoke commit does not match qualified commit")
+    require(type(report["result"]) is str and report["result"] in SMOKE_RESULTS, "smoke result")
+    require(type(report["failure"]) is str and len(report["failure"]) <= 512, "smoke failure")
+    number(report["time_budget_seconds"], "time_budget_seconds", 0.001)
+    integer(report["elapsed_ms"], "elapsed_ms")
+    client = report["client"]
+    keys(client, "name sha256 size version numeric git_sha", "client")
+    require(all(type(value) is str for key, value in client.items() if key != "size"), "smoke client strings")
+    require(bool(client["name"]), "smoke client.name")
+    integer(client["size"], "client.size")
+    # Initialization may fail or exhaust the budget before hashing an executable.
+    if client["sha256"] or report["result"] not in ("internal-error", "hang"):
+        require(client["size"] > 0, "smoke client.size")
+        require(SMOKE_HASH.fullmatch(client["sha256"]) is not None, "smoke client.sha256")
+    else:
+        require(not client["version"] and not client["numeric"] and not client["git_sha"],
+                "smoke client identity before hash")
+    if client["version"] or report["result"] == "pass":
+        require(client["version"] == version, "smoke client.version")
+        require(client["numeric"] == parse_release_version(version).core, "smoke client.numeric")
+        require(VERDICT_SHA.fullmatch(client["git_sha"]) is not None
+                and commit.startswith(client["git_sha"]), "smoke client.git_sha")
+    frames = report["frames"]
+    keys(frames, "count unhealthy sun_elevation_min sun_elevation_max verdict_sha256 records", "frames")
+    require(type(frames["records"]) is list and len(frames["records"]) <= SMOKE_EXPECTED_FRAMES,
+            "smoke frames.records bound")
+    previous = -1
+    for frame in frames["records"]:
+        keys(frame, "simulation_tick sun_elevation_degrees anomalous", "frames.records")
+        integer(frame["simulation_tick"], "frames.simulation_tick")
+        require(frame["simulation_tick"] <= 2**64 - 1, "smoke frames.simulation_tick range")
+        require(frame["simulation_tick"] > previous, "smoke frames.simulation_tick order")
+        previous = frame["simulation_tick"]
+        number(frame["sun_elevation_degrees"], "frames.sun_elevation_degrees")
+        require(-90 <= frame["sun_elevation_degrees"] <= 90, "smoke frames.sun_elevation_degrees range")
+        require(type(frame["anomalous"]) is bool, "smoke frames.anomalous")
+    summary = smoke_frames(frames["records"], frames["verdict_sha256"])
+    for field in ("count", "unhealthy"):
+        integer(frames[field], f"frames.{field}")
+        require(frames[field] == summary[field], f"smoke frames.{field} contradicts records")
+    for field in ("sun_elevation_min", "sun_elevation_max"):
+        if frames[field] is not None:
+            number(frames[field], f"frames.{field}")
+        require(frames[field] == summary[field], f"smoke frames.{field} contradicts records")
+    require(type(frames["verdict_sha256"]) is str, "smoke frames.verdict_sha256")
+    steps = report["steps"]
+    require(type(steps) is list and len(steps) == 4, "smoke steps must contain four steps")
+    failed = False
+    durations = 0
+    for index, step in enumerate(steps):
+        field = f"steps.{SMOKE_STEP_IDS[index]}"
+        keys(step, "id status failure exit_code duration_ms timeout_seconds clean_quit evidence", field)
+        require(step["id"] == SMOKE_STEP_IDS[index], f"smoke {field} id/order")
+        require(type(step["clean_quit"]) is bool, f"smoke {field}.clean_quit")
+        number(step["timeout_seconds"], f"{field}.timeout_seconds", 0.001)
+        evidence = step["evidence"]
+        extra = ("menu_captured version_json" if index == 0 else "verdict_json" if index == 1 else "phase")
+        keys(evidence, "shutdown crash_files timed_out internal_error " + extra, f"{field}.evidence")
+        require(type(evidence["timed_out"]) is bool and type(evidence["internal_error"]) is str
+                and len(evidence["internal_error"]) <= 512, f"smoke {field}.evidence")
+        crash_files = evidence["crash_files"]
+        require(type(crash_files) is list and len(crash_files) <= 64
+                and all(type(item) is str and item for item in crash_files), f"smoke {field}.crash_files")
+        shutdown = evidence["shutdown"]
+        if shutdown is not None:
+            keys(shutdown, "schema complete jobs_drained", f"{field}.shutdown")
+            require(type(shutdown["schema"]) is str and type(shutdown["complete"]) is bool
+                    and type(shutdown["jobs_drained"]) is bool, f"smoke {field}.shutdown")
+        if index == 0:
+            require(type(evidence["menu_captured"]) is bool and type(evidence["version_json"]) is str,
+                    "smoke boot-menu evidence")
+            require(step["status"] != "pass" or bool(evidence["version_json"]),
+                    "smoke client.version_json missing")
+            if evidence["version_json"] and report["result"] != "internal-error":
+                identity = parse_json(utf8(evidence["version_json"], "client.version_json"), RECORD_LIMIT)
+                require(type(identity) is dict, "smoke client.version_json")
+                require(smoke_client_version(identity, version) == client["version"]
+                        and identity["numeric"] == client["numeric"]
+                        and identity["git_sha"] == client["git_sha"], "smoke client identity")
+        elif index == 1:
+            require(type(evidence["verdict_json"]) is str, "smoke sweep.verdict_json")
+            raw = utf8(evidence["verdict_json"], "sweep.verdict_json")
+            require(frames["verdict_sha256"] == (hashlib.sha256(raw).hexdigest() if raw else ""),
+                    "smoke frames.verdict_sha256 contradicts verdict")
+            source = smoke_frame_records(raw)
+            require(source == frames["records"], "smoke frames.records contradict verdict")
+        elif evidence["phase"] is not None:
+            artifact = evidence["phase"]
+            keys(artifact, "schema phase world_hash" + (" edited_chunk_ids" if index == 2 else ""), f"{field}.phase")
+            require(all(type(artifact[key]) is str for key in ("schema", "phase", "world_hash")),
+                    f"smoke {field}.world_hash")
+            if index == 2:
+                ids = artifact["edited_chunk_ids"]
+                require(type(ids) is list and len(ids) <= 65536
+                        and all(type(item) is str and re.fullmatch(r"[0-9]{1,20}", item) for item in ids),
+                        "smoke save.edited_chunk_ids")
+        if failed:
+            require(step["status"] == "skipped" and step["failure"] == ""
+                    and step["exit_code"] is None and step["duration_ms"] is None
+                    and not step["clean_quit"], f"smoke {field} skipped")
+            require(not evidence["timed_out"] and not evidence["internal_error"]
+                    and not crash_files and shutdown is None, f"smoke {field} skipped evidence")
+            require((index != 1 or evidence["verdict_json"] == "")
+                    and (index not in (2, 3) or evidence["phase"] is None),
+                    f"smoke {field} skipped evidence")
+            continue
+        require(step["status"] in ("pass", "fail"), f"smoke {field}.status")
+        require(step["exit_code"] is None or type(step["exit_code"]) is int, f"smoke {field}.exit_code")
+        require(step["exit_code"] is not None or evidence["timed_out"] or evidence["internal_error"],
+                f"smoke {field}.exit_code missing")
+        integer(step["duration_ms"], f"{field}.duration_ms")
+        durations += step["duration_ms"]
+        actual = smoke_step_result(report, index)
+        require(step["failure"] == ("" if actual == "pass" else actual)
+                and step["status"] == ("pass" if actual == "pass" else "fail"),
+                f"smoke {field}.failure contradicts {actual}")
+        clean = step["exit_code"] == 0 and shutdown == {
+            "schema": "luminumbra.shutdown.v1", "complete": True, "jobs_drained": True}
+        require(step["clean_quit"] == clean, f"smoke {field}.clean_quit")
+        if actual == "pass":
+            require(step["duration_ms"] <= step["timeout_seconds"] * 1000 + SMOKE_SLACK_MS,
+                    f"smoke {field}.duration_ms exceeds timeout_seconds")
+        failed = actual != "pass"
+    require(durations <= report["elapsed_ms"], "smoke elapsed_ms less than step durations")
+    result = derive_smoke_result(report)
+    require(report["result"] == result, "smoke result contradicts steps")
+    if result == "pass":
+        require(report["failure"] == "", "smoke failure must be empty on pass")
+        require(report["elapsed_ms"] <= report["time_budget_seconds"] * 1000 + SMOKE_SLACK_MS,
+                "smoke elapsed_ms exceeds time_budget_seconds")
+    else:
+        first = next(step for step in steps if step["status"] == "fail")
+        require(first["id"] in report["failure"] and result in report["failure"], "smoke failure must name step and result")
+    return report
+
+
+@contextmanager
+def open_regular_file(path: Path):
+    """Refuse links/special files; verify and read one descriptor on both platforms."""
+    identity = os.lstat(path)
+    require(stat.S_ISREG(identity.st_mode), f"file {path.name} must be a regular file")
+    flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+             | getattr(os, "O_NOFOLLOW", 0))
+    descriptor = os.open(path, flags)
+    try:
+        opened = os.fstat(descriptor)
+        require(stat.S_ISREG(opened.st_mode) and os.path.samestat(identity, opened),
+                f"file {path.name} identity changed before read")
+        # The descriptor is owned here, including when stream construction fails.
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            yield stream, opened
+    finally:
+        os.close(descriptor)
+
+
 def read_verdict_file(root: Path, name: str, directory_fd: int | None) -> bytes:
     path = root / name if directory_fd is None else name
     options = {} if directory_fd is None else {"dir_fd": directory_fd}
@@ -695,7 +1077,8 @@ def read_verdict_file(root: Path, name: str, directory_fd: int | None) -> bytes:
             require(stat.S_ISREG(opened.st_mode) and os.path.samestat(before, opened)
                     and os.path.samestat(opened, os.lstat(path, **options)),
                     f"native verdict {name} must remain the same regular file")
-            return stream.read(VERDICT_LIMIT + 1)
+            # smoke.json retains sweep frame copies, so it gets the larger smoke bound.
+            return stream.read((SMOKE_LIMIT if name == "smoke.json" else VERDICT_LIMIT) + 1)
     except OSError as error:
         raise GateError(f"native verdict {name} is unreadable: {error.strerror or error}") from error
 
@@ -734,17 +1117,39 @@ def read_verdict_directory(directory: object) -> dict[str, bytes]:
             os.close(directory_fd)
 
 
-def validate_verdict_files(files: Mapping[str, bytes], version: str, commits: tuple[str, ...]) -> list[str]:
+def validate_verdict_files(files: Mapping[str, bytes], version: str, commits: tuple[str, ...],
+                           *, require_smoke: bool = False) -> list[str]:
+    """Require capture verdicts; when requiring smoke, commits[0] is the qualified commit.
+
+    Later commits may identify native captures made after the gate-record-only tag
+    change. Smoke still qualifies the underlying build and persistence session.
+    """
     require(bool(files), "native verdict files contain no .json verdict files")
     require(len(files) <= VERDICT_FILE_LIMIT, "native verdict directory has too many files")
+    verdict_count = 0
+    smoke_count = 0
     for name in sorted(files):
-        validate_verdict(files[name], name, version, commits)
+        data = files[name]
+        schema = parse_json(data, SMOKE_LIMIT)
+        if type(schema) is dict and schema.get("schema") == SMOKE_SCHEMA:
+            require(name == "smoke.json", "smoke record must be named smoke.json")
+            smoke = validate_smoke_record(data, name, version, commits[:1] if require_smoke else commits)
+            require(smoke["result"] == "pass", "smoke result is not pass")
+            smoke_count += 1
+        else:
+            require(name != "smoke.json", "smoke.json must contain smoke schema")
+            validate_verdict(data, name, version, commits)
+            verdict_count += 1
+    require(verdict_count > 0, "native verdict directory contains no capture verdicts")
+    require(not require_smoke or smoke_count == 1, "native verdict directory requires smoke.json")
     return sorted(files)
 
 
-def validate_native_verdicts(directory: object, version: str, commits: tuple[str, ...]) -> list[str]:
-    """Fail closed unless the directory holds at least one .json file and all of them pass."""
-    return validate_verdict_files(read_verdict_directory(directory), version, commits)
+def validate_native_verdicts(directory: object, version: str, commits: tuple[str, ...],
+                             *, require_smoke: bool = False) -> list[str]:
+    """Fail closed unless the directory holds capture verdicts that all pass (and smoke, if required)."""
+    return validate_verdict_files(read_verdict_directory(directory), version, commits,
+                                  require_smoke=require_smoke)
 
 
 def validate_evidence(evidence: str, qualified: str, gate_id: str) -> None:
@@ -1043,8 +1448,7 @@ def main() -> int:
     parser.add_argument("--statuses", required=True,
                         help="commit-status HTTP header/JSON page stream file")
     parser.add_argument("--verdicts",
-                        help="directory of native luminumbra.verdict.v1 files; required, and "
-                             "every file must pass")
+                        help="directory of passing native verdicts and required smoke.json")
     args = parser.parse_args()
     try:
         repository_endpoint(args.repository, args.repository_id, "rules/branches/main")
@@ -1052,7 +1456,7 @@ def main() -> int:
         require(args.branch != "-", "branch must be a file; stdin is reserved for check runs")
         require(args.statuses != "-", "statuses must be a file; stdin is reserved for check runs")
         qualified = validate_git_record(args.repo_root, args.version, args.tag_commit)
-        validate_native_verdicts(args.verdicts, args.version, (args.tag_commit, qualified))
+        validate_native_verdicts(args.verdicts, args.version, (qualified, args.tag_commit), require_smoke=True)
         contexts = required_contexts(parse_rules_pages(read_bytes(args.rules, RULES_LIMIT),
                                                      args.repository, args.repository_id),
                                      classic_required_contexts(read_json(args.branch, RULES_LIMIT)))

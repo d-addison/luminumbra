@@ -284,6 +284,10 @@ then to code.
 
 ## Render capture state
 
+For Windows OpenGL GPU evidence with RenderDoc or Nsight Graphics, follow the
+[GPU capture recipe](gpu-capture-recipe.md), including the separate timestamp run
+and CPU-side PIX comparison.
+
 The default `--render-benchmark` camera is `(8,56,8)`, yaw `35`, pitch `-6`,
 with render time of day `0.04`. Streaming and rendering use that pose after
 player simulation. Explicit `--cam-pos` or scene camera settings take precedence;

@@ -59,6 +59,7 @@ PYTHON_TESTS = (
     "tools/ci/test_checklist_xref.py",
     "tools/ci/test_self_hosted_admission.py",
     "tools/ci/test_subprocess_env_inherit.py",
+    "tools/ci/test_wallclock_waits.py",
     "tools/ci/test_replay_source_contract.py",
     "tools/ci/test_engine_game_boundary.py",
     "test/tools/test_region_fixture_capture_contract.py",
@@ -126,6 +127,7 @@ PYTHON_TESTS = (
     "tools/release/test_verify_release.py",
     "tools/release/test_release_cut.py",
     "tools/release/test_release_records.py",
+    "tools/release/test_native_smoke.py",
     "tools/release/test_validate_release_gates.py",
     "tools/assets/test_acquire.py",
     "tools/audio/test_bank_validate.py",
@@ -174,6 +176,7 @@ PYTHON_MODULES = {
     "tools/release/generate_sbom.py", "tools/release/validate_sbom.py",
     "tools/release/verify_release.py", "tools/release/validate_release_gates.py",
     "tools/release/release_cut.py", "tools/release/release_records.py",
+    "tools/release/native_smoke.py",
     "tools/release/resolve_release_target.py",
     "tools/assets/acquire.py",
     "tools/audio/bank_validate.py", "tools/persistence/save_receipt.py",
@@ -272,6 +275,7 @@ CI_ENTRYPOINTS = (
         "tools/release/validate_sbom.py", "tools/release/validate_release_gates.py",
         "tools/release/verify_release.py",
         "tools/release/release_cut.py", "tools/release/release_records.py",
+        "tools/release/native_smoke.py",
         "tools/release/resolve_release_target.py",
     }
     | {path for path in AUTHORING_PYTHON_FILES
