@@ -35,6 +35,9 @@ CaptureVerdictFrame Frame(std::uint64_t tick, double elevation, double luma) {
     frame.sun_elevation_degrees = elevation;
     frame.moon_illumination = 1.0;
     frame.mean_display_luma = luma;
+    // A real capture always has a non-empty analysis image; a zero area is a separate case.
+    frame.defects.analysis_width = 100;
+    frame.defects.analysis_height = 100;
     return frame;
 }
 
@@ -832,6 +835,51 @@ TEST(CaptureVerdict, BrightSpecksWaitForRenderedPrecipitationToDrain) {
     EXPECT_EQ(drained_record.at("bright_specks").at("precipitation_particles"), 0);
     EXPECT_TRUE(drained_record.at("bright_specks").at("evaluated"));
     EXPECT_TRUE(drained_record.at("frame_health_flags").at("likely_bright_specks"));
+}
+
+TEST(CaptureVerdict, ZeroAreaAnalysisNeverCountsAsMeasuredDefectChecks) {
+    // A 1x1600 frame downsamples to an empty analysis image: nothing was scanned for defects.
+    const auto narrow = AnalyzeFrameHealth(1, 1600, std::vector<unsigned char>(4800, 100));
+    ASSERT_TRUE(narrow.ok);
+    ASSERT_EQ(narrow.defects.analysis_width, 0);
+    ASSERT_EQ(narrow.defects.analysis_height, 0);
+    auto empty_frame = Frame(0, 20, 100);
+    empty_frame.defects = narrow.defects;
+    EXPECT_FALSE(empty_frame.bright_specks_evaluated());
+    EXPECT_FALSE(empty_frame.likely_bright_specks());
+    EXPECT_FALSE(empty_frame.defects.likely_edge_black_wedge());
+
+    CaptureVerdict verdict(CaptureVerdictMode::Survey);
+    ASSERT_TRUE(verdict.append(empty_frame));
+    for (const auto* id : {"edge_black_wedge", "bright_specks"}) {
+        const auto check = FindCheck(verdict, id);
+        EXPECT_EQ(check.at("status"), "unmeasured") << id;
+        EXPECT_TRUE(check.at("measured").is_null()) << id;
+    }
+    EXPECT_EQ(verdict.evaluate().status, CaptureVerdictStatus::Unmeasured);
+    const auto record = Json::parse(verdict.evaluate().json).at("frame_records").at(0);
+    EXPECT_EQ(record.at("analysis_width"), 0);
+    EXPECT_EQ(record.at("analysis_height"), 0);
+    EXPECT_FALSE(record.at("bright_specks").at("evaluated"));
+    EXPECT_FALSE(record.at("frame_health_flags").at("likely_bright_specks"));
+    EXPECT_FALSE(record.at("frame_health_flags").at("likely_edge_black_wedge"));
+
+    // Zero-area frames add nothing to a measured count: only the scanned frame is evaluated.
+    auto flagged = Frame(1, 20, 100);
+    flagged.defects = {.analysis_width = 1000,
+                       .analysis_height = 1000,
+                       .edge_black = {},
+                       .bright_speck_count = 9,
+                       .bright_speck_per_megapixel = 9.0,
+                       .brightest_speck_luma = 1.0};
+    ASSERT_TRUE(verdict.append(flagged));
+    const auto specks = FindCheck(verdict, "bright_specks");
+    EXPECT_EQ(specks.at("status"), "fail");
+    EXPECT_EQ(specks.at("measured"), 1);
+    EXPECT_EQ(specks.at("detail").get<std::string>().find("first flagged frame index 1:"), 0);
+    const auto wedge = FindCheck(verdict, "edge_black_wedge");
+    EXPECT_EQ(wedge.at("status"), "pass");
+    EXPECT_EQ(wedge.at("measured"), 0);
 }
 
 TEST(CaptureVerdict, RenderedWeatherStoresParticleCountForDrivenAndLegacyDryStates) {
