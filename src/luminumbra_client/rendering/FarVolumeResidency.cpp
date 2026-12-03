@@ -329,7 +329,7 @@ FarVolumeResidency::Headroom(std::size_t number,
     const bool planning = mode != AdmissionMode::Upload;
     if (mode == AdmissionMode::SelectVictims) {
         // Validate the whole selection before marking any victim. Both walks
-        // use the same starting charge snapshot, independent of worker timing.
+        // use the same projected charge, independent of worker timing.
         const auto preflight =
             Headroom(number, bytes, preserve, protected_entry, AdmissionMode::Preflight);
         if (!preflight.admitted)
@@ -338,23 +338,19 @@ FarVolumeResidency::Headroom(std::size_t number,
     auto* pool = memory_.Pool(number);
     auto& tier = RequireEngaged(tiers_[number - 1]);
     auto used = planning ? tier.admission_used : pool->used();
-    if (planning) {
-        // At most entry_slots charged descriptors; earlier selections are a
-        // virtual release until the entire tier's victim set has been chosen.
-        for (const auto& entry : tier.entries) {
-            if (!entry.admission_victim)
-                continue;
-            used -= std::min(used, entry.uploaded.gpu_bytes());
-            if (entry.completion)
-                used -= std::min(used, entry.completion->retained_bytes());
-        }
-    }
     const auto fits = [&] {
         return bytes <= pool->limit() && used <= pool->limit() - bytes;
     };
+    const auto admit = [&] {
+        // fits() bounds this sum by the pool limit. Commit virtual releases and
+        // reserve this plan's peak once, only after a successful selection.
+        if (mode == AdmissionMode::SelectVictims)
+            tier.admission_used = used + bytes;
+        return HeadroomAdmission{true, false};
+    };
     HeadroomAdmission admission;
     if (fits())
-        return {true, false};
+        return admit();
     if (number == World::kFarTierCount || bytes > pool->limit())
         return {};
     if (!planning && !protected_entry)
@@ -415,7 +411,7 @@ FarVolumeResidency::Headroom(std::size_t number,
         if (entry.completion)
             used -= std::min(used, entry.completion->retained_bytes());
         if (fits())
-            return {true, false};
+            return admit();
     }
     admission.evicts_protected = skipped_protected;
     return admission;
@@ -451,8 +447,8 @@ void FarVolumeResidency::PrepareAdmission(const FarVolumeFrameLimits& limits,
             pending += entry.eligibility == FarVolumeEligibility::Pending;
             entry.admission_protected = false;
             entry.admission_victim = false;
-            entry.admission_build_planned = false;
-            entry.admission_upload_planned = false;
+            entry.admission_build_plan = AdmissionPlan::Unplanned;
+            entry.admission_upload_plan = AdmissionPlan::Unplanned;
             if (limits.uploads == 0 || entry.eligibility != FarVolumeEligibility::Ready ||
                 !entry.completion || entry.uploaded.gpu_bytes() == 0)
                 continue;
@@ -467,8 +463,8 @@ void FarVolumeResidency::PrepareAdmission(const FarVolumeFrameLimits& limits,
         // A Pending request may take a result slot before any Wanted request.
         build_slots -= std::min(build_slots, pending);
         // order is geometric distance, then canonical key, at this point.
-        // Select the union of successful headroom preflights against starting
-        // charges, without assuming that any backend upload will succeed.
+        // Reserve every successful plan against projected charges, without
+        // assuming any backend upload will succeed or release retained bytes.
         for (const auto index : tier.order) {
             auto& entry = tier.entries[index];
             if (entry.admission_victim)
@@ -478,28 +474,30 @@ void FarVolumeResidency::PrepareAdmission(const FarVolumeFrameLimits& limits,
                 ++upload_preflights;
                 const auto bytes = UploadBytes(entry.completion->mesh());
                 if (bytes && *bytes <= remaining_upload_bytes) {
-                    // Record failed probes too, but not byte-budget deferrals.
-                    entry.admission_upload_planned = true;
-                    if (Headroom(n,
-                                 *bytes,
-                                 RequireEngaged(entry.desired).identity.key,
-                                 nullptr,
-                                 AdmissionMode::SelectVictims)
-                            .admitted)
+                    const bool admitted = Headroom(n,
+                                                   *bytes,
+                                                   RequireEngaged(entry.desired).identity.key,
+                                                   nullptr,
+                                                   AdmissionMode::SelectVictims)
+                                              .admitted;
+                    entry.admission_upload_plan =
+                        admitted ? AdmissionPlan::Admitted : AdmissionPlan::Refused;
+                    if (admitted)
                         remaining_upload_bytes -= *bytes;
                 }
             } else if (has_producer && build_preflights < limits.builds && build_slots != 0 &&
                        entry.eligibility == FarVolumeEligibility::Wanted) {
                 ++build_preflights;
-                // Record failed preflights too: those remain terminal refusals.
-                entry.admission_build_planned = true;
                 const auto& desired = RequireEngaged(entry.desired);
-                if (Headroom(n,
-                             desired.build_headroom_bytes,
-                             desired.identity.key,
-                             nullptr,
-                             AdmissionMode::SelectVictims)
-                        .admitted)
+                const bool admitted = Headroom(n,
+                                               desired.build_headroom_bytes,
+                                               desired.identity.key,
+                                               nullptr,
+                                               AdmissionMode::SelectVictims)
+                                          .admitted;
+                entry.admission_build_plan =
+                    admitted ? AdmissionPlan::Admitted : AdmissionPlan::Refused;
+                if (admitted)
                     --build_slots;
             }
         }
@@ -595,9 +593,9 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
             return;
         const auto& desired = RequireEngaged(entry.desired);
         const bool admitted = Headroom(n, *bytes, desired.identity.key).admitted;
-        // Motion can expose a Ready upload outside the geometric plan. Retain
-        // its completion and attempt until a round can select its own victims.
-        if (!admitted && !entry.admission_upload_planned)
+        // Unplanned uploads and successful plans facing new live pressure keep
+        // their completion and attempt until the next geometric admission round.
+        if (!admitted && entry.admission_upload_plan != AdmissionPlan::Refused)
             return;
         ++result.upload_attempts;
         ++result.tiers[n - 1].upload_attempts;
@@ -608,13 +606,20 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
         const auto remaining = limits.upload_bytes - result.upload_bytes;
         result.upload_bytes += *bytes;
         result.tiers[n - 1].upload_bytes += *bytes;
+        FarVolumeUploadError error = FarVolumeUploadError::None;
         if (!UploadFarVolume(*entry.completion,
                              desired.identity,
                              desired.intent,
                              memory_,
                              remaining,
                              backend,
-                             entry.uploaded)) {
+                             entry.uploaded,
+                             &error)) {
+            // A worker can consume headroom between the live probe and reserve.
+            // Preserve successfully planned work through that admission race too.
+            if (error == FarVolumeUploadError::AdmissionRefused &&
+                entry.admission_upload_plan == AdmissionPlan::Admitted)
+                return;
             Reject(entry, result);
             return;
         }
@@ -718,10 +723,10 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
                 (producer &&
                  Headroom(n, entry.desired->build_headroom_bytes, entry.desired->identity.key)
                      .admitted);
-            // Motion ordering or an upload-freed result slot can expose an
-            // unplanned build. Defer pressure without expanding the victim set
-            // or consuming an attempt; the next round can plan this request.
-            if (!build_admitted && producer && !entry.admission_build_planned)
+            // Only failed planning may latch a headroom refusal. Motion can
+            // expose unplanned work, and producers/workers can consume more than
+            // projected; defer both without expanding the geometric victim set.
+            if (!build_admitted && producer && entry.admission_build_plan != AdmissionPlan::Refused)
                 continue;
             ++result.build_attempts;
             ++result.tiers[n - 1].build_attempts;

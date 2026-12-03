@@ -150,14 +150,20 @@ public:
     FarVolumeAdmissionWork AdmissionWork() const;
 
 private:
+    enum class AdmissionPlan : std::uint8_t {
+        Unplanned,
+        Admitted,
+        Refused
+    };
     struct Entry {
         std::optional<FarVolumeWantedRequest> desired;
         FarVolumeEligibility eligibility = FarVolumeEligibility::Wanted;
         std::optional<FarVolumeQueueCompletion> completion;
         FarVolumeUploadedTile uploaded;
         double distance = 0, eviction_distance = 0;
-        bool admission_protected = false, admission_victim = false, admission_build_planned = false;
-        bool admission_upload_planned = false;
+        bool admission_protected = false, admission_victim = false;
+        AdmissionPlan admission_build_plan = AdmissionPlan::Unplanned;
+        AdmissionPlan admission_upload_plan = AdmissionPlan::Unplanned;
     };
     struct Tier {
         static std::size_t IndexSize(std::size_t, const FarVolumeQueueLimits&);
@@ -192,7 +198,8 @@ private:
         Preflight,
         SelectVictims
     };
-    // Planning selects victims against a fixed snapshot of starting charges.
+    // Planning reserves each admitted peak against projected charges, including
+    // earlier plans and virtual victim releases, without assuming upload success.
     // Upload probes cannot select additional victims.
     HeadroomAdmission Headroom(std::size_t tier,
                                std::uint64_t bytes,

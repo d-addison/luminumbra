@@ -7212,17 +7212,18 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
 
 
 class FarResidencyAdmissionWiring(unittest.TestCase):
-    def test_unplanned_build_pressure_defers_before_attempts_or_rejection(self):
+    def test_unplanned_and_admitted_build_pressure_defers_before_attempts_or_rejection(self):
         source = read(CLIENT / "rendering/FarVolumeResidency.cpp")
         prepare = block(source, "void FarVolumeResidency::PrepareAdmission(")
-        self.assertIn("entry.admission_build_planned = false;", prepare)
+        self.assertIn("entry.admission_build_plan = AdmissionPlan::Unplanned;", prepare)
         planned = block(prepare, "entry.eligibility == FarVolumeEligibility::Wanted)")
-        self.assertIn("entry.admission_build_planned = true;", planned)
-        self.assertLess(planned.index("entry.admission_build_planned = true;"),
-                        planned.index("Headroom("))
+        self.assertIn("entry.admission_build_plan = admitted ? AdmissionPlan::Admitted", compact(planned))
+        self.assertIn(": AdmissionPlan::Refused;", planned)
+        self.assertLess(planned.index("Headroom("), planned.index("entry.admission_build_plan ="))
         advance = block(source, "FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(")
         dispatch = advance[advance.index("// One global dispatch budget;"):]
-        guard = re.search(r"if \((!build_admitted && producer && !entry\.admission_build_planned)\)\s*continue;",
+        guard = re.search(r"if \((!build_admitted && producer &&\s*"
+                          r"entry\.admission_build_plan != AdmissionPlan::Refused)\)\s*continue;",
                           dispatch)
         self.assertIsNotNone(guard)
         self.assertLess(guard.start(), dispatch.index("++result.build_attempts;"))
@@ -7232,13 +7233,37 @@ class FarResidencyAdmissionWiring(unittest.TestCase):
         self.assertNotIn("AdmissionMode::SelectVictims", dispatch)
         for admitted in (False, True):
             for has_producer in (False, True):
-                for was_planned in (False, True):
-                    with self.subTest(admitted=admitted, producer=has_producer, planned=was_planned):
+                for plan in (0, 1, 2):
+                    with self.subTest(admitted=admitted, producer=has_producer, plan=plan):
                         deferred = cpp_expression(guard.group(1), **{
                             "build_admitted": admitted, "producer": has_producer,
-                            "entry.admission_build_planned": was_planned,
+                            "entry.admission_build_plan": plan, "AdmissionPlan::Refused": 2,
                         })
-                        self.assertEqual(deferred, not admitted and has_producer and not was_planned)
+                        self.assertEqual(deferred, not admitted and has_producer and plan != 2)
+
+    def test_successful_plans_reserve_projected_charge_on_every_fit_route(self):
+        source = read(CLIENT / "rendering/FarVolumeResidency.cpp")
+        headroom = block(source, "FarVolumeResidency::Headroom(std::size_t")
+        fits = block(headroom, "const auto fits =")
+        self.assertIn("bytes <= pool->limit() && used <= pool->limit() - bytes", fits)
+        self.assertTrue("const auto admit =" in headroom,
+                        "successful plans must commit their projected peak charge")
+        commit = block(headroom, "const auto admit =")
+        self.assertIn("if (mode == AdmissionMode::SelectVictims)", commit)
+        self.assertIn("tier.admission_used = used + bytes;", commit)
+        self.assertEqual(headroom.count("return admit();"), 2)
+        # Selected victims have already been subtracted from projected use;
+        # revisiting them would spend the same release twice.
+        self.assertNotIn("for (const auto& entry : tier.entries)", headroom)
+        prepare = block(source, "void FarVolumeResidency::PrepareAdmission(")
+        for kind in ("upload", "build"):
+            self.assertIn("entry.admission_" + kind + "_plan = admitted ? AdmissionPlan::Admitted",
+                          compact(prepare))
+        advance = block(source, "FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(")
+        upload = block(advance, "const auto upload =")
+        self.assertIn("entry.admission_upload_plan != AdmissionPlan::Refused", upload)
+        self.assertIn("error == FarVolumeUploadError::AdmissionRefused", upload)
+        self.assertIn("entry.admission_upload_plan == AdmissionPlan::Admitted", upload)
 
     def test_eviction_membership_is_committed_before_motion_orders_uploads(self):
         source = read(CLIENT / "rendering/FarVolumeResidency.cpp")
