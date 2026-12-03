@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Deterministic shader cache evidence and runtime wiring regressions."""
+import codecs
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_shader_cache_evidence as checker
+
+ROOT = Path(__file__).resolve().parents[2]
+# The same complete literals are pinned in ProgramBinaryCache_test.cpp. Reading
+# them here too makes changes to either side fail until both grammars agree.
+ENABLED = ('[shader-cache] summary state=enabled reason=none formats=2 hits=1 misses=2 '
+           'rejects=3 stores=4 skip_zero_length=5 skip_too_large=6 skip_short_write=7 '
+           'skip_unlisted_format=8 skip_write_failed=9 skip_exception=10')
+DISABLED = ('[shader-cache] summary state=disabled reason=format_count_out_of_range formats=0 '
+            'hits=0 misses=0 rejects=0 stores=0 skip_zero_length=0 skip_too_large=0 '
+            'skip_short_write=0 skip_unlisted_format=0 skip_write_failed=0 skip_exception=0')
+UNPROBED = ('[shader-cache] summary state=unprobed reason=none formats=0 hits=0 misses=0 '
+            'rejects=0 stores=0 skip_zero_length=0 skip_too_large=0 skip_short_write=0 '
+            'skip_unlisted_format=0 skip_write_failed=0 skip_exception=0')
+COLD = ENABLED.replace('hits=1', 'hits=0').replace('rejects=3', 'rejects=0')
+WARM = ENABLED.replace('rejects=3', 'rejects=0')
+
+
+class ShaderCacheEvidenceTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def log(self, text, name='client.log', encoding='utf-8'):
+        path = self.root / name
+        path.write_bytes(text.encode(encoding))
+        return path
+
+    def cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = checker.main(list(args))
+        return code, out.getvalue(), err.getvalue()
+
+    def judge(self, text, run='cold'):
+        code, out, err = self.cli('--' + run, str(self.log(text)), '--json')
+        return code, json.loads(out)['runs'][0] if out else err
+
+    def test_evidence_shaped_log_missing_summary_is_red(self):
+        text = ''.join(f'[12:01:54] LUMINUMBRA: {message}\n' for message in (
+            'Starting client', 'Window created', 'GL vendor: Mesa',
+            'GL renderer: D3D12', 'Loading shaders', 'Renderer initialized',
+            'Main menu ready', 'Shutdown complete'))
+        text += 'egl: failed to create dri2 screen\n'
+        code, result = self.judge(text)
+        self.assertEqual(code, 3)
+        self.assertEqual(result['reason'], 'summary line missing')
+        self.assertIsNone(result['counters'])
+
+    def test_each_unavailable_reason_is_unevaluated_for_both_runs(self):
+        for reason in checker.REASONS:
+            for run in ('cold', 'warm'):
+                with self.subTest(reason=reason, run=run):
+                    code, result = self.judge(DISABLED.replace('format_count_out_of_range', reason), run)
+                    self.assertEqual(code, 3)
+                    self.assertIn(reason, result['reason'])
+                    self.assertEqual(result['counters']['state'], 'disabled')
+        code, result = self.judge(UNPROBED)
+        self.assertEqual(code, 3)
+        self.assertIn('unprobed reason=none', result['reason'])
+
+    def test_cold_stored_nothing_reports_skip_counters(self):
+        code, result = self.judge(COLD.replace('stores=4', 'stores=0'))
+        self.assertEqual(code, 3)
+        self.assertEqual(result['reason'], 'cold run stored nothing')
+        self.assertEqual(result['counters']['misses'], 2)
+        for token, count in zip(checker.SKIPS, range(5, 11)):
+            self.assertEqual(result['counters']['skip_' + token], count)
+
+    def test_valid_cold_and_warm_cli_subprocess(self):
+        cold = self.log('[12:01:54] LUMINUMBRA: ' + COLD + '\r\n', 'cold.log')
+        warm = self.log(WARM + '\r\n', 'warm.log', 'utf-16')
+        result = subprocess.run([sys.executable, '-I', '-B', checker.__file__,
+                                 '--cold', str(cold), '--warm', str(warm), '--json'],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = json.loads(result.stdout)
+        self.assertEqual(document['verdict'], 'pass')
+        self.assertEqual([run['verdict'] for run in document['runs']], ['pass', 'pass'])
+        code, output, _ = self.cli('--cold', str(cold))
+        self.assertEqual(code, 0)
+        self.assertIn('cold: pass:', output)
+        self.assertIn('skip_exception', output)
+        self.assertEqual(self.judge(WARM, 'warm')[0], 0)
+
+    def test_cold_hits_and_warm_rejects_fail_even_with_missing_stores_or_hits(self):
+        for text in (ENABLED, ENABLED.replace('stores=4', 'stores=0')):
+            code, result = self.judge(text)
+            self.assertEqual(code, 1)
+            self.assertIn('not a cold run', result['reason'])
+        for text in (ENABLED, ENABLED.replace('hits=1', 'hits=0')):
+            code, result = self.judge(text, 'warm')
+            self.assertEqual(code, 1)
+            self.assertIn('rejected', result['reason'])
+        code, result = self.judge(COLD, 'warm')
+        self.assertEqual(code, 3)
+        self.assertIn('cannot be called warm', result['reason'])
+
+    def test_aggregate_failure_and_invalid_input_dominate_missing_evidence(self):
+        missing = self.log('ordinary client log', 'missing.log')
+        failed = self.log(ENABLED, 'failed.log')
+        self.assertEqual(self.cli('--cold', str(missing), '--warm', str(failed))[0], 1)
+        self.assertEqual(self.cli('--cold', str(failed), '--warm', str(missing))[0], 1)
+        self.assertEqual(self.cli('--cold', str(self.log(COLD)), '--warm', str(missing))[0], 3)
+        invalid = self.log(COLD + ' unknown=1', 'invalid.log')
+        self.assertEqual(self.cli('--cold', str(failed), '--warm', str(invalid))[0], 2)
+
+    def test_last_summary_only_and_prefixes(self):
+        self.assertEqual(self.judge(DISABLED + '\n[12:01:54] LUMINUMBRA: ' + COLD)[0], 0)
+        self.assertEqual(self.judge(COLD + '\n' + DISABLED)[0], 3)
+        self.assertEqual(self.judge('[shader-cache] summary malformed\n' + COLD)[0], 0)
+        self.assertEqual(self.judge(COLD + '\n[shader-cache] summary malformed')[0], 2)
+
+    def test_malformed_and_unknown_fields_are_invalid(self):
+        cases = (
+            COLD + ' unknown=1', COLD + ' hits=0', COLD.replace(' hits=0', ''),
+            COLD.replace('hits=0', 'hits=-1'), COLD.replace('hits=0', 'hits=1.0'),
+            COLD.replace('hits=0', 'hits=+1'), COLD.replace('hits=0', 'hits=one'),
+            COLD.replace('state=enabled', 'state=unknown'),
+            COLD.replace('reason=none', 'reason=exception'),
+            DISABLED.replace('reason=format_count_out_of_range', 'reason=none'),
+            DISABLED.replace('reason=format_count_out_of_range', 'reason=unknown'),
+            COLD.replace('hits=0', f'hits={1 << 64}'),
+            COLD.replace('hits=0', 'hits=' + '1' * 21),
+            COLD.replace('hits=0 misses=2', 'misses=2 hits=0'),
+            '[shader-cache] summary', COLD + ' ',
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self.judge(text)[0], 2)
+        code, result = self.judge(COLD.replace('stores=4', f'stores={checker.MAX_COUNTER}'))
+        self.assertEqual(code, 0)
+        self.assertEqual(result['counters']['stores'], checker.MAX_COUNTER)
+
+    def test_limits_text_and_file_refusals(self):
+        for text in ('x' * (checker.MAX_LINE_CHARS + 1),
+                     'x\n' * (checker.MAX_RECORDS + 1), COLD + '\x00', COLD + '\n\x00'):
+            with self.subTest(size=len(text)):
+                self.assertEqual(self.judge(text)[0], 2)
+        for text in ('x' * checker.MAX_LINE_CHARS, 'x\n' * checker.MAX_RECORDS):
+            self.assertEqual(self.judge(text)[0], 3)
+        oversized = self.root / 'oversized.log'
+        with oversized.open('wb') as output:
+            output.truncate(checker.MAX_FILE_BYTES + 1)
+        self.assertEqual(self.cli('--cold', str(oversized))[0], 2)
+        for path in (self.root, self.root / 'absent.log'):
+            self.assertEqual(self.cli('--cold', str(path))[0], 2)
+        invalid = self.root / 'invalid.log'
+        for payload in (b'\xff', codecs.BOM_UTF16_LE + b'x'):
+            invalid.write_bytes(payload)
+            self.assertEqual(self.cli('--cold', str(invalid))[0], 2)
+        # The byte cap also applies to growing inputs after the initial fstat.
+        with mock.patch.object(checker, 'MAX_FILE_BYTES', 8):
+            self.assertEqual(list(checker.read_log('stream', source=io.BytesIO(b'x' * 8))), ['x' * 8])
+            with self.assertRaises(checker.InputError):
+                list(checker.read_log('stream', source=io.BytesIO(b'x' * 9)))
+        with mock.patch.object(checker.os, 'open', side_effect=PermissionError('denied')):
+            self.assertEqual(self.cli('--cold', str(invalid))[0], 2)
+        # Non-regular descriptors are refused before reading, on every platform.
+        with mock.patch.object(checker.os, 'fstat', return_value=os.stat_result((0,) * 10)):
+            self.assertEqual(self.cli('--cold', str(invalid))[0], 2)
+
+    def test_read_errors_and_caller_owned_stream(self):
+        class BrokenStream(io.BytesIO):
+            def read(self, size=-1):
+                raise OSError('partial read failure')
+
+        with self.assertRaises(checker.InputError):
+            list(checker.read_log('stream', source=BrokenStream()))
+        source = io.BytesIO(b'first\r\nsecond\n')
+        with mock.patch.object(checker, 'open_input', side_effect=AssertionError('reopened')):
+            self.assertEqual(list(checker.read_log('stream', source=source)), ['first', 'second'])
+        self.assertFalse(source.closed)
+        for encoding in ('utf-16-le', 'utf-16-be'):
+            bom = codecs.BOM_UTF16_LE if encoding.endswith('le') else codecs.BOM_UTF16_BE
+            source = io.BytesIO(bom + (COLD + '\r\n').encode(encoding))
+            self.assertEqual(list(checker.read_log('stream', source=source)), [COLD])
+
+    def test_open_failures_release_owned_descriptors(self):
+        path = self.log(COLD)
+        original_close = os.close
+        with mock.patch.object(checker.os, 'fdopen', side_effect=OSError('cannot wrap')):
+            with mock.patch.object(checker.os, 'close', wraps=original_close) as close:
+                self.assertEqual(self.cli('--cold', str(path))[0], 2)
+                close.assert_called_once()
+        source = path.open('rb')
+        original_fdopen = os.fdopen
+        # fdopen normally owns this descriptor; explicitly close the extra
+        # descriptor in this mock while returning our observable stream.
+        def wrap(descriptor, mode):
+            original_fdopen(descriptor, mode).close()
+            return source
+
+        with mock.patch.object(checker.os, 'fdopen', side_effect=wrap):
+            with mock.patch.object(checker.os, 'fstat', side_effect=OSError('cannot stat')):
+                self.assertEqual(self.cli('--cold', str(path))[0], 2)
+        self.assertTrue(source.closed)
+
+    def test_no_arguments_is_invalid(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            checker.main([])
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_cpp_literal_pins_and_runtime_consumers(self):
+        source = (ROOT / 'test/rendering/ProgramBinaryCache_test.cpp').read_text(encoding='utf-8')
+        # Collapse adjacent C++ string literals, preserving the full line grammar.
+        source = re.sub(r'"\s*\n\s*"', '', source)
+        for literal in (ENABLED, DISABLED, UNPROBED):
+            self.assertIn('"' + literal + '"', source)
+            self.assertEqual(list(checker.parse_summary(literal)), ['state', 'reason', *checker.COUNTERS])
+        client = (ROOT / 'src/luminumbra_client/main_client.cpp').read_text(encoding='utf-8')
+        self.assertEqual(client.count('Luminumbra::Rendering::LogShaderCacheSummary();'), 1)
+        teardown = client.split('const auto teardown_client =', 1)[1].split('\n    };', 1)[0]
+        self.assertLess(teardown.index('render_pipeline_owner->shutdown();'),
+                        teardown.index('LogShaderCacheSummary();'))
+        shader = (ROOT / 'src/luminumbra_client/rendering/Shader.cpp').read_text(encoding='utf-8')
+        for token in ('ClassifyUnavailable(', 'NoteSessionAvailable(count)',
+                      'NoteSessionUnavailable(reason, last_count)', 'logged.test_and_set(',
+                      'LUMINUMBRA_CORE_WARN("[shader-cache] unavailable',
+                      'LUMINUMBRA_CORE_INFO("{}", BinaryCache::FormatSummaryLine('):
+            self.assertIn(re.sub(r'\s+', '', token), re.sub(r'\s+', '', shader))
+        for reason in ('ZeroLength', 'TooLarge', 'ShortWrite', 'UnlistedFormat', 'WriteFailed', 'Exception'):
+            self.assertIn('RecordStoreSkip(BinaryCache::StoreSkipReason::' + reason + ')', shader)
+        pure = (ROOT / 'src/luminumbra_client/rendering/ProgramBinaryCache.cpp').read_text(encoding='utf-8')
+        self.assertNotIn('core/Log.h', pure)
+        self.assertNotIn('glad', pure)
+
+
+if __name__ == '__main__':
+    unittest.main()

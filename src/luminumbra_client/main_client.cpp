@@ -130,6 +130,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/LiveStrikeComposer.h"
 #include "rendering/LiveStrikeVisibility.h"
 #include "rendering/PixelIo.h" // Rendering::WritePixelBufferPpm (capture artifact writer)
+#include "rendering/ProgramBinaryCache.h"
 #include "rendering/RenderPipeline.h"
 #include "rendering/SceneSurvey.h" // survey: autonomous tour+screenshot of world POIs (render-only)
 #include "rendering/ScentFieldRenderMirror.h" // one-way scent snapshot for the ground decal
@@ -2310,6 +2311,7 @@ int main(int argc, char* argv[]) {
             render_pipeline_owner.reset();
             record_shutdown("renderer_shutdown");
         }
+        Luminumbra::Rendering::LogShaderCacheSummary();
         developerLogAttachment.Detach();
         developerConsole.Shutdown();
         worldGenViewer.reset();
