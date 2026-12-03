@@ -3,7 +3,9 @@
 
 Exit codes: 0 pass, 1 fail, 2 invalid input, 3 unevaluated. Each log is limited
 to 16 MiB, 100,000 lines and 65,536 characters per line. UTF-8 and BOM-marked
-UTF-16 are accepted. Only the last summary record is judged.
+UTF-16 are accepted. Only the last summary record is judged, and only when the
+client also logged its successful-run completion marker exactly once after it:
+teardown prints the summary on refused or failed runs too.
 """
 import argparse
 import codecs
@@ -31,6 +33,9 @@ MARKER = '[shader-cache] summary'
 SUMMARY = re.compile(
     re.escape(MARKER) + r' state=(enabled|disabled|unprobed) reason=([a-z_]+)'
     + ''.join(r' ' + key + r'=([0-9]{1,20})' for key in COUNTERS))
+# Logged by the client only on its successful exit path, after the teardown summary.
+COMPLETE_MARKER = '[shader-cache] run complete'
+COMPLETE = re.compile(re.escape(COMPLETE_MARKER) + r' exit_code=0')
 EXIT_CODES = {'pass': 0, 'fail': 1, 'unevaluated': 3}
 
 
@@ -117,18 +122,32 @@ def parse_summary(line):
 
 def evaluate(path, run):
     last = None
+    last_line = 0
+    completions = []
     for line_number, line in enumerate(read_log(path), 1):
         if line_number > MAX_RECORDS:
             raise InputError(f'log exceeds {MAX_RECORDS} line/record cap')
         position = line.find(MARKER)
         if position >= 0:
             # Keep at most one bounded record. Validate the LAST record only.
-            last = line[position:]
+            last, last_line = line[position:], line_number
+        position = line.find(COMPLETE_MARKER)
+        if position >= 0:
+            if COMPLETE.fullmatch(line[position:]) is None:
+                raise InputError('malformed shader-cache completion marker')
+            completions.append(line_number)
     summary = parse_summary(last) if last is not None else None
+    if len(completions) > 1:
+        raise InputError('shader-cache completion marker appears more than once')
+    if summary is not None and completions and completions[0] < last_line:
+        raise InputError('shader-cache completion marker precedes the last summary')
+    completed = bool(completions)
     verdict, reason = 'unevaluated', 'summary line missing'
     if summary is not None:
         if summary['state'] != 'enabled':
             reason = f"cache {summary['state']} reason={summary['reason']}; cannot judge {run} run"
+        elif not completed:
+            reason = f'run completion marker missing; cannot judge {run} run'
         elif run == 'cold' and summary['hits'] > 0:
             verdict, reason = 'fail', 'not a cold run: cache was already populated'
         elif run == 'cold' and summary['stores'] == 0:
@@ -139,7 +158,7 @@ def evaluate(path, run):
             reason = 'warm run has no hits; cannot be called warm'
         else:
             verdict, reason = 'pass', f'{run} run cache evidence accepted'
-    return dict(run=run, verdict=verdict, reason=reason, counters=summary)
+    return dict(run=run, verdict=verdict, reason=reason, completed=completed, counters=summary)
 
 
 def build_parser():
