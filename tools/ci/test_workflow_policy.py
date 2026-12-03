@@ -99,7 +99,8 @@ WINDOWS_GUARD = ("github.event_name != 'pull_request' || (github.event.pull_requ
                  "github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))")
 UCRT_ROUTE = (
     "github.event_name == 'pull_request' || github.event_name == 'schedule' || "
-    "github.event_name == 'workflow_dispatch'"
+    "github.event_name == 'workflow_dispatch' || "
+    "(github.event_name == 'push' && github.ref == 'refs/heads/main')"
 )
 SERVER_ROUTE = (
     "((github.event_name == 'pull_request' && (github.base_ref == 'main' || "
@@ -1566,14 +1567,14 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         named = {value(step, "- name", 6): step for step in steps(fast)}
         # Pull-request diffs use the merge commit's first parent: GitHub can merge a
         # newer base than the payload records, which would select base-only changes.
-        compare = steps(fast)[1]
+        compare = steps(fast)[2]
         self.assertEqual(value(compare, "- name", 6), "Resolve the merged comparison base")
         self.assertIn("CI_PAYLOAD_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}", compare)
         self.assertIn("CI_PR_HEAD: ${{ github.event.pull_request.head.sha }}", compare)
         self.assertIn("""if [ "$(git rev-parse -q --verify 'HEAD^2' || true)" = "$CI_PR_HEAD" ]; then""", compare)
         self.assertIn('base="$(git rev-parse \'HEAD^1\')"', compare)
         self.assertIn('echo "sha=$base" >> "$GITHUB_OUTPUT"', compare)
-        route = steps(fast)[2]
+        route = steps(fast)[3]
         self.assertIn("changed_tus.py route", route)
         for name in ("Route explicit non-native paths or conservative validation",
                      "Classify software shader scenes",
@@ -1598,6 +1599,14 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertIn("path: build/fast-checks-evidence.json", evidence)
         self.assertIn("if-no-files-found: error", evidence)
         self.assertIn("--evidence-file build/fast-checks-evidence.json",
+                      native_steps["Replay selected compiles and both tidy configurations"])
+        # The replay budget derives from the job's elapsed time, so the start is recorded
+        # before anything else runs and handed to the replay command.
+        start = steps(fast)[0]
+        self.assertEqual(value(start, "- name", 6), "Record the job start for the replay time budget")
+        self.assertIn('echo "CI_JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"', start)
+        self.assertIsNone(value(start, "if", 8))
+        self.assertIn('--job-started-epoch "$CI_JOB_STARTED_EPOCH"',
                       native_steps["Replay selected compiles and both tidy configurations"])
         for compiler in ("gcc", "clang"):
             self.assertIn(f"cmake -C scratch/fast-{compiler}-init.cmake -S . -B build/fast-{compiler}", fast)
@@ -1642,7 +1651,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             if path.is_file() and any(word in path.name for word in ("ruleset", "required")):
                 self.assertNotIn("Fast compile / GCC + clang-tidy", path.read_text())
         inventory = blocks["public-tree"]
-        contracts = steps(fast)[3]
+        contracts = steps(fast)[4]
         self.assertIn("python3 -I -B tools/ci/test_changed_tus.py", contracts)
         self.assertIsNone(value(contracts, "if", 8))
         for suite in ("test_tidy_shard.py", "test_workflow_policy.py"):
@@ -1771,9 +1780,9 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         expected = {
             "changes": "719c7357c8f60592b41f4299e01d25ded1e320489601aef0e79a279ff43000de",
             "windows-msvc": "7d9390c04323d060602c7a6c37bf22bfb8fd7809135f536b6c26e4df1ef05245",
-            "windows-ucrt64": "6ac45a8cc93bea871e9557351708e6b23d0314cfa20fdea4875cfdc909610b36",
+            "windows-ucrt64": "0ae474df3586baed030dc5494ff59d9a91669ae94521f2d786410f80a2cba728",
             "windows-msvc-result": "2af91683329c582ac65a4b73b975bb19f2a83350dcd268be0c9039df2c3723b2",
-            "windows-ucrt64-result": "a8564410c6e255d3968c3a4d95ff6129dc3a5ba34cbae43f1a4a25c3bfcedd3f",
+            "windows-ucrt64-result": "04e353e2a30c70db417b88c84f22fcb2aeec0c3c2b4ea5b958dd645c68bd94cb",
         }
         actual = jobs(self.workflows["windows-build.yml"])
         self.assertEqual(set(actual), set(expected))
@@ -2369,11 +2378,13 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     actual = dict(line.split("=", 1) for line in output.read_text().splitlines())
                     self.assertEqual(actual, fallback if full else light)
 
-    def test_ucrt64_producer_and_aggregate_enable_all_push_and_manual_routes(self):
+    def test_ucrt64_producer_and_aggregate_enable_main_push_and_manual_routes(self):
         blocks = jobs(self.workflows["windows-build.yml"])
-        expression = UCRT_ROUTE.replace("||", "or")
-        for event in ("schedule", "workflow_dispatch", "pull_request"):
-            self.assertTrue(eval(expression.replace("github.event_name", repr(event)), {"__builtins__": {}}))
+        expression = UCRT_ROUTE.replace("||", "or").replace("&&", "and")
+        for event in ("schedule", "workflow_dispatch", "pull_request", "push"):
+            for ref in ("refs/heads/main", "refs/heads/devel", "refs/heads/feature", "refs/tags/v1"):
+                actual = expression.replace("github.event_name", repr(event)).replace("github.ref", repr(ref))
+                self.assertEqual(eval(actual, {"__builtins__": {}}), event != "push" or ref == "refs/heads/main")
         self.assertIn("(" + UCRT_ROUTE + ")", value(blocks["windows-ucrt64"], "if", 4))
         aggregate = next(step for step in steps(blocks["windows-ucrt64-result"])
                          if "name: Require expected producers and route" in step)
@@ -3095,6 +3106,11 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         inventory = jobs(self.workflows["ci.yml"])["public-tree"]
         self.assertIn("python3 tools/ci/test_workflow_policy.py", inventory)
 
+    def test_docs_job_lints_client_command_lines_for_hidden_window(self):
+        # Docs-only pull requests skip the Python lane; the required doxygen job runs on all of them.
+        doxygen = jobs((ROOT / ".github/workflows/docs.yml").read_text(encoding="utf-8"))["doxygen"]
+        self.assertIn("python3 -I -B tools/ci/check_client_hidden_window.py", doxygen)
+
     def test_freeze_audit_comment_is_identical_in_every_workflow(self):
         expected = {
             "ci.yml", "asan.yml", "performance.yml", "docs.yml",
@@ -3426,7 +3442,8 @@ class WorkflowUcrtClassifierPolicyTests(WorkflowPolicyFixture, unittest.TestCase
                                 expected = (
                                     not cancelled and cpp != "false"
                                     and (event != "pull_request" or draft is False)
-                                    and event in ("pull_request", "schedule", "workflow_dispatch")
+                                    and (event in ("pull_request", "schedule", "workflow_dispatch")
+                                         or (event == "push" and branch == "main"))
                                 )
                                 actual = expression.replace("!cancelled()", repr(not cancelled))
                                 for key, replacement in (
@@ -4463,6 +4480,180 @@ class WorkflowBaseEditPolicyTests(unittest.TestCase):
             self.assertEqual(self.expression(group, context), expected)
             self.assertIs(self.expression(cancellation, context), False)
 
+
+class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
+    def workflow(self):
+        path = ROOT / ".github/workflows/verify-release.yml"
+        self.assertTrue(path.is_file(), "published releases need an independent verification workflow")
+        return path.read_text(encoding="utf-8")
+
+    def test_verification_runs_only_after_publication(self):
+        workflow = self.workflow()
+        self.assertEqual(value(workflow, "name", 0), "Verify published release")
+        self.assertIn("tools/release/verify_release.py", workflow)
+        for name in ("release.yml", "release-cut.yml"):
+            self.assertNotIn("verify_release.py", (ROOT / ".github/workflows" / name).read_text())
+        triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(re.findall(r"^  ([\w_]+):", triggers, re.MULTILINE),
+                         ["workflow_run", "workflow_dispatch"])
+        cut = (ROOT / ".github/workflows/release-cut.yml").read_text()
+        self.assertIn(f"workflows: [{value(cut, 'name', 0)}]", triggers)
+        self.assertIn("types: [completed]", triggers)
+        self.assertIn("      tag:", triggers)
+        self.assertIn("      expected_commit:", triggers)
+        self.assertIn("        required: true", triggers)
+
+    def test_runner_admission_is_trusted_and_resolved(self):
+        blocks = jobs(self.workflow())
+        self.assertEqual(set(blocks), {"resolve", "verify"})
+        self.assertEqual(value(blocks["resolve"], "runs-on", 4), "ubuntu-24.04")
+        verify = blocks["verify"]
+        self.assertEqual(value(verify, "runs-on", 4), "[self-hosted, windows, x64, lum-windows]")
+        self.assertEqual(value(verify, "needs", 4), "resolve")
+        guard = value(verify, "if", 4)
+        for condition in ("needs.resolve.outputs.tag != ''", "github.event_name == 'workflow_dispatch'",
+                          "github.ref == 'refs/heads/main'", "github.ref == 'refs/heads/devel'",
+                          "github.event_name == 'workflow_run'",
+                          "github.event.workflow_run.conclusion == 'success'",
+                          "github.event.workflow_run.head_branch == github.event.repository.default_branch",
+                          "github.event.workflow_run.head_repository.full_name == github.repository"):
+            self.assertIn(condition, guard)
+        self.assertIn("python3 -I -B tools/release/resolve_release_target.py", blocks["resolve"])
+        self.assertIn("tag: ${{ steps.target.outputs.tag }}", blocks["resolve"])
+        self.assertIn("commit: ${{ steps.target.outputs.commit }}", blocks["resolve"])
+
+    def test_permissions_pins_and_shell_input_boundaries(self):
+        workflow = self.workflow()
+        self.assertEqual(workflow.split("\npermissions:\n", 1)[1].split("\n\n", 1)[0],
+                         "  contents: read")
+        self.assertNotIn("secrets.", workflow)
+        self.assertNotIn("id-token:", workflow)
+        self.assertNotRegex(workflow, r": write\b")
+        self.assertIn("cancel-in-progress: false", workflow)
+        self.assertIn("inputs.tag || github.event.workflow_run.id", workflow)
+        expected_permissions = {
+            "resolve": {"contents": "read", "actions": "read"},
+            "verify": {"contents": "read", "actions": "read", "attestations": "read"},
+        }
+        for name, job in jobs(workflow).items():
+            permissions = re.search(r"^    permissions:\n((?:      [^\n]+\n)+)", job, re.MULTILINE)[1]
+            self.assertEqual(dict(re.findall(r"      ([\w-]+): (\w+)", permissions)), expected_permissions[name])
+            for step in steps(job):
+                action = value(step, "uses", 8)
+                if action:
+                    self.assertRegex(action, r"^[\w/-]+@[0-9a-f]{40} # v[0-9.]+$")
+                    if action.startswith("actions/checkout@"):
+                        self.assertIn("persist-credentials: false", step)
+                        self.assertIn("ref: ${{ github.sha }}", step)
+        for script in workflow_run_scripts(workflow):
+            self.assertNotRegex(script, r"\$\{\{\s*(?:inputs\.|github\.event\.)")
+
+    def test_admission_truth_table_refuses_untrusted_or_empty_targets(self):
+        blocks = jobs(self.workflow())
+        for event, ref, conclusion, branch, repository, tag in product(
+                ("workflow_dispatch", "workflow_run", "pull_request", "push"),
+                ("refs/heads/main", "refs/heads/devel", "refs/heads/other"),
+                ("success", "failure"), ("main", "other"), ("owner/repo", "fork/repo"), ("v1.2.3", "")):
+            trusted = ((event == "workflow_dispatch" and ref in ("refs/heads/main", "refs/heads/devel")) or
+                       (event == "workflow_run" and conclusion == "success" and branch == "main" and repository == "owner/repo"))
+            replacements = {
+                "github.event_name": event, "github.ref": ref,
+                "github.event.workflow_run.conclusion": conclusion,
+                "github.event.workflow_run.head_branch": branch,
+                "github.event.repository.default_branch": "main",
+                "github.event.workflow_run.head_repository.full_name": repository,
+                "github.repository": "owner/repo", "needs.resolve.outputs.tag": tag,
+            }
+            for name, block in blocks.items():
+                expression = value(block, "if", 4)
+                for key, replacement in replacements.items():
+                    expression = expression.replace(key, repr(replacement))
+                expression = expression.replace("&&", " and ").replace("||", " or ")
+                self.assertEqual(bool(eval(expression, {"__builtins__": {}})),
+                                 trusted and (bool(tag) if name == "verify" else True),
+                                 (name, event, ref, conclusion, branch, repository, tag))
+
+    def test_embedded_scripts_parse_without_executing_commands(self):
+        for script in workflow_run_scripts(self.workflow()):
+            result = run_bash_script(script, flags=("-n",), capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for body in re.findall(r"<<'PY'\n(.*?)\nPY", script, re.DOTALL):
+                ast.parse(body)
+
+    def test_verifier_mode_and_failures_follow_the_actual_shell_step(self):
+        verify = jobs(self.workflow())["verify"]
+        script = next(value(step, "run", 8) for step in steps(verify)
+                      if "tools/release/verify_release.py" in (value(step, "run", 8) or ""))
+        # The shell function records arguments and models the verifier's exit;
+        # no download, interpreter installation or external service is invoked.
+        fake = 'python() { printf "%s\\n" "$@"; return "$VERIFY_EXIT"; }\n'
+        for source_only, exit_status in product(("true", "false"), (0, 7)):
+            environment = dict(os.environ, SOURCE_ONLY=source_only, VERIFY_EXIT=str(exit_status),
+                               RELEASE_TAG="v1.2.3", EXPECTED_COMMIT="a" * 40,
+                               GITHUB_REPOSITORY="owner/repo", VERIFY_ROOT="verification space")
+            result = run_bash_script(fake + script, env=environment, capture_output=True, text=True)
+            self.assertEqual(result.returncode, exit_status, result.stderr)
+            arguments = result.stdout.splitlines()
+            self.assertEqual(arguments.count("--source-only"), int(source_only == "true"))
+            for flag, expected in (("--repo", "owner/repo"), ("--tag", "v1.2.3"),
+                                   ("--expected-commit", "a" * 40),
+                                   ("--python", "verification space/sbom-validator/Scripts/python.exe"),
+                                   ("--verdicts", "verification space/verdicts/docs/release-gates/verdicts/v1.2.3")):
+                self.assertEqual(arguments[arguments.index(flag) + 1], expected)
+
+    def test_failed_verification_retains_report_and_release_mode(self):
+        verify = jobs(self.workflow())["verify"]
+        entries = steps(verify)
+        check = next(step for step in entries if "tools/release/verify_release.py" in (value(step, "run", 8) or ""))
+        self.assertIsNone(value(check, "continue-on-error", 8))
+        self.assertIn("--source-only", check)
+        self.assertIn("SOURCE_ONLY: ${{ vars.ENABLE_BINARY_RELEASES != 'true' }}", check)
+        self.assertIn('"$SOURCE_ONLY" = true', check)
+        upload = next(step for step in entries if "uses: actions/upload-artifact@" in step)
+        self.assertEqual(value(upload, "if", 8), "${{ always() }}")
+        for pin in ("verify-report.json", "if-no-files-found: error", "retention-days: 90",
+                    "needs.resolve.outputs.tag"):
+            self.assertIn(pin, upload)
+        self.assertIn('filter="data"', verify)
+        self.assertIn("--format=tar", verify)
+        self.assertIn("fetch-depth: 0", verify)
+
+    def test_windows_git_archive_keeps_committed_line_endings(self):
+        # #1672 review: Git for Windows converts `* text=auto` files to CRLF in `git archive`
+        # unless core.autocrlf=false and core.eol=lf are set, so archived verdicts stop
+        # matching their committed blobs.
+        workflows = {path.name: path.read_text(encoding="utf-8")
+                     for path in sorted((ROOT / ".github/workflows").glob("*.yml"))}
+        self.assertEqual(windows_git_archive_violations(workflows), [])
+        bad = ("name: x\njobs:\n  verify:\n    runs-on: [self-hosted, windows, x64]\n    steps:\n"
+               "      - name: Extract\n        run: |\n          git archive --format=tar HEAD docs\n"
+               "  linux:\n    runs-on: ubuntu-24.04\n    steps:\n"
+               "      - name: Source\n        run: git archive --format=tar HEAD\n")
+        self.assertEqual(windows_git_archive_violations({"bad.yml": bad}),
+                         [("bad.yml", "verify", "git archive --format=tar HEAD docs")])
+        good = bad.replace("git archive --format=tar HEAD docs",
+                           "git -c core.autocrlf=false -c core.eol=lf archive --format=tar HEAD docs")
+        self.assertEqual(windows_git_archive_violations({"good.yml": good}), [])
+
+
+def windows_git_archive_violations(workflows):
+    """`git archive` lines in Windows jobs that do not pin LF output."""
+    found = []
+    for name, workflow in sorted(workflows.items()):
+        if "\njobs:\n" not in workflow:
+            continue
+        for job_id, block in jobs(workflow).items():
+            if "windows" not in (value(block, "runs-on", 4) or "").lower():
+                continue
+            for line in block.splitlines():
+                text = line.strip()
+                if text.startswith("#") or not re.search(r"\bgit\b(?:\s+-c\s+\S+)*\s+archive\b", text):
+                    continue
+                if "core.autocrlf=false" not in text or "core.eol=lf" not in text:
+                    found.append((name, job_id, text))
+    return found
+
+
 class WorkflowCacheCleanupPolicyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -4513,6 +4704,42 @@ class WorkflowCacheCleanupPolicyTests(unittest.TestCase):
                                     and branch in ("main", "devel"))
                         with self.subTest(event=event, source_event=source_event, branch=branch, ref=ref):
                             self.assertEqual(eval(actual, {"__builtins__": {}}), expected)
+
+
+class WorkflowChecklistXrefPolicyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = (ROOT / ".github/workflows/checklist-xref.yml").read_text(encoding="utf-8")
+
+    def test_scheduled_and_manual_runs_only_with_read_only_permissions(self):
+        trigger = self.workflow.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
+        events = "\n".join(line for line in trigger.splitlines() if not line.lstrip().startswith("#"))
+        self.assertEqual(events.strip(), 'schedule:\n    - cron: "23 6 * * *"\n  workflow_dispatch:')
+        permissions = self.workflow.split("\npermissions:\n", 1)[1].split("\nconcurrency:\n", 1)[0]
+        self.assertEqual(permissions.strip(), "issues: read\n  pull-requests: read\n  contents: read")
+        self.assertEqual(self.workflow.count("permissions:"), 1)
+        self.assertNotRegex(self.workflow, r"(?m)^\s+[\w-]+: write\b")
+        for event in ("push", "pull_request", "pull_request_target", "workflow_run"):
+            self.assertNotIn(event, trigger)
+        self.assertEqual(value(self.workflow, "group", 2), "checklist-xref")
+        self.assertEqual(value(self.workflow, "cancel-in-progress", 2), "false")
+
+    def test_job_runs_only_the_trusted_devel_report_script_without_credentials(self):
+        self.assertEqual(list(jobs(self.workflow)), ["report"])
+        self.assertIn("    timeout-minutes: 5\n", self.workflow)
+        self.assertEqual(re.findall(r"^\s+run: (.+)$", self.workflow, re.MULTILINE),
+                         ["python3 -I -B tools/ci/checklist_xref.py"])
+        for line in ("ref: devel", "persist-credentials: false", "sparse-checkout-cone-mode: false",
+                     "sparse-checkout: |\n            tools/ci/checklist_xref.py\n"
+                     "            tools/ci/devel_issue_sync.py\n"):
+            self.assertIn("          " + line, self.workflow)
+        actions = re.findall(r"uses: (\S+)", self.workflow)
+        self.assertEqual(len(actions), 1)
+        self.assertRegex(actions[0], r"^actions/checkout@[0-9a-f]{40}$")
+        self.assertIn("uses: " + actions[0],
+                      (ROOT / ".github/workflows/devel-issue-sync.yml").read_text(encoding="utf-8"))
+        self.assertNotIn("${{ github.event.", self.workflow)
+        self.assertIn("          GITHUB_TOKEN: ${{ github.token }}", self.workflow)
 
 
 class WorkflowAttributionPolicyTests(unittest.TestCase):
@@ -4678,6 +4905,457 @@ class WorkflowAttributionPolicyTests(unittest.TestCase):
         self.assertIn('"| checked out sha | $env:MERGE_SHA |"', script)
 
 
+
+class WorkflowTestingConfigurePolicyTests(unittest.TestCase):
+    """test/CMakeLists.txt stops configuration without NumPy and Pillow unless BUILD_TESTING is off."""
+
+    def test_testing_configures_provision_numpy_and_pillow(self):
+        configure = re.compile(r"\bcmake\s+(?:--preset|-S\b)")
+        checked = []
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for name, block in jobs(path.read_text(encoding="utf-8")).items():
+                if configure.search(block) is None or "-DBUILD_TESTING=OFF" in block:
+                    continue
+                checked.append(f"{path.name}:{name}")
+                lower = block.lower()
+                with self.subTest(job=checked[-1]):
+                    self.assertIn("numpy", lower, "configure with BUILD_TESTING on needs NumPy, or pass -DBUILD_TESTING=OFF")
+                    self.assertRegex(lower, r"pillow|python3-pil\b",
+                                     "configure with BUILD_TESTING on needs Pillow, or pass -DBUILD_TESTING=OFF")
+        self.assertTrue(checked, "no CMake configure found in any workflow")
+
+
+class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.workflow = (ROOT / ".github/workflows/release-records.yml").read_text(encoding="utf-8")
+        self.jobs = jobs(self.workflow)
+
+    def test_exact_triggers_and_concurrency(self):
+        top = self.workflow.split("\njobs:\n", 1)[0]
+        triggers = top.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(re.findall(r"^  ([\w-]+):", triggers, re.MULTILINE), ["push", "workflow_dispatch"])
+        self.assertIn("    branches: [main]", triggers)
+        self.assertIn("    paths: [VERSION]", triggers)
+        self.assertRegex(triggers, r"dry_run:\n        description: [^\n]+\n        type: boolean\n        default: true")
+        self.assertEqual(value(top, "group", 2), "release-records")
+        self.assertEqual(value(top, "cancel-in-progress", 2), "false")
+        self.assertEqual(set(self.jobs), {"plan", "request-evidence", "windows-build", "capture", "assemble", "open-pr"})
+        for block in self.jobs.values():
+            self.assertIn("github.ref == 'refs/heads/main'", value(block, "if", 4))
+        for event in ("pull_request", "pull_request_target", "workflow_run", "issue_comment", "schedule"):
+            self.assertNotIn(event + ":", triggers)
+
+    def test_plan_qualifies_trigger_and_skips_complete_records(self):
+        plan = self.jobs["plan"]
+        for fragment in ("ref: ${{ github.sha }}", "fetch-depth: 0", "persist-credentials: false",
+                         "release_cut.py candidate --branch main", "--version-file VERSION",
+                         "git ls-remote origin refs/heads/main", '"$QUALIFIED_COMMIT"',
+                         "gates.validate_git_record", "gates.validate_native_verdicts",
+                         "proceed=false", "complete release record already exists"):
+            self.assertIn(fragment, plan)
+        for output in ("version", "commit", "proceed"):
+            self.assertIn(f"{output}: ${{{{ steps.plan.outputs.{output} }}}}", plan)
+
+    def test_bash_steps_parse_and_stop_on_errors(self):
+        for name, job in self.jobs.items():
+            for step in steps(job):
+                if value(step, "shell", 8) != "bash":
+                    continue
+                script = value(step, "run", 8)
+                self.assertTrue(script.startswith("set -euo pipefail"))
+                result = subprocess.run([BASH, "--noprofile", "--norc", "-n"], input=script,
+                                        text=True, capture_output=True, check=False, timeout=10)
+                self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
+
+    def test_least_privilege_and_secret_boundary(self):
+        top = self.workflow.split("\njobs:\n", 1)[0]
+        self.assertRegex(top, r"permissions:\n  contents: read\n\nconcurrency:")
+        for name, block in self.jobs.items():
+            permission = re.search(r"^    permissions:\n((?:      [^\n]+\n)+)", block, re.MULTILINE)[1]
+            expected = {"contents": "read"}
+            if name == "request-evidence":
+                expected["actions"] = "write"
+            if name == "assemble":
+                expected["actions"] = "read"
+            self.assertEqual(dict(re.findall(r"      ([\w-]+): (\w+)", permission)), expected)
+            if name != "open-pr":
+                self.assertNotIn("RELEASE_PR_TOKEN", block)
+        publish = self.jobs["open-pr"]
+        self.assertEqual(value(publish, "environment", 4), "release-cut")
+        self.assertIn("github.event_name == 'push' || inputs.dry_run == false", value(publish, "if", 4))
+        self.assertNotIn("secrets: inherit", self.workflow)
+        self.assertNotRegex(self.workflow, r"contents: write|pull-requests: write")
+
+    def test_actions_and_runner_pins(self):
+        expected = {
+            "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",
+            "actions/setup-python": "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+            "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+            "actions/download-artifact": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        }
+        for line in self.workflow.splitlines():
+            if "uses:" not in line:
+                continue
+            target = line.split("uses:", 1)[1].strip()
+            if target.startswith("./"):
+                self.assertEqual(target, "./.github/workflows/windows-build.yml")
+            else:
+                match = re.fullmatch(r"([^@]+)@([0-9a-f]{40}) # v[0-9.]+", target)
+                self.assertIsNotNone(match, line)
+                self.assertEqual(match[2], expected[match[1]])
+        self.assertIn("runner: '[\"self-hosted\",\"windows\",\"x64\",\"lum-windows\"]'", self.jobs["windows-build"])
+        self.assertEqual(value(self.jobs["capture"], "runs-on", 4), "[self-hosted, windows, x64, lum-windows]")
+        self.assertNotIn("pull_request", self.workflow)
+        self.assertIn("python-version: '3.14.8'", self.jobs["capture"])
+
+    def test_capture_build_identity_flags_and_gpu(self):
+        capture = self.jobs["capture"]
+        for fragment in ("ref: ${{ needs.plan.outputs.commit }}", "clean: true", "persist-credentials: false",
+                         "Enter-VsDevShell", "cmake --preset release", "--lane native", "git rev-parse HEAD",
+                         "--target luminumbra_client_app", "--parallel 4", "--hidden-window", "--no-audio"):
+            self.assertIn(fragment, capture)
+        build = next(step for step in steps(capture) if "name: Build qualified client" in step)
+        for fragment in ("-DCMAKE_C_FLAGS=/Z7", "'-DCMAKE_CXX_FLAGS=/Z7 /EHsc'",
+                         "-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON", "-DGENERATE_DEBUG_SYMBOLS=OFF",
+                         "'-DCMAKE_EXE_LINKER_FLAGS=/DEBUG /OPT:REF /OPT:ICF'"):
+            self.assertIn(fragment, build)
+            self.assertIn(fragment, (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8"))
+        self.assertNotIn("Copy-Item", build)
+        self.assertNotIn("Invoke-WebRequest", build)
+        for step in steps(capture):
+            if value(step, "shell", 8) == "pwsh":
+                self.assertIn("$ErrorActionPreference = 'Stop'", step)
+                self.assertIn("$LASTEXITCODE", step)
+        script = (ROOT / "tools/release/release_records.py").read_text(encoding="utf-8")
+        namespace = {}
+        import ast
+        module = ast.parse(script)
+        assignment = next(node for node in module.body if isinstance(node, ast.Assign)
+                          and any(isinstance(target, ast.Name) and target.id == "CAPTURE_RECIPES" for target in node.targets))
+        recipes = ast.literal_eval(assignment.value)
+        for recipe in recipes:
+            self.assertIn("--hidden-window", recipe["flags"])
+            self.assertIn("--no-audio", recipe["flags"])
+        self.assertIn('"--verdict-out", str(verdict)', script)
+        self.assertNotRegex(capture, r"(?m)^          [.&]? ?[^#\n]*luminumbra_client_app\.exe(?! --out)")
+
+    def test_assembly_failure_coverage_and_evidence_bindings(self):
+        assembly = self.jobs["assemble"]
+        self.assertIn("!cancelled()", value(assembly, "if", 4))
+        self.assertEqual(value(assembly, "needs", 4), "[plan, windows-build, capture, request-evidence]")
+        for fragment in ("--event push --branch main --status success --json databaseId,url,headSha",
+                         "ci.yml", "performance.yml", "Simulation budget qualification / candidate",
+                         "Windows / MSYS2 UCRT64", 'test "$CAPTURE_RESULT" = success',
+                         'test "$WINDOWS_RESULT" = success', "--paginate", "--summary", "$GITHUB_STEP_SUMMARY",
+                         "/jobs?filter=all&per_page=100"):
+            self.assertIn(fragment, assembly)
+        self.assertNotRegex(assembly, r"--evidence [\"']?owner-native-windows-smoke=")
+        self.assertNotIn("gh run watch", assembly)
+        # request-evidence only dispatches the qualification capture, so assembly waits for a
+        # queued or running capture, with a bound, before it looks for successful evidence.
+        self.assertEqual(re.findall(r"\bsleep\b[^\n]*", assembly), ["sleep 60"])
+        wait = assembly.index("for attempt in $(seq 1 90); do")
+        self.assertLess(wait, assembly.index("&status=success&per_page=100"))
+        self.assertIn(r'.display_title == \"$qualification_title\" and .status != \"completed\"', assembly)
+        self.assertIn('if test "$attempt" -eq 90; then', assembly)
+        self.assertIn("continue-on-error: true", next(step for step in steps(assembly) if "name: Download raw verdicts" in step))
+        self.assertIn("release_records.py assemble", assembly)
+        self.assertNotIn("/attempts/", assembly)
+        for job in (self.jobs["capture"], assembly):
+            upload = next(step for step in steps(job) if "uses: actions/upload-artifact@" in step)
+            self.assertIn("overwrite: true", upload)
+
+    def test_dispatch_is_idempotent_and_binds_inputs(self):
+        request = self.jobs["request-evidence"]
+        self.assertIn("--paginate", request)
+        self.assertIn("Qualification capture $QUALIFIED_COMMIT", request)
+        self.assertIn(r'.status != \"completed\"', request)
+        self.assertIn('gh workflow run performance.yml --ref main -f qualification_capture=true -f "expected_sha=$QUALIFIED_COMMIT"', request)
+        performance = (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
+        self.assertIn("inputs.qualification_capture && format('Qualification capture {0}', inputs.expected_sha)", performance)
+        self.assertIn('--expected-sha "$QUALIFICATION_EXPECTED_SHA"', performance)
+
+    def test_records_only_guard_precedes_signed_commit(self):
+        publish = self.jobs["open-pr"]
+        self.assertLess(publish.index("release_records.py apply"), publish.index("git commit"))
+        self.assertLess(publish.index("release_records.py guard"), publish.index("git commit"))
+        self.assertIn('BRANCH="release-records/v$VERSION"', publish)
+        self.assertIn('git commit -m "Record native release gates for v$VERSION"', publish)
+        for fragment in ("vars.RELEASE_SIGNER_NAME", "vars.RELEASE_SIGNER_EMAIL", "secrets.RELEASE_SIGNING_KEY",
+                         'git config commit.gpgsign true', 'git config user.email "$SIGNER_EMAIL"',
+                         'gh pr create --base main', 'gh pr merge "$BRANCH" --auto --merge',
+                         'git ls-remote --exit-code --heads origin', 'gh pr list --state open --head "$BRANCH"'):
+            self.assertIn(fragment, publish)
+        self.assertNotRegex(self.workflow, r"[A-Za-z0-9_.+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+        self.assertEqual(self.workflow.count("git ls-remote origin refs/heads/main"), 4)
+        self.assertNotRegex(publish, r"git (?:merge |rebase |reset )")
+
+    @unittest.skipUnless(BASH and shutil.which("git"), "Bash and Git are required")
+    def test_retry_reuses_pushed_records_branch(self):
+        step, = [step for step in steps(self.jobs["open-pr"])
+                 if value(step, "- name", 6) == "Create signed records branch and pull request"]
+        script = value(step, "run", 8)
+        version = "0.3.2"
+        branch = f"release-records/v{version}"
+        record = f"docs/release-gates/v{version}.json"
+        with tempfile.TemporaryDirectory(prefix="release records retry ") as directory:
+            base = Path(directory)
+            environment = dict(
+                os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="Test",
+                GIT_AUTHOR_EMAIL="test@example.invalid", GIT_COMMITTER_NAME="Test",
+                GIT_COMMITTER_EMAIL="test@example.invalid")
+
+            def git(*arguments, cwd, **kwargs):
+                return subprocess.run(["git", "-c", "commit.gpgsign=false", *arguments], cwd=cwd, env=environment,
+                                      check=True, capture_output=True, text=True, timeout=30, **kwargs).stdout.strip()
+
+            origin, work = base / "origin.git", base / "work"
+            git("init", "--bare", "-b", "main", str(origin), cwd=base)
+            git("init", "-b", "main", str(work), cwd=base)
+            git("remote", "add", "origin", str(origin), cwd=work)
+            shutil.copytree(ROOT / "tools/release", work / "tools/release", ignore=shutil.ignore_patterns("__pycache__"))
+            (work / "README.md").write_text("base\n")
+            git("add", "-A", cwd=work)
+            git("commit", "-m", "Qualified commit", cwd=work)
+            qualified = git("rev-parse", "HEAD", cwd=work)
+            git("push", "origin", "main", cwd=work)
+
+            def push_branch(files, parent=qualified):
+                git("switch", "-q", "--detach", parent, cwd=work)
+                for name, text in files.items():
+                    (work / name).parent.mkdir(parents=True, exist_ok=True)
+                    (work / name).write_text(text)
+                git("add", "-A", cwd=work)
+                git("commit", "-m", "Record native release gates", cwd=work)
+                git("push", "-f", "origin", f"HEAD:refs/heads/{branch}", cwd=work)
+                git("switch", "-q", "--detach", qualified, cwd=work)
+
+            git("switch", "-q", "--detach", qualified, cwd=work)
+            orphan = git("commit-tree", "-m", "Unrelated history", git("rev-parse", "HEAD^{tree}", cwd=work), cwd=work)
+            records = {record: "{}\n", f"docs/release-gates/verdicts/v{version}/a.json": "{}\n"}
+            bin_dir = base / "bin"
+            bin_dir.mkdir()
+            gh = bin_dir / "gh"
+            gh.write_text('#!/usr/bin/env bash\n'
+                          'printf \'%s\\n\' "$*" >> "$GH_CALLS"\n'
+                          'if test "$1 $2" = "pr list"; then printf \'%s\\n\' "$GH_OPEN"; fi\n')
+            gh.chmod(0o755)
+
+            def run(open_pull_requests):
+                calls, summary = base / "gh-calls", base / "summary"
+                calls.write_text("")
+                summary.write_text("")
+                (base / "temp").mkdir(exist_ok=True)
+                result = subprocess.run(
+                    [BASH, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script], cwd=work, capture_output=True,
+                    text=True, timeout=60, env=dict(
+                        environment, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", GH_CALLS=str(calls),
+                        GH_OPEN=str(open_pull_requests), GITHUB_STEP_SUMMARY=str(summary), RUNNER_TEMP=str(base / "temp"),
+                        VERSION=version, QUALIFIED_COMMIT=qualified, RELEASE_PR_TOKEN="", RELEASE_SIGNING_KEY="",
+                        SIGNER_NAME="", SIGNER_EMAIL="", GH_TOKEN=""))
+                return result, [line for line in calls.read_text().splitlines() if line.startswith("pr ")], summary.read_text()
+
+            def create_calls(calls):
+                return [call for call in calls if call.startswith("pr create ")]
+
+            with self.subTest(case="branch exists, no open pull request"):
+                push_branch(records)
+                result, calls, summary = run(0)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(create_calls(calls)), 1, calls)
+                self.assertIn(f"--head {branch}", create_calls(calls)[0])
+                self.assertIn(f"pr merge {branch} --auto --merge", calls)
+                self.assertIn("opening it", summary)
+
+            with self.subTest(case="branch exists, pull request already open"):
+                result, calls, summary = run(1)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(create_calls(calls), [])
+                self.assertIn("already open", summary)
+
+            refused = {
+                "records plus a change outside the records paths": lambda: push_branch({**records, "README.md": "changed\n"}),
+                "records plus an extra file under tools": lambda: push_branch({**records, "tools/release/extra.py": "x\n"}),
+                "commit without this version's record": lambda: push_branch({"docs/release-gates/verdicts/v0.3.2/a.json": "{}\n"}),
+                "branch at the qualified commit": lambda: git("push", "-f", "origin", f"{qualified}:refs/heads/{branch}", cwd=work),
+                "history unrelated to the qualified commit": lambda: (
+                    git("push", "-f", "origin", f"{orphan}:refs/heads/{branch}", cwd=work)),
+            }
+            for case, prepare in refused.items():
+                for open_pull_requests in (0, 1):
+                    with self.subTest(case=case, open_pull_requests=open_pull_requests):
+                        prepare()
+                        result, calls, _ = run(open_pull_requests)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("refusing to reuse", result.stderr)
+                        self.assertEqual(calls, [])
+
+            with self.subTest(case="no branch, pull request already open"):
+                git("push", "origin", f":refs/heads/{branch}", cwd=work)
+                result, calls, summary = run(1)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(create_calls(calls), [])
+                self.assertIn("already open", summary)
+
+    def test_release_cut_unchanged_and_regressions_registered(self):
+        # Bootstrap-sensitive: main must install these exact release-cut bytes.
+        self.assertEqual(hashlib.sha256((ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8").encode()).hexdigest(),
+                         "1431322cc798bec6f7f6744a6ad091181e3cd97f2e798aaa17bc2b486d82c122")
+        import ci_paths
+        self.assertIn("tools/release/test_release_records.py", ci_paths.PYTHON_TESTS)
+        self.assertIn("tools/release/release_records.py", ci_paths.PYTHON_MODULES)
+        self.assertIn("tools/release/release_records.py", ci_paths.CI_ENTRYPOINTS)
+
+
+class ReleaseCutRecoveryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+
+    def exercise(self, existing="101\tcompleted\tfailure", published=False, dispatched="303",
+                 dispatch_error=False, list_error=False, watch_error=False, resume=True, publish_id=None):
+        cut = value(steps(jobs(self.workflow)["cut"])[-1], "run", 8)
+        cut = cut[cut.index("dispatch=true"):]
+        publish = value(steps(jobs(self.workflow)["publish"])[0], "run", 8)
+        stub = r'''
+            gh() {
+              case "$1 $2" in
+                "release view")
+                  if test "$PUBLISHED" = true; then echo false; else echo true; fi ;;
+                "run list")
+                  test "$LIST_ERROR" = false || return 1
+                  [[ "$*" == *"--branch v0.3.2-rc.1 --event workflow_dispatch --limit 1"* ]] || return 2
+                  # Publish must use the cut output, even if a newer run appears.
+                  if test "$PHASE" = publish; then echo 909
+                  elif [[ "$*" == *status,conclusion* ]]; then printf '%s\n' "$EXISTING"
+                  elif test -n "$EXISTING"; then echo 101; fi ;;
+                "workflow run"|"api --method")
+                  echo DISPATCH >> "$CALLS"
+                  test "$DISPATCH_ERROR" = false || return 1
+                  if test "$1" = api; then
+                    [[ "$*" == *return_run_details=true* ]] || return 2
+                    [[ "$*" == *ref=v0.3.2-rc.1* ]] || return 2
+                    [[ "$*" == *workflow_run_id* ]] || return 2
+                    printf '%s\n' "$DISPATCHED"
+                  fi ;;
+                "run watch")
+                  echo "WATCH $3" >> "$CALLS"
+                  test "$WATCH_ERROR" = false ;;
+                "api --paginate") echo success ;;
+                "release edit") echo PUBLISH >> "$CALLS" ;;
+                *) echo "Unexpected gh call: $*" >&2; return 2 ;;
+              esac
+            }
+            sleep() { echo UNEXPECTED_SLEEP >&2; return 2; }
+        '''
+        with tempfile.TemporaryDirectory(prefix="release recovery ") as directory:
+            root = Path(directory)
+            output, calls = root / "output", root / "calls"
+            output.touch()
+            calls.touch()
+            env = {**os.environ, "EXISTING": existing, "PUBLISHED": str(published).lower(),
+                   "DISPATCHED": dispatched, "DISPATCH_ERROR": str(dispatch_error).lower(),
+                   "LIST_ERROR": str(list_error).lower(), "WATCH_ERROR": str(watch_error).lower(),
+                   "GITHUB_OUTPUT": output.as_posix(), "CALLS": calls.as_posix(),
+                   "GITHUB_STEP_SUMMARY": os.devnull, "GITHUB_REPOSITORY": "owner/repo",
+                   "TAG": "v0.3.2-rc.1", "SHA": "a" * 40, "ENABLE_BINARY_RELEASES": "false"}
+            result = run_bash_script(textwrap.dedent(stub) + f'\nresume={str(resume).lower()}\nPHASE=cut\n' + cut,
+                                     env=env, capture_output=True, text=True)
+            selected = next((line.split("=", 1)[1] for line in output.read_text().splitlines()
+                             if line.startswith("run_id=")), "")
+            if result.returncode == 0:
+                result = run_bash_script(textwrap.dedent(stub) + '\nPHASE=publish\n' + publish,
+                                         env={**env, "RELEASE_RUN_ID": selected if publish_id is None else publish_id},
+                                         capture_output=True, text=True)
+            return result, calls.read_text().splitlines(), selected
+
+    def test_failed_and_cancelled_runs_dispatch_and_watch_the_returned_id(self):
+        for conclusion in ("failure", "cancelled", "timed_out", "startup_failure", "action_required",
+                           "stale", "neutral", "skipped", "unknown"):
+            with self.subTest(conclusion=conclusion):
+                result, calls, selected = self.exercise(f"202\tcompleted\t{conclusion}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((calls, selected), (["DISPATCH", "WATCH 303", "PUBLISH"], "303"))
+
+    def test_active_and_successful_runs_are_reused(self):
+        for status, conclusion in (("queued", "unknown"), ("in_progress", "unknown"),
+                                   ("waiting", "unknown"), ("pending", "unknown"),
+                                   ("requested", "unknown"), ("completed", "success")):
+            with self.subTest(status=status):
+                result, calls, selected = self.exercise(f"202\t{status}\t{conclusion}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((calls, selected), (["WATCH 202", "PUBLISH"], "202"))
+
+    def test_published_release_ignores_failed_runs(self):
+        result, calls, _ = self.exercise(published=True, list_error=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, [])
+
+    def test_missing_run_dispatches_and_two_failures_then_success_recovers(self):
+        for existing in ("", "101\tcompleted\tfailure", "202\tcompleted\tfailure", "303\tcompleted\tsuccess"):
+            result, calls, selected = self.exercise(existing)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(selected, "303")
+            self.assertEqual(calls, (["DISPATCH"] if not existing.endswith("success") else [])
+                             + ["WATCH 303", "PUBLISH"])
+        result, calls, selected = self.exercise(resume=False, list_error=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((calls, selected), (["DISPATCH", "WATCH 303", "PUBLISH"], "303"))
+
+    def test_partial_unknown_and_failed_api_data_never_publish(self):
+        for change in (dict(existing="101"), dict(existing="101\tunknown\tunknown"),
+                       dict(existing="null\tcompleted\tsuccess"), dict(existing="101\tcompleted"),
+                       dict(existing="101\tcompleted\tsuccess\textra"), dict(list_error=True),
+                       dict(dispatched=""), dict(dispatched="null"), dict(dispatched="303\n909"),
+                       dict(dispatch_error=True), dict(watch_error=True),
+                       dict(publish_id=""), dict(publish_id="null"), dict(publish_id="303\n909")):
+            with self.subTest(change=change):
+                result, calls, _ = self.exercise(**change)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("PUBLISH", calls)
+
+    def test_cut_output_is_wired_to_publish_without_a_latest_run_lookup(self):
+        blocks = jobs(self.workflow)
+        self.assertIn("run_id: ${{ steps.release.outputs.run_id }}", blocks["cut"])
+        self.assertIn("        id: release\n", blocks["cut"])
+        self.assertIn("RELEASE_RUN_ID: ${{ needs.cut.outputs.run_id }}", blocks["publish"])
+        self.assertNotIn("gh run list", blocks["publish"])
+
+    def test_resume_is_deferred_once_so_devel_progress_cannot_starve(self):
+        shell = value(steps(jobs(self.workflow)["decide"])[1], "run", 8)
+        tail = shell[shell.index("action=$(jq -r '.action' decision.json)"):]
+        # Execute the actual selection tail for both branches, with only JSON I/O stubbed.
+        stub = r'''
+            jq() {
+              case "$2" in
+                .action) cat "$3" ;;
+                *) echo value ;;
+              esac
+            }
+            resume_decision=
+            for branch in main devel; do
+              if test "$branch" = main; then CURRENT_ACTION=$MAIN_ACTION
+              else CURRENT_ACTION=$DEVEL_ACTION; fi
+              printf '%s\n' "$CURRENT_ACTION" > decision.json
+        '''
+        for main, devel, expected in (("RESUME-CUT", "PROMOTE", "PROMOTE"),
+                                      ("RESUME-CUT", "BUMP-DEVEL", "BUMP-DEVEL"),
+                                      ("RESUME-CUT", "RESUME-PR", "RESUME-PR"),
+                                      ("RESUME-CUT", "NOOP", "RESUME-CUT"),
+                                      ("CUT-RC", "PROMOTE", "CUT-RC"), ("FINALIZE", "PROMOTE", "FINALIZE"),
+                                      ("NOOP", "PROMOTE", "PROMOTE"),
+                                      ("NOOP", "NOOP", None)):
+            with self.subTest(main=main, devel=devel), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "output"
+                output.touch()
+                result = run_bash_script(textwrap.dedent(stub) + tail, env={**os.environ,
+                    "MAIN_ACTION": main, "DEVEL_ACTION": devel, "GITHUB_OUTPUT": output.as_posix(),
+                    "GITHUB_STEP_SUMMARY": os.devnull}, cwd=directory, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                actions = [line for line in output.read_text().splitlines() if line.startswith("action=")]
+                self.assertEqual(actions, [f"action={expected}"] if expected else [])
+
+
 class PolicyRouteCase(NamedTuple):
     parameters: tuple[str, ...]
     accepted: bool
@@ -4732,13 +5410,18 @@ POLICY_CASE_PARTITIONS = {
     "WorkflowUcrtClassifierPolicyTests.test_windows_intentional_skip_gate_uses_real_workflow_inputs_and_refuses_uncertainty": "12",
 }
 POLICY_CLASS_PARTITIONS = {
+    "WorkflowPublishedReleasePolicyTests": "0",
     "WorkflowBaseEditPolicyTests": "0",
     "WorkflowDraftPolicyTests": "0",
     "WorkflowRequiredAggregatePolicyTests": "10",
     "WorkflowUcrtClassifierPolicyTests": "11",
     "WorkflowExpressionPolicyTests": "0",
     "WorkflowCacheCleanupPolicyTests": "0",
+    "WorkflowChecklistXrefPolicyTests": "0",
     "WorkflowAttributionPolicyTests": "0",
+    "WorkflowReleaseRecordsPolicyTests": "0",
+    "ReleaseCutRecoveryTests": "0",
+    "WorkflowTestingConfigurePolicyTests": "0",
     "WorkflowPartitionSelectionTests": "0",
     "WorkflowShellTests": "4",
     "WorkflowShellDiagnosticTests": "5",
@@ -5087,6 +5770,15 @@ class WorkflowPartitionSelectionTests(unittest.TestCase):
 
     def test_existing_roster_is_retained(self):
         expected = {
+            "WorkflowPublishedReleasePolicyTests": (
+                "test_verification_runs_only_after_publication",
+                "test_runner_admission_is_trusted_and_resolved",
+                "test_permissions_pins_and_shell_input_boundaries",
+                "test_failed_verification_retains_report_and_release_mode",
+                "test_admission_truth_table_refuses_untrusted_or_empty_targets",
+                "test_embedded_scripts_parse_without_executing_commands",
+                "test_verifier_mode_and_failures_follow_the_actual_shell_step",
+            ),
             "WorkflowShellTests": (
                 "test_windows_candidates_prefer_git_over_wsl_for_all_git_layouts",
                 "test_active_msys_keeps_its_path_shell_and_deduplicates_git_siblings",
@@ -5186,7 +5878,7 @@ class WorkflowPartitionSelectionTests(unittest.TestCase):
             with self.subTest(test_class=name):
                 self.assertLessEqual(set(methods), set(unittest.defaultTestLoader.getTestCaseNames(getattr(module, name))))
         # Historical baseline: future cases are covered by discovery below.
-        self.assertEqual(sum(map(len, expected.values())), 75)
+        self.assertEqual(sum(map(len, expected.values())), 82)
 
     def test_partitions_cover_discovered_old_and_new_cases_exactly_once(self):
         module = sys.modules[__name__]

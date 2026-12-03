@@ -70,9 +70,9 @@ endforeach()
 
 # Add the world generation test executable
 add_executable(world_generation_test
-    shield/test_world_generation.cpp
+    shield/world_generation_test.cpp
     shield/water_column_diagnostics_test.cpp
-    shield/test_meshing_determinism.cpp
+    shield/meshing_determinism_test.cpp
     shield/worldgen_hardening_test.cpp
     shield/meshing_hardening_test.cpp
     shield/async_water_meshing_test.cpp
@@ -99,7 +99,7 @@ luminumbra_configure_first_party_target(preset_schema_rev_test)
 add_test(NAME TerrainPresetSchemaRevision COMMAND preset_schema_rev_test)
 
 add_executable(worldgen_layer_snapshot_test
-    shield/test_worldgen_layer_snapshots.cpp
+    shield/worldgen_layer_snapshots_test.cpp
     shield/worldgen_layers_hardening_test.cpp
     shield/height_sampling_equivalence_test.cpp
 )
@@ -134,8 +134,8 @@ set_source_files_properties("${ASSET_PROCESSOR_SOURCE}" PROPERTIES
 )
 
 add_executable(asset_processor_round_trip_test
-    tools/test_asset_processor_round_trip.cpp
-    tools/test_skeletal_asset_round_trip.cpp
+    tools/asset_processor_round_trip_test.cpp
+    tools/skeletal_asset_round_trip_test.cpp
     "${ASSET_PROCESSOR_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../tools/morph_asset_processor.cpp"
 )
@@ -187,7 +187,7 @@ luminumbra_pin_fp_determinism(asset_processor_round_trip_test)
 
 # This geometry-only compiler/runtime target does not build or start the client.
 add_executable(morph_asset_test
-    tools/test_morph_asset.cpp
+    tools/morph_asset_test.cpp
     "${ASSET_PROCESSOR_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../tools/morph_asset_processor.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/MorphMesh.cpp"
@@ -573,15 +573,35 @@ target_include_directories(sky_deck_metrics_test PRIVATE ../src)
 target_link_libraries(sky_deck_metrics_test PRIVATE gtest_main)
 luminumbra_configure_first_party_target(sky_deck_metrics_test)
 
+add_executable(sky_band_metrics_test rendering/sky_band_metrics_test.cpp)
+target_include_directories(sky_band_metrics_test PRIVATE ../src)
+target_link_libraries(sky_band_metrics_test PRIVATE gtest_main)
+luminumbra_configure_first_party_target(sky_band_metrics_test)
+
+add_executable(water_mesh_audit_test rendering/water_mesh_audit_test.cpp)
+target_include_directories(water_mesh_audit_test PRIVATE ../src)
+target_link_libraries(water_mesh_audit_test PRIVATE gtest_main luminumbra_common)
+luminumbra_configure_first_party_target(water_mesh_audit_test)
+
 # Capture codecs, bounded draw registry, filesystem publication and modeled GL target lifecycle.
 # GL-free native capture verdict regressions; no renderer or GL runtime.
-add_executable(capture_verdict_test
-    rendering/capture_verdict_test.cpp
-    ../src/luminumbra_client/rendering/CaptureVerdict.cpp
-    ../src/luminumbra_client/rendering/FrameHealth.cpp)
+add_library(frame_health_test_support STATIC
+    ../src/luminumbra_client/rendering/FrameHealth.cpp
+    ../src/luminumbra_client/rendering/CaptureVerdict.cpp)
+target_include_directories(frame_health_test_support PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(frame_health_test_support PUBLIC nlohmann_json::nlohmann_json luminumbra_common)
+luminumbra_configure_first_party_target(frame_health_test_support)
+
+add_executable(capture_verdict_test rendering/capture_verdict_test.cpp)
 target_include_directories(capture_verdict_test PRIVATE ../src ../src/luminumbra_client)
-target_link_libraries(capture_verdict_test PRIVATE gtest_main nlohmann_json::nlohmann_json luminumbra_common capture_launch_test_support)
+target_link_libraries(capture_verdict_test PRIVATE gtest_main nlohmann_json::nlohmann_json luminumbra_common capture_launch_test_support frame_health_test_support)
 luminumbra_configure_first_party_target(capture_verdict_test)
+
+# RGB8 defect analysis and verdict propagation require no GL context.
+add_executable(frame_health_test rendering/frame_health_test.cpp)
+target_include_directories(frame_health_test PRIVATE ../src ../src/luminumbra_client)
+target_link_libraries(frame_health_test PRIVATE gtest_main frame_health_test_support)
+luminumbra_configure_first_party_target(frame_health_test)
 
 add_executable(capture_manifest_test
     rendering/capture_manifest_test.cpp
@@ -2372,6 +2392,9 @@ set_tests_properties(JoltStartupPatchContract PROPERTIES LABELS "ci;tools" TIMEO
 add_test(NAME DevelIssueSyncContract COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/ci/test_devel_issue_sync.py")
 set_tests_properties(DevelIssueSyncContract PROPERTIES LABELS "ci;tools" TIMEOUT 30)
+add_test(NAME ChecklistXrefContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/ci/test_checklist_xref.py")
+set_tests_properties(ChecklistXrefContract PROPERTIES LABELS "ci;tools" TIMEOUT 30)
 add_test(NAME InlineTextureQualification COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/tools/test_inline_texture_qualification.py")
 set_tests_properties(InlineTextureQualification PROPERTIES LABELS "tools" TIMEOUT 30)
@@ -2440,8 +2463,11 @@ set(LUMINUMBRA_GTEST_TARGETS
     tree_lod_test
     rendering_defaults_test
     sky_deck_metrics_test
+    sky_band_metrics_test
+    water_mesh_audit_test
     capture_manifest_test
     capture_verdict_test
+    frame_health_test
     diagnostic_bundle_test
     capture_feature_profile_test
     temporal_sweep_test
@@ -2678,6 +2704,8 @@ add_test(NAME ReplayWorkspacePython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/ci/test_replay_workspace.py")
 add_test(NAME UploadBudgetWiringPython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/rendering/test_upload_budget_wiring.py")
+add_test(NAME GlNameScanWiringPython COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/rendering/test_gl_name_scan_wiring.py")
 set(_common_isa_compiler_args --compiler "${CMAKE_CXX_COMPILER}")
 if(MSVC)
     list(APPEND _common_isa_compiler_args --msvc)
@@ -3174,6 +3202,9 @@ add_test(NAME Win32MacroIdentifierContract COMMAND "${Python3_EXECUTABLE}" -I -B
 add_test(NAME NamingConventionContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_naming.py)
 set_tests_properties(NamingConventionContract PROPERTIES TIMEOUT 60)
+add_test(NAME ShaderReferenceContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_check_shader_refs.py)
+set_tests_properties(ShaderReferenceContract PROPERTIES TIMEOUT 60)
 add_test(NAME RenderCrashCapturePython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/perf/test_render_crash_capture.py)
 set_tests_properties(RenderCrashCapturePython PROPERTIES TIMEOUT 30)

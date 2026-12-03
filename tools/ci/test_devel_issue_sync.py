@@ -29,10 +29,13 @@ NOW = datetime(2026, 11, 30, 12, tzinfo=timezone.utc)
 LOOKUP = "/pulls?state=closed&base=devel&sort=updated&direction=desc&per_page=100&page=1"
 COMMENTS = "/issues/1/comments?per_page=100&page=1"
 EVENTS = "/issues/1/events?per_page=100&page=1"
+MILESTONES = "/milestones?state=all&per_page=100&page=1"
 ISSUE_LIST = "/issues?state=all&sort=created&direction=asc&per_page=100&page=1"
 MARKER = "<!-- devel-issue-sync:pr=70 -->"
 COMMENT = f"Landed on devel in #70 (1234567890).\n\n{MARKER}"
 LANDED_AT = "2026-11-30T12:00:00Z"
+# Milestone titles by number in the fake repository.
+TITLES = {4: "v0.3.2", 8: "maintainer", 9: "later", 10: "third"}
 
 
 def landing(body=COMMENT, login="github-actions[bot]", created_at=LANDED_AT):
@@ -41,6 +44,14 @@ def landing(body=COMMENT, login="github-actions[bot]", created_at=LANDED_AT):
 
 def reopened(created_at="2026-11-30T12:30:00Z"):
     return {"event": "reopened", "created_at": created_at}
+
+
+def milestone_event(kind="milestoned", title="maintainer", login="maintainer", number=None, id=None):
+    milestone = {"title": title} if number is None else {"title": title, "number": number}
+    event = {"event": kind, "milestone": milestone, "actor": {"login": login}}
+    if id is not None:
+        event["id"] = id
+    return event
 
 
 def setUpModule():
@@ -66,24 +77,40 @@ def issue(number=1, state="open", milestone=None):
 
 
 class FakeApi:
-    def __init__(self, issues=None, failures=None, pulls=None, comments=None, events=None):
+    def __init__(self, issues=None, failures=None, pulls=None, comments=None, events=None, milestones=None):
         self.issues = {1: issue()} if issues is None else issues
         self.failures = {} if failures is None else failures
         self.pulls = {LOOKUP: [pull()]} if pulls is None else pulls
         self.comments = {} if comments is None else comments
         self.events = {} if events is None else events
+        self.milestones = [] if milestones is None else milestones
         self.calls = []
+        self.next_event_id = 1000
+
+    def served_events(self, path):
+        """Give events without an ID the next unique, increasing ID, as GitHub does."""
+        events = self.events.get(path, [])
+        for item in events if isinstance(events, list) else ():
+            if isinstance(item, dict) and "id" not in item:
+                self.next_event_id += 1
+                item["id"] = self.next_event_id
+        return copy.deepcopy(events)
 
     def request(self, method, path, data=None):
         self.calls.append((method, path, copy.deepcopy(data)))
         if (method, path) in self.failures:
             raise self.failures[method, path]
+        if method == "GET" and path.startswith("/milestones?"):
+            page = int(parse_qs(urlsplit(path).query)["page"][0])
+            if not isinstance(self.milestones, list):
+                return copy.deepcopy(self.milestones)
+            return copy.deepcopy(self.milestones[(page - 1) * 100:page * 100])
         if method == "GET" and path.startswith("/pulls?"):
             return copy.deepcopy(self.pulls.get(path, []))
         if method == "GET" and "/comments?" in path:
             return copy.deepcopy(self.comments.get(path, []))
         if method == "GET" and "/events?" in path:
-            return copy.deepcopy(self.events.get(path, []))
+            return self.served_events(path)
         if method == "GET" and path.startswith("/issues?"):
             query = parse_qs(urlsplit(path).query)
             page = int(query["page"][0])
@@ -103,11 +130,843 @@ class FakeApi:
         if method == "GET":
             return copy.deepcopy(self.issues[int(path.rsplit("/", 1)[1])])
         if method == "PATCH":
+            if "milestone" in data:
+                title = next(item["milestone"]["title"] for pulls in self.pulls.values()
+                             for item in pulls if item.get("milestone") is not None
+                             and item["milestone"]["number"] == data["milestone"])
+                events_path = path + "/events?per_page=100&page=1"
+                self.events.setdefault(events_path, []).append(
+                    milestone_event("milestoned", title, sync.LANDING_AUTHOR))
             self.issues[int(path.rsplit("/", 1)[1])].update(data)
+            return copy.deepcopy(self.issues[int(path.rsplit("/", 1)[1])])
         return {}
 
 
+class MilestoneRaceApi(FakeApi):
+    """Assign the maintainer milestone between the fresh GET and inherit PATCH."""
+
+    def __init__(self, *, race=True, demilestoned=True, visible=True, after=None,
+                 events_error=None, junk=(), race_event=None, close_error=None, hooks=(),
+                 milestones=None, **kwargs):
+        super().__init__(pulls={LOOKUP: [pull(milestone={"number": 4, "title": "v0.3.2"})]},
+                         milestones=[{"number": 8, "title": "maintainer"}] if milestones is None
+                         else milestones, **kwargs)
+        self.race = race
+        self.demilestoned = demilestoned
+        self.visible = visible
+        self.after = after
+        # Fail event reads, or add malformed events, only once the write happened.
+        self.events_error = events_error
+        self.junk = list(junk)
+        # The maintainer's assignment event; real events may carry the number.
+        self.race_event = milestone_event() if race_event is None else race_event
+        self.close_error = close_error
+        # (predicate, action) pairs run just before the matching request.
+        self.hooks = list(hooks)
+
+    def maintainer_assigns(self, number=9, title="later", numbered=False):
+        self.issues[1]["milestone"] = {"number": number}
+        self.events.setdefault(EVENTS, []).append(
+            milestone_event(title=title, number=number if numbered else None))
+
+    def maintainer_clears(self):
+        self.issues[1]["milestone"] = None
+        self.events.setdefault(EVENTS, []).append(milestone_event("demilestoned", "v0.3.2"))
+
+    def request(self, method, path, data=None):
+        for matches, action in self.hooks:
+            if matches(method, path, data):
+                action(self)
+        if method == "PATCH" and data == {"state": "closed"} and self.close_error is not None:
+            error, self.close_error = self.close_error, None
+            self.calls.append((method, path, copy.deepcopy(data)))
+            raise error
+        if (method == "GET" and path == EVENTS and self.events_error is not None
+                and {"milestone": 4} in [call[2] for call in self.calls if call[0] == "PATCH"]):
+            self.calls.append((method, path, None))
+            raise self.events_error
+        if method != "PATCH" or "milestone" not in data:
+            return super().request(method, path, data)
+        self.calls.append((method, path, copy.deepcopy(data)))
+        if (method, path) in self.failures:
+            raise self.failures[method, path]
+        history = self.events.setdefault(EVENTS, [])
+        if data["milestone"] == 4 and self.race:
+            history.append(copy.deepcopy(self.race_event))
+            self.issues[1]["milestone"] = {"number": 8}
+        previous = self.issues[1]["milestone"]
+        if self.visible:
+            if previous is not None and self.demilestoned:
+                history.append(milestone_event(
+                    "demilestoned", TITLES[previous["number"]], sync.LANDING_AUTHOR))
+            if data["milestone"] is not None:
+                history.append(milestone_event(
+                    "milestoned", TITLES[data["milestone"]], sync.LANDING_AUTHOR))
+        self.issues[1]["milestone"] = (None if data["milestone"] is None
+                                       else {"number": data["milestone"]})
+        stored = copy.deepcopy(self.issues[1])
+        if data["milestone"] == 4 and self.after is not None:
+            history.append(self.after)
+            if self.after["event"] == "milestoned":
+                self.issues[1]["milestone"] = {"number": 9}
+        if data["milestone"] == 4:
+            history.extend(self.junk)
+        return stored
+
+
+class MilestoneReplayTests(unittest.TestCase):
+    def test_ordered_milestone_replay(self):
+        human = milestone_event()
+        ours = milestone_event("milestoned", "v0.3.2", sync.LANDING_AUTHOR)
+        removed = milestone_event("demilestoned", "maintainer", sync.LANDING_AUTHOR)
+        cases = [
+            ([], None), ([human], None), ([ours], None),
+            ([human, ours], "maintainer"), ([human, removed, ours], "maintainer"),
+            ([human, removed, {"event": "labeled"}, ours], "maintainer"),
+            ([human, removed], None),
+            ([human, milestone_event("demilestoned"), ours], None),
+            ([human, removed, milestone_event("demilestoned"), ours], None),
+            ([milestone_event(title="older"), human, ours], "maintainer"),
+            ([milestone_event(title="v0.3.2"), ours], None),
+            ([milestone_event(title="v0.3.2"),
+              milestone_event("demilestoned", "v0.3.2", sync.LANDING_AUTHOR), ours], None),
+            ([human, milestone_event(title="v0.3.2", login="someone")], None),
+            ([human, ours, milestone_event(title="later")], None),
+            ([human, ours, milestone_event("demilestoned", "v0.3.2")], None),
+            ([human, ours, milestone_event(title="v0.3.2")], None),
+            ([human, ours, ours], None),
+            ([human, ours, {"event": "closed"}], "maintainer"),
+            ([human, {**ours, "actor": None}], None),
+            ([human, {key: value for key, value in ours.items() if key != "actor"}], None),
+            ([human, {**removed, "actor": []}, ours], None),
+            ([human, milestone_event("demilestoned", "unrelated", sync.LANDING_AUTHOR), ours], None),
+        ]
+        for events, expected in cases:
+            with self.subTest(events=events):
+                original = copy.deepcopy(events)
+                replaced = sync.replaced_milestone(events, "v0.3.2")
+                self.assertEqual(None if replaced is None else replaced["title"], expected)
+                self.assertEqual(events, original)
+    def test_replay_ignores_writes_at_or_before_the_baseline(self):
+        human = milestone_event(id=1)
+        old = milestone_event("milestoned", "v0.3.2", sync.LANDING_AUTHOR, id=2)
+        old_removed = milestone_event("demilestoned", "v0.3.2", sync.LANDING_AUTHOR, id=3)
+        later = milestone_event(title="maintainer", id=4)
+        new = milestone_event("milestoned", "v0.3.2", sync.LANDING_AUTHOR, id=6)
+        self.assertIsNone(sync.replaced_milestone([old, old_removed, later], "v0.3.2", baseline=5))
+        self.assertEqual(sync.replaced_milestone([human, old, old_removed, later, new],
+                                                 "v0.3.2", baseline=5), {"title": "maintainer"})
+        # Without a baseline an earlier retry's write still counts, as before.
+        self.assertEqual(sync.replaced_milestone([human, old], "v0.3.2"), {"title": "maintainer"})
+        self.assertIsNone(sync.replaced_milestone([human, old], "v0.3.2", baseline=2))
+        with self.assertRaises(ValueError):
+            sync.replaced_milestone([human, {**old, "id": 0}], "v0.3.2", baseline=1)
+
+    def test_replay_keeps_the_replaced_milestone_number_when_the_event_has_one(self):
+        human = milestone_event(number=8)
+        ours = milestone_event("milestoned", "v0.3.2", sync.LANDING_AUTHOR)
+        self.assertEqual(sync.replaced_milestone([human, ours], "v0.3.2"),
+                         {"title": "maintainer", "number": 8})
+        for number in (0, -1, True, "8", 8.0, None, sync.MAX_NUMBER + 1):
+            with self.subTest(number=number), self.assertRaises(ValueError):
+                sync.replaced_milestone([milestone_event(number=number) if number is not None else
+                                         {**milestone_event(), "milestone": {"title": "maintainer",
+                                                                             "number": None}}, ours],
+                                        "v0.3.2")
+
+    def test_recorded_restorations_are_not_inheritance(self):
+        human = milestone_event(id=1)
+        removed_human = milestone_event("demilestoned", "maintainer", sync.LANDING_AUTHOR, id=2)
+        inherit = milestone_event("milestoned", "v0.3.2", sync.LANDING_AUTHOR, id=3)
+        cleared = milestone_event("demilestoned", "v0.3.2", sync.LANDING_AUTHOR, id=4)
+        restore = milestone_event("milestoned", "maintainer", sync.LANDING_AUTHOR, id=5)
+        history = [human, removed_human, inherit, cleared, restore]
+        digest = sync.title_digest("maintainer")
+        # With the PR milestone edited to the restored title, the restoration alone
+        # looks like an inheritance that replaced the earlier sync milestone.
+        self.assertEqual(sync.replaced_milestone(history, "maintainer"), {"title": "v0.3.2"})
+        # The marker names the newest event seen before the restore, event 3. The
+        # restore's own removal of the held milestone does not end the claim.
+        self.assertIsNone(sync.replaced_milestone(history, "maintainer", None, [(3, digest)]))
+        # A marker for another title, a newer position or an older one (so that the
+        # first milestone event after it is another event) does not hide the event.
+        for marker in ((5, digest), (3, sync.title_digest("other")), (1, digest)):
+            with self.subTest(marker=marker):
+                self.assertEqual(sync.replaced_milestone(history, "maintainer", None, [marker]),
+                                 {"title": "v0.3.2"})
+        # Each marker explains one event only.
+        again = milestone_event("milestoned", "maintainer", sync.LANDING_AUTHOR, id=9)
+        self.assertEqual(sync.replaced_milestone(
+            history + [milestone_event("demilestoned", "maintainer", sync.LANDING_AUTHOR, id=6),
+                       inherit | {"id": 7}, cleared | {"id": 8}, again],
+            "maintainer", None, [(3, digest)]), {"title": "v0.3.2"})
+
+    def test_a_marker_without_its_restoration_is_inert(self):
+        # The sync overwrote the maintainer's milestone and wrote a marker, but its
+        # restore was refused after a maintainer assigned "later" (event 4). A later
+        # sync assignment of "maintainer" is a new overwrite, not the restoration.
+        history = [milestone_event(id=1),
+                   milestone_event("demilestoned", "maintainer", sync.LANDING_AUTHOR, id=2),
+                   milestone_event("milestoned", "v0.3.2", sync.LANDING_AUTHOR, id=3),
+                   milestone_event(title="later", id=4),
+                   milestone_event("milestoned", "maintainer", sync.LANDING_AUTHOR, id=5)]
+        marker = (3, sync.title_digest("maintainer"))
+        self.assertEqual(sync.replaced_milestone(history, "maintainer", None, [marker]),
+                         {"title": "later"})
+        # A sync assignment of another title retires it too; others replace nothing.
+        for between, expected in (
+                (milestone_event("milestoned", "other", sync.LANDING_AUTHOR, id=4), {"title": "other"}),
+                (milestone_event("demilestoned", "v0.3.2", id=4), None),
+                (milestone_event(title="maintainer", id=4), None)):
+            with self.subTest(between=between):
+                self.assertEqual(sync.replaced_milestone(history[:3] + [between, history[4]],
+                                                         "maintainer", None, [marker]), expected)
+
+    def test_the_current_write_is_never_a_recorded_restoration(self):
+        # The baseline marks this run's own write; no earlier run's marker explains it.
+        history = [milestone_event(title="later", id=1),
+                   milestone_event("milestoned", "maintainer", sync.LANDING_AUTHOR, id=3)]
+        marker = (1, sync.title_digest("maintainer"))
+        self.assertEqual(sync.replaced_milestone(history, "maintainer", 2, [marker]),
+                         {"title": "later"})
+        self.assertIsNone(sync.replaced_milestone(history, "maintainer", None, [marker]))
+
+    def test_a_recorded_removal_is_not_a_replacement(self):
+        # The restore cleared the held "maintainer" milestone; a later sync assignment
+        # onto the empty issue must not look like it replaced the cleared one.
+        history = [milestone_event("milestoned", "maintainer", sync.LANDING_AUTHOR, id=1),
+                   milestone_event("demilestoned", "maintainer", sync.LANDING_AUTHOR, id=2),
+                   milestone_event("milestoned", "other", sync.LANDING_AUTHOR, id=3)]
+        self.assertEqual(sync.replaced_milestone(history, "other"), {"title": "maintainer"})
+        self.assertIsNone(sync.replaced_milestone(
+            history, "other", None, [(1, sync.title_digest("maintainer"))]))
+
+    def test_malformed_events_fail_closed_even_after_a_claim_ends(self):
+        malformed = [None, [], {}, {"event": None}, {"event": 1}, {"event": []}]
+        for kind in ("milestoned", "demilestoned"):
+            malformed.extend({"event": kind, "milestone": value}
+                             for value in (None, [], {}, {"title": None}, {"title": 8},
+                                           {"title": []}, {"title": {}}))
+            malformed.append({"event": kind})
+        for event_value in malformed:
+            with self.subTest(event=event_value), self.assertRaises(ValueError):
+                sync.replaced_milestone([milestone_event(), event_value], "v0.3.2")
+
+
+class MilestoneVerificationTests(unittest.TestCase):
+    def run_sync(self, api):
+        messages = []
+        result = sync.sync_issues(event(), api, log=messages.append, now=NOW)
+        return result, messages
+
+    def patches(self, api):
+        return [data for method, _, data in api.calls if method == "PATCH"]
+
+    def assert_left_open(self, api, result, messages):
+        self.assertEqual(result, 1)
+        self.assertEqual(api.issues[1]["state"], "open")
+        self.assertNotIn({"state": "closed"}, self.patches(api))
+        self.assertTrue(any(message.startswith("ERROR issue #1:") for message in messages))
+
+    def test_overwrite_restores_maintainer_assignment_before_closing(self):
+        for demilestoned in (True, False):
+            with self.subTest(demilestoned=demilestoned):
+                api = MilestoneRaceApi(demilestoned=demilestoned)
+                result, messages = self.run_sync(api)
+                self.assertEqual(result, 0)
+                self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 8}))
+                self.assertEqual(self.patches(api),
+                                 [{"milestone": 4}, {"milestone": 8}, {"state": "closed"}])
+                self.assertIn('WARNING #1: restored maintainer milestone "maintainer" overwritten by the sync',
+                              messages)
+
+    def test_no_race_keeps_the_exact_request_sequence(self):
+        api = MilestoneRaceApi(race=False)
+        result, messages = self.run_sync(api)
+        self.assertEqual(result, 0)
+        expected = [
+            ("GET", LOOKUP, None), ("GET", ISSUE_LIST, None), ("GET", "/issues/1", None),
+            ("GET", COMMENTS, None), ("GET", EVENTS, None),
+            ("POST", "/issues/1/comments", {"body": COMMENT}),
+            ("GET", "/issues/1", None), ("PATCH", "/issues/1", {"milestone": 4}),
+            ("GET", EVENTS, None), ("PATCH", "/issues/1", {"state": "closed"}),
+        ]
+        self.assertEqual(api.calls, expected)
+        self.assertFalse(any(message.startswith("WARNING") for message in messages))
+        overwrite = MilestoneRaceApi()
+        self.assertEqual(self.run_sync(overwrite)[0], 0)
+        self.assertEqual(overwrite.calls, expected[:-1] + [
+            ("GET", COMMENTS, None), ("GET", MILESTONES, None),
+            ("POST", "/issues/1/comments", {"body": overwrite.comments[COMMENTS][-1]["body"]}),
+            ("GET", "/issues/1", None), ("PATCH", "/issues/1", {"milestone": 8}),
+            ("GET", EVENTS, None), expected[-1]])
+
+    def test_later_maintainer_change_ends_the_restore_claim(self):
+        api = MilestoneRaceApi(after=milestone_event(title="later"))
+        result, messages = self.run_sync(api)
+        self.assertEqual(result, 0)
+        self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 9}))
+        self.assertEqual(self.patches(api), [{"milestone": 4}, {"state": "closed"}])
+        self.assertFalse(any(message.startswith("WARNING") for message in messages))
+
+    def test_reopen_still_restores_and_does_not_close(self):
+        api = MilestoneRaceApi(after=reopened())
+        result, messages = self.run_sync(api)
+        self.assertEqual(result, 0)
+        self.assertEqual(api.issues[1], issue(milestone={"number": 8}))
+        self.assertEqual(self.patches(api), [{"milestone": 4}, {"milestone": 8}])
+        self.assertTrue(messages[0].startswith("WARNING #1:"))
+        self.assertEqual(messages[-1], "Skipping #1: reopened after merge.")
+
+    def test_final_scan_reads_past_reopen_to_find_overwrite_on_later_page(self):
+        api = MilestoneRaceApi(comments={COMMENTS: [landing()]},
+                               events={EVENTS: [reopened()] + [{"event": "labeled"}] * 99})
+        # The fake appends the overwrite to its first page; split it as GitHub would.
+        original_request = api.request
+
+        def request(method, path, data=None):
+            result = original_request(method, path, data)
+            if method == "PATCH" and "milestone" in data:
+                page_two = EVENTS.replace("&page=1", "&page=2")
+                flat = api.events[EVENTS] + api.events.get(page_two, [])
+                api.events[EVENTS] = flat[:100]
+                api.events[page_two] = flat[100:]
+            return result
+
+        api.request = request
+        result, _ = self.run_sync(api)
+        self.assertEqual(result, 0)
+        self.assertEqual(api.issues[1], issue(milestone={"number": 8}))
+        self.assertIn(("GET", EVENTS.replace("&page=1", "&page=2"), None), api.calls)
+
+    def test_events_failure_after_write_leaves_inheritance_and_retry_heals(self):
+        for race in (True, False):
+            for error in (sync.ApiError("partial read"), sync.ApiError("deadline expired")):
+                with self.subTest(race=race, error=error):
+                    api = MilestoneRaceApi(race=race, comments={COMMENTS: [landing()]},
+                                           events_error=error)
+                    result, messages = self.run_sync(api)
+                    self.assert_left_open(api, result, messages)
+                    self.assertEqual(api.issues[1]["milestone"], {"number": 4})
+                    self.assertEqual(self.patches(api), [{"milestone": 4}])
+                    api.events_error = None
+                    api.calls.clear()
+                    self.assertEqual(self.run_sync(api)[0], 0)
+                    self.assertEqual(api.issues[1], issue(
+                        state="closed", milestone={"number": 8 if race else 4}))
+                    self.assertEqual(self.patches(api),
+                                     ([{"milestone": 8}] if race else []) + [{"state": "closed"}])
+
+    def test_invisible_write_fails_closed(self):
+        api = MilestoneRaceApi(visible=False)
+        result, messages = self.run_sync(api)
+        self.assert_left_open(api, result, messages)
+        self.assertEqual(api.issues[1]["milestone"], {"number": 4})
+        self.assertIn("write cannot be verified", " ".join(messages))
+
+    def test_malformed_event_after_inherit_fails_closed(self):
+        for invalid in (None, {}, {"event": "milestoned"}, {"event": []}):
+            with self.subTest(invalid=invalid):
+                api = MilestoneRaceApi(comments={COMMENTS: [landing()]}, junk=[invalid])
+                result, messages = self.run_sync(api)
+                self.assert_left_open(api, result, messages)
+                self.assertEqual(self.patches(api), [{"milestone": 4}])
+        # The baseline needs every ID, so unreadable history stops the run before the write.
+        for invalid in (None, {"id": "7"}, {"id": 0}, {"id": True}, {"id": 7.0}):
+            with self.subTest(before_write=invalid):
+                api = MilestoneRaceApi(comments={COMMENTS: [landing()]}, events={EVENTS: [invalid]})
+                result, messages = self.run_sync(api)
+                self.assert_left_open(api, result, messages)
+                self.assertEqual(self.patches(api), [])
+
+    def test_full_final_scan_fails_closed_past_an_early_reopen(self):
+        page_two = EVENTS.replace("&page=1", "&page=2")
+        for failure in ("offline", "invalid", "cap"):
+            with self.subTest(failure=failure):
+                api = MilestoneRaceApi(comments={COMMENTS: [landing()]})
+                if failure == "cap":
+                    api.events = {
+                        EVENTS.replace("&page=1", f"&page={page}"): [{"event": "labeled"}] * 100
+                        for page in range(1, sync.MAX_COMMENT_PAGES + 1)}
+                    # Leave room for the three overwrite events on the first page.
+                    api.events[EVENTS] = [reopened()] + [{"event": "labeled"}] * 96
+                else:
+                    api.events[EVENTS] = [reopened()] + [{"event": "labeled"}] * 96
+                    api.events[page_two] = [None]
+                    if failure == "offline":
+                        api.failures["GET", page_two] = sync.ApiError("partial read")
+                result, messages = self.run_sync(api)
+                self.assert_left_open(api, result, messages)
+                self.assertEqual(self.patches(api), [{"milestone": 4}])
+                self.assertIn(("GET", page_two, None), api.calls)
+
+    def test_lookup_and_restore_failures_retry_from_history(self):
+        full = [{"number": number, "title": "other"} for number in range(1, 301)]
+        for failure in ("offline", "missing", "cap", "restore"):
+            with self.subTest(failure=failure):
+                api = MilestoneRaceApi()
+                if failure == "offline":
+                    api.failures["GET", MILESTONES] = sync.ApiError("offline")
+                elif failure == "missing":
+                    api.milestones = []
+                elif failure == "cap":
+                    api.milestones = full
+                else:
+                    original_request = api.request
+
+                    def request(method, path, data=None):
+                        if method == "PATCH" and data == {"milestone": 8}:
+                            api.calls.append((method, path, data))
+                            raise sync.ApiError("restore unavailable")
+                        return original_request(method, path, data)
+
+                    api.request = request
+                result, messages = self.run_sync(api)
+                self.assert_left_open(api, result, messages)
+                self.assertEqual(api.issues[1]["milestone"], {"number": 4})
+                self.assertEqual(self.patches(api), [{"milestone": 4}] + (
+                    [{"milestone": 8}] if failure == "restore" else []))
+                if failure == "cap":
+                    self.assertEqual(sum(path.startswith("/milestones?") for _, path, _ in api.calls), 3)
+                api.failures.clear()
+                api.milestones = [{"number": 8, "title": "maintainer"}]
+                if failure == "restore":
+                    api.request = original_request
+                api.calls.clear()
+                self.assertEqual(self.run_sync(api)[0], 0)
+                self.assertEqual(self.patches(api), [{"milestone": 8}, {"state": "closed"}])
+
+    def test_milestone_lookup_validates_entire_page_and_reads_later_pages(self):
+        invalid_entries = [None, [], {}, {"number": 8}, {"number": True, "title": "x"},
+                           {"number": 0, "title": "x"}, {"number": -1, "title": "x"},
+                           {"number": 8.0, "title": "x"}, {"number": "8", "title": "x"},
+                           {"number": sync.MAX_NUMBER + 1, "title": "x"},
+                           {"title": "x"}, {"number": 8, "title": None},
+                           {"number": 8, "title": 9}, {"number": 8, "title": []}]
+        for milestones in (None, {}, "partial", *[[{"number": 8, "title": "maintainer"}, item]
+                                                  for item in invalid_entries]):
+            with self.subTest(milestones=milestones):
+                api = MilestoneRaceApi()
+                api.milestones = milestones
+                result, messages = self.run_sync(api)
+                self.assert_left_open(api, result, messages)
+                self.assertEqual(self.patches(api), [{"milestone": 4}])
+        for page in (2, 3):
+            api = MilestoneRaceApi()
+            api.milestones = [{"number": n, "title": "other"} for n in range(1, 100 * (page - 1) + 1)]
+            api.milestones.append({"number": 8, "title": "maintainer"})
+            self.assertEqual(self.run_sync(api)[0], 0)
+            self.assertEqual(sum(path.startswith("/milestones?") for _, path, _ in api.calls), page)
+
+    def test_invalid_or_failed_later_milestone_page_fails_closed(self):
+        for response in ([{}] * 101, [None], sync.ApiError("deadline expired")):
+            with self.subTest(response=str(response)[:80]):
+                api = MilestoneRaceApi()
+                api.milestones = [{"number": n, "title": "other"} for n in range(1, 101)]
+                original_request = api.request
+
+                def request(method, path, data=None):
+                    result = original_request(method, path, data)
+                    if path == MILESTONES.replace("&page=1", "&page=2"):
+                        if isinstance(response, sync.ApiError):
+                            raise response
+                        return response
+                    return result
+
+                api.request = request
+                result, messages = self.run_sync(api)
+                self.assert_left_open(api, result, messages)
+                self.assertEqual(self.patches(api), [{"milestone": 4}])
+
+    def test_overwrite_budget_exhaustion_fails_closed_and_retries(self):
+        # Nine normal requests, then the marker scan, milestone page, marker POST,
+        # re-read, restore PATCH, reopen refresh and the close.
+        for cap in range(8, 17):
+            with self.subTest(cap=cap):
+                api = MilestoneRaceApi()
+                with patch.object(sync, "MAX_REQUESTS", cap):
+                    result, messages = self.run_sync(api)
+                self.assertEqual(len(api.calls), cap)
+                if cap < 16:
+                    self.assert_left_open(api, result, messages)
+                    self.assertIn("request budget exhausted", " ".join(messages))
+                    self.assertEqual(api.issues[1]["milestone"], {"number": 8 if cap >= 14 else 4})
+                    api.calls.clear()
+                    self.assertEqual(self.run_sync(api)[0], 0)
+                    self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 8}))
+                else:
+                    self.assertEqual(result, 0)
+
+
+    def restore_comments(self, api):
+        return [comment["body"] for comment in api.comments.get(COMMENTS, [])
+                if "devel-issue-sync:restore" in comment["body"]]
+
+    def test_restore_leaves_a_newer_maintainer_assignment_alone(self):
+        """A maintainer assigns between the final scan and the restore PATCH."""
+        hooks = {
+            "lookup": lambda m, p, d: (m, p) == ("GET", "/milestones?state=all&per_page=100&page=1"),
+            "marker": lambda m, p, d: m == "POST" and "devel-issue-sync:restore" in d["body"],
+        }
+        for name, matches in hooks.items():
+            with self.subTest(race=name):
+                api = MilestoneRaceApi(hooks=[(matches, lambda api: api.maintainer_assigns())])
+                result, messages = self.run_sync(api)
+                self.assertEqual(result, 0)
+                self.assertEqual(api.issues[1], issue(milestone={"number": 9}))
+                self.assertEqual(self.patches(api), [{"milestone": 4}])
+                self.assertIn('WARNING #1: milestone changed before restoring "maintainer"; '
+                              "leaving the issue open for the next run", messages)
+                # The next run sees the maintainer's choice end the claim and closes.
+                api.hooks.clear()
+                api.calls.clear()
+                self.assertEqual(self.run_sync(api)[0], 0)
+                self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 9}))
+                self.assertEqual(self.patches(api), [{"state": "closed"}])
+
+    def test_restore_leaves_a_closed_or_unmilestoned_issue_alone(self):
+        for change in ({"state": "closed"}, {"milestone": None}):
+            with self.subTest(change=change):
+                api = MilestoneRaceApi(hooks=[(
+                    lambda m, p, d: (m, p) == ("GET", "/milestones?state=all&per_page=100&page=1"),
+                    lambda api: api.issues[1].update(change))])
+                result, messages = self.run_sync(api)
+                self.assertEqual(result, 0)
+                self.assertEqual(self.patches(api), [{"milestone": 4}])
+                self.assertTrue(any("milestone changed before restoring" in m for m in messages))
+
+    def test_restore_is_verified_before_closing(self):
+        class Lossy(MilestoneRaceApi):
+            def request(self, method, path, data=None):
+                result = super().request(method, path, data)
+                if method == "PATCH" and data == {"milestone": 8}:
+                    # A maintainer assigned again as the restore landed.
+                    self.issues[1]["milestone"] = {"number": 9}
+                    result = copy.deepcopy(self.issues[1])
+                return result
+
+        api = Lossy()
+        result, messages = self.run_sync(api)
+        self.assert_left_open(api, result, messages)
+        self.assertEqual(self.patches(api), [{"milestone": 4}, {"milestone": 8}])
+        self.assertIn("restored milestone cannot be verified", " ".join(messages))
+
+    def restore_markers(self, api):
+        return [(int(match[1]), match[2]) for body in self.restore_comments(api)
+                for match in [sync.RESTORE_MARKER.search(body)]]
+
+    def window_race(self, action, hooks=(), milestones=None, **kwargs):
+        """A maintainer acts between the re-read and the restore PATCH."""
+        def at_restore(method, path, data):
+            return method == "PATCH" and data == {"milestone": 8}
+
+        if milestones is None:
+            milestones = [{"number": 8, "title": "maintainer"}, {"number": 9, "title": "later"}]
+        return MilestoneRaceApi(milestones=milestones, hooks=[(at_restore, action), *hooks], **kwargs)
+
+    def test_assignment_between_the_re_read_and_restore_is_put_back(self):
+        for numbered in (False, True):
+            with self.subTest(numbered=numbered):
+                api = self.window_race(lambda api: api.maintainer_assigns(9, "later", numbered))
+                result, messages = self.run_sync(api)
+                self.assertEqual(result, 0)
+                self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 9}))
+                self.assertEqual(self.patches(api), [
+                    {"milestone": 4}, {"milestone": 8}, {"milestone": 9}, {"state": "closed"}])
+                self.assertIn('WARNING #1: a maintainer assigned "later" while the milestone was '
+                              "restored; putting that assignment back", messages)
+                # The event names no number unless the fake adds one; then no lookup is needed.
+                lookups = sum(path.startswith("/milestones?") for _, path, _ in api.calls)
+                self.assertEqual(lookups, 1 if numbered else 2)
+                # Each write has a marker, posted before it, naming the milestone it assigns.
+                first, second = self.restore_markers(api)
+                self.assertEqual(first[1], sync.title_digest("maintainer"))
+                self.assertEqual(second[1], sync.title_digest("later"))
+                self.assertGreater(second[0], first[0])
+
+    def test_removal_between_the_re_read_and_restore_is_put_back(self):
+        api = self.window_race(lambda api: api.maintainer_clears())
+        result, messages = self.run_sync(api)
+        self.assertEqual(result, 0)
+        self.assertEqual(api.issues[1], issue(state="closed", milestone=None))
+        self.assertEqual(self.patches(api), [
+            {"milestone": 4}, {"milestone": 8}, {"milestone": None}, {"state": "closed"}])
+        self.assertIn("WARNING #1: a maintainer removed the milestone while it was restored; "
+                      "removing it again", messages)
+        # The marker names the held milestone, whose removal is the restoration, so a
+        # later sync assignment onto the empty issue replaced nothing.
+        markers = self.restore_markers(api)
+        self.assertEqual(markers[1][1], sync.title_digest("maintainer"))
+        history = api.served_events(EVENTS)
+        history.append(milestone_event("milestoned", "other", sync.LANDING_AUTHOR,
+                                       id=max(item["id"] for item in history) + 1))
+        self.assertEqual(sync.replaced_milestone(history, "other"), {"title": "maintainer"})
+        self.assertIsNone(sync.replaced_milestone(history, "other", None, markers))
+
+    def final_race(self, again, hooks=()):
+        """Two maintainer assignments: one before the restore, one before the put-back."""
+        def at_put_back(method, path, data):
+            return method == "PATCH" and data == {"milestone": 9}
+
+        return self.window_race(
+            lambda api: api.maintainer_assigns(9, "later"),
+            hooks=[(at_put_back, again), *hooks],
+            milestones=[{"number": 8, "title": "maintainer"}, {"number": 9, "title": "later"},
+                        {"number": 10, "title": "third"}])
+
+    def test_a_second_assignment_while_putting_it_back_fails_loudly(self):
+        api = self.final_race(lambda api: api.maintainer_assigns(10, "third"))
+        result, messages = self.run_sync(api)
+        self.assert_left_open(api, result, messages)
+        self.assertIn("maintainer changed the milestone again", " ".join(messages))
+        # The final write must not leave the sync's own value over the maintainer's
+        # last choice: it puts "third" back, with a marker, and keeps the issue open.
+        self.assertEqual(self.patches(api), [
+            {"milestone": 4}, {"milestone": 8}, {"milestone": 9}, {"milestone": 10}])
+        self.assertEqual(api.issues[1], issue(milestone={"number": 10}))
+        self.assertIn("put back the maintainer's last milestone", " ".join(messages))
+        self.assertEqual(self.restore_markers(api)[-1][1], sync.title_digest("third"))
+        # The next run sees the maintainer's choice end the claim and closes.
+        api.hooks.clear()
+        api.calls.clear()
+        self.assertEqual(self.run_sync(api)[0], 0)
+        self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 10}))
+        self.assertEqual(self.patches(api), [{"state": "closed"}])
+
+    def test_a_removal_while_putting_it_back_is_kept(self):
+        api = self.final_race(lambda api: api.maintainer_clears())
+        result, messages = self.run_sync(api)
+        self.assert_left_open(api, result, messages)
+        self.assertEqual(self.patches(api), [
+            {"milestone": 4}, {"milestone": 8}, {"milestone": 9}, {"milestone": None}])
+        self.assertEqual(api.issues[1], issue(milestone=None))
+        # The marker names the milestone whose removal the write produces.
+        self.assertEqual(self.restore_markers(api)[-1][1], sync.title_digest("later"))
+
+    def test_the_final_put_back_leaves_a_newer_maintainer_choice_alone(self):
+        def after_marker(method, path, data):
+            return (method == "POST" and "devel-issue-sync:restore" in data["body"]
+                    and sync.title_digest("third") in data["body"])
+
+        api = self.final_race(lambda api: api.maintainer_assigns(10, "third"),
+                              hooks=[(after_marker, lambda api: api.maintainer_assigns(8, "maintainer"))])
+        result, messages = self.run_sync(api)
+        self.assert_left_open(api, result, messages)
+        self.assertEqual(self.patches(api), [{"milestone": 4}, {"milestone": 8}, {"milestone": 9}])
+        self.assertEqual(api.issues[1], issue(milestone={"number": 8}))
+        self.assertIn("WARNING #1: milestone changed again before it was put back; leaving it as it is",
+                      messages)
+
+    def test_a_refused_restore_leaves_a_marker_that_explains_nothing_later(self):
+        api = MilestoneRaceApi(hooks=[(
+            lambda m, p, d: m == "POST" and "devel-issue-sync:restore" in d["body"],
+            lambda api: api.maintainer_assigns())])
+        result, messages = self.run_sync(api)
+        self.assertEqual(result, 0)
+        self.assertEqual(self.patches(api), [{"milestone": 4}])
+        markers = self.restore_markers(api)
+        self.assertEqual(len(markers), 1)
+        # A later sync assignment of the marked title over the maintainer's "later" is
+        # a fresh overwrite, not the restoration the refused intent promised.
+        history = api.served_events(EVENTS) + [milestone_event(
+            "milestoned", "maintainer", sync.LANDING_AUTHOR,
+            id=max(item["id"] for item in api.served_events(EVENTS)) + 1)]
+        self.assertEqual(sync.replaced_milestone(history, "maintainer", None, markers),
+                         {"title": "later"})
+
+    def test_reopen_during_the_restore_is_seen_before_closing(self):
+        api = MilestoneRaceApi()
+        original_request = api.request
+
+        def request(method, path, data=None):
+            result = original_request(method, path, data)
+            if method == "PATCH" and data == {"milestone": 8}:
+                api.events[EVENTS].append(reopened())
+            return result
+
+        api.request = request
+        result, messages = self.run_sync(api)
+        self.assertEqual(result, 0)
+        self.assertEqual(api.issues[1], issue(milestone={"number": 8}))
+        self.assertEqual(self.patches(api), [{"milestone": 4}, {"milestone": 8}])
+        self.assertEqual(messages[-1], "Skipping #1: reopened after merge.")
+
+    def test_restoration_is_not_mistaken_for_inheritance_by_a_later_run(self):
+        # Inheritance of A over the maintainer's B is restored, the close fails, and
+        # the pull request's milestone is then edited to B.
+        api = MilestoneRaceApi(
+            milestones=[{"number": 8, "title": "maintainer"}, {"number": 4, "title": "v0.3.2"}],
+            close_error=sync.ApiError("close unavailable"))
+        result, messages = self.run_sync(api)
+        self.assertEqual(result, 1)
+        self.assertEqual(api.issues[1], issue(milestone={"number": 8}))
+        self.assertIn("ERROR issue #1: close unavailable", messages)
+        self.assertEqual(self.patches(api), [{"milestone": 4}, {"milestone": 8}, {"state": "closed"}])
+        api.race = False
+        api.pulls = {LOOKUP: [pull(milestone={"number": 8, "title": "maintainer"})]}
+        api.calls.clear()
+        result, messages = self.run_sync(api)
+        self.assertEqual(result, 0)
+        self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 8}))
+        self.assertEqual(self.patches(api), [{"state": "closed"}])
+        self.assertFalse(any(message.startswith("WARNING") for message in messages))
+        self.assertEqual(len(self.restore_comments(api)), 1)
+
+    def test_restoration_marker_precedes_the_restore_and_is_not_duplicated_on_retry(self):
+        api = MilestoneRaceApi()
+        original_request = api.request
+        failed = []
+
+        def request(method, path, data=None):
+            if method == "PATCH" and data == {"milestone": 8} and not failed:
+                failed.append(True)
+                api.calls.append((method, path, data))
+                raise sync.ApiError("restore unavailable")
+            return original_request(method, path, data)
+
+        api.request = request
+        result, messages = self.run_sync(api)
+        self.assert_left_open(api, result, messages)
+        markers = self.restore_comments(api)
+        self.assertEqual(len(markers), 1)
+        match = sync.RESTORE_MARKER.search(markers[0])
+        self.assertEqual(match[2], sync.title_digest("maintainer"))
+        # The marker names the newest event seen before the restore.
+        self.assertEqual(int(match[1]), max(event["id"] for event in api.events[EVENTS]))
+        kinds = [(method, data) for method, _, data in api.calls if method in ("POST", "PATCH")]
+        self.assertLess(next(index for index, (method, _) in enumerate(kinds)
+                             if method == "POST" and "restore" in kinds[index][1]["body"]),
+                        kinds.index(("PATCH", {"milestone": 8})))
+        api.calls.clear()
+        self.assertEqual(self.run_sync(api)[0], 0)
+        self.assertEqual(len(self.restore_comments(api)), 1)
+        self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 8}))
+
+    def test_restoration_markers_come_only_from_the_bot(self):
+        api = MilestoneRaceApi(comments={COMMENTS: [
+            landing(f"fake {sync.restoration_comment(70, 1, 'maintainer')}", login="maintainer")]})
+        result, _ = self.run_sync(api)
+        self.assertEqual(result, 0)
+        self.assertEqual(self.patches(api)[:2], [{"milestone": 4}, {"milestone": 8}])
+        self.assertEqual(len(self.restore_comments(api)), 2)
+
+    def test_old_same_title_assignment_does_not_verify_the_current_write(self):
+        old = milestone_event("milestoned", "v0.3.2", sync.LANDING_AUTHOR, id=1)
+        removed = milestone_event("demilestoned", "v0.3.2", sync.LANDING_AUTHOR, id=2)
+        for race in (True, False):
+            for history in ([old], [old, removed]):
+                for comments in (None, {COMMENTS: [landing()]}):
+                    with self.subTest(race=race, history=len(history), comments=comments is not None):
+                        api = MilestoneRaceApi(race=race, visible=False, comments=comments,
+                                               events={EVENTS: copy.deepcopy(history)})
+                        result, messages = self.run_sync(api)
+                        self.assert_left_open(api, result, messages)
+                        self.assertEqual(self.patches(api), [{"milestone": 4}])
+                        self.assertIn("write cannot be verified", " ".join(messages))
+
+    def test_only_the_current_write_verifies_and_restores(self):
+        old = milestone_event("milestoned", "v0.3.2", sync.LANDING_AUTHOR, id=1)
+        removed = milestone_event("demilestoned", "v0.3.2", sync.LANDING_AUTHOR, id=2)
+        for comments in (None, {COMMENTS: [landing()]}):
+            with self.subTest(comments=comments is not None):
+                api = MilestoneRaceApi(comments=comments, events={EVENTS: [old, removed]})
+                result, _ = self.run_sync(api)
+                self.assertEqual(result, 0)
+                self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 8}))
+                self.assertEqual(self.patches(api),
+                                 [{"milestone": 4}, {"milestone": 8}, {"state": "closed"}])
+
+    def test_baseline_is_read_before_the_write_when_a_landing_comment_exists(self):
+        api = MilestoneRaceApi(race=False, comments={COMMENTS: [landing()]})
+        result, _ = self.run_sync(api)
+        self.assertEqual(result, 0)
+        patch_index = api.calls.index(("PATCH", "/issues/1", {"milestone": 4}))
+        self.assertEqual([call for call in api.calls if call == ("GET", EVENTS, None)],
+                         [("GET", EVENTS, None)] * 2)
+        self.assertEqual(api.calls[patch_index - 1], ("GET", EVENTS, None))
+        self.assertEqual(api.calls[patch_index + 1], ("GET", EVENTS, None))
+
+    def test_restore_uses_the_event_milestone_number_even_when_titles_repeat(self):
+        api = MilestoneRaceApi(
+            race_event=milestone_event(number=8),
+            milestones=[{"number": 8, "title": "maintainer"}, {"number": 9, "title": "maintainer"}])
+        result, messages = self.run_sync(api)
+        self.assertEqual(result, 0)
+        self.assertEqual(self.patches(api), [{"milestone": 4}, {"milestone": 8}, {"state": "closed"}])
+        self.assertFalse(any(path.startswith("/milestones?") for _, path, _ in api.calls))
+        self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 8}))
+
+    def test_restore_refuses_an_ambiguous_title(self):
+        duplicates = [
+            [{"number": 8, "title": "maintainer"}, {"number": 9, "title": "maintainer"}],
+            [{"number": 9, "title": "maintainer"}, {"number": 8, "title": "maintainer"}],
+            [{"number": n, "title": "other"} for n in range(20, 119)]
+            + [{"number": 8, "title": "maintainer"}] + [{"number": 9, "title": "maintainer"}],
+        ]
+        for milestones in duplicates:
+            with self.subTest(milestones=len(milestones)):
+                api = MilestoneRaceApi(milestones=milestones)
+                result, messages = self.run_sync(api)
+                self.assert_left_open(api, result, messages)
+                self.assertEqual(self.patches(api), [{"milestone": 4}])
+                self.assertIn("ambiguous", " ".join(messages))
+        # The duplicate on a later page is still found.
+        api = MilestoneRaceApi(milestones=[{"number": n, "title": "maintainer" if n == 8 else "other"}
+                                           for n in range(1, 101)]
+                               + [{"number": 200, "title": "maintainer"}])
+        result, messages = self.run_sync(api)
+        self.assert_left_open(api, result, messages)
+        self.assertIn("ambiguous", " ".join(messages))
+
+    def test_malformed_event_milestone_number_fails_closed(self):
+        for number in (0, "8", True):
+            with self.subTest(number=number):
+                api = MilestoneRaceApi(race_event=milestone_event(number=number))
+                result, messages = self.run_sync(api)
+                self.assert_left_open(api, result, messages)
+                self.assertEqual(self.patches(api), [{"milestone": 4}])
+
+    def test_reopen_without_a_milestone_stops_the_final_scan(self):
+        # Every later page is full; reading them all would exhaust the page cap.
+        events = {EVENTS.replace("&page=1", f"&page={page}"): [{"event": "labeled"}] * 100
+                  for page in range(1, sync.MAX_COMMENT_PAGES + 1)}
+        events[EVENTS] = [reopened()] + [{"event": "labeled"}] * 99
+        api = FakeApi(comments={COMMENTS: [landing()]}, events=events)
+        result, messages = MilestoneVerificationTests.run_sync(self, api)
+        self.assertEqual(result, 0)
+        self.assertEqual(api.issues[1]["state"], "open")
+        self.assertEqual(messages[-1], "Skipping #1: reopened after merge.")
+        self.assertEqual([call for call in api.calls if call[1].startswith("/issues/1/events")],
+                         [("GET", EVENTS, None)])
+        self.assertEqual(self.patches(api), [])
+
+    def test_reopen_with_a_milestone_still_reads_the_whole_history(self):
+        api = MilestoneRaceApi(comments={COMMENTS: [landing()]})
+        original_request = api.request
+
+        def request(method, path, data=None):
+            if method == "GET" and path == EVENTS and any(
+                    call[:3] == ("PATCH", "/issues/1", {"milestone": 4}) for call in api.calls):
+                api.events[EVENTS].insert(0, reopened())
+            return original_request(method, path, data)
+
+        api.request = request
+        result, _ = self.run_sync(api)
+        self.assertEqual(result, 0)
+        self.assertEqual(api.issues[1], issue(milestone={"number": 8}))
+
+
 class ParsingTests(unittest.TestCase):
+    def test_distinct_fence_marker_preserves_default_masking(self):
+        body = "Closes `#1` and #2\n```\nCloses #3\n```\nCloses #4\0\n"
+        expected = "Closes \0 and #2\n\0\n\0\n\0\nCloses #4\ufffd\n"
+        self.assertEqual(sync.visible_body(body), expected)
+        self.assertEqual(sync.visible_body(body, fence_mark="\x01"),
+                         "Closes \0 and #2\n\x01\n\x01\n\x01\nCloses #4\ufffd\n")
+        self.assertEqual(sync.closing_issues(body), [4])
+        self.assertEqual(sync.visible_body("Closes #1\x01\0", fence_mark="\x01"),
+                         "Closes #1\ufffd\ufffd")
+
     def test_keywords_case_boundaries_multiple_and_deduplication(self):
         self.assertEqual(sync.closing_issues(
             "FIXES #1, cLoSeS\t#2; Resolves\n#3; fixes #1; encloses #4; fixed #5; closes #0006"),
@@ -267,7 +1126,8 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(api.calls, [("GET", LOOKUP, None), ("GET", ISSUE_LIST, None)])
 
     def test_existing_marker_on_open_issue_retries_patch_without_second_comment(self):
-        for existing, inherited in ((None, {"number": 4}), ({"number": 8}, {"number": 4})):
+        for existing, inherited in ((None, {"number": 4, "title": "v0.3.2"}),
+                                    ({"number": 8}, {"number": 4, "title": "v0.3.2"})):
             api = FakeApi({1: issue(milestone=existing)}, pulls={LOOKUP: [pull(milestone=inherited)]},
                           comments={COMMENTS: [landing()]})
             result, api, _ = self.run_sync(api)
@@ -275,6 +1135,9 @@ class SyncTests(unittest.TestCase):
             self.assertFalse(any(method == "POST" for method, _, _ in api.calls))
             self.assertEqual(api.issues[1]["state"], "closed")
             self.assertEqual(api.issues[1]["milestone"], 4 if existing is None else existing)
+            self.assertEqual([data for method, _, data in api.calls if method == "PATCH"],
+                             ([{"milestone": 4}] if existing is None else []) + [{"state": "closed"}])
+            self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", {"state": "closed"}))
 
     def test_failed_patch_rerun_reuses_persisted_marker(self):
         api = FakeApi(failures={("PATCH", "/issues/1"): sync.ApiError("offline")})
@@ -362,12 +1225,14 @@ class SyncTests(unittest.TestCase):
             for timestamp, closes in (("2026-11-30T12:00:01Z", False), (LANDED_AT, False),
                                       ("2026-11-30T11:59:59Z", True)):
                 with self.subTest(existing_comment=existing_comment, timestamp=timestamp):
-                    api = Reopening(pulls={LOOKUP: [pull(milestone={"number": 4})]},
+                    api = Reopening(pulls={LOOKUP: [pull(milestone={"number": 4, "title": "v0.3.2"})]},
                                     comments={COMMENTS: [landing()]} if existing_comment else None)
                     result, api, messages = self.run_sync(api)
                     self.assertEqual(result, 0)
                     self.assertEqual(api.issues[1]["state"], "closed" if closes else "open")
-                    self.assertEqual(any(method == "PATCH" for method, _, _ in api.calls), closes)
+                    self.assertEqual([data for method, _, data in api.calls if method == "PATCH"],
+                                     [{"milestone": 4}] + ([{"state": "closed"}] if closes else []))
+                    self.assertEqual(api.issues[1]["milestone"], 4)
                     self.assertEqual(api.calls[-1][0], "PATCH" if closes else "GET")
                     self.assertEqual(api.calls[-1][1], "/issues/1" if closes else EVENTS)
                     self.assertEqual(sum(method == "POST" for method, _, _ in api.calls),
@@ -533,15 +1398,120 @@ class SyncTests(unittest.TestCase):
                     self.issues[1].update(self.change)
                 return result
 
-        for change, patched in (({"milestone": {"number": 8}}, {"state": "closed"}),
-                                ({"state": "closed"}, None),
-                                ({"milestone": None}, {"state": "closed", "milestone": 4})):
+        for change, patched in (({"milestone": {"number": 8}}, [{"state": "closed"}]),
+                                ({"state": "closed"}, []),
+                                ({"milestone": None}, [{"milestone": 4}, {"state": "closed"}])):
             with self.subTest(change=change):
-                api = Racing(change, pulls={LOOKUP: [pull(milestone={"number": 4})]})
+                api = Racing(change, pulls={LOOKUP: [pull(milestone={"number": 4, "title": "v0.3.2"})]})
                 result, api, _ = self.run_sync(api)
                 self.assertEqual(result, 0)
                 patches = [data for method, _, data in api.calls if method == "PATCH"]
-                self.assertEqual(patches, [] if patched is None else [patched])
+                self.assertEqual(patches, patched)
+
+    def test_maintainer_milestone_during_final_reopen_scan_is_preserved(self):
+        class Racing(FakeApi):
+            assigned_at = None
+
+            def request(self, method, path, data=None):
+                reads = sum(call[:2] == ("GET", "/issues/1") for call in self.calls)
+                patched = any(call[0] == "PATCH" for call in self.calls)
+                if (method == "GET" and path == EVENTS and reads == 2 and patched
+                        and self.assigned_at is None):
+                    self.issues[1]["milestone"] = {"number": 8}
+                    self.assigned_at = len(self.calls)
+                return super().request(method, path, data)
+
+        for existing_comment in (False, True):
+            with self.subTest(existing_comment=existing_comment):
+                api = Racing(pulls={LOOKUP: [pull(milestone={"number": 4, "title": "v0.3.2"})]},
+                             comments={COMMENTS: [landing()]} if existing_comment else None)
+                result, api, _ = self.run_sync(api)
+                self.assertEqual(result, 0)
+                self.assertIsNotNone(api.assigned_at)
+                self.assertFalse(any(method == "PATCH" and data.get("milestone") == 4
+                                     for method, _, data in api.calls[api.assigned_at:]))
+                self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 8}))
+                self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", {"state": "closed"}))
+                self.assertEqual(sum(method == "POST" for method, _, _ in api.calls),
+                                 int(not existing_comment))
+
+    def test_maintainer_milestone_before_reread_is_preserved(self):
+        class Racing(FakeApi):
+            def request(self, method, path, data=None):
+                result = super().request(method, path, data)
+                if method == "GET" and path == "/issues/1":
+                    self.issues[1]["milestone"] = {"number": 8}
+                return result
+
+        for existing_comment in (False, True):
+            with self.subTest(existing_comment=existing_comment):
+                api = Racing(pulls={LOOKUP: [pull(milestone={"number": 4, "title": "v0.3.2"})]},
+                             comments={COMMENTS: [landing()]} if existing_comment else None)
+                result, api, _ = self.run_sync(api)
+                self.assertEqual(result, 0)
+                self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 8}))
+                self.assertEqual([data for method, _, data in api.calls if method == "PATCH"],
+                                 [{"state": "closed"}])
+                self.assertEqual(sum(call == ("GET", "/issues/1", None) for call in api.calls), 2)
+                self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", {"state": "closed"}))
+
+    def test_failed_milestone_patch_leaves_issue_open_and_retries(self):
+        class FailingMilestone(FakeApi):
+            fail_milestone = True
+
+            def request(self, method, path, data=None):
+                if method == "PATCH" and "milestone" in data and self.fail_milestone:
+                    self.calls.append((method, path, copy.deepcopy(data)))
+                    raise sync.ApiError("milestone unavailable")
+                return super().request(method, path, data)
+
+        api = FailingMilestone(pulls={LOOKUP: [pull(milestone={"number": 4, "title": "v0.3.2"})]})
+        result, api, messages = self.run_sync(api)
+        self.assertEqual(result, 1)
+        self.assertEqual(api.issues[1], issue())
+        self.assertEqual([data for method, _, data in api.calls if method == "PATCH"],
+                         [{"milestone": 4}])
+        self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", {"milestone": 4}))
+        self.assertEqual(messages, ["ERROR issue #1: milestone unavailable"])
+        self.assertEqual(api.comments[COMMENTS], [landing()])
+        api.fail_milestone = False
+        api.calls.clear()
+        self.assertEqual(self.run_sync(api)[0], 0)
+        self.assertEqual(api.issues[1], issue(state="closed", milestone=4))
+        self.assertEqual([data for method, _, data in api.calls if method == "PATCH"],
+                         [{"milestone": 4}, {"state": "closed"}])
+        self.assertFalse(any(method == "POST" for method, _, _ in api.calls))
+        self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", {"state": "closed"}))
+
+    def test_failed_close_retries_without_inheriting_milestone_again(self):
+        class FailingClose(FakeApi):
+            fail_close = True
+
+            def request(self, method, path, data=None):
+                if method == "PATCH" and data == {"state": "closed"} and self.fail_close:
+                    self.calls.append((method, path, copy.deepcopy(data)))
+                    raise sync.ApiError("close unavailable")
+                result = super().request(method, path, data)
+                if method == "PATCH" and "milestone" in data:
+                    # Issue GETs return a milestone object rather than the PATCH number.
+                    self.issues[1]["milestone"] = {"number": data["milestone"]}
+                return result
+
+        api = FailingClose(pulls={LOOKUP: [pull(milestone={"number": 4, "title": "v0.3.2"})]})
+        result, api, messages = self.run_sync(api)
+        self.assertEqual(result, 1)
+        self.assertEqual(api.issues[1], issue(milestone={"number": 4}))
+        self.assertEqual([data for method, _, data in api.calls if method == "PATCH"],
+                         [{"milestone": 4}, {"state": "closed"}])
+        self.assertEqual(messages, ["ERROR issue #1: close unavailable"])
+        api.fail_close = False
+        api.calls.clear()
+        self.assertEqual(self.run_sync(api)[0], 0)
+        self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 4}))
+        self.assertEqual([data for method, _, data in api.calls if method == "PATCH"],
+                         [{"state": "closed"}])
+        self.assertFalse(any(method == "POST" for method, _, _ in api.calls))
+        self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", {"state": "closed"}))
 
     def test_malformed_reference_fails_only_its_own_pull_request(self):
         later = {**pull("closes #2"), "number": 71, "merge_commit_sha": OTHER_SHA}
@@ -678,7 +1648,7 @@ class SyncTests(unittest.TestCase):
 
     def test_closed_issues_and_pull_requests_never_get_writes(self):
         api = FakeApi({1: issue(state="closed"), 2: {**issue(2), "pull_request": {}}},
-                      pulls={LOOKUP: [pull("closes #1 fixes #2", {"number": 4})]})
+                      pulls={LOOKUP: [pull("closes #1 fixes #2", {"number": 4, "title": "v0.3.2"})]})
         result, api, messages = self.run_sync(api)
         self.assertEqual(result, 0)
         self.assertEqual([call[0] for call in api.calls], ["GET", "GET", "GET"])
@@ -688,21 +1658,27 @@ class SyncTests(unittest.TestCase):
 
     def test_milestone_inheritance_preserves_existing_milestones(self):
         for existing in (None, {"number": 8}):
-            for inherited in (None, {"number": 4}):
+            for inherited in (None, {"number": 4, "title": "v0.3.2"}):
                 with self.subTest(existing=existing, inherited=inherited):
                     api = FakeApi({1: issue(milestone=existing)}, pulls={LOOKUP: [pull(milestone=inherited)]})
                     result, api, _ = self.run_sync(api)
                     self.assertEqual(result, 0)
-                    expected = {"state": "closed"}
-                    if existing is None and inherited is not None:
-                        expected["milestone"] = 4
-                    self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", expected))
-                    # Only an inheriting close re-reads the issue before its PATCH.
+                    inherits = existing is None and inherited is not None
+                    self.assertEqual([data for method, _, data in api.calls if method == "PATCH"],
+                                     ([{"milestone": 4}] if inherits else []) + [{"state": "closed"}])
+                    self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", {"state": "closed"}))
+                    if inherits:
+                        self.assertEqual(api.calls[-4:], [
+                            ("GET", "/issues/1", None),
+                            ("PATCH", "/issues/1", {"milestone": 4}),
+                            ("GET", EVENTS, None),
+                            ("PATCH", "/issues/1", {"state": "closed"})])
+                    # Only inheritance re-reads the issue before its milestone PATCH.
                     rereads = [call for call in api.calls if call == ("GET", "/issues/1", None)]
-                    self.assertEqual(len(rereads), 1 + int(existing is None and inherited is not None))
+                    self.assertEqual(len(rereads), 1 + int(inherits))
 
     def test_dry_run_prints_conditional_actions_without_issue_api_calls(self):
-        for milestone in (None, {"number": 4}):
+        for milestone in (None, {"number": 4, "title": "v0.3.2"}):
             api = FakeApi(pulls={LOOKUP: [pull(milestone=milestone)]})
             result, _, messages = self.run_sync(api, dry_run=True)
             self.assertEqual(result, 0)
@@ -932,7 +1908,10 @@ class PushTests(unittest.TestCase):
     def test_lookup_failures_or_partial_metadata_prevent_all_writes(self):
         bad_pulls = [None, {}, {**pull(), "number": True}, {**pull(), "number": -1},
                      {**pull(), "body": []}, {**pull(), "body": "x" * 65537},
-                     {**pull(), "milestone": {}}, {**pull(), "milestone": {"number": True}},
+                     {**pull(), "milestone": {}},
+                     {**pull(), "milestone": {"number": 4}},
+                     *[{**pull(), "milestone": {"number": 4, "title": title}}
+                       for title in (None, 4, [], {})], {**pull(), "milestone": {"number": True}},
                      {**pull(), "base": None}, {**pull(), "base": {"ref": "devel"}},
                      {**pull(), "merge_commit_sha": None}, {**pull(), "merge_commit_sha": "abc"}]
         for key in pull():
@@ -983,31 +1962,119 @@ class PushTests(unittest.TestCase):
                     self.assertEqual(api.issues[1]["state"], "closed")
 
     def test_write_budget_is_shared_with_discovery(self):
-        sequence = ["GET", "GET", "GET", "GET", "GET", "POST", "GET", "PATCH"]
-        for cap in range(1, 9):
-            with self.subTest(cap=cap), patch.object(sync, "MAX_REQUESTS", cap):
-                result, api, messages = self.run_sync()
-                self.assertEqual(result, int(cap < 8))
-                if cap < 8:
-                    self.assertIn("request budget exhausted", " ".join(messages))
-                self.assertEqual([method for method, _, _ in api.calls], sequence[:cap])
-                self.assertEqual(api.issues[1]["state"], "closed" if cap == 8 else "open")
+        for milestone in (None, {"number": 4, "title": "v0.3.2"}):
+            sequence = ["GET", "GET", "GET", "GET", "GET", "POST"]
+            if milestone is not None:
+                sequence += ["GET", "PATCH"]
+            sequence += ["GET", "PATCH"]
+            for cap in range(1, len(sequence) + 1):
+                with self.subTest(milestone=milestone, cap=cap), patch.object(sync, "MAX_REQUESTS", cap):
+                    api = FakeApi(pulls={LOOKUP: [pull(milestone=milestone)]})
+                    result, api, messages = self.run_sync(api=api)
+                    self.assertEqual(result, int(cap < len(sequence)))
+                    if cap < len(sequence):
+                        self.assertIn("request budget exhausted", " ".join(messages))
+                    self.assertEqual([method for method, _, _ in api.calls], sequence[:cap])
+                    self.assertEqual(api.issues[1]["state"], "closed" if cap == len(sequence) else "open")
+                    self.assertEqual(api.issues[1]["milestone"],
+                                     4 if milestone is not None and cap >= 8 else None)
+
+
+class FullPagesApi(MilestoneRaceApi):
+    """Serve the issue events as GitHub would: one flat history in pages of 100."""
+
+    def served_events(self, path):
+        page = int(parse_qs(urlsplit(path).query)["page"][0])
+        history = super().served_events(EVENTS)
+        return history[(page - 1) * 100:page * 100]
 
 
 class CapacityTests(unittest.TestCase):
+    def test_overwrite_allowance_is_the_measured_worst_case(self):
+        # Every list the overwrite reads is at its page limit, a maintainer assigns
+        # between the re-read and the restore PATCH, and again before the put-back,
+        # so the sync puts the last assignment back with its final write and fails.
+        pages = {COMMENTS.replace("&page=1", f"&page={page}"): [landing(f"x{page}", "someone")] * 100
+                 for page in range(2, sync.MAX_COMMENT_PAGES)}
+        pages[COMMENTS] = [landing()] + [landing("y", "someone")] * 99
+        milestones = [{"number": number, "title": "other"} for number in range(100, 300)]
+        milestones += [{"number": 8, "title": "maintainer"}, {"number": 9, "title": "later"},
+                       {"number": 10, "title": "third"}]
+        self.assertLess(len(milestones), sync.MAX_MILESTONE_PAGES * 100)
+        api = FullPagesApi(comments=pages, milestones=milestones,
+                           events={EVENTS: [{"event": "labeled"}] * 990},
+                           hooks=[(lambda m, p, d: m == "PATCH" and d == {"milestone": 8},
+                                   lambda api: api.maintainer_assigns(9, "later")),
+                                  (lambda m, p, d: m == "PATCH" and d == {"milestone": 9},
+                                   lambda api: api.maintainer_assigns(10, "third"))])
+        messages = []
+        self.assertEqual(sync.sync_issues(event(), api, log=messages.append, now=NOW), 1)
+        self.assertEqual(api.issues[1], issue(milestone={"number": 10}))
+        patched = api.calls.index(("PATCH", "/issues/1", {"milestone": 4}))
+        # Past the final event scan, which every inheritance pays for: the marker
+        # scan starts the overwrite and the put-back PATCH ends the issue's work.
+        start = next(index for index in range(patched, len(api.calls))
+                     if api.calls[index][1].startswith("/issues/1/comments"))
+        self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", {"milestone": 10}))
+        self.assertEqual(len(api.calls) - start, sync.MAX_OVERWRITE_REQUESTS)
+        self.assertLessEqual(len(api.calls), sync.MAX_REQUESTS)
+
+    MILESTONE = {"number": 4, "title": "v0.3.2"}
+
+    def run_landings(self, merges, issues_per_merge):
+        """Run the real sync over merges that each name open issues needing inheritance."""
+        pulls, issues = [], {}
+        for merge in range(merges):
+            numbers = [1 + merge * issues_per_merge + offset for offset in range(issues_per_merge)]
+            pulls.append({**pull("\n".join(f"Closes #{number}" for number in numbers),
+                                 milestone=self.MILESTONE), "number": 70 + merge})
+            issues.update({number: issue(number) for number in numbers})
+        api = FakeApi(issues, pulls={LOOKUP: pulls})
+        result = sync.sync_issues(event(), api, log=lambda message: None, now=NOW)
+        return result, api
+
+    def test_an_inheriting_issue_costs_the_measured_eight_requests(self):
+        # The pull page and the issue listing are the only discovery requests when
+        # every list fits one page; each issue then adds its own requests, however
+        # the issues are spread over merges.
+        for merges, per_merge in ((1, 1), (3, 1), (2, 2)):
+            with self.subTest(merges=merges, per_merge=per_merge):
+                result, api = self.run_landings(merges, per_merge)
+                self.assertEqual(result, 0)
+                self.assertTrue(all(item["state"] == "closed" for item in api.issues.values()))
+                self.assertEqual(len(api.calls), 2 + merges * per_merge * self.INHERITING_ISSUE_REQUESTS)
+
+    # Devel merged 55 pull requests in 48 hours and 172 in seven days (2026-11-30).
+    # The supported volume is that peak with one named open issue per merge and
+    # three overwrites at their full worst case. Two open issues per merge are not
+    # supported: the run stops at the request cap and the next run resumes.
+    SUPPORTED_MERGES = 55
+    SUPPORTED_ISSUES_PER_MERGE = 1
+    SUPPORTED_OVERWRITES = 3
+    # An issue GET, one comment page, two event pages, the landing POST, the
+    # milestone re-read, the milestone PATCH and the close PATCH.
+    INHERITING_ISSUE_REQUESTS = 8
+
+    def worst_case_requests(self, issues_per_merge, overwrites):
+        return (sync.MAX_PULL_PAGES + sync.MAX_ISSUE_PAGES
+                + self.SUPPORTED_MERGES * issues_per_merge * self.INHERITING_ISSUE_REQUESTS
+                + overwrites * sync.MAX_OVERWRITE_REQUESTS)
+
     def test_caps_cover_observed_devel_landing_rate_within_the_token_limit(self):
-        # Devel merged 55 pull requests in 48 hours and 172 in seven days (2026-11-30).
         # A cap below the real rate would make every scheduled run exit non-zero.
         self.assertEqual(sync.WINDOW_HOURS, 48)
-        self.assertGreaterEqual(sync.MAX_PULLS, 5 * 55)
+        self.assertGreaterEqual(sync.MAX_PULLS, 5 * self.SUPPORTED_MERGES)
         self.assertLessEqual(sync.MAX_PULLS, sync.MAX_PULL_PAGES * sync.PULLS_PER_PAGE)
-        # At the observed peak, allow two named issues per merge, each needing
-        # an issue GET, one comment page, two event pages, POST, milestone re-read
-        # and PATCH (seven requests), plus all discovery and listing pages.
         self.assertGreaterEqual(sync.MAX_ISSUE_PAGES, 40)
-        self.assertGreaterEqual(sync.MAX_REQUESTS,
-                                sync.MAX_PULL_PAGES + sync.MAX_ISSUE_PAGES + 55 * 2 * 7)
+        # The supported volume fits the budget, which stays under the token limit
+        # (see test_overwrite_allowance_is_the_measured_worst_case for the overwrites).
+        supported = self.worst_case_requests(self.SUPPORTED_ISSUES_PER_MERGE, self.SUPPORTED_OVERWRITES)
+        self.assertLessEqual(supported, sync.MAX_REQUESTS)
         self.assertLess(sync.MAX_REQUESTS, 1000)
+        # The bound is real: the next step up needs more than the budget, so
+        # raising the supported volume means changing this test and the module note.
+        self.assertGreater(self.worst_case_requests(self.SUPPORTED_ISSUES_PER_MERGE + 1,
+                                                    self.SUPPORTED_OVERWRITES), sync.MAX_REQUESTS)
 
 
 class RestTests(unittest.TestCase):
@@ -1056,7 +2123,7 @@ class RestTests(unittest.TestCase):
             self.api.request("GET", "/issues/1")
 
     def test_rest_accepts_pull_and_comment_arrays_without_weakening_issue_shapes(self):
-        for path in (LOOKUP, COMMENTS, EVENTS, ISSUE_LIST):
+        for path in (LOOKUP, COMMENTS, EVENTS, ISSUE_LIST, MILESTONES):
             self.response(b"[]")
             self.assertEqual(self.api.request("GET", path), [])
             self.response(b"{}")
@@ -1158,7 +2225,7 @@ class EntryPointTests(unittest.TestCase):
             path = Path(directory) / "event file \u03a9.json"
             path.write_text(json.dumps(event()), encoding="utf-8")
             output = io.StringIO()
-            api = FakeApi(pulls={LOOKUP: [pull(milestone={"number": 4})]})
+            api = FakeApi(pulls={LOOKUP: [pull(milestone={"number": 4, "title": "v0.3.2"})]})
             with patch.dict(os.environ, {"GITHUB_EVENT_PATH": str(path), "GITHUB_TOKEN": "test-token"}, clear=True), patch.object(
                     sync, "GitHubApi", return_value=api), redirect_stdout(output):
                 self.assertEqual(sync.main(["--dry-run"]), 0)

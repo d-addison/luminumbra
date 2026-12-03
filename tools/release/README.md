@@ -141,6 +141,14 @@ the approval gate; passing syntax checks does not establish qualification or own
 approval. Keep evidence available for review, including archiving expiring CI
 artifacts. Pending native coverage stays pending.
 
+Native Windows smoke reports use `luminumbra.smoke.v2`. The runner and validator
+require a `platform` object with `system` equal to `Windows` and nonempty `release`
+and `machine` strings, each at most 256 characters. A host that cannot supply this
+qualification produces a failing diagnostic report before launching the client;
+the validator refuses reports with missing or invalid platform metadata, including
+older smoke schemas. Offline fixtures inject Windows metadata to test the report
+contract; native qualification remains pending until a Windows run succeeds.
+
 Commit the completed record after qualification. The qualified commit must be an
 ancestor of (or equal to) the tagged commit, and both commits must lie on `main`'s
 first-parent history; their tree difference may contain only
@@ -277,17 +285,43 @@ publication. On manual tag pushes the owner reviews the referenced evidence and
 manually publishes the draft; `release.yml` itself never publishes. For automatic
 cuts, the publication job of the release-cut workflow does (see below).
 Independent release-download verification is a **post-publication** step using
-`verify_release.py` below from a fresh directory on an operator machine. Neither
-publication nor download verification is a pre-publication record entry. Keep the
-download verification report as evidence after publication; do not declare it passed
-in advance. The verifier deliberately refuses drafts and prereleases, so run it
-only after the final release has been published.
+the automatic `Verify published release` workflow described below, or by running
+`verify_release.py` independently. Neither publication nor download verification
+is a pre-publication record entry. Keep the download verification report as
+evidence after publication; do not declare it passed in advance. The verifier
+refuses drafts and requires the published prerelease flag to match the tag.
 
 ## Independent verification
 
-`verify_release.py` checks a published release from a fresh directory on an
-operator machine, not on the release runner. It requires the tag to be annotated, to
-point at the expected commit, and to be GitHub-verified; the release must not be a
+The `Verify published release` workflow (`verify-release.yml`) starts when
+`Release cut` completes successfully. A read-only hosted resolve job first checks
+that its `publish` job succeeded; scheduled NOOP cuts never occupy the Windows
+runner. It selects the single non-draft release published at or after that cut's
+start time, and resolves the expected commit from a successful `release.yml` run
+for its tag (dispatch or tag push). No matching publication is a NOOP; ambiguous,
+malformed or failed lookups fail the workflow. Release enumeration is bounded at
+200 entries; a saturated lookup fails rather than assuming an incomplete match
+is unique.
+
+Manual `workflow_dispatch` accepts a required `tag` and optional `expected_commit`
+(40 lowercase hex). When omitted, the commit comes from the successful release
+run; if none exists, the operator must pass `expected_commit`. Verification runs
+on the self-hosted Windows runner from trusted refs only: manual dispatches use
+`main` or `devel`, and automatic runs require a successful same-repository cut on
+the default branch. Trusted workflow code is checked out separately from the
+committed verdicts extracted at the expected commit. The workflow installs the
+pinned SBOM validator dependencies and passes `--source-only` exactly when
+`vars.ENABLE_BINARY_RELEASES != 'true'`.
+
+The workflow file must also exist on `main` before `workflow_run` and manual
+dispatch can fire. Its `verify-release-<tag>` artifact retains `verify-report.json`
+for 90 days, including failed checks; the run summary records the overall result.
+Issue #119 remains open until the **v0.3.2 published download** passes verification;
+merging the automation alone does not satisfy that acceptance requirement.
+
+`verify_release.py` checks a published release in a fresh directory independently
+of the release runner, automatically or on an operator machine. It requires the tag
+to be annotated, to point at the expected commit, and to be GitHub-verified; the release must not be a
 draft, must be a prerelease exactly when the tag is `vX.Y.Z-rc.N`, and must contain
 exactly the source files and, by default, both binary packages described below.
 It downloads those assets, checks `SHA256SUMS`, regenerates the archive
@@ -353,7 +387,8 @@ pre-release label. A release candidate's gate record is
 `docs/release-gates/vX.Y.Z-rc.N.json` and its version field is `X.Y.Z-rc.N`.
 
 `validate_release_gates.py` and `verify_release.py` both require native verdict files
-through `--verdicts DIR`. Every `*.json` file in the directory must be a regular file with
+through `--verdicts DIR`. The directory must be a real directory, not a symlink.
+Every `*.json` file in the directory must be a regular file with
 schema `luminumbra.verdict.v1`, `"verdict": "pass"`, every check `pass`, at least one frame,
 `engine_version` equal to the release version, and a `git_sha` that is a prefix of the tagged
 commit or of the qualified commit. A missing option, an unreadable or empty directory, or one
@@ -362,12 +397,49 @@ release workflow reads `docs/release-gates/verdicts/v<version>/` from the tagged
 including the full `-rc.N` suffix for release candidates. Commit the unmodified engine
 reports through a reviewed PR alongside the gate record; that reviewed commit supplies
 their provenance. Gate records remain at `docs/release-gates/v<version>.json`.
+The external verifier reads the direct JSON children of that directory from
+`--expected-commit` using Git with replacement objects disabled. It refuses unless
+the supplied directory has exactly the same JSON names and byte-identical contents,
+then validates the tagged bytes. Missing files, extra files, changed contents,
+symlink blobs and unreadable tagged verdicts fail `native-verdicts`.
 
 Reports must use mode `timelapse` or `survey`, a non-negative integer `rules_revision`,
-and a `frame_records` array with exactly `frames` entries. Checks must have exactly
-`id`, `measured`, `limit`, `status` and `detail`, with non-empty unique string IDs.
-Timelapse reports require `twilight_cliff`, `clear_moon_night_underexposed`, `weather_churn`
-and `frame_health`; survey reports require `frame_health`. Every check must pass.
+an integer `frames` in [1, 10000], and a `frame_records` array with exactly `frames`
+entries. Each record has exactly `simulation_tick` (uint64 integer),
+`sun_elevation_degrees` ([-90, 90]), `moon_illumination`, `cloud_coverage`,
+`storm_intensity`, `rain_intensity`, `wind_strength`, `weather_intensity` (all [0, 1]),
+`wind_direction_degrees` ([-360, 360]), `mean_display_luma` ([0, 255]),
+`ground_band_luma` (null or a finite number in [0, 255]),
+`frame_health` (string of at most 512 characters), and `frame_health_flags`.
+The flags object has exactly the boolean fields `anomalous`, `likely_black_frame`,
+`likely_unlit`, and `likely_blown`. Numeric fields require finite JSON numbers;
+booleans are refused. Timelapse ticks must strictly increase; survey ticks need not.
+
+Checks have exactly `id`, `measured`, `limit`, `status` and string `detail`, with
+non-empty unique string IDs. The `twilight_cliff` check additionally requires exactly
+`weather_pin`, `weather_eligible`, `ground_band_ratio`, `ground_band_below_limit`
+and `passages`. Every report requires `weather_pin` equal to `clear` or `none`;
+in timelapse mode it must match the twilight check's pin.
+Timelapse has exactly `twilight_cliff`,
+`clear_moon_night_underexposed`, `weather_churn` and `frame_health`; survey has exactly
+`frame_health`. Each status must be `pass` and its measured values must pass the
+engine's fixed limits: twilight ratio >= 0.40; moon luma in [0, 255] and >= 35.0;
+frame health an integer count equal to the number of anomalous records and <= 0.
+Churn measured and limit objects have exactly `wind_strength`,
+`wind_direction_degrees`, `cloud_coverage`, `weather_intensity`, with limits
+1.0, 90.0, 0.5, 1.0 respectively. Each measured quantity has exactly finite
+non-negative `p90` and integer `exceedances` in [0, frames-1]. Churn fails if any
+quantity has `p90` above its limit and at least three exceedances. Null measurements
+cannot pass. Every reported limit must equal the corresponding engine constant.
+The validator recomputes twilight, clear moon-night luma and weather churn from
+`frame_records` with the engine's math, including twilight passage splitting,
+crossing interpolation, weather eligibility and ground-band diagnostics. Reported
+measurements and twilight passage fields must match those recomputed values.
+Floating measurements use `math.isclose` with both relative and absolute tolerance
+`1e-9`, solely to allow decimal rounding of the engine's round-trip doubles.
+Integers, booleans, strings and nulls match exactly by type. Statuses are derived
+from the exact recomputed values: every check must recompute to `pass`. A report
+whose values differ beyond that tolerance or whose statuses differ is refused.
 
 `docs/release-gates/v0.3.2.json` is a pending template, not a qualified record: every gate is
 `pending`, evidence is empty and `qualified_commit` is `null`, so `validate_record` refuses it.
@@ -404,14 +476,23 @@ final. The release goes through these steps, each decided from captured inputs a
 idempotent:
 
 1. `PROMOTE` (decided on `devel`): `devel` is at `X.Y.Z-dev`, the milestone is empty
-   (one open milestone, no open issues, at least one closed), every latest check run on
-   the `devel` head completed successfully, the `devel` head is not already part of
+   (one open milestone, no open issues, at least one closed), every check the `devel`
+   ruleset (or classic branch protection) requires succeeded on the `devel` head, no other
+   latest check run failed or is unfinished, the `devel` head is not already part of
    `main`, and no release pull request for `X.Y.Z` is open. The `promote` job pushes
    `release/vX.Y.Z-rc.N` (the `devel` head, a merge of `main`, then one signed commit
    setting VERSION to `X.Y.Z-rc.N`) and opens a pull request to `main` with auto-merge.
    `N` is one more than the highest existing `vX.Y.Z-rc.*` tag, or than the RC already on
    `main` when that was never tagged, and is 1 for the first. The `devel` readiness check
-   is deliberately CI only: the gate record and the native verdicts name the RC version
+   is deliberately CI only (`release_cut.py devel-ready`): a required check that was skipped,
+   neutral, missing or still running is not ready, while a skipped check the ruleset does
+   not require does not block. Ruleset `integration_id` and classic `checks[].app_id`
+   bindings require a successful check run from that exact App; commit statuses have no
+   App identity and cannot satisfy a binding. Unbound contexts retain name matching and
+   successful commit-status fallback. The one exception for an unbound context is a workflow
+   that runs only on pull requests (derived from the checked-out `.github/workflows/*.yml`,
+   never listed by hand): it has no check run on a push commit, so it may be absent, but when it
+   is present it must succeed. The gate record and the native verdicts name the RC version
    and are committed on `main` afterwards.
 2. `CUT-RC` (decided on `main`): `main` is at `X.Y.Z-rc.N`, the tag `vX.Y.Z-rc.N` does not
    exist, the milestone is empty, and both `release-gates` and `native-evidence` pass for
@@ -443,6 +524,28 @@ idempotent:
    milestone version above the released one; with none, nothing happens. Merging `main`
    first keeps the next promotion free of VERSION conflicts.
 
+Two resumptions repair a run that failed after its first irreversible step, without
+repeating that step:
+
+- `RESUME-CUT` (decided on `main`): the tag `vX.Y.Z-rc.N` (or `vX.Y.Z`) already points at
+  exactly the `main` head, both gates pass at the head, and the release list shows no
+  published release for the tag (the dispatch failed after the tag push, or publication
+  never finished). The milestone no longer gates it, because it cannot undo the cut.
+  The `cut` job never creates or moves a tag in this case: it fetches the tag, refuses
+  unless it points at the decided commit, and skips dispatch if the release is already
+  published. Otherwise it reuses the newest queued, active or successful `release.yml`
+  dispatch for the tag; a completed run with any other conclusion triggers a new dispatch.
+  The dispatch API returns the new run ID, which the `cut` job passes to `publish`;
+  publication watches that exact ID even if another run appears later. An unreadable
+  release list resumes nothing. The decision checks `devel` before selecting a deferred
+  `RESUME-CUT`: a ready promotion proceeds even after repeated release build failures,
+  while a `devel` NOOP falls back to resuming the cut.
+- `RESUME-PR` (decided on `devel` or `main`): the exact release branch exists with no
+  pull request in any state, its tip carries exactly its own version in `VERSION` and
+  contains the head the decision was made for, and no release pull request for the same
+  version is open. The `promote` job creates only the pull request and enables auto-merge;
+  it does not push or recreate the branch, and re-verifies the same conditions first.
+
 A fix after an RC lands on `devel` as usual; the next run promotes it as
 `X.Y.Z-rc.N+1` through step 1, which merges `main` into the release branch first so the
 pull request has no VERSION conflict. Beyond VERSION and the release records and verdicts,
@@ -451,12 +554,13 @@ first; a published RC with unpromoted same-version changes returns NOOP so the l
 can reach `devel` and promote `rc.N+1` when its gates pass. An
 existing final tag prevents any further cut for that version, an RC tag that points at
 another commit is never moved or repeated, and each pull request step is skipped when
-its branch exists, or a release pull request for the same version is open.
+its branch exists and cannot be resumed (it has, or had, a pull request, or does not
+match), or a release pull request for the same version is open.
 
 The decision tool reads the `candidate` version only for `main` (its `VERSION`); `devel`
 has no candidate. In the `decide` job the validator, the committed record and the
 verdict directory are consulted only for `main`; `devel` reports readiness from the
-check-runs API. The job takes no secrets. `release.yml` verifies that the tag equals
+check-runs API and its own required status checks. The job takes no secrets. `release.yml` verifies that the tag equals
 `v` plus `VERSION` through `release_cut.py check-tag`, which accepts `X.Y.Z-rc.N` and
 `X.Y.Z` and refuses `X.Y.Z-dev`; the CMake version module and the validator already
 accept `-rc.N` in VERSION.
@@ -476,11 +580,78 @@ the `RELEASE_PR_TOKEN` secret (a fine-grained personal access token for this
 repository only, with Contents and Pull requests read and write permission),
 the `RELEASE_SIGNING_KEY` secret (an SSH private signing key registered for
 GitHub signature verification), and `RELEASE_SIGNER_NAME` / `RELEASE_SIGNER_EMAIL`
-variables identifying that signer. Enable `ENABLE_BINARY_RELEASES=true` to allow
-automatic publication. The cut dispatches `release.yml` at the signed tag, so
-the run sees the tag as its ref exactly as for a tag push. A separate `publish`
+variables identifying that signer. Set `ENABLE_BINARY_RELEASES=true` to include
+binary packages in automatic publication. The cut dispatches `release.yml` at the signed
+tag, so the run sees the tag as its ref exactly as for a tag push. A separate `publish`
 job in the release-cut workflow waits for that run and publishes the draft only
-after the source job and the binary package upload job both succeeded. RCs are
-prereleases and finals are marked latest. With binary releases disabled the
-release stays a draft. Manual tag pushes continue to create drafts for owner
-publication; `release.yml` never publishes.
+after the source job succeeded and the binary package upload job succeeded or was
+skipped with binary releases disabled. RCs are prereleases and finals are marked latest.
+Manual tag pushes continue to create drafts for owner publication; `release.yml` never publishes.
+
+## Automatic release records
+
+`release-records.yml` starts when a promotion or finalization changes `VERSION`
+on main. Manual dispatch defaults to `dry_run=true`; setting it to false also
+allows a records pull request. Every job explicitly requires main. Planning
+qualifies the triggering commit, accepts only final or RC versions, and stops
+cleanly if main has moved or a complete record already exists.
+
+The workflow calls `windows-build.yml` for MSVC and UCRT64 evidence on the
+self-hosted Windows runner. A separate capture job builds only the client at the
+exact qualified commit, using the real GPU driver. All capture commands include
+`--hidden-window --no-audio` and write native verdicts through `--verdict-out`.
+`CAPTURE_RECIPES` in `release_records.py` is the single capture data table: the
+timelapse covers a full solar day with 97 frames, daystep 1/96, initial time 0,
+60 ticks per frame, clear weather and full moon through `LUMIN_MOON=1`. Survey
+measures frame health. Both create and enter a default world with isolated saves.
+The frame count, sampling, world choice, 120-second readiness timeout and
+1800-second capture deadlines remain unverified until a native dry run.
+
+| Gate | Automated evidence source |
+| --- | --- |
+| `required-ci-strict-promotion` | Successful `ci.yml` push run on main at the qualified commit. |
+| `final-revision-native-manual` | This release-records run after native captures pass; raw verdicts are uploaded as its artifact. |
+| `ucrt64-120-second-guard` | This run's successful called `windows-build.yml` UCRT64 result for the qualified commit. |
+| `server-load-qualification` | Successful `performance.yml` dispatch with `qualification_capture=true`, matching `expected_sha`, and successful qualification-capture job. |
+| `paired-performance-gates` | Successful `performance.yml` push run on main at the qualified commit. |
+| `owner-native-windows-smoke` | None here. An automated producer for the launch, create, edit, save, quit, reload, persistence and server smoke receipt is tracked in #1655; until it lands, no source exists. |
+
+The last gate comes from #1655, not from this workflow, and currently blocks
+record creation and pull requests. The workflow still gathers the other five
+sources and reports all six gates in its summary. It never substitutes a workflow
+URL or a placeholder record for the missing owner smoke. The 120-second UCRT64
+guard is the runaway horizon-preparation bound in
+`test/performance/initial_world_loading_perf_test.cpp` (`kRunawayPrepLimitMs`),
+which the UCRT64 lane runs in its required, non-manual suite; a successful UCRT64
+result therefore exercised it. It is separate from the lane's 360-second per-test
+leash in `tools/ci/ctest_shards.py`. `WiringTests` pins the bound, its gate ID and
+its required-suite registration.
+
+Qualification dispatch is idempotent: its run title identifies both capture
+inputs even while queued. Assembly does not poll. Missing or late performance
+evidence fails assembly; re-run the failed job after evidence succeeds, or
+dispatch again on the same main commit with `dry_run=false`. A failing,
+unmeasured, incomplete, stale-version or wrong-commit verdict writes no record
+and opens no pull request. Diagnostics name failing files and check ids.
+
+Assembly copies raw verdict bytes unchanged into the flat
+`docs/release-gates/verdicts/v<version>/` directory and validates the record and
+every evidence URL with the existing release validator. A records pull request
+may change only `docs/release-gates/v<version>.json` and direct verdict `*.json`
+children for that version. Apply and guard refuse other paths, links, renames
+and deletions. The branch starts at the qualified main commit, and publication
+rechecks that main still names that commit. Signed commits use the release-cut
+environment's existing signing secrets and signer variables; only publication
+receives the release pull request token. Normal main merge rules apply.
+
+If an earlier attempt pushed `release-records/v<version>` but stopped before the
+pull request existed, a retry fetches that branch and reuses it only when its head
+differs from the qualified commit, contains the version's gate record, and passes
+the same records-only guard against the qualified commit. It then opens the pull
+request, or leaves an already open one alone. A branch that fails those checks
+fails the job without a pull request.
+
+After the records pull request merges, the existing six-hourly `release-cut.yml`
+schedule sees the record and verdicts at the main head and performs the release
+hand-off. A records merge does not change `VERSION`, so it does not start another
+records run. No release-cut trigger, required check or ruleset changes are needed.

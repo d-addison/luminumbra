@@ -297,6 +297,7 @@ void ExpectStateBits(const ParticlePass& pass, const FullPoolReference& referenc
     const auto actual = pass.live_particle_states();
     const auto expected = reference.States();
     ASSERT_EQ(actual.size(), expected.size());
+    EXPECT_EQ(pass.live_particle_count(), expected.size());
     for (std::size_t index = 0; index < actual.size(); ++index) {
         SCOPED_TRACE(index);
         for (int axis = 0; axis < 3; ++axis) {
@@ -505,7 +506,7 @@ TEST_F(ParticleLiveTest, WaterfallRemovalPreservesAndRemapsEveryUnrelatedParticl
     pass.update(0.125f);
     pass.set_precipitation(particle_root, glm::vec3(0.0f, 100.0f, 0.0f), 1.0f, 1.0f);
     pass.update(0.125f);
-    pass.update(0.0f); // Include the previous frame's impact bursts in the live count.
+    pass.update(0.0f); // Pack the previous frame's impact bursts into draw records.
     const auto before = pass.live_particle_states();
     ASSERT_EQ(pass.live_particle_count(), before.size());
     std::array<std::size_t, 7> owned{};
@@ -709,12 +710,13 @@ TEST_F(ParticleLiveTest, ActiveTraversalMatchesSeededFullPoolBytesAndWork) {
         const int frames = dense ? 4 : 160;
         for (int frame = 0; frame < frames; ++frame) {
             SCOPED_TRACE(frame);
-            // Zero dt also includes deferred splash particles without drawing RNG.
+            // Zero dt also packs deferred splash draw records without advancing RNG.
             const float dt = frame % 7 == 6 ? 0.0f : 0.125f;
             reference.Update(dt);
             pass.update(dt);
             ASSERT_EQ(pass.frame_instance_count(), reference.records.size());
-            EXPECT_EQ(pass.live_particle_count(), reference.records.size());
+            // Records precede splash emission; States accounts for the new live
+            // slots and any particles evicted from the ring.
             if (!reference.records.empty()) {
                 EXPECT_EQ(
                     std::memcmp(Mapping().records.data(),
@@ -731,6 +733,18 @@ TEST_F(ParticleLiveTest, ActiveTraversalMatchesSeededFullPoolBytesAndWork) {
         }
         EXPECT_GT(reference.impact_count, 0u);
         EXPECT_GT(reference.splash_count, 0u);
+
+        const auto states = pass.live_particle_states();
+        ASSERT_TRUE(std::any_of(states.begin(), states.end(), [](const auto& particle) {
+            return particle.emitter_index == 2u && particle.age == 0.0f;
+        }));
+        const auto live = pass.live_particle_count();
+        // Zero time spawns and expires nothing here: every active slot, including
+        // this frame's splashes, must be visited exactly once by m_active_slots.
+        pass.update(0.0f);
+        EXPECT_EQ(pass.update_slot_visits(), live);
+        EXPECT_EQ(pass.live_particle_count(), live);
+        ASSERT_NO_FATAL_FAILURE(ExpectStateBits(pass, reference));
     }
 }
 

@@ -57,7 +57,14 @@ def worst_case_native_verdict():
             rain_intensity=value, wind_strength=value, wind_direction_degrees=value,
             weather_intensity=value, mean_display_luma=value, ground_band_luma=value,
             frame_health=reason, frame_health_flags=dict.fromkeys(
-                ('anomalous', 'likely_black_frame', 'likely_unlit', 'likely_blown'), False)))
+                ('anomalous', 'likely_black_frame', 'likely_unlit', 'likely_blown',
+                 'likely_edge_black_wedge', 'likely_bright_specks'), False),
+            analysis_width=2**31-1, analysis_height=2**31-1,
+            edge_black=dict(pixels=2**64-1, fraction=value,
+                            bbox=[2**31-1]*4, ring_luma=value,
+                            touches=dict.fromkeys(('left', 'right', 'top', 'bottom'), False)),
+            bright_specks=dict(count=2**64-1, per_megapixel=value, brightest_luma=value,
+                               evaluated=False, precipitation_particles=2**64-1)))
         if index:
             passages.append(dict(
                 direction='rising' if index % 2 else 'setting',
@@ -79,6 +86,12 @@ def worst_case_native_verdict():
              detail='rates/minute (1800 ticks); fail quantity iff p90 > bound and >= 3 exceedances; direction wraps'),
         dict(id='frame_health', measured=10000, limit=0, status='fail',
              detail='first anomalous frame index 9999: '+reason),
+        dict(id='edge_black_wedge', measured=10000, limit=0, status='fail',
+             detail='first flagged frame index 9999: pixels=18446744073709551615, '
+                    'fraction=0.020000, ring_luma=1.000000'),
+        dict(id='bright_specks', measured=10000, limit=0, status='fail',
+             detail='first flagged frame index 9999: count=18446744073709551615, '
+                    'per_megapixel=1000000.000000'),
         dict(id='run_complete', measured=None, limit=None, status='unmeasured', detail=reason)]
     return dict(schema='luminumbra.verdict.v1', engine_version='0.3.2-dev', git_sha='0'*12,
                 rules_revision=2**32-1, mode='timelapse', weather_pin='clear', frames=10000,
@@ -126,6 +139,7 @@ class TemporalTests(unittest.TestCase):
 
     def test_maximum_native_verdict_is_read_and_analyzed(self):
         payload = json.dumps(worst_case_native_verdict(), separators=(',', ':')).encode('utf-8')
+        self.assertLessEqual(len(payload), tc.VERDICT_PRODUCER_BYTES)
         self.assertGreaterEqual(len(payload), 5*4*1024*1024)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -144,6 +158,36 @@ class TemporalTests(unittest.TestCase):
                 native = json.loads(output.read_text(encoding='utf-8'))['native_verdict']
                 self.assertEqual((native['verdict'], native['weather_pin']), ('fail', 'clear'))
         self.assertLessEqual(len(payload), tc.MAX_VERDICT_BYTES)
+
+    def test_native_verdict_producer_bytes_match_producer_test(self):
+        source = (Path(__file__).resolve().parents[1] /
+                  'test/rendering/capture_verdict_test.cpp').read_text(encoding='utf-8')
+        match = re.search(r'constexpr\s+std::size_t\s+kPythonVerdictProducerBytes\s*=\s*([0-9\']+)\s*;', source)
+        self.assertIsNotNone(match)
+        self.assertEqual(int(match[1].replace("'", '')), tc.VERDICT_PRODUCER_BYTES)
+
+    def test_worst_case_covers_native_frame_keys_and_check_ids(self):
+        source = (Path(__file__).resolve().parents[1] /
+                  'src/luminumbra_client/rendering/CaptureVerdict.cpp').read_text(encoding='utf-8')
+        record_source = source.split('records.push_back(', 1)[1].split('Json checks', 1)[0]
+        keys = set(re.findall(r'\{"(\w+)",', record_source))
+        keys.update(re.findall(r'\["(ground_band_luma)"\]', record_source))
+
+        def flattened_keys(value):
+            if isinstance(value, dict):
+                return set(value).union(*(flattened_keys(child) for child in value.values()))
+            if isinstance(value, list):
+                return set().union(*(flattened_keys(child) for child in value))
+            return set()
+
+        worst = worst_case_native_verdict()
+        self.assertTrue(keys)
+        self.assertEqual(keys - flattened_keys(worst['frame_records'][0]), set())
+        identifiers = set(re.findall(r'Check\(\s*"(\w+)"', source))
+        identifiers.update(re.findall(r'Check\(specks\s*\?\s*"(\w+)"', source))
+        identifiers.update(re.findall(r'Check\(specks\s*\?\s*"\w+"\s*:\s*"(\w+)"', source))
+        self.assertTrue(identifiers)
+        self.assertEqual(identifiers - {check['id'] for check in worst['checks']}, set())
 
     def test_native_verdict_exact_byte_boundary(self):
         with tempfile.TemporaryDirectory() as directory:

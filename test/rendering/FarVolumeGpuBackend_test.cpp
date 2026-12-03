@@ -1118,16 +1118,16 @@ TEST(FarVolumeGpuBackend, RecordValuesShareTheUniformTierDerivation) {
         EXPECT_EQ(values.origin_remainder, command.origin_remainder);
         EXPECT_EQ(values.child_local_y_spans, command.child_local_y_spans);
         EXPECT_EQ(values.arrival_eligible, 1);
-        EXPECT_EQ(values.tile_edge_meters, command.tile_edge_meters);
-        EXPECT_EQ(values.horizontal_outer_clip_meters,
-                  static_cast<float>(command.horizontal_outer_clip_meters));
-        EXPECT_EQ(values.view_ray_bias_meters, 1.25f);
-        EXPECT_EQ(values.finer_outer_radius_meters,
+        EXPECT_EQ(values.tier_values[0], command.tile_edge_meters);
+        EXPECT_EQ(values.tier_values[1], static_cast<float>(command.horizontal_outer_clip_meters));
+        EXPECT_EQ(values.tier_values[3], 1.25f);
+        EXPECT_EQ(values.tier_values[2],
                   tier > 1 ? static_cast<float>(Luminumbra::World::FarWantedRadiusMeters(tier - 1))
                            : 0);
         command.arrival_eligible = false;
-        EXPECT_EQ(MakeFarDrawRecordValues(command).finer_outer_radius_meters,
-                  values.finer_outer_radius_meters);
+        const auto ineligible_values = MakeFarDrawRecordValues(command);
+        EXPECT_EQ(ineligible_values.arrival_eligible, 0);
+        EXPECT_EQ(ineligible_values.tier_values, values.tier_values);
     }
     EXPECT_EQ(FarWorldFinerOuterRadius(0), 0);
     EXPECT_EQ(FarWorldFinerOuterRadius(123), 0);

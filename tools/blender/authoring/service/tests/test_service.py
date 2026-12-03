@@ -999,8 +999,8 @@ class Project(unittest.TestCase):
             (args[2] / "asset.lmesh").write_bytes(triangle(65))
 
         with patch.object(service, "_compile", side_effect=compile_over), \
-                patch.object(os, "listdir", side_effect=swap_at_walk) as walk:
-            with patch.object(os, "supports_fd", os.supports_fd | {walk}):
+                patch("os.listdir", side_effect=swap_at_walk) as walk:
+            with patch("os.supports_fd", os.supports_fd | {walk}):
                 result = self.wait(service, service.submit("asset.json", 1))
         self.assertTrue(swapped, "Swap must occur after directory descriptors have opened")
         self.assertEqual(result["findings"][0]["rule_id"], "output.budget_exceeded")
@@ -1557,7 +1557,7 @@ class Project(unittest.TestCase):
                         raise error
                     if path == directory / "receipt.json" and phase == "save_during":
                         # Fail after writing and flushing the complete temporary receipt.
-                        with patch.object(os, "fsync", side_effect=error):
+                        with patch("os.fsync", side_effect=error):
                             write(path, value)
                     write(path, value)
                     if ((path == intent and phase == "intent_after")

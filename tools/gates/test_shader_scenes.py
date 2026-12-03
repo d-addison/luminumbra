@@ -44,7 +44,7 @@ class SkyWarmGradeTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.shader = (ROOT / 'res/shaders/enhanced_skybox.frag').read_text(encoding='utf-8')
+        cls.shader = (ROOT / 'res/shaders/skybox.frag').read_text(encoding='utf-8')
         helper = cls.shader.split('vec3 preserveSkyLuminance(', 1)[1].split('void main()', 1)[0]
         helper = re.sub(r'//[^\n]*', '', helper)
         cls.rolloff = 'saturation /= 2.0 - saturation;' in helper
@@ -1151,7 +1151,7 @@ class ShaderScenesTests(unittest.TestCase):
                                       capture=capture, output=output)
             for filename in ('taau_resolve.frag', 'ssao.vert', 'grass_compact_prefix.comp',
                              'post-edge.pfm', 'post-edge-mask.pfm', 'compute-ssbo.bin',
-                             'enhanced_skybox.frag', 'SkyAtmosphereLut.ipp',
+                             'skybox.frag', 'SkyAtmosphereLut.ipp',
                              'g_buffer.vert', 'g_buffer.frag', 'night-sky.pfm',
                              'terrain-blend.pfm', 'dusk-sky.pfm', 'instanced_mesh.vert',
                              'shrub-leaf.pfm', 'shrub-normal.pfm'):
@@ -1210,7 +1210,7 @@ class ShaderScenesTests(unittest.TestCase):
                     if field == 'fixtures':
                         data[field] = [value for value in data[field] if value['name'] != name]
                     else:
-                        key = 'res/shaders/enhanced_skybox.frag' if field == 'inputs' else name
+                        key = 'res/shaders/skybox.frag' if field == 'inputs' else name
                         del data[field][key]
                     changes.append(data)
                 for metadata in (None, {}, {'origin': 'llvmpipe', 'renderer': 'hardware', 'version': '4.5'}):

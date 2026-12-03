@@ -270,7 +270,9 @@ Use the lowest layer that reproduces the regression, then correlate upward:
 - Tracy supplies cross-platform CPU zones and frame timelines when enabled in a
   dedicated profiling build.
 - Windows Performance Recorder/Analyzer and GPUView diagnose scheduling, I/O, and
-  CPU/GPU queue interaction; RenderDoc captures frame state.
+  CPU/GPU queue interaction; RenderDoc or Nsight Graphics captures OpenGL frame state.
+  PIX captures D3D12 only, so the client's PIX capture leg reports unsupported on
+  OpenGL and names RenderDoc and Nsight instead of reporting a capture as started.
 - Linux `perf` supplies sampled call stacks and hardware counters where runner
   permissions allow it.
 - macOS Instruments and `xctrace` provide time, allocation, and GPU traces.
@@ -281,6 +283,10 @@ measurement so a change can be traced from end-to-end symptoms to a subsystem an
 then to code.
 
 ## Render capture state
+
+For Windows OpenGL GPU evidence with RenderDoc or Nsight Graphics, follow the
+[GPU capture recipe](gpu-capture-recipe.md), including the separate timestamp run
+and CPU-side PIX comparison.
 
 The default `--render-benchmark` camera is `(8,56,8)`, yaw `35`, pitch `-6`,
 with render time of day `0.04`. Streaming and rendering use that pose after

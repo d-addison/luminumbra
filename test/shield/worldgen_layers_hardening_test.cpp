@@ -2,7 +2,7 @@
 // ADVERSARIAL determinism-hardening gate for the layered worldgen snapshot
 // pipeline + structure/feature placement.
 //
-// The sibling test/shield/test_worldgen_layer_snapshots.cpp exercises the
+// The sibling test/shield/worldgen_layer_snapshots_test.cpp exercises the
 // happy path: a chunk generates, meshes, and its layer metrics look sane. This
 // file hunts the bugs that path MISSES -- the ones that make the seed->world
 // foundation NON-deterministic or NON-watertight:

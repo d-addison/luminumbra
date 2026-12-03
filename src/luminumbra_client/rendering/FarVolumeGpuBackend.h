@@ -28,15 +28,16 @@ struct FarVolumePoolSlot {
     }
 };
 
-// Exact narrowed tile and tier values; pass mode/live-cell count stay uniforms.
+// Per-tile and tier values uploaded by FarWorldPassUniforms::Prepare.
+// Pass mode/live-cell count stay pass uniforms. Tier values use the same
+// tile edge, outer radius, table-derived finer radius and ray bias as Prepare.
 struct FarDrawRecordValues {
     std::array<float, 3> relative_origin{}, world_origin{};
     std::array<std::int32_t, 3> origin_chunk{};
     std::array<float, 3> origin_remainder{};
     std::array<std::array<float, 2>, 4> child_local_y_spans{};
     std::int32_t arrival_eligible = 0;
-    float tile_edge_meters = 0, horizontal_outer_clip_meters = 0;
-    float finer_outer_radius_meters = 0, view_ray_bias_meters = 0;
+    std::array<float, 4> tier_values{};
 };
 
 inline FarDrawRecordValues MakeFarDrawRecordValues(const FarWorldDrawCommand& command) noexcept {
@@ -46,16 +47,15 @@ inline FarDrawRecordValues MakeFarDrawRecordValues(const FarWorldDrawCommand& co
             .origin_remainder = command.origin_remainder,
             .child_local_y_spans = command.child_local_y_spans,
             .arrival_eligible = command.arrival_eligible ? 1 : 0,
-            .tile_edge_meters = static_cast<float>(command.tile_edge_meters),
-            .horizontal_outer_clip_meters =
-                static_cast<float>(command.horizontal_outer_clip_meters),
-            .finer_outer_radius_meters = FarWorldFinerOuterRadius(command.tile_edge_meters),
-            .view_ray_bias_meters = static_cast<float>(command.view_ray_bias_meters)};
+            .tier_values = {command.tile_edge_meters,
+                            static_cast<float>(command.horizontal_outer_clip_meters),
+                            FarWorldFinerOuterRadius(command.tile_edge_meters),
+                            static_cast<float>(command.view_ray_bias_meters)}};
 }
 
 // std430: 32-bit scalars align to 4, vec3/ivec3 to 16 (size 12),
 // vec2 to 8 (size/array stride 8). A scalar can fill a vec3's fourth word.
-// The struct aligns to 16 and its array stride is its size rounded to 16: 112.
+// vec4 aligns to 16 (size 16). The struct aligns to 16 with array stride 112.
 // Mirror these offsets in GLSL; the explicit reserved word is always zero.
 struct alignas(16) FarDrawRecord {
     std::array<float, 3> relative_origin{};
@@ -67,7 +67,7 @@ struct alignas(16) FarDrawRecord {
     std::array<float, 3> origin_remainder{};
     std::uint32_t reserved = 0;
     std::array<std::array<float, 2>, 4> child_local_y_spans{};
-    std::array<float, 4> tier_values{};
+    std::array<float, 4> tier_values{}; // Tile edge, outer radius, finer radius, ray bias.
 };
 static_assert(alignof(FarDrawRecord) == 16);
 static_assert(sizeof(FarDrawRecord) == 112);
@@ -80,7 +80,6 @@ static_assert(offsetof(FarDrawRecord, index_base) == 44);
 static_assert(offsetof(FarDrawRecord, origin_remainder) == 48);
 static_assert(offsetof(FarDrawRecord, reserved) == 60);
 static_assert(offsetof(FarDrawRecord, child_local_y_spans) == 64);
-
 static_assert(offsetof(FarDrawRecord, tier_values) == 96);
 
 // Only the operations used by the uploader. Attribute formats are fixed:

@@ -3,6 +3,7 @@
 #include "FarVolumeTilePool.h"
 #include "FarWorldSelection.h"
 #include "GBufferTargets.h"
+#include "passes/PassGlHelpers.h"
 #include "rendering/AttributedGl.h"
 
 #include <glad/glad.h>
@@ -152,7 +153,11 @@ bool FarVolumeGlDriver::CreatePool() noexcept {
     if (!vertex_capacity || !index_capacity)
         return refuse();
     glCreateBuffers(1, &created->vertex_buffer);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_BUFFER, created->vertex_buffer, "far_volume_gl_backend.created.vertex_buffer");
     glCreateBuffers(1, &created->index_buffer);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_BUFFER, created->index_buffer, "far_volume_gl_backend.created.index_buffer");
     if (HasError() || !created->vertex_buffer || !created->index_buffer)
         return refuse();
     glNamedBufferStorage(created->vertex_buffer,
@@ -170,6 +175,8 @@ bool FarVolumeGlDriver::CreatePool() noexcept {
         index_size != static_cast<GLint64>(index_capacity))
         return refuse();
     glCreateVertexArrays(1, &created->vao);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_VERTEX_ARRAY, created->vao, "far_volume_gl_backend.created.vao");
     if (HasError() || !created->vao)
         return refuse();
     glVertexArrayVertexBuffer(
@@ -229,8 +236,14 @@ void FarVolumeGlDriver::CreateFarDrawRecords(TilePool& created) noexcept {
         for (unsigned drained = 0; drained < kMaxDrainedGlErrors && HasError(); ++drained) {}
     };
     glCreateBuffers(1, &created.record_buffer);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_BUFFER, created.record_buffer, "far_volume_gl_backend.created.record_buffer");
     glCreateBuffers(1, &created.instance_index_buffer);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_BUFFER, created.instance_index_buffer, "far_volume_gl_backend.created.instance_indices");
     glCreateBuffers(1, &created.command_buffer);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_BUFFER, created.command_buffer, "far_volume_gl_backend.created.command_buffer");
     if (HasError() || !created.record_buffer || !created.instance_index_buffer ||
         !created.command_buffer) {
         refuse();
@@ -305,10 +318,7 @@ bool FarVolumeGlDriver::AppendFarDrawRecord(const FarVolumePoolSlot& slot,
         .origin_remainder = values.origin_remainder,
         .reserved = 0,
         .child_local_y_spans = values.child_local_y_spans,
-        .tier_values = {values.tile_edge_meters,
-                        values.horizontal_outer_clip_meters,
-                        values.finer_outer_radius_meters,
-                        values.view_ray_bias_meters}};
+        .tier_values = values.tier_values};
     const auto index = static_cast<std::uint32_t>(pool_->staged_count);
     pool_->commands[pool_->staged_count] = {.count = static_cast<std::uint32_t>(index_count),
                                             .instance_count = 1,
@@ -506,6 +516,8 @@ bool FarVolumeGlDriver::BindLiveOwnership(std::span<const FarWorldLiveCell> cell
         return false;
     if (!ownership_buffer_) {
         glCreateBuffers(1, &ownership_buffer_);
+        Luminumbra::Rendering::PassGl::label_gl_object(
+            GL_BUFFER, ownership_buffer_, "far_volume_gl_backend.ownership_buffer_");
         if (!ownership_buffer_ || HasError()) {
             ReleaseLiveOwnership();
             return false;
@@ -696,6 +708,16 @@ void FarVolumeGlDriver::UploadBuffer(FarVolumeBufferKind kind,
                                      std::intptr_t bytes,
                                      const void* data) noexcept {
     glBufferData(Target(kind), static_cast<GLsizeiptr>(bytes), data, GL_STATIC_DRAW);
+    if (glObjectLabel) {
+        GLint binding = 0;
+        glGetIntegerv(kind == FarVolumeBufferKind::Vertex ? GL_ARRAY_BUFFER_BINDING
+                                                          : GL_ELEMENT_ARRAY_BUFFER_BINDING,
+                      &binding);
+        PassGl::label_gl_object(GL_BUFFER,
+                                static_cast<GLuint>(binding),
+                                kind == FarVolumeBufferKind::Vertex ? "far_volume.tile.vertices"
+                                                                    : "far_volume.tile.indices");
+    }
 }
 void FarVolumeGlDriver::GetBufferBytes(FarVolumeBufferKind kind, std::int64_t& bytes) noexcept {
     GLint64 actual = 0;
@@ -705,6 +727,13 @@ void FarVolumeGlDriver::GetBufferBytes(FarVolumeBufferKind kind, std::int64_t& b
 void FarVolumeGlDriver::SetAttribute(FarVolumeVertexAttribute attribute,
                                      std::int32_t stride,
                                      std::size_t offset) noexcept {
+    // Label only during initial layout setup, never on a draw or binding restore.
+    if (attribute == FarVolumeVertexAttribute::Position && glObjectLabel) {
+        GLint binding = 0;
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &binding);
+        PassGl::label_gl_object(
+            GL_VERTEX_ARRAY, static_cast<GLuint>(binding), "far_volume.tile.vao");
+    }
     const auto location = static_cast<GLuint>(attribute);
     const auto* pointer = reinterpret_cast<const void*>(offset);
     if (attribute == FarVolumeVertexAttribute::Material)
