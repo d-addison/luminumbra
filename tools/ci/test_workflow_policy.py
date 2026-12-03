@@ -4934,7 +4934,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         self.assertRegex(triggers, r"dry_run:\n        description: [^\n]+\n        type: boolean\n        default: true")
         self.assertEqual(value(top, "group", 2), "release-records")
         self.assertEqual(value(top, "cancel-in-progress", 2), "false")
-        self.assertEqual(set(self.jobs), {"plan", "request-evidence", "windows-build", "capture", "assemble", "open-pr"})
+        self.assertEqual(set(self.jobs), {"plan", "request-evidence", "windows-build", "native-smoke", "capture", "assemble", "open-pr"})
         for block in self.jobs.values():
             self.assertIn("github.ref == 'refs/heads/main'", value(block, "if", 4))
         for event in ("pull_request", "pull_request_target", "workflow_run", "issue_comment", "schedule"):
@@ -4946,7 +4946,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
                          "release_cut.py candidate --branch main", "--version-file VERSION",
                          "git ls-remote origin refs/heads/main", '"$QUALIFIED_COMMIT"',
                          "gates.validate_git_record", "gates.validate_native_verdicts",
-                         "proceed=false", "complete release record already exists"):
+                         "require_smoke=True", "proceed=false", "complete release record already exists"):
             self.assertIn(fragment, plan)
         for output in ("version", "commit", "proceed"):
             self.assertIn(f"{output}: ${{{{ steps.plan.outputs.{output} }}}}", plan)
@@ -4993,7 +4993,8 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
                 continue
             target = line.split("uses:", 1)[1].strip()
             if target.startswith("./"):
-                self.assertEqual(target, "./.github/workflows/windows-build.yml")
+                self.assertIn(target, {"./.github/workflows/windows-build.yml",
+                                       "./.github/workflows/native-smoke.yml"})
             else:
                 match = re.fullmatch(r"([^@]+)@([0-9a-f]{40}) # v[0-9.]+", target)
                 self.assertIsNotNone(match, line)
@@ -5037,14 +5038,15 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
     def test_assembly_failure_coverage_and_evidence_bindings(self):
         assembly = self.jobs["assemble"]
         self.assertIn("!cancelled()", value(assembly, "if", 4))
-        self.assertEqual(value(assembly, "needs", 4), "[plan, windows-build, capture, request-evidence]")
+        self.assertEqual(value(assembly, "needs", 4), "[plan, windows-build, native-smoke, capture, request-evidence]")
         for fragment in ("--event push --branch main --status success --json databaseId,url,headSha",
                          "ci.yml", "performance.yml", "Simulation budget qualification / candidate",
                          "Windows / MSYS2 UCRT64", 'test "$CAPTURE_RESULT" = success',
-                         'test "$WINDOWS_RESULT" = success', "--paginate", "--summary", "$GITHUB_STEP_SUMMARY",
+                         'test "$WINDOWS_RESULT" = success', 'test "$SMOKE_RESULT" = success',
+                         'test "$SMOKE_OUTPUT" = pass', "--paginate", "--summary", "$GITHUB_STEP_SUMMARY",
                          "/jobs?filter=all&per_page=100"):
             self.assertIn(fragment, assembly)
-        self.assertNotRegex(assembly, r"--evidence [\"']?owner-native-windows-smoke=")
+        self.assertIn('--evidence "owner-native-windows-smoke=$url"', assembly)
         self.assertNotIn("gh run watch", assembly)
         # request-evidence only dispatches the qualification capture, so assembly waits for a
         # queued or running capture, with a bound, before it looks for successful evidence.
@@ -5056,6 +5058,15 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         self.assertIn("continue-on-error: true", next(step for step in steps(assembly) if "name: Download raw verdicts" in step))
         self.assertIn("release_records.py assemble", assembly)
         self.assertNotIn("/attempts/", assembly)
+        download = next(step for step in steps(assembly) if "name: Download native smoke record" in step)
+        self.assertIn("name: windows-smoke-record", download)
+        self.assertIn("continue-on-error: true", download)
+        gather = next(step for step in steps(assembly) if "name: Gather gate sources and assemble" in step)
+        self.assertIn('smoke-record/smoke.json" "$RUNNER_TEMP/raw-verdicts/smoke.json"', gather)
+        self.assertLess(gather.index("raw-verdicts/smoke.json"), gather.index("release_records.py assemble"))
+        self.assertIn("SMOKE_RESULT: ${{ needs.native-smoke.result }}", gather)
+        self.assertIn("SMOKE_OUTPUT: ${{ needs.native-smoke.outputs.result }}", gather)
+        self.assertIn('python3 -I -B tools/release/native_smoke.py validate "$RUNNER_TEMP/raw-verdicts/smoke.json" --version "$VERSION" --commit "$QUALIFIED_COMMIT"; then', gather)
         for job in (self.jobs["capture"], assembly):
             upload = next(step for step in steps(job) if "uses: actions/upload-artifact@" in step)
             self.assertIn("overwrite: true", upload)
@@ -5069,6 +5080,45 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         performance = (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
         self.assertIn("inputs.qualification_capture && format('Qualification capture {0}', inputs.expected_sha)", performance)
         self.assertIn('--expected-sha "$QUALIFICATION_EXPECTED_SHA"', performance)
+
+    def test_smoke_evidence_requires_success_pass_and_valid_record(self):
+        sys.path.insert(0, str(ROOT / "tools/release"))
+        from test_native_smoke import smoke_record
+        gather = next(step for step in steps(self.jobs["assemble"])
+                      if "name: Gather gate sources and assemble" in step)
+        script = value(gather, "run", 8)
+        start = script.index('# Gate 6')
+        script = script[start:script.index("python3 -I -B tools/release/release_records.py assemble")]
+        script = script.replace("python3 -I -B", shlex.quote(sys.executable) + " -I -B")
+        version, commit = "9.8.7", "0123456789abcdef0123456789abcdef01234567"
+        valid = json.dumps(smoke_record(version, commit))
+        failed = smoke_record(version, commit)
+        failed["steps"][3].update(status="fail", failure="world-mismatch")
+        failed["steps"][3]["evidence"]["phase"]["world_hash"] = "b" * 16
+        failed.update(result="world-mismatch", failure="reload: world-mismatch")
+        cases = (("success", "pass", valid, True), ("failure", "pass", valid, False),
+                 ("skipped", "pass", valid, False), ("cancelled", "pass", valid, False),
+                 ("unknown", "pass", valid, False), ("success", "", valid, False),
+                 ("success", "unknown", valid, False), ("success", "pass", None, False),
+                 ("success", "pass", '{"schema":', False),
+                 ("success", "pass", json.dumps(failed), False),
+                 ("success", "pass", json.dumps(smoke_record(version, "f" * 40)), False))
+        for result, output, data, accepted in cases:
+            with self.subTest(result=result, output=output, data=data is not None), \
+                    tempfile.TemporaryDirectory() as directory:
+                record = Path(directory) / "smoke-record" / "smoke.json"
+                record.parent.mkdir()
+                if data is not None:
+                    record.write_text(data, encoding="utf-8")
+                environment = dict(os.environ, RUNNER_TEMP=directory, SMOKE_RESULT=result,
+                                   SMOKE_OUTPUT=output, VERSION=version, QUALIFIED_COMMIT=commit)
+                run = subprocess.run([BASH, "--noprofile", "--norc", "-c",
+                                      'set -euo pipefail\nevidence=()\nurl=https://github.com/owner/repository/actions/runs/123\n'
+                                      + script + '\nprintf "%s\\n" "${evidence[@]}"\n'],
+                                     cwd=ROOT, env=environment, text=True, capture_output=True,
+                                     check=False, timeout=10)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual("owner-native-windows-smoke=" in run.stdout, accepted, run)
 
     def test_records_only_guard_precedes_signed_commit(self):
         publish = self.jobs["open-pr"]
@@ -5268,7 +5318,8 @@ class WorkflowNativeSmokePolicyTests(unittest.TestCase):
         self.assertEqual(value(checkout, "ref", 10), "${{ inputs.commit }}")
         build = next(item for item in items if value(item, "id", 8) == "build")
         for command in ("vswhere.exe", "Enter-VsDevShell", "rmlui_source.py init --root build/release",
-                        "cmake --preset release", "cmake --build --preset release --target luminumbra_client_qa_app --parallel 4"):
+                        "cmake --preset release", "-DBUILD_TESTING=OFF",
+                        "cmake --build --preset release --target luminumbra_client_qa_app --parallel 4"):
             self.assertIn(command, value(build, "run", 8))
         producer = next(item for item in items if "native_smoke.py run" in (value(item, "run", 8) or ""))
         validator = next(item for item in items if "native_smoke.py validate" in (value(item, "run", 8) or ""))
@@ -5286,18 +5337,19 @@ class WorkflowNativeSmokePolicyTests(unittest.TestCase):
         upload = next(item for item in used if "actions/upload-artifact@" in item)
         self.assertEqual(value(upload, "if", 8), "always()")
         self.assertEqual(value(upload, "name", 10), "windows-smoke-record")
+        self.assertEqual(value(upload, "overwrite", 10), "true")
         self.assertIn("smoke-out/smoke.json", value(upload, "path", 10))
         self.assertIn("smoke-out/**/*.log", value(upload, "path", 10))
 
-    def test_release_records_calls_native_smoke_when_present(self):
+    def test_release_records_calls_native_smoke_for_qualified_commit(self):
         path = ROOT / ".github/workflows/release-records.yml"
-        try:
-            workflow = path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            self.skipTest("release-records.yml is supplied by the separate records workflow lane")
-        self.assertTrue(any(value(job, "uses", 4) == "./.github/workflows/native-smoke.yml"
-                            for job in jobs(workflow).values()),
-                        "release-records.yml must call the reusable native smoke workflow")
+        job = jobs(path.read_text(encoding="utf-8"))["native-smoke"]
+        self.assertEqual(value(job, "uses", 4), "./.github/workflows/native-smoke.yml")
+        self.assertEqual(value(job, "needs", 4), "plan")
+        self.assertIn("needs.plan.outputs.proceed == 'true'", value(job, "if", 4))
+        self.assertEqual(value(job, "commit", 6), "${{ needs.plan.outputs.commit }}")
+        self.assertEqual(value(job, "version", 6), "${{ needs.plan.outputs.version }}")
+        self.assertNotIn("secrets:", job)
 
 
 # Keep launch-heavy cases separate without changing any case or subtest.
