@@ -122,6 +122,7 @@ PYTHON_TESTS = (
     "tools/perf/test_terrain_aovs.py",
     "tools/release/test_sbom.py",
     "tools/release/test_sbom_schema.py",
+    "tools/release/test_sbom_requirements.py",
     "tools/release/test_verify_release.py",
     "tools/release/test_release_cut.py",
     "tools/release/test_release_records.py",
@@ -173,6 +174,7 @@ PYTHON_MODULES = {
     "tools/release/generate_sbom.py", "tools/release/validate_sbom.py",
     "tools/release/verify_release.py", "tools/release/validate_release_gates.py",
     "tools/release/release_cut.py", "tools/release/release_records.py",
+    "tools/release/resolve_release_target.py",
     "tools/assets/acquire.py",
     "tools/audio/bank_validate.py", "tools/persistence/save_receipt.py",
     "tools/persistence/recovery_durability_evidence.py",
@@ -268,7 +270,9 @@ CI_ENTRYPOINTS = (
         "tools/perf/report_sim_budget.py",
         "tools/release/generate_sbom.py", "tools/release/validate_package.py",
         "tools/release/validate_sbom.py", "tools/release/validate_release_gates.py",
+        "tools/release/verify_release.py",
         "tools/release/release_cut.py", "tools/release/release_records.py",
+        "tools/release/resolve_release_target.py",
     }
     | {path for path in AUTHORING_PYTHON_FILES
        if "/tests/" in path or "/extension_tests/" in path or "/test_" in path}

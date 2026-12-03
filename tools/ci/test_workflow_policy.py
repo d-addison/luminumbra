@@ -4475,6 +4475,180 @@ class WorkflowBaseEditPolicyTests(unittest.TestCase):
             self.assertEqual(self.expression(group, context), expected)
             self.assertIs(self.expression(cancellation, context), False)
 
+
+class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
+    def workflow(self):
+        path = ROOT / ".github/workflows/verify-release.yml"
+        self.assertTrue(path.is_file(), "published releases need an independent verification workflow")
+        return path.read_text(encoding="utf-8")
+
+    def test_verification_runs_only_after_publication(self):
+        workflow = self.workflow()
+        self.assertEqual(value(workflow, "name", 0), "Verify published release")
+        self.assertIn("tools/release/verify_release.py", workflow)
+        for name in ("release.yml", "release-cut.yml"):
+            self.assertNotIn("verify_release.py", (ROOT / ".github/workflows" / name).read_text())
+        triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(re.findall(r"^  ([\w_]+):", triggers, re.MULTILINE),
+                         ["workflow_run", "workflow_dispatch"])
+        cut = (ROOT / ".github/workflows/release-cut.yml").read_text()
+        self.assertIn(f"workflows: [{value(cut, 'name', 0)}]", triggers)
+        self.assertIn("types: [completed]", triggers)
+        self.assertIn("      tag:", triggers)
+        self.assertIn("      expected_commit:", triggers)
+        self.assertIn("        required: true", triggers)
+
+    def test_runner_admission_is_trusted_and_resolved(self):
+        blocks = jobs(self.workflow())
+        self.assertEqual(set(blocks), {"resolve", "verify"})
+        self.assertEqual(value(blocks["resolve"], "runs-on", 4), "ubuntu-24.04")
+        verify = blocks["verify"]
+        self.assertEqual(value(verify, "runs-on", 4), "[self-hosted, windows, x64, lum-windows]")
+        self.assertEqual(value(verify, "needs", 4), "resolve")
+        guard = value(verify, "if", 4)
+        for condition in ("needs.resolve.outputs.tag != ''", "github.event_name == 'workflow_dispatch'",
+                          "github.ref == 'refs/heads/main'", "github.ref == 'refs/heads/devel'",
+                          "github.event_name == 'workflow_run'",
+                          "github.event.workflow_run.conclusion == 'success'",
+                          "github.event.workflow_run.head_branch == github.event.repository.default_branch",
+                          "github.event.workflow_run.head_repository.full_name == github.repository"):
+            self.assertIn(condition, guard)
+        self.assertIn("python3 -I -B tools/release/resolve_release_target.py", blocks["resolve"])
+        self.assertIn("tag: ${{ steps.target.outputs.tag }}", blocks["resolve"])
+        self.assertIn("commit: ${{ steps.target.outputs.commit }}", blocks["resolve"])
+
+    def test_permissions_pins_and_shell_input_boundaries(self):
+        workflow = self.workflow()
+        self.assertEqual(workflow.split("\npermissions:\n", 1)[1].split("\n\n", 1)[0],
+                         "  contents: read")
+        self.assertNotIn("secrets.", workflow)
+        self.assertNotIn("id-token:", workflow)
+        self.assertNotRegex(workflow, r": write\b")
+        self.assertIn("cancel-in-progress: false", workflow)
+        self.assertIn("inputs.tag || github.event.workflow_run.id", workflow)
+        expected_permissions = {
+            "resolve": {"contents": "read", "actions": "read"},
+            "verify": {"contents": "read", "actions": "read", "attestations": "read"},
+        }
+        for name, job in jobs(workflow).items():
+            permissions = re.search(r"^    permissions:\n((?:      [^\n]+\n)+)", job, re.MULTILINE)[1]
+            self.assertEqual(dict(re.findall(r"      ([\w-]+): (\w+)", permissions)), expected_permissions[name])
+            for step in steps(job):
+                action = value(step, "uses", 8)
+                if action:
+                    self.assertRegex(action, r"^[\w/-]+@[0-9a-f]{40} # v[0-9.]+$")
+                    if action.startswith("actions/checkout@"):
+                        self.assertIn("persist-credentials: false", step)
+                        self.assertIn("ref: ${{ github.sha }}", step)
+        for script in workflow_run_scripts(workflow):
+            self.assertNotRegex(script, r"\$\{\{\s*(?:inputs\.|github\.event\.)")
+
+    def test_admission_truth_table_refuses_untrusted_or_empty_targets(self):
+        blocks = jobs(self.workflow())
+        for event, ref, conclusion, branch, repository, tag in product(
+                ("workflow_dispatch", "workflow_run", "pull_request", "push"),
+                ("refs/heads/main", "refs/heads/devel", "refs/heads/other"),
+                ("success", "failure"), ("main", "other"), ("owner/repo", "fork/repo"), ("v1.2.3", "")):
+            trusted = ((event == "workflow_dispatch" and ref in ("refs/heads/main", "refs/heads/devel")) or
+                       (event == "workflow_run" and conclusion == "success" and branch == "main" and repository == "owner/repo"))
+            replacements = {
+                "github.event_name": event, "github.ref": ref,
+                "github.event.workflow_run.conclusion": conclusion,
+                "github.event.workflow_run.head_branch": branch,
+                "github.event.repository.default_branch": "main",
+                "github.event.workflow_run.head_repository.full_name": repository,
+                "github.repository": "owner/repo", "needs.resolve.outputs.tag": tag,
+            }
+            for name, block in blocks.items():
+                expression = value(block, "if", 4)
+                for key, replacement in replacements.items():
+                    expression = expression.replace(key, repr(replacement))
+                expression = expression.replace("&&", " and ").replace("||", " or ")
+                self.assertEqual(bool(eval(expression, {"__builtins__": {}})),
+                                 trusted and (bool(tag) if name == "verify" else True),
+                                 (name, event, ref, conclusion, branch, repository, tag))
+
+    def test_embedded_scripts_parse_without_executing_commands(self):
+        for script in workflow_run_scripts(self.workflow()):
+            result = run_bash_script(script, flags=("-n",), capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for body in re.findall(r"<<'PY'\n(.*?)\nPY", script, re.DOTALL):
+                ast.parse(body)
+
+    def test_verifier_mode_and_failures_follow_the_actual_shell_step(self):
+        verify = jobs(self.workflow())["verify"]
+        script = next(value(step, "run", 8) for step in steps(verify)
+                      if "tools/release/verify_release.py" in (value(step, "run", 8) or ""))
+        # The shell function records arguments and models the verifier's exit;
+        # no download, interpreter installation or external service is invoked.
+        fake = 'python() { printf "%s\\n" "$@"; return "$VERIFY_EXIT"; }\n'
+        for source_only, exit_status in product(("true", "false"), (0, 7)):
+            environment = dict(os.environ, SOURCE_ONLY=source_only, VERIFY_EXIT=str(exit_status),
+                               RELEASE_TAG="v1.2.3", EXPECTED_COMMIT="a" * 40,
+                               GITHUB_REPOSITORY="owner/repo", VERIFY_ROOT="verification space")
+            result = run_bash_script(fake + script, env=environment, capture_output=True, text=True)
+            self.assertEqual(result.returncode, exit_status, result.stderr)
+            arguments = result.stdout.splitlines()
+            self.assertEqual(arguments.count("--source-only"), int(source_only == "true"))
+            for flag, expected in (("--repo", "owner/repo"), ("--tag", "v1.2.3"),
+                                   ("--expected-commit", "a" * 40),
+                                   ("--python", "verification space/sbom-validator/Scripts/python.exe"),
+                                   ("--verdicts", "verification space/verdicts/docs/release-gates/verdicts/v1.2.3")):
+                self.assertEqual(arguments[arguments.index(flag) + 1], expected)
+
+    def test_failed_verification_retains_report_and_release_mode(self):
+        verify = jobs(self.workflow())["verify"]
+        entries = steps(verify)
+        check = next(step for step in entries if "tools/release/verify_release.py" in (value(step, "run", 8) or ""))
+        self.assertIsNone(value(check, "continue-on-error", 8))
+        self.assertIn("--source-only", check)
+        self.assertIn("SOURCE_ONLY: ${{ vars.ENABLE_BINARY_RELEASES != 'true' }}", check)
+        self.assertIn('"$SOURCE_ONLY" = true', check)
+        upload = next(step for step in entries if "uses: actions/upload-artifact@" in step)
+        self.assertEqual(value(upload, "if", 8), "${{ always() }}")
+        for pin in ("verify-report.json", "if-no-files-found: error", "retention-days: 90",
+                    "needs.resolve.outputs.tag"):
+            self.assertIn(pin, upload)
+        self.assertIn('filter="data"', verify)
+        self.assertIn("--format=tar", verify)
+        self.assertIn("fetch-depth: 0", verify)
+
+    def test_windows_git_archive_keeps_committed_line_endings(self):
+        # #1672 review: Git for Windows converts `* text=auto` files to CRLF in `git archive`
+        # unless core.autocrlf=false and core.eol=lf are set, so archived verdicts stop
+        # matching their committed blobs.
+        workflows = {path.name: path.read_text(encoding="utf-8")
+                     for path in sorted((ROOT / ".github/workflows").glob("*.yml"))}
+        self.assertEqual(windows_git_archive_violations(workflows), [])
+        bad = ("name: x\njobs:\n  verify:\n    runs-on: [self-hosted, windows, x64]\n    steps:\n"
+               "      - name: Extract\n        run: |\n          git archive --format=tar HEAD docs\n"
+               "  linux:\n    runs-on: ubuntu-24.04\n    steps:\n"
+               "      - name: Source\n        run: git archive --format=tar HEAD\n")
+        self.assertEqual(windows_git_archive_violations({"bad.yml": bad}),
+                         [("bad.yml", "verify", "git archive --format=tar HEAD docs")])
+        good = bad.replace("git archive --format=tar HEAD docs",
+                           "git -c core.autocrlf=false -c core.eol=lf archive --format=tar HEAD docs")
+        self.assertEqual(windows_git_archive_violations({"good.yml": good}), [])
+
+
+def windows_git_archive_violations(workflows):
+    """`git archive` lines in Windows jobs that do not pin LF output."""
+    found = []
+    for name, workflow in sorted(workflows.items()):
+        if "\njobs:\n" not in workflow:
+            continue
+        for job_id, block in jobs(workflow).items():
+            if "windows" not in (value(block, "runs-on", 4) or "").lower():
+                continue
+            for line in block.splitlines():
+                text = line.strip()
+                if text.startswith("#") or not re.search(r"\bgit\b(?:\s+-c\s+\S+)*\s+archive\b", text):
+                    continue
+                if "core.autocrlf=false" not in text or "core.eol=lf" not in text:
+                    found.append((name, job_id, text))
+    return found
+
+
 class WorkflowCacheCleanupPolicyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -4974,6 +5148,7 @@ POLICY_CASE_PARTITIONS = {
     "WorkflowUcrtClassifierPolicyTests.test_windows_intentional_skip_gate_uses_real_workflow_inputs_and_refuses_uncertainty": "12",
 }
 POLICY_CLASS_PARTITIONS = {
+    "WorkflowPublishedReleasePolicyTests": "0",
     "WorkflowBaseEditPolicyTests": "0",
     "WorkflowDraftPolicyTests": "0",
     "WorkflowRequiredAggregatePolicyTests": "10",
@@ -5332,6 +5507,15 @@ class WorkflowPartitionSelectionTests(unittest.TestCase):
 
     def test_existing_roster_is_retained(self):
         expected = {
+            "WorkflowPublishedReleasePolicyTests": (
+                "test_verification_runs_only_after_publication",
+                "test_runner_admission_is_trusted_and_resolved",
+                "test_permissions_pins_and_shell_input_boundaries",
+                "test_failed_verification_retains_report_and_release_mode",
+                "test_admission_truth_table_refuses_untrusted_or_empty_targets",
+                "test_embedded_scripts_parse_without_executing_commands",
+                "test_verifier_mode_and_failures_follow_the_actual_shell_step",
+            ),
             "WorkflowShellTests": (
                 "test_windows_candidates_prefer_git_over_wsl_for_all_git_layouts",
                 "test_active_msys_keeps_its_path_shell_and_deduplicates_git_siblings",
@@ -5431,7 +5615,7 @@ class WorkflowPartitionSelectionTests(unittest.TestCase):
             with self.subTest(test_class=name):
                 self.assertLessEqual(set(methods), set(unittest.defaultTestLoader.getTestCaseNames(getattr(module, name))))
         # Historical baseline: future cases are covered by discovery below.
-        self.assertEqual(sum(map(len, expected.values())), 75)
+        self.assertEqual(sum(map(len, expected.values())), 82)
 
     def test_partitions_cover_discovered_old_and_new_cases_exactly_once(self):
         module = sys.modules[__name__]
