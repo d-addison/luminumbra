@@ -4639,11 +4639,13 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
     // Chunks are contiguous by column; retain at most one changed source per column.
     std::array<Chunk*, World::kMaxSurfaceColumns> initialized_columns{};
     std::size_t initialized_column_count = 0;
+    std::array<bool, World::kMaxSurfaceChunks> initialized_chunks{};
     if (initialize_capture_water) {
         for (std::size_t index = 0; index < count; ++index) {
             auto* chunk = chunks[index];
             if (!chunk->has_water_sim.load()) {
                 m_water_system->InitializeGeneratedWater(*chunk);
+                initialized_chunks[index] = true;
                 chunk->mark_water_state_dirty();
                 const auto coords = chunk->get_coords();
                 if (initialized_column_count == 0 ||
@@ -4658,6 +4660,22 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
     // Own-column layers are presented below, without an additional self wake.
     for (std::size_t index = 0; index < initialized_column_count; ++index) {
         refresh_column_water_mesh_border(*initialized_columns[index]);
+    }
+    // Initializing a layer can move its column's water source, so every in-band owner of
+    // that column captured stale inputs, not only the layers that were just seeded.
+    for (std::size_t first = 0; first < count;) {
+        const auto coords = chunks[first]->get_coords();
+        std::size_t last = first;
+        bool initialized = false;
+        while (last < count && chunks[last]->get_coords().x == coords.x &&
+               chunks[last]->get_coords().z == coords.z) {
+            initialized = initialized || initialized_chunks[last];
+            ++last;
+        }
+        for (std::size_t index = initialized ? first : last; index < last; ++index) {
+            chunks[index]->water_mesh_generated.store(false, std::memory_order_release);
+        }
+        first = last;
     }
     for (std::size_t index = 0; index < count; ++index) {
         auto* chunk = chunks[index];
@@ -6180,6 +6198,14 @@ void SHIELD_WorldSystem::refresh_column_water_mesh_border(const Chunk& chunk) {
             return entry.second->has_water_sim.load(std::memory_order_acquire);
         });
     };
+    // Initial presentation publishes water for columns that hold no simulation grid.
+    // Their meshes captured this border too, so they must be re-captured as well.
+    const auto has_presented_water = [](const auto& layers) {
+        return std::any_of(layers.begin(), layers.end(), [](const auto& entry) {
+            return !entry.second->water_mesh_vertices.empty() &&
+                   !entry.second->water_mesh_indices.empty();
+        });
+    };
     const Chunk* border_source = column == m_activation_index.columns().end()
                                      ? nullptr
                                      : SelectColumnWaterSource(column->second);
@@ -6206,9 +6232,13 @@ void SHIELD_WorldSystem::refresh_column_water_mesh_border(const Chunk& chunk) {
                 }
                 const auto neighbour = m_activation_index.columns().find(
                     horizontal_chunk_key(coords.x + dx, coords.z + dz));
-                // A neighbour column without water simulation has no water mesh to change.
-                if (neighbour == m_activation_index.columns().end() ||
-                    !has_water(neighbour->second.water_layers)) {
+                if (neighbour == m_activation_index.columns().end()) {
+                    continue;
+                }
+                const bool simulated = has_water(neighbour->second.water_layers);
+                // A neighbour column with neither a simulation nor a published
+                // presentation mesh has no water mesh to change.
+                if (!simulated && !has_presented_water(neighbour->second.water_layers)) {
                     continue;
                 }
                 for (const auto& [y, layer] : neighbour->second.water_layers) {
@@ -6217,7 +6247,9 @@ void SHIELD_WorldSystem::refresh_column_water_mesh_border(const Chunk& chunk) {
                     // Publication compares this captured stamp before retiring a wake.
                     ++layer->water_mesh_ring_version;
                     layer->water_mesh_generated.store(false, std::memory_order_release);
-                    if (m_water_system) {
+                    // A presentation-only owner is re-captured by the next presentation
+                    // pass. The water scheduler would clear its mesh as source-less.
+                    if (simulated && m_water_system) {
                         m_water_system->retain_mesh_invalidation(layer->get_id());
                     }
                 }

@@ -40,7 +40,7 @@ ANALYTICAL = {'name': 'shrub-leaf', 'normal': 'shrub-normal',
               'leaf': [.10, .24, .045], 'object_normal': [1, 1, 1], 'max_error': .000001}
 INPUTS = {'res/shaders/instanced_mesh.vert', 'res/shaders/static_asset.vert', 'res/shaders/static_asset.frag',
           'res/shaders/tree_impostor.vert', 'res/shaders/tree_impostor.frag',
-          'res/shaders/enhanced_skybox.frag', 'res/shaders/g_buffer.vert', 'res/shaders/g_buffer.frag',
+          'res/shaders/skybox.frag', 'res/shaders/g_buffer.vert', 'res/shaders/g_buffer.frag',
           'src/luminumbra_client/rendering/SkyAtmosphereLut.ipp',
           'res/shaders/lighting_pass.frag', 'res/shaders/magical_particles.frag',
           'src/luminumbra_client/rendering/Camera.h',
