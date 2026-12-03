@@ -21,6 +21,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -114,6 +115,140 @@ TEST(WaterfallDetection, DefaultAdmitsTenthMetreCrestsAndStrictThresholdRejectsT
     auto strict = defaults;
     strict.min_crest_water_depth = 0.25f;
     EXPECT_TRUE(DetectWaterfalls(world, strict).empty());
+}
+
+TEST(WaterfallLatticeStep, CountUsesFloatDivisionAndCoversTheWindowForAnyStep) {
+    using Luminumbra::World::MakeWaterfallLattice;
+    // The shipped defaults keep their historical 385 by 385 lattice.
+    const auto defaults = MakeWaterfallLattice(768, 4.0f);
+    EXPECT_FLOAT_EQ(defaults.step, 4.0f);
+    EXPECT_EQ(defaults.side, 385);
+
+    for (const int half : {0, 1, 64, 100, 768}) {
+        for (const float requested : {0.5f, 0.6f, 0.75f, 1.0f, 1.5f, 2.5f, 3.0f, 4.0f, 7.25f}) {
+            const auto lattice = MakeWaterfallLattice(half, requested);
+            ASSERT_FLOAT_EQ(lattice.step, requested);
+            ASSERT_GE(lattice.side, 1);
+            const double step = static_cast<double>(lattice.step);
+            const double last = -static_cast<double>(half) + (lattice.side - 1) * step;
+            // The last sample stays inside the window and no further sample fits.
+            EXPECT_LE(last, static_cast<double>(half) + 1.0e-4)
+                << "half " << half << " step " << requested;
+            EXPECT_GT(last + step, static_cast<double>(half))
+                << "half " << half << " step " << requested;
+        }
+    }
+    // Exact fractional counts: 128 / 0.75 = 170.67 and 128 / 1.5 = 85.33.
+    EXPECT_EQ(MakeWaterfallLattice(64, 0.5f).side, 257);
+    EXPECT_EQ(MakeWaterfallLattice(64, 0.75f).side, 171);
+    EXPECT_EQ(MakeWaterfallLattice(64, 1.5f).side, 86);
+}
+
+TEST(WaterfallLatticeStep, InvalidInputsAreValidatedAndBounded) {
+    using Luminumbra::World::MakeWaterfallLattice;
+    constexpr float kDefaultStep = Luminumbra::World::WaterfallDetectParams{}.lattice_step;
+    EXPECT_FLOAT_EQ(MakeWaterfallLattice(64, 0.1f).step, 0.5f);
+    EXPECT_FLOAT_EQ(MakeWaterfallLattice(64, -3.0f).step, 0.5f);
+    EXPECT_FLOAT_EQ(MakeWaterfallLattice(64, std::numeric_limits<float>::quiet_NaN()).step,
+                    kDefaultStep);
+    EXPECT_FLOAT_EQ(MakeWaterfallLattice(64, std::numeric_limits<float>::infinity()).step,
+                    kDefaultStep);
+    EXPECT_EQ(MakeWaterfallLattice(-5, 4.0f).side, 1);
+    EXPECT_EQ(MakeWaterfallLattice(-5, 4.0f).half, 0);
+    const auto huge = MakeWaterfallLattice(std::numeric_limits<int>::max(), 0.5f);
+    EXPECT_GE(huge.side, 1);
+    EXPECT_LT(huge.side, std::numeric_limits<int>::max());
+}
+
+TEST(WaterfallLatticeStep, SubMetreStepsSurveyWithoutDividingByZero) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, ShallowRiverParams(), 777);
+    WaterfallDetectParams params;
+    params.half_extent = 32;
+    for (const float step : {0.5f, 0.75f}) {
+        params.lattice_step = step;
+        const auto sites = DetectWaterfalls(world, params);
+        for (const auto& site : sites) {
+            EXPECT_GE(site.crest.x, -32.0f) << "step " << step;
+            EXPECT_LE(site.crest.x, 32.0f) << "step " << step;
+            EXPECT_GE(site.crest.z, -32.0f) << "step " << step;
+            EXPECT_LE(site.crest.z, 32.0f) << "step " << step;
+        }
+        EXPECT_EQ(HashWaterfallSites(sites), HashWaterfallSites(DetectWaterfalls(world, params)));
+    }
+}
+
+TEST(WaterfallLatticeStep, FractionalStepsDoNotSurveyBeyondTheWindow) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, ShallowRiverParams(), 777);
+    WaterfallDetectParams params;
+    params.half_extent = 64;
+    for (const float step : {1.5f, 2.5f}) {
+        params.lattice_step = step;
+        const auto sites = DetectWaterfalls(world, params);
+        ASSERT_FALSE(sites.empty()) << "step " << step;
+        for (const auto& site : sites) {
+            EXPECT_GE(site.crest.x, -64.0f) << "step " << step;
+            EXPECT_LE(site.crest.x, 64.0f) << "step " << step;
+            EXPECT_GE(site.crest.z, -64.0f) << "step " << step;
+            EXPECT_LE(site.crest.z, 64.0f) << "step " << step;
+        }
+    }
+}
+
+// The survey reads only generated noise (terrain height, river and lake surfaces), so a
+// terraform edit advances the water epoch and re-keys the render cache without changing
+// the site set. The simulation's crest-column cache is therefore correct to stay keyed on
+// the generated identity: it must keep agreeing with a fresh detector pass after an edit.
+TEST(WaterfallCrestColumns, BedEditAdvancesEpochButDetectorAndCrestCacheStayInAgreement) {
+    using namespace Luminumbra::Rendering;
+    using Luminumbra::Systems::SHIELD_WorldSystem;
+    SHIELD_WorldSystem world(nullptr, nullptr, ShallowRiverParams(), 777);
+    Luminumbra::Systems::WaterSystem water(nullptr, &world);
+
+    const auto crest_columns_of = [](const std::vector<WaterfallSite>& sites) {
+        std::vector<Luminumbra::ChunkID> columns;
+        for (const auto& site : sites) {
+            columns.push_back(Luminumbra::Chunk::calculate_id(
+                SHIELD_WorldSystem::world_to_chunk_coords({site.crest.x, 0.0f, site.crest.z})));
+        }
+        std::sort(columns.begin(), columns.end());
+        columns.erase(std::unique(columns.begin(), columns.end()), columns.end());
+        return columns;
+    };
+
+    const auto sites_before = DetectWaterfalls(world);
+    ASSERT_FALSE(sites_before.empty());
+    const std::vector<Luminumbra::ChunkID> columns_before = world.waterfall_crest_columns();
+    ASSERT_FALSE(columns_before.empty());
+    EXPECT_EQ(columns_before, crest_columns_of(sites_before));
+    ASSERT_EQ(world.waterfall_crest_scan_count(), 1u);
+    const auto key_before = MakeWaterfallDetectKey(world, WaterfallDetectParams{});
+    const std::uint64_t epoch_before = world.water_epoch();
+
+    // Dig the bed under the first crest so the edit lands on a real fall.
+    const glm::vec3 crest = sites_before.front().crest;
+    const auto chunk = std::make_shared<Luminumbra::Chunk>(
+        SHIELD_WorldSystem::world_to_chunk_coords({crest.x, 0.0f, crest.z}));
+    water.InitializeGeneratedWater(*chunk);
+    ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+    const std::unordered_map<Luminumbra::ChunkID, std::shared_ptr<Luminumbra::Chunk>> owners = {
+        {chunk->get_id(), chunk}};
+    ASSERT_GT(water.EditTerrainBed({crest.x, 0.0f, crest.z}, -4000, 12.0f, &owners), 0);
+
+    EXPECT_GT(world.water_epoch(), epoch_before);
+    EXPECT_FALSE(MakeWaterfallDetectKey(world, WaterfallDetectParams{}) == key_before)
+        << "the render cache key must still re-key on the epoch";
+    const auto sites_after = DetectWaterfalls(world);
+    EXPECT_EQ(HashWaterfallSites(sites_after), HashWaterfallSites(sites_before));
+    EXPECT_EQ(world.waterfall_crest_columns(), columns_before);
+    EXPECT_EQ(world.waterfall_crest_columns(), crest_columns_of(sites_after));
+    EXPECT_EQ(world.waterfall_crest_scan_count(), 1u)
+        << "a bed edit must not trigger a second crest scan";
+    WaterfallSiteCache cache;
+    EXPECT_EQ(cache.sites_for(world, WaterfallDetectParams{}).size(), sites_before.size());
 }
 
 TEST(WaterfallDetection, EveryFloatParameterRekeysCacheAtMillimetreResolution) {
