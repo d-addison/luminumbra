@@ -5763,8 +5763,11 @@ int main(int argc, char* argv[]) {
                     if (!g_app.profileFly.initialized) {
                         g_app.profileFly.start = glfwGetTime();
                         g_app.profileFly.initialized = true;
+                        LUMINUMBRA_CORE_INFO("PROFILEFLY start seconds={:.3f}",
+                                             g_app.capture.profile_fly_seconds);
                     }
                     const double elapsed = glfwGetTime() - g_app.profileFly.start;
+                    g_app.profileFly.elapsed = elapsed;
                     g_camera->Yaw =
                         static_cast<float>(std::fmod(elapsed * 6.0, 360.0)); // ~1 rev / 60s
                     g_camera->Pitch = 0.0f;
@@ -5773,8 +5776,10 @@ int main(int argc, char* argv[]) {
                     if (glm::length(fwd) > 1e-4f)
                         fwd = glm::normalize(fwd);
                     g_playerController->ProfileDriveNoclip(deltaTime, fwd);
-                    if (elapsed > g_app.capture.profile_fly_seconds)
+                    if (elapsed > g_app.capture.profile_fly_seconds) {
+                        g_app.profileFly.completed = true;
                         glfwSetWindowShouldClose(window, true);
+                    }
                 } else if (scenario_drive == ScenarioRunner::InGameDrive::kFallThrough &&
                            g_playerController && !benchmark_v4 && advance_frame_simulation) {
                     g_playerController->SetLiveInputGate(
@@ -7626,7 +7631,12 @@ int main(int argc, char* argv[]) {
                                            water_scope.snapshot()))
                     LUMINUMBRA_CORE_ERROR("Frame attribution CSV write failed");
             }
-            if (_wallMs > 12.0 && g_app.telemetry.slowFrameCount++ < 400) {
+            // The profile-fly window logs every slow frame, so loading cannot
+            // exhaust the general cap before the measured interval.
+            const bool profile_fly_frame = g_app.profileFly.initialized;
+            if (profile_fly_frame)
+                ++g_app.profileFly.frames;
+            if (_wallMs > 12.0 && (profile_fly_frame || g_app.telemetry.slowFrameCount++ < 400)) {
                 const auto slow_far = renderPipeline.far_world_reporting_state();
                 const double _other =
                     frame_attribution_enabled
@@ -7785,6 +7795,12 @@ int main(int argc, char* argv[]) {
                         st.water,
                         st.meshing_pass,
                         st.collision);
+                }
+                if (profile_fly_frame) {
+                    ++g_app.profileFly.slow_frames;
+                    LUMINUMBRA_CORE_WARN("  profile-fly: t={:.3f} frame={}",
+                                         g_app.profileFly.elapsed,
+                                         g_app.profileFly.frames);
                 }
             }
         }
@@ -8582,6 +8598,14 @@ int main(int argc, char* argv[]) {
                         "timelapse_capture_incomplete");
     if (menuPreviewState.capture_failed && exit_code == 0)
         exit_code = 1;
+    // Completion record for validate-moving-hitch.ps1: slow_frames counts the
+    // profile-fly lines above, so a parser can prove it saw the whole window.
+    if (g_app.profileFly.initialized)
+        LUMINUMBRA_CORE_INFO("PROFILEFLY end frames={} slow_frames={} elapsed={:.3f} completed={}",
+                             g_app.profileFly.frames,
+                             g_app.profileFly.slow_frames,
+                             g_app.profileFly.elapsed,
+                             g_app.profileFly.completed ? 1 : 0);
     if (!frame_recorder.finish()) {
         LUMINUMBRA_CORE_ERROR("Frame attribution CSV finalization failed");
         if (exit_code == 0)
