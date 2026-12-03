@@ -2245,7 +2245,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("capacity_refused ? reuse_completed(", compact(update))
         water = body(self.pipeline, "void RenderPipeline::upload_water_mesh(")
         self.assertIn("WaterRenderData data;", water)
-        self.assertLess(water.index("if (!vertex_uploaded"), water.index("it->second = data;"))
+        self.assertLess(water.index("if (!vertex_uploaded"), water.index("it->second = std::move(data);"))
         self.assertIn("!vertex_uploaded || !index_uploaded || !attributes_valid", water)
         self.assertIn("delete_water_slot(data, m_render_registry);", water)
         draw = body(self.pipeline, "void RenderPipeline::execute_stage_opaque_snapshot(")

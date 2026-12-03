@@ -4742,6 +4742,48 @@ class WorldVisualSweepWiring(unittest.TestCase):
         cls.capture = block(read(CLIENT / "core/ScenarioRunnerCapture.cpp"),
                             "void ScenarioRunnerImpl::onPreRenderWorldSweep()")
 
+    def test_native_band_measurements_and_water_audit_use_existing_readback(self):
+        main = read(CLIENT / "main_client.cpp")
+        for text in ("HorizonRowFromTop(", "const auto capture_observation =", "glm::radians(static_cast<double>(capture_observation.vertical_fov_degrees))",
+                     "static_cast<double>(capture_observation.forward[1])", "MeasureHorizonGlow(px, vw, vh, horizon_row)",
+                     "MeasureHorizonRowStep(px, vw, vh, horizon_row)",
+                     "health.sky_band_mean_luminance * 255.0",
+                     "if (glow.judged)", "metrics.horizon_glow = glow;",
+                     "if (row_step.judged)",
+                     "metrics.horizon_row_step_excess = row_step.worst_step_excess;",
+                     "metrics.horizon_bright_band_excess = row_step.bright_band_excess;",
+                     "renderPipeline.measure_water_horizon(eye)", "capture_observation.position[1]",
+                     "metrics.water_mesh_horizon = water;", "if (water.unaudited_chunks != 0)",
+                     'mark_unmeasured("water mesh audit incomplete")',
+                     "renderPipeline.set_water_mesh_audit(capture_verdict != nullptr)"):
+            self.assertIn(re.sub(r"\s+", "", text), re.sub(r"\s+", "", main))
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        upload = block(pipeline, "void RenderPipeline::upload_water_mesh(")
+        header = read(CLIENT / "rendering/RenderPipeline.h")
+        self.assertIn("bool m_water_mesh_audit = false;", header)
+        public_api = header.split("class RenderPipeline {", 1)[1].split("private:", 1)[0]
+        self.assertIn("measure_water_horizon", public_api)
+        self.assertIn("set_water_mesh_audit", public_api)
+        self.assertIn("auto& renderPipeline = *render_pipeline_owner; "
+                      "renderPipeline.set_water_mesh_audit(capture_verdict != nullptr);", compact(main))
+        self.assertIn("if (m_water_mesh_audit)", upload)
+        self.assertIn("SummarizeWaterMesh(payload.vertices, payload.indices, origin)", compact(upload))
+        self.assertIn("glm::vec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z)", compact(upload))
+        self.assertIn("previous.water_mesh_summary.reset()", upload)
+        measure = block(pipeline, "WaterMeshHorizonFrame RenderPipeline::measure_water_horizon(")
+        self.assertIn("if (!data.water_mesh_summary.has_value())", measure)
+        self.assertIn("++result.unaudited_chunks;", measure)
+        unload = block(pipeline, "void RenderPipeline::unload_water_resources(")
+        self.assertIn("data.water_mesh_summary.reset()", unload)
+        for text in ("MeasureHorizonRowStep(pixels, fb_w, fb_h, fb_h * 0.5)",
+                     "MeasureAuroraColumnSteps(pixels, fb_w, fb_h)",
+                     'failures.push_back("horizon_row_step:" + c.file)',
+                     'failures.push_back("horizon_bright_band:" + c.file)',
+                     'failures.push_back("aurora_panel_steps:" + c.file)',
+                     '"horizon_row_step_excess"', '"horizon_bright_band_excess"',
+                     '"aurora_column_step_excess"', '"aurora_worst_column_fraction"'):
+            self.assertIn(re.sub(r"\s+", "", text), re.sub(r"\s+", "", self.sweep))
+
     def test_produced_sweep_cells_fail_when_expected_deck_metrics_are_unjudged(self):
         source = re.sub(r"\s+", "", compact(self.sweep))
         self.assertIn("if(c.produced&&SkyDeckMissed(c.deck,c.storm,c.angle,c.cloud_coverage))"
