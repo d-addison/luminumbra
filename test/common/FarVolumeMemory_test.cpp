@@ -10,6 +10,7 @@
 #include <memory_resource>
 #include <new>
 #include <optional>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -90,6 +91,162 @@ TEST(FarVolumeMemory, PoolAdmitsUntilLimitAndNeverOverflows) {
     EXPECT_TRUE(pool.TryReserve(0));
     EXPECT_EQ(pool.attempts(), 3u);
     EXPECT_EQ(pool.refusals(), 2u);
+    EXPECT_EQ(pool.used(), 0u);
+}
+
+TEST(FarVolumeResidencyAdmissionReservation, SnapshotAdmissionChecksZeroAndOverflow) {
+    FarVolumeMemoryPool pool(100);
+    FarVolumeMemoryLease reservation(pool);
+    ASSERT_TRUE(pool.TryReserve(60));
+    EXPECT_FALSE(reservation.TryChargeIfUnchanged(0, 59));
+    EXPECT_FALSE(reservation.TryChargeIfUnchanged(41, 60));
+    EXPECT_FALSE(reservation.TryChargeIfUnchanged(memMax, 60));
+    EXPECT_EQ(pool.used(), 60u);
+    EXPECT_TRUE(reservation.TryChargeIfUnchanged(0, 60));
+    EXPECT_TRUE(reservation.TryChargeIfUnchanged(40, 60));
+    EXPECT_EQ(reservation.bytes(), 40u);
+    EXPECT_EQ(pool.used(), 100u);
+    pool.RefuseAttemptsFrom(pool.attempts());
+    pool.Release(1);
+    EXPECT_FALSE(reservation.TryChargeIfUnchanged(1, 99));
+    EXPECT_EQ(pool.used(), 99u);
+    reservation.Reset();
+    pool.Release(59);
+    EXPECT_EQ(pool.used(), 0u);
+    FarVolumeMemoryPool unlimited(memMax);
+    FarVolumeMemoryLease maximal(unlimited);
+    EXPECT_TRUE(maximal.TryChargeIfUnchanged(memMax, 0));
+    EXPECT_FALSE(maximal.TryChargeIfUnchanged(1, memMax));
+    EXPECT_EQ(unlimited.used(), memMax);
+}
+
+TEST(FarVolumeResidencyAdmissionReservation, TransferAndFailureReturnExistingReservation) {
+    FarVolumeMemoryPool pool(100), other(100);
+    FarVolumeMemoryLease victim(pool), bank(pool), payload(pool), unrelated(other), unbound;
+    ASSERT_TRUE(victim.TryCharge(100));
+    EXPECT_FALSE(victim.TransferTo(unrelated, 1));
+    EXPECT_FALSE(victim.TransferTo(unbound, 1));
+    EXPECT_FALSE(unbound.TransferTo(bank, 0));
+    EXPECT_FALSE(victim.TransferTo(bank, 101));
+    EXPECT_TRUE(victim.TransferTo(victim, 100));
+    ASSERT_TRUE(victim.TransferTo(bank, 100));
+    EXPECT_EQ(pool.used(), 100u);
+    {
+        auto prepayment = bank.Prepay();
+        EXPECT_TRUE(payload.TryCharge(40));
+        EXPECT_EQ(bank.bytes(), 60u);
+        EXPECT_EQ(pool.used(), 100u);
+        EXPECT_FALSE(payload.TryCharge(61));
+        EXPECT_EQ(bank.bytes(), 60u);
+        payload.Reset();
+        EXPECT_EQ(bank.bytes(), 100u);
+        pool.RefuseAttemptsFrom(pool.attempts());
+        EXPECT_FALSE(payload.TryCharge(1));
+        EXPECT_TRUE(bank.TransferTo(victim, 100));
+    }
+    EXPECT_EQ(victim.bytes(), 100u);
+    EXPECT_EQ(bank.bytes(), 0u);
+    EXPECT_EQ(pool.used(), 100u);
+    victim.Reset();
+    EXPECT_EQ(pool.used(), 0u);
+}
+
+TEST(FarVolumeResidencyAdmissionReservation, PrepaymentAdmitsExcessFromLivePoolAndReleasesUnused) {
+    FarVolumeMemoryPool pool(100);
+    FarVolumeMemoryLease bank(pool), payload(pool);
+    ASSERT_TRUE(bank.TryCharge(30));
+    {
+        auto prepayment = bank.Prepay();
+        ASSERT_TRUE(payload.TryCharge(50));
+        EXPECT_EQ(bank.bytes(), 0u);
+        EXPECT_EQ(payload.bytes(), 50u);
+        EXPECT_EQ(pool.used(), 50u);
+        payload.Uncharge(20);
+        EXPECT_EQ(bank.bytes(), 20u);
+        EXPECT_EQ(pool.used(), 50u);
+    }
+    bank.Reset();
+    EXPECT_EQ(pool.used(), 30u);
+    payload.Reset();
+    EXPECT_EQ(pool.used(), 0u);
+}
+
+TEST(FarVolumeResidencyAdmissionReservation, HandoffKeepsSourceBoundForLaterCleanup) {
+    FarVolumeMemoryPool pool(100);
+    FarVolumeMemoryLease bank(pool), payload(pool), worker_bank(pool);
+    ASSERT_TRUE(bank.TryCharge(100));
+    {
+        auto prepayment = bank.Prepay();
+        ASSERT_TRUE(payload.TryCharge(40));
+        ASSERT_TRUE(bank.TransferTo(worker_bank, bank.bytes()));
+        EXPECT_EQ(bank.bytes(), 0u);
+        EXPECT_EQ(worker_bank.bytes(), 60u);
+        payload.Reset();
+        EXPECT_EQ(bank.bytes(), 40u);
+        EXPECT_EQ(pool.used(), 100u);
+    }
+    bank.Reset();
+    EXPECT_EQ(pool.used(), 60u);
+    worker_bank.Reset();
+    EXPECT_EQ(pool.used(), 0u);
+}
+
+TEST(FarVolumeResidencyAdmissionReservation, FirstAtomicChargeValidatesPinnedSnapshot) {
+    for (const bool release : {false, true}) {
+        FarVolumeMemoryPool pool(200);
+        FarVolumeMemoryLease bank(pool), payload(pool);
+        ASSERT_TRUE(bank.TryCharge(60));
+        ASSERT_TRUE(pool.TryReserve(40));
+        {
+            auto prepayment = bank.Prepay();
+            prepayment.Pin(100);
+            std::thread worker([&] {
+                if (release)
+                    pool.Release(1);
+                else
+                    EXPECT_TRUE(pool.TryReserve(1));
+            });
+            worker.join();
+            EXPECT_FALSE(payload.TryCharge(1));
+            EXPECT_TRUE(prepayment.changed());
+            EXPECT_EQ(bank.bytes(), 60u);
+            EXPECT_FALSE(payload.TryCharge(1));
+            prepayment.Pin(pool.used());
+            ASSERT_TRUE(payload.TryCharge(1));
+            EXPECT_FALSE(prepayment.changed());
+            // Later charges belong to this admitted operation.
+            std::thread later([&] { pool.Release(1); });
+            later.join();
+            EXPECT_TRUE(payload.TryCharge(1));
+            payload.Reset();
+        }
+        bank.Reset();
+        pool.Release(release ? 38 : 40);
+        EXPECT_EQ(pool.used(), 0u);
+    }
+}
+
+TEST(FarVolumeResidencyAdmissionReservation, UnchargedDispatchValidatesPinnedSnapshot) {
+    FarVolumeMemoryPool pool(100);
+    FarVolumeMemoryLease bank(pool);
+    ASSERT_TRUE(bank.TryCharge(60));
+    ASSERT_TRUE(pool.TryReserve(40));
+    {
+        auto prepayment = bank.Prepay();
+        prepayment.Pin(100);
+        std::thread worker([&] { pool.Release(1); });
+        worker.join();
+        EXPECT_FALSE(prepayment.Admit());
+        EXPECT_TRUE(prepayment.changed());
+        EXPECT_FALSE(prepayment.Admit());
+        prepayment.Pin(pool.used());
+        EXPECT_TRUE(prepayment.Admit());
+        std::thread later([&] { pool.Release(1); });
+        later.join();
+        EXPECT_TRUE(prepayment.Admit());
+    }
+    bank.Reset();
+    pool.Release(38);
     EXPECT_EQ(pool.used(), 0u);
 }
 

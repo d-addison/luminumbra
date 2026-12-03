@@ -26,6 +26,22 @@ public:
         return lease_.bytes();
     }
 
+    // Lends an existing GPU reservation while retaining its resource. Restore
+    // uses the same reservation, including after injected admission refusal.
+    bool LendTo(FarVolumeMemoryLease& storage) noexcept {
+        const auto count = lease_.bytes();
+        if (!gpu_ || !lease_.TransferTo(storage, count))
+            return false;
+        gpu_->fetch_sub(count, std::memory_order_acq_rel);
+        return true;
+    }
+    bool RestoreFrom(FarVolumeMemoryLease& storage, std::uint64_t count) noexcept {
+        if (!gpu_ || !storage.TransferTo(lease_, count))
+            return false;
+        gpu_->fetch_add(count, std::memory_order_acq_rel);
+        return true;
+    }
+
 private:
     friend class FarVolumeTierMemory;
     FarVolumeGpuLease(FarVolumeMemoryPool& pool, std::atomic<std::uint64_t>& gpu) noexcept

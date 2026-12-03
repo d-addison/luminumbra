@@ -158,6 +158,8 @@ private:
         FarVolumeEligibility eligibility = FarVolumeEligibility::Wanted;
         std::optional<FarVolumeQueueCompletion> completion;
         FarVolumeUploadedTile uploaded;
+        std::uint64_t lent_gpu_bytes = 0;
+        FarVolumeEligibility eligibility_before_lending = FarVolumeEligibility::Wanted;
         double distance = 0, eviction_distance = 0;
     };
     struct Tier {
@@ -187,11 +189,21 @@ private:
     Entry* Find(const World::FarTileKey&, FarVolumeAdmissionWork* = nullptr);
     const Entry* Find(const World::FarTileKey&, FarVolumeAdmissionWork* = nullptr) const;
     // Transaction: victims are selected against one charge snapshot. A refusal
-    // or a null result changes nothing; otherwise exactly those are evicted.
+    // or a null result changes nothing. Charges are lent while GPU objects stay
+    // intact; only successful admission retires them. Failure restores ownership.
+    template<typename Operation>
     bool Headroom(std::size_t tier,
                   std::uint64_t bytes,
                   const Entry& target,
-                  FarVolumeFrameResult* result);
+                  FarVolumeFrameResult* result,
+                  std::uint64_t expected,
+                  const Operation& operation);
+    bool StartBuild(Entry&,
+                    std::size_t held,
+                    const FarVolumeAuthorityProducer&,
+                    FarVolumeFrameResult&,
+                    World::FarVolumeMemoryLease*,
+                    World::FarVolumeMemoryPool::Prepayment*);
     void Reject(Entry&, FarVolumeFrameResult&);
     World::FarVolumeTierMemory& memory_;
     const std::thread::id owner_ = std::this_thread::get_id();

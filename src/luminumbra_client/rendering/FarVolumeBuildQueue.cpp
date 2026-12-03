@@ -91,7 +91,8 @@ FarVolumeBuildQueue::Slot::Slot(Slot&& other) noexcept
     , result(std::move(other.result))
     , cancelled(other.cancelled.load(std::memory_order_relaxed))
     , published(other.published.load(std::memory_order_relaxed))
-    , handle(std::move(other.handle)) {}
+    , handle(std::move(other.handle))
+    , prepaid(std::move(other.prepaid)) {}
 
 FarVolumeBuildQueue::FarVolumeBuildQueue(JobSystem& jobs,
                                          World::FarVolumeMemoryPool& pool,
@@ -198,6 +199,9 @@ void FarVolumeBuildQueue::Run(Slot* slot) noexcept {
     }
     const auto* request = &*slot->request;
     auto& result = *slot->result;
+    // Enqueue has succeeded before Run can begin. Expose unused collateral
+    // before compilation, just as ordinary successful eviction would do.
+    slot->prepaid.Reset();
     try {
         if (slot->cancelled.load(std::memory_order_acquire))
             result.status_ = FarVolumeBuildStatus::Cancelled;
@@ -331,7 +335,8 @@ void FarVolumeBuildQueue::Reap() {
 }
 std::size_t FarVolumeBuildQueue::Pump(std::size_t max_dispatches,
                                       std::span<const World::FarTileKey> order,
-                                      std::size_t retained_results) {
+                                      std::size_t retained_results,
+                                      World::FarVolumeMemoryLease* prepaid) {
     CheckOwner();
     Reap();
     std::size_t dispatched = 0;
@@ -370,9 +375,18 @@ std::size_t FarVolumeBuildQueue::Pump(std::size_t max_dispatches,
             const std::vector<Job> batch{[pointer = &slot]() {
                 Run(pointer);
             }};
-            // Exactly one job: the inspected enqueue path cannot throw after
-            // publishing that job. Everything after the return is nonthrowing.
+            // Exactly one job: an accepted enqueue cannot throw after publishing
+            // it. A shutdown refusal is detected separately below.
+            if (prepaid) {
+                slot.prepaid = World::FarVolumeMemoryLease(pool_);
+                if (!prepaid->TransferTo(slot.prepaid, prepaid->bytes()))
+                    throw World::FarVolumeMemoryRefused();
+            }
             slot.handle = jobs_.dispatch_batch(batch, JobPriority::Normal);
+            // Shutdown refusal returns a completed handle without running Run.
+            // An accepted job publishes before completing, even if it is fast.
+            if (prepaid && Finished(slot.handle) && !slot.published.load(std::memory_order_acquire))
+                throw World::FarVolumeMemoryRefused();
             slot.occupied = true;
             ++occupied_results_;
             descriptor.slot = slot_index;
@@ -380,6 +394,9 @@ std::size_t FarVolumeBuildQueue::Pump(std::size_t max_dispatches,
             ++dispatched;
             Increment(dispatched_);
         } catch (...) {
+            if (prepaid && slot.prepaid.bytes() != 0 &&
+                !slot.prepaid.TransferTo(*prepaid, slot.prepaid.bytes()))
+                std::terminate();
             slot.request.reset();
             if (slot.result) {
                 slot.result->status_ = FarVolumeBuildStatus::Failed;
@@ -402,6 +419,15 @@ std::size_t FarVolumeBuildQueue::ResultCapacity(std::size_t retained_results) co
         return 0;
     const auto available = limits_.result_slots - retained_results;
     return occupied_results_ >= available ? 0 : available - occupied_results_;
+}
+
+bool FarVolumeBuildQueue::WaitingForWorker(const World::FarTileKey& key) const {
+    CheckOwner();
+    const auto index = Find(key);
+    if (!index)
+        return false;
+    const auto& descriptor = descriptors_[*index];
+    return descriptor.pending && descriptor.slot && !slots_[*descriptor.slot].ready;
 }
 
 void FarVolumeBuildQueue::Cancel(const World::FarTileKey& key) {
@@ -434,6 +460,15 @@ void FarVolumeBuildQueue::ForgetAt(std::size_t index) {
     if (!descriptors_[index].slot) {
         descriptors_[index].desired.reset();
         descriptors_[index].forget = false;
+    } else {
+        // Only the key is needed to find a forgotten descriptor. The stable
+        // worker slot already owns its immutable inputs; discard a superseding
+        // producer's payload now so a failed admission can return its charge.
+        auto& desired = descriptors_[index].desired;
+        if (desired) {
+            desired->authority = {};
+            desired->water.reset();
+        }
     }
 }
 bool FarVolumeBuildQueue::Retry(const World::FarTileKey& key) {
