@@ -605,6 +605,13 @@ rechecks that main still names that commit. Signed commits use the release-cut
 environment's existing signing secrets and signer variables; only publication
 receives the release pull request token. Normal main merge rules apply.
 
+If an earlier attempt pushed `release-records/v<version>` but stopped before the
+pull request existed, a retry fetches that branch and reuses it only when its head
+differs from the qualified commit, contains the version's gate record, and passes
+the same records-only guard against the qualified commit. It then opens the pull
+request, or leaves an already open one alone. A branch that fails those checks
+fails the job without a pull request.
+
 After the records pull request merges, the existing six-hourly `release-cut.yml`
 schedule sees the record and verdicts at the main head and performs the release
 hand-off. A records merge does not change `VERSION`, so it does not start another
