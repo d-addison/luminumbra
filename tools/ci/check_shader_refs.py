@@ -5,10 +5,10 @@ A shader rename (issue 1606) leaves comments, test strings, manifests and docs t
 still name the old file. A reader who follows such a name finds nothing, and a
 "must match X verbatim" contract points at a file that is gone.
 
-What is scanned: every file git lists (tracked or untracked, not ignored) under
-ROOTS. In C-like source and shader files only comments and string literals are
-read, so a struct member that happens to end in a stage name is not mistaken for
-a file name.
+What is scanned: every file git lists (tracked or untracked, not ignored) directly
+in the repository root or under ROOTS. In C-like source and shader files only
+comments and string literals are read, so a struct member that happens to end in
+a stage name is not mistaken for a file name.
 In Python only comments and string tokens are read. Every other text file
 (markdown, json, yaml, cmake, shell) is read whole.
 
@@ -25,8 +25,8 @@ docs/development/naming.md, fake shader names that tests write into temporary
 directories) live in tools/ci/shader_reference_allowlist.json. Each entry names
 one file, the exact tokens that file may mention, and the reason. An entry that
 no longer matches anything fails too, so the allowlist can only shrink. The one
-wildcard, ``"names": ["*"]``, exempts a whole file whose subject is shader names
-themselves (this check's own tests); use it for nothing else.
+wildcard, ``"names": ["*"]``, is permitted only for
+tools/ci/test_check_shader_refs.py, whose subject is shader names themselves.
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ import os
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
+import stat
 import subprocess
 import sys
 import tokenize
@@ -46,9 +47,11 @@ import tokenize
 
 ROOT = Path(__file__).resolve().parents[2]
 ALLOWLIST = "tools/ci/shader_reference_allowlist.json"
+WILDCARD_FILE = "tools/ci/test_check_shader_refs.py"
 SHADER_DIR = "res/shaders/"
 MAX_INPUT = 10 * 1024 * 1024
-# .github is listed explicitly because git ls-files sees it (rg does not by default).
+# Root-level files are included too. .github is listed explicitly because
+# git ls-files sees it (rg does not by default).
 # Workflow path filters and gate scripts name shader files, so a rename can strand them.
 ROOTS = ("res", "src", "include", "test", "tools", "docs", "data", "config", "cmake",
          "scripts", "worlds", ".github")
@@ -69,22 +72,50 @@ C_SEGMENT = re.compile(
     re.DOTALL)
 
 
-def listed(root: Path) -> list[str]:
+class OutsideRepositoryError(ValueError):
+    """A listed path resolves outside the checkout; never disclose its target."""
+
+
+def contained_path(root: Path, relative: str) -> Path:
+    path = (root / relative).resolve()
+    if not path.is_relative_to(root.resolve()):
+        raise OutsideRepositoryError(f"{relative}: symlink resolves outside the repository; not read")
+    return path
+
+
+def listed(root: Path) -> tuple[list[str], list[str]]:
+    """Return existing in-scope files and containment errors, both sorted."""
     output = subprocess.check_output(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", *ROOTS],
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         cwd=root)
-    return sorted({os.fsdecode(raw) for raw in output.split(b"\0") if raw})
+    files, errors = [], []
+    for relative in sorted({os.fsdecode(raw) for raw in output.split(b"\0") if raw}):
+        if "/" in relative and relative.split("/", 1)[0] not in ROOTS:
+            continue
+        try:
+            if contained_path(root, relative).is_file():
+                files.append(relative)
+        except OutsideRepositoryError as error:
+            errors.append(str(error))
+        except (OSError, RuntimeError):
+            continue  # Unreadable paths and symlink loops cannot supply shaders.
+    return files, errors
 
 
 def read_text(root: Path, relative: str) -> str | None:
-    path = root / relative
     try:
-        if not path.is_file() or path.stat().st_size > MAX_INPUT:
-            return None
-        data = path.read_bytes()
-    except OSError:
+        path = contained_path(root, relative)
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                             | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_INPUT:
+                return None
+            # Bound the read even if a file grows after fstat.
+            data = stream.read(MAX_INPUT + 1)
+    except (OSError, RuntimeError):
         return None
-    if b"\0" in data:
+    if len(data) > MAX_INPUT or b"\0" in data:
         return None
     try:
         return data.decode("utf-8")
@@ -138,10 +169,14 @@ class Shaders:
 
 def load_allowlist(root: Path) -> dict[str, dict[str, str]]:
     """Return file -> {token: reason}. Raises ValueError for a malformed list."""
-    path = root / ALLOWLIST
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        text = read_text(root, ALLOWLIST)
+        if text is None:
+            raise ValueError("expected a readable UTF-8 text file within the input limit")
+        document = json.loads(text)
+    except OutsideRepositoryError:
+        raise
+    except ValueError as error:
         raise ValueError(f"cannot read {ALLOWLIST}: {error}") from error
     entries = document.get("entries") if isinstance(document, dict) else None
     if not isinstance(entries, list):
@@ -161,22 +196,32 @@ def load_allowlist(root: Path) -> dict[str, dict[str, str]]:
                              "or exactly [\"*\"]")
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError(f"{label} ({file}): a reason is required")
+        if names == ["*"] and file != WILDCARD_FILE:
+            raise ValueError(f"{label} ({file}): wildcard is permitted only for {WILDCARD_FILE}")
         allowed[file] = {name: reason for name in names}
     return allowed
 
 
 def scan(root: Path) -> tuple[list[str], dict[str, int]]:
     """Return (errors, statistics). Errors are sorted, one per line."""
-    files = listed(root)
+    files, errors = listed(root)
     shaders = Shaders(files)
-    allowed = load_allowlist(root)
+    try:
+        allowed = load_allowlist(root)
+    except OutsideRepositoryError as error:
+        if str(error) not in errors:
+            errors.append(str(error))
+        allowed = {}
     used: set[tuple[str, str]] = set()
-    errors = []
     checked = count = 0
     for relative in files:
         if relative == ALLOWLIST:
             continue
-        text = read_text(root, relative)
+        try:
+            text = read_text(root, relative)
+        except OutsideRepositoryError as error:
+            errors.append(str(error))
+            continue
         if text is None:
             continue
         checked += 1
