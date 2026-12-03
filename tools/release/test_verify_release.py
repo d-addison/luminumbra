@@ -138,6 +138,11 @@ def build_scenario(version: str = VERSION) -> Dict[str, object]:
     }
 
 
+def argv_signer(argv: List[str]) -> int:
+    """Index of the --signer-workflow value, or 0 (the gh command word) when absent."""
+    return argv.index("--signer-workflow") + 1 if "--signer-workflow" in argv else 0
+
+
 class FakeRunner(verifier.Runner):
     """Answers the commands verify_release issues from a scenario dictionary."""
 
@@ -181,6 +186,26 @@ class FakeRunner(verifier.Runner):
                         return self.s.get("verdict_read", (0, data, ""))
         return 1, b"", f"unexpected binary command: {argv}"
 
+    def native_attestation(self, argv: List[str]) -> Tuple[int, str, str]:
+        """Answer the native record/verdict attestation check like gh does for genuine records."""
+        override = self.s.get("native_attest")
+        if override is not None and override.get("rc", 0) != 0:
+            return override["rc"], "", override.get("error", "verification failed")
+        subject = Path(argv[3])
+        digest = hashlib.sha256(subject.read_bytes()).hexdigest()
+        if override is not None and "output" in override:
+            return 0, override["output"], ""
+        commits = [argv[argv.index("--source-digest") + 1]] if "--source-digest" in argv else [QUALIFIED, COMMIT]
+        workflow = f"{REPO}/.github/workflows/release-records.yml"
+        return 0, json.dumps([{"verificationResult": {
+            "statement": {"predicateType": verifier.SLSA_PREDICATE,
+                          "subject": [{"digest": {"sha256": digest}}]},
+            "signature": {"certificate": {
+                "buildSignerURI": f"https://github.com/{workflow}@refs/heads/main",
+                "sourceRepositoryURI": f"https://github.com/{REPO}",
+                "sourceRepositoryRef": "refs/heads/main",
+                "sourceRepositoryDigest": commit}}}} for commit in commits]), ""
+
     def verdict_files(self):
         if "tagged_verdicts" in self.s:
             return self.s["tagged_verdicts"]
@@ -221,6 +246,9 @@ class FakeRunner(verifier.Runner):
             directory.mkdir(parents=True, exist_ok=True)
             (directory / name).write_bytes(self.s["assets"][name])
             return 0, "", ""
+        if (argv[:3] == ["gh", "attestation", "verify"] and "--signer-workflow" in argv
+                and argv[argv.index("--signer-workflow") + 1].endswith("/release-records.yml")):
+            return self.native_attestation(argv)
         if argv[:3] == ["gh", "attestation", "verify"]:
             key = (Path(argv[3]).name, argv[argv.index("--predicate-type") + 1])
             rc, body = self.s["attest"].get(key, (1, ""))
@@ -566,12 +594,41 @@ class VerifyReleaseTests(unittest.TestCase):
     def test_every_attestation_call_passes_source_digest(self) -> None:
         runner = FakeRunner(self.scenario)
         verifier.run_checks(verifier.parse_args(self.cli_args()), runner)
-        attest = [c for c in runner.calls if c[:3] == ["gh", "attestation", "verify"]]
+        attest = [c for c in runner.calls if c[:3] == ["gh", "attestation", "verify"]
+                  and not c[argv_signer(c)].endswith("/release-records.yml")]
         self.assertEqual(len(attest), 6)
         for argv in attest:
             with self.subTest(argv=argv):
                 self.assertIn("--source-digest", argv)
                 self.assertEqual(argv[argv.index("--source-digest") + 1], COMMIT)
+
+    def test_native_record_and_verdicts_are_verified_like_release_cut(self) -> None:
+        runner = FakeRunner(self.scenario)
+        verifier.run_checks(verifier.parse_args(self.cli_args()), runner)
+        native = [c for c in runner.calls if c[:3] == ["gh", "attestation", "verify"]
+                  and c[argv_signer(c)].endswith("/release-records.yml")]
+        self.assertEqual([Path(c[3]).name for c in native], [f"v{VERSION}.json", "timelapse.json"])
+        for argv in native:
+            self.assertEqual(argv[argv.index("--signer-workflow") + 1],
+                             f"{REPO}/.github/workflows/release-records.yml")
+            self.assertEqual(argv[argv.index("--source-ref") + 1], "refs/heads/main")
+        self.assertEqual(native[0][native[0].index("--source-digest") + 1], QUALIFIED)
+
+    def test_unattested_or_wrongly_attested_native_records_fail_the_verifier(self) -> None:
+        cases = {
+            "gh unavailable": {"rc": 127, "error": "gh missing"},
+            "no attestation": {"rc": 1, "error": "no attestations found"},
+            "unparsable": {"output": "not json"},
+            "empty": {"output": "[]"},
+        }
+        for label, override in cases.items():
+            with self.subTest(label):
+                scenario = build_scenario()
+                scenario["native_attest"] = override
+                scenario["verdict_directory"] = str(self.verdicts)
+                results = self.run_with(scenario)
+                self.assertFailed(results, "native-verdicts")
+                self.assertRegex(results["native-verdicts"].detail, "attestation")
 
     def test_dry_run_plan_pins_source_digest(self) -> None:
         args = verifier.parse_args(["--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT,

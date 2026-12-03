@@ -14,6 +14,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 from typing import Mapping, NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
@@ -26,6 +27,19 @@ GATE_IDS = (
     "paired-performance-gates",
     "owner-native-windows-smoke",
 )
+# Native gate records are bound to GitHub artifact attestations. Only these workflows may
+# produce a record, and only a run on the trusted ref may sign one. The records workflow
+# triggers on pushes to main, so main is the one trusted ref.
+ATTESTATION_PREDICATE = "https://slsa.dev/provenance/v1"
+ATTESTATION_ISSUER = "https://token.actions.githubusercontent.com"
+ATTESTATION_TRUSTED_REF = "refs/heads/main"
+ATTESTATION_TIMEOUT = 120
+ATTESTATION_STDERR_LIMIT = 300
+ATTESTATION_REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+RECORDS_WORKFLOW = ".github/workflows/release-records.yml"
+# Producing workflow for each kind of native record. The smoke producer is not wired into a
+# workflow yet (#1655); when it lands it must sign as the workflow named here.
+RECORD_PRODUCERS = {"record": RECORDS_WORKFLOW, "verdict": RECORDS_WORKFLOW, "smoke": RECORDS_WORKFLOW}
 RECORD_LIMIT = 64 * 1024
 RULES_LIMIT = 1024 * 1024
 CHECKS_LIMIT = 16 * 1024 * 1024
@@ -1401,16 +1415,8 @@ def main_first_parent_history(root: Path) -> set[str]:
     return set(history)
 
 
-def validate_git_record(root: Path, version: str, commit: str) -> str:
-    """Validate the committed gate record and return its qualified commit."""
-    parse_release_version(version)
-    require(SHA.fullmatch(commit) is not None, "tag commit must be a full 40-hex SHA")
-    commit = commit.lower()
-    # Use a brace-free peel: MSYS2 runtimes brace-expand argv ("HEAD^{commit}" -> "HEAD^commit").
-    require(git(root, "rev-parse", "--verify", "HEAD^0").decode().strip() == commit,
-            "checkout does not match tag commit")
-    history = main_first_parent_history(root)
-    require(commit in history, "tag commit must lie on main first-parent history")
+def git_record_bytes(root: Path, commit: str, version: str) -> bytes:
+    """Return the exact bytes of the gate record committed at commit."""
     record_path = f"docs/release-gates/v{version}.json"
     entry = git(root, "ls-tree", "-z", commit, "--", record_path)
     require(entry.endswith(b"\0") and entry.count(b"\0") == 1, "missing committed gate record")
@@ -1422,14 +1428,150 @@ def validate_git_record(root: Path, version: str, commit: str) -> str:
     blob = fields[2].decode("ascii")
     size = int(git(root, "cat-file", "-s", blob))
     require(size <= RECORD_LIMIT, "gate record exceeds size limit")
-    record = parse_json(git(root, "cat-file", "blob", blob), RECORD_LIMIT)
+    return git(root, "cat-file", "blob", blob)
+
+
+def validate_git_record(root: Path, version: str, commit: str) -> str:
+    """Validate the committed gate record and return its qualified commit."""
+    parse_release_version(version)
+    require(SHA.fullmatch(commit) is not None, "tag commit must be a full 40-hex SHA")
+    commit = commit.lower()
+    # Use a brace-free peel: MSYS2 runtimes brace-expand argv ("HEAD^{commit}" -> "HEAD^commit").
+    require(git(root, "rev-parse", "--verify", "HEAD^0").decode().strip() == commit,
+            "checkout does not match tag commit")
+    history = main_first_parent_history(root)
+    require(commit in history, "tag commit must lie on main first-parent history")
+    record_path = f"docs/release-gates/v{version}.json"
+    record = parse_json(git_record_bytes(root, commit, version), RECORD_LIMIT)
     qualified = validate_record(record, version)
     require(qualified in history, "qualified_commit must lie on main first-parent history")
     validate_qualified_tree(root, qualified, commit, record_path)
     return qualified
 
 
-def main() -> int:
+class GhRunner:
+    """Runs `gh`. Tests substitute any object whose run(argv) returns (code, stdout, stderr)."""
+
+    def run(self, argv: list[str]) -> tuple[int, str, str]:
+        try:
+            result = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    check=False, timeout=ATTESTATION_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return 124, "", "command timed out"
+        except OSError as error:
+            return 127, "", str(error)
+        return (result.returncode, result.stdout.decode("utf-8", errors="replace"),
+                result.stderr.decode("utf-8", errors="replace"))
+
+
+def attestation_command(subject: str, repository: str, workflow: str,
+                        commits: tuple[str, ...]) -> list[str]:
+    command = ["gh", "attestation", "verify", subject, "--repo", repository,
+               "--signer-workflow", f"{repository}/{workflow}",
+               "--cert-oidc-issuer", ATTESTATION_ISSUER,
+               "--source-ref", ATTESTATION_TRUSTED_REF,
+               "--predicate-type", ATTESTATION_PREDICATE, "--format", "json"]
+    if len(commits) == 1:
+        command += ["--source-digest", commits[0]]
+    return command
+
+
+def same_repository_url(value: object, repository: str, suffix: str) -> bool:
+    """GitHub repository names are case-insensitive; the workflow path and ref are not."""
+    prefix = f"https://github.com/{repository}"
+    return (type(value) is str and len(value) == len(prefix) + len(suffix)
+            and value[:len(prefix)].casefold() == prefix.casefold() and value[len(prefix):] == suffix)
+
+
+def attestation_matches(result: object, digest: str, repository: str, workflow: str,
+                        commits: tuple[str, ...]) -> bool:
+    """Exact re-check of one `gh attestation verify --format json` result.
+
+    gh already filters on the flags above. This repeats the identity checks in code so a
+    gh that ignores or reorders a flag still cannot make an unrelated attestation count.
+    """
+    try:
+        verification = result["verificationResult"]
+        statement = verification["statement"]
+        certificate = verification["signature"]["certificate"]
+        subjects = statement["subject"]
+        return (statement["predicateType"] == ATTESTATION_PREDICATE
+                and isinstance(subjects, list)
+                and any(isinstance(item, dict) and isinstance(item.get("digest"), dict)
+                        and item["digest"].get("sha256") == digest for item in subjects)
+                and same_repository_url(certificate["buildSignerURI"], repository,
+                                        f"/{workflow}@{ATTESTATION_TRUSTED_REF}")
+                and same_repository_url(certificate["sourceRepositoryURI"], repository, "")
+                and certificate["sourceRepositoryRef"] == ATTESTATION_TRUSTED_REF
+                and isinstance(certificate["sourceRepositoryDigest"], str)
+                and certificate["sourceRepositoryDigest"].lower() in {item.lower() for item in commits})
+    except (KeyError, TypeError):
+        return False
+
+
+def verify_attestation(runner: object, label: str, name: str, data: bytes, workflow: str,
+                       repository: str, commits: tuple[str, ...]) -> None:
+    """Refuse unless a verified attestation from this repository's workflow covers exactly data."""
+    require(ATTESTATION_REPOSITORY.fullmatch(repository) is not None,
+            "attestation repository must be OWNER/REPO")
+    digest = hashlib.sha256(data).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="gate-attest-") as directory:
+        subject = Path(directory) / name
+        subject.write_bytes(data)
+        code, output, error = runner.run(attestation_command(str(subject), repository, workflow, commits))
+    detail = " ".join(error.split())[:ATTESTATION_STDERR_LIMIT]
+    require(code != 127, f"attestation verifier unavailable (gh not runnable) for {label}: {detail}")
+    require(code != 124, f"attestation verification timed out for {label}")
+    require(code == 0, f"no verified attestation for {label}: gh exit {code}: {detail}")
+    try:
+        results = json.loads(output)
+    except ValueError:
+        results = None
+    require(type(results) is list and bool(results), f"attestation verification returned no result for {label}")
+    require(any(attestation_matches(result, digest, repository, workflow, commits) for result in results),
+            f"attestation for {label} is not from {workflow} on {ATTESTATION_TRUSTED_REF} "
+            f"at the qualified commit for these exact bytes")
+
+
+def verify_native_provenance(record: bytes, version: str, verdict_files: Mapping[str, bytes],
+                             tag_commit: str, qualified: str, repository: str,
+                             runner: object | None = None) -> list[str]:
+    """Require a verified attestation for the gate record and every native verdict file.
+
+    Content checks prove the bytes are well formed; they cannot prove who produced them.
+    The attestation proves this repository's records workflow, running on main at the
+    qualified commit, wrote exactly these bytes. Smoke (gate 6) names its commit and client
+    SHA-256 inside its attested bytes, which validate_smoke_record already ties to the
+    qualified commit, so the attestation binds both. A native capture verdict made after the
+    record-only tag change may be attested at the tag commit instead.
+
+    Every byte string verified here must be the same bytes the caller content-validated.
+    """
+    runner = GhRunner() if runner is None else runner
+    record_name = f"v{version}.json"
+    verify_attestation(runner, f"gate record {record_name}", record_name, record,
+                       RECORD_PRODUCERS["record"], repository, (qualified,))
+    verified = [record_name]
+    for name in sorted(verdict_files):
+        data = verdict_files[name]
+        report = parse_json(data, SMOKE_LIMIT)
+        smoke = type(report) is dict and report.get("schema") == SMOKE_SCHEMA
+        commits = (qualified,) if smoke else tuple(dict.fromkeys((qualified, tag_commit.lower())))
+        verify_attestation(runner, f"native verdict {name}", name, data,
+                           RECORD_PRODUCERS["smoke" if smoke else "verdict"], repository, commits)
+        verified.append(name)
+    return verified
+
+
+def validate_native_provenance(root: Path, version: str, tag_commit: str, qualified: str,
+                               verdict_files: Mapping[str, bytes], repository: str,
+                               runner: object | None = None) -> list[str]:
+    """verify_native_provenance for the gate record committed at tag_commit."""
+    return verify_native_provenance(git_record_bytes(root, tag_commit, version), version, verdict_files,
+                                    tag_commit, qualified, repository, runner)
+
+
+def main(argv: list[str] | None = None, runner: object | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--repository", required=True, help="expected GitHub repository OWNER/REPO")
@@ -1443,14 +1585,18 @@ def main() -> int:
                         help="commit-status HTTP header/JSON page stream file")
     parser.add_argument("--verdicts",
                         help="directory of passing native verdicts and required smoke.json")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         repository_endpoint(args.repository, args.repository_id, "rules/branches/main")
         require(args.rules != "-", "rules must be a file; stdin is reserved for check runs")
         require(args.branch != "-", "branch must be a file; stdin is reserved for check runs")
         require(args.statuses != "-", "statuses must be a file; stdin is reserved for check runs")
         qualified = validate_git_record(args.repo_root, args.version, args.tag_commit)
-        validate_native_verdicts(args.verdicts, args.version, (qualified, args.tag_commit), require_smoke=True)
+        verdict_files = read_verdict_directory(args.verdicts)
+        validate_verdict_files(verdict_files, args.version, (qualified, args.tag_commit), require_smoke=True)
+        # Verify provenance for the very bytes just validated; never re-read the directory.
+        validate_native_provenance(args.repo_root, args.version, args.tag_commit.lower(), qualified,
+                                   verdict_files, args.repository, runner)
         contexts = required_contexts(parse_rules_pages(read_bytes(args.rules, RULES_LIMIT),
                                                      args.repository, args.repository_id),
                                      classic_required_contexts(read_json(args.branch, RULES_LIMIT)))
