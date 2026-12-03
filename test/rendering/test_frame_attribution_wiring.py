@@ -4748,6 +4748,8 @@ class WorldVisualSweepWiring(unittest.TestCase):
                      "static_cast<double>(capture_observation.forward[1])", "MeasureHorizonGlow(px, vw, vh, horizon_row)",
                      "MeasureHorizonRowStep(px, vw, vh, horizon_row)",
                      "health.sky_band_mean_luminance * 255.0",
+                     "metrics.horizon_band_unsupported = "
+                     "!Luminumbra::Rendering::SkyBandDimensionsSupported(vw, vh);",
                      "if (glow.judged)", "metrics.horizon_glow = glow;",
                      "if (row_step.judged)",
                      "metrics.horizon_row_step_excess = row_step.worst_step_excess;",

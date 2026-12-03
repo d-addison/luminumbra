@@ -102,9 +102,10 @@ def worst_case_native_verdict():
                     'per_megapixel=1000000.000000'),
         dict(id='run_complete', measured=None, limit=None, status='unmeasured', detail=reason)]
     checks += [dict(id=identifier, measured=value, limit=2., status='fail', detail='audit')
-               for identifier in ('predawn_glow', 'night_horizon_row_step', 'water_above_horizon', 'water_near_vertical')]
-    checks[-4].update(achromatic_frames=10000, max_chroma_ratio=value, first_flagged_frame=9999)
-    checks[-3]['bright_band_max_excess'] = value
+               for identifier in ('predawn_glow', 'night_horizon_row_step', 'night_horizon_bright_band',
+                                  'water_above_horizon', 'water_near_vertical')]
+    checks[-5].update(achromatic_frames=10000, max_chroma_ratio=value, first_flagged_frame=9999)
+    checks[-4]['bright_band_max_excess'] = value
     checks[-2]['max_above_horizon_triangles'] = 2**64-1
     return dict(schema='luminumbra.verdict.v1' , engine_version='0.3.2-dev', git_sha='0'*12,
                 rules_revision=2**32-1, mode='timelapse', weather_pin='clear', frames=10000,

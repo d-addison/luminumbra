@@ -389,14 +389,16 @@ Json MoonNight(const std::vector<CaptureVerdictFrame>& frames) {
     return check;
 }
 
-// Four capture-only checks, emitted only when a producer supplies their input.
+// Five capture-only checks, emitted only when a producer supplies their input.
 void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& frames) {
     bool glow_input = false;
     bool step_input = false;
     bool water_input = false;
     bool water_unaudited = false;
+    bool band_unaudited = false;
     bool glow_measured = false;
     bool step_measured = false;
+    bool bright_measured = false;
     double glow_max = -std::numeric_limits<double>::infinity();
     double step_max = -std::numeric_limits<double>::infinity();
     double bright_max = -std::numeric_limits<double>::infinity();
@@ -406,9 +408,13 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
     WaterMeshHorizonFrame maxima;
     for (std::size_t index = 0; index < frames.size(); ++index) {
         const auto& frame = frames[index];
-        glow_input = glow_input || frame.horizon_glow.has_value();
-        step_input = step_input || frame.horizon_row_step_excess.has_value();
+        // A capture whose dimensions the band audit cannot take still owes the checks:
+        // they are emitted and cannot pass, rather than silently vanishing.
+        glow_input = glow_input || frame.horizon_glow.has_value() || frame.horizon_band_unsupported;
+        step_input = step_input || frame.horizon_row_step_excess.has_value() ||
+                     frame.horizon_band_unsupported;
         if (frame.sun_elevation_degrees < kSkyBandNightSunElevationDegrees) {
+            band_unaudited = band_unaudited || frame.horizon_band_unsupported;
             if (frame.horizon_glow.has_value() && frame.horizon_glow->judged) {
                 const auto& glow = *frame.horizon_glow;
                 glow_measured = true;
@@ -425,6 +431,7 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
                 step_measured = true;
                 step_max = std::max(step_max, *frame.horizon_row_step_excess);
                 if (frame.horizon_bright_band_excess.has_value()) {
+                    bright_measured = true;
                     bright_max = std::max(bright_max, *frame.horizon_bright_band_excess);
                 }
             }
@@ -441,29 +448,46 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
                 std::max(maxima.near_vertical_triangles, water.near_vertical_triangles);
         }
     }
+    const bool bright_input = step_input;
+    // Unaudited night frames may hide the defect: a measured excess still fails, anything
+    // else is unmeasured.
+    const auto band_status = [band_unaudited](bool measured, double maximum, double limit) {
+        const bool failed = measured && maximum > limit;
+        return failed ? "fail" : (!measured || band_unaudited ? "unmeasured" : "pass");
+    };
     if (glow_input) {
-        auto check =
-            Check("predawn_glow",
-                  glow_measured ? Json(glow_max) : Json(nullptr),
-                  kHorizonGlowMaxExcessLuma,
-                  !glow_measured ? "unmeasured"
-                                 : (glow_max > kHorizonGlowMaxExcessLuma ? "fail" : "pass"),
-                  "maximum judged horizon glow excess: sun < -18");
+        const char* status = band_status(glow_measured, glow_max, kHorizonGlowMaxExcessLuma);
+        const bool unmeasured = std::string_view(status) == "unmeasured";
+        auto check = Check("predawn_glow",
+                           !unmeasured ? Json(glow_max) : Json(nullptr),
+                           kHorizonGlowMaxExcessLuma,
+                           status,
+                           "maximum judged horizon glow excess: sun < -18");
         check["achromatic_frames"] = achromatic;
         check["max_chroma_ratio"] = glow_measured ? Json(chroma_max) : Json(nullptr);
         check["first_flagged_frame"] = first_flagged;
         checks.push_back(std::move(check));
     }
     if (step_input) {
+        const char* status = band_status(step_measured, step_max, kHorizonRowStepMaxExcess);
+        const bool unmeasured = std::string_view(status) == "unmeasured";
         auto check = Check("night_horizon_row_step",
-                           step_measured ? Json(step_max) : Json(nullptr),
+                           !unmeasured ? Json(step_max) : Json(nullptr),
                            kHorizonRowStepMaxExcess,
-                           !step_measured ? "unmeasured"
-                                          : (step_max > kHorizonRowStepMaxExcess ? "fail" : "pass"),
+                           status,
                            "maximum judged horizon row step excess: sun < -18");
         check["bright_band_max_excess"] =
             std::isfinite(bright_max) ? Json(bright_max) : Json(nullptr);
         checks.push_back(std::move(check));
+    }
+    if (bright_input) {
+        const char* status = band_status(bright_measured, bright_max, kHorizonBrightBandMaxExcess);
+        const bool unmeasured = std::string_view(status) == "unmeasured";
+        checks.push_back(Check("night_horizon_bright_band",
+                               !unmeasured ? Json(bright_max) : Json(nullptr),
+                               kHorizonBrightBandMaxExcess,
+                               status,
+                               "maximum judged horizon bright band excess: sun < -18"));
     }
     if (water_input) {
         // A chunk the audit could not read may hide the defect, so the checks

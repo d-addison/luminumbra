@@ -76,6 +76,7 @@ MOON_NIGHT_EXTRA_KEYS = frozenset({"sky_band_min_luma", "ground_band_min_luma"})
 OPTIONAL_CHECK_EXTRA_KEYS = {
     "predawn_glow": frozenset({"achromatic_frames", "max_chroma_ratio", "first_flagged_frame"}),
     "night_horizon_row_step": frozenset({"bright_band_max_excess"}),
+    "night_horizon_bright_band": frozenset(),
     "water_above_horizon": frozenset({"max_above_horizon_triangles"}),
     "water_near_vertical": frozenset(),
 }
@@ -94,6 +95,7 @@ NIGHT_SUN_ELEVATION = -18.0
 HORIZON_GLOW_LIMIT = 2.0
 HORIZON_GLOW_ACHROMATIC_MAX_CHROMA = 0.35
 HORIZON_ROW_STEP_LIMIT = 0.75
+HORIZON_BRIGHT_BAND_LIMIT = 10.0
 WATER_TRIANGLE_LIMIT = 0
 TWILIGHT_LAYER_LIMIT = 0.40
 CHURN_LIMITS = {"wind_strength": 1.0, "wind_direction_degrees": 90.0,
@@ -516,7 +518,7 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
     # One scan of at most MAX_VERDICT_FRAMES records; only four scalar summaries.
     glow_input = step_input = water_input = False
     water_unaudited = False
-    glow_measured = step_measured = False
+    glow_measured = step_measured = bright_measured = False
     glow_max = step_max = bright_max = -math.inf
     chroma_max = 0.0
     achromatic = 0
@@ -541,6 +543,7 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
                 step_measured = True
                 step_max = max(step_max, float(step))
                 if frame["horizon_bright_band_excess"] is not None:
+                    bright_measured = True
                     bright_max = max(bright_max, float(frame["horizon_bright_band_excess"]))
         water = frame["water_mesh_horizon"]
         if water is not None:
@@ -564,6 +567,11 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
             "status": ("unmeasured" if not step_measured
                        else "fail" if step_max > HORIZON_ROW_STEP_LIMIT else "pass"),
             "bright_band_max_excess": bright_max if math.isfinite(bright_max) else None}
+        checks["night_horizon_bright_band"] = {
+            "measured": bright_max if bright_measured else None,
+            "limit": HORIZON_BRIGHT_BAND_LIMIT,
+            "status": ("unmeasured" if not bright_measured
+                       else "fail" if bright_max > HORIZON_BRIGHT_BAND_LIMIT else "pass")}
     if water_input:
         checks["water_above_horizon"] = {
             "measured": None if water_unaudited and tilted == 0 else tilted, "limit": WATER_TRIANGLE_LIMIT,

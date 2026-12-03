@@ -29,7 +29,7 @@ using Json = nlohmann::json;
 // Must equal MAX_VERDICT_BYTES in tools/timelapse_critique.py.
 constexpr std::size_t kPythonVerdictByteLimit = 70'254'592;
 // Must equal VERDICT_PRODUCER_BYTES in tools/timelapse_critique.py.
-constexpr std::size_t kPythonVerdictProducerBytes = 55'459'080;
+constexpr std::size_t kPythonVerdictProducerBytes = 55'459'270;
 
 CaptureVerdictFrame Frame(std::uint64_t tick, double elevation, double luma) {
     CaptureVerdictFrame frame;
@@ -225,6 +225,91 @@ TEST(CaptureVerdict, UnauditedWaterChunksNeverPassTheWaterChecks) {
         EXPECT_EQ(vertical_check.at("measured").is_null(),
                   std::string_view(vertical) == "unmeasured");
     }
+}
+
+TEST(CaptureVerdict, BrightBandOverTheLimitFailsAndUnderItPasses) {
+    for (const auto& [excess, status] : {std::pair{kHorizonBrightBandMaxExcess - 0.5, "pass"},
+                                         std::pair{kHorizonBrightBandMaxExcess, "pass"},
+                                         std::pair{kHorizonBrightBandMaxExcess + 0.5, "fail"}}) {
+        CaptureVerdict verdict;
+        auto frame = Frame(0, -21.3, 40);
+        frame.horizon_row_step_excess = 0.5;
+        frame.horizon_bright_band_excess = excess;
+        ASSERT_TRUE(verdict.append(frame));
+        // The row step stays within its own limit, so only the bright band can decide.
+        EXPECT_EQ(FindCheck(verdict, "night_horizon_row_step").at("status"), "pass");
+        const auto check = FindCheck(verdict, "night_horizon_bright_band");
+        EXPECT_EQ(check.at("status"), status);
+        EXPECT_EQ(check.at("measured"), excess);
+        EXPECT_EQ(check.at("limit"), kHorizonBrightBandMaxExcess);
+        if (std::string_view(status) == "fail") {
+            EXPECT_EQ(verdict.evaluate().status, CaptureVerdictStatus::Fail);
+        }
+    }
+    // Daylight and missing-band frames cannot vouch for the night bright band.
+    CaptureVerdict daylight;
+    auto frame = Frame(0, 10, 40);
+    frame.horizon_row_step_excess = 0.5;
+    frame.horizon_bright_band_excess = 50;
+    ASSERT_TRUE(daylight.append(frame));
+    EXPECT_EQ(FindCheck(daylight, "night_horizon_bright_band").at("status"), "unmeasured");
+    CaptureVerdict missing;
+    frame.sun_elevation_degrees = -21.3;
+    frame.horizon_bright_band_excess.reset();
+    ASSERT_TRUE(missing.append(frame));
+    const auto unmeasured = FindCheck(missing, "night_horizon_bright_band");
+    EXPECT_EQ(unmeasured.at("status"), "unmeasured");
+    EXPECT_TRUE(unmeasured.at("measured").is_null());
+    CaptureVerdict legacy;
+    ASSERT_TRUE(legacy.append(Frame(0, -21.3, 40)));
+    for (const auto& check : Json::parse(legacy.evaluate().json).at("checks")) {
+        EXPECT_NE(check.at("id"), "night_horizon_bright_band");
+    }
+}
+TEST(CaptureVerdict, UnsupportedBandAuditDimensionsAreUnmeasuredNotOmitted) {
+    // The sky helpers cannot take this capture, so no band input exists for any frame.
+    EXPECT_FALSE(SkyBandDimensionsSupported(5120, 1440));
+    EXPECT_TRUE(SkyBandDimensionsSupported(kSkyBandMaxDimension, 1440));
+    for (const double elevation : {-21.3, 10.0}) {
+        CaptureVerdict verdict;
+        auto frame = Frame(0, elevation, 40);
+        frame.horizon_band_unsupported = true;
+        ASSERT_TRUE(verdict.append(frame));
+        for (const auto* id :
+             {"predawn_glow", "night_horizon_row_step", "night_horizon_bright_band"}) {
+            const auto check = FindCheck(verdict, id);
+            EXPECT_EQ(check.at("status"), "unmeasured") << id;
+            EXPECT_TRUE(check.at("measured").is_null()) << id;
+        }
+        const auto result = verdict.evaluate();
+        EXPECT_EQ(result.status, CaptureVerdictStatus::Unmeasured);
+        EXPECT_NE(result.exit_code(), 0);
+        EXPECT_EQ(Json::parse(result.json).at("verdict"), "unmeasured");
+    }
+    // A supported capture with no band input still omits the checks.
+    CaptureVerdict supported;
+    ASSERT_TRUE(supported.append(Frame(0, -21.3, 40)));
+    for (const auto& check : Json::parse(supported.evaluate().json).at("checks")) {
+        EXPECT_NE(check.at("id"), "predawn_glow");
+        EXPECT_NE(check.at("id"), "night_horizon_row_step");
+    }
+    // Unaudited night frames never let a clean frame pass, and a measured excess still fails.
+    CaptureVerdict mixed;
+    auto clean = Frame(0, -21.3, 40);
+    clean.horizon_glow = HorizonGlowFrame{true, {}, 1, .1, .2};
+    clean.horizon_row_step_excess = 0.5;
+    clean.horizon_bright_band_excess = 1;
+    ASSERT_TRUE(mixed.append(clean));
+    auto unaudited = Frame(1, -21.0, 40);
+    unaudited.horizon_band_unsupported = true;
+    ASSERT_TRUE(mixed.append(unaudited));
+    for (const auto* id : {"predawn_glow", "night_horizon_row_step", "night_horizon_bright_band"}) {
+        EXPECT_EQ(FindCheck(mixed, id).at("status"), "unmeasured") << id;
+    }
+    clean.simulation_tick = 2;
+    clean.horizon_bright_band_excess = kHorizonBrightBandMaxExcess + 1;
+    ASSERT_TRUE(mixed.append(clean));
+    EXPECT_EQ(FindCheck(mixed, "night_horizon_bright_band").at("status"), "fail");
 }
 
 TEST(CaptureVerdict, NewChecksAreAbsentForLegacyAndUnmeasuredOutsideNight) {

@@ -300,6 +300,8 @@ def derive_checks(report: dict) -> None:
         top = max(steps, default=None)
         optional.append(entry("night_horizon_row_step", top, .75, verdict_of(top, .75),
                               bright_band_max_excess=max(bands, default=None)))
+        optional.append(entry("night_horizon_bright_band", max(bands, default=None), 10.0,
+                              verdict_of(max(bands, default=None), 10.0)))
     meshes = [f["water_mesh_horizon"] for f in frames if f["water_mesh_horizon"] is not None]
     if meshes:
         tilted = max(m["tilted_above_horizon_triangles"] for m in meshes)
@@ -1490,8 +1492,8 @@ class RecordTests(unittest.TestCase):
         report = self.band_report()
         self.assertEqual([c["id"] for c in report["checks"]], [
             "twilight_cliff", "clear_moon_night_underexposed", "weather_churn", "predawn_glow",
-            "night_horizon_row_step", "water_above_horizon", "water_near_vertical", "frame_health",
-            "edge_black_wedge", "bright_specks"])
+            "night_horizon_row_step", "night_horizon_bright_band", "water_above_horizon",
+            "water_near_vertical", "frame_health", "edge_black_wedge", "bright_specks"])
         twilight = self.by_id(report, "twilight_cliff")
         self.assertAlmostEqual(twilight["measured"], 0.8)
         self.assertAlmostEqual(twilight["ground_band_ratio"], 2.0 / 3.0)
@@ -1531,29 +1533,32 @@ class RecordTests(unittest.TestCase):
                          ["whole_frame", "sky_band"])
         self.assertIsNone(gate.recompute_twilight([])["failed_layers"])
         self.assertEqual(sorted(gate.recompute_band_checks(self.band_report()["frame_records"])),
-                         ["night_horizon_row_step", "predawn_glow", "water_above_horizon",
-                          "water_near_vertical"])
+                         ["night_horizon_bright_band", "night_horizon_row_step", "predawn_glow",
+                          "water_above_horizon", "water_near_vertical"])
         self.assertEqual(gate.recompute_band_checks(verdict()["frame_records"]), {})
 
     def test_band_checks_follow_the_frame_inputs_exactly(self):
         report = self.band_report()
-        for name in ("predawn_glow", "night_horizon_row_step", "water_above_horizon",
-                     "water_near_vertical"):
+        for name in ("predawn_glow", "night_horizon_row_step", "night_horizon_bright_band",
+                     "water_above_horizon", "water_near_vertical"):
             tampered = copy.deepcopy(report)
             tampered["checks"] = [c for c in tampered["checks"] if c["id"] != name]
             with self.subTest(missing=name):
                 self.refuse(tampered, "band checks do not match the frame records")
         # Each conditional family is independently optional, and cannot be claimed without input.
         for field, names in (("horizon_glow", {"predawn_glow"}),
-                             ("horizon_row_step_excess", {"night_horizon_row_step"}),
+                             ("horizon_row_step_excess", {"night_horizon_row_step",
+                                                          "night_horizon_bright_band"}),
                              ("water_mesh_horizon", {"water_above_horizon", "water_near_vertical"})):
             plain = verdict()
             for name in names:
                 forged = copy.deepcopy(plain)
                 forged["checks"].insert(3, dict(self.by_id(report, name)))
                 self.refuse(forged, "no input in the frame records|band checks")
+            copied = (field, "horizon_bright_band_excess") if field == "horizon_row_step_excess" else (field,)
             for frame, source in zip(plain["frame_records"], report["frame_records"]):
-                frame[field] = copy.deepcopy(source[field])
+                for key in copied:
+                    frame[key] = copy.deepcopy(source[key])
             derive_checks(plain)
             self.assertEqual({check["id"] for check in plain["checks"]}
                              - gate.VERDICT_REQUIRED_CHECK_IDS["timelapse"], names)
@@ -1571,7 +1576,8 @@ class RecordTests(unittest.TestCase):
 
     def test_band_check_key_sets_values_and_statuses_are_tamper_proof(self):
         for name in ("twilight_cliff", "clear_moon_night_underexposed", "predawn_glow",
-                     "night_horizon_row_step", "water_above_horizon", "water_near_vertical"):
+                     "night_horizon_row_step", "night_horizon_bright_band", "water_above_horizon",
+                     "water_near_vertical"):
             base = self.by_id(self.band_report(), name)
             for key in sorted(set(base) - {"id", "detail"}):
                 report = self.band_report()
@@ -1672,13 +1678,24 @@ class RecordTests(unittest.TestCase):
         self.assertEqual((result["status"], result["achromatic_frames"], result["first_flagged_frame"]),
                          ("pass", 0, None))
 
+    def test_bright_band_check_fails_over_the_limit_and_passes_at_it(self):
+        for bright, status in ((10.0, "pass"), (10.5, "fail")):
+            report = self.band_report()
+            report["frame_records"][2]["horizon_bright_band_excess"] = bright
+            result = gate.recompute_band_checks(report["frame_records"])["night_horizon_bright_band"]
+            self.assertEqual((result["measured"], result["limit"], result["status"]),
+                             (bright, 10.0, status))
+            derive_checks(report)
+            if status == "fail":
+                self.refuse(report, "night_horizon_bright_band.*is not 'pass'")
+
     def test_band_unmeasured_boundaries_and_water_audit(self):
         self.assertEqual(gate.recompute_band_checks([]), {})
         report = self.band_report()
         for frame in report["frame_records"]:
             frame.update(sun_elevation_degrees=-18.0)
         result = gate.recompute_band_checks(report["frame_records"])
-        for name in ("predawn_glow", "night_horizon_row_step"):
+        for name in ("predawn_glow", "night_horizon_row_step", "night_horizon_bright_band"):
             self.assertEqual(result[name]["status"], "unmeasured")
             self.assertIsNone(result[name]["measured"])
         report = self.band_report()
@@ -1688,7 +1705,10 @@ class RecordTests(unittest.TestCase):
                 frame["horizon_row_step_excess"] = .75
         derive_checks(report)
         self.assertIsNone(self.by_id(report, "night_horizon_row_step")["bright_band_max_excess"])
-        self.validate(report)
+        # A judged row step without its bright band cannot pass the bright band check.
+        bright = self.by_id(report, "night_horizon_bright_band")
+        self.assertEqual((bright["status"], bright["measured"]), ("unmeasured", None))
+        self.refuse(report, "night_horizon_bright_band.*is not 'pass'")
         report["frame_records"][2]["horizon_row_step_excess"] = None
         report["frame_records"][3]["horizon_row_step_excess"] = None
         self.by_id(report, "night_horizon_row_step")["status"] = "pass"
@@ -1764,6 +1784,7 @@ class RecordTests(unittest.TestCase):
         for name, value in (("kHorizonGlowMaxExcessLuma", gate.HORIZON_GLOW_LIMIT),
                             ("kHorizonGlowAchromaticMaxChroma", gate.HORIZON_GLOW_ACHROMATIC_MAX_CHROMA),
                             ("kHorizonRowStepMaxExcess", gate.HORIZON_ROW_STEP_LIMIT),
+                            ("kHorizonBrightBandMaxExcess", gate.HORIZON_BRIGHT_BAND_LIMIT),
                             ("kSkyBandNightSunElevationDegrees", gate.NIGHT_SUN_ELEVATION)):
             self.assertIn(f"{name} = {value};", sky)
         for name in ("kWaterMaxTiltedAboveHorizonTriangles", "kWaterMaxNearVerticalTriangles"):
