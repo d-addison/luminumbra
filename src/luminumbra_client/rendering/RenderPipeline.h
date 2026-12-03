@@ -961,6 +961,7 @@ public:
     float get_weather_intensity() const {
         return m_weather_intensity;
     }
+    std::size_t live_precipitation_particle_count() const;
     // push the SIM-DRIVEN weather render state (one-way, ). The
     // client samples the replicated WeatherSystem at the camera each frame and
     // calls this; the overlay + wetness response read m_weather_state. Also sets

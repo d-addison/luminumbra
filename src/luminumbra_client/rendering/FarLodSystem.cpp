@@ -1177,17 +1177,17 @@ void FarLodSystem::integrate_completed_builds() {
         glGenBuffers(1, &region.ebo);
         const std::string label_prefix =
             "farlod.region." + std::to_string(result.rx) + "." + std::to_string(result.rz);
-        PassGl::label_gl_object(GL_VERTEX_ARRAY, region.vao, label_prefix + ".vao");
-        PassGl::label_gl_object(GL_BUFFER, region.vbo, label_prefix + ".vbo");
-        PassGl::label_gl_object(GL_BUFFER, region.ebo, label_prefix + ".ebo");
 
         glBindVertexArray(region.vao);
+        PassGl::label_gl_object(GL_VERTEX_ARRAY, region.vao, label_prefix + ".vao");
         glBindBuffer(GL_ARRAY_BUFFER, region.vbo);
+        PassGl::label_gl_object(GL_BUFFER, region.vbo, label_prefix + ".vbo");
         glBufferData(GL_ARRAY_BUFFER,
                      static_cast<GLsizeiptr>(result.mesh.vertices.size() * sizeof(VoxelVertex)),
                      result.mesh.vertices.data(),
                      GL_STATIC_DRAW);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, region.ebo);
+        PassGl::label_gl_object(GL_BUFFER, region.ebo, label_prefix + ".ebo");
         glBufferData(GL_ELEMENT_ARRAY_BUFFER,
                      static_cast<GLsizeiptr>(result.mesh.indices.size() * sizeof(u32)),
                      result.mesh.indices.data(),
@@ -1211,17 +1211,18 @@ void FarLodSystem::integrate_completed_builds() {
             glGenVertexArrays(1, &region.water_vao);
             glGenBuffers(1, &region.water_vbo);
             glGenBuffers(1, &region.water_ebo);
-            PassGl::label_gl_object(GL_VERTEX_ARRAY, region.water_vao, label_prefix + ".water.vao");
-            PassGl::label_gl_object(GL_BUFFER, region.water_vbo, label_prefix + ".water.vbo");
-            PassGl::label_gl_object(GL_BUFFER, region.water_ebo, label_prefix + ".water.ebo");
+
             glBindVertexArray(region.water_vao);
+            PassGl::label_gl_object(GL_VERTEX_ARRAY, region.water_vao, label_prefix + ".water.vao");
             glBindBuffer(GL_ARRAY_BUFFER, region.water_vbo);
+            PassGl::label_gl_object(GL_BUFFER, region.water_vbo, label_prefix + ".water.vbo");
             glBufferData(
                 GL_ARRAY_BUFFER,
                 static_cast<GLsizeiptr>(result.water_mesh.vertices.size() * sizeof(VoxelVertex)),
                 result.water_mesh.vertices.data(),
                 GL_STATIC_DRAW);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, region.water_ebo);
+            PassGl::label_gl_object(GL_BUFFER, region.water_ebo, label_prefix + ".water.ebo");
             glBufferData(GL_ELEMENT_ARRAY_BUFFER,
                          static_cast<GLsizeiptr>(result.water_mesh.indices.size() * sizeof(u32)),
                          result.water_mesh.indices.data(),
@@ -1779,6 +1780,7 @@ void FarLodSystem::draw_gbuffer(Shader& geometry_shader,
                                 const glm::vec4 frustum_planes[6],
                                 std::size_t& draws_out,
                                 std::size_t& indices_out) {
+    Luminumbra::Rendering::PassGl::ScopedDebugGroup group("far_lod");
     draws_out = 0;
     indices_out = 0;
     if (!m_enabled || m_residents.empty()) {
@@ -1896,53 +1898,56 @@ void FarLodSystem::draw_gbuffer(Shader& geometry_shader,
     // terrain keeps the sheet from z-fighting the seabed beneath it while still
     // sitting under the live surface. Material id kFarWaterMaterialId tints them
     // deep water in the G-buffer (no live water.frag reflections far out).
-    for (const auto& [key, region] : m_residents) {
-        (void)key;
-        // The same exact near discard used for terrain protects the live
-        // transparent water blend, including when its live mesh is not ready.
-        // Outside that sphere the camera region has the same water ownership
-        // as every neighboring region; skipping it leaves an unowned band.
-        if (region.water_element_count == 0 ||
-            aabb_outside_frustum(region.aabb_min, region.aabb_max, frustum_planes)) {
-            continue;
+    {
+        PassGl::ScopedDebugGroup water_group("far_water");
+        for (const auto& [key, region] : m_residents) {
+            (void)key;
+            // The same exact near discard used for terrain protects the live
+            // transparent water blend, including when its live mesh is not ready.
+            // Outside that sphere the camera region has the same water ownership
+            // as every neighboring region; skipping it leaves an unowned band.
+            if (region.water_element_count == 0 ||
+                aabb_outside_frustum(region.aabb_min, region.aabb_max, frustum_planes)) {
+                continue;
+            }
+            const glm::vec3 origin(static_cast<float>(region.rx) * kRegionSize,
+                                   -kFarWaterDepthBiasMeters,
+                                   static_cast<float>(region.rz) * kRegionSize);
+            const glm::mat4 model = glm::translate(glm::mat4(1.0f), origin);
+            const glm::mat3 normal_matrix = glm::transpose(glm::inverse(glm::mat3(view * model)));
+            geometry_shader.setMat4("model", model);
+            geometry_shader.setMat3("normalMatrix", normal_matrix);
+            glBindVertexArray(region.water_vao);
+            if (auto* capture = GBufferDiagnosticCapture::Current()) {
+                // Fixed-width numeric inputs bound the complete key to 256 bytes.
+                const auto& generation = region.diagnostic_generation;
+                const std::string mesh_key =
+                    "legacy/water/" + std::to_string(static_cast<unsigned int>(region.tier)) + "/" +
+                    std::to_string(region.rx) + "/" + std::to_string(region.rz) + "/epoch/" +
+                    std::to_string(generation[0]) + "/capture/" + std::to_string(generation[1]) +
+                    "/params/" + std::to_string(generation[2]) + "/revision/" +
+                    std::to_string(generation[3]);
+                capture->write(geometry_shader,
+                               {.mesh_path = {},
+                                .shader_variant = "legacy_far_water",
+                                .chunk = {},
+                                .lod = static_cast<std::uint32_t>(region.tier),
+                                .ownership = DiagnosticOwnership::LegacyFar,
+                                .pass = DiagnosticPass::GBuffer,
+                                .provenance = DiagnosticProvenance::Mesh,
+                                .generated_mesh = mesh_key});
+            }
+            Luminumbra::Rendering::AttributedGl::Submit(
+                glDrawElements,
+                GLenum{GL_TRIANGLES},
+                static_cast<GLsizei>(region.water_element_count),
+                GLenum{GL_UNSIGNED_INT},
+                nullptr);
+            ++draws_out;
+            indices_out += region.water_element_count;
+            ++water_draws;
+            water_indices += region.water_element_count;
         }
-        const glm::vec3 origin(static_cast<float>(region.rx) * kRegionSize,
-                               -kFarWaterDepthBiasMeters,
-                               static_cast<float>(region.rz) * kRegionSize);
-        const glm::mat4 model = glm::translate(glm::mat4(1.0f), origin);
-        const glm::mat3 normal_matrix = glm::transpose(glm::inverse(glm::mat3(view * model)));
-        geometry_shader.setMat4("model", model);
-        geometry_shader.setMat3("normalMatrix", normal_matrix);
-        glBindVertexArray(region.water_vao);
-        if (auto* capture = GBufferDiagnosticCapture::Current()) {
-            // Fixed-width numeric inputs bound the complete key to 256 bytes.
-            const auto& generation = region.diagnostic_generation;
-            const std::string mesh_key =
-                "legacy/water/" + std::to_string(static_cast<unsigned int>(region.tier)) + "/" +
-                std::to_string(region.rx) + "/" + std::to_string(region.rz) + "/epoch/" +
-                std::to_string(generation[0]) + "/capture/" + std::to_string(generation[1]) +
-                "/params/" + std::to_string(generation[2]) + "/revision/" +
-                std::to_string(generation[3]);
-            capture->write(geometry_shader,
-                           {.mesh_path = {},
-                            .shader_variant = "legacy_far_water",
-                            .chunk = {},
-                            .lod = static_cast<std::uint32_t>(region.tier),
-                            .ownership = DiagnosticOwnership::LegacyFar,
-                            .pass = DiagnosticPass::GBuffer,
-                            .provenance = DiagnosticProvenance::Mesh,
-                            .generated_mesh = mesh_key});
-        }
-        Luminumbra::Rendering::AttributedGl::Submit(
-            glDrawElements,
-            GLenum{GL_TRIANGLES},
-            static_cast<GLsizei>(region.water_element_count),
-            GLenum{GL_UNSIGNED_INT},
-            nullptr);
-        ++draws_out;
-        indices_out += region.water_element_count;
-        ++water_draws;
-        water_indices += region.water_element_count;
     }
 
     glBindVertexArray(0);
