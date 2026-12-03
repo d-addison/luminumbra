@@ -12,6 +12,9 @@ Untrusted ref sources are `inputs.*`, `github.event.inputs.*`,
 `github.event.client_payload.*`. They are traced transitively through
 `needs.<job>.outputs.*`, job outputs, `steps.<id>.outputs.*`, step `env` and `env.*`
 into the `ref` and `repository` of every `actions/checkout` step.
+On pull_request, pull_request_review and pull_request_review_comment, the default
+checkout ref and `github.sha`, `github.ref` and `github.ref_name` also carry pull
+request code. Reusable workflows are evaluated as pull_request callers.
 
 A privileged job may check out such a ref only when one of these guards holds:
 
@@ -461,6 +464,8 @@ SOURCE_PATTERNS = (
     re.compile(r"(?<![\w.])github\.event\.client_payload\b(?:\.[\w*-]+)*", re.I),
 )
 PULL_REQUEST_HEAD_SOURCE = re.compile(r"^github\.(?:event\.pull_request\.head\b|head_ref$)", re.I)
+CONTEXT_REF_SOURCE = re.compile(r"(?<![\w.])github\.(?:sha|ref|ref_name)\b", re.I)
+PULL_REQUEST_DEFAULT_EVENTS = ("pull_request", "pull_request_review", "pull_request_review_comment")
 NEEDS_REFERENCE = re.compile(r"(?<![\w.])needs\.([\w-]+)\.outputs\.([\w-]+)", re.I)
 STEPS_REFERENCE = re.compile(r"(?<![\w.])steps\.([\w-]+)\.outputs\.([\w-]+)", re.I)
 ENV_REFERENCE = re.compile(r"(?<![\w.])env\.([\w-]+)", re.I)
@@ -469,8 +474,10 @@ MATRIX_REFERENCE = re.compile(r"(?<![\w.])matrix\.([\w-]+)", re.I)
 
 def _normalize(expression: str) -> str:
     """Expression body with string literals blanked and property access dotted."""
-    text = STRING_LITERAL.sub("''", expression)
-    text = re.sub(r"\[\s*'?\"?([\w*-]+)'?\"?\s*\]", r".\1", text)
+    # Normalize quoted property names before blanking string literals, so
+    # github['sha'] and github.sha retain the same context reference.
+    text = re.sub(r"\[\s*'?\"?([\w*-]+)'?\"?\s*\]", r".\1", expression)
+    text = STRING_LITERAL.sub("''", text)
     text = re.sub(r"\s*\.\s*", ".", text)
     return text.strip()
 
@@ -486,7 +493,7 @@ def references(text: str) -> list[str]:
     for body in expressions(text):
         for pattern in SOURCE_PATTERNS:
             found.extend(match.group(0) for match in pattern.finditer(body))
-        for pattern in (NEEDS_REFERENCE, STEPS_REFERENCE, ENV_REFERENCE, MATRIX_REFERENCE):
+        for pattern in (CONTEXT_REF_SOURCE, NEEDS_REFERENCE, STEPS_REFERENCE, ENV_REFERENCE, MATRIX_REFERENCE):
             found.extend(match.group(0) for match in pattern.finditer(body))
     return list(dict.fromkeys(found))
 
@@ -542,6 +549,7 @@ class _Taint:
     def __init__(self, document: dict[str, Any]) -> None:
         self.document = document
         self.jobs: dict[str, Any] = document.get("jobs") or {}
+        self.default_events = pull_request_default_events(document)
 
     def _job_steps(self, job_id: str) -> list[dict[str, Any]]:
         job = _lookup(self.jobs, job_id)
@@ -558,6 +566,8 @@ class _Taint:
         self, reference: str, job_id: str, step: dict[str, Any] | None, seen: frozenset[str] = frozenset()
     ) -> set[str]:
         if any(pattern.fullmatch(reference) for pattern in SOURCE_PATTERNS):
+            return {reference}
+        if self.default_events and CONTEXT_REF_SOURCE.fullmatch(reference):
             return {reference}
         key = f"{job_id}|{reference}"
         if key in seen:
@@ -1024,7 +1034,7 @@ def label_guard_holds(condition: Any, events: tuple[str, ...] = ("pull_request",
 
 def _is_checkout(step: dict[str, Any]) -> bool:
     uses = step.get("uses")
-    return isinstance(uses, str) and re.match(r"^actions/checkout(?:@|$)", uses.strip()) is not None
+    return isinstance(uses, str) and re.match(r"^actions/checkout(?:@|$)", uses.strip(), re.I) is not None
 
 
 def _step_label(step: dict[str, Any], index: int) -> str:
@@ -1036,14 +1046,31 @@ class Analysis(NamedTuple):
     privileged_checkouts: int
 
 
+def _event_names(document: dict[str, Any]) -> set[str]:
+    triggers = document.get("on")
+    return set(_strings(list(triggers) if isinstance(triggers, (dict, list)) else triggers))
+
+
+def pull_request_default_events(document: dict[str, Any]) -> tuple[str, ...]:
+    """Events on which an omitted checkout ref selects pull request code."""
+    names = _event_names(document)
+    if "workflow_call" in names:
+        return ("pull_request",)
+    return tuple(event for event in PULL_REQUEST_DEFAULT_EVENTS if event in names)
+
+
 def pull_request_events(document: dict[str, Any]) -> tuple[str, ...]:
-    """Pull request events a job `if` must constrain: pull_request always, pull_request_target when triggered.
+    """Events a guard of an explicit pull request head source must constrain.
 
     A reusable workflow cannot see its caller's events, so it is held to pull_request.
+    Explicit head sources remain untrusted even when the default ref is the base.
     """
-    triggers = document.get("on")
-    names = set(_strings(list(triggers) if isinstance(triggers, (dict, list)) else triggers))
-    return ("pull_request", "pull_request_target") if "pull_request_target" in names else ("pull_request",)
+    names = _event_names(document)
+    if "workflow_call" in names:
+        return ("pull_request",)
+    return ("pull_request",) + tuple(
+        event for event in (*PULL_REQUEST_DEFAULT_EVENTS[1:], "pull_request_target") if event in names
+    )
 
 
 def analyze(path: str, document: Any) -> Analysis:
@@ -1063,17 +1090,37 @@ def analyze(path: str, document: Any) -> Analysis:
             continue
         steps = [step if isinstance(step, dict) else {} for step in job["steps"]]
         label_ok = label_guard_holds(job.get("if"), events)
+        default_label_ok = bool(taint.default_events) and label_guard_holds(job.get("if"), taint.default_events)
         for index, step in enumerate(steps):
             if not _is_checkout(step):
                 continue
             examined += 1
             with_block = step.get("with") if isinstance(step.get("with"), dict) else {}
+            inputs: dict[str, Any] = {}
+            ambiguous: set[str] = set()
+            for name, value in with_block.items():
+                name = str(name).lower()
+                if name in inputs:
+                    ambiguous.add(name)
+                inputs[name] = value
+            if ambiguous:
+                findings.append(
+                    Finding(path, str(job_id), _step_label(step, index), "with", ", ".join(sorted(ambiguous)),
+                            ("ambiguous case-insensitive input names",), tuple(reasons))
+                )
+                continue
             guards = [received for received in (_guard_references(earlier, job, document) for earlier in steps[:index]) if received]
             for field in ("ref", "repository"):
-                value = with_block.get(field)
-                if value is None:
-                    continue
+                value = inputs.get(field)
                 text = "\n".join(_strings(value))
+                # There is no env binding for an omitted/empty ref, so only the
+                # job's label guard can cover the action's implicit selection.
+                empty_ref = not text.strip() or re.fullmatch(r"\$\{\{\s*''\s*\}\}", text.strip()) is not None
+                if field == "ref" and empty_ref and taint.default_events and not default_label_ok:
+                    findings.append(
+                        Finding(path, str(job_id), _step_label(step, index), field, "(default ref)",
+                                ("pull request default ref",), tuple(reasons))
+                    )
                 unguarded: set[str] = set()
                 for reference in references(text):
                     atoms = taint.reference_atoms(reference, job_id, step)
@@ -1083,7 +1130,10 @@ def analyze(path: str, document: Any) -> Analysis:
                     if any(reference.lower() in received or lowered <= received for received in guards):
                         continue
                     for atom in atoms:
-                        covered_by_label = label_ok and PULL_REQUEST_HEAD_SOURCE.match(atom) is not None
+                        covered_by_label = (
+                            default_label_ok if CONTEXT_REF_SOURCE.fullmatch(atom)
+                            else label_ok and PULL_REQUEST_HEAD_SOURCE.match(atom) is not None
+                        )
                         covered_by_step = any(atom.lower() in received for received in guards)
                         if not (covered_by_label or covered_by_step):
                             unguarded.add(atom)

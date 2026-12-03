@@ -238,6 +238,172 @@ class TaintSourceTests(unittest.TestCase):
             self.assertIn(part, text)
 
 
+class CheckoutInputTests(unittest.TestCase):
+    def test_ref_input_names_are_case_insensitive(self):
+        for name in ("Ref", "REF", "rEf", "ref"):
+            for flow in (True, False):
+                text = workflow(privileged_job("${{ inputs.commit }}"))
+                text = text.replace("ref: ${{ inputs.commit }}", name + ": ${{ inputs.commit }}")
+                if flow:
+                    text = text.replace("with:\n            " + name + ": ${{ inputs.commit }}",
+                                        "with: {" + name + ": ${{ inputs.commit }}}")
+                with self.subTest(name=name, flow=flow):
+                    self.assertEqual([item.field for item in findings(text)], ["ref"])
+                    self.assertEqual(findings(text.replace("${{ inputs.commit }}", "devel")), [])
+                    guarded = workflow(privileged_job("${{ inputs.commit }}", before=PROOF_STEP))
+                    self.assertEqual(findings(guarded.replace("ref:", name + ":")), [])
+
+    def test_repository_input_names_are_case_insensitive(self):
+        for name in ("REPOSITORY", "Repository", "repository"):
+            text = workflow(privileged_job("${{ github.event.pull_request.head.repo.full_name }}"))
+            text = text.replace("ref:", name + ":")
+            with self.subTest(name=name):
+                self.assertEqual([item.field for item in findings(text)], ["repository"])
+
+    def test_checkout_owner_and_repository_are_case_insensitive(self):
+        for action in ("Actions/Checkout@v4", "ACTIONS/CHECKOUT@v4", "actions/Checkout@v4"):
+            text = workflow(privileged_job("${{ inputs.commit }}"))
+            with self.subTest(action=action):
+                self.assertEqual(len(findings(text.replace("actions/checkout@v4", action))), 1)
+        for action in ("other/checkout@v4", "actions/checkout-extra@v4", "./Actions/Checkout", "actions/checkout/path@v4"):
+            with self.subTest(action=action):
+                self.assertEqual(findings(text.replace("actions/checkout@v4", action)), [])
+
+    def test_case_collisions_in_any_input_fail_closed_even_with_guards(self):
+        for block in ("{ref: devel, Ref: main}", "{Ref: main, ref: devel}",
+                      "{repository: base/repo, REPOSITORY: base/repo}",
+                      "{fetch-depth: 1, FETCH-DEPTH: 1}", "{ref: null, REF: ''}"):
+            for guard in ("", WINDOWS_PROOF_IF):
+                text = workflow(privileged_job("devel", before=PROOF_STEP, job_if=guard))
+                text = text.replace("with:\n            ref: devel", "with: " + block)
+                with self.subTest(block=block, guard=guard):
+                    result = findings(text)
+                    self.assertEqual(len(result), 1)
+                    self.assertEqual(result[0].field, "with")
+                    self.assertIn("ambiguous", result[0].render())
+
+
+class PullRequestDefaultTests(unittest.TestCase):
+    DEFAULTS = (None, {}, {"ref": None}, {"ref": ""}, {"Ref": "  "}, {"ref": "${{ '' }}"},
+                {"repository": "${{ github.repository }}"}, {"ref": "", "repository": "base/repo"})
+    CONTEXT_REFS = ("github.sha", "github.ref", "github.ref_name", "github.head_ref")
+    EVENTS = ("pull_request", "pull_request_review", "pull_request_review_comment", "workflow_call")
+
+    def document(self, inputs=None, *, event="pull_request", condition="", before=""):
+        document = checker.load_yaml(workflow(privileged_job("devel", job_if=condition, before=before), on="on: " + event + "\n"))
+        checkout = document["jobs"]["build"]["steps"][-1]
+        checkout.pop("with")
+        if inputs is not None:
+            checkout["with"] = inputs
+        return document
+
+    def result(self, document):
+        return checker.analyze("wf.yml", document).findings
+
+    def test_missing_and_empty_refs_are_untrusted_on_each_pull_request_event(self):
+        for event in self.EVENTS:
+            for inputs in self.DEFAULTS:
+                with self.subTest(event=event, inputs=inputs):
+                    result = self.result(self.document(inputs, event=event))
+                    self.assertEqual([item.field for item in result], ["ref"])
+                    self.assertEqual((result[0].job, result[0].step), ("build", "Check out"))
+
+    def test_context_refs_are_untrusted_on_each_pull_request_event(self):
+        for event in self.EVENTS:
+            for ref in self.CONTEXT_REFS:
+                for expression in ("${{ " + ref + " }}", "${{ " + ref.upper() + " }}",
+                                   "${{ " + ref.replace(".", "['") + "'] }}",
+                                   "${{ format('{0}', " + ref + ") }}"):
+                    for name in ("ref", "Ref"):
+                        with self.subTest(event=event, expression=expression, name=name):
+                            self.assertEqual(len(self.result(self.document({name: expression}, event=event))), 1)
+                for literal in (ref, ref.replace(".", "[") + "]"):
+                    with self.subTest(event=event, literal=literal):
+                        self.assertEqual(self.result(self.document({"ref": "${{ '" + literal + "' }}"}, event=event)), [])
+
+    def test_defaults_and_context_refs_need_privilege(self):
+        for inputs in self.DEFAULTS + tuple({"ref": "${{ " + ref + " }}"} for ref in self.CONTEXT_REFS):
+            document = self.document(inputs)
+            self.assertEqual(len(self.result(document)), 1)
+            job = document["jobs"]["build"]
+            job["runs-on"] = "ubuntu-24.04"
+            self.assertEqual(self.result(document), [])
+            job["permissions"] = {"contents": "write"}
+            self.assertEqual(len(self.result(document)), 1)
+
+    def test_non_pull_request_defaults_remain_quiet(self):
+        self.assertEqual(len(self.result(self.document())), 1)
+        for event in ("push", "workflow_dispatch", "schedule", "release", "workflow_run", "pull_request_target"):
+            for inputs in self.DEFAULTS + tuple({"ref": "${{ " + ref + " }}"} for ref in self.CONTEXT_REFS[:-1]):
+                with self.subTest(event=event, inputs=inputs):
+                    self.assertEqual(self.result(self.document(inputs, event=event)), [])
+        head = {"ref": "${{ github.event.pull_request.head.sha }}"}
+        self.assertEqual(len(self.result(self.document(head, event="pull_request_target"))), 1)
+
+    def test_trigger_forms_and_mixed_events_keep_default_taint(self):
+        for trigger in ("pull_request", ["push", "pull_request"], {"pull_request": None},
+                        {"push": None, "pull_request_review": {"types": ["submitted"]}},
+                        {"workflow_call": None, "push": None}, {"pull_request_target": None, "pull_request": None}):
+            document = self.document()
+            document["on"] = trigger
+            with self.subTest(trigger=trigger):
+                self.assertEqual(len(self.result(document)), 1)
+        for trigger in (None, [], {}, {"unknown_event": None}):
+            document["on"] = trigger
+            with self.subTest(trigger=trigger):
+                self.assertEqual(self.result(document), [])
+
+    def test_label_guard_covers_defaults_and_context_refs_only_on_relevant_events(self):
+        inputs_list = self.DEFAULTS + tuple({"ref": "${{ " + ref + " }}"} for ref in self.CONTEXT_REFS)
+        for inputs in inputs_list:
+            self.assertEqual(len(self.result(self.document(inputs))), 1)
+            self.assertEqual(self.result(self.document(inputs, condition=WINDOWS_PROOF_IF)), [])
+        strict = ("github.event.pull_request.head.repo.full_name == github.repository && "
+                  "contains(github.event.pull_request.labels.*.name, 'windows-proof')")
+        for event in self.EVENTS[1:-1]:
+            for inputs in inputs_list:
+                with self.subTest(event=event, inputs=inputs):
+                    self.assertEqual(len(self.result(self.document(inputs, event=event, condition=WINDOWS_PROOF_IF))), 1)
+                    self.assertEqual(self.result(self.document(inputs, event=event, condition=strict)), [])
+        for inputs in inputs_list[:-1]:
+            document = self.document(inputs, condition=WINDOWS_PROOF_IF)
+            document["on"] = ["pull_request", "pull_request_target"]
+            self.assertEqual(self.result(document), [])
+        for inputs in inputs_list:
+            self.assertEqual(self.result(self.document(inputs, event="workflow_call", condition=WINDOWS_PROOF_IF)), [])
+
+    def test_incomplete_and_unmodelled_label_guards_do_not_clear_defaults(self):
+        for condition in ("", "(((", "contains(github.event.pull_request.labels.*.name, 'windows-proof')",
+                          "github.event.pull_request.head.repo.full_name == github.repository",
+                          WINDOWS_PROOF_IF[4:-3] + " || inputs.bypass"):
+            with self.subTest(condition=condition):
+                self.assertEqual(len(self.result(self.document(condition=condition))), 1)
+
+    def test_history_proof_cannot_clear_a_default_ref(self):
+        for ref in self.CONTEXT_REFS:
+            proof = PROOF_STEP.replace("inputs.commit", ref)
+            with self.subTest(ref=ref):
+                self.assertEqual(len(self.result(self.document(before=proof))), 1)
+                self.assertEqual(self.result(self.document({"ref": "${{ " + ref + " }}"}, before=proof)), [])
+                partial = proof.replace("if ($result.status", "# if ($result.status")
+                self.assertEqual(len(self.result(self.document({"ref": "${{ " + ref + " }}"}, before=partial))), 1)
+
+    def test_context_taint_is_traced_through_env_and_outputs(self):
+        for ref in self.CONTEXT_REFS:
+            document = self.document({"ref": "${{ env.TARGET }}"})
+            job = document["jobs"]["build"]
+            job["env"] = {"TARGET": "${{ " + ref + " }}"}
+            self.assertEqual(len(self.result(document)), 1)
+            job["if"] = WINDOWS_PROOF_IF
+            self.assertEqual(self.result(document), [])
+            job.pop("if")
+            job["steps"].insert(0, {"id": "pick", "env": job.pop("env"), "run": 'echo "sha=$TARGET" >> "$GITHUB_OUTPUT"'})
+            job["steps"][-1]["with"]["ref"] = "${{ needs.plan.outputs.commit }}"
+            document["jobs"]["plan"] = {"runs-on": "ubuntu-24.04", "steps": [job["steps"].pop(0)],
+                                       "outputs": {"commit": "${{ steps.pick.outputs.sha }}"}}
+            self.assertEqual(len(self.result(document)), 1)
+
+
 class TransitiveTaintTests(unittest.TestCase):
     def test_needs_output_that_reaches_a_step_output_that_reads_an_input(self):
         text = workflow(
