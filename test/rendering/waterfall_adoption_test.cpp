@@ -207,6 +207,7 @@ TEST(WaterfallCrestColumns, BedEditAdvancesEpochButDetectorAndCrestCacheStayInAg
     using Luminumbra::Systems::SHIELD_WorldSystem;
     SHIELD_WorldSystem world(nullptr, nullptr, ShallowRiverParams(), 777);
     Luminumbra::Systems::WaterSystem water(nullptr, &world);
+    world.SetWaterSystem(&water);
 
     const auto crest_columns_of = [](const std::vector<WaterfallSite>& sites) {
         std::vector<Luminumbra::ChunkID> columns;
