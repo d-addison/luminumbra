@@ -14,7 +14,7 @@ import re
 import stat
 import subprocess
 import sys
-from typing import NamedTuple
+from typing import Mapping, NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -39,13 +39,42 @@ RELEASE_VERSION = re.compile(rf"({CORE_VERSION})(?:-(rc\.[1-9][0-9]*|dev))?")
 VERDICT_SCHEMA = "luminumbra.verdict.v1"
 VERDICT_REQUIRED_CHECK_IDS = {
     "timelapse": frozenset({"twilight_cliff", "clear_moon_night_underexposed",
-                            "weather_churn", "frame_health"}),
-    "survey": frozenset({"frame_health"}),
+                            "weather_churn", "frame_health", "edge_black_wedge", "bright_specks"}),
+    "survey": frozenset({"frame_health", "edge_black_wedge", "bright_specks"}),
 }
+VERDICT_KEYS = frozenset({"schema", "engine_version", "git_sha", "rules_revision", "mode",
+                          "weather_pin", "frames", "frame_records", "checks", "verdict"})
+EDGE_BLACK_KEYS = frozenset({"pixels", "fraction", "bbox", "ring_luma", "touches"})
+EDGE_TOUCH_KEYS = frozenset({"left", "right", "top", "bottom"})
+BRIGHT_SPECK_KEYS = frozenset({"count", "per_megapixel", "brightest_luma", "precipitation_particles",
+                               "evaluated"})
 VERDICT_CHECK_KEYS = frozenset({"id", "measured", "limit", "status", "detail"})
+TWILIGHT_EXTRA_KEYS = frozenset({"weather_pin", "weather_eligible", "ground_band_ratio",
+                                "ground_band_below_limit", "passages"})
 VERDICT_LIMIT = 16 * 1024 * 1024
 VERDICT_FILE_LIMIT = 64
 VERDICT_SHA = re.compile(r"[0-9a-f]{12,40}")
+# Mirror CaptureVerdict.cpp's check limits and CaptureVerdict.h's frame bound.
+TWILIGHT_LIMIT = 0.40
+MOON_NIGHT_LIMIT = 35.0
+CHURN_LIMITS = {"wind_strength": 1.0, "wind_direction_degrees": 90.0,
+                "cloud_coverage": 0.5, "weather_intensity": 1.0}
+FRAME_HEALTH_LIMIT = 0
+MAX_VERDICT_FRAMES = 10000
+# The engine emits round-trip doubles. Allow only decimal rounding, using this
+# as both the relative and absolute math.isclose tolerance; statuses stay exact.
+FLOAT_TOLERANCE = 1e-9
+FRAME_NUMBER_BOUNDS = {
+    "sun_elevation_degrees": (-90, 90), "moon_illumination": (0, 1),
+    "cloud_coverage": (0, 1), "storm_intensity": (0, 1), "rain_intensity": (0, 1),
+    "wind_strength": (0, 1), "wind_direction_degrees": (-360, 360),
+    "weather_intensity": (0, 1), "mean_display_luma": (0, 255),
+}
+FRAME_HEALTH_FLAGS = frozenset({"anomalous", "likely_black_frame", "likely_unlit", "likely_blown",
+                                "likely_edge_black_wedge", "likely_bright_specks"})
+FRAME_KEYS = frozenset(FRAME_NUMBER_BOUNDS) | {
+    "simulation_tick", "frame_health", "frame_health_flags", "ground_band_luma",
+    "analysis_width", "analysis_height", "edge_black", "bright_specks"}
 RESULT_URL = re.compile(
     r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/"
     r"(?:actions/runs/[1-9][0-9]*(?:/artifacts/[1-9][0-9]*)?"
@@ -338,10 +367,341 @@ def binary_package_names(version: str) -> dict[str, str]:
             "windows": f"luminumbra-{core}-Windows-AMD64.zip"}
 
 
+def finite_number(value: object) -> bool:
+    """JSON booleans are not numbers; huge integers must also fail closed."""
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def validate_frame_defects(frame: dict, context: str) -> None:
+    """Mirror ValidDefects and the two derived flags in CaptureVerdict.cpp."""
+    width, height = frame["analysis_width"], frame["analysis_height"]
+    require(all(type(value) is int and 0 <= value <= 2**31 - 1 for value in (width, height)),
+            f"{context} analysis dimensions must be non-negative int32 integers")
+    pixels = width * height
+    require(pixels != 0 or width == height == 0, f"{context} analysis dimensions must both be zero or positive")
+    edge, specks = frame["edge_black"], frame["bright_specks"]
+    require(type(edge) is dict and set(edge) == EDGE_BLACK_KEYS, f"{context} edge_black fields")
+    require(type(specks) is dict and set(specks) == BRIGHT_SPECK_KEYS, f"{context} bright_specks fields")
+    for label, count in (("edge_black", edge["pixels"]), ("bright_specks", specks["count"])):
+        require(type(count) is int and 0 <= count <= pixels, f"{context} {label} pixel count")
+    for label, value in (("fraction", edge["fraction"]), ("ring_luma", edge["ring_luma"]),
+                         ("brightest_luma", specks["brightest_luma"])):
+        require(finite_number(value) and 0 <= value <= 1, f"{context} {label} must be in [0, 1]")
+    rate = specks["per_megapixel"]
+    expected_rate = specks["count"] * 1e6 / pixels if pixels else 0.0
+    require(finite_number(rate) and 0 <= rate <= 1e6 and abs(rate - expected_rate) <= 1e-9,
+            f"{context} bright_specks per_megapixel must match count and dimensions")
+    require((specks["brightest_luma"] == 0 if specks["count"] == 0 else specks["brightest_luma"] >= 0.6),
+            f"{context} bright_specks brightest_luma must match count")
+    particles = specks["precipitation_particles"]
+    require(type(particles) is int and 0 <= particles <= 2**64 - 1,
+            f"{context} bright_specks precipitation_particles must be a non-negative uint64 integer")
+    bbox, touches = edge["bbox"], edge["touches"]
+    require(type(bbox) is list and len(bbox) == 4
+            and all(type(value) is int and -(2**31) <= value <= 2**31 - 1 for value in bbox),
+            f"{context} edge_black bbox must contain four int32 integers")
+    require(type(touches) is dict and set(touches) == EDGE_TOUCH_KEYS
+            and all(type(value) is bool for value in touches.values()), f"{context} edge_black touches flags")
+    if edge["pixels"] == 0:
+        require(edge["fraction"] == edge["ring_luma"] == 0 and bbox == [0, 0, 0, 0]
+                and not any(touches.values()), f"{context} empty edge_black must have zero metrics")
+    else:
+        x0, y0, x1, y1 = bbox
+        require(0 <= x0 <= x1 < width and 0 <= y0 <= y1 < height
+                and edge["pixels"] <= (x1 - x0 + 1) * (y1 - y0 + 1)
+                and 2e-5 <= edge["fraction"] <= 0.02
+                and abs(edge["fraction"] - edge["pixels"] / pixels) <= 1e-12
+                and edge["ring_luma"] >= 0.10
+                and touches == {"left": x0 == 0, "right": x1 == width - 1,
+                                "top": y0 == 0, "bottom": y1 == height - 1}
+                and any(touches.values()), f"{context} edge_black metrics must match bbox and dimensions")
+    # CaptureVerdictFrame::bright_specks_evaluated(): no rendered weather and no live particles.
+    evaluated = (all(frame[field] <= 0 for field in ("weather_intensity", "rain_intensity", "storm_intensity"))
+                 and particles == 0)
+    require(type(specks["evaluated"]) is bool and specks["evaluated"] == evaluated,
+            f"{context} bright_specks evaluated must match rendered weather")
+    flags = frame["frame_health_flags"]
+    require(flags["likely_edge_black_wedge"] == (edge["pixels"] != 0)
+            and flags["likely_bright_specks"] == (evaluated and rate >= 8.0),
+            f"{context} frame_health_flags defect flags must match metrics")
+
+
+def validate_frame_records(records: list, mode: str, name: str) -> int:
+    anomalous = 0
+    previous_tick = -1
+    for index, frame in enumerate(records):
+        context = f"native verdict {name} frame_records[{index}]"
+        require(type(frame) is dict and set(frame) == FRAME_KEYS,
+                f"{context} must contain exactly the engine frame fields")
+        tick = frame["simulation_tick"]
+        require(type(tick) is int and 0 <= tick <= (1 << 64) - 1,
+                f"{context} simulation_tick must be a uint64 integer")
+        require(mode != "timelapse" or tick > previous_tick,
+                f"{context} simulation_tick must be strictly increasing in timelapse mode")
+        previous_tick = tick
+        for field, (low, high) in FRAME_NUMBER_BOUNDS.items():
+            value = frame[field]
+            require(finite_number(value) and low <= value <= high,
+                    f"{context} {field} must be a finite number in [{low}, {high}]")
+        ground = frame["ground_band_luma"]
+        require(ground is None or (finite_number(ground) and 0 <= ground <= 255),
+                f"{context} ground_band_luma must be null or a finite number in [0, 255]")
+        require(type(frame["frame_health"]) is str and len(frame["frame_health"]) <= 512,
+                f"{context} frame_health must be a string of at most 512 characters")
+        flags = frame["frame_health_flags"]
+        require(type(flags) is dict and set(flags) == FRAME_HEALTH_FLAGS
+                and all(type(value) is bool for value in flags.values()),
+                f"{context} frame_health_flags must contain exactly the engine boolean flags")
+        validate_frame_defects(frame, context)
+        anomalous += flags["anomalous"]
+    return anomalous
+
+
+def clear_weather(frame: dict) -> bool:
+    """Mirror CaptureVerdict's Clear."""
+    return (frame["cloud_coverage"] < 0.6 and frame["storm_intensity"] == 0.0
+            and frame["rain_intensity"] == 0.0)
+
+
+def crossing(records: list, first: int, last: int, elevation: float) -> tuple[int, float]:
+    # CaptureVerdict's Crossing includes both endpoints and retains its fallback.
+    for index in range(first, last):
+        left = float(records[index]["sun_elevation_degrees"])
+        right = float(records[index + 1]["sun_elevation_degrees"])
+        delta = right - left
+        if delta != 0.0 and min(left, right) <= elevation <= max(left, right):
+            return index, (elevation - left) / delta
+    return 0, 0.0
+
+
+def interpolate(records: list, point: tuple[int, float], field: str) -> float:
+    # CaptureVerdict's Interpolate (also used by CrossingWeather and GroundRatio).
+    index, fraction = point
+    left, right = float(records[index][field]), float(records[index + 1][field])
+    return left + (right - left) * fraction
+
+
+def weather_ineligible_reason(records: list, first: int, last: int,
+                              plus2: tuple[int, float], minus5: tuple[int, float]) -> str | None:
+    # CaptureVerdict's WeatherIneligibleReason checks Clear over the entire
+    # passage, then spans over the inclusive crossing segments, not interpolants.
+    for index in range(first, last + 1):
+        if not clear_weather(records[index]):
+            return "cloud coverage >= 0.6 or storm/rain > 0"
+    window_first = min(plus2[0], minus5[0])
+    window_last = max(plus2[0], minus5[0]) + 1
+    for field, reason in (("cloud_coverage", "cloud coverage change exceeds 0.20"),
+                          ("weather_intensity", "weather intensity change exceeds 0.20")):
+        low, high = 1.0, 0.0
+        for index in range(window_first, window_last + 1):
+            low = min(low, float(records[index][field]))
+            high = max(high, float(records[index][field]))
+        if high > low + 0.20:
+            return reason
+    return None
+
+
+def recompute_twilight(records: list) -> dict:
+    """Mirror CaptureVerdict's Twilight and GroundRatio on validated records."""
+    minimum, ground_minimum = 1.0e300, 1.0e300
+    measured, ineligible, ground_available = False, False, True
+    passages = []
+
+    def passage(first: int, last: int) -> None:
+        nonlocal minimum, ground_minimum, measured, ineligible, ground_available
+        left = records[first]["sun_elevation_degrees"]
+        right = records[last]["sun_elevation_degrees"]
+        if min(left, right) > -5.0 or max(left, right) < 2.0:
+            return
+        plus2 = crossing(records, first, last, 2.0)
+        minus5 = crossing(records, first, last, -5.0)
+        upper = interpolate(records, plus2, "mean_display_luma")
+        ratio = 0.0 if upper <= 0.0 else interpolate(records, minus5, "mean_display_luma") / upper
+        ground = None
+        if all(records[index]["ground_band_luma"] is not None for index in range(first, last + 1)):
+            upper_ground = interpolate(records, plus2, "ground_band_luma")
+            ground = (0.0 if upper_ground <= 0.0
+                      else interpolate(records, minus5, "ground_band_luma") / upper_ground)
+        reason = weather_ineligible_reason(records, first, last, plus2, minus5)
+        weather_fields = ("cloud_coverage", "weather_intensity", "storm_intensity", "rain_intensity")
+        passages.append({
+            "direction": "setting" if left > right else "rising",
+            "first_frame": first, "last_frame": last, "whole_frame_ratio": ratio,
+            "ground_band_ratio": ground, "weather_eligible": reason is None,
+            "weather_ineligible_reason": reason,
+            "weather_plus2": {field: interpolate(records, plus2, field) for field in weather_fields},
+            "weather_minus5": {field: interpolate(records, minus5, field) for field in weather_fields},
+        })
+        if reason is not None:
+            ineligible = True
+            return
+        measured = True
+        minimum = min(minimum, ratio)
+        if ground is None:
+            ground_available = False
+        else:
+            ground_minimum = min(ground_minimum, ground)
+
+    # As in Twilight, passages share only turning endpoints: all scans and
+    # storage together are O(MAX_VERDICT_FRAMES), including flat segments.
+    start, direction = 0, 0
+    for index in range(1, len(records)):
+        delta = (float(records[index]["sun_elevation_degrees"])
+                 - float(records[index - 1]["sun_elevation_degrees"]))
+        slope = (delta > 0.0) - (delta < 0.0)
+        if slope == 0:
+            continue
+        if direction != 0 and slope != direction:
+            passage(start, index - 1)
+            start = index - 1
+        direction = slope
+    if records:
+        passage(start, len(records) - 1)
+    ground_measured = measured and ground_available
+    return {"measured": minimum if measured else None,
+            "status": ("fail" if measured and minimum < TWILIGHT_LIMIT
+                       else "unmeasured" if not measured or ineligible else "pass"),
+            "weather_eligible": not ineligible if passages else None,
+            "ground_band_ratio": ground_minimum if ground_measured else None,
+            "ground_band_below_limit": ground_minimum < TWILIGHT_LIMIT if ground_measured else None,
+            "passages": passages}
+
+
+def recompute_moon_night(records: list) -> dict:
+    """Mirror CaptureVerdict's MoonNight and Clear."""
+    minimum = 256.0
+    for frame in records:
+        if (frame["sun_elevation_degrees"] < -18.0 and frame["moon_illumination"] >= 0.9
+                and clear_weather(frame)):
+            minimum = min(minimum, float(frame["mean_display_luma"]))
+    measured = minimum <= 255.0
+    return {"measured": minimum if measured else None,
+            "status": ("unmeasured" if not measured else "fail" if minimum < MOON_NIGHT_LIMIT
+                       else "pass")}
+
+
+def recompute_churn(records: list) -> dict:
+    """Mirror CaptureVerdict's Churn, including its linear percentile arithmetic."""
+    measured, failed = {}, False
+    # Four sorts of at most MAX_VERDICT_FRAMES-1 rates: O(N log N) time,
+    # O(N) temporary storage, once per report rather than per appended frame.
+    for field, bound in CHURN_LIMITS.items():
+        rates = []
+        exceedances = 0
+        for index in range(1, len(records)):
+            left, right = records[index - 1], records[index]
+            delta = float(right[field]) - float(left[field])
+            delta = abs(math.remainder(delta, 360.0) if field == "wind_direction_degrees" else delta)
+            minutes = float(right["simulation_tick"] - left["simulation_tick"]) / 1800.0
+            rate = delta / minutes
+            rates.append(rate)
+            exceedances += rate > bound
+        if not rates:
+            measured[field] = None
+            continue
+        rates.sort()
+        position = float(len(rates) - 1) * 0.9
+        lower = int(position)
+        upper = min(lower + 1, len(rates) - 1)
+        percentile = rates[lower] + (rates[upper] - rates[lower]) * (position - float(lower))
+        measured[field] = {"p90": percentile, "exceedances": exceedances}
+        failed = failed or (percentile > bound and exceedances >= 3)
+    return {"measured": measured,
+            "status": "unmeasured" if len(records) < 2 else "fail" if failed else "pass"}
+
+
+def matches_recomputed(reported: object, expected: object) -> bool:
+    """Match the engine's JSON types exactly, except finite floating measurements."""
+    if type(expected) is float:
+        return finite_number(reported) and math.isclose(
+            reported, expected, rel_tol=FLOAT_TOLERANCE, abs_tol=FLOAT_TOLERANCE)
+    if type(reported) is not type(expected):
+        return False
+    if type(expected) is dict:
+        return (reported.keys() == expected.keys()
+                and all(matches_recomputed(reported[key], value) for key, value in expected.items()))
+    if type(expected) is list:
+        return (len(reported) == len(expected)
+                and all(matches_recomputed(left, right) for left, right in zip(reported, expected)))
+    return reported == expected
+
+
+def churn_passes(measured: object, limit: object, frames: int, context: str) -> bool:
+    require(type(limit) is dict and set(limit) == set(CHURN_LIMITS)
+            and all(finite_number(limit[key]) and limit[key] == value
+                    for key, value in CHURN_LIMITS.items()),
+            f"{context} limit must equal the engine churn limits")
+    require(type(measured) is dict and set(measured) == set(CHURN_LIMITS),
+            f"{context} measured must contain exactly the engine churn quantities")
+    passed = True
+    for key, bound in CHURN_LIMITS.items():
+        value = measured[key]
+        require(type(value) is dict and set(value) == {"p90", "exceedances"},
+                f"{context} measured {key} must contain exactly p90 and exceedances")
+        percentile, count = value["p90"], value["exceedances"]
+        require(finite_number(percentile) and percentile >= 0,
+                f"{context} measured {key} p90 must be a finite non-negative number")
+        require(type(count) is int and 0 <= count <= frames - 1,
+                f"{context} measured {key} exceedances must be an integer in [0, frames-1]")
+        passed = passed and not (percentile > bound and count >= 3)
+    return passed
+
+
+def validate_check_values(check: dict, records: list, anomalous: int, name: str) -> None:
+    check_id = check["id"]
+    context = f"native verdict {name} check {check_id}"
+    measured, limit = check["measured"], check["limit"]
+    require(type(check["detail"]) is str, f"{context} detail must be a string")
+    require(check["status"] == "pass", f"{context} is not 'pass'")
+    recompute = {"twilight_cliff": recompute_twilight,
+                 "clear_moon_night_underexposed": recompute_moon_night,
+                 "weather_churn": recompute_churn}.get(check_id)
+    if recompute is not None:
+        expected = recompute(records)
+        require(expected["status"] == check["status"] == "pass",
+                f"{context} status does not match the frame records ({expected['status']})")
+        for field, value in expected.items():
+            require(matches_recomputed(check[field], value),
+                    f"{context} {field} does not match the frame records")
+    if check_id == "weather_churn":
+        passed = churn_passes(measured, limit, len(records), context)
+    else:
+        bound = {"twilight_cliff": TWILIGHT_LIMIT,
+                 "clear_moon_night_underexposed": MOON_NIGHT_LIMIT,
+                 "frame_health": FRAME_HEALTH_LIMIT, "edge_black_wedge": 0, "bright_specks": 0}[check_id]
+        require(finite_number(limit) and limit == bound,
+                f"{context} limit must equal engine limit {bound}")
+        require(finite_number(measured), f"{context} measured must be a finite number")
+        if check_id in ("frame_health", "edge_black_wedge", "bright_specks"):
+            require(type(measured) is int and measured >= 0,
+                    f"{context} measured must be a non-negative integer")
+            expected_count = anomalous
+            if check_id != "frame_health":
+                eligible = [frame for frame in records
+                            if check_id != "bright_specks" or frame["bright_specks"]["evaluated"]]
+                require(bool(eligible), f"{context} has no evaluated frames")
+                expected_count = sum(frame["frame_health_flags"]["likely_" + check_id] for frame in eligible)
+            require(measured == expected_count, f"{context} measured must equal flagged frame count")
+            passed = measured <= limit
+        else:
+            require(check_id != "clear_moon_night_underexposed" or 0 <= measured <= 255,
+                    f"{context} measured must be in [0, 255]")
+            passed = measured >= limit
+    require(passed, f"{context} measured values do not pass the engine limit")
+
+
 def validate_verdict(data: bytes, name: str, version: str, commits: tuple[str, ...]) -> None:
     """Require one native luminumbra.verdict.v1 report that passed for this release."""
-    report = parse_json(data, VERDICT_LIMIT)
+    try:
+        report = parse_json(data, VERDICT_LIMIT)
+    except GateError as error:
+        raise GateError(f"native verdict {name}: {error}") from error
     require(type(report) is dict, f"native verdict {name} must be a JSON object")
+    require(set(report) == VERDICT_KEYS, f"native verdict {name} must contain exactly the engine report fields; "
+            f"missing: {sorted(VERDICT_KEYS - set(report))}; unknown: {sorted(set(report) - VERDICT_KEYS)}")
     require(report.get("schema") == VERDICT_SCHEMA,
             f"native verdict {name} must have schema {VERDICT_SCHEMA}")
     require(report.get("verdict") == "pass",
@@ -355,34 +715,47 @@ def validate_verdict(data: bytes, name: str, version: str, commits: tuple[str, .
             f"native verdict {name} git_sha does not match the release commit")
     frames = report.get("frames")
     require(type(frames) is int and frames > 0, f"native verdict {name} has no frames")
+    require(frames <= MAX_VERDICT_FRAMES, f"native verdict {name} exceeds {MAX_VERDICT_FRAMES} frames")
     mode = report.get("mode")
     require(type(mode) is str and mode in VERDICT_REQUIRED_CHECK_IDS,
             f"native verdict {name} has an unknown mode")
+    weather_pin = report.get("weather_pin")
+    require(type(weather_pin) is str and weather_pin in ("clear", "none"),
+            f"native verdict {name} weather_pin must be clear or none")
     revision = report.get("rules_revision")
     require(type(revision) is int and revision >= 0,
             f"native verdict {name} rules_revision must be a non-negative integer")
     records = report.get("frame_records")
     require(type(records) is list and len(records) == frames,
             f"native verdict {name} frame_records length must equal frames")
+    anomalous = validate_frame_records(records, mode, name)
     # Check structure and identity here; authenticity comes from the reviewed
     # commit of the verdict directory.
     checks = report.get("checks")
     require(type(checks) is list, f"native verdict {name} checks must be an array")
     ids = set()
     for check in checks:
-        require(type(check) is dict and set(check) == VERDICT_CHECK_KEYS,
-                f"native verdict {name} check must contain exactly id, measured, limit, status, detail")
+        require(type(check) is dict, f"native verdict {name} check must be an object")
+        extra = TWILIGHT_EXTRA_KEYS if check.get("id") == "twilight_cliff" else frozenset()
+        require(set(check) == VERDICT_CHECK_KEYS | extra,
+                f"native verdict {name} check {check.get('id')} must contain exactly the engine check fields")
         check_id = check["id"]
         require(type(check_id) is str and bool(check_id),
                 f"native verdict {name} check id must be a non-empty string")
         require(check_id not in ids, f"native verdict {name} has duplicate check id {check_id}")
         ids.add(check_id)
-        require(check["status"] == "pass", f"native verdict {name} has a check that is not 'pass'")
+        require(check_id in VERDICT_REQUIRED_CHECK_IDS[mode],
+                f"native verdict {name} has unknown check id {check_id} for {mode}")
+        if check_id == "twilight_cliff":
+            require(type(check["weather_pin"]) is str and check["weather_pin"] == weather_pin,
+                    f"native verdict {name} check {check_id} weather_pin does not match the frame records report")
+        validate_check_values(check, records, anomalous, name)
     missing = VERDICT_REQUIRED_CHECK_IDS[mode] - ids
     require(not missing, f"native verdict {name} is missing required checks: {', '.join(sorted(missing))}")
 
 
-SMOKE_SCHEMA = "luminumbra.smoke.v1"
+SMOKE_SCHEMA = "luminumbra.smoke.v2"
+SMOKE_PLATFORM_KEYS = ("system", "release", "machine")
 SMOKE_STEP_IDS = ("boot-menu", "world-and-time-of-day-sweep", "save", "reload")
 SMOKE_RESULTS = frozenset({"pass", "crash", "hang", "nonzero-exit", "unhealthy-frames",
                            "unclean-shutdown", "world-mismatch", "missing-artifact", "internal-error"})
@@ -393,6 +766,15 @@ SMOKE_SUN_SPAN = 90
 SMOKE_SLACK_MS = 2000
 SMOKE_HASH = re.compile(r"[0-9a-f]{64}")
 SMOKE_PHASE_SCHEMA = "luminumbra.persistence_runtime_roundtrip_phase.v1"
+# Three fields with at most two lookups each, over at most 97 sweep frames.
+SMOKE_FRAME_PATHS = (("simulation_tick",), ("sun_elevation_degrees",), ("frame_health_flags", "anomalous"))
+
+
+def validate_smoke_platform(host: object) -> None:
+    require(type(host) is dict and set(host) == set(SMOKE_PLATFORM_KEYS), "smoke platform keys")
+    require(host["system"] == "Windows", "smoke platform requires a Windows host")
+    require(all(type(value) is str and 0 < len(value) <= 256 and bool(value.strip())
+                for value in host.values()), "smoke platform metadata must be nonempty strings up to 256 characters")
 
 
 def smoke_frames(records: list, verdict_sha256: str = "") -> dict:
@@ -413,7 +795,13 @@ def smoke_frame_records(raw: bytes) -> list:
         records = []
         previous = -1
         for frame in source:
-            tick, sun, anomalous = (frame[key] for key in ("simulation_tick", "sun_elevation_degrees", "anomalous"))
+            values = []
+            for path in SMOKE_FRAME_PATHS:
+                value = frame
+                for key in path:
+                    value = value[key]
+                values.append(value)
+            tick, sun, anomalous = values
             require(type(tick) is int and previous < tick <= 2**64 - 1 and type(sun) in (int, float)
                     and -90 <= sun <= 90 and math.isfinite(sun) and type(anomalous) is bool,
                     "sweep frame types/order")
@@ -513,9 +901,10 @@ def validate_smoke_record(data: bytes, name: str, version: str, commits: tuple[s
         require(type(value) in (int, float) and abs(value) <= 2**53 and math.isfinite(value)
                 and (minimum is None or value >= minimum), f"smoke {field} finite number")
 
-    keys(report, "schema gate version commit result failure time_budget_seconds elapsed_ms client steps frames", "record")
+    keys(report, "schema gate version commit platform result failure time_budget_seconds elapsed_ms client steps frames", "record")
     require(report["schema"] == SMOKE_SCHEMA, "smoke schema")
     require(report["gate"] == GATE_IDS[-1], "smoke gate")
+    validate_smoke_platform(report["platform"])
     require(report["version"] == version, "smoke version")
     commit = report["commit"]
     require(type(commit) is str and re.fullmatch(r"[0-9a-f]{40}", commit) is not None
@@ -674,30 +1063,73 @@ def open_regular_file(path: Path):
         os.close(descriptor)
 
 
-def validate_native_verdicts(directory: object, version: str, commits: tuple[str, ...],
-                             *, require_smoke: bool = False) -> list[str]:
+def read_verdict_file(root: Path, name: str, directory_fd: int | None) -> bytes:
+    path = root / name if directory_fd is None else name
+    options = {} if directory_fd is None else {"dir_fd": directory_fd}
+    try:
+        before = os.lstat(path, **options)
+        require(stat.S_ISREG(before.st_mode), f"native verdict {name} must be a regular file")
+        # Nonblocking open prevents a swapped FIFO from hanging the reader.
+        flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(os.open(path, flags, **options), "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            require(stat.S_ISREG(opened.st_mode) and os.path.samestat(before, opened)
+                    and os.path.samestat(opened, os.lstat(path, **options)),
+                    f"native verdict {name} must remain the same regular file")
+            # smoke.json retains sweep frame copies, so it gets the larger smoke bound.
+            return stream.read((SMOKE_LIMIT if name == "smoke.json" else VERDICT_LIMIT) + 1)
+    except OSError as error:
+        raise GateError(f"native verdict {name} is unreadable: {error.strerror or error}") from error
+
+
+def read_verdict_directory(directory: object) -> dict[str, bytes]:
+    """Read only regular files from a real directory, with bounded file contents."""
+    require(directory is not None, "native verdict directory is required (--verdicts)")
+    root = Path(directory)
+    directory_fd = None
+    try:
+        root_stat = os.lstat(root)
+        require(not stat.S_ISLNK(root_stat.st_mode),
+                f"native verdict directory must be a real directory, not a symlink: {root}")
+        require(stat.S_ISDIR(root_stat.st_mode), f"native verdict directory is not a directory: {root}")
+        # POSIX pins listing and opens to one directory. Other platforms retain
+        # lstat/fstat identity checks; DirEntry.stat identity is not portable.
+        if os.open in os.supports_dir_fd and os.scandir in os.supports_fd:
+            directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            require(os.path.samestat(root_stat, os.fstat(directory_fd)),
+                    f"native verdict directory changed while opening: {root}")
+        listing = []
+        with os.scandir(root if directory_fd is None else directory_fd) as entries:
+            for entry in entries:
+                if entry.name.endswith(".json"):
+                    listing.append(entry.name)
+                    require(len(listing) <= VERDICT_FILE_LIMIT, "native verdict directory has too many files")
+        require(bool(listing), f"native verdict directory {root} contains no .json verdict files")
+        files = {name: read_verdict_file(root, name, directory_fd) for name in sorted(listing)}
+        require(os.path.samestat(root_stat, os.lstat(root)),
+                f"native verdict directory changed while reading: {root}")
+        return files
+    except OSError as error:
+        raise GateError(f"native verdict directory is unreadable: {root}: {error.strerror or error}") from error
+    finally:
+        if directory_fd is not None:
+            os.close(directory_fd)
+
+
+def validate_verdict_files(files: Mapping[str, bytes], version: str, commits: tuple[str, ...],
+                           *, require_smoke: bool = False) -> list[str]:
     """Require capture verdicts; when requiring smoke, commits[0] is the qualified commit.
 
     Later commits may identify native captures made after the gate-record-only tag
     change. Smoke still qualifies the underlying build and persistence session.
     """
-    require(directory is not None, "native verdict directory is required (--verdicts)")
-    root = Path(directory)
-    try:
-        listing = sorted(entry for entry in os.listdir(root) if entry.endswith(".json"))
-    except OSError as error:
-        raise GateError(f"native verdict directory is unreadable: {root}: {error.strerror or error}") from error
-    require(bool(listing), f"native verdict directory {root} contains no .json verdict files")
-    require(len(listing) <= VERDICT_FILE_LIMIT, "native verdict directory has too many files")
+    require(bool(files), "native verdict files contain no .json verdict files")
+    require(len(files) <= VERDICT_FILE_LIMIT, "native verdict directory has too many files")
     verdict_count = 0
     smoke_count = 0
-    for name in listing:
-        path = root / name
-        try:
-            with open_regular_file(path) as (stream, _):
-                data = stream.read(SMOKE_LIMIT + 1)
-        except OSError as error:
-            raise GateError(f"native verdict {name} is unreadable: {error.strerror or error}") from error
+    for name in sorted(files):
+        data = files[name]
         schema = parse_json(data, SMOKE_LIMIT)
         if type(schema) is dict and schema.get("schema") == SMOKE_SCHEMA:
             require(name == "smoke.json", "smoke record must be named smoke.json")
@@ -710,7 +1142,14 @@ def validate_native_verdicts(directory: object, version: str, commits: tuple[str
             verdict_count += 1
     require(verdict_count > 0, "native verdict directory contains no capture verdicts")
     require(not require_smoke or smoke_count == 1, "native verdict directory requires smoke.json")
-    return listing
+    return sorted(files)
+
+
+def validate_native_verdicts(directory: object, version: str, commits: tuple[str, ...],
+                             *, require_smoke: bool = False) -> list[str]:
+    """Fail closed unless the directory holds capture verdicts that all pass (and smoke, if required)."""
+    return validate_verdict_files(read_verdict_directory(directory), version, commits,
+                                  require_smoke=require_smoke)
 
 
 def validate_evidence(evidence: str, qualified: str, gate_id: str) -> None:

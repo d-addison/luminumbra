@@ -9,7 +9,9 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -19,6 +21,10 @@ import validate_release_gates as gates
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def host_platform() -> dict:
+    return {"system": platform.system(), "release": platform.release(), "machine": platform.machine()}
 
 
 def read_regular(path: Path, limit: int) -> bytes:
@@ -133,9 +139,52 @@ def observe(record: dict, index: int, directory: Path) -> None:
             evidence["phase"] = {key: artifact[key] for key in keys}
 
 
+def copy_runtime_file(source: Path, destination: Path, started: float, budget: float) -> tuple[str, int]:
+    """Hash the bytes written to an exclusively created private copy, in 1 MiB blocks."""
+    with gates.open_regular_file(source) as (stream, info):
+        gates.require(info.st_size > 0, "runtime file must be a nonempty regular file")
+        digest = hashlib.sha256()
+        remaining = info.st_size
+        with destination.open("xb") as target:
+            while remaining:
+                if time.monotonic() - started >= budget:
+                    raise TimeoutError("client copying exceeded time budget")
+                block = stream.read(min(1024 * 1024, remaining))
+                gates.require(bool(block), "runtime file changed during copy")
+                gates.require(target.write(block) == len(block), "partial runtime copy")
+                digest.update(block)
+                remaining -= len(block)
+            gates.require(not stream.read(1), "runtime file grew during copy")
+        os.chmod(destination, stat.S_IMODE(info.st_mode))
+        return digest.hexdigest(), info.st_size
+
+
+def snapshot_client(client: Path, directory: Path, started: float, budget: float) -> tuple[Path, str, int]:
+    # mkdir is exclusive; never adopt an existing directory or link. Only this
+    # run writes these files. No handles remain open when Windows launches them.
+    directory.mkdir(mode=0o700)
+    executable = directory / client.name
+    digest, size = copy_runtime_file(client, executable, started, budget)
+    # CMake stages app-local Windows dependencies beside the executable. Resource
+    # trees still use --runtime-root and cwd=ROOT. Scan at most 4096 sibling entries
+    # (including non-DLLs); copy sequentially under the run's existing deadline.
+    libraries = []
+    with os.scandir(client.parent) as entries:
+        for count, entry in enumerate(entries, 1):
+            gates.require(count <= 4096, "runtime directory has too many entries")
+            if time.monotonic() - started >= budget:
+                raise TimeoutError("runtime directory scan exceeded time budget")
+            if entry.name.lower().endswith(".dll") and entry.name != client.name:
+                libraries.append(entry.name)
+    for name in sorted(libraries):
+        copy_runtime_file(client.parent / name, directory / name, started, budget)
+    return executable, digest, size
+
+
 def run_smoke(client: Path, version: str, commit: str, out: Path, time_budget_seconds=1500,
-              step_timeout_seconds=360, *, client_launcher=(), dry_print=False) -> dict:
-    """client_launcher is an argv prefix for public API callers, including Python fixtures."""
+              step_timeout_seconds=360, *, client_launcher=(), dry_print=False,
+              platform_probe=host_platform) -> dict:
+    """Accept an argv prefix and a platform metadata callable for offline fixtures."""
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     client = client.resolve()
@@ -153,6 +202,7 @@ def run_smoke(client: Path, version: str, commit: str, out: Path, time_budget_se
     started = time.monotonic()
     report = {"schema": gates.SMOKE_SCHEMA, "gate": gates.GATE_IDS[-1], "version": version,
               "commit": commit.lower(), "result": "internal-error", "failure": "",
+              "platform": dict.fromkeys(gates.SMOKE_PLATFORM_KEYS, ""),
               "time_budget_seconds": time_budget_seconds, "elapsed_ms": 0,
               "client": {"name": client.name, "sha256": "", "size": 0,
                          "version": "", "numeric": "", "git_sha": ""},
@@ -168,22 +218,17 @@ def run_smoke(client: Path, version: str, commit: str, out: Path, time_budget_se
     env.pop("LUMINUMBRA_VISUAL_SWEEP", None)
     env["LUMIN_MOON"] = "1"
     try:
+        host = platform_probe()
+        gates.require(type(host) is dict and set(host) == set(gates.SMOKE_PLATFORM_KEYS)
+                      and all(type(value) is str for value in host.values()), "smoke platform metadata")
+        report["platform"] = dict(host)
+        gates.validate_smoke_platform(host)
         # Reusing an output tree would admit stale session markers. Refuse it.
         gates.require(not os.path.lexists(session) and not any(os.path.lexists(out / name) for name in gates.SMOKE_STEP_IDS),
                       "output must be fresh")
-        # Stream executable hashing through one regular-file handle, in 1 MiB blocks.
-        with gates.open_regular_file(client) as (stream, info):
-            gates.require(info.st_size > 0, "client must be a nonempty regular file")
-            digest = hashlib.sha256()
-            remaining = info.st_size
-            while remaining:
-                if time.monotonic() - started >= time_budget_seconds:
-                    raise TimeoutError("client hashing exceeded time budget")
-                block = stream.read(min(1024 * 1024, remaining))
-                gates.require(bool(block), "client changed during hash")
-                digest.update(block)
-                remaining -= len(block)
-            report["client"].update(sha256=digest.hexdigest(), size=info.st_size)
+        executable, digest, size = snapshot_client(client, out / "client", started, time_budget_seconds)
+        report["client"].update(sha256=digest, size=size)
+        command = [*map(str, client_launcher), str(executable)]
         for index, step in enumerate(report["steps"]):
             step_started = time.monotonic()
             step["status"] = "fail"
@@ -250,6 +295,8 @@ def run_smoke(client: Path, version: str, commit: str, out: Path, time_budget_se
         report["result"] = gates.derive_smoke_result(report)
         report["failure"] = next((f"{step['id']}: {step['failure']}" for step in report["steps"]
                                   if step["status"] == "fail"), "")
+        if report["result"] == "internal-error":
+            report["failure"] += ": " + report["steps"][index]["evidence"]["internal_error"]
         payload = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
         (out / "smoke.json").write_text(payload, encoding="utf-8")
     return report

@@ -2,8 +2,8 @@
 // =====================================================================================
 // ADVERSARIAL meshing + worldgen determinism hardening gate.
 //
-// Hunts the bugs the happy-path meshing tests (test_meshing_determinism.cpp,
-// test_world_generation.cpp) MISS: re-mesh byte drift, per-vertex normal ULP
+// Hunts the bugs the happy-path meshing tests (meshing_determinism_test.cpp,
+// world_generation_test.cpp) MISS: re-mesh byte drift, per-vertex normal ULP
 // drift from non-canonical accumulation order, chunk-seam field/mesh
 // discontinuity, LOD "re-roll" instead of deterministic reduction, generation
 // order leakage (hidden global/static state), and degenerate-input crashes /

@@ -277,8 +277,8 @@ inline bool LoadAnimClipAsset(const std::string& path, AnimClipAsset& out) {
          candidate.header.version != kLanimLegacyVersion) ||
         !std::isfinite(candidate.header.duration) || candidate.header.duration < 0)
         return false;
-    const bool modern = candidate.header.version == kLanimVersion;
-    const size_t headerSize = modern ? sizeof(LanimTrackHeaderV2) : sizeof(LanimTrackHeader);
+    const bool current = candidate.header.version == kLanimVersion;
+    const size_t headerSize = current ? sizeof(LanimTrackHeaderV2) : sizeof(LanimTrackHeader);
     if (candidate.header.trackCount > remaining / headerSize)
         return false;
     candidate.tracks.reserve(candidate.header.trackCount);
@@ -289,7 +289,7 @@ inline bool LoadAnimClipAsset(const std::string& path, AnimClipAsset& out) {
         remaining -= headerSize;
         AnimTrack track;
         in.read(reinterpret_cast<char*>(&track.header), sizeof(track.header));
-        if (modern) {
+        if (current) {
             uint32_t mode = 0;
             in.read(reinterpret_cast<char*>(&mode), sizeof(mode));
             if (mode < static_cast<uint32_t>(AnimInterpolation::Step) ||

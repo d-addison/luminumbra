@@ -2,7 +2,7 @@
 
 // the one canonical world-preset parser. Replaces the four duplicate
 // parsers that previously lived in GameSession.cpp,
-// test_worldgen_layer_snapshots.cpp, runtime_world_visual_validation_test.cpp
+// worldgen_layer_snapshots_test.cpp, runtime_world_visual_validation_test.cpp
 // and initial_world_loading_perf_test.cpp.
 //
 // Consumed parameters land in Systems::TerrainGenParams. Shaping is always
