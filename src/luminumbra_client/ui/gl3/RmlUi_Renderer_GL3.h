@@ -130,8 +130,8 @@ private:
     int GetUniformLocation(UniformId uniform_id) const;
     void SubmitTransformUniform(Rml::Vector2f translation);
 
-    void BlitLayerToPostprocessPrimary(Rml::LayerHandle layer_handle);
-    void RenderFilters(Rml::Span<const Rml::CompiledFilterHandle> filter_handles);
+    bool BlitLayerToPostprocessPrimary(Rml::LayerHandle layer_handle);
+    bool RenderFilters(Rml::Span<const Rml::CompiledFilterHandle> filter_handles);
 
     void SetScissor(Rml::Rectanglei region, bool vertically_flip = false);
 
@@ -188,6 +188,10 @@ private:
         const Gfx::FramebufferData& GetLayer(Rml::LayerHandle layer) const;
         const Gfx::FramebufferData& GetTopLayer() const;
         Rml::LayerHandle GetTopLayerHandle() const;
+        bool IsLayerUsable(Rml::LayerHandle layer) const;
+        unsigned int GetLayerFramebuffer(Rml::LayerHandle layer) const;
+        bool HasPostprocessTargets(int count);
+        bool HasBlendMask();
 
         const Gfx::FramebufferData& GetPostprocessPrimary() {
             return EnsureFramebufferPostprocess(0);
@@ -218,6 +222,8 @@ private:
         int layers_size = 0;
 
         Rml::Vector<Gfx::FramebufferData> fb_layers;
+        Rml::Vector<unsigned int> layer_framebuffers;
+        unsigned int shared_depth_stencil = 0;
         Rml::Vector<Gfx::FramebufferData> fb_postprocess;
     };
 

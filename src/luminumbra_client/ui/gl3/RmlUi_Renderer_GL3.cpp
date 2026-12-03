@@ -528,6 +528,10 @@ struct FramebufferData {
     GLuint color_render_buffer;
     GLuint depth_stencil_buffer;
     bool owns_depth_stencil_buffer;
+
+    bool IsValid() const {
+        return framebuffer != 0;
+    }
 };
 
 enum class FramebufferAttachment {
@@ -676,6 +680,8 @@ static bool CreateProgram(Luminumbra::Rendering::AttributedGl::Program& out_prog
     return true;
 }
 
+static void DestroyFramebuffer(FramebufferData& fb);
+
 static bool CreateFramebuffer(FramebufferData& out_fb,
                               int width,
                               int height,
@@ -693,14 +699,38 @@ static bool CreateFramebuffer(FramebufferData& out_fb,
     const Rml::Colourf border_color(0.f, 0.f);
 
     GLuint framebuffer = 0;
+    GLuint color_tex_buffer = 0;
+    GLuint color_render_buffer = 0;
+    GLuint depth_stencil_buffer = 0;
+    const auto cleanup = [&]() {
+        FramebufferData partial_fb{.width = width,
+                                   .height = height,
+                                   .framebuffer = framebuffer,
+                                   .color_tex_buffer = color_tex_buffer,
+                                   .color_render_buffer = color_render_buffer,
+                                   .depth_stencil_buffer = depth_stencil_buffer,
+                                   .owns_depth_stencil_buffer = !shared_depth_stencil_buffer};
+        DestroyFramebuffer(partial_fb);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glBindRenderbuffer(GL_RENDERBUFFER, 0);
+        out_fb = {};
+    };
+
     glGenFramebuffers(1, &framebuffer);
+    if (!framebuffer) {
+        cleanup();
+        return false;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     Luminumbra::Rendering::GlDebug::LabelGlObject(GL_FRAMEBUFFER, framebuffer, "ui.framebuffer");
 
-    GLuint color_tex_buffer = 0;
-    GLuint color_render_buffer = 0;
     if (samples > 0) {
         glGenRenderbuffers(1, &color_render_buffer);
+        if (!color_render_buffer) {
+            cleanup();
+            return false;
+        }
         glBindRenderbuffer(GL_RENDERBUFFER, color_render_buffer);
         Luminumbra::Rendering::GlDebug::LabelGlObject(
             GL_RENDERBUFFER, color_render_buffer, "ui.color_render_buffer");
@@ -709,6 +739,10 @@ static bool CreateFramebuffer(FramebufferData& out_fb,
             GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color_render_buffer);
     } else {
         glGenTextures(1, &color_tex_buffer);
+        if (!color_tex_buffer) {
+            cleanup();
+            return false;
+        }
         glBindTexture(GL_TEXTURE_2D, color_tex_buffer);
         Luminumbra::Rendering::GlDebug::LabelGlObject(
             GL_TEXTURE, color_tex_buffer, "ui.color_tex_buffer");
@@ -728,7 +762,6 @@ static bool CreateFramebuffer(FramebufferData& out_fb,
     }
 
     // Create depth/stencil buffer storage attachment.
-    GLuint depth_stencil_buffer = 0;
     if (attachment != FramebufferAttachment::None) {
         if (shared_depth_stencil_buffer) {
             // Share depth/stencil buffer
@@ -736,6 +769,10 @@ static bool CreateFramebuffer(FramebufferData& out_fb,
         } else {
             // Create new depth/stencil buffer
             glGenRenderbuffers(1, &depth_stencil_buffer);
+            if (!depth_stencil_buffer) {
+                cleanup();
+                return false;
+            }
             glBindRenderbuffer(GL_RENDERBUFFER, depth_stencil_buffer);
             Luminumbra::Rendering::GlDebug::LabelGlObject(
                 GL_RENDERBUFFER, depth_stencil_buffer, "ui.depth_stencil_buffer");
@@ -753,6 +790,7 @@ static bool CreateFramebuffer(FramebufferData& out_fb,
         Rml::Log::Message(Rml::Log::LT_ERROR,
                           "OpenGL framebuffer could not be generated. Error code %x.",
                           framebuffer_status);
+        cleanup();
         return false;
     }
 
@@ -992,8 +1030,11 @@ void RenderInterface_GL3::BeginFrame() {
     SetTransform(nullptr);
 
     render_layers.BeginFrame(viewport_width, viewport_height);
-    glBindFramebuffer(GL_FRAMEBUFFER, render_layers.GetTopLayer().framebuffer);
-    glClear(GL_COLOR_BUFFER_BIT);
+    glBindFramebuffer(GL_FRAMEBUFFER,
+                      render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
+    if (render_layers.IsLayerUsable(render_layers.GetTopLayerHandle())) {
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
 
     UseProgram(ProgramId::None);
     program_transform_dirty.set();
@@ -1003,36 +1044,39 @@ void RenderInterface_GL3::BeginFrame() {
 }
 
 void RenderInterface_GL3::EndFrame() {
-    const Gfx::FramebufferData& fb_active = render_layers.GetTopLayer();
-    const Gfx::FramebufferData& fb_postprocess = render_layers.GetPostprocessPrimary();
+    if (render_layers.IsLayerUsable(render_layers.GetTopLayerHandle()) &&
+        render_layers.HasPostprocessTargets(1)) {
+        const Gfx::FramebufferData& fb_active = render_layers.GetTopLayer();
+        const Gfx::FramebufferData& fb_postprocess = render_layers.GetPostprocessPrimary();
 
-    // Resolve MSAA to postprocess framebuffer.
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, fb_active.framebuffer);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_postprocess.framebuffer);
+        // Resolve MSAA to postprocess framebuffer.
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fb_active.framebuffer);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_postprocess.framebuffer);
 
-    glBlitFramebuffer(0,
-                      0,
-                      fb_active.width,
-                      fb_active.height,
-                      0,
-                      0,
-                      fb_postprocess.width,
-                      fb_postprocess.height,
-                      GL_COLOR_BUFFER_BIT,
-                      GL_NEAREST);
+        glBlitFramebuffer(0,
+                          0,
+                          fb_active.width,
+                          fb_active.height,
+                          0,
+                          0,
+                          fb_postprocess.width,
+                          fb_postprocess.height,
+                          GL_COLOR_BUFFER_BIT,
+                          GL_NEAREST);
 
-    // Draw to backbuffer
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glViewport(viewport_offset_x, viewport_offset_y, viewport_width, viewport_height);
+        // Draw to backbuffer
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(viewport_offset_x, viewport_offset_y, viewport_width, viewport_height);
 
-    // Assuming we have an opaque background, we can just write to it with the premultiplied alpha
-    // blend mode and we'll get the correct result. Instead, if we had a transparent destination
-    // that didn't use premultiplied alpha, we would need to perform a manual un-premultiplication
-    // step.
-    glActiveTexture(GL_TEXTURE0);
-    Gfx::BindTexture(fb_postprocess);
-    UseProgram(ProgramId::Passthrough);
-    DrawFullscreenQuad();
+        // Assuming we have an opaque background, we can just write to it with the premultiplied
+        // alpha blend mode and we'll get the correct result. Instead, if we had a transparent
+        // destination that didn't use premultiplied alpha, we would need to perform a manual
+        // un-premultiplication step.
+        glActiveTexture(GL_TEXTURE0);
+        Gfx::BindTexture(fb_postprocess);
+        UseProgram(ProgramId::Passthrough);
+        DrawFullscreenQuad();
+    }
 
     render_layers.EndFrame();
 
@@ -1860,7 +1904,10 @@ void RenderInterface_GL3::ReleaseShader(Rml::CompiledShaderHandle shader_handle)
     delete reinterpret_cast<CompiledShader*>(shader_handle);
 }
 
-void RenderInterface_GL3::BlitLayerToPostprocessPrimary(Rml::LayerHandle layer_handle) {
+bool RenderInterface_GL3::BlitLayerToPostprocessPrimary(Rml::LayerHandle layer_handle) {
+    if (!render_layers.IsLayerUsable(layer_handle) || !render_layers.HasPostprocessTargets(1)) {
+        return false;
+    }
     const Gfx::FramebufferData& source = render_layers.GetLayer(layer_handle);
     const Gfx::FramebufferData& destination = render_layers.GetPostprocessPrimary();
     glBindFramebuffer(GL_READ_FRAMEBUFFER, source.framebuffer);
@@ -1877,9 +1924,10 @@ void RenderInterface_GL3::BlitLayerToPostprocessPrimary(Rml::LayerHandle layer_h
                       destination.height,
                       GL_COLOR_BUFFER_BIT,
                       GL_NEAREST);
+    return true;
 }
 
-void RenderInterface_GL3::RenderFilters(Rml::Span<const Rml::CompiledFilterHandle> filter_handles) {
+bool RenderInterface_GL3::RenderFilters(Rml::Span<const Rml::CompiledFilterHandle> filter_handles) {
     const Luminumbra::Client::Attribution::PhaseScope phase_scope(
         Luminumbra::Client::Attribution::Phase::UiFilters);
     for (const Rml::CompiledFilterHandle filter_handle : filter_handles) {
@@ -1888,6 +1936,9 @@ void RenderInterface_GL3::RenderFilters(Rml::Span<const Rml::CompiledFilterHandl
 
         switch (type) {
             case FilterType::Passthrough: {
+                if (!render_layers.HasPostprocessTargets(2)) {
+                    return false;
+                }
                 UseProgram(ProgramId::Passthrough);
                 glBlendFunc(GL_CONSTANT_COLOR, GL_ZERO);
                 glBlendColor(filter.blend_factor,
@@ -1906,6 +1957,9 @@ void RenderInterface_GL3::RenderFilters(Rml::Span<const Rml::CompiledFilterHandl
                 glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
             } break;
             case FilterType::Blur: {
+                if (!render_layers.HasPostprocessTargets(2)) {
+                    return false;
+                }
                 glDisable(GL_BLEND);
 
                 const Gfx::FramebufferData& source_destination =
@@ -1919,6 +1973,9 @@ void RenderInterface_GL3::RenderFilters(Rml::Span<const Rml::CompiledFilterHandl
                 glEnable(GL_BLEND);
             } break;
             case FilterType::DropShadow: {
+                if (!render_layers.HasPostprocessTargets(filter.sigma >= 0.5f ? 3 : 2)) {
+                    return false;
+                }
                 UseProgram(ProgramId::DropShadow);
                 glDisable(GL_BLEND);
 
@@ -1954,6 +2011,9 @@ void RenderInterface_GL3::RenderFilters(Rml::Span<const Rml::CompiledFilterHandl
                 render_layers.SwapPostprocessPrimarySecondary();
             } break;
             case FilterType::ColorMatrix: {
+                if (!render_layers.HasPostprocessTargets(2)) {
+                    return false;
+                }
                 UseProgram(ProgramId::ColorMatrix);
                 glDisable(GL_BLEND);
 
@@ -1974,6 +2034,9 @@ void RenderInterface_GL3::RenderFilters(Rml::Span<const Rml::CompiledFilterHandl
                 glEnable(GL_BLEND);
             } break;
             case FilterType::MaskImage: {
+                if (!render_layers.HasPostprocessTargets(2) || !render_layers.HasBlendMask()) {
+                    return false;
+                }
                 UseProgram(ProgramId::BlendMask);
                 glDisable(GL_BLEND);
 
@@ -2000,13 +2063,16 @@ void RenderInterface_GL3::RenderFilters(Rml::Span<const Rml::CompiledFilterHandl
     }
 
     Gfx::CheckGLError("RenderFilter");
+    return true;
 }
 
 Rml::LayerHandle RenderInterface_GL3::PushLayer() {
     const Rml::LayerHandle layer_handle = render_layers.PushLayer();
 
-    glBindFramebuffer(GL_FRAMEBUFFER, render_layers.GetLayer(layer_handle).framebuffer);
-    glClear(GL_COLOR_BUFFER_BIT);
+    glBindFramebuffer(GL_FRAMEBUFFER, render_layers.GetLayerFramebuffer(layer_handle));
+    if (render_layers.IsLayerUsable(layer_handle)) {
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
 
     return layer_handle;
 }
@@ -2022,13 +2088,16 @@ void RenderInterface_GL3::CompositeLayers(Rml::LayerHandle source_handle,
     // case.
     // @performance If we have BlendMode::Replace and no filters or mask then we can just blit
     // directly to the destination.
-    BlitLayerToPostprocessPrimary(source_handle);
-
-    // Render the filters, the PostprocessPrimary framebuffer is used for both input and output.
-    RenderFilters(filters);
+    if (!render_layers.IsLayerUsable(source_handle) ||
+        !render_layers.IsLayerUsable(destination_handle) ||
+        !BlitLayerToPostprocessPrimary(source_handle) || !RenderFilters(filters)) {
+        glBindFramebuffer(GL_FRAMEBUFFER,
+                          render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
+        return;
+    }
 
     // Render to the destination layer.
-    glBindFramebuffer(GL_FRAMEBUFFER, render_layers.GetLayer(destination_handle).framebuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, render_layers.GetLayerFramebuffer(destination_handle));
     Gfx::BindTexture(render_layers.GetPostprocessPrimary());
 
     UseProgram(ProgramId::Passthrough);
@@ -2041,28 +2110,45 @@ void RenderInterface_GL3::CompositeLayers(Rml::LayerHandle source_handle,
     if (blend_mode == BlendMode::Replace)
         glEnable(GL_BLEND);
 
-    if (destination_handle != render_layers.GetTopLayerHandle())
-        glBindFramebuffer(GL_FRAMEBUFFER, render_layers.GetTopLayer().framebuffer);
+    if (destination_handle != render_layers.GetTopLayerHandle()) {
+        glBindFramebuffer(GL_FRAMEBUFFER,
+                          render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
+    }
 
     Gfx::CheckGLError("CompositeLayers");
 }
 
 void RenderInterface_GL3::PopLayer() {
     render_layers.PopLayer();
-    glBindFramebuffer(GL_FRAMEBUFFER, render_layers.GetTopLayer().framebuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER,
+                      render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
 }
 
 Rml::TextureHandle RenderInterface_GL3::SaveLayerAsTexture() {
     RMLUI_ASSERT(scissor_state.Valid());
     const Rml::Rectanglei bounds = scissor_state;
 
-    GLuint render_texture = Gfx::CreateTexture({}, bounds.Size());
-    if (render_texture == 0) {
-        Rml::Log::Message(Rml::Log::LT_ERROR, "Failed to create render texture.");
+    if (!render_layers.IsLayerUsable(render_layers.GetTopLayerHandle()) ||
+        !render_layers.HasPostprocessTargets(2)) {
+        glBindFramebuffer(GL_FRAMEBUFFER,
+                          render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
         return {};
     }
 
-    BlitLayerToPostprocessPrimary(render_layers.GetTopLayerHandle());
+    GLuint render_texture = Gfx::CreateTexture({}, bounds.Size());
+    if (render_texture == 0) {
+        Rml::Log::Message(Rml::Log::LT_ERROR, "Failed to create render texture.");
+        glBindFramebuffer(GL_FRAMEBUFFER,
+                          render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
+        return {};
+    }
+
+    if (!BlitLayerToPostprocessPrimary(render_layers.GetTopLayerHandle())) {
+        glDeleteTextures(1, &render_texture);
+        glBindFramebuffer(GL_FRAMEBUFFER,
+                          render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
+        return {};
+    }
 
     EnableScissorRegion(false);
 
@@ -2092,14 +2178,21 @@ Rml::TextureHandle RenderInterface_GL3::SaveLayerAsTexture() {
     glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, bounds.Width(), bounds.Height());
 
     SetScissor(bounds);
-    glBindFramebuffer(GL_FRAMEBUFFER, render_layers.GetTopLayer().framebuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER,
+                      render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
     Gfx::CheckGLError("SaveLayerAsTexture");
 
     return (Rml::TextureHandle)render_texture;
 }
 
 Rml::CompiledFilterHandle RenderInterface_GL3::SaveLayerAsMaskImage() {
-    BlitLayerToPostprocessPrimary(render_layers.GetTopLayerHandle());
+    if (!render_layers.IsLayerUsable(render_layers.GetTopLayerHandle()) ||
+        !render_layers.HasPostprocessTargets(1) || !render_layers.HasBlendMask() ||
+        !BlitLayerToPostprocessPrimary(render_layers.GetTopLayerHandle())) {
+        glBindFramebuffer(GL_FRAMEBUFFER,
+                          render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
+        return {};
+    }
 
     const Gfx::FramebufferData& source = render_layers.GetPostprocessPrimary();
     const Gfx::FramebufferData& destination = render_layers.GetBlendMask();
@@ -2112,7 +2205,8 @@ Rml::CompiledFilterHandle RenderInterface_GL3::SaveLayerAsMaskImage() {
     DrawFullscreenQuad();
 
     glEnable(GL_BLEND);
-    glBindFramebuffer(GL_FRAMEBUFFER, render_layers.GetTopLayer().framebuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER,
+                      render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle()));
     Gfx::CheckGLError("SaveLayerAsMaskImage");
 
     CompiledFilter filter = {};
@@ -2162,18 +2256,26 @@ Rml::LayerHandle RenderInterface_GL3::RenderLayerStack::PushLayer() {
     RMLUI_ASSERT(layers_size <= (int)fb_layers.size());
 
     if (layers_size == (int)fb_layers.size()) {
-        // All framebuffers should share a single stencil buffer.
-        GLuint shared_depth_stencil =
-            (fb_layers.empty() ? 0 : fb_layers.front().depth_stencil_buffer);
-
         fb_layers.push_back(Gfx::FramebufferData{});
-        Gfx::CreateFramebuffer(fb_layers.back(),
-                               width,
-                               height,
-                               RMLUI_NUM_MSAA_SAMPLES,
-                               Gfx::FramebufferAttachment::DepthStencil,
-                               shared_depth_stencil);
+        layer_framebuffers.push_back(0);
     }
+
+    Gfx::FramebufferData& fb = fb_layers[layers_size];
+    if (!fb.IsValid()) {
+        if (Gfx::CreateFramebuffer(fb,
+                                   width,
+                                   height,
+                                   RMLUI_NUM_MSAA_SAMPLES,
+                                   Gfx::FramebufferAttachment::DepthStencil,
+                                   shared_depth_stencil)) {
+            // Cache the first valid layer's attachment, including when earlier slots failed.
+            shared_depth_stencil = fb.depth_stencil_buffer;
+        }
+    }
+
+    // Cache the nearest lower usable target so binding a failed layer stays constant time.
+    layer_framebuffers[layers_size] =
+        fb.IsValid() ? fb.framebuffer : (layers_size > 0 ? layer_framebuffers[layers_size - 1] : 0);
 
     layers_size += 1;
     return GetTopLayerHandle();
@@ -2197,6 +2299,31 @@ const Gfx::FramebufferData& RenderInterface_GL3::RenderLayerStack::GetTopLayer()
 Rml::LayerHandle RenderInterface_GL3::RenderLayerStack::GetTopLayerHandle() const {
     RMLUI_ASSERT(layers_size > 0);
     return static_cast<Rml::LayerHandle>(layers_size - 1);
+}
+
+bool RenderInterface_GL3::RenderLayerStack::IsLayerUsable(Rml::LayerHandle layer) const {
+    return GetLayer(layer).IsValid();
+}
+
+unsigned int
+RenderInterface_GL3::RenderLayerStack::GetLayerFramebuffer(Rml::LayerHandle layer) const {
+    RMLUI_ASSERT((size_t)layer < (size_t)layers_size);
+    return layer_framebuffers[layer];
+}
+
+bool RenderInterface_GL3::RenderLayerStack::HasPostprocessTargets(int count) {
+    RMLUI_ASSERT(count >= 1 && count <= 3);
+    // At most the three color targets; the blend mask is allocated separately.
+    for (int index = 0; index < count; ++index) {
+        if (!EnsureFramebufferPostprocess(index).IsValid()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RenderInterface_GL3::RenderLayerStack::HasBlendMask() {
+    return EnsureFramebufferPostprocess(3).IsValid();
 }
 
 void RenderInterface_GL3::RenderLayerStack::SwapPostprocessPrimarySecondary() {
@@ -2230,6 +2357,8 @@ void RenderInterface_GL3::RenderLayerStack::DestroyFramebuffers() {
         Gfx::DestroyFramebuffer(fb);
 
     fb_layers.clear();
+    layer_framebuffers.clear();
+    shared_depth_stencil = 0;
 
     for (Gfx::FramebufferData& fb : fb_postprocess)
         Gfx::DestroyFramebuffer(fb);
@@ -2239,8 +2368,10 @@ const Gfx::FramebufferData&
 RenderInterface_GL3::RenderLayerStack::EnsureFramebufferPostprocess(int index) {
     RMLUI_ASSERT(index < (int)fb_postprocess.size())
     Gfx::FramebufferData& fb = fb_postprocess[index];
-    if (!fb.framebuffer)
-        Gfx::CreateFramebuffer(fb, width, height, 0, Gfx::FramebufferAttachment::None, 0);
+    if (!fb.IsValid() &&
+        !Gfx::CreateFramebuffer(fb, width, height, 0, Gfx::FramebufferAttachment::None, 0)) {
+        return fb;
+    }
     return fb;
 }
 
