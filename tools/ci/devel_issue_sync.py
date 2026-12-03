@@ -698,12 +698,14 @@ def restoration_possible(events, title):
     return possible
 
 
-def replay_repairs(events, markers):
+def replay_repairs(events, markers, baseline=None):
     """Find a recorded restoration's unfinished repair and its final removal.
 
     Unlike inheritance replay, maintainer changes keep intents alive: they may
     be precisely what a restoration overwrote. Only a sync assignment consumes
     all earlier intents; a sync removal consumes matching intents alone.
+    The sync's own current write, newer than the baseline, is never a restoration.
+    Without a baseline, an abandoned intent can still explain a later inheritance.
     Events are bounded by the event page cap; each marker is activated once.
     """
     ordered = iter(sorted(markers))
@@ -732,7 +734,8 @@ def replay_repairs(events, markers):
             pending = None
             maintainer_changed = restored
             continue
-        after = active.pop(title_digest(changed["title"]), None)
+        after = (active.pop(title_digest(changed["title"]), None)
+                 if baseline is None or position <= baseline else None)
         if after is not None:
             pending = (PendingRepair(human[1], change)
                        if human is not None and human[0] > after else None)
@@ -781,7 +784,7 @@ def final_event_scan(path, since, api, milestone_title, baseline=None, markers=N
             markers = restoration_markers(path, api)
         if milestone_title is not None:
             replaced = replaced_milestone(history, milestone_title, baseline, markers)
-        pending = replay_repairs(history, markers).pending
+        pending = replay_repairs(history, markers, baseline).pending
         if replaced is not None or pending is not None:
             latest = max(event_id(event) for event in history)
     write_seen = (milestone_title is not None
@@ -1020,6 +1023,7 @@ def sync_pull_issues(context, issues, api, *, dry_run=False, log=print, open_num
                     maintainer_changed = False
                     if restoration_possible(history, context.milestone_title):
                         markers = restoration_markers(path, api)
+                        # No current write exists yet; replay only historical repairs.
                         replay = replay_repairs(history, markers)
                         removal = replay.recorded_removal
                         maintainer_changed = replay.maintainer_changed
