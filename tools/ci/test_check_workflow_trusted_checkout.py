@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -54,6 +55,7 @@ PROOF_STEP = """\
     REQUESTED: ${{ inputs.commit }}
     GH_REPO: ${{ github.repository }}
   run: |
+    $ErrorActionPreference = 'Stop'
     $uri = "https://api.github.com/repos/$env:GH_REPO/compare/$($env:REQUESTED)...main?per_page=1"
     $result = Invoke-RestMethod -Uri $uri
     if ($result.status -notin @('ahead', 'identical')) { throw 'untrusted commit' }
@@ -61,6 +63,45 @@ PROOF_STEP = """\
 
 
 class ReaderTests(unittest.TestCase):
+    def assert_flow_rejected(self, text, *, direct=False):
+        # Bound every malformed-flow regression, including private-reader EOF
+        # paths that formerly appended forever. The child imports this checkout.
+        parse = "module._Reader('')._flow_value(sys.argv[2], 0, 0)" if direct else "module.load_yaml(sys.argv[2])"
+        program = (
+            "import importlib.util, sys; "
+            "spec = importlib.util.spec_from_file_location('checker', sys.argv[1]); "
+            "module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)\n"
+            f"try: {parse}\n"
+            "except module.YamlError: pass\n"
+            "else: raise AssertionError('malformed flow collection accepted')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", program, str(HERE / "check_workflow_trusted_checkout.py"), text],
+            capture_output=True, text=True, timeout=2,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_flow_boundaries_and_separators(self):
+        for text in ('x: ["a" "b"]', 'x: {a: "b" c: "d"}', 'x: [,]',
+                     'x: {,}', 'x: [1,,2]', 'x: {a: 1,,b: 2}', 'x: {a: 1, a: 2}',
+                     'x: ["unterminated]', 'x: [${{ inputs.commit]', 'x: [!tag]', 'x: [:]'):
+            with self.subTest(text=text):
+                self.assert_flow_rejected(text)
+        self.assertEqual(checker.load_yaml('x: [[], {}, {a: }, {b}, "}", ${{ inputs.commit }},]'),
+                         {"x": [[], {}, {"a": None}, {"b": None}, "}", "${{ inputs.commit }}"]})
+        self.assertEqual(checker.load_yaml('x: [\n  {a: [1, 2]},\n  3,\n]\n'),
+                         {"x": [{"a": ["1", "2"]}, "3"]})
+        for text in ("", "}", "]", ",", ":", "[", "{", "{a:", "['", "[${{ x", "[!x]"):
+            with self.subTest(value=text):
+                self.assert_flow_rejected(text, direct=True)
+        with self.assertRaises(checker.YamlError):
+            checker.load_yaml("x: " + "[" * 2000 + "]" * 2000)
+
+    def test_malformed_flow_collections_raise_promptly(self):
+        for text in ("name: [}", "x: {a: 1]", "x: [1, 2", "x: {a", "x: [[}]"):
+            with self.subTest(text=text):
+                self.assert_flow_rejected(text)
+
     def test_reads_the_block_and_flow_forms_used_by_workflows(self):
         document = checker.load_yaml(
             textwrap.dedent(
@@ -396,6 +437,7 @@ class StepGuardTests(unittest.TestCase):
     def test_bash_merge_base_guard_is_quiet(self):
         guard = """\
         - name: Prove trusted history
+          shell: bash
           env:
             COMMIT: ${{ inputs.commit }}
           run: |
@@ -403,6 +445,161 @@ class StepGuardTests(unittest.TestCase):
             git merge-base --is-ancestor "$COMMIT" origin/main
         """
         self.assertEqual(findings(workflow(privileged_job("${{ inputs.commit }}", before=guard))), [])
+
+    def bash_findings(self, script, shell="bash", runner="ubuntu-24.04", defaults=""):
+        guard = (
+            "- name: Prove trusted history\n"
+            + (f"  shell: {shell}\n" if shell is not None else "")
+            + "  env:\n    REQUESTED_COMMIT: ${{ inputs.commit }}\n  run: |\n"
+            + textwrap.indent(script + "\n", "    ")
+        )
+        job = privileged_job("${{ inputs.commit }}", before=guard).replace(SELF_HOSTED, runner)
+        return findings(workflow(job, permissions="permissions: write-all\n" + defaults))
+
+    def test_bash_proof_must_be_a_fatal_command_using_the_received_value(self):
+        proof = 'git merge-base --is-ancestor "$REQUESTED_COMMIT" origin/main'
+        for script in (
+            proof + " || true", proof + " || :", proof + " || echo bad",
+            proof + "; true", proof + " && echo ok", proof + " | cat", proof + " &",
+            "set +e\n" + proof, "set +o errexit\n" + proof,
+            "if " + proof + "; then echo ok; fi",
+            "if ! " + proof + "; then echo bad; fi",
+            "echo $REQUESTED_COMMIT\n" + proof.replace("REQUESTED_COMMIT", "OTHER"),
+            "(\n" + proof + "\n)", "for x in 1; do\n" + proof + "\ndone",
+            "exit 0\n" + proof, "REQUESTED_COMMIT=main\n" + proof,
+            "echo '\n" + proof + "\n'", "cat <<'EOF'\n" + proof + "\nEOF",
+            "if ! " + proof + "; then exit 0; fi",
+            "if ! " + proof + "; then false; echo ok; fi",
+            "if ! " + proof + "; then exit 256; fi",
+            "if ! " + proof + "; then\n  exit 0\nfi",
+            "if ! " + proof + "; then\n  echo bad\nfi",
+            "if ! " + proof + "; then\n  exit 1\nelse\n  true\nfi",
+            proof.replace('"$REQUESTED_COMMIT"', '"$REQUESTED_COMMIT'),
+            proof.replace('origin/main', 'origin/main"'),
+            proof.replace('origin/main', 'origin/maintopic'),
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(len(self.bash_findings(script)), 1)
+        for script in (proof, "if ! " + proof + "; then exit 1; fi",
+                       "if ! " + proof + "; then\n  exit 2\nfi",
+                       "if ! " + proof + "; then\n  false\nfi",
+                       "set -euo pipefail\n" + proof.replace('"$REQUESTED_COMMIT"', '"${REQUESTED_COMMIT}"'),
+                       proof.replace('origin/main', "'refs/remotes/origin/devel'")):
+            with self.subTest(script=script):
+                self.assertEqual(self.bash_findings(script), [])
+
+    def test_effective_shell_must_enforce_the_proof(self):
+        proof = 'git merge-base --is-ancestor "$REQUESTED_COMMIT" origin/main'
+        for shell in ("bash {0}", "sh {0}", "bash -e {0}", "pwsh", "sh", "${{ inputs.shell }}"):
+            with self.subTest(shell=shell):
+                self.assertEqual(len(self.bash_findings(proof, shell=shell)), 1)
+        self.assertEqual(self.bash_findings(proof, shell=None), [])
+        for runner in ("windows-2022", "macos-14", "${{ inputs.runner }}", "[self-hosted, x64]"):
+            with self.subTest(runner=runner):
+                self.assertEqual(len(self.bash_findings(proof, shell=None, runner=runner)), 1)
+        self.assertEqual(self.bash_findings(proof, shell=None, runner="[self-hosted, linux, x64]"), [])
+        defaults = "defaults:\n  run:\n    shell: bash {0}\n"
+        self.assertEqual(len(self.bash_findings(proof, shell=None, defaults=defaults)), 1)
+        self.assertEqual(self.bash_findings(proof, shell="bash", defaults=defaults), [])
+
+    def test_job_shell_overrides_workflow_default_and_step_overrides_job(self):
+        proof = 'git merge-base --is-ancestor "$REQUESTED_COMMIT" origin/main'
+        for default, step_shell, expected in (("bash", None, 0), ("bash {0}", None, 1),
+                                             ("pwsh", None, 1), ("bash {0}", "bash", 0)):
+            with self.subTest(default=default, step_shell=step_shell):
+                step = {"run": proof, "env": {"REQUESTED_COMMIT": "${{ inputs.commit }}"}}
+                if step_shell is not None:
+                    step["shell"] = step_shell
+                job = {"runs-on": "windows-2022", "defaults": {"run": {"shell": default}},
+                       "steps": [step, {"uses": "actions/checkout@v4", "with": {"ref": "${{ inputs.commit }}"}}]}
+                document = {"permissions": "write-all", "defaults": {"run": {"shell": "bash {0}"}}, "jobs": {"job": job}}
+                self.assertEqual(len(checker.analyze("wf.yml", document).findings), expected)
+
+    def test_bash_api_status_must_be_from_the_compare_response_and_exit_on_rejection(self):
+        gh = '''status=$(gh api "repos/owner/repo/compare/$REQUESTED_COMMIT...main" --jq '.status')'''
+        curl = '''comparison=$(curl --fail --silent --show-error "https://api.github.com/repos/owner/repo/compare/$REQUESTED_COMMIT...main")\nstatus=$(jq -er '.status' <<< "$comparison")'''
+        reject = 'if [[ "$status" != ahead && "$status" != identical ]]; then exit 1; fi'
+        for request in (gh, curl):
+            script = request + "\n" + reject
+            with self.subTest(request=request):
+                self.assertEqual(self.bash_findings(script), [])
+                self.assertEqual(self.bash_findings(script.replace("then exit 1; fi", "then\n  exit 2\nfi")), [])
+            for bad in (request, request + "\ntrue", script.replace("exit 1", "exit 0"),
+                        script.replace("exit 1", "exit 256"), script.replace("exit 1", "echo bad"),
+                        script.replace('"$status"', '"$other"'), "set +e\n" + script,
+                        script.replace("$REQUESTED_COMMIT", "$OTHER") + "\necho $REQUESTED_COMMIT",
+                        script.replace("then exit 1; fi", "then\n  exit 0\nfi"),
+                        request + "\n" + reject[:-1], request + "\n" + reject.replace(" != ", " == ")):
+                with self.subTest(bad=bad):
+                    self.assertEqual(len(self.bash_findings(bad)), 1)
+        self.assertEqual(len(self.bash_findings((curl + "\n" + reject).replace("api.github.com", "example.invalid"))), 1)
+
+    def test_api_proof_requires_the_request_and_a_fatal_response_check(self):
+        for guard in (
+            PROOF_STEP.replace("    if ($result.status", "    # if ($result.status"),
+            PROOF_STEP.replace("Invoke-RestMethod -Uri $uri", "Invoke-RestMethod -Uri $uri -ErrorAction SilentlyContinue"),
+            PROOF_STEP.replace("Invoke-RestMethod -Uri $uri", "Invoke-RestMethod -Uri $uri -ErrorAction Ignore"),
+            PROOF_STEP.replace("Invoke-RestMethod -Uri $uri", "Invoke-RestMethod -Uri $uri -ErrorAction Continue"),
+            PROOF_STEP.replace("    $ErrorActionPreference = 'Stop'\n", ""),
+            PROOF_STEP.replace("    $result =", "    try {\n    $result =") + "    } catch {}\n",
+            PROOF_STEP.replace("throw 'untrusted commit'", "Write-Host 'untrusted commit'"),
+            PROOF_STEP.replace("throw 'untrusted commit'", "exit 0"),
+            PROOF_STEP.replace("$result.status", "$other.status"),
+            PROOF_STEP.replace("-notin", "-in"),
+            PROOF_STEP.replace("$($env:REQUESTED)", "main") + "    Write-Host $env:REQUESTED\n",
+            PROOF_STEP.replace("    $result =", "    $uri = 'https://example.invalid'\n    $result ="),
+            PROOF_STEP.replace("    if ($result", "    $result = @{status='ahead'}\n    if ($result"),
+            PROOF_STEP.replace("    $uri =", "    exit 0\n    $uri ="),
+            PROOF_STEP.replace("  shell: pwsh", "  shell: pwsh {0}"),
+            PROOF_STEP.replace("-Uri $uri", "-Uri $other"),
+            PROOF_STEP.replace("$uri =", "$env:REQUESTED = 'main'\n    $uri ="),
+            PROOF_STEP.replace("throw 'untrusted commit'", 'throw "$(exit 0)"'),
+            PROOF_STEP.replace("throw 'untrusted commit'", 'throw "bad"; exit 0'),
+            PROOF_STEP.replace("main?", "maintopic?"),
+            PROOF_STEP.replace("api.github.com", "example.invalid"),
+            PROOF_STEP + "    trap { continue }\n",
+            PROOF_STEP.replace(
+                "    if ($result.status -notin @('ahead', 'identical')) { throw 'untrusted commit' }",
+                "    if ($result.status -notin @('ahead', 'identical')) {\n      throw 'untrusted commit'\n    }\n    trap { continue }"),
+        ):
+            with self.subTest(guard=guard):
+                self.assertEqual(len(findings(workflow(privileged_job("${{ inputs.commit }}", before=guard)))), 1)
+        self.assertEqual(len(self.bash_findings('curl "https://api.github.com/repos/x/compare/$REQUESTED_COMMIT...main"')), 1)
+        self.assertEqual(len(self.bash_findings('gh api "repos/x/compare/$REQUESTED_COMMIT...devel"')), 1)
+        for ending in ("exit 1", "exit -1", 'throw "bad $env:REQUESTED"'):
+            with self.subTest(ending=ending):
+                guard = PROOF_STEP.replace("throw 'untrusted commit'", ending)
+                self.assertEqual(findings(workflow(privileged_job("${{ inputs.commit }}", before=guard))), [])
+        explicit_stop = PROOF_STEP.replace("Invoke-RestMethod -Uri $uri", "Invoke-RestMethod -Uri $uri -ErrorAction Stop")
+        self.assertEqual(findings(workflow(privileged_job("${{ inputs.commit }}", before=explicit_stop))), [])
+        different_case = PROOF_STEP.replace("$($env:REQUESTED)", "$($env:requested)")
+        linux_job = privileged_job("${{ inputs.commit }}", before=different_case).replace(
+            SELF_HOSTED, "ubuntu-24.04").replace("    steps:\n", "    env:\n      requested: main\n    steps:\n")
+        self.assertEqual(len(findings(workflow(linux_job, permissions="permissions: write-all\n"))), 1)
+        self.assertEqual(len(findings(workflow(privileged_job("${{ inputs.commit }}", before=PROOF_STEP.replace(
+            "...main?", "...MAIN?"))))), 1)
+        for length in range(1, len(PROOF_STEP.splitlines())):
+            partial = "\n".join(PROOF_STEP.splitlines()[:length]) + "\n"
+            with self.subTest(partial=partial):
+                self.assertEqual(len(findings(workflow(privileged_job("${{ inputs.commit }}", before=partial)))), 1)
+
+    def test_missing_or_unknown_guard_metadata_is_not_trusted(self):
+        proof = 'git merge-base --is-ancestor "$REQUESTED_COMMIT" origin/main'
+        variants = ({"run": None}, {"run": ""}, {"env": None}, {"env": {}},
+                    {"env": {"BAD-NAME": "${{ inputs.commit }}"}}, {"shell": None},
+                    {"env": {"REQUESTED_COMMIT": "${{ inputs.commit }}", "requested_commit": "main"}},
+                    {"continue-on-error": "${{ inputs.ignore }}"}, {"if": "always()"})
+        for patch in variants:
+            step = {"shell": "bash", "run": proof, "env": {"REQUESTED_COMMIT": "${{ inputs.commit }}"}, **patch}
+            job = {"runs-on": "ubuntu-24.04", "steps": [step, {"uses": "actions/checkout@v4", "with": {"ref": "${{ inputs.commit }}"}}]}
+            with self.subTest(patch=patch):
+                self.assertEqual(len(checker.analyze("wf.yml", {"permissions": "write-all", "jobs": {"j": job}}).findings), 1)
+        for defaults in (None, [], {"run": None}, {"run": []}, {"run": {"shell": []}}):
+            step = {"run": proof, "env": {"REQUESTED_COMMIT": "${{ inputs.commit }}"}}
+            job = {"runs-on": "ubuntu-24.04", "defaults": defaults,
+                   "steps": [step, {"uses": "actions/checkout@v4", "with": {"ref": "${{ inputs.commit }}"}}]}
+            with self.subTest(defaults=defaults):
+                self.assertEqual(len(checker.analyze("wf.yml", {"permissions": "write-all", "jobs": {"j": job}}).findings), 1)
 
     def test_guard_that_checks_a_different_value_is_still_red(self):
         different = PROOF_STEP.replace("${{ inputs.commit }}", "${{ inputs.other }}")
@@ -563,6 +760,32 @@ class FixtureAndRepositoryTests(unittest.TestCase):
         self.assertEqual(result.privileged_checkouts, 1)
         self.assertEqual(result.findings, [])
 
+    def test_repository_pwsh_shape_requires_complete_headers_and_fatal_status_check(self):
+        text = (FIXTURES / "native_smoke_guarded.yml").read_text(encoding="utf-8")
+        for fragment in ("$ErrorActionPreference = 'Stop'", "'^[0-9a-fA-F]{40}$'",
+                         '/compare/$($env:REQUESTED_COMMIT)...main?per_page=1',
+                         "$comparison = Invoke-RestMethod -Uri $uri -Headers $headers -Method Get",
+                         "if ($comparison.status -notin @('ahead', 'identical') -or $comparison.behind_by -ne 0)"):
+            self.assertIn(fragment, text)
+        self.assertEqual(checker.check_text(text).findings, [])
+        document = checker.load_yaml(text)
+        job = document["jobs"]["smoke"]
+        guard, checkout = job["steps"][:2]
+        lines = guard["run"].splitlines()
+        # Every truncated setup/request/status branch must fail closed, including
+        # EOF inside the SHA validator and the request's header mapping.
+        for length in range(len(lines)):
+            partial = {**guard, "run": "\n".join(lines[:length])}
+            partial_document = {**document, "jobs": {"smoke": {**job, "steps": [partial, checkout]}}}
+            with self.subTest(length=length):
+                self.assertEqual(len(checker.analyze("wf.yml", partial_document).findings), 1)
+        for old, new in (("Authorization =", "Unknown ="), ("-ne 0", "-eq 0"),
+                         ("throw 'commit must be a full 40-hex SHA'", "exit 0"),
+                         ('throw "commit $env:REQUESTED_COMMIT is not on trusted main history (status $($comparison.status))"', "exit 0")):
+            with self.subTest(old=old):
+                self.assertNotEqual(text.replace(old, new), text)
+                self.assertEqual(len(checker.check_text(text.replace(old, new)).findings), 1)
+
     def test_guard_removed_from_the_guarded_fixture_turns_it_red(self):
         text = (FIXTURES / "native_smoke_guarded.yml").read_text(encoding="utf-8")
         self.assertIn("/compare/", text)
@@ -609,6 +832,20 @@ class FixtureAndRepositoryTests(unittest.TestCase):
 
 
 class CommandLineTests(unittest.TestCase):
+    def test_malformed_flow_is_a_named_cli_parse_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "malformed.yml"
+            for text in ("name: [}", "x: {a: 1]", "x: [1, 2", "x: {a", "x: [[}]"):
+                with self.subTest(text=text):
+                    path.write_text(text, encoding="utf-8")
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-B", str(HERE / "check_workflow_trusted_checkout.py"), str(path)],
+                        capture_output=True, text=True, timeout=2,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(path.name, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
     def run_main(self, arguments: list[str]) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):

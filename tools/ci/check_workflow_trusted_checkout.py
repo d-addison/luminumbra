@@ -317,7 +317,7 @@ class _Reader:
     def _flow(self, index: int, text: str) -> tuple[Any, int]:
         cursor = index
         buffer = _strip_comment(text)
-        while not self._flow_closed(buffer):
+        while not self._flow_closed(buffer, index):
             cursor += 1
             if cursor >= len(self.lines):
                 raise self._fail(index, "unterminated flow collection")
@@ -327,9 +327,8 @@ class _Reader:
             raise self._fail(index, "unexpected text after a flow collection")
         return value, cursor + 1
 
-    @staticmethod
-    def _flow_closed(text: str) -> bool:
-        depth = 0
+    def _flow_closed(self, text: str, line: int) -> bool:
+        closing: list[str] = []
         quote = ""
         index = 0
         while index < len(text):
@@ -347,41 +346,70 @@ class _Reader:
             elif char in ("'", '"') and (index == 0 or text[index - 1] in " [{,:"):
                 quote = char
             elif char in "[{":
-                depth += 1
+                closing.append("]" if char == "[" else "}")
             elif char in "]}":
-                depth -= 1
+                if not closing or closing.pop() != char:
+                    raise self._fail(line, "mismatched closing delimiter in a flow collection")
             index += 1
-        return depth <= 0 and not quote
+        return not closing and not quote
 
     def _flow_value(self, text: str, position: int, line: int) -> tuple[Any, int]:
         while text[position : position + 1] == " ":
             position += 1
         char = text[position : position + 1]
+        if not char:
+            raise self._fail(line, "unexpected end of a flow collection")
+        if char in ("}", "]", ",", ":"):
+            raise self._fail(line, "unexpected delimiter in a flow collection")
         if char == "[":
             items: list[Any] = []
             position += 1
             while True:
-                while text[position : position + 1] in (" ", ","):
+                while text[position : position + 1] == " ":
                     position += 1
                 if text[position : position + 1] == "]":
                     return items, position + 1
+                start = position
                 value, position = self._flow_value(text, position, line)
+                if position <= start:
+                    raise self._fail(line, "flow sequence did not advance")
                 items.append(value)
+                while text[position : position + 1] == " ":
+                    position += 1
+                if text[position : position + 1] == ",":
+                    position += 1
+                elif text[position : position + 1] != "]":
+                    raise self._fail(line, "expected a flow sequence separator")
         if char == "{":
             mapping: dict[str, Any] = {}
             position += 1
             while True:
-                while text[position : position + 1] in (" ", ","):
+                while text[position : position + 1] == " ":
                     position += 1
                 if text[position : position + 1] == "}":
                     return mapping, position + 1
+                start = position
                 key, position = self._flow_value(text, position, line)
                 while text[position : position + 1] == " ":
                     position += 1
                 value: Any = None
                 if text[position : position + 1] == ":":
-                    value, position = self._flow_value(text, position + 1, line)
+                    position += 1
+                    while text[position : position + 1] == " ":
+                        position += 1
+                    if text[position : position + 1] not in (",", "}"):
+                        value, position = self._flow_value(text, position, line)
+                if position <= start:
+                    raise self._fail(line, "flow mapping did not advance")
+                if str(key) in mapping:
+                    raise self._fail(line, f"duplicate key {key!r} in a flow collection")
                 mapping[str(key)] = value
+                while text[position : position + 1] == " ":
+                    position += 1
+                if text[position : position + 1] == ",":
+                    position += 1
+                elif text[position : position + 1] != "}":
+                    raise self._fail(line, "expected a flow mapping separator")
         if char in ("'", '"'):
             end = _closing_quote(text[position + 1 :], char)
             if end is None:
@@ -403,12 +431,17 @@ class _Reader:
             if here in ",]}" or (here == ":" and text[position + 1 : position + 2] in (" ", "")):
                 break
             position += 1
+        if position <= start:
+            raise self._fail(line, "flow scalar did not advance")
         return _resolve_plain(text[start:position].strip()), position
 
 
 def load_yaml(text: str) -> Any:
     """Parse the workflow YAML subset; raises YamlError on anything not modelled."""
-    return _Reader(text).document()
+    try:
+        return _Reader(text).document()
+    except RecursionError as error:
+        raise YamlError("workflow nesting exceeds the reader's recursion depth") from error
 
 
 # --------------------------------------------------------------------------------------
@@ -625,24 +658,172 @@ def privilege_reasons(job: dict[str, Any], workflow_permissions: Any, permission
 # Guards
 # --------------------------------------------------------------------------------------
 
-TRUSTED_REF = r"(?:origin/|refs/heads/|refs/remotes/origin/)?(?:main|devel)\b"
-TRUSTED_HISTORY_PROOFS = (
-    re.compile(r"compare/\S*\b(?:main|devel)\b"),
-    re.compile(r"merge-base\s+--is-ancestor[^\n]*\b" + TRUSTED_REF),
-)
+TRUSTED_REF = r"(?:origin/|refs/heads/|refs/remotes/origin/)?(?:main|devel)"
 
 
 def _script_body(script: str) -> str:
     return "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
 
 
-def _guard_references(step: dict[str, Any]) -> set[str] | None:
-    """References a valid trusted-history guard step receives; None when the step is no guard."""
+def _effective_shell(step: dict[str, Any], job: dict[str, Any], document: dict[str, Any]) -> str | None:
+    for owner in (step, job, document):
+        settings = owner if owner is step else owner.get("defaults", {})
+        if owner is not step:
+            settings = settings.get("run", {}) if isinstance(settings, dict) else None
+        if not isinstance(settings, dict):
+            return None
+        if "shell" in settings:
+            shell = settings["shell"]
+            return shell if shell in ("bash", "pwsh") else None
+    labels = [label.lower() for label in _strings(job.get("runs-on"))]
+    # An implicit shell is trusted only on a known Linux runner, never an unknown matrix.
+    if any("${{" in label or "windows" in label or "macos" in label for label in labels):
+        return None
+    return "bash" if any(label == "linux" or label.startswith("ubuntu-") for label in labels) else None
+
+
+def _nonzero_exit(command: str) -> bool:
+    match = re.fullmatch(r"exit\s+(-?[0-9]{1,3})", command)
+    # Keep exit codes in the portable nonzero range (bash's exit 256 succeeds).
+    return match is not None and 0 < abs(int(match.group(1))) < 256
+
+
+def _bash_prefix(line: str) -> bool:
+    # Only simple, inert setup is modelled. Unknown syntax may hide a condition,
+    # function, heredoc, early success, reassignment, or a disabled errexit.
+    return re.fullmatch(r"git fetch(?: --no-tags)? origin (?:main|devel)|set -e(?:u|uo pipefail)?", line) is not None
+
+
+def _bash_failure(lines: list[str], index: int) -> bool:
+    return (index + 1 < len(lines) and lines[index + 1] == "fi"
+            and (lines[index] == "false" or _nonzero_exit(lines[index])))
+
+
+def _bash_proves(lines: list[str], name: str) -> bool:
+    variable = r'\$(?:' + re.escape(name) + r'|\{' + re.escape(name) + r'\})'
+    variable = r'(?:' + variable + r'|"' + variable + r'")'
+    # The complete command must consist of exactly these two arguments.
+    trusted = r"(?:" + TRUSTED_REF + r'|"' + TRUSTED_REF + r'"|\x27' + TRUSTED_REF + r'\x27)'
+    proof = r"git merge-base --is-ancestor " + variable + " " + trusted
+    for index, line in enumerate(lines):
+        if re.fullmatch(proof, line):
+            return True
+        match = re.fullmatch(r"if ! " + proof + r"; then(?: (.*); fi)?", line)
+        if match:
+            command = match.group(1)
+            return (_nonzero_exit(command) or command == "false") if command else _bash_failure(lines, index + 1)
+        if not _bash_prefix(line):
+            return False
+    return False
+
+
+def _pwsh_failure(command: str, response: str = "") -> bool:
+    if _nonzero_exit(command):
+        return True
+    if re.fullmatch(r"throw '[^'\n]*'", command):
+        return True
+    # Permit the repository's diagnostic interpolations, not executable subexpressions.
+    message = re.sub(r"\$env:[\w]+", "value", command, flags=re.I)
+    if response:
+        message = message.replace("$(" + response + ".status)", "status")
+    return re.fullmatch(r'throw "[^"$`\n]*"', message) is not None
+
+
+def _pwsh_proves(lines: list[str], name: str) -> bool:
+    if not lines or lines[0].lower() != "$erroractionpreference = 'stop'":
+        return False
+    index = 1
+    # Optional full-SHA validation and literal request headers used by the shipped guard.
+    validation = r"if \(\$env:" + re.escape(name) + r" -cnotmatch '\^\[0-9a-f(?:A-F)?\]\{40\}\$'\) \{"
+    if index < len(lines) and re.fullmatch(validation, lines[index]):
+        if index + 2 >= len(lines) or not _pwsh_failure(lines[index + 1]) or lines[index + 2] != "}":
+            return False
+        index += 3
+    if index < len(lines) and lines[index] == "$headers = @{":
+        index += 1
+        while index < len(lines) and lines[index] != "}":
+            if not re.fullmatch(
+                r'''Authorization = "Bearer \$env:\w+"|Accept = 'application/vnd.github\+json'|'X-GitHub-Api-Version' = '[0-9-]+'\s*''',
+                lines[index],
+            ):
+                return False
+            index += 1
+        if index >= len(lines):
+            return False
+        index += 1
+    variable = r"\$\(\$env:" + re.escape(name) + r"\)"
+    # Repository names may be literal or the workflow's GH_REPO environment value.
+    uri = (r'\$uri = "https://api\.github\.com/repos/(?:[\w.-]+/[\w.-]+|\$env:GH_REPO)/compare/'
+           + variable + r'\.\.\.(?:main|devel)(?:\?per_page=1)?"')
+    # Environment variable names (on Linux) and Git ref names are case-sensitive.
+    if index >= len(lines) or not re.fullmatch(uri, lines[index]):
+        return False
+    index += 1
+    if index >= len(lines):
+        return False
+    request = re.fullmatch(
+        r"(\$\w+) = Invoke-RestMethod -Uri \$uri(?: -Headers \$headers)?(?: -Method Get)?(?: -ErrorAction Stop)?",
+        lines[index], re.I,
+    )
+    if request is None:
+        return False
+    response = request.group(1)
+    index += 1
+    if index >= len(lines):
+        return False
+    status = (r"if \(" + re.escape(response) + r"\.status -notin @\('ahead', 'identical'\)"
+              + r"(?: -or " + re.escape(response) + r"\.behind_by -ne 0)?\) \{")
+    condition = re.fullmatch(status + r"(?: (.*) \})?", lines[index], re.I)
+    if condition is None:
+        return False
+    if condition.group(1) is not None:
+        return index + 1 == len(lines) and _pwsh_failure(condition.group(1), response)
+    # A later PowerShell trap is active throughout its scope, so reject any
+    # unmodelled suffix as well as prefixes that could catch the failure.
+    return (index + 3 == len(lines) and _pwsh_failure(lines[index + 1], response)
+            and lines[index + 2] == "}")
+
+
+def _bash_api_proves(lines: list[str], name: str) -> bool:
+    variable = r"\$(?:" + re.escape(name) + r"|\{" + re.escape(name) + r"\})"
+    endpoint = r'[\w.-]+/[\w.-]+/compare/' + variable + r'\.\.\.(?:main|devel)(?:\?per_page=1)?'
+    index = 0
+    while index < len(lines) and _bash_prefix(lines[index]):
+        index += 1
+    if index >= len(lines):
+        return False
+    # Deliberately model just two complete request/status idioms. No arbitrary
+    # pipelines or jq programs: their success need not mean a response was checked.
+    gh = re.fullmatch(r'''status=\$\(gh api "repos/''' + endpoint + r'''" --jq '\.status'\)''', lines[index])
+    curl = re.fullmatch(r'''comparison=\$\(curl --fail --silent --show-error "https://api\.github\.com/repos/'''
+                        + endpoint + r'''"\)''', lines[index])
+    if gh:
+        index += 1
+    elif curl and index + 1 < len(lines) and lines[index + 1] == '''status=$(jq -er '.status' <<< "$comparison")''':
+        index += 2
+    else:
+        return False
+    if index >= len(lines):
+        return False
+    condition = re.fullmatch(r'''if \[\[ "\$status" != ahead && "\$status" != identical \]\]; then(?: (.*); fi)?''', lines[index])
+    if condition is None:
+        return False
+    if condition.group(1) is not None:
+        return _nonzero_exit(condition.group(1))
+    return index + 2 < len(lines) and _nonzero_exit(lines[index + 1]) and lines[index + 2] == "fi"
+
+
+def _guard_references(step: dict[str, Any], job: dict[str, Any], document: dict[str, Any]) -> set[str] | None:
+    """References whose value is used by a proof that must terminate the step on failure.
+
+    This is a small allowlist of line forms, not a shell parser. Unmodelled setup
+    or control flow fails closed rather than crediting a proof hidden inside it.
+    """
     script = step.get("run")
     if not isinstance(script, str):
         return None
-    body = _script_body(script)
-    if not any(pattern.search(body) for pattern in TRUSTED_HISTORY_PROOFS):
+    shell = _effective_shell(step, job, document)
+    if shell is None:
         return None
     if "continue-on-error" in step and str(step["continue-on-error"]).strip().lower() != "false":
         return None
@@ -654,9 +835,19 @@ def _guard_references(step: dict[str, Any]) -> set[str] | None:
     env = step.get("env")
     if not isinstance(env, dict):
         return None
+    # Windows aliases differently cased environment names. Ambiguous bindings
+    # must not let a proof of one value credit another on either platform.
+    names = [str(name).lower() for name in env]
+    if len(names) != len(set(names)):
+        return None
+    lines = [line.strip() for line in _script_body(script).splitlines() if line.strip()]
     received: set[str] = set()
     for name, value in env.items():
-        if re.search(r"(?<![\w])" + re.escape(str(name)) + r"(?![\w])", body):
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", str(name)):
+            continue
+        proved = (_pwsh_proves(lines, str(name)) if shell == "pwsh" else
+                  _bash_proves(lines, str(name)) or _bash_api_proves(lines, str(name)))
+        if proved:
             received.update(reference.lower() for reference in references("\n".join(_strings(value))))
     return received or None
 
@@ -877,7 +1068,7 @@ def analyze(path: str, document: Any) -> Analysis:
                 continue
             examined += 1
             with_block = step.get("with") if isinstance(step.get("with"), dict) else {}
-            guards = [received for received in (_guard_references(earlier) for earlier in steps[:index]) if received]
+            guards = [received for received in (_guard_references(earlier, job, document) for earlier in steps[:index]) if received]
             for field in ("ref", "repository"):
                 value = with_block.get(field)
                 if value is None:
