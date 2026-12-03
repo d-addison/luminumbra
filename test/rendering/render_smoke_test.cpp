@@ -8042,7 +8042,8 @@ TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
         .origin_chunk = {-7, 8, -9},
         .origin_remainder = {10, 11, 12},
         .child_local_y_spans = {{{-13, 14}, {-15, 16}, {-17, 18}, {-19, 20}}},
-        .arrival_eligible = 1};
+        .arrival_eligible = 1,
+        .tier_values = {512, 1040, 0, 2}};
     std::uint32_t record_index = 1234;
     EXPECT_FALSE(driver.UploadFarDrawRecords());
     EXPECT_FALSE(driver.AppendFarDrawRecord(first_slot, values, record_index));
@@ -8089,6 +8090,8 @@ TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
     ASSERT_TRUE(driver.AppendFarDrawRecord(first_slot, values, record_index));
     EXPECT_EQ(record_index, 0u);
     values.arrival_eligible = 0;
+    const auto first_tier_values = values.tier_values;
+    values.tier_values = {1024, 2080, 1040, 4};
     ASSERT_TRUE(driver.AppendFarDrawRecord(second_slot, values, record_index));
     EXPECT_EQ(record_index, 1u);
     EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(second_slot, second_tile->index_count(), 1));
@@ -8113,7 +8116,8 @@ TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
             .index_base = static_cast<std::uint32_t>(slot.index_offset / sizeof(std::uint32_t)),
             .origin_remainder = values.origin_remainder,
             .reserved = 0,
-            .child_local_y_spans = values.child_local_y_spans};
+            .child_local_y_spans = values.child_local_y_spans,
+            .tier_values = i == 0 ? first_tier_values : values.tier_values};
         EXPECT_EQ(std::memcmp(&after[i], &expected, sizeof(expected)), 0);
     }
     // Also preserve a pre-existing indexed range, independently of the generic
