@@ -151,7 +151,7 @@ be replaced**. In particular preserve `worlds/atlas/presets-rev6/sha256.json`,
 `test/fixtures/saves/revision6-hills/`, existing preset hashes in
 `test/common/TerrainPresetLoader_test.cpp`, and the explicit synthetic
 DefaultShapingHeightFixtures at
-`test/shield/test_worldgen_layer_snapshots.cpp:1365`. Those synthetic mountains
+`test/shield/worldgen_layer_snapshots_test.cpp:1365`. Those synthetic mountains
 parameters (120 m amplitude, gain 0.65, lacunarity 2.2) are not the shipping
 mountains preset (70 m, 0.5, 2). The current archipelago pin at line 1473 also
 stays unchanged. Extend the catalog-set assertion in
@@ -215,7 +215,7 @@ proposals. Split further if additional registration files are needed.
 
 | Slice | Files (maximum count) | Exit evidence |
 |---|---|---|
-| Opt-in content and loader compatibility | `worlds/atlas/presets/mountains_band_limited.json`; `tools/test_frozen_terrain_presets.py`; `config/public-asset-inventory.json`; `test/common/TerrainPresetLoader_test.cpp`; `test/shield/test_worldgen_layer_snapshots.cpp`; `docs/development/terrain-resolution-options.md`; `tools/ci/acceptance/rows/` (7) | Old content/sample pins unchanged, new content hash and heights pinned; public asset inventory includes new preset and package staging is checked. |
+| Opt-in content and loader compatibility | `worlds/atlas/presets/mountains_band_limited.json`; `tools/test_frozen_terrain_presets.py`; `config/public-asset-inventory.json`; `test/common/TerrainPresetLoader_test.cpp`; `test/shield/worldgen_layer_snapshots_test.cpp`; `docs/development/terrain-resolution-options.md`; `tools/ci/acceptance/rows/` (7) | Old content/sample pins unchanged, new content hash and heights pinned; public asset inventory includes new preset and package staging is checked. |
 | Dense comparison diagnostic | `test/diagnostics/terrain_resolution_probe.cpp`; `CMakeLists.txt`; `test/shield/height_sampling_equivalence_test.cpp`; `docs/development/terrain-resolution-options.md`; `tools/ci/acceptance/rows/` (5) | Bounded 4,225 samples per variant; captured-pose residuals, mesh silhouette and seam parity recorded. |
 | Persistence, admission and replay qualification | `test/common/TerrainPresetLoader_test.cpp`; `test/common/ReplayStream_test.cpp`; `test/common/LockstepSession_test.cpp`; `test/common/ReplicationAdmission_test.cpp`; `docs/development/terrain-resolution-options.md`; `tools/ci/acceptance/rows/` (6) | Saved old world generates identically; content mismatch refuses before join/playback. Confirm existing test filenames when implementing. |
 | Expose opt-in preset and qualify visuals | `data/ui/world_creation.rml`; `config/public-asset-inventory.json`; `src/luminumbra_client/ui/Rml_UIManager.cpp`; `src/luminumbra_client/ui/components/game/WorldList.cpp`; `src/luminumbra_server/ServerWorldRunner.cpp`; `src/luminumbra_client/core/scenarios/PlayerViewSmoke.cpp`; `test/ui/worldgen_preview_test.cpp`; `docs/development/terrain-resolution-options.md`; `tools/ci/acceptance/rows/` (9) | Selector at world_creation.rml:75 and its reader at Rml_UIManager.cpp:686 expose the preset; WorldList.cpp:515 supplies display names. Old selection preserved; visuals/perf reviewed before any default switch. |
