@@ -1,5 +1,6 @@
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
+#include "AsyncReadbackRingTestPeer.h"
 #include "TerrainCullingTestPeer.h"
 #include "core/JobSystem.h"
 #include "luminumbra_client/app/ClientAppContext.h"
@@ -16879,9 +16880,10 @@ TEST(RenderSmokeTest, AsyncReadbackRingBuffersCarryLabels) {
     if (!ring.ensure(4096, kSlotCount)) {
         GTEST_SKIP() << "readback ring could not allocate persistent mapped slots";
     }
-    // Query the ring's own slot buffers: GL does not promise that names increase in
-    // allocation order, so a numeric scan bounded by a later name can miss slots.
-    const std::vector<unsigned int> slot_names = ring.slot_buffer_names_for_testing();
+    // Query the ring's own slot buffers through its test peer: GL does not promise that names
+    // increase in allocation order, so a numeric scan bounded by a later name can miss slots.
+    const std::vector<unsigned int> slot_names =
+        Luminumbra::Rendering::AsyncReadbackRingTestPeer::SlotBufferNames(ring);
     ASSERT_EQ(slot_names.size(), static_cast<std::size_t>(kSlotCount));
     int labelled_slots = 0;
     for (const unsigned int name : slot_names) {
