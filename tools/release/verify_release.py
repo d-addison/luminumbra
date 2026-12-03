@@ -24,7 +24,7 @@ import sys
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path, PureWindowsPath
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 
 SCHEMA = "luminumbra.verify_release.v1"
@@ -317,9 +317,50 @@ def qualified_commit(args: argparse.Namespace, data: bytes, version: str) -> str
         raise gates.GateError(f"{record_path}: {exc}") from exc
 
 
+class TaggedVerdicts(Mapping):
+    """Non-caching name -> bytes view of the verdict blobs in the expected tagged tree.
+
+    Sizes are probed and bounded up front. Each lookup reads one immutable blob and checks
+    it against its probed size, so a caller that drops the bytes before the next lookup
+    holds one payload at a time instead of every verdict at once.
+    """
+
+    def __init__(self, runner: Runner, source_root: Path, prefix: str, blobs: Dict[str, str],
+                 sizes: Dict[str, int]) -> None:
+        self._runner = runner
+        self._prefix = prefix
+        self._source_root = source_root
+        self._blobs = blobs
+        self._sizes = sizes
+
+    def __getitem__(self, name: str) -> bytes:
+        if name not in self._blobs:
+            raise KeyError(name)
+        try:
+            rc, data, err = self._runner.run_bytes(cmd_git_blob("blob", self._blobs[name]),
+                                                   cwd=self._source_root)
+            gates.require(rc == 0, f"native verdict {name} cannot read blob (exit {rc}): {err.strip()[:200]}")
+            gates.require(len(data) == self._sizes[name], f"native verdict {name} blob size mismatch")
+        except (ValueError, OSError) as exc:
+            raise gates.GateError(f"{self._prefix}: {exc}") from exc
+        return data
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._blobs
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(sorted(self._blobs))
+
+    def __len__(self) -> int:
+        return len(self._blobs)
+
+
 def tagged_verdict_files(args: argparse.Namespace, runner: Runner, source_root: Path,
-                         version: str) -> dict[str, bytes]:
-    """Read regular verdict blobs from the expected commit, probing sizes first."""
+                         version: str) -> TaggedVerdicts:
+    """List regular verdict blobs at the expected commit and probe their sizes.
+
+    The returned mapping reads each blob only when it is looked up.
+    """
     prefix = f"docs/release-gates/verdicts/v{version}/"
     prefix_bytes = prefix.encode("utf-8")
     try:
@@ -345,7 +386,7 @@ def tagged_verdict_files(args: argparse.Namespace, runner: Runner, source_root: 
             blobs[name] = blob
             gates.require(len(blobs) <= gates.VERDICT_FILE_LIMIT, "native verdict directory has too many files")
         gates.require(bool(blobs), "tagged tree contains no .json verdict files")
-        files = {}
+        sizes = {}
         for name, blob in sorted(blobs.items()):
             rc, size_text, err = runner.run_bytes(cmd_git_blob("-s", blob), cwd=source_root)
             gates.require(rc == 0, f"native verdict {name} cannot read size (exit {rc}): {err.strip()[:200]}")
@@ -355,16 +396,14 @@ def tagged_verdict_files(args: argparse.Namespace, runner: Runner, source_root: 
             # Bound each immutable blob before allocation: smoke 64 MiB, captures 16 MiB.
             limit = gates.SMOKE_LIMIT if name == "smoke.json" else gates.VERDICT_LIMIT
             gates.require(size <= limit, f"native verdict {name} exceeds size limit")
-            rc, data, err = runner.run_bytes(cmd_git_blob("blob", blob), cwd=source_root)
-            gates.require(rc == 0, f"native verdict {name} cannot read blob (exit {rc}): {err.strip()[:200]}")
-            gates.require(len(data) == size, f"native verdict {name} blob size mismatch")
-            files[name] = data
-        return files
+            sizes[name] = size
+        return TaggedVerdicts(runner, source_root, prefix, blobs, sizes)
     except (ValueError, OSError) as exc:
         raise gates.GateError(f"{prefix}: {exc}") from exc
 
 
-def require_matching_verdicts(supplied: dict[str, bytes], tagged: dict[str, bytes]) -> None:
+def require_matching_verdicts(supplied: Mapping[str, bytes], tagged: Mapping[str, bytes]) -> None:
+    """Compare names, then bytes one file at a time; lazy mappings keep one pair resident."""
     missing = sorted(tagged.keys() - supplied.keys())
     extra = sorted(supplied.keys() - tagged.keys())
     differing = sorted(name for name in supplied.keys() & tagged.keys() if supplied[name] != tagged[name])
@@ -702,9 +741,10 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
     try:
         record = tagged_record_bytes(args, runner, source_root, version)
         accepted = (expected, qualified_commit(args, record, version))
-        supplied = gates.read_verdict_directory(args.verdicts)
-        tagged = tagged_verdict_files(args, runner, source_root, version)
-        require_matching_verdicts(supplied, tagged)
+        with gates.open_verdict_directory(args.verdicts) as supplied:
+            tagged = tagged_verdict_files(args, runner, source_root, version)
+            require_matching_verdicts(supplied, tagged)
+            supplied.verify_unchanged()
         names = gates.validate_verdict_files(tagged, version, accepted)
         # Content is not provenance: the record and every verdict need a verified attestation
         # from this repository's records workflow, the same check the publication gate runs.

@@ -1097,8 +1097,64 @@ def read_verdict_file(root: Path, name: str, directory_fd: int | None) -> bytes:
         raise GateError(f"native verdict {name} is unreadable: {error.strerror or error}") from error
 
 
-def read_verdict_directory(directory: object) -> dict[str, bytes]:
-    """Read only regular files from a real directory, with bounded file contents."""
+def scan_verdict_names(source: object) -> list[str]:
+    """List `.json` names in a directory (path or descriptor), stopping one past the file limit."""
+    names: list[str] = []
+    with os.scandir(source) as entries:
+        for entry in entries:
+            if entry.name.endswith(".json"):
+                names.append(entry.name)
+                if len(names) > VERDICT_FILE_LIMIT:
+                    break
+    return sorted(names)
+
+
+class VerdictDirectory(Mapping):
+    """Non-caching name -> bytes view of one pinned verdict directory.
+
+    Each lookup reads and returns one file, so a caller that drops the bytes before the
+    next lookup holds one payload at a time. Call verify_unchanged() once all reads are
+    done: it rejects a directory whose identity or set of `.json` names changed meanwhile.
+    """
+
+    def __init__(self, root: Path, root_stat: os.stat_result, directory_fd: int | None,
+                 names: list[str]) -> None:
+        self._root = root
+        self._root_stat = root_stat
+        self._directory_fd = directory_fd
+        self._names = names
+
+    def __getitem__(self, name: str) -> bytes:
+        if name not in self._names:
+            raise KeyError(name)
+        return read_verdict_file(self._root, name, self._directory_fd)
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._names
+
+    def __iter__(self):
+        return iter(self._names)
+
+    def __len__(self) -> int:
+        return len(self._names)
+
+    def verify_unchanged(self) -> None:
+        try:
+            require(os.path.samestat(self._root_stat, os.lstat(self._root)),
+                    f"native verdict directory changed while reading: {self._root}")
+            current = scan_verdict_names(self._root if self._directory_fd is None else self._directory_fd)
+            require(current == self._names,
+                    f"native verdict directory changed while reading: {self._root}: "
+                    f"added={sorted(set(current) - set(self._names))}, "
+                    f"removed={sorted(set(self._names) - set(current))}")
+        except OSError as error:
+            raise GateError(f"native verdict directory is unreadable: {self._root}: "
+                            f"{error.strerror or error}") from error
+
+
+@contextmanager
+def open_verdict_directory(directory: object):
+    """Pin a real directory and yield a VerdictDirectory over its regular `.json` files."""
     require(directory is not None, "native verdict directory is required (--verdicts)")
     root = Path(directory)
     directory_fd = None
@@ -1113,22 +1169,33 @@ def read_verdict_directory(directory: object) -> dict[str, bytes]:
             directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             require(os.path.samestat(root_stat, os.fstat(directory_fd)),
                     f"native verdict directory changed while opening: {root}")
-        listing = []
-        with os.scandir(root if directory_fd is None else directory_fd) as entries:
-            for entry in entries:
-                if entry.name.endswith(".json"):
-                    listing.append(entry.name)
-                    require(len(listing) <= VERDICT_FILE_LIMIT, "native verdict directory has too many files")
-        require(bool(listing), f"native verdict directory {root} contains no .json verdict files")
-        files = {name: read_verdict_file(root, name, directory_fd) for name in sorted(listing)}
-        require(os.path.samestat(root_stat, os.lstat(root)),
-                f"native verdict directory changed while reading: {root}")
-        return files
-    except OSError as error:
-        raise GateError(f"native verdict directory is unreadable: {root}: {error.strerror or error}") from error
+        names = scan_verdict_names(root if directory_fd is None else directory_fd)
+        require(len(names) <= VERDICT_FILE_LIMIT, "native verdict directory has too many files")
+        require(bool(names), f"native verdict directory {root} contains no .json verdict files")
+    except BaseException as error:
+        if directory_fd is not None:
+            os.close(directory_fd)
+        if isinstance(error, OSError):
+            raise GateError(f"native verdict directory is unreadable: {root}: "
+                            f"{error.strerror or error}") from error
+        raise
+    try:
+        yield VerdictDirectory(root, root_stat, directory_fd, names)
     finally:
         if directory_fd is not None:
             os.close(directory_fd)
+
+
+def read_verdict_directory(directory: object) -> dict[str, bytes]:
+    """Read only regular files from a real directory, with bounded file contents.
+
+    This holds every payload at once. Callers that can handle one file at a time should use
+    open_verdict_directory instead.
+    """
+    with open_verdict_directory(directory) as view:
+        files = {name: view[name] for name in view}
+        view.verify_unchanged()
+        return files
 
 
 def validate_verdict_files(files: Mapping[str, bytes], version: str, commits: tuple[str, ...],

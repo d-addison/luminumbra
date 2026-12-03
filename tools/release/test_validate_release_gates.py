@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import io
@@ -942,6 +943,82 @@ class RecordTests(unittest.TestCase):
                 (root / f"{index}.json").write_bytes(b"{}")
             with self.assertRaisesRegex(gate.GateError, "too many files"):
                 gate.read_verdict_directory(root)
+
+    def test_directory_membership_change_during_read_is_refused(self):
+        data = json.dumps(verdict()).encode()
+        original = gate.read_verdict_file
+        for fallback in (False, True):
+            for change in ("added", "removed", "renamed"):
+                with self.subTest(change=change, path_listing=fallback), \
+                        tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    (root / "a.json").write_bytes(data)
+                    (root / "b.json").write_bytes(data)
+                    reads = []
+
+                    def read_then_change(path_root, name, directory_fd):
+                        result = original(path_root, name, directory_fd)
+                        reads.append(name)
+                        if len(reads) == 2:
+                            if change == "added":
+                                (root / "late.json").write_bytes(data)
+                            elif change == "removed":
+                                (root / "a.json").unlink()
+                            else:
+                                (root / "a.json").rename(root / "z.json")
+                        return result
+
+                    patches = [mock.patch.object(gate, "read_verdict_file", read_then_change)]
+                    if fallback:
+                        patches.append(mock.patch.object(gate.os, "supports_dir_fd", set()))
+                    with contextlib.ExitStack() as stack:
+                        for patch in patches:
+                            stack.enter_context(patch)
+                        with self.assertRaisesRegex(gate.GateError, "changed while reading"):
+                            gate.validate_native_verdicts(root, VERSION, (COMMIT,))
+                        self.assertEqual(reads, ["a.json", "b.json"])
+
+    def test_directory_non_json_changes_during_read_are_ignored(self):
+        data = json.dumps(verdict()).encode()
+        original = gate.read_verdict_file
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "a.json").write_bytes(data)
+
+            def read_then_add_other(path_root, name, directory_fd):
+                result = original(path_root, name, directory_fd)
+                (root / "notes.txt").write_bytes(b"unrelated")
+                return result
+
+            with mock.patch.object(gate, "read_verdict_file", read_then_add_other):
+                self.assertEqual(gate.validate_native_verdicts(root, VERSION, (COMMIT,)), ["a.json"])
+
+    def test_verdict_directory_view_reads_one_file_per_lookup_without_caching(self):
+        data = json.dumps(verdict()).encode()
+        original = gate.read_verdict_file
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("b.json", "a.json"):
+                (root / name).write_bytes(data)
+            reads = []
+
+            def counting(path_root, name, directory_fd):
+                reads.append(name)
+                return original(path_root, name, directory_fd)
+
+            with mock.patch.object(gate, "read_verdict_file", counting), \
+                    gate.open_verdict_directory(root) as view:
+                self.assertEqual(list(view), ["a.json", "b.json"])
+                self.assertEqual(len(view), 2)
+                self.assertIn("a.json", view)
+                self.assertNotIn("c.json", view)
+                self.assertEqual(reads, [])
+                self.assertEqual(view["a.json"], data)
+                self.assertEqual(view["a.json"], data)
+                self.assertEqual(reads, ["a.json", "a.json"])
+                with self.assertRaises(KeyError):
+                    view["c.json"]
+                view.verify_unchanged()
 
     def assert_frame_mismatch(self, report, index):
         # These mutations target the named check, so preserve the independent

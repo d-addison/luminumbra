@@ -366,6 +366,11 @@ if supplied, it must match the record. A missing, unreadable, pending-template o
 invalid record fails `native-verdicts` even when the option is supplied or the verdict
 matches the tag commit. The diagnostic names the record path.
 
+The verifier reads the supplied and the tagged verdict files one at a time, so it never
+holds every verdict payload at once. It compares each supplied file to its tagged blob,
+then re-lists the supplied directory and refuses a changed set of `.json` names (a file
+added, removed or renamed while it was being read).
+
 The `--python` interpreter must have the pinned schema dependencies from
 `requirements-sbom.txt` installed. The script exits 0 only when every check passes and
 writes `verify-report.json` with the SHA-256 of each asset. The script refuses, before any
