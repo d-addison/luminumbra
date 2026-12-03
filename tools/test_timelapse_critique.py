@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic array/manifest regressions for the time-lapse capture gates."""
+import ast
 import contextlib
 import io
 import json
@@ -147,6 +148,26 @@ class TemporalTests(unittest.TestCase):
             verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', checks=[])), encoding='utf-8')
             self.assertIsNone(tc.read_native_verdict(verdict)['flags'])
 
+    def test_edge_black_wedge_failure_blocks_strict(self):
+        self.assert_native_failure_blocks_strict("edge_black_wedge")
+
+    def test_bright_specks_failure_blocks_strict(self):
+        self.assert_native_failure_blocks_strict("bright_specks")
+
+    def assert_native_failure_blocks_strict(self, identifier):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            Image.fromarray(image(80).astype(np.uint8)).save(root / "frame_0.ppm")
+            (root / "frame_0.manifest.json").write_text(json.dumps(manifest(0)), encoding="utf-8")
+            verdict, output = root / "native.json", root / "report.json"
+            verdict.write_text(json.dumps(dict(schema="luminumbra.verdict.v1", checks=[
+                dict(id=identifier, status="fail")])), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = tc.main(["analyze", str(root), "--verdict", str(verdict),
+                                  "--json", str(output), "--strict"])
+            self.assertEqual(result, 1, identifier)
+            self.assertIn("NATIVE_" + identifier.upper(), json.loads(output.read_text())["flags"])
+
     def test_repeated_elevations_match_native_first_segment(self):
         # Mirrors CaptureVerdict.RepeatedElevationsUseFirstContainingSegment.
         self.assertEqual(tc.twilight_crossings([]), [])
@@ -184,6 +205,10 @@ class TemporalTests(unittest.TestCase):
         match = re.search(r'constexpr\s+std::size_t\s+kPythonVerdictByteLimit\s*=\s*([0-9\']+)\s*;', source)
         self.assertIsNotNone(match)
         self.assertEqual(int(match[1].replace("'", '')), tc.MAX_VERDICT_BYTES)
+        validator = (Path(__file__).resolve().parent / "release/validate_release_gates.py").read_text(encoding="utf-8")
+        limit = next(node.value for node in ast.parse(validator).body if isinstance(node, ast.Assign)
+                     and any(isinstance(target, ast.Name) and target.id == "VERDICT_LIMIT" for target in node.targets))
+        self.assertEqual(ast.literal_eval(limit), tc.MAX_VERDICT_BYTES)
 
     def test_maximum_native_verdict_is_read_and_analyzed(self):
         payload = json.dumps(worst_case_native_verdict(), separators=(',', ':')).encode('utf-8')

@@ -37,7 +37,7 @@ T = {
 }
 NATIVE_CHECKS = ("twilight_cliff", "clear_moon_night_underexposed", "weather_churn",
                  "predawn_glow", "night_horizon_row_step", "water_above_horizon",
-                 "water_near_vertical", "frame_health")
+                 "water_near_vertical", "frame_health", "edge_black_wedge", "bright_specks")
 HARD_FLAGS = {"NATIVE_TWILIGHT_CLIFF", "TWILIGHT_CLIFF", "CLEAR_MOON_NIGHT_UNDEREXPOSED", "WEATHER_CHURN"}
 HARD_FLAGS.update("NATIVE_" + identifier.upper() for identifier in NATIVE_CHECKS)
 # Offline capture bounds: at most 10k frames, 16M pixels/frame, 1MiB/manifest.
@@ -167,7 +167,7 @@ VERDICT_TOP_LEVEL_BYTES = 1+_object_bytes(dict(
 VERDICT_PRODUCER_BYTES = (VERDICT_TOP_LEVEL_BYTES + MAX_FRAMES*(VERDICT_FRAME_BYTES+1)-1
                           + VERDICT_TWILIGHT_BYTES + VERDICT_MOON_BYTES + VERDICT_CHURN_BYTES
                           + VERDICT_HEALTH_BYTES + VERDICT_REFUSAL_BYTES + VERDICT_BAND_CHECK_BYTES
-                          + VERDICT_EDGE_CHECK_BYTES + VERDICT_SPECK_CHECK_BYTES + 10)  # Between eleven checks.
+                          + VERDICT_EDGE_CHECK_BYTES + VERDICT_SPECK_CHECK_BYTES + 10)  # Commas between eleven checks.
 VERDICT_SAFETY_PERCENT = 25  # Allow serialization growth beyond the counted schema.
 VERDICT_MIB = 1024*1024
 MAX_VERDICT_BYTES = ((VERDICT_PRODUCER_BYTES*(100+VERDICT_SAFETY_PERCENT)
