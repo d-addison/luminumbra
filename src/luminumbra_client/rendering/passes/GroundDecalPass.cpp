@@ -33,7 +33,7 @@ void GroundDecalPass::init_shader(const std::filesystem::path& root_path) {
 }
 
 void GroundDecalPass::init_buffers() {
-    glGenVertexArrays(1, &m_vao); // empty; the VS builds the triangle from gl_VertexID
+    glCreateVertexArrays(1, &m_vao); // empty; the VS builds the triangle from gl_VertexID
     PassGl::label_gl_object(GL_VERTEX_ARRAY, m_vao, "ground_decal.vao");
 }
 
@@ -66,8 +66,8 @@ void GroundDecalPass::update_scent(const ScentFieldRenderMirror& mirror) {
         if (m_scent_tex)
             glDeleteTextures(1, &m_scent_tex);
         glGenTextures(1, &m_scent_tex);
-        PassGl::label_gl_object(GL_TEXTURE, m_scent_tex, "ground_decal.scent_rg16f");
         glBindTexture(GL_TEXTURE_2D, m_scent_tex);
+        PassGl::label_gl_object(GL_TEXTURE, m_scent_tex, "ground_decal.scent_rg16f");
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RG16F, n, n, 0, GL_RG, GL_FLOAT, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);

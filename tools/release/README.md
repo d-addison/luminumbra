@@ -141,6 +141,14 @@ the approval gate; passing syntax checks does not establish qualification or own
 approval. Keep evidence available for review, including archiving expiring CI
 artifacts. Pending native coverage stays pending.
 
+Native Windows smoke reports use `luminumbra.smoke.v2`. The runner and validator
+require a `platform` object with `system` equal to `Windows` and nonempty `release`
+and `machine` strings, each at most 256 characters. A host that cannot supply this
+qualification produces a failing diagnostic report before launching the client;
+the validator refuses reports with missing or invalid platform metadata, including
+older smoke schemas. Offline fixtures inject Windows metadata to test the report
+contract; native qualification remains pending until a Windows run succeeds.
+
 Commit the completed record after qualification. The qualified commit must be an
 ancestor of (or equal to) the tagged commit, and both commits must lie on `main`'s
 first-parent history; their tree difference may contain only
@@ -277,17 +285,43 @@ publication. On manual tag pushes the owner reviews the referenced evidence and
 manually publishes the draft; `release.yml` itself never publishes. For automatic
 cuts, the publication job of the release-cut workflow does (see below).
 Independent release-download verification is a **post-publication** step using
-`verify_release.py` below from a fresh directory on an operator machine. Neither
-publication nor download verification is a pre-publication record entry. Keep the
-download verification report as evidence after publication; do not declare it passed
-in advance. The verifier deliberately refuses drafts and prereleases, so run it
-only after the final release has been published.
+the automatic `Verify published release` workflow described below, or by running
+`verify_release.py` independently. Neither publication nor download verification
+is a pre-publication record entry. Keep the download verification report as
+evidence after publication; do not declare it passed in advance. The verifier
+refuses drafts and requires the published prerelease flag to match the tag.
 
 ## Independent verification
 
-`verify_release.py` checks a published release from a fresh directory on an
-operator machine, not on the release runner. It requires the tag to be annotated, to
-point at the expected commit, and to be GitHub-verified; the release must not be a
+The `Verify published release` workflow (`verify-release.yml`) starts when
+`Release cut` completes successfully. A read-only hosted resolve job first checks
+that its `publish` job succeeded; scheduled NOOP cuts never occupy the Windows
+runner. It selects the single non-draft release published at or after that cut's
+start time, and resolves the expected commit from a successful `release.yml` run
+for its tag (dispatch or tag push). No matching publication is a NOOP; ambiguous,
+malformed or failed lookups fail the workflow. Release enumeration is bounded at
+200 entries; a saturated lookup fails rather than assuming an incomplete match
+is unique.
+
+Manual `workflow_dispatch` accepts a required `tag` and optional `expected_commit`
+(40 lowercase hex). When omitted, the commit comes from the successful release
+run; if none exists, the operator must pass `expected_commit`. Verification runs
+on the self-hosted Windows runner from trusted refs only: manual dispatches use
+`main` or `devel`, and automatic runs require a successful same-repository cut on
+the default branch. Trusted workflow code is checked out separately from the
+committed verdicts extracted at the expected commit. The workflow installs the
+pinned SBOM validator dependencies and passes `--source-only` exactly when
+`vars.ENABLE_BINARY_RELEASES != 'true'`.
+
+The workflow file must also exist on `main` before `workflow_run` and manual
+dispatch can fire. Its `verify-release-<tag>` artifact retains `verify-report.json`
+for 90 days, including failed checks; the run summary records the overall result.
+Issue #119 remains open until the **v0.3.2 published download** passes verification;
+merging the automation alone does not satisfy that acceptance requirement.
+
+`verify_release.py` checks a published release in a fresh directory independently
+of the release runner, automatically or on an operator machine. It requires the tag
+to be annotated, to point at the expected commit, and to be GitHub-verified; the release must not be a
 draft, must be a prerelease exactly when the tag is `vX.Y.Z-rc.N`, and must contain
 exactly the source files and, by default, both binary packages described below.
 It downloads those assets, checks `SHA256SUMS`, regenerates the archive
@@ -353,7 +387,8 @@ pre-release label. A release candidate's gate record is
 `docs/release-gates/vX.Y.Z-rc.N.json` and its version field is `X.Y.Z-rc.N`.
 
 `validate_release_gates.py` and `verify_release.py` both require native verdict files
-through `--verdicts DIR`. Every `*.json` file in the directory must be a regular file with
+through `--verdicts DIR`. The directory must be a real directory, not a symlink.
+Every `*.json` file in the directory must be a regular file with
 schema `luminumbra.verdict.v1`, `"verdict": "pass"`, every check `pass`, at least one frame,
 `engine_version` equal to the release version, and a `git_sha` that is a prefix of the tagged
 commit or of the qualified commit. A missing option, an unreadable or empty directory, or one
@@ -362,12 +397,88 @@ release workflow reads `docs/release-gates/verdicts/v<version>/` from the tagged
 including the full `-rc.N` suffix for release candidates. Commit the unmodified engine
 reports through a reviewed PR alongside the gate record; that reviewed commit supplies
 their provenance. Gate records remain at `docs/release-gates/v<version>.json`.
+The external verifier reads the direct JSON children of that directory from
+`--expected-commit` using Git with replacement objects disabled. It refuses unless
+the supplied directory has exactly the same JSON names and byte-identical contents,
+then validates the tagged bytes. Missing files, extra files, changed contents,
+symlink blobs and unreadable tagged verdicts fail `native-verdicts`.
 
 Reports must use mode `timelapse` or `survey`, a non-negative integer `rules_revision`,
-and a `frame_records` array with exactly `frames` entries. Checks must have exactly
-`id`, `measured`, `limit`, `status` and `detail`, with non-empty unique string IDs.
-Timelapse reports require `twilight_cliff`, `clear_moon_night_underexposed`, `weather_churn`
-and `frame_health`; survey reports require `frame_health`. Every check must pass.
+an integer `frames` in [1, 10000], and a `frame_records` array with exactly `frames`
+entries. Each record has exactly `simulation_tick` (uint64 integer),
+`sun_elevation_degrees` ([-90, 90]), `moon_illumination`, `cloud_coverage`,
+`storm_intensity`, `rain_intensity`, `wind_strength`, `weather_intensity` (all [0, 1]),
+`wind_direction_degrees` ([-360, 360]), `mean_display_luma` ([0, 255]),
+`ground_band_luma` and `sky_band_luma` (null or a finite number in [0, 255]),
+`horizon_row_step_excess` and `horizon_bright_band_excess` (null or finite numbers),
+`horizon_glow`, `water_mesh_horizon`, `frame_health` (string of at most 512 characters),
+`frame_health_flags`, `analysis_width`, `analysis_height`, `edge_black` and `bright_specks`.
+The flags object has exactly the boolean fields `anomalous`, `likely_black_frame`,
+`likely_unlit`, `likely_blown`, `likely_edge_black_wedge` and `likely_bright_specks`.
+Numeric fields require finite JSON numbers; booleans are refused. Timelapse ticks
+must strictly increase; survey ticks need not. Reports are bounded to 67 MiB,
+matching the critique reader's counted native writer budget and serialization reserve.
+
+`horizon_glow` is null or has exactly boolean `judged`, three finite `excess_rgb`
+values, finite `excess_luma`, non-negative finite `chroma_ratio`, and finite
+`peak_column_fraction` in [0, 1]. `water_mesh_horizon` is null or has exactly uint64
+counts `above_horizon_triangles`, `tilted_above_horizon_triangles`,
+`near_vertical_triangles`, `triangles` and `unaudited_chunks`. Tilted counts cannot
+exceed above-horizon counts; above-horizon and near-vertical counts cannot exceed
+triangles. Analysis dimensions are non-negative int32 values, both zero or both
+positive. `edge_black` has exactly `pixels`, `fraction`, four-coordinate `bbox`,
+`ring_luma`, and boolean `touches` (`left`, `right`, `top`, `bottom`). `bright_specks`
+has exactly `count`, `per_megapixel`, `brightest_luma`, uint64 `precipitation_particles`,
+and boolean `evaluated`. Counts, rates, bounds, touches, evaluation and derived
+flags must agree with the dimensions, metrics, rendered weather and live particles.
+
+Checks have exactly `id`, `measured`, `limit`, `status` and string `detail`, with
+non-empty unique string IDs, plus these check-specific fields:
+
+| Check | Additional fields |
+| --- | --- |
+| `twilight_cliff` | `weather_pin`, `weather_eligible`, `ground_band_ratio`, `ground_band_below_limit`, `sky_band_ratio`, `sky_band_below_limit`, `failed_layers`, `passages` |
+| `clear_moon_night_underexposed` | `sky_band_min_luma`, `ground_band_min_luma` |
+| `predawn_glow` | `achromatic_frames`, `max_chroma_ratio`, `first_flagged_frame` |
+| `night_horizon_row_step` | `bright_band_max_excess` |
+| `water_above_horizon` | `max_above_horizon_triangles` |
+
+Every report requires `weather_pin` equal to `clear` or `none`; in timelapse mode
+it must match the twilight check's pin. Timelapse requires `twilight_cliff`,
+`clear_moon_night_underexposed`, `weather_churn`, `frame_health`, `edge_black_wedge`
+and `bright_specks`; survey requires the last three. The four band/water checks
+are emitted only in timelapse mode when their inputs occur in a frame record:
+`horizon_glow` requires `predawn_glow`, `horizon_row_step_excess` requires
+`night_horizon_row_step`, and `water_mesh_horizon` requires both `water_above_horizon`
+and `water_near_vertical`. Missing conditional checks and checks without inputs
+are refused. Survey does not emit these four checks even when records carry inputs.
+
+Each status must be `pass` and its measured values must pass the engine's fixed
+limits: twilight ratio >= 0.40; moon luma in [0, 255] and >= 35.0; frame health
+and defect checks count flagged eligible frames and require zero. Predawn glow
+requires maximum judged night excess <= 2.0; night horizon row step requires
+maximum night excess <= 0.75 (night means sun < -18). Both water checks require
+zero defective triangles. Unaudited water chunks prevent a water pass; a measured
+defect still fails. Sky/ground twilight ratios and moon minima are diagnostics;
+layer failures alone do not change the whole-frame status. Twilight passages
+include `sky_band_ratio` alongside `ground_band_ratio`; `failed_layers` is ordered
+`whole_frame`, `ground_band`, `sky_band`, retaining only measured failing layers.
+Churn measured and limit objects have exactly `wind_strength`,
+`wind_direction_degrees`, `cloud_coverage`, `weather_intensity`, with limits
+1.0, 90.0, 0.5, 1.0 respectively. Each measured quantity has exactly finite
+non-negative `p90` and integer `exceedances` in [0, frames-1]. Churn fails if any
+quantity has `p90` above its limit and at least three exceedances. Null measurements
+cannot pass. Every reported limit must equal the corresponding engine constant.
+The validator recomputes twilight, clear moon-night luma and weather churn from
+`frame_records` with the engine's math, including twilight passage splitting,
+crossing interpolation, weather eligibility, sky/ground diagnostics, moon band minima,
+and all four conditional band/water checks. Reported
+measurements and twilight passage fields must match those recomputed values.
+Floating measurements use `math.isclose` with both relative and absolute tolerance
+`1e-9`, solely to allow decimal rounding of the engine's round-trip doubles.
+Integers, booleans, strings and nulls match exactly by type. Statuses are derived
+from the exact recomputed values: every check must recompute to `pass`. A report
+whose values differ beyond that tolerance or whose statuses differ is refused.
 
 `docs/release-gates/v0.3.2.json` is a pending template, not a qualified record: every gate is
 `pending`, evidence is empty and `qualified_commit` is `null`, so `validate_record` refuses it.
@@ -484,3 +595,71 @@ after the source job and the binary package upload job both succeeded. RCs are
 prereleases and finals are marked latest. With binary releases disabled the
 release stays a draft. Manual tag pushes continue to create drafts for owner
 publication; `release.yml` never publishes.
+
+## Automatic release records
+
+`release-records.yml` starts when a promotion or finalization changes `VERSION`
+on main. Manual dispatch defaults to `dry_run=true`; setting it to false also
+allows a records pull request. Every job explicitly requires main. Planning
+qualifies the triggering commit, accepts only final or RC versions, and stops
+cleanly if main has moved or a complete record already exists.
+
+The workflow calls `windows-build.yml` for MSVC and UCRT64 evidence on the
+self-hosted Windows runner. A separate capture job builds only the client at the
+exact qualified commit, using the real GPU driver. All capture commands include
+`--hidden-window --no-audio` and write native verdicts through `--verdict-out`.
+`CAPTURE_RECIPES` in `release_records.py` is the single capture data table: the
+timelapse covers a full solar day with 97 frames, daystep 1/96, initial time 0,
+60 ticks per frame, clear weather and full moon through `LUMIN_MOON=1`. Survey
+measures frame health. Both create and enter a default world with isolated saves.
+The frame count, sampling, world choice, 120-second readiness timeout and
+1800-second capture deadlines remain unverified until a native dry run.
+
+| Gate | Automated evidence source |
+| --- | --- |
+| `required-ci-strict-promotion` | Successful `ci.yml` push run on main at the qualified commit. |
+| `final-revision-native-manual` | This release-records run after native captures pass; raw verdicts are uploaded as its artifact. |
+| `ucrt64-120-second-guard` | This run's successful called `windows-build.yml` UCRT64 result for the qualified commit. |
+| `server-load-qualification` | Successful `performance.yml` dispatch with `qualification_capture=true`, matching `expected_sha`, and successful qualification-capture job. |
+| `paired-performance-gates` | Successful `performance.yml` push run on main at the qualified commit. |
+| `owner-native-windows-smoke` | None here. An automated producer for the launch, create, edit, save, quit, reload, persistence and server smoke receipt is tracked in #1655; until it lands, no source exists. |
+
+The last gate comes from #1655, not from this workflow, and currently blocks
+record creation and pull requests. The workflow still gathers the other five
+sources and reports all six gates in its summary. It never substitutes a workflow
+URL or a placeholder record for the missing owner smoke. The 120-second UCRT64
+guard is the runaway horizon-preparation bound in
+`test/performance/initial_world_loading_perf_test.cpp` (`kRunawayPrepLimitMs`),
+which the UCRT64 lane runs in its required, non-manual suite; a successful UCRT64
+result therefore exercised it. It is separate from the lane's 360-second per-test
+leash in `tools/ci/ctest_shards.py`. `WiringTests` pins the bound, its gate ID and
+its required-suite registration.
+
+Qualification dispatch is idempotent: its run title identifies both capture
+inputs even while queued. Assembly does not poll. Missing or late performance
+evidence fails assembly; re-run the failed job after evidence succeeds, or
+dispatch again on the same main commit with `dry_run=false`. A failing,
+unmeasured, incomplete, stale-version or wrong-commit verdict writes no record
+and opens no pull request. Diagnostics name failing files and check ids.
+
+Assembly copies raw verdict bytes unchanged into the flat
+`docs/release-gates/verdicts/v<version>/` directory and validates the record and
+every evidence URL with the existing release validator. A records pull request
+may change only `docs/release-gates/v<version>.json` and direct verdict `*.json`
+children for that version. Apply and guard refuse other paths, links, renames
+and deletions. The branch starts at the qualified main commit, and publication
+rechecks that main still names that commit. Signed commits use the release-cut
+environment's existing signing secrets and signer variables; only publication
+receives the release pull request token. Normal main merge rules apply.
+
+If an earlier attempt pushed `release-records/v<version>` but stopped before the
+pull request existed, a retry fetches that branch and reuses it only when its head
+differs from the qualified commit, contains the version's gate record, and passes
+the same records-only guard against the qualified commit. It then opens the pull
+request, or leaves an already open one alone. A branch that fails those checks
+fails the job without a pull request.
+
+After the records pull request merges, the existing six-hourly `release-cut.yml`
+schedule sees the record and verdicts at the main head and performs the release
+hand-off. A records merge does not change `VERSION`, so it does not start another
+records run. No release-cut trigger, required check or ruleset changes are needed.

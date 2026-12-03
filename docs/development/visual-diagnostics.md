@@ -89,8 +89,11 @@ corner inclusion, culling and depth ordering. The registered production-filter G
 regression covers sub-texel motion on both axes, every cascade, small and shipping
 shadow sizes, open/blocked regions, border taps and out-of-frustum receivers.
 These code defects do not establish the producer of the audit pixels. Froxel
-injection retains its single-tap depth filter; changing its media appearance requires
-attribution with volumetrics active. Orange-brown canopy hue remains unattributed;
+injection skips shadow evaluation where the sun in-scatter is below 1e-5 per metre;
+otherwise it averages five depth comparisons over neighbouring froxels and floors
+sun visibility at 25%, with centre-tap tint. The fetch budget is pinned structurally;
+its appearance still requires attribution with volumetrics active.
+Orange-brown canopy hue remains unattributed;
 no palette or art change is justified by the code evidence alone.
 A native review must locate the wedge in paired final/depth first, then compare
 fog opacity/color, cascade layers and matrices, sky LUT, SSAO and canopy controls.
@@ -642,13 +645,13 @@ classifies these test references separately from runtime assets.
 | --- | --- | --- |
 | `material` | `static_asset.vert/.frag` | Full-image linear RGB MAE <= 0.005 and channel-error p99 <= 0.02; existing exact material assertions retained |
 | `tree-cutout` | `tree_impostor.vert/.frag` | Same reference thresholds; maximum RGB error against independent atlas categories <= 0.000001; the GL test checks unchanged background on all six attachments for discarded texels |
-| `night-sky` | `enhanced_skybox.frag` with fixed point directions | Same reference thresholds; maximum star RGB at/below horizon <= 0.000001; each of four stellar peaks >= 0.01 luma, above its eight-neighbour ring mean by >= 0.001 and every ring pixel by >= 0.00001 |
+| `night-sky` | `skybox.frag` with fixed point directions | Same reference thresholds; maximum star RGB at/below horizon <= 0.000001; each of four stellar peaks >= 0.01 luma, above its eight-neighbour ring mean by >= 0.001 and every ring pixel by >= 0.00001 |
 | `terrain-blend` | `g_buffer.vert/.frag` | Same reference thresholds; every row has exactly 102 pixels between 10% and 90% Sand; weight backstep <= 0.000001, adjacent weight step <= 0.008, maximum RGB error against the analytical ramp <= 0.000001 |
 | `normal-decode` | Verbatim helpers from `g_buffer.frag` and `lighting_pass.frag`, with RGBA8 storage between passes | Same reference thresholds; unit-length error <= 0.000002, angular error <= 0.02 radians; preserve every nonzero component sign (magnitude > 0.006), including six axes, eight octants and both sides of the hemisphere seam |
 | `reversed-z` | Production `Camera.h` reversed-Z projection, GLM conventional projection and verbatim `magical_particles.frag` lineariser | Same reference thresholds; both conventions must order 128 plane distances monotonically, map near/far to opposite endpoints within 0.000002, recover distance within relative 0.0002 and reproject hardware depth within 0.000002 |
 | `post-edge` | Complete production `ssao.vert` / `taau_resolve.frag` post path | Same reference thresholds; border residual p99 <= 8/255 against two-sample local inward extrapolation; depth/ID silhouette mask leaves exactly 504 border pixels |
 | `compute-ssbo` | Production `grass_compact_prefix.comp` | Integer-exact comparison of all 13 uint32 output words; explicit little-endian readback, no image reference |
-| `dusk-sky` (diagnostic only) | `enhanced_skybox.frag`, production atmospheric compute kernels | Maximum adjacent column-mean luminance step across all 128 azimuth columns, including wrap; proposed <= 0.005 remains pending issue #918; no reference or passing expectation |
+| `dusk-sky` (diagnostic only) | `skybox.frag`, production atmospheric compute kernels | Maximum adjacent column-mean luminance step across all 128 azimuth columns, including wrap; proposed <= 0.005 remains pending issue #918; no reference or passing expectation |
 
 The tree fixture selects one tile from a generated 2x2 atlas. Its 4x4 tile repeats
 alpha 0, 0.499, 0.5 and 1, giving exactly 50% discarded pixels. Other tiles are

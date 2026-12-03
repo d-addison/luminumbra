@@ -515,6 +515,7 @@ public:
     void set_gpu_pass_timing(bool enabled);
     // Call before any renders belonging to a presentation, and immediately before its swap.
     void begin_gpu_pass_timing_presentation();
+    void discard_gpu_pass_timing_presentation();
     void end_gpu_pass_timing_presentation();
     bool finish_gpu_pass_timing();
     void set_render_scale(float scale);
@@ -724,7 +725,8 @@ public:
     // idempotent and never changes what a later frame renders. Extend this function, not
     // the call site, when another pass gains a prewarm step. Currently prewarms: Froxel
     // (both compute programs and both fixed-size volumes, when volumetric quality > 0),
-    // the glass OIT shaders (its targets stay lazy) and the lightning overlay shader.
+    // the glass OIT shaders (its targets stay lazy), the lightning overlay shader, and
+    // the luminance meter program and SSBO (its readback ring stays lazy).
     void prewarm_lazy_programs();
     RenderHealthSnapshot get_render_health_snapshot(bool drain_gl_errors = false) const;
     // Owner-thread lifetime allocation count for light/snapshot/upload/submission
@@ -967,6 +969,7 @@ public:
     float get_weather_intensity() const {
         return m_weather_intensity;
     }
+    std::size_t live_precipitation_particle_count() const;
     // push the SIM-DRIVEN weather render state (one-way, ). The
     // client samples the replicated WeatherSystem at the camera each frame and
     // calls this; the overlay + wetness response read m_weather_state. Also sets
@@ -1526,6 +1529,7 @@ private:
     GpuPassTimers m_gpu_timers;
     std::unique_ptr<Client::Measurement::GpuPassTimingRing<GlBenchmarkTimestamps>> m_pass_timing;
     std::unique_ptr<Client::Measurement::GpuPassTimingRecorder> m_pass_timing_recorder;
+    bool m_pass_timing_csv_failed = false;
     void drain_gpu_pass_timing();
     BenchmarkGpuQueries* m_benchmark_gpu_queries = nullptr;
     bool m_gpu_stage_attribution = false;
