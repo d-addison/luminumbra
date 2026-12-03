@@ -435,12 +435,45 @@ def plan_commands(args: argparse.Namespace) -> List[List[str]]:
         package = out / entry["package"]
         plan.append(cmd_validate_package(package))
         plan.append(cmd_attest(args.repo, package, SLSA_PREDICATE, True, commit))
+        plan.append(cmd_attest(args.repo, package, SPDX_PREDICATE, False, commit))
     plan += [cmd_gate_record(commit, version), cmd_git_blob("-s", "<gate-record-blob>"),
              cmd_git_blob("blob", "<gate-record-blob>")]
     plan += [["git", "--no-replace-objects", "ls-tree", "-z", commit, "--",
               f"docs/release-gates/verdicts/v{version}/"],
              cmd_git_blob("-s", "<verdict-blob>"), cmd_git_blob("blob", "<verdict-blob>")]
     return plan
+
+
+def check_sbom_attestation(checks: List[Check], runner: Runner, repo: str, tag: str,
+                           expected: str, subject: Path, spdx_path: Path,
+                           attest_check: str, predicate_check: str) -> None:
+    """Verify a package's SPDX SBOM attestation and compare its predicate with the sidecar.
+
+    The attestation must come from this repository's release workflow at the expected
+    commit, and every attested predicate must equal the downloaded SPDX JSON, so replacing
+    the sidecar and its checksum manifest cannot pass while the attested package is kept.
+    """
+    try:
+        argv = cmd_attest(repo, subject, SPDX_PREDICATE, False, expected)
+        ok, results, detail = attestation_results(runner, argv)
+        signer_ok = ok and all(signer_matches(r, repo, tag) for r in results)
+        commit_ok = ok and all(commit_pinned(r, expected) for r in results)
+        add_check(checks, attest_check, ok and signer_ok and commit_ok,
+                  detail or f"{len(results)} SBOM attestation(s); signer identity "
+                  f"{'matches' if signer_ok else 'does NOT match'} "
+                  f"{expected_signer(repo, tag)}; source digest "
+                  f"{'pinned' if commit_ok else 'NOT pinned'} to {expected}")
+        try:
+            local_spdx = json.loads(spdx_path.read_text(encoding="utf-8"))
+        except ValueError:
+            local_spdx = None
+        predicates = [statement_of(r).get("predicate") for r in results] if ok else []
+        pred_ok = ok and local_spdx is not None and all(p == local_spdx for p in predicates)
+        add_check(checks, predicate_check, pred_ok,
+                  f"{len(predicates)} attested predicate(s) compared with downloaded SPDX JSON"
+                  if pred_ok else "attested SBOM predicate differs from downloaded SPDX or was unavailable")
+    except Exception as exc:
+        record_failure(checks, [attest_check, predicate_check], exc)
 
 
 def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], Dict[str, dict]]:
@@ -618,27 +651,8 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
 
     # SBOM attestation: archive subject, SPDX predicate, equal to the downloaded SPDX.
     if present[archive_name] and present[spdx_name]:
-        try:
-            argv = cmd_attest(repo, archive_path, SPDX_PREDICATE, False, expected)
-            ok, results, detail = attestation_results(runner, argv)
-            signer_ok = ok and all(signer_matches(r, repo, tag) for r in results)
-            commit_ok = ok and all(commit_pinned(r, expected) for r in results)
-            add_check(checks, "attestation-sbom", ok and signer_ok and commit_ok,
-                      detail or f"{len(results)} SBOM attestation(s); signer identity "
-                      f"{'matches' if signer_ok else 'does NOT match'} "
-                      f"{expected_signer(repo, tag)}; source digest "
-                      f"{'pinned' if commit_ok else 'NOT pinned'} to {expected}")
-            try:
-                local_spdx = json.loads(spdx_path.read_text(encoding="utf-8"))
-            except ValueError:
-                local_spdx = None
-            predicates = [statement_of(r).get("predicate") for r in results] if ok else []
-            pred_ok = ok and local_spdx is not None and all(p == local_spdx for p in predicates)
-            add_check(checks, "sbom-predicate-matches-spdx", pred_ok,
-                      f"{len(predicates)} attested predicate(s) compared with downloaded SPDX JSON"
-                      if pred_ok else "attested SBOM predicate differs from downloaded SPDX or was unavailable")
-        except Exception as exc:
-            record_failure(checks, ["attestation-sbom", "sbom-predicate-matches-spdx"], exc)
+        check_sbom_attestation(checks, runner, repo, tag, expected, archive_path, spdx_path,
+                               "attestation-sbom", "sbom-predicate-matches-spdx")
     else:
         add_check(checks, "attestation-sbom", False, "archive or SPDX not downloaded")
         add_check(checks, "sbom-predicate-matches-spdx", False, "archive or SPDX not downloaded")
@@ -681,9 +695,19 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
         else:
             add_check(checks, validation_check, False, f"{package_name} not downloaded")
         attest_check = f"binary-{platform}-attestation"
+        sbom_check = f"binary-{platform}-sbom-attestation"
+        sbom_predicate_check = f"binary-{platform}-sbom-predicate-matches-spdx"
         if not present[package_name]:
             add_check(checks, attest_check, False, f"{package_name} not downloaded")
+            add_check(checks, sbom_check, False, f"{package_name} not downloaded")
+            add_check(checks, sbom_predicate_check, False, f"{package_name} not downloaded")
             continue
+        if present[spdx_name]:
+            check_sbom_attestation(checks, runner, repo, tag, expected, paths[package_name],
+                                   paths[spdx_name], sbom_check, sbom_predicate_check)
+        else:
+            add_check(checks, sbom_check, False, f"{spdx_name} not downloaded")
+            add_check(checks, sbom_predicate_check, False, f"{spdx_name} not downloaded")
         try:
             ok, results, detail = attestation_results(
                 runner, cmd_attest(repo, paths[package_name], SLSA_PREDICATE, True, expected))
