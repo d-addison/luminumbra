@@ -34,6 +34,8 @@ ISSUE_LIST = "/issues?state=all&sort=created&direction=asc&per_page=100&page=1"
 MARKER = "<!-- devel-issue-sync:pr=70 -->"
 COMMENT = f"Landed on devel in #70 (1234567890).\n\n{MARKER}"
 LANDED_AT = "2026-11-30T12:00:00Z"
+# Milestone titles by number in the fake repository.
+TITLES = {4: "v0.3.2", 8: "maintainer", 9: "later", 10: "third"}
 
 
 def landing(body=COMMENT, login="github-actions[bot]", created_at=LANDED_AT):
@@ -162,9 +164,14 @@ class MilestoneRaceApi(FakeApi):
         # (predicate, action) pairs run just before the matching request.
         self.hooks = list(hooks)
 
-    def maintainer_assigns(self, number=9, title="later"):
+    def maintainer_assigns(self, number=9, title="later", numbered=False):
         self.issues[1]["milestone"] = {"number": number}
-        self.events.setdefault(EVENTS, []).append(milestone_event(title=title))
+        self.events.setdefault(EVENTS, []).append(
+            milestone_event(title=title, number=number if numbered else None))
+
+    def maintainer_clears(self):
+        self.issues[1]["milestone"] = None
+        self.events.setdefault(EVENTS, []).append(milestone_event("demilestoned", "v0.3.2"))
 
     def request(self, method, path, data=None):
         for matches, action in self.hooks:
@@ -188,14 +195,15 @@ class MilestoneRaceApi(FakeApi):
             history.append(copy.deepcopy(self.race_event))
             self.issues[1]["milestone"] = {"number": 8}
         previous = self.issues[1]["milestone"]
-        title = "v0.3.2" if data["milestone"] == 4 else "maintainer"
         if self.visible:
             if previous is not None and self.demilestoned:
                 history.append(milestone_event(
-                    "demilestoned", "maintainer" if previous["number"] == 8 else "v0.3.2",
-                    sync.LANDING_AUTHOR))
-            history.append(milestone_event("milestoned", title, sync.LANDING_AUTHOR))
-        self.issues[1]["milestone"] = {"number": data["milestone"]}
+                    "demilestoned", TITLES[previous["number"]], sync.LANDING_AUTHOR))
+            if data["milestone"] is not None:
+                history.append(milestone_event(
+                    "milestoned", TITLES[data["milestone"]], sync.LANDING_AUTHOR))
+        self.issues[1]["milestone"] = (None if data["milestone"] is None
+                                       else {"number": data["milestone"]})
         stored = copy.deepcopy(self.issues[1])
         if data["milestone"] == 4 and self.after is not None:
             history.append(self.after)
@@ -268,29 +276,70 @@ class MilestoneReplayTests(unittest.TestCase):
 
     def test_recorded_restorations_are_not_inheritance(self):
         human = milestone_event(id=1)
-        inherit = milestone_event("milestoned", "v0.3.2", sync.LANDING_AUTHOR, id=2)
-        cleared = milestone_event("demilestoned", "v0.3.2", sync.LANDING_AUTHOR, id=3)
-        restore = milestone_event("milestoned", "maintainer", sync.LANDING_AUTHOR, id=4)
-        history = [human, milestone_event("demilestoned", "maintainer", sync.LANDING_AUTHOR, id=5),
-                   inherit, cleared, restore]
+        removed_human = milestone_event("demilestoned", "maintainer", sync.LANDING_AUTHOR, id=2)
+        inherit = milestone_event("milestoned", "v0.3.2", sync.LANDING_AUTHOR, id=3)
+        cleared = milestone_event("demilestoned", "v0.3.2", sync.LANDING_AUTHOR, id=4)
+        restore = milestone_event("milestoned", "maintainer", sync.LANDING_AUTHOR, id=5)
+        history = [human, removed_human, inherit, cleared, restore]
         digest = sync.title_digest("maintainer")
         # With the PR milestone edited to the restored title, the restoration alone
         # looks like an inheritance that replaced the earlier sync milestone.
         self.assertEqual(sync.replaced_milestone(history, "maintainer"), {"title": "v0.3.2"})
-        for marker in ((3, digest), (1, digest)):
-            with self.subTest(marker=marker):
-                self.assertIsNone(sync.replaced_milestone(history, "maintainer", None, [marker]))
-        # A marker for another title or a newer position does not hide the event.
-        for marker in ((4, digest), (3, sync.title_digest("other"))):
+        # The marker names the newest event seen before the restore, event 3. The
+        # restore's own removal of the held milestone does not end the claim.
+        self.assertIsNone(sync.replaced_milestone(history, "maintainer", None, [(3, digest)]))
+        # A marker for another title, a newer position or an older one (so that the
+        # first milestone event after it is another event) does not hide the event.
+        for marker in ((5, digest), (3, sync.title_digest("other")), (1, digest)):
             with self.subTest(marker=marker):
                 self.assertEqual(sync.replaced_milestone(history, "maintainer", None, [marker]),
                                  {"title": "v0.3.2"})
         # Each marker explains one event only.
         again = milestone_event("milestoned", "maintainer", sync.LANDING_AUTHOR, id=9)
         self.assertEqual(sync.replaced_milestone(
-            history + [milestone_event("demilestoned", "maintainer", sync.LANDING_AUTHOR, id=8),
+            history + [milestone_event("demilestoned", "maintainer", sync.LANDING_AUTHOR, id=6),
                        inherit | {"id": 7}, cleared | {"id": 8}, again],
             "maintainer", None, [(3, digest)]), {"title": "v0.3.2"})
+
+    def test_a_marker_without_its_restoration_is_inert(self):
+        # The sync overwrote the maintainer's milestone and wrote a marker, but its
+        # restore was refused after a maintainer assigned "later" (event 4). A later
+        # sync assignment of "maintainer" is a new overwrite, not the restoration.
+        history = [milestone_event(id=1),
+                   milestone_event("demilestoned", "maintainer", sync.LANDING_AUTHOR, id=2),
+                   milestone_event("milestoned", "v0.3.2", sync.LANDING_AUTHOR, id=3),
+                   milestone_event(title="later", id=4),
+                   milestone_event("milestoned", "maintainer", sync.LANDING_AUTHOR, id=5)]
+        marker = (3, sync.title_digest("maintainer"))
+        self.assertEqual(sync.replaced_milestone(history, "maintainer", None, [marker]),
+                         {"title": "later"})
+        # A sync assignment of another title retires it too; others replace nothing.
+        for between, expected in (
+                (milestone_event("milestoned", "other", sync.LANDING_AUTHOR, id=4), {"title": "other"}),
+                (milestone_event("demilestoned", "v0.3.2", id=4), None),
+                (milestone_event(title="maintainer", id=4), None)):
+            with self.subTest(between=between):
+                self.assertEqual(sync.replaced_milestone(history[:3] + [between, history[4]],
+                                                         "maintainer", None, [marker]), expected)
+
+    def test_the_current_write_is_never_a_recorded_restoration(self):
+        # The baseline marks this run's own write; no earlier run's marker explains it.
+        history = [milestone_event(title="later", id=1),
+                   milestone_event("milestoned", "maintainer", sync.LANDING_AUTHOR, id=3)]
+        marker = (1, sync.title_digest("maintainer"))
+        self.assertEqual(sync.replaced_milestone(history, "maintainer", 2, [marker]),
+                         {"title": "later"})
+        self.assertIsNone(sync.replaced_milestone(history, "maintainer", None, [marker]))
+
+    def test_a_recorded_removal_is_not_a_replacement(self):
+        # The restore cleared the held "maintainer" milestone; a later sync assignment
+        # onto the empty issue must not look like it replaced the cleared one.
+        history = [milestone_event("milestoned", "maintainer", sync.LANDING_AUTHOR, id=1),
+                   milestone_event("demilestoned", "maintainer", sync.LANDING_AUTHOR, id=2),
+                   milestone_event("milestoned", "other", sync.LANDING_AUTHOR, id=3)]
+        self.assertEqual(sync.replaced_milestone(history, "other"), {"title": "maintainer"})
+        self.assertIsNone(sync.replaced_milestone(
+            history, "other", None, [(1, sync.title_digest("maintainer"))]))
 
     def test_malformed_events_fail_closed_even_after_a_claim_ends(self):
         malformed = [None, [], {}, {"event": None}, {"event": 1}, {"event": []}]
@@ -377,9 +426,11 @@ class MilestoneVerificationTests(unittest.TestCase):
 
         def request(method, path, data=None):
             result = original_request(method, path, data)
-            if method == "PATCH" and data == {"milestone": 4}:
-                api.events[EVENTS.replace("&page=1", "&page=2")] = api.events[EVENTS][100:]
-                api.events[EVENTS] = api.events[EVENTS][:100]
+            if method == "PATCH" and "milestone" in data:
+                page_two = EVENTS.replace("&page=1", "&page=2")
+                flat = api.events[EVENTS] + api.events.get(page_two, [])
+                api.events[EVENTS] = flat[:100]
+                api.events[page_two] = flat[100:]
             return result
 
         api.request = request
@@ -599,6 +650,86 @@ class MilestoneVerificationTests(unittest.TestCase):
         self.assert_left_open(api, result, messages)
         self.assertEqual(self.patches(api), [{"milestone": 4}, {"milestone": 8}])
         self.assertIn("restored milestone cannot be verified", " ".join(messages))
+
+    def restore_markers(self, api):
+        return [(int(match[1]), match[2]) for body in self.restore_comments(api)
+                for match in [sync.RESTORE_MARKER.search(body)]]
+
+    def window_race(self, action, hooks=(), **kwargs):
+        """A maintainer acts between the re-read and the restore PATCH."""
+        def at_restore(method, path, data):
+            return method == "PATCH" and data == {"milestone": 8}
+
+        return MilestoneRaceApi(
+            milestones=[{"number": 8, "title": "maintainer"}, {"number": 9, "title": "later"}],
+            hooks=[(at_restore, action), *hooks], **kwargs)
+
+    def test_assignment_between_the_re_read_and_restore_is_put_back(self):
+        for numbered in (False, True):
+            with self.subTest(numbered=numbered):
+                api = self.window_race(lambda api: api.maintainer_assigns(9, "later", numbered))
+                result, messages = self.run_sync(api)
+                self.assertEqual(result, 0)
+                self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 9}))
+                self.assertEqual(self.patches(api), [
+                    {"milestone": 4}, {"milestone": 8}, {"milestone": 9}, {"state": "closed"}])
+                self.assertIn('WARNING #1: a maintainer assigned "later" while the milestone was '
+                              "restored; putting that assignment back", messages)
+                # The event names no number unless the fake adds one; then no lookup is needed.
+                lookups = sum(path.startswith("/milestones?") for _, path, _ in api.calls)
+                self.assertEqual(lookups, 1 if numbered else 2)
+                # Each write has a marker, posted before it, naming the milestone it assigns.
+                first, second = self.restore_markers(api)
+                self.assertEqual(first[1], sync.title_digest("maintainer"))
+                self.assertEqual(second[1], sync.title_digest("later"))
+                self.assertGreater(second[0], first[0])
+
+    def test_removal_between_the_re_read_and_restore_is_put_back(self):
+        api = self.window_race(lambda api: api.maintainer_clears())
+        result, messages = self.run_sync(api)
+        self.assertEqual(result, 0)
+        self.assertEqual(api.issues[1], issue(state="closed", milestone=None))
+        self.assertEqual(self.patches(api), [
+            {"milestone": 4}, {"milestone": 8}, {"milestone": None}, {"state": "closed"}])
+        self.assertIn("WARNING #1: a maintainer removed the milestone while it was restored; "
+                      "removing it again", messages)
+        # The marker names the held milestone, whose removal is the restoration, so a
+        # later sync assignment onto the empty issue replaced nothing.
+        markers = self.restore_markers(api)
+        self.assertEqual(markers[1][1], sync.title_digest("maintainer"))
+        history = api.served_events(EVENTS)
+        history.append(milestone_event("milestoned", "other", sync.LANDING_AUTHOR,
+                                       id=max(item["id"] for item in history) + 1))
+        self.assertEqual(sync.replaced_milestone(history, "other"), {"title": "maintainer"})
+        self.assertIsNone(sync.replaced_milestone(history, "other", None, markers))
+
+    def test_a_second_assignment_while_putting_it_back_fails_loudly(self):
+        def again(method, path, data):
+            return method == "PATCH" and data == {"milestone": 9}
+
+        api = self.window_race(lambda api: api.maintainer_assigns(9, "later"),
+                               hooks=[(again, lambda api: api.maintainer_assigns(10, "third"))])
+        result, messages = self.run_sync(api)
+        self.assert_left_open(api, result, messages)
+        self.assertEqual(self.patches(api), [{"milestone": 4}, {"milestone": 8}, {"milestone": 9}])
+        self.assertIn("maintainer changed the milestone again", " ".join(messages))
+
+    def test_a_refused_restore_leaves_a_marker_that_explains_nothing_later(self):
+        api = MilestoneRaceApi(hooks=[(
+            lambda m, p, d: m == "POST" and "devel-issue-sync:restore" in d["body"],
+            lambda api: api.maintainer_assigns())])
+        result, messages = self.run_sync(api)
+        self.assertEqual(result, 0)
+        self.assertEqual(self.patches(api), [{"milestone": 4}])
+        markers = self.restore_markers(api)
+        self.assertEqual(len(markers), 1)
+        # A later sync assignment of the marked title over the maintainer's "later" is
+        # a fresh overwrite, not the restoration the refused intent promised.
+        history = api.served_events(EVENTS) + [milestone_event(
+            "milestoned", "maintainer", sync.LANDING_AUTHOR,
+            id=max(item["id"] for item in api.served_events(EVENTS)) + 1)]
+        self.assertEqual(sync.replaced_milestone(history, "maintainer", None, markers),
+                         {"title": "later"})
 
     def test_reopen_during_the_restore_is_seen_before_closing(self):
         api = MilestoneRaceApi()
@@ -1796,22 +1927,57 @@ class PushTests(unittest.TestCase):
                                      4 if milestone is not None and cap >= 8 else None)
 
 
+class FullPagesApi(MilestoneRaceApi):
+    """Serve the issue events as GitHub would: one flat history in pages of 100."""
+
+    def served_events(self, path):
+        page = int(parse_qs(urlsplit(path).query)["page"][0])
+        history = super().served_events(EVENTS)
+        return history[(page - 1) * 100:page * 100]
+
+
 class CapacityTests(unittest.TestCase):
+    def test_overwrite_allowance_is_the_measured_worst_case(self):
+        # Every list the overwrite reads is at its page limit, and a maintainer
+        # assigns between the re-read and the restore PATCH, so the sync puts that
+        # assignment back too.
+        pages = {COMMENTS.replace("&page=1", f"&page={page}"): [landing(f"x{page}", "someone")] * 100
+                 for page in range(2, sync.MAX_COMMENT_PAGES)}
+        pages[COMMENTS] = [landing()] + [landing("y", "someone")] * 99
+        milestones = [{"number": number, "title": "other"} for number in range(100, 300)]
+        milestones += [{"number": 8, "title": "maintainer"}, {"number": 9, "title": "later"}]
+        self.assertLess(len(milestones), sync.MAX_MILESTONE_PAGES * 100)
+        api = FullPagesApi(comments=pages, milestones=milestones,
+                           events={EVENTS: [{"event": "labeled"}] * 990},
+                           hooks=[(lambda m, p, d: m == "PATCH" and d == {"milestone": 8},
+                                   lambda api: api.maintainer_assigns(9, "later"))])
+        messages = []
+        self.assertEqual(sync.sync_issues(event(), api, log=messages.append, now=NOW), 0)
+        self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 9}))
+        patched = api.calls.index(("PATCH", "/issues/1", {"milestone": 4}))
+        # Past the final event scan, which every inheritance pays for: the marker
+        # scan starts the overwrite and the close PATCH ends the issue's work.
+        start = next(index for index in range(patched, len(api.calls))
+                     if api.calls[index][1].startswith("/issues/1/comments"))
+        self.assertEqual(api.calls[-1], ("PATCH", "/issues/1", {"state": "closed"}))
+        self.assertEqual(len(api.calls) - 1 - start, sync.MAX_OVERWRITE_REQUESTS)
+        self.assertLessEqual(len(api.calls), sync.MAX_REQUESTS)
+
     def test_caps_cover_observed_devel_landing_rate_within_the_token_limit(self):
         # Devel merged 55 pull requests in 48 hours and 172 in seven days (2026-11-30).
         # A cap below the real rate would make every scheduled run exit non-zero.
         self.assertEqual(sync.WINDOW_HOURS, 48)
         self.assertGreaterEqual(sync.MAX_PULLS, 5 * 55)
         self.assertLessEqual(sync.MAX_PULLS, sync.MAX_PULL_PAGES * sync.PULLS_PER_PAGE)
-        # At the observed peak, allow two named issues per merge, each needing
+        # At the observed peak, allow one named open issue per merge, each needing
         # an issue GET, one comment page, two event pages, POST, milestone re-read,
         # milestone PATCH and close PATCH (eight requests), plus discovery/listing.
-        # Also allow three overwrites needing all milestone pages, a restoration
-        # marker scan and comment, a re-read, the restore PATCH and a reopen check.
+        # Also allow three overwrites at their full worst case, derived from the page
+        # limits (see test_overwrite_allowance_is_the_measured_worst_case).
         self.assertGreaterEqual(sync.MAX_ISSUE_PAGES, 40)
         self.assertGreaterEqual(sync.MAX_REQUESTS,
-                                sync.MAX_PULL_PAGES + sync.MAX_ISSUE_PAGES + 55 * 2 * 8
-                                + 3 * (sync.MAX_MILESTONE_PAGES + 5))
+                                sync.MAX_PULL_PAGES + sync.MAX_ISSUE_PAGES + 55 * 8
+                                + 3 * sync.MAX_OVERWRITE_REQUESTS)
         self.assertLess(sync.MAX_REQUESTS, 1000)
 
 

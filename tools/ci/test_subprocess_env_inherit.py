@@ -17,10 +17,13 @@ Accepted spread sources:
 
 * ``os.environ`` itself, when ``os`` is the module imported by a top-level
   ``import os`` and is bound nowhere else in the file, and every use of
-  ``os.environ`` in the file is a read, an item assignment, ``update``,
-  ``setdefault``, a spread or ``dict(os.environ)``. Any other use (``pop``,
-  ``clear``, ``popitem``, ``del``, ``__delitem__``, assigning or passing
-  ``os.environ`` somewhere, an ``os.unsetenv`` call) refuses every spread of it.
+  ``os.environ`` or ``os.environb`` (on POSIX the two share their keys) in the file is a
+  read, an item assignment, ``update``, ``setdefault``, a spread or ``dict(os.environ)``.
+  Any other use (``pop``, ``clear``, ``popitem``, ``del``, ``__delitem__``, assigning or
+  passing ``os.environ`` somewhere, an ``os.unsetenv`` call) refuses every spread of it. So
+  does any use of the ``os`` module as a value (``other = os``, ``scrub(os)``, ``vars(os)``,
+  ``os.__dict__``): an alias of the module reaches the same environment without being
+  seen, so the detector refuses the alias instead of tracking it.
 * ``dict(os.environ)`` and ``os.environ.copy()`` written inline, under the same
   conditions, with ``dict`` the builtin: no binding of the name ``dict`` anywhere in
   the file and no ``builtins`` access.
@@ -41,15 +44,20 @@ overrides (for example ``{**os.environ, **overrides}``).
 Only a literal ``env={...}`` dict is inspected; ``env=name`` and ``env=dict(...)`` calls are not.
 
 A deliberately minimal environment is allowed only where it is part of a
-security contract and is listed in ``ALLOWED`` with its reason. A file that removes keys
-from ``os.environ`` on purpose lists its spread in ``ALLOWED_SPREADS`` with its reason;
-a test pins that list so it only grows by review.
+security contract and is listed in ``ALLOWED`` with its reason. A spread that cannot be proven
+is allowed only through ``ALLOWED_SPREADS``, one entry per reviewed call site: the file, the
+enclosing function or class path, the spread expression and its ordinal among the same spreads
+of that scope. An entry also lists the exact statements that may remove keys from
+``os.environ`` in that file. Every other call site in the file, and any further mutation, is
+checked and refused like in any other file. A stale entry (no such call site, or no such
+mutation) fails the tests, and a test pins the list so it only grows by review.
 """
 
 import ast
 import sys
 import unittest
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
 SCANNED = ("tools", "test")
@@ -58,18 +66,29 @@ ALLOWED = {
     # The self-hosted admission child runs with a scrubbed PATH/LANG on purpose.
     "tools/ci/self_hosted_admission.py",
 }
-# A spread the detector cannot prove is the parent environment is refused unless it is listed
-# here as (path, source text of the spread expression) -> the intended environment and why.
+class Allowance(NamedTuple):
+    reason: str
+    # Statements, as (enclosing scope path, statement source), that may remove keys from
+    # os.environ in the file without refusing this call site. Any other one refuses it.
+    mutations: tuple = ()
+
+
+# A spread the detector cannot prove is refused unless its call site is listed here as
+# (path, enclosing scope path, source text of the spread expression, ordinal of that spread
+# among the same expressions of that scope in source order, starting at 1).
 ALLOWED_SPREADS: dict = {
     # The broker removes the adapter token from its own environment on purpose, so none of its
     # children (this service, the exporter) inherit the parent's secret. The spread is the
     # parent environment minus that token, plus the new author token.
-    ("tools/blender/authoring/extension/broker.py", "os.environ"):
+    ("tools/blender/authoring/extension/broker.py", "Broker.__init__", "os.environ", 1): Allowance(
         "parent environment without the adapter token it popped, plus the new author token",
-    # main() sets CCACHE_NAMESPACE for the ccache children it runs and restores the caller's
+        (("Broker.__init__",
+          "self.parent_token = os.environ.pop('LUMINUMBRA_ADAPTER_TOKEN', '')"),)),
+    # _ci_checks() sets CCACHE_NAMESPACE for the ccache children it runs and restores the caller's
     # value on exit, removing it when the caller had none. The git helper spreads that environment.
-    ("tools/ci/changed_tus.py", "os.environ"):
+    ("tools/ci/changed_tus.py", "changed_paths.git", "os.environ", 1): Allowance(
         "parent environment, with CCACHE_NAMESPACE set for the run and restored afterwards",
+        (("_ci_checks", "os.environ.pop('CCACHE_NAMESPACE', None)"),)),
 }
 # The whole list of spread shapes the detector accepts, with one example of each. A pin in the
 # tests keeps it exact: new review findings add refusals, they do not add accepted shapes.
@@ -87,6 +106,7 @@ SCOPES = FUNCTIONS + (ast.Lambda, ast.ClassDef, ast.ListComp, ast.SetComp, ast.D
                       ast.GeneratorExp)
 # Mapping methods that never remove keys. Anything not listed (pop, clear, popitem,
 # __delitem__ and every unknown method) is treated as destructive.
+ENVIRONMENT_NAMES = ("environ", "environb")
 SAFE_METHODS = {"get", "setdefault", "update", "copy", "keys", "values", "items"}
 PARAMETER_BINDERS = tuple(getattr(ast, n) for n in ("TypeVar", "ParamSpec", "TypeVarTuple")
                           if hasattr(ast, n))
@@ -137,6 +157,36 @@ def is_environ_attribute(node) -> bool:
     return isinstance(node, ast.Attribute) and node.attr == "environ" and is_name(node.value, "os")
 
 
+def is_environment_family(node) -> bool:
+    """``os.environ`` or ``os.environb``: on POSIX removing a key from one removes it from both."""
+    return (isinstance(node, ast.Attribute) and node.attr in ENVIRONMENT_NAMES
+            and is_name(node.value, "os"))
+
+
+def scope_path(node, parents) -> str:
+    """Return the dotted path of the function and class definitions that enclose ``node``."""
+    names = []
+    parent = parents.get(node)
+    while parent is not None:
+        if isinstance(parent, FUNCTIONS + (ast.ClassDef,)):
+            names.append(parent.name)
+        parent = parents.get(parent)
+    return ".".join(reversed(names)) or "<module>"
+
+
+def statement_source(node, parents) -> str:
+    """Return the source text of the statement that contains ``node``."""
+    while node is not None and not isinstance(node, ast.stmt):
+        node = parents.get(node)
+    return ast.unparse(node) if node is not None else ""
+
+
+class UnsafeUse(NamedTuple):
+    scope: str
+    statement: str
+    reason: str
+
+
 class FileFacts:
     """File-wide facts about ``os`` and ``dict``, computed once per parsed file."""
 
@@ -146,7 +196,9 @@ class FileFacts:
                         for child in ast.iter_child_nodes(parent)}
         self.os_reason = self.check_os()
         self.dict_reason = self.check_dict()
-        self.environ_reason = self.os_reason or self.check_environ_uses()
+        self.unsafe_uses = self.check_environ_uses()
+        self.environ_reason = self.os_reason or (
+            self.unsafe_uses[0].reason if self.unsafe_uses else None)
 
     def check_os(self):
         bound = binders(self.tree, "os")
@@ -168,7 +220,7 @@ class FileFacts:
                     if alias.name == "os" and alias.asname not in (None, "os"):
                         return "the os module is also imported under another name"
             elif isinstance(node, ast.ImportFrom) and node.module == "os" and any(
-                    alias.name in ("environ", "*") for alias in node.names):
+                    alias.name in ENVIRONMENT_NAMES + ("*",) for alias in node.names):
                 return "os.environ is also imported under another name"
         return None
 
@@ -183,12 +235,27 @@ class FileFacts:
         return None
 
     def check_environ_uses(self):
+        """Return every use of the os module or of os.environ/os.environb that may remove keys."""
+        found = []
+
+        def add(node, reason):
+            found.append(UnsafeUse(scope_path(node, self.parents),
+                                   statement_source(node, self.parents),
+                                   f"{reason} (line {node.lineno})"))
+
         for node in ast.walk(self.tree):
             if isinstance(node, ast.Attribute) and node.attr == "unsetenv" and is_name(node.value, "os"):
-                return "os.unsetenv is used in this file"
-            if is_environ_attribute(node) and not self.is_safe_use(node):
-                return f"os.environ is used in a way that may remove keys (line {node.lineno})"
-        return None
+                add(node, "os.unsetenv is used in this file")
+            elif is_environment_family(node):
+                if not self.is_safe_use(node):
+                    add(node, f"os.{node.attr} is used in a way that may remove keys")
+            elif is_name(node, "os") and isinstance(node.ctx, ast.Load):
+                parent = self.parents.get(node)
+                if not (isinstance(parent, ast.Attribute) and parent.value is node
+                        and not (parent.attr.startswith("__") and parent.attr.endswith("__"))):
+                    add(node, "the os module is used as a value, so an alias could change its "
+                              "environment unseen")
+        return found
 
     def is_safe_use(self, node) -> bool:
         parent = self.parents[node]
@@ -271,39 +338,73 @@ def local_copy_reason(name: ast.Name, call, facts: FileFacts):
     return None
 
 
-def spread_reason(value, call, facts: FileFacts, relative: str):
+class AllowanceUse:
+    """What the allowlist entries matched while scanning, so stale entries can be reported."""
+
+    def __init__(self):
+        self.spreads = set()
+        self.mutations = set()
+
+
+def allowlisted_reason(key, value, facts: FileFacts, report: AllowanceUse):
+    """Return None when the listed call site still holds, else why the entry no longer applies."""
+    allowance = ALLOWED_SPREADS[key]
+    if is_environment_family(value):
+        # The exemption covers the reviewed removals only: os must still be the module, and any
+        # other use that may remove keys (or alias the module) refuses the call site.
+        if facts.os_reason:
+            return facts.os_reason
+        for use in facts.unsafe_uses:
+            if (use.scope, use.statement) not in allowance.mutations:
+                return f"{use.reason}, which is not a reviewed removal for {key[0]}"
+            report.mutations.add((key[0],) + (use.scope, use.statement))
+    report.spreads.add(key)
+    return None
+
+
+def spread_reason(value, call, facts: FileFacts, key, report: AllowanceUse):
     """Return None when the spread of ``value`` provably inherits the parent environment."""
-    if (relative, ast.unparse(value)) in ALLOWED_SPREADS:
-        return None
+    if key in ALLOWED_SPREADS:
+        return allowlisted_reason(key, value, facts, report)
     if isinstance(value, ast.Name):
         return local_copy_reason(value, call, facts)
     return is_parent_environment_expression(value, facts)
 
 
-def refusal_for(env: ast.Dict, call, facts: FileFacts, relative: str):
+def refusal_for(env: ast.Dict, call, facts: FileFacts, relative: str, ordinals: dict,
+                report: AllowanceUse):
     """Return None when the env dict inherits, else why none of its spreads is accepted."""
-    reasons = [spread_reason(value, call, facts, relative)
-               for key, value in zip(env.keys, env.values) if key is None]
+    reasons = []
+    for key, value in zip(env.keys, env.values):
+        if key is not None:
+            continue
+        expression = ast.unparse(value)
+        scope = scope_path(call, facts.parents)
+        count = ordinals[(scope, expression)] = ordinals.get((scope, expression), 0) + 1
+        reasons.append(spread_reason(value, call, facts, (relative, scope, expression, count), report))
     if any(reason is None for reason in reasons):
         return None
     return (reasons[0] if reasons else "a literal env dict replaces the parent environment") \
         + "; " + ADVICE
 
 
-def flagged_calls(tree, relative: str):
+def flagged_calls(tree, relative: str, report: AllowanceUse = None):
     """Yield (line, reason) for each subprocess call whose literal env dict is not accepted."""
     facts = FileFacts(tree)
-    for node in ast.walk(tree):
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and node.func.attr in CALLS and is_name(node.func.value, "subprocess")):
-            for keyword in node.keywords:
-                if keyword.arg == "env" and isinstance(keyword.value, ast.Dict):
-                    reason = refusal_for(keyword.value, node, facts, relative)
-                    if reason is not None:
-                        yield node.lineno, reason
+    report = report or AllowanceUse()
+    ordinals = {}
+    calls = [node for node in ast.walk(tree)
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+             and node.func.attr in CALLS and is_name(node.func.value, "subprocess")]
+    for node in sorted(calls, key=lambda call: (call.lineno, call.col_offset)):
+        for keyword in node.keywords:
+            if keyword.arg == "env" and isinstance(keyword.value, ast.Dict):
+                reason = refusal_for(keyword.value, node, facts, relative, ordinals, report)
+                if reason is not None:
+                    yield node.lineno, reason
 
 
-def replaced_environments(root: Path):
+def replaced_environments(root: Path, report: AllowanceUse = None):
     """Yield (path, line, reason) for literal env dicts that do not provably spread the parent environment."""
     for top in SCANNED:
         for path in sorted((root / top).rglob("*.py")):
@@ -314,7 +415,7 @@ def replaced_environments(root: Path):
                 tree = ast.parse(path.read_text(encoding="utf-8"), filename=relative)
             except (SyntaxError, UnicodeDecodeError):
                 continue
-            for line, reason in sorted(flagged_calls(tree, relative)):
+            for line, reason in sorted(flagged_calls(tree, relative, report)):
                 yield relative, line, reason
 
 
@@ -351,6 +452,12 @@ class SubprocessEnvironmentTests(unittest.TestCase):
 
     def flagged(self, source: str, allowed_spreads=None):
         return [line for line, _ in self.results(source, allowed_spreads)]
+
+    def allowed_site(self, scope: str, expression: str = "os.environ", ordinal: int = 1,
+                     mutations=()):
+        """Return an ALLOWED_SPREADS patch for one call site of tools/case.py."""
+        return {("tools/case.py", scope, expression, ordinal):
+                Allowance("reviewed by this test", tuple(mutations))}
 
     def assertRefused(self, source: str, count: int = 1):
         results = self.results(source)
@@ -697,21 +804,218 @@ class SubprocessEnvironmentTests(unittest.TestCase):
         source = "import subprocess\nsubprocess.run(['x'], env={**scrubbed_env()})\n"
         self.assertEqual(self.flagged(source), [2])
         self.assertEqual(
-            self.flagged(source, {("tools/case.py", "scrubbed_env()"): "minimal env by design"}), [])
+            self.flagged(source, self.allowed_site("<module>", "scrubbed_env()")), [])
+
+    def test_detector_refuses_an_alias_of_the_os_module(self):
+        # #1706: an alias reaches os.environ without the name os.environ appearing, so a mutation
+        # through it was never seen. Any use of os as a value refuses the spreads of os.environ.
+        spread = "subprocess.run(['x'], env={**os.environ})\n"
+        aliases = {
+            "alias then clear": "other = os\nother.environ.clear()",
+            "alias then pop": "other = os\nother.environ.pop('PYTHONPATH', None)",
+            "alias then environb pop": "other = os\nother.environb.pop(b'PYTHONPATH', None)",
+            "alias in a tuple": "other, n = os, 1\nother.environ.clear()",
+            "annotated alias": "other: object = os\nother.environ.clear()",
+            "walrus alias": "(other := os).environ.clear()",
+            "alias in a function": "def scrub():\n    other = os\n    other.environ.clear()\nscrub()",
+            "passed to a function": "scrub(os)",
+            "passed as a keyword": "scrub(module=os)",
+            "stored in a list": "modules = [os]",
+            "stored on an object": "holder.module = os",
+            "returned": "def get():\n    return os",
+            "vars": "vars(os)['environ'].clear()",
+            "getattr": "getattr(os, 'environ').clear()",
+            "setattr": "setattr(os, 'environ', {})",
+            "dunder dict": "os.__dict__['environ'].clear()",
+            "dunder getattribute": "os.__getattribute__('environ').clear()",
+            "default argument": "def scrub(module=os):\n    module.environ.clear()",
+            "decorator": "@register(os)\ndef scrub():\n    pass",
+        }
+        for label, alias in aliases.items():
+            for where, template in (("before the call", "{a}\n{c}"), ("after the call", "{c}\n{a}"),
+                                    ("in another function", "def other():\n    {a}\n{c}")):
+                if where == "in another function" and "\n" in alias:
+                    continue
+                with self.subTest(f"{label} {where}"):
+                    self.assertRefused("import os, subprocess\n" + template.format(a=alias, c=spread))
+        with self.subTest("the alias also refuses the copy forms and a local copy"):
+            for call in ("subprocess.run(['x'], env={**dict(os.environ)})\n",
+                         "subprocess.run(['x'], env={**os.environ.copy()})\n"):
+                self.assertRefused("import os, subprocess\nother = os\n" + call)
+            self.assertRefused(self.spread_source("base = os.environ.copy()\n    other = os"))
+
+    def test_detector_accepts_os_attribute_uses_that_are_not_aliases(self):
+        uses = {
+            "getenv": "value = os.getenv('A')",
+            "path attribute": "value = os.path.join('a', 'b')",
+            "constant": "value = os.pathsep",
+            "call": "value = os.getcwd()",
+            "type annotation": "def f(path: os.PathLike): pass",
+            "patching one attribute by name": "mock.patch('os.listdir')",
+            "putenv": "os.putenv('A', '1')",
+        }
+        for label, use in uses.items():
+            with self.subTest(label):
+                self.assertAccepted("import os, subprocess\n" + use + "\n"
+                                    "subprocess.run(['x'], env={**os.environ, 'A': '1'})\n")
+
+    def test_detector_treats_os_environb_as_os_environ(self):
+        # #1706: on POSIX os.environb shares its keys with os.environ, so removing one removes
+        # the other.
+        mutations = {
+            "pop": "os.environb.pop(b'PYTHONPATH', None)",
+            "pop without default": "os.environb.pop(b'PYTHONPATH')",
+            "clear": "os.environb.clear()",
+            "popitem": "os.environb.popitem()",
+            "dunder delitem": "os.environb.__delitem__(b'PATH')",
+            "del item": "del os.environb[b'PATH']",
+            "replaced": "os.environb = {}",
+            "passed to a function": "scrub(os.environb)",
+            "aliased": "environment = os.environb",
+            "returned from a function": "def get():\n    return os.environb",
+            "unknown method": "os.environb.frobnicate()",
+            "patched with clear": "mock.patch.dict(os.environb, {}, clear=True)",
+            "imported by name": "from os import environb",
+            "imported with a rename": "from os import environb as bytes_environment",
+        }
+        call = "subprocess.run(['x'], env={**os.environ, 'A': '1'})"
+        for label, mutation in mutations.items():
+            for where, template in (
+                    ("before the call", "import os, subprocess\n{m}\n{call}\n"),
+                    ("after the call", "import os, subprocess\n{call}\n{m}\n"),
+                    ("in another function", "import os, subprocess\ndef other():\n    {m}\n{call}\n")):
+                with self.subTest(f"{label} {where}"):
+                    text = mutation.replace("\n", "\n    ") if "other" in where else mutation
+                    self.assertRefused(template.format(m=text, call=call))
+        for label, call in {
+                "dict(os.environ)": "subprocess.run(['x'], env={**dict(os.environ)})",
+                "os.environ.copy()": "subprocess.run(['x'], env={**os.environ.copy()})"}.items():
+            with self.subTest(f"copy forms are refused after an environb pop: {label}"):
+                self.assertRefused(f"import os, subprocess\nos.environb.pop(b'A')\n{call}\n")
+        with self.subTest("a local copy is refused after an environb pop"):
+            self.assertRefused(self.spread_source(
+                "base = os.environ.copy()\n    os.environb.pop(b'A')"))
+        with self.subTest("a spread of os.environb is not the parent environment"):
+            self.assertRefused("import os, subprocess\nsubprocess.run(['x'], env={**os.environb})\n")
+        for label, use in {"get": "value = os.environb.get(b'A')",
+                           "item read": "value = os.environb[b'A']",
+                           "item write": "os.environb[b'A'] = b'1'",
+                           "update": "os.environb.update({b'A': b'1'})",
+                           "membership": "found = b'A' in os.environb"}.items():
+            with self.subTest(f"reads and additions stay accepted: {label}"):
+                self.assertAccepted("import os, subprocess\n" + use + "\n"
+                                    "subprocess.run(['x'], env={**os.environ, 'A': '1'})\n")
+
+    def test_allowlist_exempts_only_the_listed_call_site(self):
+        # #1706: the allowlist used to accept every os.environ spread of a file before any
+        # file-wide check, so a call added later to a listed file bypassed the detector.
+        reviewed = "os.environ.pop('TOKEN', None)"
+        site = self.allowed_site("Service.start", mutations=(("Service.start", reviewed),))
+        listed = ("import os, subprocess\nclass Service:\n    def start(self):\n"
+                  f"        {reviewed}\n"
+                  "        subprocess.run(['x'], env={**os.environ, 'A': '1'})\n")
+        self.assertEqual(self.flagged(listed), [5], "refused without the entry")
+        self.assertEqual(self.flagged(listed, site), [], "the reviewed call site is exempt")
+        cases = {
+            "a new call in another function": listed
+            + "def later():\n    subprocess.run(['x'], env={**os.environ})\n",
+            "a new call in another class method": listed
+            + "class Other:\n    def start(self):\n        subprocess.run(['x'], env={**os.environ})\n",
+            "a new call at module level": listed + "subprocess.run(['x'], env={**os.environ})\n",
+            "a second call in the listed function": listed
+            + "        subprocess.run(['y'], env={**os.environ})\n",
+            "a second call split over lines": listed + "        subprocess.run(\n"
+            "            ['y'], env={**os.environ})\n",
+        }
+        for label, source in cases.items():
+            with self.subTest(label):
+                lines = self.flagged(source, site)
+                self.assertEqual(len(lines), 1, source)
+                self.assertGreater(lines[0], 5, "only the new call is refused")
+        with self.subTest("a different expression at the listed scope is not exempt"):
+            source = listed + "        subprocess.run(['y'], env={**scrub()})\n"
+            self.assertEqual(self.flagged(source, site), [6])
+
+    def test_allowlist_still_checks_the_file_for_other_mutations(self):
+        # #1706: an exempt call site must not hide a new removal, alias or rebinding of os.
+        reviewed = "os.environ.pop('TOKEN', None)"
+        site = self.allowed_site("Service.start", mutations=(("Service.start", reviewed),))
+        template = ("import os, subprocess\n{extra}\nclass Service:\n    def start(self):\n"
+                    f"        {reviewed}\n"
+                    "        subprocess.run(['x'], env={{**os.environ, 'A': '1'}})\n")
+        extras = {
+            "a second removal": "os.environ.pop('PYTHONPATH', None)",
+            "the reviewed removal in another scope": f"def other():\n    {reviewed}",
+            "clear": "os.environ.clear()",
+            "environb removal": "os.environb.pop(b'PYTHONPATH', None)",
+            "unsetenv": "os.unsetenv('PYTHONPATH')",
+            "alias of the module": "other = os\nother.environ.clear()",
+            "alias of os.environ": "environment = os.environ",
+            "rebinding of os": "os = fake()",
+            "import of os under another name": "import os as other_os",
+        }
+        self.assertEqual(self.flagged(template.format(extra="pass"), site), [])
+        for label, extra in extras.items():
+            with self.subTest(label):
+                lines = self.flagged(template.format(extra=extra), site)
+                self.assertEqual(len(lines), 1, extra)
+        with self.subTest("an unreviewed removal in the exempt function"):
+            source = template.format(extra="pass").replace(
+                f"        {reviewed}\n", f"        {reviewed}\n        os.environ.clear()\n")
+            self.assertEqual(len(self.flagged(source, site)), 1)
+        with self.subTest("the reason names the unreviewed removal"):
+            results = self.results(template.format(extra="os.environ.clear()"), site)
+            self.assertIn("not a reviewed removal", results[0][1])
+
+    def test_allowlist_has_no_stale_entries(self):
+        report = AllowanceUse()
+        self.assertEqual(list(replaced_environments(ROOT, report)), [])
+        self.assertEqual(report.spreads, set(ALLOWED_SPREADS), "an entry matches no call site")
+        reviewed = {(relative,) + mutation
+                    for (relative, *_), allowance in ALLOWED_SPREADS.items()
+                    for mutation in allowance.mutations}
+        self.assertEqual(report.mutations, reviewed, "an entry lists a removal that no longer exists")
+
+    def test_a_stale_allowlist_entry_is_reported(self):
+        report = AllowanceUse()
+        source = "import os, subprocess\ndef run():\n    subprocess.run(['x'], env={**os.environ})\n"
+        entries = {**self.allowed_site("run"), **self.allowed_site("renamed"),
+                   **self.allowed_site("run", mutations=(("run", "os.environ.clear()"),))}
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "tools").mkdir()
+            (root / "test").mkdir()
+            (root / "tools" / "case.py").write_text(source, encoding="utf-8")
+            with mock.patch.dict(ALLOWED_SPREADS, entries, clear=True):
+                self.assertEqual(list(replaced_environments(root, report)), [])
+                matched = set(report.spreads)
+                self.assertEqual(matched, {("tools/case.py", "run", "os.environ", 1)})
+                self.assertNotEqual(matched, set(ALLOWED_SPREADS))
+                self.assertEqual(report.mutations, set(), "a listed removal that is absent is stale")
 
     def test_allowed_entries_still_exist(self):
         for relative in ALLOWED:
             self.assertTrue((ROOT / relative).is_file(), relative)
-        for relative, expression in ALLOWED_SPREADS:
+        for (relative, scope, expression, ordinal), allowance in ALLOWED_SPREADS.items():
             self.assertTrue((ROOT / relative).is_file(), relative)
-            self.assertTrue(ALLOWED_SPREADS[(relative, expression)], "name the intended environment")
+            self.assertTrue(allowance.reason, "name the intended environment")
+            self.assertGreaterEqual(ordinal, 1)
             self.assertIn(expression, (ROOT / relative).read_text(encoding="utf-8"), relative)
 
     def test_allowlisted_spreads_are_exactly_the_reviewed_ones(self):
         self.assertEqual(
             sorted(ALLOWED_SPREADS),
-            [("tools/blender/authoring/extension/broker.py", "os.environ"),
-             ("tools/ci/changed_tus.py", "os.environ")])
+            [("tools/blender/authoring/extension/broker.py", "Broker.__init__", "os.environ", 1),
+             ("tools/ci/changed_tus.py", "changed_paths.git", "os.environ", 1)])
+        self.assertEqual(
+            {key: allowance.mutations for key, allowance in ALLOWED_SPREADS.items()},
+            {("tools/blender/authoring/extension/broker.py", "Broker.__init__", "os.environ", 1): (
+                ("Broker.__init__",
+                 "self.parent_token = os.environ.pop('LUMINUMBRA_ADAPTER_TOKEN', '')"),),
+             ("tools/ci/changed_tus.py", "changed_paths.git", "os.environ", 1): (
+                ("_ci_checks", "os.environ.pop('CCACHE_NAMESPACE', None)"),)})
         self.assertEqual(sorted(ALLOWED), ["tools/ci/self_hosted_admission.py"])
 
     def test_accepted_spread_shapes_are_exactly_the_documented_ones(self):

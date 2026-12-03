@@ -407,7 +407,8 @@ bool RunSceneSurvey(GLFWwindow* window,
                         .defects = health.defects};
                     metrics.set_rendered_weather(pipeline.get_weather_state(),
                                                  pipeline.get_weather_type(),
-                                                 pipeline.get_weather_intensity());
+                                                 pipeline.get_weather_intensity(),
+                                                 pipeline.live_precipitation_particle_count());
                     if (!capture_verdict->append(metrics)) {
                         return false;
                     }

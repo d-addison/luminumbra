@@ -20,7 +20,6 @@ void TaauPass::init_shader(const std::filesystem::path& root_path) {
     m_shader =
         std::make_unique<Shader>((root_path / "res/shaders/ssao.vert").string().c_str(),
                                  (root_path / "res/shaders/taau_resolve.frag").string().c_str());
-    PassGl::label_gl_object(GL_PROGRAM, m_shader ? m_shader->Id() : 0u, "shader.taau_resolve");
     if (m_shader && m_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("taau_resolve");
             layout && !m_shader->ValidateLayout(*layout)) {
@@ -32,10 +31,10 @@ void TaauPass::init_shader(const std::filesystem::path& root_path) {
 void TaauPass::init(RenderResourceRegistry& registry, u32 width, u32 height) {
     if (width == 0 || height == 0)
         return;
-    glGenFramebuffers(1, &m_fbo);
-    glGenFramebuffers(1, &m_replay_fbo);
-    PassGl::label_gl_object(GL_FRAMEBUFFER, m_replay_fbo, "taau.replay_fbo");
+    glCreateFramebuffers(1, &m_fbo);
+    glCreateFramebuffers(1, &m_replay_fbo);
     PassGl::label_gl_object(GL_FRAMEBUFFER, m_fbo, "taau.fbo");
+    PassGl::label_gl_object(GL_FRAMEBUFFER, m_replay_fbo, "taau.replay_fbo");
     // the ping-pong resolved-color history textures are
     // registry-owned with History lifetime (they persist across frames by design;
     // resize recreates them without content preservation, matching the

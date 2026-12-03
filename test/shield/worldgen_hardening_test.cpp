@@ -4,7 +4,7 @@
 //
 // ADVERSARIAL determinism-hardening suite for WORLD GENERATION + VOXEL MESHING.
 //
-// The happy-path sibling (test_world_generation.cpp) proves "a chunk gets generated
+// The happy-path sibling (world_generation_test.cpp) proves "a chunk gets generated
 // and meshes". This suite hunts the bugs that ride along underneath that:
 //   - SEED PURITY: same (seed,coord) -> byte-identical field; order independence
 //     (no hidden static/global state bleeding between chunks).
@@ -23,7 +23,7 @@
 // std::random.
 //
 // Style, includes, namespace usage, and world/mesher CONSTRUCTION are copied from
-// the compiling sibling test/shield/test_world_generation.cpp.
+// the compiling sibling test/shield/world_generation_test.cpp.
 // =====================================================================================
 
 #include "gtest/gtest.h"
@@ -68,7 +68,7 @@ inline size_t HmIdx(int x, int z) {
 } // namespace
 
 // =====================================================================================
-// FIXTURE -- mirrors test_world_generation.cpp's presets so construction matches.
+// FIXTURE -- mirrors world_generation_test.cpp's presets so construction matches.
 // =====================================================================================
 class WorldgenHardeningTest : public ::testing::Test {
 protected:
