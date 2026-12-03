@@ -914,6 +914,16 @@ class MilestoneVerificationTests(unittest.TestCase):
 
 
 class ParsingTests(unittest.TestCase):
+    def test_distinct_fence_marker_preserves_default_masking(self):
+        body = "Closes `#1` and #2\n```\nCloses #3\n```\nCloses #4\0\n"
+        expected = "Closes \0 and #2\n\0\n\0\n\0\nCloses #4\ufffd\n"
+        self.assertEqual(sync.visible_body(body), expected)
+        self.assertEqual(sync.visible_body(body, fence_mark="\x01"),
+                         "Closes \0 and #2\n\x01\n\x01\n\x01\nCloses #4\ufffd\n")
+        self.assertEqual(sync.closing_issues(body), [4])
+        self.assertEqual(sync.visible_body("Closes #1\x01\0", fence_mark="\x01"),
+                         "Closes #1\ufffd\ufffd")
+
     def test_keywords_case_boundaries_multiple_and_deduplication(self):
         self.assertEqual(sync.closing_issues(
             "FIXES #1, cLoSeS\t#2; Resolves\n#3; fixes #1; encloses #4; fixed #5; closes #0006"),

@@ -179,10 +179,10 @@ def fence_content(fence, line):
     return content
 
 
-def visible_body(body):
+def visible_body(body, *, fence_mark="\0"):
     """Mask fenced blocks and exact-length backtick spans without joining words."""
-    # Markdown replaces input NULs; reserve NUL exclusively for masked blocks.
-    body = body.replace("\0", "\ufffd")
+    # Reserve NUL for spans and the caller's marker for fenced blocks.
+    body = body.replace("\0", "\ufffd").replace(fence_mark, "\ufffd")
     lines = []
     fence = None
     for line in body.splitlines(keepends=True):
@@ -198,7 +198,7 @@ def visible_body(body):
                 if (closer and content.startswith(list_padding) and closer[1][0] == character
                         and len(closer[1]) >= length):
                     fence = None
-                lines.append("\0\n")
+                lines.append(fence_mark + "\n")
                 continue
             # A fence ends with its container; reconsider this line outside it.
             fence = None
@@ -211,11 +211,11 @@ def visible_body(body):
             list_indent = (len(list_prefix) if re.search(r"[-+*]|[0-9]{1,9}[.)]", list_prefix)
                            else 0)
             fence = (marker[2][0], len(marker[2]), quotes[0].count(">"), " " * list_indent)
-            lines.append("\0\n")
+            lines.append(fence_mark + "\n")
         else:
             lines.append(line)
     # Fences end paragraphs; inline spans cannot cross them.
-    return "\0".join(visible_spans(part) for part in "".join(lines).split("\0"))
+    return fence_mark.join(visible_spans(part) for part in "".join(lines).split(fence_mark))
 
 
 def visible_spans(text):
