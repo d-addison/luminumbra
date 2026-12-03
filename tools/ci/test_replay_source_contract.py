@@ -264,7 +264,8 @@ class ReplaySourceContract(unittest.TestCase):
         self.assertIn("kInitSettleCap = 50", settle)
         self.assertIn("kPostInitSettleTicks = 240", settle)
         self.assertIn("TryCompleteBootWaterSettle(m_registry, settle_anchors, phys, skipped)", settle)
-        self.assertIn('"chunks total, {} settle passes{}"', settle)
+        self.assertIn('"crest-only columns not yet inited, {} chunks total, {} settle passes{}"',
+                      settle)
         # Regional boots report canonical participants, including restored and
         # parked columns; legacy boots retain the streamed snapshot.
         self.assertIn("const auto chunks = water_snapshot();", settle)
@@ -286,9 +287,7 @@ class ReplaySourceContract(unittest.TestCase):
                       observation)
         self.assertIn("std::optional<std::span<const Vec3>>(projected_anchors)", observation)
         self.assertNotIn("m_activeRegionLedger.schedule(", settle)
-        self.assertIn(
-            "Systems::RegionalWater::SelectColumns(projected_anchors, {}, boot_ledger)",
-            observation)
+        self.assertIn("select_boot_columns(projected_anchors, boot_ledger);", observation)
         self.assertRegex(runner, r"if \(boot_anchors.empty\(\) && m_session->ActiveRegionsEnabled\(\)\) \{"
                          r"[^}]*if \(!m_session->SimulationHostIntegrationEnabled\(\)\) \{\s*"
                          r"m_session->SetReplicatedSimulationAnchors\(\{\}\);\s*"

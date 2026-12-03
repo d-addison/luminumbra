@@ -2098,7 +2098,7 @@ if(BUILD_TESTING)
     add_test(
         NAME ReleaseGatesCliContract
         COMMAND "${Python3_EXECUTABLE}" -I -B
-                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" CliTests)
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py" CliTests ProvenanceTests)
     set_tests_properties(ReleaseGatesCliContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
@@ -2144,7 +2144,7 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_rmlui_source.py"
                 DeliveryRefusals PairedWorkflowInitialization HostedConfigurationContracts BootstrapInterpreterBinding
                 OwnedCommandLifetime CommandCancellationContract WindowsContainmentRefusal OwnershipFieldDiagnostics RootMismatchObservations
-                ConfigureCallerBoundaries Utf8SourceReads FixtureCleanupCustody)
+                ConfigureCallerBoundaries Utf8SourceReads FixtureCleanupCustody SymlinkCapabilityGate)
     set_tests_properties(RmlUiSourceCommandContract
         PROPERTIES LABELS "ci;tools" TIMEOUT 60 RESOURCE_LOCK rmlui_offline_input)
     foreach(recovery IN ITEMS

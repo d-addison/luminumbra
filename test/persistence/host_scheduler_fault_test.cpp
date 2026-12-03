@@ -1,3 +1,4 @@
+#include "../support/IndexedAuthoritySnapshot.h"
 #include "../support/IndexedSaveFixture.h"
 #include <gtest/gtest.h>
 
@@ -108,10 +109,8 @@ void RemoveHostFaultFile(const GameSession& session) {
 }
 
 std::string LiveAuthoritativeContents(GameSession& session) {
-    session.GetWorldSystem()->quiesce_streaming_jobs_for_save();
     Luminumbra::WorldStreamingState state;
-    for (const auto& chunk : session.GetWorldSystem()->snapshot_streamed_chunks())
-        state.insert_chunk(chunk);
+    Luminumbra::TestSupport::CaptureIndexedAuthority(session, state);
     return Luminumbra::Persistence::ComputeRegionContentHash(state);
 }
 
@@ -656,9 +655,8 @@ TEST_F(HostSchedulerFault, SmokeComparesOnlyTwoCompleteRuns) {
         observation.inject_fault = false;
         observation.refuse_call = refused_call;
         auto options = Options();
-        // High-resolution regional water funds only part of the nine-column
-        // ring per tick. Two rotations seed both smoke seam endpoints, so the
-        // first complete run reaches the separately injected second refusal.
+        // Seed both smoke seam endpoints so the first complete run reaches
+        // the separately injected second refusal.
         options.ticks = 18;
         options.artifact_path = (root / "smoke.json").string();
         WriteHostFile(options.artifact_path, "previous complete artifact");

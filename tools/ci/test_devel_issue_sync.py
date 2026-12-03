@@ -403,6 +403,75 @@ class MilestoneReplayTests(unittest.TestCase):
                          {"title": "later"})
         self.assertIsNone(sync.replaced_milestone(history, "maintainer", None, [marker]))
 
+    def test_repair_replay_excludes_the_current_inheritance(self):
+        history = [milestone_event(id=1),
+                   milestone_event("demilestoned", "maintainer", sync.LANDING_AUTHOR, id=2),
+                   milestone_event("milestoned", "v0.3.2", sync.LANDING_AUTHOR, id=3),
+                   milestone_event("demilestoned", "v0.3.2", id=4),
+                   milestone_event(title="later", id=5),
+                   milestone_event("demilestoned", "later", id=6),
+                   milestone_event("milestoned", "maintainer", sync.LANDING_AUTHOR, id=7)]
+        markers = [(3, sync.title_digest("maintainer"))]
+        pending = sync.PendingRepair(("demilestoned", {"title": "later"}),
+                                     ("milestoned", {"title": "maintainer"}))
+        for baseline, expected in ((6, None), (0, None), (None, pending),
+                                   (7, pending), (8, pending)):
+            with self.subTest(baseline=baseline):
+                original = copy.deepcopy((history, markers))
+                replay = sync.replay_repairs(history, markers, baseline)
+                self.assertEqual(replay, sync.RepairReplay(expected, False, False))
+                self.assertEqual((history, markers), original)
+
+    def test_current_removals_do_not_match_repair_markers(self):
+        human = milestone_event(title="later", id=2)
+        removal = milestone_event("demilestoned", "maintainer", sync.LANDING_AUTHOR, id=3)
+        markers = [(1, sync.title_digest("maintainer"))]
+        pending = sync.PendingRepair(("milestoned", {"title": "later"}),
+                                     ("demilestoned", {"title": "maintainer"}))
+        for baseline in (0, 2, None, 3, 4):
+            with self.subTest(baseline=baseline):
+                historical = baseline is None or baseline >= 3
+                replay = sync.replay_repairs([human, removal], markers, baseline)
+                self.assertEqual(replay, sync.RepairReplay(pending if historical else None,
+                                                          historical, False))
+                # A current removal cannot establish a restoration for a later
+                # maintainer change to supersede.
+                replay = sync.replay_repairs(
+                    [human, removal, milestone_event(title="third", id=4)], markers, baseline)
+                self.assertEqual(replay, sync.RepairReplay(None, False, historical))
+
+    def test_current_writes_preserve_the_unmarked_repair_behavior(self):
+        human = milestone_event(title="later", id=2)
+        restore = milestone_event("milestoned", "maintainer", sync.LANDING_AUTHOR, id=3)
+        markers = [(1, sync.title_digest("maintainer")), (3, sync.title_digest("maintainer"))]
+        pending = sync.PendingRepair(("milestoned", {"title": "later"}),
+                                     ("milestoned", {"title": "maintainer"}))
+        for title in ("maintainer", "unmarked"):
+            for kind in ("milestoned", "demilestoned"):
+                with self.subTest(title=title, kind=kind):
+                    current = milestone_event(kind, title, sync.LANDING_AUTHOR, id=5)
+                    replay = sync.replay_repairs([human, restore, current], markers, 4)
+                    self.assertEqual(replay, sync.RepairReplay(
+                        pending if kind == "demilestoned" else None, False, False))
+                    replay = sync.replay_repairs(
+                        [human, restore, current, milestone_event(title="third", id=6)], markers, 4)
+                    self.assertEqual(replay, sync.RepairReplay(
+                        None, False, kind == "demilestoned"))
+                    replay = sync.replay_repairs(
+                        [restore, milestone_event(title="third", id=4), current], markers, 4)
+                    self.assertEqual(replay, sync.RepairReplay(
+                        None, False, kind == "demilestoned"))
+        for baseline in (None, 0, 4):
+            with self.subTest(baseline=baseline):
+                self.assertEqual(sync.replay_repairs([], markers, baseline),
+                                 sync.RepairReplay(None, False, False))
+                self.assertEqual(sync.replay_repairs([human, restore], [], baseline),
+                                 sync.RepairReplay(None, False, False))
+        for malformed in (milestone_event(id=0), milestone_event(),
+                          milestone_event(number=-1, id=5), {"event": "milestoned"}):
+            with self.subTest(event=malformed), self.assertRaises(ValueError):
+                sync.replay_repairs([human, restore, malformed], markers, 4)
+
     def test_a_recorded_removal_is_not_a_replacement(self):
         # The restore cleared the held "maintainer" milestone; a later sync assignment
         # onto the empty issue must not look like it replaced the cleared one.
@@ -1090,6 +1159,38 @@ class MilestoneVerificationTests(unittest.TestCase):
             id=max(item["id"] for item in api.served_events(EVENTS)) + 1)]
         self.assertEqual(sync.replaced_milestone(history, "maintainer", None, markers),
                          {"title": "later"})
+
+    def test_inheritance_after_a_refused_restore_keeps_the_marked_milestone(self):
+        def assign_later(api):
+            api.events[EVENTS].append(milestone_event("demilestoned", "v0.3.2"))
+            api.maintainer_assigns()
+
+        api = MilestoneRaceApi(hooks=[(
+            lambda m, p, d: m == "POST" and "devel-issue-sync:restore" in d["body"],
+            assign_later)])
+        api.next_event_id = 0
+        result, messages = self.run_sync(api)
+        self.assertEqual(result, 0)
+        self.assertEqual(api.issues[1], issue(milestone={"number": 9}))
+        self.assertEqual(self.patches(api), [{"milestone": 4}])
+        self.assertIn("milestone changed before restoring", " ".join(messages))
+        markers = [(3, sync.title_digest("maintainer"))]
+        self.assertEqual(self.restore_markers(api), markers)
+        self.assertTrue(any(comment["body"] == COMMENT for comment in api.comments[COMMENTS]))
+
+        api.hooks.clear()
+        api.race = False
+        api.events[EVENTS].append(milestone_event("demilestoned", "later"))
+        api.issues[1]["milestone"] = None
+        api.pulls[LOOKUP][0]["milestone"] = {"number": 8, "title": "maintainer"}
+        api.calls.clear()
+        result, messages = self.run_sync(api)
+        self.assertEqual(result, 0)
+        self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 8}))
+        self.assertEqual(self.patches(api), [{"milestone": 8}, {"state": "closed"}])
+        self.assertFalse(any(message.startswith("WARNING") for message in messages))
+        self.assertEqual(self.restore_markers(api), markers)
+        self.assertEqual([item["id"] for item in api.served_events(EVENTS)], list(range(1, 8)))
 
     def test_reopen_during_the_restore_is_seen_before_closing(self):
         api = MilestoneRaceApi()

@@ -189,6 +189,7 @@ private:
         const Gfx::FramebufferData& GetTopLayer() const;
         Rml::LayerHandle GetTopLayerHandle() const;
         bool IsLayerUsable(Rml::LayerHandle layer) const;
+        bool HasUnusableTopLayer() const;
         unsigned int GetLayerFramebuffer(Rml::LayerHandle layer) const;
         bool HasPostprocessTargets(int count);
         bool HasBlendMask();

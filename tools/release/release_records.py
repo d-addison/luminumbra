@@ -38,12 +38,17 @@ CAPTURE_RECIPES = (
                "--auto-enter-world", "--world-preset", "default", "--readiness-timeout", "120",
                "--survey", "{work}/frames")},
 )
-OWNER_MISSING = "owner-native-windows-smoke: no automated evidence source; world edit/save/reload and server smoke have no verifiable receipt producer"
+SMOKE_MISSING = "owner-native-windows-smoke: missing or pending native-smoke run evidence"
 
 
 def require(condition, message):
     if not condition:
         raise gates.GateError(message)
+
+
+def verdict_limit(name):
+    # Smoke retains both the sweep verdict text and frame copies.
+    return gates.SMOKE_LIMIT if PurePosixPath(name).name == "smoke.json" else gates.VERDICT_LIMIT
 
 
 def paths(version):
@@ -124,20 +129,27 @@ def verdict_snapshot(directory, *, allow_empty=False):
             require(entry.name.endswith(".json"), f"non-JSON verdict: {entry.name}")
             names.append(entry.name)
     require(bool(names) or allow_empty, "no native verdict files")
-    return {name: read_regular(Path(directory) / name, gates.VERDICT_LIMIT)
+    return {name: read_regular(Path(directory) / name, verdict_limit(name))
             for name in sorted(names)}
 
 
 def verdict_errors(files, version, commit):
-    errors, modes = [], set()
-    for name, data in files.items():
+    errors, modes, smoke_names = [], set(), []
+    try:
+        # Validate the exact snapshot that will be copied, using the same schema
+        # dispatch as the release gate and tagged package verifier.
+        gates.validate_verdict_files(files, version, (commit,), require_smoke=True)
+    except gates.GateError as error:
+        errors.append(str(error))
+    for name, data in sorted(files.items()):
         try:
-            gates.validate_verdict(data, name, version, (commit,))
-        except gates.GateError as error:
-            errors.append(f"{name}: {error}")
-        try:
-            report = gates.parse_json(data, gates.VERDICT_LIMIT)
+            report = gates.parse_json(data, verdict_limit(name))
             if type(report) is not dict:
+                continue
+            if report.get("schema") == gates.SMOKE_SCHEMA:
+                smoke_names.append(name)
+                if report.get("result") != "pass":
+                    errors.append(f"{name}: smoke result is {report.get('result')}")
                 continue
             mode = report.get("mode")
             if isinstance(mode, str):
@@ -154,10 +166,14 @@ def verdict_errors(files, version, commit):
             required = gates.VERDICT_REQUIRED_CHECK_IDS.get(mode, frozenset()) if isinstance(mode, str) else frozenset()
             for missing in sorted(required - ids):
                 errors.append(f"{name}: missing {missing}")
-        except gates.GateError:
-            pass
+        except gates.GateError as error:
+            errors.append(f"{name}: {error}")
     for missing in sorted(set(gates.VERDICT_REQUIRED_CHECK_IDS) - modes):
         errors.append(f"missing {missing} verdict (frame_health)")
+    if not smoke_names:
+        errors.append("missing smoke.json (native smoke record)")
+    elif len(smoke_names) > 1:
+        errors.append(f"duplicate smoke records: {', '.join(smoke_names)}")
     return errors
 
 
@@ -175,7 +191,7 @@ def append_summary(path, text):
 def coverage(evidence, summary):
     lines = ["| Gate | Evidence |", "| --- | --- |"]
     for gate in gates.GATE_IDS:
-        detail = evidence.get(gate) or (OWNER_MISSING.split(": ", 1)[1]
+        detail = evidence.get(gate) or (SMOKE_MISSING.split(": ", 1)[1]
                                        if gate == gates.GATE_IDS[-1] else "missing or pending")
         lines.append(f"| {gate} | {detail} |")
     text = "\n".join(lines) + "\n"
@@ -205,12 +221,8 @@ def assemble(args):
         evidence = evidence_map(args.evidence, args.qualified_commit)
         files = verdict_snapshot(args.verdicts_in)
         errors = verdict_errors(files, args.version, args.qualified_commit)
-        try:
-            gates.validate_native_verdicts(args.verdicts_in, args.version, (args.qualified_commit,))
-        except gates.GateError as error:
-            errors.append(str(error))
         require(not errors, "; ".join(errors))
-        missing = [OWNER_MISSING if gate == gates.GATE_IDS[-1] else f"{gate}: missing or pending evidence"
+        missing = [SMOKE_MISSING if gate == gates.GATE_IDS[-1] else f"{gate}: missing or pending evidence"
                    for gate in gates.GATE_IDS if gate not in evidence]
         require(not missing, "; ".join(missing))
         record = {"schema_version": 1, "version": args.version,
@@ -316,7 +328,7 @@ def source_tree(source, version):
                     pending.append(Path(entry.path))
                 else:
                     require(allowed(name, version), f"unexpected source file: {name}")
-                    payload[name] = read_regular(entry.path, gates.VERDICT_LIMIT)
+                    payload[name] = read_regular(entry.path, verdict_limit(name))
     require(record_path in payload and any(name.startswith(prefix) for name in payload), "incomplete assembled tree")
     record = gates.parse_json(payload[record_path], gates.RECORD_LIMIT)
     commit = gates.validate_record(record, version)
@@ -367,7 +379,7 @@ def apply(args):
     for name in payload:
         destination = safe_parents(root / name)
         if os.path.lexists(destination):
-            data = read_regular(destination, gates.VERDICT_LIMIT)
+            data = read_regular(destination, verdict_limit(name))
             originals[name] = (identity(destination), data, stat.S_IMODE(os.lstat(destination).st_mode))
         else:
             originals[name] = (None, None, 0o644)

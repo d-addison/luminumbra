@@ -25,6 +25,7 @@
 #include "luminumbra_common/world/WorldStreamingState.h"
 #include "rendering/Camera.h"
 #include "rendering/LightningBolt.h"
+#include "rendering/SkyBandMetrics.h"
 #include "rendering/SkyDeckMetrics.h"
 #include "rendering/TemporalSweep.h"
 #include "rendering/WaterVisibility.h"
@@ -86,6 +87,9 @@ struct SweepCell {
     bool lightning_active = false;
     double cloud_coverage = 0.0;
     Luminumbra::Rendering::SkyDeckMetrics deck;
+    Luminumbra::Rendering::HorizonRowStepMetrics horizon_step;
+    Luminumbra::Rendering::AuroraColumnMetrics aurora_step;
+    bool bright_band_eligible = false;
     std::uint64_t water_like_pixels = 0;
     double water_like_ratio = 0.0;
     std::uint64_t visible_water_pixels = 0;
@@ -592,6 +596,18 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
                                           cell.water_like_ratio);
                         cell.deck = MeasureSkyDeck(
                             pixels, fb_w, fb_h, cell.storm, cell.angle, cell.cloud_coverage);
+                        const bool level = cell.angle == "yaw120" || cell.angle == "yaw240";
+                        cell.bright_band_eligible = cell.cloud_coverage >= kSkyDeckMinCloudCoverage;
+                        if (level &&
+                            (cell.tod == "night" || cell.storm || cell.bright_band_eligible)) {
+                            cell.horizon_step =
+                                MeasureHorizonRowStep(pixels, fb_w, fb_h, fb_h * 0.5);
+                        }
+                        if (cell.tod == "night" && !cell.storm &&
+                            cell.cloud_coverage < kSkyBandClearCloudCoverageMax &&
+                            (level || cell.angle == "up25")) {
+                            cell.aurora_step = MeasureAuroraColumnSteps(pixels, fb_w, fb_h);
+                        }
                         const auto write_water_mask = [&] {
                             const auto& mask = pipeline->water_visibility_mask();
                             cell.visible_water_pixels = mask.visible_pixels_in_target();
@@ -678,6 +694,15 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
         if (c.deck.flat()) {
             failures.push_back("sky_deck_flat:" + c.file);
         }
+        if (c.produced && c.horizon_step.hard_step()) {
+            failures.push_back("horizon_row_step:" + c.file);
+        }
+        if (c.produced && c.bright_band_eligible && c.horizon_step.bright_band()) {
+            failures.push_back("horizon_bright_band:" + c.file);
+        }
+        if (c.produced && c.aurora_step.panel_steps()) {
+            failures.push_back("aurora_panel_steps:" + c.file);
+        }
         if (c.produced && SkyDeckMissed(c.deck, c.storm, c.angle, c.cloud_coverage)) {
             failures.push_back("sky_deck_unjudged:" + c.file);
         }
@@ -728,6 +753,19 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
             {"water_indices_drawn", c.water_indices_drawn},
             {"lightning_active", c.lightning_active},
             {"cloud_coverage", c.cloud_coverage},
+            {"horizon_row_step_excess",
+             c.horizon_step.judged ? nlohmann::json(c.horizon_step.worst_step_excess)
+                                   : nlohmann::json(nullptr)},
+            {"horizon_bright_band_excess",
+             c.horizon_step.judged && c.bright_band_eligible
+                 ? nlohmann::json(c.horizon_step.bright_band_excess)
+                 : nlohmann::json(nullptr)},
+            {"aurora_column_step_excess",
+             c.aurora_step.judged ? nlohmann::json(c.aurora_step.worst_step_excess)
+                                  : nlohmann::json(nullptr)},
+            {"aurora_worst_column_fraction",
+             c.aurora_step.judged ? nlohmann::json(c.aurora_step.worst_column_fraction)
+                                  : nlohmann::json(nullptr)},
             {"deck_judged", c.deck.judged},
             {"deck_low_aniso",
              c.deck.judged && c.deck.horizon ? nlohmann::json(c.deck.low_aniso)
