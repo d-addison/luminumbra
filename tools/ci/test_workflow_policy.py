@@ -988,6 +988,95 @@ class WorkflowPolicyFixture:
 
 
 class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
+    def test_base_controlled_workflow_trust_shape(self):
+        path = ROOT / ".github/workflows/workflow-trust-check.yml"
+        self.assertTrue(path.is_file())
+        # Pin the complete privileged-event surface, including every command.
+        self.assertEqual(path.read_text(encoding="utf-8"), textwrap.dedent('''\
+            name: Workflow trust check
+
+            on:
+              pull_request_target:
+                types: [opened, synchronize, reopened]
+                branches: [devel, main]
+
+            permissions:
+              contents: read
+
+            jobs:
+              workflow-trust:
+                name: workflow-trust
+                runs-on: ubuntu-24.04
+                steps:
+                  - name: Check out base policy
+                    uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+                    with:
+                      ref: ${{ github.event.pull_request.base.sha }}
+                      persist-credentials: false
+                  - name: Check candidate workflow data
+                    shell: bash
+                    env:
+                      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+                    run: |
+                      [[ "$HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]]
+                      git fetch --no-tags --depth=1 origin "+${HEAD_SHA}:refs/pr-head"
+                      mkdir -p "$RUNNER_TEMP/pr-tree"
+                      git archive refs/pr-head .github/workflows | tar -x -C "$RUNNER_TEMP/pr-tree"
+                      python3 -I -B "$GITHUB_WORKSPACE/tools/ci/check_workflow_trusted_checkout.py" --root "$RUNNER_TEMP/pr-tree"
+            '''))
+
+    def test_base_controlled_workflow_trust_failure_paths(self):
+        workflow = (ROOT / ".github/workflows/workflow-trust-check.yml").read_text(encoding="utf-8")
+        step = steps(jobs(workflow)["workflow-trust"])[1]
+        script = value(step, "run", 8)
+        stub = textwrap.dedent('''\
+            git() {
+              case "$1" in
+                fetch)
+                  [ "$#" = 5 ] && [ "$2" = --no-tags ] && [ "$3" = --depth=1 ] &&
+                    [ "$4" = origin ] && [ "$5" = "+${HEAD_SHA}:refs/pr-head" ] || return 20
+                  [ "$MODE" != fetch-error ] || return 21 ;;
+                archive)
+                  [ "$#" = 3 ] && [ "$2" = refs/pr-head ] && [ "$3" = .github/workflows ] || return 22
+                  printf workflow-data
+                  [ "$MODE" != archive-error ] || return 23 ;;
+                *) return 24 ;;
+              esac
+            }
+            tar() {
+              [ "$#" = 3 ] && [ "$1" = -x ] && [ "$2" = -C ] &&
+                [ "$3" = "$RUNNER_TEMP/pr-tree" ] || return 25
+              cat > /dev/null
+              [ "$MODE" != tar-error ] || return 26
+            }
+            python3() {
+              [ "$#" = 5 ] && [ "$1" = -I ] && [ "$2" = -B ] &&
+                [ "$3" = "$GITHUB_WORKSPACE/tools/ci/check_workflow_trusted_checkout.py" ] &&
+                [ "$4" = --root ] && [ "$5" = "$RUNNER_TEMP/pr-tree" ] || return 27
+              printf checked
+              [ "$MODE" != checker-error ] || return 28
+            }
+            ''')
+        with tempfile.TemporaryDirectory(prefix="workflow data ") as directory:
+            for mode, expected in (("ok", 0), ("fetch-error", 21), ("archive-error", 23),
+                                   ("tar-error", 26), ("checker-error", 28), ("bad-destination", 1)):
+                root = Path(directory) / mode
+                root.mkdir()
+                if mode == "bad-destination":
+                    (root / "pr-tree").touch()
+                with self.subTest(mode=mode):
+                    result = run_bash_script(stub + script, env=dict(os.environ, MODE=mode,
+                        HEAD_SHA="a" * 40, RUNNER_TEMP=str(root), GITHUB_WORKSPACE=str(ROOT)),
+                        capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertEqual(result.stdout, "checked" if mode in ("ok", "checker-error") else "")
+            for sha in ("", "main", "a" * 39, "a" * 41, "g" * 40, "$(exit 0)", "a" * 40 + "\n"):
+                with self.subTest(sha=sha):
+                    result = run_bash_script(stub + script, env=dict(os.environ, MODE="ok", HEAD_SHA=sha,
+                        RUNNER_TEMP=directory, GITHUB_WORKSPACE=str(ROOT)), capture_output=True, text=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+
     def test_xvfb_workflow_servers_do_not_reset_between_clients(self):
         for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
             for script in workflow_run_scripts(path.read_text(encoding="utf-8")):
@@ -1115,6 +1204,11 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         self.assertEqual(value(report, "ref", 10), "${{ github.sha }}")
         self.assertEqual(value(report, "persist-credentials", 10), "false")
         source = jobs(reusable)["changes"]
+        pr_checkout, other_checkout = steps(source)[:2]
+        self.assertEqual(value(pr_checkout, "if", 8), "github.event_name == 'pull_request'")
+        self.assertEqual(value(pr_checkout, "ref", 10), "${{ github.event.pull_request.head.sha }}")
+        self.assertEqual(value(pr_checkout, "persist-credentials", 10), "false")
+        self.assertEqual(value(other_checkout, "if", 8), "github.event_name != 'pull_request'")
         self.assertIn("ref: ${{ github.event_name == 'schedule' && 'devel' || github.sha }}", source)
         self.assertIn('"head_sha=$sha" >> $env:GITHUB_OUTPUT', source)
         self.assertIn("head_sha: ${{ steps.source.outputs.head_sha }}", source)
@@ -1184,7 +1278,14 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     if "uses: actions/checkout@" not in checkout:
                         continue
                     with self.subTest(job=job_id):
-                        refresh = blocks[index + 1]
+                        refresh_index = index + 1
+                        if "uses: actions/checkout@" in blocks[refresh_index]:
+                            # The two checkout steps are mutually exclusive;
+                            # both paths must reach the same immediate refresh.
+                            self.assertEqual(value(checkout, "if", 8), "github.event_name == 'pull_request'")
+                            self.assertEqual(value(blocks[refresh_index], "if", 8), "github.event_name != 'pull_request'")
+                            refresh_index += 1
+                        refresh = blocks[refresh_index]
                         self.assertTrue(refresh.startswith("      - name: Refresh frozen preset bytes\n"))
                         self.assertEqual(value(refresh, "shell", 8), "bash")
                         self.assertEqual(value(refresh, "run", 8), refresh_script)
@@ -1861,7 +1962,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
     def test_relocated_windows_job_definitions_are_pinned(self):
         # Retain whole-job pins after moving the full Windows coverage out of CI.
         expected = {
-            "changes": "719c7357c8f60592b41f4299e01d25ded1e320489601aef0e79a279ff43000de",
+            "changes": "80fdf93700540ec94229a6e410156b2ab3239132308031d6282d69e116a4ba14",
             "windows-msvc": "7d9390c04323d060602c7a6c37bf22bfb8fd7809135f536b6c26e4df1ef05245",
             "windows-ucrt64": "0ae474df3586baed030dc5494ff59d9a91669ae94521f2d786410f80a2cba728",
             "windows-msvc-result": "2af91683329c582ac65a4b73b975bb19f2a83350dcd268be0c9039df2c3723b2",

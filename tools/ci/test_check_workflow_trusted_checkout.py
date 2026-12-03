@@ -56,10 +56,198 @@ PROOF_STEP = """\
     GH_REPO: ${{ github.repository }}
   run: |
     $ErrorActionPreference = 'Stop'
+    if ($env:REQUESTED -cnotmatch '^[0-9a-f]{40}$') {
+      throw 'bad sha'
+    }
     $uri = "https://api.github.com/repos/$env:GH_REPO/compare/$($env:REQUESTED)...main?per_page=1"
     $result = Invoke-RestMethod -Uri $uri
     if ($result.status -notin @('ahead', 'identical')) { throw 'untrusted commit' }
 """
+
+
+class GuardValueContractTests(unittest.TestCase):
+    """Guards must prove the complete immutable value under the checkout's condition."""
+
+    def document(self, expression="${{ inputs.commit }}"):
+        proof = PROOF_STEP
+        return checker.load_yaml(workflow(privileged_job(expression, before=proof)))
+
+    def result(self, document):
+        return checker.analyze("wf.yml", document).findings
+
+    def test_merge_and_review_payload_sources(self):
+        for source in ("pull_request.merge_commit_sha", "pull_request.head.ref", "workflow_run.head_sha",
+                       "workflow_run.head_branch", "workflow_run.pull_requests.*.head.sha",
+                       "merge_group.head_sha", "merge_group.head_ref", "review.commit_id",
+                       "comment.commit_id", "comment.original_commit_id", "issue.pull_request.head.sha"):
+            with self.subTest(source=source):
+                self.assertEqual(len(findings(workflow(privileged_job("${{ github.event." + source + " }}")))), 1)
+        for ref in ("${{ github.sha }}", "${{ github.ref }}", "${{ github.ref_name }}", "''",
+                    "${{ github.event.pull_request.head.sha }}"):
+            for condition in ("", WINDOWS_PROOF_IF):
+                with self.subTest(event="merge_group", ref=ref, condition=condition):
+                    self.assertEqual(len(findings(workflow(privileged_job(ref, job_if=condition),
+                                                           on="on: merge_group\n"))), 1)
+
+    def test_checkout_status_and_ignored_guard_failures(self):
+        wide = "success() && " + " && ".join("inputs.x" + str(i) for i in range(13))
+        for condition in (None, "success()", "${{ inputs.enabled }}", "always()", "${{ !cancelled() }}",
+                          "FAILURE ()", "success() && !CANCELLED()", "success() || failure()",
+                          "!success()", "success() || inputs.enabled", "success() && inputs.enabled",
+                          "(success()) && !inputs.disabled", "success() && inputs.commit != ''",
+                          "success() &&", wide):
+            document = self.document()
+            checkout = document["jobs"]["build"]["steps"][-1]
+            if condition is not None:
+                checkout["if"] = condition
+            with self.subTest(condition=condition):
+                self.assertEqual(len(self.result(document)), int(condition is not None and (any(
+                    name in condition.lower() for name in ("always", "cancelled", "failure"))
+                    or condition in ("!success()", "success() || inputs.enabled", "success() &&", wide))))
+        for owner in ("step", "job"):
+            for value in (True, "${{ true }}", "${{ inputs.ignore }}", None, "", False, "${{ false }}", "${{false}}"):
+                document = self.document()
+                job = document["jobs"]["build"]
+                (job["steps"][0] if owner == "step" else job)["continue-on-error"] = value
+                with self.subTest(owner=owner, value=value):
+                    self.assertEqual(len(self.result(document)), int(value not in (False, "${{ false }}", "${{false}}")))
+
+    def test_exact_complete_expression_and_environment_scope(self):
+        for expression in ("${{ inputs.commit && 'main' }}", "${{ inputs.commit || 'main' }}",
+                           "${{ format('{0}', inputs.commit) }}", "${{ fromJSON(inputs.commit) }}",
+                           "prefix-${{ inputs.commit }}"):
+            document = self.document()
+            document["jobs"]["build"]["steps"][0]["env"]["REQUESTED"] = expression
+            with self.subTest(expression=expression):
+                self.assertEqual(len(self.result(document)), 1)
+                document["jobs"]["build"]["steps"][-1]["with"]["ref"] = expression
+                self.assertEqual(len(self.result(document)), 1)
+        document = self.document()
+        document["jobs"]["build"]["steps"][-1]["with"]["ref"] = "${{  inputs.commit  }}"
+        self.assertEqual(self.result(document), [])
+        for level in ("job", "workflow"):
+            for mutation in (None, "guard-override", "checkout-override", "null-guard", "null-checkout",
+                             "write-env", "action", "nested-env", "missing", "ambiguous", "unmodelled"):
+                document = self.document("${{ env.TARGET }}")
+                job = document["jobs"]["build"]
+                guard, checkout = job["steps"]
+                guard["env"]["REQUESTED"] = "${{ env.TARGET }}"
+                scope = job if level == "job" else document
+                scope["env"] = {"TARGET": "${{ inputs.commit }}"}
+                if mutation == "guard-override":
+                    guard["env"]["TARGET"] = "${{ inputs.other }}"
+                elif mutation == "checkout-override":
+                    checkout["env"] = {"TARGET": "${{ inputs.other }}"}
+                elif mutation == "null-guard":
+                    guard["env"]["TARGET"] = None
+                elif mutation == "null-checkout":
+                    checkout["env"] = {"TARGET": None}
+                elif mutation == "write-env":
+                    job["steps"].insert(1, {"run": 'echo "TARGET=$OTHER" >> "$GITHUB_ENV"'})
+                elif mutation == "action":
+                    job["steps"].insert(1, {"uses": "other/action@v1"})
+                elif mutation == "nested-env":
+                    scope["env"] = {"TARGET": "${{ env.ALIAS }}", "ALIAS": "${{ inputs.commit }}"}
+                elif mutation == "missing":
+                    guard["env"]["TARGET"] = "${{ inputs.commit }}"
+                    scope.pop("env")
+                elif mutation == "ambiguous":
+                    scope["env"]["target"] = "main"
+                elif mutation == "unmodelled":
+                    checkout["env"] = []
+                with self.subTest(level=level, mutation=mutation):
+                    self.assertEqual(len(self.result(document)), int(mutation is not None))
+
+    def test_history_requires_sha_validation_and_label_requires_head_sha(self):
+        branch = workflow(privileged_job("${{ inputs.commit }}", before=PROOF_STEP.replace(
+            "    if ($env:REQUESTED -cnotmatch '^[0-9a-f]{40}$') {\n      throw 'bad sha'\n    }\n", "")))
+        self.assertEqual(len(findings(branch)), 1)
+        self.assertEqual(self.result(self.document()), [])
+        for ref in ("github.head_ref", "github.event.pull_request.head.ref", "github.event.pull_request.head.sha",
+                    "github.event.pull_request.merge_commit_sha", "github.ref", "github.sha"):
+            text = workflow(privileged_job("${{ " + ref + " }}", job_if=WINDOWS_PROOF_IF), on="on: pull_request\n")
+            with self.subTest(ref=ref):
+                self.assertEqual(len(findings(text)), int(ref != "github.event.pull_request.head.sha"))
+
+    def test_guard_across_jobs_requires_successful_needs_and_global_scope(self):
+        for dependency in (None, "prove", ["prove"], "missing", "${{ inputs.job }}"):
+            for condition in (None, "success()", "always()", "${{ !cancelled() }}", "failure()", "!success()"):
+                document = self.document()
+                job = document["jobs"]["build"]
+                guard = job["steps"].pop(0)
+                document["jobs"]["prove"] = {"runs-on": "ubuntu-24.04", "steps": [guard]}
+                if dependency is not None:
+                    job["needs"] = dependency
+                if condition is not None:
+                    job["if"] = condition
+                with self.subTest(dependency=dependency, condition=condition):
+                    clean = dependency in ("prove", ["prove"]) and condition in (None, "success()")
+                    self.assertEqual(len(self.result(document)), int(not clean))
+        for ignored in ("step", "job"):
+            document = self.document()
+            job = document["jobs"]["build"]
+            guard = job["steps"].pop(0)
+            producer = {"runs-on": "ubuntu-24.04", "steps": [guard]}
+            (guard if ignored == "step" else producer)["continue-on-error"] = True
+            document["jobs"]["prove"] = producer
+            job["needs"] = "prove"
+            self.assertEqual(len(self.result(document)), 1)
+        document = self.document("${{ env.TARGET }}")
+        job = document["jobs"]["build"]
+        guard = job["steps"].pop(0)
+        guard["env"]["REQUESTED"] = "${{ env.TARGET }}"
+        job["env"] = {"TARGET": "${{ inputs.commit }}"}
+        document["jobs"]["prove"] = {"runs-on": "ubuntu-24.04", "env": job["env"], "steps": [guard]}
+        job["needs"] = "prove"
+        self.assertEqual(len(self.result(document)), 1)
+
+    def test_all_history_paths_require_complete_fatal_sha_validation(self):
+        validation = '[[ "$REQUESTED" =~ ^[0-9a-fA-F]{40}$ ]]'
+        scripts = ('git merge-base --is-ancestor "$REQUESTED" origin/main',
+                   '''status=$(gh api "repos/owner/repo/compare/$REQUESTED...main" --jq '.status')
+if [[ "$status" != ahead && "$status" != identical ]]; then exit 1; fi''',
+                   '''comparison=$(curl --fail --silent --show-error "https://api.github.com/repos/owner/repo/compare/$REQUESTED...main")
+status=$(jq -er '.status' <<< "$comparison")
+if [[ "$status" != ahead && "$status" != identical ]]; then exit 1; fi''')
+        for script in scripts:
+            for prefix, suffix, expected in ((validation + "\n", "", 0), ("", "", 1),
+                                              (validation + " || true\n", "", 1),
+                                              (validation.replace("REQUESTED", "OTHER") + "\n", "", 1),
+                                              (validation.replace("{40}", "{1,40}") + "\n", "", 1),
+                                              (validation[:-1] + "\n", "", 1),
+                                              (validation + "\n", '\necho "TARGET=main" >> "$GITHUB_ENV"', 1)):
+                document = self.document()
+                guard = document["jobs"]["build"]["steps"][0]
+                guard.update(shell="bash", run=prefix + script + suffix)
+                with self.subTest(script=script, prefix=prefix, suffix=suffix):
+                    self.assertEqual(len(self.result(document)), expected)
+
+    def test_runtime_environment_changes_cannot_hide_behind_trusted_declarations(self):
+        for declared in ("main", "${{ inputs.commit }}", "", None):
+            document = self.document("${{ env.TARGET }}")
+            job = document["jobs"]["build"]
+            job["env"] = {"TARGET": declared}
+            job["steps"][0]["env"]["REQUESTED"] = "${{ env.TARGET }}"
+            job["steps"].insert(1, {"env": {"OTHER": "${{ inputs.other }}"},
+                                   "run": 'echo "TARGET=$OTHER" >> "$GITHUB_ENV"'})
+            with self.subTest(declared=declared):
+                self.assertEqual(len(self.result(document)), 1)
+        # An explicit trusted step binding wins over the mutable job binding.
+        job["steps"][-1]["env"] = {"TARGET": "main"}
+        self.assertEqual(self.result(document), [])
+
+    def test_event_exclusion_is_proved_under_both_job_and_step_conditions(self):
+        for owner in ("job", "step"):
+            for condition, expected in (("github.event_name != 'pull_request'", 0),
+                                        ("github.event_name == 'push'", 0),
+                                        ("github.event_name != 'pull_request' || inputs.bypass", 1),
+                                        ("(((", 1), ("", 1),
+                                        (" && ".join("inputs.x" + str(i) for i in range(13)), 1)):
+                document = checker.load_yaml(workflow(privileged_job("${{ github.sha }}"), on="on: pull_request\n"))
+                job = document["jobs"]["build"]
+                (job if owner == "job" else job["steps"][0])["if"] = condition
+                with self.subTest(owner=owner, condition=condition):
+                    self.assertEqual(len(self.result(document)), expected)
 
 
 class ReaderTests(unittest.TestCase):
@@ -353,24 +541,15 @@ class PullRequestDefaultTests(unittest.TestCase):
             with self.subTest(trigger=trigger):
                 self.assertEqual(self.result(document), [])
 
-    def test_label_guard_covers_defaults_and_context_refs_only_on_relevant_events(self):
+    def test_label_guard_never_covers_defaults_or_mutable_context_refs(self):
         inputs_list = self.DEFAULTS + tuple({"ref": "${{ " + ref + " }}"} for ref in self.CONTEXT_REFS)
-        for inputs in inputs_list:
-            self.assertEqual(len(self.result(self.document(inputs))), 1)
-            self.assertEqual(self.result(self.document(inputs, condition=WINDOWS_PROOF_IF)), [])
         strict = ("github.event.pull_request.head.repo.full_name == github.repository && "
                   "contains(github.event.pull_request.labels.*.name, 'windows-proof')")
-        for event in self.EVENTS[1:-1]:
+        for event in self.EVENTS:
             for inputs in inputs_list:
-                with self.subTest(event=event, inputs=inputs):
-                    self.assertEqual(len(self.result(self.document(inputs, event=event, condition=WINDOWS_PROOF_IF))), 1)
-                    self.assertEqual(self.result(self.document(inputs, event=event, condition=strict)), [])
-        for inputs in inputs_list[:-1]:
-            document = self.document(inputs, condition=WINDOWS_PROOF_IF)
-            document["on"] = ["pull_request", "pull_request_target"]
-            self.assertEqual(self.result(document), [])
-        for inputs in inputs_list:
-            self.assertEqual(self.result(self.document(inputs, event="workflow_call", condition=WINDOWS_PROOF_IF)), [])
+                for condition in (WINDOWS_PROOF_IF, strict):
+                    with self.subTest(event=event, inputs=inputs, condition=condition):
+                        self.assertEqual(len(self.result(self.document(inputs, event=event, condition=condition))), 1)
 
     def test_incomplete_and_unmodelled_label_guards_do_not_clear_defaults(self):
         for condition in ("", "(((", "contains(github.event.pull_request.labels.*.name, 'windows-proof')",
@@ -395,7 +574,7 @@ class PullRequestDefaultTests(unittest.TestCase):
             job["env"] = {"TARGET": "${{ " + ref + " }}"}
             self.assertEqual(len(self.result(document)), 1)
             job["if"] = WINDOWS_PROOF_IF
-            self.assertEqual(self.result(document), [])
+            self.assertEqual(len(self.result(document)), 1)
             job.pop("if")
             job["steps"].insert(0, {"id": "pick", "env": job.pop("env"), "run": 'echo "sha=$TARGET" >> "$GITHUB_OUTPUT"'})
             job["steps"][-1]["with"]["ref"] = "${{ needs.plan.outputs.commit }}"
@@ -527,7 +706,7 @@ class TransitiveTaintTests(unittest.TestCase):
                 - run: echo
             """
         ) + textwrap.indent(privileged_job("${{ needs.a.outputs.x }}"), "  ")
-        self.assertEqual(findings(cycle), [])
+        self.assertEqual(len(findings(cycle)), 1)
         missing = workflow(privileged_job("${{ needs.ghost.outputs.sha }}"))
         self.assertEqual([item.atoms for item in findings(missing)], [("unresolved needs.ghost.outputs.sha",)])
 
@@ -607,12 +786,14 @@ class StepGuardTests(unittest.TestCase):
           env:
             COMMIT: ${{ inputs.commit }}
           run: |
+            [[ "$COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]
             git fetch --no-tags origin main
             git merge-base --is-ancestor "$COMMIT" origin/main
         """
         self.assertEqual(findings(workflow(privileged_job("${{ inputs.commit }}", before=guard))), [])
 
     def bash_findings(self, script, shell="bash", runner="ubuntu-24.04", defaults=""):
+        script = '[[ "$REQUESTED_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]\n' + script
         guard = (
             "- name: Prove trusted history\n"
             + (f"  shell: {shell}\n" if shell is not None else "")
@@ -673,7 +854,7 @@ class StepGuardTests(unittest.TestCase):
         for default, step_shell, expected in (("bash", None, 0), ("bash {0}", None, 1),
                                              ("pwsh", None, 1), ("bash {0}", "bash", 0)):
             with self.subTest(default=default, step_shell=step_shell):
-                step = {"run": proof, "env": {"REQUESTED_COMMIT": "${{ inputs.commit }}"}}
+                step = {"run": '[[ "$REQUESTED_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]\n' + proof, "env": {"REQUESTED_COMMIT": "${{ inputs.commit }}"}}
                 if step_shell is not None:
                     step["shell"] = step_shell
                 job = {"runs-on": "windows-2022", "defaults": {"run": {"shell": default}},
@@ -750,7 +931,8 @@ class StepGuardTests(unittest.TestCase):
                 self.assertEqual(len(findings(workflow(privileged_job("${{ inputs.commit }}", before=partial)))), 1)
 
     def test_missing_or_unknown_guard_metadata_is_not_trusted(self):
-        proof = 'git merge-base --is-ancestor "$REQUESTED_COMMIT" origin/main'
+        proof = ('[[ "$REQUESTED_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]\n'
+                 'git merge-base --is-ancestor "$REQUESTED_COMMIT" origin/main')
         variants = ({"run": None}, {"run": ""}, {"env": None}, {"env": {}},
                     {"env": {"BAD-NAME": "${{ inputs.commit }}"}}, {"shell": None},
                     {"env": {"REQUESTED_COMMIT": "${{ inputs.commit }}", "requested_commit": "main"}},
@@ -848,7 +1030,7 @@ class LabelGuardTests(unittest.TestCase):
 
     def test_windows_proof_pattern_is_quiet(self):
         self.assertEqual(self.run_if(WINDOWS_PROOF_IF), [])
-        self.assertEqual(self.run_if(WINDOWS_PROOF_IF, "${{ github.head_ref }}"), [])
+        self.assertEqual(len(self.run_if(WINDOWS_PROOF_IF, "${{ github.head_ref }}")), 1)
 
     def test_only_exact_trust_labels_authorize_pull_request_heads(self):
         for label, expected in (("windows-proof", 0), ("bug", 1), ("Windows-Proof", 1),
@@ -860,7 +1042,7 @@ class LabelGuardTests(unittest.TestCase):
             )
             for ref in (self.PR_HEAD, "", "${{ github.sha }}"):
                 with self.subTest(label=label, ref=ref):
-                    self.assertEqual(len(self.run_if(condition, ref)), expected)
+                    self.assertEqual(len(self.run_if(condition, ref)), expected if ref == self.PR_HEAD else 1)
 
     def test_untrusted_label_disjunction_does_not_authorize_checkout(self):
         repo = "github.event.pull_request.head.repo.full_name == github.repository"
