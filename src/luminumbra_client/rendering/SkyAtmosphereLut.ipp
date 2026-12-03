@@ -625,6 +625,7 @@ bool SkyAtmosphereLut::ensure_skyview_compute_resources() {
     if (m_skyview_ssbo == 0) {
         glGenBuffers(1, &m_skyview_ssbo);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_skyview_ssbo);
+        PassGl::label_gl_object(GL_BUFFER, m_skyview_ssbo, "sky.lut.compute_ssbo");
         // Sized to the LARGEST LUT (sky-view 192x108 > transmittance 256x64 > multiscatter 32x32),
         // so the same SSBO is reused as the dispatch target + PBO upload source for all three.
         glBufferData(GL_SHADER_STORAGE_BUFFER,
@@ -642,8 +643,8 @@ void allocate_empty_lut_texture(GLuint& tex, int width, int height, const char* 
     if (tex != 0)
         return;
     glGenTextures(1, &tex);
-    PassGl::label_gl_object(GL_TEXTURE, tex, label);
     glBindTexture(GL_TEXTURE_2D, tex);
+    PassGl::label_gl_object(GL_TEXTURE, tex, label); // a texture name is only labelable once bound
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, width, height, 0, GL_RGB, GL_FLOAT, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -821,6 +822,7 @@ bool SkyAtmosphereLut::submit_deferred_sky_view(const glm::vec3& sun_dir_world) 
         if (m_deferred_pbo == 0)
             return false;
         glBindBuffer(GL_COPY_WRITE_BUFFER, m_deferred_pbo);
+        PassGl::label_gl_object(GL_BUFFER, m_deferred_pbo, "sky.lut.deferred_readback");
         constexpr GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
         glBufferStorage(
             GL_COPY_WRITE_BUFFER, static_cast<GLsizeiptr>(kSkyViewBytes), nullptr, flags);
@@ -896,8 +898,8 @@ void SkyAtmosphereLut::reduce_sky_view_ambient(const glm::vec3& sun_dir_world) {
 void SkyAtmosphereLut::upload_texture(
     GLuint& tex, int width, int height, const std::vector<glm::vec3>& cpu, const char* label) {
     glGenTextures(1, &tex);
-    PassGl::label_gl_object(GL_TEXTURE, tex, label);
     glBindTexture(GL_TEXTURE_2D, tex);
+    PassGl::label_gl_object(GL_TEXTURE, tex, label); // a texture name is only labelable once bound
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, width, height, 0, GL_RGB, GL_FLOAT, cpu.data());
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);

@@ -679,17 +679,12 @@ class NamedPassWiring(unittest.TestCase):
         kinds = {'Buffers': 'GL_BUFFER', 'Textures': 'GL_TEXTURE', 'Framebuffers': 'GL_FRAMEBUFFER',
                  'VertexArrays': 'GL_VERTEX_ARRAY', 'Renderbuffers': 'GL_RENDERBUFFER',
                  'Queries': 'GL_QUERY'}
-        # The sky LUT source is an input hash of the shader-scene gate, so labelling
-        # it waits for a regeneration of that gate's reference manifest.
-        hash_pinned = {'rendering/SkyAtmosphereLut.ipp'}
         files = sorted((CLIENT / 'rendering').rglob('*')) + sorted((CLIENT / 'ui/gl3').rglob('*'))
         for path in files:
             if path.suffix not in ('.h', '.cpp', '.ipp'):
                 continue
             source = read(path)
             relative = path.relative_to(CLIENT).as_posix()
-            if relative in hash_pinned:
-                continue
             for site in re.finditer(r'gl(?:Gen|Create)(Buffers|Textures|Framebuffers|VertexArrays|'
                                     r'Renderbuffers|Queries)\(([^;]+)\);', source):
                 kind, arguments = site.groups()
@@ -717,6 +712,25 @@ class NamedPassWiring(unittest.TestCase):
                                  r'(?:GL_PROGRAM|(?:\w+::)*kLabelProgram),\s*' + program.group(1) + r'\s*,',
                                  f'{relative}: label program {program.group(1)} after creation')
         self.assertEqual(used, set(deferred), 'remove stale deferred-label exceptions')
+
+    def test_sky_lut_objects_are_labelled_after_their_first_bind(self):
+        # glObjectLabel is skipped for a generated name that was never bound, so a
+        # label placed between glGen and glBind leaves the object unnamed in captures.
+        source = read(CLIENT / 'rendering/SkyAtmosphereLut.ipp')
+        sites = list(re.finditer(r'glGen(Buffers|Textures)\(1,\s*&([\w.]+)\);', source))
+        self.assertEqual(len(sites), 4, 'name every new sky LUT allocation here')
+        for site in sites:
+            kind, name = site.groups()
+            bind, identifier = (('glBindBuffer', 'GL_BUFFER') if kind == 'Buffers'
+                                else ('glBindTexture', 'GL_TEXTURE'))
+            end = source.find('\n}\n', site.end())
+            body = source[site.end():end]
+            with self.subTest(name=name):
+                bound = re.search(re.escape(bind) + r'\([^;]*\b' + re.escape(name) + r'\);', body)
+                self.assertIsNotNone(bound, f'{name}: bind after generation')
+                labelled = re.search(r'label_gl_object\(\s*' + identifier + r',\s*' + re.escape(name) + r'\s*,', body)
+                self.assertIsNotNone(labelled, f'{name}: label the object')
+                self.assertGreater(labelled.start(), bound.start(), f'{name}: label after the first bind')
 
     def test_shader_program_names_survive_cache_hits_and_reload(self):
         shader = read(CLIENT / 'rendering/Shader.cpp')
