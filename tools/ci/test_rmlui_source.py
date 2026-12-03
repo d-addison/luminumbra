@@ -1303,6 +1303,75 @@ class DeliveryRefusals(unittest.TestCase):
     def test_git_post_exit_inventory_refuses_two_link_admin_file(self):
         self.git_with_two_link_inventory(remove_after_live_scan=False)
 
+    def git_with_admin_symlink(self, *, remove_after_live_scan, location=".git"):
+        root = self.w.root.parent
+        (root / ".git").mkdir(parents=True)
+        probe = root / location / "tjdVJTC"
+        real_inventory = M.inventory
+        live_scans = final_scans = 0
+        def scan(source, **kwargs):
+            nonlocal live_scans, final_scans
+            live = kwargs.get("live_git", False)
+            if live:
+                live_scans += 1
+                if live_scans == 1:
+                    os.symlink("elsewhere", probe)
+            else:
+                final_scans += 1
+            try:
+                result = real_inventory(source, **kwargs)
+            finally:
+                if live and remove_after_live_scan and probe.is_symlink():
+                    probe.unlink()
+            if live:
+                self.assertNotIn(probe.relative_to(root).as_posix(), result)
+            return result
+        with mock.patch.object(M, "inventory", side_effect=scan):
+            if remove_after_live_scan:
+                self.assertTrue(M.git(root, "--version").startswith(b"git version"))
+            else:
+                pattern = r"nonordinary source entry: " + re.escape(probe.relative_to(root).as_posix()) + r" mode=0o120"
+                with self.assertRaisesRegex(M.Refusal, pattern):
+                    M.git(root, "--version")
+                self.assertTrue(probe.is_symlink())
+        self.assertGreaterEqual(live_scans, 1)
+        self.assertFalse(self.w.root.exists())
+
+    def test_git_live_scan_skips_transient_git_symlink_probe(self):
+        self.git_with_admin_symlink(remove_after_live_scan=True)
+
+    def test_git_post_exit_inventory_refuses_git_symlink(self):
+        self.git_with_admin_symlink(remove_after_live_scan=False)
+
+    def test_git_live_scan_still_refuses_symlink_outside_git(self):
+        self.git_with_admin_symlink(remove_after_live_scan=False, location=".")
+
+    def test_inventory_live_skips_git_symlink_without_following_or_counting_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".git" / "refs").mkdir(parents=True)
+            (root / "outside").mkdir()
+            (root / "outside" / "large").write_bytes(b"x" * 64)
+            (root / "source").write_bytes(b"ok")
+            (root / ".git" / "tjdVJTC").symlink_to(root / "outside", target_is_directory=True)
+            (root / ".git" / "refs" / "probe").symlink_to("source")
+            allowed = {".git", ".git/refs", "outside"}
+            # The storage bound equals the regular file bytes, so a counted link would exceed it.
+            with mock.patch.object(M, "STORAGE_BYTES", 66):
+                live = M.inventory(root, live_git=True, allowed_directories=allowed)
+            self.assertEqual(set(live), {"outside/large", "source"})
+            for kwargs in ({}, {"allowed_directories": allowed}):
+                with self.subTest(strict=kwargs), \
+                        self.assertRaisesRegex(M.Refusal, r"nonordinary source entry: \.git/(tjdVJTC|refs/probe) mode=0o120"):
+                    M.inventory(root, **kwargs)
+            (root / ".git" / "tjdVJTC").unlink()
+            (root / ".git" / "refs" / "probe").unlink()
+            (root / "link").symlink_to("source")
+            for live_git in (False, True):
+                with self.subTest(live_git=live_git), \
+                        self.assertRaisesRegex(M.Refusal, r"nonordinary source entry: link mode=0o120"):
+                    M.inventory(root, live_git=live_git)
+
     def test_git_zero_link_admin_entry_is_live_only(self):
         root = self.w.root.parent
         target = root / ".git/objects/tmp_obj_1"
@@ -1629,6 +1698,10 @@ class DeliveryRefusals(unittest.TestCase):
                     return StatFields(info, st_mode=mode, st_nlink=links) if Path(candidate) == target else info
                 with mock.patch.object(M.os, "lstat", side_effect=inspect):
                     for live in (False, True):
+                        if live and mode == stat.S_IFLNK and name.startswith(".git/"):
+                            # Git's transient core.symlinks probe: skipped, not recorded.
+                            self.assertNotIn(name, M.inventory(root, live_git=True))
+                            continue
                         with self.assertRaises(M.Refusal) as refused:
                             M.inventory(root, live_git=live)
                         self.assertEqual(str(refused.exception),
