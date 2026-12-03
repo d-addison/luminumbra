@@ -21,6 +21,51 @@ visible in the debug HUD and diagnostic snapshots. Normal presets still lack
 the injected immutable fixture, so the default request does not establish native
 Ladder activation or qualification.
 
+## Native diagnostics measurement
+
+`--far-ladder-diagnostics` opts into session authority binding for measurement.
+It is honored only while systems.json `render.far_world_ladder.enabled` is not
+false. Its finite chunk-index ceiling derives from the streaming resident budget
+and default parked-byte budget; tile/window limits remain separate. It changes
+no shipping defaults or authority rules revision.
+
+Benchmark JSON records `far_world.diagnostics_binding` separately from frame
+selection refusals: `enabled`, `attempted`, `attached`, `refused` are booleans;
+`refusal` is the binding refusal name, `error` retains at most 255 bytes of host
+error text, and `epoch` is the uint64 world epoch passed to configuration.
+`enabled:false` means the diagnostics object does not exist; when systems.json
+suppresses the flag, `error` names the disabled setting. A host attachment
+refusal can have `refusal:"None"` after successful configuration; inspect
+`refused` and `error` together. Missing cave policy records `InvalidCavePolicy`.
+
+The capture validator rejects any capture with
+`cli:--far-ladder-diagnostics` in `debug_overrides.active` whose measured frames
+never have `effective_mode:"ladder"`, even without `--ladder-baseline`. The error
+includes the measured frame count, effective-mode and selection-refusal counts,
+and binding refusal name/text, or says the binding outcome was not recorded.
+
+For the native reference pair, merge `render.far_world_ladder.enabled:false`
+into a systems document for the Legacy run. Pass it with
+`--systems-config legacy-systems.json`; omitting the diagnostics flag alone
+still requests Ladder because systems.json defaults to Ladder. For example,
+add these arguments to the otherwise identical capture commands:
+
+```sh
+# Legacy reference: legacy-systems.json contains the disabled render setting.
+--systems-config legacy-systems.json --declare-render-overrides legacy-overrides.json
+# Ladder measurement: ladder-systems.json leaves enabled true or absent.
+--systems-config ladder-systems.json --far-ladder-diagnostics --declare-render-overrides ladder-overrides.json
+```
+
+`--systems-config` is outside the benchmark's known option list and must be
+declared as `"cli:--systems-config":"legacy-systems.json"` (or the Ladder path).
+The Ladder declaration also includes `"cli:--far-ladder-diagnostics":"true"`.
+Use v3 for `--declare-render-overrides`, whose object must exactly match all
+observed render overrides. The Ladder run must show effective Ladder on settled
+measured frames; use `--ladder-baseline` to require every measured frame to meet
+the full Ladder coverage and authority checks. Keep profile, capture size,
+warmup and measured frame count identical within each reference pair.
+
 ## Legacy refusal fallback
 
 Effective Legacy advances and submits terrain and its water sheets after a

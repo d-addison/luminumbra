@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import perf
 import render_contract as contract
 import validate_render_capture as capture
-from test_perf import far_capture, update_far_summary
+from test_perf import far_capture, refused_diagnostics_capture, update_far_summary
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 QUALIFIED = 'NVIDIA GeForce RTX 5070 Ti'
@@ -121,6 +121,38 @@ def refresh_pass_statistics(data):
 
 
 class RenderContractTests(unittest.TestCase):
+    def test_diagnostics_binding_refusal_runs_through_v3_and_capture_validator(self):
+        data = artifact()
+        refused = refused_diagnostics_capture()
+        templates = data['frame_samples']
+        data.update(refused)
+        data['frame_samples'] = [dict(copy.deepcopy(templates[index % len(templates)]),
+                                     frame=400 + index, gpu_frame=400 + index)
+                                 for index in range(240)]
+        data['excluded_windows'] = [dict(first_frame=0, last_frame=399, reason='warmup'),
+                                   dict(first_frame=640, last_frame=640,
+                                        reason='report and optional screenshot')]
+        data['workload']['expected_frames'] = 240
+        for name in contract.METRICS:
+            values = [row[name] for row in data['frame_samples']]
+            summary = perf.summarize(values, 'ms')
+            data['distribution'][name].update({key: summary[key] for key in contract.STATS})
+            data['distribution'][name]['sample_count'] = 240
+            data['avg'][name] = sum(values) / len(values)
+        data['debug_overrides']['declared'] = dict(data['debug_overrides']['active'])
+        for reader in (lambda document: contract.validate(document, QUALIFIED),
+                       lambda document: capture.validate(document, args())):
+            with self.assertRaisesRegex(ValueError, 'Source capture membership exceeds its limit'):
+                reader(data)
+            # A complete capture with the flag absent remains accepted by both readers.
+            control = copy.deepcopy(data)
+            control['debug_overrides'] = dict(active={}, declared={})
+            reader(control)
+            control['debug_overrides'] = copy.deepcopy(data['debug_overrides'])
+            control['far_world']['frames'][-1]['effective_mode'] = 'ladder'
+            update_far_summary(control)
+            reader(control)
+
     def test_session_baseline_rejects_stale_or_missing_authority(self):
         data = artifact()
         data['far_world'] = far_capture()['far_world']

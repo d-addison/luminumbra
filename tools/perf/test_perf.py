@@ -92,7 +92,77 @@ def update_far_summary(data):
     data['far_world']['summary'] = summary
 
 
+def refused_diagnostics_capture():
+    data = far_capture()
+    template = data['far_world']['frames'][0]
+    data.update(frames=240, warmup_frames=400,
+                debug_overrides={'active': {'cli:--far-ladder-diagnostics': 'true'}})
+    data['far_world']['frames'] = [dict(copy.deepcopy(template), frame=400 + index,
+        effective_mode='legacy', refusal='ImmutableAuthorityUnavailable', coverage_settled=False,
+        content_identity='0', authority_kind='fixture', world_epoch=0, committed_generation=0,
+        serving_committed_generation=0, serving_serial=0, target_serial=0,
+        manifest_fingerprint='0', latest_target_ready=False, source_error=0, capture_error=0,
+        refresh_work=None) for index in range(240)]
+    data['far_world']['diagnostics_binding'] = dict(enabled=True, attempted=True, attached=False,
+        refused=True, refusal='None', error='Source capture membership exceeds its limit.', epoch=7)
+    update_far_summary(data)
+    return data
+
+
 class FarModeReportingTest(unittest.TestCase):
+    def test_requested_diagnostics_never_ladder_names_binding_refusal(self):
+        data = refused_diagnostics_capture()
+        with self.assertRaisesRegex(ValueError, 'Source capture membership exceeds its limit') as raised:
+            perf.validate_far_world_reporting(data)
+        for fragment in ('diagnostics requested', '240 measured frames', "'legacy': 240",
+                         "'ImmutableAuthorityUnavailable': 240", 'binding refusal None'):
+            self.assertIn(fragment, str(raised.exception))
+
+    def test_refused_diagnostics_without_flag_remains_valid(self):
+        data = refused_diagnostics_capture()
+        data['debug_overrides']['active'].clear()
+        perf.validate_far_world_reporting(data)
+
+    def test_requested_diagnostics_with_one_ladder_frame_is_valid(self):
+        for value in ('true', 'false', '', '0'):
+            data = refused_diagnostics_capture()
+            data['debug_overrides']['active']['cli:--far-ladder-diagnostics'] = value
+            data['far_world']['frames'][-1]['effective_mode'] = 'ladder'
+            update_far_summary(data)
+            perf.validate_far_world_reporting(data)
+
+    def test_requested_diagnostics_missing_binding_or_frame_evidence(self):
+        for absent in ('diagnostics_binding', 'far_world'):
+            data = refused_diagnostics_capture()
+            if absent == 'far_world':
+                del data[absent]
+            else:
+                del data['far_world'][absent]
+            with self.subTest(absent=absent), self.assertRaisesRegex(ValueError, 'binding outcome not recorded'):
+                perf.validate_far_world_reporting(data)
+
+    def test_binding_shape_and_conflicting_outcome_are_refused_without_flag(self):
+        valid = refused_diagnostics_capture()['far_world']['diagnostics_binding']
+        mutations = [None, [], dict(valid, unexpected=1), dict(valid, attached=True)]
+        for key in valid:
+            missing = dict(valid)
+            del missing[key]
+            mutations.append(missing)
+        for key in ('enabled', 'attempted', 'attached', 'refused'):
+            mutations.extend(dict(valid, **{key: value}) for value in (0, 1, 'true', None))
+        for key in ('refusal', 'error'):
+            mutations.extend(dict(valid, **{key: value}) for value in (0, None, []))
+        mutations.extend(dict(valid, epoch=value) for value in (-1, 2**64, True, 1.0, '7', None))
+        for mutation in mutations:
+            data = refused_diagnostics_capture()
+            data['debug_overrides']['active'].clear()
+            data['far_world']['diagnostics_binding'] = mutation
+            with self.subTest(binding=mutation), self.assertRaisesRegex(ValueError, 'diagnostics binding'):
+                perf.validate_far_world_reporting(data)
+        for epoch in (0, 2**64 - 1):
+            data['far_world']['diagnostics_binding'] = dict(valid, epoch=epoch)
+            perf.validate_far_world_reporting(data)
+
     def test_zero_water_resolution_is_valid_for_diagnostic_captures(self):
         for index in range(4):
             with self.subTest(index=index):
