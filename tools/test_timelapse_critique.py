@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic array/manifest regressions for the time-lapse capture gates."""
+import ast
 import contextlib
 import io
 import json
@@ -62,7 +63,14 @@ def worst_case_native_verdict():
             water_mesh_horizon=dict.fromkeys(('above_horizon_triangles', 'tilted_above_horizon_triangles',
                 'near_vertical_triangles', 'triangles', 'unaudited_chunks'), 2**64-1),
             frame_health=reason, frame_health_flags=dict.fromkeys(
-                ('anomalous', 'likely_black_frame', 'likely_unlit', 'likely_blown'), False)))
+                ('anomalous', 'likely_black_frame', 'likely_unlit', 'likely_blown',
+                 'likely_edge_black_wedge', 'likely_bright_specks'), False),
+            analysis_width=2**31-1, analysis_height=2**31-1,
+            edge_black=dict(pixels=2**64-1, fraction=value,
+                            bbox=[2**31-1]*4, ring_luma=value,
+                            touches=dict.fromkeys(('left', 'right', 'top', 'bottom'), False)),
+            bright_specks=dict(count=2**64-1, per_megapixel=value, brightest_luma=value,
+                               evaluated=False, precipitation_particles=2**64-1)))
         if index:
             passages.append(dict(
                 direction='rising' if index % 2 else 'setting',
@@ -86,6 +94,12 @@ def worst_case_native_verdict():
              detail='rates/minute (1800 ticks); fail quantity iff p90 > bound and >= 3 exceedances; direction wraps'),
         dict(id='frame_health', measured=10000, limit=0, status='fail',
              detail='first anomalous frame index 9999: '+reason),
+        dict(id='edge_black_wedge', measured=10000, limit=0, status='fail',
+             detail='first flagged frame index 9999: pixels=18446744073709551615, '
+                    'fraction=0.020000, ring_luma=1.000000'),
+        dict(id='bright_specks', measured=10000, limit=0, status='fail',
+             detail='first flagged frame index 9999: count=18446744073709551615, '
+                    'per_megapixel=1000000.000000'),
         dict(id='run_complete', measured=None, limit=None, status='unmeasured', detail=reason)]
     checks += [dict(id=identifier, measured=value, limit=2., status='fail', detail='audit')
                for identifier in ('predawn_glow', 'night_horizon_row_step', 'water_above_horizon', 'water_near_vertical')]
@@ -134,6 +148,26 @@ class TemporalTests(unittest.TestCase):
             verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', checks=[])), encoding='utf-8')
             self.assertIsNone(tc.read_native_verdict(verdict)['flags'])
 
+    def test_edge_black_wedge_failure_blocks_strict(self):
+        self.assert_native_failure_blocks_strict("edge_black_wedge")
+
+    def test_bright_specks_failure_blocks_strict(self):
+        self.assert_native_failure_blocks_strict("bright_specks")
+
+    def assert_native_failure_blocks_strict(self, identifier):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            Image.fromarray(image(80).astype(np.uint8)).save(root / "frame_0.ppm")
+            (root / "frame_0.manifest.json").write_text(json.dumps(manifest(0)), encoding="utf-8")
+            verdict, output = root / "native.json", root / "report.json"
+            verdict.write_text(json.dumps(dict(schema="luminumbra.verdict.v1", checks=[
+                dict(id=identifier, status="fail")])), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = tc.main(["analyze", str(root), "--verdict", str(verdict),
+                                  "--json", str(output), "--strict"])
+            self.assertEqual(result, 1, identifier)
+            self.assertIn("NATIVE_" + identifier.upper(), json.loads(output.read_text())["flags"])
+
     def test_repeated_elevations_match_native_first_segment(self):
         # Mirrors CaptureVerdict.RepeatedElevationsUseFirstContainingSegment.
         self.assertEqual(tc.twilight_crossings([]), [])
@@ -171,9 +205,14 @@ class TemporalTests(unittest.TestCase):
         match = re.search(r'constexpr\s+std::size_t\s+kPythonVerdictByteLimit\s*=\s*([0-9\']+)\s*;', source)
         self.assertIsNotNone(match)
         self.assertEqual(int(match[1].replace("'", '')), tc.MAX_VERDICT_BYTES)
+        validator = (Path(__file__).resolve().parent / "release/validate_release_gates.py").read_text(encoding="utf-8")
+        limit = next(node.value for node in ast.parse(validator).body if isinstance(node, ast.Assign)
+                     and any(isinstance(target, ast.Name) and target.id == "VERDICT_LIMIT" for target in node.targets))
+        self.assertEqual(ast.literal_eval(limit), tc.MAX_VERDICT_BYTES)
 
     def test_maximum_native_verdict_is_read_and_analyzed(self):
         payload = json.dumps(worst_case_native_verdict(), separators=(',', ':')).encode('utf-8')
+        self.assertLessEqual(len(payload), tc.VERDICT_PRODUCER_BYTES)
         self.assertGreaterEqual(len(payload), 5*4*1024*1024)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -192,6 +231,36 @@ class TemporalTests(unittest.TestCase):
                 native = json.loads(output.read_text(encoding='utf-8'))['native_verdict']
                 self.assertEqual((native['verdict'], native['weather_pin']), ('fail', 'clear'))
         self.assertLessEqual(len(payload), tc.MAX_VERDICT_BYTES)
+
+    def test_native_verdict_producer_bytes_match_producer_test(self):
+        source = (Path(__file__).resolve().parents[1] /
+                  'test/rendering/capture_verdict_test.cpp').read_text(encoding='utf-8')
+        match = re.search(r'constexpr\s+std::size_t\s+kPythonVerdictProducerBytes\s*=\s*([0-9\']+)\s*;', source)
+        self.assertIsNotNone(match)
+        self.assertEqual(int(match[1].replace("'", '')), tc.VERDICT_PRODUCER_BYTES)
+
+    def test_worst_case_covers_native_frame_keys_and_check_ids(self):
+        source = (Path(__file__).resolve().parents[1] /
+                  'src/luminumbra_client/rendering/CaptureVerdict.cpp').read_text(encoding='utf-8')
+        record_source = source.split('records.push_back(', 1)[1].split('Json checks', 1)[0]
+        keys = set(re.findall(r'\{"(\w+)",', record_source))
+        keys.update(re.findall(r'\["(ground_band_luma)"\]', record_source))
+
+        def flattened_keys(value):
+            if isinstance(value, dict):
+                return set(value).union(*(flattened_keys(child) for child in value.values()))
+            if isinstance(value, list):
+                return set().union(*(flattened_keys(child) for child in value))
+            return set()
+
+        worst = worst_case_native_verdict()
+        self.assertTrue(keys)
+        self.assertEqual(keys - flattened_keys(worst['frame_records'][0]), set())
+        identifiers = set(re.findall(r'Check\(\s*"(\w+)"', source))
+        identifiers.update(re.findall(r'Check\(specks\s*\?\s*"(\w+)"', source))
+        identifiers.update(re.findall(r'Check\(specks\s*\?\s*"\w+"\s*:\s*"(\w+)"', source))
+        self.assertTrue(identifiers)
+        self.assertEqual(identifiers - {check['id'] for check in worst['checks']}, set())
 
     def test_native_verdict_exact_byte_boundary(self):
         with tempfile.TemporaryDirectory() as directory:

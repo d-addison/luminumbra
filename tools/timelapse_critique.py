@@ -37,7 +37,7 @@ T = {
 }
 NATIVE_CHECKS = ("twilight_cliff", "clear_moon_night_underexposed", "weather_churn",
                  "predawn_glow", "night_horizon_row_step", "water_above_horizon",
-                 "water_near_vertical", "frame_health")
+                 "water_near_vertical", "frame_health", "edge_black_wedge", "bright_specks")
 HARD_FLAGS = {"NATIVE_TWILIGHT_CLIFF", "TWILIGHT_CLIFF", "CLEAR_MOON_NIGHT_UNDEREXPOSED", "WEATHER_CHURN"}
 HARD_FLAGS.update("NATIVE_" + identifier.upper() for identifier in NATIVE_CHECKS)
 # Offline capture bounds: at most 10k frames, 16M pixels/frame, 1MiB/manifest.
@@ -65,8 +65,21 @@ VERDICT_COUNT_BYTES = len(str(MAX_FRAMES))
 VERDICT_INDEX_BYTES = len(str(MAX_FRAMES-1))
 VERDICT_REASON_BYTES = 2 + 6*512  # Quotes and worst-case escaped control bytes.
 VERDICT_FLAG_BYTES = _object_bytes({key: len("false") for key in (
-    "anomalous", "likely_black_frame", "likely_unlit", "likely_blown")})
-# Nine doubles plus tick, reason, four flags and optional ground double/null.
+    "anomalous", "likely_black_frame", "likely_unlit", "likely_blown",
+    "likely_edge_black_wedge", "likely_bright_specks")})
+# Analysis coordinates from RGB captures are bounded by MAX_PIXELS. Also cover
+# any nonnegative int32 dimensions/coordinates accepted by the native validator.
+VERDICT_PIXEL_BYTES = len(str(MAX_PIXELS))
+VERDICT_COORDINATE_BYTES = max(VERDICT_PIXEL_BYTES, len(str(2**31-1)))
+VERDICT_EDGE_BYTES = _object_bytes(dict(
+    pixels=VERDICT_TICK_BYTES, fraction=VERDICT_DOUBLE_BYTES,
+    bbox=2+4*VERDICT_COORDINATE_BYTES+3, ring_luma=VERDICT_DOUBLE_BYTES,
+    touches=_object_bytes({key: len("false") for key in ('left', 'right', 'top', 'bottom')})))
+VERDICT_SPECK_BYTES = _object_bytes(dict(
+    count=VERDICT_TICK_BYTES, per_megapixel=VERDICT_DOUBLE_BYTES,
+    brightest_luma=VERDICT_DOUBLE_BYTES, evaluated=len("false"),
+    precipitation_particles=VERDICT_TICK_BYTES))
+# Nine doubles plus tick, reason, six flags, ground double/null and defect metrics.
 VERDICT_FRAME_BYTES = _object_bytes({
     **{key: VERDICT_DOUBLE_BYTES for key in (
         "sun_elevation_degrees", "moon_illumination", "cloud_coverage",
@@ -74,6 +87,8 @@ VERDICT_FRAME_BYTES = _object_bytes({
         "wind_direction_degrees", "weather_intensity", "mean_display_luma")},
     "simulation_tick": VERDICT_TICK_BYTES, "frame_health": VERDICT_REASON_BYTES,
     "frame_health_flags": VERDICT_FLAG_BYTES,
+    "analysis_width": VERDICT_COORDINATE_BYTES, "analysis_height": VERDICT_COORDINATE_BYTES,
+    "edge_black": VERDICT_EDGE_BYTES, "bright_specks": VERDICT_SPECK_BYTES,
     "ground_band_luma": VERDICT_DOUBLE_BYTES,
     "sky_band_luma": VERDICT_DOUBLE_BYTES,
     "horizon_row_step_excess": VERDICT_DOUBLE_BYTES,
@@ -132,6 +147,17 @@ VERDICT_HEALTH_BYTES = _check_bytes(
     "frame_health", VERDICT_COUNT_BYTES, 1,
     VERDICT_REASON_BYTES+len("first anomalous frame index ")+VERDICT_INDEX_BYTES+len(": "))
 VERDICT_REFUSAL_BYTES = _check_bytes("run_complete", len("null"), len("null"), VERDICT_REASON_BYTES)
+# DefectCheck uses std::to_string: unit fractions have six decimal places;
+# speck rates are finite in [0, 1e6]. Counts are uint64, frame indices < MAX_FRAMES.
+VERDICT_DEFECT_PREFIX_BYTES = len("first flagged frame index ")+VERDICT_INDEX_BYTES
+VERDICT_EDGE_CHECK_BYTES = _check_bytes(
+    "edge_black_wedge", VERDICT_COUNT_BYTES, 1,
+    2+VERDICT_DEFECT_PREFIX_BYTES+len(": pixels=")+VERDICT_TICK_BYTES
+    +len(", fraction=")+len("0.020000")+len(", ring_luma=")+len("1.000000"))
+VERDICT_SPECK_CHECK_BYTES = _check_bytes(
+    "bright_specks", VERDICT_COUNT_BYTES, 1,
+    2+VERDICT_DEFECT_PREFIX_BYTES+len(": count=")+VERDICT_TICK_BYTES
+    +len(", per_megapixel=")+len("1000000.000000"))
 # Fixed envelope includes empty array brackets (contents added below), newline,
 # 12-byte git SHA, uint32 rules revision and a 512-byte reserve for build version.
 VERDICT_TOP_LEVEL_BYTES = 1+_object_bytes(dict(
@@ -140,7 +166,8 @@ VERDICT_TOP_LEVEL_BYTES = 1+_object_bytes(dict(
     frames=VERDICT_COUNT_BYTES, frame_records=2, checks=2, verdict=len("unmeasured")+2))
 VERDICT_PRODUCER_BYTES = (VERDICT_TOP_LEVEL_BYTES + MAX_FRAMES*(VERDICT_FRAME_BYTES+1)-1
                           + VERDICT_TWILIGHT_BYTES + VERDICT_MOON_BYTES + VERDICT_CHURN_BYTES
-                          + VERDICT_HEALTH_BYTES + VERDICT_REFUSAL_BYTES + VERDICT_BAND_CHECK_BYTES + 8)  # Between nine checks.
+                          + VERDICT_HEALTH_BYTES + VERDICT_REFUSAL_BYTES + VERDICT_BAND_CHECK_BYTES
+                          + VERDICT_EDGE_CHECK_BYTES + VERDICT_SPECK_CHECK_BYTES + 10)  # Commas between eleven checks.
 VERDICT_SAFETY_PERCENT = 25  # Allow serialization growth beyond the counted schema.
 VERDICT_MIB = 1024*1024
 MAX_VERDICT_BYTES = ((VERDICT_PRODUCER_BYTES*(100+VERDICT_SAFETY_PERCENT)

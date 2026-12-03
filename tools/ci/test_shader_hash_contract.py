@@ -28,7 +28,7 @@ SINE_HASH_SEED = {
 # The sky dome clouds and their projected ground shadows must stay registered,
 # so these copies of the cloud lattice hash must be integer hashes with one body.
 CLOUD_HASHES = (
-    ("enhanced_skybox.frag", "hash"),
+    ("skybox.frag", "hash"),
     ("lighting_pass.frag", "cloud_hash"),
     ("foliage.frag", "fol_cloud_hash"),
 )

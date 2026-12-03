@@ -271,7 +271,7 @@ class CommandGoldenTests(MatrixTestBase):
         command = qm.build_command(cell, client='/bin/client', artifact='/out/a.json',
                                    root=ROOT)
         self.assertEqual(command, [
-            '/bin/client', '--no-audio', '--no-menu-backdrop', '--render-benchmark',
+            '/bin/client', '--no-audio', '--no-menu-backdrop', '--hidden-window', '--render-benchmark',
             '/out/a.json', '--render-benchmark-schema', 'v3', '--capture-size', '3840x1600',
             '--perf-profile', 'quality', '--render-benchmark-warmup', '400',
             '--render-benchmark-frames', '240', '--cam-pos', '100.5,-2.25,30.0',
@@ -284,12 +284,23 @@ class CommandGoldenTests(MatrixTestBase):
         command = qm.build_command(cell, client='/bin/client', artifact='/out/a.json',
                                    root=ROOT)
         self.assertEqual(command, [
-            '/bin/client', '--no-audio', '--no-menu-backdrop', '--render-benchmark',
+            '/bin/client', '--no-audio', '--no-menu-backdrop', '--hidden-window', '--render-benchmark',
             '/out/a.json', '--render-benchmark-schema', 'v3', '--capture-size', '3440x1440',
             '--perf-profile', 'performance', '--render-benchmark-warmup', '400',
             '--traversal', str(ROOT / SURFACE_SCRIPT)])
         self.assertNotIn('--cam-pos', command)
         self.assertNotIn('--render-benchmark-frames', command)
+
+    def test_every_ready_client_cell_emits_hidden_window(self):
+        # The owner uses the host while captures run: no ready cell may open a window.
+        ready = [cell for cell in qm.cells(with_pose(committed()))
+                 if qm.readiness(cell, ROOT)[0] == 'ready']
+        self.assertTrue(ready)
+        for cell in ready:
+            with self.subTest(cell=cell['id']):
+                command = qm.build_command(cell, client='/bin/client', artifact='/out/a.json',
+                                           root=ROOT)
+                self.assertEqual(command.count('--hidden-window'), 1)
 
     def test_checker_goldens(self):
         cells = qm.cells(with_pose(committed()))

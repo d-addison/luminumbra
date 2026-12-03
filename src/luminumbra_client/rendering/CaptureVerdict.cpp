@@ -62,6 +62,10 @@ bool ValidWater(const std::optional<WaterMeshHorizonFrame>& water) {
            water->near_vertical_triangles <= water->triangles;
 }
 
+bool HasAnalysisArea(const FrameDefectMetrics& metrics) {
+    return metrics.analysis_width > 0 && metrics.analysis_height > 0;
+}
+
 bool ValidDefects(const FrameDefectMetrics& metrics) {
     const auto& edge = metrics.edge_black;
     if (metrics.analysis_width < 0 || metrics.analysis_height < 0 || !Unit(edge.fraction) ||
@@ -390,6 +394,7 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
     bool glow_input = false;
     bool step_input = false;
     bool water_input = false;
+    bool water_unaudited = false;
     bool glow_measured = false;
     bool step_measured = false;
     double glow_max = -std::numeric_limits<double>::infinity();
@@ -427,6 +432,7 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
         if (frame.water_mesh_horizon.has_value()) {
             water_input = true;
             const auto& water = *frame.water_mesh_horizon;
+            water_unaudited = water_unaudited || water.unaudited_chunks > 0;
             maxima.above_horizon_triangles =
                 std::max(maxima.above_horizon_triangles, water.above_horizon_triangles);
             maxima.tilted_above_horizon_triangles = std::max(maxima.tilted_above_horizon_triangles,
@@ -460,21 +466,30 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
         checks.push_back(std::move(check));
     }
     if (water_input) {
-        auto check = Check(
-            "water_above_horizon",
-            maxima.tilted_above_horizon_triangles,
-            kWaterMaxTiltedAboveHorizonTriangles,
-            maxima.tilted_above_horizon_triangles > kWaterMaxTiltedAboveHorizonTriangles ? "fail"
-                                                                                         : "pass",
-            "tilted chunk water triangles entirely above the eye plane");
+        // A chunk the audit could not read may hide the defect, so the checks
+        // only pass when every chunk was audited. A measured excess still fails.
+        const auto water_check = [water_unaudited](const char* id,
+                                                   std::uint64_t maximum,
+                                                   std::uint64_t limit,
+                                                   const char* detail) {
+            const bool failed = maximum > limit;
+            const bool unmeasured = water_unaudited && !failed;
+            return Check(id,
+                         unmeasured ? Json(nullptr) : Json(maximum),
+                         limit,
+                         failed ? "fail" : (unmeasured ? "unmeasured" : "pass"),
+                         detail);
+        };
+        auto check = water_check("water_above_horizon",
+                                 maxima.tilted_above_horizon_triangles,
+                                 kWaterMaxTiltedAboveHorizonTriangles,
+                                 "tilted chunk water triangles entirely above the eye plane");
         check["max_above_horizon_triangles"] = maxima.above_horizon_triangles;
         checks.push_back(std::move(check));
-        checks.push_back(
-            Check("water_near_vertical",
-                  maxima.near_vertical_triangles,
-                  kWaterMaxNearVerticalTriangles,
-                  maxima.near_vertical_triangles > kWaterMaxNearVerticalTriangles ? "fail" : "pass",
-                  "near-vertical nondegenerate chunk water triangles"));
+        checks.push_back(water_check("water_near_vertical",
+                                     maxima.near_vertical_triangles,
+                                     kWaterMaxNearVerticalTriangles,
+                                     "near-vertical nondegenerate chunk water triangles"));
     }
 }
 
@@ -552,7 +567,8 @@ Json DefectCheck(const std::vector<CaptureVerdictFrame>& frames, bool specks) {
     std::string detail = "no flagged frames";
     for (std::size_t index = 0; index < frames.size(); ++index) {
         const auto& frame = frames[index];
-        if (specks && !frame.bright_specks_evaluated()) {
+        // A frame whose analysis image is empty was never scanned, so it is unmeasured, not clean.
+        if (!HasAnalysisArea(frame.defects) || (specks && !frame.bright_specks_evaluated())) {
             continue;
         }
         ++evaluated;
@@ -572,7 +588,8 @@ Json DefectCheck(const std::vector<CaptureVerdictFrame>& frames, bool specks) {
         }
     }
     if (evaluated == 0) {
-        detail = specks ? "no dry frames evaluated" : "no frames";
+        detail = specks ? "no dry frames evaluated"
+                        : (frames.empty() ? "no frames" : "no frames with analysis pixels");
     }
     return Check(specks ? "bright_specks" : "edge_black_wedge",
                  evaluated == 0 ? Json(nullptr) : Json(flagged),
@@ -584,7 +601,8 @@ Json DefectCheck(const std::vector<CaptureVerdictFrame>& frames, bool specks) {
 } // namespace
 
 bool CaptureVerdictFrame::bright_specks_evaluated() const {
-    return weather_intensity <= 0.0 && rain_intensity <= 0.0 && storm_intensity <= 0.0;
+    return HasAnalysisArea(defects) && weather_intensity <= 0.0 && rain_intensity <= 0.0 &&
+           storm_intensity <= 0.0 && precipitation_particles == 0;
 }
 
 bool CaptureVerdictFrame::likely_bright_specks() const {
@@ -594,7 +612,8 @@ bool CaptureVerdictFrame::likely_bright_specks() const {
 
 void CaptureVerdictFrame::set_rendered_weather(const WeatherRenderState& state,
                                                WeatherType type,
-                                               float intensity) {
+                                               float intensity,
+                                               std::size_t live_precipitation_particles) {
     const auto weather = ResolveWeatherOverlayState(state, type, intensity);
     storm_intensity = weather.storm_intensity;
     rain_intensity = weather.rain_intensity;
@@ -602,6 +621,7 @@ void CaptureVerdictFrame::set_rendered_weather(const WeatherRenderState& state,
     wind_direction_degrees =
         glm::degrees(std::atan2(weather.wind_direction.z, weather.wind_direction.x));
     weather_intensity = intensity;
+    precipitation_particles = static_cast<std::uint64_t>(live_precipitation_particles);
 }
 
 int CaptureVerdictResult::exit_code() const {
@@ -689,6 +709,7 @@ CaptureVerdictResult CaptureVerdict::evaluate() const {
                             {{"count", frame.defects.bright_speck_count},
                              {"per_megapixel", frame.defects.bright_speck_per_megapixel},
                              {"brightest_luma", frame.defects.brightest_speck_luma},
+                             {"precipitation_particles", frame.precipitation_particles},
                              {"evaluated", frame.bright_specks_evaluated()}}}});
         auto& record = records.back();
         record["sky_band_luma"] =

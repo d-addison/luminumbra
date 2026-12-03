@@ -215,6 +215,8 @@ bool LightingPass::prepare_contributions(const RenderContext& ctx) {
         return false;
     }
     glBindTexture(GL_TEXTURE_2D, m_contribution_texture);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_TEXTURE, m_contribution_texture, "lighting_pass.contribution_texture");
     glTexStorage2D(GL_TEXTURE_2D,
                    1,
                    GL_RGBA16F,
@@ -245,8 +247,6 @@ void LightingPass::init_shader(const std::filesystem::path& root_path) {
     m_lighting_shader =
         std::make_unique<Shader>((root_path / "res/shaders/lighting_pass.vert").string().c_str(),
                                  (root_path / "res/shaders/lighting_pass.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_lighting_shader ? m_lighting_shader->Id() : 0u, "shader.lighting");
 
     // validate the sampler bindings THIS pass
     // adopts in execute (the glActiveTexture+glBindTexture set above) against the
@@ -745,9 +745,6 @@ void LightingPass::build_lightning_overlay_shader() {
     m_lightning_overlay_shader = std::make_unique<Shader>(
         (m_root_path / "res/shaders/lightning_overlay.vert").string().c_str(),
         (m_root_path / "res/shaders/lightning_overlay.frag").string().c_str());
-    PassGl::label_gl_object(GL_PROGRAM,
-                            m_lightning_overlay_shader ? m_lightning_overlay_shader->Id() : 0u,
-                            "shader.lightning_overlay");
     // Validate the overlay color and reversed-Z depth samplers. The expectation is
     // registered even when the program failed to build (it then stays in the shader
     // roster as an invalid program), so a Shader::Reload after the source is corrected
@@ -827,9 +824,10 @@ void LightingPass::execute_lightning_overlay(const RenderContext& ctx) {
             m_lightning_scene_copy = 0;
         }
         glGenTextures(1, &m_lightning_scene_copy);
+
+        glBindTexture(GL_TEXTURE_2D, m_lightning_scene_copy);
         PassGl::label_gl_object(
             GL_TEXTURE, m_lightning_scene_copy, "lighting.lightning_scene_copy");
-        glBindTexture(GL_TEXTURE_2D, m_lightning_scene_copy);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);

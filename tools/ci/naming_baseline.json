@@ -74,48 +74,6 @@
       "count": 1
     },
     {
-      "rule": "identifier-qualifier",
-      "path": "src/luminumbra_common/animation/SkinnedMeshFormat.h",
-      "name": "modern",
-      "count": 3
-    },
-    {
-      "rule": "identifier-qualifier",
-      "path": "src/luminumbra_common/persistence/SaveTransaction.cpp",
-      "name": "modern",
-      "count": 20
-    },
-    {
-      "rule": "identifier-qualifier",
-      "path": "tools/perf/test_capture_regional_cadence.py",
-      "name": "modern",
-      "count": 3
-    },
-    {
-      "rule": "path-qualifier",
-      "path": "res/shaders/enhanced_skybox.frag",
-      "name": "enhanced_skybox",
-      "count": 1
-    },
-    {
-      "rule": "test-file-suffix",
-      "path": "test/shield/test_meshing_determinism.cpp",
-      "name": "test_meshing_determinism",
-      "count": 1
-    },
-    {
-      "rule": "test-file-suffix",
-      "path": "test/shield/test_world_generation.cpp",
-      "name": "test_world_generation",
-      "count": 1
-    },
-    {
-      "rule": "test-file-suffix",
-      "path": "test/shield/test_worldgen_layer_snapshots.cpp",
-      "name": "test_worldgen_layer_snapshots",
-      "count": 1
-    },
-    {
       "rule": "uniform-prefix",
       "path": "res/shaders/basic.frag",
       "name": "lightColor",

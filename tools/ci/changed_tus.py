@@ -13,6 +13,7 @@ import functools
 import hashlib
 import importlib.util
 import json
+import math
 import ntpath
 import os
 from os import walk as walk_header_directories
@@ -42,6 +43,20 @@ HEADER_SUFFIXES = {".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".inc"}
 # partially occupied batches: a nonempty union has at least one variant in
 # each compiler database. Dependency scans remain exhaustive.
 CI_REPLAY_VARIANT_BUDGET = 5
+# Wall-clock budget for the whole `ci` command (dependency scans, replay and
+# tidy). The fast-compile job has timeout-minutes 35 (CI_JOB_TIMEOUT_SECONDS,
+# pinned to the workflow by a test) and spends an unpredictable time on
+# checkout, dependency restore and two CMake configures before this command
+# starts. The workflow therefore passes the job start time, and the command
+# shortens its own budget so it stops CI_JOB_RESERVE_SECONDS before the job
+# timeout: when it runs out the command stops, publishes its evidence and fails
+# with a named result instead of being cancelled with nothing recorded.
+CI_TIME_BUDGET_SECONDS = 1200
+CI_JOB_TIMEOUT_SECONDS = 35 * 60
+CI_JOB_RESERVE_SECONDS = 180
+CI_BUDGET_RESULT = "budget_exceeded"
+CI_BUDGET_EXIT_STATUS = 3
+_EXECUTE_TIMEOUT_SECONDS = 1800
 INPUT_VALUE_OPTIONS = {"-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros",
                        "-isysroot", "--sysroot", "-D", "-U", "-x", "-target", "--target"}
 # Arity and replay policy are shared by cleaning and source identification.
@@ -83,6 +98,96 @@ MSVC_APPROX = (
 
 class SelectionError(ValueError):
     pass
+
+
+class BudgetExceeded(SelectionError):
+    """The `ci` command ran out of its own wall-clock budget."""
+
+
+def unit_name(root: Path, entry: dict, index: int) -> str:
+    try:
+        label = Path(entry["file"]).relative_to(root).as_posix()
+    except ValueError:
+        label = str(entry["file"])
+    return f"{label} [variant {index}]"
+
+
+class CiBudget:
+    """Wall-clock budget plus visible per-unit progress for the `ci` command.
+
+    Units run through `map`. A unit that starts after the deadline is skipped,
+    and external tools are killed at the deadline (see `execute`), so the
+    command always reaches its own named result before the job timeout. The
+    unfinished units are kept for the evidence file.
+    """
+
+    def __init__(self, seconds: float, started: float):
+        self.seconds = seconds
+        self.started = started
+        self.deadline = started + seconds
+        self.lock = threading.Lock()
+        self.phases: dict[str, dict] = {}
+        self.exceeded: str | None = None
+
+    def remaining(self) -> float:
+        return self.deadline - time.monotonic()
+
+    def log(self, message: str) -> None:
+        print(f"fast checks: {message}", file=sys.stderr, flush=True)
+
+    def note_exceeded(self, phase: str) -> None:
+        with self.lock:
+            if self.exceeded is None:
+                self.exceeded = f"time budget of {self.seconds:g}s exhausted during {phase}"
+
+    def unfinished(self) -> dict[str, list[str]]:
+        with self.lock:
+            return {phase: [n for n in state["names"] if n not in state["finished"]]
+                    for phase, state in self.phases.items()
+                    if len(state["finished"]) < len(state["names"])}
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {"budget_seconds": self.seconds,
+                    "elapsed_seconds": round(max(0.0, time.monotonic() - self.started), 3),
+                    "phases": {phase: {"total": len(state["names"]), "finished": len(state["finished"])}
+                               for phase, state in self.phases.items()}}
+
+    def map(self, phase: str, function, items, jobs: int, name):
+        """Run `function` over `items` like `parallel`, logging each finished unit."""
+        items = list(items)
+        names = [name(index, item) for index, item in enumerate(items)]
+        state = {"names": names, "finished": set()}
+        with self.lock:
+            self.phases[phase] = state
+        self.log(f"{phase}: {len(items)} units, {jobs} jobs, {max(0.0, self.remaining()):.0f}s of budget left")
+        counter = {"done": 0}
+
+        def unit(pair):
+            index, item = pair
+            if self.remaining() <= 0:
+                self.note_exceeded(phase)
+                return None
+            began = time.monotonic()
+            try:
+                result = function(item)
+            except BudgetExceeded:
+                self.note_exceeded(phase)
+                return None
+            with self.lock:
+                state["finished"].add(names[index])
+                counter["done"] += 1
+                done = counter["done"]
+            self.log(f"{phase} {done}/{len(items)} finished {names[index]} in "
+                     f"{time.monotonic() - began:.1f}s ({time.monotonic() - self.started:.0f}s of "
+                     f"{self.seconds:g}s budget used)")
+            return result
+
+        results = parallel(unit, list(enumerate(items)), jobs)
+        if self.exceeded is not None:
+            left = [n for n in names if n not in state["finished"]]
+            raise BudgetExceeded(f"{self.exceeded}: {len(left)} of {len(names)} units unfinished")
+        return results
 
 
 def reject_reparse_points(path):
@@ -175,6 +280,8 @@ def read_database(root: Path, build_dir: Path) -> list[dict]:
                 raise SelectionError(f"command must compile exactly one database source: {source}")
             first_party_warning_policy({"arguments": args})
             validate_textual_includes(cleaned, directory)
+        except BudgetExceeded:
+            raise
         except (_DEPS.CacheMiss, ValueError, TypeError) as error:
             raise SelectionError(str(error)) from error
         entries.append({"file": source, "directory": directory, "arguments": args})
@@ -282,10 +389,10 @@ def compiler_header_roots(arguments: list[str], directory: Path) -> tuple[Path, 
 def _compiler_header_roots(probe: tuple[str, ...], directory: Path,
                            environment: tuple[tuple[str, str], ...]) -> tuple[Path, ...]:
     try:
-        result = _DEPS.run_process(list(probe), cwd=directory, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, timeout=1800,
-                                env=dict(environment))
+        # Replay admission probes count against the `ci` time budget too.
+        result = run_bounded(list(probe), directory, dict(environment))
+    except BudgetExceeded:
+        raise
     except (OSError, subprocess.SubprocessError) as error:
         raise SelectionError(f"cannot query compiler header search paths: {error}") from error
     roots, scanning, complete = [], False, False
@@ -569,10 +676,34 @@ def diagnostic_environment() -> dict[str, str]:
     return {**os.environ, "LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"}
 
 
+# The `ci` command installs its budget here so every external tool it starts is
+# bounded by the time left, not only by the per-tool timeout.
+_ACTIVE_BUDGET: CiBudget | None = None
+
+
+def run_bounded(command, directory: Path, env) -> subprocess.CompletedProcess:
+    """Run one external tool, never past the active `ci` time budget."""
+    timeout, limited = _EXECUTE_TIMEOUT_SECONDS, False
+    if _ACTIVE_BUDGET is not None:
+        remaining = _ACTIVE_BUDGET.remaining()
+        if remaining <= 0:
+            raise BudgetExceeded(f"time budget of {_ACTIVE_BUDGET.seconds:g}s exhausted before "
+                                 f"starting {shlex.join(map(str, command))}")
+        if remaining < timeout:
+            timeout, limited = remaining, True
+    try:
+        return _DEPS.run_process(command, cwd=directory, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired as error:
+        if limited:
+            raise BudgetExceeded(f"time budget of {_ACTIVE_BUDGET.seconds:g}s exhausted while running "
+                                 f"{shlex.join(map(str, command))}") from error
+        raise
+
+
 def execute(command, directory: Path, check=True):
-    completed = _DEPS.run_process(command, cwd=directory, stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, timeout=1800, env=diagnostic_environment())
+    completed = run_bounded(command, directory, diagnostic_environment())
     if check and completed.returncode:
         raise SelectionError(f"command failed ({completed.returncode}): {shlex.join(map(str, command))}\n"
                              + completed.stdout + completed.stderr)
@@ -727,9 +858,18 @@ def configured_header_inputs(root: Path, build_dir: Path) -> tuple[dict[Path, se
 
 
 def select(root: Path, entries: list[dict], changed: set[Path], jobs=2,
-           build_dir: Path | None = None) -> tuple[list[dict], dict]:
+           build_dir: Path | None = None, scan_runner=None,
+           scan_full=True) -> tuple[list[dict], dict]:
+    """Select entries consuming a changed input.
+
+    `scan_runner(function, items, jobs)` replaces the plain parallel map, so a
+    caller can bound and log the scans. A full selection that proves nothing
+    (no changed source or header) selects every entry regardless of scans; with
+    `scan_full` false it skips them, which only drops included-source evidence.
+    """
     by_file = {entry["file"] for entry in entries}
     sources, headers = set(), set()
+    deleted_sources = set()
     full = False
     for path in sorted(changed):
         relative = path.relative_to(root)
@@ -739,7 +879,9 @@ def select(root: Path, entries: list[dict], changed: set[Path], jobs=2,
                 resolved = checked_resolve(path)
                 sources.add(resolved)
             else:
-                # A removed TU has nothing to compile, but can invalidate targets.
+                # A removed TU has nothing to compile, but can invalidate targets
+                # and may be included by other TUs, so the scans must still run.
+                deleted_sources.add(path)
                 full = True
         elif suffix in HEADER_SUFFIXES:
             headers.add(checked_resolve(path))
@@ -749,8 +891,9 @@ def select(root: Path, entries: list[dict], changed: set[Path], jobs=2,
     if (full or headers) and not entries:
         raise SelectionError("incomplete selection: no first-party compile database entries")
     scans = []
-    if full or headers or sources:
-        scans = parallel(dependencies, entries, jobs)
+    skip_scans = full and not (sources or headers or deleted_sources) and not scan_full
+    if (full or headers or sources) and not skip_scans:
+        scans = (scan_runner or parallel)(dependencies, entries, jobs)
     matched_sources = set().union(*scans) if scans else set()
     # A source without its own command is valid when a configured variant's
     # ordinary or analyzer dependency closure consumes it.
@@ -797,6 +940,7 @@ def select(root: Path, entries: list[dict], changed: set[Path], jobs=2,
                 raise SelectionError(f"stale database entry for deleted TU: {entry['file']}")
             selected.append(entry)
     return selected, {"full_selection": full, "selection_fallback": fallback, "scan_variants": len(scans),
+                      "scan_skipped": skip_scans,
                       "cache": "disabled; fresh dependency scans",
                       "included_sources": sorted(p.relative_to(root).as_posix() for p in included_sources)}
 
@@ -1214,6 +1358,9 @@ def ci_route(args, root: Path) -> int:
     report = {"status": reason if native else "No native work: verified documentation/Python-only changes.",
               "native": native, "full_selection": full,
               "selected": [], "command_variants": {}, "unsupported_configurations": [],
+              "selection_note": ("route only classifies native versus non-native work and never selects "
+                                 "translation units, so selected is always empty here; the replay "
+                                 "step computes and logs the real selection"),
               "scan_seconds": 0, "compile_seconds": 0, "tidy_seconds": 0}
     publish_ci_summary(args.summary_file, report)
     if args.output:
@@ -1252,7 +1399,7 @@ def ci_cache_key(root: Path, entries: list[dict], tracked: list[Path]) -> str:
         json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
-def ci_tidy(root: Path, selected: list[dict], work: Path, jobs: int) -> None:
+def ci_tidy(root: Path, selected: list[dict], work: Path, jobs: int, runner=None) -> None:
     tidy = shutil.which("clang-tidy-18") or shutil.which("clang-tidy")
     if not tidy:
         raise SelectionError("clang-tidy-18 or clang-tidy not found")
@@ -1281,12 +1428,16 @@ def ci_tidy(root: Path, selected: list[dict], work: Path, jobs: int) -> None:
             try:
                 result = execute(command, root)
                 outputs.append(result.stdout + result.stderr)
+            except BudgetExceeded:
+                raise
             except (ValueError, OSError, subprocess.SubprocessError) as error:
                 errors.append(str(error))
         if errors:
             raise SelectionError("\n".join(errors))
         return "".join(outputs)
-    for output in parallel(tidy_one, list(enumerate(selected)), jobs):
+    items = list(enumerate(selected))
+    outputs = (runner(tidy_one, items, jobs) if runner else parallel(tidy_one, items, jobs))
+    for output in outputs:
         print(output, end="")
 
 
@@ -1299,6 +1450,9 @@ def ci_checks(args, root: Path) -> int:
         return _ci_checks(args, root)
     except _CiPublicationError:
         return 1
+    finally:
+        global _ACTIVE_BUDGET
+        _ACTIVE_BUDGET = None
 
 
 def _ci_checks(args, root: Path) -> int:
@@ -1310,8 +1464,23 @@ def _ci_checks(args, root: Path) -> int:
                   "ASan and optional backend coverage remain with existing full lanes."],
               "cache": "runner-local ccache only; 250 MB; no remote restore or save"}
     phase, started = "scan_seconds", time.monotonic()
+    seconds = getattr(args, "time_budget_seconds", CI_TIME_BUDGET_SECONDS)
+    job_started = getattr(args, "job_started_epoch", None)
+    if job_started is not None:
+        # Setup before this command (checkout, dependencies, configures) already
+        # used part of the job timeout; never plan past it.
+        job_elapsed = max(0.0, time.time() - job_started)
+        seconds = max(0.0, min(seconds, CI_JOB_TIMEOUT_SECONDS - CI_JOB_RESERVE_SECONDS - job_elapsed))
+    budget = CiBudget(seconds, started)
+    global _ACTIVE_BUDGET
+    _ACTIVE_BUDGET = budget
     namespace_before = os.environ.get("CCACHE_NAMESPACE")
     try:
+        if job_started is not None:
+            budget.log(f"{job_elapsed:.0f}s of the job already used; time budget {seconds:g}s")
+            if seconds <= 0:
+                raise BudgetExceeded("the job's own setup used the time left before its timeout; "
+                                     "nothing was started")
         if not 1 <= args.jobs <= 4:
             raise SelectionError("CI --jobs must be between 1 and 4")
         if not args.build_dir or not args.clang_build_dir:
@@ -1322,8 +1491,22 @@ def _ci_checks(args, root: Path) -> int:
             if not args.full_selection:
                 raise
             changed = set()
+        if args.full_selection:
+            reason = ("full selection requested by the route step (empty diff, uncertain diff or an "
+                      "input that needs every translation unit)")
+        elif not changed:
+            reason = "no changed paths; falling back to full selection"
+        else:
+            reason = "selection by dependency scan of the changed paths"
         if args.full_selection or not changed:
             changed.add(root / "CMakeLists.txt")
+        report["selection_reason"] = reason
+        report["changed_count"] = len(changed)
+        budget.log(f"{reason}; {len(changed)} changed paths"
+                   + (": " + ", ".join(sorted(p.relative_to(root).as_posix() for p in changed)[:10])
+                      if changed else "") + f"; time budget {budget.seconds:g}s")
+        budget.log("the route step always reports selected [] because it never selects "
+                   "translation units; the selection below is the real one")
         tracked = [root / os.fsdecode(p) for p in subprocess.check_output(
             ["git", "ls-files", "-z"], cwd=root).split(b"\0") if p]
         selections, databases = {}, {}
@@ -1336,7 +1519,19 @@ def _ci_checks(args, root: Path) -> int:
             # Dependency scanning proves consumption of included sources as well
             # as standalone TUs. Its coverage refusal precedes expensive replay
             # and cannot be bypassed by the replay deferral budget.
-            selected, selection = select(root, entries, changed, args.jobs, build)
+            def scan_runner(function, items, jobs, label=label):
+                return budget.map("scan-" + label, function, items, jobs,
+                                  lambda index, entry: unit_name(root, entry, index))
+            # A full selection that must prove nothing is deferred whenever this
+            # database alone exceeds the replay budget, so scanning it is pure
+            # delay (the 32-minute silent run): skip the scans in that case.
+            selected, selection = select(root, entries, changed, args.jobs, build,
+                                         scan_runner=scan_runner,
+                                         scan_full=len(entries) <= CI_REPLAY_VARIANT_BUDGET)
+            budget.log(f"{label}: selected {len(selected)} of {len(entries)} command variants "
+                       f"(full_selection={selection.get('full_selection')}, "
+                       f"scan_skipped={selection.get('scan_skipped', False)}, "
+                       f"fallback={selection.get('selection_fallback') or 'none'})")
             selections[label] = selected
             report[label + "_selection"] = selection
             report["selected"][label] = [e["file"].relative_to(root).as_posix() for e in selected]
@@ -1348,6 +1543,8 @@ def _ci_checks(args, root: Path) -> int:
             missing = sorted(p.relative_to(root).as_posix() for p in tracked
                              if p.suffix.lower() in SOURCE_SUFFIXES and first_party(p.relative_to(root))
                              and checked_resolve(p) not in configured)
+            if selection.get("scan_skipped"):
+                missing = "not evaluated: dependency scan skipped for a deferred full selection"
             report["unsupported_configurations"].append({label + "_unconfigured_sources": missing})
         # Union the dependency-expanded file selections across compiler contexts.
         # Replay every variant in each database; a cross-context missing TU fails.
@@ -1379,6 +1576,11 @@ def _ci_checks(args, root: Path) -> int:
         report["cache_namespace"] = ci_cache_key(root, gcc, tracked)
         report["selected_count"] = sum(len(selected) for selected in selections.values())
         report["replay_variant_budget"] = CI_REPLAY_VARIANT_BUDGET
+        first = [f"{label}:{e['file'].relative_to(root).as_posix()}"
+                 for label, group in selections.items() for e in group][:10]
+        budget.log(f"selected {report['selected_count']} command variants "
+                   f"({', '.join(f'{k} {len(v)}' for k, v in selections.items())}); "
+                   f"replay budget {CI_REPLAY_VARIANT_BUDGET}; first entries: {', '.join(first) or 'none'}")
         if report["selected_count"] > CI_REPLAY_VARIANT_BUDGET:
             report["status"] = "deferred"
             report["reason"] = (
@@ -1401,20 +1603,31 @@ def _ci_checks(args, root: Path) -> int:
                 command = compile_command(entry, work / f"{index}.o", True, "msvc-approx", True)
                 result = execute(command, entry["directory"])
                 return result.stdout + result.stderr
-            for output in parallel(compile_one, list(enumerate(gcc)), args.jobs):
+            for output in budget.map("compile", compile_one, list(enumerate(gcc)), args.jobs,
+                                     lambda index, item: unit_name(root, item[1], index)):
                 print(output, end="")
             report[phase] = round(time.monotonic() - started, 3)
             phase, started = "tidy_seconds", time.monotonic()
-            ci_tidy(root, selections["clang"], work, args.jobs)
+            ci_tidy(root, selections["clang"], work, args.jobs,
+                    lambda function, items, jobs: budget.map(
+                        "tidy", function, items, jobs,
+                        lambda index, item: unit_name(root, item[1], index)))
             report[phase] = round(time.monotonic() - started, 3)
         report["status"] = "passed" if union else "No native work selected."
         return 0
+    except BudgetExceeded as error:
+        report["status"] = CI_BUDGET_RESULT
+        report["reason"] = str(error)
+        report["unfinished"] = budget.unfinished()
+        print(f"fast checks: {CI_BUDGET_RESULT}: {error}", file=sys.stderr)
+        return CI_BUDGET_EXIT_STATUS
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
         report["error"] = str(error)
         print(f"fast checks: {error}", file=sys.stderr)
         return 1
     finally:
         report[phase] = round(time.monotonic() - started, 3)
+        report["progress"] = budget.snapshot()
         if namespace_before is None:
             os.environ.pop("CCACHE_NAMESPACE", None)
         else:
@@ -1429,6 +1642,17 @@ def _ci_checks(args, root: Path) -> int:
             raise _CiPublicationError from error
 
 
+def positive_finite_seconds(text: str) -> float:
+    """Parse a duration option; `nan`, `inf` and non-positive values never expire."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number greater than zero: {text!r}")
+    return value
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("compile", "tidy", "route", "ci"))
@@ -1439,6 +1663,11 @@ def main(argv=None) -> int:
     parser.add_argument("--summary-file", type=Path)
     parser.add_argument("--evidence-file", type=Path,
                         help="atomically publish the CI selection and replay result as JSON")
+    parser.add_argument("--time-budget-seconds", type=positive_finite_seconds, default=CI_TIME_BUDGET_SECONDS,
+                        help="ci only: stop with the named budget_exceeded result after this many seconds")
+    parser.add_argument("--job-started-epoch", type=positive_finite_seconds,
+                        help="ci only: Unix time the CI job started; the budget then also stops "
+                             f"{CI_JOB_RESERVE_SECONDS}s before the {CI_JOB_TIMEOUT_SECONDS}s job timeout")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--base-ref", default=os.environ.get("LUMINUMBRA_BASE_REF") or "origin/devel",
                         help="override LUMINUMBRA_BASE_REF (unset or empty defaults to origin/devel)")

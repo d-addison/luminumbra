@@ -915,9 +915,11 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                                                 capture_observation.position[2]);
                             const auto water = renderPipeline.measure_water_horizon(eye);
                             metrics.water_mesh_horizon = water;
-                            metrics.set_rendered_weather(renderPipeline.get_weather_state(),
-                                                         renderPipeline.get_weather_type(),
-                                                         renderPipeline.get_weather_intensity());
+                            metrics.set_rendered_weather(
+                                renderPipeline.get_weather_state(),
+                                renderPipeline.get_weather_type(),
+                                renderPipeline.get_weather_intensity(),
+                                renderPipeline.live_precipitation_particle_count());
                             if (!capture_verdict->append(metrics)) {
                                 return false;
                             }
@@ -7261,7 +7263,9 @@ int main(int argc, char* argv[]) {
                                                 scan_metrics.set_rendered_weather(
                                                     renderPipeline.get_weather_state(),
                                                     renderPipeline.get_weather_type(),
-                                                    renderPipeline.get_weather_intensity());
+                                                    renderPipeline.get_weather_intensity(),
+                                                    renderPipeline
+                                                        .live_precipitation_particle_count());
                                                 if (health.defects.likely_edge_black_wedge() ||
                                                     scan_metrics.likely_bright_specks()) {
                                                     LUMINUMBRA_CORE_WARN(

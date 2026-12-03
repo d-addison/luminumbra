@@ -4487,6 +4487,11 @@ void RenderPipeline::prewarm_lazy_programs() {
     program_ctx.frozen_replay = m_far_world_paired;
     m_glass_oit_pass->prewarm(program_ctx, m_root_path);
     m_lighting_pass->prewarm_lightning_overlay(program_ctx);
+    // Build the meter program and SSBO regardless of m_auto_exposure_metered: the
+    // runtime overlay toggle would otherwise compile on a later switch-on. Failure
+    // leaves the first metered frame's lazy path to report it as before; the readback
+    // ring stays lazy.
+    m_luminance_meter_pass->prewarm(program_ctx, m_root_path);
 }
 
 void RenderPipeline::execute_stage_froxel_integrate(const Camera& camera) {
@@ -7404,6 +7409,10 @@ void RenderPipeline::set_weather_state(const WeatherRenderState& state) {
     const auto classification = ClassifyWeatherState(m_weather_state);
     m_weather_type = classification.type;
     m_weather_intensity = classification.intensity;
+}
+
+std::size_t RenderPipeline::live_precipitation_particle_count() const {
+    return m_particle_pass ? m_particle_pass->live_precipitation_particle_count() : 0;
 }
 
 void RenderPipeline::set_cloud_state(const CloudRenderState& state) {

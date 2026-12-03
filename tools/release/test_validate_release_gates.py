@@ -20,6 +20,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import validate_release_gates as gate
+from test_native_smoke import smoke_record
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -116,12 +117,12 @@ def verdict(commit: str = COMMIT, version: str = VERSION) -> dict:
                                     "likely_unlit": False, "likely_blown": False,
                                     "likely_edge_black_wedge": False,
                                     "likely_bright_specks": False},
-             "analysis_width": 100, "analysis_height": 50,
+             "analysis_width": 800, "analysis_height": 800,
              "edge_black": {"pixels": 0, "fraction": 0.0, "bbox": [0, 0, 0, 0], "ring_luma": 0.0,
                             "touches": {"left": False, "right": False, "top": False,
                                         "bottom": False}},
              "bright_specks": {"count": 0, "per_megapixel": 0.0, "brightest_luma": 0.0,
-                               "evaluated": True}}
+                               "precipitation_particles": 0, "evaluated": True}}
     quantities = ("wind_strength", "wind_direction_degrees", "cloud_coverage", "weather_intensity")
     values = ((0.8, 0.40), (60.0, 35.0),
               ({key: {"p90": 0.0, "exceedances": 0} for key in quantities},
@@ -147,7 +148,6 @@ def verdict(commit: str = COMMIT, version: str = VERSION) -> dict:
     # samples, constant clear weather, and three zero weather deltas.
     weather = {key: 0.0 for key in ("cloud_coverage", "weather_intensity",
                                   "storm_intensity", "rain_intensity")}
-    report["checks"][1].update(sky_band_min_luma=None, ground_band_min_luma=None)
     report["checks"][0].update(
         weather_pin="none", weather_eligible=True, ground_band_ratio=None,
         ground_band_below_limit=None, sky_band_ratio=None, sky_band_below_limit=None,
@@ -156,6 +156,7 @@ def verdict(commit: str = COMMIT, version: str = VERSION) -> dict:
             "whole_frame_ratio": 0.8, "ground_band_ratio": None, "sky_band_ratio": None,
             "weather_eligible": True, "weather_ineligible_reason": None,
             "weather_plus2": dict(weather), "weather_minus5": dict(weather)}])
+    report["checks"][1].update(sky_band_min_luma=None, ground_band_min_luma=None)
     return report
 
 
@@ -164,7 +165,9 @@ def sync_defect_flags(frames: list) -> None:
     for frame in frames:
         specks = frame["bright_specks"]
         specks["evaluated"] = (frame["weather_intensity"] <= 0 and frame["rain_intensity"] <= 0
-                               and frame["storm_intensity"] <= 0)
+                               and frame["storm_intensity"] <= 0
+                               and frame["analysis_width"] > 0 and frame["analysis_height"] > 0
+                               and specks["precipitation_particles"] == 0)
         frame["frame_health_flags"]["likely_bright_specks"] = (
             specks["evaluated"] and specks["per_megapixel"] >= 8.0)
         frame["frame_health_flags"]["likely_edge_black_wedge"] = frame["edge_black"]["pixels"] != 0
@@ -321,14 +324,18 @@ def derive_checks(report: dict) -> None:
     if meshes:
         tilted = max(m["tilted_above_horizon_triangles"] for m in meshes)
         vertical = max(m["near_vertical_triangles"] for m in meshes)
-        optional.append(entry("water_above_horizon", tilted, 0, verdict_of(tilted, 0),
-                              max_above_horizon_triangles=max(
-                                  m["above_horizon_triangles"] for m in meshes)))
-        optional.append(entry("water_near_vertical", vertical, 0, verdict_of(vertical, 0)))
+        unaudited = any(m["unaudited_chunks"] for m in meshes)
+        for name, count, extras in (
+                ("water_above_horizon", tilted, dict(max_above_horizon_triangles=max(
+                    m["above_horizon_triangles"] for m in meshes))),
+                ("water_near_vertical", vertical, {})):
+            status = "fail" if count else "unmeasured" if unaudited else "pass"
+            optional.append(entry(name, None if status == "unmeasured" else count, 0, status, **extras))
     # The two defect checks are required in every mode; a count of flagged frames.
     for check, flag, dry_only in ((edge_check, "likely_edge_black_wedge", False),
                                   (speck_check, "likely_bright_specks", True)):
-        judged = [f for f in frames if f["bright_specks"]["evaluated"] or not dry_only]
+        judged = [f for f in frames if f["analysis_width"] > 0 and f["analysis_height"] > 0
+                  and (f["bright_specks"]["evaluated"] or not dry_only)]
         flagged = sum(f["frame_health_flags"][flag] for f in judged)
         check.update(measured=flagged if judged else None, limit=0,
                      status="unmeasured" if not judged else "fail" if flagged else "pass")
@@ -680,6 +687,147 @@ class RecordTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.refuse(report, "frame_records")
 
+    def test_writer_defect_shapes_and_types(self):
+        self.validate(verdict())
+        paths = [("analysis_width",), ("analysis_height",), ("edge_black",), ("bright_specks",)]
+        base = verdict()["frame_records"][0]
+        paths += [(parent, key) for parent in ("edge_black", "bright_specks") for key in base[parent]]
+        paths += [("edge_black", "touches", key) for key in base["edge_black"]["touches"]]
+        for path in paths:
+            wrong_bool = False if path == ("bright_specks", "evaluated") else True
+            for value in (None, wrong_bool, "0", [], {}, -1, 1e309):
+                report = verdict()
+                target = report["frame_records"][0]
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                with self.subTest(path=path, value=value):
+                    self.refuse(report)
+        for path in ((), ("edge_black",), ("edge_black", "touches"), ("bright_specks",)):
+            for extra in (False, True):
+                report = verdict()
+                target = report["frame_records"][0]
+                for key in path:
+                    target = target[key]
+                if extra:
+                    target["unknown"] = 0
+                else:
+                    del target[next(iter(target))]
+                with self.subTest(path=path, extra=extra):
+                    self.refuse(report)
+        report = verdict()
+        report["unknown"] = None
+        self.refuse(report, "report fields")
+
+    def test_writer_defect_metrics_and_bounds(self):
+        self.validate(verdict())
+        for width, height in ((0, 0), (1, 1), (2**31 - 1, 2**31 - 1)):
+            report = verdict()
+            report["frame_records"][0].update(analysis_width=width, analysis_height=height)
+            report["frame_records"][0]["bright_specks"]["evaluated"] = width > 0 and height > 0
+            self.validate(report)
+        changes = ({"analysis_width": 0}, {"analysis_height": 0}, {"analysis_width": 2**31},
+                   {"analysis_height": 2**31}, {"edge_black": {"pixels": 640001}},
+                   {"edge_black": {"fraction": .01}}, {"edge_black": {"ring_luma": .1}},
+                   {"edge_black": {"bbox": [0, 0, 0]}}, {"edge_black": {"bbox": [True, 0, 0, 0]}},
+                   {"edge_black": {"bbox": [0, 0, 0, 2**31]}},
+                   {"edge_black": {"bbox": [0, 0, 0, 1]}},
+                   {"edge_black": {"touches": {"left": True, "right": False, "top": False, "bottom": False}}},
+                   {"bright_specks": {"count": 640001}}, {"bright_specks": {"per_megapixel": .01}},
+                   {"bright_specks": {"brightest_luma": .6}},
+                   {"bright_specks": {"count": 1, "per_megapixel": 1.5625, "brightest_luma": .59}},
+                   {"bright_specks": {"precipitation_particles": -1}},
+                   {"bright_specks": {"precipitation_particles": True}},
+                   {"bright_specks": {"precipitation_particles": 1.0}},
+                   {"bright_specks": {"precipitation_particles": 2**64}})
+        for change in changes:
+            report = verdict()
+            frame = report["frame_records"][0]
+            for key, value in change.items():
+                if type(value) is dict:
+                    frame[key].update(value)
+                else:
+                    frame[key] = value
+            with self.subTest(change=change):
+                self.refuse(report)
+        # ValidDefects accepts an edge component; the defect check must then fail.
+        report = verdict()
+        frame = report["frame_records"][0]
+        edge = {"pixels": 16, "fraction": 16 / 640000, "bbox": [0, 1, 3, 4], "ring_luma": .1,
+                "touches": {"left": True, "right": False, "top": False, "bottom": False}}
+        frame["edge_black"] = edge
+        frame["frame_health_flags"]["likely_edge_black_wedge"] = True
+        self.assertEqual(gate.validate_frame_records(report["frame_records"], "timelapse", "capture.json"), 0)
+        self.refuse(report, "edge_black_wedge")
+        for key, value in (("bbox", [1, 1, 4, 4]), ("bbox", [0, 1, 1, 2]),
+                           ("bbox", [0, 1, 800, 4]), ("fraction", .03), ("fraction", 1e-6),
+                           ("fraction", .001), ("ring_luma", .09),
+                           ("touches", dict(edge["touches"], top=True))):
+            invalid = copy.deepcopy(report)
+            invalid["frame_records"][0]["edge_black"][key] = value
+            with self.subTest(key=key, value=value):
+                self.refuse(invalid, "edge_black values are inconsistent")
+
+    def test_empty_analysis_matches_native_defect_eligibility(self):
+        report = verdict()
+        frame = report["frame_records"][0]
+        frame.update(analysis_width=0, analysis_height=0)
+        frame["bright_specks"]["evaluated"] = False
+        self.validate(report)  # The other three frames were scanned.
+        frame["bright_specks"]["evaluated"] = True
+        self.refuse(report, "evaluated")
+        for frame in report["frame_records"]:
+            frame.update(analysis_width=0, analysis_height=0)
+            frame["bright_specks"]["evaluated"] = False
+        self.assertEqual(gate.validate_frame_records(report["frame_records"], "timelapse", "empty"), 0)
+        # Both defect checks must be unmeasured when no frame was scanned.
+        for identifier in ("edge_black_wedge", "bright_specks"):
+            forged = copy.deepcopy(report)
+            check = next(check for check in forged["checks"] if check["id"] == identifier)
+            forged["checks"] = [check] + [other for other in forged["checks"] if other is not check]
+            self.refuse(forged, identifier + ".*no evaluated frames")
+
+    def test_writer_defect_checks_and_weather_eligibility(self):
+        self.validate(verdict())
+        report = verdict()
+        frame = report["frame_records"][0]
+        frame["bright_specks"].update(count=1, per_megapixel=1.5625, brightest_luma=.6)
+        self.validate(report)
+        frame["bright_specks"].update(count=6, per_megapixel=9.375)
+        self.refuse(report, "defect flags")
+        frame["frame_health_flags"]["likely_bright_specks"] = True
+        self.refuse(report, "bright_specks")
+        for check in report["checks"]:
+            if check["id"] == "bright_specks":
+                check["measured"] = 1
+        self.refuse(report, "bright_specks")
+        # Live precipitation particles also make specks unmeasurable (rain drains first).
+        draining = verdict()
+        draining.update(mode="survey", checks=draining["checks"][3:])
+        draining["frame_records"][0]["bright_specks"]["precipitation_particles"] = 3
+        self.refuse(draining, "evaluated")
+        draining["frame_records"][0]["bright_specks"]["evaluated"] = False
+        self.validate(draining)
+        for field in ("weather_intensity", "rain_intensity", "storm_intensity"):
+            wet = verdict()
+            wet.update(mode="survey", checks=wet["checks"][3:])
+            wet["frame_records"][0][field] = .1
+            self.refuse(wet, "evaluated")
+            wet["frame_records"][0]["bright_specks"]["evaluated"] = False
+            self.validate(wet)  # Other dry frames still evaluate specks.
+            for record in wet["frame_records"]:
+                record[field] = .1
+                record["bright_specks"]["evaluated"] = False
+            self.refuse(wet, "no evaluated frames")
+        for flag in ("likely_edge_black_wedge", "likely_bright_specks"):
+            report = verdict()
+            report["frame_records"][0]["frame_health_flags"][flag] = True
+            self.refuse(report, "defect flags")
+        for index in (4, 5):
+            report = verdict()
+            report["checks"][index]["measured"] = 1
+            self.refuse(report, "measured and limit do not match the frame records")
+
     def test_numeric_frame_fields_refuse_wrong_types_and_ranges(self):
         bounds = {"sun_elevation_degrees": (-90, 90), "moon_illumination": (0, 1),
                   "cloud_coverage": (0, 1), "storm_intensity": (0, 1), "rain_intensity": (0, 1),
@@ -719,6 +867,18 @@ class RecordTests(unittest.TestCase):
         report = verdict()
         report["frame_records"][0].update(simulation_tick=0, frame_health="x" * 512)
         self.validate(report)
+
+    def test_frame_health_bound_counts_native_utf8_bytes(self):
+        for health in ("", "x" * 512, "é" * 256, "🌧" * 128):
+            report = verdict()
+            report["frame_records"][0]["frame_health"] = health
+            with self.subTest(accepted=repr(health)):
+                self.validate(report)
+        for health in ("x" * 513, "é" * 256 + "x", "🌧" * 128 + "x", "\ud800", "\udfff"):
+            report = verdict()
+            report["frame_records"][0]["frame_health"] = health
+            with self.subTest(refused=repr(health)):
+                self.refuse(report, "frame_health.*UTF-8")
 
     def test_frame_count_cap_with_matching_record_count(self):
         report = verdict()
@@ -1334,264 +1494,18 @@ class RecordTests(unittest.TestCase):
     # 75, 60, 60, 60: the whole-frame twilight ratio is 60/75 = 0.8. Sky band
     # 100 -> 30 gives 0.3 (below the 0.40 layer limit); ground band 90 -> 60
     # gives 2/3. Night frames are indices 2 and 3.
-    @staticmethod
-    def band_report() -> dict:
-        report = verdict()
-        frames = report["frame_records"]
-        for frame, sky, ground in zip(frames, (100.0, 30.0, 20.0, 10.0), (90.0, 60.0, 50.0, 40.0)):
-            frame.update(sky_band_luma=sky, ground_band_luma=ground)
-        glow = lambda luma, chroma, judged=True: {
-            "judged": judged, "excess_rgb": [1.0, 2.0, 3.0], "excess_luma": luma,
-            "chroma_ratio": chroma, "peak_column_fraction": 0.25}
-        frames[0]["horizon_glow"] = glow(9.0, 0.1)   # daytime: never judged
-        frames[2]["horizon_glow"] = glow(1.5, 0.2)
-        frames[3]["horizon_glow"] = glow(1.9, 0.5)
-        for index, (step, bright) in enumerate(((None, None), (9.0, 50.0), (0.3, 1.0), (0.6, 2.5))):
-            frames[index].update(horizon_row_step_excess=step, horizon_bright_band_excess=bright)
-        mesh = lambda above, tilted, vertical: {
-            "above_horizon_triangles": above, "tilted_above_horizon_triangles": tilted,
-            "near_vertical_triangles": vertical, "triangles": 10, "unaudited_chunks": 0}
-        frames[0]["water_mesh_horizon"] = mesh(3, 0, 0)
-        frames[1]["water_mesh_horizon"] = mesh(5, 0, 0)
-        derive_checks(report)
-        return report
 
-    def by_id(self, report, name):
-        return next(check for check in report["checks"] if check["id"] == name)
-
-    def test_band_fixture_matches_hand_computed_oracle(self):
-        report = self.band_report()
-        self.assertEqual([c["id"] for c in report["checks"]], [
-            "twilight_cliff", "clear_moon_night_underexposed", "weather_churn", "predawn_glow",
-            "night_horizon_row_step", "water_above_horizon", "water_near_vertical", "frame_health",
-            "edge_black_wedge", "bright_specks"])
-        twilight = self.by_id(report, "twilight_cliff")
-        self.assertAlmostEqual(twilight["measured"], 0.8)
-        self.assertAlmostEqual(twilight["ground_band_ratio"], 2.0 / 3.0)
-        self.assertIs(twilight["ground_band_below_limit"], False)
-        self.assertAlmostEqual(twilight["sky_band_ratio"], 0.3)
-        self.assertIs(twilight["sky_band_below_limit"], True)
-        self.assertEqual(twilight["failed_layers"], ["sky_band"])
-        self.assertAlmostEqual(twilight["passages"][0]["sky_band_ratio"], 0.3)
-        moon = self.by_id(report, "clear_moon_night_underexposed")
-        self.assertEqual((moon["sky_band_min_luma"], moon["ground_band_min_luma"]), (10.0, 40.0))
-        glow = self.by_id(report, "predawn_glow")
-        self.assertEqual((glow["measured"], glow["achromatic_frames"], glow["max_chroma_ratio"],
-                          glow["first_flagged_frame"], glow["limit"], glow["status"]),
-                         (1.9, 0, 0.5, None, 2.0, "pass"))
-        step = self.by_id(report, "night_horizon_row_step")
-        self.assertEqual((step["measured"], step["bright_band_max_excess"], step["limit"]),
-                         (0.6, 2.5, 0.75))
-        above = self.by_id(report, "water_above_horizon")
-        self.assertEqual((above["measured"], above["max_above_horizon_triangles"], above["limit"]),
-                         (0, 5, 0))
-        self.assertEqual(self.by_id(report, "water_near_vertical")["measured"], 0)
-        self.validate(report)
-
-    def test_validator_recompute_agrees_with_band_fixture_and_layer_order(self):
-        report = self.band_report()
-        records = report["frame_records"]
-        twilight = gate.recompute_twilight(records)
-        for key in gate.TWILIGHT_EXTRA_KEYS - {"weather_pin", "passages"}:
-            self.assertEqual(twilight[key], self.by_id(report, "twilight_cliff")[key], key)
-        # Every layer failing is reported in the engine's order.
-        for frame, luma in zip(records, (100.0, 20.0, 20.0, 20.0)):
-            frame.update(mean_display_luma=luma, sky_band_luma=luma * 0.3, ground_band_luma=luma * 0.3)
-        self.assertEqual(gate.recompute_twilight(records)["failed_layers"],
-                         ["whole_frame", "ground_band", "sky_band"])
-        records[0]["ground_band_luma"] = None
-        self.assertEqual(gate.recompute_twilight(records)["failed_layers"],
-                         ["whole_frame", "sky_band"])
-        self.assertIsNone(gate.recompute_twilight([])["failed_layers"])
-        self.assertEqual(sorted(gate.recompute_band_checks(self.band_report()["frame_records"])),
-                         ["night_horizon_row_step", "predawn_glow", "water_above_horizon",
-                          "water_near_vertical"])
-        self.assertEqual(gate.recompute_band_checks(verdict()["frame_records"]), {})
-
-    def test_band_checks_follow_the_frame_inputs_exactly(self):
-        report = self.band_report()
-        for name in ("predawn_glow", "night_horizon_row_step", "water_above_horizon",
-                     "water_near_vertical"):
-            tampered = copy.deepcopy(report)
-            tampered["checks"] = [c for c in tampered["checks"] if c["id"] != name]
-            with self.subTest(missing=name):
-                self.refuse(tampered, "band checks do not match the frame records")
-        # A check without any frame input is refused, in timelapse and survey.
-        plain = verdict()
-        plain["checks"].insert(3, dict(self.by_id(report, "water_near_vertical")))
-        self.refuse(plain, "no input in the frame records|band checks")
-        survey = dict(report, mode="survey", checks=report["checks"][-3:])
-        self.validate(dict(survey, frame_records=[
-            dict(f, horizon_glow=None, horizon_row_step_excess=None,
-                 horizon_bright_band_excess=None, water_mesh_horizon=None)
-            for f in report["frame_records"]]))
-        survey["checks"] = report["checks"][3:]
-        self.refuse(survey, "unknown check id")
-        duplicated = copy.deepcopy(report)
-        duplicated["checks"].insert(4, copy.deepcopy(duplicated["checks"][3]))
-        self.refuse(duplicated, "duplicate check id")
-
-    def test_band_check_key_sets_values_and_statuses_are_tamper_proof(self):
-        for name in ("twilight_cliff", "clear_moon_night_underexposed", "predawn_glow",
-                     "night_horizon_row_step", "water_above_horizon", "water_near_vertical"):
-            base = self.by_id(self.band_report(), name)
-            for key in sorted(set(base) - {"id", "detail"}):
-                report = self.band_report()
-                check = self.by_id(report, name)
-                with self.subTest(check=name, deleted=key):
-                    del check[key]
-                    self.refuse(report, name + ".*exactly the engine check fields")
-                original = base[key]
-                for replacement in (None, True, "x", -1, 99.5, 7, [], {}, {"extra": 1}):
-                    if replacement == original and type(replacement) is type(original):
-                        continue
-                    if key == "passages" or isinstance(original, list) and replacement == []:
-                        pass
-                    report = self.band_report()
-                    self.by_id(report, name)[key] = replacement
-                    with self.subTest(check=name, key=key, replacement=replacement):
-                        self.refuse(report, name)
-            report = self.band_report()
-            self.by_id(report, name)["unexpected"] = 0
-            with self.subTest(check=name, extra=True):
-                self.refuse(report, name + ".*exactly the engine check fields")
-
-    def test_twilight_layer_and_passage_tampering_is_refused(self):
-        for key in ("sky_band_ratio", "sky_band_below_limit", "failed_layers"):
-            for replacement in (None, True, False, 0.0, 0.31, ["sky_band", "sky_band"], ["ground_band"],
-                                ["whole_frame", "sky_band"], "sky_band"):
-                report = self.band_report()
-                check = self.by_id(report, "twilight_cliff")
-                if replacement == check[key] and type(replacement) is type(check[key]):
-                    continue
-                check[key] = replacement
-                with self.subTest(key=key, replacement=replacement):
-                    self.refuse(report, "twilight_cliff")
-        for key in ("sky_band_ratio", "ground_band_ratio"):
-            for replacement in (None, 0.0, 0.31, True):
-                report = self.band_report()
-                passage = self.by_id(report, "twilight_cliff")["passages"][0]
-                if replacement == passage[key] and type(replacement) is type(passage[key]):
-                    continue
-                passage[key] = replacement
-                with self.subTest(passage_key=key, replacement=replacement):
-                    self.refuse(report, "twilight_cliff")
-        report = self.band_report()
-        del self.by_id(report, "twilight_cliff")["passages"][0]["sky_band_ratio"]
-        self.refuse(report, "twilight_cliff")
-        report = self.band_report()
-        self.by_id(report, "twilight_cliff")["passages"][0]["extra"] = 0
-        self.refuse(report, "twilight_cliff")
-        # Reordered layers are not the engine's order.
-        report = self.band_report()
-        for frame, luma in zip(report["frame_records"], (100.0, 20.0, 20.0, 20.0)):
-            frame.update(sky_band_luma=luma * .3, ground_band_luma=luma * .3)
-        derive_checks(report)
-        self.assertEqual(self.by_id(report, "twilight_cliff")["failed_layers"],
-                         ["ground_band", "sky_band"])
-        self.validate(report)
-        self.by_id(report, "twilight_cliff")["failed_layers"].reverse()
-        self.refuse(report, "twilight_cliff")
-
-    def test_band_checks_that_fail_or_cannot_be_measured_block_the_release(self):
-        cases = {
-            "predawn_glow": lambda f: f[3]["horizon_glow"].update(excess_luma=2.5),
-            "night_horizon_row_step": lambda f: f[3].update(horizon_row_step_excess=0.8),
-            "water_above_horizon": lambda f: f[1]["water_mesh_horizon"].update(
-                above_horizon_triangles=5, tilted_above_horizon_triangles=2),
-            "water_near_vertical": lambda f: f[1]["water_mesh_horizon"].update(near_vertical_triangles=1),
-        }
-        for name, mutate in cases.items():
-            report = self.band_report()
-            mutate(report["frame_records"])
-            derive_checks(report)
-            self.assertEqual(self.by_id(report, name)["status"], "fail", name)
-            with self.subTest(check=name, derived="fail"):
-                self.refuse(report, name + ".*is not 'pass'")
-            # Claiming pass against failing frames is refused with measured values untouched.
-            claimed = copy.deepcopy(report)
-            self.by_id(claimed, name)["status"] = "pass"
-            with self.subTest(check=name, claimed="pass"):
-                self.refuse(claimed, name + ".*status does not match the frame records")
-        unmeasured = self.band_report()
-        for frame in unmeasured["frame_records"]:
-            frame["horizon_glow"] = dict(frame["horizon_glow"], judged=False) if frame["horizon_glow"] else None
-        derive_checks(unmeasured)
-        self.assertEqual(self.by_id(unmeasured, "predawn_glow")["status"], "unmeasured")
-        self.refuse(unmeasured, "predawn_glow.*is not 'pass'")
-
-    def test_band_glow_flags_count_achromatic_and_first_frame(self):
-        report = self.band_report()
-        frames = report["frame_records"]
-        frames[2]["horizon_glow"].update(excess_luma=2.5, chroma_ratio=0.35)
-        frames[3]["horizon_glow"].update(excess_luma=3.0, chroma_ratio=0.36)
-        result = gate.recompute_band_checks(frames)["predawn_glow"]
-        self.assertEqual((result["measured"], result["achromatic_frames"],
-                          result["max_chroma_ratio"], result["first_flagged_frame"],
-                          result["status"]), (3.0, 1, 0.36, 2, "fail"))
-        # excess exactly at the limit is not a glow and stays a pass.
-        frames[2]["horizon_glow"].update(excess_luma=2.0)
-        frames[3]["horizon_glow"].update(excess_luma=2.0)
-        result = gate.recompute_band_checks(frames)["predawn_glow"]
-        self.assertEqual((result["status"], result["achromatic_frames"], result["first_flagged_frame"]),
-                         ("pass", 0, None))
-
-    def test_new_frame_fields_have_exact_keys_and_bounds(self):
-        base = self.band_report()["frame_records"]
-        for field in ("sky_band_luma", "horizon_row_step_excess", "horizon_bright_band_excess",
-                      "horizon_glow", "water_mesh_horizon"):
-            report = self.band_report()
-            del report["frame_records"][0][field]
-            with self.subTest(deleted=field):
-                self.refuse(report, "frame_records")
-        bad = {
-            "sky_band_luma": (-1, 256, True, "1", [], 1e309),
-            "horizon_row_step_excess": (True, "1", [], 1e309),
-            "horizon_bright_band_excess": (True, "1", {}, 1e309),
-            "horizon_glow": ("x", [], {}, dict(base[0]["horizon_glow"], extra=1),
-                             {k: v for k, v in base[0]["horizon_glow"].items() if k != "judged"},
-                             dict(base[0]["horizon_glow"], judged=1),
-                             dict(base[0]["horizon_glow"], excess_rgb=[1.0, 2.0]),
-                             dict(base[0]["horizon_glow"], excess_rgb=[1.0, 2.0, 1e309]),
-                             dict(base[0]["horizon_glow"], excess_rgb=[1.0, 2.0, True]),
-                             dict(base[0]["horizon_glow"], excess_luma=1e309),
-                             dict(base[0]["horizon_glow"], chroma_ratio=-0.1),
-                             dict(base[0]["horizon_glow"], peak_column_fraction=1.1),
-                             dict(base[0]["horizon_glow"], peak_column_fraction=-0.1)),
-            "water_mesh_horizon": ("x", [], {}, dict(base[0]["water_mesh_horizon"], extra=1),
-                                   dict(base[0]["water_mesh_horizon"], triangles=10.0),
-                                   dict(base[0]["water_mesh_horizon"], triangles=True),
-                                   dict(base[0]["water_mesh_horizon"], triangles=-1),
-                                   dict(base[0]["water_mesh_horizon"], triangles=1 << 64),
-                                   dict(base[0]["water_mesh_horizon"], tilted_above_horizon_triangles=4),
-                                   dict(base[0]["water_mesh_horizon"], above_horizon_triangles=11),
-                                   dict(base[0]["water_mesh_horizon"], near_vertical_triangles=11),
-                                   dict(base[0]["water_mesh_horizon"], unaudited_chunks=1)),
-        }
-        for field, values in bad.items():
-            for value in values:
-                report = self.band_report()
-                report["frame_records"][0][field] = value
-                with self.subTest(field=field, value=value):
-                    # Infinity is refused earlier, as an invalid JSON constant.
-                    self.refuse(report, "" if "1e309" in json.dumps(report) or "Infinity" in json.dumps(report)
-                                else "frame_records")
-        for field, value in (("sky_band_luma", 0), ("sky_band_luma", 255), ("horizon_row_step_excess", -3.0),
-                             ("horizon_bright_band_excess", 40.0)):
-            report = self.band_report()
-            report["frame_records"][0][field] = value
-            self.assertEqual(gate.validate_frame_records(
-                report["frame_records"], "timelapse", "capture.json"), 0)
 
     def defect_frame(self, edge=True, specks=True, **changes):
         """A valid flagged frame: 50 edge-black pixels on the left/top edges, one speck."""
         frame = copy.deepcopy(verdict()["frame_records"][0])
+        frame.update(analysis_width=100, analysis_height=50)
         frame["edge_black"] = {"pixels": 50, "fraction": 0.01, "bbox": [0, 0, 9, 4],
                                "ring_luma": 0.2,
                                "touches": {"left": True, "right": False, "top": True,
                                            "bottom": False}}
         frame["bright_specks"] = {"count": 1, "per_megapixel": 200.0, "brightest_luma": 0.9,
-                                  "evaluated": True}
+                                  "precipitation_particles": 0, "evaluated": True}
         frame["frame_health_flags"].update(likely_edge_black_wedge=True, likely_bright_specks=True)
         if not edge:
             frame["edge_black"] = copy.deepcopy(verdict()["frame_records"][0]["edge_black"])
@@ -1726,6 +1640,7 @@ class RecordTests(unittest.TestCase):
         # A zero-sized analysis image is allowed only when both sides are zero and nothing is counted.
         empty = verdict()["frame_records"][0]
         empty.update(analysis_width=0, analysis_height=0)
+        empty["bright_specks"]["evaluated"] = False
         self.assertEqual(gate.validate_frame_records([empty], "timelapse", "capture.json"), 0)
         empty["analysis_height"] = 5
         with self.assertRaisesRegex(gate.GateError, "exceed the analysis image"):
@@ -1805,7 +1720,7 @@ class RecordTests(unittest.TestCase):
         weather = self.function_text(engine, "Json CrossingWeather(", "std::string WeatherIneligibleReason")
         bands = self.function_text(engine, "void AppendBandChecks(", "Json Churn(")
         optional = {}
-        starts = [(m.group(1), m.start()) for m in re.finditer(r'Check\(\s*"(\w+)"', bands)]
+        starts = [(m.group(1), m.start()) for m in re.finditer(r'(?:Check|water_check)\(\s*"(\w+)"', bands)]
         for (name, begin), (_, end) in zip(starts, starts[1:] + [("", len(bands))]):
             optional[name] = assignments(bands[begin:end])
         return {
@@ -1821,7 +1736,7 @@ class RecordTests(unittest.TestCase):
             "weather": set(re.findall(r'\{"(\w+)",\s*Interpolate', weather)),
             "moon": assignments(self.function_text(engine, "Json MoonNight(", "// Four capture-only")),
             "optional": optional,
-            "ids": set(re.findall(r'Check\(\s*"(\w+)"', engine)).union(
+            "ids": set(re.findall(r'(?:Check|water_check)\(\s*"(\w+)"', engine)).union(
                 *re.findall(r'Check\(\s*\w+\s*\?\s*"(\w+)"\s*:\s*"(\w+)"', engine)),
         }
 
@@ -1833,7 +1748,7 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(emitted["glow"], set(getattr(gate, "HORIZON_GLOW_KEYS", unset)))
         self.assertEqual(emitted["water"], set(getattr(gate, "WATER_MESH_KEYS", unset)))
         self.assertEqual(emitted["edge"], set(getattr(gate, "EDGE_BLACK_KEYS", unset)))
-        self.assertEqual(emitted["touches"], set(getattr(gate, "EDGE_BLACK_TOUCH_KEYS", unset)))
+        self.assertEqual(emitted["touches"], set(getattr(gate, "EDGE_TOUCH_KEYS", unset)))
         self.assertEqual(emitted["specks"], set(getattr(gate, "BRIGHT_SPECK_KEYS", unset)))
         self.assertEqual(emitted["twilight"], set(gate.TWILIGHT_EXTRA_KEYS))
         self.assertEqual(emitted["passage"], set(getattr(gate, "TWILIGHT_PASSAGE_KEYS", unset)))
@@ -1865,6 +1780,353 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(self.brace_keys(sample, 0), {"a", "b", "d"})
         self.assertEqual(self.brace_keys(sample, sample.index('{{"c"') ), {"c"})
         self.assertEqual(self.brace_keys('{{"a", "}"}, {"b", 1}}', 0), {"a", "b"})
+
+
+    # Hand-computed band oracle. Sun 2, -5, -19, -20 with whole-frame luma
+    # 75, 60, 60, 60: the whole-frame twilight ratio is 60/75 = 0.8. Sky band
+    # 100 -> 30 gives 0.3 (below the 0.40 layer limit); ground band 90 -> 60
+    # gives 2/3. Night frames are indices 2 and 3.
+    @staticmethod
+    def band_report() -> dict:
+        report = verdict()
+        frames = report["frame_records"]
+        for frame, sky, ground in zip(frames, (100.0, 30.0, 20.0, 10.0), (90.0, 60.0, 50.0, 40.0)):
+            frame.update(sky_band_luma=sky, ground_band_luma=ground)
+        glow = lambda luma, chroma, judged=True: {
+            "judged": judged, "excess_rgb": [1.0, 2.0, 3.0], "excess_luma": luma,
+            "chroma_ratio": chroma, "peak_column_fraction": 0.25}
+        frames[0]["horizon_glow"] = glow(9.0, 0.1)   # daytime: never judged
+        frames[2]["horizon_glow"] = glow(1.5, 0.2)
+        frames[3]["horizon_glow"] = glow(1.9, 0.5)
+        for index, (step, bright) in enumerate(((None, None), (9.0, 50.0), (0.3, 1.0), (0.6, 2.5))):
+            frames[index].update(horizon_row_step_excess=step, horizon_bright_band_excess=bright)
+        mesh = lambda above, tilted, vertical: {
+            "above_horizon_triangles": above, "tilted_above_horizon_triangles": tilted,
+            "near_vertical_triangles": vertical, "triangles": 10, "unaudited_chunks": 0}
+        frames[0]["water_mesh_horizon"] = mesh(3, 0, 0)
+        frames[1]["water_mesh_horizon"] = mesh(5, 0, 0)
+        derive_checks(report)
+        return report
+
+    def by_id(self, report, name):
+        return next(check for check in report["checks"] if check["id"] == name)
+
+    def test_band_fixture_matches_hand_computed_oracle(self):
+        report = self.band_report()
+        self.assertEqual([c["id"] for c in report["checks"]], [
+            "twilight_cliff", "clear_moon_night_underexposed", "weather_churn", "predawn_glow",
+            "night_horizon_row_step", "water_above_horizon", "water_near_vertical", "frame_health",
+            "edge_black_wedge", "bright_specks"])
+        twilight = self.by_id(report, "twilight_cliff")
+        self.assertAlmostEqual(twilight["measured"], 0.8)
+        self.assertAlmostEqual(twilight["ground_band_ratio"], 2.0 / 3.0)
+        self.assertIs(twilight["ground_band_below_limit"], False)
+        self.assertAlmostEqual(twilight["sky_band_ratio"], 0.3)
+        self.assertIs(twilight["sky_band_below_limit"], True)
+        self.assertEqual(twilight["failed_layers"], ["sky_band"])
+        self.assertAlmostEqual(twilight["passages"][0]["sky_band_ratio"], 0.3)
+        moon = self.by_id(report, "clear_moon_night_underexposed")
+        self.assertEqual((moon["sky_band_min_luma"], moon["ground_band_min_luma"]), (10.0, 40.0))
+        glow = self.by_id(report, "predawn_glow")
+        self.assertEqual((glow["measured"], glow["achromatic_frames"], glow["max_chroma_ratio"],
+                          glow["first_flagged_frame"], glow["limit"], glow["status"]),
+                         (1.9, 0, 0.5, None, 2.0, "pass"))
+        step = self.by_id(report, "night_horizon_row_step")
+        self.assertEqual((step["measured"], step["bright_band_max_excess"], step["limit"]),
+                         (0.6, 2.5, 0.75))
+        above = self.by_id(report, "water_above_horizon")
+        self.assertEqual((above["measured"], above["max_above_horizon_triangles"], above["limit"]),
+                         (0, 5, 0))
+        self.assertEqual(self.by_id(report, "water_near_vertical")["measured"], 0)
+        self.validate(report)
+
+    def test_validator_recompute_agrees_with_band_fixture_and_layer_order(self):
+        report = self.band_report()
+        records = report["frame_records"]
+        twilight = gate.recompute_twilight(records)
+        for key in gate.TWILIGHT_EXTRA_KEYS - {"weather_pin", "passages"}:
+            self.assertEqual(twilight[key], self.by_id(report, "twilight_cliff")[key], key)
+        # Every layer failing is reported in the engine's order.
+        for frame, luma in zip(records, (100.0, 20.0, 20.0, 20.0)):
+            frame.update(mean_display_luma=luma, sky_band_luma=luma * 0.3, ground_band_luma=luma * 0.3)
+        self.assertEqual(gate.recompute_twilight(records)["failed_layers"],
+                         ["whole_frame", "ground_band", "sky_band"])
+        records[0]["ground_band_luma"] = None
+        self.assertEqual(gate.recompute_twilight(records)["failed_layers"],
+                         ["whole_frame", "sky_band"])
+        self.assertIsNone(gate.recompute_twilight([])["failed_layers"])
+        self.assertEqual(sorted(gate.recompute_band_checks(self.band_report()["frame_records"])),
+                         ["night_horizon_row_step", "predawn_glow", "water_above_horizon",
+                          "water_near_vertical"])
+        self.assertEqual(gate.recompute_band_checks(verdict()["frame_records"]), {})
+
+    def test_band_checks_follow_the_frame_inputs_exactly(self):
+        report = self.band_report()
+        for name in ("predawn_glow", "night_horizon_row_step", "water_above_horizon",
+                     "water_near_vertical"):
+            tampered = copy.deepcopy(report)
+            tampered["checks"] = [c for c in tampered["checks"] if c["id"] != name]
+            with self.subTest(missing=name):
+                self.refuse(tampered, "band checks do not match the frame records")
+        # Each conditional family is independently optional, and cannot be claimed without input.
+        for field, names in (("horizon_glow", {"predawn_glow"}),
+                             ("horizon_row_step_excess", {"night_horizon_row_step"}),
+                             ("water_mesh_horizon", {"water_above_horizon", "water_near_vertical"})):
+            plain = verdict()
+            for name in names:
+                forged = copy.deepcopy(plain)
+                forged["checks"].insert(3, dict(self.by_id(report, name)))
+                self.refuse(forged, "no input in the frame records|band checks")
+            for frame, source in zip(plain["frame_records"], report["frame_records"]):
+                frame[field] = copy.deepcopy(source[field])
+            derive_checks(plain)
+            self.assertEqual({check["id"] for check in plain["checks"]}
+                             - gate.VERDICT_REQUIRED_CHECK_IDS["timelapse"], names)
+            self.validate(plain)
+        survey = dict(report, mode="survey", checks=report["checks"][-3:])
+        self.validate(dict(survey, frame_records=[
+            dict(f, horizon_glow=None, horizon_row_step_excess=None,
+                 horizon_bright_band_excess=None, water_mesh_horizon=None)
+            for f in report["frame_records"]]))
+        survey["checks"] = report["checks"][3:]
+        self.refuse(survey, "unknown check id")
+        duplicated = copy.deepcopy(report)
+        duplicated["checks"].insert(4, copy.deepcopy(duplicated["checks"][3]))
+        self.refuse(duplicated, "duplicate check id")
+
+    def test_band_check_key_sets_values_and_statuses_are_tamper_proof(self):
+        for name in ("twilight_cliff", "clear_moon_night_underexposed", "predawn_glow",
+                     "night_horizon_row_step", "water_above_horizon", "water_near_vertical"):
+            base = self.by_id(self.band_report(), name)
+            for key in sorted(set(base) - {"id", "detail"}):
+                report = self.band_report()
+                check = self.by_id(report, name)
+                with self.subTest(check=name, deleted=key):
+                    del check[key]
+                    self.refuse(report, name + ".*exactly the engine check fields")
+                original = base[key]
+                for replacement in (None, True, "x", -1, 99.5, 7, [], {}, {"extra": 1}):
+                    if replacement == original and type(replacement) is type(original):
+                        continue
+                    report = self.band_report()
+                    self.by_id(report, name)[key] = replacement
+                    with self.subTest(check=name, key=key, replacement=replacement):
+                        self.refuse(report, name)
+            report = self.band_report()
+            self.by_id(report, name)["unexpected"] = 0
+            with self.subTest(check=name, extra=True):
+                self.refuse(report, name + ".*exactly the engine check fields")
+
+    def test_twilight_layer_and_passage_tampering_is_refused(self):
+        for key in ("sky_band_ratio", "sky_band_below_limit", "failed_layers"):
+            for replacement in (None, True, False, 0.0, 0.31, ["sky_band", "sky_band"], ["ground_band"],
+                                ["whole_frame", "sky_band"], "sky_band"):
+                report = self.band_report()
+                check = self.by_id(report, "twilight_cliff")
+                if replacement == check[key] and type(replacement) is type(check[key]):
+                    continue
+                check[key] = replacement
+                with self.subTest(key=key, replacement=replacement):
+                    self.refuse(report, "twilight_cliff")
+        for key in ("sky_band_ratio", "ground_band_ratio"):
+            for replacement in (None, 0.0, 0.31, True):
+                report = self.band_report()
+                passage = self.by_id(report, "twilight_cliff")["passages"][0]
+                if replacement == passage[key] and type(replacement) is type(passage[key]):
+                    continue
+                passage[key] = replacement
+                with self.subTest(passage_key=key, replacement=replacement):
+                    self.refuse(report, "twilight_cliff")
+        report = self.band_report()
+        del self.by_id(report, "twilight_cliff")["passages"][0]["sky_band_ratio"]
+        self.refuse(report, "twilight_cliff")
+        report = self.band_report()
+        self.by_id(report, "twilight_cliff")["passages"][0]["extra"] = 0
+        self.refuse(report, "twilight_cliff")
+        # Reordered layers are not the engine's order.
+        report = self.band_report()
+        for frame, luma in zip(report["frame_records"], (100.0, 20.0, 20.0, 20.0)):
+            frame.update(sky_band_luma=luma * .3, ground_band_luma=luma * .3)
+        derive_checks(report)
+        self.assertEqual(self.by_id(report, "twilight_cliff")["failed_layers"],
+                         ["ground_band", "sky_band"])
+        self.validate(report)
+        self.by_id(report, "twilight_cliff")["failed_layers"].reverse()
+        self.refuse(report, "twilight_cliff")
+
+    def test_band_checks_that_fail_or_cannot_be_measured_block_the_release(self):
+        cases = {
+            "predawn_glow": lambda f: f[3]["horizon_glow"].update(excess_luma=2.5),
+            "night_horizon_row_step": lambda f: f[3].update(horizon_row_step_excess=0.8),
+            "water_above_horizon": lambda f: f[1]["water_mesh_horizon"].update(
+                above_horizon_triangles=5, tilted_above_horizon_triangles=2),
+            "water_near_vertical": lambda f: f[1]["water_mesh_horizon"].update(near_vertical_triangles=1),
+        }
+        for name, mutate in cases.items():
+            report = self.band_report()
+            mutate(report["frame_records"])
+            derive_checks(report)
+            self.assertEqual(self.by_id(report, name)["status"], "fail", name)
+            with self.subTest(check=name, derived="fail"):
+                self.refuse(report, name + ".*is not 'pass'")
+            # Claiming pass against failing frames is refused with measured values untouched.
+            claimed = copy.deepcopy(report)
+            self.by_id(claimed, name)["status"] = "pass"
+            with self.subTest(check=name, claimed="pass"):
+                self.refuse(claimed, name + ".*status does not match the frame records")
+        unmeasured = self.band_report()
+        for frame in unmeasured["frame_records"]:
+            frame["horizon_glow"] = dict(frame["horizon_glow"], judged=False) if frame["horizon_glow"] else None
+        derive_checks(unmeasured)
+        self.assertEqual(self.by_id(unmeasured, "predawn_glow")["status"], "unmeasured")
+        self.refuse(unmeasured, "predawn_glow.*is not 'pass'")
+
+    def test_band_glow_flags_count_achromatic_and_first_frame(self):
+        report = self.band_report()
+        frames = report["frame_records"]
+        frames[2]["horizon_glow"].update(excess_luma=2.5, chroma_ratio=0.35)
+        frames[3]["horizon_glow"].update(excess_luma=3.0, chroma_ratio=0.36)
+        result = gate.recompute_band_checks(frames)["predawn_glow"]
+        self.assertEqual((result["measured"], result["achromatic_frames"],
+                          result["max_chroma_ratio"], result["first_flagged_frame"],
+                          result["status"]), (3.0, 1, 0.36, 2, "fail"))
+        # excess exactly at the limit is not a glow and stays a pass.
+        frames[2]["horizon_glow"].update(excess_luma=2.0)
+        frames[3]["horizon_glow"].update(excess_luma=2.0)
+        result = gate.recompute_band_checks(frames)["predawn_glow"]
+        self.assertEqual((result["status"], result["achromatic_frames"], result["first_flagged_frame"]),
+                         ("pass", 0, None))
+
+    def test_band_unmeasured_boundaries_and_water_audit(self):
+        self.assertEqual(gate.recompute_band_checks([]), {})
+        report = self.band_report()
+        for frame in report["frame_records"]:
+            frame.update(sun_elevation_degrees=-18.0)
+        result = gate.recompute_band_checks(report["frame_records"])
+        for name in ("predawn_glow", "night_horizon_row_step"):
+            self.assertEqual(result[name]["status"], "unmeasured")
+            self.assertIsNone(result[name]["measured"])
+        report = self.band_report()
+        for frame in report["frame_records"]:
+            frame["horizon_bright_band_excess"] = None
+            if frame["horizon_row_step_excess"] is not None:
+                frame["horizon_row_step_excess"] = .75
+        derive_checks(report)
+        self.assertIsNone(self.by_id(report, "night_horizon_row_step")["bright_band_max_excess"])
+        self.validate(report)
+        report["frame_records"][2]["horizon_row_step_excess"] = None
+        report["frame_records"][3]["horizon_row_step_excess"] = None
+        self.by_id(report, "night_horizon_row_step")["status"] = "pass"
+        self.refuse(report, "night_horizon_row_step.*status does not match")
+        for tilted, vertical in ((0, 0), (1, 0), (0, 1), (1, 1)):
+            report = self.band_report()
+            report["frame_records"][0]["water_mesh_horizon"].update(
+                unaudited_chunks=1, tilted_above_horizon_triangles=tilted,
+                near_vertical_triangles=vertical)
+            # Unaudited counts are valid producer inputs, including in survey mode.
+            self.assertEqual(gate.validate_frame_records(report["frame_records"], "timelapse", "audit"), 0)
+            derive_checks(report)
+            result = gate.recompute_band_checks(report["frame_records"])
+            for name, count in (("water_above_horizon", tilted), ("water_near_vertical", vertical)):
+                self.assertEqual(result[name]["status"], "fail" if count else "unmeasured")
+                self.assertEqual(result[name]["measured"], count if count else None)
+                for key, value in result[name].items():
+                    self.assertEqual(self.by_id(report, name)[key], value)
+                forged = copy.deepcopy(report)
+                for check in forged["checks"]:
+                    if check["id"].startswith("water_"):
+                        check["status"] = "pass"
+                self.by_id(forged, name).update(result[name], status="pass")
+                self.refuse(forged, "water_.*status does not match")
+            report["mode"] = "survey"
+            report["checks"] = report["checks"][-3:]
+            self.validate(report)
+
+    def test_sky_band_missing_samples_and_moon_availability(self):
+        report = self.band_report()
+        report["frame_records"][0]["sky_band_luma"] = None
+        derive_checks(report)
+        self.assertIsNone(self.by_id(report, "twilight_cliff")["sky_band_ratio"])
+        self.assertIsNone(self.by_id(report, "twilight_cliff")["sky_band_below_limit"])
+        self.assertEqual(self.by_id(report, "twilight_cliff")["failed_layers"], [])
+        self.validate(report)
+        report["frame_records"][3]["sky_band_luma"] = None
+        report["frame_records"][2]["ground_band_luma"] = None
+        derive_checks(report)
+        moon = self.by_id(report, "clear_moon_night_underexposed")
+        self.assertIsNone(moon["sky_band_min_luma"])
+        self.assertIsNone(moon["ground_band_min_luma"])
+        self.validate(report)
+
+    def test_large_writer_complete_survey_fits_release_byte_bound(self):
+        report = self.band_report()
+        frame = copy.deepcopy(report["frame_records"][0])
+        frame["frame_health"] = "\x01" * 512
+        report.update(mode="survey", frames=10000, checks=report["checks"][-3:])
+        report["frame_records"] = [dict(frame, simulation_tick=index) for index in range(10000)]
+        payload = json.dumps(report, separators=(",", ":")).encode()
+        self.assertGreater(len(payload), 16 * 1024 * 1024)
+        self.assertLessEqual(len(payload), gate.VERDICT_LIMIT)
+        gate.validate_verdict(payload, "large-survey.json", VERSION, (COMMIT,))
+
+    def test_overflowing_band_passage_matches_native_json_null(self):
+        # nlohmann JSON encodes an overflowing diagnostic double as null.
+        # The aggregate minimum retains the writer's finite 1e300 sentinel.
+        report = verdict()
+        for frame, luma in zip(report["frame_records"], (5e-324, 255.0, 255.0, 255.0)):
+            frame["sky_band_luma"] = luma
+        report["checks"][0].update(sky_band_ratio=1e300, sky_band_below_limit=False)
+        report["checks"][0]["passages"][0]["sky_band_ratio"] = None
+        report["checks"][1]["sky_band_min_luma"] = 255.0
+        self.validate(report)
+        report["checks"][0]["passages"][0]["sky_band_ratio"] = 1e300
+        self.refuse(report, "twilight_cliff.*passages")
+
+    def test_new_frame_fields_have_exact_keys_and_bounds(self):
+        base = self.band_report()["frame_records"]
+        for field in ("sky_band_luma", "horizon_row_step_excess", "horizon_bright_band_excess",
+                      "horizon_glow", "water_mesh_horizon"):
+            report = self.band_report()
+            del report["frame_records"][0][field]
+            with self.subTest(deleted=field):
+                self.refuse(report, "frame_records")
+        bad = {
+            "sky_band_luma": (-1, 256, True, "1", [], 1e309),
+            "horizon_row_step_excess": (True, "1", [], 1e309),
+            "horizon_bright_band_excess": (True, "1", {}, 1e309),
+            "horizon_glow": ("x", [], {}, dict(base[0]["horizon_glow"], extra=1),
+                             {k: v for k, v in base[0]["horizon_glow"].items() if k != "judged"},
+                             dict(base[0]["horizon_glow"], judged=1),
+                             dict(base[0]["horizon_glow"], excess_rgb=[1.0, 2.0]),
+                             dict(base[0]["horizon_glow"], excess_rgb=[1.0, 2.0, 1e309]),
+                             dict(base[0]["horizon_glow"], excess_rgb=[1.0, 2.0, True]),
+                             dict(base[0]["horizon_glow"], excess_luma=1e309),
+                             dict(base[0]["horizon_glow"], chroma_ratio=-0.1),
+                             dict(base[0]["horizon_glow"], peak_column_fraction=1.1),
+                             dict(base[0]["horizon_glow"], peak_column_fraction=-0.1)),
+            "water_mesh_horizon": ("x", [], {}, dict(base[0]["water_mesh_horizon"], extra=1),
+                                   dict(base[0]["water_mesh_horizon"], triangles=10.0),
+                                   dict(base[0]["water_mesh_horizon"], triangles=True),
+                                   dict(base[0]["water_mesh_horizon"], triangles=-1),
+                                   dict(base[0]["water_mesh_horizon"], triangles=1 << 64),
+                                   dict(base[0]["water_mesh_horizon"], tilted_above_horizon_triangles=4),
+                                   dict(base[0]["water_mesh_horizon"], above_horizon_triangles=11),
+                                   dict(base[0]["water_mesh_horizon"], near_vertical_triangles=11)),
+        }
+        for field, values in bad.items():
+            for value in values:
+                report = self.band_report()
+                report["frame_records"][0][field] = value
+                with self.subTest(field=field, value=value):
+                    # Infinity is refused earlier, as an invalid JSON constant.
+                    self.refuse(report, "" if "1e309" in json.dumps(report) or "Infinity" in json.dumps(report)
+                                else "frame_records")
+        for field, value in (("sky_band_luma", 0), ("sky_band_luma", 255), ("horizon_row_step_excess", -3.0),
+                             ("horizon_bright_band_excess", 40.0)):
+            report = self.band_report()
+            report["frame_records"][0][field] = value
+            self.assertEqual(gate.validate_frame_records(
+                report["frame_records"], "timelapse", "capture.json"), 0)
 
 
 class ApiTests(unittest.TestCase):
@@ -2684,6 +2946,7 @@ class _GitFixture:
         self.verdicts_path = self.root / "verdicts"
         self.verdicts_path.mkdir()
         self.write_verdict("timelapse.json")
+        (self.verdicts_path / "smoke.json").write_text(json.dumps(smoke_record(VERSION, self.base)), encoding="utf-8")
 
     def write_verdict(self, name: str, **overrides) -> None:
         report = verdict(self.tag)
@@ -2754,12 +3017,142 @@ class _GitFixture:
                                                stderr.getvalue().encode())
 
 
+class SmokeRecordTests(unittest.TestCase):
+    def validate(self, report):
+        return gate.validate_smoke_record(json.dumps(report).encode(), "smoke.json", VERSION, (COMMIT,))
+
+    def test_honest_smoke(self):
+        self.validate(smoke_record(VERSION, COMMIT))
+
+    def test_windows_platform_qualification_is_mandatory(self):
+        report = smoke_record(VERSION, COMMIT)
+        report.pop("platform", None)
+        with self.assertRaises(gate.GateError):
+            self.validate(report)
+        report = smoke_record(VERSION, COMMIT)
+        report["schema"] = "luminumbra.smoke.v1"
+        with self.assertRaisesRegex(gate.GateError, "schema"):
+            self.validate(report)
+
+    def test_other_or_malformed_platforms_are_refused(self):
+        for platform in (None, {}, "Windows", {"system": "Windows"},
+                         {"system": "Linux", "release": "6", "machine": "x86_64"},
+                         {"system": "windows", "release": "11", "machine": "AMD64"},
+                         {"system": "Windows", "release": "", "machine": "AMD64"},
+                         {"system": "Windows", "release": 11, "machine": "AMD64"},
+                         {"system": "Windows", "release": "11", "machine": None},
+                         {"system": "Windows", "release": "11", "machine": "x" * 257}):
+            with self.subTest(platform=platform), self.assertRaises(gate.GateError):
+                report = smoke_record(VERSION, COMMIT)
+                report["platform"] = platform
+                self.validate(report)
+
+    def test_claimed_pass_contradictions_are_rejected(self):
+        cases = (
+            ("steps.boot-menu", lambda r: r["steps"][0].update(status="fail", failure="nonzero-exit", exit_code=1)),
+            ("unhealthy", lambda r: r["frames"]["records"][0].update(anomalous=True)),
+            ("sun_elevation_min", lambda r: r["frames"].update(sun_elevation_min=0)),
+            ("sun_elevation_max", lambda r: r["frames"].update(sun_elevation_max=0)),
+            ("count", lambda r: r["frames"].update(count=96)),
+            ("world-mismatch", lambda r: r["steps"][3]["evidence"]["phase"].update(world_hash="b" * 16)),
+            ("id/order", lambda r: r["steps"].reverse()),
+            ("duration_ms", lambda r: r["steps"][0].update(duration_ms=999999)),
+            ("elapsed_ms", lambda r: r.update(elapsed_ms=1503000)),
+            ("elapsed_ms", lambda r: r.update(elapsed_ms=0)),
+            ("commit", lambda r: r.update(commit="f" * 40)),
+            ("client.git_sha", lambda r: r["client"].update(git_sha="f" * 12)),
+            ("client.version", lambda r: r["client"].update(version="1.2.3")),
+            ("version_json", lambda r: r["steps"][0]["evidence"].update(version_json="")),
+            ("UTF-8", lambda r: r["steps"][1]["evidence"].update(verdict_json="\ud800")),
+            ("finite", lambda r: r.update(time_budget_seconds=10**1000)),
+            ("exit_code", lambda r: r["steps"][0].update(exit_code=None)),
+            ("keys", lambda r: r.update(extra=True)),
+            ("keys", lambda r: r["steps"][0]["evidence"].update(extra=True)),
+            ("keys", lambda r: r["frames"]["records"][0].update(extra=True)),
+            ("four steps", lambda r: r["steps"].pop()),
+            ("clean_quit", lambda r: r["steps"][0].update(clean_quit=False)),
+            ("client.sha256", lambda r: r["client"].update(sha256="A" * 64)),
+            ("client.size", lambda r: r["client"].update(size=True)),
+            ("verdict_sha256", lambda r: r["frames"].update(verdict_sha256="b" * 64)),
+            ("simulation_tick", lambda r: r["frames"]["records"][1].update(simulation_tick=0)),
+            ("finite", lambda r: r["frames"]["records"][0].update(sun_elevation_degrees=1e309)),
+            ("edited_chunk_ids", lambda r: r["steps"][2]["evidence"]["phase"].update(edited_chunk_ids=[True])),
+            ("missing-artifact", lambda r: r["steps"][2]["evidence"].update(phase=None)),
+            ("failure", lambda r: r.update(failure="forged failure")),
+        )
+        for field, mutate in cases:
+            report = smoke_record(VERSION, COMMIT)
+            mutate(report)
+            with self.subTest(field=field), self.assertRaisesRegex(gate.GateError, field + "|invalid JSON constant"):
+                self.validate(report)
+
+    def test_native_verdict_is_cross_checked_instead_of_trusting_copied_frames(self):
+        report = smoke_record(VERSION, COMMIT)
+        raw = json.loads(report["steps"][1]["evidence"]["verdict_json"])
+        raw["frame_records"][0]["frame_health_flags"]["anomalous"] = True
+        report["steps"][1]["evidence"]["verdict_json"] = json.dumps(raw)
+        report["frames"]["verdict_sha256"] = gate.hashlib.sha256(json.dumps(raw).encode()).hexdigest()
+        with self.assertRaisesRegex(gate.GateError, "records contradict verdict"):
+            self.validate(report)
+
+    def test_directory_refuses_changed_opened_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.json"
+            path.write_text(json.dumps(verdict()), encoding="utf-8")
+            identity = os.lstat(path)
+            other = Path(directory) / "other.txt"
+            other.write_text("replacement", encoding="utf-8")
+            replacement = os.lstat(other)
+            self.assertNotEqual(identity.st_ino, replacement.st_ino)
+            original_lstat = os.lstat
+
+            def swapped_verdict(target, **kwargs):
+                # Only the verdict file's identity changes between lstat and open.
+                if Path(target).name == "capture.json":
+                    return replacement
+                return original_lstat(target, **kwargs)
+
+            with mock.patch.object(gate.os, "lstat", side_effect=swapped_verdict), \
+                    self.assertRaisesRegex(gate.GateError, "same regular file"):
+                gate.validate_native_verdicts(directory, VERSION, (COMMIT,))
+
+    def test_directory_requires_smoke_and_capture_separately(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "capture.json").write_text(json.dumps(verdict()), encoding="utf-8")
+            gate.validate_native_verdicts(root, VERSION, (COMMIT,))
+            with self.assertRaisesRegex(gate.GateError, "requires smoke.json"):
+                gate.validate_native_verdicts(root, VERSION, (COMMIT,), require_smoke=True)
+            (root / "smoke.json").write_text(json.dumps(smoke_record(VERSION, COMMIT)), encoding="utf-8")
+            gate.validate_native_verdicts(root, VERSION, (COMMIT,), require_smoke=True)
+            (root / "duplicate.json").write_bytes((root / "smoke.json").read_bytes())
+            with self.assertRaisesRegex(gate.GateError, "named smoke.json"):
+                gate.validate_native_verdicts(root, VERSION, (COMMIT,), require_smoke=True)
+            (root / "duplicate.json").unlink()
+            (root / "capture.json").unlink()
+            with self.assertRaisesRegex(gate.GateError, "no capture verdicts"):
+                gate.validate_native_verdicts(root, VERSION, (COMMIT,))
+            (root / "capture.json").write_text(json.dumps(verdict()), encoding="utf-8")
+            failed = smoke_record(VERSION, COMMIT)
+            failed["steps"][3].update(status="fail", failure="world-mismatch")
+            failed["steps"][3]["evidence"]["phase"]["world_hash"] = "b" * 16
+            failed.update(result="world-mismatch", failure="reload: world-mismatch")
+            self.validate(failed)
+            (root / "smoke.json").write_text(json.dumps(failed), encoding="utf-8")
+            with self.assertRaisesRegex(gate.GateError, "result is not pass"):
+                gate.validate_native_verdicts(root, VERSION, (COMMIT,), require_smoke=True)
+            (root / "smoke.json").write_text(json.dumps(verdict()), encoding="utf-8")
+            with self.assertRaisesRegex(gate.GateError, "smoke schema"):
+                gate.validate_native_verdicts(root, VERSION, (COMMIT,))
+
+
 class GitTests(_GitFixture, unittest.TestCase):
     def test_version_verdicts_may_be_committed_alongside_gate_record(self):
         directory = f"docs/release-gates/verdicts/v{VERSION}"
         files = dict(self.base_files, **{
             RECORD_PATH: ("100644", json.dumps(record(self.base)).encode()),
             f"{directory}/timelapse.json": ("100644", json.dumps(verdict(self.base)).encode()),
+            f"{directory}/smoke.json": ("100644", json.dumps(smoke_record(VERSION, self.base)).encode()),
         })
         candidate = self.commit(files, self.base)
         self.promote(candidate)
@@ -3067,6 +3460,12 @@ class CliTests(_GitFixture, unittest.TestCase):
         checks = rule_stream(*pages(run(head_sha=self.tag)))
         result = self.invoke_gate([*args, "--verdicts", str(self.verdicts_path)], input=checks)
         self.assertEqual(result.returncode, 0, result.stderr)
+        saved_smoke = (self.verdicts_path / "smoke.json").read_bytes()
+        (self.verdicts_path / "smoke.json").unlink()
+        missing_smoke = self.invoke_gate([*args, "--verdicts", str(self.verdicts_path)], input=checks)
+        self.assertEqual(missing_smoke.returncode, 1)
+        self.assertIn(b"requires smoke.json", missing_smoke.stderr)
+        (self.verdicts_path / "smoke.json").write_bytes(saved_smoke)
         # No directory argument, a missing directory and an empty directory all fail closed.
         empty = self.root / "empty-verdicts"
         empty.mkdir()
@@ -3271,7 +3670,7 @@ class WiringTests(unittest.TestCase):
             r'"\$\{CMAKE_CURRENT_SOURCE_DIR\}/release/test_validate_release_gates.py"\s+([^)]*)\)',
             cmake)
         expected = {
-            "ReleaseGatesScriptContract": "RecordTests ApiTests StatusTests GitCommandTests WiringTests",
+            "ReleaseGatesScriptContract": "RecordTests ApiTests StatusTests GitCommandTests WiringTests SmokeRecordTests",
             "ReleaseGatesGitContract": "GitTests",
             "ReleaseGatesCliContract": "CliTests",
             "ReleaseGatesProtectionContract": "ProtectionTests",
@@ -3296,6 +3695,31 @@ class WiringTests(unittest.TestCase):
         discovered = list(collect_ids(loader.loadTestsFromModule(module)))
         self.assertEqual(sorted(registered), sorted(discovered))
         self.assertEqual(len(registered), len(set(registered)))
+
+    def test_ucrt64_guard_is_the_required_runaway_preparation_bound(self):
+        # The UCRT64 gate ID names the horizon-preparation bound that the UCRT64 lane runs.
+        source = (ROOT / "test/performance/initial_world_loading_perf_test.cpp").read_text(encoding="utf-8")
+        limit = re.search(r"^constexpr double kRunawayPrepLimitMs = ([0-9.]+);$", source, re.MULTILINE)
+        self.assertIsNotNone(limit)
+        self.assertIn("EXPECT_LT(prep_ms, kRunawayPrepLimitMs);", source)
+        ids = [item for item in gate.GATE_IDS if item.startswith("ucrt64-")]
+        self.assertEqual(len(ids), 1)
+        seconds = re.fullmatch(r"ucrt64-(\d+)-second-guard", ids[0])
+        self.assertIsNotNone(seconds, ids[0])
+        self.assertEqual(int(seconds[1]) * 1000, float(limit[1]))
+        # Manual tests are excluded from the lane (-LE manual), so the target must stay unlabelled.
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        branch = cmake.split("_lum_gtest_target STREQUAL initial_world_loading_perf_test)", 1)[1]
+        branch = branch.split("elseif(", 1)[0]
+        self.assertIn("gtest_discover_tests(${_lum_gtest_target}", branch)
+        self.assertNotIn("manual", branch.replace("# ", "").split("gtest_discover_tests", 1)[1])
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ctest_shards", ROOT / "tools/ci/ctest_shards.py")
+        shards = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(shards)
+        self.assertGreater(shards.PROFILES["ucrt64"][2], int(seconds[1]), "the per-test leash must outlast the guard")
+        windows = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
+        self.assertIn("ctest_shards.py run --profile ucrt64", windows)
 
     def test_workflow_requires_gates_before_archive_and_publication(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
