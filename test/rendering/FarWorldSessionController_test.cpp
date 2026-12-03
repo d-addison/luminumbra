@@ -15,6 +15,7 @@
 #include <limits>
 #include <mutex>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace {
@@ -376,6 +377,39 @@ TEST_F(FarWorldSessionController, DiagnosticsDiscoveryChecksParentDeadlineAndEmp
     EXPECT_EQ(empty.counts().water, 0u);
 }
 
+TEST_F(FarWorldSessionController, DiagnosticsIndexAdmitsStreamingMembershipWithinPoolBudget) {
+    auto profile = FarWorldDiagnosticsSessionLimits(limits.capture.clock.now, this);
+    ASSERT_TRUE(profile.Complete());
+    const auto budget = profile.rendering.budgets.bytes.back();
+    auto pool = std::make_shared<FarVolumeMemoryPool>(budget);
+    profile.source.memory = pool;
+    {
+        Producer diagnostics(profile.source);
+        // Full ceiling, including spare-node storage, must use less than a quarter
+        // of the 256 MiB diagnostics pool (64 MiB).
+        EXPECT_LT(pool->used(), budget / 4);
+        RecordProperty("diagnostics_index_pool_bytes", std::to_string(pool->used()));
+        Systems::SHIELD_WorldSystem membership_world(
+            nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+        for (int x = 0; x < 600; ++x) {
+            auto chunk = std::make_shared<Chunk>(IVec3{x, 0, 0});
+            chunk->heightmap_data.resize((CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1));
+            chunk->mark_voxel_data_dirty();
+            chunk->set_state(ChunkState::Idle);
+            ASSERT_TRUE(membership_world.adopt_streamed_chunk(chunk));
+        }
+        auto legacy_limits = profile.source;
+        legacy_limits.index_records = Producer::kSlots;
+        Producer legacy(legacy_limits);
+        EXPECT_FALSE(membership_world.set_far_world_authority_changes(legacy.changes()));
+        const auto admitted_bytes = pool->used();
+        ASSERT_TRUE(membership_world.set_far_world_authority_changes(diagnostics.changes()));
+        EXPECT_EQ(pool->used(), admitted_bytes); // Attachment cannot allocate index nodes.
+        ASSERT_TRUE(membership_world.set_far_world_authority_changes(nullptr));
+    }
+    EXPECT_EQ(pool->used(), 0u);
+}
+
 TEST_F(FarWorldSessionController, DiagnosticsProfileIsCompleteAndFinite) {
     const auto profile = FarWorldDiagnosticsSessionLimits(limits.capture.clock.now, this);
     EXPECT_TRUE(profile.Complete());
@@ -415,7 +449,15 @@ TEST_F(FarWorldSessionController, DiagnosticsProfileIsCompleteAndFinite) {
     }
     EXPECT_EQ(profile.source.query_columns, 300'000u);
     EXPECT_EQ(profile.source.copy_bytes, 4u * 1024u * 1024u);
-    EXPECT_EQ(profile.source.index_records, 512u);
+    EXPECT_GE(profile.source.index_records, kStreamingMaxActiveChunks + kMaxParkedChunks);
+    EXPECT_EQ(profile.source.index_records, Producer::kMaxIndexRecords);
+    EXPECT_GT(profile.source.index_records, Producer::kSlots);
+    auto excessive = profile;
+    excessive.source.index_records = Producer::kMaxIndexRecords + 1;
+    EXPECT_FALSE(excessive.Complete());
+    excessive = profile;
+    excessive.tiles = Producer::kSlots + 1;
+    EXPECT_FALSE(excessive.Complete());
     EXPECT_EQ(read.members, 512u);
     EXPECT_EQ(read.records, 512u);
     EXPECT_EQ(read.headers, 1024u);
