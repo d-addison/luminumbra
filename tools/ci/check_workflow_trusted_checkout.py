@@ -1,0 +1,956 @@
+#!/usr/bin/env python3
+"""Reject privileged workflow jobs that check out an untrusted ref without a trusted-history guard.
+
+A privileged job runs with runner labels the repository does not control (a self-hosted
+runner, or an expression that selects labels) or with a token that can write (any
+`write` permission, including `id-token`). Checking out and running a commit chosen by
+a dispatch input, a pull request head or a workflow_run payload in such a job hands
+that commit's code the runner and the token.
+
+Untrusted ref sources are `inputs.*`, `github.event.inputs.*`,
+`github.event.pull_request.head.*`, `github.head_ref`, `github.event.workflow_run.*` and
+`github.event.client_payload.*`. They are traced transitively through
+`needs.<job>.outputs.*`, job outputs, `steps.<id>.outputs.*`, step `env` and `env.*`
+into the `ref` and `repository` of every `actions/checkout` step.
+
+A privileged job may check out such a ref only when one of these guards holds:
+
+* an earlier step in the same job receives the same value through `env`, names that
+  variable in its script and proves trusted history there (the compare API against
+  main/devel, or `git merge-base --is-ancestor` against main/devel); or
+* for pull request head sources only, the job `if:` can pass under `pull_request`
+  solely for a same-repository head and a pull request label (the `windows-proof`
+  pattern in windows-build.yml).
+
+The workflow YAML is read by a small standard-library reader, so the checker needs no
+installed YAML package. The reader rejects constructs it does not model (anchors,
+aliases, tags, extra documents) instead of guessing.
+
+Usage: check_workflow_trusted_checkout.py [--root DIR] [WORKFLOW.yml ...]
+"""
+
+from __future__ import annotations
+
+import argparse
+import itertools
+import re
+import sys
+from pathlib import Path
+from typing import Any, NamedTuple
+
+
+class YamlError(ValueError):
+    """The workflow uses YAML this reader does not model."""
+
+
+# --------------------------------------------------------------------------------------
+# Minimal YAML reader (block mappings and sequences, scalars, single-document flow style)
+# --------------------------------------------------------------------------------------
+
+_KEY = re.compile(
+    r"""^(?P<key>"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s#'"\[\]{},&*!|>%@`\-][^#]*?|-[^\s#][^#]*?)\s*:(?:\s+|$)"""
+)
+_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", '"': '"', "\\": "\\", "/": "/", " ": " "}
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _closing_quote(text: str, quote: str) -> int | None:
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote == '"' and char == "\\":
+            index += 2
+            continue
+        if char == quote:
+            if quote == "'" and text[index + 1 : index + 2] == "'":
+                index += 2
+                continue
+            return index
+        index += 1
+    return None
+
+
+def _strip_comment(text: str) -> str:
+    """Drop a trailing ` #` comment from a one-line value, honoring a leading quoted scalar."""
+    text = text.strip()
+    if text[:1] in ("'", '"'):
+        end = _closing_quote(text[1:], text[0])
+        if end is not None:
+            rest = text[end + 2 :]
+            hash_at = re.search(r"(?:^|\s)#", rest)
+            return (text[: end + 2] + (rest[: hash_at.start()] if hash_at else rest)).strip()
+        return text
+    if text[:1] in ("[", "{"):
+        quote = ""
+        for index, char in enumerate(text):
+            if quote:
+                if char == quote:
+                    quote = ""
+            elif char in ("'", '"') and (index == 0 or text[index - 1] in " [{,:"):
+                quote = char
+            elif char == "#" and index > 0 and text[index - 1] in " \t":
+                return text[:index].rstrip()
+        return text
+    return re.split(r"\s+#", text, maxsplit=1)[0].rstrip() if " #" in text or "\t#" in text else text
+
+
+def _unquote_double(body: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        char = match.group(1)
+        if char in _ESCAPES:
+            return _ESCAPES[char]
+        if char in "xuU":
+            raise YamlError("numeric escapes in double-quoted scalars are not supported")
+        return char
+
+    return re.sub(r"\\(.)", replace, body)
+
+
+def _resolve_plain(text: str) -> Any:
+    if text in ("", "~", "null", "Null", "NULL"):
+        return None
+    if text in ("true", "True", "TRUE"):
+        return True
+    if text in ("false", "False", "FALSE"):
+        return False
+    return text
+
+
+class _Reader:
+    def __init__(self, text: str) -> None:
+        self.lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+    # -- helpers ----------------------------------------------------------------------
+
+    def _skip(self, index: int) -> int:
+        while index < len(self.lines) and (
+            not self.lines[index].strip() or self.lines[index].lstrip().startswith("#")
+        ):
+            index += 1
+        return index
+
+    def _fail(self, index: int, message: str) -> YamlError:
+        return YamlError(f"line {index + 1}: {message}")
+
+    # -- entry ------------------------------------------------------------------------
+
+    def document(self) -> Any:
+        index = self._skip(0)
+        if index < len(self.lines) and self.lines[index].rstrip() == "---":
+            index = self._skip(index + 1)
+        value, index = self._node(index, 0)
+        index = self._skip(index)
+        if index < len(self.lines):
+            raise self._fail(index, "unexpected content (extra document or bad indentation)")
+        return value
+
+    # -- nodes ------------------------------------------------------------------------
+
+    def _node(self, index: int, min_indent: int) -> tuple[Any, int]:
+        index = self._skip(index)
+        if index >= len(self.lines):
+            return None, index
+        line = self.lines[index]
+        indent = _indent(line)
+        if indent < min_indent:
+            return None, index
+        text = line[indent:]
+        if text == "-" or text.startswith("- "):
+            return self._sequence(index, indent)
+        if _KEY.match(text):
+            return self._mapping(index, indent)
+        return self._scalar(index, text, min_indent - 1)
+
+    def _sequence(self, index: int, indent: int) -> tuple[list[Any], int]:
+        items: list[Any] = []
+        while True:
+            index = self._skip(index)
+            if index >= len(self.lines):
+                break
+            line = self.lines[index]
+            current = _indent(line)
+            text = line[current:]
+            if current < indent or not (text == "-" or text.startswith("- ")):
+                if current > indent:
+                    raise self._fail(index, "unexpected indentation inside a sequence")
+                break
+            if current > indent:
+                raise self._fail(index, "unexpected indentation inside a sequence")
+            rest = text[1:]
+            if not rest.strip() or rest.strip().startswith("#"):
+                value, index = self._node(index + 1, indent + 1)
+            else:
+                # Blank the dash so the item body keeps its column.
+                self.lines[index] = " " * (indent + 1) + rest
+                value, index = self._node(index, indent + 1)
+            items.append(value)
+        return items, index
+
+    def _mapping(self, index: int, indent: int) -> tuple[dict[str, Any], int]:
+        result: dict[str, Any] = {}
+        while True:
+            index = self._skip(index)
+            if index >= len(self.lines):
+                break
+            line = self.lines[index]
+            current = _indent(line)
+            if current < indent:
+                break
+            if current > indent:
+                raise self._fail(index, "unexpected indentation inside a mapping")
+            text = line[indent:]
+            match = _KEY.match(text)
+            if match is None:
+                raise self._fail(index, "expected a `key:` entry")
+            key = match.group("key")
+            if key[:1] == '"':
+                key = _unquote_double(key[1:-1])
+            elif key[:1] == "'":
+                key = key[1:-1].replace("''", "'")
+            if key in result:
+                raise self._fail(index, f"duplicate key {key!r}")
+            rest = text[match.end() :]
+            inline = rest.strip()
+            if not inline or inline.startswith("#"):
+                following = self._skip(index + 1)
+                if (
+                    following < len(self.lines)
+                    and _indent(self.lines[following]) == indent
+                    and (self.lines[following][indent:] == "-" or self.lines[following][indent:].startswith("- "))
+                ):
+                    value, index = self._sequence(following, indent)
+                else:
+                    value, index = self._node(index + 1, indent + 1)
+            else:
+                value, index = self._scalar(index, rest, indent)
+            result[key] = value
+        return result, index
+
+    # -- scalars ----------------------------------------------------------------------
+
+    def _scalar(self, index: int, text: str, parent_indent: int) -> tuple[Any, int]:
+        text = text.strip()
+        first = text[:1]
+        if first in ("|", ">"):
+            return self._block_scalar(index, _strip_comment(text), parent_indent)
+        if first in ("&", "*", "!") or text.startswith("%") or text.startswith("@") or text.startswith("`"):
+            raise self._fail(index, "anchors, aliases and tags are not supported")
+        if first in ("'", '"'):
+            return self._quoted(index, text)
+        if first in ("[", "{"):
+            return self._flow(index, text)
+        value = _strip_comment(text)
+        index += 1
+        while index < len(self.lines):
+            line = self.lines[index]
+            if not line.strip() or line.lstrip().startswith("#") or _indent(line) <= parent_indent:
+                break
+            if _KEY.match(line.strip()):
+                raise self._fail(index, "unexpected `key:` inside a plain scalar (bad indentation)")
+            value += " " + _strip_comment(line)
+            index += 1
+        if text.startswith("---") or text.startswith("..."):
+            raise self._fail(index - 1, "document markers are not supported")
+        return _resolve_plain(value), index
+
+    def _quoted(self, index: int, text: str) -> tuple[str, int]:
+        quote = text[0]
+        buffer = text[1:]
+        cursor = index
+        while True:
+            end = _closing_quote(buffer, quote)
+            if end is not None:
+                break
+            cursor += 1
+            if cursor >= len(self.lines):
+                raise self._fail(index, "unterminated quoted scalar")
+            buffer += "\n" + self.lines[cursor].strip()
+        trailing = buffer[end + 1 :].strip()
+        if trailing and not trailing.startswith("#"):
+            raise self._fail(cursor, "unexpected text after a quoted scalar")
+        body = re.sub(r"[ \t]*\n[ \t]*", " ", buffer[:end])
+        value = body.replace("''", "'") if quote == "'" else _unquote_double(body)
+        return value, cursor + 1
+
+    def _block_scalar(self, index: int, header: str, parent_indent: int) -> tuple[str, int]:
+        match = re.fullmatch(r"([|>])([+-]?)", header)
+        if match is None:
+            raise self._fail(index, f"unsupported block scalar header {header!r}")
+        style, chomp = match.groups()
+        cursor = index + 1
+        raw: list[str] = []
+        while cursor < len(self.lines):
+            line = self.lines[cursor]
+            if line.strip() and _indent(line) <= parent_indent:
+                break
+            raw.append(line)
+            cursor += 1
+        while raw and not raw[-1].strip():
+            raw.pop()
+            # Trailing blanks only matter for `keep`, which workflows do not use for analysis.
+        indents = [_indent(line) for line in raw if line.strip()]
+        base = min(indents) if indents else 0
+        body = [line[base:] if line.strip() else "" for line in raw]
+        if style == "|":
+            text = "\n".join(body)
+        else:
+            text = ""
+            for position, line in enumerate(body):
+                if position:
+                    previous = body[position - 1]
+                    if line == "":
+                        text += "\n"
+                    elif previous == "":
+                        pass
+                    elif line.startswith(" ") or previous.startswith(" "):
+                        text += "\n"
+                    else:
+                        text += " "
+                text += line
+        if body and chomp != "-":
+            text += "\n"
+        return text, cursor
+
+    def _flow(self, index: int, text: str) -> tuple[Any, int]:
+        cursor = index
+        buffer = _strip_comment(text)
+        while not self._flow_closed(buffer):
+            cursor += 1
+            if cursor >= len(self.lines):
+                raise self._fail(index, "unterminated flow collection")
+            buffer += " " + _strip_comment(self.lines[cursor])
+        value, end = self._flow_value(buffer, 0, index)
+        if buffer[end:].strip():
+            raise self._fail(index, "unexpected text after a flow collection")
+        return value, cursor + 1
+
+    @staticmethod
+    def _flow_closed(text: str) -> bool:
+        depth = 0
+        quote = ""
+        index = 0
+        while index < len(text):
+            char = text[index]
+            if quote:
+                if char == "\\" and quote == '"':
+                    index += 1
+                elif char == quote:
+                    quote = ""
+            elif text.startswith("${{", index):
+                end = text.find("}}", index)
+                if end < 0:
+                    return False
+                index = end + 1
+            elif char in ("'", '"') and (index == 0 or text[index - 1] in " [{,:"):
+                quote = char
+            elif char in "[{":
+                depth += 1
+            elif char in "]}":
+                depth -= 1
+            index += 1
+        return depth <= 0 and not quote
+
+    def _flow_value(self, text: str, position: int, line: int) -> tuple[Any, int]:
+        while text[position : position + 1] == " ":
+            position += 1
+        char = text[position : position + 1]
+        if char == "[":
+            items: list[Any] = []
+            position += 1
+            while True:
+                while text[position : position + 1] in (" ", ","):
+                    position += 1
+                if text[position : position + 1] == "]":
+                    return items, position + 1
+                value, position = self._flow_value(text, position, line)
+                items.append(value)
+        if char == "{":
+            mapping: dict[str, Any] = {}
+            position += 1
+            while True:
+                while text[position : position + 1] in (" ", ","):
+                    position += 1
+                if text[position : position + 1] == "}":
+                    return mapping, position + 1
+                key, position = self._flow_value(text, position, line)
+                while text[position : position + 1] == " ":
+                    position += 1
+                value: Any = None
+                if text[position : position + 1] == ":":
+                    value, position = self._flow_value(text, position + 1, line)
+                mapping[str(key)] = value
+        if char in ("'", '"'):
+            end = _closing_quote(text[position + 1 :], char)
+            if end is None:
+                raise self._fail(line, "unterminated quoted scalar in a flow collection")
+            body = text[position + 1 : position + 1 + end]
+            value = body.replace("''", "'") if char == "'" else _unquote_double(body)
+            return value, position + end + 2
+        if char in ("&", "*", "!"):
+            raise self._fail(line, "anchors, aliases and tags are not supported")
+        start = position
+        while position < len(text):
+            if text.startswith("${{", position):
+                end = text.find("}}", position)
+                if end < 0:
+                    raise self._fail(line, "unterminated expression in a flow collection")
+                position = end + 2
+                continue
+            here = text[position]
+            if here in ",]}" or (here == ":" and text[position + 1 : position + 2] in (" ", "")):
+                break
+            position += 1
+        return _resolve_plain(text[start:position].strip()), position
+
+
+def load_yaml(text: str) -> Any:
+    """Parse the workflow YAML subset; raises YamlError on anything not modelled."""
+    return _Reader(text).document()
+
+
+# --------------------------------------------------------------------------------------
+# Expressions
+# --------------------------------------------------------------------------------------
+
+EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+STRING_LITERAL = re.compile(r"'(?:[^']|'')*'")
+
+# Sources that carry a commit or repository the workflow does not control.
+SOURCE_PATTERNS = (
+    re.compile(r"(?<![\w.])inputs\b(?:\.[\w*-]+)?", re.I),
+    re.compile(r"(?<![\w.])github\.event\.inputs\b(?:\.[\w*-]+)?", re.I),
+    re.compile(r"(?<![\w.])github\.event\.pull_request\.head\b(?:\.[\w*-]+)*", re.I),
+    re.compile(r"(?<![\w.])github\.head_ref\b", re.I),
+    re.compile(r"(?<![\w.])github\.event\.workflow_run\b(?:\.[\w*-]+)*", re.I),
+    re.compile(r"(?<![\w.])github\.event\.client_payload\b(?:\.[\w*-]+)*", re.I),
+)
+PULL_REQUEST_HEAD_SOURCE = re.compile(r"^github\.(?:event\.pull_request\.head\b|head_ref$)", re.I)
+NEEDS_REFERENCE = re.compile(r"(?<![\w.])needs\.([\w-]+)\.outputs\.([\w-]+)", re.I)
+STEPS_REFERENCE = re.compile(r"(?<![\w.])steps\.([\w-]+)\.outputs\.([\w-]+)", re.I)
+ENV_REFERENCE = re.compile(r"(?<![\w.])env\.([\w-]+)", re.I)
+MATRIX_REFERENCE = re.compile(r"(?<![\w.])matrix\.([\w-]+)", re.I)
+
+
+def _normalize(expression: str) -> str:
+    """Expression body with string literals blanked and property access dotted."""
+    text = STRING_LITERAL.sub("''", expression)
+    text = re.sub(r"\[\s*'?\"?([\w*-]+)'?\"?\s*\]", r".\1", text)
+    text = re.sub(r"\s*\.\s*", ".", text)
+    return text.strip()
+
+
+def expressions(text: str) -> list[str]:
+    """Normalized bodies of every `${{ ... }}` in a string."""
+    return [_normalize(body) for body in EXPRESSION.findall(text)]
+
+
+def references(text: str) -> list[str]:
+    """Context references an expression string depends on: sources, needs, steps, env, matrix."""
+    found: list[str] = []
+    for body in expressions(text):
+        for pattern in SOURCE_PATTERNS:
+            found.extend(match.group(0) for match in pattern.finditer(body))
+        for pattern in (NEEDS_REFERENCE, STEPS_REFERENCE, ENV_REFERENCE, MATRIX_REFERENCE):
+            found.extend(match.group(0) for match in pattern.finditer(body))
+    return list(dict.fromkeys(found))
+
+
+def _strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [text for item in value.values() for text in _strings(item)]
+    if isinstance(value, list):
+        return [text for item in value for text in _strings(item)]
+    if isinstance(value, bool) or value is None:
+        return []
+    return [str(value)]
+
+
+class Finding(NamedTuple):
+    path: str
+    job: str
+    step: str
+    field: str
+    expression: str
+    atoms: tuple[str, ...]
+    reasons: tuple[str, ...]
+
+    def render(self) -> str:
+        return (
+            f"{self.path}: job '{self.job}' step '{self.step}': checkout `{self.field}` "
+            f"`{self.expression}` derives from untrusted {', '.join(self.atoms)}; the job is "
+            f"privileged ({'; '.join(self.reasons)}) and has no trusted-history guard "
+            "(an earlier step that receives the same value through env and proves main/devel "
+            "ancestry, or a job `if:` requiring a same-repository head and a pull request label)"
+        )
+
+
+# --------------------------------------------------------------------------------------
+# Taint tracing
+# --------------------------------------------------------------------------------------
+
+
+def _lookup(mapping: Any, name: str) -> Any:
+    """Case-insensitive mapping lookup (context property names are case-insensitive); None when absent."""
+    if isinstance(mapping, dict):
+        for key, value in mapping.items():
+            if str(key).lower() == name.lower():
+                return value
+    return None
+
+
+class _Taint:
+    """Resolves which untrusted sources reach a string, within one workflow."""
+
+    def __init__(self, document: dict[str, Any]) -> None:
+        self.document = document
+        self.jobs: dict[str, Any] = document.get("jobs") or {}
+
+    def _job_steps(self, job_id: str) -> list[dict[str, Any]]:
+        job = _lookup(self.jobs, job_id)
+        steps = job.get("steps") if isinstance(job, dict) else None
+        return [step for step in steps or [] if isinstance(step, dict)]
+
+    def atoms(self, text: str, job_id: str, step: dict[str, Any] | None, seen: frozenset[str] = frozenset()) -> set[str]:
+        found: set[str] = set()
+        for reference in references(text):
+            found |= self.reference_atoms(reference, job_id, step, seen)
+        return found
+
+    def reference_atoms(
+        self, reference: str, job_id: str, step: dict[str, Any] | None, seen: frozenset[str] = frozenset()
+    ) -> set[str]:
+        if any(pattern.fullmatch(reference) for pattern in SOURCE_PATTERNS):
+            return {reference}
+        key = f"{job_id}|{reference}"
+        if key in seen:
+            return set()
+        seen = seen | {key}
+        needs = NEEDS_REFERENCE.fullmatch(reference)
+        if needs:
+            source_job, name = needs.groups()
+            outputs = _lookup(_lookup(self.jobs, source_job), "outputs")
+            declared = _lookup(outputs, name)
+            if declared is None:
+                return {f"unresolved {reference}"}
+            return self.atoms("\n".join(_strings(declared)), source_job, None, seen)
+        steps = STEPS_REFERENCE.fullmatch(reference)
+        if steps:
+            step_id, _name = steps.groups()
+            source = next((item for item in self._job_steps(job_id) if str(item.get("id")).lower() == step_id.lower()), None)
+            if source is None:
+                return {f"unresolved {reference}"}
+            inputs = "\n".join(
+                _strings(source.get("env")) + _strings(source.get("with")) + _strings(source.get("run"))
+            )
+            return self.atoms(inputs, job_id, source, seen)
+        env = ENV_REFERENCE.fullmatch(reference)
+        if env:
+            name = env.group(1)
+            job = _lookup(self.jobs, job_id) or {}
+            for scope in (step or {}, job, self.document):
+                declared = _lookup(scope.get("env"), name)
+                if declared is not None:
+                    return self.atoms("\n".join(_strings(declared)), job_id, step, seen)
+            return set()
+        matrix = MATRIX_REFERENCE.fullmatch(reference)
+        if matrix:
+            strategy = (_lookup(self.jobs, job_id) or {}).get("strategy")
+            return self.atoms("\n".join(_strings(strategy)), job_id, None, seen)
+        return set()
+
+
+# --------------------------------------------------------------------------------------
+# Privilege
+# --------------------------------------------------------------------------------------
+
+
+def _matrix_values(job: dict[str, Any], key: str) -> list[str] | None:
+    strategy = job.get("strategy")
+    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+    if not isinstance(matrix, dict):
+        return None
+    values: list[str] = []
+    listed = matrix.get(key)
+    if isinstance(listed, list):
+        values.extend(_strings(listed))
+    elif listed is not None:
+        return None
+    includes = matrix.get("include")
+    if isinstance(includes, list):
+        for entry in includes:
+            if isinstance(entry, dict) and key in entry:
+                values.extend(_strings(entry[key]))
+    return values or None
+
+
+def privilege_reasons(job: dict[str, Any], workflow_permissions: Any, permissions_declared: bool) -> list[str]:
+    reasons: list[str] = []
+    runs_on = job.get("runs-on")
+    labels = _strings(runs_on)
+    if isinstance(runs_on, dict) and "group" in runs_on:
+        reasons.append("runs-on names a runner group")
+    for label in labels:
+        if "${{" in label:
+            body = label.strip()
+            matrix = re.fullmatch(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}", body)
+            values = _matrix_values(job, matrix.group(1)) if matrix else None
+            if values is None or any("${{" in value or "self-hosted" in value.lower() for value in values):
+                reasons.append(f"runs-on `{body}` can select runner labels")
+        elif "self-hosted" in label.lower():
+            reasons.append("runs-on names self-hosted")
+    if "permissions" in job:
+        permissions: Any = job["permissions"]
+        declared = True
+    else:
+        permissions = workflow_permissions
+        declared = permissions_declared
+    if not declared:
+        reasons.append("no permissions are declared (default token scope)")
+    elif isinstance(permissions, str):
+        if permissions.strip() == "write-all":
+            reasons.append("permissions: write-all")
+    elif isinstance(permissions, dict):
+        for scope, level in permissions.items():
+            if str(level).strip() == "write":
+                reasons.append(f"permissions: {scope}: write")
+    return reasons
+
+
+# --------------------------------------------------------------------------------------
+# Guards
+# --------------------------------------------------------------------------------------
+
+TRUSTED_REF = r"(?:origin/|refs/heads/|refs/remotes/origin/)?(?:main|devel)\b"
+TRUSTED_HISTORY_PROOFS = (
+    re.compile(r"compare/\S*\b(?:main|devel)\b"),
+    re.compile(r"merge-base\s+--is-ancestor[^\n]*\b" + TRUSTED_REF),
+)
+
+
+def _script_body(script: str) -> str:
+    return "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
+
+
+def _guard_references(step: dict[str, Any]) -> set[str] | None:
+    """References a valid trusted-history guard step receives; None when the step is no guard."""
+    script = step.get("run")
+    if not isinstance(script, str):
+        return None
+    body = _script_body(script)
+    if not any(pattern.search(body) for pattern in TRUSTED_HISTORY_PROOFS):
+        return None
+    if "continue-on-error" in step and str(step["continue-on-error"]).strip().lower() != "false":
+        return None
+    condition = step.get("if")
+    if condition is not None:
+        stripped = EXPRESSION.sub(lambda match: match.group(1), str(condition)).strip().lower()
+        if stripped not in ("success()", "true"):
+            return None
+    env = step.get("env")
+    if not isinstance(env, dict):
+        return None
+    received: set[str] = set()
+    for name, value in env.items():
+        if re.search(r"(?<![\w])" + re.escape(str(name)) + r"(?![\w])", body):
+            received.update(reference.lower() for reference in references("\n".join(_strings(value))))
+    return received or None
+
+
+def _split_condition(text: str) -> Any:
+    """Parse a GitHub `if` expression into ('and'|'or'|'not'|'atom', ...) or None when unmodelled."""
+    tokens: list[str] = []
+    index = 0
+    atom_start: int | None = None
+    depth = 0
+    quote = ""
+
+    def flush(end: int) -> None:
+        nonlocal atom_start
+        if atom_start is not None:
+            atom = text[atom_start:end].strip()
+            if atom:
+                tokens.append(atom)
+            atom_start = None
+
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char == "'":
+            quote = char
+            if atom_start is None:
+                atom_start = index
+        elif depth == 0 and text.startswith(("&&", "||"), index):
+            flush(index)
+            tokens.append(text[index : index + 2])
+            index += 2
+            continue
+        elif char == "(" and (atom_start is None or not text[atom_start:index].strip()):
+            flush(index)
+            tokens.append("(")
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            if depth:
+                depth -= 1
+            else:
+                flush(index)
+                tokens.append(")")
+        elif char == "!" and text[index + 1 : index + 2] != "=" and (atom_start is None or not text[atom_start:index].strip()):
+            flush(index)
+            tokens.append("!")
+        elif not char.isspace() and atom_start is None:
+            atom_start = index
+        index += 1
+    if quote or depth:
+        return None
+    flush(len(text))
+    position = 0
+
+    def parse_or() -> Any:
+        nonlocal position
+        node = parse_and()
+        while position < len(tokens) and tokens[position] == "||":
+            position += 1
+            node = ("or", node, parse_and())
+        return node
+
+    def parse_and() -> Any:
+        nonlocal position
+        node = parse_unary()
+        while position < len(tokens) and tokens[position] == "&&":
+            position += 1
+            node = ("and", node, parse_unary())
+        return node
+
+    def parse_unary() -> Any:
+        nonlocal position
+        if position >= len(tokens):
+            raise ValueError("incomplete condition")
+        token = tokens[position]
+        position += 1
+        if token == "!":
+            return ("not", parse_unary())
+        if token == "(":
+            node = parse_or()
+            if position >= len(tokens) or tokens[position] != ")":
+                raise ValueError("unbalanced parentheses")
+            position += 1
+            return node
+        if token in ("&&", "||", ")"):
+            raise ValueError("unexpected operator")
+        return ("atom", token)
+
+    try:
+        tree = parse_or()
+    except ValueError:
+        return None
+    return tree if position == len(tokens) else None
+
+
+_SAME_REPOSITORY = re.compile(
+    r"^(?:github\.event\.pull_request\.head\.repo\.full_name==github\.repository"
+    r"|github\.repository==github\.event\.pull_request\.head\.repo\.full_name)$"
+)
+_LABEL = re.compile(r"^contains\(github\.event\.pull_request\.labels\.\*\.name,'[^']+'\)$")
+_EVENT_NAME = re.compile(r"^github\.event_name(==|!=)'([\w-]+)'$")
+
+
+def _atoms_of(tree: Any) -> list[str]:
+    if tree[0] == "atom":
+        return [tree[1]]
+    return [atom for child in tree[1:] for atom in _atoms_of(child)]
+
+
+def _evaluate(tree: Any, values: dict[str, bool]) -> bool:
+    kind = tree[0]
+    if kind == "atom":
+        return values[tree[1]]
+    if kind == "not":
+        return not _evaluate(tree[1], values)
+    if kind == "and":
+        return _evaluate(tree[1], values) and _evaluate(tree[2], values)
+    return _evaluate(tree[1], values) or _evaluate(tree[2], values)
+
+
+def label_guard_holds(condition: Any, events: tuple[str, ...] = ("pull_request",)) -> bool:
+    """True when the job `if` passes under a pull request only with a same-repository head and a label.
+
+    Atoms other than the same-repository and label checks and the event name are unknown
+    and may take any value, so a disjunction with an unrelated clause defeats the guard.
+    Only the given pull request events are evaluated.
+    """
+    if condition is None:
+        return False
+    body = EXPRESSION.sub(lambda match: match.group(1), str(condition)).strip()
+    tree = _split_condition(body)
+    if tree is None:
+        return False
+    kinds: dict[str, str] = {}
+    for atom in _atoms_of(tree):
+        compact = re.sub(r"\s*\.\s*", ".", re.sub(r"\s+", "", atom)).lower()
+        if _SAME_REPOSITORY.match(compact):
+            kinds[atom] = "repo"
+        elif _LABEL.match(compact):
+            kinds[atom] = "label"
+        elif _EVENT_NAME.match(compact):
+            kinds[atom] = "event"
+        else:
+            kinds[atom] = "free"
+    free = [atom for atom, kind in kinds.items() if kind == "free"]
+    if len(free) > 12:
+        return False
+    for event in events:
+        for repo, label, *others in itertools.product((False, True), repeat=2 + len(free)):
+            values: dict[str, bool] = dict(zip(free, others))
+            for atom, kind in kinds.items():
+                if kind == "repo":
+                    values[atom] = repo
+                elif kind == "label":
+                    values[atom] = label
+                elif kind == "event":
+                    match = _EVENT_NAME.match(re.sub(r"\s*\.\s*", ".", re.sub(r"\s+", "", atom)).lower())
+                    assert match is not None
+                    equal = match.group(2) == event
+                    values[atom] = equal if match.group(1) == "==" else not equal
+            if _evaluate(tree, values) and not (repo and label):
+                return False
+    return True
+
+
+# --------------------------------------------------------------------------------------
+# Workflow analysis
+# --------------------------------------------------------------------------------------
+
+
+def _is_checkout(step: dict[str, Any]) -> bool:
+    uses = step.get("uses")
+    return isinstance(uses, str) and re.match(r"^actions/checkout(?:@|$)", uses.strip()) is not None
+
+
+def _step_label(step: dict[str, Any], index: int) -> str:
+    return str(step.get("name") or step.get("id") or f"#{index + 1}")
+
+
+class Analysis(NamedTuple):
+    findings: list[Finding]
+    privileged_checkouts: int
+
+
+def pull_request_events(document: dict[str, Any]) -> tuple[str, ...]:
+    """Pull request events a job `if` must constrain: pull_request always, pull_request_target when triggered.
+
+    A reusable workflow cannot see its caller's events, so it is held to pull_request.
+    """
+    triggers = document.get("on")
+    names = set(_strings(list(triggers) if isinstance(triggers, (dict, list)) else triggers))
+    return ("pull_request", "pull_request_target") if "pull_request_target" in names else ("pull_request",)
+
+
+def analyze(path: str, document: Any) -> Analysis:
+    findings: list[Finding] = []
+    examined = 0
+    if not isinstance(document, dict) or not isinstance(document.get("jobs"), dict):
+        return Analysis(findings, examined)
+    taint = _Taint(document)
+    events = pull_request_events(document)
+    permissions_declared = "permissions" in document
+    workflow_permissions = document.get("permissions")
+    for job_id, job in document["jobs"].items():
+        if not isinstance(job, dict) or not isinstance(job.get("steps"), list):
+            continue
+        reasons = privilege_reasons(job, workflow_permissions, permissions_declared)
+        if not reasons:
+            continue
+        steps = [step if isinstance(step, dict) else {} for step in job["steps"]]
+        label_ok = label_guard_holds(job.get("if"), events)
+        for index, step in enumerate(steps):
+            if not _is_checkout(step):
+                continue
+            examined += 1
+            with_block = step.get("with") if isinstance(step.get("with"), dict) else {}
+            guards = [received for received in (_guard_references(earlier) for earlier in steps[:index]) if received]
+            for field in ("ref", "repository"):
+                value = with_block.get(field)
+                if value is None:
+                    continue
+                text = "\n".join(_strings(value))
+                unguarded: set[str] = set()
+                for reference in references(text):
+                    atoms = taint.reference_atoms(reference, job_id, step)
+                    if not atoms:
+                        continue
+                    lowered = {atom.lower() for atom in atoms}
+                    if any(reference.lower() in received or lowered <= received for received in guards):
+                        continue
+                    for atom in atoms:
+                        covered_by_label = label_ok and PULL_REQUEST_HEAD_SOURCE.match(atom) is not None
+                        covered_by_step = any(atom.lower() in received for received in guards)
+                        if not (covered_by_label or covered_by_step):
+                            unguarded.add(atom)
+                if unguarded:
+                    findings.append(
+                        Finding(path, str(job_id), _step_label(step, index), field, text.strip(),
+                                tuple(sorted(unguarded)), tuple(reasons))
+                    )
+    return Analysis(findings, examined)
+
+
+def check_text(text: str, path: str = "workflow.yml") -> Analysis:
+    return analyze(path, load_yaml(text))
+
+
+def workflow_files(root: Path) -> list[Path]:
+    directory = root / ".github" / "workflows"
+    return sorted(list(directory.glob("*.yml")) + list(directory.glob("*.yaml")))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument("workflows", nargs="*", type=Path, help="workflow files (default: .github/workflows/*.yml)")
+    arguments = parser.parse_args(argv)
+    root: Path = arguments.root
+    files = [path if path.is_absolute() else Path.cwd() / path for path in arguments.workflows] or workflow_files(root)
+    if not files:
+        print("check_workflow_trusted_checkout: no workflow files found", file=sys.stderr)
+        return 2
+    findings: list[Finding] = []
+    examined = 0
+    for path in files:
+        try:
+            display = path.relative_to(root).as_posix()
+        except ValueError:
+            display = path.as_posix()
+        try:
+            result = check_text(path.read_text(encoding="utf-8"), display)
+        except (OSError, UnicodeDecodeError, YamlError) as error:
+            print(f"check_workflow_trusted_checkout: {display}: {error}", file=sys.stderr)
+            return 2
+        findings.extend(result.findings)
+        examined += result.privileged_checkouts
+    for finding in findings:
+        print(finding.render())
+    if findings:
+        print(
+            f"check_workflow_trusted_checkout: {len(findings)} unguarded privileged checkout(s)",
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        f"check_workflow_trusted_checkout: OK ({len(files)} workflows, "
+        f"{examined} privileged checkout steps examined)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
