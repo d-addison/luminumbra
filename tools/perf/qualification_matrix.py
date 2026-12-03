@@ -34,6 +34,8 @@ TRAVERSAL_KEYS = frozenset(('id', 'kind', 'script', 'script_sha256', 'blocked_by
 POSE_KEYS = ('x', 'y', 'z', 'yaw', 'pitch')
 WORKLOAD_ID = re.compile(r'[a-z0-9-]+')
 VALIDATOR = 'tools/perf/validate_render_capture.py'
+# Every native client run keeps its window hidden so the owner can use the host.
+HIDDEN_WINDOW_FLAG = '--hidden-window'
 
 
 class MatrixError(ValueError):
@@ -412,8 +414,8 @@ def build_command(cell, *, client, artifact, root):
     """Return the exact render-benchmark client argv for a ready cell."""
     admit_cell(cell)
     _require_ready(cell, root)
-    command = [str(client), '--no-audio', '--no-menu-backdrop', '--render-benchmark',
-               str(artifact), '--render-benchmark-schema', 'v3',
+    command = [str(client), '--no-audio', '--no-menu-backdrop', HIDDEN_WINDOW_FLAG,
+               '--render-benchmark', str(artifact), '--render-benchmark-schema', 'v3',
                '--capture-size', f"{cell['width']}x{cell['height']}",
                '--perf-profile', cell['profile'],
                '--render-benchmark-warmup', str(cell['warmup_frames'])]

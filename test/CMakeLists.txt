@@ -70,9 +70,9 @@ endforeach()
 
 # Add the world generation test executable
 add_executable(world_generation_test
-    shield/test_world_generation.cpp
+    shield/world_generation_test.cpp
     shield/water_column_diagnostics_test.cpp
-    shield/test_meshing_determinism.cpp
+    shield/meshing_determinism_test.cpp
     shield/worldgen_hardening_test.cpp
     shield/meshing_hardening_test.cpp
     shield/async_water_meshing_test.cpp
@@ -99,7 +99,7 @@ luminumbra_configure_first_party_target(preset_schema_rev_test)
 add_test(NAME TerrainPresetSchemaRevision COMMAND preset_schema_rev_test)
 
 add_executable(worldgen_layer_snapshot_test
-    shield/test_worldgen_layer_snapshots.cpp
+    shield/worldgen_layer_snapshots_test.cpp
     shield/worldgen_layers_hardening_test.cpp
     shield/height_sampling_equivalence_test.cpp
 )

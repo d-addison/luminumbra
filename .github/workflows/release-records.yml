@@ -321,8 +321,36 @@ jobs:
             echo 'Main moved beyond the qualified commit; no records pull request will be opened.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          open_records_pr() {
+            # Recheck immediately before opening; a later promotion starts its own run.
+            local latest
+            latest=$(git ls-remote origin refs/heads/main)
+            if test "${latest%%[[:space:]]*}" != "$QUALIFIED_COMMIT"; then
+              echo 'Main moved before opening the pull request; stopping.' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            local body="$RUNNER_TEMP/release-records-body.md"
+            printf 'Automated release step from the release-records workflow: records the native verdicts and gate evidence for %s at %s.\n\nOnly release records are changed. Normal main checks and merge rules apply. The six-hourly release-cut schedule picks up the merged records.\n' "$VERSION" "$QUALIFIED_COMMIT" > "$body"
+            gh pr create --base main --head "$BRANCH" --title "Record native release gates for v$VERSION" --body-file "$body"
+            gh pr merge "$BRANCH" --auto --merge || echo "::warning::Auto-merge could not be enabled for $BRANCH."
+          }
           if git ls-remote --exit-code --heads origin "refs/heads/$BRANCH"; then
-            echo "Branch $BRANCH already exists; nothing to do." >> "$GITHUB_STEP_SUMMARY"
+            # A previous attempt pushed the branch and may have stopped before the pull request existed.
+            # Reuse the branch only if it is a records-only change on top of the qualified commit.
+            git fetch --no-tags origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+            existing=$(git rev-parse --verify "refs/remotes/origin/$BRANCH")
+            if test "$existing" = "$QUALIFIED_COMMIT" || ! git cat-file -e "$existing:docs/release-gates/v$VERSION.json" \
+              || ! python3 -I -B tools/release/release_records.py guard --repo-root . --version "$VERSION" --base "$QUALIFIED_COMMIT" --head "$existing"; then
+              echo "Existing branch $BRANCH is not a records-only change on top of $QUALIFIED_COMMIT; refusing to reuse it." >&2
+              exit 1
+            fi
+            open=$(gh pr list --state open --head "$BRANCH" --json number --jq 'length')
+            if test "$open" != 0; then
+              echo "A pull request for $BRANCH is already open; nothing to do." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "Branch $BRANCH exists without an open pull request; opening it." >> "$GITHUB_STEP_SUMMARY"
+            open_records_pr
             exit 0
           else
             status=$?
@@ -360,12 +388,4 @@ jobs:
             exit 0
           fi
           git push origin "$BRANCH"
-          body="$RUNNER_TEMP/release-records-body.md"
-          printf 'Automated release step from the release-records workflow: records the native verdicts and gate evidence for %s at %s.\n\nOnly release records are changed. Normal main checks and merge rules apply. The six-hourly release-cut schedule picks up the merged records.\n' "$VERSION" "$QUALIFIED_COMMIT" > "$body"
-          remote=$(git ls-remote origin refs/heads/main)
-          if test "${remote%%[[:space:]]*}" != "$QUALIFIED_COMMIT"; then
-            echo 'Main moved before opening the pull request; stopping.' >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          gh pr create --base main --head "$BRANCH" --title "Record native release gates for v$VERSION" --body-file "$body"
-          gh pr merge "$BRANCH" --auto --merge || echo "::warning::Auto-merge could not be enabled for $BRANCH."
+          open_records_pr
