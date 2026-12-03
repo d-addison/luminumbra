@@ -116,7 +116,62 @@ TEST(WaterfallDetection, DefaultAdmitsTenthMetreCrestsAndStrictThresholdRejectsT
     EXPECT_TRUE(DetectWaterfalls(world, strict).empty());
 }
 
-TEST(WaterfallDetection, EveryFloatParameterRekeysCacheAtMillimetreResolution) {
+TEST(WaterfallDetection, CacheHonoursSubMillimetreThresholdDifferences) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, ShallowRiverParams(), 777);
+    WaterfallDetectParams lower;
+    lower.half_extent = 64; // A bounded 33 by 33 lattice, as in the shallow-crest test.
+    const auto baseline = DetectWaterfalls(world, lower);
+    ASSERT_FALSE(baseline.empty());
+    float minimum_depth = std::numeric_limits<float>::infinity();
+    for (const auto& site : baseline) {
+        // Match the detection subtraction, including float rounding at the crest.
+        const float crest_water = world.WaterLevelAt(site.crest.x, site.crest.z);
+        const float crest_bed = world.GetTerrainHeightAt(site.crest.x, site.crest.z);
+        minimum_depth = std::min(minimum_depth, crest_water - crest_bed);
+    }
+    lower.min_crest_water_depth = minimum_depth;
+    auto upper = lower;
+    upper.min_crest_water_depth =
+        std::nextafter(minimum_depth, std::numeric_limits<float>::infinity());
+    ASSERT_LT(lower.min_crest_water_depth, upper.min_crest_water_depth);
+    ASSERT_EQ(std::lround(static_cast<double>(lower.min_crest_water_depth) * 1000.0),
+              std::lround(static_cast<double>(upper.min_crest_water_depth) * 1000.0));
+    const std::array parameters{lower, upper};
+    const std::array uncached{DetectWaterfalls(world, lower), DetectWaterfalls(world, upper)};
+    ASSERT_FALSE(uncached[0].empty());
+    // The measured minimum crest must disappear above its exact depth. Assert
+    // differing uncached output so cache checks cannot pass vacuously.
+    ASSERT_NE(HashWaterfallSites(uncached[0]), HashWaterfallSites(uncached[1]));
+    EXPECT_FALSE(MakeWaterfallDetectKey(world, lower) == MakeWaterfallDetectKey(world, upper));
+    for (const std::size_t first : {0u, 1u}) {
+        SCOPED_TRACE(first);
+        const std::size_t second = 1u - first;
+        WaterfallSiteCache cache; // Two entries, below the eight-entry eviction cap.
+        const auto& first_sites = cache.sites_for(world, parameters[first]);
+        EXPECT_EQ(first_sites.size(), uncached[first].size());
+        EXPECT_EQ(HashWaterfallSites(first_sites), HashWaterfallSites(uncached[first]));
+        const auto& second_sites = cache.sites_for(world, parameters[second]);
+        EXPECT_EQ(second_sites.size(), uncached[second].size());
+        EXPECT_EQ(HashWaterfallSites(second_sites), HashWaterfallSites(uncached[second]));
+        EXPECT_NE(&first_sites, &second_sites);
+        EXPECT_EQ(cache.cached_world_count(), 2u);
+    }
+}
+
+TEST(WaterfallDetection, SignedZeroParametersShareCacheKey) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 777);
+    WaterfallDetectParams positive;
+    positive.min_crest_water_depth = 0.0f;
+    auto negative = positive;
+    negative.min_crest_water_depth = -0.0f;
+    EXPECT_TRUE(MakeWaterfallDetectKey(world, positive) == MakeWaterfallDetectKey(world, negative));
+}
+
+TEST(WaterfallDetection, EveryFloatParameterRekeysCacheOnExactBits) {
     using namespace Luminumbra::Rendering;
     const auto terrain = Luminumbra::Test::SyntheticTerrainParams();
     const Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, terrain, 777);
@@ -143,21 +198,39 @@ TEST(WaterfallDetection, EveryFloatParameterRekeysCacheAtMillimetreResolution) {
         SCOPED_TRACE(parameter.name);
         WaterfallDetectParams initial;
         initial.half_extent = 8;
-        auto equivalent = initial;
-        equivalent.*parameter.member += 0.0001f;
+        const auto equivalent = initial;
+        auto adjacent = initial;
+        adjacent.*parameter.member =
+            std::nextafter(initial.*parameter.member, std::numeric_limits<float>::infinity());
         auto changed = initial;
         changed.*parameter.member += 1.0f;
         const auto initial_key = MakeWaterfallDetectKey(world, initial);
         EXPECT_TRUE(initial_key == MakeWaterfallDetectKey(world, equivalent));
+        EXPECT_FALSE(initial_key == MakeWaterfallDetectKey(world, adjacent));
         EXPECT_FALSE(initial_key == MakeWaterfallDetectKey(world, changed));
-        WaterfallSiteCache cache; // Two entries per row, below the eight-entry eviction cap.
+        WaterfallSiteCache cache; // Three entries per row, below the eight-entry eviction cap.
         const auto* original = &cache.sites_for(world, initial);
         EXPECT_EQ(cache.cached_world_count(), 1u);
         EXPECT_EQ(&cache.sites_for(world, equivalent), original);
         EXPECT_EQ(cache.cached_world_count(), 1u);
-        EXPECT_NE(&cache.sites_for(world, changed), original);
+        const auto* adjacent_entry = &cache.sites_for(world, adjacent);
+        EXPECT_NE(adjacent_entry, original);
         EXPECT_EQ(cache.cached_world_count(), 2u);
+        const auto* changed_entry = &cache.sites_for(world, changed);
+        EXPECT_NE(changed_entry, original);
+        EXPECT_NE(changed_entry, adjacent_entry);
+        EXPECT_EQ(cache.cached_world_count(), 3u);
         EXPECT_EQ(&cache.sites_for(world, initial), original);
+
+        // Key construction preserves NaN payloads without running detection on them.
+        auto first_nan = initial;
+        first_nan.*parameter.member = std::bit_cast<float>(std::uint32_t{0x7fc00001});
+        const auto identical_nan = first_nan;
+        auto second_nan = first_nan;
+        second_nan.*parameter.member = std::bit_cast<float>(std::uint32_t{0x7fc00002});
+        const auto nan_key = MakeWaterfallDetectKey(world, first_nan);
+        EXPECT_TRUE(nan_key == MakeWaterfallDetectKey(world, identical_nan));
+        EXPECT_FALSE(nan_key == MakeWaterfallDetectKey(world, second_nan));
     }
 }
 
@@ -807,11 +880,11 @@ TEST(WaterfallAdoption, SameSeedAndEpochWithDifferentPresetResurveysSites) {
     WaterfallDetectParams defaults;
     auto strict = defaults;
     strict.min_crest_water_depth = 0.25f; // Explicit full-depth probe; admission defaults to 5 cm.
-    auto same_quantized = defaults;
-    same_quantized.min_crest_water_depth += 0.0001f;
+    auto submillimetre_change = defaults;
+    submillimetre_change.min_crest_water_depth += 0.0001f;
     const auto default_key = MakeWaterfallDetectKey(wet_world, defaults);
-    EXPECT_EQ(default_key.min_crest_water_depth_milli, 50);
-    EXPECT_TRUE(default_key == MakeWaterfallDetectKey(wet_world, same_quantized));
+    EXPECT_EQ(default_key.min_crest_water_depth_bits, std::bit_cast<std::uint32_t>(0.05f));
+    EXPECT_FALSE(default_key == MakeWaterfallDetectKey(wet_world, submillimetre_change));
     EXPECT_FALSE(default_key == MakeWaterfallDetectKey(wet_world, strict));
     WaterfallSiteCache cache;
     const auto default_hash = HashWaterfallSites(cache.sites_for(wet_world, defaults));
