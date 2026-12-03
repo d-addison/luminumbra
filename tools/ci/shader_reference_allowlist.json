@@ -1,0 +1,154 @@
+{
+  "entries": [
+    {
+      "file": "docs/development/naming.md",
+      "names": [
+        "enhanced_skybox.frag"
+      ],
+      "reason": "Deliberate example of a stale prefix name: the naming rules cite the renamed skybox shader as their motivating case."
+    },
+    {
+      "file": "test/common/FilesystemPath_test.cpp",
+      "names": [
+        "../shader.vert",
+        "res/shaders/../shaders/g_buffer.vert",
+        "shader.vert",
+        "sibling.vert",
+        "spaces/./nested/../shader.vert",
+        "spaces/shader.vert"
+      ],
+      "reason": "Path-normalisation fixtures: the strings are exercised as paths and never opened as shaders."
+    },
+    {
+      "file": "test/rendering/diagnostic_attribution_test.cpp",
+      "names": [
+        "test/missing.frag",
+        "test/missing.vert"
+      ],
+      "reason": "Deliberately missing shader paths that the test feeds to the shader loader to provoke its failure path."
+    },
+    {
+      "file": "test/rendering/diagnostic_inspector_test.cpp",
+      "names": [
+        "missing-diagnostic.frag",
+        "missing-diagnostic.vert"
+      ],
+      "reason": "Deliberately missing shader names that the test feeds to the loader to provoke its failure path."
+    },
+    {
+      "file": "test/rendering/far_lod_worker_test.cpp",
+      "names": [
+        "coverage.frag",
+        "coverage.vert",
+        "impostor.vert"
+      ],
+      "reason": "Fake shader files the test writes into its own temporary directory."
+    },
+    {
+      "file": "test/rendering/render_smoke_test.cpp",
+      "names": [
+        "cache_parity.frag",
+        "cache_parity.vert",
+        "label_probe.frag",
+        "label_probe.vert",
+        "line-check.frag",
+        "line-check.vert",
+        "reload_layout.frag",
+        "reload_layout.vert",
+        "versionless.frag",
+        "versionless.vert"
+      ],
+      "reason": "Fake shader files the test writes into its own temporary directory to exercise the shader cache, reload, diagnostics and program labels."
+    },
+    {
+      "file": "tools/ci/test_check_naming.py",
+      "names": [
+        "limits.comp",
+        "reduce.comp",
+        "reduce.frag",
+        "res/shaders/SkyBox.frag",
+        "res/shaders/enhanced_skybox.frag",
+        "res/shaders/foo.enhanced.frag",
+        "res/shaders/improved_water.frag",
+        "res/shaders/limits.comp",
+        "res/shaders/limits.frag",
+        "res/shaders/limits.glsl",
+        "res/shaders/reduce.comp",
+        "res/shaders/reduce.frag",
+        "res/shaders/sample.frag",
+        "res/shaders/shared.glsl",
+        "res/shaders/sky.frag",
+        "res/shaders/sky.improved.gen.glsl",
+        "res/shaders/water_2.frag",
+        "res/shaders/water_copy.frag",
+        "sample.comp",
+        "sample.frag",
+        "shared.glsl"
+      ],
+      "reason": "Naming-rule fixtures: invented and historical shader paths whose names are the input under test."
+    },
+    {
+      "file": "tools/ci/test_check_shader_refs.py",
+      "names": [
+        "*"
+      ],
+      "reason": "This check's own tests: they build throwaway repositories whose shader names are the input under test."
+    },
+    {
+      "file": "tools/ci/test_ci_paths.py",
+      "names": [
+        "res/shaders/terrain.vert"
+      ],
+      "reason": "Path-classification example: the gate classifies the string and never opens the file."
+    },
+    {
+      "file": "tools/ci/test_compile_shaders.py",
+      "names": [
+        "../b.glsl",
+        "../fixture.vert",
+        "../mesh.vert",
+        "../out.glsl",
+        "/out.glsl",
+        "a.glsl",
+        "absent.glsl",
+        "b.glsl",
+        "bad.frag",
+        "base.frag",
+        "base.vert",
+        "entry.frag",
+        "entry.vert",
+        "extra.frag",
+        "extra.glsl",
+        "fixture.comp",
+        "fixture.frag",
+        "fixture.geom",
+        "fixture.vert",
+        "included.glsl",
+        "main.frag",
+        "mesh.vert",
+        "not-expanded.glsl",
+        "other.frag",
+        "other.vert",
+        "out.glsl",
+        "res/shaders/base.frag",
+        "res/shaders/base.vert",
+        "res/shaders/fixture.frag",
+        "res/shaders/fixture.vert",
+        "res/shaders/ignored.vert",
+        "res/shaders/mesh.vert",
+        "res/shaders/new.vert",
+        "res/shaders/unknown.vert",
+        "sub/a.glsl",
+        "unused.vert"
+      ],
+      "reason": "Fixture shaders the compile tests write into temporary directories, plus deliberately absent includes."
+    },
+    {
+      "file": "tools/gates/test_shader_scenes.py",
+      "names": [
+        "res/shaders/new.frag"
+      ],
+      "reason": "Path-classification example: the gate classifies the string and never opens the file."
+    }
+  ]
+}
