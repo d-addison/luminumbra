@@ -57,7 +57,7 @@ override declarations.
 Example fixed view (the shader-state checks remain optional for v3):
 
 ```sh
-build/debug/bin/luminumbra_client_app --no-audio \
+build/debug/bin/luminumbra_client_app --no-audio --hidden-window \
   --render-benchmark build/quality.json --render-benchmark-schema v3 \
   --capture-size 3440x1440 --perf-profile quality \
   --render-benchmark-warmup 400 --render-benchmark-frames 240
@@ -546,7 +546,7 @@ Owner-machine example, with `BENCHMARK_OUTPUT` set to a directory outside the
 checkout:
 
 ```sh
-build/debug/bin/luminumbra_client_app --no-audio \
+build/debug/bin/luminumbra_client_app --no-audio --hidden-window \
   --render-benchmark "$BENCHMARK_OUTPUT/edit.json" --render-benchmark-schema v4 \
   --capture-size 3440x1440 --perf-profile quality \
   --render-benchmark-warmup 400 --traversal tools/perf/fixtures/edit.traversal
@@ -678,6 +678,13 @@ before removing its lock. Aggregate publication uses a sibling temporary file
 and atomic replacement. Prior aggregates and selected cells' captures, verdicts,
 retained captures and receipts are set aside as `.prev-<n>`, including for cells
 that have become unready. An unevaluated cell reports no capture or adapter.
+
+Every native client cell is launched with `--hidden-window`, so qualification and
+far-budget captures never open a visible window on the host. The matrix command
+builder always emits the flag, and the runners refuse to launch a native client
+whose argv lacks it. The Python CI lane also runs
+`tools/ci/check_client_hidden_window.py`, which fails on any client command line in
+`docs/`, `tools/` or a top-level Markdown file that omits the flag.
 
 `--host-record <staged-host.json>` validates Windows OS, PowerShell and GPU driver
 identity before execution, then publishes `host.json` with the aggregate under
@@ -1282,3 +1289,7 @@ discarded without a row; its passes cannot enter the next presentation. A render
 abandoned before presentation on exit also produces no row.
 The timing is a diagnostic: it adds a second set of timestamp queries, so
 compare frame times with and without the flag before reading absolute numbers.
+
+For Windows OpenGL frame captures, named groups and resource labels, use the
+[GPU capture recipe](gpu-capture-recipe.md). It covers RenderDoc, Nsight Graphics,
+native evidence and comparison with the separate CPU-side PIX capture.

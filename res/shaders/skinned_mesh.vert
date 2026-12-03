@@ -32,6 +32,7 @@ out VS_OUT {
     vec3 PrevWorldPos; //  TAAU: camera-reprojected (prev-bone-palette skinning is a implementation note)
     vec3 FarRelativeWorldPos; // interface match; unused outside ladder terrain
     vec3 FarTileLocalPos; // unbiased stored vertex position, before camera subtraction
+    flat uint FarRecord;
 } vs_out;
 
 uniform mat4 model;
@@ -71,6 +72,7 @@ void main()
     vs_out.Tint = vec3(1.0);  // skinned meshes are never per-instance tinted
     vs_out.FarRelativeWorldPos = vec3(0.0);
     vs_out.FarTileLocalPos = vec3(0.0);
+    vs_out.FarRecord = 0u;
 
     gl_Position = projection * viewPos;
 }

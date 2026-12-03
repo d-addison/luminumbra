@@ -56,6 +56,7 @@ mutation) fails the tests, and a test pins the list so it only grows by review.
 import ast
 import sys
 import unittest
+from collections import Counter
 from pathlib import Path
 from typing import NamedTuple
 
@@ -69,7 +70,8 @@ ALLOWED = {
 class Allowance(NamedTuple):
     reason: str
     # Statements, as (enclosing scope path, statement source), that may remove keys from
-    # os.environ in the file without refusing this call site. Any other one refuses it.
+    # os.environ in the file without refusing this call site. Any other one refuses it. Each
+    # entry covers one occurrence: a statement that appears twice in a scope is listed twice.
     mutations: tuple = ()
 
 
@@ -343,7 +345,7 @@ class AllowanceUse:
 
     def __init__(self):
         self.spreads = set()
-        self.mutations = set()
+        self.mutations = Counter()
 
 
 def allowlisted_reason(key, value, facts: FileFacts, report: AllowanceUse):
@@ -354,10 +356,18 @@ def allowlisted_reason(key, value, facts: FileFacts, report: AllowanceUse):
         # other use that may remove keys (or alias the module) refuses the call site.
         if facts.os_reason:
             return facts.os_reason
+        reviewed = Counter(allowance.mutations)
+        found = Counter()
         for use in facts.unsafe_uses:
-            if (use.scope, use.statement) not in allowance.mutations:
+            statement = (use.scope, use.statement)
+            found[statement] += 1
+            if reviewed[statement] == 0:
                 return f"{use.reason}, which is not a reviewed removal for {key[0]}"
-            report.mutations.add((key[0],) + (use.scope, use.statement))
+            if found[statement] > reviewed[statement]:
+                return (f"{use.reason}, which is occurrence {found[statement]} of a removal "
+                        f"reviewed {reviewed[statement]} time(s) for {key[0]}")
+        for statement, count in found.items():
+            report.mutations[(key[0],) + statement] += count
     report.spreads.add(key)
     return None
 
@@ -967,13 +977,56 @@ class SubprocessEnvironmentTests(unittest.TestCase):
             results = self.results(template.format(extra="os.environ.clear()"), site)
             self.assertIn("not a reviewed removal", results[0][1])
 
+    def test_allowlist_counts_each_removal_occurrence(self):
+        # #1729: reviewed removals were matched as a set of (scope, statement), so a second
+        # identical removal in an allowlisted scope collapsed into the reviewed one and passed.
+        reviewed = "os.environ.pop('TOKEN', None)"
+        template = ("import os, subprocess\nclass Service:\n    def start(self):\n"
+                    "{removals}"
+                    "        subprocess.run(['x'], env={{**os.environ, 'A': '1'}})\n")
+        once = template.format(removals=f"        {reviewed}\n")
+        twice = template.format(removals=f"        {reviewed}\n        {reviewed}\n")
+        one_reviewed = self.allowed_site("Service.start", mutations=(("Service.start", reviewed),))
+        two_reviewed = self.allowed_site("Service.start", mutations=(("Service.start", reviewed),) * 2)
+        with self.subTest("a single reviewed removal stays accepted"):
+            self.assertEqual(self.flagged(once, one_reviewed), [])
+        with self.subTest("an unreviewed duplicate of a reviewed removal is refused"):
+            results = self.results(twice, one_reviewed)
+            self.assertEqual(len(results), 1, results)
+            self.assertIn("occurrence 2 of a removal reviewed 1 time(s)", results[0][1])
+        with self.subTest("a duplicate reviewed twice is accepted"):
+            self.assertEqual(self.flagged(twice, two_reviewed), [])
+        with self.subTest("a third occurrence over two reviewed is refused"):
+            thrice = template.format(removals=f"        {reviewed}\n" * 3)
+            self.assertEqual(len(self.flagged(thrice, two_reviewed)), 1)
+
+    def test_a_reviewed_duplicate_removal_that_occurs_once_is_stale(self):
+        reviewed = "os.environ.pop('TOKEN', None)"
+        source = ("import os, subprocess\ndef run():\n"
+                  f"    {reviewed}\n"
+                  "    subprocess.run(['x'], env={**os.environ})\n")
+        entries = self.allowed_site("run", mutations=(("run", reviewed),) * 2)
+        report = AllowanceUse()
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "tools").mkdir()
+            (root / "test").mkdir()
+            (root / "tools" / "case.py").write_text(source, encoding="utf-8")
+            with mock.patch.dict(ALLOWED_SPREADS, entries, clear=True):
+                self.assertEqual(list(replaced_environments(root, report)), [])
+        listed = Counter({("tools/case.py", "run", reviewed): 2})
+        self.assertEqual(report.mutations, Counter({("tools/case.py", "run", reviewed): 1}))
+        self.assertNotEqual(report.mutations, listed, "one fewer occurrence than listed is stale")
+
     def test_allowlist_has_no_stale_entries(self):
         report = AllowanceUse()
         self.assertEqual(list(replaced_environments(ROOT, report)), [])
         self.assertEqual(report.spreads, set(ALLOWED_SPREADS), "an entry matches no call site")
-        reviewed = {(relative,) + mutation
-                    for (relative, *_), allowance in ALLOWED_SPREADS.items()
-                    for mutation in allowance.mutations}
+        reviewed = Counter((relative,) + mutation
+                           for (relative, *_), allowance in ALLOWED_SPREADS.items()
+                           for mutation in allowance.mutations)
         self.assertEqual(report.mutations, reviewed, "an entry lists a removal that no longer exists")
 
     def test_a_stale_allowlist_entry_is_reported(self):
@@ -993,7 +1046,7 @@ class SubprocessEnvironmentTests(unittest.TestCase):
                 matched = set(report.spreads)
                 self.assertEqual(matched, {("tools/case.py", "run", "os.environ", 1)})
                 self.assertNotEqual(matched, set(ALLOWED_SPREADS))
-                self.assertEqual(report.mutations, set(), "a listed removal that is absent is stale")
+                self.assertEqual(report.mutations, Counter(), "a listed removal that is absent is stale")
 
     def test_allowed_entries_still_exist(self):
         for relative in ALLOWED:

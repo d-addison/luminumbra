@@ -49,9 +49,11 @@ PYTHON_TESTS = (
     "test/rendering/test_frame_attribution_wiring.py",
     "tools/ci/test_replay_workspace.py",
     "test/rendering/test_upload_budget_wiring.py",
+    "test/rendering/test_gl_name_scan_wiring.py",
     "tools/ci/test_ci_paths.py",
     "tools/ci/test_ratchet.py",
     "tools/ci/test_check_naming.py",
+    "tools/ci/test_check_shader_refs.py",
     "tools/ci/test_asan_shards.py",
     "tools/ci/test_ctest_shards.py",
     "tools/ci/test_workflow_policy.py",
@@ -59,6 +61,7 @@ PYTHON_TESTS = (
     "tools/ci/test_checklist_xref.py",
     "tools/ci/test_self_hosted_admission.py",
     "tools/ci/test_subprocess_env_inherit.py",
+    "tools/ci/test_wallclock_waits.py",
     "tools/ci/test_replay_source_contract.py",
     "tools/ci/test_engine_game_boundary.py",
     "test/tools/test_region_fixture_capture_contract.py",
@@ -71,6 +74,7 @@ PYTHON_TESTS = (
     "tools/ci/test_check_acceptance_matrix.py",
     "tools/ci/test_check_v03_receipt.py",
     "tools/ci/test_check_docs.py",
+    "tools/ci/test_check_client_hidden_window.py",
     "tools/ci/test_changed_tus.py",
     "tools/ci/test_offline_deps.py",
     "tools/ci/test_jolt_startup.py",
@@ -127,6 +131,7 @@ PYTHON_TESTS = (
     "tools/release/test_verify_release.py",
     "tools/release/test_release_cut.py",
     "tools/release/test_release_records.py",
+    "tools/release/test_native_smoke.py",
     "tools/release/test_validate_release_gates.py",
     "tools/assets/test_acquire.py",
     "tools/audio/test_bank_validate.py",
@@ -147,10 +152,11 @@ PYTHON_MODULES = {
     "tools/ci/check_acceptance_matrix.py",
     "tools/ci/check_v03_receipt.py",
     "tools/ci/ci_paths.py", "tools/ci/ci_shell.py", "tools/ci/check_docs.py",
+    "tools/ci/check_client_hidden_window.py",
     "tools/ci/self_hosted_admission.py",
     "tools/ci/devel_issue_sync.py",
     "tools/ci/checklist_xref.py",
-    "tools/ci/ratchet.py", "tools/ci/check_naming.py",
+    "tools/ci/ratchet.py", "tools/ci/check_naming.py", "tools/ci/check_shader_refs.py",
     "tools/ci/check_pinned_source_links.py",
     "tools/ci/changed_tus.py", "tools/ci/offline_deps.py", "tools/ci/path_safety.py",
     "tools/ci/check_ctest_junit.py", "tools/ci/slowest_tests.py",
@@ -176,6 +182,7 @@ PYTHON_MODULES = {
     "tools/release/generate_sbom.py", "tools/release/validate_sbom.py",
     "tools/release/verify_release.py", "tools/release/validate_release_gates.py",
     "tools/release/release_cut.py", "tools/release/release_records.py",
+    "tools/release/native_smoke.py",
     "tools/release/resolve_release_target.py",
     "tools/assets/acquire.py",
     "tools/audio/bank_validate.py", "tools/persistence/save_receipt.py",
@@ -274,6 +281,7 @@ CI_ENTRYPOINTS = (
         "tools/release/validate_sbom.py", "tools/release/validate_release_gates.py",
         "tools/release/verify_release.py",
         "tools/release/release_cut.py", "tools/release/release_records.py",
+        "tools/release/native_smoke.py",
         "tools/release/resolve_release_target.py",
     }
     | {path for path in AUTHORING_PYTHON_FILES
@@ -353,7 +361,7 @@ def needs_python(path: str) -> bool:
                                                          ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".cmake"}
                            or PurePosixPath(path).name == "CMakeLists.txt"))
     return (source_ratchet or path.endswith(".py") or path.startswith(CI_PREFIXES) or path in RMLUI_CALLER_INPUTS
-            or path in {"res/shaders/g_buffer.frag",
+            or path in {"res/shaders/g_buffer.vert", "res/shaders/g_buffer.frag",
                         "res/shaders/water.frag",
                         "src/luminumbra_common/world/MarchingCubes.cpp",
                         "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp"}
