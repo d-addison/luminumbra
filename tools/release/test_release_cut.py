@@ -1335,7 +1335,8 @@ class WorkflowTests(unittest.TestCase):
         decision = jobs["decide"]
         permissions = decision.split("    permissions:\n", 1)[1].split("    outputs:", 1)[0]
         self.assertEqual(dict(re.findall(r"      ([a-z-]+): ([a-z]+)", permissions)),
-                         {"contents": "read", "issues": "read", "pull-requests": "read", "checks": "read", "statuses": "read"})
+                         {"contents": "read", "issues": "read", "pull-requests": "read", "checks": "read", "statuses": "read",
+                          "attestations": "read"})  # the gate validator verifies native record attestations
         self.assertNotIn("secrets.", decision)
         self.assertIn("          ref: devel", decision)
         self.assertIn("          fetch-depth: 0", decision)

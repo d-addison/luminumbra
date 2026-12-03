@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import io
 import json
 import math
@@ -2595,6 +2596,60 @@ class GitCommandTests(unittest.TestCase):
                           "rev-parse", "--verify", "HEAD^0"])
 
 
+class FakeGh:
+    """Offline stand-in for `gh attestation verify`: no network, no gh binary, any platform.
+
+    By default it answers like gh does for a genuine attestation: signed by the records
+    workflow on main, naming each of `commits` as the source digest, for the exact bytes of
+    the subject it is asked about. Overrides model every way an attestation can be wrong.
+    """
+
+    def __init__(self, commits=(COMMIT,), *, repository=REPOSITORY, workflow=".github/workflows/release-records.yml",
+                 ref="refs/heads/main", predicate="https://slsa.dev/provenance/v1",
+                 digest=None, digests=None, code=0, output=None, error=""):
+        self.commits, self.repository, self.workflow = tuple(commits), repository, workflow
+        self.ref, self.predicate, self.digest, self.digests = ref, predicate, digest, digests
+        self.code, self.output, self.error = code, output, error
+        self.calls, self.subjects = [], []
+
+    def result(self, digest, commit):
+        return {"verificationResult": {
+            "statement": {"predicateType": self.predicate, "subject": [{"digest": {"sha256": digest}}]},
+            "signature": {"certificate": {
+                "buildSignerURI": f"https://github.com/{self.repository}/{self.workflow}@{self.ref}",
+                "buildSignerDigest": commit,
+                "sourceRepositoryURI": f"https://github.com/{self.repository}",
+                "sourceRepositoryDigest": commit,
+                "sourceRepositoryRef": self.ref}}}}
+
+    def run(self, argv):
+        self.calls.append(list(argv))
+        if self.code:
+            return self.code, "", self.error
+        if self.output is not None:
+            return 0, self.output, ""
+        actual = hashlib.sha256(Path(argv[3]).read_bytes()).hexdigest()
+        self.subjects.append(actual)
+        digest = self.digests[len(self.calls) - 1] if self.digests else self.digest or actual
+        commits = self.commits
+        if "--source-digest" in argv:  # gh filters on the pin; it never echoes it back
+            pin = argv[argv.index("--source-digest") + 1].lower()
+            commits = [commit for commit in commits if commit.lower() == pin]
+            if not commits:
+                return 1, "", "Error: no attestations matched the source digest"
+        return 0, json.dumps([self.result(digest, commit) for commit in commits]), ""
+
+
+# Runs the validator CLI in a child process with FakeGh injected, so the process-level tests
+# (stdin, default root, ambient git configuration) need no network and no real gh.
+SUBPROCESS_GATE = [sys.executable, "-I", "-B", "-c", (
+    "import sys; tests, tool, commits = sys.argv[1:4]; del sys.argv[1:4]; "
+    "sys.path.insert(0, tool); import validate_release_gates as g; sys.path.insert(0, tests); "
+    "import test_validate_release_gates as t; "
+    "sys.exit(g.main(sys.argv[1:], runner=t.FakeGh(commits.split(','), repository=t.REPOSITORY)))"
+)]
+
+
 class _GitFixture:
     @classmethod
     def setUpClass(cls):
@@ -2688,7 +2743,14 @@ class _GitFixture:
     def validate(self, commit: str | None = None, version: str = VERSION) -> None:
         gate.validate_git_record(self.root, version, commit or self.tag)
 
-    def invoke_gate(self, args: list[str], *, input: bytes = b"") -> subprocess.CompletedProcess:
+    def subprocess_gate(self, script: Path | None = None) -> list[str]:
+        """Command prefix for a child-process CLI run that attests through FakeGh."""
+        script = Path(gate.__file__) if script is None else script
+        return [*SUBPROCESS_GATE, str(Path(__file__).resolve().parent),
+                str(script.parent), f"{self.base},{self.tag}"]
+
+    def invoke_gate(self, args: list[str], *, input: bytes = b"", runner: object | None = None,
+                    default_runner: bool = False) -> subprocess.CompletedProcess:
         # Exercise argument parsing, bounded stdin/file reads, real Git and exit
         # diagnostics in-process. Dedicated CLI tests retain process coverage.
         with io.TextIOWrapper(io.BytesIO(input), encoding="utf-8") as stdin, \
@@ -2698,7 +2760,10 @@ class _GitFixture:
                 mock.patch.object(sys, "argv", [str(Path(gate.__file__)), *args]), \
                 mock.patch.dict(os.environ, self.env, clear=True):
             try:
-                returncode = gate.main()
+                if default_runner:
+                    returncode = gate.main()
+                else:
+                    returncode = gate.main(runner=FakeGh((self.base, self.tag)) if runner is None else runner)
             except SystemExit as error:
                 returncode = error.code
             return subprocess.CompletedProcess(args, returncode, stdout.getvalue().encode(),
@@ -3084,7 +3149,7 @@ class GitTests(_GitFixture, unittest.TestCase):
             rules_path = self.root / "rules.json"
             rules_path.write_bytes(rule_stream(rules("Linux")))
             result = subprocess.run([
-                sys.executable, "-I", "-B", str(script), "--repository", REPOSITORY, "--repository-id", REPOSITORY_ID, "--version", VERSION,
+                *self.subprocess_gate(script), "--repository", REPOSITORY, "--repository-id", REPOSITORY_ID, "--version", VERSION,
                 "--tag-commit", self.tag, "--verdicts", str(self.verdicts_path), "--rules", str(rules_path), "--statuses", str(self.statuses_path),
                 "--branch", str(self.branch_path),
             ], input=rule_stream(*pages(run(head_sha=self.tag))), cwd=home,
@@ -3111,7 +3176,7 @@ class CliTests(_GitFixture, unittest.TestCase):
             run(2, head_sha=self.tag)
         ]}, links=(check_link(2, "next").replace(COMMIT, self.tag),
                    check_link(1, "prev").replace(COMMIT, self.tag))))
-        args = [sys.executable, "-I", "-B", str(Path(gate.__file__)), "--repo-root", str(self.root),
+        args = [*self.subprocess_gate(), "--repo-root", str(self.root),
                 "--branch", str(self.branch_path),
                 "--repository", REPOSITORY, "--repository-id", REPOSITORY_ID, "--version", VERSION, "--tag-commit", self.tag, "--verdicts", str(self.verdicts_path), "--rules", str(rules_path), "--statuses", str(self.statuses_path)]
         before = self.git("show-ref")
@@ -3175,7 +3240,7 @@ class CliTests(_GitFixture, unittest.TestCase):
         first = [{"ruleset_id": index, "type": "required_signatures"} for index in range(1, 101)]
         links = (rule_link(2, "next"), rule_link(1, "prev"))
         rules_path.write_bytes(rule_stream(first, rules("Linux"), links=links))
-        args = [sys.executable, "-I", "-B", str(Path(gate.__file__)), "--repo-root", str(self.root),
+        args = [*self.subprocess_gate(), "--repo-root", str(self.root),
                 "--repository-id", REPOSITORY_ID,
                 "--version", VERSION, "--tag-commit", self.tag, "--verdicts", str(self.verdicts_path), "--rules", str(rules_path),
                 "--branch", str(self.branch_path), "--statuses", str(self.statuses_path)]
@@ -3205,7 +3270,7 @@ class CliTests(_GitFixture, unittest.TestCase):
         links = tuple(repository_id_link(check_link(page, relation)).replace(COMMIT, self.tag)
                       for page, relation in ((2, "next"), (1, "prev")))
         data = rule_stream(first, final, links=links)
-        args = [sys.executable, "-I", "-B", str(Path(gate.__file__)), "--repo-root", str(self.root),
+        args = [*self.subprocess_gate(), "--repo-root", str(self.root),
                 "--repository", REPOSITORY, "--version", VERSION, "--tag-commit", self.tag, "--verdicts", str(self.verdicts_path),
                 "--rules", str(rules_path), "--branch", str(self.branch_path),
                 "--statuses", str(self.statuses_path)]
@@ -3338,6 +3403,150 @@ class ProtectionTests(_GitFixture, unittest.TestCase):
         self.assertFalse((self.root / ".git/index").exists())
 
 
+class ProvenanceTests(_GitFixture, unittest.TestCase):
+    """Content checks cannot prove who wrote a record; only a verified attestation can."""
+
+    def files(self) -> dict[str, bytes]:
+        return {path.name: path.read_bytes() for path in sorted(self.verdicts_path.iterdir())}
+
+    def provenance(self, runner, files=None):
+        return gate.validate_native_provenance(self.root, VERSION, self.tag, self.base,
+                                               self.files() if files is None else files,
+                                               REPOSITORY, runner)
+
+    def refuse(self, runner, pattern, files=None):
+        with self.assertRaisesRegex(gate.GateError, pattern):
+            self.provenance(runner, files)
+
+    def test_attested_record_and_every_verdict_verify(self):
+        runner = FakeGh((self.base, self.tag))
+        self.assertEqual(self.provenance(runner), [f"v{VERSION}.json", "smoke.json", "timelapse.json"])
+        record = gate.git_record_bytes(self.root, self.tag, VERSION)
+        expected = [hashlib.sha256(record).hexdigest()] + [
+            hashlib.sha256(data).hexdigest() for _, data in sorted(self.files().items())]
+        self.assertEqual(runner.subjects, expected)
+        for call in runner.calls:
+            self.assertEqual(call[:3], ["gh", "attestation", "verify"])
+            for flag, value in (("--repo", REPOSITORY),
+                                ("--signer-workflow", f"{REPOSITORY}/{gate.RECORDS_WORKFLOW}"),
+                                ("--cert-oidc-issuer", "https://token.actions.githubusercontent.com"),
+                                ("--source-ref", "refs/heads/main"),
+                                ("--predicate-type", "https://slsa.dev/provenance/v1")):
+                self.assertEqual(call[call.index(flag) + 1], value)
+        # The record and smoke are pinned to the qualified commit; verdicts may also name the tag.
+        self.assertEqual(runner.calls[0][runner.calls[0].index("--source-digest") + 1], self.base)
+        self.assertNotIn("--source-digest", runner.calls[2])
+
+    def test_unrunnable_or_failing_verifier_is_a_named_refusal_never_a_pass(self):
+        self.refuse(FakeGh(code=127, error="gh: not found"), "verifier unavailable")
+        self.refuse(FakeGh(code=124), "timed out")
+        self.refuse(FakeGh(code=1, error="Error: no attestations found"), "no verified attestation for gate record")
+        self.refuse(FakeGh(code=1, error="dial tcp: lookup api.github.com: no such host"), "gh exit 1")
+        self.refuse(FakeGh(output="not json"), "no result")
+        self.refuse(FakeGh(output="[]"), "no result")
+        self.refuse(FakeGh(output="{}"), "no result")
+        self.refuse(FakeGh(output="[1, 2]"), "not from")
+        self.refuse(FakeGh(output='[{"verificationResult": {}}]'), "not from")
+
+    def test_attestation_must_come_from_this_repositorys_records_workflow(self):
+        for workflow in (".github/workflows/ci.yml", ".github/workflows/release-records.yml.evil",
+                         ".github/workflows/Release-Records.yml"):
+            with self.subTest(workflow=workflow):
+                self.refuse(FakeGh((self.base, self.tag), workflow=workflow), "not from")
+        self.refuse(FakeGh((self.base, self.tag), repository="attacker/repository"), "not from")
+        # The repository owner and name are case-insensitive on GitHub.
+        self.provenance(FakeGh((self.base, self.tag), repository="OWNER/Repository"))
+
+    def test_attestation_must_come_from_the_trusted_ref(self):
+        for ref in ("refs/heads/feature", "refs/tags/v9.8.7", "refs/pull/example/merge", "main"):
+            with self.subTest(ref=ref):
+                self.refuse(FakeGh((self.base, self.tag), ref=ref), "not from")
+
+    def test_attestation_must_name_the_qualified_commit(self):
+        other = "f" * 40
+        self.refuse(FakeGh((other,)), "no verified attestation")
+        # The record and smoke belong to the qualified commit, not the record-only tag commit.
+        self.refuse(FakeGh((self.tag,)), "no verified attestation")
+        # A gh that ignored the source-digest pin would still be caught by the exact re-check.
+        self.refuse(FakeGh(output=json.dumps([FakeGh().result("0" * 64, other)])), "not from")
+        # A capture made after the record-only tag change may be attested at the tag commit.
+        runner = FakeGh((self.base, self.tag))
+        self.provenance(runner, {"smoke.json": self.files()["smoke.json"]})
+        smoke_only = FakeGh((self.tag,))
+        with self.assertRaisesRegex(gate.GateError, "no verified attestation"):
+            gate.validate_native_provenance(self.root, VERSION, self.tag, self.base,
+                                            {"smoke.json": self.files()["smoke.json"]}, REPOSITORY, smoke_only)
+
+    def test_attestation_must_cover_the_exact_bytes(self):
+        self.refuse(FakeGh((self.base, self.tag), digest="0" * 64), "not from")
+        self.refuse(FakeGh((self.base, self.tag), predicate="https://spdx.dev/Document/v2.3"), "not from")
+        # Attested bytes, then a different (still valid-looking) verdict: the digest no longer matches.
+        attested = self.files()
+        runner = FakeGh((self.base, self.tag))
+        self.provenance(runner, attested)
+        forged = dict(attested, **{"timelapse.json": attested["timelapse.json"] + b" "})
+        replay = FakeGh((self.base, self.tag), digests=runner.subjects)
+        self.refuse(replay, "native verdict timelapse.json", forged)
+
+    def test_forged_record_without_attestation_is_not_counted_by_the_cli(self):
+        rules_path = self.root / "rules.json"
+        rules_path.write_bytes(rule_stream(rules("Linux")))
+        args = ["--repo-root", str(self.root), "--branch", str(self.branch_path), "--repository", REPOSITORY,
+                "--repository-id", REPOSITORY_ID, "--version", VERSION, "--tag-commit", self.tag,
+                "--verdicts", str(self.verdicts_path), "--rules", str(rules_path),
+                "--statuses", str(self.statuses_path)]
+        checks = rule_stream(*pages(run(head_sha=self.tag)))
+        self.assertEqual(self.invoke_gate(args, input=checks).returncode, 0)
+        for runner, text in ((FakeGh(code=1, error="no attestations found"), b"no verified attestation"),
+                             (FakeGh(code=127, error="gh missing"), b"verifier unavailable"),
+                             (FakeGh((self.base, self.tag), workflow=".github/workflows/ci.yml"), b"not from")):
+            with self.subTest(text=text):
+                result = self.invoke_gate(args, input=checks, runner=runner)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(text, result.stderr)
+                self.assertNotIn(b"PASS", result.stdout)
+
+    def test_default_runner_without_gh_refuses_a_content_valid_record(self):
+        # Black-box detector: the stock CLI with no runner injected, and gh not runnable.
+        rules_path = self.root / "rules.json"
+        rules_path.write_bytes(rule_stream(rules("Linux")))
+        args = ["--repo-root", str(self.root), "--branch", str(self.branch_path), "--repository", REPOSITORY,
+                "--repository-id", REPOSITORY_ID, "--version", VERSION, "--tag-commit", self.tag,
+                "--verdicts", str(self.verdicts_path), "--rules", str(rules_path),
+                "--statuses", str(self.statuses_path)]
+        real = subprocess.run
+
+        def without_gh(argv, *positional, **keywords):
+            if argv[0] == "gh":
+                raise FileNotFoundError("gh")
+            return real(argv, *positional, **keywords)
+
+        with mock.patch.object(gate.subprocess, "run", side_effect=without_gh):
+            result = self.invoke_gate(args, input=rule_stream(*pages(run(head_sha=self.tag))),
+                                      default_runner=True)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(b"FAIL", result.stderr)
+        self.assertNotIn(b"PASS", result.stdout)
+
+    def test_stock_runner_maps_process_failures_to_refusal_codes(self):
+        runner = gate.GhRunner()
+        with mock.patch.object(gate.subprocess, "run", side_effect=FileNotFoundError("gh")):
+            self.assertEqual(runner.run(["gh"])[0], 127)
+        with mock.patch.object(gate.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired("gh", gate.ATTESTATION_TIMEOUT)):
+            self.assertEqual(runner.run(["gh"])[0], 124)
+        done = subprocess.CompletedProcess(["gh"], 0, stdout=b"[]", stderr=b"")
+        with mock.patch.object(gate.subprocess, "run", return_value=done) as command:
+            self.assertEqual(runner.run(["gh", "x"]), (0, "[]", ""))
+        self.assertEqual(command.call_args.kwargs["timeout"], gate.ATTESTATION_TIMEOUT)
+
+    def test_content_only_validation_still_works_offline_for_the_record_producers(self):
+        # The producing workflows validate content before an attestation can exist.
+        names = gate.validate_native_verdicts(self.verdicts_path, VERSION, (self.base, self.tag),
+                                              require_smoke=True)
+        self.assertEqual(names, ["smoke.json", "timelapse.json"])
+
+
 class WiringTests(unittest.TestCase):
     def test_ctest_and_python_plan_registration(self):
         sys.path.insert(0, str(ROOT / "tools/ci"))
@@ -3360,7 +3569,7 @@ class WiringTests(unittest.TestCase):
         expected = {
             "ReleaseGatesScriptContract": "RecordTests ApiTests StatusTests GitCommandTests WiringTests SmokeRecordTests",
             "ReleaseGatesGitContract": "GitTests",
-            "ReleaseGatesCliContract": "CliTests",
+            "ReleaseGatesCliContract": "CliTests ProvenanceTests",
             "ReleaseGatesProtectionContract": "ProtectionTests",
         }
         self.assertEqual(len(registrations), len(expected))

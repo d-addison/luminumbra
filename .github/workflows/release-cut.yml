@@ -38,6 +38,7 @@ jobs:
       pull-requests: read
       checks: read
       statuses: read
+      attestations: read
     outputs:
       action: ${{ steps.decide.outputs.action }}
       tag: ${{ steps.decide.outputs.tag }}
