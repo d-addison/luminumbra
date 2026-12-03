@@ -978,6 +978,34 @@ class ReplaySourceContract(unittest.TestCase):
             self.assertEqual(registered[1].split().count(target), 1, target)
         self.assertIn("gtest_discover_tests(${_lum_gtest_target}", cmake)
 
+    def test_frame_health_defects_reach_all_capture_consumers(self):
+        main = read_source("src/luminumbra_client/main_client.cpp")
+        survey = read_source("src/luminumbra_client/rendering/SceneSurvey.cpp")
+        self.assertEqual(main.count(".defects = health.defects"), 2)
+        self.assertEqual(survey.count(".defects = health.defects"), 1)
+        self.assertIn("scan_metrics.bright_specks_evaluated()", main)
+        self.assertIn("scan_metrics.likely_bright_specks()", main)
+        self.assertIn("health.defects.likely_edge_black_wedge()", main)
+
+    def test_frame_health_analyzer_is_registered_without_gl(self):
+        cmake = read_source("test/CMakeLists.txt")
+        graph = TEST_SOURCES["test_targets"](ROOT, cmake)
+        sources = TEST_SOURCES["source_closure"](graph, "frame_health_test")
+        self.assertIn(Path("test/rendering/frame_health_test.cpp"),
+                      graph["frame_health_test"]["sources"])
+        for source in ("src/luminumbra_client/rendering/FrameHealth.cpp",
+                       "src/luminumbra_client/rendering/CaptureVerdict.cpp"):
+            self.assertEqual(sources[Path(source)], 1, source)
+        libraries = re.search(r'target_link_libraries\(frame_health_test\s+PRIVATE\s+(.*?)\)',
+                              cmake, re.DOTALL)
+        self.assertIsNotNone(libraries)
+        self.assertEqual(libraries[1].split(),
+                         ["gtest_main", "frame_health_test_support"])
+        registered = re.search(r'^set\(LUMINUMBRA_GTEST_TARGETS\s+(.*?)^\)', cmake,
+                               re.DOTALL | re.MULTILINE)
+        self.assertIsNotNone(registered)
+        self.assertEqual(registered[1].split().count("frame_health_test"), 1)
+
     def test_diagnostic_bundle_and_runtime_consumers_keep_current_dependencies(self):
         self.assert_diagnostic_bundle_build_graph(read_source("test/CMakeLists.txt"))
 

@@ -24,19 +24,33 @@ struct SurveyWaterfallSelection {
     std::size_t count = 0;
 };
 
-// Preserve baked indices for draw diagnostics. One bounded pass, no site copies;
-// equal drops retain baked order. Unused indices equal sites.size().
-inline SurveyWaterfallSelection SelectSurveyWaterfalls(std::span<const WaterfallSite> sites) {
+// Preserve baked indices for draw diagnostics. Crests at least
+// kWaterfallFullCrestDepth deep always rank before shallower ones, so a shallow
+// trickle with a tall drop cannot displace a real waterfall; within a class the
+// taller drop wins. One bounded pass, no site copies; equal drops retain baked
+// order. `crest_depth` maps a site to its generated crest water depth in metres
+// and runs once per site. Unused indices equal sites.size().
+template<class CrestDepthFn>
+inline SurveyWaterfallSelection SelectSurveyWaterfalls(std::span<const WaterfallSite> sites,
+                                                       CrestDepthFn&& crest_depth) {
     SurveyWaterfallSelection selected{.indices = {sites.size(), sites.size()},
                                       .count = std::min(std::size_t{2}, sites.size())};
+    std::array<bool, 2> selected_deep{};
     for (std::size_t site_index = 0; site_index < sites.size(); ++site_index) {
+        const bool deep = crest_depth(sites[site_index]) >= kWaterfallFullCrestDepth;
         for (std::size_t rank = 0; rank < selected.count; ++rank) {
-            if (selected.indices[rank] == sites.size() ||
-                sites[site_index].drop_height > sites[selected.indices[rank]].drop_height) {
+            const bool empty = selected.indices[rank] == sites.size();
+            const bool outranks = !empty && (deep != selected_deep[rank]
+                                                 ? deep
+                                                 : sites[site_index].drop_height >
+                                                       sites[selected.indices[rank]].drop_height);
+            if (empty || outranks) {
                 if (rank == 0) {
                     selected.indices[1] = selected.indices[0];
+                    selected_deep[1] = selected_deep[0];
                 }
                 selected.indices[rank] = site_index;
+                selected_deep[rank] = deep;
                 break;
             }
         }

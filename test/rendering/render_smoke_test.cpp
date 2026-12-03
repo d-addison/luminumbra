@@ -867,7 +867,7 @@ std::vector<ShaderProgramSpec> PipelineProgramSpecs() {
         {"instanced_mesh_gbuffer", "instanced_mesh.vert", "g_buffer.frag"},
         {"skinned_mesh_gbuffer", "skinned_mesh.vert", "g_buffer.frag"},
         {"lighting_pass", "lighting_pass.vert", "lighting_pass.frag"},
-        {"skybox", "skybox.vert", "enhanced_skybox.frag"},
+        {"skybox", "skybox.vert", "skybox.frag"},
         {"shadow_map", "shadow_map.vert", "shadow_map.frag"},
         {"ssao", "ssao.vert", "ssao.frag"},
         {"post", "ssao.vert", "post.frag"},
@@ -3747,8 +3747,8 @@ void CompileSkyProbeSource(const std::string& probe, GLuint& program) {
 // drawn by FullscreenFloatProbe.
 void CompileSkyDomeProbe(const std::string& probeMain, GLuint& program) {
     const std::array<std::string, 4> spans = {
-        ShaderSpan("enhanced_skybox.frag", "float hash(vec2 p)", "// sample the sky-view LUT"),
-        ShaderSpan("enhanced_skybox.frag", "vec3 renderAurora(", "// Legacy authored gradient"),
+        ShaderSpan("skybox.frag", "float hash(vec2 p)", "// sample the sky-view LUT"),
+        ShaderSpan("skybox.frag", "vec3 renderAurora(", "// Legacy authored gradient"),
         ShaderSpan("lighting_pass.frag", "float cloud_hash(vec2 p)", "float cloud_noise("),
         ShaderSpan("foliage.frag", "float fol_cloud_hash(vec2 p)", "float fol_cloud_noise(")};
     std::string probe = R"(#version 450 core
@@ -3912,7 +3912,7 @@ void main() {
 
 TEST(RenderSmokeTest, SkyDomeAuroraUsesFiveFbmSamplesWithoutWrapCrossfades) {
     const std::string source =
-        ShaderSpan("enhanced_skybox.frag", "vec3 renderAurora(", "// Legacy authored gradient");
+        ShaderSpan("skybox.frag", "vec3 renderAurora(", "// Legacy authored gradient");
     ASSERT_FALSE(source.empty());
     std::size_t calls = 0;
     // Both searches are bounded by the aurora source span and advance past each call.
@@ -4034,7 +4034,7 @@ void main() {
 // Feed explicit directions to the complete shipping fragment shader, including
 // cloud occlusion, display grade and gamma. Each draw reads only 32 float pixels.
 void CompileSkyDomeRenderProbe(const std::string& probeMain, GLuint& program) {
-    std::string source = ReadTextFile(SourceRoot() / "res/shaders/enhanced_skybox.frag");
+    std::string source = ReadTextFile(SourceRoot() / "res/shaders/skybox.frag");
     const auto input = source.find("in vec3 WorldPos;");
     const auto entry = source.find("void main()");
     ASSERT_NE(input, std::string::npos);
@@ -4187,6 +4187,248 @@ void main() {
                     }
                 }
             }
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Issue 1518 probe: every pixel of a draw looks at one azimuth (u_probe.z) and at
+// sin(elevation) = u_probe.x + pixel * u_probe.y, through the complete shipping dome.
+void CompileSkyHorizonProbe(GLuint& program) {
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    float y = u_probe.x + floor(gl_FragCoord.x) * u_probe.y;
+    float az = u_probe.z;
+    WorldPos = vec3(sqrt(1.0 - y * y) * cos(az), y, sqrt(1.0 - y * y) * sin(az));
+    skyDomeMain();
+})",
+                              program);
+}
+
+// The sun sits at azimuth 0 (+X). The aurora gate is the CPU value from SkyboxPass.
+void SetSkyHorizonSun(GLuint program, float degrees) {
+    SetSkyProbeSun(program, degrees);
+    glUniform1f(glGetUniformLocation(program, "u_auroraStrength"),
+                glm::smoothstep(-0.22f, -0.42f, std::sin(glm::radians(degrees))));
+}
+
+// Mean display colour of 32 elevation rows (sin elevation first_y + row * step_y) over
+// `azimuths` evenly spaced azimuths starting at az_begin and covering az_span radians.
+std::array<glm::vec3, FullscreenFloatProbe::width>
+SkyHorizonRowMeans(GLuint program,
+                   const FullscreenFloatProbe& probe,
+                   float first_y,
+                   float step_y,
+                   float az_begin,
+                   float az_span,
+                   int azimuths) {
+    std::array<glm::vec3, FullscreenFloatProbe::width> rows{};
+    for (int index = 0; index < azimuths; ++index) {
+        const float az =
+            az_begin + az_span * (static_cast<float>(index) + 0.5f) / static_cast<float>(azimuths);
+        glUniform4f(glGetUniformLocation(program, "u_probe"), first_y, step_y, az, 0);
+        const auto pixels = probe.draw();
+        for (std::size_t row = 0; row < rows.size(); ++row) {
+            for (int channel = 0; channel < 3; ++channel) {
+                EXPECT_TRUE(std::isfinite(pixels[row][channel]));
+            }
+            rows[row] += glm::vec3(pixels[row]) / static_cast<float>(azimuths);
+        }
+    }
+    return rows;
+}
+
+glm::vec3 MeanOfRows(const std::array<glm::vec3, FullscreenFloatProbe::width>& rows) {
+    glm::vec3 total(0);
+    for (const glm::vec3& row : rows) {
+        total += row / static_cast<float>(rows.size());
+    }
+    return total;
+}
+
+// Row-to-row hard band rule. step_i is the luma change between rows i and i+1. A step
+// breaks the rule when it exceeds twice the largest neighbouring step (two rows either
+// side, where they exist) plus a quarter of an 8-bit level of slack for flat gradients.
+// Returns the worst excess over that limit; a result at or below zero obeys the rule.
+float WorstSingleRowStepExcess(const std::vector<float>& luma) {
+    std::vector<float> steps;
+    for (std::size_t row = 1; row < luma.size(); ++row) {
+        steps.push_back(std::abs(luma[row] - luma[row - 1]));
+    }
+    float worst = -1.0f;
+    for (std::size_t index = 0; index < steps.size(); ++index) {
+        float neighbours = 0.0f;
+        for (int offset = -2; offset <= 2; ++offset) {
+            const auto other = static_cast<std::ptrdiff_t>(index) + offset;
+            if (offset != 0 && other >= 0 && other < static_cast<std::ptrdiff_t>(steps.size())) {
+                neighbours = std::max(neighbours, steps[static_cast<std::size_t>(other)]);
+            }
+        }
+        worst = std::max(worst, steps[index] - (2.0f * neighbours + 0.25f / 255.0f));
+    }
+    return worst;
+}
+
+TEST(RenderSmokeTest, SkyDomeRowStepRuleFlagsOnlyAnIsolatedHardBand) {
+    std::vector<float> ramp;
+    for (int row = 0; row < 32; ++row) {
+        ramp.push_back(0.105f - 0.2f / 255.0f * static_cast<float>(row));
+    }
+    EXPECT_LE(WorstSingleRowStepExcess(ramp), 0.0f) << "a smooth ramp has no hard step";
+    std::vector<float> banded = ramp;
+    for (std::size_t row = 20; row < banded.size(); ++row) {
+        banded[row] += 2.0f / 255.0f;
+    }
+    EXPECT_GT(WorstSingleRowStepExcess(banded), 1.0f / 255.0f)
+        << "a two-level step at the horizon row must be reported";
+}
+
+// Issue 1518, first item. The dome composes only the night floor while the sun is below
+// -18 degrees, so the horizon band at -28, -20 and -18 degrees must match the one at -40.
+// The probe is exact: repeated renders agree to the last bit and the -60 degree render
+// agrees with the -40 degree one to 1e-6, so the allowance is the 8-bit display
+// quantum, half a level (0.5 / 255). Measured on the shipped shader, the worst excess
+// over the -40 degree band is 0; the -12 degree twilight sky is 0.026 (6.6 levels)
+// brighter, and a leaked twilight term at -28 degrees is checked below.
+TEST(RenderSmokeTest, SkyDomeHorizonBandStaysAtTheNightFloorBelowAstronomicalTwilight) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyHorizonProbe(program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    // A bright neutral daylight LUT exposes any daylight leak below the horizon.
+    probe.texture(0, {glm::vec4(20.0f)});
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    constexpr float tolerance = 0.5f / 255.0f;
+    for (const int use_lut : {0, 1}) {
+        glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), use_lut);
+        for (const float coverage : {0.0f, 0.45f}) {
+            glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+            // Band: sin elevation 0 to 0.155 (about 9 degrees), 64 azimuths round the dome.
+            const auto band = [&](float degrees) {
+                SetSkyHorizonSun(program, degrees);
+                return SkyProbeLuma(MeanOfRows(
+                    SkyHorizonRowMeans(program, probe, 0.0f, 0.005f, 0.0f, 6.2831853f, 64)));
+            };
+            SCOPED_TRACE(::testing::Message() << "lut=" << use_lut << " coverage=" << coverage);
+            const float reference = band(-40.0f);
+            EXPECT_GT(reference, 0.05f) << "the night dome must not be trivially black";
+            EXPECT_NEAR(band(-40.0f), reference, 1e-6f);
+            EXPECT_NEAR(band(-60.0f), reference, 1e-6f);
+            for (const float elevation : {-28.0f, -20.0f, -18.0f}) {
+                SCOPED_TRACE(::testing::Message() << "sun=" << elevation);
+                EXPECT_LE(band(elevation) - reference, tolerance)
+                    << "grey glow on the horizon while the sun is below astronomical twilight";
+            }
+            // Detector self-check: the CPU twilight uniforms the shader would receive from a
+            // leaking model must be visible to this measurement at -28 degrees.
+            SetSkyHorizonSun(program, -28.0f);
+            glUniform1f(glGetUniformLocation(program, "u_skyTwilight"), 0.25f);
+            glUniform1f(glGetUniformLocation(program, "u_skyTwilightWarmth"), 0.0f);
+            const float leaked = SkyProbeLuma(
+                MeanOfRows(SkyHorizonRowMeans(program, probe, 0.0f, 0.005f, 0.0f, 6.2831853f, 64)));
+            EXPECT_GT(leaked - reference, 4.0f * tolerance);
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Issue 1518, second item. Through nautical (-12 to -6 degrees) and civil twilight the
+// horizon under the sun is brighter and warmer (higher R/B) than the one 180 degrees
+// away, and the R/B ratio under the sun only grows as the sun rises: cool, then warm.
+// Both bands are 40 degrees wide and cover sin elevation 0.01 to 0.10. The sky-view LUT
+// is zero so the probe isolates the twilight model; the last two degrees below the
+// horizon belong to the daylight hand-over and are covered by the tests above and below.
+TEST(RenderSmokeTest, SkyDomeDawnGradientIsCoolThenWarmTowardTheSun) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyHorizonProbe(program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    probe.texture(0, {glm::vec4(0)});
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    for (const int use_lut : {0, 1}) {
+        glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), use_lut);
+        for (const float coverage : {0.0f, 0.45f}) {
+            glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+            SCOPED_TRACE(::testing::Message() << "lut=" << use_lut << " coverage=" << coverage);
+            float previous_ratio = 0.0f;
+            for (const float elevation :
+                 {-14.0f, -12.0f, -11.0f, -9.0f, -7.0f, -6.0f, -5.0f, -3.0f}) {
+                SCOPED_TRACE(::testing::Message() << "sun=" << elevation);
+                SetSkyHorizonSun(program, elevation);
+                const glm::vec3 sun = MeanOfRows(
+                    SkyHorizonRowMeans(program, probe, 0.01f, 0.003f, -0.349f, 0.698f, 16));
+                const glm::vec3 away = MeanOfRows(SkyHorizonRowMeans(
+                    program, probe, 0.01f, 0.003f, 3.1416f - 0.349f, 0.698f, 16));
+                const float sun_ratio = sun.r / sun.b;
+                const float away_ratio = away.r / away.b;
+                if (elevation >= -12.0f) {
+                    EXPECT_GT(SkyProbeLuma(sun), 1.1f * SkyProbeLuma(away));
+                    EXPECT_GT(sun_ratio, 1.05f * away_ratio)
+                        << "the sun side must be warmer than the opposite horizon";
+                }
+                EXPECT_GT(sun_ratio, previous_ratio + 0.005f)
+                    << "the sun-side horizon must only warm as the sun rises";
+                previous_ratio = sun_ratio;
+                if (elevation == -12.0f) {
+                    EXPECT_LT(sun.r, sun.b) << "nautical twilight begins cool";
+                }
+                if (elevation >= -6.0f) {
+                    EXPECT_GT(sun.r, sun.b) << "civil twilight is warm";
+                }
+            }
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Issue 1518, third item. Sun at -40 degrees: per-row mean luma over 128 azimuths for 32
+// rows from sin elevation -0.16 to 0.088 (row 20 is the horizon line), checked with
+// WorstSingleRowStepExcess. The window stops below the aurora feather (which starts at
+// 0.12 and is real structure). Measured on the shipped shader the row steps are 0.12 to
+// 0.24 of an 8-bit level and each is within 15 percent of its neighbours.
+TEST(RenderSmokeTest, SkyDomeNightHorizonRowsHaveNoSingleRowStep) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyHorizonProbe(program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    probe.texture(0, {glm::vec4(20.0f)});
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    for (const int use_lut : {0, 1}) {
+        glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), use_lut);
+        for (const float coverage : {0.0f, 0.45f}) {
+            glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+            SCOPED_TRACE(::testing::Message() << "lut=" << use_lut << " coverage=" << coverage);
+            SetSkyHorizonSun(program, -40.0f);
+            const auto rows =
+                SkyHorizonRowMeans(program, probe, -0.16f, 0.008f, 0.0f, 6.2831853f, 128);
+            std::vector<float> luma;
+            for (const glm::vec3& row : rows) {
+                luma.push_back(SkyProbeLuma(row));
+            }
+            EXPECT_GT(luma[20], 0.05f) << "the horizon row must be a lit night sky";
+            EXPECT_LE(WorstSingleRowStepExcess(luma), 0.0f)
+                << "a hard band crosses the night horizon";
         }
     }
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
@@ -13978,7 +14220,7 @@ TEST(RenderSmokeTest, ShippingSkyGradePreservesColouredLuminanceAndGamut) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
     FullscreenFloatProbe probe;
-    const auto source = ReadTextFile(SourceRoot() / "res/shaders/enhanced_skybox.frag");
+    const auto source = ReadTextFile(SourceRoot() / "res/shaders/skybox.frag");
     const auto begin = source.find("vec3 preserveSkyLuminance(");
     ASSERT_NE(begin, std::string::npos);
     const auto end = source.find("void main()", begin);
@@ -16436,4 +16678,95 @@ TEST(RenderSmokeTest, GpuPassTimingRingProducesNonNegativeValuesOrUnavailable) {
         EXPECT_GT(ok, 0u);
     }
     ring.shutdown();
+}
+
+TEST(RenderSmokeTest, FullFrameNamesUntimedStagesAndRestoresDebugGroupStack) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    RenderPipeline pipeline;
+    pipeline.enable_static_model_content(false);
+    ASSERT_TRUE(pipeline.startup(32, 32, SourceRoot()));
+    pipeline.set_far_world_mode(FarWorldMode::Legacy);
+    pipeline.set_far_lod_enabled(false);
+    struct Cleanup {
+        RenderPipeline& pipeline;
+        ~Cleanup() {
+            pipeline.shutdown();
+        }
+    } cleanup{pipeline};
+    struct Groups {
+        // Fixed inventory: callback work and storage are bounded by these six names.
+        const std::array<std::string_view, 6> names{
+            "shadow", "plant_procgen", "ground_decals", "froxel_inject", "god_rays", "final_blit"};
+        std::array<bool, 6> seen{};
+        static void GLAPIENTRY Message(GLenum,
+                                       GLenum type,
+                                       GLuint,
+                                       GLenum,
+                                       GLsizei length,
+                                       const GLchar* message,
+                                       const void* user) {
+            if (type == GL_DEBUG_TYPE_ERROR) {
+                ADD_FAILURE() << "GL debug error: " << message;
+            }
+            if (type != GL_DEBUG_TYPE_PUSH_GROUP || length < 0 || !message) {
+                return;
+            }
+            auto& groups = *static_cast<Groups*>(const_cast<void*>(user));
+            const std::string_view label(message, static_cast<std::size_t>(length));
+            for (std::size_t index = 0; index < groups.names.size(); ++index) {
+                if (label == groups.names[index]) {
+                    groups.seen[index] = true;
+                }
+            }
+        }
+    } groups;
+    // This context belongs to this test. Restore the callback before its local storage dies.
+    struct CallbackCleanup {
+        GLDEBUGPROC previous = nullptr;
+        void* user = nullptr;
+        CallbackCleanup() {
+            if (glDebugMessageCallback) {
+                void* function = nullptr;
+                glGetPointerv(GL_DEBUG_CALLBACK_FUNCTION, &function);
+                glGetPointerv(GL_DEBUG_CALLBACK_USER_PARAM, &user);
+                previous = reinterpret_cast<GLDEBUGPROC>(function);
+            }
+        }
+        ~CallbackCleanup() {
+            if (glDebugMessageCallback) {
+                glDebugMessageCallback(previous, user);
+            }
+        }
+    } callback_cleanup;
+    const bool debug_supported =
+        glPushDebugGroup && glPopDebugGroup && glDebugMessageCallback && glDebugMessageControl;
+    if (debug_supported) {
+        glEnable(GL_DEBUG_OUTPUT);
+        glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+        glDebugMessageCallback(Groups::Message, &groups);
+        glDebugMessageControl(GL_DEBUG_SOURCE_APPLICATION,
+                              GL_DEBUG_TYPE_PUSH_GROUP,
+                              GL_DONT_CARE,
+                              0,
+                              nullptr,
+                              GL_TRUE);
+    }
+    Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    entt::registry registry;
+    Camera camera(glm::vec3(8, 56, 8));
+    pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Settled);
+    ASSERT_FALSE(pipeline.frame_stage_trace().empty());
+    if (debug_supported) {
+        GLint depth = 0;
+        glGetIntegerv(GL_DEBUG_GROUP_STACK_DEPTH, &depth);
+        EXPECT_EQ(depth, 1);
+        for (std::size_t index = 0; index < groups.names.size(); ++index) {
+            EXPECT_TRUE(groups.seen[index]) << groups.names[index];
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }

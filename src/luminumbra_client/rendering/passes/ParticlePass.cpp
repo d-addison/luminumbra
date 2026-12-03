@@ -172,7 +172,6 @@ void ParticlePass::init_shader(const std::filesystem::path& root_path) {
     m_shader = std::make_unique<Shader>(
         (root_path / "res/shaders/magical_particles.vert").string().c_str(),
         (root_path / "res/shaders/magical_particles.frag").string().c_str());
-    PassGl::label_gl_object(GL_PROGRAM, m_shader ? m_shader->Id() : 0u, "shader.particles");
     // validate the soft-particle depth sampler against the registry.
     if (m_shader && m_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("magical_particles");
@@ -190,8 +189,9 @@ void ParticlePass::init_buffers() {
     m_live_count = 0;
 
     glGenVertexArrays(1, &m_vao);
-    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_vao, "particles.vao");
+
     glBindVertexArray(m_vao);
+    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_vao, "particles.vao");
 
     const GLbitfield storage_flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
     const GLsizeiptr bytes = static_cast<GLsizeiptr>(kMaxInstances * sizeof(InstanceRecord));

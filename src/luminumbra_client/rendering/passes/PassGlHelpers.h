@@ -44,11 +44,8 @@ inline void label_gl_object(GLenum identifier, GLuint name, const std::string& l
     if (name == 0) {
         return;
     }
-    if (!is_valid_gl_object_name(identifier, name)) {
-        return;
-    }
 #ifdef GL_VERSION_4_3
-    if (glObjectLabel) {
+    if (glObjectLabel && is_valid_gl_object_name(identifier, name)) {
         glObjectLabel(identifier, name, -1, label.c_str());
     }
 #else
@@ -70,7 +67,7 @@ inline int& debug_group_depth() {
 
 inline void push_debug_group(const std::string& label) {
 #ifdef GL_VERSION_4_3
-    if (glPushDebugGroup) {
+    if (glPushDebugGroup && glPopDebugGroup) {
         glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0u, -1, label.c_str());
         ++debug_group_depth();
     }

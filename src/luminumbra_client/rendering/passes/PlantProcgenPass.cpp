@@ -22,20 +22,19 @@ void PlantProcgenPass::init_shader(const std::filesystem::path& root_path) {
     const std::string vert = (root_path / "res/shaders/plant_procgen.vert").string();
     const std::string frag = (root_path / "res/shaders/plant_procgen.frag").string();
     m_shader = std::make_unique<Shader>(vert.c_str(), frag.c_str());
-    PassGl::label_gl_object(GL_PROGRAM, m_shader ? m_shader->Id() : 0u, "shader.plant_procgen");
 }
 
 void PlantProcgenPass::init_buffers() {
     glGenVertexArrays(1, &m_vao);
     glGenBuffers(1, &m_vbo);
     glGenBuffers(1, &m_ebo);
-    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_vao, "plant_procgen.vao");
-    PassGl::label_gl_object(GL_BUFFER, m_vbo, "plant_procgen.vbo");
-    PassGl::label_gl_object(GL_BUFFER, m_ebo, "plant_procgen.ebo");
 
     glBindVertexArray(m_vao);
+    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_vao, "plant_procgen.vao");
     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+    PassGl::label_gl_object(GL_BUFFER, m_vbo, "plant_procgen.vbo");
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_ebo);
+    PassGl::label_gl_object(GL_BUFFER, m_ebo, "plant_procgen.ebo");
     // Attribute layout mirrors plant_procgen.vert (pos / normal / uv).
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(

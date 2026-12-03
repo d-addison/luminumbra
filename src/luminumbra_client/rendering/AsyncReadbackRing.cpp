@@ -18,6 +18,14 @@ namespace {
 // with no explicit flush/map per frame (mirrors the proven write-side ring in
 // RenderPipeline.cpp / FoliagePass.cpp, with READ instead of WRITE).
 constexpr GLbitfield kReadbackFlags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+
+// This TU is linked without the pass helpers; KHR_debug may be missing, and glObjectLabel
+// only applies to names that are already objects, so call it after the first bind.
+void label_gl_object(GLenum identifier, GLuint name, const char* label) {
+    if (name != 0 && glObjectLabel && glIsBuffer(name)) {
+        glObjectLabel(identifier, name, -1, label);
+    }
+}
 } // namespace
 
 AsyncReadbackRing::~AsyncReadbackRing() {
@@ -30,6 +38,7 @@ bool AsyncReadbackRing::allocate(std::size_t slot_bytes, int num_slots) {
     for (auto& slot : m_slots) {
         glGenBuffers(1, &slot.ssbo);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, slot.ssbo);
+        label_gl_object(GL_BUFFER, slot.ssbo, "async_readback_ring.slot.ssbo");
         glBufferStorage(
             GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(slot_bytes), nullptr, kReadbackFlags);
         slot.mapped = glMapBufferRange(
