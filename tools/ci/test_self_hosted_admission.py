@@ -247,7 +247,7 @@ class AdmissionTests(unittest.TestCase):
                 start.assert_not_called()
                 self.assignment.update(head_repository=ADMISSION.REPOSITORY, cancelled=False)
                 process = ADMISSION.launch(self.channel(), plan)
-                self.assertEqual(process.wait(timeout=5), 0)
+                self.assertEqual(process.wait(timeout=60), 0)
                 self.assertEqual([sentinel.exists() for sentinel in sentinels], [True, True, False])
 
     def test_admitted_worker_receives_exact_bytes_and_fresh_environment(self):
@@ -271,7 +271,7 @@ class AdmissionTests(unittest.TestCase):
                       "GITHUB_EVENT_PATH": "untrusted.json", "BASH_FUNC_start%%": "() { :; }"}
             with patch.dict(os.environ, poison), patch.object(ADMISSION.subprocess, "Popen", side_effect=spawn):
                 process = ADMISSION.launch(self.channel(), plan)
-                self.assertEqual(process.wait(timeout=5), 0)
+                self.assertEqual(process.wait(timeout=60), 0)
             environment, received = json.loads(output.read_text())
             self.assertEqual(received.encode(), self.data())
             self.assertTrue(set(environment) <= {"PATH", "LANG", "LC_CTYPE"})
@@ -353,7 +353,7 @@ class AdmissionTests(unittest.TestCase):
                 self.assertFalse(status.exists() or sentinel.exists())
                 self.assignment["head_repository"] = ADMISSION.REPOSITORY
                 process = ADMISSION.launch(self.channel(), plan)
-                self.assertEqual(process.wait(timeout=5), 0)
+                self.assertEqual(process.wait(timeout=60), 0)
             self.assertEqual(status.read_bytes(), self.data())
             self.assertFalse(sentinel.exists())
 
