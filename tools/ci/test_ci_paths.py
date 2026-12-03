@@ -885,6 +885,7 @@ class PathGateTests(unittest.TestCase):
     def test_standalone_plan_covers_ctest_python_contracts_without_native_runner(self):
         commands = gate.python_test_commands(ROOT)
         for test in (
+            "tools/ci/test_check_pinned_source_links.py",
             "test/rendering/test_upload_budget_wiring.py",
             "test/rendering/test_gl_name_scan_wiring.py",
             "test/tools/test_runtime_config_contract.py", "test/tools/check_profiler_contract.py",
