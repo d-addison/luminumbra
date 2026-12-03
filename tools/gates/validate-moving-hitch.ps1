@@ -8,7 +8,7 @@
 
 .DESCRIPTION
   Runs the RELEASE client headless:
-    luminumbra_client_app.exe --auto-create-world --auto-enter-world --profile-fly <Seconds> --no-audio
+    luminumbra_client_app.exe --auto-create-world --auto-enter-world --profile-fly <Seconds> --no-audio --hidden-window
   The SLOWFRAME logger (main_client.cpp, threshold 12ms) emits one line per slow frame with the
   per-phase split (sim/stream/render/present + foliage_inst/scatter) and a SHIELD stream-split
   (water/activation/meshing). This script parses those, EXCLUDES the one-time world-entry settling
@@ -51,7 +51,7 @@ Get-Process luminumbra_client_app -ErrorAction SilentlyContinue | Stop-Process -
 Start-Sleep -Milliseconds 300
 
 Write-Host "[moving-hitch] running $Exe --profile-fly $Seconds ..."
-& $Exe --auto-create-world --auto-enter-world --profile-fly $Seconds --no-audio *> $log
+& $Exe --auto-create-world --auto-enter-world --profile-fly $Seconds --no-audio --hidden-window *> $log
 Write-Host "[moving-hitch] client exited ($LASTEXITCODE); parsing $log"
 
 # Read + strip embedded nulls (UTF-16 / interleaved-null output).

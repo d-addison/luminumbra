@@ -3108,6 +3108,11 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         inventory = jobs(self.workflows["ci.yml"])["public-tree"]
         self.assertIn("python3 tools/ci/test_workflow_policy.py", inventory)
 
+    def test_docs_job_lints_client_command_lines_for_hidden_window(self):
+        # Docs-only pull requests skip the Python lane; the required doxygen job runs on all of them.
+        doxygen = jobs((ROOT / ".github/workflows/docs.yml").read_text(encoding="utf-8"))["doxygen"]
+        self.assertIn("python3 -I -B tools/ci/check_client_hidden_window.py", doxygen)
+
     def test_freeze_audit_comment_is_identical_in_every_workflow(self):
         expected = {
             "ci.yml", "asan.yml", "performance.yml", "docs.yml",
@@ -5203,8 +5208,9 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
                 self.assertIn("already open", summary)
 
     def test_release_cut_only_gains_the_attestation_read_permission_and_regressions_registered(self):
+        # Bootstrap-sensitive: main must install these exact release-cut bytes.
         self.assertEqual(hashlib.sha256((ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8").encode()).hexdigest(),
-                         "9745c6306b3097e166e34f8ac769d0f770a70873420a5816a418425ab9582f2c")
+                         "1f8416f530ab33c3936d3404462b40777eb1bb1f05d3d2ade6d5f502b5fea129")
         import ci_paths
         self.assertIn("tools/release/test_release_records.py", ci_paths.PYTHON_TESTS)
         self.assertIn("tools/release/release_records.py", ci_paths.PYTHON_MODULES)
@@ -5406,6 +5412,155 @@ class WorkflowNativeRecordAttestationPolicyTests(unittest.TestCase):
                               else '--repository "${GITHUB_REPOSITORY}"', job)
 
 
+class ReleaseCutRecoveryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+
+    def exercise(self, existing="101\tcompleted\tfailure", published=False, dispatched="303",
+                 dispatch_error=False, list_error=False, watch_error=False, resume=True, publish_id=None):
+        cut = value(steps(jobs(self.workflow)["cut"])[-1], "run", 8)
+        cut = cut[cut.index("dispatch=true"):]
+        publish = value(steps(jobs(self.workflow)["publish"])[0], "run", 8)
+        stub = r'''
+            gh() {
+              case "$1 $2" in
+                "release view")
+                  if test "$PUBLISHED" = true; then echo false; else echo true; fi ;;
+                "run list")
+                  test "$LIST_ERROR" = false || return 1
+                  [[ "$*" == *"--branch v0.3.2-rc.1 --event workflow_dispatch --limit 1"* ]] || return 2
+                  # Publish must use the cut output, even if a newer run appears.
+                  if test "$PHASE" = publish; then echo 909
+                  elif [[ "$*" == *status,conclusion* ]]; then printf '%s\n' "$EXISTING"
+                  elif test -n "$EXISTING"; then echo 101; fi ;;
+                "workflow run"|"api --method")
+                  echo DISPATCH >> "$CALLS"
+                  test "$DISPATCH_ERROR" = false || return 1
+                  if test "$1" = api; then
+                    [[ "$*" == *return_run_details=true* ]] || return 2
+                    [[ "$*" == *ref=v0.3.2-rc.1* ]] || return 2
+                    [[ "$*" == *workflow_run_id* ]] || return 2
+                    printf '%s\n' "$DISPATCHED"
+                  fi ;;
+                "run watch")
+                  echo "WATCH $3" >> "$CALLS"
+                  test "$WATCH_ERROR" = false ;;
+                "api --paginate") echo success ;;
+                "release edit") echo PUBLISH >> "$CALLS" ;;
+                *) echo "Unexpected gh call: $*" >&2; return 2 ;;
+              esac
+            }
+            sleep() { echo UNEXPECTED_SLEEP >&2; return 2; }
+        '''
+        with tempfile.TemporaryDirectory(prefix="release recovery ") as directory:
+            root = Path(directory)
+            output, calls = root / "output", root / "calls"
+            output.touch()
+            calls.touch()
+            env = {**os.environ, "EXISTING": existing, "PUBLISHED": str(published).lower(),
+                   "DISPATCHED": dispatched, "DISPATCH_ERROR": str(dispatch_error).lower(),
+                   "LIST_ERROR": str(list_error).lower(), "WATCH_ERROR": str(watch_error).lower(),
+                   "GITHUB_OUTPUT": output.as_posix(), "CALLS": calls.as_posix(),
+                   "GITHUB_STEP_SUMMARY": os.devnull, "GITHUB_REPOSITORY": "owner/repo",
+                   "TAG": "v0.3.2-rc.1", "SHA": "a" * 40, "ENABLE_BINARY_RELEASES": "false"}
+            result = run_bash_script(textwrap.dedent(stub) + f'\nresume={str(resume).lower()}\nPHASE=cut\n' + cut,
+                                     env=env, capture_output=True, text=True)
+            selected = next((line.split("=", 1)[1] for line in output.read_text().splitlines()
+                             if line.startswith("run_id=")), "")
+            if result.returncode == 0:
+                result = run_bash_script(textwrap.dedent(stub) + '\nPHASE=publish\n' + publish,
+                                         env={**env, "RELEASE_RUN_ID": selected if publish_id is None else publish_id},
+                                         capture_output=True, text=True)
+            return result, calls.read_text().splitlines(), selected
+
+    def test_failed_and_cancelled_runs_dispatch_and_watch_the_returned_id(self):
+        for conclusion in ("failure", "cancelled", "timed_out", "startup_failure", "action_required",
+                           "stale", "neutral", "skipped", "unknown"):
+            with self.subTest(conclusion=conclusion):
+                result, calls, selected = self.exercise(f"202\tcompleted\t{conclusion}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((calls, selected), (["DISPATCH", "WATCH 303", "PUBLISH"], "303"))
+
+    def test_active_and_successful_runs_are_reused(self):
+        for status, conclusion in (("queued", "unknown"), ("in_progress", "unknown"),
+                                   ("waiting", "unknown"), ("pending", "unknown"),
+                                   ("requested", "unknown"), ("completed", "success")):
+            with self.subTest(status=status):
+                result, calls, selected = self.exercise(f"202\t{status}\t{conclusion}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((calls, selected), (["WATCH 202", "PUBLISH"], "202"))
+
+    def test_published_release_ignores_failed_runs(self):
+        result, calls, _ = self.exercise(published=True, list_error=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, [])
+
+    def test_missing_run_dispatches_and_two_failures_then_success_recovers(self):
+        for existing in ("", "101\tcompleted\tfailure", "202\tcompleted\tfailure", "303\tcompleted\tsuccess"):
+            result, calls, selected = self.exercise(existing)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(selected, "303")
+            self.assertEqual(calls, (["DISPATCH"] if not existing.endswith("success") else [])
+                             + ["WATCH 303", "PUBLISH"])
+        result, calls, selected = self.exercise(resume=False, list_error=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((calls, selected), (["DISPATCH", "WATCH 303", "PUBLISH"], "303"))
+
+    def test_partial_unknown_and_failed_api_data_never_publish(self):
+        for change in (dict(existing="101"), dict(existing="101\tunknown\tunknown"),
+                       dict(existing="null\tcompleted\tsuccess"), dict(existing="101\tcompleted"),
+                       dict(existing="101\tcompleted\tsuccess\textra"), dict(list_error=True),
+                       dict(dispatched=""), dict(dispatched="null"), dict(dispatched="303\n909"),
+                       dict(dispatch_error=True), dict(watch_error=True),
+                       dict(publish_id=""), dict(publish_id="null"), dict(publish_id="303\n909")):
+            with self.subTest(change=change):
+                result, calls, _ = self.exercise(**change)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("PUBLISH", calls)
+
+    def test_cut_output_is_wired_to_publish_without_a_latest_run_lookup(self):
+        blocks = jobs(self.workflow)
+        self.assertIn("run_id: ${{ steps.release.outputs.run_id }}", blocks["cut"])
+        self.assertIn("        id: release\n", blocks["cut"])
+        self.assertIn("RELEASE_RUN_ID: ${{ needs.cut.outputs.run_id }}", blocks["publish"])
+        self.assertNotIn("gh run list", blocks["publish"])
+
+    def test_resume_is_deferred_once_so_devel_progress_cannot_starve(self):
+        shell = value(steps(jobs(self.workflow)["decide"])[1], "run", 8)
+        tail = shell[shell.index("action=$(jq -r '.action' decision.json)"):]
+        # Execute the actual selection tail for both branches, with only JSON I/O stubbed.
+        stub = r'''
+            jq() {
+              case "$2" in
+                .action) cat "$3" ;;
+                *) echo value ;;
+              esac
+            }
+            resume_decision=
+            for branch in main devel; do
+              if test "$branch" = main; then CURRENT_ACTION=$MAIN_ACTION
+              else CURRENT_ACTION=$DEVEL_ACTION; fi
+              printf '%s\n' "$CURRENT_ACTION" > decision.json
+        '''
+        for main, devel, expected in (("RESUME-CUT", "PROMOTE", "PROMOTE"),
+                                      ("RESUME-CUT", "BUMP-DEVEL", "BUMP-DEVEL"),
+                                      ("RESUME-CUT", "RESUME-PR", "RESUME-PR"),
+                                      ("RESUME-CUT", "NOOP", "RESUME-CUT"),
+                                      ("CUT-RC", "PROMOTE", "CUT-RC"), ("FINALIZE", "PROMOTE", "FINALIZE"),
+                                      ("NOOP", "PROMOTE", "PROMOTE"),
+                                      ("NOOP", "NOOP", None)):
+            with self.subTest(main=main, devel=devel), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "output"
+                output.touch()
+                result = run_bash_script(textwrap.dedent(stub) + tail, env={**os.environ,
+                    "MAIN_ACTION": main, "DEVEL_ACTION": devel, "GITHUB_OUTPUT": output.as_posix(),
+                    "GITHUB_STEP_SUMMARY": os.devnull}, cwd=directory, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                actions = [line for line in output.read_text().splitlines() if line.startswith("action=")]
+                self.assertEqual(actions, [f"action={expected}"] if expected else [])
+
+
 class PolicyRouteCase(NamedTuple):
     parameters: tuple[str, ...]
     accepted: bool
@@ -5471,6 +5626,7 @@ POLICY_CLASS_PARTITIONS = {
     "WorkflowAttributionPolicyTests": "0",
     "WorkflowReleaseRecordsPolicyTests": "0",
     "WorkflowNativeRecordAttestationPolicyTests": "0",
+    "ReleaseCutRecoveryTests": "0",
     "WorkflowTestingConfigurePolicyTests": "0",
     "WorkflowPartitionSelectionTests": "0",
     "WorkflowShellTests": "4",

@@ -177,7 +177,7 @@ public:
     bool
     SetEventParameter(AudioEventHandle handle, const AudioParamID& paramID, float value) override;
 
-    // Enhanced Audio Features
+    // Environment effects
     void SetEnvironment(const AudioEnvironment& environment);
     void SetWindParameters(const glm::vec3& direction, float strength);
     void UpdateAudioOcclusion(AudioEventHandle handle, float occlusion_factor);

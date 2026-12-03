@@ -77,16 +77,22 @@ def sha(value: object, length: int = 64) -> bool:
     return isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{length}}}", value) is not None
 
 
-def local_file(root: Path, relative: str) -> Path:
+def repository_path(relative: str) -> PurePosixPath:
+    """Validate catalog path syntax without requiring a current file."""
     require(nonempty(relative), "artifact/source path must be nonempty")
     # Catalog paths are POSIX strings on every host; a native Path would treat
     # a slash-rooted POSIX path as drive-relative on Windows and let it through.
     path = PurePosixPath(relative)
     require(bool(path.parts) and not path.is_absolute() and ".." not in path.parts and "\\" not in relative
-            and ":" not in relative,
+            and ":" not in relative and "\0" not in relative,
             f"path must be repository relative: {relative}")
     require(path.parts[0].casefold() not in {"build", ".git", ".codex", ".agents"},
             f"private/build path is not publishable evidence: {relative}")
+    return path
+
+
+def local_file(root: Path, relative: str) -> Path:
+    path = repository_path(relative)
     resolved_root = root.resolve()
     candidate = resolved_root
     for part in path.parts:
@@ -429,6 +435,13 @@ def validate(catalog: dict, root: Path) -> list[str]:
                     "source fixture needs current source links")
             require(sha(row["reconciliation"]["source_commit"], 40) and nonempty(row["reconciliation"]["finding"]),
                     "missing source reconciliation")
+            historical_paths = row["reconciliation"].get("source_paths_at_commit", {})
+            require(isinstance(historical_paths, dict), "source_paths_at_commit must be an object")
+            for current, historical in historical_paths.items():
+                require(current in fixture["source_paths"],
+                        "source_paths_at_commit key must be a fixture source path")
+                repository_path(historical)
+                require(historical != current, "source_paths_at_commit must change the path")
             capture = row["capture"]
             require(capture["state"] in {"missing", "existing_subset", "complete"} and nonempty(capture["scope"]),
                     "capture needs explicit implementation status and scope")

@@ -42,11 +42,19 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 # milestone number, one marker POST, an issue re-read, the restore PATCH (whose
 # response verifies it) and up to 10 event-page GETs that refresh the reopen check
 # and reveal a maintainer assignment the PATCH overwrote. That assignment is put
-# back with a further lookup, marker POST, PATCH and event scan
-# (MAX_OVERWRITE_REQUESTS in all). If the listing is incomplete, every named issue
-# costs one GET instead.
+# back with a further lookup, marker POST, PATCH and event scan. If the last
+# scan still shows an assignment, the sync's own value is replaced by the
+# maintainer's newest one with a final lookup, marker POST, re-read and PATCH,
+# and no scan (MAX_OVERWRITE_REQUESTS in all). If the listing is incomplete,
+# every named issue costs one GET instead.
 # The shared budget is a fixed 960 requests, under the GITHUB_TOKEN limit of
-# 1,000 per hour per repository.
+# 1,000 per hour per repository. An inheriting issue costs 8 requests besides the
+# 50 of discovery, so the supported volume is the observed peak of 55 merges in
+# the window with one named open issue each, plus three worst-case overwrites
+# (631 requests). Two open issues per merge at that peak would need 1,071, more
+# than the budget; the run then stops with an error and the next one resumes,
+# because closed issues cost no request. CapacityTests pins this volume against
+# the budget.
 # Exhausting any page, merge, or request cap is an error, never a successful
 # partial scan; writes are idempotent, so the next run resumes with only the
 # outstanding issues.
@@ -62,11 +70,14 @@ MAX_MILESTONE_PAGES = 3
 MAX_RESTORE_WRITES = 2
 # The most requests one overwrite adds to the issue's normal reconciliation: the
 # first restore (marker scan, milestone lookup, marker POST, re-read, PATCH and
-# the event scan after it) and, when a maintainer assigned meanwhile, one more
-# write (lookup, marker POST, PATCH and event scan).
+# the event scan after it), when a maintainer assigned meanwhile, one more
+# write (lookup, marker POST, PATCH and event scan) and, when one assigned yet
+# again, the final put-back of that assignment (lookup, marker POST, re-read and
+# PATCH, with no scan).
 MAX_OVERWRITE_REQUESTS = (
     MAX_COMMENT_PAGES + MAX_MILESTONE_PAGES + 3 + MAX_COMMENT_PAGES
-    + (MAX_RESTORE_WRITES - 1) * (MAX_MILESTONE_PAGES + 2 + MAX_COMMENT_PAGES))
+    + (MAX_RESTORE_WRITES - 1) * (MAX_MILESTONE_PAGES + 2 + MAX_COMMENT_PAGES)
+    + MAX_MILESTONE_PAGES + 3)
 MAX_REQUESTS = 960
 PULLS_PER_PAGE = 100
 COMMENTS_PER_PAGE = 100
@@ -179,10 +190,10 @@ def fence_content(fence, line):
     return content
 
 
-def visible_body(body):
+def visible_body(body, *, fence_mark="\0"):
     """Mask fenced blocks and exact-length backtick spans without joining words."""
-    # Markdown replaces input NULs; reserve NUL exclusively for masked blocks.
-    body = body.replace("\0", "\ufffd")
+    # Reserve NUL for spans and the caller's marker for fenced blocks.
+    body = body.replace("\0", "\ufffd").replace(fence_mark, "\ufffd")
     lines = []
     fence = None
     for line in body.splitlines(keepends=True):
@@ -198,7 +209,7 @@ def visible_body(body):
                 if (closer and content.startswith(list_padding) and closer[1][0] == character
                         and len(closer[1]) >= length):
                     fence = None
-                lines.append("\0\n")
+                lines.append(fence_mark + "\n")
                 continue
             # A fence ends with its container; reconsider this line outside it.
             fence = None
@@ -211,11 +222,11 @@ def visible_body(body):
             list_indent = (len(list_prefix) if re.search(r"[-+*]|[0-9]{1,9}[.)]", list_prefix)
                            else 0)
             fence = (marker[2][0], len(marker[2]), quotes[0].count(">"), " " * list_indent)
-            lines.append("\0\n")
+            lines.append(fence_mark + "\n")
         else:
             lines.append(line)
     # Fences end paragraphs; inline spans cannot cross them.
-    return "\0".join(visible_spans(part) for part in "".join(lines).split("\0"))
+    return fence_mark.join(visible_spans(part) for part in "".join(lines).split(fence_mark))
 
 
 def visible_spans(text):
@@ -746,8 +757,9 @@ def restore_replaced(path, number, context, scan, api, log):
     GitHub has no conditional issue update, so a maintainer can still assign
     between the re-read and the PATCH, and the PATCH response then shows only
     the sync's own value. The events after the scan reveal such an assignment;
-    it is put back once, with its own marker, and a second one fails the run
-    loudly rather than overwriting a person's choice again.
+    it is put back once, with its own marker. If another one shows after that,
+    the maintainer's newest value replaces the sync's own and the run fails
+    loudly, leaving the person's choice in place for the next run.
     """
     replaced = scan.replaced
     title = replaced["title"]
@@ -780,24 +792,58 @@ def restore_replaced(path, number, context, scan, api, log):
         window = restore_window_scan(path, context.merged, after, api)
         if not window.changes:
             return window.reopened
-        if attempt + 1 == MAX_RESTORE_WRITES:
-            raise ApiError("maintainer changed the milestone again while it was restored; "
-                           "issue left open for the next run")
         # The last assignment wins: it is the maintainer's value, now overwritten.
         kind, changed = window.changes[-1]
         held = produced
         if kind == "milestoned":
-            title = changed["title"]
-            target = changed["number"] if "number" in changed else milestone_by_title(api, title)
+            wanted_title = changed["title"]
+            wanted = changed["number"] if "number" in changed else milestone_by_title(api, wanted_title)
+        else:
+            wanted_title = None
+            wanted = None
+        after = window.latest
+        if attempt + 1 == MAX_RESTORE_WRITES:
+            # No write is left to scan, but the sync's own value must not stand
+            # over the maintainer's choice: put that choice back, then fail.
+            put_back_last(path, number, context, wanted_title, wanted, target, produced, after, api, log)
+            raise ApiError("maintainer changed the milestone again while it was restored; "
+                           "issue left open for the next run")
+        title = wanted_title
+        target = wanted
+        if kind == "milestoned":
             log(f'WARNING #{number}: a maintainer assigned "{title}" while the milestone was '
                 "restored; putting that assignment back")
         else:
-            title = None
-            target = None
             log(f"WARNING #{number}: a maintainer removed the milestone while it was restored; "
                 "removing it again")
-        after = window.latest
     raise AssertionError("unreachable")
+
+
+def put_back_last(path, number, context, title, target, current, held, after, api, log):
+    """Put the maintainer's last observed milestone back over the sync's own value.
+
+    `current` is the milestone number the sync's final restore PATCH left in place
+    and `held` the title of the milestone it names. The write is skipped, leaving
+    the maintainer's newest choice alone, unless a re-read still shows `current`:
+    GitHub has no conditional update, so this narrows the window but cannot close it.
+    Like every restore write, it follows a marker naming the event it produces.
+    """
+    if target == current:
+        return
+    produced = title if target is not None else held
+    api.request("POST", path + "/comments",
+                {"body": restoration_comment(context.number, after, produced)})
+    fresh = read_issue(api, path, number)
+    if (fresh.get("state") != "open" or "milestone" not in fresh
+            or milestone_number(fresh["milestone"]) != current):
+        log(f"WARNING #{number}: milestone changed again before it was put back; leaving it as it is")
+        return
+    verified = api.request("PATCH", path, {"milestone": target})
+    if (verified.get("number") != number or verified.get("state") != "open"
+            or "milestone" not in verified or milestone_number(verified["milestone"]) != target):
+        raise ApiError("maintainer milestone cannot be verified after putting it back; "
+                       "issue left open for the next run")
+    log(f"WARNING #{number}: put back the maintainer's last milestone over the sync's value")
 
 
 def sync_pull_issues(context, issues, api, *, dry_run=False, log=print, open_numbers=None):

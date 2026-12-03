@@ -655,6 +655,109 @@ class NamedPassWiring(unittest.TestCase):
             self.assertNotIn('PassGlHelpers.h', read(CLIENT / 'rendering' / name),
                              f'{name} builds without GL: name the group at the call site')
 
+    def test_every_gl_allocation_has_an_object_label(self):
+        # Reserved names are not GL objects until first use. These owner paths
+        # label after materialization, sometimes in a different member function.
+        deferred = {
+            ('rendering/BenchmarkGpuQueries.h', 'Queries', 'ids'):
+                ('label_gl_object(GL_QUERY, ids[i], "gpu.timestamp")', 'create labels every materialised query'),
+            ('rendering/RenderPipeline.cpp', 'Queries', 'slot.begin_queries.data()'):
+                ('slot.begin_queries[pass], base + ".begin"', 'collect labels issued legacy queries'),
+            ('rendering/RenderPipeline.cpp', 'Queries', 'slot.end_queries.data()'):
+                ('slot.end_queries[pass], base + ".end"', 'collect labels issued legacy queries'),
+            ('rendering/RenderPipeline.cpp', 'Queries', 'slot.begin_queries.data() + first'):
+                ('slot.begin_queries[pass], base + ".begin"', 'collect labels issued extended queries'),
+            ('rendering/RenderPipeline.cpp', 'Queries', 'slot.end_queries.data() + first'):
+                ('slot.end_queries[pass], base + ".end"', 'collect labels issued extended queries'),
+            ('rendering/FarVolumeGlBackend.cpp', 'VertexArrays', 'name'):
+                ('label_gl_object(GL_VERTEX_ARRAY, static_cast<GLuint>(binding), "far_volume.tile.vao")',
+                 'driver labels during initial layout setup'),
+            ('rendering/FarVolumeGlBackend.cpp', 'Buffers', 'name'):
+                ('label_gl_object(GL_BUFFER, static_cast<GLuint>(binding),', 'driver labels during upload'),
+        }
+        used = set()
+        kinds = {'Buffers': 'GL_BUFFER', 'Textures': 'GL_TEXTURE', 'Framebuffers': 'GL_FRAMEBUFFER',
+                 'VertexArrays': 'GL_VERTEX_ARRAY', 'Renderbuffers': 'GL_RENDERBUFFER',
+                 'Queries': 'GL_QUERY'}
+        files = sorted((CLIENT / 'rendering').rglob('*')) + sorted((CLIENT / 'ui/gl3').rglob('*'))
+        for path in files:
+            if path.suffix not in ('.h', '.cpp', '.ipp'):
+                continue
+            source = read(path)
+            relative = path.relative_to(CLIENT).as_posix()
+            for site in re.finditer(r'gl(?:Gen|Create)(Buffers|Textures|Framebuffers|VertexArrays|'
+                                    r'Renderbuffers|Queries)\(([^;]+)\);', source):
+                kind, arguments = site.groups()
+                destination = compact(arguments.split(',')[-1]).removeprefix('&')
+                key = (relative, kind, destination)
+                with self.subTest(site=key):
+                    if key in deferred:
+                        proof, reason = deferred[key]
+                        self.assertTrue(re.sub(r'\s+', '', proof) in re.sub(r'\s+', '', source),
+                                        f'{key}: restore delayed label: {reason}')
+                        used.add(key)
+                        continue
+                    # A direct label must occur in this creation function, after allocation.
+                    end = source.find('\n}\n', site.end())
+                    body = source[site.end():end if end >= 0 else len(source)]
+                    label = (r'(?:label_gl_object|LabelGlObject)\(\s*(?:' + kinds[kind] +
+                             r'|(?:\w+::)*kLabel\w+),\s*' + re.escape(destination) + r'\s*,')
+                    self.assertRegex(body, label,
+                                     f'{key}: label after first bind, or document deferred ownership above')
+            # AttributedGl owns bookkeeping; each program must also be named here.
+            for program in re.finditer(r'\b(\w+)\s*=\s*(?:[\w:]*CreateProgram\(glCreateProgram\)|glCreateProgram\(\));', source):
+                end = source.find('\n}\n', program.end())
+                body = source[program.end():end if end >= 0 else len(source)]
+                self.assertRegex(body, r'(?:label_gl_object|LabelGlObject)\(\s*'
+                                 r'(?:GL_PROGRAM|(?:\w+::)*kLabelProgram),\s*' + program.group(1) + r'\s*,',
+                                 f'{relative}: label program {program.group(1)} after creation')
+        self.assertEqual(used, set(deferred), 'remove stale deferred-label exceptions')
+
+    def test_sky_lut_objects_are_labelled_after_their_first_bind(self):
+        # glObjectLabel is skipped for a generated name that was never bound, so a
+        # label placed between glGen and glBind leaves the object unnamed in captures.
+        source = read(CLIENT / 'rendering/SkyAtmosphereLut.ipp')
+        sites = list(re.finditer(r'glGen(Buffers|Textures)\(1,\s*&([\w.]+)\);', source))
+        self.assertEqual(len(sites), 4, 'name every new sky LUT allocation here')
+        for site in sites:
+            kind, name = site.groups()
+            bind, identifier = (('glBindBuffer', 'GL_BUFFER') if kind == 'Buffers'
+                                else ('glBindTexture', 'GL_TEXTURE'))
+            end = source.find('\n}\n', site.end())
+            body = source[site.end():end]
+            with self.subTest(name=name):
+                bound = re.search(re.escape(bind) + r'\([^;]*\b' + re.escape(name) + r'\);', body)
+                self.assertIsNotNone(bound, f'{name}: bind after generation')
+                labelled = re.search(r'label_gl_object\(\s*' + identifier + r',\s*' + re.escape(name) + r'\s*,', body)
+                self.assertIsNotNone(labelled, f'{name}: label the object')
+                self.assertGreater(labelled.start(), bound.start(), f'{name}: label after the first bind')
+
+    def test_shader_program_names_survive_cache_hits_and_reload(self):
+        shader = read(CLIENT / 'rendering/Shader.cpp')
+        build = block(shader, 'AttributedGl::Program Shader::buildProgram(')
+        self.assertIn('Filesystem::GenericPathString(std::filesystem::path(fragmentPath).stem())', build)
+        self.assertIn('label_gl_object(GL_PROGRAM, cached_program, label)', build)
+        self.assertIn('label_gl_object(GL_PROGRAM, program, label)', build)
+        reload = block(shader, 'bool Shader::Reload(')
+        self.assertIn('buildProgram(m_vertex_path.c_str(), m_fragment_path.c_str())', reload)
+        for path in sorted((CLIENT / 'rendering').rglob('*.cpp')):
+            for label in re.findall(r'label_gl_object\(\s*GL_PROGRAM,[^;]+;', read(path)):
+                self.assertNotIn('->Id()', label,
+                                 f'{path.name}: use the central Shader name so reload preserves it')
+
+    def test_capture_recipe_links_and_flags_match_the_shipping_parsers(self):
+        recipe = read(ROOT / 'docs/gpu-capture-recipe.md')
+        parsers = read(CLIENT / 'main_client.cpp') + read(CLIENT / 'core/RuntimeScenarioConfig.cpp')
+        for flag in sorted(set(re.findall(r'--[a-z][a-z-]+', recipe))):
+            self.assertIn('"' + flag + '"', parsers, f'{flag}: document a shipping CLI option')
+        for name in ('render-benchmark.md', 'performance.md', 'index.md'):
+            self.assertIn('(gpu-capture-recipe.md)', read(ROOT / 'docs' / name))
+        for claim in ('2026-12-01', 'GPU Trace', 'KHR_debug', 'separate runs',
+                      'not_instrumented', 'gpu-pass-timing-summary.csv'):
+            # Coverage limitations are detailed in the linked benchmark document.
+            reference = recipe + read(ROOT / 'docs/render-benchmark.md')
+            self.assertIn(claim, reference)
+
     def test_csv_failure_latches_but_drains_to_empty(self):
         pipeline = read(CLIENT / 'rendering/RenderPipeline.cpp')
         header = read(CLIENT / 'rendering/RenderPipeline.h')
@@ -665,7 +768,6 @@ class NamedPassWiring(unittest.TestCase):
         self.assertIn('"GPU pass timing CSV write failed"', failed)
         self.assertNotIn('break;', drain)
         self.assertNotIn('return', drain)
-
 
 class GpuStageAttributionWiring(unittest.TestCase):
     stages = (
@@ -5616,7 +5718,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
                          0xca0e7a67a2020815)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x7289f9525f762361)
+                         0x959ce4853d492938)
 
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")

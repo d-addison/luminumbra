@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 
@@ -176,11 +177,14 @@ class DecisionTests(unittest.TestCase):
     def test_an_rc_is_never_cut_twice(self):
         # The RC named by VERSION already exists: at another commit it is a refusal.
         self.noop(main_inputs(tags={"v0.3.2-rc.1": OTHER}), "already exists at another commit")
-        # At this head it is a finalization candidate, never another cut.
-        for releases in (None, [], published("v0.3.2-rc.2")):
+        # At this head it is a finalization candidate or a resumption, never another cut.
+        decision = cut.decide(**main_inputs(tags={"v0.3.2-rc.1": HEAD.upper()}, branches=[], open_prs=[],
+                                            releases=None))
+        self.assertEqual(decision.action, "NOOP")
+        for releases in ([], published("v0.3.2-rc.2")):
             decision = cut.decide(**main_inputs(tags={"v0.3.2-rc.1": HEAD.upper()}, branches=[], open_prs=[],
                                                 releases=releases))
-            self.assertEqual(decision.action, "NOOP")
+            self.assertEqual((decision.action, decision.tag), ("RESUME-CUT", "v0.3.2-rc.1"))
         for tag in ("v0.3.3-rc.1", "v0.3.2-rc.01", "v0.3.2-rc.0", "v0.3.2-rc.2"):
             self.assertEqual(cut.decide(**main_inputs(tags={tag: HEAD})).tag, "v0.3.2-rc.1")
 
@@ -351,9 +355,11 @@ class DecisionTests(unittest.TestCase):
     def test_finalize_needs_a_published_release_and_green_gates(self):
         for releases in (None, "x", [None], [{"tagName": "v0.3.2-rc.1"}], [{"tagName": "v0.3.2-rc.1", "isDraft": "no"}]):
             self.noop(self.finalization(releases=releases), "release list is required")
+        # An unpublished release resumes dispatch and publication instead of finalizing.
         for releases in ([], published("v0.3.2-rc.2", "v0.3.1"),
                          [dict(tagName="v0.3.2-rc.1", isDraft=True)]):
-            self.noop(self.finalization(releases=releases), "not published")
+            decision = cut.decide(**self.finalization(releases=releases))
+            self.assertEqual((decision.action, decision.tag, decision.sha), ("RESUME-CUT", "v0.3.2-rc.1", HEAD))
         values = self.finalization()
         values["gates"]["results"]["native-evidence"] = "fail"
         self.noop(values, "native-evidence")
@@ -402,8 +408,94 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(cut.decide(**self.bump(version_text="0.3.3-dev", tags={"v0.3.2": OTHER},
                                                 gates=inputs()["gates"])).action, "NOOP")
 
+    def final_cut(self, **changes):
+        """Main at 0.3.2, tagged v0.3.2 at its head, with no release yet."""
+        values = main_inputs(version_text="0.3.2", tags={"v0.3.2": HEAD}, branches=[], open_prs=[], releases=[])
+        values.update(changes)
+        return values
+
+    def test_resume_cut_covers_a_tag_whose_dispatch_failed(self):
+        # The tag push succeeded and the release dispatch failed: no release exists for the tag.
+        for values, tag in ((self.final_cut(), "v0.3.2"), (self.finalization(releases=[]), "v0.3.2-rc.1")):
+            for releases in ([], published("v0.3.1"), [dict(tagName=tag, isDraft=True)]):
+                with self.subTest(tag=tag, releases=releases):
+                    decision = cut.decide(**{**values, "releases": releases})
+                    self.assertEqual((decision.action, decision.tag, decision.sha), ("RESUME-CUT", tag, HEAD))
+                    self.assertTrue(decision.reason)
+        # A published release resumes nothing: the final is released, the RC finalizes.
+        self.noop(self.final_cut(releases=published("v0.3.2")), "already released")
+        self.assertEqual(cut.decide(**self.finalization()).action, "FINALIZE")
+
+    def test_resume_cut_verifies_the_tag_target_the_gates_and_the_release_list(self):
+        self.noop(self.final_cut(tags={"v0.3.2": OTHER}), "already released")
+        self.noop(self.finalization(tags={"v0.3.2-rc.1": OTHER}, releases=[]), "another commit")
+        for values in (self.final_cut(), self.finalization(releases=[])):
+            stale = {**values, "gates": {"commit": OTHER, "results": values["gates"]["results"]}}
+            self.noop(stale, "stale")
+            failed = copy.deepcopy(values)
+            failed["gates"]["results"]["native-evidence"] = "fail"
+            self.noop(failed, "native-evidence")
+        # An unreadable or missing release list never resumes: it cannot tell a missing release from a hidden one.
+        for releases in (None, "x", [None], [{"tagName": "v0.3.2"}], [{"tagName": "v0.3.2", "isDraft": "no"}]):
+            self.noop(self.final_cut(releases=releases), "already released")
+        # The final tag at a head other than main's version kind is no resumption.
+        self.noop(main_inputs(tags={"v0.3.2": HEAD}, releases=[]), "already released")
+
+    def test_resume_cut_does_not_depend_on_the_milestone_once_the_tag_exists(self):
+        for values in (self.final_cut(), self.finalization(releases=[])):
+            for milestones in ([], [dict(title="v0.3.2", state="closed", open_issues=2, closed_issues=0)]):
+                with self.subTest(milestones=milestones):
+                    self.assertEqual(cut.decide(**{**values, "milestones": milestones}).action, "RESUME-CUT")
+        # Finalization still waits for an empty milestone.
+        values = self.finalization()
+        values["milestones"][0]["open_issues"] = 1
+        self.noop(values, "open issues")
+
+    def test_resume_cut_is_never_a_second_cut_or_a_devel_action(self):
+        for action in (cut.decide(**self.final_cut()), cut.decide(**self.finalization(releases=[]))):
+            self.assertNotIn(action.action, ("CUT-RC", "CUT-FINAL"))
+        devel = cut.decide(**inputs(tags={"v0.3.2": HEAD}, branches=[], open_prs=[], releases=[], gates=None,
+                                    milestones=[dict(title="v0.3.2", state="open", open_issues=0, closed_issues=1),
+                                                dict(title="v0.3.3", state="open", open_issues=1, closed_issues=0)]))
+        self.assertEqual(devel.action, "BUMP-DEVEL")
+
+    def test_resume_pr_recovers_a_branch_pushed_without_its_pull_request(self):
+        for name, build, action_version in (
+                ("release/v0.3.2-rc.1", self.promotion, "0.3.2-rc.1"),
+                ("release/v0.3.2", self.finalization, "0.3.2"),
+                ("release/v0.3.3-dev", self.bump, "0.3.3-dev")):
+            values = build(branches=[name], resumable_branches=[name])
+            with self.subTest(branch=name):
+                decision = cut.decide(**values)
+                self.assertEqual((decision.action, decision.tag, decision.sha), ("RESUME-PR", "", HEAD))
+                self.assertEqual((decision.branch, decision.version), (name, action_version))
+                self.assertEqual(decision.base, "devel" if name.endswith("-dev") else "main")
+                # Without the verified-match input the branch is still refused as in flight.
+                self.noop({**values, "resumable_branches": None}, "already in flight")
+                self.noop({**values, "resumable_branches": []}, "already in flight")
+                self.noop({**values, "resumable_branches": ["release/v9.9.9"]}, "already in flight")
+                self.noop({**values, "resumable_branches": "release"}, "already in flight")
+                self.noop({**values, "resumable_branches": [name, 7]}, "already in flight")
+                # An open pull request for the name, or for the same version, means it is in flight.
+                self.noop({**values, "open_prs": [name]}, "already in flight")
+        for values in (self.promotion(branches=["release/v0.3.2-rc.1"], resumable_branches=["release/v0.3.2-rc.1"],
+                                      open_prs=["release/v0.3.2"]),
+                       self.finalization(branches=["release/v0.3.2"], resumable_branches=["release/v0.3.2"],
+                                         open_prs=["release/v0.3.2-rc.2"])):
+            self.noop(values, "already in flight")
+        # A branch that does not exist is never resumed, whatever the list says.
+        self.assertEqual(cut.decide(**self.promotion(resumable_branches=["release/v0.3.2-rc.1"])).action, "PROMOTE")
+
+    def test_resume_pr_keeps_the_other_refusals(self):
+        values = self.promotion(branches=["release/v0.3.2-rc.1"], resumable_branches=["release/v0.3.2-rc.1"])
+        values["gates"]["results"]["release-gates"] = "fail"
+        self.noop(values, "release-gates")
+        self.noop({**values, "gates": inputs()["gates"], "devel_in_main": True}, "already promoted")
+        self.noop({**values, "gates": inputs()["gates"], "branches": None}, "required")
+
     def test_input_objects_are_unchanged(self):
-        for values in (inputs(), main_inputs(), self.promotion(), self.finalization()):
+        for values in (inputs(), main_inputs(), self.promotion(), self.finalization(), self.final_cut(),
+                       self.promotion(branches=["release/v0.3.2-rc.1"], resumable_branches=["release/v0.3.2-rc.1"])):
             before = copy.deepcopy(values)
             cut.decide(**values)
             self.assertEqual(values, before)
@@ -444,6 +536,269 @@ class DecisionTests(unittest.TestCase):
             with self.subTest(version=version, branch=branch):
                 self.assertEqual(cut.candidate_version(version, branch, HEAD), expected)
         self.assertIsNone(cut.candidate_version("0.3.2", "main", HEAD[:-1]))
+
+
+class DevelReadinessTests(unittest.TestCase):
+    RULES = [dict(type="deletion"),
+             dict(type="required_status_checks",
+                  parameters=dict(required_status_checks=[dict(context="build", integration_id=15368),
+                                                          dict(context="lint")]))]
+
+    @staticmethod
+    def run_of(name, conclusion="success", status="completed", app_id=15368):
+        return dict(name=name, status=status, conclusion=conclusion, app=dict(id=app_id))
+
+    def ready(self, runs=None, status=None, rules=None, branch=None):
+        runs = [self.run_of("build"), self.run_of("lint"), self.run_of("docs")] if runs is None else runs
+        status = dict(state="success", total_count=0, statuses=[]) if status is None else status
+        return cut.devel_ready(runs, status, self.RULES if rules is None else rules, branch)
+
+    def test_green_head_is_ready(self):
+        self.assertIsNone(self.ready())
+
+    def test_app_bound_context_requires_the_bound_app_for_both_readers(self):
+        for field in ("integration_id", "app_id"):
+            check = dict(context="build", **{field: 15368})
+            rules = [dict(type="required_status_checks", parameters=dict(required_status_checks=[check]))]
+            branch = None
+            if field == "app_id":
+                rules = []
+                branch = dict(protection=dict(required_status_checks=dict(contexts=["build"], checks=[check])))
+            for app in (dict(id=15368), dict(id=999), {}, None, dict(id=True), dict(id="15368")):
+                run = {**self.run_of("build"), "app": app}
+                with self.subTest(field=field, app=app):
+                    self.assertEqual(self.ready([run], rules=rules, branch=branch) is None,
+                                     app == dict(id=15368))
+            status = dict(state="success", total_count=1, statuses=[dict(context="build", state="success")])
+            self.assertIsNotNone(self.ready([self.run_of("other")], status, rules, branch))
+            # A same-named check from another App cannot turn a bound skip into success.
+            self.assertIsNotNone(self.ready([self.run_of("build", "skipped"),
+                                             self.run_of("build", app_id=999)], rules=rules, branch=branch))
+            self.assertIsNone(self.ready([self.run_of("build"), self.run_of("build", "skipped", app_id=999)],
+                                         rules=rules, branch=branch))
+            # A truly absent pull-request-only check stays exempt when bound (the live ruleset
+            # binds the pull-request-only context to GitHub Actions), but a commit status
+            # or a same-named run from another App is present and cannot satisfy it.
+            self.assertIsNone(cut.devel_ready([self.run_of("other")], status, rules, branch, {"build"}))
+            self.assertIsNotNone(cut.devel_ready([self.run_of("other"), self.run_of("build", app_id=999)],
+                                                 status, rules, branch, {"build"}))
+
+    def test_unbound_contexts_keep_name_and_status_matching(self):
+        for binding in ({}, {"integration_id": None}):
+            rules = [dict(type="required_status_checks", parameters=dict(
+                required_status_checks=[dict(context="build", **binding)]))]
+            for app in (None, {}, dict(id=999)):
+                self.assertIsNone(self.ready([{**self.run_of("build"), "app": app}], rules=rules))
+            status = dict(state="success", total_count=1, statuses=[dict(context="build", state="success")])
+            self.assertIsNone(self.ready([self.run_of("other")], status, rules))
+        branch = dict(protection=dict(required_status_checks=dict(checks=[dict(context="build", app_id=-1)])))
+        self.assertIsNone(self.ready([self.run_of("build", app_id=999)], rules=[], branch=branch))
+
+    def test_classic_app_binding_cannot_use_another_app_or_a_commit_status(self):
+        branch = dict(protection=dict(required_status_checks=dict(
+            contexts=["build"], checks=[dict(context="build", app_id=15368)])))
+        status = dict(state="success", total_count=1, statuses=[dict(context="build", state="success")])
+        for runs in ([self.run_of("build", app_id=999)], [self.run_of("other")]):
+            with self.subTest(runs=runs):
+                self.assertIsNotNone(self.ready(runs, status, [], branch))
+        self.assertEqual(cut.required_contexts([], branch), (("build", 15368),))
+
+    def test_app_bindings_are_preserved_and_malformed_bindings_fail_closed(self):
+        rules = [dict(type="required_status_checks", parameters=dict(required_status_checks=[
+            dict(context="build", integration_id=15368), dict(context="build", integration_id=999)]))]
+        self.assertEqual(cut.required_contexts(rules), (("build", 15368), ("build", 999)))
+        self.assertIsNotNone(self.ready([self.run_of("build")], rules=rules))
+        self.assertIsNone(self.ready([self.run_of("build"), self.run_of("build", app_id=999)], rules=rules))
+        for field in ("integration_id", "app_id"):
+            for invalid in (True, False, 0, -2, "15368", 1.5, {}, []):
+                check = dict(context="build", **{field: invalid})
+                rules = [dict(type="required_status_checks", parameters=dict(required_status_checks=[check]))]
+                branch = None
+                if field == "app_id":
+                    rules = []
+                    branch = dict(protection=dict(required_status_checks=dict(checks=[check])))
+                with self.subTest(field=field, invalid=invalid):
+                    self.assertIsNone(cut.required_contexts(rules, branch))
+        rules = [dict(type="required_status_checks", parameters=dict(required_status_checks=[
+            dict(context="build", integration_id=-1)]))]
+        self.assertIsNone(cut.required_contexts(rules))
+        for malformed in ({}, None, dict(context=""), dict(context=" "), dict(context=7)):
+            with self.subTest(malformed=malformed):
+                rules = [dict(type="required_status_checks", parameters=dict(required_status_checks=[malformed]))]
+                self.assertIsNone(cut.required_contexts(rules))
+                branch = dict(protection=dict(required_status_checks=dict(checks=[malformed])))
+                self.assertIsNone(cut.required_contexts([], branch))
+
+    def test_a_skipped_or_neutral_required_check_is_not_ready(self):
+        for conclusion in ("skipped", "neutral", "failure", "cancelled", "timed_out", "action_required", None):
+            for required in ("build", "lint"):
+                runs = [self.run_of("build"), self.run_of("lint")]
+                runs[0 if required == "build" else 1] = self.run_of(required, conclusion)
+                with self.subTest(conclusion=conclusion, required=required):
+                    self.assertIn(required, self.ready(runs) or "")
+
+    def test_a_missing_or_unfinished_required_check_is_not_ready(self):
+        self.assertIn("lint", self.ready([self.run_of("build")]))
+        self.assertIn("build", self.ready([self.run_of("build", None, "in_progress"), self.run_of("lint")]))
+        # Duplicate latest runs of the required App must all succeed.
+        self.assertIn("build", self.ready([self.run_of("build"), self.run_of("build", "skipped"),
+                                           self.run_of("lint")]))
+
+    def test_a_skipped_optional_check_does_not_block_but_a_failed_one_does(self):
+        runs = [self.run_of("build"), self.run_of("lint"), self.run_of("windows", "skipped"),
+                self.run_of("extra", "neutral")]
+        self.assertIsNone(self.ready(runs))
+        self.assertIn("docs", self.ready(runs + [self.run_of("docs", "failure")]))
+        self.assertIn("docs", self.ready(runs + [self.run_of("docs", None, "queued")]))
+
+    def test_required_contexts_may_be_satisfied_by_commit_statuses(self):
+        runs = [self.run_of("build")]
+        status = dict(state="success", total_count=1, statuses=[dict(context="lint", state="success")])
+        self.assertIsNone(self.ready(runs, status))
+        status["statuses"] = [dict(context="lint", state="pending")]
+        self.assertIsNotNone(self.ready(runs, status))
+        self.assertIsNotNone(self.ready(runs, dict(state="failure", total_count=1, statuses=[])))
+        self.assertIsNotNone(self.ready(runs, dict(state="pending", total_count=2, statuses=[])))
+
+    def test_unreadable_inputs_are_never_ready(self):
+        self.assertIsNotNone(self.ready(rules=[]))
+        self.assertIsNotNone(self.ready(rules=[dict(type="deletion")]))
+        self.assertIsNotNone(cut.devel_ready([self.run_of("build")], dict(state="success", total_count=0), None))
+        self.assertIsNotNone(self.ready(rules={}))
+        self.assertIsNotNone(self.ready(rules=[dict(type="required_status_checks", parameters={})]))
+        self.assertIsNotNone(self.ready(rules=[dict(type="required_status_checks", parameters=dict(
+            required_status_checks=[dict(context=7)]))]))
+        for runs in ([], "x", [None]):
+            self.assertIsNotNone(self.ready(runs))
+        for status in ("x", dict(state="success", total_count=0, statuses="x"), dict(statuses=[1])):
+            self.assertIsNotNone(self.ready(status=status))
+
+    def test_classic_branch_protection_contexts_are_required_too(self):
+        branch = dict(protection=dict(required_status_checks=dict(contexts=["lint"], checks=[dict(context="docs")])))
+        self.assertEqual(cut.required_contexts([], branch), (("docs", None), ("lint", None)))
+        runs = [self.run_of("build"), self.run_of("lint"), self.run_of("docs", "skipped")]
+        self.assertIn("docs", self.ready(runs, branch=branch))
+        runs[2] = self.run_of("docs")
+        self.assertIsNone(self.ready(runs, branch=branch))
+        for bad in (dict(protection=dict(required_status_checks=dict(contexts=[1]))),
+                    dict(protection=dict(required_status_checks=dict(contexts="x")))):
+            self.assertIsNone(cut.required_contexts([], bad))
+
+
+class PullRequestOnlyReadinessTests(unittest.TestCase):
+    """Required contexts of pull-request-only workflows never run on a devel push commit."""
+    DEVEL_CONTEXTS = ("Linux / GCC", "Public tree / inventory honesty", "Format changed files",
+                      "Build Doxygen reference", "Runner contract / ubuntu-24.04",
+                      "Runner contract / windows-2025", "Runner contract / macos-15",
+                      "Preview frame / software OpenGL", "Static analysis / clang-tidy",
+                      "GNS transport / compile probe", "Diligent RHI / software GL",
+                      "Base retarget / fresh CI required")
+    WORKFLOWS = ROOT / ".github/workflows"
+
+    # The live devel ruleset binds every required context to GitHub Actions (App 15368).
+    ACTIONS_APP = 15368
+
+    @classmethod
+    def devel_rules(cls):
+        return [dict(type="required_status_checks", parameters=dict(
+            required_status_checks=[dict(context=name, integration_id=cls.ACTIONS_APP)
+                                    for name in cls.DEVEL_CONTEXTS]))]
+
+    @classmethod
+    def green(cls, names):
+        return [dict(name=name, status="completed", conclusion="success", app=dict(id=cls.ACTIONS_APP))
+                for name in names]
+
+    def ready(self, runs, workflows=WORKFLOWS, rules=None, status=None):
+        status = dict(state="success", total_count=0, statuses=[]) if status is None else status
+        return cut.devel_ready(runs, status, self.devel_rules() if rules is None else rules, None,
+                               cut.pull_request_only_contexts(workflows))
+
+    def write(self, root, name, text):
+        (root / name).write_text(text, encoding="utf-8")
+
+    def test_real_devel_head_shape_is_ready(self):
+        # Eleven required contexts succeeded on the push commit; the pull-request-only one is absent.
+        runs = self.green(self.DEVEL_CONTEXTS[:-1] + ("Docs", "Windows"))
+        self.assertIsNone(self.ready(runs))
+        # The previous readiness rule, with no exemption, never promoted a real devel head.
+        self.assertIn("Base retarget", cut.devel_ready(runs, dict(state="success", total_count=0, statuses=[]),
+                                                       self.devel_rules()) or "")
+
+    def test_a_present_pull_request_only_context_must_still_succeed(self):
+        runs = self.green(self.DEVEL_CONTEXTS[:-1])
+        for conclusion in ("failure", "skipped", "neutral", None):
+            with self.subTest(conclusion=conclusion):
+                run = dict(name="Base retarget / fresh CI required", status="completed", conclusion=conclusion)
+                self.assertIn("Base retarget", self.ready(runs + [run]) or "")
+        self.assertIsNone(self.ready(runs + self.green(["Base retarget / fresh CI required"])))
+
+    def test_a_missing_context_of_a_push_workflow_is_still_not_ready(self):
+        for missing in self.DEVEL_CONTEXTS[:-1]:
+            runs = self.green([name for name in self.DEVEL_CONTEXTS[:-1] if name != missing])
+            with self.subTest(missing=missing):
+                self.assertIn(missing, self.ready(runs) or "")
+
+    def test_a_context_with_no_workflow_fails_closed_unless_a_status_succeeded(self):
+        runs = self.green(self.DEVEL_CONTEXTS[:-1])
+        rules = self.devel_rules()
+        rules[0]["parameters"]["required_status_checks"].append(dict(context="Third party / external"))
+        self.assertIn("Third party / external", self.ready(runs, rules=rules) or "")
+        status = dict(state="success", total_count=1,
+                      statuses=[dict(context="Third party / external", state="success")])
+        self.assertIsNone(self.ready(runs, rules=rules, status=status))
+        status["statuses"][0]["state"] = "pending"
+        status["state"] = "pending"
+        self.assertIsNotNone(self.ready(runs, rules=rules, status=status))
+
+    def test_exemption_needs_a_workflow_with_only_pull_request_triggers(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self.write(root, "a.yml", "name: Only\non: pull_request\njobs:\n  one:\n    runs-on: x\n")
+            self.write(root, "b.yml", "name: List\n'on': [pull_request, pull_request_target]\n"
+                       "jobs:\n  two:\n    name: Named two # c\n    runs-on: x\n")
+            self.write(root, "c.yml", "name: Mixed\non:\n  push:\n  pull_request:\njobs:\n  three:\n    runs-on: x\n")
+            self.write(root, "d.yml", "name: Reusable\non:\n  workflow_call:\njobs:\n  four:\n    runs-on: x\n")
+            self.write(root, "e.yml", "name: Dynamic\non:\n  pull_request_target:\n    types: [opened]\n"
+                       "jobs:\n  five:\n    name: ${{ matrix.os }}\n    runs-on: x\n  six:\n    runs-on: x\n")
+            self.write(root, "f.yml", "name: Flow\non: {pull_request: {}}\njobs:\n  seven:\n    runs-on: x\n")
+            self.write(root, "g.yml", "name: Nothing\njobs:\n  eight:\n    runs-on: x\n")
+            self.write(root, "h.yml", "name: Scheduled\non:\n  pull_request:\n  schedule:\n    - cron: '1 1 * * *'\n"
+                       "jobs:\n  nine:\n    runs-on: x\n")
+            found = cut.pull_request_only_contexts(root)
+            self.assertEqual(found, {"one", "Only / one", "Named two", "List / Named two", "six", "Dynamic / six"})
+            self.assertEqual(cut.pull_request_only_contexts(root / "missing"), frozenset())
+
+    def test_every_exempted_context_maps_to_a_pull_request_only_workflow_in_the_repo(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML is unavailable")
+        exempt = cut.pull_request_only_contexts(self.WORKFLOWS)
+        self.assertIn("Base retarget / fresh CI required", exempt)
+        mapped, pull_request_only = set(), set()
+        for path in sorted(self.WORKFLOWS.glob("*.yml")):
+            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+            triggers = document.get(True, document.get("on"))
+            events = {triggers} if isinstance(triggers, str) else set(triggers)
+            only = events <= {"pull_request", "pull_request_target"}
+            for job_id, job in document["jobs"].items():
+                name = job.get("name", job_id)
+                if only:
+                    pull_request_only.update((name, f"{document['name']} / {name}"))
+                mapped.add(name)
+        self.assertTrue(exempt <= pull_request_only, sorted(exempt - pull_request_only))
+        # Nothing a push workflow produces may be exempt, and the parser misses no pull-request-only job.
+        for path in sorted(self.WORKFLOWS.glob("*.yml")):
+            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+            triggers = document.get(True, document.get("on"))
+            events = {triggers} if isinstance(triggers, str) else set(triggers)
+            if not events <= {"pull_request", "pull_request_target"}:
+                for job_id, job in document["jobs"].items():
+                    name = job.get("name", job_id)
+                    if "${{" not in name:
+                        self.assertNotIn(name, exempt, path.name)
+        self.assertEqual({name for name in pull_request_only if "${{" not in name}, set(exempt))
 
 
 class CliTests(unittest.TestCase):
@@ -533,6 +888,81 @@ class CliTests(unittest.TestCase):
         self.assertIn("::warning::input unreadable:", result.stderr)
         self.assertEqual(cut.parse_ls_remote_heads(f"{HEAD}\trefs/heads/a/b\n{HEAD}\trefs/tags/t\njunk"), ["a/b"])
 
+    def test_devel_ready_cli_requires_success_for_required_checks(self):
+        runs, status, rules, branch = (self.root / name for name in ("runs", "status", "rules", "branch"))
+        rules.write_text(json.dumps(DevelReadinessTests.RULES), encoding="utf-8")
+        status.write_text(json.dumps(dict(state="success", total_count=0, statuses=[])), encoding="utf-8")
+        branch.write_text(json.dumps(dict(name="devel")), encoding="utf-8")
+
+        def ready(conclusion):
+            runs.write_text(json.dumps([DevelReadinessTests.run_of("build"),
+                                        dict(name="lint", status="completed", conclusion=conclusion)]),
+                            encoding="utf-8")
+            return self.run_cli("devel-ready", "--check-runs", str(runs), "--status", str(status),
+                                "--rules", str(rules), "--branch", str(branch))
+
+        result = ready("success")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "ready\n", ""))
+        for conclusion in ("skipped", "neutral", "failure"):
+            result = ready(conclusion)
+            self.assertEqual((result.returncode, result.stdout), (1, ""))
+            self.assertIn("lint", result.stderr)
+        for path, garbage in ((runs, "{garbage"), (rules, "[]"), (status, "\xff")):
+            original = path.read_bytes()
+            path.write_bytes(garbage.encode("latin-1"))
+            result = self.run_cli("devel-ready", "--check-runs", str(runs), "--status", str(status),
+                                  "--rules", str(rules))
+            self.assertEqual(result.returncode, 1, garbage)
+            self.assertTrue(result.stderr)
+            path.write_bytes(original)
+        branch.unlink()
+        self.assertEqual(self.run_cli("devel-ready", "--check-runs", str(runs), "--status", str(status),
+                                      "--rules", str(rules), "--branch", str(branch)).returncode, 1)
+        self.assertEqual(self.run_cli("devel-ready", "--check-runs", str(runs)).returncode, 2)
+
+    def test_devel_ready_cli_exempts_only_pull_request_only_contexts(self):
+        runs, status, rules, workflows = (self.root / name for name in ("runs", "status", "rules", "workflows"))
+        workflows.mkdir()
+        (workflows / "pr.yml").write_text(
+            "name: PR gate\non:\n  pull_request:\njobs:\n  gate:\n    name: PR gate / fresh\n    runs-on: x\n",
+            encoding="utf-8")
+        (workflows / "push.yml").write_text(
+            "name: Push\non:\n  push:\njobs:\n  build:\n    runs-on: x\n", encoding="utf-8")
+        status.write_text(json.dumps(dict(state="success", total_count=0, statuses=[])), encoding="utf-8")
+        rules.write_text(json.dumps([dict(type="required_status_checks", parameters=dict(required_status_checks=[
+            dict(context="build"), dict(context="PR gate / fresh")]))]), encoding="utf-8")
+
+        def ready(names, *extra):
+            runs.write_text(json.dumps([dict(name=name, status="completed", conclusion="success")
+                                        for name in names]), encoding="utf-8")
+            return self.run_cli("devel-ready", "--check-runs", str(runs), "--status", str(status),
+                                "--rules", str(rules), *extra)
+
+        result = ready(["build"], "--workflows", str(workflows))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "ready\n", ""))
+        self.assertEqual(ready(["build"]).returncode, 1)
+        result = ready(["PR gate / fresh"], "--workflows", str(workflows))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("build", result.stderr)
+        self.assertEqual(ready(["build"], "--workflows", str(workflows / "missing")).returncode, 1)
+
+    def test_resumption_inputs_through_the_cli(self):
+        self.files["tags"].write_text(f"{OTHER}\trefs/tags/v0.3.2-rc.1\n", encoding="utf-8")
+        main, branches, prs, resumable = (self.root / name for name in ("main", "branches", "prs", "resumable"))
+        main.write_text("0.3.2-rc.1\n", encoding="utf-8")
+        branches.write_text(f"{HEAD}\trefs/heads/release/v0.3.2-rc.2\n", encoding="utf-8")
+        prs.write_text("[]", encoding="utf-8")
+        resumable.write_text("release/v0.3.2-rc.2\n\n", encoding="utf-8")
+        extra = ("--main-version-file", str(main), "--branches", str(branches), "--open-prs", str(prs),
+                 "--devel-in-main", "false")
+        self.assertEqual(json.loads(self.decide_cli(*extra).stdout)["action"], "NOOP")
+        decision = json.loads(self.decide_cli(*extra, "--resumable-branches", str(resumable)).stdout)
+        self.assertEqual((decision["action"], decision["branch"], decision["base"], decision["version"]),
+                         ("RESUME-PR", "release/v0.3.2-rc.2", "main", "0.3.2-rc.2"))
+        resumable.write_text("release/v0.3.2-rc.3\n", encoding="utf-8")
+        self.assertEqual(json.loads(self.decide_cli(*extra, "--resumable-branches", str(resumable)).stdout)["action"],
+                         "NOOP")
+
     def test_finalization_inputs_through_the_cli(self):
         self.files["VERSION"].write_text("0.3.2-rc.1\n", encoding="utf-8")
         self.files["tags"].write_text(f"{HEAD}\trefs/tags/v0.3.2-rc.1\n", encoding="utf-8")
@@ -562,7 +992,8 @@ class CliTests(unittest.TestCase):
         devel.rmdir()
         devel.write_text("0.3.2-dev", encoding="utf-8")
         releases.write_text(json.dumps([{"tagName": "v0.3.2-rc.1", "isDraft": True}]), encoding="utf-8")
-        self.assertEqual(json.loads(self.decide_cli(*extra, branch="main").stdout)["action"], "NOOP")
+        decision = json.loads(self.decide_cli(*extra, branch="main").stdout)
+        self.assertEqual((decision["action"], decision["tag"], decision["sha"]), ("RESUME-CUT", "v0.3.2-rc.1", HEAD))
         self.assertEqual(json.loads(self.decide_cli(branch="main").stdout)["action"], "NOOP")
 
     def test_missing_and_unreadable_inputs_warn_and_noop(self):
@@ -930,6 +1361,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('milestones?state=all&per_page=100', shell)
         self.assertIn('--repository-id "$RELEASE_REPOSITORY_ID"', shell)
 
+    def test_native_evidence_passes_only_after_the_validator_run_succeeded(self):
+        # native-evidence is a label for the same validate_release_gates.py run that sets
+        # release-gates: record and verdict files alone must never mark it pass.
+        shell = job_blocks(self.workflow)["decide"].split("        run: |\n", 1)[1]
+        main = self.branch_blocks(shell)[0]
+        self.assertEqual(main.count("native_gate=pass"), 1)
+        success = re.search(r"(?m)^( +)release_gate=pass\n", main)
+        self.assertIsNotNone(success, "main must set release_gate=pass when the validator succeeds")
+        closing = re.search(rf"(?m)^{success[1][:-2]}fi\n", main[success.end():])
+        self.assertIsNotNone(closing)
+        success_body = main[success.end():success.end() + closing.start()]
+        self.assertIn("native_gate=pass", success_body)
+        self.assertEqual(main.count("validate_release_gates.py"), 1)
+
     def test_decide_passes_devel_version_and_ancestry_before_the_loop(self):
         shell = job_blocks(self.workflow)["decide"].split("        run: |\n", 1)[1]
         before, loop = shell.split("for branch in main devel; do", 1)
@@ -971,11 +1416,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('release_cut.py candidate --branch "$branch" --head "$head"', main)
         self.assertNotIn("--tags", main.split("release_cut.py candidate", 1)[1].split("\n", 2)[1])
         self.assertIn('git worktree add --detach "$tree" "$head"', main)
-        for forbidden in ("validate_release_gates.py", "candidate", "git worktree", "--verdicts", "rules/branches"):
+        for forbidden in ("validate_release_gates.py", "candidate", "git worktree", "--verdicts", "rules/branches/main"):
             self.assertNotIn(forbidden, devel)
             self.assertNotIn(forbidden, before)
             self.assertNotIn(forbidden, after)
         self.assertIn("commits/$head/check-runs?filter=latest", devel)
+        # Required contexts come from devel's own rules and must succeed; skipped is not enough.
+        self.assertIn("rules/branches/devel", devel)
+        self.assertIn("release_cut.py devel-ready", devel)
+        # Pull-request-only required contexts are derived from the checked-out workflows, never listed here.
+        self.assertIn("--workflows .github/workflows", devel.split("release_cut.py devel-ready", 1)[1])
+        self.assertNotIn("Base retarget", devel)
+        self.assertNotIn("skipped", devel.split("release_cut.py devel-ready", 1)[1])
+        self.assertNotIn('"skipped"', devel)
+        self.assertNotIn("neutral", devel.replace("neutral required check", ""))
         self.assertIn("release_gate=pass", devel)
         self.assertNotIn("native_gate=pass", devel)
         self.assertIn("native_gate=pass", main)
@@ -992,15 +1446,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(re.findall(r"(?m)^      contents: write$", self.workflow)), 2)
         self.assertEqual(len(re.findall(r"(?m)^      actions: write$", self.workflow)), 1)
         self.assertIn("    environment: release-cut", job)
-        self.assertIn("""contains(fromJSON('["CUT-RC","CUT-FINAL"]'), needs.decide.outputs.action)""", job)
+        self.assertIn("""contains(fromJSON('["CUT-RC","CUT-FINAL","RESUME-CUT"]'), needs.decide.outputs.action)""", job)
         self.assertIn("github.event_name == 'schedule' || inputs.dry_run == false", job)
-        self.assertIn('gh workflow run release.yml --ref "$TAG"\n', job)
+        self.assertIn('actions/workflows/release.yml/dispatches', job)
+        self.assertIn('-f "ref=$TAG" -F return_run_details=true', job)
+        self.assertEqual(job.count("gh api --method POST"), 1)
         self.assertNotIn("publish=true", job)
         shell = job.split("        run: |\n", 1)[1]
         self.assertNotIn("${{", shell)
         self.assertLess(shell.index("git ls-remote --exit-code"), shell.index("git tag -s"))
         self.assertIn('test "$status" -ne 2', shell)
         self.assertIn('git push origin "refs/tags/$TAG"', shell)
+        self.assertEqual(shell.count("git push"), 1)
+        self.assertEqual(shell.count("git tag -s"), 1)
         self.assertNotIn("--force", shell)
         for value in ("RELEASE_SIGNING_KEY", "SIGNER_NAME", "SIGNER_EMAIL"):
             self.assertIn(f'test -z "${value}"', shell)
@@ -1024,7 +1482,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_promotion_job_uses_a_token_that_triggers_required_checks(self):
         promote = job_blocks(self.workflow)["promote"]
-        self.assertIn("""contains(fromJSON('["PROMOTE","FINALIZE","BUMP-DEVEL"]'), needs.decide.outputs.action)""", promote)
+        self.assertIn("""contains(fromJSON('["PROMOTE","FINALIZE","BUMP-DEVEL","RESUME-PR"]'), needs.decide.outputs.action)""", promote)
         self.assertIn("github.event_name == 'schedule' || inputs.dry_run == false", promote)
         permissions = promote.split("    permissions:\n", 1)[1].split("    steps:", 1)[0]
         self.assertEqual(dict(re.findall(r"      ([a-z-]+): ([a-z]+)", permissions)), {"contents": "read"})
@@ -1048,14 +1506,60 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(merge, shell.index('printf \'%s\\n\' "$NEW_VERSION" > VERSION'))
         self.assertNotIn("FINALIZE", shell[shell.index("git switch -c"):merge])
         self.assertIn("git config commit.gpgsign true", shell)
-        self.assertIn("PROMOTE:main|FINALIZE:main|BUMP-DEVEL:devel", shell)
+        self.assertIn("PROMOTE:main|FINALIZE:main|BUMP-DEVEL:devel|RESUME-PR:main|RESUME-PR:devel", shell)
         self.assertIn('"$BRANCH" == "release/v$NEW_VERSION"', shell)
         for pattern in ("BRANCH", "NEW_VERSION"):
             self.assertIn(r"(-dev|-rc\.[1-9][0-9]*)?$", shell.split(f'[[ "${pattern}" =~', 1)[1].split("\n", 1)[0])
         for outputs in ("branch", "base", "version"):
             self.assertIn(f"{outputs}: ${{{{ steps.decide.outputs.{outputs} }}}}", self.workflow)
         self.assertIn("--main-version-file main-version.txt --branches branches.txt --open-prs open-prs.json", self.workflow)
-        self.assertIn('--releases releases.json --devel-in-main "$devel_in_main"', self.workflow)
+        self.assertIn('--releases releases.json --resumable-branches resumable.txt --devel-in-main "$devel_in_main"',
+                      self.workflow)
+
+    def test_cut_job_resumes_an_existing_tag_only_after_verifying_its_target(self):
+        shell = job_blocks(self.workflow)["cut"].split("        run: |\n", 1)[1]
+        self.assertIn("ACTION: ${{ needs.decide.outputs.action }}", job_blocks(self.workflow)["cut"])
+        # A plain cut still refuses to replace a tag; only RESUME-CUT may reuse one.
+        refusal = shell.index('echo "Refusing to replace existing tag $TAG."')
+        self.assertIn('test "$ACTION" != RESUME-CUT', shell[:refusal])
+        verify = shell.index('git rev-parse --verify "refs/tags/$TAG^{commit}"')
+        self.assertIn('test "$target" != "$SHA"', shell[verify:])
+        self.assertLess(refusal, verify)
+        self.assertLess(verify, shell.index("resume=true"))
+        # Tagging and pushing happen only when not resuming; the dispatch is separate and guarded.
+        self.assertLess(shell.index('if test "$resume" = false; then\n            git tag -s'),
+                        shell.index("git push origin"))
+        self.assertLess(shell.index("git push origin"), shell.index("gh api --method POST"))
+        guard = shell[shell.index('if test "$resume" = true; then'):shell.index("gh api --method POST")]
+        self.assertIn('gh run list --workflow release.yml --branch "$TAG"', guard)
+        self.assertIn("gh release view", guard)
+        self.assertIn('Tag $TAG to resume is missing', shell)
+
+    def test_promotion_job_resumes_a_branch_without_a_pull_request(self):
+        shell = job_blocks(self.workflow)["promote"].split("        run: |\n", 1)[1]
+        self.assertIn("SHA: ${{ needs.decide.outputs.sha }}", job_blocks(self.workflow)["promote"])
+        existing = shell[shell.index("git ls-remote --exit-code --heads"):shell.index("git switch -c")]
+        # An existing branch resumes only with no pull request of any state, this version and this head.
+        self.assertIn('gh pr list --state all --head "$BRANCH"', existing)
+        self.assertIn('test "$tip_version" != "$NEW_VERSION"', existing)
+        self.assertIn('git merge-base --is-ancestor "$SHA" "refs/remotes/origin/$BRANCH"', existing)
+        self.assertIn("resume=true", existing)
+        self.assertEqual(shell.count("exit 0"), 3)
+        # A resumed branch is neither re-created nor re-pushed: only the pull request follows.
+        self.assertLess(shell.index('if test "$resume" = false; then'), shell.index("git switch -c"))
+        self.assertLess(shell.index("git push origin"), shell.index("gh pr create"))
+        self.assertEqual(shell.count("git push"), 1)
+        self.assertEqual(shell.count("gh pr create"), 1)
+        self.assertNotIn("--force", shell)
+
+    def test_decide_lists_only_verified_resumable_branches(self):
+        shell = job_blocks(self.workflow)["decide"].split("        run: |\n", 1)[1]
+        loop = shell[shell.index(": > resumable.txt"):shell.index("jq -n --arg head")]
+        self.assertIn('git show "$tip:VERSION"', loop)
+        self.assertIn('test "$tip_version" = "${name#release/v}"', loop)
+        self.assertIn('git merge-base --is-ancestor "$head" "$tip"', loop)
+        self.assertIn('gh pr list --state all --head "$name"', loop)
+        self.assertIn('test "$pulls" = 0', loop)
 
     def test_cut_workflow_publishes_only_after_release_run_succeeds(self):
         publish = job_blocks(self.workflow)["publish"]
@@ -1072,8 +1576,56 @@ class WorkflowTests(unittest.TestCase):
         for job in ("Signed source release", "Publish enabled binary packages"):
             self.assertIn(job, shell)
         self.assertIn('test "$is_draft" = true', shell)
+        # A release that a resumed cut finds already published is not republished or failed.
+        self.assertLess(shell.index('test "$state" = false'), shell.index("gh run watch"))
         self.assertIn('gh release edit "$TAG" --draft=false --prerelease', shell)
         self.assertIn('gh release edit "$TAG" --draft=false --latest', shell)
+
+    def run_publish_job_check(self, source, binary, enabled):
+        """Run the publish job's per-job conclusion loop against stubbed job conclusions."""
+        shell = job_blocks(self.workflow)["publish"].split("        run: |\n", 1)[1]
+        start = shell.index('for job in "Signed source release"')
+        loop = shell[start:shell.index("\n          done\n", start) + len("\n          done\n")]
+        script = textwrap.dedent("""\
+            set -euo pipefail
+            gh() {
+              case "$*" in
+                *"Signed source release"*) printf '%s\\n' "$SOURCE_CONCLUSION" ;;
+                *"Publish enabled binary packages"*) printf '%s\\n' "$BINARY_CONCLUSION" ;;
+                *) echo "unexpected gh call: $*" >&2; exit 2 ;;
+              esac
+            }
+            GITHUB_REPOSITORY=owner/repo
+            run_id=1
+            """) + textwrap.dedent(loop) + "echo ALLOWED\n"
+        env = {"PATH": os.environ["PATH"], "SOURCE_CONCLUSION": source, "BINARY_CONCLUSION": binary,
+               "ENABLE_BINARY_RELEASES": enabled, "GITHUB_STEP_SUMMARY": os.devnull}
+        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+
+    def test_publish_accepts_a_skipped_binary_job_only_when_binaries_are_disabled(self):
+        publish = job_blocks(self.workflow)["publish"]
+        cases = (
+            # source, binary, binaries enabled, publishes
+            ("success", "skipped", "false", True),
+            ("success", "skipped", "", True),
+            ("success", "success", "false", True),
+            ("success", "success", "true", True),
+            ("success", "skipped", "true", False),
+            ("success", "failure", "true", False),
+            ("success", "failure", "false", False),
+            ("success", "cancelled", "false", False),
+            ("success", "", "false", False),
+            ("skipped", "skipped", "false", False),
+            ("failure", "success", "true", False),
+            ("", "success", "true", False),
+        )
+        for source, binary, enabled, publishes in cases:
+            with self.subTest(source=source, binary=binary, enabled=enabled):
+                result = self.run_publish_job_check(source, binary, enabled)
+                self.assertEqual(result.returncode == 0, publishes, result.stderr)
+                self.assertEqual("ALLOWED" in result.stdout, publishes)
+
+        self.assertIn("ENABLE_BINARY_RELEASES: ${{ vars.ENABLE_BINARY_RELEASES }}", publish.split("        run: |\n", 1)[0])
 
     def test_ci_registrations(self):
         source = (ROOT / "tools/ci/ci_paths.py").read_text(encoding="utf-8")

@@ -95,6 +95,12 @@ public:
         return m_slot_bytes;
     }
 
+    // Test seam: the GL buffer names backing the slots, in slot order. Read-only and
+    // only for tests that inspect GL state (for example object labels) directly,
+    // because GL does not promise that names are allocated in increasing order.
+    // Production code must not use these names; the ring owns the buffers.
+    std::vector<unsigned int> slot_buffer_names_for_testing() const;
+
 private:
     struct Slot {
         unsigned int ssbo = 0;         // GLuint readback buffer

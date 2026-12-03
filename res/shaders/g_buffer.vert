@@ -8,6 +8,7 @@ layout (location = 2) in uint aMaterialID;
 // geometry pool; each draw's baseInstance selects this origin, replacing the
 // per-draw 'model' uniform. Only consumed when u_useInstanceOrigin == 1.
 layout (location = 3) in vec3 aOrigin;
+layout(location = 8) in uint aFarRecord;
 
 // redeclare the built-in output block sized for
 // one clip distance (some GL drivers ignore gl_ClipDistance writes otherwise).
@@ -30,6 +31,7 @@ out VS_OUT {
     vec3 PrevWorldPos; //  TAAU: terrain is static -> == WorldPos (camera-only reprojection)
     vec3 FarRelativeWorldPos; // ladder-only, unbiased and never view-rotated
     vec3 FarTileLocalPos; // unbiased stored vertex position, before camera subtraction
+    flat uint FarRecord;
 } vs_out;
 
 // Uniforms for transforming the entire chunk mesh
@@ -49,6 +51,20 @@ uniform mat3 u_normalViewMatrix;
 uniform int u_useInstanceOrigin;
 // Explicit ladder origin transform for distance and rasterization only.
 // The CPU subtracts camera in double before narrowing this relative origin.
+// std430 mirror of FarDrawRecord: 16-byte alignment, 112-byte array stride.
+struct FarDrawRecord {
+    vec3 relative_origin; int arrival_eligible; // 0, 12
+    vec3 world_origin; uint vertex_word_base;   // 16, 28
+    ivec3 origin_chunk; uint index_base;        // 32, 44
+    vec3 origin_remainder; uint reserved;       // 48, 60 (reserved stays zero)
+    vec2 child_local_y_spans[4];                // 64, stride 8
+    vec4 tier_values;                          // 96: edge, outer, finer, bias
+};
+layout(std430, binding = 4) readonly buffer FarWorldDrawRecords {
+    FarDrawRecord u_farRecords[];
+};
+uniform int u_farUseRecords;
+
 uniform int u_farWorldLadder;
 uniform vec3 u_farRelativeOrigin;
 uniform vec3 u_farWorldOrigin;
@@ -74,11 +90,19 @@ void main()
     // equals mat3(view) and -- because the camera view is a rigid (orthonormal)
     // transform -- is identical to the legacy transpose(inverse(mat3(view*model)))
     // when model is translation-only. Far-LOD draws keep the uniform path.
+    vs_out.FarRecord = 0u;
+    vec3 relativeOrigin = u_farRelativeOrigin;
+    vec3 worldOrigin = u_farWorldOrigin;
+    if (u_farWorldLadder == 1 && u_farUseRecords == 1) {
+        vs_out.FarRecord = aFarRecord;
+        relativeOrigin = u_farRecords[aFarRecord].relative_origin;
+        worldOrigin = u_farRecords[aFarRecord].world_origin;
+    }
     vec3 worldPos3;
     vec3 worldNormal;
     vec3 viewNormal;
     if (u_farWorldLadder == 1) {
-        worldPos3 = aPos + u_farWorldOrigin;
+        worldPos3 = aPos + worldOrigin;
         worldNormal = normalize(aNormal);
         viewNormal = normalize(u_normalViewMatrix * aNormal);
     } else if (u_useInstanceOrigin == 1) {
@@ -100,8 +124,8 @@ void main()
     // Carry this directly for unrotated distance clips. Ownership and arrival
     // instead carry aPos unchanged, avoiding every camera-relative round trip.
     vs_out.FarTileLocalPos = u_farWorldLadder == 1 ? aPos : vec3(0.0);
-    vs_out.FarRelativeWorldPos = u_farWorldLadder == 1 ? aPos + u_farRelativeOrigin : vec3(0.0);
-    vec4 viewPos = u_farWorldLadder == 1 ? vec4(mat3(view) * (aPos + u_farRelativeOrigin), 1.0)
+    vs_out.FarRelativeWorldPos = u_farWorldLadder == 1 ? aPos + relativeOrigin : vec3(0.0);
+    vec4 viewPos = u_farWorldLadder == 1 ? vec4(mat3(view) * (aPos + relativeOrigin), 1.0)
                                          : view * worldPos;
     vs_out.FragPos = vec3(viewPos);
     vs_out.Normal = viewNormal;

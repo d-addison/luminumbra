@@ -49,9 +49,11 @@ PYTHON_TESTS = (
     "test/rendering/test_frame_attribution_wiring.py",
     "tools/ci/test_replay_workspace.py",
     "test/rendering/test_upload_budget_wiring.py",
+    "test/rendering/test_gl_name_scan_wiring.py",
     "tools/ci/test_ci_paths.py",
     "tools/ci/test_ratchet.py",
     "tools/ci/test_check_naming.py",
+    "tools/ci/test_check_shader_refs.py",
     "tools/ci/test_asan_shards.py",
     "tools/ci/test_ctest_shards.py",
     "tools/ci/test_workflow_policy.py",
@@ -72,6 +74,7 @@ PYTHON_TESTS = (
     "tools/ci/test_check_acceptance_matrix.py",
     "tools/ci/test_check_v03_receipt.py",
     "tools/ci/test_check_docs.py",
+    "tools/ci/test_check_client_hidden_window.py",
     "tools/ci/test_changed_tus.py",
     "tools/ci/test_offline_deps.py",
     "tools/ci/test_jolt_startup.py",
@@ -148,10 +151,11 @@ PYTHON_MODULES = {
     "tools/ci/check_acceptance_matrix.py",
     "tools/ci/check_v03_receipt.py",
     "tools/ci/ci_paths.py", "tools/ci/ci_shell.py", "tools/ci/check_docs.py",
+    "tools/ci/check_client_hidden_window.py",
     "tools/ci/self_hosted_admission.py",
     "tools/ci/devel_issue_sync.py",
     "tools/ci/checklist_xref.py",
-    "tools/ci/ratchet.py", "tools/ci/check_naming.py",
+    "tools/ci/ratchet.py", "tools/ci/check_naming.py", "tools/ci/check_shader_refs.py",
     "tools/ci/changed_tus.py", "tools/ci/offline_deps.py", "tools/ci/path_safety.py",
     "tools/ci/check_ctest_junit.py", "tools/ci/slowest_tests.py",
     "tools/ci/validate_performance_measurement.py",
@@ -355,7 +359,7 @@ def needs_python(path: str) -> bool:
                                                          ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".cmake"}
                            or PurePosixPath(path).name == "CMakeLists.txt"))
     return (source_ratchet or path.endswith(".py") or path.startswith(CI_PREFIXES) or path in RMLUI_CALLER_INPUTS
-            or path in {"res/shaders/g_buffer.frag",
+            or path in {"res/shaders/g_buffer.vert", "res/shaders/g_buffer.frag",
                         "res/shaders/water.frag",
                         "src/luminumbra_common/world/MarchingCubes.cpp",
                         "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp"}

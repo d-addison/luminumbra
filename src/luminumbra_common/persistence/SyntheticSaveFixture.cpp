@@ -20,7 +20,7 @@
 namespace Luminumbra::Persistence {
 namespace {
 namespace fs = std::filesystem;
-using json = nlohmann::json;
+using Json = nlohmann::json;
 
 std::uint64_t SplitMix64(std::uint64_t x) {
     x += 0x9E3779B97F4A7C15ull;
@@ -188,7 +188,7 @@ SyntheticSaveReport WriteSyntheticSave(const SyntheticSaveSpec& spec, const fs::
                 !SavedInputLimits::JsonDepthAllowed(preset_bytes))
                 return Fail(std::move(report), "cannot read preset within compatibility limits");
         }
-        const auto preset_json = json::parse(preset_bytes, nullptr, false);
+        const auto preset_json = Json::parse(preset_bytes, nullptr, false);
         if (preset_json.is_discarded())
             return Fail(std::move(report), "cannot parse preset JSON");
         const auto preset_identity = StableChecksum(preset_json.dump());
@@ -210,7 +210,7 @@ SyntheticSaveReport WriteSyntheticSave(const SyntheticSaveSpec& spec, const fs::
                 report.save_dir / "preset.json", preset_bytes, &save_errors))
             return Fail(std::move(report),
                         save_errors.empty() ? "cannot persist preset" : save_errors.front());
-        const json metadata = {
+        const Json metadata = {
             {"container_version", WorldSaveService::kContainerVersion},
             {"presetFormat", kSavedPresetFormat},
             {"presetIdentity", preset_identity},
