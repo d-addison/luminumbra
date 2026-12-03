@@ -110,7 +110,19 @@ struct FarWorldDrawCommand {
     std::array<std::int32_t, 3> origin_chunk{};
     std::array<float, 3> origin_remainder{};
     std::int32_t live_cell_count = 0;
+    bool use_draw_record = false;
 };
+// Both uniform and record routes derive the finer clip radius from the tier,
+// including ineligible tiles whose command arrival radius may be zero.
+inline float FarWorldFinerOuterRadius(float tile_edge_meters) noexcept {
+    for (std::size_t tier = 2; tier <= World::kFarTierCount; ++tier) {
+        if (tile_edge_meters ==
+            static_cast<float>(World::kFarTierTable[tier - 1].tile_edge_meters)) {
+            return static_cast<float>(World::FarWantedRadiusMeters(tier - 1));
+        }
+    }
+    return 0;
+}
 // Producer metadata lives only for this synchronous submission scope. The GL
 // backend consumes each prepared command once; scope exit removes stale metadata.
 // The capture, when present, outlives this scope.
