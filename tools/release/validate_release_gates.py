@@ -46,7 +46,8 @@ VERDICT_KEYS = frozenset({"schema", "engine_version", "git_sha", "rules_revision
                           "weather_pin", "frames", "frame_records", "checks", "verdict"})
 EDGE_BLACK_KEYS = frozenset({"pixels", "fraction", "bbox", "ring_luma", "touches"})
 EDGE_TOUCH_KEYS = frozenset({"left", "right", "top", "bottom"})
-BRIGHT_SPECK_KEYS = frozenset({"count", "per_megapixel", "brightest_luma", "evaluated"})
+BRIGHT_SPECK_KEYS = frozenset({"count", "per_megapixel", "brightest_luma", "precipitation_particles",
+                               "evaluated"})
 VERDICT_CHECK_KEYS = frozenset({"id", "measured", "limit", "status", "detail"})
 TWILIGHT_EXTRA_KEYS = frozenset({"weather_pin", "weather_eligible", "ground_band_ratio",
                                 "ground_band_below_limit", "passages"})
@@ -395,6 +396,9 @@ def validate_frame_defects(frame: dict, context: str) -> None:
             f"{context} bright_specks per_megapixel must match count and dimensions")
     require((specks["brightest_luma"] == 0 if specks["count"] == 0 else specks["brightest_luma"] >= 0.6),
             f"{context} bright_specks brightest_luma must match count")
+    particles = specks["precipitation_particles"]
+    require(type(particles) is int and 0 <= particles <= 2**64 - 1,
+            f"{context} bright_specks precipitation_particles must be a non-negative uint64 integer")
     bbox, touches = edge["bbox"], edge["touches"]
     require(type(bbox) is list and len(bbox) == 4
             and all(type(value) is int and -(2**31) <= value <= 2**31 - 1 for value in bbox),
@@ -414,7 +418,9 @@ def validate_frame_defects(frame: dict, context: str) -> None:
                 and touches == {"left": x0 == 0, "right": x1 == width - 1,
                                 "top": y0 == 0, "bottom": y1 == height - 1}
                 and any(touches.values()), f"{context} edge_black metrics must match bbox and dimensions")
-    evaluated = all(frame[field] <= 0 for field in ("weather_intensity", "rain_intensity", "storm_intensity"))
+    # CaptureVerdictFrame::bright_specks_evaluated(): no rendered weather and no live particles.
+    evaluated = (all(frame[field] <= 0 for field in ("weather_intensity", "rain_intensity", "storm_intensity"))
+                 and particles == 0)
     require(type(specks["evaluated"]) is bool and specks["evaluated"] == evaluated,
             f"{context} bright_specks evaluated must match rendered weather")
     flags = frame["frame_health_flags"]
