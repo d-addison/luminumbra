@@ -23,6 +23,7 @@ out VS_OUT {
     vec3 PrevWorldPos; //  TAAU: world pos with PREVIOUS-frame wind sway
     vec3 FarRelativeWorldPos; // interface match; unused outside ladder terrain
     vec3 FarTileLocalPos; // unbiased stored vertex position, before camera subtraction
+    flat uint FarRecord;
 } vs_out;
 
 uniform mat4 projection;
@@ -83,6 +84,7 @@ void main()
     vs_out.Tint = aTint;
     vs_out.FarRelativeWorldPos = vec3(0.0);
     vs_out.FarTileLocalPos = vec3(0.0);
+    vs_out.FarRecord = 0u;
 
     gl_Position = projection * viewPos;
 }

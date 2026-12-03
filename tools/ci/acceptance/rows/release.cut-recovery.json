@@ -1,0 +1,22 @@
+{
+  "id": "release.cut-recovery",
+  "source": "tools/release/README.md#automatic-release-cut",
+  "statement": "Release cuts reuse active or successful runs, dispatch again after completed unsuccessful runs, skip published releases and pass the selected run ID to publication. A ready devel action takes priority over a deferred main resumption. Devel readiness preserves ruleset and classic required-check App bindings and refuses commit-status fallback for bound contexts. Offline regressions cover recovery, run identity, decision priority, malformed inputs and bound versus unbound checks; hosted workflow execution remains pending.",
+  "status": "partial",
+  "evidence": [
+    {
+      "kind": "script",
+      "ref": "tools/release/test_release_cut.py"
+    },
+    {
+      "kind": "script",
+      "ref": "tools/ci/test_workflow_policy.py"
+    },
+    {
+      "kind": "doc",
+      "ref": "tools/release/README.md",
+      "planned": "Confirm recovery and exact run selection in hosted workflows; owner: maintainers"
+    }
+  ],
+  "requirements": []
+}

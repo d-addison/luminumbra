@@ -5,12 +5,14 @@ import html
 from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import re
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -63,8 +65,11 @@ class XrefApi(sync_tests.FakeApi):
             query = parse_qs(urlsplit(path).query)
             milestones = {item["milestone"]["number"]: item["milestone"]
                           for item in self.listing if item.get("milestone")}
-            return copy.deepcopy([milestone for milestone in milestones.values()
-                                  if query["state"][0] in ("all", milestone["state"])])
+            page = int(query.get("page", ["1"])[0])
+            per_page = int(query["per_page"][0])
+            listed = [milestone for milestone in milestones.values()
+                      if query["state"][0] in ("all", milestone["state"])]
+            return copy.deepcopy(listed[(page - 1) * per_page:page * per_page])
         if path.startswith("/issues?"):
             query = parse_qs(urlsplit(path).query)
             page, per_page = int(query["page"][0]), int(query["per_page"][0])
@@ -336,7 +341,7 @@ class ScanTests(unittest.TestCase):
         api = XrefApi([tracking(1, "no checklist"), tracking(2, "no checklist", milestone=other)])
         scan(api, "*")
         self.assertEqual(api.paths(), [
-            "/milestones?state=open&per_page=100",
+            "/milestones?state=open&per_page=100&page=1",
             "/issues?state=all&milestone=10&sort=created&direction=asc&per_page=100&page=1",
             "/issues?state=all&milestone=11&sort=created&direction=asc&per_page=100&page=1"])
 
@@ -355,9 +360,229 @@ class ScanTests(unittest.TestCase):
         api = XrefApi([], failures={("GET", path): ApiError("boom")})
         with self.assertRaises(ApiError):
             scan(api)
-        api = XrefApi([], failures={("GET", "/milestones?state=open&per_page=100"): ApiError("boom")})
+        api = XrefApi([], failures={("GET", "/milestones?state=open&per_page=100&page=1"): ApiError("boom")})
         with self.assertRaises(ApiError):
             scan(api, "*")
+
+
+class ReviewFollowupTests(unittest.TestCase):
+    def test_http_error_updates_quota_and_propagates_unchanged(self):
+        opener = MagicMock()
+        meter = xref.QuotaMeter(opener)
+        for headers, expected in (({"X-RateLimit-Remaining": "12"}, 12), ({}, None),
+                                  ({"X-RateLimit-Remaining": "invalid"}, None),
+                                  ({"X-RateLimit-Remaining": "-1"}, None),
+                                  ({"X-RateLimit-Remaining": "\u00b2"}, None), (None, None)):
+            with self.subTest(headers=headers):
+                meter.remaining = 999
+                error = HTTPError("https://example.invalid", 404, "Not Found", headers, None)
+                opener.open.side_effect = error
+                with self.assertRaises(HTTPError) as caught:
+                    meter.open("request", timeout=5)
+                self.assertIs(caught.exception, error)
+                self.assertEqual(meter.remaining, expected)
+                opener.open.assert_called_with("request", timeout=5)
+
+    def test_http_error_low_quota_stops_scan_before_another_lookup(self):
+        def response(payload):
+            result = MagicMock()
+            result.__enter__.return_value = result
+            result.headers = {"X-RateLimit-Remaining": "999"}
+            result.read1 = io.BytesIO(json.dumps(payload).encode()).read
+            return result
+
+        api = xref.sync.GitHubApi("owner/repository", "token")
+        error = HTTPError(api.root + "/issues/200", 404, "Not Found",
+                          {"X-RateLimit-Remaining": "12"}, io.BytesIO())
+        opener = MagicMock()
+        opener.open.side_effect = [response([tracking(1, "- [ ] missing #200 #201\n")]),
+                                   error, response({"number": 201, "state": "open"})]
+        api.opener = meter = xref.QuotaMeter(opener)
+        budget = budgeted(api)
+        budget.quota = meter
+        report = xref.scan(budget, "10")
+        self.assertEqual(report.stops, ("quota",))
+        self.assertTrue(report.truncated)
+        self.assertEqual(report.unresolved, (200,))
+        self.assertEqual(opener.open.call_count, 2)
+        self.assertEqual(meter.remaining, 12)
+        self.assertTrue(error.fp.closed)
+
+    def test_quoted_blank_line_ends_item(self):
+        self.assertEqual(xref.unticked_items("> - [ ] unfinished\n>\n> See #200"), ["unfinished"])
+
+    def test_inline_only_continuation_keeps_lazy_reference_but_fence_does_not(self):
+        body = "- [ ] first #1\n  `code`\nlazy #200\n"
+        self.assertEqual(xref.unticked_items(body), ["first #1 \0 lazy #200"])
+        fenced = "- [ ] first #1\n  ```\n  code\n  ```\nlazy #200\n"
+        self.assertEqual(xref.unticked_items(fenced), ["first #1"])
+        report = scan(XrefApi([tracking(2, body)],
+                             {1: ("issue", "closed", None), 200: ("issue", "open", None)}))
+        self.assertFalse(report.findings[0].complete)
+        self.assertEqual(report.findings[0].pending, ((200, "open"),))
+        self.assertNotIn("\x01", xref.render(report, "10"))
+        self.assertNotIn("\x01", xref.cell(report.findings[0].text))
+        self.assertEqual(xref.cell("literal \x01"), "literal \ufffd")
+        self.assertEqual(xref.unticked_items("- [ ] literal \x01 #1\n"), ["literal \ufffd #1"])
+
+    def test_indented_examples_at_document_start_and_after_blank_are_not_items(self):
+        for prefix in ("", "paragraph\n\n", "# Heading\n", "---\n", "```\n```\n"):
+            for indent in ("    ", "\t"):
+                with self.subTest(prefix=prefix, indent=indent):
+                    self.assertEqual(xref.unticked_items(prefix + indent + "- [ ] example #200\n"), [])
+
+    def test_indented_examples_use_list_container_offsets(self):
+        for parent, code_indent, nested_indent in (("- parent", 6, 4), ("1. parent", 7, 5),
+                                                    ("123. parent", 9, 7), ("-", 6, 4),
+                                                    ("-     parent", 6, 4), ("-   parent", 8, 6)):
+            with self.subTest(parent=parent):
+                code = parent + "\n\n" + " " * code_indent + "- [ ] example #200\n"
+                self.assertEqual(xref.unticked_items(code), [])
+                nested = parent + "\n\n" + " " * nested_indent + "- [ ] nested #201\n"
+                self.assertEqual(xref.unticked_items(nested), ["nested #201"])
+        self.assertEqual(xref.unticked_items("- a\n  - b\n\n        - [ ] code #200\n"
+                                            "    - [ ] nested #201\n"), ["nested #201"])
+        self.assertEqual(xref.unticked_items("- parent\n    # Heading\n      - [ ] code #200\n"), [])
+        self.assertEqual(xref.unticked_items("- parent\n    ---\n      - [ ] code #200\n"), [])
+
+    def test_indented_examples_inside_quotes_are_not_items(self):
+        for body in (">     - [ ] ex #200\n", "> >     - [ ] ex #200\n",
+                     "> - parent\n>\n>       - [ ] ex #200\n"):
+            with self.subTest(body=body):
+                self.assertEqual(xref.unticked_items(body), [])
+        self.assertEqual(xref.unticked_items("> - parent\n>\n>     - [ ] nested #201\n"), ["nested #201"])
+
+    def test_indented_paragraph_continuation_cannot_start_an_item(self):
+        for body in ("paragraph\n    - [ ] text #5\n", "- a\n      - [ ] x #5\n",
+                     "> paragraph\n>     - [ ] text #5\n"):
+            with self.subTest(body=body):
+                self.assertEqual(xref.unticked_items(body), [])
+        # The indentation still belongs to a paragraph, so its visible reference
+        # continues a preceding task rather than disappearing as code.
+        self.assertEqual(xref.unticked_items("- [ ] first #1\n      - [ ] text #5\n"),
+                         ["first #1 - [ ] text #5"])
+
+    def test_indented_code_masks_multiple_lines_blanks_and_container_exit(self):
+        body = ("    - [ ] example #200\n    continued #201\n\n    - [ ] more #202\n"
+                "\n- [ ] real #203\n  - [ ] nested #204\n")
+        self.assertEqual(xref.unticked_items(body), ["real #203", "nested #204"])
+        self.assertEqual(xref.unticked_items("- parent\n\n      - [ ] code #200\n\n"
+                                            "      - [ ] more #201\n- [ ] real #202\n"), ["real #202"])
+
+    def test_indented_example_references_cost_no_lookup(self):
+        api = XrefApi([tracking(1, "    - [ ] example #200\n\n- [ ] real #201\n")],
+                      {200: ("issue", "closed", None), 201: ("issue", "closed", None)})
+        report = scan(api)
+        self.assertEqual(api.lookups(), ["/issues/201"])
+        self.assertEqual(report.unticked, 1)
+        self.assertEqual([finding.text for finding in report.findings], ["real #201"])
+
+    def test_quote_depth_decrease_ends_item_and_same_depth_continues(self):
+        self.assertEqual(xref.unticked_items("> - [ ] quoted item \x231\nplain text #200\n"), ["quoted item \x231"])
+        self.assertEqual(xref.unticked_items("> - [ ] quoted item \x231\n> same depth #200\n"),
+                         ["quoted item \x231 same depth #200"])
+        self.assertEqual(xref.unticked_items("> - [ ] quoted item \x231\n>   ```\n>   hidden #2\n"
+                                            ">   ```\n>   after fence #200\n"),
+                         ["quoted item \x231 after fence #200"])
+        self.assertEqual(xref.unticked_items("> > - [ ] deeper #1\n> shallower #200\n"), ["deeper #1"])
+
+    def test_combined_budgets_fit_and_detector_rejects_excess(self):
+        def assert_safe():
+            self.assertLessEqual(xref.MAX_REQUESTS + xref.sync.MAX_REQUESTS, xref.TOKEN_LIMIT)
+            self.assertGreaterEqual(xref.QUOTA_RESERVE, xref.sync.MAX_REQUESTS)
+            self.assertGreaterEqual(xref.TOKEN_LIMIT - xref.MAX_REQUESTS, xref.QUOTA_RESERVE)
+
+        assert_safe()
+        for target, name, value in ((xref, "MAX_REQUESTS", xref.TOKEN_LIMIT - xref.sync.MAX_REQUESTS + 1),
+                                    (xref.sync, "MAX_REQUESTS", xref.TOKEN_LIMIT - xref.MAX_REQUESTS + 1),
+                                    (xref, "QUOTA_RESERVE", xref.sync.MAX_REQUESTS - 1)):
+            with self.subTest(name=name), patch.object(target, name, value):
+                with self.assertRaises(AssertionError):
+                    assert_safe()
+
+    def milestone_api(self, count):
+        return XrefApi([tracking(number, "", milestone={"number": number, "state": "open"})
+                        for number in range(1, count + 1)])
+
+    def large_scan(self, api):
+        budget = xref.sync.RequestBudget(api)
+        budget.remaining = 1000
+        return xref.scan(budget, "*")
+
+    def test_exactly_full_milestone_page_reads_empty_final_page(self):
+        api = self.milestone_api(100)
+        report = self.large_scan(api)
+        self.assertEqual(report.scanned, 100)
+        self.assertFalse(report.listing_cut)
+        self.assertEqual(api.paths()[:2], ["/milestones?state=open&per_page=100&page=1",
+                                          "/milestones?state=open&per_page=100&page=2"])
+        self.assertEqual(len(api.calls), 102)
+
+    def test_multiple_milestone_pages_scan_every_milestone(self):
+        api = self.milestone_api(150)
+        report = self.large_scan(api)
+        self.assertEqual(report.scanned, 150)
+        self.assertFalse(report.listing_cut)
+        self.assertEqual(len(api.calls), 152)
+        self.assertIn("milestone=150&", api.paths()[-1])
+
+    def test_milestone_pagination_cap_refuses_incomplete_listing(self):
+        with patch.object(xref, "MAX_LIST_PAGES", 1):
+            with self.assertRaisesRegex(ApiError, "milestone pagination cap exhausted"):
+                self.large_scan(self.milestone_api(100))
+
+    def test_milestone_page_bound_is_partial_for_request_cap_and_quota(self):
+        for reason in ("request cap", "quota"):
+            with self.subTest(reason=reason):
+                source = self.milestone_api(100)
+                api = MeteredApi(source.listing, left=xref.QUOTA_RESERVE + 1 if reason == "quota" else None)
+                budget = budgeted(api)
+                budget.quota = api.quota
+                if reason == "request cap":
+                    budget.remaining = 1
+                report = xref.scan(budget, "*")
+                self.assertTrue(report.listing_cut)
+                self.assertEqual(report.stops, (reason,))
+                self.assertEqual((report.scanned, report.requests), (0, 1))
+                self.assertIn("partial report", xref.render(report, "*"))
+                self.assertIn("issue listing is incomplete", xref.render(report, "*"))
+
+    def test_milestone_pages_deduplicate_in_first_seen_order(self):
+        api = self.milestone_api(100)
+        original = api.request
+
+        def request(method, path, data=None):
+            result = original(method, path, data)
+            if path == "/milestones?state=open&per_page=100&page=2":
+                return [{"number": 99, "state": "open"}, {"number": 101, "state": "open"}]
+            return result
+
+        with patch.object(api, "request", side_effect=request):
+            report = self.large_scan(api)
+        issue_pages = [path for path in api.paths() if path.startswith("/issues?")]
+        self.assertEqual(report.scanned, 100)
+        self.assertEqual([parse_qs(urlsplit(path).query)["milestone"][0] for path in issue_pages],
+                         [str(number) for number in range(1, 102)])
+
+    def test_later_milestone_page_is_validated_and_failures_propagate(self):
+        path = "/milestones?state=open&per_page=100&page=2"
+        for payload in ({}, [None], [{"number": "1", "state": "open"}],
+                        [{"number": 1, "state": "invalid"}],
+                        [{"number": 1, "state": "open"}] * 101, ApiError("later page failed")):
+            with self.subTest(payload=payload):
+                api = self.milestone_api(100)
+                original = api.request
+
+                def request(method, requested, data=None):
+                    if requested == path:
+                        if isinstance(payload, Exception):
+                            raise payload
+                        return payload
+                    return original(method, requested, data)
+
+                with patch.object(api, "request", side_effect=request):
+                    with self.assertRaisesRegex((ValueError, ApiError), "milestone list|later page failed"):
+                        self.large_scan(api)
 
 
 class RequestBoundTests(unittest.TestCase):
@@ -391,7 +616,7 @@ class RequestBoundTests(unittest.TestCase):
         self.assertEqual(report.references, (xref.MAX_REQUESTS - 1) // 2)
 
     def test_fixed_cap_is_modest_and_leaves_the_quota_reserve_in_a_fresh_bucket(self):
-        self.assertEqual((xref.TOKEN_LIMIT, xref.MAX_REQUESTS, xref.QUOTA_RESERVE), (1000, 120, 500))
+        self.assertEqual((xref.TOKEN_LIMIT, xref.MAX_REQUESTS, xref.QUOTA_RESERVE), (1000, 40, 960))
         self.assertGreaterEqual(xref.TOKEN_LIMIT - xref.MAX_REQUESTS, xref.QUOTA_RESERVE)
 
     def test_report_stops_before_a_request_that_would_cut_into_the_reserve(self):
@@ -438,7 +663,8 @@ class RequestBoundTests(unittest.TestCase):
         self.assertIsNone(meter.remaining)
         self.assertEqual(meter.open("request", timeout=5).headers, {"X-RateLimit-Remaining": "742"})
         self.assertEqual((meter.remaining, meter.opener.requests), (742, [("request", 5)]))
-        for headers in ({}, {"X-RateLimit-Remaining": "soon"}, {"X-RateLimit-Remaining": "-1"}):
+        for headers in ({}, {"X-RateLimit-Remaining": "soon"}, {"X-RateLimit-Remaining": "-1"},
+                        {"X-RateLimit-Remaining": "\u00b2"}):
             meter.opener.headers = headers
             meter.open("request")
             self.assertIsNone(meter.remaining)
@@ -589,7 +815,7 @@ class MainTests(unittest.TestCase):
         self.assertNotIn("::warning", output)
 
     def test_listing_failure_is_an_error_but_not_a_write(self):
-        api = XrefApi([], failures={("GET", "/milestones?state=open&per_page=100"): ApiError("boom")})
+        api = XrefApi([], failures={("GET", "/milestones?state=open&per_page=100&page=1"): ApiError("boom")})
         code, _, errors, _ = self.run_main(api)
         self.assertEqual(code, 1)
         self.assertIn("ERROR checklist cross-reference", errors)

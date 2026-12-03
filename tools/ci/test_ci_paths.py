@@ -886,6 +886,7 @@ class PathGateTests(unittest.TestCase):
         commands = gate.python_test_commands(ROOT)
         for test in (
             "test/rendering/test_upload_budget_wiring.py",
+            "test/rendering/test_gl_name_scan_wiring.py",
             "test/tools/test_runtime_config_contract.py", "test/tools/check_profiler_contract.py",
             "test/tools/check_audio_shutdown_contract.py", "tools/ci/test_audio_propagation_metrics.py",
             "tools/ci/test_jolt_startup.py", "tools/gates/test_common_library_isa.py",

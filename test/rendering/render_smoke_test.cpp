@@ -16879,26 +16879,15 @@ TEST(RenderSmokeTest, AsyncReadbackRingBuffersCarryLabels) {
     if (!ring.ensure(4096, kSlotCount)) {
         GTEST_SKIP() << "readback ring could not allocate persistent mapped slots";
     }
-    GLuint probe = 0;
-    struct ProbeCleanup {
-        GLuint& probe;
-        ~ProbeCleanup() {
-            glDeleteBuffers(1, &probe);
-        }
-    } cleanup{probe};
-    glGenBuffers(1, &probe);
-    ASSERT_NE(probe, 0u);
-    glBindBuffer(GL_COPY_READ_BUFFER, probe);
-    glBindBuffer(GL_COPY_READ_BUFFER, 0);
+    // Query the ring's own slot buffers: GL does not promise that names increase in
+    // allocation order, so a numeric scan bounded by a later name can miss slots.
+    const std::vector<unsigned int> slot_names = ring.slot_buffer_names_for_testing();
+    ASSERT_EQ(slot_names.size(), static_cast<std::size_t>(kSlotCount));
     int labelled_slots = 0;
-    // Bound the scan by the probe generated after the three slots in this fresh context.
-    // A wider counter prevents wraparound even when the probe is the largest GLuint.
-    for (std::uint64_t candidate = 1; candidate <= probe; ++candidate) {
-        const auto id = static_cast<GLuint>(candidate);
-        if (glIsBuffer(id) == GL_FALSE) {
-            continue;
-        }
-        if (ReadGlObjectLabel(GL_BUFFER, id) == "async_readback_ring.slot.ssbo") {
+    for (const unsigned int name : slot_names) {
+        ASSERT_NE(name, 0u);
+        ASSERT_EQ(glIsBuffer(name), GL_TRUE);
+        if (ReadGlObjectLabel(GL_BUFFER, name) == "async_readback_ring.slot.ssbo") {
             ++labelled_slots;
         }
     }

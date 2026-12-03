@@ -1,4 +1,5 @@
 #include "rendering/AttributedGl.h"
+#include "rendering/GlObjectLabel.h"
 /*
  * This source file is part of RmlUi, the HTML/CSS Interface Middleware
  *
@@ -599,6 +600,10 @@ static bool CreateProgram(Luminumbra::Rendering::AttributedGl::Program& out_prog
                           GLuint fragment_shader) {
     auto id = Luminumbra::Rendering::AttributedGl::CreateProgram(glCreateProgram);
     RMLUI_ASSERT(id);
+    Luminumbra::Rendering::GlDebug::LabelGlObject(
+        Luminumbra::Rendering::GlDebug::kLabelProgram,
+        id,
+        "ui.program." + std::to_string(static_cast<unsigned int>(program_id)));
 
     for (GLuint i = 0; i < (GLuint)VertexAttribute::Count; i++)
         glBindAttribLocation(id, i, vertex_attribute_names[i]);
@@ -690,18 +695,23 @@ static bool CreateFramebuffer(FramebufferData& out_fb,
     GLuint framebuffer = 0;
     glGenFramebuffers(1, &framebuffer);
     glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    Luminumbra::Rendering::GlDebug::LabelGlObject(GL_FRAMEBUFFER, framebuffer, "ui.framebuffer");
 
     GLuint color_tex_buffer = 0;
     GLuint color_render_buffer = 0;
     if (samples > 0) {
         glGenRenderbuffers(1, &color_render_buffer);
         glBindRenderbuffer(GL_RENDERBUFFER, color_render_buffer);
+        Luminumbra::Rendering::GlDebug::LabelGlObject(
+            GL_RENDERBUFFER, color_render_buffer, "ui.color_render_buffer");
         glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, color_format, width, height);
         glFramebufferRenderbuffer(
             GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color_render_buffer);
     } else {
         glGenTextures(1, &color_tex_buffer);
         glBindTexture(GL_TEXTURE_2D, color_tex_buffer);
+        Luminumbra::Rendering::GlDebug::LabelGlObject(
+            GL_TEXTURE, color_tex_buffer, "ui.color_tex_buffer");
         glTexImage2D(
             GL_TEXTURE_2D, 0, color_format, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 
@@ -727,6 +737,8 @@ static bool CreateFramebuffer(FramebufferData& out_fb,
             // Create new depth/stencil buffer
             glGenRenderbuffers(1, &depth_stencil_buffer);
             glBindRenderbuffer(GL_RENDERBUFFER, depth_stencil_buffer);
+            Luminumbra::Rendering::GlDebug::LabelGlObject(
+                GL_RENDERBUFFER, depth_stencil_buffer, "ui.depth_stencil_buffer");
 
             glRenderbufferStorageMultisample(
                 GL_RENDERBUFFER, samples, GL_DEPTH24_STENCIL8, width, height);
@@ -782,6 +794,7 @@ static GLuint CreateTexture(Rml::Span<const Rml::byte> source_data,
         return 0;
 
     glBindTexture(GL_TEXTURE_2D, texture_id);
+    Luminumbra::Rendering::GlDebug::LabelGlObject(GL_TEXTURE, texture_id, "ui.texture_id");
 
     glTexImage2D(GL_TEXTURE_2D,
                  0,
@@ -1117,8 +1130,12 @@ RenderInterface_GL3::CompileGeometry(Rml::Span<const Rml::Vertex> vertices,
     glGenBuffers(1, &vbo);
     glGenBuffers(1, &ibo);
     glBindVertexArray(vao);
+    Luminumbra::Rendering::GlDebug::LabelGlObject(
+        Luminumbra::Rendering::GlDebug::kLabelVertexArray, vao, "ui.vao");
 
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    Luminumbra::Rendering::GlDebug::LabelGlObject(
+        Luminumbra::Rendering::GlDebug::kLabelBuffer, vbo, "ui.vbo");
     glBufferData(GL_ARRAY_BUFFER,
                  sizeof(Rml::Vertex) * vertices.size(),
                  (const void*)vertices.data(),
@@ -1149,6 +1166,8 @@ RenderInterface_GL3::CompileGeometry(Rml::Span<const Rml::Vertex> vertices,
                           (const GLvoid*)(offsetof(Rml::Vertex, tex_coord)));
 
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    Luminumbra::Rendering::GlDebug::LabelGlObject(
+        Luminumbra::Rendering::GlDebug::kLabelBuffer, ibo, "ui.ibo");
     glBufferData(GL_ELEMENT_ARRAY_BUFFER,
                  sizeof(int) * indices.size(),
                  (const void*)indices.data(),
