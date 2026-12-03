@@ -801,6 +801,53 @@ class PullRequestOnlyReadinessTests(unittest.TestCase):
         self.assertEqual({name for name in pull_request_only if "${{" not in name}, set(exempt))
 
 
+class ResumeBuildTests(unittest.TestCase):
+    TAG = "v0.3.2-rc.1"
+
+    def test_release_state_validates_the_entire_list(self):
+        draft = dict(tagName=self.TAG, isDraft=True)
+        for releases, expected in (([], "absent"), (published("other"), "absent"),
+                                   ([draft], "draft"), (published(self.TAG), "published"),
+                                   ([draft, *published(self.TAG)], "published")):
+            with self.subTest(releases=releases):
+                self.assertEqual(cut.release_state(releases, self.TAG), expected)
+        for invalid in (None, {}, "[]", [None], [dict(tagName=self.TAG)],
+                        [dict(tagName=1, isDraft=True)], [dict(tagName=self.TAG, isDraft=1)],
+                        [*published(self.TAG), {}]):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(cut.release_state(invalid, self.TAG))
+                with self.assertRaisesRegex(ValueError, "release list"):
+                    cut.resume_build(invalid, self.TAG, "completed", "success")
+
+    def test_completed_success_requires_its_draft(self):
+        for releases, expected in (([dict(tagName=self.TAG, isDraft=True)], "reuse"),
+                                   ([], "dispatch"), (published(self.TAG), "published")):
+            with self.subTest(releases=releases):
+                self.assertEqual(cut.resume_build(releases, self.TAG, "completed", "success"), expected)
+
+    def test_active_runs_need_no_draft(self):
+        for status in ("queued", "in_progress", "waiting", "pending", "requested"):
+            for releases in ([], [dict(tagName=self.TAG, isDraft=True)]):
+                with self.subTest(status=status, releases=releases):
+                    self.assertEqual(cut.resume_build(releases, self.TAG, status, None), "reuse")
+
+    def test_unsuccessful_and_missing_runs_dispatch(self):
+        for releases in ([], [dict(tagName=self.TAG, isDraft=True)]):
+            self.assertEqual(cut.resume_build(releases, self.TAG, None, None), "dispatch")
+            for conclusion in ("failure", "cancelled", "timed_out", "startup_failure", "action_required",
+                               "stale", "neutral", "skipped", "unknown"):
+                with self.subTest(releases=releases, conclusion=conclusion):
+                    self.assertEqual(cut.resume_build(releases, self.TAG, "completed", conclusion), "dispatch")
+
+    def test_unknown_and_incomplete_runs_refuse_unless_published(self):
+        for status, conclusion in (("unexpected", "success"), ("", "success"),
+                                   (None, "success"), ("completed", None), ("completed", "")):
+            with self.subTest(status=status, conclusion=conclusion):
+                with self.assertRaisesRegex(ValueError, "run"):
+                    cut.resume_build([], self.TAG, status, conclusion)
+                self.assertEqual(cut.resume_build(published(self.TAG), self.TAG, status, conclusion), "published")
+
+
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -816,6 +863,35 @@ class CliTests(unittest.TestCase):
     def run_cli(self, *arguments):
         return subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), *arguments],
                               cwd=self.root, capture_output=True, text=True, check=False, timeout=15)
+
+    def test_resume_build_cli_outputs_and_refusals(self):
+        releases = self.root / "releases.json"
+        args = ("resume-build", "--tag", ResumeBuildTests.TAG, "--releases", str(releases))
+        run = ("--run-status", "completed", "--run-conclusion", "success")
+        for records, expected in ((published(ResumeBuildTests.TAG), "published"),
+                                  ([dict(tagName=ResumeBuildTests.TAG, isDraft=True)], "reuse"),
+                                  ([], "dispatch")):
+            with self.subTest(expected=expected):
+                releases.write_text(json.dumps(records), encoding="utf-8")
+                result = self.run_cli(*args, *run)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected + "\n", ""))
+        self.assertEqual(self.run_cli(*args).stdout, "dispatch\n")
+        for flags in (("--run-status", "completed"), ("--run-conclusion", "success"),
+                      ("--run-status", "unexpected", "--run-conclusion", "success"),
+                      ("--run-status", "completed", "--run-conclusion", "")):
+            with self.subTest(flags=flags):
+                result = self.run_cli(*args, *flags)
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertTrue(result.stderr)
+        for data in (b"{}", b"{broken", b"\xff", b'[{}]'):
+            releases.write_bytes(data)
+            result = self.run_cli(*args)
+            self.assertEqual((result.returncode, result.stdout), (1, ""))
+            self.assertTrue(result.stderr)
+        releases.unlink()
+        result = self.run_cli(*args)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertTrue(result.stderr)
 
     def decide_cli(self, *extra, branch="devel"):
         return self.run_cli("decide", "--branch", branch, "--head", HEAD,
@@ -1335,7 +1411,8 @@ class WorkflowTests(unittest.TestCase):
         decision = jobs["decide"]
         permissions = decision.split("    permissions:\n", 1)[1].split("    outputs:", 1)[0]
         self.assertEqual(dict(re.findall(r"      ([a-z-]+): ([a-z]+)", permissions)),
-                         {"contents": "read", "issues": "read", "pull-requests": "read", "checks": "read", "statuses": "read"})
+                         {"contents": "read", "issues": "read", "pull-requests": "read", "checks": "read", "statuses": "read",
+                          "attestations": "read"})  # the gate validator verifies native record attestations
         self.assertNotIn("secrets.", decision)
         self.assertIn("          ref: devel", decision)
         self.assertIn("          fetch-depth: 0", decision)
@@ -1531,7 +1608,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(shell.index("git push origin"), shell.index("gh api --method POST"))
         guard = shell[shell.index('if test "$resume" = true; then'):shell.index("gh api --method POST")]
         self.assertIn('gh run list --workflow release.yml --branch "$TAG"', guard)
-        self.assertIn("gh release view", guard)
+        self.assertIn("gh release list --limit 200 --json tagName,isDraft", guard)
+        self.assertIn("git fetch --no-tags origin +refs/heads/devel:refs/remotes/origin/devel", guard)
+        self.assertIn("git show refs/remotes/origin/devel:tools/release/release_cut.py", guard)
+        self.assertIn('python3 -I -B "$helper" resume-build', guard)
+        self.assertNotIn("gh release view", guard)
         self.assertIn('Tag $TAG to resume is missing', shell)
 
     def test_promotion_job_resumes_a_branch_without_a_pull_request(self):
@@ -1543,6 +1624,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('test "$tip_version" != "$NEW_VERSION"', existing)
         self.assertIn('git merge-base --is-ancestor "$SHA" "refs/remotes/origin/$BRANCH"', existing)
         self.assertIn("resume=true", existing)
+        refusal = existing.index('Branch $BRANCH to resume is missing; refusing to recreate it.')
+        self.assertIn('test "$ACTION" = RESUME-PR', existing[:refusal])
+        self.assertIn("exit 1", existing[refusal:])
         self.assertEqual(shell.count("exit 0"), 3)
         # A resumed branch is neither re-created nor re-pushed: only the pull request follows.
         self.assertLess(shell.index('if test "$resume" = false; then'), shell.index("git switch -c"))
@@ -1550,6 +1634,134 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(shell.count("git push"), 1)
         self.assertEqual(shell.count("gh pr create"), 1)
         self.assertNotIn("--force", shell)
+
+    def run_resume_step(self, job, **changes):
+        """Execute the actual workflow shell with argv-logging command stubs."""
+        shell = job_blocks(self.workflow)[job].split("        run: |\n", 1)[1]
+        stub = r'''#!/usr/bin/env bash
+set -euo pipefail
+tool=${0##*/}
+printf '%s\t' "$tool" "$@" >> "$CALLS"
+printf '\n' >> "$CALLS"
+case "$tool:$1" in
+  git:ls-remote) exit "$REMOTE_STATUS" ;;
+  git:rev-parse) printf '%s\n' "$SHA" ;;
+  git:fetch)
+    if [[ "$*" == *refs/heads/devel:* ]] && test "$HELPER_FAILURE" = fetch; then exit 1; fi ;;
+  git:show)
+    test "$HELPER_FAILURE" != show || exit 1
+    test "$2" = refs/remotes/origin/devel:tools/release/release_cut.py || exit 2
+    if test "$HELPER_FAILURE" = invalid; then echo 'raise ValueError("invalid helper")'
+    elif test "$HELPER_FAILURE" = answer; then echo 'print("unexpected")'
+    else cat "$REAL_HELPER"; fi ;;
+  git:config|git:switch|git:merge|git:add|git:commit|git:push) ;;
+  gh:release)
+    case "$2" in
+      list) test "$RELEASE_ERROR" = false || exit 1; printf '%s\n' "$RELEASES" ;;
+      view) echo true ;;
+      *) exit 2 ;;
+    esac ;;
+  gh:run)
+    test "$2" = list || exit 2
+    test "$RUN_ERROR" = false || exit 1
+    printf '%s\n' "$EXISTING" ;;
+  gh:api)
+    test "$2" = --method && test "$3" = POST || exit 2
+    [[ "$4" == */actions/workflows/release.yml/dispatches ]] || exit 2
+    echo 303 ;;
+  gh:pr)
+    case "$2" in list) echo 0 ;; create|merge) ;; *) exit 2 ;; esac ;;
+  *) echo "Unexpected command: $tool $*" >&2; exit 2 ;;
+esac
+'''
+        with tempfile.TemporaryDirectory(prefix="release resume ") as directory:
+            root = Path(directory)
+            commands = root / "commands"
+            commands.mkdir()
+            for name in ("git", "gh"):
+                executable = commands / name
+                executable.write_bytes(stub.encode("utf-8"))
+                executable.chmod(0o755)
+            calls, output, summary = (root / name for name in ("calls", "output", "summary"))
+            for path in (calls, output, summary):
+                path.touch()
+            env = {**os.environ, "PATH": str(commands) + os.pathsep + os.environ["PATH"],
+                   "CALLS": calls.as_posix(), "REAL_HELPER": SCRIPT.as_posix(), "RUNNER_TEMP": root.as_posix(),
+                   "GITHUB_OUTPUT": output.as_posix(), "GITHUB_STEP_SUMMARY": summary.as_posix(),
+                   "GITHUB_REPOSITORY": "owner/repo", "ACTION": "RESUME-CUT", "SHA": HEAD,
+                   "TAG": ResumeBuildTests.TAG, "BRANCH": "release/v0.3.2-rc.1", "BASE": "main",
+                   "NEW_VERSION": "0.3.2-rc.1", "RELEASE_PR_TOKEN": "configured",
+                   "RELEASE_SIGNING_KEY": "configured", "SIGNER_NAME": "Release signer",
+                   "SIGNER_EMAIL": "release@example.invalid", "GH_TOKEN": "configured",
+                   "REMOTE_STATUS": "0", "RELEASE_ERROR": "false", "RUN_ERROR": "false",
+                   "HELPER_FAILURE": "", "EXISTING": "101\tcompleted\tsuccess",
+                   "RELEASES": json.dumps([dict(tagName=ResumeBuildTests.TAG, isDraft=True)]), **changes}
+            script = root / "step.sh"
+            script.write_bytes(textwrap.dedent(shell).encode("utf-8"))
+            result = subprocess.run(["bash", "--noprofile", "--norc", script.as_posix()], cwd=root, env=env,
+                                    capture_output=True, text=True, check=False, timeout=15)
+            argv = [line.rstrip("\t").split("\t") for line in calls.read_text(encoding="utf-8").splitlines()]
+            return result, argv, output.read_text(encoding="utf-8"), summary.read_text(encoding="utf-8")
+
+    def test_resume_pr_refuses_a_branch_deleted_after_decision(self):
+        for base in ("main", "devel"):
+            with self.subTest(base=base):
+                result, calls, output, _ = self.run_resume_step(
+                    "promote", ACTION="RESUME-PR", REMOTE_STATUS="2", BASE=base)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Branch release/v0.3.2-rc.1 to resume is missing; refusing to recreate it.", result.stderr)
+                self.assertEqual(output, "")
+                self.assertFalse([call for call in calls if call[:2] in (
+                    ["git", "push"], ["git", "switch"], ["git", "commit"])
+                    or call[:3] == ["gh", "pr", "create"]], calls)
+
+    def test_promote_still_creates_an_absent_branch(self):
+        result, calls, _, _ = self.run_resume_step("promote", ACTION="PROMOTE", REMOTE_STATUS="2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(["git", "push", "origin", "refs/heads/release/v0.3.2-rc.1"], calls)
+        self.assertTrue(any(call[:3] == ["gh", "pr", "create"] for call in calls), calls)
+        self.assertTrue(any(call[:2] == ["git", "merge"] for call in calls), calls)
+
+    def test_resume_cut_rebuilds_only_when_successful_runs_draft_is_missing(self):
+        for releases, expected in (([dict(tagName=ResumeBuildTests.TAG, isDraft=True)], "101"), ([], "303")):
+            with self.subTest(releases=releases):
+                result, calls, output, summary = self.run_resume_step("cut", RELEASES=json.dumps(releases))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                dispatches = [call for call in calls if call[:4] == ["gh", "api", "--method", "POST"]]
+                self.assertEqual(len(dispatches), int(expected == "303"), calls)
+                self.assertEqual(output, f"run_id={expected}\n")
+                self.assertFalse(any(call[:2] in (["git", "tag"], ["git", "push"]) for call in calls), calls)
+                if expected == "303":
+                    self.assertIn("draft is missing", summary)
+                    self.assertIn("fresh build was dispatched", summary)
+
+    def test_resume_cut_refuses_unreadable_or_partial_inputs_before_dispatch(self):
+        for change in (dict(RELEASE_ERROR="true"), dict(RELEASES="{}"), dict(RELEASES="[{"),
+                       dict(RELEASES='[{"tagName":"v0.3.2-rc.1"}]'),
+                       dict(HELPER_FAILURE="fetch"), dict(HELPER_FAILURE="show"),
+                       dict(HELPER_FAILURE="invalid"), dict(HELPER_FAILURE="answer"), dict(RUN_ERROR="true"),
+                       dict(EXISTING="101\tcompleted\t"), dict(EXISTING="101\tunknown\tsuccess"),
+                       dict(EXISTING="101\tcompleted\tsuccess\textra"),
+                       dict(EXISTING="null\tcompleted\tsuccess")):
+            with self.subTest(change=change):
+                result, calls, output, _ = self.run_resume_step("cut", **change)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(output, "")
+                self.assertFalse(any(call[:4] == ["gh", "api", "--method", "POST"] for call in calls), calls)
+
+    def test_resume_cut_active_absent_and_published_states(self):
+        for changes, expected in ((dict(RELEASES="[]", EXISTING="101\tin_progress\tunknown"), "101"),
+                                  (dict(RELEASES="[]", EXISTING=""), "303"),
+                                  (dict(RELEASES="[]", EXISTING="101\tcompleted\tfailure"), "303"),
+                                  (dict(RELEASES=json.dumps(published(ResumeBuildTests.TAG)), RUN_ERROR="true"), "")):
+            with self.subTest(changes=changes):
+                result, calls, output, summary = self.run_resume_step("cut", **changes)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output, f"run_id={expected}\n" if expected else "")
+                self.assertEqual(sum(call[:4] == ["gh", "api", "--method", "POST"] for call in calls),
+                                 int(expected == "303"))
+                if not expected:
+                    self.assertIn("already published", summary)
 
     def test_decide_lists_only_verified_resumable_branches(self):
         shell = job_blocks(self.workflow)["decide"].split("        run: |\n", 1)[1]

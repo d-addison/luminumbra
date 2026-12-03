@@ -72,14 +72,14 @@ void ExpectPreviousPlantRulesRefused(const std::string& identity, const std::str
 
 TEST(SimulationIdentityContract, PlantRulesChangeAdmissionInBothRegionModes) {
     using Values = luminumbra::core::SimulationIdentityValues;
-    EXPECT_EQ(Values::kAuthorityRulesRevision, 11u);
+    EXPECT_EQ(Values::kAuthorityRulesRevision, 12u);
     EXPECT_EQ(Values::kRegionalActivationAuthorityRulesRevision, 9u);
     for (const bool regions : {false, true}) {
         Luminumbra::world::GameSession current;
         current.SetActiveRegionsEnabled(regions);
         const auto identity = current.SystemConfigIdentity();
-        ASSERT_EQ(identity, regions ? "b371f110a92c82ef" : "24b22697cd1d73c2");
-        EXPECT_EQ(current.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 11u);
+        ASSERT_EQ(identity, regions ? "8f3c209a22e1ba6c" : "52219fa3a23b5b01");
+        EXPECT_EQ(current.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 12u);
         for (const std::string previous :
              {"45664f7615d96904", "bf48b15682a969bd", "c1cfd4e42aa58f8d", "bafe22eabc5fc385"}) {
             SCOPED_TRACE(::testing::Message() << regions << ',' << previous);
@@ -95,8 +95,8 @@ TEST(SimulationIdentityContract, PlantRulesChangeOffIdentityAndPreserveHistorica
     using luminumbra::core::SystemConfig;
     Luminumbra::world::GameSession session;
     session.SetActiveRegionsEnabled(false);
-    EXPECT_EQ(session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 11u);
-    EXPECT_EQ(session.SystemConfigIdentity(), "24b22697cd1d73c2");
+    EXPECT_EQ(session.EffectiveIdentityValues().EffectiveAuthorityRulesRevision(), 12u);
+    EXPECT_EQ(session.SystemConfigIdentity(), "52219fa3a23b5b01");
     EXPECT_NE(session.SystemConfigIdentity(), "bafe22eabc5fc385");
     EXPECT_EQ(session.LegacyRevision3SystemConfigIdentity(), "0820e02bb23ece12");
     Luminumbra::world::GameSession configured;
@@ -104,9 +104,9 @@ TEST(SimulationIdentityContract, PlantRulesChangeOffIdentityAndPreserveHistorica
         SystemConfig::FromJsonString(R"({"sim":{"active_regions":{"enabled":false}}})"));
     EXPECT_EQ(configured.SystemConfigIdentity(), session.SystemConfigIdentity());
     session.SetActiveRegionsEnabled(true);
-    EXPECT_EQ(session.SystemConfigIdentity(), "b371f110a92c82ef");
+    EXPECT_EQ(session.SystemConfigIdentity(), "8f3c209a22e1ba6c");
     session.SetActiveRegionsEnabled(false);
-    EXPECT_EQ(session.SystemConfigIdentity(), "24b22697cd1d73c2");
+    EXPECT_EQ(session.SystemConfigIdentity(), "52219fa3a23b5b01");
 }
 
 std::string ReadContract(const char* relative_path) {

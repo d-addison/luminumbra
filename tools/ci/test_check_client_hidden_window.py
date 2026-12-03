@@ -6,6 +6,8 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -197,6 +199,36 @@ class ScanTextTests(unittest.TestCase):
         self.assertEqual(self.flagged("tools/x.sh", f"{APP} --hidden-windowed"), [1])
         self.assertEqual(self.flagged("tools/x.ps1", f"& {APP}.exe @('--no-audio', '--hidden-window')"), [])
 
+    def test_compact_powershell_array_elements_are_arguments(self):
+        for elements in ("'--no-audio','--hidden-window'", '"--no-audio","--hidden-window"',
+                         "'--hidden-window','--no-audio'", "'--no-audio' , '--hidden-window'",
+                         "'--no-audio',\"--hidden-window\""):
+            with self.subTest(elements=elements):
+                self.assertEqual(self.flagged("tools/x.ps1", f"& ./{APP} @({elements})\n"), [])
+                self.assertEqual(self.flagged("tools/x.ps1", f"Start-Process ./{APP} -ArgumentList {elements}\n"), [])
+        self.assertEqual(self.flagged("tools/x.ps1", f"& ./{APP} @('--no-audio','--other')\n"), [1])
+        # A comma inside one quoted value, or in an unquoted shell word, is not an array element.
+        self.assertEqual(self.flagged("tools/x.ps1", f"& ./{APP} @('--no-audio','a,--hidden-window')\n"), [1])
+        self.assertEqual(self.flagged("tools/x.sh", f"./{APP} --title a,--hidden-window\n"), [1])
+
+    def test_python_string_recipes_keep_their_shell_quotes_and_arguments(self):
+        docstring = f'"""Run it:\n\n    "./{APP}" --no-audio\n"""\n'
+        self.assertEqual(self.flagged("tools/x.py", docstring), [3])
+        self.assertEqual(self.flagged("tools/x.py", docstring.replace("--no-audio", "--no-audio --hidden-window")), [])
+        quoted = f"RECIPE = '\"./{APP}\" --no-audio'\n"
+        self.assertEqual(self.flagged("tools/x.py", quoted), [1])
+        self.assertEqual(self.flagged("tools/x.py", quoted.replace("--no-audio", "--hidden-window")), [])
+        escaped = f'RECIPE = "\\"./{APP}\\" --no-audio"\n'
+        self.assertEqual(self.flagged("tools/x.py", escaped), [1])
+        multiline = f'RECIPE = """\n./{APP} \\\n  --no-audio\n"""\n'
+        self.assertEqual(self.flagged("tools/x.py", multiline), [2])
+        self.assertEqual(self.flagged("tools/x.py", multiline.replace("--no-audio", "--hidden-window")), [])
+        # A name or path that only mentions the binary is not a launch, and an f-string stays one command.
+        self.assertEqual(self.flagged("tools/x.py", f'NAME = "{APP}"\n'), [])
+        self.assertEqual(self.flagged("tools/x.py", f'CMD = f"./{APP} --a {{x}} --hidden-window"\n'), [])
+        self.assertEqual(self.flagged("tools/x.py", f'CMD = f"./{APP} --a {{x}}"\n'), [1])
+        self.assertEqual(self.flagged("tools/x.py", f'CMD = "./{APP} --a"  # {lint.EXEMPT}\n'), [])
+
     def test_assignments_apply_in_command_order_on_one_line(self):
         for name, assignment, invoke in (("tools/x.ps1", "$exe = ", "& $exe"), ("tools/x.sh", "exe=", "$exe")):
             with self.subTest(name=name):
@@ -238,8 +270,8 @@ class MovingHitchGateContractTests(unittest.TestCase):
         self.assertRegex(gate, r"Groups\[4\]\.Value -ne '1'[^{]*\{[^}]*insufficient measurement evidence[^}]*exit 1")
         # Slow-frame records exist only for slow frames, so their absence must not fail a run:
         # the failure exits are the exit code, the entry marker, the fly telemetry, stream
-        # completeness and the ceilings.
-        self.assertEqual(gate.count("exit 1"), 5)
+        # completeness, water-measurement completeness and the ceilings.
+        self.assertEqual(gate.count("exit 1"), 6)
         self.assertNotIn("throw \"no SLOWFRAME", gate)
         self.assertNotRegex(gate, r"\$null -eq \$worst")
         self.assertNotRegex(gate, r"if \(@\(\$steady\)\.Count -eq 0[^{]*\{[^}]*exit 1")
@@ -270,6 +302,75 @@ class MovingHitchGateContractTests(unittest.TestCase):
         self.assertIn("$steadyRecords = @($flyRecords | Where-Object { $_.T -ge $WarmupSeconds })", gate)
         # Slow frames before the fly (loading) carry no fly time and never reach the steady state.
         self.assertIn("$flyRecords = @($records | Where-Object { $null -ne $_.T })", gate)
+
+    def test_every_profile_fly_record_needs_a_parseable_water_split(self):
+        gate = self.gate
+        # Only a stream-split line with a water value is a record's split.
+        self.assertRegex(gate, r"if \(\$line -cmatch 'stream-split:'\) \{\s*if \(\$line -cmatch 'water=\[0-9\.\]\+'\) \{ \$current\.Split = \$line \}")
+        # A fly record without one fails the run, naming the record, before any steady-state filtering.
+        self.assertRegex(gate, r"\$unsplit = @\(\$flyRecords \| Where-Object \{ \$null -eq \$_\.Split \}\)\s*if \(\$unsplit\.Count -gt 0\) \{(?s:.*?)no parseable stream-split water measurement(?s:.*?)exit 1\n\}")
+        self.assertLess(gate.index("$unsplit = @("), gate.index("$steadyRecords = @("))
+        # The steady-state split must not silently drop records without a split.
+        self.assertIn("$steadySplit = @($steadyRecords | ForEach-Object { $_.Split })", gate)
+        self.assertNotRegex(gate, r"\$steadySplit[^\n]*Where-Object")
+
+
+POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
+
+
+@unittest.skipUnless(POWERSHELL, "PowerShell 5.1 or 7 is required to run the gate's offline log parser")
+class MovingHitchGateParseLogTests(unittest.TestCase):
+    """Drive the gate through -ParseLog on synthetic logs; the client is never launched."""
+
+    GATE = ROOT / "tools/gates/validate-moving-hitch.ps1"
+
+    @staticmethod
+    def record(t: float, frame: int, water: float | None = 1.5) -> list[str]:
+        lines = ["[warn] SLOWFRAME 20.0ms (50fps): sim=1.0 stream=2.0 foliage_inst=3.0 scatter=4.0"]
+        if water is not None:
+            lines.append(f"[warn]   stream-split: process_completed=0.1 telemetry=0.1 activation=0.2 water={water:.1f} meshing_pass=0.3 collision=0.1")
+        lines.append(f"[warn]   profile-fly: t={t:.3f} frame={frame}")
+        return lines
+
+    def run_gate(self, records: list[list[str]]) -> subprocess.CompletedProcess:
+        lines = ["Entering world.", "PROFILEFLY start seconds=22.000"]
+        for record in records:
+            lines.extend(record)
+        lines.append(f"PROFILEFLY end frames=1000 slow_frames={len(records)} elapsed=22.000 completed=1")
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "hitch.txt"
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(self.GATE), "-ParseLog", str(log)],
+                capture_output=True, text=True, timeout=60)
+
+    def test_complete_split_stream_passes(self):
+        result = self.run_gate([self.record(1.0, 10), self.record(5.0, 50), self.record(9.0, 90)])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("PASS", result.stdout)
+
+    def test_a_record_without_a_stream_split_fails_naming_it(self):
+        result = self.run_gate([self.record(1.0, 10), self.record(5.0, 50, water=None), self.record(9.0, 90)])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("no parseable stream-split water measurement", result.stdout)
+        self.assertIn("t=5 frame=50", result.stdout)
+        self.assertNotIn("PASS", result.stdout)
+
+    def test_a_missing_split_in_the_only_steady_record_cannot_read_as_zero_water(self):
+        result = self.run_gate([self.record(1.0, 10), self.record(8.0, 80, water=None)])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("t=8 frame=80", result.stdout)
+
+    def test_a_split_line_without_a_water_value_fails(self):
+        broken = self.record(8.0, 80)
+        broken[1] = "[warn]   stream-split: process_completed=0.1 telemetry=0.1"
+        result = self.run_gate([self.record(1.0, 10), broken])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("t=8 frame=80", result.stdout)
+
+    def test_a_run_with_no_slow_frames_still_passes(self):
+        result = self.run_gate([])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class RepositoryTests(unittest.TestCase):

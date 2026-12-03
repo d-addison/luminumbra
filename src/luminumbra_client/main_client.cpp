@@ -857,16 +857,16 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
             if (Luminumbra::Rendering::CapturePixelBytes(vw, vh, 3, pixel_bytes)) {
                 char nm[32];
                 std::snprintf(nm, sizeof(nm), "frame_%04d.ppm", g_app.capture.timelapse_captured);
-                const bool captured = Luminumbra::Rendering::WithCaptureManifest(
-                    g_app.capture.timelapse_dir / nm,
+                const auto capture_observation =
                     Luminumbra::Rendering::ObserveCaptureManifest(*gameSession,
                                                                   renderPipeline,
                                                                   vw,
                                                                   vh,
                                                                   graphics,
                                                                   g_app.overlay.wireframe_mode,
-                                                                  g_app.overlay.imgui_enabled),
-                    [&] {
+                                                                  g_app.overlay.imgui_enabled);
+                const bool captured = Luminumbra::Rendering::WithCaptureManifest(
+                    g_app.capture.timelapse_dir / nm, capture_observation, [&] {
                         std::vector<unsigned char> px(pixel_bytes);
                         glReadBuffer(GL_BACK);
                         glPixelStorei(GL_PACK_ALIGNMENT, 1);
@@ -892,12 +892,40 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                                 .ground_band_luma = health.ground_band_mean_luminance * 255.0,
                                 .frame_health = health.verdict,
                                 .defects = health.defects};
+                            metrics.sky_band_luma = health.sky_band_mean_luminance * 255.0;
+                            const double pitch = std::asin(std::clamp(
+                                static_cast<double>(capture_observation.forward[1]), -1.0, 1.0));
+                            const double horizon_row = Luminumbra::Rendering::HorizonRowFromTop(
+                                vh,
+                                glm::radians(
+                                    static_cast<double>(capture_observation.vertical_fov_degrees)),
+                                pitch);
+                            const auto glow =
+                                Luminumbra::Rendering::MeasureHorizonGlow(px, vw, vh, horizon_row);
+                            const auto row_step = Luminumbra::Rendering::MeasureHorizonRowStep(
+                                px, vw, vh, horizon_row);
+                            if (glow.judged) {
+                                metrics.horizon_glow = glow;
+                            }
+                            if (row_step.judged) {
+                                metrics.horizon_row_step_excess = row_step.worst_step_excess;
+                                metrics.horizon_bright_band_excess = row_step.bright_band_excess;
+                            }
+                            const glm::vec3 eye(capture_observation.position[0],
+                                                capture_observation.position[1],
+                                                capture_observation.position[2]);
+                            const auto water = renderPipeline.measure_water_horizon(eye);
+                            metrics.water_mesh_horizon = water;
                             metrics.set_rendered_weather(
                                 renderPipeline.get_weather_state(),
                                 renderPipeline.get_weather_type(),
                                 renderPipeline.get_weather_intensity(),
                                 renderPipeline.live_precipitation_particle_count());
                             if (!capture_verdict->append(metrics)) {
+                                return false;
+                            }
+                            if (water.unaudited_chunks != 0) {
+                                capture_verdict->mark_unmeasured("water mesh audit incomplete");
                                 return false;
                             }
                         }
@@ -2615,6 +2643,7 @@ int main(int argc, char* argv[]) {
 
     render_pipeline_owner = std::make_unique<Luminumbra::Rendering::RenderPipeline>();
     auto& renderPipeline = *render_pipeline_owner;
+    renderPipeline.set_water_mesh_audit(capture_verdict != nullptr);
     // Arm before any world render can advance the far renderer, including loading.
     std::unique_ptr<Measurement::FarBudgetMeasurement> budget_measurement;
     if (!g_app.capture.render_benchmark_path.empty())
