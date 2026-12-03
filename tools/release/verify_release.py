@@ -352,8 +352,9 @@ def tagged_verdict_files(args: argparse.Namespace, runner: Runner, source_root: 
             gates.require(re.fullmatch(rb"[0-9]{1,20}(?:\r?\n)?", size_text) is not None,
                           f"native verdict {name} invalid blob size")
             size = int(size_text)
-            # Each immutable blob is bounded to VERDICT_LIMIT before allocation.
-            gates.require(size <= gates.VERDICT_LIMIT, f"native verdict {name} exceeds size limit")
+            # Bound each immutable blob before allocation: smoke 64 MiB, captures 16 MiB.
+            limit = gates.SMOKE_LIMIT if name == "smoke.json" else gates.VERDICT_LIMIT
+            gates.require(size <= limit, f"native verdict {name} exceeds size limit")
             rc, data, err = runner.run_bytes(cmd_git_blob("blob", blob), cwd=source_root)
             gates.require(rc == 0, f"native verdict {name} cannot read blob (exit {rc}): {err.strip()[:200]}")
             gates.require(len(data) == size, f"native verdict {name} blob size mismatch")

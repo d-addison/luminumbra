@@ -116,7 +116,7 @@ These IDs follow the pre-publication requirements in the
 Evidence must identify the results and coverage for the qualified revision, including
 the applicable native/manual results, the unchanged 120-second UCRT64 guard,
 server-load qualification, both performance gates,
-and the owner's complete native Windows client/save/reload/server smoke. Set each
+and the automated native Windows client/save/reload smoke. Set each
 status to exactly `passed`. Every gate, including each native gate, requires an
 evidence string of exactly two whitespace-separated fields: the full
 `qualified_commit` SHA and a concrete record URL. The SHA comparison ignores
@@ -141,13 +141,8 @@ the approval gate; passing syntax checks does not establish qualification or own
 approval. Keep evidence available for review, including archiving expiring CI
 artifacts. Pending native coverage stays pending.
 
-Native Windows smoke reports use `luminumbra.smoke.v2`. The runner and validator
-require a `platform` object with `system` equal to `Windows` and nonempty `release`
-and `machine` strings, each at most 256 characters. A host that cannot supply this
-qualification produces a failing diagnostic report before launching the client;
-the validator refuses reports with missing or invalid platform metadata, including
-older smoke schemas. Offline fixtures inject Windows metadata to test the report
-contract; native qualification remains pending until a Windows run succeeds.
+Gate 6 uses the [automated native Windows smoke](#automated-native-windows-smoke-gate-6)
+record described below.
 
 Commit the completed record after qualification. The qualified commit must be an
 ancestor of (or equal to) the tagged commit, and both commits must lie on `main`'s
@@ -615,12 +610,12 @@ The frame count, sampling, world choice, 120-second readiness timeout and
 | `ucrt64-120-second-guard` | This run's successful called `windows-build.yml` UCRT64 result for the qualified commit. |
 | `server-load-qualification` | Successful `performance.yml` dispatch with `qualification_capture=true`, matching `expected_sha`, and successful qualification-capture job. |
 | `paired-performance-gates` | Successful `performance.yml` push run on main at the qualified commit. |
-| `owner-native-windows-smoke` | None here. An automated producer for the launch, create, edit, save, quit, reload, persistence and server smoke receipt is tracked in #1655; until it lands, no source exists. |
+| `owner-native-windows-smoke` | This run's successful called `native-smoke.yml` job, with output `result=pass` and a validated `luminumbra.smoke.v2` record committed as `smoke.json`. |
 
-The last gate comes from #1655, not from this workflow, and currently blocks
-record creation and pull requests. The workflow still gathers the other five
-sources and reports all six gates in its summary. It never substitutes a workflow
-URL or a placeholder record for the missing owner smoke. The 120-second UCRT64
+The workflow reports all six gates in its summary. A missing or failing smoke
+record, failed reusable job or output other than `pass` prevents gate 6 evidence
+and record creation. Gate evidence names the qualified commit and this Actions
+run, which contains the called native-smoke job. The 120-second UCRT64
 guard is the runaway horizon-preparation bound in
 `test/performance/initial_world_loading_perf_test.cpp` (`kRunawayPrepLimitMs`),
 which the UCRT64 lane runs in its required, non-manual suite; a successful UCRT64
@@ -629,15 +624,19 @@ leash in `tools/ci/ctest_shards.py`. `WiringTests` pins the bound, its gate ID a
 its required-suite registration.
 
 Qualification dispatch is idempotent: its run title identifies both capture
-inputs even while queued. Assembly does not poll. Missing or late performance
-evidence fails assembly; re-run the failed job after evidence succeeds, or
-dispatch again on the same main commit with `dry_run=false`. A failing,
+inputs even while queued. Assembly checks for queued or running qualification
+captures up to 90 times, waiting 60 seconds between checks. Missing or late
+performance evidence after that bound fails assembly; re-run the failed job after
+evidence succeeds, or dispatch again on the same main commit with `dry_run=false`. A failing,
 unmeasured, incomplete, stale-version or wrong-commit verdict writes no record
 and opens no pull request. Diagnostics name failing files and check ids.
 
 Assembly copies raw verdict bytes unchanged into the flat
 `docs/release-gates/verdicts/v<version>/` directory and validates the record and
-every evidence URL with the existing release validator. A records pull request
+every evidence URL with the existing release validator. Assembly and apply require
+exactly one passing `smoke.json` bound to the qualified commit, as well as the
+writer-complete timelapse and survey verdicts. The smoke record uses its larger
+64 MiB limit; capture verdicts retain their 16 MiB limit. A records pull request
 may change only `docs/release-gates/v<version>.json` and direct verdict `*.json`
 children for that version. Apply and guard refuse other paths, links, renames
 and deletions. The branch starts at the qualified main commit, and publication
@@ -667,7 +666,12 @@ attestation.
 
 Producers attest what they write, with `actions/attest-build-provenance` pinned by full
 SHA. The `capture` job attests the raw verdict files; the `assemble` job attests the
-assembled gate record. Both jobs hold exactly `contents: read`, `id-token: write` and
+assembled gate record and the validated, byte-for-byte copy of `smoke.json` after
+assembly succeeds. The reusable smoke job also attests its original record after
+validation. The records workflow attestation on main at the qualified commit is
+the provenance accepted for the committed smoke file. Git attributes preserve
+record and verdict bytes on add and checkout, including Windows CRLF newlines.
+All three producing jobs hold exactly `contents: read`, `id-token: write` and
 `attestations: write` (assemble also keeps `actions: read`). The attestations are stored
 by GitHub and fetched through `gh attestation verify`, not committed next to the records:
 a committed bundle would add files the records-only guard must otherwise refuse, would
@@ -693,7 +697,92 @@ the verifying jobs need the built-in token and `attestations: read` or `write`. 
 verifies an existing record, so a record without a verified attestation is regenerated.
 
 Records produced before this change cannot verify and must be regenerated by the
-producing workflows; they are never edited or attested by hand. The smoke producer
-(#1655) is not wired into a workflow yet. Until it lands, `smoke.json` is pinned to the
-records workflow's identity; a different producing workflow must update
-`RECORD_PRODUCERS` in `validate_release_gates.py` and the policy inventory with it.
+producing workflows; they are never edited or attested by hand. The records workflow
+calls the smoke producer and attests the assembled smoke bytes without rewriting
+them. A different accepted producing workflow must update `RECORD_PRODUCERS` in
+`validate_release_gates.py` and the policy inventory with it.
+
+## Automated native Windows smoke (gate 6)
+
+`native_smoke.py` runs the build-tree client from the repository checkout. The
+package excludes audio directories needed by the runtime-root sentinel, so a
+packaged client is not suitable. Use `luminumbra_client_qa_app`: the shipping
+`luminumbra_client_app` rejects `--scenario` with exit code 6, while the existing
+QA target links the persistence harness. The workflow builds that QA target and
+the record names and hashes it. The QA target is available with
+`BUILD_TESTING=OFF`, so this build does not configure the test suite. For example:
+
+```powershell
+python -I -B tools/release/native_smoke.py run --client build/release/bin/luminumbra_client_qa_app.exe --version 0.3.2 --commit <qualified_commit> --out smoke-out
+python -I -B tools/release/native_smoke.py validate smoke-out/smoke.json --version 0.3.2 --commit <qualified_commit>
+```
+
+Native Windows smoke reports use `luminumbra.smoke.v2`. The runner and validator
+require a `platform` object with `system` equal to `Windows` and nonempty `release`
+and `machine` strings, each at most 256 characters. A host that cannot supply this
+qualification produces a failing diagnostic report before launching the client;
+the validator refuses reports with missing or invalid platform metadata, including
+older smoke schemas. Offline fixtures inject Windows metadata to test the report
+contract; native qualification remains pending until a Windows run succeeds.
+
+Before launching, the runner copies the client into a private output directory,
+hashing the bytes written to that copy, and stages its app-local DLL dependencies.
+Every launch uses the copied client; the report records its SHA-256 and size.
+Resources still come from the checkout through `--runtime-root`.
+
+The four separate processes boot the menu, create and enter a default world and
+sweep time of day, save an edited persistence scenario, and reload the same
+session. Every process uses a hidden window, disabled audio, its own artifact,
+crash and save directories, a hang watchdog and a timeout. Menu screenshot mode
+requires UI enabled; only that process omits `--no-ui`. The remaining processes
+disable UI. Reload receives a copy of the successful save-phase artifact because
+the client reads edited chunk IDs from its own artifact directory. The sweep uses 97 frames, daystep 1/96, TOD 0, 60 ticks, clear weather
+and `LUMIN_MOON=1`, with diagnostic capture and visual sweep environment overrides
+removed. Save/load reuse the persistence session directory and must report equal
+world hashes with at least one saved edited chunk ID. Clean quit requires exit
+code zero and both `complete` and `jobs_drained` true in `shutdown.json`.
+
+The default total budget is 1500 seconds and the default step timeout is 360
+seconds; both are configurable. Use a fresh output directory. `--dry-print`
+prints argument arrays without launching the client. Production uses direct
+process arguments, without a shell. The runner writes `smoke.json` after success
+or failure, retains per-step stdout/stderr logs, stops on the first failure and
+marks later steps skipped. Exit status is zero only for pass. Results are `pass`,
+`crash`, `hang`, `nonzero-exit`, `unhealthy-frames`, `unclean-shutdown`,
+`world-mismatch`, `missing-artifact` and `internal-error`.
+
+The smoke v2 record identifies gate, version, full qualified commit, Windows platform,
+client SHA-256 and size, client-reported version identity, total duration and
+budget, and ordered step observations with durations, timeouts, exit codes and
+shutdown evidence. An initialization failure or deadline before hashing may
+have empty client hash and identity fields; it cannot qualify a pass. The record
+retains the original sweep verdict text, its SHA-256 and
+copied frame observations. The validator recomputes summaries and the verdict
+digest, checks frame observations against that verdict, checks strictly increasing
+simulation ticks, requires exactly 97 healthy sweep frames spanning at least 90
+degrees of sun elevation, and derives each step and overall result from evidence.
+It checks the client's version response, accounting for the display suffix on
+untagged builds, and requires its git prefix to match the qualified commit.
+It rejects unknown keys and contradictory claims. As with other native records,
+authenticity depends on the reviewed commit and Actions run; self-consistency
+alone is not an attestation.
+
+Commit the passing record as
+`docs/release-gates/verdicts/v<version>/smoke.json` alongside at least one native
+capture verdict. Release qualification uses the shared verdict validator with
+`require_smoke=True`. Package verification validates smoke when present but does
+not require it. Smoke does not count toward the capture-verdict minimum and the
+64-file directory cap includes it. Gate 6 evidence remains the usual
+`<qualified_commit> <actions run URL>` string; the URL identifies the release-records
+run containing the called native smoke job. Existing pending gate records remain
+pending until native qualification.
+
+`.github/workflows/native-smoke.yml` exposes `workflow_call` inputs `commit` and
+optional `version`, and output `result`. It builds on `lum-windows`, validates
+the record and always attempts to upload `windows-smoke-record` containing the
+record and step logs. The release-records workflow calls it with the qualified
+`commit` and `version`, downloads `windows-smoke-record`, copies its unmodified record beside the capture
+verdicts, and commits it as `docs/release-gates/verdicts/v<version>/smoke.json`.
+It accepts gate 6 evidence only after job success, output `result=pass` and local
+record validation against that version and commit. No secrets are required.
+Manual dispatch accepts `commit` and requires the workflow ref to be `main`.

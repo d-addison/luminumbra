@@ -1175,6 +1175,27 @@ class VerifyReleaseTests(unittest.TestCase):
         result = self.run_with()["native-verdicts"]
         self.assertEqual(result.status, "PASS", result.detail)
 
+    def test_tagged_smoke_size_bound_is_distinct_and_checked_before_read(self):
+        with mock.patch.object(verifier.gates, "VERDICT_LIMIT", 16), \
+                mock.patch.object(verifier.gates, "SMOKE_LIMIT", 64):
+            for name, limit in (("smoke.json", 64), ("timelapse.json", 16)):
+                for size in (limit, limit + 1):
+                    with self.subTest(name=name, size=size):
+                        data = b"{}".ljust(size, b" ")
+                        scenario = copy.deepcopy(self.scenario)
+                        scenario["tagged_verdicts"] = {name: data}
+                        runner = FakeRunner(scenario)
+                        args = verifier.parse_args(self.cli_args())
+                        if size == limit:
+                            self.assertEqual(verifier.tagged_verdict_files(
+                                args, runner, Path(self.tmp.name), VERSION), {name: data})
+                        else:
+                            with self.assertRaisesRegex(verifier.gates.GateError,
+                                                        f"{name} exceeds size limit"):
+                                verifier.tagged_verdict_files(args, runner, Path(self.tmp.name), VERSION)
+                            self.assertNotIn(verifier.cmd_git_blob("blob", runner.verdict_blob(name)),
+                                             runner.calls)
+
     def test_dry_run_plan_includes_tagged_record(self):
         args = verifier.parse_args(self.cli_args())
         self.assertIn(["git", "--no-replace-objects", "ls-tree", "-z", COMMIT, "--",

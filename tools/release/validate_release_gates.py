@@ -37,8 +37,8 @@ ATTESTATION_TIMEOUT = 120
 ATTESTATION_STDERR_LIMIT = 300
 ATTESTATION_REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 RECORDS_WORKFLOW = ".github/workflows/release-records.yml"
-# Producing workflow for each kind of native record. The smoke producer is not wired into a
-# workflow yet (#1655); when it lands it must sign as the workflow named here.
+# Accepted workflow for each kind of committed native record. Assembly attests the smoke
+# producer's validated bytes as the records workflow, alongside the gate record.
 RECORD_PRODUCERS = {"record": RECORDS_WORKFLOW, "verdict": RECORDS_WORKFLOW, "smoke": RECORDS_WORKFLOW}
 RECORD_LIMIT = 64 * 1024
 RULES_LIMIT = 1024 * 1024
