@@ -13,6 +13,7 @@ import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+READBACK_RING_HEADER = ROOT / "src/luminumbra_client/rendering/AsyncReadbackRing.h"
 RENDERING_TESTS = ROOT / "test/rendering"
 SMOKE_TEST = RENDERING_TESTS / "render_smoke_test.cpp"
 
@@ -87,8 +88,77 @@ class GlNameScanWiring(unittest.TestCase):
         start = masked.index("AsyncReadbackRingBuffersCarryLabels")
         end = masked.index("\nTEST(", start)
         body = masked[start:end]
-        self.assertIn("slot_buffer_names_for_testing()", body)
+        self.assertIn("AsyncReadbackRingTestPeer::SlotBufferNames(", body)
         self.assertNotIn("glGenBuffers", body)
+
+
+def public_members(header_source, class_name):
+    """Return the masked text of every `public:` region of the named class."""
+    masked = mask_cpp(header_source)
+    start = masked.index(f"class {class_name} {{")
+    # Depth-track braces so nested types and inline bodies stay inside the class.
+    depth, end = 0, start
+    for index in range(masked.index("{", start), len(masked)):
+        if masked[index] == "{":
+            depth += 1
+        elif masked[index] == "}":
+            depth -= 1
+            if depth == 0:
+                end = index
+                break
+    body = masked[masked.index("{", start) + 1:end]
+    regions, access = [], "private"
+    for part in re.split(r"^\s*(public|protected|private)\s*:", body, flags=re.M):
+        if part in ("public", "protected", "private"):
+            access = part
+        elif access == "public":
+            regions.append(part)
+    return "\n".join(regions)
+
+
+BACKEND_BUFFER_EXPOSURE = re.compile(
+    r"_for_test(?:ing)?\b|\bForTest(?:ing)?\b|\bGLuint\b|"
+    r"(?:std::vector\s*<\s*unsigned(?:\s+int)?\s*>|\bunsigned(?:\s+int)?)\s*[&*]?\s+\w+\s*\([^)]*\)\s*const"
+)
+
+
+def backend_buffer_exposure(header_source, class_name):
+    return [m.group().strip() for m in BACKEND_BUFFER_EXPOSURE.finditer(public_members(header_source, class_name))]
+
+
+class ReadbackRingPublicApi(unittest.TestCase):
+    def test_detector_flags_a_public_buffer_name_accessor(self):
+        source = """
+        class Ring {
+        public:
+            int depth() const { return 1; }
+            std::vector<unsigned int> slot_buffer_names_for_testing() const;
+            unsigned int handle() const;
+        private:
+            unsigned int hidden() const;
+        };
+        """
+        self.assertEqual(len(backend_buffer_exposure(source, "Ring")), 2)
+
+    def test_detector_ignores_private_members_and_plain_inputs(self):
+        source = """
+        class Ring {
+        public:
+            void copy_region(unsigned int src_buffer, int off);
+        private:
+            friend struct RingTestPeer;
+            std::vector<unsigned int> names() const;
+        };
+        """
+        self.assertEqual(backend_buffer_exposure(source, "Ring"), [])
+
+    def test_ring_public_api_does_not_expose_its_gl_buffer_names(self):
+        source = READBACK_RING_HEADER.read_text(encoding="utf-8")
+        self.assertEqual(
+            backend_buffer_exposure(source, "AsyncReadbackRing"), [],
+            "the ring owns its GL buffers; tests reach them through AsyncReadbackRingTestPeer",
+        )
+        self.assertIn("friend struct AsyncReadbackRingTestPeer;", mask_cpp(source))
 
 
 if __name__ == "__main__":

@@ -304,6 +304,10 @@ FrameHealthReport AnalyzeFrameHealth(int width,
     // The ground band is bounded by the image and shares the existing pixel scan.
     const auto ground_rows = std::max(std::size_t{1}, static_cast<std::size_t>(0.40 * height));
     const std::size_t ground_pixels = ground_rows * static_cast<std::size_t>(width);
+    const auto sky_rows =
+        std::max(std::size_t{1}, static_cast<std::size_t>(kFrameHealthSkyBandFraction * height));
+    const std::size_t sky_pixels = sky_rows * static_cast<std::size_t>(width);
+    double sky_luma_sum = 0.0;
     double ground_luma_sum = 0.0;
     double luma_sum = 0.0;
     double luma_max = 0.0;
@@ -319,6 +323,9 @@ FrameHealthReport AnalyzeFrameHealth(int width,
             ++white_px;
         const double luma = LumaOf(r, g, b);
         luma_sum += luma;
+        if (p >= pixel_count - sky_pixels) {
+            sky_luma_sum += luma;
+        }
         if (p < ground_pixels) {
             ground_luma_sum += luma;
         }
@@ -333,6 +340,7 @@ FrameHealthReport AnalyzeFrameHealth(int width,
     }
     const double inv_total = 1.0 / static_cast<double>(pixel_count);
     report.mean_luminance = luma_sum * inv_total;
+    report.sky_band_mean_luminance = sky_luma_sum / static_cast<double>(sky_pixels);
     report.ground_band_mean_luminance = ground_luma_sum / static_cast<double>(ground_pixels);
     report.max_luminance = luma_max;
     report.black_fraction = static_cast<double>(black_px) * inv_total;
@@ -472,6 +480,7 @@ std::string FrameHealthToJson(const FrameHealthReport& report, bool bright_speck
     j["height"] = report.height;
     j["total_pixels"] = report.total_pixels;
     j["mean_luminance"] = report.mean_luminance;
+    j["sky_band_mean_luminance"] = report.sky_band_mean_luminance;
     j["ground_band_mean_luminance"] = report.ground_band_mean_luminance;
     j["max_luminance"] = report.max_luminance;
     j["black_fraction"] = report.black_fraction;

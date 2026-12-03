@@ -1198,6 +1198,133 @@ TEST(ScentFieldGates, FalseConvertibleScentGatesStillRefuseCellsAndEdges) {
     ExpectScentBits(actual, expected);
 }
 
+namespace {
+struct RefusingGate {
+    std::size_t& visits;
+    bool present;
+
+    explicit operator bool() const {
+        return present;
+    }
+    template<typename... Args>
+        requires(sizeof...(Args) == 2 || sizeof...(Args) == 4)
+    bool operator()(Args...) const {
+        ++visits;
+        return false;
+    }
+};
+
+struct NewNullableGate : RefusingGate {
+    using NullableGate = void;
+};
+
+struct LegacyNullableGate : RefusingGate {
+    // Simulate a gate written before the issue #1739 marker rename.
+    typedef void nullable_gate;
+};
+
+using luminumbra::fields::kNullableGate;
+static_assert(kNullableGate<luminumbra::ai::detail::ScentParticipants>);
+static_assert(kNullableGate<luminumbra::ai::detail::ScentExchange>);
+static_assert(kNullableGate<std::function<bool(std::size_t, std::size_t)>>);
+static_assert(kNullableGate<bool (*)(std::size_t, std::size_t)>);
+static_assert(kNullableGate<NewNullableGate>);
+static_assert(kNullableGate<LegacyNullableGate>);
+static_assert(kNullableGate<const NewNullableGate&>);
+static_assert(kNullableGate<const LegacyNullableGate&>);
+static_assert(!kNullableGate<decltype([](std::size_t, std::size_t) { return false; })>);
+static_assert(!kNullableGate<RefusingGate>);
+
+template<typename Gate>
+void CheckNullableDiffusionGate() {
+    using luminumbra::fields::ScalarFieldDiffusion;
+    ScalarFieldDiffusion initial(3, 2);
+    initial.add_impulse(1, 1, 8.0);
+    for (const bool advance : {false, true}) {
+        auto expected = initial;
+        if (advance) {
+            expected.advance(2, 0.25);
+        } else {
+            (void)expected.diffuse(2, 0.25);
+        }
+        ASSERT_NE(expected.values(), initial.values());
+        for (const bool present : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "advance=" << advance << " present=" << present);
+            std::size_t visits = 0;
+            const Gate gate{{visits, present}};
+            auto actual = initial;
+            if (advance) {
+                actual.advance(2, 0.25, gate);
+            } else {
+                (void)actual.diffuse(2, 0.25, gate);
+            }
+            EXPECT_EQ(actual.values(), present ? initial.values() : expected.values());
+            if (present) {
+                EXPECT_GT(visits, 0u);
+            } else {
+                EXPECT_EQ(visits, 0u);
+            }
+        }
+    }
+}
+
+template<typename Gate>
+void CheckNullableScentGate() {
+    ScentField initial(3, 2);
+    initial.Deposit(0, 1, 1, 8.0);
+    for (const auto& wind : {std::pair{0.0, 0.0}, std::pair{0.375, -1.25}}) {
+        for (const std::size_t iterations : {0u, 2u}) {
+            SCOPED_TRACE(testing::Message() << "iterations=" << iterations << " wind=("
+                                            << wind.first << ',' << wind.second << ')');
+            std::size_t cell_visits = 0, edge_visits = 0;
+            const Gate participants{{cell_visits, false}};
+            const Gate exchange{{edge_visits, false}};
+            auto actual = initial, expected = initial;
+            actual.Step(0.25, iterations, 0.125, wind.first, wind.second, participants, exchange);
+            expected.Step(0.25, iterations, 0.125, wind.first, wind.second);
+            ExpectScentBits(actual, expected);
+            EXPECT_EQ(cell_visits, 0u);
+            EXPECT_EQ(edge_visits, 0u);
+            actual.Clamp(0.25, 3.0, participants);
+            expected.Clamp(0.25, 3.0);
+            ExpectScentBits(actual, expected);
+            EXPECT_EQ(cell_visits, 0u);
+        }
+        std::size_t cell_visits = 0, edge_visits = 0;
+        const Gate participants{{cell_visits, true}};
+        const Gate exchange{{edge_visits, true}};
+        auto refused_cells = initial;
+        refused_cells.Step(0.25, 0, 0.125, wind.first, wind.second, participants, nullptr);
+        ExpectScentBits(refused_cells, initial);
+        EXPECT_GT(cell_visits, 0u);
+        cell_visits = 0;
+        refused_cells.Clamp(0.25, 3.0, participants);
+        ExpectScentBits(refused_cells, initial);
+        EXPECT_GT(cell_visits, 0u);
+        auto refused_edges = initial;
+        refused_edges.Step(0.25, 2, 0.0, wind.first, wind.second, nullptr, exchange);
+        ExpectScentBits(refused_edges, initial);
+        EXPECT_GT(edge_visits, 0u);
+    }
+}
+} // namespace
+
+TEST(ScentFieldGates, LegacyNullableGateMarkerStillTreatsEmptyDiffusionGatesAsOpen) {
+    ASSERT_NO_FATAL_FAILURE(CheckNullableDiffusionGate<LegacyNullableGate>());
+}
+
+TEST(ScentFieldGates, NewNullableGateMarkerTreatsEmptyDiffusionGatesAsOpen) {
+    ASSERT_NO_FATAL_FAILURE(CheckNullableDiffusionGate<NewNullableGate>());
+}
+
+TEST(ScentFieldGates, LegacyNullableGateMarkerStillTreatsEmptyScentGatesAsOpen) {
+    ASSERT_NO_FATAL_FAILURE(CheckNullableScentGate<LegacyNullableGate>());
+}
+
+TEST(ScentFieldGates, NewNullableGateMarkerTreatsEmptyScentGatesAsOpen) {
+    ASSERT_NO_FATAL_FAILURE(CheckNullableScentGate<NewNullableGate>());
+}
+
 TEST(ScentFieldGates, DiffusionEmptyCompatibilityAndSingleCellNeverCallAGate) {
     using luminumbra::fields::ScalarFieldDiffusion;
     ScalarFieldDiffusion initial(3, 2);
