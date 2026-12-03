@@ -1075,6 +1075,33 @@ class GpuStageAttributionWiring(unittest.TestCase):
             self.assertNotIn('glClientWaitSync', source)
 
 
+    def test_gpu_pass_timers_reject_non_advancing_timestamps(self):
+        init = block(self.pipeline, 'void RenderPipeline::init_gpu_pass_timers()')
+        self.assertIn('!GlBenchmarkTimestamps::supported()', init)
+        backend = read(CLIENT / 'rendering/BenchmarkGpuQueries.h')
+        supported = block(backend, 'static bool supported()')
+        self.assertIn('glGetQueryiv && glQueryCounter && glGetQueryObjectui64v', supported)
+        self.assertIn('glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits)', supported)
+        self.assertIn('bits > 0', supported)
+        collect = block(self.pipeline, 'void RenderPipeline::collect_gpu_pass_timers()')
+        self.assertIn('gpu_timestamp_pair_ms(begin_ns, end_ns)', collect)
+        self.assertNotIn('end_ns >= begin_ns', collect)
+        invalid = block(collect, 'if (!duration)')
+        self.assertIn('m_gpu_timers.last_gpu_ms[pass] = 0.0;', invalid)
+        self.assertIn('++m_gpu_timers.non_advancing_pairs;', invalid)
+        self.assertIn('m_gpu_timers.non_advancing_pairs == 0', invalid)
+        self.assertIn('treated as unavailable.', invalid)
+        self.assertIn('continue;', invalid)
+        self.assertNotIn('resolved_sample_this_frame = true', invalid)
+        self.assertLess(collect.index('read_slot.issued[pass] = false;'),
+                        collect.index('if (!duration)'))
+        header = read(CLIENT / 'app/GpuPassTiming.h')
+        self.assertIn('gpu_timestamp_pair_ms(begin, end)', block(header, 'void poll()'))
+        helper = block(header, 'inline std::optional<double> gpu_timestamp_pair_ms(')
+        self.assertIn('end <= begin', helper)
+        measurement = read(CLIENT / 'app/RenderMeasurement.h')
+        self.assertIn('end <= begin', block(measurement, 'std::optional<double> read_interval('))
+
     def test_continuous_gpu_pass_timing_is_opt_in_and_nonblocking(self):
         self.assertIn('set_gpu_pass_timing(HasCommandLineFlag(argc, argv, "--gpu-pass-timing"))', self.main)
         self.assertLess(self.main.index('set_gpu_pass_timing(HasCommandLineFlag('),
@@ -1524,6 +1551,36 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
             cached.append(target if target else (cached[-1] if cached else 0))
         self.assertEqual(cached, [0, 0, 31, 31, 31, 47, 47])
 
+    def test_failed_top_layer_suppresses_content_before_any_gl_changes(self):
+        self.assertIn("bool HasUnusableTopLayer() const;", self.header)
+        self.assertEqual(compact(self.stack("HasUnusableTopLayer")),
+                         "return layers_size > 0 && !fb_layers[layers_size - 1].IsValid();")
+        geometry = self.renderer("RenderGeometry")
+        geometry_guard = ("if (texture != TexturePostprocess && "
+                          "render_layers.HasUnusableTopLayer())")
+        self.assertEqual(compact(block(geometry, geometry_guard)), "return;")
+        self.assertLess(geometry.index(geometry_guard), geometry.index("Gfx::CompiledGeometryData*"))
+        shader = compact(self.renderer("RenderShader"))
+        self.assertTrue(shader.startswith(
+            "RMLUI_ASSERT(shader_handle && geometry_handle); "
+            "if (render_layers.HasUnusableTopLayer()) { return; }"))
+        mask = compact(self.renderer("RenderToClipMask"))
+        self.assertTrue(mask.startswith("if (render_layers.HasUnusableTopLayer()) { return; }"))
+        self.assertLess(mask.index("return;"), mask.index("glClear(GL_STENCIL_BUFFER_BIT);"))
+
+    def test_texture_storage_errors_delete_and_unbind_before_returning_failure(self):
+        create = block(self.source, "static GLuint CreateTexture(")
+        drain = "for (int attempt = 0; attempt < 16 && glGetError() != GL_NO_ERROR; ++attempt)"
+        self.assertIn(drain, compact(create))
+        storage = create.index("glTexImage2D(")
+        check = create.index("if (glGetError() != GL_NO_ERROR)")
+        self.assertLess(create.index("for (int attempt"), storage)
+        self.assertLess(storage, check)
+        self.assertLess(check, create.index("glTexParameteri("))
+        self.assertEqual(compact(block(create, "if (glGetError() != GL_NO_ERROR)")),
+                         "glDeleteTextures(1, &texture_id); "
+                         "glBindTexture(GL_TEXTURE_2D, 0); return 0;")
+
     def test_postprocess_retries_consume_failure_and_only_allocate_requested_targets(self):
         ensure = self.stack("EnsureFramebufferPostprocess")
         failed = block(ensure, "if (!fb.IsValid() &&")
@@ -1552,6 +1609,8 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
             self.assertIn(call, guard)
             self.assertEqual(end.count(call), 1)
         self.assertNotIn("render_layers.EndFrame();", guard)
+        self.assertIn("} else { glBindFramebuffer(GL_FRAMEBUFFER, 0); } "
+                      "render_layers.EndFrame();", compact(end))
         self.assertGreater(end.index("render_layers.EndFrame();"), end.index("DrawFullscreenQuad();"))
         self.assertGreater(end.index("// Restore GL state."), end.index("render_layers.EndFrame();"))
 

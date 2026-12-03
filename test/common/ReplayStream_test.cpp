@@ -46,6 +46,7 @@
 #include "luminumbra_common/replay/ReplayStream.h"
 #include "luminumbra_common/systems/CropLifecycleSystem.h"
 #include "luminumbra_common/systems/PlantDiseaseSystem.h"
+#include "luminumbra_common/systems/RegionalWater.h"
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include <nlohmann/json.hpp>
@@ -3250,7 +3251,7 @@ TEST(AuthorityBootDescriptor, MaximumSizeRoundtripAndLittleEndianLayout) {
     std::string error;
     ASSERT_TRUE(Luminumbra::world::EncodeAuthorityBootDescriptor(original, bytes, error));
     ASSERT_EQ(bytes.size(), AuthorityBoot::kMaxEncodedBytes);
-    const std::vector<std::uint8_t> prefix{'A',  'U',  'B',  'D', 1, 0, 11, 0, 0, 0, 0x98,
+    const std::vector<std::uint8_t> prefix{'A',  'U',  'B',  'D', 1, 0, 12, 0, 0, 0, 0x98,
                                            0xba, 0xdc, 0xfe, 0,   0, 0, 0,  0, 1, 0, 0};
     EXPECT_TRUE(std::equal(prefix.begin(), prefix.end(), bytes.begin()));
     const std::vector<std::uint8_t> suffix{8, 7, 6, 5, 4, 3, 2, 1, 7, 0, 0, 0, 1, 1, 1, 1};
@@ -3697,7 +3698,7 @@ TEST_F(ReplayStreamTest, PlantRulesRefusePreviousReplayBeforePlayback) {
             if (version == replay::kLrec1BootVersion) {
                 header.authority_boot =
                     replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
-                EXPECT_EQ(header.authority_boot->authority_rules_revision, 11u);
+                EXPECT_EQ(header.authority_boot->authority_rules_revision, 12u);
                 // Retain a valid historical descriptor: parsing is independent of admission.
                 header.authority_boot->authority_rules_revision = 8;
                 header.authority_boot->system_config_identity = previous;
@@ -3794,7 +3795,7 @@ TEST_F(ReplayStreamTest, PlantRulesRevisionAdmission) {
                 if (matching.authority_boot) {
                     matching.authority_boot =
                         replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
-                    EXPECT_EQ(matching.authority_boot->authority_rules_revision, 11u);
+                    EXPECT_EQ(matching.authority_boot->authority_rules_revision, 12u);
                 }
                 EXPECT_TRUE(replay::ConfigurationMatches(
                     matching, session.SystemConfigIdentity(), header.preset_content_hash));
@@ -3815,20 +3816,22 @@ TEST_F(ReplayStreamTest, RegionalWaterRunsOncePerSimulationTick) {
         session->SetWeatherRainEnabled(false);
         ASSERT_TRUE(session->SimulationHostIntegrationEnabled());
         ASSERT_TRUE(session->CreateTransientWorld("Fixed water", "777", "default"));
+        session->GetWorldSystem()->debug_set_waterfall_crest_columns({});
         session->GetWorldSystem()->SetWaterSimResolution(8);
-        session->SetReplicatedSimulationAnchors({Luminumbra::Vec3(24, 0, 24)});
+        session->SetReplicatedSimulationAnchors({Luminumbra::Vec3(40, 0, 40)});
         ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
         ASSERT_FALSE(session->GetRegionSchedulerFault());
-        ASSERT_EQ(session->GetWaterSystem()->regional_work().visits.size(), 9u);
+        ASSERT_EQ(session->GetWaterSystem()->regional_work().visits.size(),
+                  Luminumbra::Systems::RegionalWater::kSimulationRingColumns);
         const auto source = session->GetRegistry().create();
         session->GetRegistry()
             .emplace<Luminumbra::Components::TransformComponent>(source)
-            .position = Luminumbra::Vec3(24, -100, 24);
+            .position = Luminumbra::Vec3(40, -100, 40);
         session->GetRegistry()
             .emplace<Luminumbra::Components::FlowingWaterSourceComponent>(source)
             .flow_rate = 1.0f;
     }
-    // Nine columns and four ticks; no camera or frame update may add a water step.
+    // One 5x5 ring of columns and four ticks; no camera or frame update may add a water step.
     const auto before = batched.ComputeChunkStateHash();
     const auto work = batched.GetWaterSystem()->regional_work();
     for (const auto id : work.visits) {
@@ -3837,7 +3840,8 @@ TEST_F(ReplayStreamTest, RegionalWaterRunsOncePerSimulationTick) {
         ASSERT_TRUE(chunk);
         presentation_chunks.emplace(id, std::move(chunk));
     }
-    ASSERT_EQ(presentation_chunks.size(), 9u);
+    ASSERT_EQ(presentation_chunks.size(),
+              Luminumbra::Systems::RegionalWater::kSimulationRingColumns);
     for (int frame = 0; frame < 3; ++frame) {
         ASSERT_EQ(batched.TickSimulation(0), 0u);
         batched.GetWaterSystem()->update(batched.GetRegistry(), presentation_chunks, true);
