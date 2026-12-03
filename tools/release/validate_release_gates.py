@@ -460,6 +460,12 @@ def validate_frame_defects(frame: dict, context: str) -> None:
             f"{context} frame_health_flags defect flags must match metrics")
 
 
+def frame_is_dry(frame: dict) -> bool:
+    """Mirror CaptureVerdict.cpp's IsDry: dry weather and no live precipitation particles."""
+    return (all(frame[field] <= 0 for field in ("weather_intensity", "rain_intensity", "storm_intensity"))
+            and frame["bright_specks"]["precipitation_particles"] == 0)
+
+
 def validate_horizon_glow(glow: object, context: str) -> None:
     """Mirror CaptureVerdict.cpp's ValidGlow."""
     if glow is None:
@@ -502,6 +508,9 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
     # One scan of at most MAX_VERDICT_FRAMES records; only four scalar summaries.
     glow_input = step_input = water_input = False
     water_unaudited = False
+    # A sample missing from an applicable frame (night frames for glow and row step, every
+    # frame for water) leaves the check unmeasured unless a measured excess already fails it.
+    glow_missing = step_missing = water_missing = False
     glow_measured = step_measured = False
     glow_max = step_max = bright_max = -math.inf
     chroma_max = 0.0
@@ -514,6 +523,8 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
         glow_input = glow_input or glow is not None
         step_input = step_input or step is not None
         if frame["sun_elevation_degrees"] < NIGHT_SUN_ELEVATION:
+            glow_missing = glow_missing or glow is None or not glow["judged"]
+            step_missing = step_missing or step is None
             if glow is not None and glow["judged"]:
                 glow_measured = True
                 glow_max = max(glow_max, float(glow["excess_luma"]))
@@ -529,6 +540,7 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
                 if frame["horizon_bright_band_excess"] is not None:
                     bright_max = max(bright_max, float(frame["horizon_bright_band_excess"]))
         water = frame["water_mesh_horizon"]
+        water_missing = water_missing or water is None
         if water is not None:
             water_input = True
             water_unaudited = water_unaudited or water["unaudited_chunks"] > 0
@@ -537,27 +549,34 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
             vertical = max(vertical, water["near_vertical_triangles"])
     checks = {}
     if glow_input:
+        glow_failed = glow_measured and glow_max > HORIZON_GLOW_LIMIT
+        glow_unmeasured = not glow_failed and (not glow_measured or glow_missing)
         checks["predawn_glow"] = {
-            "measured": glow_max if glow_measured else None, "limit": HORIZON_GLOW_LIMIT,
-            "status": ("unmeasured" if not glow_measured
-                       else "fail" if glow_max > HORIZON_GLOW_LIMIT else "pass"),
+            "measured": None if glow_unmeasured else glow_max, "limit": HORIZON_GLOW_LIMIT,
+            "status": "fail" if glow_failed else "unmeasured" if glow_unmeasured else "pass",
             "achromatic_frames": achromatic,
             "max_chroma_ratio": chroma_max if glow_measured else None,
             "first_flagged_frame": first_flagged}
     if step_input:
+        step_failed = step_measured and step_max > HORIZON_ROW_STEP_LIMIT
+        step_unmeasured = not step_failed and (not step_measured or step_missing)
         checks["night_horizon_row_step"] = {
-            "measured": step_max if step_measured else None, "limit": HORIZON_ROW_STEP_LIMIT,
-            "status": ("unmeasured" if not step_measured
-                       else "fail" if step_max > HORIZON_ROW_STEP_LIMIT else "pass"),
+            "measured": None if step_unmeasured else step_max, "limit": HORIZON_ROW_STEP_LIMIT,
+            "status": "fail" if step_failed else "unmeasured" if step_unmeasured else "pass",
             "bright_band_max_excess": bright_max if math.isfinite(bright_max) else None}
     if water_input:
+        water_incomplete = water_unaudited or water_missing
         checks["water_above_horizon"] = {
-            "measured": None if water_unaudited and tilted == 0 else tilted, "limit": WATER_TRIANGLE_LIMIT,
-            "status": "fail" if tilted > WATER_TRIANGLE_LIMIT else "unmeasured" if water_unaudited else "pass",
+            "measured": None if water_incomplete and tilted <= WATER_TRIANGLE_LIMIT else tilted,
+            "limit": WATER_TRIANGLE_LIMIT,
+            "status": ("fail" if tilted > WATER_TRIANGLE_LIMIT
+                       else "unmeasured" if water_incomplete else "pass"),
             "max_above_horizon_triangles": above}
         checks["water_near_vertical"] = {
-            "measured": None if water_unaudited and vertical == 0 else vertical, "limit": WATER_TRIANGLE_LIMIT,
-            "status": "fail" if vertical > WATER_TRIANGLE_LIMIT else "unmeasured" if water_unaudited else "pass"}
+            "measured": None if water_incomplete and vertical <= WATER_TRIANGLE_LIMIT else vertical,
+            "limit": WATER_TRIANGLE_LIMIT,
+            "status": ("fail" if vertical > WATER_TRIANGLE_LIMIT
+                       else "unmeasured" if water_incomplete else "pass")}
     return checks
 
 
@@ -857,10 +876,15 @@ def validate_check_values(check: dict, records: list, anomalous: int, name: str)
                     f"{context} measured must be a non-negative integer")
             expected_count = anomalous
             if check_id != "frame_health":
-                eligible = [frame for frame in records
-                            if frame["analysis_width"] > 0 and frame["analysis_height"] > 0
-                            and (check_id != "bright_specks" or frame["bright_specks"]["evaluated"])]
+                # Mirror DefectCheck: every applicable frame (all frames for edge_black_wedge, the
+                # dry ones for bright_specks) must have been scanned, else the check is unmeasured.
+                applicable = [frame for frame in records
+                              if check_id != "bright_specks" or frame_is_dry(frame)]
+                eligible = [frame for frame in applicable
+                            if frame["analysis_width"] > 0 and frame["analysis_height"] > 0]
                 require(bool(eligible), f"{context} has no evaluated frames")
+                require(len(eligible) == len(applicable),
+                        f"{context} has applicable frames without analysis pixels; it is unmeasured")
                 expected_count = sum(frame["frame_health_flags"]["likely_" + check_id] for frame in eligible)
             require(measured == expected_count, f"{context} measured must equal flagged frame count")
             passed = measured <= limit
