@@ -60,6 +60,15 @@ bool AsyncReadbackRing::allocate(std::size_t slot_bytes, int num_slots) {
     return true;
 }
 
+std::vector<unsigned int> AsyncReadbackRing::slot_buffer_names_for_testing() const {
+    std::vector<unsigned int> names;
+    names.reserve(m_slots.size());
+    for (const auto& slot : m_slots) {
+        names.push_back(slot.ssbo);
+    }
+    return names;
+}
+
 void AsyncReadbackRing::free_slots() {
     for (auto& slot : m_slots) {
         if (slot.fence != nullptr) {

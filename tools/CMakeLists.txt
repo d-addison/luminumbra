@@ -1928,6 +1928,12 @@ if(BUILD_TESTING)
     set_tests_properties(DocumentationLinkValidatorContract
         PROPERTIES LABELS "docs;hygiene;tools" TIMEOUT 30)
     add_test(
+        NAME ClientHiddenWindowLintContract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_check_client_hidden_window.py")
+    set_tests_properties(ClientHiddenWindowLintContract
+        PROPERTIES LABELS "docs;hygiene;tools" TIMEOUT 30)
+    add_test(
         NAME AmbientReceiptComparatorContract
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/ci/test_compare_ambient_receipts.py")
@@ -2071,10 +2077,16 @@ if(BUILD_TESTING)
     set_tests_properties(ReleaseVerifyScriptContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(
+        NAME NativeSmokeScriptContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/release/test_native_smoke.py")
+    set_tests_properties(NativeSmokeScriptContract
+        PROPERTIES LABELS "release;tools" TIMEOUT 60)
+    add_test(
         NAME ReleaseGatesScriptContract
         COMMAND "${Python3_EXECUTABLE}" -I -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/release/test_validate_release_gates.py"
-                RecordTests ApiTests StatusTests GitCommandTests WiringTests)
+                RecordTests ApiTests StatusTests GitCommandTests WiringTests SmokeRecordTests)
     set_tests_properties(ReleaseGatesScriptContract
         PROPERTIES LABELS "release;tools" TIMEOUT 60)
     add_test(

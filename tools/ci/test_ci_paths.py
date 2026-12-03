@@ -647,7 +647,8 @@ class PathGateTests(unittest.TestCase):
                 ("pull_request", "push", "workflow_dispatch", "schedule"), ("main", "devel"),
                 ("true", "false", "", "unknown"), (False, True, None), (False, True),
                 ("true", "false", "", "unknown", "TRUE")):
-            enabled = cpp != "false" and event in ("pull_request", "workflow_dispatch", "schedule")
+            enabled = cpp != "false" and (event in ("pull_request", "workflow_dispatch", "schedule")
+                                         or (event == "push" and base == "main"))
             authorized = event != "pull_request" or label
             ready = event != "pull_request" or draft is False
             context = {
@@ -885,6 +886,7 @@ class PathGateTests(unittest.TestCase):
         commands = gate.python_test_commands(ROOT)
         for test in (
             "test/rendering/test_upload_budget_wiring.py",
+            "test/rendering/test_gl_name_scan_wiring.py",
             "test/tools/test_runtime_config_contract.py", "test/tools/check_profiler_contract.py",
             "test/tools/check_audio_shutdown_contract.py", "tools/ci/test_audio_propagation_metrics.py",
             "tools/ci/test_jolt_startup.py", "tools/gates/test_common_library_isa.py",

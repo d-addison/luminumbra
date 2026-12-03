@@ -144,7 +144,7 @@ all evidence files and never creates or edits images.
 # Run in a fresh, public-asset-only runtime with an isolated profile.
 .\bin\luminumbra_client_qa_app.exe --scenario foliage_visual_smoke --auto-create-world `
   --auto-enter-world --world-preset flat_lands --timed-run 30 `
-  --no-audio --no-ui --hang-watchdog-seconds 60 `
+  --no-audio --no-ui --hidden-window --hang-watchdog-seconds 60 `
   --crash-dir C:/Temp/foliage-qualification/crash `
   --runtime-artifact-dir C:/Temp/foliage-qualification/artifacts
 python tools/perf/validate_foliage_evidence.py C:/Temp/foliage-qualification/artifacts
