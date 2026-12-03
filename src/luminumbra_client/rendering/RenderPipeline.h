@@ -1099,6 +1099,9 @@ public:
     // Explicit --far-ladder-diagnostics only. No controller, producer, storage
     // or capture pumps exist without this call.
     void enable_far_ladder_diagnostics(JobSystem& jobs, const FarSessionHost& host);
+    const FarLadderBindingReport& far_ladder_binding_report() const noexcept {
+        return m_far_ladder_binding;
+    }
     void resume_far_world_readers();
     // Startup/world-entry policy; runtime changes first reset history via
     // set_far_world_mode. Returns the resolved request for caller diagnostics.
@@ -1710,6 +1713,7 @@ private:
                                          const Camera& camera);
     std::unique_ptr<FarWorldRenderer> m_far_world;
     std::unique_ptr<FarSessionDiagnostics> m_far_session_diagnostics;
+    FarLadderBindingReport m_far_ladder_binding;
     FarWorldSelection m_frame_far_selection;
     std::uint64_t m_far_world_frame = 0;
     bool m_far_world_preview = false;

@@ -1717,6 +1717,15 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertLess(prepare.index("state.host.attach("), prepare.index("controller->Attach("))
         self.assertIn("controller->Attach(producer, world)", prepare)
         self.assertIn("FarWorldDiagnosticsSessionLimits(", prepare)
+        self.assertIn("m_far_ladder_binding.Refuse(configured, error)", prepare)
+        self.assertIn("m_far_ladder_binding.Refuse(attached,", prepare)
+        self.assertIn("m_far_ladder_binding.Refuse(FarWorldRefusal::InvalidCavePolicy,", prepare)
+        self.assertIn("m_far_ladder_binding.epoch = m_far_world_epoch", prepare)
+        self.assertIn("m_far_ladder_binding.attached = true", prepare)
+        self.assertIn("Measurement::add_far_ladder_binding(j, binding_report);", self.main)
+        self.assertIn("systems.json render.far_world_ladder.enabled is false.", self.main)
+        self.assertLess(self.main.index("Measurement::add_far_world_reporting(j,"),
+                        self.main.index("Measurement::add_far_ladder_binding(j,"))
         self.assertIn("state.host.prepare(state.host.context)", prepare)
         self.assertIn("state.controller->Request(state.wanted)", prepare)
         self.assertIn("state.controller->Pump(m_far_world_frame + 1)", prepare)
@@ -1736,8 +1745,9 @@ class UploadBudgetWiring(unittest.TestCase):
         enable = body(self.pipeline, "void RenderPipeline::enable_far_ladder_diagnostics(")
         self.assertRegex(compact(enable),
                          r"if \(!m_far_session_diagnostics && host.context && host.ready && "
-                         r"host.attach && host.prepare && host.fence\) "
-                         r"m_far_session_diagnostics = std::make_unique<FarSessionDiagnostics>\(jobs, host\);")
+                         r"host.attach && host.prepare && host.fence\) \{ "
+                         r"m_far_session_diagnostics = std::make_unique<FarSessionDiagnostics>\(jobs, host\); "
+                         r"m_far_ladder_binding.enabled = true; \}")
         self.assertNotIn('world/GameSession.h', self.pipeline)
 
     def test_default_path_has_no_session_authority_attachment(self):
