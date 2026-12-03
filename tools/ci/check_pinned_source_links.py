@@ -4,7 +4,9 @@
 Links use github.com/d-addison/luminumbra/blob/<sha>/<path> (or tree).
 Absent commits and unavailable trees fail separately from broken paths.
 --fetch-missing opts into one blobless depth-one fetch per absent commit and
-one blobless root-tree fetch per commit with unavailable trees. Fetching is
+one blobless depth-one commit fetch, without negotiation, per commit whose root
+or ancestor trees are unavailable. Requests name commits, never tree IDs, so
+remotes that refuse arbitrary object IDs still serve them. Fetching is
 deterministic: a pinned commit is reachable from the remote or reported by name.
 It is opt-in because it writes to the clone's object store; CI workspaces are throwaway.
 Object probes never fetch implicitly, including in partial clones.
@@ -129,17 +131,61 @@ def scan(root):
 def check_links(root, links, fetch_missing=False, remote="origin"):
     available = {}
     exists = {}
-    trees = {}
+    tree_fetches = {}
     findings = []
+
+    def present(object_name):
+        return git(root, "cat-file", "-e", object_name).returncode == 0
 
     def path_exists(link):
         object_name = f"{link.commit}:{link.path}"
-        if git(root, "cat-file", "-e", object_name).returncode == 0:
+        if present(object_name):
             return True
         # Blobless fetches omit contents; resolving a tree entry needs no blob.
         return git(root, "rev-parse", "--verify", object_name).returncode == 0
 
-    # Cache probes per commit/pair; only a tree fetch requires rechecking paths.
+    def probe(link):
+        """Classify a link as ok, broken or missing (trees to fetch).
+
+        Walks the root tree and each directory above the final path component, so
+        a partial clone that lacks any of those trees is "missing", never broken.
+        """
+        if link.path and path_exists(link):
+            return "ok"
+        if git(root, "ls-tree", "-z", "--full-tree", "--name-only", link.commit).returncode != 0:
+            return "missing"
+        if not link.path:
+            return "ok"
+        parts = [part for part in link.path.split("/") if part]
+        directories = parts if link.path.endswith("/") else parts[:-1]
+        for count in range(1, len(directories) + 1):
+            prefix = "/".join(directories[:count])
+            entry = git(root, "ls-tree", "-z", "--full-tree", link.commit, "--", prefix)
+            fields = entry.stdout.split(b"\t", 1)[0].split()
+            if entry.returncode != 0 or len(fields) != 3 or fields[1] != b"tree":
+                return "broken"
+            if not present(fields[2].decode("ascii")):
+                return "missing"
+        return "broken"
+
+    def fetch_trees(commit):
+        """Fetch one commit's trees once; True only when Git reports success."""
+        if commit not in tree_fetches:
+            # A commit already present locally is a negotiated "have", so a plain fetch of it
+            # sends nothing. Skipping negotiation makes the remote send its trees, and asking
+            # for the commit (not a tree ID) works on remotes that refuse arbitrary object IDs.
+            fetched = git(root, "-c", "fetch.negotiationAlgorithm=noop", "fetch", "--no-tags",
+                          "--depth=1", "--filter=blob:none", remote, commit, network=True)
+            tree_fetches[commit] = fetched.returncode == 0
+        return tree_fetches[commit]
+
+    def resolve(link):
+        status = probe(link)
+        if status == "missing" and fetch_missing and fetch_trees(link.commit):
+            status = probe(link)
+        return status
+
+    # Cache probes per commit/pair; one tree fetch per commit serves every path.
     for link in links:
         if not link.path and link.kind == "blob":
             findings.append(Finding(link, "MALFORMED-LINK"))
@@ -148,39 +194,25 @@ def check_links(root, links, fetch_missing=False, remote="origin"):
             findings.append(Finding(link, "BROKEN-PIN"))
             continue
         if link.commit not in available:
-            present = git(root, "cat-file", "-e", link.commit + "^{commit}").returncode == 0
-            if not present and fetch_missing:
+            present_commit = present(link.commit + "^{commit}")
+            if not present_commit and fetch_missing:
                 fetched = git(root, "fetch", "--no-tags", "--depth=1", "--filter=blob:none", remote, link.commit,
                               network=True)
-                present = git(root, "cat-file", "-e", link.commit + "^{commit}").returncode == 0
-                present = present and fetched.returncode == 0
-            available[link.commit] = present
+                present_commit = present(link.commit + "^{commit}")
+                present_commit = present_commit and fetched.returncode == 0
+                # The fetch sent this commit's trees; repeating it would ask for the same thing.
+                tree_fetches[link.commit] = present_commit
+            available[link.commit] = present_commit
         if not available[link.commit]:
             findings.append(Finding(link, "UNAVAILABLE-COMMIT"))
             continue
-        if not link.path:
-            continue
         pair = (link.commit, link.path)
         if pair not in exists:
-            exists[pair] = path_exists(link)
-        if not exists[pair]:
-            if link.commit not in trees:
-                readable = git(root, "ls-tree", "-z", "--name-only", link.commit).returncode == 0
-                if not readable and fetch_missing:
-                    # Revision peeling can load the missing tree on older Git.
-                    tree = git(root, "log", "-1", "--format=%T", "--no-walk", "--no-show-signature",
-                               "--no-notes", "--no-patch", link.commit, "--")
-                    if tree.returncode == 0 and re.fullmatch(rb"[0-9a-f]{40}", tree.stdout.strip()):
-                        fetched = git(root, "fetch", "--no-tags", "--filter=blob:none", remote,
-                                      tree.stdout.decode("ascii").strip(), network=True)
-                        readable = git(root, "ls-tree", "-z", "--name-only", link.commit).returncode == 0
-                        readable = readable and fetched.returncode == 0
-                        if readable:
-                            exists[pair] = path_exists(link)
-                trees[link.commit] = readable
-            if not exists[pair]:
-                condition = "BROKEN-PIN" if trees[link.commit] else "UNAVAILABLE-TREE"
-                findings.append(Finding(link, condition))
+            exists[pair] = resolve(link)
+        if exists[pair] == "broken":
+            findings.append(Finding(link, "BROKEN-PIN"))
+        elif exists[pair] != "ok":
+            findings.append(Finding(link, "UNAVAILABLE-TREE"))
     return sorted(findings, key=lambda finding: (finding.link.file, finding.link.line))
 
 
