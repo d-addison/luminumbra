@@ -194,6 +194,34 @@ TEST(CaptureVerdict, NewChecksRedQuietAndEveryFieldRoundTrips) {
                         {"unaudited_chunks", 0}}));
     }
 }
+TEST(CaptureVerdict, UnauditedWaterChunksNeverPassTheWaterChecks) {
+    struct Case {
+        WaterMeshHorizonFrame second;
+        const char* above;
+        const char* vertical;
+    };
+    // The first frame is fully audited and clean; the second varies.
+    for (const auto& [second, above, vertical] : {Case{{0, 0, 0, 8, 0}, "pass", "pass"},
+                                                  Case{{0, 0, 0, 8, 1}, "unmeasured", "unmeasured"},
+                                                  Case{{4, 4, 0, 8, 1}, "fail", "unmeasured"},
+                                                  Case{{0, 0, 3, 8, 2}, "unmeasured", "fail"}}) {
+        CaptureVerdict verdict;
+        auto frame = Frame(0, -21.3, 40);
+        frame.water_mesh_horizon = WaterMeshHorizonFrame{0, 0, 0, 8, 0};
+        ASSERT_TRUE(verdict.append(frame));
+        frame = Frame(1, -21.0, 40);
+        frame.water_mesh_horizon = second;
+        ASSERT_TRUE(verdict.append(frame));
+        const auto above_check = FindCheck(verdict, "water_above_horizon");
+        const auto vertical_check = FindCheck(verdict, "water_near_vertical");
+        EXPECT_EQ(above_check.at("status"), above);
+        EXPECT_EQ(vertical_check.at("status"), vertical);
+        EXPECT_EQ(above_check.at("measured").is_null(), std::string_view(above) == "unmeasured");
+        EXPECT_EQ(vertical_check.at("measured").is_null(),
+                  std::string_view(vertical) == "unmeasured");
+    }
+}
+
 TEST(CaptureVerdict, NewChecksAreAbsentForLegacyAndUnmeasuredOutsideNight) {
     CaptureVerdict legacy;
     ASSERT_TRUE(legacy.append(Frame(0, 0, 40)));

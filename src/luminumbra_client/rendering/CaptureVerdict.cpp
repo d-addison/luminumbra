@@ -390,6 +390,7 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
     bool glow_input = false;
     bool step_input = false;
     bool water_input = false;
+    bool water_unaudited = false;
     bool glow_measured = false;
     bool step_measured = false;
     double glow_max = -std::numeric_limits<double>::infinity();
@@ -427,6 +428,7 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
         if (frame.water_mesh_horizon.has_value()) {
             water_input = true;
             const auto& water = *frame.water_mesh_horizon;
+            water_unaudited = water_unaudited || water.unaudited_chunks > 0;
             maxima.above_horizon_triangles =
                 std::max(maxima.above_horizon_triangles, water.above_horizon_triangles);
             maxima.tilted_above_horizon_triangles = std::max(maxima.tilted_above_horizon_triangles,
@@ -460,21 +462,30 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
         checks.push_back(std::move(check));
     }
     if (water_input) {
-        auto check = Check(
-            "water_above_horizon",
-            maxima.tilted_above_horizon_triangles,
-            kWaterMaxTiltedAboveHorizonTriangles,
-            maxima.tilted_above_horizon_triangles > kWaterMaxTiltedAboveHorizonTriangles ? "fail"
-                                                                                         : "pass",
-            "tilted chunk water triangles entirely above the eye plane");
+        // A chunk the audit could not read may hide the defect, so the checks
+        // only pass when every chunk was audited. A measured excess still fails.
+        const auto water_check = [water_unaudited](const char* id,
+                                                   std::uint64_t maximum,
+                                                   std::uint64_t limit,
+                                                   const char* detail) {
+            const bool failed = maximum > limit;
+            const bool unmeasured = water_unaudited && !failed;
+            return Check(id,
+                         unmeasured ? Json(nullptr) : Json(maximum),
+                         limit,
+                         failed ? "fail" : (unmeasured ? "unmeasured" : "pass"),
+                         detail);
+        };
+        auto check = water_check("water_above_horizon",
+                                 maxima.tilted_above_horizon_triangles,
+                                 kWaterMaxTiltedAboveHorizonTriangles,
+                                 "tilted chunk water triangles entirely above the eye plane");
         check["max_above_horizon_triangles"] = maxima.above_horizon_triangles;
         checks.push_back(std::move(check));
-        checks.push_back(
-            Check("water_near_vertical",
-                  maxima.near_vertical_triangles,
-                  kWaterMaxNearVerticalTriangles,
-                  maxima.near_vertical_triangles > kWaterMaxNearVerticalTriangles ? "fail" : "pass",
-                  "near-vertical nondegenerate chunk water triangles"));
+        checks.push_back(water_check("water_near_vertical",
+                                     maxima.near_vertical_triangles,
+                                     kWaterMaxNearVerticalTriangles,
+                                     "near-vertical nondegenerate chunk water triangles"));
     }
 }
 
