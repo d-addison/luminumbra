@@ -2929,6 +2929,31 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(sorted(registered), sorted(discovered))
         self.assertEqual(len(registered), len(set(registered)))
 
+    def test_ucrt64_guard_is_the_required_runaway_preparation_bound(self):
+        # The UCRT64 gate ID names the horizon-preparation bound that the UCRT64 lane runs.
+        source = (ROOT / "test/performance/initial_world_loading_perf_test.cpp").read_text(encoding="utf-8")
+        limit = re.search(r"^constexpr double kRunawayPrepLimitMs = ([0-9.]+);$", source, re.MULTILINE)
+        self.assertIsNotNone(limit)
+        self.assertIn("EXPECT_LT(prep_ms, kRunawayPrepLimitMs);", source)
+        ids = [item for item in gate.GATE_IDS if item.startswith("ucrt64-")]
+        self.assertEqual(len(ids), 1)
+        seconds = re.fullmatch(r"ucrt64-(\d+)-second-guard", ids[0])
+        self.assertIsNotNone(seconds, ids[0])
+        self.assertEqual(int(seconds[1]) * 1000, float(limit[1]))
+        # Manual tests are excluded from the lane (-LE manual), so the target must stay unlabelled.
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        branch = cmake.split("_lum_gtest_target STREQUAL initial_world_loading_perf_test)", 1)[1]
+        branch = branch.split("elseif(", 1)[0]
+        self.assertIn("gtest_discover_tests(${_lum_gtest_target}", branch)
+        self.assertNotIn("manual", branch.replace("# ", "").split("gtest_discover_tests", 1)[1])
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ctest_shards", ROOT / "tools/ci/ctest_shards.py")
+        shards = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(shards)
+        self.assertGreater(shards.PROFILES["ucrt64"][2], int(seconds[1]), "the per-test leash must outlast the guard")
+        windows = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
+        self.assertIn("ctest_shards.py run --profile ucrt64", windows)
+
     def test_workflow_requires_gates_before_archive_and_publication(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         identity = workflow.index("      - name: Verify release identity and public tree")

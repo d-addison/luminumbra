@@ -717,7 +717,8 @@ public:
     // idempotent and never changes what a later frame renders. Extend this function, not
     // the call site, when another pass gains a prewarm step. Currently prewarms: Froxel
     // (both compute programs and both fixed-size volumes, when volumetric quality > 0),
-    // the glass OIT shaders (its targets stay lazy) and the lightning overlay shader.
+    // the glass OIT shaders (its targets stay lazy), the lightning overlay shader, and
+    // the luminance meter program and SSBO (its readback ring stays lazy).
     void prewarm_lazy_programs();
     RenderHealthSnapshot get_render_health_snapshot(bool drain_gl_errors = false) const;
     // Owner-thread lifetime allocation count for light/snapshot/upload/submission
@@ -960,6 +961,7 @@ public:
     float get_weather_intensity() const {
         return m_weather_intensity;
     }
+    std::size_t live_precipitation_particle_count() const;
     // push the SIM-DRIVEN weather render state (one-way, ). The
     // client samples the replicated WeatherSystem at the camera each frame and
     // calls this; the overlay + wetness response read m_weather_state. Also sets

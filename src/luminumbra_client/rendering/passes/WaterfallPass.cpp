@@ -57,7 +57,6 @@ void WaterfallPass::init_shader(const std::filesystem::path& root_path) {
     m_shader =
         std::make_unique<Shader>((root_path / "res/shaders/basic.vert").string().c_str(),
                                  (root_path / "res/shaders/waterfall.frag").string().c_str());
-    PassGl::label_gl_object(GL_PROGRAM, m_shader ? m_shader->Id() : 0u, "shader.waterfall");
 }
 
 void WaterfallPass::reset_shader() {

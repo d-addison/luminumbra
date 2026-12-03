@@ -3,6 +3,7 @@
 #include "app/FrameAttribution.h"
 #include "core/Log.h"
 #include "core/Profiler.h"
+#include "passes/PassGlHelpers.h"
 #include "rendering/AttributedGl.h"
 
 #include "Mesh.h"
@@ -224,6 +225,7 @@ void main() {
         return {};
     }
     auto prog = Luminumbra::Rendering::AttributedGl::CreateProgram(glCreateProgram);
+    PassGl::label_gl_object(GL_PROGRAM, prog, "shader.impostor_bake");
     glAttachShader(prog, vs);
     glAttachShader(prog, fs);
     {
@@ -341,8 +343,10 @@ RenderAtlas(const std::string& rootDir, const RenderPipeline& rp, const OctaImpo
     GLuint fbo = 0, depthRb = 0;
     glGenFramebuffers(1, &fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    Luminumbra::Rendering::PassGl::label_gl_object(GL_FRAMEBUFFER, fbo, "impostor_bake.fbo");
     auto makeColor = [&](GLuint& tex, GLenum attach) {
         glCreateTextures(GL_TEXTURE_2D, 1, &tex);
+        Luminumbra::Rendering::PassGl::label_gl_object(GL_TEXTURE, tex, "impostor_bake.tex");
         glTextureStorage2D(tex, 1, GL_RGBA8, atlas, atlas);
         glTextureParameteri(tex, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTextureParameteri(tex, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -357,6 +361,8 @@ RenderAtlas(const std::string& rootDir, const RenderPipeline& rp, const OctaImpo
     glDrawBuffers(2, drawBufs);
     glGenRenderbuffers(1, &depthRb);
     glBindRenderbuffer(GL_RENDERBUFFER, depthRb);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_RENDERBUFFER, depthRb, "impostor_bake.depthrb");
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, atlas, atlas);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthRb);
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
@@ -463,6 +469,7 @@ ImpostorBakeResult BakeTreeImpostorAtlas(const std::string& outPpmPath,
                                          const std::string& rootDir,
                                          const RenderPipeline& rp,
                                          const OctaImpostorGrid& grid) {
+    PassGl::ScopedDebugGroup group("impostor_bake");
     ImpostorBakeResult out;
     RenderedAtlas ra = RenderAtlas(rootDir, rp, grid);
     out.atlas_size = ra.size;
@@ -523,6 +530,7 @@ ImpostorBakeResult BakeTreeImpostorAtlas(const std::string& outPpmPath,
 ImpostorAtlasTextures BakeTreeImpostorAtlasToTextures(const std::string& rootDir,
                                                       const RenderPipeline& rp,
                                                       const OctaImpostorGrid& grid) {
+    PassGl::ScopedDebugGroup group("impostor_bake");
     ImpostorAtlasTextures out;
     RenderedAtlas ra = RenderAtlas(rootDir, rp, grid);
     out.alpha_coverage = ra.alpha_coverage;

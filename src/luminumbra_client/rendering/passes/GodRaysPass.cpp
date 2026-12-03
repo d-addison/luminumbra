@@ -15,7 +15,6 @@ void GodRaysPass::init_shader(const std::filesystem::path& root_path) {
     // Screen-space crepuscular rays.
     m_shader = std::make_unique<Shader>((root_path / "res/shaders/ssao.vert").string().c_str(),
                                         (root_path / "res/shaders/god_rays.frag").string().c_str());
-    PassGl::label_gl_object(GL_PROGRAM, m_shader ? m_shader->Id() : 0u, "shader.god_rays");
     if (m_shader && m_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("god_rays");
             layout && !m_shader->ValidateLayout(*layout)) {
