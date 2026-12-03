@@ -1282,3 +1282,7 @@ discarded without a row; its passes cannot enter the next presentation. A render
 abandoned before presentation on exit also produces no row.
 The timing is a diagnostic: it adds a second set of timestamp queries, so
 compare frame times with and without the flag before reading absolute numbers.
+
+For Windows OpenGL frame captures, named groups and resource labels, use the
+[GPU capture recipe](gpu-capture-recipe.md). It covers RenderDoc, Nsight Graphics,
+native evidence and comparison with the separate CPU-side PIX capture.
