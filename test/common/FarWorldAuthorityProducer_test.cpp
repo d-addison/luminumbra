@@ -366,6 +366,47 @@ TEST(FarWorldAuthorityProducer, TickVisitsOnlyChangesAndCopyVisitsOnlyRequestedC
     EXPECT_EQ(producer.tick().visited, 0u);
 }
 
+TEST(FarWorldAuthorityProducer, IndexCeilingIsIndependentOfWindowSlots) {
+    for (const auto records :
+         {Producer::kSlots + 1, Producer::kMaxIndexRecords, Producer::kMaxIndexRecords + 1}) {
+        auto limits = Limits();
+        limits.index_records = records;
+        Producer producer(limits);
+        Producer::Images images;
+        const auto expected = records <= Producer::kMaxIndexRecords
+                                  ? Producer::Error::None
+                                  : Producer::Error::InvalidLimits;
+        EXPECT_EQ(producer.copy_published({0, 0, 0, 0}, images), expected);
+        std::array<Save::AuthorityWindow, Producer::kSlots + 1> windows{};
+        EXPECT_FALSE(producer.set_wanted(windows));
+    }
+}
+
+TEST(FarWorldAuthorityProducer, EnlargedIndexStillBoundsPublishedImageSelection) {
+    auto limits = Limits();
+    limits.index_records = 2 * Producer::kSlots + 1;
+    limits.query_columns = limits.index_records;
+    Producer producer(limits);
+    for (std::size_t x = 0; x < limits.index_records; ++x) {
+        auto chunk = std::make_shared<Chunk>(IVec3{static_cast<int>(x), 0, 0});
+        chunk->set_state(ChunkState::Idle);
+        chunk->set_water_authority();
+        chunk->current_water_resolution.store(4);
+        chunk->water_bed_mm.assign(16, 0);
+        chunk->water_depth_mm.assign(16, 0);
+        producer.changes()->membership(chunk, false, true);
+    }
+    Producer::Images images;
+    ASSERT_EQ(producer.copy_published({0, 0, 0, 0}, images), Producer::Error::None);
+    ASSERT_EQ(images.size(), 1u);
+    const auto last = static_cast<int>(2 * Producer::kSlots);
+    EXPECT_EQ(producer.copy_published({0, last, 0, 0}, images), Producer::Error::IndexCapacity);
+    EXPECT_EQ(images.size(), 1u);
+    // Exact selection capacity still succeeds.
+    EXPECT_EQ(producer.copy_published({0, last - 1, 0, 0}, images), Producer::Error::None);
+    EXPECT_EQ(images.size(), 2 * Producer::kSlots);
+}
+
 TEST(FarWorldAuthorityProducer, IndexAndCopyRefusalsPreserveOutput) {
     auto limits = Limits();
     limits.index_records = 1;
