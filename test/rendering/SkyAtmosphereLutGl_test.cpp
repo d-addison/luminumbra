@@ -121,7 +121,11 @@ FenceTracker& Tracker() {
 }
 
 GLsync APIENTRY RecordFirstFence(GLenum condition, GLbitfield flags) {
-    GLsync sync = Tracker().fence(condition, flags);
+    const auto fence = Tracker().fence;
+    if (fence == nullptr) {
+        return nullptr;
+    }
+    GLsync sync = fence(condition, flags);
     if (Tracker().first == nullptr) {
         Tracker().first = sync;
     }
@@ -147,7 +151,12 @@ TextureTracker& Textures() {
 }
 
 void APIENTRY RecordTextures(GLsizei count, GLuint* textures) {
-    Textures().gen(count, textures);
+    const auto gen = Textures().gen;
+    if (gen == nullptr) {
+        std::fill_n(textures, count, 0u);
+        return;
+    }
+    gen(count, textures);
     Textures().names.insert(Textures().names.end(), textures, textures + count);
 }
 
