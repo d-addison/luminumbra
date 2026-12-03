@@ -237,7 +237,8 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn(guard, live)
         self.assertLess(live.index(guard), live.index("debug_water_grid_at("))
         self.assertNotIn("GetTerrainHeightAt(", live[:live.index("debug_water_grid_at(")])
-        detect = compact(body(source, "std::vector<WaterfallSite> DetectWaterfalls("))
+        detect_source = read(ROOT / "src/luminumbra_common/world/WaterfallSites.cpp")
+        detect = compact(body(detect_source, "std::vector<WaterfallSite> DetectWaterfalls("))
         self.assertIn("site.terrain_anchors = std::array{", detect)
         self.assertIn("site.terrain_anchors_known = 1;", detect)
         for endpoint in ("crest", "foot"):

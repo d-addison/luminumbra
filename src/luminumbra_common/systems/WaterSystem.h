@@ -178,8 +178,10 @@ public:
         return m_regional_work;
     }
     // Explicit simulation admission; session integration is separate. The supplied
-    // schedule is authoritative and contains at most 832 due owners. Admission uses
-    // at most 64 anchors, 256 source components and 832 candidates;
+    // schedule is authoritative; planning filters it to admitted due owners. Admission uses
+    // at most RegionalWater::kMaxSimulationColumns candidates from
+    // RegionalWater::kMaxSimulationAnchors anchors and
+    // RegionalWater::kMaxSimulationSources explicit sources and generated crests combined;
     // only funded columns may read committed payloads or generate terrain.
     // Parking pressure defers the whole call without publishing accounting.
     void UpdateRegionalFromSimulation(entt::registry& registry,
