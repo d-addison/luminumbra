@@ -71,10 +71,17 @@ PY_FLAG = re.compile(r'[rRuU]?(["\'])(--[a-z0-9][a-z0-9-]*)\1')
 # ``;``, ``{`` or ``}`` (so a second declaration on the same line is seen).
 # Comments and literals are blanked by strip_c before this runs.
 BOUNDARY = re.compile(r"(?:^|(?<=[;{}]))\s*", re.MULTILINE)
-LAYOUT = re.compile(r"\blayout\s*\(")
-UNIFORM = re.compile(r"\s*uniform\s+"
-                     r"(?:(?:highp|mediump|lowp)\s+)?"
-                     r"\w+\s+([A-Za-z_]\w*)(?=\s*(?:\[|[=,;]))")
+# Qualifiers that may stand before or after ``uniform``, in any order: precision,
+# memory, and ``layout(...)`` groups (whose extent comes from layout_groups).
+QUALIFIER = re.compile(r"\s*(?P<token>(?P<layout>layout\s*\()"
+                       r"|(?:highp|mediump|lowp|readonly|writeonly|coherent|volatile|restrict)(?=\s)"
+                       r"|(?P<uniform>uniform)(?=\s))")
+POST_QUALIFIER = re.compile(r"\s*(?:(?P<layout>layout\s*\()"
+                            r"|(?:highp|mediump|lowp|readonly|writeonly|coherent|volatile|restrict)(?=\s))")
+TYPED_NAME = re.compile(r"\s*\w+\s+([A-Za-z_]\w*)(?=\s*(?:\[|[=,;]))")
+# Parentheses for layout_groups: a layout opener, a bare parenthesis, or a
+# statement boundary, which no layout qualifier can span.
+GROUP_TOKENS = re.compile(r"(?P<layout>\blayout\s*\()|(?P<open>\()|(?P<close>\))|(?P<stop>[;{}])")
 # One token stream for the compute check: a layout opener, a bare parenthesis,
 # or a work-group size assignment (``local_size_x = 8``, ``local_size_x_id = 3``).
 LAYOUT_TOKENS = re.compile(r"(?P<layout>\blayout\s*\()|(?P<paren>[()])"
@@ -183,26 +190,93 @@ def casing_findings(path: str, stem: str, suffix: str) -> list[tuple[str, str]]:
     return []
 
 
+def layout_groups(code: str) -> tuple[dict[int, int], bool]:
+    """Map each ``layout(`` opener's end to the position of its balanced ``)``.
+
+    One pass with a parenthesis stack. A statement boundary (``;``, ``{``,
+    ``}``) abandons every open group, because no layout qualifier spans one:
+    those openers are unclosed and get no entry. The flag is True when any
+    opener is unclosed.
+    """
+    closes: dict[int, int] = {}
+    stack: list[int | None] = []
+    layouts, unclosed = 0, False
+    for token in GROUP_TOKENS.finditer(code):
+        if token["stop"]:
+            unclosed = unclosed or layouts > 0
+            stack.clear()
+            layouts = 0
+        elif token["close"]:
+            if stack and (opener := stack.pop()) is not None:
+                closes[opener] = token.start()
+                layouts -= 1
+        else:
+            opener = token.end() if token["layout"] else None
+            stack.append(opener)
+            layouts += opener is not None
+    return closes, unclosed or layouts > 0
+
+
+def declaration_after_uniform(code: str, cursor: int, closes: dict[int, int]):
+    """Skip qualifiers after ``uniform``; match ``type name`` and return the match or None."""
+    while token := POST_QUALIFIER.match(code, cursor):
+        if token["layout"]:
+            close = closes.get(token.end())
+            if close is None:
+                return None
+            cursor = close + 1
+        else:
+            cursor = token.end()
+    return TYPED_NAME.match(code, cursor)
+
+
+def declaration_at(code: str, start: int, closes: dict[int, int], memo: dict):
+    """Match ``qualifiers uniform qualifiers type name`` at a statement start.
+
+    ``memo`` maps each qualifier token's start to the result of the chain from
+    that token, so a run of qualifiers is walked once however many candidate
+    starts fall inside it.
+    """
+    path, cursor, declaration = [], start, None
+    while token := QUALIFIER.match(code, cursor):
+        key = token.start("token")
+        if key in memo:
+            declaration = memo[key]
+            break
+        path.append(key)
+        if token["uniform"]:
+            declaration = declaration_after_uniform(code, token.end(), closes)
+            break
+        if token["layout"]:
+            close = closes.get(token.end())
+            if close is None:
+                break
+            cursor = close + 1
+        else:
+            cursor = token.end()
+    for key in path:
+        memo[key] = declaration
+    return declaration
+
+
 def uniform_names(code: str):
     """Split declarations at commas outside array suffixes and initializers.
 
-    A layout qualifier ends at the first ``)`` after its opener. That position
-    is looked up once and reused until the scan passes it, and a failed
-    candidate resumes after the whitespace it consumed, so neither many
-    unclosed ``layout(`` openers nor long blank runs rescan the same text.
+    A layout qualifier ends at its balanced ``)`` (see layout_groups) and an
+    unclosed one fails only its own candidate, so later declarations are still
+    scanned. Memory and precision qualifiers may stand on either side of
+    ``uniform``. Each qualifier chain is walked once and a failed candidate
+    resumes after the whitespace it consumed, so neither many unclosed
+    ``layout(`` openers, long qualifier runs nor long blank runs rescan the
+    same text.
     """
-    position, close = 0, -1
+    closes, _ = layout_groups(code)
+    memo: dict[int, object] = {}
+    position = 0
     while position <= len(code) and (boundary := BOUNDARY.search(code, position)):
         start = boundary.end()
         position = start + 1
-        layout = LAYOUT.match(code, start)
-        if layout:
-            if close < layout.end():
-                close = code.find(")", layout.end())
-                if close == -1:
-                    close = len(code)
-            start = close + 1
-        declaration = UNIFORM.match(code, start)
+        declaration = declaration_at(code, start, closes, memo)
         if not declaration:
             continue
         end = code.find(";", declaration.end())
@@ -254,6 +328,8 @@ def shader_findings(path: str, text: str) -> list[tuple[str, str]]:
     if suffix in SHADER and declares_local_size(code) != (suffix == ".comp"):
         found.append(("shader-stage-extension", name))
     if suffix in SHADER:
+        if layout_groups(code)[1]:
+            found.append(("shader-layout-unclosed", name))
         found.extend(("uniform-prefix", uniform) for uniform in uniform_names(code)
                      if not uniform.startswith("u_"))
     return found

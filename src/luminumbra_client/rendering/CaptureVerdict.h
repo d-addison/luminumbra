@@ -46,10 +46,15 @@ struct CaptureVerdictFrame {
     std::optional<double> horizon_bright_band_excess = std::nullopt;
     std::optional<WaterMeshHorizonFrame> water_mesh_horizon = std::nullopt;
     FrameDefectMetrics defects{};
+    std::uint64_t precipitation_particles = 0; // Live rain, snow and splash particles.
+    // Evaluate specks only after weather is dry and rendered precipitation has drained.
     bool bright_specks_evaluated() const;
     bool likely_bright_specks() const;
-    // Match the overlay's driven-state / legacy type-and-intensity resolution.
-    void set_rendered_weather(const WeatherRenderState& state, WeatherType type, float intensity);
+    // Match overlay weather resolution and retain live rain, snow and impact splash counts.
+    void set_rendered_weather(const WeatherRenderState& state,
+                              WeatherType type,
+                              float intensity,
+                              std::size_t live_precipitation_particles);
 };
 
 struct CaptureVerdictResult {

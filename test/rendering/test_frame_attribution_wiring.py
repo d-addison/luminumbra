@@ -21,12 +21,91 @@ def compact(text):
     return re.sub(r"\s+", " ", text).strip()
 
 
-def block(text, marker):
-    """Extract balanced C++ braces, ignoring comments and string literals."""
-    masked = re.sub(
-        r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+def mask_cpp(text):
+    """Preserve offsets while masking comments, quoted literals and C++ raw strings."""
+    return re.sub(
+        r'//[^\n]*|/\*.*?\*/|R"(?P<delimiter>[^ ()\\\t\r\n]{0,16})\(.*?\)(?P=delimiter)"|'
+        r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
         lambda match: " " * len(match.group()), text, flags=re.S,
     )
+
+
+def cpp_functions(masked):
+    """Walk brace depth; nested blocks and lambdas belong to the outer named function.
+
+    Each returned range includes the signature and constructor initializer list.
+    Class scopes qualify inline methods; namespace scopes do not affect registry names.
+    The walk and its prefix scans are bounded by the source file's byte length.
+    """
+    scopes = []
+    functions = []
+    boundary = 0
+    active = None
+    for token in re.finditer(r"[{};]", masked):
+        position = token.start()
+        if token.group() == "{":
+            prefix = masked[boundary:position]
+            scope_name = None
+            function = None
+            if active is None:
+                class_match = re.search(r"\b(?:class|struct)\s+([\w:]+)[^;{}()]*$", prefix)
+                signature = re.search(r"(?<![\w:])((?:\w+::)*~?\w+)\s*\(", prefix)
+                if class_match:
+                    scope_name = class_match[1]
+                elif signature and signature[1] not in (
+                        "if", "for", "while", "switch", "catch", "static_assert", "decltype"):
+                    name = signature[1]
+                    classes = [entry[0] for entry in scopes if entry[0]]
+                    if "::" not in name and classes:
+                        name = "::".join((*classes, name))
+                    function = [name, boundary + signature.start(), position, None]
+                    functions.append(function)
+                    active = function
+            scopes.append((scope_name, function))
+        elif token.group() == "}" and scopes:
+            _, function = scopes.pop()
+            if function is not None:
+                function[3] = position
+                active = None
+        boundary = position + 1
+    return [entry for entry in functions if entry[3] is not None]
+
+
+def program_creation_sites(source):
+    """Find creation calls, excluding factory declarations/definitions themselves."""
+    masked = mask_cpp(source)
+    functions = cpp_functions(masked)
+    pattern = re.compile(
+        r"std\s*::\s*make_unique\s*<\s*(?:Rendering\s*::\s*)?(?:Shader|StaticDrawPass)\s*>\s*\("
+        r"|\b(?:CreateCachedComputeProgram|create_compute_program|compile_compute|compile_compute_program)\s*\("
+        r"|\bAttributedGl\s*::\s*CreateProgram\s*\(\s*glCreateProgram\b"
+    )
+    hits = list(pattern.finditer(masked))
+    # A Shader value member also compiles when its constructor initializer runs.
+    # Discover member names from class declarations rather than pinning 'shader'.
+    members = re.findall(r"\b(?:Rendering::)?Shader\s+(\w+)\s*;", masked)
+    for member in members:
+        hits.extend(re.finditer(r"(?::|,)\s*(" + re.escape(member) + r")\s*\(", masked))
+    sites = []
+    for hit in sorted(hits, key=lambda match: match.start()):
+        owner = next((entry for entry in functions if entry[1] <= hit.start() < entry[3]), None)
+        if owner is None:
+            # Forward declarations have no function body and do not create programs.
+            if (re.search(r"(?:AttributedGl::Program|ComputeProgramResult)\s+$", masked[:hit.start()]) and
+                    re.match(r"\([^;{}]*\)\s*;", masked[masked.index("(", hit.start()):])):
+                continue
+            sites.append(("<global>", hit.start()))
+            continue
+        # A function's own name in its signature is a definition, not a call.
+        if hit.start() < owner[2] and hit.group().split("(")[0].strip() == owner[0].split("::")[-1]:
+            continue
+        sites.append((owner[0], hit.start()))
+    return sites
+
+
+def block(text, marker):
+    """Extract balanced C++ braces, ignoring comments and string literals."""
+    masked = mask_cpp(text)
     start = masked.index("{", text.index(marker))
     depth = 1
     for index in range(start + 1, len(masked)):
@@ -964,6 +1043,191 @@ class RenderPassMetadataWiring(unittest.TestCase):
         self.assertIn("BuildSchema();", block(refresh_cache, "if (passes_.empty())"))
         self.assertNotIn("clear()", refresh_cache)
         self.assertIn("++schema_build_count_;", block(cache, "void BuildSchema()"))
+
+
+class ProgramCreationCoverage(unittest.TestCase):
+    # Keys are relative to the client source root and name the outermost function.
+    # Startup values name an anchor file, function, and call; prewarm values name
+    # a call in prewarm_lazy_programs. Exemptions retain their reachability evidence.
+    PROGRAM_SITES = {
+        ('rendering/RenderPipeline.cpp', 'PostPass::init'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::startup', 'm_post_pass->init('),
+        ('rendering/RenderPipeline.cpp', 'RenderPipeline::init_shaders'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::startup', 'init_shaders('),
+        ('rendering/passes/WaterfallPass.cpp', 'WaterfallPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_waterfall_pass->init_shader('),
+        ('rendering/passes/WaterPass.cpp', 'WaterPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_water_pass->init_shader('),
+        ('rendering/passes/TaauPass.cpp', 'TaauPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_taau_pass->init_shader('),
+        ('rendering/passes/SkyboxPass.cpp', 'SkyboxPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_skybox_pass->init_shader('),
+        ('rendering/passes/ShadowPass.cpp', 'ShadowPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_shadow_pass->init_shader('),
+        ('rendering/passes/PlantProcgenPass.cpp', 'PlantProcgenPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_plant_procgen_pass->init_shader('),
+        ('rendering/passes/ParticlePass.cpp', 'ParticlePass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_particle_pass->init_shader('),
+        ('rendering/passes/GroundDecalPass.cpp', 'GroundDecalPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_ground_decal_pass->init_shader('),
+        ('rendering/passes/GodRaysPass.cpp', 'GodRaysPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_god_rays_pass->init_shader('),
+        ('rendering/passes/AerialPass.cpp', 'AerialPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_aerial_pass->init_shader('),
+        ('rendering/passes/FoliagePass.cpp', 'FoliagePass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_foliage_pass->init_shader('),
+        ('rendering/passes/LightingPass.cpp', 'LightingPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_lighting_pass->init_shader('),
+        ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::init_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_debug_view_pass->init_shader('),
+        ('rendering/passes/SsaoPass.cpp', 'SsaoPass::init_shaders'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_ssao_pass->init_shaders('),
+        ('rendering/passes/GBufferPass.cpp', 'GBufferPass::init_geometry_shader'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_gbuffer_pass->init_geometry_shader('),
+        ('rendering/passes/GBufferPass.cpp', 'GBufferPass::init_instanced_static_mesh'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::startup', 'm_gbuffer_pass->init_instanced_static_mesh('),
+        ('rendering/passes/GBufferPass.cpp', 'GBufferPass::init_skinned_mesh'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::startup', 'm_gbuffer_pass->init_skinned_mesh('),
+        ('rendering/passes/FoliagePass.cpp', 'FoliagePass::init_compute'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_foliage_pass->init_compute('),
+        ('rendering/passes/FoliagePass.cpp', 'compile_compute_program'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_shaders', 'm_foliage_pass->init_compute('),
+        ('rendering/SkyAtmosphereLut.ipp', 'compile_compute'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_sky_lut', 'm_sky_lut.prewarm_gpu_compute('),
+        ('rendering/SkyAtmosphereLut.ipp', 'SkyAtmosphereLut::ensure_skyview_compute_resources'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_sky_lut', 'm_sky_lut.prewarm_gpu_compute('),
+        ('rendering/SkyAtmosphereLut.ipp', 'SkyAtmosphereLut::prewarm_gpu_compute'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_sky_lut', 'm_sky_lut.prewarm_gpu_compute('),
+        ('rendering/SkyAtmosphereLut.ipp', 'SkyAtmosphereLut::build_sky_lut_gpu_init'):
+            ("startup", "rendering/RenderPipeline.cpp", 'RenderPipeline::init_sky_lut', 'm_sky_lut.prewarm_gpu_compute('),
+        ("rendering/WorldLoadingVisualizer.cpp", "WorldLoadingVisualizer::Startup"):
+            ("startup", "main_client.cpp", "main", "g_loading_visualizer->Startup("),
+        ('rendering/passes/FroxelPass.cpp', 'FroxelPass::ensure_initialized'):
+            ("prewarm", 'm_froxel_pass->prewarm('),
+        ('rendering/passes/GlassOitPass.cpp', 'GlassOitPass::build_accum_shader'):
+            ("prewarm", 'm_glass_oit_pass->prewarm('),
+        ('rendering/passes/GlassOitPass.cpp', 'GlassOitPass::build_resolve_shader'):
+            ("prewarm", 'm_glass_oit_pass->prewarm('),
+        ('rendering/passes/LightingPass.cpp', 'LightingPass::build_lightning_overlay_shader'):
+            ("prewarm", 'm_lighting_pass->prewarm_lightning_overlay('),
+        ('rendering/passes/LuminanceMeterPass.cpp', 'create_compute_program'):
+            ("prewarm", 'm_luminance_meter_pass->prewarm('),
+        ('rendering/passes/LuminanceMeterPass.cpp', 'LuminanceMeterPass::ensure_reduce_program'):
+            ("prewarm", 'm_luminance_meter_pass->prewarm('),
+        ('rendering/GBufferTargets.cpp', 'GBufferDiagnosticCapture::variant'):
+            ("exempt", 'Opt-in diagnostic ids variant; developer diagnostics are off by default.'),
+        ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::SurfaceState::variant'):
+            ("exempt", 'Opt-in diagnostic surface variant; developer diagnostics are off by default.'),
+        ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::begin_frame'):
+            ("exempt", 'Opt-in identity snapshot variant; developer diagnostics are off by default.'),
+        ('rendering/passes/DebugViewPass.cpp', 'DebugViewPass::execute'):
+            ("exempt", 'Opt-in contribution view variant; developer diagnostics are off by default.'),
+        ('rendering/passes/LightingPass.cpp', 'LightingPass::prepare_contributions'):
+            ("exempt", 'Opt-in LUMIN_DIAG_CONTRIBUTIONS variant; developer diagnostics are off by default.'),
+        ('rendering/passes/GBufferPass.cpp', 'GBufferPass::execute'):
+            ("exempt", 'Dormant authored static draws: set_authored_static_draws has no production caller, pinned below.'),
+        ('rendering/passes/StaticDrawPass.cpp', 'StaticDrawPass::Impl::Impl'):
+            ("exempt", 'Dormant authored static draws in shipped play; static preview constructs this eagerly at startup.'),
+        ('rendering/static_preview/StaticRenderer.cpp', 'StaticRenderer::Impl::Impl'):
+            ("exempt", 'Static preview eagerly builds its program in its renderer constructor, outside the world frame loop.'),
+        ('rendering/ImpostorBake.cpp', 'CompileBakeProgram'):
+            ("exempt", 'Atlas bake helper for offline tooling and startup baking, outside the world frame loop.'),
+        ('rendering/Shader.cpp', 'LoadProgramBinary'):
+            ("exempt", 'Shader cache/factory internals, also used by explicit Shader::Reload.'),
+        ('rendering/Shader.cpp', 'Shader::buildProgram'):
+            ("exempt", 'Shader cache/factory internals, also used by explicit Shader::Reload.'),
+        ('rendering/Shader.cpp', 'CreateCachedComputeProgram'):
+            ("exempt", 'Compute program cache/factory internals; callers are classified separately.'),
+        ('ui/Rml_Interfaces.cpp', 'RmlRenderer::RmlRenderer'):
+            ("exempt", 'UI renderer startup, not the world frame loop.'),
+        ('ui/gl3/RmlUi_Renderer_GL3.cpp', 'CreateProgram'):
+            ("exempt", 'UI renderer startup through CreateShaders, not the world frame loop.'),
+    }
+
+    def test_every_program_creation_has_a_live_startup_prewarm_or_exemption(self):
+        sites = set()
+        for path in sorted(CLIENT.rglob("*")):
+            if path.suffix not in (".cpp", ".ipp"):
+                continue
+            relative = path.relative_to(CLIENT).as_posix()
+            for function, _ in program_creation_sites(read(path)):
+                sites.add((relative, function))
+        for file, function in sorted(sites):
+            with self.subTest(file=file, function=function):
+                entry = self.PROGRAM_SITES.get((file, function))
+                self.assertIsNotNone(
+                    entry, f"{file}: {function}: unclassified program creation; classify it, "
+                    "and if it runs after startup add it to prewarm_lazy_programs")
+                if entry is not None and re.match(
+                        r"(?:execute(?:$|_)|draw|render|geometry_pass)", function.split("::")[-1], re.I):
+                    self.assertIn(entry[0], ("prewarm", "exempt"),
+                                  f"{file}: {function}: per-frame creation needs prewarm or an explicit exemption")
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        prewarm = compact(mask_cpp(block(pipeline, "void RenderPipeline::prewarm_lazy_programs()")))
+        for (file, function), entry in self.PROGRAM_SITES.items():
+            with self.subTest(file=file, function=function):
+                self.assertTrue((file, function) in sites,
+                                f"{file}: {function}: stale registry entry has no creation site")
+            with self.subTest(file=file, function=function, category=entry[0]):
+                if entry[0] == "exempt":
+                    self.assertTrue(entry[1].strip(), f"{file}: {function}: exemption needs a non-empty reason")
+                elif entry[0] == "prewarm":
+                    self.assertIn(entry[1], prewarm,
+                                  f"{file}: {function}: missing prewarm_lazy_programs anchor {entry[1]}")
+                elif entry[0] == "startup":
+                    _, anchor_file, anchor_function, call = entry
+                    source = mask_cpp(read(CLIENT / anchor_file))
+                    bodies = [source[begin + 1:end] for name, _, begin, end in cpp_functions(source)
+                              if name == anchor_function]
+                    self.assertEqual(len(bodies), 1,
+                                     f"{file}: {function}: missing or ambiguous startup function {anchor_function}")
+                    self.assertTrue(call in bodies[0],
+                                    f"{file}: {function}: missing startup anchor {call} in {anchor_function}")
+                else:
+                    self.fail(f"{file}: {function}: unknown category {entry[0]}")
+        # The sky anchor is itself reached during pipeline startup.
+        self.assertIn("init_sky_lut();", block(pipeline, "bool RenderPipeline::startup("))
+
+    def test_authored_static_draws_remain_dormant_in_production(self):
+        references = []
+        for path in sorted((ROOT / "src").rglob("*")):
+            if path.suffix in (".h", ".hh", ".hpp", ".hxx", ".c", ".cc", ".cpp", ".cxx",
+                               ".ipp", ".inl", ".inc", ".tpp", ".ixx", ".m", ".mm"):
+                source = mask_cpp(read(path))
+                for match in re.finditer(r"\bset_authored_static_draws\s*\(", source):
+                    references.append((path.relative_to(ROOT).as_posix(), source, match.start()))
+        self.assertEqual(len(references), 1,
+                         "set_authored_static_draws gained a caller under src/: decide its world-entry prewarm")
+        file, source, position = references[0]
+        self.assertEqual(file, "src/luminumbra_client/rendering/RenderPipeline.h")
+        self.assertRegex(source[max(0, position - 8):position], r"void\s+$")
+        self.assertIn("m_authored_draws =", block(source, "void set_authored_static_draws("))
+
+    def test_scanner_masks_literals_and_attributes_lambdas_and_constructor_members(self):
+        source = r'''// std::make_unique<Shader>(ignored);
+            const char* text = "CreateCachedComputeProgram(ignored)";
+            const char* raw = R"code({ glCreateProgram; " std::make_unique<Shader>(ignored); })code";
+            AttributedGl::Program create_compute_program(const char* text);
+            AttributedGl::Program create_compute_program(const char* text) {
+                return CreateCachedComputeProgram(text).program;
+            }
+            struct StaticDrawPass::Impl {
+                Shader kernel;
+                explicit Impl(Path root) : kernel(root, root) {}
+                void execute() {
+                    auto build = [&] { return std::make_unique<Rendering::Shader>(a, b); };
+                    std::make_unique<Shader>(a, b);
+                    create_compute_program(text);
+                    compile_compute(text);
+                    compile_compute_program(text);
+                    AttributedGl::CreateProgram(glCreateProgram);
+                    std::make_unique<StaticDrawPass>(root);
+                }
+            };
+        '''
+        owners = [name for name, _ in program_creation_sites(source)]
+        self.assertEqual(owners, ["create_compute_program", "StaticDrawPass::Impl::Impl"] +
+                         ["StaticDrawPass::Impl::execute"] * 7)
 
 
 class FrameAttributionWiring(unittest.TestCase):
@@ -2467,6 +2731,29 @@ class FrameAttributionWiring(unittest.TestCase):
                         stage_src.index("m_froxel_pass->execute_inject(ctx, m_root_path)"))
         self.assertLess(stage_src.index("m_froxel_pass->execute_inject(ctx, m_root_path)"),
                         stage_src.index("end_gpu_pass_timer(GpuTimerPass::FroxelInject);"))
+
+    def test_luminance_meter_prewarm_shares_one_build_path_with_the_lazy_fallback(self):
+        source = read(CLIENT / "rendering/passes/LuminanceMeterPass.cpp")
+        header = compact(read(CLIENT / "rendering/passes/LuminanceMeterPass.h"))
+        self.assertIn("bool prewarm(const RenderContext& ctx, const std::filesystem::path& root_path);", header)
+        prewarm = compact(block(source, "bool LuminanceMeterPass::prewarm("))
+        self.assertLess(prewarm.index("if (ctx.frozen_replay) { return false; }"),
+                        prewarm.index("return ensure_reduce_program(root_path);"))
+        self.assertNotIn("m_readback", prewarm)
+        build = block(source, "bool LuminanceMeterPass::ensure_reduce_program(")
+        self.assertEqual(build.count("create_compute_program("), 1)
+        self.assertEqual(source.count("create_compute_program("), 2)  # builder call and factory definition
+        self.assertNotIn("m_readback", build)
+        execute = compact(block(source, "bool LuminanceMeterPass::execute("))
+        self.assertIn("if (!ensure_reduce_program(root_path)) { return false; }", execute)
+        pipeline = compact(block(read(CLIENT / "rendering/RenderPipeline.cpp"),
+                                 "void RenderPipeline::prewarm_lazy_programs()"))
+        self.assertIn("m_luminance_meter_pass->prewarm(program_ctx, m_root_path);", pipeline)
+        self.assertNotIn("if (m_auto_exposure_metered", pipeline)
+        tests = read(ROOT / "test/rendering/pass_context_test.cpp")
+        for name in ("LuminanceMeterPrewarmBuildsProgramBeforeFirstMeteredFrameAndFirstFrameCreatesNothing",
+                     "LuminanceMeterPrewarmKeepsFrozenReplayAndLazyFallbackGates"):
+            self.assertRegex(tests, r"TEST\(PassContext,\s*" + name + r"\)")
 
     def test_glass_and_lightning_prewarm_share_one_build_path_with_the_lazy_fallback(self):
         glass_src = read(CLIENT / "rendering/passes/GlassOitPass.cpp")

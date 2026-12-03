@@ -595,7 +595,8 @@ Json DefectCheck(const std::vector<CaptureVerdictFrame>& frames, bool specks) {
 } // namespace
 
 bool CaptureVerdictFrame::bright_specks_evaluated() const {
-    return weather_intensity <= 0.0 && rain_intensity <= 0.0 && storm_intensity <= 0.0;
+    return weather_intensity <= 0.0 && rain_intensity <= 0.0 && storm_intensity <= 0.0 &&
+           precipitation_particles == 0;
 }
 
 bool CaptureVerdictFrame::likely_bright_specks() const {
@@ -605,7 +606,8 @@ bool CaptureVerdictFrame::likely_bright_specks() const {
 
 void CaptureVerdictFrame::set_rendered_weather(const WeatherRenderState& state,
                                                WeatherType type,
-                                               float intensity) {
+                                               float intensity,
+                                               std::size_t live_precipitation_particles) {
     const auto weather = ResolveWeatherOverlayState(state, type, intensity);
     storm_intensity = weather.storm_intensity;
     rain_intensity = weather.rain_intensity;
@@ -613,6 +615,7 @@ void CaptureVerdictFrame::set_rendered_weather(const WeatherRenderState& state,
     wind_direction_degrees =
         glm::degrees(std::atan2(weather.wind_direction.z, weather.wind_direction.x));
     weather_intensity = intensity;
+    precipitation_particles = static_cast<std::uint64_t>(live_precipitation_particles);
 }
 
 int CaptureVerdictResult::exit_code() const {
@@ -700,6 +703,7 @@ CaptureVerdictResult CaptureVerdict::evaluate() const {
                             {{"count", frame.defects.bright_speck_count},
                              {"per_megapixel", frame.defects.bright_speck_per_megapixel},
                              {"brightest_luma", frame.defects.brightest_speck_luma},
+                             {"precipitation_particles", frame.precipitation_particles},
                              {"evaluated", frame.bright_specks_evaluated()}}}});
         auto& record = records.back();
         record["sky_band_luma"] =

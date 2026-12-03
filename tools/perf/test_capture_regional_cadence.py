@@ -249,7 +249,7 @@ class RegionalCadenceCaptureContract(unittest.TestCase):
                 validate(data)
 
     def test_compare_refuses_count_and_legacy_identity_mismatch(self):
-        modern = self.collect()
+        current = self.collect()
         before = self.args.evidence_dir
         for count in (1, 32, 64):
             self.args.anchors = [count]
@@ -257,7 +257,7 @@ class RegionalCadenceCaptureContract(unittest.TestCase):
             self.collect()
             with self.subTest(count=count), self.assertRaisesRegex(ValueError, "workload identity"):
                 capture.compare(before, self.args.evidence_dir)
-        legacy = self.make_legacy(modern)
+        legacy = self.make_legacy(current)
         write(before / "capture.json", legacy)
         for schema in (capture.PORTABLE_LEGACY_SCHEMA, capture.LEGACY_SCHEMA):
             archive = copy.deepcopy(legacy)
@@ -270,7 +270,7 @@ class RegionalCadenceCaptureContract(unittest.TestCase):
                         before / row["artifact"], archive["workload"], row["preset"], row["seed"])
             write(before / "capture.json", archive)
             self.assertEqual(capture.load_capture(before)["manifest"], legacy)
-        write(before / "capture.json", modern)
+        write(before / "capture.json", current)
         legacy_dir = self.base / "legacy"
         shutil.copytree(before, legacy_dir)
         write(legacy_dir / "capture.json", legacy)
