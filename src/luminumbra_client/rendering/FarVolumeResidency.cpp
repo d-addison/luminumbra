@@ -440,6 +440,7 @@ void FarVolumeResidency::PrepareAdmission(const FarVolumeFrameLimits& limits,
             held += entry.completion.has_value();
             entry.admission_protected = false;
             entry.admission_victim = false;
+            entry.admission_build_planned = false;
             if (limits.uploads == 0 || entry.eligibility != FarVolumeEligibility::Ready ||
                 !entry.completion || entry.uploaded.gpu_bytes() == 0)
                 continue;
@@ -473,6 +474,8 @@ void FarVolumeResidency::PrepareAdmission(const FarVolumeFrameLimits& limits,
             } else if (has_producer && build_preflights < limits.builds && build_slots != 0 &&
                        entry.eligibility == FarVolumeEligibility::Wanted) {
                 ++build_preflights;
+                // Record failed preflights too: those remain terminal refusals.
+                entry.admission_build_planned = true;
                 const auto& desired = RequireEngaged(entry.desired);
                 if (Headroom(n,
                              desired.build_headroom_bytes,
@@ -689,6 +692,16 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
                 break;
             if (tier.queue.ResultCapacity(held) == 0)
                 break;
+            const bool build_admitted =
+                entry.eligibility == FarVolumeEligibility::Pending ||
+                (producer &&
+                 Headroom(n, entry.desired->build_headroom_bytes, entry.desired->identity.key)
+                     .admitted);
+            // Motion ordering or an upload-freed result slot can expose an
+            // unplanned build. Defer pressure without expanding the victim set
+            // or consuming an attempt; the next round can plan this request.
+            if (!build_admitted && producer && !entry.admission_build_planned)
+                continue;
             ++result.build_attempts;
             ++result.tiers[n - 1].build_attempts;
             if (entry.eligibility == FarVolumeEligibility::Pending) {
@@ -700,9 +713,7 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
                     entry.eligibility = FarVolumeEligibility::Building;
                 continue;
             }
-            if (!producer ||
-                !Headroom(n, entry.desired->build_headroom_bytes, entry.desired->identity.key)
-                     .admitted) {
+            if (!build_admitted) {
                 Reject(entry, result);
                 continue;
             }

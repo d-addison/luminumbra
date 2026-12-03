@@ -6768,6 +6768,34 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
 
 
 class FarResidencyAdmissionWiring(unittest.TestCase):
+    def test_unplanned_build_pressure_defers_before_attempts_or_rejection(self):
+        source = read(CLIENT / "rendering/FarVolumeResidency.cpp")
+        prepare = block(source, "void FarVolumeResidency::PrepareAdmission(")
+        self.assertIn("entry.admission_build_planned = false;", prepare)
+        planned = block(prepare, "entry.eligibility == FarVolumeEligibility::Wanted)")
+        self.assertIn("entry.admission_build_planned = true;", planned)
+        self.assertLess(planned.index("entry.admission_build_planned = true;"),
+                        planned.index("Headroom("))
+        advance = block(source, "FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(")
+        dispatch = advance[advance.index("// One global dispatch budget;"):]
+        guard = re.search(r"if \((!build_admitted && producer && !entry\.admission_build_planned)\)\s*continue;",
+                          dispatch)
+        self.assertIsNotNone(guard)
+        self.assertLess(guard.start(), dispatch.index("++result.build_attempts;"))
+        self.assertLess(guard.start(), dispatch.index("Reject(entry, result);"))
+        self.assertIn("entry.eligibility == FarVolumeEligibility::Pending ||", dispatch)
+        self.assertIn("if (!build_admitted) {\n                Reject(entry, result);", dispatch)
+        self.assertNotIn("AdmissionMode::SelectVictims", dispatch)
+        for admitted in (False, True):
+            for has_producer in (False, True):
+                for was_planned in (False, True):
+                    with self.subTest(admitted=admitted, producer=has_producer, planned=was_planned):
+                        deferred = cpp_expression(guard.group(1), **{
+                            "build_admitted": admitted, "producer": has_producer,
+                            "entry.admission_build_planned": was_planned,
+                        })
+                        self.assertEqual(deferred, not admitted and has_producer and not was_planned)
+
     def test_eviction_membership_is_committed_before_motion_orders_uploads(self):
         source = read(CLIENT / "rendering/FarVolumeResidency.cpp")
         advance = block(source, "FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(")
