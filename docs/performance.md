@@ -22,6 +22,42 @@ logs only while displaying them. Capture overrides suppress developer widgets
 without changing saved preferences. See [Developer console](developer-console.md)
 for bindings, commands, registration and focus behavior.
 
+## Shader program binary cache launch evidence
+
+The cache is on by default. `LUMINUMBRA_SHADER_CACHE=0` disables it;
+`LUMINUMBRA_SHADER_CACHE_DIR` overrides the cache directory. Graphics and compute
+programs share the diagnostics. An unavailable cache emits one WARN line:
+
+```text
+[shader-cache] unavailable reason=<token> formats=<n>
+```
+
+Reason tokens are `missing_entry_points`, `switch_off`, `no_gl_strings`,
+`format_count_out_of_range`, `no_cache_directory`, and `exception`. Store skip
+tokens are `zero_length`, `too_large`, `short_write`, `unlisted_format`,
+`write_failed`, and `exception`.
+
+Client teardown emits this INFO line after renderer shutdown, in this exact order:
+
+```text
+[shader-cache] summary state=<enabled|disabled|unprobed> reason=<token|none> formats=<n> hits=<n> misses=<n> rejects=<n> stores=<n> skip_zero_length=<n> skip_too_large=<n> skip_short_write=<n> skip_unlisted_format=<n> skip_write_failed=<n> skip_exception=<n>
+```
+
+Numbers are unsigned decimal. `formats` is the last observed driver format count,
+or zero before it was read; invalid negative counts are logged as zero. A successful
+probe makes the session enabled, overriding earlier unavailability. Otherwise the
+first unavailable reason is retained. `reason=none` applies to enabled and unprobed
+sessions. Diagnostic fallback still compiles from source.
+
+Cold/warm launch evidence is only judgeable with that summary line. Run
+`python3 -I -B tools/perf/check_shader_cache_evidence.py --cold COLD.log --warm WARM.log --json`
+(or supply either log alone). The checker judges the last summary in each log.
+Enabled cold evidence needs stores and zero hits; enabled warm evidence needs hits
+and zero rejects. Cold hits or warm rejects fail (exit 1). Missing summaries,
+disabled/unprobed sessions, cold runs storing nothing, or warm runs without hits
+are unevaluated (exit 3); malformed input exits 2. All supplied runs must pass for
+exit 0. Store skip counters explain why a cold run may have stored nothing.
+
 ## Local commands
 
 Use the `perf` preset for comparable measurements and `profile` when collecting a
