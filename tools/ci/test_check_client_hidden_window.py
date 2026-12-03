@@ -172,16 +172,35 @@ class ScanTextTests(unittest.TestCase):
 
 
 class MovingHitchGateContractTests(unittest.TestCase):
-    def test_failed_runs_and_missing_measurements_are_rejected(self):
-        gate = (ROOT / "tools/gates/validate-moving-hitch.ps1").read_text(encoding="utf-8")
+    """Static contract for the PowerShell gate: no PowerShell is available to run it here."""
+
+    def setUp(self):
+        self.gate = (ROOT / "tools/gates/validate-moving-hitch.ps1").read_text(encoding="utf-8")
+
+    def test_failed_runs_are_rejected_before_parsing(self):
+        gate = self.gate
         self.assertIn("$clientExit = $LASTEXITCODE", gate)
         self.assertRegex(gate, r"if \(\$clientExit -ne 0\) \{[^}]*FAIL:[^}]*\$log[^}]*exit 1")
-        self.assertRegex(gate, r"if \(@\(\$steady\).Count -eq 0 -or @\(\$steadySplit\).Count -eq 0\) \{"
-                              r"[^}]*insufficient measurement evidence[^}]*exit 1")
-        self.assertIn("$m = $null", gate)
-        for phase in ("Foliage", "Scatter", "Water"):
-            self.assertIn(f"$null -eq $worst{phase}", gate)
-        self.assertRegex(gate, r"if \(\$null -eq \$worstFoliage[^}]*insufficient measurement evidence[^}]*exit 1")
+        self.assertLess(gate.index("if ($clientExit -ne 0)"), gate.index("ReadAllText"))
+
+    def test_evidence_is_the_world_entry_marker_not_slow_frame_counts(self):
+        gate = self.gate
+        self.assertRegex(gate, r"if \(\$clean -notmatch 'Entering world'\) \{[^}]*insufficient measurement evidence[^}]*exit 1")
+        self.assertIn("Entering world.", (ROOT / "src/luminumbra_client/main_client.cpp").read_text(encoding="utf-8"))
+        # Slow-frame records exist only for slow frames, so their absence must not fail a run:
+        # the only failure exits are the exit code, the entry marker and the ceilings.
+        self.assertEqual(gate.count("exit 1"), 3)
+        self.assertNotIn("throw \"no SLOWFRAME", gate)
+        self.assertNotRegex(gate, r"\$null -eq \$worst")
+        self.assertNotRegex(gate, r"if \(@\(\$steady\)\.Count -eq 0[^{]*\{[^}]*exit 1")
+
+    def test_zero_steady_state_slow_frames_report_zero_and_pass(self):
+        gate = self.gate
+        self.assertRegex(gate, r"if \(@\(\$steady\)\.Count -eq 0\) \{\s*Write-Host[^}]*no slow frames[^}]*\}")
+        self.assertRegex(gate, r"function Max-Phase[^}]*\$m = 0\.0")
+        self.assertNotIn("$m = $null", gate)
+        self.assertLess(gate.index("no slow frames"), gate.index("$worstFoliage = Max-Phase"))
+        self.assertTrue(gate.rstrip().endswith("exit 0"))
 
 
 class RepositoryTests(unittest.TestCase):
