@@ -1608,10 +1608,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(shell.index("git push origin"), shell.index("gh api --method POST"))
         guard = shell[shell.index('if test "$resume" = true; then'):shell.index("gh api --method POST")]
         self.assertIn('gh run list --workflow release.yml --branch "$TAG"', guard)
-        self.assertIn("gh release list --limit 200 --json tagName,isDraft", guard)
+        self.assertIn('gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100"', guard)
+        self.assertNotIn("gh release list", guard)
+        self.assertNotIn("--limit 200", guard)
         self.assertIn("git fetch --no-tags origin +refs/heads/devel:refs/remotes/origin/devel", guard)
         self.assertIn("git show refs/remotes/origin/devel:tools/release/release_cut.py", guard)
-        self.assertIn('python3 -I -B "$helper" resume-build', guard)
+        self.assertIn('env -i PATH="$PATH" python3 -I -B "$helper" resume-build', guard)
         self.assertNotIn("gh release view", guard)
         self.assertIn('Tag $TAG to resume is missing', shell)
 
@@ -1653,11 +1655,12 @@ case "$tool:$1" in
     test "$2" = refs/remotes/origin/devel:tools/release/release_cut.py || exit 2
     if test "$HELPER_FAILURE" = invalid; then echo 'raise ValueError("invalid helper")'
     elif test "$HELPER_FAILURE" = answer; then echo 'print("unexpected")'
+    elif test "$HELPER_FAILURE" = env; then
+      echo 'import os, sys; print("ENV:" + ",".join(sorted(os.environ)), file=sys.stderr); print("dispatch")'
     else cat "$REAL_HELPER"; fi ;;
   git:config|git:switch|git:merge|git:add|git:commit|git:push) ;;
   gh:release)
     case "$2" in
-      list) test "$RELEASE_ERROR" = false || exit 1; printf '%s\n' "$RELEASES" ;;
       view) echo true ;;
       *) exit 2 ;;
     esac ;;
@@ -1666,6 +1669,13 @@ case "$tool:$1" in
     test "$RUN_ERROR" = false || exit 1
     printf '%s\n' "$EXISTING" ;;
   gh:api)
+    if test "$2" = --paginate; then
+      # The complete release listing: emulates gh applying its --jq to the REST pages.
+      test "$RELEASE_ERROR" = false || exit 1
+      [[ "$3" == "repos/owner/repo/releases?per_page=100" ]] || exit 2
+      printf '%s\n' "$RELEASES" | jq -c '.[]'
+      exit 0
+    fi
     test "$2" = --method && test "$3" = POST || exit 2
     [[ "$4" == */actions/workflows/release.yml/dispatches ]] || exit 2
     echo 303 ;;
@@ -1736,7 +1746,8 @@ esac
                     self.assertIn("fresh build was dispatched", summary)
 
     def test_resume_cut_refuses_unreadable_or_partial_inputs_before_dispatch(self):
-        for change in (dict(RELEASE_ERROR="true"), dict(RELEASES="{}"), dict(RELEASES="[{"),
+        for change in (dict(RELEASE_ERROR="true"), dict(RELEASES='{"tagName":"x","isDraft":true}'),
+                       dict(RELEASES="[{"),
                        dict(RELEASES='[{"tagName":"v0.3.2-rc.1"}]'),
                        dict(HELPER_FAILURE="fetch"), dict(HELPER_FAILURE="show"),
                        dict(HELPER_FAILURE="invalid"), dict(HELPER_FAILURE="answer"), dict(RUN_ERROR="true"),
@@ -1748,6 +1759,39 @@ esac
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(output, "")
                 self.assertFalse(any(call[:4] == ["gh", "api", "--method", "POST"] for call in calls), calls)
+
+    def test_resume_helper_runs_with_a_scrubbed_environment(self):
+        # The helper comes from the mutable devel branch: it must not see the signing key or
+        # any token, and gets nothing but PATH (plus the locale Python itself coerces).
+        result, calls, output, _ = self.run_resume_step("cut", HELPER_FAILURE="env", RELEASE_PR_TOKEN="secret-pr",
+                                                        RELEASE_SIGNING_KEY="secret-key", GH_TOKEN="secret-gh")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = [line[len("ENV:"):].split(",") for line in result.stderr.splitlines() if line.startswith("ENV:")]
+        self.assertEqual(len(seen), 2, result.stderr)
+        for names in seen:
+            self.assertIn("PATH", names)
+            self.assertLessEqual(set(names), {"PATH", "LC_CTYPE"}, names)
+        for secret in ("secret-pr", "secret-key", "secret-gh"):
+            self.assertNotIn(secret, result.stderr)
+
+    def test_cut_job_never_runs_devel_code_with_secrets(self):
+        blocks = job_blocks(self.workflow)
+        for name in ("cut", "promote", "publish"):
+            for line in blocks[name].splitlines():
+                if "python3" in line and not line.lstrip().startswith("#"):
+                    self.assertIn('env -i PATH="$PATH" python3 -I -B', line, (name, line))
+        self.assertNotIn("python3", blocks["publish"])
+        self.assertNotIn("python3", blocks["promote"])
+
+    def test_resume_cut_finds_a_release_listed_after_many_others(self):
+        others = [dict(tagName=f"v0.1.{number}", isDraft=False) for number in range(250)]
+        for target, expected in ((True, "101"), (False, "")):
+            with self.subTest(draft=target):
+                releases = others + [dict(tagName=ResumeBuildTests.TAG, isDraft=target)]
+                result, calls, output, summary = self.run_resume_step("cut", RELEASES=json.dumps(releases))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(any(call[:4] == ["gh", "api", "--method", "POST"] for call in calls), calls)
+                self.assertEqual(output, f"run_id={expected}\n" if expected else "")
 
     def test_resume_cut_active_absent_and_published_states(self):
         for changes, expected in ((dict(RELEASES="[]", EXISTING="101\tin_progress\tunknown"), "101"),

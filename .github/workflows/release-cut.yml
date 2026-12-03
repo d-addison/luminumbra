@@ -280,16 +280,24 @@ jobs:
           run_id=
           missing_draft=false
           if test "$resume" = true; then
-            # The qualified commit is on main; load the trusted helper from devel.
+            # The qualified commit is on main; load the trusted helper from devel. It is
+            # code from a mutable branch, so it never sees this step's secrets: it only
+            # reads the JSON file, and runs with an empty environment apart from PATH.
+            # Draft releases are returned only by the list endpoint (not by the
+            # releases/tags lookup), and only to callers with push access, which this job's
+            # contents: write token has. The list is paginated to the end, with no cap, so
+            # an older draft or published release for the tag cannot be missed; a failed
+            # page fails the pipeline (pipefail), which refuses to dispatch.
             helper="${RUNNER_TEMP}/release-cut-resume.py"
             releases="${RUNNER_TEMP}/release-cut-releases.json"
             if ! git fetch --no-tags origin +refs/heads/devel:refs/remotes/origin/devel ||
                ! git show refs/remotes/origin/devel:tools/release/release_cut.py > "$helper" ||
-               ! gh release list --limit 200 --json tagName,isDraft > "$releases"; then
+               ! gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+                   --jq '.[] | {tagName: .tag_name, isDraft: .draft}' | jq -s '.' > "$releases"; then
               echo "Could not read release resumption inputs; refusing to dispatch." >&2
               exit 1
             fi
-            build_action=$(python3 -I -B "$helper" resume-build --tag "$TAG" --releases "$releases") || exit 1
+            build_action=$(env -i PATH="$PATH" python3 -I -B "$helper" resume-build --tag "$TAG" --releases "$releases") || exit 1
             if test "$build_action" = published; then
               echo "$TAG is already published." >> "$GITHUB_STEP_SUMMARY"
               exit 0
@@ -301,7 +309,7 @@ jobs:
                 echo "Invalid existing release run metadata; refusing to publish." >&2
                 exit 1
               fi
-              build_action=$(python3 -I -B "$helper" resume-build --tag "$TAG" --releases "$releases" \
+              build_action=$(env -i PATH="$PATH" python3 -I -B "$helper" resume-build --tag "$TAG" --releases "$releases" \
                 --run-status "$run_status" --run-conclusion "$run_conclusion") || exit 1
               if test "$build_action" = dispatch && test "$run_status" = completed && test "$run_conclusion" = success; then
                 missing_draft=true

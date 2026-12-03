@@ -5260,7 +5260,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
     def test_release_cut_only_gains_the_attestation_read_permission_and_regressions_registered(self):
         # Bootstrap-sensitive: main must install these exact release-cut bytes.
         self.assertEqual(hashlib.sha256((ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8").encode()).hexdigest(),
-                         "dce8d2b51f30a529265d511661c79163580958c6c5a846ca7da6a05a6619a314")
+                         "e690084785ff1f8a48b7887951f012b0f224315be8112efaf35af4c980b1a4eb")
         import ci_paths
         self.assertIn("tools/release/test_release_records.py", ci_paths.PYTHON_TESTS)
         self.assertIn("tools/release/release_records.py", ci_paths.PYTHON_MODULES)
@@ -5524,7 +5524,8 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
         cls.workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
 
     def exercise(self, existing="101\tcompleted\tfailure", published=False, dispatched="303",
-                 dispatch_error=False, list_error=False, watch_error=False, resume=True, publish_id=None):
+                 dispatch_error=False, list_error=False, watch_error=False, resume=True, publish_id=None,
+                 other_releases=0, page_failure=False):
         cut = value(steps(jobs(self.workflow)["cut"])[-1], "run", 8)
         cut = cut[cut.index("dispatch=true"):]
         publish = value(steps(jobs(self.workflow)["publish"])[0], "run", 8)
@@ -5538,12 +5539,7 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
             }
             gh() {
               case "$1 $2" in
-                "release list")
-                  if test "$PUBLISHED" = true; then
-                    printf '[{"tagName":"%s","isDraft":false}]\n' "$TAG"
-                  else
-                    printf '[{"tagName":"%s","isDraft":true}]\n' "$TAG"
-                  fi ;;
+                "release list") echo "Capped release list is not allowed." >&2; return 2 ;;
                 "release view")
                   if test "$PUBLISHED" = true; then echo false; else echo true; fi ;;
                 "run list")
@@ -5565,7 +5561,16 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
                 "run watch")
                   echo "WATCH $3" >> "$CALLS"
                   test "$WATCH_ERROR" = false ;;
-                "api --paginate") echo success ;;
+                "api --paginate")
+                  if [[ "$3" == "repos/owner/repo/releases?per_page=100" ]]; then
+                    # Emulate gh: apply --jq to every REST page in turn; a failing later
+                    # page exits non-zero after the earlier pages were already printed.
+                    [[ "$4" == --jq ]] || return 2
+                    while IFS= read -r page; do
+                      if test "$page" = FAIL; then return 1; fi
+                      printf '%s\n' "$page" | jq -c "$5" || return 1
+                    done <<< "$RELEASE_PAGES"
+                  else echo success; fi ;;
                 "release edit") echo PUBLISH >> "$CALLS" ;;
                 *) echo "Unexpected gh call: $*" >&2; return 2 ;;
               esac
@@ -5577,7 +5582,13 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
             output, calls = root / "output", root / "calls"
             output.touch()
             calls.touch()
-            env = {**os.environ, "EXISTING": existing, "PUBLISHED": str(published).lower(),
+            # REST release pages, newest first, 100 per page. The target is the oldest entry,
+            # far beyond any 200-entry cap; a failing page follows it when requested.
+            rest = [dict(tag_name=f"v0.1.{number}", draft=False) for number in range(other_releases)]
+            rest.append(dict(tag_name="v0.3.2-rc.1", draft=not published, name="the target"))
+            pages = [json.dumps(rest[start:start + 100]) for start in range(0, len(rest), 100)]
+            env = {**os.environ, "RELEASE_PAGES": "\n".join(pages + (["FAIL"] if page_failure else [])),
+                   "EXISTING": existing, "PUBLISHED": str(published).lower(),
                    "DISPATCHED": dispatched, "DISPATCH_ERROR": str(dispatch_error).lower(),
                    "LIST_ERROR": str(list_error).lower(), "WATCH_ERROR": str(watch_error).lower(),
                    "GITHUB_OUTPUT": output.as_posix(), "CALLS": calls.as_posix(),
@@ -5638,6 +5649,55 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
                 result, calls, _ = self.exercise(**change)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("PUBLISH", calls)
+
+    def test_resume_sees_a_target_release_beyond_any_capped_listing(self):
+        # 250 newer releases precede the target, so a 200-entry cap would not see it.
+        for published, expected in ((False, ["WATCH 202", "PUBLISH"]), (True, [])):
+            with self.subTest(published=published):
+                result, calls, selected = self.exercise("202\tcompleted\tsuccess", published=published,
+                                                        other_releases=250)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, expected)
+                self.assertEqual(selected, "202" if not published else "")
+        # A draft older than the cap is not "absent": its successful run is reused, not rebuilt.
+        result, calls, _ = self.exercise("202\tcompleted\tsuccess", other_releases=250)
+        self.assertNotIn("DISPATCH", calls)
+
+    def test_incomplete_release_lookup_refuses_to_dispatch(self):
+        for change in (dict(page_failure=True, other_releases=250), dict(page_failure=True),
+                       dict(page_failure=True, existing=""),
+                       dict(page_failure=True, existing="202\tcompleted\tfailure")):
+            with self.subTest(change=change):
+                result, calls, selected = self.exercise(**change)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Could not read release resumption inputs; refusing to dispatch.", result.stderr)
+                self.assertNotIn("Capped release list", result.stderr)
+                self.assertEqual((calls, selected), ([], ""))
+
+    def test_release_lookup_is_complete_and_never_capped(self):
+        cut = value(steps(jobs(self.workflow)["cut"])[-1], "run", 8)
+        resume = cut[cut.index('if test "$resume" = true; then'):cut.index("--event workflow_dispatch")]
+        self.assertIn('gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100"', resume)
+        self.assertNotIn("gh release list", cut)
+        self.assertNotIn("--limit", resume)
+        self.assertNotRegex(resume, r"releases/tags/")
+        # The lookup is one of the refusing inputs, ahead of the helper.
+        self.assertLess(resume.index("gh api --paginate"), resume.index("refusing to dispatch"))
+        self.assertLess(resume.index("refusing to dispatch"), resume.index("resume-build"))
+
+    def test_devel_helper_never_inherits_secrets(self):
+        blocks = jobs(self.workflow)
+        for name in ("cut", "promote", "publish"):
+            with self.subTest(job=name):
+                for line in blocks[name].splitlines():
+                    if "python3" in line and not line.lstrip().startswith("#"):
+                        self.assertIn('env -i PATH="$PATH" python3 -I -B', line)
+        cut = value(steps(jobs(self.workflow)["cut"])[-1], "run", 8)
+        invocations = [line for line in cut.splitlines() if "python3" in line and not line.lstrip().startswith("#")]
+        self.assertEqual(len(invocations), 2)
+        for line in invocations:
+            self.assertIn('env -i PATH="$PATH" python3 -I -B "$helper" resume-build', line)
+            self.assertNotRegex(line, r"RELEASE_SIGNING_KEY|GH_TOKEN|RELEASE_PR_TOKEN")
 
     def test_cut_output_is_wired_to_publish_without_a_latest_run_lookup(self):
         blocks = jobs(self.workflow)
