@@ -166,7 +166,7 @@ void gpu_queries() {
     require(!failedSegment.at(0).passSum);
     failedSegments.shutdown();
 
-    for (int malformed = 0; malformed < 3; ++malformed) {
+    for (int malformed = 0; malformed < 5; ++malformed) {
         SampleRing refusedSegment(1);
         const auto firstQuery = state->nextId + 1;
         GpuQueryRing<FakeQueries> refusedSegments(refusedSegment, FakeQueries{state});
@@ -181,6 +181,11 @@ void gpu_queries() {
             refusedSegments.end_pass(1);
         } else if (malformed == 2) {
             state->timestamps.at(firstQuery + 5) = state->timestamps.at(firstQuery + 4) - 1;
+        } else if (malformed == 3) {
+            state->timestamps.at(firstQuery + 5) = state->timestamps.at(firstQuery + 4);
+        } else if (malformed == 4) {
+            state->timestamps.at(firstQuery + 4) = 0;
+            state->timestamps.at(firstQuery + 5) = 0;
         }
         refusedSegments.checkpoint_passes();
         refusedSegments.end_frame();
@@ -861,6 +866,7 @@ struct FakeTimestampState {
     std::uint64_t clock = 0;
     bool supported = true;
     bool ready = true;
+    bool frozen_clock = false;
     int calls = 0, creates = 0, stamps = 0, reads = 0, invalid_reads = 0, destroys = 0;
     // The production ring allocates exactly four sets of 43 query names.
     std::array<std::uint64_t, 1 + kGpuPassTimingFrameRing * (1 + 2 * kPassCount)> timestamps{};
@@ -886,7 +892,9 @@ struct FakeTimestamps {
     void stamp(std::uint32_t id) const {
         ++state->calls;
         ++state->stamps;
-        state->timestamps.at(id) = ++state->clock;
+        if (!state->frozen_clock)
+            ++state->clock;
+        state->timestamps.at(id) = state->clock;
     }
     bool available(std::uint32_t id) const {
         ++state->calls;
@@ -1352,6 +1360,67 @@ TEST(GpuPassTiming, NotReadySamplesReportUnavailableNeverZero) {
         EXPECT_EQ(state->reads, 2);
         EXPECT_EQ(state->invalid_reads, 0);
     }
+}
+
+TEST(GpuPassTiming, TimestampPairClassification) {
+    EXPECT_FALSE(gpu_timestamp_pair_ms(9, 9).has_value());
+    EXPECT_FALSE(gpu_timestamp_pair_ms(9, 8).has_value());
+    EXPECT_FALSE(gpu_timestamp_pair_ms(0, 0).has_value());
+    const auto duration = gpu_timestamp_pair_ms(7, 1500007);
+    ASSERT_TRUE(duration.has_value());
+    EXPECT_DOUBLE_EQ(duration.value_or(-1.0), 1.5);
+}
+
+TEST(GpuPassTiming, NonAdvancingTimestampsReportUnavailableNeverZero) {
+    auto state = std::make_shared<FakeTimestampState>();
+    GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+    ring.initialize(true);
+    ring.begin_frame(1);
+    state->frozen_clock = true;
+    ring.begin_pass(0);
+    ring.end_pass(0); // Both zero.
+    state->clock = 42;
+    ring.begin_pass(1);
+    ring.end_pass(1); // Equal nonzero timestamps.
+    state->frozen_clock = false;
+    ring.begin_pass(2);
+    state->clock += 1499999;
+    ring.end_pass(2);
+    ring.end_frame();
+    GpuPassTimingFrame frame;
+    ASSERT_TRUE(ring.pop(frame));
+    const auto cells = timing_cells(frame);
+    for (const std::size_t pass : {std::size_t{0}, std::size_t{1}}) {
+        EXPECT_TRUE(frame.issued[pass]);
+        EXPECT_FALSE(frame.ms[pass].has_value());
+        EXPECT_EQ(cells[3 + pass], "unavailable");
+        EXPECT_NE(cells[3 + pass], "0.0000");
+    }
+    ASSERT_TRUE(frame.ms[2].has_value());
+    EXPECT_DOUBLE_EQ(frame.ms[2].value_or(-1.0), 1.5);
+    EXPECT_EQ(cells[5], "1.5000");
+}
+
+TEST(GpuPassTiming, NonAdvancingSummaryCountsUnavailableWithoutPercentiles) {
+    auto state = std::make_shared<FakeTimestampState>();
+    state->frozen_clock = true;
+    GpuPassTimingRing<FakeTimestamps> ring(FakeTimestamps{state});
+    ring.initialize(true);
+    GpuPassTimingSummary summary;
+    for (const std::uint64_t label : {std::uint64_t{0}, std::uint64_t{42}}) {
+        state->clock = label;
+        ring.begin_frame(label);
+        ring.begin_pass(0);
+        ring.end_pass(0);
+        ring.end_frame();
+        GpuPassTimingFrame frame;
+        ASSERT_TRUE(ring.pop(frame));
+        summary.add(frame);
+    }
+    std::ostringstream output;
+    summary.write(output);
+    EXPECT_NE(output.str().find("shadow,0,2,0,unavailable,unavailable\n"), std::string::npos);
+    EXPECT_EQ(output.str().find("0.0000"), std::string::npos);
 }
 
 TEST(GpuPassTiming, WraparoundMapsResultsToCorrectFramesAndPasses) {
