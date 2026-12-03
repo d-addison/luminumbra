@@ -6660,6 +6660,190 @@ TEST(RegionalWaterAdmission, SavedTerrainReadsAreFundedBeforeResolvingSixtyFourA
     EXPECT_LE(water.regional_work().total_cells, 4096u);
 }
 
+TEST(RegionalWaterAdmission, RequiredColumnsKeepParkingCapacityAheadOfCrests) {
+    struct Case {
+        bool anchored, sourced;
+        std::size_t spare;
+        int retained; // 1: required parked, 2: required live, 3: unrelated, 4: crest reserved.
+    };
+    constexpr std::array cases{Case{true, false, 0, 0},
+                               Case{false, true, 0, 0},
+                               Case{true, true, 0, 0},
+                               Case{true, true, 1, 0},
+                               Case{true, true, 0, 1},
+                               Case{true, true, 0, 2},
+                               Case{true, true, 0, 3},
+                               Case{true, true, 1, 4},
+                               Case{false, false, 0, 0},
+                               Case{false, false, 1, 0}};
+    for (const auto& scenario : cases) {
+        SCOPED_TRACE(::testing::Message() << scenario.anchored << ',' << scenario.sourced << ','
+                                          << scenario.spare << ',' << scenario.retained);
+        SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
+        WaterSystem water(nullptr, &shield);
+        shield.SetWaterSystem(&water);
+        shield.set_durable_residency(true);
+        water.SetRegionalScheduling(true);
+        water.SetSimResolution(16);
+        auto ledger = PlanningLedger({{0, 0}});
+        const std::vector<Vec3> anchors =
+            scenario.anchored ? std::vector{Vec3(136, 0, 136)} : std::vector<Vec3>{};
+        const std::vector<Vec3> sources =
+            scenario.sourced ? std::vector{Vec3(248, 0, 56)} : std::vector<Vec3>{};
+        const auto required = Planning::SelectColumns(anchors, sources, ledger);
+        const std::span required_ids{required.ids.data(), required.size};
+        // Include overlaps with both required classes and crest-only ids ahead of the ring.
+        std::vector<ChunkID> crests{Chunk::calculate_id({0, 0, 0}),
+                                    Chunk::calculate_id({1, 0, 0}),
+                                    Chunk::calculate_id({8, 0, 8}),
+                                    Chunk::calculate_id({15, 0, 3})};
+        std::sort(crests.begin(), crests.end());
+        shield.debug_set_waterfall_crest_columns(crests);
+        const auto capacity = required.size + scenario.spare + (scenario.retained == 3 ? 1u : 0u);
+        // A one-byte limit represents zero slots; a zero-byte limit means unlimited.
+        shield.set_parked_bytes_limit(
+            std::max(std::size_t{1}, capacity * SHIELD_WorldSystem::kWaterColumnReservationBytes));
+        if (scenario.retained == 1 || scenario.retained == 2) {
+            ASSERT_FALSE(required_ids.empty());
+            const auto coords = Chunk::decode_id(required_ids.front());
+            if (scenario.retained == 2) {
+                auto chunk = TransactionChunkAt(coords, 0, 16);
+                chunk->heightmap_data.assign(289, 1.0f);
+                chunk->set_state(ChunkState::Idle);
+                chunk->set_water_authority();
+                ASSERT_TRUE(shield.adopt_streamed_chunk(chunk));
+            }
+            ASSERT_NE(shield.resolve_water_column(coords), nullptr);
+        } else if (scenario.retained == 3 || scenario.retained == 4) {
+            const std::array occupied{scenario.retained == 3 ? Chunk::calculate_id({100, 0, 100})
+                                                             : crests.front()};
+            ASSERT_TRUE(shield.reserve_water_columns(occupied));
+        }
+        entt::registry registry;
+        for (const auto& position : sources) {
+            const auto entity = registry.create();
+            registry.emplace<Components::TransformComponent>(entity).position = position;
+            registry.emplace<Components::FlowingWaterSourceComponent>(entity).flow_rate = 1.0f;
+        }
+        std::size_t initialized = 0, optional_reservations = 0;
+        // Even cadence cursor service covers the bounded candidate ring within two rotations.
+        const auto tick_bound = 2 * (required.size + crests.size()) + 2;
+        for (std::uint64_t tick = 1; tick <= tick_bound; ++tick) {
+            const auto schedule = ledger.schedule(WorldClock(tick));
+            std::vector<world::RegionWork> completed;
+            ASSERT_NO_THROW(
+                water.UpdateRegionalFromSimulation(registry, anchors, ledger, schedule, completed));
+            initialized = 0;
+            for (const auto id : required_ids) {
+                const auto chunk = shield.find_authoritative_chunk(Chunk::decode_id(id));
+                if (chunk && chunk->has_complete_water_state()) {
+                    ++initialized;
+                }
+            }
+            optional_reservations = 0;
+            for (const auto id : crests) {
+                if (!std::binary_search(required_ids.begin(), required_ids.end(), id) &&
+                    shield.has_water_column_reservation(id)) {
+                    ++optional_reservations;
+                }
+            }
+            EXPECT_LE(optional_reservations, scenario.spare);
+            EXPECT_LE(water.regional_work().residents_visited, required.size + crests.size());
+            if (initialized == required.size && optional_reservations == scenario.spare) {
+                break;
+            }
+        }
+        EXPECT_EQ(initialized, required.size);
+        EXPECT_EQ(optional_reservations, scenario.spare);
+        EXPECT_FALSE(shield.persistence_save_requested());
+        for (const auto id : required_ids) {
+            EXPECT_TRUE(shield.has_water_column_reservation(id));
+        }
+    }
+}
+
+TEST(RegionalWaterAdmission, CrestFundingIsIdenticalAcrossAmpleParkingLimits) {
+    std::array<WaterSystem::RegionalWork, 8> expected_work{};
+    std::array<std::string, 8> expected_ledgers{}, expected_water{};
+    for (const std::size_t limit :
+         {std::size_t{27} * SHIELD_WorldSystem::kWaterColumnReservationBytes,
+          std::size_t{256} * 1024 * 1024,
+          std::size_t{0}}) {
+        SCOPED_TRACE(limit);
+        SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
+        WaterSystem water(nullptr, &shield);
+        shield.SetWaterSystem(&water);
+        shield.set_durable_residency(true);
+        shield.set_parked_bytes_limit(limit);
+        water.SetRegionalScheduling(true);
+        water.SetSimResolution(16);
+        const std::array anchors{Vec3(136, 0, 136)};
+        shield.debug_set_waterfall_crest_columns(
+            {Chunk::calculate_id({0, 0, 0}), Chunk::calculate_id({1, 0, 0})});
+        auto ledger = PlanningLedger({{0, 0}});
+        entt::registry registry;
+        for (std::size_t step = 0; step < expected_work.size(); ++step) {
+            const auto schedule = ledger.schedule(WorldClock(step + 1));
+            std::vector<world::RegionWork> completed;
+            water.UpdateRegionalFromSimulation(registry, anchors, ledger, schedule, completed);
+            std::string saved_water;
+            for (const auto& chunk : shield.snapshot_parked_chunks()) {
+                saved_water += Persistence::SerializeChunkAuthoritySnapshotJson(*chunk);
+            }
+            if (limit == 27 * SHIELD_WorldSystem::kWaterColumnReservationBytes) {
+                expected_work[step] = water.regional_work();
+                expected_ledgers[step] = ledger.encode();
+                expected_water[step] = saved_water;
+            } else {
+                EXPECT_EQ(water.regional_work(), expected_work[step]);
+                EXPECT_EQ(ledger.encode(), expected_ledgers[step]);
+                EXPECT_EQ(saved_water, expected_water[step]);
+            }
+        }
+        for (const auto id : shield.waterfall_crest_columns()) {
+            const auto chunk = shield.find_authoritative_chunk(Chunk::decode_id(id));
+            ASSERT_NE(chunk, nullptr);
+            EXPECT_TRUE(chunk->has_complete_water_state());
+        }
+    }
+}
+
+TEST(RegionalWaterAdmission, ReservationHeadroomIsReadOnlyBoundedAndSaturatesUnderPressure) {
+    SHIELD_WorldSystem shield(nullptr, nullptr, AdmissionTerrainParams(), 777);
+    shield.set_parked_bytes_limit(3 * SHIELD_WorldSystem::kWaterColumnReservationBytes);
+    const auto first = Chunk::calculate_id({0, 0, 0});
+    const auto second = Chunk::calculate_id({1, 0, 0});
+    const auto third = Chunk::calculate_id({2, 0, 0});
+    const std::array required{first, second};
+    const std::array occupied{first, third};
+    EXPECT_EQ(shield.water_column_reservation_headroom({}), 3u);
+    EXPECT_EQ(shield.water_column_reservation_headroom(required), 1u);
+    EXPECT_FALSE(shield.has_water_column_reservation(first));
+    ASSERT_TRUE(shield.reserve_water_columns(occupied));
+    EXPECT_EQ(shield.water_column_reservation_headroom(required), 0u);
+    EXPECT_TRUE(shield.has_water_column_reservation(first));
+    EXPECT_FALSE(shield.has_water_column_reservation(second));
+    EXPECT_FALSE(shield.persistence_save_requested());
+    shield.set_parked_bytes_limit(1);
+    EXPECT_EQ(shield.water_column_reservation_headroom(required), 0u);
+    const std::array reversed{second, first};
+    const std::array duplicate{first, first};
+    const std::vector<ChunkID> oversized(Planning::kMaxSimulationColumns + 1, first);
+    EXPECT_THROW(static_cast<void>(shield.water_column_reservation_headroom(reversed)),
+                 std::invalid_argument);
+    EXPECT_THROW(static_cast<void>(shield.water_column_reservation_headroom(duplicate)),
+                 std::invalid_argument);
+    EXPECT_THROW(static_cast<void>(shield.water_column_reservation_headroom(oversized)),
+                 std::invalid_argument);
+    std::array<ChunkID, Planning::kMaxSimulationColumns> maximum{};
+    for (std::size_t index = 0; index < maximum.size(); ++index) {
+        maximum[index] = Chunk::calculate_id({static_cast<int>(index), 0, 0});
+    }
+    EXPECT_EQ(shield.water_column_reservation_headroom(maximum), 0u);
+    EXPECT_FALSE(shield.persistence_save_requested());
+    EXPECT_TRUE(shield.reserve_water_columns(occupied));
+}
+
 TEST(RegionalWaterAdmission, ParkingPressureDiscardsAllFundingAndAllowsSameTickRetry) {
     for (const bool partial : {false, true}) {
         SCOPED_TRACE(partial);
@@ -6667,6 +6851,7 @@ TEST(RegionalWaterAdmission, ParkingPressureDiscardsAllFundingAndAllowsSameTickR
         WaterSystem water(nullptr, &shield);
         shield.SetWaterSystem(&water);
         shield.set_durable_residency(true);
+        shield.debug_set_waterfall_crest_columns({Chunk::calculate_id({5, 0, 0})});
         shield.set_parked_bytes_limit(partial ? SHIELD_WorldSystem::kWaterColumnReservationBytes
                                               : 1);
         const std::array occupied{Chunk::calculate_id({100, 0, 0})};

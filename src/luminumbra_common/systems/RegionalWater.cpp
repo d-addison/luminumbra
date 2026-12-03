@@ -1215,6 +1215,10 @@ void WaterSystem::UpdateRegionalFromSimulation(entt::registry& registry,
                                                       {sources.data(), source_count},
                                                       ledger,
                                                       m_shield_system->waterfall_crest_columns());
+    const auto required_columns =
+        RegionalWater::SelectColumns(anchors, {sources.data(), source_count}, ledger);
+    const std::span required{required_columns.ids.data(), required_columns.size};
+    auto crest_headroom = m_shield_system->water_column_reservation_headroom(required);
     const auto selected_schedule = RegionalWater::FilterSchedule(columns, schedule);
     if (completed.size() > world::ActiveRegionLedger::kMaxRegions - columns.size) {
         throw std::invalid_argument("Regional water completed work cap exceeded");
@@ -1227,6 +1231,16 @@ void WaterSystem::UpdateRegionalFromSimulation(entt::registry& registry,
     std::vector<RegionalWater::Resident> residents;
     residents.reserve(columns.size);
     for (std::size_t i = 0; i < columns.size; ++i) {
+        bool available = true;
+        if (!std::binary_search(required.begin(), required.end(), columns.ids[i]) &&
+            !m_shield_system->has_water_column_reservation(columns.ids[i])) {
+            // Account for ALL required columns before funding any new crest-only
+            // reservation. Keep canonical order and all candidates when they fit.
+            available = crest_headroom > 0;
+            if (available) {
+                --crest_headroom;
+            }
+        }
         // Fund against the worst-case preparation cost without reading terrain or
         // renderer caches. Only the funded set may load committed payloads below.
         residents.push_back({.id = columns.ids[i],
@@ -1234,7 +1248,7 @@ void WaterSystem::UpdateRegionalFromSimulation(entt::registry& registry,
                              .resolution = 8,
                              .awake = true,
                              .preparation_ready = true,
-                             .available = true});
+                             .available = available});
     }
     const bool raining = m_rain_mm_per_tick > 0 || (m_weather_rain && m_weather_rain_scale_mm > 0);
     const auto resolution = static_cast<std::uint64_t>(m_sim_resolution);

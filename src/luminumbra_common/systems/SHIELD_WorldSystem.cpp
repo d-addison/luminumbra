@@ -8345,6 +8345,27 @@ std::size_t SHIELD_WorldSystem::water_column_capacity() const {
                           m_parked_bytes_limit / kWaterColumnReservationBytes);
 }
 
+std::size_t
+SHIELD_WorldSystem::water_column_reservation_headroom(std::span<const ChunkID> required) const {
+    if (required.size() > RegionalWater::kMaxSimulationColumns ||
+        !std::is_sorted(required.begin(), required.end()) ||
+        std::adjacent_find(required.begin(), required.end()) != required.end()) {
+        throw std::invalid_argument("Regional water required reservation set refused");
+    }
+    const auto capacity = water_column_capacity();
+    auto remaining = capacity - std::min(capacity, m_water_column_reservations.size());
+    for (const auto id : required) {
+        if (!has_water_column_reservation(id) && remaining > 0) {
+            --remaining;
+        }
+    }
+    return remaining;
+}
+
+bool SHIELD_WorldSystem::has_water_column_reservation(ChunkID id) const {
+    return m_water_column_reservations.contains(id);
+}
+
 bool SHIELD_WorldSystem::reserve_water_columns(std::span<const ChunkID> ids) {
     static_assert(kMaxWaterReservations >= RegionalWater::kMaxSimulationColumns);
     if (ids.size() > RegionalWater::kMaxSimulationColumns) {

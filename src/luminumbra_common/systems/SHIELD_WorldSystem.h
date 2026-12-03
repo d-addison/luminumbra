@@ -1211,6 +1211,12 @@ public:
     bool reserve_water_columns(std::span<const ChunkID> ids);
     // Maximum simultaneous unsaved columns, independent of resident storage.
     [[nodiscard]] std::size_t water_column_capacity() const;
+    // Owner-thread, non-loading reservation queries. Headroom accounts for existing
+    // reservations plus every required id, including columns not funded this tick.
+    // Required ids must be sorted and unique, bounded by kMaxSimulationColumns.
+    [[nodiscard]] std::size_t
+    water_column_reservation_headroom(std::span<const ChunkID> required) const;
+    [[nodiscard]] bool has_water_column_reservation(ChunkID id) const;
     // A fixed 128 KiB charge covers full terrain plus a 32x32 water grid;
     // using a fixed charge keeps admission identical across supported ABIs.
     static constexpr std::size_t kWaterColumnReservationBytes = 128 * 1024;
