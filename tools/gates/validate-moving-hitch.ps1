@@ -52,27 +52,36 @@ Start-Sleep -Milliseconds 300
 
 Write-Host "[moving-hitch] running $Exe --profile-fly $Seconds ..."
 & $Exe --auto-create-world --auto-enter-world --profile-fly $Seconds --no-audio --hidden-window *> $log
-Write-Host "[moving-hitch] client exited ($LASTEXITCODE); parsing $log"
+$clientExit = $LASTEXITCODE
+Write-Host "[moving-hitch] client exited ($clientExit); parsing $log"
+if ($clientExit -ne 0) {
+    Write-Host "[moving-hitch] FAIL: client exited ($clientExit); see $log" -ForegroundColor Red
+    exit 1
+}
 
 # Read + strip embedded nulls (UTF-16 / interleaved-null output).
 $raw = [System.IO.File]::ReadAllText((Resolve-Path $log))
 $clean = $raw -replace "`0", ""
-$slowLines  = [regex]::Matches($clean, 'SLOWFRAME[^\r\n]*') | ForEach-Object { $_.Value }
-$splitLines = [regex]::Matches($clean, 'stream-split:[^\r\n]*') | ForEach-Object { $_.Value }
+$slowLines  = @([regex]::Matches($clean, 'SLOWFRAME[^\r\n]*') | ForEach-Object { $_.Value })
+$splitLines = @([regex]::Matches($clean, 'stream-split:[^\r\n]*') | ForEach-Object { $_.Value })
 
 if ($slowLines.Count -eq 0) {
     throw "no SLOWFRAME lines in $log - did the client enter the world / is the SLOWFRAME logger present?"
 }
 
 # Skip the world-entry settling window, then take the worst of each phase across the steady state.
-$steady = if ($slowLines.Count -gt $WarmupFrames) { $slowLines[$WarmupFrames..($slowLines.Count - 1)] } else { @() }
-$steadySplit = if ($splitLines.Count -gt $WarmupFrames) { $splitLines[$WarmupFrames..($splitLines.Count - 1)] } else { @() }
+$steady = @(if ($slowLines.Count -gt $WarmupFrames) { $slowLines[$WarmupFrames..($slowLines.Count - 1)] } else { @() })
+$steadySplit = @(if ($splitLines.Count -gt $WarmupFrames) { $splitLines[$WarmupFrames..($splitLines.Count - 1)] } else { @() })
+if (@($steady).Count -eq 0 -or @($steadySplit).Count -eq 0) {
+    Write-Host "[moving-hitch] FAIL: insufficient measurement evidence: $($slowLines.Count) SLOWFRAME / $($splitLines.Count) stream-split records found; need more than $WarmupFrames warmup records in each; see $log" -ForegroundColor Red
+    exit 1
+}
 
 function Max-Phase([string[]]$lines, [string]$key) {
-    $m = 0.0
+    $m = $null
     foreach ($l in $lines) {
         $hit = [regex]::Match($l, [regex]::Escape($key) + '=([0-9.]+)')
-        if ($hit.Success) { $v = [double]$hit.Groups[1].Value; if ($v -gt $m) { $m = $v } }
+        if ($hit.Success) { $v = [double]$hit.Groups[1].Value; if ($null -eq $m -or $v -gt $m) { $m = $v } }
     }
     return $m
 }
@@ -80,6 +89,10 @@ function Max-Phase([string[]]$lines, [string]$key) {
 $worstFoliage = Max-Phase $steady 'foliage_inst'
 $worstScatter = Max-Phase $steady 'scatter'
 $worstWater   = Max-Phase $steadySplit 'water'
+if ($null -eq $worstFoliage -or $null -eq $worstScatter -or $null -eq $worstWater) {
+    Write-Host "[moving-hitch] FAIL: insufficient measurement evidence: steady-state foliage_inst, scatter and water values are required; see $log" -ForegroundColor Red
+    exit 1
+}
 $worstTotal   = 0.0
 foreach ($l in $steady) {
     $hit = [regex]::Match($l, 'SLOWFRAME ([0-9.]+)ms')
