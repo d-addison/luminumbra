@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Require --hidden-window on every documented graphical-client command line.
+"""Require --hidden-window on every documented graphical-client launch command.
 
 The owner uses the host while captures run, so every recipe, README and script
 usage text that launches the graphical client or its QA scenario build must keep its window hidden. This
 is a cheap text scan (no build): it joins continuation lines, finds command
-lines that launch the client, and reports each one that lacks the flag.
+lines that launch the client, and requires the flag per launch command.
 
 A command line launches the client when the client binary is at command
 position, or when option flags follow the binary name. The binary appearing as
@@ -32,7 +32,6 @@ SKIP_FILES = {"tools/ci/check_client_hidden_window.py", "tools/ci/test_check_cli
 MAX_FILE_BYTES = 4 * 1024 * 1024
 
 BINARY = "luminumbra_client"  # Cheap substring prefilter for the patterns below.
-CLIENT_PATTERN = re.compile(r"luminumbra_client_app(?:\.exe)?(?![\w/\\])")
 BINARY_PATTERN = re.compile(r"luminumbra_client(?:_qa)?_app(?:\.exe)?(?![\w/\\])")
 OPTION_NEXT = re.compile(r"[\"'`]?\s+--[A-Za-z]")
 CONTINUATION = re.compile(r"(?:\\|`|\^)\s*$")
@@ -71,39 +70,48 @@ def _client_variables(text: str) -> set[str]:
     """Names assigned a graphical client path anywhere in the file."""
     names: set[str] = set()
     for line in text.splitlines():
-        if CLIENT_PATTERN.search(line) is None:
+        if BINARY_PATTERN.search(line) is None:
             continue
         for match in VARIABLE_ASSIGNMENT.finditer(line):
-            if CLIENT_PATTERN.search(line, match.end()) is not None:
+            if BINARY_PATTERN.search(line, match.end()) is not None:
                 names.add(match.group(1) or match.group(2))
     return names
+
+
+def _command_segments(scope: str) -> list[str]:
+    """Separate commands in a logical line or inline code span."""
+    return re.split(r";|&&|\|\|?", scope)
 
 
 def _launches(scope: str, variables: set[str], *, inline: bool = False) -> bool:
     """Whether the text scope launches the client without --hidden-window."""
     if EXEMPT in scope:
         return False
-    for match in BINARY_PATTERN.finditer(scope):
-        word_start = max(scope.rfind(" ", 0, match.start()), scope.rfind("\t", 0, match.start())) + 1
-        word_prefix = scope[word_start:match.start()].lstrip("\"'`")
-        before = scope[:word_start]
-        if re.search(r"[=:]", word_prefix):
-            continue  # Assignment value, option=value or URL.
-        words = before.split()
-        if words and words[-1].startswith("-"):
-            continue  # Value of another option.
-        at_command = COMMAND_PREFIX.fullmatch(before.strip("\"'`") + " ") is not None
-        if word_prefix and not word_prefix.endswith(("/", "\\")):
-            continue  # Part of a longer identifier or path component.
-        rest = scope[match.end():].lstrip("\"'`").strip()
-        bare_launch = (at_command and match.group(0).startswith("luminumbra_client_app")
-                       and not inline and (not rest or rest[0] in "|>&;*@$<"))
-        if bare_launch or OPTION_NEXT.match(scope, match.end()) is not None:
-            return FLAG not in scope
-    for name in variables:
-        invoke = re.search(r"(?:^|[\s;&(])[\"']?\$\{?" + re.escape(name) + r"\}?[\"']?(?=\s|$)(?!\s*[=+.\[])", scope)
-        if invoke is not None and COMMAND_PREFIX.fullmatch(scope[:invoke.start()].strip() + " "):
-            return FLAG not in scope
+    for command in _command_segments(scope):
+        if FLAG in command:
+            continue
+        for match in BINARY_PATTERN.finditer(command):
+            word_start = max(command.rfind(" ", 0, match.start()), command.rfind("\t", 0, match.start())) + 1
+            word_prefix = command[word_start:match.start()].lstrip("\"'`")
+            word_prefix = re.sub(r"^[A-Za-z]:[\\/]", "", word_prefix)
+            before = command[:word_start]
+            if re.search(r"[=:]", word_prefix):
+                continue  # Assignment value, option=value or URL.
+            words = before.split()
+            if words and words[-1].startswith("-"):
+                continue  # Value of another option.
+            at_command = COMMAND_PREFIX.fullmatch(before.strip("\"'`") + " ") is not None
+            if word_prefix and not word_prefix.endswith(("/", "\\")):
+                continue  # Part of a longer identifier or path component.
+            rest = command[match.end():].lstrip("\"'`").strip()
+            bare_launch = (at_command and match.group(0).startswith("luminumbra_client_app")
+                           and not inline and (not rest or rest[0] in "|>&;*@$<"))
+            if bare_launch or OPTION_NEXT.match(command, match.end()) is not None:
+                return True
+        for name in variables:
+            invoke = re.search(r"(?:^|[\s;&(])[\"']?\$\{?" + re.escape(name) + r"\}?[\"']?(?=\s|$)(?!\s*[=+.\[])", command)
+            if invoke is not None and COMMAND_PREFIX.fullmatch(command[:invoke.start()].strip() + " "):
+                return True
     return False
 
 
@@ -112,7 +120,7 @@ def scan_text(path: str, text: str) -> list[Finding]:
     if BINARY not in text and not _client_variables(text):
         return []
     suffix = Path(path).suffix.lower()
-    variables = _client_variables(text)
+    variables: set[str] = set()
     lines = text.splitlines()
     findings: list[Finding] = []
 
@@ -133,6 +141,9 @@ def scan_text(path: str, text: str) -> list[Finding]:
             fenced = not fenced
         fence_open[number] = fenced
     for number, logical in _joined_lines(lines):
+        variables.difference_update(match.group(1) or match.group(2)
+                                    for match in VARIABLE_ASSIGNMENT.finditer(logical))
+        variables.update(_client_variables(logical))
         if exempt(number):
             continue
         if markdown and not fence_open[number]:
