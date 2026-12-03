@@ -1,6 +1,8 @@
 #pragma once
 
 #include "FrameHealth.h"
+#include "SkyBandMetrics.h"
+#include "WaterMeshAudit.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -38,9 +40,15 @@ struct CaptureVerdictFrame {
     double mean_display_luma = 0.0;                        // Rec.709 RGB8 display luma, [0,255].
     std::optional<double> ground_band_luma = std::nullopt; // Rec.709 RGB8 [0,255], if measured.
     FrameHealthVerdict frame_health;
+    std::optional<double> sky_band_luma = std::nullopt;
+    std::optional<HorizonGlowFrame> horizon_glow = std::nullopt;
+    std::optional<double> horizon_row_step_excess = std::nullopt;
+    std::optional<double> horizon_bright_band_excess = std::nullopt;
+    std::optional<WaterMeshHorizonFrame> water_mesh_horizon = std::nullopt;
     FrameDefectMetrics defects{};
     std::uint64_t precipitation_particles = 0; // Live rain, snow and splash particles.
-    // Evaluate specks only after weather is dry and rendered precipitation has drained.
+    // Evaluate specks only with a non-empty analysis image, after weather is dry and rendered
+    // precipitation has drained.
     bool bright_specks_evaluated() const;
     bool likely_bright_specks() const;
     // Match overlay weather resolution and retain live rain, snow and impact splash counts.

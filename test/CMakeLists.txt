@@ -99,7 +99,7 @@ luminumbra_configure_first_party_target(preset_schema_rev_test)
 add_test(NAME TerrainPresetSchemaRevision COMMAND preset_schema_rev_test)
 
 add_executable(worldgen_layer_snapshot_test
-    shield/test_worldgen_layer_snapshots.cpp
+    shield/worldgen_layer_snapshots_test.cpp
     shield/worldgen_layers_hardening_test.cpp
     shield/height_sampling_equivalence_test.cpp
 )
@@ -822,6 +822,7 @@ add_executable(render_smoke_test
     rendering/WaterfallSiteSheetGl_test.cpp
     rendering/FarWorldWaterGl_test.cpp
     rendering/SkyAtmosphereLutGl_test.cpp
+    rendering/AsyncReadbackRingTestPeer.h
     rendering/TerrainCullingTestPeer.h
 )
 
@@ -2704,6 +2705,8 @@ add_test(NAME ReplayWorkspacePython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/ci/test_replay_workspace.py")
 add_test(NAME UploadBudgetWiringPython COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/test/rendering/test_upload_budget_wiring.py")
+add_test(NAME GlNameScanWiringPython COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/test/rendering/test_gl_name_scan_wiring.py")
 set(_common_isa_compiler_args --compiler "${CMAKE_CXX_COMPILER}")
 if(MSVC)
     list(APPEND _common_isa_compiler_args --msvc)
@@ -3200,6 +3203,9 @@ add_test(NAME Win32MacroIdentifierContract COMMAND "${Python3_EXECUTABLE}" -I -B
 add_test(NAME NamingConventionContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_naming.py)
 set_tests_properties(NamingConventionContract PROPERTIES TIMEOUT 60)
+add_test(NAME ShaderReferenceContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_check_shader_refs.py)
+set_tests_properties(ShaderReferenceContract PROPERTIES TIMEOUT 60)
 add_test(NAME RenderCrashCapturePython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/perf/test_render_crash_capture.py)
 set_tests_properties(RenderCrashCapturePython PROPERTIES TIMEOUT 30)

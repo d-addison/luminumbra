@@ -1071,3 +1071,64 @@ TEST(FarVolumeGpuBackend, PooledRetirementRejectsWrongContextAndOwnerBeforeRelea
     resource.reset();
     EXPECT_EQ(driver.released, 1u);
 }
+
+TEST(FarVolumeGpuBackend, FarDrawRecordLayoutAndOptionalDefaults) {
+    EXPECT_EQ(sizeof(FarDrawRecord), 112u);
+    EXPECT_EQ(alignof(FarDrawRecord), 16u);
+    EXPECT_EQ(offsetof(FarDrawRecord, relative_origin), 0u);
+    EXPECT_EQ(offsetof(FarDrawRecord, arrival_eligible), 12u);
+    EXPECT_EQ(offsetof(FarDrawRecord, world_origin), 16u);
+    EXPECT_EQ(offsetof(FarDrawRecord, vertex_word_base), 28u);
+    EXPECT_EQ(offsetof(FarDrawRecord, origin_chunk), 32u);
+    EXPECT_EQ(offsetof(FarDrawRecord, index_base), 44u);
+    EXPECT_EQ(offsetof(FarDrawRecord, origin_remainder), 48u);
+    EXPECT_EQ(offsetof(FarDrawRecord, reserved), 60u);
+    EXPECT_EQ(offsetof(FarDrawRecord, child_local_y_spans), 64u);
+    EXPECT_EQ(offsetof(FarDrawRecord, tier_values), 96u);
+    FakeDriver driver;
+    std::uint32_t index = 99;
+    EXPECT_FALSE(driver.FarDrawRecordsAvailable());
+    EXPECT_FALSE(driver.BeginFarDrawRecords());
+    EXPECT_FALSE(driver.AppendFarDrawRecord({}, {}, 3, index));
+    EXPECT_EQ(index, 99u);
+    EXPECT_FALSE(driver.UploadFarDrawRecords());
+    EXPECT_FALSE(driver.BindFarDrawRecordPass());
+    EXPECT_FALSE(driver.DrawOwnedFarDrawRecords());
+    EXPECT_FALSE(driver.DrawOwnedPooledTileRecord({}, 3, 0));
+}
+
+TEST(FarVolumeGpuBackend, RecordValuesShareTheUniformTierDerivation) {
+    for (std::size_t tier = 1; tier <= Luminumbra::World::kFarTierCount; ++tier) {
+        FarWorldDrawCommand command;
+        command.tile_edge_meters =
+            static_cast<float>(Luminumbra::World::kFarTierTable[tier - 1].tile_edge_meters);
+        command.horizontal_outer_clip_meters = Luminumbra::World::FarWantedRadiusMeters(tier);
+        command.view_ray_bias_meters = 1.25;
+        command.finer_outer_radius_meters = -99;
+        command.relative_origin = {1, 2, 3};
+        command.world_origin = {4, 5, 6};
+        command.origin_chunk = {-1, 2, -3};
+        command.origin_remainder = {7, 8, 9};
+        command.child_local_y_spans = {{{-1, 1}, {-2, 2}, {-3, 3}, {-4, 4}}};
+        command.arrival_eligible = true;
+        const auto values = MakeFarDrawRecordValues(command);
+        EXPECT_EQ(values.relative_origin, command.relative_origin);
+        EXPECT_EQ(values.world_origin, command.world_origin);
+        EXPECT_EQ(values.origin_chunk, command.origin_chunk);
+        EXPECT_EQ(values.origin_remainder, command.origin_remainder);
+        EXPECT_EQ(values.child_local_y_spans, command.child_local_y_spans);
+        EXPECT_EQ(values.arrival_eligible, 1);
+        EXPECT_EQ(values.tier_values[0], command.tile_edge_meters);
+        EXPECT_EQ(values.tier_values[1], static_cast<float>(command.horizontal_outer_clip_meters));
+        EXPECT_EQ(values.tier_values[3], 1.25f);
+        EXPECT_EQ(values.tier_values[2],
+                  tier > 1 ? static_cast<float>(Luminumbra::World::FarWantedRadiusMeters(tier - 1))
+                           : 0);
+        command.arrival_eligible = false;
+        const auto ineligible_values = MakeFarDrawRecordValues(command);
+        EXPECT_EQ(ineligible_values.arrival_eligible, 0);
+        EXPECT_EQ(ineligible_values.tier_values, values.tier_values);
+    }
+    EXPECT_EQ(FarWorldFinerOuterRadius(0), 0);
+    EXPECT_EQ(FarWorldFinerOuterRadius(123), 0);
+}

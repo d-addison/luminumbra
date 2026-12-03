@@ -2246,7 +2246,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("capacity_refused ? reuse_completed(", compact(update))
         water = body(self.pipeline, "void RenderPipeline::upload_water_mesh(")
         self.assertIn("WaterRenderData data;", water)
-        self.assertLess(water.index("if (!vertex_uploaded"), water.index("it->second = data;"))
+        self.assertLess(water.index("if (!vertex_uploaded"), water.index("it->second = std::move(data);"))
         self.assertIn("!vertex_uploaded || !index_uploaded || !attributes_valid", water)
         self.assertIn("delete_water_slot(data, m_render_registry);", water)
         draw = body(self.pipeline, "void RenderPipeline::execute_stage_opaque_snapshot(")
@@ -3451,6 +3451,13 @@ class SkyLutContinuity(unittest.TestCase):
         self.assertIn("return false;", failure)
         self.assertIn("mapped_bytes >= skyview_bytes", gpu)
         self.assertIn("std::chrono::steady_clock::now() >= readback_deadline", gpu)
+        # A timed-out request leaves its slot in flight: only this request's tagged result counts.
+        self.assertIn("m_skyview_readback.submit(request_tag);", gpu)
+        self.assertIn("m_skyview_readback.consume(&mapped, &mapped_bytes, &result_tag)", gpu)
+        self.assertIn("result_tag == request_tag", gpu)
+        # The CPU fallback reuses textures GPU initialization already allocated.
+        self.assertIn("if (tex == 0)\n        glGenTextures(1, &tex);",
+                      body(self.source, "void SkyAtmosphereLut::upload_texture("))
         # Resize/quality never changes the fixed LUT geometry or clears its CPU
         # storage; a subsequent refresh still enters the same guarded builder.
         pipeline = read(RENDERING / "RenderPipeline.cpp")

@@ -303,12 +303,12 @@ TEST(GroundCoverContract, LeafCardsAreFiniteOutwardQuadsForSideAndPolarNormals) 
 }
 
 TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
-    // Re-pinned for issue #1071's leaf reflectance on closed distant shrub hulls.
+    // Record consumers and the shared flat record index extend the shader contract.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/g_buffer.frag"))),
-              0x9032c0573230e766ull);
+              0xb8f68c15b12791b9ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
               0x3f0fb8ee4100bc30ull);
-    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xdcd35add9296eabaull);
+    EXPECT_EQ(SourceHash(Read("res/shaders/instanced_mesh.vert")), 0xe283c01d1f6b9157ull);
     const auto create = Body((Read(kTargets) + Read(kPass)), "void CreateGBufferTargets(");
     Contains(create, "GL_COLOR_ATTACHMENT4");
     Contains(create, "if (authored)");
@@ -4256,7 +4256,30 @@ TEST(DiagnosticAttribution, RecordDrawUsesAttributionAndOneErrorReadWithoutQueri
         Contains(create, entry);
     }
     const auto upload = Body(source, "bool FarVolumeGlDriver::UploadFarDrawRecords(");
-    EXPECT_EQ(Count(upload, "glBufferSubData("), 1u);
+    EXPECT_EQ(Count(upload, "glNamedBufferSubData("), 2u);
+    EXPECT_EQ(upload.find("glGet"), std::string::npos);
+    EXPECT_EQ(upload.find("glBind"), std::string::npos);
     Contains(upload, "pool_->staged_count * sizeof(FarDrawRecord)");
     EXPECT_EQ(upload.find("glBufferData("), std::string::npos);
+}
+
+TEST(DiagnosticAttribution, FarMultiDrawUsesOneAttributedSubmissionAndOneErrorRead) {
+    const auto source = Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp");
+    const auto draw = Body(source, "bool FarVolumeGlDriver::DrawOwnedFarDrawRecords(");
+    Contains(draw, "!ownership_bound_ || !record_pass_bound_");
+    Contains(draw, "draw_since_error_read_");
+    Contains(draw, "pool_->uploaded_commands == 0");
+    Before(draw, "GBufferDiagnosticCapture::Current()", "AttributedGl::Submit(");
+    Before(draw, "if (HasError())", "AttributedGl::Submit(");
+    Contains(draw, "AttributedGl::Submit(glMultiDrawElementsIndirect,");
+    Contains(draw, "draw_since_error_read_ = true;");
+    EXPECT_EQ(Count(draw, "glMultiDrawElementsIndirect,"), 1u);
+    EXPECT_EQ(Count(draw, "HasError()"), 1u);
+    for (const auto* forbidden : {"glGet", "glBind", "glIsEnabled"}) {
+        EXPECT_EQ(draw.find(forbidden), std::string::npos);
+    }
+    const auto begin = Body(source, "bool FarVolumeGlDriver::BeginFarDrawRecords(");
+    Contains(begin, "GBufferDiagnosticCapture::Current()");
+    const auto bind = Body(source, "bool FarVolumeGlDriver::BindFarDrawRecordPass(");
+    Contains(bind, "GL_DRAW_INDIRECT_BUFFER_BINDING");
 }

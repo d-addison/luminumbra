@@ -273,8 +273,8 @@ def cmd_git_blob(operation: str, blob: str) -> List[str]:
     return ["git", "--no-replace-objects", "cat-file", operation, blob]
 
 
-def qualified_commit(args: argparse.Namespace, runner: Runner, source_root: Path,
-                     version: str) -> str:
+def tagged_record_bytes(args: argparse.Namespace, runner: Runner, source_root: Path,
+                        version: str) -> bytes:
     """Read a regular, size-bounded record from the immutable tagged tree."""
     record_path = f"docs/release-gates/v{version}.json"
     try:
@@ -299,6 +299,15 @@ def qualified_commit(args: argparse.Namespace, runner: Runner, source_root: Path
         rc, data, err = runner.run_bytes(cmd_git_blob("blob", blob), cwd=source_root)
         gates.require(rc == 0, f"cannot read gate record blob (exit {rc}): {err.strip()[:200]}")
         gates.require(len(data) == size, "gate record blob size mismatch")
+        return data
+    except (ValueError, OSError) as exc:
+        raise gates.GateError(f"{record_path}: {exc}") from exc
+
+
+def qualified_commit(args: argparse.Namespace, data: bytes, version: str) -> str:
+    """The qualified commit named by the validated gate record bytes read from the tagged tree."""
+    record_path = f"docs/release-gates/v{version}.json"
+    try:
         qualified = gates.validate_record(gates.parse_json(data, gates.RECORD_LIMIT), version)
         gates.require(args.qualified_commit is None or args.qualified_commit == qualified,
                       f"--qualified-commit {args.qualified_commit} does not match "
@@ -343,8 +352,9 @@ def tagged_verdict_files(args: argparse.Namespace, runner: Runner, source_root: 
             gates.require(re.fullmatch(rb"[0-9]{1,20}(?:\r?\n)?", size_text) is not None,
                           f"native verdict {name} invalid blob size")
             size = int(size_text)
-            # Each immutable blob is bounded to VERDICT_LIMIT before allocation.
-            gates.require(size <= gates.VERDICT_LIMIT, f"native verdict {name} exceeds size limit")
+            # Bound each immutable blob before allocation: smoke 64 MiB, captures 16 MiB.
+            limit = gates.SMOKE_LIMIT if name == "smoke.json" else gates.VERDICT_LIMIT
+            gates.require(size <= limit, f"native verdict {name} exceeds size limit")
             rc, data, err = runner.run_bytes(cmd_git_blob("blob", blob), cwd=source_root)
             gates.require(rc == 0, f"native verdict {name} cannot read blob (exit {rc}): {err.strip()[:200]}")
             gates.require(len(data) == size, f"native verdict {name} blob size mismatch")
@@ -690,12 +700,17 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
 
     # Native engine verdicts: at least one, and every one must pass for this release.
     try:
-        accepted = (expected, qualified_commit(args, runner, source_root, version))
+        record = tagged_record_bytes(args, runner, source_root, version)
+        accepted = (expected, qualified_commit(args, record, version))
         supplied = gates.read_verdict_directory(args.verdicts)
         tagged = tagged_verdict_files(args, runner, source_root, version)
         require_matching_verdicts(supplied, tagged)
         names = gates.validate_verdict_files(tagged, version, accepted)
-        add_check(checks, "native-verdicts", True, f"{len(names)} passing verdict file(s): {', '.join(names)}")
+        # Content is not provenance: the record and every verdict need a verified attestation
+        # from this repository's records workflow, the same check the publication gate runs.
+        gates.verify_native_provenance(record, version, tagged, expected, accepted[1], repo, runner)
+        add_check(checks, "native-verdicts", True,
+                  f"{len(names)} passing, attested verdict file(s): {', '.join(names)}")
     except gates.GateError as exc:
         add_check(checks, "native-verdicts", False, str(exc))
 

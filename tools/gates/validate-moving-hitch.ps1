@@ -8,11 +8,15 @@
 
 .DESCRIPTION
   Runs the RELEASE client headless:
-    luminumbra_client_app.exe --auto-create-world --auto-enter-world --profile-fly <Seconds> --no-audio
+    luminumbra_client_app.exe --auto-create-world --auto-enter-world --profile-fly <Seconds> --no-audio --hidden-window
   The SLOWFRAME logger (main_client.cpp, threshold 12ms) emits one line per slow frame with the
   per-phase split (sim/stream/render/present + foliage_inst/scatter) and a SHIELD stream-split
-  (water/activation/meshing). This script parses those, EXCLUDES the one-time world-entry settling
-  (first WarmupFrames slow-frames), and fails if any phase exceeds its ceiling. Ceilings are set well
+  (water/activation/meshing). Inside the profile-fly window every slow frame is logged (the general
+  400-record cap does not apply) and followed by a "profile-fly: t=<seconds>" line; the client prints
+  "PROFILEFLY start" when the fly begins at world entry and "PROFILEFLY end ... slow_frames=N
+  completed=1" at exit. This script requires both markers and exactly N profile-fly records, so it
+  proves it saw the whole window (zero slow frames is a valid, fast run). It EXCLUDES the one-time
+  world-entry settling (records with t < WarmupSeconds) and fails if any phase exceeds its ceiling. Ceilings are set well
   above observed sprint-burst worst-case (~60-80ms) but far below the pre-fix regressions (500-1500ms),
   so they catch a re-introduction of the O(all-active) / per-frame-re-query bugs without flapping on
   normal bursts.
@@ -27,46 +31,98 @@
 param(
     [string]$Exe = "build/release/bin/luminumbra_client_app.exe",
     [int]$Seconds = 22,
-    [int]$WarmupFrames = 40,   # skip the one-time world-entry settling (render=0 all-other frames)
+    [double]$WarmupSeconds = 3.0,   # skip the one-time world-entry settling, by fly time since world entry
     [string]$ArtifactDir = "build/gate-artifacts",
     # Per-phase ceilings (ms). Observed sprint-burst worst ~60-80ms; pre-fix bugs were 500-1500ms.
     [double]$WaterCeil   = 220.0,
     [double]$FoliageCeil = 220.0,
-    [double]$ScatterCeil = 90.0
+    [double]$ScatterCeil = 90.0,
+    # Parse an existing client log instead of launching the client (offline checks of this parser).
+    [string]$ParseLog = ""
 )
 
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)   # tools/gates -> repo root
 Set-Location $repo
 
-if (-not (Test-Path $Exe)) {
-    throw "client exe not found at '$Exe' - build it first: cmake --build --preset release --target luminumbra_client_app"
+if ($ParseLog) {
+    $log = $ParseLog
+    $clientExit = 0
+    Write-Host "[moving-hitch] parsing existing log $log (client not launched)"
+} else {
+    if (-not (Test-Path $Exe)) {
+        throw "client exe not found at '$Exe' - build it first: cmake --build --preset release --target luminumbra_client_app"
+    }
+
+    New-Item -ItemType Directory -Force -Path $ArtifactDir | Out-Null
+    $log = Join-Path $ArtifactDir "moving-hitch.txt"
+
+    # Kill any stale instance so the relink/run doesn't hit a file lock.
+    Get-Process luminumbra_client_app -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Sleep -Milliseconds 300
+
+    Write-Host "[moving-hitch] running $Exe --profile-fly $Seconds ..."
+    & $Exe --auto-create-world --auto-enter-world --profile-fly $Seconds --no-audio --hidden-window *> $log
+    $clientExit = $LASTEXITCODE
 }
-
-New-Item -ItemType Directory -Force -Path $ArtifactDir | Out-Null
-$log = Join-Path $ArtifactDir "moving-hitch.txt"
-
-# Kill any stale instance so the relink/run doesn't hit a file lock.
-Get-Process luminumbra_client_app -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 300
-
-Write-Host "[moving-hitch] running $Exe --profile-fly $Seconds ..."
-& $Exe --auto-create-world --auto-enter-world --profile-fly $Seconds --no-audio *> $log
-Write-Host "[moving-hitch] client exited ($LASTEXITCODE); parsing $log"
+Write-Host "[moving-hitch] client exited ($clientExit); parsing $log"
+if ($clientExit -ne 0) {
+    Write-Host "[moving-hitch] FAIL: client exited ($clientExit); see $log" -ForegroundColor Red
+    exit 1
+}
 
 # Read + strip embedded nulls (UTF-16 / interleaved-null output).
 $raw = [System.IO.File]::ReadAllText((Resolve-Path $log))
 $clean = $raw -replace "`0", ""
-$slowLines  = [regex]::Matches($clean, 'SLOWFRAME[^\r\n]*') | ForEach-Object { $_.Value }
-$splitLines = [regex]::Matches($clean, 'stream-split:[^\r\n]*') | ForEach-Object { $_.Value }
 
-if ($slowLines.Count -eq 0) {
-    throw "no SLOWFRAME lines in $log - did the client enter the world / is the SLOWFRAME logger present?"
+# SLOWFRAME records exist only for frames slower than the logger threshold, so a healthy fast run can
+# legitimately have none past warmup. Measurement evidence is explicit profiling telemetry instead: the
+# world-entry marker, then the client's PROFILEFLY start and completed end records.
+if ($clean -notmatch 'Entering world') {
+    Write-Host "[moving-hitch] FAIL: insufficient measurement evidence: no world-entry marker in $log - the client never entered the world, so no fly was measured" -ForegroundColor Red
+    exit 1
+}
+$flyStart = [regex]::Match($clean, 'PROFILEFLY start seconds=[0-9.]+')
+$flyEnd = [regex]::Match($clean, 'PROFILEFLY end frames=([0-9]+) slow_frames=([0-9]+) elapsed=([0-9.]+) completed=([01])')
+if (-not $flyStart.Success -or -not $flyEnd.Success -or $flyEnd.Groups[4].Value -ne '1' -or [uint64]$flyEnd.Groups[1].Value -eq 0) {
+    Write-Host "[moving-hitch] FAIL: insufficient measurement evidence: no completed PROFILEFLY start/end telemetry in $log - the profiled fly did not run to its duration" -ForegroundColor Red
+    exit 1
+}
+$flyFrames = [uint64]$flyEnd.Groups[1].Value
+$flySlow = [uint64]$flyEnd.Groups[2].Value
+
+# One record per SLOWFRAME line, in log order. Its stream-split line and, inside the fly window, its
+# profile-fly line (always the record's last line) follow it.
+$records = New-Object System.Collections.Generic.List[object]
+$current = $null
+foreach ($line in ($clean -split "`r?`n")) {
+    if ($line -cmatch 'SLOWFRAME [0-9.]+ms') {
+        $current = [pscustomobject]@{ Line = $line; Split = $null; T = $null }
+        $records.Add($current)
+        continue
+    }
+    if ($null -eq $current) { continue }
+    if ($line -cmatch 'stream-split:') { $current.Split = $line; continue }
+    $fly = [regex]::Match($line, 'profile-fly: t=([0-9.]+) frame=[0-9]+')
+    if ($fly.Success) {
+        $current.T = [double]$fly.Groups[1].Value
+        $current = $null
+    }
+}
+$flyRecords = @($records | Where-Object { $null -ne $_.T })
+if ([uint64]$flyRecords.Count -ne $flySlow) {
+    Write-Host "[moving-hitch] FAIL: incomplete profiling stream: $($flyRecords.Count) profile-fly slow-frame records in $log, client logged $flySlow" -ForegroundColor Red
+    exit 1
 }
 
-# Skip the world-entry settling window, then take the worst of each phase across the steady state.
-$steady = if ($slowLines.Count -gt $WarmupFrames) { $slowLines[$WarmupFrames..($slowLines.Count - 1)] } else { @() }
-$steadySplit = if ($splitLines.Count -gt $WarmupFrames) { $splitLines[$WarmupFrames..($splitLines.Count - 1)] } else { @() }
+# Skip the world-entry settling by fly time, then take the worst of each phase across the steady state.
+$steadyRecords = @($flyRecords | Where-Object { $_.T -ge $WarmupSeconds })
+$steady = @($steadyRecords | ForEach-Object { $_.Line })
+$steadySplit = @($steadyRecords | Where-Object { $null -ne $_.Split } | ForEach-Object { $_.Split })
+Write-Host "[moving-hitch] profile fly: $flyFrames frames, $flySlow slow; $($steady.Count) slow after the ${WarmupSeconds}s warmup"
+if (@($steady).Count -eq 0) {
+    Write-Host "[moving-hitch] no slow frames after the ${WarmupSeconds}s warmup ($flySlow profile-fly slow-frame records); steady-state worst values are 0"
+}
 
 function Max-Phase([string[]]$lines, [string]$key) {
     $m = 0.0

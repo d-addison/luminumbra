@@ -141,11 +141,11 @@
   "inputs": {
     "res/shaders/foliage.frag": "20352ffadcf6bb1f49bbad0452df8b7a8a9a13d4c40f293b262e24cc0de3b300",
     "res/shaders/foliage.vert": "aba0d84c40685a71d6b332d8e3e72ff68144d2aa6b01a3a89abcd70bd6c2c20f",
-    "res/shaders/g_buffer.frag": "6e07692ad1d04e3fdaa79184c03d31d4d61965ea0e4c77e8de48fa98b57a227d",
-    "res/shaders/g_buffer.vert": "bb20ba2c791ac0d4c087d8c7b792ee45eb6dbfcffa12cfa1838c27002e2b25b4",
+    "res/shaders/g_buffer.frag": "f9b88e53696152ba12917126fdbcd9dd48b457f390edf0e58883c19aa594414c",
+    "res/shaders/g_buffer.vert": "8114527775125f159e4e653a2563b2e27eb87fa266716748f35933dd76078063",
     "res/shaders/grass_compact_prefix.comp": "efcb77ed4b0f514887b79883345b16e7485dbbb9317ce607db3344413b5a1203",
     "res/shaders/grass_scatter.comp": "f5d98e2bca9004977b2c44202dd6cdb996bee7fd017304b7c07459bb5d7f42db",
-    "res/shaders/instanced_mesh.vert": "83198486e34bcb2d2ad4dcd5271efc9b4fd5deab5842768a8a85eac76d245d9c",
+    "res/shaders/instanced_mesh.vert": "a39199c3dd24fbd3d88645da1d0a74abfc368d3974bd231b0f8e730e4da50217",
     "res/shaders/lighting_pass.frag": "9434942231c4ed27ba01dac1928d60cb6cb599930098087fe3717a4ceaac0baa",
     "res/shaders/magical_particles.frag": "4b04d290eba44750b4c908a8195a9d5f94d14b9a00b4ff19e9eb5d862e6b4e2d",
     "res/shaders/skybox.frag": "12f519cc8745d9549b131ec989da4f92ed8441d6d9410af3d5eb94b3d5825ff7",
@@ -156,7 +156,7 @@
     "res/shaders/tree_impostor.frag": "25391749ee76bcbf3804cbacd7746426bf97926e7e1b0dc07ca8b90306e74764",
     "res/shaders/tree_impostor.vert": "6e69ff1391d2d6dd6ef93d7c72c3c387cc4009b3bccf317e5c050018f2e1d796",
     "src/luminumbra_client/rendering/Camera.h": "eccf0f45502d6a41b96833328a5c45258cf19599eb6a23aafd76dccf1009546c",
-    "src/luminumbra_client/rendering/SkyAtmosphereLut.ipp": "1a5c9afa50b7b54ce14092847c2d4665a61c0743a595c2a80b1ab08763fd4da2",
+    "src/luminumbra_client/rendering/SkyAtmosphereLut.ipp": "7d69e368e0fbf66c9a238ba509cb4cf51ac2f043b101cae7437682241948648d",
     "test/rendering/shader_scene_render_test.cpp": "a65c84290dd2bd1f9b81b5e7b86ed400f29257a0cfab49a845054092d7700b5f"
   },
   "reference_capture": {

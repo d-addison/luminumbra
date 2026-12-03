@@ -57,8 +57,8 @@ Performance work to ship regional continuation on by default is planned for v0.4
 Complete native render qualification, the ladder horizon gate, authoritative
 ground/high/cave-air poses and fixed-view workloads, cave-walk and edited-world
 traversal producers, and outstanding acceptance capture/pinning are deferred to v0.3.1.
-Current-candidate Windows results are pending native verification; the owner runs the required
-release smoke on Windows.
+Current-candidate Windows results are pending native verification; gate 6 uses the
+automated native Windows smoke described in `tools/release/README.md`.
 See the [acceptance record](docs/v0.3-acceptance.md) for the scoped tag gate and
 historical evidence, and the [release notes](docs/release-notes-v0.3.0.md) for
 compatibility and scope.

@@ -19,6 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_records as records
 import validate_release_gates as gates
 from test_validate_release_gates import verdict
+from test_native_smoke import FAKE, WINDOWS_PLATFORM, smoke_record, sweep_verdict
+import native_smoke
 
 VERSION = "9.8.7-rc.1"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
@@ -42,8 +44,10 @@ class RecordsFixture:
             report = verdict(commit, VERSION)
             report["mode"] = mode
             if mode == "survey":
-                report["checks"] = [check for check in report["checks"] if check["id"] == "frame_health"]
+                report["checks"] = [check for check in report["checks"]
+                                    if check["id"] in gates.VERDICT_REQUIRED_CHECK_IDS["survey"]]
             (self.inputs / f"{mode}.json").write_bytes((json.dumps(report, indent=3) + "\n").encode())
+        (self.inputs / "smoke.json").write_text(json.dumps(smoke_record(VERSION, commit)), encoding="utf-8")
 
     def invoke(self, *argv):
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -70,9 +74,32 @@ class RecordsFixture:
 
 
 class RecordsTests(RecordsFixture, unittest.TestCase):
-    def test_five_sources_refuse_owner_smoke_without_writing(self):
+    def test_runner_smoke_assembles_and_passes_release_gate_validation(self):
+        client = self.root / "fake client.py"
+        config = client.with_suffix(".json")
+        client.write_text(FAKE.replace("CONFIG_PATH", repr(str(config))).replace(
+            "9.8.7-dev+0123456789ab", VERSION), encoding="utf-8")
+        config.write_text(json.dumps({"mode": "pass", "verdict": sweep_verdict(VERSION, COMMIT)}), encoding="utf-8")
+        smoke_out = self.root / "smoke output"
+        report = native_smoke.run_smoke(
+            client, VERSION, COMMIT, smoke_out,
+            client_launcher=[sys.executable, "-I", "-B"],
+            platform_probe=lambda: dict(WINDOWS_PLATFORM))
+        self.assertEqual(report["result"], "pass", report["failure"])
+        data = (smoke_out / "smoke.json").read_bytes()
+        (self.inputs / "smoke.json").write_bytes(data)
+        result = self.assemble()
+        self.assertEqual(result[0], 0, result)
+        record_path, prefix = records.paths(VERSION)
+        qualified = gates.validate_record(json.loads((self.out / record_path).read_bytes()), VERSION)
+        self.assertEqual(gates.validate_native_verdicts(
+            self.out / prefix, VERSION, (qualified,), require_smoke=True),
+            ["smoke.json", "survey.json", "timelapse.json"])
+        self.assertEqual((self.out / prefix / "smoke.json").read_bytes(), data)
+
+    def test_passing_smoke_still_requires_run_evidence_without_writing(self):
         result = self.assemble(gates.GATE_IDS[:-1])
-        self.assert_refused(result, records.OWNER_MISSING)
+        self.assert_refused(result, records.SMOKE_MISSING)
         self.assertEqual(result[1].count(URL), 5)
         self.assertFalse((self.root / "docs").exists())
 
@@ -82,8 +109,8 @@ class RecordsTests(RecordsFixture, unittest.TestCase):
         record_path, prefix = records.paths(VERSION)
         record = json.loads((self.out / record_path).read_bytes())
         self.assertEqual(gates.validate_record(record, VERSION), COMMIT)
-        self.assertEqual(gates.validate_native_verdicts(self.out / prefix, VERSION, (COMMIT,)),
-                         ["survey.json", "timelapse.json"])
+        self.assertEqual(gates.validate_native_verdicts(self.out / prefix, VERSION, (COMMIT,), require_smoke=True),
+                         ["smoke.json", "survey.json", "timelapse.json"])
         for gate in record["gates"]:
             self.assertEqual(gate["evidence"], f"{COMMIT} {URL}")
             gates.validate_evidence(gate["evidence"], COMMIT, gate["id"])
@@ -148,9 +175,50 @@ class RecordsTests(RecordsFixture, unittest.TestCase):
         (self.inputs / "timelapse.json").write_bytes(b'{"schema":')
         self.assert_refused(self.assemble(), "invalid JSON")
         (self.inputs / "timelapse.json").unlink()
+        (self.inputs / "smoke.json").unlink()
         self.assert_refused(self.assemble(), "no native verdict")
         (self.inputs / "stray.txt").write_text("stray")
         self.assert_refused(self.assemble(), "non-JSON verdict")
+
+    def test_smoke_missing_failed_duplicate_misnamed_and_malformed_refuse(self):
+        path = self.inputs / "smoke.json"
+        path.unlink()
+        self.assert_refused(self.assemble(), "missing smoke.json")
+        self.write_verdicts()
+        failed = smoke_record(VERSION, COMMIT)
+        failed["steps"][3].update(status="fail", failure="world-mismatch")
+        failed["steps"][3]["evidence"]["phase"]["world_hash"] = "b" * 16
+        failed.update(result="world-mismatch", failure="reload: world-mismatch")
+        gates.validate_smoke_record(json.dumps(failed).encode(), path.name, VERSION, (COMMIT,))
+        path.write_text(json.dumps(failed), encoding="utf-8")
+        self.assert_refused(self.assemble(), "smoke.json: smoke result is world-mismatch")
+        expired = smoke_record(VERSION, COMMIT)
+        expired["steps"][3].update(status="fail", failure="hang", clean_quit=False,
+                                    exit_code=None, duration_ms=360001)
+        expired["steps"][3]["evidence"]["timed_out"] = True
+        expired.update(result="hang", failure="reload: hang", elapsed_ms=360031)
+        gates.validate_smoke_record(json.dumps(expired).encode(), path.name, VERSION, (COMMIT,))
+        path.write_text(json.dumps(expired), encoding="utf-8")
+        self.assert_refused(self.assemble(), "smoke.json: smoke result is hang")
+        self.write_verdicts()
+        duplicate = self.inputs / "duplicate.json"
+        duplicate.write_bytes(path.read_bytes())
+        self.assert_refused(self.assemble(), "duplicate smoke records: duplicate.json, smoke.json")
+        path.unlink()
+        self.assert_refused(self.assemble(), "named smoke.json")
+        duplicate.unlink()
+        for data, message in ((b'{"schema":', "invalid JSON"),
+                              (json.dumps(verdict(COMMIT, VERSION)).encode(), "smoke schema"),
+                              (json.dumps(dict(smoke_record(VERSION, COMMIT), extra=0)).encode(), "record keys"),
+                              (json.dumps(smoke_record(VERSION, "f" * 40)).encode(), "commit"),
+                              (json.dumps(smoke_record("0.0.1", COMMIT)).encode(), "version"),
+                              (json.dumps(dict(smoke_record(VERSION, COMMIT), platform={})).encode(), "platform")):
+            with self.subTest(message=message):
+                path.write_bytes(data)
+                result = self.assemble()
+                self.assert_refused(result, message)
+                if data == b'{"schema":':
+                    self.assertIn("smoke.json: invalid JSON", result[2])
 
     def test_existing_output_stays_unchanged(self):
         self.assertEqual(self.assemble()[0], 0)
@@ -349,6 +417,36 @@ class GitRecordsTests(RecordsFixture, unittest.TestCase):
         self.assertEqual(gates.validate_git_record(self.repo, VERSION, commit), self.base)
         records.guard(self.repo, VERSION, self.base, commit)
 
+    def test_attested_record_bytes_survive_git_add_and_checkout_on_both_newline_settings(self):
+        (self.repo / ".gitattributes").write_bytes((ROOT / ".gitattributes").read_bytes())
+        self.base = self.commit()
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        self.write_verdicts(self.base)
+        # Model the native Windows text writer even on POSIX. JSON accepts these
+        # newlines; Git must preserve the bytes whose digests were attested.
+        for path in self.inputs.iterdir():
+            payload = (json.dumps(json.loads(path.read_bytes()), indent=2) + "\n").encode("utf-8")
+            path.write_bytes(payload.replace(b"\n", b"\r\n"))
+        self.assembled()
+        record = self.out / records.paths(VERSION)[0]
+        record.write_bytes(record.read_bytes().replace(b"\n", b"\r\n"))
+        attested = records.source_tree(self.out, VERSION)
+        for autocrlf in ("false", "true"):
+            with self.subTest(autocrlf=autocrlf):
+                self.git("config", "core.autocrlf", autocrlf)
+                result = self.invoke("apply", "--repo-root", self.repo, "--version", VERSION, "--from", self.out)
+                self.assertEqual(result[0], 0, result)
+                self.git("add", "--all")
+                for name in sorted(attested, key=lambda name: (not name.endswith("/smoke.json"), name)):
+                    data = attested[name]
+                    self.assertIn(b"\r\n", data, name)
+                    staged = subprocess.check_output(["git", "-C", str(self.repo), "show", ":" + name], env=self.env)
+                    self.assertEqual(staged, data, name)
+                self.commit()
+                self.git("checkout-index", "--force", "--", *attested)
+                for name, data in attested.items():
+                    self.assertEqual((self.repo / name).read_bytes(), data, name)
+
     def test_apply_checks_all_inputs_before_copy_and_rolls_back_its_files(self):
         self.assembled()
         source = self.out / records.paths(VERSION)[0]
@@ -369,6 +467,59 @@ class GitRecordsTests(RecordsFixture, unittest.TestCase):
         self.assertIn("post-copy refusal", result[2])
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertFalse(list((self.repo / "docs").rglob("*.json")))
+
+    def test_smoke_has_its_own_size_bound(self):
+        path = self.inputs / "smoke.json"
+        # Small test bounds exercise every read site without allocating 64 MiB.
+        data = path.read_bytes() + b" " * 4096
+        capture_limit = max((self.inputs / f"{mode}.json").stat().st_size
+                            for mode in ("survey", "timelapse"))
+        capture_limit = max(capture_limit, len(smoke_record(VERSION, self.base)["steps"][1]["evidence"]["verdict_json"].encode()))
+        self.assertGreater(len(data), capture_limit)
+        with mock.patch.object(gates, "VERDICT_LIMIT", capture_limit), \
+                mock.patch.object(gates, "SMOKE_LIMIT", len(data)):
+            path.write_bytes(data)
+            result = self.assemble(commit=self.base)
+            self.assertEqual(result[0], 0, result)
+            payload = records.source_tree(self.out, VERSION)
+            self.assertEqual(payload[records.paths(VERSION)[1] + "smoke.json"], data)
+            # A second apply must also read the existing larger smoke for rollback.
+            for _ in range(2):
+                result = self.invoke("apply", "--repo-root", self.repo, "--version", VERSION, "--from", self.out)
+                self.assertEqual(result[0], 0, result)
+                self.assertEqual((self.repo / records.paths(VERSION)[1] / "smoke.json").read_bytes(), data)
+            shutil.rmtree(self.out)
+            path.write_bytes(data + b" ")
+            self.assert_refused(self.assemble(commit=self.base), "size limit: smoke.json")
+
+    def test_apply_refuses_invalid_smoke_before_writing(self):
+        self.assembled()
+        path = self.out / records.paths(VERSION)[1] / "smoke.json"
+        original = path.read_bytes()
+        duplicate = path.with_name("duplicate.json")
+        for case in ("missing", "partial", "failed", "duplicate", "platform"):
+            with self.subTest(case=case):
+                path.write_bytes(original)
+                if case == "missing":
+                    path.unlink()
+                elif case == "partial":
+                    path.write_bytes(b'{"schema":')
+                elif case == "duplicate":
+                    duplicate.write_bytes(original)
+                else:
+                    report = json.loads(original)
+                    if case == "failed":
+                        report["steps"][3].update(status="fail", failure="world-mismatch")
+                        report["steps"][3]["evidence"]["phase"]["world_hash"] = "b" * 16
+                        report.update(result="world-mismatch", failure="reload: world-mismatch")
+                    else:
+                        report["platform"] = {}
+                    path.write_text(json.dumps(report), encoding="utf-8")
+                result = self.invoke("apply", "--repo-root", self.repo, "--version", VERSION, "--from", self.out)
+                self.assertEqual(result[0], 1, result)
+                self.assertFalse((self.repo / "docs").exists())
+                self.assertEqual(self.git("status", "--porcelain"), "")
+                duplicate.unlink(missing_ok=True)
 
     def test_apply_replaces_a_tracked_draft_and_restores_it_on_failure(self):
         record_path = self.repo / records.paths(VERSION)[0]

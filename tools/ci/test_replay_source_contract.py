@@ -982,6 +982,12 @@ class ReplaySourceContract(unittest.TestCase):
         survey = read_source("src/luminumbra_client/rendering/SceneSurvey.cpp")
         self.assertEqual(main.count(".defects = health.defects"), 2)
         self.assertEqual(survey.count(".defects = health.defects"), 1)
+        for source, expected in ((main, 2), (survey, 1)):
+            calls = re.findall(r'\.set_rendered_weather\((.*?)\);', source, re.DOTALL)
+            self.assertEqual(len(calls), expected)
+            self.assertEqual(source.count(".live_precipitation_particle_count()"), len(calls))
+            for call in calls:
+                self.assertEqual(call.count(".live_precipitation_particle_count()"), 1)
         self.assertIn("scan_metrics.bright_specks_evaluated()", main)
         self.assertIn("scan_metrics.likely_bright_specks()", main)
         self.assertIn("health.defects.likely_edge_black_wedge()", main)

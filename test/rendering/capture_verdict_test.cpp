@@ -27,7 +27,9 @@ namespace {
 using Json = nlohmann::json;
 
 // Must equal MAX_VERDICT_BYTES in tools/timelapse_critique.py.
-constexpr std::size_t kPythonVerdictByteLimit = 54'525'952;
+constexpr std::size_t kPythonVerdictByteLimit = 70'254'592;
+// Must equal VERDICT_PRODUCER_BYTES in tools/timelapse_critique.py.
+constexpr std::size_t kPythonVerdictProducerBytes = 55'459'080;
 
 CaptureVerdictFrame Frame(std::uint64_t tick, double elevation, double luma) {
     CaptureVerdictFrame frame;
@@ -35,6 +37,9 @@ CaptureVerdictFrame Frame(std::uint64_t tick, double elevation, double luma) {
     frame.sun_elevation_degrees = elevation;
     frame.moon_illumination = 1.0;
     frame.mean_display_luma = luma;
+    // A real capture always has a non-empty analysis image; a zero area is a separate case.
+    frame.defects.analysis_width = 100;
+    frame.defects.analysis_height = 100;
     return frame;
 }
 
@@ -94,6 +99,256 @@ TEST(CaptureVerdict, TemporalExecutionRefusesVerdictWriter) {
     } catch (const std::invalid_argument& error) {
         EXPECT_NE(std::string(error.what()).find("temporal execution refuses --verdict-out"),
                   std::string::npos);
+    }
+}
+
+TEST(CaptureVerdict, SkyBandUsesBottomUpRowsAndRec709Weights) {
+    for (const int height : {1, 2, 3, 7, 10}) {
+        constexpr int width = 2;
+        const int band_rows = std::max(1, static_cast<int>(0.30 * height));
+        std::vector<unsigned char> pixels(static_cast<std::size_t>(width * height * 3), 200);
+        for (int pixel = width * (height - band_rows); pixel < width * height; ++pixel) {
+            const auto offset = static_cast<std::size_t>(pixel * 3);
+            pixels[offset] = 10;
+            pixels[offset + 1] = 20;
+            pixels[offset + 2] = 30;
+        }
+        const auto health = AnalyzeFrameHealth(width, height, pixels);
+        ASSERT_TRUE(health.ok);
+        EXPECT_NEAR(health.sky_band_mean_luminance,
+                    (0.2126 * 10 + 0.7152 * 20 + 0.0722 * 30) / 255.0,
+                    1e-12);
+        const auto json = Json::parse(FrameHealthToJson(health));
+        EXPECT_DOUBLE_EQ(json.at("sky_band_mean_luminance").get<double>(),
+                         health.sky_band_mean_luminance);
+    }
+}
+TEST(CaptureVerdict, TwilightNamesGroundAndSkyWithoutChangingWholeFrameGate) {
+    for (const bool ground_cliff : {true, false}) {
+        CaptureVerdict verdict;
+        auto upper = Frame(0, 2, 100);
+        auto lower = Frame(1800, -5, 70);
+        upper.ground_band_luma = upper.sky_band_luma = 100;
+        lower.ground_band_luma = ground_cliff ? 34.3 : 71.3;
+        lower.sky_band_luma = ground_cliff ? 71.3 : 34.3;
+        ASSERT_TRUE(verdict.append(upper));
+        ASSERT_TRUE(verdict.append(lower));
+        const auto check = FindCheck(verdict, "twilight_cliff");
+        EXPECT_EQ(check.at("status"), "pass");
+        EXPECT_EQ(check.at("failed_layers"),
+                  Json::array({ground_cliff ? "ground_band" : "sky_band"}));
+        EXPECT_NEAR(check.at("sky_band_ratio").get<double>(), ground_cliff ? .713 : .343, 1e-12);
+        EXPECT_EQ(check.at("passages").at(0).at("sky_band_ratio"), check.at("sky_band_ratio"));
+    }
+    CaptureVerdict whole_cliff;
+    auto upper = Frame(0, 2, 100);
+    auto lower = Frame(1800, -5, 30);
+    upper.ground_band_luma = upper.sky_band_luma = 100;
+    lower.ground_band_luma = lower.sky_band_luma = 71.3;
+    ASSERT_TRUE(whole_cliff.append(upper));
+    ASSERT_TRUE(whole_cliff.append(lower));
+    const auto check = FindCheck(whole_cliff, "twilight_cliff");
+    EXPECT_EQ(check.at("status"), "fail");
+    EXPECT_EQ(check.at("failed_layers"), Json::array({"whole_frame"}));
+}
+TEST(CaptureVerdict, NewChecksRedQuietAndEveryFieldRoundTrips) {
+    const std::array<std::array<double, 3>, 4> audit{
+        {{1, 1, 0}, {3.5, 3.4, 2.6}, {8.7, 9.1, 8.5}, {17.2, 18.0, 17.1}}};
+    for (const auto& rgb : audit) {
+        const double excess = SkyBandDetail::Luma(rgb);
+        const double chroma = (*std::max_element(rgb.begin(), rgb.end()) -
+                               *std::min_element(rgb.begin(), rgb.end())) /
+                              std::max(excess, 1.0);
+        CaptureVerdict verdict;
+        auto frame = Frame(0, -21.3, 40);
+        frame.sky_band_luma = 45;
+        frame.ground_band_luma = 20;
+        frame.horizon_glow = HorizonGlowFrame{true, rgb, excess, chroma, .375};
+        frame.horizon_row_step_excess = excess > 2 ? 1.5 : .75;
+        frame.horizon_bright_band_excess = 12;
+        const bool red = excess > 2;
+        frame.water_mesh_horizon = WaterMeshHorizonFrame{12, red ? 12u : 0u, red ? 12u : 0u, 12, 0};
+        ASSERT_TRUE(verdict.append(frame));
+        const auto status = red ? "fail" : "pass";
+        const auto glow = FindCheck(verdict, "predawn_glow");
+        EXPECT_EQ(glow.at("status"), status);
+        EXPECT_EQ(glow.at("achromatic_frames"), red ? 1 : 0);
+        EXPECT_EQ(glow.at("first_flagged_frame"), red ? Json(0) : Json(nullptr));
+        EXPECT_EQ(FindCheck(verdict, "night_horizon_row_step").at("status"), status);
+        EXPECT_EQ(FindCheck(verdict, "water_above_horizon").at("status"), status);
+        EXPECT_EQ(FindCheck(verdict, "water_above_horizon").at("max_above_horizon_triangles"), 12);
+        EXPECT_EQ(FindCheck(verdict, "water_near_vertical").at("status"), status);
+        const auto moon = FindCheck(verdict, "clear_moon_night_underexposed");
+        EXPECT_EQ(moon.at("sky_band_min_luma"), 45);
+        EXPECT_EQ(moon.at("ground_band_min_luma"), 20);
+        const auto record = Json::parse(verdict.evaluate().json).at("frame_records").at(0);
+        EXPECT_EQ(record.at("sky_band_luma"), 45);
+        EXPECT_EQ(record.at("horizon_glow"),
+                  (Json{{"judged", true},
+                        {"excess_rgb", rgb},
+                        {"excess_luma", excess},
+                        {"chroma_ratio", chroma},
+                        {"peak_column_fraction", .375}}));
+        EXPECT_EQ(record.at("horizon_row_step_excess"), red ? 1.5 : .75);
+        EXPECT_EQ(record.at("horizon_bright_band_excess"), 12);
+        EXPECT_EQ(record.at("water_mesh_horizon"),
+                  (Json{{"above_horizon_triangles", 12},
+                        {"tilted_above_horizon_triangles", red ? 12 : 0},
+                        {"near_vertical_triangles", red ? 12 : 0},
+                        {"triangles", 12},
+                        {"unaudited_chunks", 0}}));
+    }
+}
+TEST(CaptureVerdict, UnauditedWaterChunksNeverPassTheWaterChecks) {
+    struct Case {
+        WaterMeshHorizonFrame second;
+        const char* above;
+        const char* vertical;
+    };
+    // The first frame is fully audited and clean; the second varies.
+    for (const auto& [second, above, vertical] : {Case{{0, 0, 0, 8, 0}, "pass", "pass"},
+                                                  Case{{0, 0, 0, 8, 1}, "unmeasured", "unmeasured"},
+                                                  Case{{4, 4, 0, 8, 1}, "fail", "unmeasured"},
+                                                  Case{{0, 0, 3, 8, 2}, "unmeasured", "fail"}}) {
+        CaptureVerdict verdict;
+        auto frame = Frame(0, -21.3, 40);
+        frame.water_mesh_horizon = WaterMeshHorizonFrame{0, 0, 0, 8, 0};
+        ASSERT_TRUE(verdict.append(frame));
+        frame = Frame(1, -21.0, 40);
+        frame.water_mesh_horizon = second;
+        ASSERT_TRUE(verdict.append(frame));
+        const auto above_check = FindCheck(verdict, "water_above_horizon");
+        const auto vertical_check = FindCheck(verdict, "water_near_vertical");
+        EXPECT_EQ(above_check.at("status"), above);
+        EXPECT_EQ(vertical_check.at("status"), vertical);
+        EXPECT_EQ(above_check.at("measured").is_null(), std::string_view(above) == "unmeasured");
+        EXPECT_EQ(vertical_check.at("measured").is_null(),
+                  std::string_view(vertical) == "unmeasured");
+    }
+}
+
+TEST(CaptureVerdict, NewChecksAreAbsentForLegacyAndUnmeasuredOutsideNight) {
+    CaptureVerdict legacy;
+    ASSERT_TRUE(legacy.append(Frame(0, 0, 40)));
+    const auto report = Json::parse(legacy.evaluate().json);
+    ASSERT_EQ(report.at("checks").size(), 6);
+    EXPECT_EQ(report.at("checks").at(0).at("id"), "twilight_cliff");
+    EXPECT_EQ(report.at("checks").at(1).at("id"), "clear_moon_night_underexposed");
+    EXPECT_EQ(report.at("checks").at(2).at("id"), "weather_churn");
+    EXPECT_EQ(report.at("checks").at(3).at("id"), "frame_health");
+    EXPECT_EQ(report.at("checks").at(4).at("id"), "edge_black_wedge");
+    EXPECT_EQ(report.at("checks").at(5).at("id"), "bright_specks");
+    for (const auto* key : {"sky_band_luma",
+                            "horizon_glow",
+                            "horizon_row_step_excess",
+                            "horizon_bright_band_excess",
+                            "water_mesh_horizon"}) {
+        EXPECT_TRUE(report.at("frame_records").at(0).at(key).is_null());
+    }
+    CaptureVerdict daylight;
+    auto frame = Frame(0, -18, 40);
+    frame.horizon_glow = HorizonGlowFrame{true, {}, 10, .1, .2};
+    frame.horizon_row_step_excess = 3;
+    ASSERT_TRUE(daylight.append(frame));
+    EXPECT_EQ(FindCheck(daylight, "predawn_glow").at("status"), "unmeasured");
+    EXPECT_EQ(FindCheck(daylight, "night_horizon_row_step").at("status"), "unmeasured");
+    CaptureVerdict unjudged;
+    frame.sun_elevation_degrees = -22;
+    frame.horizon_glow->judged = false;
+    frame.horizon_row_step_excess.reset();
+    ASSERT_TRUE(unjudged.append(frame));
+    EXPECT_EQ(FindCheck(unjudged, "predawn_glow").at("status"), "unmeasured");
+}
+TEST(CaptureVerdict, MissingLayerDataDoesNotPublishPartialRatiosOrNightMinima) {
+    CaptureVerdict verdict;
+    auto upper = Frame(0, 2, 100);
+    auto middle = Frame(1800, 0, 90);
+    auto lower = Frame(3600, -5, 70);
+    upper.sky_band_luma = lower.sky_band_luma = 80;
+    ASSERT_TRUE(verdict.append(upper));
+    ASSERT_TRUE(verdict.append(middle));
+    ASSERT_TRUE(verdict.append(lower));
+    const auto check = FindCheck(verdict, "twilight_cliff");
+    EXPECT_TRUE(check.at("sky_band_ratio").is_null());
+    EXPECT_TRUE(check.at("passages").at(0).at("sky_band_ratio").is_null());
+    EXPECT_EQ(check.at("failed_layers"), Json::array());
+    auto night = Frame(5400, -22, 40);
+    night.sky_band_luma = 50;
+    night.ground_band_luma = 30;
+    ASSERT_TRUE(verdict.append(night));
+    ASSERT_TRUE(verdict.append(Frame(7200, -23, 40)));
+    const auto moon = FindCheck(verdict, "clear_moon_night_underexposed");
+    EXPECT_TRUE(moon.at("sky_band_min_luma").is_null());
+    EXPECT_TRUE(moon.at("ground_band_min_luma").is_null());
+}
+
+TEST(CaptureVerdict, InvalidNewMetricsLatchRefusalBeforeAppend) {
+    for (int field = 0; field < 18; ++field) {
+        CaptureVerdict verdict;
+        auto frame = Frame(0, -22, 40);
+        const double invalid = std::numeric_limits<double>::quiet_NaN();
+        frame.horizon_glow = HorizonGlowFrame{};
+        switch (field) {
+            case 0:
+                frame.sky_band_luma = invalid;
+                break;
+            case 1:
+                frame.sky_band_luma = 256;
+                break;
+            case 2:
+                frame.horizon_glow->excess_rgb[0] = invalid;
+                break;
+            case 3:
+                frame.horizon_glow->excess_luma = invalid;
+                break;
+            case 4:
+                frame.horizon_glow->chroma_ratio = invalid;
+                break;
+            case 5:
+                frame.horizon_glow->peak_column_fraction = 1.1;
+                break;
+            case 6:
+                frame.horizon_row_step_excess = invalid;
+                break;
+            case 7:
+                frame.horizon_bright_band_excess = invalid;
+                break;
+            case 8:
+                frame.water_mesh_horizon = WaterMeshHorizonFrame{1, 2, 0, 2, 0};
+                break;
+            case 9:
+                frame.water_mesh_horizon = WaterMeshHorizonFrame{0, 0, 3, 2, 0};
+                break;
+            case 10:
+                frame.sky_band_luma = -1;
+                break;
+            case 11:
+                frame.horizon_glow->chroma_ratio = -0.01;
+                break;
+            case 12:
+                frame.horizon_glow->peak_column_fraction = invalid;
+                break;
+            case 13:
+                frame.horizon_glow->peak_column_fraction = -0.01;
+                break;
+            case 14:
+                frame.horizon_glow->excess_rgb[2] = std::numeric_limits<double>::infinity();
+                break;
+            case 15:
+                frame.water_mesh_horizon = WaterMeshHorizonFrame{3, 0, 0, 2, 0};
+                break;
+            case 16:
+                frame.horizon_row_step_excess = std::numeric_limits<double>::infinity();
+                break;
+            case 17:
+                frame.horizon_bright_band_excess = -std::numeric_limits<double>::infinity();
+                break;
+        }
+        EXPECT_FALSE(verdict.append(frame));
+        EXPECT_FALSE(verdict.append(Frame(1, 0, 40)));
+        const auto report = Json::parse(verdict.evaluate().json);
+        EXPECT_EQ(report.at("frames"), 0);
+        EXPECT_EQ(FindCheck(verdict, "run_complete").at("status"), "unmeasured");
     }
 }
 
@@ -252,7 +507,8 @@ TEST(CaptureVerdict, WeatherPinPassageKeysAndInterpolatedWeather) {
     const auto check = FindCheck(verdict, "twilight_cliff");
     EXPECT_EQ(check.at("weather_pin"), "clear");
     const auto& passage = check.at("passages").at(0);
-    EXPECT_EQ(passage.size(), 9);
+    EXPECT_EQ(passage.size(), 10);
+    EXPECT_TRUE(passage.at("sky_band_ratio").is_null());
     EXPECT_EQ(passage.at("direction"), "setting");
     EXPECT_EQ(passage.at("first_frame"), 0);
     EXPECT_EQ(passage.at("last_frame"), 1);
@@ -555,12 +811,21 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
     const auto report = Json::parse(complete.json);
     EXPECT_EQ(report.at("frame_records").size(), CaptureVerdict::kMaxFrames);
     EXPECT_EQ(report.at("frames"), report.at("frame_records").size());
-    // The 10,000-frame fixture keeps the compact scalar records below 4 MB and the additive
-    // detector records below a separate 4 MB, so the whole document stays below 8 MB.
-    EXPECT_LT(complete.json.size(), 8'000'000U);
+    // Keep the existing 4 MB budget for legacy scalar records and a separate 4 MB budget for
+    // the additive edge/speck detector records. The horizon and water fields are required
+    // nulls on legacy frames and fall under the Python verdict byte limit.
+    EXPECT_LE(complete.json.size(), kPythonVerdictByteLimit);
     auto legacy = report;
     Json detectors = Json::array();
     for (auto& record : legacy.at("frame_records")) {
+        for (const auto* key : {"sky_band_luma",
+                                "horizon_glow",
+                                "horizon_row_step_excess",
+                                "horizon_bright_band_excess",
+                                "water_mesh_horizon"}) {
+            EXPECT_TRUE(record.at(key).is_null());
+            EXPECT_EQ(record.erase(key), 1);
+        }
         Json detector = Json::object();
         for (const auto* key :
              {"analysis_width", "analysis_height", "edge_black", "bright_specks"}) {
@@ -611,13 +876,41 @@ TEST(CaptureVerdict, MaximumEncodedTimelapseFitsPythonVerdictByteLimit) {
         frame.wind_direction_degrees = -value;
         frame.weather_intensity = value;
         frame.ground_band_luma = value;
+        frame.sky_band_luma = value;
+        frame.horizon_glow = HorizonGlowFrame{true, {-value, -value, -value}, -value, value, value};
+        frame.horizon_row_step_excess = -value;
+        frame.horizon_bright_band_excess = -value;
+        constexpr auto count = std::numeric_limits<std::uint64_t>::max();
+        frame.water_mesh_horizon = WaterMeshHorizonFrame{count, count, count, count, count};
         frame.frame_health.reason = reason;
         frame.frame_health.anomalous = true;
+        auto& defects = frame.defects;
+        defects.analysis_width = std::numeric_limits<int>::max();
+        defects.analysis_height = std::numeric_limits<int>::max();
+        const auto pixels = static_cast<std::uint64_t>(defects.analysis_width) *
+                            static_cast<std::uint64_t>(defects.analysis_height);
+        defects.edge_black = {.pixels = 98'765'432'109'876,
+                              .fraction = 98'765'432'109'876.0 / static_cast<double>(pixels),
+                              .x0 = 1'000'000'000,
+                              .y0 = 1'000'000'000,
+                              .x1 = defects.analysis_width - 1,
+                              .y1 = defects.analysis_height - 1,
+                              .ring_luma = 0.12345678901234568,
+                              .left = false,
+                              .right = true,
+                              .top = false,
+                              .bottom = true};
+        defects.bright_speck_count = 1'234'567'890'123'456'789;
+        defects.bright_speck_per_megapixel =
+            static_cast<double>(defects.bright_speck_count) * 1e6 / static_cast<double>(pixels);
+        defects.brightest_speck_luma = 0.9876543210987654;
+        frame.precipitation_particles = std::numeric_limits<std::uint64_t>::max();
         ASSERT_TRUE(verdict.append(frame));
     }
     verdict.set_weather_pin(true);
     verdict.mark_unmeasured(reason);
     const auto result = verdict.evaluate();
+    EXPECT_LE(result.json.size(), kPythonVerdictProducerBytes);
     EXPECT_LE(result.json.size(), kPythonVerdictByteLimit);
     EXPECT_GE(result.json.size(), kPythonVerdictByteLimit / 2);
     const auto report = Json::parse(result.json);
@@ -660,8 +953,13 @@ TEST(CaptureVerdict, EveryFrameFieldRoundTripsInCaptureOrderForBothModes) {
         for (std::size_t index = 0; index < frames.size(); ++index) {
             const auto& frame = frames[index];
             const auto& record = records.at(index);
-            EXPECT_EQ(record.size(), 17); // The optional ground band is always present.
+            EXPECT_EQ(record.size(), 22); // Optional fields remain present when unmeasured.
             EXPECT_TRUE(record.at("ground_band_luma").is_null());
+            EXPECT_TRUE(record.at("sky_band_luma").is_null());
+            EXPECT_TRUE(record.at("horizon_glow").is_null());
+            EXPECT_TRUE(record.at("horizon_row_step_excess").is_null());
+            EXPECT_TRUE(record.at("horizon_bright_band_excess").is_null());
+            EXPECT_TRUE(record.at("water_mesh_horizon").is_null());
             EXPECT_EQ(record.at("simulation_tick").get<std::uint64_t>(), frame.simulation_tick);
             EXPECT_DOUBLE_EQ(record.at("sun_elevation_degrees").get<double>(),
                              frame.sun_elevation_degrees);
@@ -832,6 +1130,51 @@ TEST(CaptureVerdict, BrightSpecksWaitForRenderedPrecipitationToDrain) {
     EXPECT_EQ(drained_record.at("bright_specks").at("precipitation_particles"), 0);
     EXPECT_TRUE(drained_record.at("bright_specks").at("evaluated"));
     EXPECT_TRUE(drained_record.at("frame_health_flags").at("likely_bright_specks"));
+}
+
+TEST(CaptureVerdict, ZeroAreaAnalysisNeverCountsAsMeasuredDefectChecks) {
+    // A 1x1600 frame downsamples to an empty analysis image: nothing was scanned for defects.
+    const auto narrow = AnalyzeFrameHealth(1, 1600, std::vector<unsigned char>(4800, 100));
+    ASSERT_TRUE(narrow.ok);
+    ASSERT_EQ(narrow.defects.analysis_width, 0);
+    ASSERT_EQ(narrow.defects.analysis_height, 0);
+    auto empty_frame = Frame(0, 20, 100);
+    empty_frame.defects = narrow.defects;
+    EXPECT_FALSE(empty_frame.bright_specks_evaluated());
+    EXPECT_FALSE(empty_frame.likely_bright_specks());
+    EXPECT_FALSE(empty_frame.defects.likely_edge_black_wedge());
+
+    CaptureVerdict verdict(CaptureVerdictMode::Survey);
+    ASSERT_TRUE(verdict.append(empty_frame));
+    for (const auto* id : {"edge_black_wedge", "bright_specks"}) {
+        const auto check = FindCheck(verdict, id);
+        EXPECT_EQ(check.at("status"), "unmeasured") << id;
+        EXPECT_TRUE(check.at("measured").is_null()) << id;
+    }
+    EXPECT_EQ(verdict.evaluate().status, CaptureVerdictStatus::Unmeasured);
+    const auto record = Json::parse(verdict.evaluate().json).at("frame_records").at(0);
+    EXPECT_EQ(record.at("analysis_width"), 0);
+    EXPECT_EQ(record.at("analysis_height"), 0);
+    EXPECT_FALSE(record.at("bright_specks").at("evaluated"));
+    EXPECT_FALSE(record.at("frame_health_flags").at("likely_bright_specks"));
+    EXPECT_FALSE(record.at("frame_health_flags").at("likely_edge_black_wedge"));
+
+    // Zero-area frames add nothing to a measured count: only the scanned frame is evaluated.
+    auto flagged = Frame(1, 20, 100);
+    flagged.defects = {.analysis_width = 1000,
+                       .analysis_height = 1000,
+                       .edge_black = {},
+                       .bright_speck_count = 9,
+                       .bright_speck_per_megapixel = 9.0,
+                       .brightest_speck_luma = 1.0};
+    ASSERT_TRUE(verdict.append(flagged));
+    const auto specks = FindCheck(verdict, "bright_specks");
+    EXPECT_EQ(specks.at("status"), "fail");
+    EXPECT_EQ(specks.at("measured"), 1);
+    EXPECT_EQ(specks.at("detail").get<std::string>().find("first flagged frame index 1:"), 0);
+    const auto wedge = FindCheck(verdict, "edge_black_wedge");
+    EXPECT_EQ(wedge.at("status"), "pass");
+    EXPECT_EQ(wedge.at("measured"), 0);
 }
 
 TEST(CaptureVerdict, RenderedWeatherStoresParticleCountForDrivenAndLegacyDryStates) {

@@ -49,6 +49,8 @@ import ctest_shards as shards
 
 BASH = shell.bash_executable()
 ROOT = Path(__file__).resolve().parents[2]
+# actions/attest-build-provenance v4.2.2, the pin release.yml already uses.
+ATTEST_ACTION_SHA = "4d101475d8b20a2381f78447822ac1eab6504dd8"
 
 
 def write_bash_script(path, script):
@@ -3106,6 +3108,11 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         inventory = jobs(self.workflows["ci.yml"])["public-tree"]
         self.assertIn("python3 tools/ci/test_workflow_policy.py", inventory)
 
+    def test_docs_job_lints_client_command_lines_for_hidden_window(self):
+        # Docs-only pull requests skip the Python lane; the required doxygen job runs on all of them.
+        doxygen = jobs((ROOT / ".github/workflows/docs.yml").read_text(encoding="utf-8"))["doxygen"]
+        self.assertIn("python3 -I -B tools/ci/check_client_hidden_window.py", doxygen)
+
     def test_freeze_audit_comment_is_identical_in_every_workflow(self):
         expected = {
             "ci.yml", "asan.yml", "performance.yml", "docs.yml",
@@ -4934,7 +4941,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         self.assertRegex(triggers, r"dry_run:\n        description: [^\n]+\n        type: boolean\n        default: true")
         self.assertEqual(value(top, "group", 2), "release-records")
         self.assertEqual(value(top, "cancel-in-progress", 2), "false")
-        self.assertEqual(set(self.jobs), {"plan", "request-evidence", "windows-build", "capture", "assemble", "open-pr"})
+        self.assertEqual(set(self.jobs), {"plan", "request-evidence", "windows-build", "native-smoke", "capture", "assemble", "open-pr"})
         for block in self.jobs.values():
             self.assertIn("github.ref == 'refs/heads/main'", value(block, "if", 4))
         for event in ("pull_request", "pull_request_target", "workflow_run", "issue_comment", "schedule"):
@@ -4945,8 +4952,9 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         for fragment in ("ref: ${{ github.sha }}", "fetch-depth: 0", "persist-credentials: false",
                          "release_cut.py candidate --branch main", "--version-file VERSION",
                          "git ls-remote origin refs/heads/main", '"$QUALIFIED_COMMIT"',
-                         "gates.validate_git_record", "gates.validate_native_verdicts",
-                         "proceed=false", "complete release record already exists"):
+                         "gates.validate_git_record", "gates.validate_verdict_files",
+                         "gates.validate_native_provenance", "GH_TOKEN: ${{ github.token }}",
+                         "require_smoke=True", "proceed=false", "complete release record already exists"):
             self.assertIn(fragment, plan)
         for output in ("version", "commit", "proceed"):
             self.assertIn(f"{output}: ${{{{ steps.plan.outputs.{output} }}}}", plan)
@@ -4972,6 +4980,12 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
                 expected["actions"] = "write"
             if name == "assemble":
                 expected["actions"] = "read"
+            if name == "plan":
+                # Verifying an existing record's attestation reads the attestations API.
+                expected["attestations"] = "read"
+            if name in ("capture", "assemble", "native-smoke"):
+                # Native record producers attest what they write.
+                expected.update({"id-token": "write", "attestations": "write"})
             self.assertEqual(dict(re.findall(r"      ([\w-]+): (\w+)", permission)), expected)
             if name != "open-pr":
                 self.assertNotIn("RELEASE_PR_TOKEN", block)
@@ -4987,13 +5001,15 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
             "actions/setup-python": "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
             "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
             "actions/download-artifact": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+            "actions/attest-build-provenance": ATTEST_ACTION_SHA,
         }
         for line in self.workflow.splitlines():
             if "uses:" not in line:
                 continue
             target = line.split("uses:", 1)[1].strip()
             if target.startswith("./"):
-                self.assertEqual(target, "./.github/workflows/windows-build.yml")
+                self.assertIn(target, {"./.github/workflows/windows-build.yml",
+                                       "./.github/workflows/native-smoke.yml"})
             else:
                 match = re.fullmatch(r"([^@]+)@([0-9a-f]{40}) # v[0-9.]+", target)
                 self.assertIsNotNone(match, line)
@@ -5037,14 +5053,15 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
     def test_assembly_failure_coverage_and_evidence_bindings(self):
         assembly = self.jobs["assemble"]
         self.assertIn("!cancelled()", value(assembly, "if", 4))
-        self.assertEqual(value(assembly, "needs", 4), "[plan, windows-build, capture, request-evidence]")
+        self.assertEqual(value(assembly, "needs", 4), "[plan, windows-build, native-smoke, capture, request-evidence]")
         for fragment in ("--event push --branch main --status success --json databaseId,url,headSha",
                          "ci.yml", "performance.yml", "Simulation budget qualification / candidate",
                          "Windows / MSYS2 UCRT64", 'test "$CAPTURE_RESULT" = success',
-                         'test "$WINDOWS_RESULT" = success', "--paginate", "--summary", "$GITHUB_STEP_SUMMARY",
+                         'test "$WINDOWS_RESULT" = success', 'test "$SMOKE_RESULT" = success',
+                         'test "$SMOKE_OUTPUT" = pass', "--paginate", "--summary", "$GITHUB_STEP_SUMMARY",
                          "/jobs?filter=all&per_page=100"):
             self.assertIn(fragment, assembly)
-        self.assertNotRegex(assembly, r"--evidence [\"']?owner-native-windows-smoke=")
+        self.assertIn('--evidence "owner-native-windows-smoke=$url"', assembly)
         self.assertNotIn("gh run watch", assembly)
         # request-evidence only dispatches the qualification capture, so assembly waits for a
         # queued or running capture, with a bound, before it looks for successful evidence.
@@ -5056,6 +5073,15 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         self.assertIn("continue-on-error: true", next(step for step in steps(assembly) if "name: Download raw verdicts" in step))
         self.assertIn("release_records.py assemble", assembly)
         self.assertNotIn("/attempts/", assembly)
+        download = next(step for step in steps(assembly) if "name: Download native smoke record" in step)
+        self.assertIn("name: windows-smoke-record", download)
+        self.assertIn("continue-on-error: true", download)
+        gather = next(step for step in steps(assembly) if "name: Gather gate sources and assemble" in step)
+        self.assertIn('smoke-record/smoke.json" "$RUNNER_TEMP/raw-verdicts/smoke.json"', gather)
+        self.assertLess(gather.index("raw-verdicts/smoke.json"), gather.index("release_records.py assemble"))
+        self.assertIn("SMOKE_RESULT: ${{ needs.native-smoke.result }}", gather)
+        self.assertIn("SMOKE_OUTPUT: ${{ needs.native-smoke.outputs.result }}", gather)
+        self.assertIn('python3 -I -B tools/release/native_smoke.py validate "$RUNNER_TEMP/raw-verdicts/smoke.json" --version "$VERSION" --commit "$QUALIFIED_COMMIT"; then', gather)
         for job in (self.jobs["capture"], assembly):
             upload = next(step for step in steps(job) if "uses: actions/upload-artifact@" in step)
             self.assertIn("overwrite: true", upload)
@@ -5069,6 +5095,45 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         performance = (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
         self.assertIn("inputs.qualification_capture && format('Qualification capture {0}', inputs.expected_sha)", performance)
         self.assertIn('--expected-sha "$QUALIFICATION_EXPECTED_SHA"', performance)
+
+    def test_smoke_evidence_requires_success_pass_and_valid_record(self):
+        sys.path.insert(0, str(ROOT / "tools/release"))
+        from test_native_smoke import smoke_record
+        gather = next(step for step in steps(self.jobs["assemble"])
+                      if "name: Gather gate sources and assemble" in step)
+        script = value(gather, "run", 8)
+        start = script.index('# Gate 6')
+        script = script[start:script.index("python3 -I -B tools/release/release_records.py assemble")]
+        script = script.replace("python3 -I -B", shlex.quote(sys.executable) + " -I -B")
+        version, commit = "9.8.7", "0123456789abcdef0123456789abcdef01234567"
+        valid = json.dumps(smoke_record(version, commit))
+        failed = smoke_record(version, commit)
+        failed["steps"][3].update(status="fail", failure="world-mismatch")
+        failed["steps"][3]["evidence"]["phase"]["world_hash"] = "b" * 16
+        failed.update(result="world-mismatch", failure="reload: world-mismatch")
+        cases = (("success", "pass", valid, True), ("failure", "pass", valid, False),
+                 ("skipped", "pass", valid, False), ("cancelled", "pass", valid, False),
+                 ("unknown", "pass", valid, False), ("success", "", valid, False),
+                 ("success", "unknown", valid, False), ("success", "pass", None, False),
+                 ("success", "pass", '{"schema":', False),
+                 ("success", "pass", json.dumps(failed), False),
+                 ("success", "pass", json.dumps(smoke_record(version, "f" * 40)), False))
+        for result, output, data, accepted in cases:
+            with self.subTest(result=result, output=output, data=data is not None), \
+                    tempfile.TemporaryDirectory() as directory:
+                record = Path(directory) / "smoke-record" / "smoke.json"
+                record.parent.mkdir()
+                if data is not None:
+                    record.write_text(data, encoding="utf-8")
+                environment = dict(os.environ, RUNNER_TEMP=directory, SMOKE_RESULT=result,
+                                   SMOKE_OUTPUT=output, VERSION=version, QUALIFIED_COMMIT=commit)
+                run = subprocess.run([BASH, "--noprofile", "--norc", "-c",
+                                      'set -euo pipefail\nevidence=()\nurl=https://github.com/owner/repository/actions/runs/123\n'
+                                      + script + '\nprintf "%s\\n" "${evidence[@]}"\n'],
+                                     cwd=ROOT, env=environment, text=True, capture_output=True,
+                                     check=False, timeout=10)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual("owner-native-windows-smoke=" in run.stdout, accepted, run)
 
     def test_records_only_guard_precedes_signed_commit(self):
         publish = self.jobs["open-pr"]
@@ -5085,13 +5150,521 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         self.assertEqual(self.workflow.count("git ls-remote origin refs/heads/main"), 4)
         self.assertNotRegex(publish, r"git (?:merge |rebase |reset )")
 
-    def test_release_cut_unchanged_and_regressions_registered(self):
+    @unittest.skipUnless(BASH and shutil.which("git"), "Bash and Git are required")
+    def test_retry_reuses_pushed_records_branch(self):
+        step, = [step for step in steps(self.jobs["open-pr"])
+                 if value(step, "- name", 6) == "Create signed records branch and pull request"]
+        script = value(step, "run", 8)
+        version = "0.3.2"
+        branch = f"release-records/v{version}"
+        record = f"docs/release-gates/v{version}.json"
+        with tempfile.TemporaryDirectory(prefix="release records retry ") as directory:
+            base = Path(directory)
+            environment = dict(
+                os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="Test",
+                GIT_AUTHOR_EMAIL="test@example.invalid", GIT_COMMITTER_NAME="Test",
+                GIT_COMMITTER_EMAIL="test@example.invalid")
+
+            def git(*arguments, cwd, **kwargs):
+                return subprocess.run(["git", "-c", "commit.gpgsign=false", *arguments], cwd=cwd, env=environment,
+                                      check=True, capture_output=True, text=True, timeout=30, **kwargs).stdout.strip()
+
+            origin, work = base / "origin.git", base / "work"
+            git("init", "--bare", "-b", "main", str(origin), cwd=base)
+            git("init", "-b", "main", str(work), cwd=base)
+            git("remote", "add", "origin", str(origin), cwd=work)
+            shutil.copytree(ROOT / "tools/release", work / "tools/release", ignore=shutil.ignore_patterns("__pycache__"))
+            (work / "README.md").write_text("base\n")
+            git("add", "-A", cwd=work)
+            git("commit", "-m", "Qualified commit", cwd=work)
+            qualified = git("rev-parse", "HEAD", cwd=work)
+            git("push", "origin", "main", cwd=work)
+
+            def push_branch(files, parent=qualified):
+                git("switch", "-q", "--detach", parent, cwd=work)
+                for name, text in files.items():
+                    (work / name).parent.mkdir(parents=True, exist_ok=True)
+                    (work / name).write_text(text)
+                git("add", "-A", cwd=work)
+                git("commit", "-m", "Record native release gates", cwd=work)
+                git("push", "-f", "origin", f"HEAD:refs/heads/{branch}", cwd=work)
+                git("switch", "-q", "--detach", qualified, cwd=work)
+
+            git("switch", "-q", "--detach", qualified, cwd=work)
+            orphan = git("commit-tree", "-m", "Unrelated history", git("rev-parse", "HEAD^{tree}", cwd=work), cwd=work)
+            records = {record: "{}\n", f"docs/release-gates/verdicts/v{version}/a.json": "{}\n"}
+            bin_dir = base / "bin"
+            bin_dir.mkdir()
+            gh = bin_dir / "gh"
+            gh.write_text('#!/usr/bin/env bash\n'
+                          'printf \'%s\\n\' "$*" >> "$GH_CALLS"\n'
+                          'if test "$1 $2" = "pr list"; then printf \'%s\\n\' "$GH_OPEN"; fi\n')
+            gh.chmod(0o755)
+
+            def run(open_pull_requests):
+                calls, summary = base / "gh-calls", base / "summary"
+                calls.write_text("")
+                summary.write_text("")
+                (base / "temp").mkdir(exist_ok=True)
+                result = subprocess.run(
+                    [BASH, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script], cwd=work, capture_output=True,
+                    text=True, timeout=60, env=dict(
+                        environment, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", GH_CALLS=str(calls),
+                        GH_OPEN=str(open_pull_requests), GITHUB_STEP_SUMMARY=str(summary), RUNNER_TEMP=str(base / "temp"),
+                        VERSION=version, QUALIFIED_COMMIT=qualified, RELEASE_PR_TOKEN="", RELEASE_SIGNING_KEY="",
+                        SIGNER_NAME="", SIGNER_EMAIL="", GH_TOKEN=""))
+                return result, [line for line in calls.read_text().splitlines() if line.startswith("pr ")], summary.read_text()
+
+            def create_calls(calls):
+                return [call for call in calls if call.startswith("pr create ")]
+
+            with self.subTest(case="branch exists, no open pull request"):
+                push_branch(records)
+                result, calls, summary = run(0)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(create_calls(calls)), 1, calls)
+                self.assertIn(f"--head {branch}", create_calls(calls)[0])
+                self.assertIn(f"pr merge {branch} --auto --merge", calls)
+                self.assertIn("opening it", summary)
+
+            with self.subTest(case="branch exists, pull request already open"):
+                result, calls, summary = run(1)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(create_calls(calls), [])
+                self.assertIn("already open", summary)
+
+            refused = {
+                "records plus a change outside the records paths": lambda: push_branch({**records, "README.md": "changed\n"}),
+                "records plus an extra file under tools": lambda: push_branch({**records, "tools/release/extra.py": "x\n"}),
+                "commit without this version's record": lambda: push_branch({"docs/release-gates/verdicts/v0.3.2/a.json": "{}\n"}),
+                "branch at the qualified commit": lambda: git("push", "-f", "origin", f"{qualified}:refs/heads/{branch}", cwd=work),
+                "history unrelated to the qualified commit": lambda: (
+                    git("push", "-f", "origin", f"{orphan}:refs/heads/{branch}", cwd=work)),
+            }
+            for case, prepare in refused.items():
+                for open_pull_requests in (0, 1):
+                    with self.subTest(case=case, open_pull_requests=open_pull_requests):
+                        prepare()
+                        result, calls, _ = run(open_pull_requests)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("refusing to reuse", result.stderr)
+                        self.assertEqual(calls, [])
+
+            with self.subTest(case="no branch, pull request already open"):
+                git("push", "origin", f":refs/heads/{branch}", cwd=work)
+                result, calls, summary = run(1)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(create_calls(calls), [])
+                self.assertIn("already open", summary)
+
+    def test_release_cut_only_gains_the_attestation_read_permission_and_regressions_registered(self):
+        # Bootstrap-sensitive: main must install these exact release-cut bytes.
         self.assertEqual(hashlib.sha256((ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8").encode()).hexdigest(),
-                         "ed996f6c43ddf73bce8ef77a0aad6927132be9756e095d84c700ed553a2521e0")
+                         "1f8416f530ab33c3936d3404462b40777eb1bb1f05d3d2ade6d5f502b5fea129")
         import ci_paths
         self.assertIn("tools/release/test_release_records.py", ci_paths.PYTHON_TESTS)
         self.assertIn("tools/release/release_records.py", ci_paths.PYTHON_MODULES)
         self.assertIn("tools/release/release_records.py", ci_paths.CI_ENTRYPOINTS)
+
+
+# A workflow job produces a native gate record when it runs a producer command. Reading,
+# validating, copying or committing records (validate_release_gates.py, apply, guard) is not
+# producing one; merely mentioning docs/release-gates is not either.
+NATIVE_RECORD_PRODUCER = re.compile(
+    r"release_records\.py\s+(?:capture|assemble)\b|native_smoke\.py|--verdict-out\b"
+    r"|luminumbra\.verdict\.v1|luminumbra\.smoke")
+NATIVE_RECORD_VERIFIER = re.compile(r"validate_release_gates\.py|validate_native_provenance|verify_release\.py")
+ATTEST_USES = re.compile(r"^\s*(?:- )?uses: *actions/attest-build-provenance@(\S+) # (v\d+(?:\.\d+)*)\s*$", re.MULTILINE)
+# job-level permissions a record-producing job may hold: its contents read, the OIDC and
+# attestation writes, and nothing that could publish or alter the repository.
+PRODUCER_PERMISSIONS = {"contents": "read", "id-token": "write", "attestations": "write"}
+OPTIONAL_PRODUCER_PERMISSIONS = {"actions": "read"}
+ASSEMBLED_SMOKE_SUBJECT = (
+    "${{ runner.temp }}/assembled/docs/release-gates/verdicts/v${{ needs.plan.outputs.version }}/smoke.json")
+SMOKE_VERDICT_COPY = 'cp -- "$RUNNER_TEMP/smoke-record/smoke.json" "$RUNNER_TEMP/raw-verdicts/smoke.json"'
+# Every producing job and the exact record paths it attests. A new producing job must be
+# added here deliberately, with its subject.
+EXPECTED_RECORD_PRODUCERS = {
+    "release-records.yml": {
+        "capture": "${{ runner.temp }}/release-verdicts-${{ github.run_id }}-${{ github.run_attempt }}/*.json",
+        "assemble": ("${{ runner.temp }}/assembled/docs/release-gates/v${{ needs.plan.outputs.version }}.json\n"
+                     + ASSEMBLED_SMOKE_SUBJECT),
+    },
+    "native-smoke.yml": {"smoke": "smoke-out/smoke.json"},
+}
+
+
+def job_permissions(job):
+    match = re.search(r"^    permissions:\n((?:      [^\n]+\n)+)", job, re.MULTILINE)
+    return None if match is None else dict(re.findall(r"      ([\w-]+): (\w+)", match[1]))
+
+
+def record_producing_jobs(workflow):
+    return {name: job for name, job in jobs(workflow).items() if NATIVE_RECORD_PRODUCER.search(job)}
+
+
+def attestation_problems(workflow):
+    """Return every way a record-producing job fails to attest the records it writes."""
+    problems = []
+    for name, job in record_producing_jobs(workflow).items():
+        permissions = job_permissions(job)
+        if permissions is None:
+            problems.append(f"{name}: no job-level permissions")
+        else:
+            for key, expected in PRODUCER_PERMISSIONS.items():
+                if permissions.get(key) != expected:
+                    problems.append(f"{name}: permission {key}: {expected} is required")
+            allowed = {**PRODUCER_PERMISSIONS, **OPTIONAL_PRODUCER_PERMISSIONS}
+            for key, level in permissions.items():
+                if allowed.get(key) != level:
+                    problems.append(f"{name}: permission {key}: {level} is not allowed")
+        job_steps = steps(job)
+        produced = [i for i, step in enumerate(job_steps) if NATIVE_RECORD_PRODUCER.search(step)]
+        attested = [i for i, step in enumerate(job_steps) if "actions/attest-build-provenance" in step]
+        if not attested:
+            problems.append(f"{name}: produces a native gate record without attesting it")
+            continue
+        for index in attested:
+            step = job_steps[index]
+            uses = ATTEST_USES.search(step)
+            if uses is None or uses[1] != ATTEST_ACTION_SHA:
+                problems.append(f"{name}: attest action must be pinned by the approved full SHA with a version comment")
+            if not (value(step, "subject-path", 10) or "").strip():
+                problems.append(f"{name}: attest step has no subject-path")
+            if value(step, "if", 8) is not None or value(step, "continue-on-error", 8) is not None:
+                problems.append(f"{name}: attest step must not be skippable or allowed to fail")
+            if re.search(r"secrets\.|token:|push-to-registry|subject-digest|subject-checksums", step):
+                problems.append(f"{name}: attest step must use only the built-in token and a file subject")
+            if produced and index < max(produced):
+                problems.append(f"{name}: attest step must follow the step that produces the record")
+        if produced and not any(index > max(produced) for index in attested):
+            problems.append(f"{name}: no attest step follows the step that produces the record")
+        if "release_records.py assemble" in job:
+            copies = [i for i, step in enumerate(job_steps) if SMOKE_VERDICT_COPY in step]
+            smoke_attested = [i for i in attested
+                              if ASSEMBLED_SMOKE_SUBJECT in (value(job_steps[i], "subject-path", 10) or "").splitlines()]
+            if not copies or not any(index > max(copies + produced) for index in smoke_attested):
+                problems.append(f"{name}: assembled smoke.json must be attested in this job after copying and assembly")
+    return problems
+
+
+class WorkflowNativeRecordAttestationPolicyTests(unittest.TestCase):
+    """Every workflow that writes a native gate record attests it; discovery, not a list."""
+
+    @staticmethod
+    def workflows():
+        return {path.name: path.read_text(encoding="utf-8")
+                for path in sorted((ROOT / ".github/workflows").glob("*.yml"))}
+
+    def test_discovered_producers_match_the_pinned_inventory_and_are_clean(self):
+        discovered = {name: sorted(record_producing_jobs(text)) for name, text in self.workflows().items()
+                      if record_producing_jobs(text)}
+        self.assertEqual(discovered, {name: sorted(jobs_) for name, jobs_ in EXPECTED_RECORD_PRODUCERS.items()})
+        for name, text in self.workflows().items():
+            with self.subTest(workflow=name):
+                self.assertEqual(attestation_problems(text), [])
+
+    def test_each_producing_job_attests_exactly_its_pinned_record_subject(self):
+        for name, expected in EXPECTED_RECORD_PRODUCERS.items():
+            text = self.workflows()[name]
+            for job_name, subject in expected.items():
+                with self.subTest(workflow=name, job=job_name):
+                    job = jobs(text)[job_name]
+                    attest = [step for step in steps(job) if "actions/attest-build-provenance" in step]
+                    self.assertEqual(len(attest), 1)
+                    self.assertEqual(value(attest[0], "subject-path", 10), subject)
+                    self.assertEqual(job_permissions(job)["id-token"], "write")
+                    self.assertEqual(job_permissions(job)["attestations"], "write")
+                    self.assertEqual(job_permissions(job)["contents"], "read")
+
+    def test_release_records_attests_smoke_after_copy_and_assembly(self):
+        workflow = self.workflows()["release-records.yml"]
+        self.assertEqual(attestation_problems(workflow), [])
+        assembly = jobs(workflow)["assemble"]
+        items = steps(assembly)
+        gather = next(i for i, step in enumerate(items) if SMOKE_VERDICT_COPY in step)
+        assemble = next(i for i, step in enumerate(items) if "release_records.py assemble" in step)
+        attest = next(i for i, step in enumerate(items)
+                      if ASSEMBLED_SMOKE_SUBJECT in (value(step, "subject-path", 10) or "").splitlines())
+        self.assertLess(items[gather].index(SMOKE_VERDICT_COPY), items[gather].index("release_records.py assemble"))
+        self.assertLess(gather, attest)
+        self.assertLess(assemble, attest)
+        self.assertIn("github.ref == 'refs/heads/main'", value(assembly, "if", 4))
+        self.assertIn("ref: ${{ needs.plan.outputs.commit }}", assembly)
+
+    def test_release_records_without_smoke_attestation_is_flagged(self):
+        workflow = self.workflows()["release-records.yml"]
+        self.assertEqual(attestation_problems(workflow), [])
+        subject_line = "            " + ASSEMBLED_SMOKE_SUBJECT + "\n"
+        self.assertEqual(workflow.count(subject_line), 1)
+        for replacement in ("", subject_line.replace("assembled/docs/release-gates/verdicts/v${{ needs.plan.outputs.version }}",
+                                                                   "raw-verdicts"),
+                            subject_line.replace("smoke.json", "survey.json")):
+            with self.subTest(replacement=replacement):
+                missing = workflow.replace(subject_line, replacement, 1)
+                self.assertIn("assemble: assembled smoke.json must be attested in this job after copying and assembly",
+                              attestation_problems(missing))
+        # Attesting the same subject in capture cannot cover the later assembly copy.
+        missing = workflow.replace(subject_line, "", 1)
+        capture_subject = "          subject-path: " + EXPECTED_RECORD_PRODUCERS["release-records.yml"]["capture"]
+        wrong_job = missing.replace(capture_subject, "          subject-path: |\n            "
+                                    + EXPECTED_RECORD_PRODUCERS["release-records.yml"]["capture"] + "\n"
+                                    + subject_line.rstrip(), 1)
+        self.assertIn("assemble: assembled smoke.json must be attested in this job after copying and assembly",
+                      attestation_problems(wrong_job))
+        items = steps(jobs(workflow)["assemble"])
+        gather = next(step for step in items if SMOKE_VERDICT_COPY in step)
+        attest = next(step for step in items if "actions/attest-build-provenance" in step)
+        reordered = workflow.replace(attest, "", 1).replace(gather, attest + gather, 1)
+        self.assertIn("assemble: assembled smoke.json must be attested in this job after copying and assembly",
+                      attestation_problems(reordered))
+        self.assertIn("assemble: assembled smoke.json must be attested in this job after copying and assembly",
+                      attestation_problems(workflow.replace(SMOKE_VERDICT_COPY, "true", 1)))
+
+    def test_synthetic_producer_without_attestation_is_flagged(self):
+        unattested = textwrap.dedent("""\
+            name: Synthetic native record
+            on: workflow_dispatch
+            permissions:
+              contents: read
+            jobs:
+              capture:
+                runs-on: [self-hosted, windows, x64, lum-windows]
+                permissions:
+                  contents: read
+                steps:
+                  - name: Write a record
+                    run: python -I -B tools/release/native_smoke.py --out smoke.json
+                  - name: Upload
+                    uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+                    with:
+                      path: smoke.json
+            """)
+        self.assertEqual(sorted(record_producing_jobs(unattested)), ["capture"])
+        problems = attestation_problems(unattested)
+        self.assertIn("capture: produces a native gate record without attesting it", problems)
+        self.assertIn("capture: permission id-token: write is required", problems)
+        self.assertIn("capture: permission attestations: write is required", problems)
+
+    def test_every_weakening_of_an_attest_step_is_flagged(self):
+        good = jobs(self.workflows()["release-records.yml"])["capture"]
+        text = "name: Synthetic\non: push\njobs:\n  capture:\n" + good
+        self.assertEqual(attestation_problems(text), [])
+        pin = f"actions/attest-build-provenance@{ATTEST_ACTION_SHA} # v4.2.2"
+        self.assertIn(pin, text)
+        weakened = {
+            "tag pin": (pin, "actions/attest-build-provenance@v4"),
+            "unknown sha": (pin, "actions/attest-build-provenance@" + "a" * 40 + " # v4.2.2"),
+            "missing version comment": (pin, f"actions/attest-build-provenance@{ATTEST_ACTION_SHA}"),
+            "no id-token": ("      id-token: write\n", ""),
+            "no attestations": ("      attestations: write\n", ""),
+            "extra write": ("      attestations: write\n", "      attestations: write\n      contents: write\n"),
+            "empty subject": (next(line for line in text.splitlines() if "subject-path:" in line).strip(), "subject-path:"),
+            "skippable": ("      - name: Attest native verdicts\n", "      - name: Attest native verdicts\n        if: ${{ false }}\n"),
+            "may fail": ("      - name: Attest native verdicts\n",
+                         "      - name: Attest native verdicts\n        continue-on-error: true\n"),
+        }
+        for label, (old, new) in weakened.items():
+            with self.subTest(label):
+                self.assertIn(old, text)
+                self.assertNotEqual(attestation_problems(text.replace(old, new, 1)), [])
+        # Attesting before the producing step records nothing about the record.
+        names = re.split(r"(?=^      - name: )", text, flags=re.MULTILINE)
+        produce = next(i for i, step in enumerate(names) if NATIVE_RECORD_PRODUCER.search(step))
+        attest = next(i for i, step in enumerate(names) if "attest-build-provenance" in step)
+        names[produce], names[attest] = names[attest], names[produce]
+        self.assertNotEqual(attestation_problems("".join(names)), [])
+
+    def test_verifier_workflow_jobs_may_read_attestations_with_the_builtin_token(self):
+        verifying = {}
+        for name, text in self.workflows().items():
+            for job_name, job in jobs(text).items():
+                if NATIVE_RECORD_VERIFIER.search(job) and not NATIVE_RECORD_PRODUCER.search(job):
+                    verifying[(name, job_name)] = job
+        self.assertGreaterEqual(set(verifying), {("release-cut.yml", "decide"), ("release.yml", "source"),
+                                                ("release-records.yml", "plan")})
+        for (name, job_name), job in verifying.items():
+            with self.subTest(workflow=name, job=job_name):
+                self.assertIn(job_permissions(job).get("attestations"), ("read", "write"))
+                self.assertRegex(job, r"GH_TOKEN: \$\{\{ (?:github\.token|secrets\.GITHUB_TOKEN) \}\}")
+                self.assertNotRegex(job, r"RELEASE_PR_TOKEN")
+
+    def test_validator_pins_the_discovered_producer_workflow_and_trigger_ref(self):
+        source = (ROOT / "tools/release/validate_release_gates.py").read_text(encoding="utf-8")
+        records = re.search(r'^RECORDS_WORKFLOW = "([^"]+)"', source, re.MULTILINE)[1]
+        self.assertIn(Path(records).name, EXPECTED_RECORD_PRODUCERS)
+        self.assertEqual(set(EXPECTED_RECORD_PRODUCERS), {"release-records.yml", "native-smoke.yml"})
+        self.assertTrue((ROOT / records).is_file())
+        producers = re.search(r"^RECORD_PRODUCERS = (\{[^}]*\})", source, re.MULTILINE)[1]
+        self.assertEqual(set(re.findall(r'"(\w+)": RECORDS_WORKFLOW', producers)), {"record", "verdict", "smoke"})
+        ref = re.search(r'^ATTESTATION_TRUSTED_REF = "([^"]+)"', source, re.MULTILINE)[1]
+        # The records workflow runs on pushes to this one branch, so only this ref may sign.
+        text = self.workflows()[Path(records).name]
+        triggers = text.split("\njobs:\n", 1)[0]
+        self.assertIn("    branches: [main]", triggers)
+        self.assertEqual(ref, "refs/heads/main")
+        for job in jobs(text).values():
+            self.assertIn("github.ref == 'refs/heads/main'", value(job, "if", 4))
+        self.assertIn("--source-ref", source)
+        self.assertIn("--signer-workflow", source)
+
+    def test_release_and_release_cut_verify_through_the_same_validator_check(self):
+        for name, job_name in (("release.yml", "source"), ("release-cut.yml", "decide")):
+            with self.subTest(workflow=name):
+                job = jobs(self.workflows()[name])[job_name]
+                self.assertIn("validate_release_gates.py", job)
+                self.assertRegex(job, r'--verdicts "?[^\n]*docs/release-gates/verdicts/v')
+                self.assertIn('--repository "$GITHUB_REPOSITORY"' if name == "release-cut.yml"
+                              else '--repository "${GITHUB_REPOSITORY}"', job)
+
+
+class ReleaseCutRecoveryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+
+    def exercise(self, existing="101\tcompleted\tfailure", published=False, dispatched="303",
+                 dispatch_error=False, list_error=False, watch_error=False, resume=True, publish_id=None):
+        cut = value(steps(jobs(self.workflow)["cut"])[-1], "run", 8)
+        cut = cut[cut.index("dispatch=true"):]
+        publish = value(steps(jobs(self.workflow)["publish"])[0], "run", 8)
+        stub = r'''
+            gh() {
+              case "$1 $2" in
+                "release view")
+                  if test "$PUBLISHED" = true; then echo false; else echo true; fi ;;
+                "run list")
+                  test "$LIST_ERROR" = false || return 1
+                  [[ "$*" == *"--branch v0.3.2-rc.1 --event workflow_dispatch --limit 1"* ]] || return 2
+                  # Publish must use the cut output, even if a newer run appears.
+                  if test "$PHASE" = publish; then echo 909
+                  elif [[ "$*" == *status,conclusion* ]]; then printf '%s\n' "$EXISTING"
+                  elif test -n "$EXISTING"; then echo 101; fi ;;
+                "workflow run"|"api --method")
+                  echo DISPATCH >> "$CALLS"
+                  test "$DISPATCH_ERROR" = false || return 1
+                  if test "$1" = api; then
+                    [[ "$*" == *return_run_details=true* ]] || return 2
+                    [[ "$*" == *ref=v0.3.2-rc.1* ]] || return 2
+                    [[ "$*" == *workflow_run_id* ]] || return 2
+                    printf '%s\n' "$DISPATCHED"
+                  fi ;;
+                "run watch")
+                  echo "WATCH $3" >> "$CALLS"
+                  test "$WATCH_ERROR" = false ;;
+                "api --paginate") echo success ;;
+                "release edit") echo PUBLISH >> "$CALLS" ;;
+                *) echo "Unexpected gh call: $*" >&2; return 2 ;;
+              esac
+            }
+            sleep() { echo UNEXPECTED_SLEEP >&2; return 2; }
+        '''
+        with tempfile.TemporaryDirectory(prefix="release recovery ") as directory:
+            root = Path(directory)
+            output, calls = root / "output", root / "calls"
+            output.touch()
+            calls.touch()
+            env = {**os.environ, "EXISTING": existing, "PUBLISHED": str(published).lower(),
+                   "DISPATCHED": dispatched, "DISPATCH_ERROR": str(dispatch_error).lower(),
+                   "LIST_ERROR": str(list_error).lower(), "WATCH_ERROR": str(watch_error).lower(),
+                   "GITHUB_OUTPUT": output.as_posix(), "CALLS": calls.as_posix(),
+                   "GITHUB_STEP_SUMMARY": os.devnull, "GITHUB_REPOSITORY": "owner/repo",
+                   "TAG": "v0.3.2-rc.1", "SHA": "a" * 40, "ENABLE_BINARY_RELEASES": "false"}
+            result = run_bash_script(textwrap.dedent(stub) + f'\nresume={str(resume).lower()}\nPHASE=cut\n' + cut,
+                                     env=env, capture_output=True, text=True)
+            selected = next((line.split("=", 1)[1] for line in output.read_text().splitlines()
+                             if line.startswith("run_id=")), "")
+            if result.returncode == 0:
+                result = run_bash_script(textwrap.dedent(stub) + '\nPHASE=publish\n' + publish,
+                                         env={**env, "RELEASE_RUN_ID": selected if publish_id is None else publish_id},
+                                         capture_output=True, text=True)
+            return result, calls.read_text().splitlines(), selected
+
+    def test_failed_and_cancelled_runs_dispatch_and_watch_the_returned_id(self):
+        for conclusion in ("failure", "cancelled", "timed_out", "startup_failure", "action_required",
+                           "stale", "neutral", "skipped", "unknown"):
+            with self.subTest(conclusion=conclusion):
+                result, calls, selected = self.exercise(f"202\tcompleted\t{conclusion}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((calls, selected), (["DISPATCH", "WATCH 303", "PUBLISH"], "303"))
+
+    def test_active_and_successful_runs_are_reused(self):
+        for status, conclusion in (("queued", "unknown"), ("in_progress", "unknown"),
+                                   ("waiting", "unknown"), ("pending", "unknown"),
+                                   ("requested", "unknown"), ("completed", "success")):
+            with self.subTest(status=status):
+                result, calls, selected = self.exercise(f"202\t{status}\t{conclusion}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((calls, selected), (["WATCH 202", "PUBLISH"], "202"))
+
+    def test_published_release_ignores_failed_runs(self):
+        result, calls, _ = self.exercise(published=True, list_error=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, [])
+
+    def test_missing_run_dispatches_and_two_failures_then_success_recovers(self):
+        for existing in ("", "101\tcompleted\tfailure", "202\tcompleted\tfailure", "303\tcompleted\tsuccess"):
+            result, calls, selected = self.exercise(existing)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(selected, "303")
+            self.assertEqual(calls, (["DISPATCH"] if not existing.endswith("success") else [])
+                             + ["WATCH 303", "PUBLISH"])
+        result, calls, selected = self.exercise(resume=False, list_error=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((calls, selected), (["DISPATCH", "WATCH 303", "PUBLISH"], "303"))
+
+    def test_partial_unknown_and_failed_api_data_never_publish(self):
+        for change in (dict(existing="101"), dict(existing="101\tunknown\tunknown"),
+                       dict(existing="null\tcompleted\tsuccess"), dict(existing="101\tcompleted"),
+                       dict(existing="101\tcompleted\tsuccess\textra"), dict(list_error=True),
+                       dict(dispatched=""), dict(dispatched="null"), dict(dispatched="303\n909"),
+                       dict(dispatch_error=True), dict(watch_error=True),
+                       dict(publish_id=""), dict(publish_id="null"), dict(publish_id="303\n909")):
+            with self.subTest(change=change):
+                result, calls, _ = self.exercise(**change)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("PUBLISH", calls)
+
+    def test_cut_output_is_wired_to_publish_without_a_latest_run_lookup(self):
+        blocks = jobs(self.workflow)
+        self.assertIn("run_id: ${{ steps.release.outputs.run_id }}", blocks["cut"])
+        self.assertIn("        id: release\n", blocks["cut"])
+        self.assertIn("RELEASE_RUN_ID: ${{ needs.cut.outputs.run_id }}", blocks["publish"])
+        self.assertNotIn("gh run list", blocks["publish"])
+
+    def test_resume_is_deferred_once_so_devel_progress_cannot_starve(self):
+        shell = value(steps(jobs(self.workflow)["decide"])[1], "run", 8)
+        tail = shell[shell.index("action=$(jq -r '.action' decision.json)"):]
+        # Execute the actual selection tail for both branches, with only JSON I/O stubbed.
+        stub = r'''
+            jq() {
+              case "$2" in
+                .action) cat "$3" ;;
+                *) echo value ;;
+              esac
+            }
+            resume_decision=
+            for branch in main devel; do
+              if test "$branch" = main; then CURRENT_ACTION=$MAIN_ACTION
+              else CURRENT_ACTION=$DEVEL_ACTION; fi
+              printf '%s\n' "$CURRENT_ACTION" > decision.json
+        '''
+        for main, devel, expected in (("RESUME-CUT", "PROMOTE", "PROMOTE"),
+                                      ("RESUME-CUT", "BUMP-DEVEL", "BUMP-DEVEL"),
+                                      ("RESUME-CUT", "RESUME-PR", "RESUME-PR"),
+                                      ("RESUME-CUT", "NOOP", "RESUME-CUT"),
+                                      ("CUT-RC", "PROMOTE", "CUT-RC"), ("FINALIZE", "PROMOTE", "FINALIZE"),
+                                      ("NOOP", "PROMOTE", "PROMOTE"),
+                                      ("NOOP", "NOOP", None)):
+            with self.subTest(main=main, devel=devel), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "output"
+                output.touch()
+                result = run_bash_script(textwrap.dedent(stub) + tail, env={**os.environ,
+                    "MAIN_ACTION": main, "DEVEL_ACTION": devel, "GITHUB_OUTPUT": output.as_posix(),
+                    "GITHUB_STEP_SUMMARY": os.devnull}, cwd=directory, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                actions = [line for line in output.read_text().splitlines() if line.startswith("action=")]
+                self.assertEqual(actions, [f"action={expected}"] if expected else [])
 
 
 class PolicyRouteCase(NamedTuple):
@@ -5134,6 +5707,76 @@ def policy_route_results(cases, workers):
                 pending.append((following, executor.submit(policy_run_route_case, following)))
 
 
+class WorkflowNativeSmokePolicyTests(unittest.TestCase):
+    def test_native_smoke_is_reusable_attested_and_pinned(self):
+        workflow = (ROOT / ".github/workflows/native-smoke.yml").read_text(encoding="utf-8")
+        triggers = re.findall(r"^  ([a-z_]+):", workflow.split("\non:\n")[1].split("\npermissions:")[0], re.MULTILINE)
+        self.assertEqual(triggers, ["workflow_call", "workflow_dispatch"])
+        self.assertNotIn("secrets:", workflow)
+        self.assertNotIn("pull_request", workflow)
+        self.assertEqual(workflow.split("\npermissions:\n", 1)[1].split("\nconcurrency:", 1)[0].strip(),
+                         "contents: read")
+        self.assertEqual(workflow.count("permissions:"), 2)
+        self.assertEqual(value(workflow, "cancel-in-progress", 2), "false")
+        self.assertEqual(set(jobs(workflow)), {"smoke"})
+        job = jobs(workflow)["smoke"]
+        self.assertEqual(value(job, "runs-on", 4), "[self-hosted, windows, x64, lum-windows]")
+        self.assertEqual(value(job, "timeout-minutes", 4), "90")
+        self.assertIn("github.ref == 'refs/heads/main'", value(job, "if", 4))
+        self.assertIn("value: ${{ jobs.smoke.outputs.result }}", workflow)
+        items = steps(job)
+        used = [item for item in items if value(item, "uses", 8)]
+        self.assertEqual(len(used), 4)
+        self.assertEqual(job_permissions(job), PRODUCER_PERMISSIONS)
+        for item in used:
+            self.assertRegex(value(item, "uses", 8), r"^[a-zA-Z0-9_/-]+@[0-9a-f]{40} # v[0-9.]+$")
+        checkout = next(item for item in used if "actions/checkout@" in item)
+        self.assertEqual(value(checkout, "persist-credentials", 10), "false")
+        self.assertEqual(value(checkout, "ref", 10), "${{ inputs.commit }}")
+        # Every trigger, including manual dispatch, proves the commit is on trusted main before checkout.
+        guard = next(item for item in items if "name: Validate requested commit" in item)
+        self.assertLess(items.index(guard), items.index(checkout))
+        self.assertIsNone(value(guard, "if", 8))
+        guard_run = value(guard, "run", 8)
+        self.assertIn("/compare/$($env:REQUESTED_COMMIT)...main", guard_run)
+        self.assertIn("$comparison.status -notin @('ahead', 'identical') -or $comparison.behind_by -ne 0", guard_run)
+        self.assertIn("throw", guard_run.split("$comparison.behind_by -ne 0", 1)[1])
+        build = next(item for item in items if value(item, "id", 8) == "build")
+        for command in ("vswhere.exe", "Enter-VsDevShell", "rmlui_source.py init --root build/release",
+                        "cmake --preset release", "-DBUILD_TESTING=OFF",
+                        "cmake --build --preset release --target luminumbra_client_qa_app --parallel 4"):
+            self.assertIn(command, value(build, "run", 8))
+        producer = next(item for item in items if "native_smoke.py run" in (value(item, "run", 8) or ""))
+        validator = next(item for item in items if "native_smoke.py validate" in (value(item, "run", 8) or ""))
+        shipping_factory = (ROOT / "src/luminumbra_client/core/ScenarioRunnerFactoryShipping.cpp").read_text(encoding="utf-8")
+        qa_factory = (ROOT / "src/luminumbra_client/core/ScenarioRunnerFactoryQa.cpp").read_text(encoding="utf-8")
+        self.assertIn("return nullptr;", shipping_factory)
+        self.assertIn("return &CreateScenarioRunner;", qa_factory)
+        self.assertLess(items.index(producer), items.index(validator))
+        self.assertIn("steps.build.outcome == 'success'", value(producer, "if", 8))
+        self.assertIn("always()", value(validator, "if", 8))
+        for option in ("--client build/release/bin/luminumbra_client_qa_app.exe", "--version", "--commit", "--out smoke-out"):
+            self.assertIn(option, value(producer, "run", 8))
+        for option in ("smoke-out/smoke.json", "--version", "--commit"):
+            self.assertIn(option, value(validator, "run", 8))
+        upload = next(item for item in used if "actions/upload-artifact@" in item)
+        self.assertEqual(value(upload, "if", 8), "always()")
+        self.assertEqual(value(upload, "name", 10), "windows-smoke-record")
+        self.assertEqual(value(upload, "overwrite", 10), "true")
+        self.assertIn("smoke-out/smoke.json", value(upload, "path", 10))
+        self.assertIn("smoke-out/**/*.log", value(upload, "path", 10))
+
+    def test_release_records_calls_native_smoke_for_qualified_commit(self):
+        path = ROOT / ".github/workflows/release-records.yml"
+        job = jobs(path.read_text(encoding="utf-8"))["native-smoke"]
+        self.assertEqual(value(job, "uses", 4), "./.github/workflows/native-smoke.yml")
+        self.assertEqual(value(job, "needs", 4), "plan")
+        self.assertIn("needs.plan.outputs.proceed == 'true'", value(job, "if", 4))
+        self.assertEqual(value(job, "commit", 6), "${{ needs.plan.outputs.commit }}")
+        self.assertEqual(value(job, "version", 6), "${{ needs.plan.outputs.version }}")
+        self.assertNotIn("secrets:", job)
+
+
 # Keep launch-heavy cases separate without changing any case or subtest.
 # Selection scans the finite unittest roster once; no subprocess is started here.
 POLICY_ROUTE_CASE = "WorkflowDraftPolicyTests.test_native_aggregates_preserve_route_checks"
@@ -5148,6 +5791,7 @@ POLICY_CASE_PARTITIONS = {
     "WorkflowUcrtClassifierPolicyTests.test_windows_intentional_skip_gate_uses_real_workflow_inputs_and_refuses_uncertainty": "12",
 }
 POLICY_CLASS_PARTITIONS = {
+    "WorkflowNativeSmokePolicyTests": "0",
     "WorkflowPublishedReleasePolicyTests": "0",
     "WorkflowBaseEditPolicyTests": "0",
     "WorkflowDraftPolicyTests": "0",
@@ -5158,6 +5802,8 @@ POLICY_CLASS_PARTITIONS = {
     "WorkflowChecklistXrefPolicyTests": "0",
     "WorkflowAttributionPolicyTests": "0",
     "WorkflowReleaseRecordsPolicyTests": "0",
+    "WorkflowNativeRecordAttestationPolicyTests": "0",
+    "ReleaseCutRecoveryTests": "0",
     "WorkflowTestingConfigurePolicyTests": "0",
     "WorkflowPartitionSelectionTests": "0",
     "WorkflowShellTests": "4",

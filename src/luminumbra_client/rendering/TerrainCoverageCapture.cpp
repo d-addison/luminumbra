@@ -1,4 +1,5 @@
 #include "RenderPipeline.h"
+#include "passes/PassGlHelpers.h"
 
 #include "AttributedGl.h"
 #include "Camera.h"
@@ -274,12 +275,16 @@ bool CaptureFog(const std::filesystem::path& directory,
     FogReadback restore;
     // The caller has admitted at most 16M pixels. Private RGBA32F <= 256 MiB.
     glCreateTextures(GL_TEXTURE_2D, 1, &restore.texture);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_TEXTURE, restore.texture, "terrain_coverage_capture.restore.texture");
     glTextureStorage2D(restore.texture,
                        1,
                        GL_RGBA32F,
                        static_cast<GLsizei>(context.internal_w()),
                        static_cast<GLsizei>(context.internal_h()));
     glCreateFramebuffers(1, &restore.fbo);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_FRAMEBUFFER, restore.fbo, "terrain_coverage_capture.restore.fbo");
     glNamedFramebufferTexture(restore.fbo, GL_COLOR_ATTACHMENT0, restore.texture, 0);
     glNamedFramebufferDrawBuffer(restore.fbo, GL_COLOR_ATTACHMENT0);
     if (glGetError() != GL_NO_ERROR ||
