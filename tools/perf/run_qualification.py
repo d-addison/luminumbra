@@ -553,10 +553,20 @@ def native_executable(path):
         return macho(0, size)
 
 
+def require_hidden_window(command):
+    """Refuse a native client argv that would open a visible window on the host."""
+    if matrix_lib.HIDDEN_WINDOW_FLAG not in command:
+        raise UsageError(f'refusing to launch a native client without '
+                         f'{matrix_lib.HIDDEN_WINDOW_FLAG}: the owner uses the host while '
+                         'captures run')
+
+
 def run_client_process(command, *, client, build_manifest, systems_config,
                        runtime_root, save_root, **kwargs):
     """Bind client-code and systems configuration identities to the process receipt."""
     script = str(client).endswith('.py')
+    if not script:
+        require_hidden_window(command)
     path = (runner.resolve_path(client) if script else
             runner.resolve_executable(command[0], kwargs['cwd'], kwargs['environment']))
     sha256 = runner.file_sha256(path)
