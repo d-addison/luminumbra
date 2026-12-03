@@ -6,7 +6,7 @@ import importlib.util
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tempfile
@@ -440,6 +440,72 @@ class SymlinkTests(unittest.TestCase):
         with mock.patch.object(MODULE, "load_allowlist", side_effect=retarget):
             errors, _ = MODULE.scan(self.root)
         self.assertEqual(errors, ["docs/a.md: symlink resolves outside the repository; not read"])
+
+    def swap_parent_after_validation(self, relative, parent):
+        """Replace `parent` with a symlink to an outside copy of `relative`, once, right
+        after contained_path() has accepted `relative` and before it is opened."""
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        target = Path(outside.name) / PurePosixPath(relative).relative_to(parent)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("leak.frag\n", encoding="utf-8")
+        contained_path = MODULE.contained_path
+        state = {"armed": False, "swapped": False}
+
+        def validate_then_swap(root, name):
+            path = contained_path(root, name)
+            if state["armed"] and name == relative and not state["swapped"]:
+                state["swapped"] = True
+                (root / parent).rename(root / (parent + ".real"))
+                try:
+                    (root / parent).symlink_to(outside.name, target_is_directory=True)
+                except OSError as error:
+                    if os.name == "nt":
+                        self.skipTest(f"symlink creation unavailable: {error}")
+                    raise
+            return path
+
+        read_text = MODULE.read_text
+
+        def read_armed(root, name):
+            state["armed"] = True
+            try:
+                return read_text(root, name)
+            finally:
+                state["armed"] = False
+
+        return state, validate_then_swap, read_armed
+
+    def test_parent_swapped_for_an_external_link_after_validation_is_not_read(self):
+        directory, root = repository({"res/shaders/real.frag": "", "docs/sub/a.md": "ghost.frag\n"})
+        self.addCleanup(directory.cleanup)
+        state, validate_then_swap, read_armed = self.swap_parent_after_validation(
+            "docs/sub/a.md", "docs/sub")
+        with (mock.patch.object(MODULE, "contained_path", side_effect=validate_then_swap),
+              mock.patch.object(MODULE, "read_text", side_effect=read_armed)):
+            errors, _ = MODULE.scan(root)
+        self.assertTrue(state["swapped"])
+        self.assertEqual(errors, ["docs/sub/a.md: symlink resolves outside the repository; not read"])
+        self.assertNotIn("leak.frag", "\n".join(errors))
+
+    def test_swapped_parent_is_refused_without_a_kernel_handle_path_too(self):
+        directory, root = repository({"docs/sub/a.md": "ghost.frag\n"})
+        self.addCleanup(directory.cleanup)
+        state, validate_then_swap, read_armed = self.swap_parent_after_validation(
+            "docs/sub/a.md", "docs/sub")
+        with (mock.patch.object(MODULE, "contained_path", side_effect=validate_then_swap),
+              mock.patch.object(MODULE, "handle_path", return_value=None),
+              self.assertRaises(MODULE.OutsideRepositoryError)):
+            read_armed(root, "docs/sub/a.md")
+        self.assertTrue(state["swapped"])
+
+    def test_handle_location_is_judged_against_the_checkout(self):
+        outside = self.outside.parent
+        with open(self.root / "docs/a.md", "rb") as inside, open(self.outside, "rb") as external:
+            if MODULE.handle_path(inside.fileno()) is None:
+                self.skipTest("the platform cannot name an open handle's location")
+            self.assertEqual(MODULE.handle_path(inside.fileno()), (self.root / "docs/a.md").resolve())
+            self.assertTrue(MODULE.handle_path(external.fileno()).is_relative_to(outside.resolve()))
 
     def test_internal_symlinks_are_read_and_supply_shader_names(self):
         (self.root / "docs/a.md").write_text("ghost.frag\n", encoding="utf-8")
