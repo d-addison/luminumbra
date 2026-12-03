@@ -822,6 +822,7 @@ add_executable(render_smoke_test
     rendering/WaterfallSiteSheetGl_test.cpp
     rendering/FarWorldWaterGl_test.cpp
     rendering/SkyAtmosphereLutGl_test.cpp
+    rendering/AsyncReadbackRingTestPeer.h
     rendering/TerrainCullingTestPeer.h
 )
 
