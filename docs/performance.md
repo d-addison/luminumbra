@@ -49,13 +49,23 @@ probe makes the session enabled, overriding earlier unavailability. Otherwise th
 first unavailable reason is retained. `reason=none` applies to enabled and unprobed
 sessions. Diagnostic fallback still compiles from source.
 
-Cold/warm launch evidence is only judgeable with that summary line. Run
+Teardown prints that summary on refused and failed runs too, so counters alone do
+not prove a run. The client also logs one INFO line, only on its successful exit
+path (exit code 0), after the summary:
+
+```text
+[shader-cache] run complete exit_code=0
+```
+
+Cold/warm launch evidence is only judgeable with that summary line followed by the
+completion marker. Run
 `python3 -I -B tools/perf/check_shader_cache_evidence.py --cold COLD.log --warm WARM.log --json`
 (or supply either log alone). The checker judges the last summary in each log.
 Enabled cold evidence needs stores and zero hits; enabled warm evidence needs hits
 and zero rejects. Cold hits or warm rejects fail (exit 1). Missing summaries,
-disabled/unprobed sessions, cold runs storing nothing, or warm runs without hits
-are unevaluated (exit 3); malformed input exits 2. All supplied runs must pass for
+missing completion markers, disabled/unprobed sessions, cold runs storing nothing,
+or warm runs without hits are unevaluated (exit 3); malformed input, a malformed or
+repeated completion marker, or a marker before the last summary exits 2. All supplied runs must pass for
 exit 0. Store skip counters explain why a cold run may have stored nothing.
 
 ## Local commands

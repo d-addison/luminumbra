@@ -26,7 +26,9 @@ FarWorldDiagnosticsSessionLimits(std::uint64_t (*now)(const void*) noexcept,
                                  const void* context = nullptr) noexcept {
     FarWorldSessionQualificationLimits limits;
     limits.rendering = FarWorldDevelopmentLimits();
-    limits.source = {512, 4u * 1024u * 1024u, 300'000, {}};
+    // Index records are per resident/parked chunk, not per tile or window.
+    limits.source = {
+        World::FarWorldAuthorityProducer::kMaxIndexRecords, 4u * 1024u * 1024u, 300'000, {}};
     constexpr std::uint64_t aggregate_bytes = 8ull * 1024ull * 1024ull * 1024ull;
     limits.capture = {
         {512, 512, 1024, 8192, 4194304, aggregate_bytes, 4194304, aggregate_bytes, 131072},

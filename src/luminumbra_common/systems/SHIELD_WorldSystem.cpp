@@ -59,7 +59,7 @@ const int MAX_COLLISION_MESHES_PER_FRAME = 16;
 // lane that generation batches ride on, delaying neighbor arrival and
 // inflating late-neighbor transition remesh churn.
 constexpr std::size_t MAX_HIGH_PRIORITY_MESHING_JOBS_PER_DISPATCH = 32;
-constexpr size_t STREAMING_MAX_ACTIVE_CHUNKS_BUDGET = 8192;
+constexpr size_t STREAMING_MAX_ACTIVE_CHUNKS_BUDGET = Luminumbra::World::kStreamingMaxActiveChunks;
 constexpr int STREAMING_ACTIVATION_INTERVAL_FRAMES = 4;
 constexpr int STREAMING_NEAR_VERTICAL_STACK_RADIUS = 4;
 constexpr int STREAMING_MID_VERTICAL_STACK_RADIUS = 12;
@@ -75,6 +75,7 @@ constexpr std::size_t kFullSdfLattice = static_cast<std::size_t>(Luminumbra::CHU
                                         (Luminumbra::CHUNK_SIZE_Z + 1);
 constexpr std::size_t kHeightmapCells =
     static_cast<std::size_t>(Luminumbra::CHUNK_SIZE_X + 1) * (Luminumbra::CHUNK_SIZE_Z + 1);
+static_assert(kHeightmapCells * sizeof(float) == Luminumbra::World::kSmallestParkedChunkBytes);
 // Fixed lattice/grid bounds make every size calculation safe before allocation.
 // Reserving this maximum for stage A guarantees its entire stage-B handoff fits.
 constexpr std::size_t kMaxMeshingSnapshotBytes =

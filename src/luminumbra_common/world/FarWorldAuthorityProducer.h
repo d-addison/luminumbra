@@ -3,6 +3,7 @@
 #include "FarFrozenObservation.h"
 #include "FarVolumeMemory.h"
 #include "FarWorldAuthorityChanges.h"
+#include "StreamingBounds.h"
 #include "persistence/WorldSaveService.h"
 #include <array>
 #include <bitset>
@@ -20,6 +21,8 @@ namespace Luminumbra::World {
 class FarWorldAuthorityProducer final {
 public:
     static constexpr std::size_t kSlots = 512;
+    // Chunk membership is independent of the tile/window envelope.
+    static constexpr std::size_t kMaxIndexRecords = kMaxResidentAndParkedChunks;
     struct Limits {
         std::size_t index_records = 0;
         std::uint64_t copy_bytes = 0;
