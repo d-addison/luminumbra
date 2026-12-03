@@ -648,6 +648,16 @@ class UploadBudgetWiring(unittest.TestCase):
         refresh_body = body(world, "SHIELD_WorldSystem::refresh_column_water_mesh_border(")
         self.assertNotIn("acknowledge_water_mesh_invalidation", refresh_body)
         self.assertNotIn("column->second.water_layers)", refresh_body)
+        # Published presentation meshes are neighbours too, but only simulated
+        # owners are retained: the scheduler would clear a source-less mesh.
+        refresh_compact = compact(refresh_body)
+        self.assertIn("has_presented_water(neighbour->second.water_layers)", refresh_compact)
+        self.assertIn("if (simulated && m_water_system)", refresh_compact)
+        # Initialization re-captures every in-band owner of a column it changed.
+        self.assertIn("initialized_chunks[index] = true;", initialize)
+        self.assertLess(refresh, prepare.index("initialized = initialized || initialized_chunks[last];"))
+        self.assertLess(prepare.index("initialized = initialized || initialized_chunks[last];"),
+                        mesh_loop)
 
     def test_meshing_snapshot_budget_includes_every_allocated_ring(self):
         world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
@@ -681,6 +691,8 @@ class UploadBudgetWiring(unittest.TestCase):
                      "InitialWaterPresentationBandHasMatchingBorderCornersOnFirstPresentation",
                      "LateNeighbourInitializationRewakesAndRepresentsTheAdjacentOwner",
                      "InitialWaterPresentationCapturesTheRingForGeneratedWater",
+                     "NeighbourSourceChangeRewakesPresentationOnlyOwners",
+                     "PresentationRebuildsOwnersWhoseColumnSourceChangesOnInitialization",
                      "SnapshotByteAccountingIncludesTheNeighbourRing"):
             self.assertIn("TEST(AsyncWaterMeshing, " + name + ")", native)
         self.assertIn("shield/async_water_meshing_test.cpp", read(ROOT / "test/CMakeLists.txt"))
@@ -3727,7 +3739,7 @@ class SkyAppearanceWiring(unittest.TestCase):
             self.assertIn(assertion, native)
 
     def test_star_cell_hash_mixes_all_coordinates_without_lattice_repetition(self):
-        shader = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        shader = read(ROOT / "res/shaders/skybox.frag")
         # Pin the complete integer algorithm so this mirror cannot silently drift.
         self.assertEqual(compact(body(shader, "uint starCellSeed(")), compact("""
             uvec3 p = uvec3(cell);
@@ -3787,7 +3799,7 @@ class SkyAppearanceWiring(unittest.TestCase):
                     tuple(value - delta for value, delta in zip(cell, (37, 71, -1)))))
 
     def test_stars_have_a_horizon_cutoff_in_both_sky_palette_paths(self):
-        shader = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        shader = read(ROOT / "res/shaders/skybox.frag")
         stars = compact(body(shader, "vec3 renderStars("))
         self.assertIn("nightIntensity < 0.1 || viewDir.y <= 0.0", stars)
         self.assertIn("float horizonFade = smoothstep(0.0, 0.1, viewDir.y);", stars)
@@ -3798,7 +3810,7 @@ class SkyAppearanceWiring(unittest.TestCase):
                            main.index("daylightSky = legacyGradient(viewDir);"))
 
     def test_stars_use_compact_radial_profiles_without_grid_noise_thresholds(self):
-        shader = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        shader = read(ROOT / "res/shaders/skybox.frag")
         stars = compact(body(shader, "vec3 renderStars("))
         self.assertIn("starProfile(length(fract(p) - centre))", stars)
         self.assertIn("* 0.5 + 0.25;", stars)
@@ -3827,7 +3839,7 @@ class SkyAppearanceWiring(unittest.TestCase):
         self.assertGreater(sample(0.09), 0.0)
 
     def test_aurora_and_stars_share_cloud_transmittance(self):
-        shader = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        shader = read(ROOT / "res/shaders/skybox.frag")
         main = body(shader, "void main()")
         cloud = main.index("skyColor = renderClouds(viewDir, skyColor, dayFactor);")
         for layer in ("renderAurora(viewDir, dayFactor)", "renderStars(viewDir, nightFactor)"):
@@ -3838,7 +3850,7 @@ class SkyAppearanceWiring(unittest.TestCase):
         self.assertIn("return baseColor;", clouds)
 
     def test_cloud_opacity_attenuates_each_celestial_contribution(self):
-        shader = read(ROOT / "res/shaders/enhanced_skybox.frag")
+        shader = read(ROOT / "res/shaders/skybox.frag")
         main = body(shader, "void main()")
         # Consume the production order and composite expression. Moving aurora
         # after clouds must change these numeric results, even for partial cover.
