@@ -3,6 +3,7 @@
 #include "../GBuffer.h"
 #include "../GBufferTargets.h"
 #include "../Shader.h"
+#include "PassGlHelpers.h"
 #include "rendering/AttributedGl.h"
 #include <algorithm>
 #include <cmath>
@@ -160,6 +161,7 @@ struct StaticDrawPass::Impl {
         GlState state(nullptr);
         glGenTextures(1, &white);
         glBindTexture(GL_TEXTURE_2D, white);
+        Luminumbra::Rendering::PassGl::label_gl_object(GL_TEXTURE, white, "static_draw_pass.white");
         const std::array<unsigned char, 4> rgba{255, 255, 255, 255};
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
@@ -240,14 +242,20 @@ struct StaticDrawPass::Impl {
         result->count = static_cast<GLsizei>(mesh->indices.size());
         glGenVertexArrays(1, &result->vao);
         glBindVertexArray(result->vao);
+        Luminumbra::Rendering::PassGl::label_gl_object(
+            GL_VERTEX_ARRAY, result->vao, "static_draw_pass.result.vao");
         glGenBuffers(1, &result->vbo);
         glBindBuffer(GL_ARRAY_BUFFER, result->vbo);
+        Luminumbra::Rendering::PassGl::label_gl_object(
+            GL_BUFFER, result->vbo, "static_draw_pass.result.vbo");
         glBufferData(GL_ARRAY_BUFFER,
                      static_cast<GLsizeiptr>(mesh->vertices.size() * sizeof(StaticVertex)),
                      mesh->vertices.data(),
                      GL_STATIC_DRAW);
         glGenBuffers(1, &result->ebo);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, result->ebo);
+        Luminumbra::Rendering::PassGl::label_gl_object(
+            GL_BUFFER, result->ebo, "static_draw_pass.result.ebo");
         glBufferData(GL_ELEMENT_ARRAY_BUFFER,
                      static_cast<GLsizeiptr>(mesh->indices.size() * sizeof(std::uint32_t)),
                      mesh->indices.data(),
@@ -292,6 +300,8 @@ struct StaticDrawPass::Impl {
         result->source = texture;
         glGenTextures(1, &result->name);
         glBindTexture(GL_TEXTURE_2D, result->name);
+        Luminumbra::Rendering::PassGl::label_gl_object(
+            GL_TEXTURE, result->name, "static_draw_pass.texture");
         std::uint32_t width = texture->mips.front().width, height = texture->mips.front().height;
         Require(width > 0 && height > 0 && width <= 16384 && height <= 16384,
                 "Unsupported static texture extent");

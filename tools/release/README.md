@@ -277,17 +277,43 @@ publication. On manual tag pushes the owner reviews the referenced evidence and
 manually publishes the draft; `release.yml` itself never publishes. For automatic
 cuts, the publication job of the release-cut workflow does (see below).
 Independent release-download verification is a **post-publication** step using
-`verify_release.py` below from a fresh directory on an operator machine. Neither
-publication nor download verification is a pre-publication record entry. Keep the
-download verification report as evidence after publication; do not declare it passed
-in advance. The verifier deliberately refuses drafts and prereleases, so run it
-only after the final release has been published.
+the automatic `Verify published release` workflow described below, or by running
+`verify_release.py` independently. Neither publication nor download verification
+is a pre-publication record entry. Keep the download verification report as
+evidence after publication; do not declare it passed in advance. The verifier
+refuses drafts and requires the published prerelease flag to match the tag.
 
 ## Independent verification
 
-`verify_release.py` checks a published release from a fresh directory on an
-operator machine, not on the release runner. It requires the tag to be annotated, to
-point at the expected commit, and to be GitHub-verified; the release must not be a
+The `Verify published release` workflow (`verify-release.yml`) starts when
+`Release cut` completes successfully. A read-only hosted resolve job first checks
+that its `publish` job succeeded; scheduled NOOP cuts never occupy the Windows
+runner. It selects the single non-draft release published at or after that cut's
+start time, and resolves the expected commit from a successful `release.yml` run
+for its tag (dispatch or tag push). No matching publication is a NOOP; ambiguous,
+malformed or failed lookups fail the workflow. Release enumeration is bounded at
+200 entries; a saturated lookup fails rather than assuming an incomplete match
+is unique.
+
+Manual `workflow_dispatch` accepts a required `tag` and optional `expected_commit`
+(40 lowercase hex). When omitted, the commit comes from the successful release
+run; if none exists, the operator must pass `expected_commit`. Verification runs
+on the self-hosted Windows runner from trusted refs only: manual dispatches use
+`main` or `devel`, and automatic runs require a successful same-repository cut on
+the default branch. Trusted workflow code is checked out separately from the
+committed verdicts extracted at the expected commit. The workflow installs the
+pinned SBOM validator dependencies and passes `--source-only` exactly when
+`vars.ENABLE_BINARY_RELEASES != 'true'`.
+
+The workflow file must also exist on `main` before `workflow_run` and manual
+dispatch can fire. Its `verify-release-<tag>` artifact retains `verify-report.json`
+for 90 days, including failed checks; the run summary records the overall result.
+Issue #119 remains open until the **v0.3.2 published download** passes verification;
+merging the automation alone does not satisfy that acceptance requirement.
+
+`verify_release.py` checks a published release in a fresh directory independently
+of the release runner, automatically or on an operator machine. It requires the tag
+to be annotated, to point at the expected commit, and to be GitHub-verified; the release must not be a
 draft, must be a prerelease exactly when the tag is `vX.Y.Z-rc.N`, and must contain
 exactly the source files and, by default, both binary packages described below.
 It downloads those assets, checks `SHA256SUMS`, regenerates the archive

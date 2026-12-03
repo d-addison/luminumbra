@@ -495,9 +495,9 @@ compiler/tidy failures remain failures. At or below 5 variants replay proceeds.
 Dependency scans remain exhaustive; the budget bounds replay work only.
 
 Dependency scans stay exhaustive whenever they prove something: a changed
-source or header, or a full selection that fits the replay budget. A full
-selection with no changed source or header (an empty or uncertain diff, or a
-non-C++ input) selects every variant regardless of scans, so when a compiler's
+or deleted source or a changed header, or a full selection that fits the replay budget. A full
+selection with no changed or deleted source and no changed header (an empty or uncertain diff,
+or a non-C++ input) selects every variant regardless of scans, so when a compiler's
 database alone exceeds the replay budget the deferral is certain and the scans
 are skipped. The report records `scan_skipped` and the
 `*_unconfigured_sources` field says it was not evaluated.
@@ -509,10 +509,15 @@ count and its first entries, and one progress line per finished scan, compile
 and tidy unit on stderr.
 
 The `ci` command also owns a wall-clock budget, `CI_TIME_BUDGET_SECONDS`
-(1200, overridable with `--time-budget-seconds`), covering scans, compiles and
-tidy. The fast-compile job has `timeout-minutes: 35` and spends several
-minutes on checkout, dependency restore and two configures first, so the budget
-stays at least 15 minutes below the job limit. Units that have not started
+(1200, overridable with `--time-budget-seconds`, which must be finite and
+positive), covering scans, compiles, tidy and the compiler header-search probes
+that replay admission runs. The fast-compile job has `timeout-minutes: 35`
+(`CI_JOB_TIMEOUT_SECONDS`, pinned to the workflow by a test) and spends an
+unpredictable time on checkout, dependency restore and two configures first.
+The job therefore records its start time in its first step and passes it as
+`--job-started-epoch`; the command shortens its budget so it ends
+`CI_JOB_RESERVE_SECONDS` (180) before the job timeout, and stops at once with
+the named result when setup alone used that time. Units that have not started
 when the budget ends are skipped, and any external tool still running is killed
 at the deadline. The command then publishes evidence with
 `status: budget_exceeded`, a `reason`, the `unfinished` units per phase and a
