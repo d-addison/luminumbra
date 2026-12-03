@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -24,6 +25,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 # Import from this directory even under `python3 -I`, which drops the script directory from sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verify_release as verifier  # noqa: E402
+import resolve_release_target as resolver  # noqa: E402
 
 
 REPO = "example-owner/example-repo"
@@ -153,7 +155,7 @@ class FakeRunner(verifier.Runner):
     def run_bytes(self, argv: Sequence[str], cwd: Optional[Path] = None) -> Tuple[int, bytes, str]:
         argv = list(argv)
         self.calls.append(argv)
-        if argv[:3] == ["gzip", "-n", "-c"] and len(argv) == 4:
+        if Path(argv[0]).name in ("gzip", "gzip.exe") and argv[1:3] == ["-n", "-c"] and len(argv) == 4:
             if self.s.get("gzip_rc", 0) != 0:
                 return self.s["gzip_rc"], b"", "gzip failed"
             return 0, gzip_n(Path(argv[3]).read_bytes()), ""
@@ -222,7 +224,7 @@ class FakeRunner(verifier.Runner):
         argv = list(argv)
         self.calls.append(argv)
         if argv[0] == "git":
-            if argv[1] != "archive" or argv[-1] != COMMIT:
+            if argv[:8] != ["git", "-c", "tar.umask=0002", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive"] or argv[-1] != COMMIT:
                 return 1, "", f"git archive must target the expected commit: {argv}"
             output = [a for a in argv if a.startswith("--output=")]
             if len(output) != 1:
@@ -487,10 +489,10 @@ class VerifyReleaseTests(unittest.TestCase):
         ])
         checks = {c.name: c for c in verifier.run_checks(args, runner)[0]}
         self.assertEqual(checks["archive-regenerated"].status, "PASS", checks["archive-regenerated"].detail)
-        git_calls = [c for c in runner.calls if c[:2] == ["git", "archive"]]
+        git_calls = [c for c in runner.calls if c[:8] == ["git", "-c", "tar.umask=0002", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive"]]
         self.assertEqual(len(git_calls), 1)
         self.assertEqual(git_calls[0][-1], COMMIT)
-        self.assertIn(["gzip", "-n", "-c", git_calls[0][-2].split("=", 1)[1]], runner.calls)
+        self.assertIn([verifier.find_gzip(), "-n", "-c", git_calls[0][-2].split("=", 1)[1]], runner.calls)
 
     def test_regenerated_mismatch_reports_both_hashes(self) -> None:
         scenario = copy.deepcopy(self.scenario)
@@ -514,7 +516,7 @@ class VerifyReleaseTests(unittest.TestCase):
             "--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", str(self.out),
         ])
         plan = [" ".join(cmd).replace("\\", "/") for cmd in verifier.plan_commands(args)]
-        self.assertIn(f"git archive --format=tar --prefix=luminumbra-{VERSION}/ "
+        self.assertIn(f"git -c tar.umask=0002 -c core.autocrlf=false -c core.eol=lf archive --format=tar --prefix=luminumbra-{VERSION}/ "
                       f"--output=<tmp>/source.tar {COMMIT}", plan)
         self.assertIn("gzip -n -c <tmp>/source.tar", plan)
 
@@ -1245,6 +1247,292 @@ class VerifyReleaseTests(unittest.TestCase):
         self.assertTrue(report.is_file())
         self.assertFalse(report.is_symlink())
         self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["overall"], "PASS")
+
+
+class TargetRunner(verifier.Runner):
+    def __init__(self):
+        self.calls = []
+        self.run_data = {"conclusion": "success", "run_started_at": "2026-01-02T03:04:05Z"}
+        self.pages = [{"jobs": [{"name": "publish", "conclusion": "success"}]}]
+        self.releases = [{"tagName": TAG, "isDraft": False, "publishedAt": "2026-01-02T03:04:05Z"}]
+        self.runs = {"workflow_dispatch": [{"headSha": COMMIT}], "push": []}
+        self.failure = None
+
+    def run(self, argv, cwd=None):
+        self.calls.append(list(argv))
+        if self.failure is not None:
+            return self.failure
+        if argv[:2] == ["gh", "api"]:
+            data = self.pages if "/jobs?" in argv[2] else self.run_data
+        elif argv[:3] == ["gh", "release", "list"]:
+            data = self.releases
+        elif argv[:3] == ["gh", "run", "list"]:
+            data = self.runs[argv[argv.index("--event") + 1]]
+        else:
+            raise AssertionError(argv)
+        return 0, json.dumps(data), ""
+
+
+class ResolveReleaseTargetTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.output = Path(self.temp.name) / "output"
+        self.runner = TargetRunner()
+
+    def invoke(self, *mode, ok=True):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as stderr:
+            status = resolver.main(["--repo", REPO, "--github-output", str(self.output), *mode], self.runner)
+        self.assertEqual(status, 0 if ok else 1, stderr.getvalue())
+        if not ok:
+            self.assertFalse(self.output.exists(), "lookup failures must not emit workflow outputs")
+        return stderr.getvalue()
+
+    def test_automatic_resolves_exact_boundary_and_successful_source_run(self):
+        self.invoke("--release-cut-run", "123")
+        self.assertEqual(self.output.read_bytes(), f"tag={TAG}\ncommit={COMMIT}\n".encode())
+        self.assertEqual(self.runner.calls[0], ["gh", "api", f"repos/{REPO}/actions/runs/123"])
+        self.assertIn("--paginate", self.runner.calls[1])
+        self.assertIn("--slurp", self.runner.calls[1])
+        self.assertIn("--exclude-drafts", self.runner.calls[2])
+        self.assertEqual(self.runner.calls[3], ["gh", "run", "list", "--repo", REPO, "--workflow", "release.yml",
+                                               "--branch", TAG, "--event", "workflow_dispatch", "--status", "success",
+                                               "--limit", "1", "--json", "headSha"])
+
+    def test_publish_on_later_page_and_created_at_fallback(self):
+        self.runner.pages.insert(0, {"jobs": [{"name": "decide", "conclusion": "success"}]})
+        self.runner.run_data = {"conclusion": "success", "created_at": "2026-01-02T03:04:04Z"}
+        self.invoke("--release-cut-run", "123")
+        self.assertIn(f"commit={COMMIT}", self.output.read_text())
+
+    def test_noop_never_queries_releases_or_source_runs(self):
+        for pages in ([{"jobs": []}], [{"jobs": [{"name": "publish", "conclusion": "skipped"}]}],
+                      [{"jobs": [{"name": "publish", "conclusion": "failure"}]}]):
+            with self.subTest(pages=pages):
+                self.runner = TargetRunner()
+                self.runner.pages = pages
+                self.invoke("--release-cut-run", "123")
+                self.assertEqual(self.output.read_bytes(), b"tag=\ncommit=\n")
+                self.assertEqual(len(self.runner.calls), 2)
+                self.output.unlink()
+
+    def test_failed_cut_is_noop_without_any_job_lookup(self):
+        self.runner.run_data["conclusion"] = "failure"
+        self.invoke("--release-cut-run", "123")
+        self.assertEqual(len(self.runner.calls), 1)
+        self.assertEqual(self.output.read_bytes(), b"tag=\ncommit=\n")
+
+    def test_empty_old_or_draft_releases_are_noop(self):
+        for releases in ([], [dict(self.runner.releases[0], publishedAt="2026-01-02T03:04:04Z")],
+                         [{"isDraft": True}]):
+            with self.subTest(releases=releases):
+                self.runner.releases = releases
+                self.invoke("--release-cut-run", "123")
+                self.assertEqual(self.output.read_bytes(), b"tag=\ncommit=\n")
+                self.output.unlink()
+
+    def test_multiple_or_saturated_releases_fail(self):
+        release = self.runner.releases[0]
+        for releases in ([release, dict(release, tagName="v9.9.10")], [release] * resolver.RELEASE_LIMIT):
+            with self.subTest(count=len(releases)):
+                self.runner.releases = releases
+                self.invoke("--release-cut-run", "123", ok=False)
+
+    def test_manual_explicit_commit_needs_no_lookup_and_appends(self):
+        self.output.write_text("existing=value\n", encoding="utf-8")
+        self.invoke("--tag", TAG, "--expected-commit", COMMIT)
+        self.assertEqual(self.runner.calls, [])
+        self.assertEqual(self.output.read_bytes(), f"existing=value\ntag={TAG}\ncommit={COMMIT}\n".encode())
+
+    def test_manual_resolves_dispatch_and_push_runs(self):
+        for event in ("workflow_dispatch", "push"):
+            with self.subTest(event=event):
+                self.runner.runs = {"workflow_dispatch": [], "push": []}
+                self.runner.runs[event] = [{"headSha": COMMIT}]
+                self.invoke("--tag", TAG)
+                self.assertIn(f"commit={COMMIT}", self.output.read_text())
+                self.output.unlink()
+
+    def test_missing_source_run_fails_in_both_modes_with_operator_remedy(self):
+        self.runner.runs = {"workflow_dispatch": [], "push": []}
+        for mode in (("--tag", TAG), ("--release-cut-run", "123")):
+            with self.subTest(mode=mode):
+                self.assertIn("pass expected_commit", self.invoke(*mode, ok=False))
+
+    def test_prerelease_tag_is_accepted(self):
+        self.invoke("--tag", "v0.3.2-rc.1", "--expected-commit", COMMIT)
+        self.assertIn("tag=v0.3.2-rc.1", self.output.read_text())
+
+    def test_lookup_errors_deadlines_partial_and_non_json_fail_without_outputs(self):
+        for failure in ((1, "", "unreadable"), (124, "", "command timed out"),
+                        (0, "{", ""), (0, "null", "")):
+            with self.subTest(failure=failure):
+                self.runner.failure = failure
+                self.invoke("--release-cut-run", "123", ok=False)
+                self.invoke("--tag", TAG, ok=False)
+
+    def test_malformed_run_jobs_releases_and_commits_fail_closed(self):
+        cases = {
+            "run_data": ([], {}, {"conclusion": []}, {"conclusion": "unknown"}, {"conclusion": "success"},
+                         {"conclusion": "success", "run_started_at": "invalid"}),
+            "pages": (None, [], [{}], [{}] * 101, [{"jobs": None}], [{"jobs": [None]}],
+                      [{"jobs": [None] * 101}],
+                      [{"jobs": [{"name": "publish", "conclusion": "unknown"}]}],
+                      [{"jobs": [{"name": "publish"}]}],
+                      [{"jobs": [{"name": "publish", "conclusion": "success"}] * 2}]),
+            "releases": ({}, [None], [{}], [{"isDraft": False}],
+                         [{"isDraft": False, "publishedAt": "2026-02-30T00:00:00Z"}],
+                         [{"isDraft": False, "publishedAt": "2026-01-02T03:04:05Z"}],
+                         [{"isDraft": False, "publishedAt": "2026-01-02T03:04:05Z", "tagName": "v1.0.0\nextra=value"}]),
+            "runs": ({"workflow_dispatch": {}}, {"workflow_dispatch": [None]},
+                     {"workflow_dispatch": [{}]}, {"workflow_dispatch": [{"headSha": "A" * 40}]},
+                     {"workflow_dispatch": [{"headSha": COMMIT}] * 2}),
+        }
+        for attribute, values in cases.items():
+            for value in values:
+                with self.subTest(attribute=attribute, value=value):
+                    self.runner = TargetRunner()
+                    setattr(self.runner, attribute, value)
+                    self.invoke("--release-cut-run", "123", ok=False)
+
+    def test_invalid_cli_values_and_modes_fail_before_lookup(self):
+        modes = ((), ("--tag", TAG, "--release-cut-run", "123"),
+                 ("--release-cut-run", "123", "--expected-commit", COMMIT),
+                 ("--tag", "--evil"), ("--tag", "v1.2.3-dev"), ("--tag", "v1.2.3\n"),
+                 ("--tag", TAG, "--expected-commit", "A" * 40), ("--tag", TAG, "--expected-commit", ""),
+                 ("--release-cut-run", "0"), ("--release-cut-run", "1/../2"),
+                 ("--release-cut-run", "9" * 21),
+                 ("--repo", "bad/repo/extra", "--tag", TAG), ("--repo", "owner/repo\n", "--tag", TAG),
+                 ("--tag", "v1.2.3-rc.0"), ("--tag", TAG, "--expected-commit", COMMIT + "\n"),
+                 ("--github-output", "bad\npath", "--tag", TAG))
+        for mode in modes:
+            with self.subTest(mode=mode), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                resolver.main(["--repo", REPO, "--github-output", str(self.output), *mode], self.runner)
+        self.assertEqual(self.runner.calls, [])
+        self.assertFalse(self.output.exists())
+
+    def test_output_open_failure_is_reported(self):
+        self.output.mkdir()
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(resolver.main(["--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT,
+                                            "--github-output", str(self.output)], self.runner), 1)
+        self.assertIn("Cannot resolve release target", stderr.getvalue())
+
+
+class WindowsPortabilityTests(unittest.TestCase):
+    def test_report_bytes_are_lf_even_with_windows_text_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = verifier.parse_args(["--repo", REPO, "--tag", TAG,
+                                        "--expected-commit", COMMIT, "--out", directory])
+            real_fdopen = os.fdopen
+            def windows_fdopen(fd, mode, **kwargs):
+                kwargs.setdefault("newline", "\r\n")
+                return real_fdopen(fd, mode, **kwargs)
+            with mock.patch.object(os, "fdopen", side_effect=windows_fdopen):
+                verifier.write_report(Path(directory), args, [verifier.Check("check", "PASS", "ok")], {})
+            data = verifier.report_path(Path(directory)).read_bytes()
+            self.assertNotIn(b"\r", data)
+            self.assertTrue(data.endswith(b"\n"))
+
+    def test_main_reconfigures_ansi_streams_before_printing_lossy_gh_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = ["--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", directory]
+            stdout_bytes, stderr_bytes = io.BytesIO(), io.BytesIO()
+            stdout = io.TextIOWrapper(stdout_bytes, encoding="ascii")
+            stderr = io.TextIOWrapper(stderr_bytes, encoding="ascii")
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), \
+                    mock.patch.object(verifier, "run_checks", return_value=([verifier.Check("gh", "FAIL", "bad \ufffd")], {})):
+                self.assertEqual(verifier.main(args), 1)
+                stdout.flush()
+                self.assertEqual(stdout.encoding, "utf-8")
+                self.assertEqual(stderr.encoding, "utf-8")
+                self.assertEqual(stdout.errors, "replace")
+                self.assertIn("bad \ufffd".encode(), stdout_bytes.getvalue())
+
+    def test_main_reconfigures_stderr_before_early_refusal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = ["--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", directory]
+            data = io.BytesIO()
+            stderr = io.TextIOWrapper(data, encoding="ascii")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr), \
+                    mock.patch.object(verifier, "refuse_existing_report", return_value="bad \ufffd"):
+                self.assertEqual(verifier.main(args), 2)
+                stderr.flush()
+                self.assertIn("bad \ufffd".encode(), data.getvalue())
+
+    def test_git_archive_pins_config_in_live_and_plan_commands(self):
+        args = verifier.parse_args(["--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", "output"])
+        expected = ["git", "-c", "tar.umask=0002", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive"]
+        self.assertEqual(verifier.cmd_git_archive(Path("source.tar"), COMMIT, VERSION)[:8], expected)
+        self.assertTrue(any(cmd[:8] == expected for cmd in verifier.plan_commands(args)))
+
+    def test_git_archive_keeps_lf_under_windows_native_eol(self):
+        # 12-02 #1672: Git for Windows defaults core.eol=native (CRLF); with core.autocrlf=false
+        # alone, `git archive` still converted `* text=auto` files and archive-regenerated failed
+        # against a valid Linux-produced release. Repo config simulates that default on any host.
+        git = shutil.which("git")
+        if git is None:
+            self.skipTest("git is not installed")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, HOME=directory)
+
+            def run(*argv):
+                return subprocess.run([git, *argv], cwd=root, env=env, check=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+
+            run("init", "-q")
+            (root / ".gitattributes").write_bytes(b"* text=auto\n")
+            (root / "a.txt").write_bytes(b"hello\n")
+            run("add", ".")
+            run("-c", "user.name=Verify Test", "-c", "user.email=verify-test@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+            run("config", "core.eol", "crlf")
+            commit = run("rev-parse", "HEAD").decode().strip()
+            tar_path = Path(directory) / "source.tar"
+            run(*verifier.cmd_git_archive(tar_path, commit, VERSION)[1:])
+            with tarfile.open(tar_path) as stream:
+                self.assertEqual(stream.extractfile(f"luminumbra-{VERSION}/a.txt").read(), b"hello\n")
+
+    def test_live_gzip_lookup_is_used_but_plan_stays_plain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = verifier.parse_args(["--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT,
+                                        "--out", directory, "--source-only"])
+            runner = FakeRunner(build_scenario())
+            with mock.patch.object(verifier, "find_gzip", return_value="C:/Git/usr/bin/gzip.exe") as find:
+                checks, _ = verifier.run_checks(args, runner)
+                find.assert_called_once_with()
+                self.assertIn("C:/Git/usr/bin/gzip.exe", [cmd[0] for cmd in runner.calls])
+                self.assertEqual(next(check.status for check in checks if check.name == "archive-regenerated"), "PASS")
+                self.assertIn(["gzip", "-n", "-c", str(Path("<tmp>/source.tar"))], verifier.plan_commands(args))
+
+    def test_gzip_discovery_path_and_both_git_windows_layouts(self):
+        for platform in ("nt", "posix"):
+            with self.subTest(platform=platform):
+                which = mock.Mock(return_value="selected-gzip")
+                self.assertEqual(verifier.find_gzip(which=which, platform=platform), "selected-gzip")
+                which.assert_called_once_with("gzip")
+        for layout in ("cmd", "bin"):
+            which = lambda name: None if name == "gzip" else f"C:/Program Files/Git/{layout}/git.exe"
+            with self.subTest(layout=layout), mock.patch.object(Path, "is_file", return_value=True):
+                self.assertEqual(verifier.find_gzip(which=which, platform="nt").replace("\\", "/"),
+                                 "C:/Program Files/Git/usr/bin/gzip.exe")
+
+    def test_gzip_discovery_missing_invalid_or_non_windows_falls_back(self):
+        for platform, git in (("posix", "C:/Git/cmd/git.exe"), ("nt", None),
+                              ("nt", "relative/cmd/git.exe"), ("nt", "C:/Git/other/git.exe")):
+            which = mock.Mock(side_effect=lambda name: git if name == "git" else None)
+            with self.subTest(platform=platform, git=git):
+                self.assertEqual(verifier.find_gzip(which=which, platform=platform), "gzip")
+            if platform == "posix":
+                which.assert_called_once_with("gzip")
+        for state in (False, PermissionError("denied")):
+            kwargs = {"side_effect": state} if isinstance(state, Exception) else {"return_value": state}
+            with self.subTest(state=state), mock.patch.object(Path, "is_file", **kwargs):
+                self.assertEqual(verifier.find_gzip(which=lambda name: "C:/Git/cmd/git.exe" if name == "git" else None,
+                                                   platform="nt"), "gzip")
 
 
 class RunnerDecodingTests(unittest.TestCase):

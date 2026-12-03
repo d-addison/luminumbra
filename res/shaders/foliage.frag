@@ -88,7 +88,7 @@ const float PI = 3.14159265359;
 const float SUN_IRRADIANCE_SCALE = PI; // matches lighting_pass.frag
 const vec3  LUMA = vec3(0.2126, 0.7152, 0.0722);
 
-// --- cloud coverage field (matches lighting_pass.frag / enhanced_skybox.frag) ---
+// --- cloud coverage field (matches lighting_pass.frag / skybox.frag) ---
 float fol_cloud_hash(vec2 p) {
     // Integer lattice hash (pcg2d). The noise lattice is integer valued, so this is
     // exact: the same corner always hashes to the same value whichever cell asks for
