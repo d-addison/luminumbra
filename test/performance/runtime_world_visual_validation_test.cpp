@@ -40,6 +40,7 @@
 #include "luminumbra_server/modes/ModeHelpers.h"
 #include "luminumbra_server/modes/Modes.h"
 #include "systems/PhysicsSystem.h"
+#include "systems/RegionalWater.h"
 #include "systems/SHIELD_WorldSystem.h"
 #include "world/Chunk.h"
 #include "world/TerrainPresetLoader.h"
@@ -1184,10 +1185,13 @@ TEST(ClientBootPreparation, RadiusZeroSettlesStreamingAndWaterAtTickZero) {
     for (const auto& chunk : chunks) {
         ASSERT_TRUE(chunk);
     }
-    // Regional water belongs to the nine canonical columns around the boot
+    // Regional water belongs to the canonical ring around the boot
     // anchor, including parked columns. Stacked render layers do not own grids.
-    for (int dz = -1; dz <= 1; ++dz) {
-        for (int dx = -1; dx <= 1; ++dx) {
+    for (int dz = -RegionalWater::kSimulationRingRadius; dz <= RegionalWater::kSimulationRingRadius;
+         ++dz) {
+        for (int dx = -RegionalWater::kSimulationRingRadius;
+             dx <= RegionalWater::kSimulationRingRadius;
+             ++dx) {
             const auto column = world_system->inspect_water_column({spawn.x + dx, 0, spawn.z + dz});
             ASSERT_TRUE(column);
             EXPECT_TRUE(column->has_water_sim.load(std::memory_order_acquire));
@@ -1217,13 +1221,14 @@ TEST(ClientBootPreparation, RegionalWaterParkingRefusalLeavesBootUncountedAndCan
     world::GameSession::BootSettleStats stats;
     EXPECT_FALSE(client.SettleInitialSimulation({}, stats));
     EXPECT_EQ(stats.water_chunks, 0u);
-    EXPECT_EQ(stats.uninited, 9u);
+    EXPECT_EQ(stats.uninited, RegionalWater::kSimulationRingColumns);
     EXPECT_EQ(client.GetSimulationTickCount(), 0u);
     EXPECT_EQ(client.GetActiveRegionLedger().encode(), ledger);
 
-    world_system->set_parked_bytes_limit(9 * SHIELD_WorldSystem::kWaterColumnReservationBytes);
+    world_system->set_parked_bytes_limit(RegionalWater::kSimulationRingColumns *
+                                         SHIELD_WorldSystem::kWaterColumnReservationBytes);
     ASSERT_TRUE(client.SettleInitialSimulation({}, stats));
-    EXPECT_EQ(stats.water_chunks, 9u);
+    EXPECT_EQ(stats.water_chunks, RegionalWater::kSimulationRingColumns);
     EXPECT_EQ(stats.uninited, 0u);
     EXPECT_EQ(client.GetSimulationTickCount(), 0u);
     EXPECT_EQ(client.GetActiveRegionLedger().encode(), ledger);

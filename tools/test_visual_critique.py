@@ -360,10 +360,56 @@ for extra in ({"angle": "down35"}, {"pitched_down": True}, {"angle": "water"},
               {"tod": "noon"}, {"weather": "storm"}, {"storm": True}, {"weather": None}):
     check("excluded_dome", a, dict(meta, **extra), expect_absent=["DUSK_DOME_NO_BLUE"])
 
+# Native audit gates and matching pixel measurements use display levels after 4x reduction.
+hh, ww = 1600, 3840
+meta = dict(angle='yaw120', tod='night', storm=True, cloud_coverage=.9)
+for jump in (0., 2.):
+    row_values = 40. + .2*np.arange(hh//4) + jump*(np.arange(hh//4) >= 180)
+    a = np.broadcast_to(np.repeat(row_values, 4)[:, None, None], (hh, ww, 3))
+    result = check('horizon_ramp', a, meta,
+                   expect_present=['HORIZON_ROW_STEP'] if jump else [],
+                   expect_absent=[] if jump else ['HORIZON_ROW_STEP'])
+    assert (result['metrics']['horizon_row_step_excess_pixel'] > .75) == bool(jump)
+a = np.full((hh, ww, 3), 40., dtype=np.float32)
+check('flat_deck', a, meta, expect_absent=['HORIZON_ROW_STEP', 'HORIZON_BRIGHT_BAND'])
+a[768:800] += 12
+check('bright_deck_band', a, meta, expect_present=['HORIZON_BRIGHT_BAND'])
+for jump in (0., 6.):
+    columns = 40 + 3*np.sin(np.arange(ww//4)*.01) + jump*(np.arange(ww//4) >= 480)
+    a = np.broadcast_to(np.repeat(columns, 4)[None, :, None], (hh, ww, 3))
+    clear = dict(angle='up25', tod='night', storm=False, cloud_coverage=.2)
+    check('aurora_panel', a, clear,
+          expect_present=['AURORA_PANEL_STEPS'] if jump else [],
+          expect_absent=[] if jump else ['AURORA_PANEL_STEPS'])
+a = np.full((400, 960, 3), 40., dtype=np.float32)
+a[:, 480:] += 1.5
+check('aurora_exact_bound', a, clear, expect_absent=['AURORA_PANEL_STEPS'])
+a = frame(50)
+for key, value, flag, extra in (
+    ('deck_low_aniso', .39, 'SKY_DECK_STREAKS_NATIVE', {}),
+    ('deck_high_cv', .079, 'SKY_DECK_FLAT_NATIVE', {}),
+    ('horizon_row_step_excess', 1.75, 'HORIZON_ROW_STEP', {}),
+    ('horizon_bright_band_excess', 12., 'HORIZON_BRIGHT_BAND', {}),
+    ('aurora_column_step_excess', 5.5, 'AURORA_PANEL_STEPS', dict(storm=False, cloud_coverage=.2))):
+    native = dict(meta, deck_judged=True, **extra)
+    native[key] = value
+    result = check('native_red', a, native, expect_present=[flag])
+    assert result['metrics'][key+'_native'] == value
+    native[key] = {'deck_low_aniso': .38, 'deck_high_cv': .08,
+                   'horizon_row_step_excess': .75, 'horizon_bright_band_excess': 10.,
+                   'aurora_column_step_excess': 1.}[key]
+    check('native_exact_bound', a, native, expect_absent=[flag])
+    for tod in ('dawn', 'dusk', 'noon'):
+        check('clear_excluded', a, dict(native, tod=tod, storm=False, cloud_coverage=.2),
+              expect_absent=[flag])
+
 # --- the blocking-flag registry must cover every flag these fixtures raise ---
 raised = {"DEAD_BLACK_FRAME", "FLAT_DARK_NO_DETAIL", "WASHED_OUT", "GREEN_SKY_SPECKLE",
           "CLOUDS_FLAT_NO_STRUCTURE", "AURORA_AT_DUSK", "FOLIAGE_SPARSE",
-          "NIGHT_STORM_TOO_BLACK", "SKY_VERTICAL_SEAM", "DUSK_DOME_NO_BLUE"}
+          "NIGHT_STORM_TOO_BLACK", "SKY_VERTICAL_SEAM", "DUSK_DOME_NO_BLUE",
+          "SKY_DECK_STREAKS_NATIVE", "SKY_DECK_FLAT_NATIVE", "HORIZON_ROW_STEP",
+          "HORIZON_BRIGHT_BAND", "AURORA_PANEL_STEPS"}
+assert raised == vc.HARD_FLAGS
 missing = raised - vc.HARD_FLAGS
 if missing:
     _failures.append(f"HARD_FLAGS is missing blocking flags: {sorted(missing)}")

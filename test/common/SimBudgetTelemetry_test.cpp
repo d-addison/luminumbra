@@ -331,7 +331,7 @@ TEST(SimBudgetTelemetry, RegionalOneAndSixtyFourAnchorSmokeKeepsDiagnosticsOutsi
         EXPECT_EQ(diagnostic.owner_visits, 4u * (count + 1));
         const auto columns = Systems::RegionalWater::SelectColumns(
             workload.Anchors(), workload.positions, observed_session.GetActiveRegionLedger());
-        EXPECT_EQ(columns.size, 9u * count);
+        EXPECT_EQ(columns.size, Systems::RegionalWater::kSimulationRingColumns * count);
         nlohmann::json artifact;
         AppendRegionalCadenceArtifact(artifact, diagnostic, diagnostic);
         EXPECT_EQ(artifact["regional_cadence"]["schema"], "luminumbra.regional_cadence.v2");

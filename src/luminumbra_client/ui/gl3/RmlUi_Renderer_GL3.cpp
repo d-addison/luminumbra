@@ -834,6 +834,8 @@ static GLuint CreateTexture(Rml::Span<const Rml::byte> source_data,
     glBindTexture(GL_TEXTURE_2D, texture_id);
     Luminumbra::Rendering::GlDebug::LabelGlObject(GL_TEXTURE, texture_id, "ui.texture_id");
 
+    // Bound stale-error drain so a lost context cannot spin indefinitely.
+    for (int attempt = 0; attempt < 16 && glGetError() != GL_NO_ERROR; ++attempt) {}
     glTexImage2D(GL_TEXTURE_2D,
                  0,
                  GL_RGBA8,
@@ -843,6 +845,11 @@ static GLuint CreateTexture(Rml::Span<const Rml::byte> source_data,
                  GL_RGBA,
                  GL_UNSIGNED_BYTE,
                  source_data.data());
+    if (glGetError() != GL_NO_ERROR) {
+        glDeleteTextures(1, &texture_id);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        return 0;
+    }
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 
@@ -1076,6 +1083,8 @@ void RenderInterface_GL3::EndFrame() {
         Gfx::BindTexture(fb_postprocess);
         UseProgram(ProgramId::Passthrough);
         DrawFullscreenQuad();
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 
     render_layers.EndFrame();
@@ -1234,6 +1243,10 @@ RenderInterface_GL3::CompileGeometry(Rml::Span<const Rml::Vertex> vertices,
 void RenderInterface_GL3::RenderGeometry(Rml::CompiledGeometryHandle handle,
                                          Rml::Vector2f translation,
                                          Rml::TextureHandle texture) {
+    // Failed layers must not draw content into their cached fallback target.
+    if (texture != TexturePostprocess && render_layers.HasUnusableTopLayer()) {
+        return;
+    }
     Gfx::CompiledGeometryData* geometry = (Gfx::CompiledGeometryData*)handle;
 
     if (texture == TexturePostprocess) {
@@ -1326,6 +1339,9 @@ void RenderInterface_GL3::EnableClipMask(bool enable) {
 void RenderInterface_GL3::RenderToClipMask(Rml::ClipMaskOperation operation,
                                            Rml::CompiledGeometryHandle geometry,
                                            Rml::Vector2f translation) {
+    if (render_layers.HasUnusableTopLayer()) {
+        return;
+    }
     RMLUI_ASSERT(glIsEnabled(GL_STENCIL_TEST));
     using Rml::ClipMaskOperation;
 
@@ -1849,6 +1865,9 @@ void RenderInterface_GL3::RenderShader(Rml::CompiledShaderHandle shader_handle,
                                        Rml::Vector2f translation,
                                        Rml::TextureHandle /*texture*/) {
     RMLUI_ASSERT(shader_handle && geometry_handle);
+    if (render_layers.HasUnusableTopLayer()) {
+        return;
+    }
     const CompiledShader& shader = *reinterpret_cast<CompiledShader*>(shader_handle);
     const CompiledShaderType type = shader.type;
     const Gfx::CompiledGeometryData& geometry =
@@ -2303,6 +2322,10 @@ Rml::LayerHandle RenderInterface_GL3::RenderLayerStack::GetTopLayerHandle() cons
 
 bool RenderInterface_GL3::RenderLayerStack::IsLayerUsable(Rml::LayerHandle layer) const {
     return GetLayer(layer).IsValid();
+}
+
+bool RenderInterface_GL3::RenderLayerStack::HasUnusableTopLayer() const {
+    return layers_size > 0 && !fb_layers[layers_size - 1].IsValid();
 }
 
 unsigned int

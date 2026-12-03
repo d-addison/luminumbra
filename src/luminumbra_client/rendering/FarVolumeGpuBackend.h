@@ -2,6 +2,7 @@
 
 #include "FarVolumeUpload.h"
 #include "FarWorldOwnership.h"
+#include "FarWorldSelection.h"
 
 #include <array>
 #include <cstddef>
@@ -38,6 +39,19 @@ struct FarDrawRecordValues {
     std::int32_t arrival_eligible = 0;
     std::array<float, 4> tier_values{};
 };
+
+inline FarDrawRecordValues MakeFarDrawRecordValues(const FarWorldDrawCommand& command) noexcept {
+    return {.relative_origin = command.relative_origin,
+            .world_origin = command.world_origin,
+            .origin_chunk = command.origin_chunk,
+            .origin_remainder = command.origin_remainder,
+            .child_local_y_spans = command.child_local_y_spans,
+            .arrival_eligible = command.arrival_eligible ? 1 : 0,
+            .tier_values = {command.tile_edge_meters,
+                            static_cast<float>(command.horizontal_outer_clip_meters),
+                            FarWorldFinerOuterRadius(command.tile_edge_meters),
+                            static_cast<float>(command.view_ray_bias_meters)}};
+}
 
 // std430: 32-bit scalars align to 4, vec3/ivec3 to 16 (size 12),
 // vec2 to 8 (size/array stride 8). A scalar can fill a vec3's fourth word.
@@ -110,22 +124,28 @@ public:
         (void)index_count;
         return false;
     }
-    // Owner thread/current context only. Dormant until shaders and renderers opt in.
+    // Owner thread/current context only. Optional pooled record submission.
     // Never use the record route while GBufferDiagnosticCapture::Current() is set;
     // the renderer must select the per-tile route to preserve capture identities.
     virtual bool FarDrawRecordsAvailable() const noexcept {
         return false;
     }
-    // Begin resets staging; append refuses without changing the output index.
+    // Begin resets staging; append atomically stages the record and its indirect
+    // command, or refuses without changing the staged prefix or output index.
     virtual bool BeginFarDrawRecords() noexcept {
         return false;
     }
     virtual bool AppendFarDrawRecord(const FarVolumePoolSlot& slot,
                                      const FarDrawRecordValues& values,
+                                     std::int32_t index_count,
                                      std::uint32_t& record_index) noexcept {
         (void)slot;
         (void)values;
+        (void)index_count;
         (void)record_index;
+        return false;
+    }
+    virtual bool DrawOwnedFarDrawRecords() noexcept {
         return false;
     }
     virtual bool UploadFarDrawRecords() noexcept {
@@ -134,7 +154,10 @@ public:
     // After BindLiveOwnership and upload: bind whole stores once. Ownership
     // unbind restores all bindings, including the record SSBO, once per pass.
     // Submit the record group before per-tile fallbacks change the VAO or 5/6.
-    virtual void BindFarDrawRecordPass() noexcept {}
+    virtual bool BindFarDrawRecordPass() noexcept {
+        return false;
+    }
+    // Single-record oracle; production uses DrawOwnedFarDrawRecords multi-draw.
     // Requires an uploaded record for this slot and an owned record pass.
     // One pre-draw error read; draw errors belong to the end-of-pass drain.
     virtual bool DrawOwnedPooledTileRecord(const FarVolumePoolSlot& slot,

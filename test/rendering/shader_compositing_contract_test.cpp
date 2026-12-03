@@ -86,7 +86,7 @@ bool HasFarSubmissionAccess(const std::string& source) {
     static const std::regex forbidden(
         R"(\b(m_far_world|m_farlod)\b|)"
         R"(\b(FarWorldRenderer|FarLodSystem)\b|)"
-        R"(\b(far_world_renderer|legacy_far_compatibility|submit_ladder|SubmitSelectedFarWorld|DrawFarVolumeGpu)\s*\()");
+        R"(\b(far_world_renderer|legacy_far_compatibility|submit_ladder|SubmitSelectedFarWorld|DrawFarVolumeGpu|DrawOwnedFarDrawRecords|DrawOwnedPooledTileRecord)\s*\()");
     return std::regex_search(source, forbidden);
 }
 
@@ -1809,6 +1809,8 @@ TEST(FarWorldShadowContract, SubmissionPredicateAllowsReplayStateAndRejectsDrawA
              "input.submit_ladder (prepare);",
              "SubmitSelectedFarWorld (input, prepare);",
              "DrawFarVolumeGpu (allocation, driver);",
+             "driver.DrawOwnedFarDrawRecords();",
+             "driver.DrawOwnedPooledTileRecord(slot, 3, 0);",
              "FarWorldRenderer::Submit(camera, prepare);",
              "FarLodSystem \n\t:: draw();",
              "FarLodSystem \t:: draw();",

@@ -1551,6 +1551,36 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
             cached.append(target if target else (cached[-1] if cached else 0))
         self.assertEqual(cached, [0, 0, 31, 31, 31, 47, 47])
 
+    def test_failed_top_layer_suppresses_content_before_any_gl_changes(self):
+        self.assertIn("bool HasUnusableTopLayer() const;", self.header)
+        self.assertEqual(compact(self.stack("HasUnusableTopLayer")),
+                         "return layers_size > 0 && !fb_layers[layers_size - 1].IsValid();")
+        geometry = self.renderer("RenderGeometry")
+        geometry_guard = ("if (texture != TexturePostprocess && "
+                          "render_layers.HasUnusableTopLayer())")
+        self.assertEqual(compact(block(geometry, geometry_guard)), "return;")
+        self.assertLess(geometry.index(geometry_guard), geometry.index("Gfx::CompiledGeometryData*"))
+        shader = compact(self.renderer("RenderShader"))
+        self.assertTrue(shader.startswith(
+            "RMLUI_ASSERT(shader_handle && geometry_handle); "
+            "if (render_layers.HasUnusableTopLayer()) { return; }"))
+        mask = compact(self.renderer("RenderToClipMask"))
+        self.assertTrue(mask.startswith("if (render_layers.HasUnusableTopLayer()) { return; }"))
+        self.assertLess(mask.index("return;"), mask.index("glClear(GL_STENCIL_BUFFER_BIT);"))
+
+    def test_texture_storage_errors_delete_and_unbind_before_returning_failure(self):
+        create = block(self.source, "static GLuint CreateTexture(")
+        drain = "for (int attempt = 0; attempt < 16 && glGetError() != GL_NO_ERROR; ++attempt)"
+        self.assertIn(drain, compact(create))
+        storage = create.index("glTexImage2D(")
+        check = create.index("if (glGetError() != GL_NO_ERROR)")
+        self.assertLess(create.index("for (int attempt"), storage)
+        self.assertLess(storage, check)
+        self.assertLess(check, create.index("glTexParameteri("))
+        self.assertEqual(compact(block(create, "if (glGetError() != GL_NO_ERROR)")),
+                         "glDeleteTextures(1, &texture_id); "
+                         "glBindTexture(GL_TEXTURE_2D, 0); return 0;")
+
     def test_postprocess_retries_consume_failure_and_only_allocate_requested_targets(self):
         ensure = self.stack("EnsureFramebufferPostprocess")
         failed = block(ensure, "if (!fb.IsValid() &&")
@@ -1579,6 +1609,8 @@ class Gl3FramebufferFailureWiring(unittest.TestCase):
             self.assertIn(call, guard)
             self.assertEqual(end.count(call), 1)
         self.assertNotIn("render_layers.EndFrame();", guard)
+        self.assertIn("} else { glBindFramebuffer(GL_FRAMEBUFFER, 0); } "
+                      "render_layers.EndFrame();", compact(end))
         self.assertGreater(end.index("render_layers.EndFrame();"), end.index("DrawFullscreenQuad();"))
         self.assertGreater(end.index("// Restore GL state."), end.index("render_layers.EndFrame();"))
 
@@ -4768,6 +4800,48 @@ class WorldVisualSweepWiring(unittest.TestCase):
         cls.sweep = read(CLIENT / "core/scenarios/WorldVisualSweep.cpp")
         cls.capture = block(read(CLIENT / "core/ScenarioRunnerCapture.cpp"),
                             "void ScenarioRunnerImpl::onPreRenderWorldSweep()")
+
+    def test_native_band_measurements_and_water_audit_use_existing_readback(self):
+        main = read(CLIENT / "main_client.cpp")
+        for text in ("HorizonRowFromTop(", "const auto capture_observation =", "glm::radians(static_cast<double>(capture_observation.vertical_fov_degrees))",
+                     "static_cast<double>(capture_observation.forward[1])", "MeasureHorizonGlow(px, vw, vh, horizon_row)",
+                     "MeasureHorizonRowStep(px, vw, vh, horizon_row)",
+                     "health.sky_band_mean_luminance * 255.0",
+                     "if (glow.judged)", "metrics.horizon_glow = glow;",
+                     "if (row_step.judged)",
+                     "metrics.horizon_row_step_excess = row_step.worst_step_excess;",
+                     "metrics.horizon_bright_band_excess = row_step.bright_band_excess;",
+                     "renderPipeline.measure_water_horizon(eye)", "capture_observation.position[1]",
+                     "metrics.water_mesh_horizon = water;", "if (water.unaudited_chunks != 0)",
+                     'mark_unmeasured("water mesh audit incomplete")',
+                     "renderPipeline.set_water_mesh_audit(capture_verdict != nullptr)"):
+            self.assertIn(re.sub(r"\s+", "", text), re.sub(r"\s+", "", main))
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        upload = block(pipeline, "void RenderPipeline::upload_water_mesh(")
+        header = read(CLIENT / "rendering/RenderPipeline.h")
+        self.assertIn("bool m_water_mesh_audit = false;", header)
+        public_api = header.split("class RenderPipeline {", 1)[1].split("private:", 1)[0]
+        self.assertIn("measure_water_horizon", public_api)
+        self.assertIn("set_water_mesh_audit", public_api)
+        self.assertIn("auto& renderPipeline = *render_pipeline_owner; "
+                      "renderPipeline.set_water_mesh_audit(capture_verdict != nullptr);", compact(main))
+        self.assertIn("if (m_water_mesh_audit)", upload)
+        self.assertIn("SummarizeWaterMesh(payload.vertices, payload.indices, origin)", compact(upload))
+        self.assertIn("glm::vec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z)", compact(upload))
+        self.assertIn("previous.water_mesh_summary.reset()", upload)
+        measure = block(pipeline, "WaterMeshHorizonFrame RenderPipeline::measure_water_horizon(")
+        self.assertIn("if (!data.water_mesh_summary.has_value())", measure)
+        self.assertIn("++result.unaudited_chunks;", measure)
+        unload = block(pipeline, "void RenderPipeline::unload_water_resources(")
+        self.assertIn("data.water_mesh_summary.reset()", unload)
+        for text in ("MeasureHorizonRowStep(pixels, fb_w, fb_h, fb_h * 0.5)",
+                     "MeasureAuroraColumnSteps(pixels, fb_w, fb_h)",
+                     'failures.push_back("horizon_row_step:" + c.file)',
+                     'failures.push_back("horizon_bright_band:" + c.file)',
+                     'failures.push_back("aurora_panel_steps:" + c.file)',
+                     '"horizon_row_step_excess"', '"horizon_bright_band_excess"',
+                     '"aurora_column_step_excess"', '"aurora_worst_column_fraction"'):
+            self.assertIn(re.sub(r"\s+", "", text), re.sub(r"\s+", "", self.sweep))
 
     def test_produced_sweep_cells_fail_when_expected_deck_metrics_are_unjudged(self):
         source = re.sub(r"\s+", "", compact(self.sweep))
