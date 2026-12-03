@@ -8741,5 +8741,9 @@ int main(int argc, char* argv[]) {
             exit_code = 2;
         }
     }
+    // Completion marker for tools/perf/check_shader_cache_evidence.py. It follows the
+    // teardown summary and is written only when the whole run succeeded.
+    if (exit_code == 0)
+        LUMINUMBRA_CORE_INFO("[shader-cache] run complete exit_code=0");
     return exit_code;
 }

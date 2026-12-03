@@ -28,8 +28,15 @@ DISABLED = ('[shader-cache] summary state=disabled reason=format_count_out_of_ra
 UNPROBED = ('[shader-cache] summary state=unprobed reason=none formats=0 hits=0 misses=0 '
             'rejects=0 stores=0 skip_zero_length=0 skip_too_large=0 skip_short_write=0 '
             'skip_unlisted_format=0 skip_write_failed=0 skip_exception=0')
+# The client emits this only on the successful exit path, after the summary.
+DONE = '[shader-cache] run complete exit_code=0'
 COLD = ENABLED.replace('hits=1', 'hits=0').replace('rejects=3', 'rejects=0')
 WARM = ENABLED.replace('rejects=3', 'rejects=0')
+
+
+def complete(summary):
+    """A successful client log: the teardown summary followed by the marker."""
+    return summary + '\n' + DONE
 
 
 class ShaderCacheEvidenceTest(unittest.TestCase):
@@ -66,20 +73,64 @@ class ShaderCacheEvidenceTest(unittest.TestCase):
         self.assertEqual(result['reason'], 'summary line missing')
         self.assertIsNone(result['counters'])
 
+    def test_summary_without_completion_marker_is_unevaluated(self):
+        # Refused startup or a failure after shaders loaded still reaches teardown,
+        # which prints a valid summary. Counters alone must not be accepted.
+        refused = ('[12:01:54] LUMINUMBRA: Loading shaders\n'
+                   '[12:01:55] LUMINUMBRA: FATAL: Render pipeline startup failed.\n')
+        for run, summary in (('cold', COLD), ('warm', WARM)):
+            for text in (summary, refused + '[12:01:56] LUMINUMBRA: ' + summary,
+                         summary + '\n[12:01:57] LUMINUMBRA: Shutdown complete'):
+                with self.subTest(run=run, text=text):
+                    code, result = self.judge(text, run)
+                    self.assertEqual(code, 3)
+                    self.assertEqual(result['verdict'], 'unevaluated')
+                    self.assertIn('completion marker missing', result['reason'])
+                    self.assertFalse(result['completed'])
+                    self.assertEqual(result['counters']['state'], 'enabled')
+        # Aggregate: one incomplete run keeps the whole verdict from passing.
+        self.assertEqual(self.cli('--cold', str(self.log(complete(COLD))),
+                                  '--warm', str(self.log(WARM, 'warm.log')))[0], 3)
+
+    def test_complete_successful_logs_are_accepted(self):
+        for run, summary in (('cold', COLD), ('warm', WARM)):
+            for text in (complete(summary),
+                         '[12:01:54] LUMINUMBRA: ' + summary + '\r\n[12:01:55] LUMINUMBRA: ' + DONE + '\r\n',
+                         complete(summary) + '\ntrailing diagnostics'):
+                with self.subTest(run=run, text=text):
+                    code, result = self.judge(text, run)
+                    self.assertEqual(code, 0)
+                    self.assertTrue(result['completed'])
+
+    def test_marker_must_follow_last_summary_and_be_unique_and_exact(self):
+        for text in (DONE + '\n' + COLD,                       # before the summary
+                     COLD + '\n' + DONE + '\n' + COLD,        # a later summary
+                     complete(COLD) + '\n' + DONE,             # duplicated
+                     COLD + '\n' + DONE + ' ',
+                     COLD + '\n' + DONE.replace('0', '1'),
+                     COLD + '\n' + DONE.replace('exit_code=0', 'exit_code=00'),
+                     COLD + '\n' + DONE.replace('run complete', 'run completed'),
+                     COLD + '\n[shader-cache] run complete'):
+            for run in ('cold', 'warm'):
+                with self.subTest(run=run, text=text):
+                    self.assertEqual(self.judge(text.replace(COLD, WARM) if run == 'warm' else text, run)[0], 2)
+        # An early marker with no summary at all stays an ordinary missing summary.
+        self.assertEqual(self.judge(DONE)[0], 3)
+
     def test_each_unavailable_reason_is_unevaluated_for_both_runs(self):
         for reason in checker.REASONS:
             for run in ('cold', 'warm'):
                 with self.subTest(reason=reason, run=run):
-                    code, result = self.judge(DISABLED.replace('format_count_out_of_range', reason), run)
+                    code, result = self.judge(complete(DISABLED.replace('format_count_out_of_range', reason)), run)
                     self.assertEqual(code, 3)
                     self.assertIn(reason, result['reason'])
                     self.assertEqual(result['counters']['state'], 'disabled')
-        code, result = self.judge(UNPROBED)
+        code, result = self.judge(complete(UNPROBED))
         self.assertEqual(code, 3)
         self.assertIn('unprobed reason=none', result['reason'])
 
     def test_cold_stored_nothing_reports_skip_counters(self):
-        code, result = self.judge(COLD.replace('stores=4', 'stores=0'))
+        code, result = self.judge(complete(COLD.replace('stores=4', 'stores=0')))
         self.assertEqual(code, 3)
         self.assertEqual(result['reason'], 'cold run stored nothing')
         self.assertEqual(result['counters']['misses'], 2)
@@ -87,8 +138,9 @@ class ShaderCacheEvidenceTest(unittest.TestCase):
             self.assertEqual(result['counters']['skip_' + token], count)
 
     def test_valid_cold_and_warm_cli_subprocess(self):
-        cold = self.log('[12:01:54] LUMINUMBRA: ' + COLD + '\r\n', 'cold.log')
-        warm = self.log(WARM + '\r\n', 'warm.log', 'utf-16')
+        cold = self.log('[12:01:54] LUMINUMBRA: ' + COLD + '\r\n[12:01:55] LUMINUMBRA: ' + DONE + '\r\n',
+                        'cold.log')
+        warm = self.log(complete(WARM).replace('\n', '\r\n') + '\r\n', 'warm.log', 'utf-16')
         result = subprocess.run([sys.executable, '-I', '-B', checker.__file__,
                                  '--cold', str(cold), '--warm', str(warm), '--json'],
                                 capture_output=True, text=True, check=False)
@@ -100,34 +152,35 @@ class ShaderCacheEvidenceTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('cold: pass:', output)
         self.assertIn('skip_exception', output)
-        self.assertEqual(self.judge(WARM, 'warm')[0], 0)
+        self.assertEqual(self.judge(complete(WARM), 'warm')[0], 0)
 
     def test_cold_hits_and_warm_rejects_fail_even_with_missing_stores_or_hits(self):
         for text in (ENABLED, ENABLED.replace('stores=4', 'stores=0')):
-            code, result = self.judge(text)
+            code, result = self.judge(complete(text))
             self.assertEqual(code, 1)
             self.assertIn('not a cold run', result['reason'])
         for text in (ENABLED, ENABLED.replace('hits=1', 'hits=0')):
-            code, result = self.judge(text, 'warm')
+            code, result = self.judge(complete(text), 'warm')
             self.assertEqual(code, 1)
             self.assertIn('rejected', result['reason'])
-        code, result = self.judge(COLD, 'warm')
+        code, result = self.judge(complete(COLD), 'warm')
         self.assertEqual(code, 3)
         self.assertIn('cannot be called warm', result['reason'])
 
     def test_aggregate_failure_and_invalid_input_dominate_missing_evidence(self):
         missing = self.log('ordinary client log', 'missing.log')
-        failed = self.log(ENABLED, 'failed.log')
+        failed = self.log(complete(ENABLED), 'failed.log')
         self.assertEqual(self.cli('--cold', str(missing), '--warm', str(failed))[0], 1)
         self.assertEqual(self.cli('--cold', str(failed), '--warm', str(missing))[0], 1)
-        self.assertEqual(self.cli('--cold', str(self.log(COLD)), '--warm', str(missing))[0], 3)
+        self.assertEqual(self.cli('--cold', str(self.log(complete(COLD))), '--warm', str(missing))[0], 3)
         invalid = self.log(COLD + ' unknown=1', 'invalid.log')
         self.assertEqual(self.cli('--cold', str(failed), '--warm', str(invalid))[0], 2)
 
     def test_last_summary_only_and_prefixes(self):
-        self.assertEqual(self.judge(DISABLED + '\n[12:01:54] LUMINUMBRA: ' + COLD)[0], 0)
-        self.assertEqual(self.judge(COLD + '\n' + DISABLED)[0], 3)
-        self.assertEqual(self.judge('[shader-cache] summary malformed\n' + COLD)[0], 0)
+        self.assertEqual(self.judge(DISABLED + '\n[12:01:54] LUMINUMBRA: ' + complete(COLD))[0], 0)
+        self.assertEqual(self.judge(complete(COLD + '\n' + DISABLED))[0], 3)
+        self.assertEqual(self.judge(COLD + '\n' + complete(DISABLED))[0], 3)
+        self.assertEqual(self.judge('[shader-cache] summary malformed\n' + complete(COLD))[0], 0)
         self.assertEqual(self.judge(COLD + '\n[shader-cache] summary malformed')[0], 2)
 
     def test_malformed_and_unknown_fields_are_invalid(self):
@@ -147,7 +200,7 @@ class ShaderCacheEvidenceTest(unittest.TestCase):
         for text in cases:
             with self.subTest(text=text):
                 self.assertEqual(self.judge(text)[0], 2)
-        code, result = self.judge(COLD.replace('stores=4', f'stores={checker.MAX_COUNTER}'))
+        code, result = self.judge(complete(COLD.replace('stores=4', f'stores={checker.MAX_COUNTER}')))
         self.assertEqual(code, 0)
         self.assertEqual(result['counters']['stores'], checker.MAX_COUNTER)
 
@@ -232,6 +285,14 @@ class ShaderCacheEvidenceTest(unittest.TestCase):
         teardown = client.split('const auto teardown_client =', 1)[1].split('\n    };', 1)[0]
         self.assertLess(teardown.index('render_pipeline_owner->shutdown();'),
                         teardown.index('LogShaderCacheSummary();'))
+        # The completion marker is the success-only signal the checker requires. It
+        # must be written once, after the final teardown, only for a zero exit code.
+        self.assertEqual(client.count('"' + DONE + '"'), 1)
+        tail = client.split('teardown_client(mark_shutdown, [&] {', 1)[1]
+        self.assertEqual(tail.count('LUMINUMBRA_CORE_INFO("' + DONE + '");'), 1)
+        self.assertRegex(tail, r'if \(exit_code == 0\)\s+LUMINUMBRA_CORE_INFO\("'
+                         + re.escape(DONE) + r'"\);\s+return exit_code;\n}\s*$')
+        self.assertEqual(client.count('teardown_client(mark_shutdown,'), 1)
         shader = (ROOT / 'src/luminumbra_client/rendering/Shader.cpp').read_text(encoding='utf-8')
         for token in ('ClassifyUnavailable(', 'NoteSessionAvailable(count)',
                       'NoteSessionUnavailable(reason, last_count)', 'logged.test_and_set(',
