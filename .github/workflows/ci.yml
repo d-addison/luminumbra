@@ -915,6 +915,25 @@ jobs:
           else
             python3 -I -B tools/ci/check_naming.py --root "$GITHUB_WORKSPACE" --target "$BASE"
           fi
+      - name: Check workflow trusted checkout
+        if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          # Use trusted policy on pull requests; bootstrap only if the base
+          # predates the checker. Pushes validate with their in-tree policy.
+          if [ "$EVENT_NAME" = 'pull_request' ]; then
+            checker_entry=$(git ls-tree "$BASE" -- tools/ci/check_workflow_trusted_checkout.py)
+            if [ -n "$checker_entry" ]; then
+              git show "$BASE:tools/ci/check_workflow_trusted_checkout.py" > "$RUNNER_TEMP/check_workflow_trusted_checkout_base.py"
+              python3 -I -B "$RUNNER_TEMP/check_workflow_trusted_checkout_base.py" --root "$GITHUB_WORKSPACE"
+            else
+              python3 -I -B tools/ci/check_workflow_trusted_checkout.py --root "$GITHUB_WORKSPACE"
+            fi
+          else
+            python3 -I -B tools/ci/check_workflow_trusted_checkout.py --root "$GITHUB_WORKSPACE"
+          fi
       - name: Validate publishable tree
         run: |
           python3 -I -B test/persistence/test_world_entry_filesystem_wiring.py
@@ -929,7 +948,6 @@ jobs:
           python3 tools/ci/test_tidy_cache.py
           python3 tools/ci/test_tidy_shard.py
           python3 -I -B tools/ci/check_tidy_suppressions.py
-          python3 -I -B tools/ci/check_workflow_trusted_checkout.py
           python3 tools/ci/test_validate_visual_catalog.py
           python3 tools/ci/validate_visual_catalog.py
           python3 tools/ci/render_visual_catalog.py --check

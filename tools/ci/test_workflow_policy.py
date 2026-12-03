@@ -1755,6 +1755,89 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
         for name in ("linux", "tidy-shard", "fast-compile"):
             self.assertNotIn("DISABLE_PRECOMPILE_HEADERS", ci[name], name)
 
+    def test_privileged_checkout_checker_uses_the_pull_request_base(self):
+        job = jobs(self.workflows["ci.yml"])["public-tree"]
+        named = {value(step, "- name", 6): step for step in steps(job)}
+        self.assertIn("Check workflow trusted checkout", named)
+        step = named["Check workflow trusted checkout"]
+        self.assertEqual(value(step, "if", 8), "github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'")
+        self.assertEqual(value(step, "BASE", 10), "${{ github.event.pull_request.base.sha }}")
+        self.assertEqual(value(step, "EVENT_NAME", 10), "${{ github.event_name }}")
+        self.assertEqual(value(named["Check out repository"], "fetch-depth", 10), "0")
+        script = value(step, "run", 8)
+        for fragment in ('if [ "$EVENT_NAME" = \'pull_request\' ]; then',
+                         'checker_entry=$(git ls-tree "$BASE" -- tools/ci/check_workflow_trusted_checkout.py)',
+                         'if [ -n "$checker_entry" ]; then',
+                         'git show "$BASE:tools/ci/check_workflow_trusted_checkout.py" > "$RUNNER_TEMP/check_workflow_trusted_checkout_base.py"',
+                         'python3 -I -B "$RUNNER_TEMP/check_workflow_trusted_checkout_base.py" --root "$GITHUB_WORKSPACE"',
+                         'python3 -I -B tools/ci/check_workflow_trusted_checkout.py --root "$GITHUB_WORKSPACE"'):
+            self.assertIn(fragment, script)
+        self.assertNotRegex(step, r"continue-on-error|\|\|\s*true")
+        self.assertNotIn("check_workflow_trusted_checkout.py", value(named["Validate publishable tree"], "run", 8))
+        self.assertLess(steps(job).index(step), steps(job).index(named["Validate publishable tree"]))
+
+    def test_privileged_checkout_checker_selection_and_failures(self):
+        job = jobs(self.workflows["ci.yml"])["public-tree"]
+        named = {value(step, "- name", 6): step for step in steps(job)}
+        self.assertIn("Check workflow trusted checkout", named)
+        script = value(named["Check workflow trusted checkout"], "run", 8)
+        # Shell functions execute inside the same child as the real workflow script.
+        stub = textwrap.dedent("""\
+            git() {
+              case "$1" in
+                ls-tree)
+                  case "$GIT_MODE" in
+                    missing) return 0 ;;
+                    ls-error) return 17 ;;
+                    *) printf '100644 blob checker\\n' ;;
+                  esac ;;
+                show)
+                  case "$GIT_MODE" in
+                    show-error) return 18 ;;
+                    show-partial) printf partial; return 18 ;;
+                    *) printf base-checker ;;
+                  esac ;;
+                *) return 19 ;;
+              esac
+            }
+            python3() {
+              printf 'checker:%s root:%s\\n' "$3" "$5"
+              if [ "$3" = "$RUNNER_TEMP/check_workflow_trusted_checkout_base.py" ]; then
+                [ "$(cat "$3")" = base-checker ] || return 19
+              fi
+              return "$CHECKER_STATUS"
+            }
+            """)
+        # All selection branches, failed lookup/extraction (including partial output),
+        # failed destination open and each selected checker's nonzero exit are covered.
+        cases = (("pull_request", "present", 0, True, 0),
+                 ("pull_request", "missing", 0, False, 0),
+                 ("push", "ls-error", 0, False, 0),
+                 ("workflow_dispatch", "ls-error", 0, False, 0),
+                 ("pull_request", "ls-error", 0, None, 17),
+                 ("pull_request", "show-error", 0, None, 18),
+                 ("pull_request", "show-partial", 0, None, 18),
+                 ("pull_request", "bad-destination", 0, None, 1),
+                 ("pull_request", "present", 23, True, 23),
+                 ("pull_request", "missing", 23, False, 23),
+                 ("push", "ls-error", 23, False, 23),
+                 ("workflow_dispatch", "ls-error", 23, False, 23))
+        with tempfile.TemporaryDirectory(prefix="workflow checker ") as directory:
+            root = Path(directory)
+            for event, mode, status, base_copy, expected in cases:
+                destination = root / "absent" if mode == "bad-destination" else root
+                with self.subTest(event=event, mode=mode, status=status):
+                    result = run_bash_script(stub + script, cwd=directory, capture_output=True, text=True,
+                        env={**os.environ, "BASE": "base-sha", "EVENT_NAME": event, "GIT_MODE": mode,
+                             "CHECKER_STATUS": str(status), "RUNNER_TEMP": destination.as_posix(),
+                             "GITHUB_WORKSPACE": root.as_posix()})
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    if base_copy is None:
+                        self.assertNotIn("checker:", result.stdout)
+                    else:
+                        path = (root / "check_workflow_trusted_checkout_base.py").as_posix() if base_copy else "tools/ci/check_workflow_trusted_checkout.py"
+                        self.assertEqual(result.stdout, f"checker:{path} root:{root.as_posix()}\n")
+
     def test_every_preexisting_ci_job_definition_is_unchanged(self):
         # Pin literal check names and existing limits and gates.
         expected = {
@@ -1767,7 +1850,7 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             "lint": "dd5aa1be75b2a7139dc2fc676293422207c80c6b031b5df0d21e60dc615faa32",
             "tidy-shard": "46faf8410f18629a107172a8dcc148e88f7df8b693541835fccfe53c3c34307a",
             "tidy": "9c7e37ba07488aefd7232a216a927229f1a0a7b83820f4439187f1972f057ad8",
-            "public-tree": "962ffd011ef5715c80614e869e4c0898200b0b2bf1f6e82b29574d7258d454c8",
+            "public-tree": "2d7916aceb158b51eeaf4daf7b257a2a3b07ca5570b5c1efdb87b44106ae9332",
         }
         actual = jobs(self.workflows["ci.yml"])
         self.assertTrue(all(not key.startswith("windows-") for key in actual))

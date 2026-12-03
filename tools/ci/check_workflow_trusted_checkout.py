@@ -22,8 +22,8 @@ A privileged job may check out such a ref only when one of these guards holds:
   variable in its script and proves trusted history there (the compare API against
   main/devel, or `git merge-base --is-ancestor` against main/devel); or
 * for pull request head sources only, the job `if:` can pass under `pull_request`
-  solely for a same-repository head and a pull request label (the `windows-proof`
-  pattern in windows-build.yml).
+  solely for a same-repository head and an allowlisted trust label (`windows-proof`,
+  as used in windows-build.yml). Other labels do not establish trust.
 
 The workflow YAML is read by a small standard-library reader, so the checker needs no
 installed YAML package. The reader rejects constructs it does not model (anchors,
@@ -961,7 +961,11 @@ _SAME_REPOSITORY = re.compile(
     r"^(?:github\.event\.pull_request\.head\.repo\.full_name==github\.repository"
     r"|github\.repository==github\.event\.pull_request\.head\.repo\.full_name)$"
 )
-_LABEL = re.compile(r"^contains\(github\.event\.pull_request\.labels\.\*\.name,'[^']+'\)$")
+TRUST_LABELS = frozenset({"windows-proof"})
+_LABEL = re.compile(
+    r"^contains\s*\(\s*github\s*\.\s*event\s*\.\s*pull_request\s*\.\s*"
+    r"labels\s*\.\s*\*\s*\.\s*name\s*,\s*'([^']+)'\s*\)$", re.IGNORECASE
+)
 _EVENT_NAME = re.compile(r"^github\.event_name(==|!=)'([\w-]+)'$")
 
 
@@ -983,10 +987,10 @@ def _evaluate(tree: Any, values: dict[str, bool]) -> bool:
 
 
 def label_guard_holds(condition: Any, events: tuple[str, ...] = ("pull_request",)) -> bool:
-    """True when the job `if` passes under a pull request only with a same-repository head and a label.
+    """True when the job `if` requires a same-repository head and an allowlisted trust label.
 
-    Atoms other than the same-repository and label checks and the event name are unknown
-    and may take any value, so a disjunction with an unrelated clause defeats the guard.
+    Atoms other than the same-repository and trust-label checks and the event name are
+    unknown and may take any value, so a disjunction with an unrelated clause defeats the guard.
     Only the given pull request events are evaluated.
     """
     if condition is None:
@@ -998,9 +1002,12 @@ def label_guard_holds(condition: Any, events: tuple[str, ...] = ("pull_request",
     kinds: dict[str, str] = {}
     for atom in _atoms_of(tree):
         compact = re.sub(r"\s*\.\s*", ".", re.sub(r"\s+", "", atom)).lower()
+        # Match label contents before normalization. Treat names as exact,
+        # case-sensitive strings in the label array; never fold or trim them.
+        label_match = _LABEL.match(atom)
         if _SAME_REPOSITORY.match(compact):
             kinds[atom] = "repo"
-        elif _LABEL.match(compact):
+        elif label_match and label_match.group(1) in TRUST_LABELS:
             kinds[atom] = "label"
         elif _EVENT_NAME.match(compact):
             kinds[atom] = "event"

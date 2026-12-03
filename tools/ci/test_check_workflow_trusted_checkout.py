@@ -850,6 +850,34 @@ class LabelGuardTests(unittest.TestCase):
         self.assertEqual(self.run_if(WINDOWS_PROOF_IF), [])
         self.assertEqual(self.run_if(WINDOWS_PROOF_IF, "${{ github.head_ref }}"), [])
 
+    def test_only_exact_trust_labels_authorize_pull_request_heads(self):
+        for label, expected in (("windows-proof", 0), ("bug", 1), ("Windows-Proof", 1),
+                                ("windows -proof", 1), (" windows-proof", 1),
+                                ("windows-proof ", 1), ("windows-proof-extra", 1), ("", 1)):
+            condition = (
+                "github.event.pull_request.head.repo.full_name == github.repository && "
+                f"contains(github.event.pull_request.labels.*.name, '{label}')"
+            )
+            for ref in (self.PR_HEAD, "", "${{ github.sha }}"):
+                with self.subTest(label=label, ref=ref):
+                    self.assertEqual(len(self.run_if(condition, ref)), expected)
+
+    def test_untrusted_label_disjunction_does_not_authorize_checkout(self):
+        repo = "github.event.pull_request.head.repo.full_name == github.repository"
+        bug = "contains(github.event.pull_request.labels.*.name, 'bug')"
+        trust = "contains(github.event.pull_request.labels.*.name, 'windows-proof')"
+        for labels in (f"{bug} || {trust}", f"{trust} || {bug}"):
+            with self.subTest(labels=labels):
+                self.assertEqual(len(self.run_if(f"{repo} && ({labels})")), 1)
+        self.assertEqual(self.run_if(f"{repo} && {bug} && {trust}"), [])
+
+    def test_trust_label_syntax_keeps_context_case_and_spacing_support(self):
+        condition = (
+            "GITHUB.EVENT.PULL_REQUEST.HEAD.REPO.FULL_NAME == GITHUB.REPOSITORY && "
+            "CONTAINS ( GITHUB . EVENT . PULL_REQUEST . LABELS . * . NAME , 'windows-proof' )"
+        )
+        self.assertEqual(self.run_if(condition), [])
+
     def test_extra_conjuncts_keep_the_guard(self):
         condition = "${{ " + WINDOWS_PROOF_IF[4:-3] + " && needs.changes.result == 'success' && !cancelled() }}"
         self.assertEqual(self.run_if(condition), [])
@@ -886,7 +914,7 @@ class LabelGuardTests(unittest.TestCase):
         self.assertEqual(len(self.run_if(WINDOWS_PROOF_IF, on=both)), 1)
         strict = (
             "github.event.pull_request.head.repo.full_name == github.repository && "
-            "contains(github.event.pull_request.labels.*.name, 'ok')"
+            "contains(github.event.pull_request.labels.*.name, 'windows-proof')"
         )
         self.assertEqual(self.run_if(strict, on=both), [])
 
@@ -1029,6 +1057,26 @@ class CommandLineTests(unittest.TestCase):
         code, out, _ = self.run_main(["--root", str(ROOT)])
         self.assertEqual(code, 0)
 
+    def test_relocated_checker_uses_the_explicit_workspace_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "checker.py"
+            script.write_bytes((HERE / "check_workflow_trusted_checkout.py").read_bytes())
+            workspace = root / "workspace"
+            workflows = workspace / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            fixture = workflows / "fixture.yml"
+            for source, expected in (("native_smoke_guarded.yml", 0), ("native_smoke_unguarded.yml", 1)):
+                fixture.write_bytes((FIXTURES / source).read_bytes())
+                with self.subTest(source=source):
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-B", str(script), "--root", str(workspace)],
+                        cwd=root, capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertIn("1 privileged checkout" if expected == 0 else ".github/workflows/fixture.yml",
+                                  result.stdout)
+
     def test_unreadable_yaml_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1048,11 +1096,11 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(ci_paths.PYTHON_TESTS.count("tools/ci/test_check_workflow_trusted_checkout.py"), 1)
         self.assertIn("tools/ci/check_workflow_trusted_checkout.py", ci_paths.PYTHON_MODULES)
         workflow_path = ROOT / ".github" / "workflows" / "ci.yml"
-        if workflow_path.is_file():
-            self.assertIn(
-                "python3 -I -B tools/ci/check_workflow_trusted_checkout.py",
-                workflow_path.read_text(encoding="utf-8"),
-            )
+        document = checker.load_yaml(workflow_path.read_text(encoding="utf-8"))
+        steps = {step["name"]: step for step in document["jobs"]["public-tree"]["steps"]}
+        self.assertIn('python3 -I -B "$RUNNER_TEMP/check_workflow_trusted_checkout_base.py" --root "$GITHUB_WORKSPACE"',
+                      steps["Check workflow trusted checkout"]["run"])
+        self.assertNotIn("check_workflow_trusted_checkout.py", steps["Validate publishable tree"]["run"])
 
 
 if __name__ == "__main__":
