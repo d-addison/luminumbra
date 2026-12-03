@@ -452,9 +452,12 @@ idempotent:
    `main` when that was never tagged, and is 1 for the first. The `devel` readiness check
    is deliberately CI only (`release_cut.py devel-ready`): a required check that was skipped,
    neutral, missing or still running is not ready, while a skipped check the ruleset does
-   not require does not block. The one exception is a required context of a workflow that
-   runs only on pull requests (derived from the checked-out `.github/workflows/*.yml`, never
-   listed by hand): it has no check run on a push commit, so it may be absent, but when it
+   not require does not block. Ruleset `integration_id` and classic `checks[].app_id`
+   bindings require a successful check run from that exact App; commit statuses have no
+   App identity and cannot satisfy a binding. Unbound contexts retain name matching and
+   successful commit-status fallback. The one exception for an unbound context is a workflow
+   that runs only on pull requests (derived from the checked-out `.github/workflows/*.yml`,
+   never listed by hand): it has no check run on a push commit, so it may be absent, but when it
    is present it must succeed. The gate record and the native verdicts name the RC version
    and are committed on `main` afterwards.
 2. `CUT-RC` (decided on `main`): `main` is at `X.Y.Z-rc.N`, the tag `vX.Y.Z-rc.N` does not
@@ -495,9 +498,14 @@ repeating that step:
   published release for the tag (the dispatch failed after the tag push, or publication
   never finished). The milestone no longer gates it, because it cannot undo the cut.
   The `cut` job never creates or moves a tag in this case: it fetches the tag, refuses
-  unless it points at the decided commit, dispatches `release.yml` only when no release
-  run exists for the tag and its release is not already published, and the `publish` job
-  then waits for that run as usual. An unreadable release list resumes nothing.
+  unless it points at the decided commit, and skips dispatch if the release is already
+  published. Otherwise it reuses the newest queued, active or successful `release.yml`
+  dispatch for the tag; a completed run with any other conclusion triggers a new dispatch.
+  The dispatch API returns the new run ID, which the `cut` job passes to `publish`;
+  publication watches that exact ID even if another run appears later. An unreadable
+  release list resumes nothing. The decision checks `devel` before selecting a deferred
+  `RESUME-CUT`: a ready promotion proceeds even after repeated release build failures,
+  while a `devel` NOOP falls back to resuming the cut.
 - `RESUME-PR` (decided on `devel` or `main`): the exact release branch exists with no
   pull request in any state, its tip carries exactly its own version in `VERSION` and
   contains the head the decision was made for, and no release pull request for the same
@@ -538,14 +546,13 @@ the `RELEASE_PR_TOKEN` secret (a fine-grained personal access token for this
 repository only, with Contents and Pull requests read and write permission),
 the `RELEASE_SIGNING_KEY` secret (an SSH private signing key registered for
 GitHub signature verification), and `RELEASE_SIGNER_NAME` / `RELEASE_SIGNER_EMAIL`
-variables identifying that signer. Enable `ENABLE_BINARY_RELEASES=true` to allow
-automatic publication. The cut dispatches `release.yml` at the signed tag, so
-the run sees the tag as its ref exactly as for a tag push. A separate `publish`
+variables identifying that signer. Set `ENABLE_BINARY_RELEASES=true` to include
+binary packages in automatic publication. The cut dispatches `release.yml` at the signed
+tag, so the run sees the tag as its ref exactly as for a tag push. A separate `publish`
 job in the release-cut workflow waits for that run and publishes the draft only
-after the source job and the binary package upload job both succeeded. RCs are
-prereleases and finals are marked latest. With binary releases disabled the
-release stays a draft. Manual tag pushes continue to create drafts for owner
-publication; `release.yml` never publishes.
+after the source job succeeded and the binary package upload job succeeded or was
+skipped with binary releases disabled. RCs are prereleases and finals are marked latest.
+Manual tag pushes continue to create drafts for owner publication; `release.yml` never publishes.
 
 ## Automatic release records
 

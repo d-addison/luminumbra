@@ -359,7 +359,8 @@ def required_contexts(rules, branch=None):
 
     rules is the list of rule objects `rules/branches/<name>` returns; branch is the
     optional `branches/<name>` object, whose protection lists classic contexts.
-    Returns None when the input is malformed, so the caller fails closed.
+    Preserve (context, app ID) pairs. Returns None for malformed input, so the
+    caller fails closed. Classic -1 means any App, matching the main validator.
     """
     if not isinstance(rules, list):
         return None
@@ -374,9 +375,10 @@ def required_contexts(rules, branch=None):
         if not isinstance(checks, list):
             return None
         for check in checks:
-            if not isinstance(check, dict) or not isinstance(check.get("context"), str) or not check["context"]:
+            requirement = _check_requirement(check, "integration_id")
+            if requirement is None:
                 return None
-            contexts.append(check["context"])
+            contexts.append(requirement)
     if branch is not None:
         protection = branch.get("protection") if isinstance(branch, dict) else None
         classic = protection.get("required_status_checks") if isinstance(protection, dict) else None
@@ -385,11 +387,33 @@ def required_contexts(rules, branch=None):
             bound = classic.get("checks", [])
             if not isinstance(names, list) or not isinstance(bound, list):
                 return None
-            for entry in (*names, *(check.get("context") if isinstance(check, dict) else None for check in bound)):
-                if not isinstance(entry, str) or not entry:
+            bindings = []
+            for check in bound:
+                requirement = _check_requirement(check, "app_id")
+                if requirement is None:
                     return None
-                contexts.append(entry)
+                bindings.append(requirement)
+            contexts.extend(bindings)
+            bound_names = {name for name, _ in bindings}
+            for name in names:
+                if not isinstance(name, str) or not name.strip():
+                    return None
+                # contexts duplicates checks without its App metadata; never erase
+                # the stronger classic binding by adding an unbound alternative.
+                if name not in bound_names:
+                    contexts.append((name, None))
     return tuple(dict.fromkeys(contexts))
+
+
+def _check_requirement(check, app_field):
+    if not isinstance(check, dict) or not isinstance(check.get("context"), str) or not check["context"].strip():
+        return None
+    app_id = check.get(app_field)
+    if app_field == "app_id" and type(app_id) is int and app_id == -1:
+        app_id = None
+    if app_id is not None and (type(app_id) is not int or app_id <= 0):
+        return None
+    return check["context"], app_id
 
 
 PULL_REQUEST_EVENTS = frozenset({"pull_request", "pull_request_target"})
@@ -515,11 +539,12 @@ def devel_ready(check_runs, status, rules, branch=None, pull_request_only=()) ->
     neutral, missing or still running is not ready. Any other latest check run only
     has to be completed without failing, because the ruleset does not require it, so
     a skipped optional check never blocks. No readable required context, no check
-    runs, or a failing combined commit status is not ready.
+    runs, or a failing combined commit status is not ready. App-bound contexts need
+    a check run from that App; commit statuses cannot supply App identity.
 
     pull_request_only lists the contexts of workflows that run only on pull
     requests. Those produce no check run on a push commit, so a required one that
-    is absent is exempt; one that is present still has to succeed.
+    is absent is exempt, bound or not; one that is present still has to succeed.
     """
     contexts = required_contexts(rules, branch)
     if contexts is None:
@@ -540,14 +565,22 @@ def devel_ready(check_runs, status, rules, branch=None, pull_request_only=()) ->
             return f"Check run {run.get('name')} has not completed."
         if run.get("conclusion") not in ("success", "skipped", "neutral"):
             return f"Check run {run.get('name')} concluded {run.get('conclusion')!r}."
-    for context in contexts:
-        runs = [run for run in check_runs if run.get("name") == context]
+    for context, app_id in contexts:
+        runs = [run for run in check_runs if run.get("name") == context and
+                (app_id is None or (isinstance(run.get("app"), dict) and
+                 type(run["app"].get("id")) is int and run["app"]["id"] == app_id))]
         if runs:
             if any(run.get("conclusion") != "success" for run in runs):
                 return f"Required check {context} did not succeed."
-        elif any(entry.get("context") == context and entry.get("state") == "success" for entry in statuses):
+        elif app_id is None and any(entry.get("context") == context and entry.get("state") == "success"
+                                    for entry in statuses):
             continue
-        elif context not in pull_request_only:
+        # Status creators have user identity, not App identity, so a status cannot
+        # satisfy an App-bound context. An absent pull-request-only check stays
+        # exempt whatever its binding: the live ruleset binds every context to
+        # GitHub Actions, including the pull-request-only one. A same-named run
+        # from another App is present, not absent, and cannot satisfy it.
+        elif context not in pull_request_only or any(run.get("name") == context for run in check_runs):
             return f"Required check {context} did not succeed."
     return None
 

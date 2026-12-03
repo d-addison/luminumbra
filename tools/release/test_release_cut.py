@@ -545,8 +545,8 @@ class DevelReadinessTests(unittest.TestCase):
                                                           dict(context="lint")]))]
 
     @staticmethod
-    def run_of(name, conclusion="success", status="completed"):
-        return dict(name=name, status=status, conclusion=conclusion)
+    def run_of(name, conclusion="success", status="completed", app_id=15368):
+        return dict(name=name, status=status, conclusion=conclusion, app=dict(id=app_id))
 
     def ready(self, runs=None, status=None, rules=None, branch=None):
         runs = [self.run_of("build"), self.run_of("lint"), self.run_of("docs")] if runs is None else runs
@@ -555,6 +555,79 @@ class DevelReadinessTests(unittest.TestCase):
 
     def test_green_head_is_ready(self):
         self.assertIsNone(self.ready())
+
+    def test_app_bound_context_requires_the_bound_app_for_both_readers(self):
+        for field in ("integration_id", "app_id"):
+            check = dict(context="build", **{field: 15368})
+            rules = [dict(type="required_status_checks", parameters=dict(required_status_checks=[check]))]
+            branch = None
+            if field == "app_id":
+                rules = []
+                branch = dict(protection=dict(required_status_checks=dict(contexts=["build"], checks=[check])))
+            for app in (dict(id=15368), dict(id=999), {}, None, dict(id=True), dict(id="15368")):
+                run = {**self.run_of("build"), "app": app}
+                with self.subTest(field=field, app=app):
+                    self.assertEqual(self.ready([run], rules=rules, branch=branch) is None,
+                                     app == dict(id=15368))
+            status = dict(state="success", total_count=1, statuses=[dict(context="build", state="success")])
+            self.assertIsNotNone(self.ready([self.run_of("other")], status, rules, branch))
+            # A same-named check from another App cannot turn a bound skip into success.
+            self.assertIsNotNone(self.ready([self.run_of("build", "skipped"),
+                                             self.run_of("build", app_id=999)], rules=rules, branch=branch))
+            self.assertIsNone(self.ready([self.run_of("build"), self.run_of("build", "skipped", app_id=999)],
+                                         rules=rules, branch=branch))
+            # A truly absent pull-request-only check stays exempt when bound (the live ruleset
+            # binds the pull-request-only context to GitHub Actions), but a commit status
+            # or a same-named run from another App is present and cannot satisfy it.
+            self.assertIsNone(cut.devel_ready([self.run_of("other")], status, rules, branch, {"build"}))
+            self.assertIsNotNone(cut.devel_ready([self.run_of("other"), self.run_of("build", app_id=999)],
+                                                 status, rules, branch, {"build"}))
+
+    def test_unbound_contexts_keep_name_and_status_matching(self):
+        for binding in ({}, {"integration_id": None}):
+            rules = [dict(type="required_status_checks", parameters=dict(
+                required_status_checks=[dict(context="build", **binding)]))]
+            for app in (None, {}, dict(id=999)):
+                self.assertIsNone(self.ready([{**self.run_of("build"), "app": app}], rules=rules))
+            status = dict(state="success", total_count=1, statuses=[dict(context="build", state="success")])
+            self.assertIsNone(self.ready([self.run_of("other")], status, rules))
+        branch = dict(protection=dict(required_status_checks=dict(checks=[dict(context="build", app_id=-1)])))
+        self.assertIsNone(self.ready([self.run_of("build", app_id=999)], rules=[], branch=branch))
+
+    def test_classic_app_binding_cannot_use_another_app_or_a_commit_status(self):
+        branch = dict(protection=dict(required_status_checks=dict(
+            contexts=["build"], checks=[dict(context="build", app_id=15368)])))
+        status = dict(state="success", total_count=1, statuses=[dict(context="build", state="success")])
+        for runs in ([self.run_of("build", app_id=999)], [self.run_of("other")]):
+            with self.subTest(runs=runs):
+                self.assertIsNotNone(self.ready(runs, status, [], branch))
+        self.assertEqual(cut.required_contexts([], branch), (("build", 15368),))
+
+    def test_app_bindings_are_preserved_and_malformed_bindings_fail_closed(self):
+        rules = [dict(type="required_status_checks", parameters=dict(required_status_checks=[
+            dict(context="build", integration_id=15368), dict(context="build", integration_id=999)]))]
+        self.assertEqual(cut.required_contexts(rules), (("build", 15368), ("build", 999)))
+        self.assertIsNotNone(self.ready([self.run_of("build")], rules=rules))
+        self.assertIsNone(self.ready([self.run_of("build"), self.run_of("build", app_id=999)], rules=rules))
+        for field in ("integration_id", "app_id"):
+            for invalid in (True, False, 0, -2, "15368", 1.5, {}, []):
+                check = dict(context="build", **{field: invalid})
+                rules = [dict(type="required_status_checks", parameters=dict(required_status_checks=[check]))]
+                branch = None
+                if field == "app_id":
+                    rules = []
+                    branch = dict(protection=dict(required_status_checks=dict(checks=[check])))
+                with self.subTest(field=field, invalid=invalid):
+                    self.assertIsNone(cut.required_contexts(rules, branch))
+        rules = [dict(type="required_status_checks", parameters=dict(required_status_checks=[
+            dict(context="build", integration_id=-1)]))]
+        self.assertIsNone(cut.required_contexts(rules))
+        for malformed in ({}, None, dict(context=""), dict(context=" "), dict(context=7)):
+            with self.subTest(malformed=malformed):
+                rules = [dict(type="required_status_checks", parameters=dict(required_status_checks=[malformed]))]
+                self.assertIsNone(cut.required_contexts(rules))
+                branch = dict(protection=dict(required_status_checks=dict(checks=[malformed])))
+                self.assertIsNone(cut.required_contexts([], branch))
 
     def test_a_skipped_or_neutral_required_check_is_not_ready(self):
         for conclusion in ("skipped", "neutral", "failure", "cancelled", "timed_out", "action_required", None):
@@ -567,7 +640,7 @@ class DevelReadinessTests(unittest.TestCase):
     def test_a_missing_or_unfinished_required_check_is_not_ready(self):
         self.assertIn("lint", self.ready([self.run_of("build")]))
         self.assertIn("build", self.ready([self.run_of("build", None, "in_progress"), self.run_of("lint")]))
-        # A duplicate latest run of another app with the same name must succeed too.
+        # Duplicate latest runs of the required App must all succeed.
         self.assertIn("build", self.ready([self.run_of("build"), self.run_of("build", "skipped"),
                                            self.run_of("lint")]))
 
@@ -602,7 +675,7 @@ class DevelReadinessTests(unittest.TestCase):
 
     def test_classic_branch_protection_contexts_are_required_too(self):
         branch = dict(protection=dict(required_status_checks=dict(contexts=["lint"], checks=[dict(context="docs")])))
-        self.assertEqual(cut.required_contexts([], branch), ("lint", "docs"))
+        self.assertEqual(cut.required_contexts([], branch), (("docs", None), ("lint", None)))
         runs = [self.run_of("build"), self.run_of("lint"), self.run_of("docs", "skipped")]
         self.assertIn("docs", self.ready(runs, branch=branch))
         runs[2] = self.run_of("docs")
@@ -622,14 +695,19 @@ class PullRequestOnlyReadinessTests(unittest.TestCase):
                       "Base retarget / fresh CI required")
     WORKFLOWS = ROOT / ".github/workflows"
 
+    # The live devel ruleset binds every required context to GitHub Actions (App 15368).
+    ACTIONS_APP = 15368
+
     @classmethod
     def devel_rules(cls):
         return [dict(type="required_status_checks", parameters=dict(
-            required_status_checks=[dict(context=name) for name in cls.DEVEL_CONTEXTS]))]
+            required_status_checks=[dict(context=name, integration_id=cls.ACTIONS_APP)
+                                    for name in cls.DEVEL_CONTEXTS]))]
 
-    @staticmethod
-    def green(names):
-        return [dict(name=name, status="completed", conclusion="success") for name in names]
+    @classmethod
+    def green(cls, names):
+        return [dict(name=name, status="completed", conclusion="success", app=dict(id=cls.ACTIONS_APP))
+                for name in names]
 
     def ready(self, runs, workflows=WORKFLOWS, rules=None, status=None):
         status = dict(state="success", total_count=0, statuses=[]) if status is None else status
@@ -817,7 +895,7 @@ class CliTests(unittest.TestCase):
         branch.write_text(json.dumps(dict(name="devel")), encoding="utf-8")
 
         def ready(conclusion):
-            runs.write_text(json.dumps([dict(name="build", status="completed", conclusion="success"),
+            runs.write_text(json.dumps([DevelReadinessTests.run_of("build"),
                                         dict(name="lint", status="completed", conclusion=conclusion)]),
                             encoding="utf-8")
             return self.run_cli("devel-ready", "--check-runs", str(runs), "--status", str(status),
@@ -1369,8 +1447,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("    environment: release-cut", job)
         self.assertIn("""contains(fromJSON('["CUT-RC","CUT-FINAL","RESUME-CUT"]'), needs.decide.outputs.action)""", job)
         self.assertIn("github.event_name == 'schedule' || inputs.dry_run == false", job)
-        self.assertIn('gh workflow run release.yml --ref "$TAG"\n', job)
-        self.assertEqual(job.count("gh workflow run"), 1)
+        self.assertIn('actions/workflows/release.yml/dispatches', job)
+        self.assertIn('-f "ref=$TAG" -F return_run_details=true', job)
+        self.assertEqual(job.count("gh api --method POST"), 1)
         self.assertNotIn("publish=true", job)
         shell = job.split("        run: |\n", 1)[1]
         self.assertNotIn("${{", shell)
@@ -1449,8 +1528,8 @@ class WorkflowTests(unittest.TestCase):
         # Tagging and pushing happen only when not resuming; the dispatch is separate and guarded.
         self.assertLess(shell.index('if test "$resume" = false; then\n            git tag -s'),
                         shell.index("git push origin"))
-        self.assertLess(shell.index("git push origin"), shell.index("gh workflow run"))
-        guard = shell[shell.index('if test "$resume" = true; then'):shell.index("gh workflow run")]
+        self.assertLess(shell.index("git push origin"), shell.index("gh api --method POST"))
+        guard = shell[shell.index('if test "$resume" = true; then'):shell.index("gh api --method POST")]
         self.assertIn('gh run list --workflow release.yml --branch "$TAG"', guard)
         self.assertIn("gh release view", guard)
         self.assertIn('Tag $TAG to resume is missing', shell)

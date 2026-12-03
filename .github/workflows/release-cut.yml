@@ -82,6 +82,7 @@ jobs:
             test "$?" -eq 1 || { echo "Could not compare devel with main." >&2; exit 1; }
             devel_in_main=false
           fi
+          resume_decision=
           for branch in main devel; do
             head=$(git rev-parse "refs/remotes/origin/$branch")
             git show "$head:VERSION" > version.txt || : > version.txt
@@ -164,6 +165,17 @@ jobs:
               --devel-version-file devel-version.txt \
               --releases releases.json --resumable-branches resumable.txt --devel-in-main "$devel_in_main" > decision.json
             action=$(jq -r '.action' decision.json)
+            # Consider a ready devel action before retrying an unpublished main cut.
+            # One deferred decision bounds the priority: persistent build failures
+            # cannot keep every later devel promotion behind RESUME-CUT forever.
+            if test "$branch" = main && test "$action" = RESUME-CUT; then
+              resume_decision=$(cat decision.json)
+              continue
+            fi
+            if test "$branch" = devel && test "$action" = NOOP && test -n "$resume_decision"; then
+              printf '%s\n' "$resume_decision" > decision.json
+              action=$(jq -r '.action' decision.json)
+            fi
             tag=$(jq -r '.tag' decision.json)
             sha=$(jq -r '.sha' decision.json)
             reason=$(jq -r '.reason' decision.json)
@@ -186,6 +198,8 @@ jobs:
     runs-on: ubuntu-24.04
     environment: release-cut
     timeout-minutes: 10
+    outputs:
+      run_id: ${{ steps.release.outputs.run_id }}
     permissions:
       contents: write
       actions: write
@@ -197,6 +211,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: true
       - name: Sign tag and dispatch release
+        id: release
         shell: bash
         env:
           ACTION: ${{ needs.decide.outputs.action }}
@@ -255,26 +270,44 @@ jobs:
           # A tag pushed with the default GITHUB_TOKEN does not start tag-push workflows.
           # workflow_call from this branch-ref workflow would give release.yml the branch
           # as github.ref, breaking tag identity, tag verification, concurrency and
-          # attestations. Dispatch with --ref <tag> preserves the tag as github.ref,
+          # attestations. Dispatch with the tag ref preserves the tag as github.ref,
           # exactly as a tag push does. Publication happens in the publish job below,
           # not in release.yml, which only ever creates drafts.
-          # When resuming, dispatch only if no release run exists for the tag and its
-          # release is not already published; otherwise the publish job picks up the
-          # existing run.
+          # Reuse only an active or successful run. A fresh dispatch after any other
+          # completed conclusion gets a new identity, avoiding old failed attempts.
           dispatch=true
+          run_id=
           if test "$resume" = true; then
-            existing=$(gh run list --workflow release.yml --branch "$TAG" --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId // empty')
             draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null || true)
-            if test -n "$existing" || test "$draft" = false; then
-              dispatch=false
+            if test "$draft" = false; then
+              echo "$TAG is already published." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            existing=$(gh run list --workflow release.yml --branch "$TAG" --event workflow_dispatch --limit 1 --json databaseId,status,conclusion --jq '.[0] | if . == null then empty else [.databaseId, .status, (.conclusion // "unknown")] | @tsv end')
+            if test -n "$existing"; then
+              read -r run_id run_status run_conclusion extra <<< "$existing"
+              if ! [[ "$run_id" =~ ^[1-9][0-9]*$ ]] || test -z "$run_conclusion" || test -n "$extra"; then
+                echo "Invalid existing release run metadata; refusing to publish." >&2
+                exit 1
+              fi
+              case "$run_status" in
+                queued|in_progress|waiting|pending|requested) dispatch=false ;;
+                completed) if test "$run_conclusion" = success; then dispatch=false; fi ;;
+                *) echo "Unknown release run status; refusing to publish." >&2; exit 1 ;;
+              esac
             fi
           fi
           if test "$dispatch" = true; then
-            gh workflow run release.yml --ref "$TAG"
+            # Request the dispatch's own ID from GitHub. Looking up the latest run
+            # afterwards can race another dispatch and select an unrelated failure.
+            run_id=$(gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/workflows/release.yml/dispatches" \
+              -f "ref=$TAG" -F return_run_details=true --jq '.workflow_run_id')
             echo "Cut $TAG at $SHA and dispatched the release build." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "Resumed $TAG at $SHA; the release build already exists." >> "$GITHUB_STEP_SUMMARY"
           fi
+          [[ "$run_id" =~ ^[1-9][0-9]*$ ]] || { echo "Missing release run ID; refusing to publish." >&2; exit 1; }
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
 
   # Version pull requests: devel reaches main as X.Y.Z-rc.N (PROMOTE), main moves from
   # X.Y.Z-rc.N to X.Y.Z (FINALIZE, a VERSION-only change), and devel moves to the next
@@ -408,6 +441,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           ENABLE_BINARY_RELEASES: ${{ vars.ENABLE_BINARY_RELEASES }}
+          RELEASE_RUN_ID: ${{ needs.cut.outputs.run_id }}
         run: |
           set -euo pipefail
           # A resumed cut can find the release already published: nothing is left to do.
@@ -416,13 +450,8 @@ jobs:
             echo "$TAG is already published." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          run_id=
-          for _ in $(seq 1 24); do
-            run_id=$(gh run list --workflow release.yml --branch "$TAG" --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId // empty')
-            test -n "$run_id" && break
-            sleep 10
-          done
-          test -n "$run_id" || { echo "No release run found for $TAG." >&2; exit 1; }
+          run_id=$RELEASE_RUN_ID
+          [[ "$run_id" =~ ^[1-9][0-9]*$ ]] || { echo "Missing release run ID; refusing to publish." >&2; exit 1; }
           gh run watch "$run_id" --exit-status --interval 60
           for job in "Signed source release" "Publish enabled binary packages"; do
             result=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100" --jq ".jobs[] | select(.name == \"$job\") | .conclusion")
