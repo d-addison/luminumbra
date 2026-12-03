@@ -157,6 +157,7 @@ private:
         FarVolumeUploadedTile uploaded;
         double distance = 0, eviction_distance = 0;
         bool admission_protected = false, admission_victim = false, admission_build_planned = false;
+        bool admission_upload_planned = false;
     };
     struct Tier {
         static std::size_t IndexSize(std::size_t, const FarVolumeQueueLimits&);

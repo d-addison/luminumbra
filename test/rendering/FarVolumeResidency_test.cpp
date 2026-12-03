@@ -487,6 +487,118 @@ TEST_P(FarVolumeResidencyMotion, UploadFreedResultSlotDefersOnlyUnplannedHeadroo
     }
 }
 
+TEST_P(FarVolumeResidencyMotion, UnplannedUploadKeepsCompletionAndAttemptUntilNextAdmissionRound) {
+    JobSystem jobs;
+    jobs.startup(2);
+    for (const auto& [retained_rebuild, upload_limit, covering_victim] :
+         std::array{std::tuple{false, 1u, true},
+                    std::tuple{false, 2u, true},
+                    std::tuple{false, 1u, false},
+                    std::tuple{false, 2u, false},
+                    std::tuple{true, 1u, true},
+                    std::tuple{true, 2u, true}}) {
+        SCOPED_TRACE(retained_rebuild);
+        SCOPED_TRACE(upload_limit);
+        SCOPED_TRACE(covering_victim);
+        FarVolumeTierMemory memory(Budgets());
+        FarVolumeResidency owner(jobs, memory, Limits());
+        const std::array initial{Wanted({5, 0, covering_victim ? 0 : 1}), Wanted({4, 1, 1})};
+        ASSERT_TRUE(owner.ReplaceWanted(initial));
+        ASSERT_TRUE(WaitReady(owner, initial, Producer(true)));
+        std::size_t calls = 0;
+        ASSERT_EQ(
+            owner.AdvanceFrame(0, 0, {0, 2, 32ULL * 1024 * 1024}, {}, Backend(calls)).uploaded,
+            initial.size());
+        const auto* retained_victim = owner.Resource(initial[1].identity.key);
+        ASSERT_NE(retained_victim, nullptr);
+        std::array requests{Wanted({4, -1, 0}), Wanted({4, 1, 0})};
+        for (auto& request : requests) {
+            request.water = std::make_shared<const FarWorldConstantWaterObservation>(
+                request.identity.content_hash, true, 0.0f);
+            request.water_bound = FarWorldWaterBound{false, 0, 0};
+        }
+        ASSERT_TRUE(
+            owner.ReplaceWanted(std::array{initial[0], initial[1], requests[0], requests[1]}));
+        if (retained_rebuild) {
+            ASSERT_TRUE(WaitReady(owner, requests, Producer(true)));
+            ASSERT_EQ(
+                owner.AdvanceFrame(0, 0, {0, 2, 32ULL * 1024 * 1024}, {}, Backend(calls)).uploaded,
+                requests.size());
+            for (auto& request : requests) {
+                ++request.identity.content_hash;
+                request.water = std::make_shared<const FarWorldConstantWaterObservation>(
+                    request.identity.content_hash, true, 0.0f);
+            }
+            ASSERT_TRUE(
+                owner.ReplaceWanted(std::array{initial[0], initial[1], requests[0], requests[1]}));
+        }
+        const FarVolumeAuthorityProducer producer = [&](const auto& request, auto&) {
+            return Authority(request, request.identity.key == requests[1].identity.key);
+        };
+        ASSERT_TRUE(WaitReady(owner, requests, producer));
+        const auto nearest = Observation(owner, requests[0].identity.key);
+        const auto farther = Observation(owner, requests[1].identity.key);
+        ASSERT_GT(nearest.ready_upload_bytes, 0u);
+        ASSERT_LT(nearest.ready_upload_bytes, farther.ready_upload_bytes);
+        ASSERT_EQ(nearest.cpu_bytes, nearest.ready_upload_bytes);
+        ASSERT_EQ(nearest.gpu_bytes != 0, retained_rebuild);
+        ASSERT_GE(Observation(owner, initial[1].identity.key).gpu_bytes,
+                  farther.ready_upload_bytes - nearest.ready_upload_bytes);
+        const auto* retained_outer = owner.Resource(requests[1].identity.key);
+        auto* pool = memory.Pool(4);
+        ASSERT_NE(pool, nullptr);
+        ASSERT_GE(pool->limit() - pool->used(), nearest.ready_upload_bytes);
+        FarVolumeMemoryLease pressure(*pool);
+        ASSERT_TRUE(pressure.TryCharge(pool->limit() - pool->used() - nearest.ready_upload_bytes));
+        const auto edge = static_cast<double>(FarTileEdgeMeters(4));
+        const double camera_x = 0.4 * edge, camera_z = 0.5 * edge;
+        const auto& motion = GetParam().motion;
+        ASSERT_LT(FarTileNearestDistance(requests[0].identity.key, camera_x, camera_z),
+                  FarTileNearestDistance(requests[1].identity.key, camera_x, camera_z));
+        ASSERT_EQ(FarTilePriorityDistance(requests[1].identity.key, camera_x, camera_z, motion) <
+                      FarTilePriorityDistance(requests[0].identity.key, camera_x, camera_z, motion),
+                  motion.velocity_x > kFarMotionMinSpeedMps);
+        const auto initial_calls = calls;
+        // With two attempts, the larger upload still receives no probe: the
+        // smaller upload consumes the planning round's geometry allowance.
+        const auto deferred =
+            owner.AdvanceFrame(camera_x,
+                               camera_z,
+                               {0, upload_limit, farther.ready_upload_bytes, motion},
+                               {},
+                               Backend(calls));
+        CheckFrameWork(deferred);
+        EXPECT_EQ(deferred.upload_attempts, 1u);
+        EXPECT_EQ(deferred.uploaded, 1u);
+        EXPECT_EQ(deferred.rejected, 0u);
+        EXPECT_EQ(deferred.evicted, 0u);
+        EXPECT_EQ(deferred.upload_bytes, nearest.ready_upload_bytes);
+        EXPECT_EQ(calls, initial_calls + 1);
+        EXPECT_EQ(Observation(owner, requests[0].identity.key).eligibility,
+                  FarVolumeEligibility::Settled);
+        EXPECT_EQ(Observation(owner, requests[1].identity.key).eligibility,
+                  FarVolumeEligibility::Ready);
+        EXPECT_EQ(Observation(owner, requests[1].identity.key).cpu_bytes, farther.cpu_bytes);
+        EXPECT_EQ(owner.Resource(requests[1].identity.key), retained_outer);
+        EXPECT_EQ(owner.Resource(initial[1].identity.key), retained_victim);
+        const auto idle = owner.AdvanceFrame(camera_x, camera_z, {}, {}, {});
+        CheckFrameWork(idle);
+        EXPECT_EQ(idle.upload_attempts, 0u);
+        EXPECT_EQ(idle.evicted, 0u);
+        const auto planned = owner.AdvanceFrame(
+            camera_x, camera_z, {0, 1, 32ULL * 1024 * 1024, motion}, {}, Backend(calls));
+        CheckFrameWork(planned);
+        const bool settles = retained_rebuild || covering_victim;
+        EXPECT_EQ(planned.upload_attempts, 1u);
+        EXPECT_EQ(planned.uploaded, settles ? 1u : 0u);
+        EXPECT_EQ(planned.rejected, settles ? 0u : 1u);
+        EXPECT_EQ(planned.evicted, !retained_rebuild && covering_victim ? 1u : 0u);
+        EXPECT_EQ(calls, initial_calls + 1 + settles);
+        EXPECT_EQ(Observation(owner, requests[1].identity.key).eligibility,
+                  settles ? FarVolumeEligibility::Settled : FarVolumeEligibility::RequestRejected);
+    }
+}
+
 TEST_P(FarVolumeResidencyMotion, TightUploadHeadroomKeepsGeometricallyNearestReadyTile) {
     JobSystem jobs;
     jobs.startup(2);
@@ -4677,6 +4789,90 @@ TEST(FarVolumeHandoff, EmptyTerrainWithWetWaterCoversOnlyAsCombinedUploadedPair)
     EXPECT_EQ(owner.Memory()[4].bytes_gpu, 0u);
     EXPECT_TRUE(HandoffObserve(owner, {5, 0, 0}).serving_water_known_dry);
     EXPECT_TRUE(HandoffDraws(owner).empty());
+}
+
+TEST_P(FarVolumeResidencyMotion, PendingBuildReservesAttemptsAndResultSlotsBeforeVictimSelection) {
+    JobSystem jobs;
+    jobs.startup(2);
+    for (const std::uint8_t pending_tier : {std::uint8_t{4}, std::uint8_t{5}}) {
+        for (const std::size_t result_slots : {2u, 3u}) {
+            for (const std::size_t build_limit : {0u, 1u, 2u}) {
+                SCOPED_TRACE(pending_tier);
+                SCOPED_TRACE(result_slots);
+                SCOPED_TRACE(build_limit);
+                FarVolumeTierMemory memory(Budgets());
+                HandoffWorkerGate gate;
+                auto limits = Limits();
+                limits.queues[pending_tier - 1].result_slots = result_slots;
+                FarVolumeResidency owner(jobs, memory, limits, &gate);
+                HandoffGateRelease const release{gate};
+                const std::array initial{Wanted({5, 0, 0}), Wanted({4, 1, 1})};
+                ASSERT_TRUE(owner.ReplaceWanted(initial));
+                ASSERT_TRUE(WaitReady(owner, initial, Producer(true)));
+                std::size_t calls = 0;
+                ASSERT_EQ(owner.AdvanceFrame(0, 0, {0, 2, 32ULL * 1024 * 1024}, {}, Backend(calls))
+                              .uploaded,
+                          initial.size());
+                const auto* retained = owner.Resource(initial[1].identity.key);
+                ASSERT_NE(retained, nullptr);
+                auto pending = Wanted({pending_tier, -1, 0});
+                ASSERT_TRUE(owner.ReplaceWanted(std::array{initial[0], initial[1], pending}));
+                gate.Arm();
+                ASSERT_EQ(owner.AdvanceFrame(0, 0, {1, 0, 0}, Producer(), {}).dispatched, 1u);
+                ASSERT_TRUE(HandoffWait([&] { return gate.Entered(); }));
+                // A replacement shares its descriptor with a cancelled worker.
+                // Its authority can be queued, but cannot dispatch until drain.
+                ++pending.identity.content_hash;
+                pending.water = std::make_shared<const FarWorldConstantWaterObservation>(
+                    pending.identity.content_hash, false, 0.0f);
+                ASSERT_TRUE(owner.ReplaceWanted(std::array{initial[0], initial[1], pending}));
+                const auto queued = owner.AdvanceFrame(0, 0, {1, 0, 0}, Producer(), {});
+                CheckFrameWork(queued);
+                ASSERT_EQ(queued.build_attempts, 1u);
+                ASSERT_EQ(queued.dispatched, 0u);
+                ASSERT_EQ(Observation(owner, pending.identity.key).eligibility,
+                          FarVolumeEligibility::Pending);
+                auto target = Wanted({4, 1, 0});
+                auto* pool = memory.Pool(4);
+                ASSERT_NE(pool, nullptr);
+                target.build_headroom_bytes = pool->limit() - pool->used() + 1;
+                ASSERT_TRUE(
+                    owner.ReplaceWanted(std::array{initial[0], initial[1], pending, target}));
+                const auto edge = static_cast<double>(FarTileEdgeMeters(4));
+                const double camera_x = -0.4 * edge, camera_z = 0.5 * edge;
+                const auto& motion = GetParam().motion;
+                ASSERT_LT(FarTilePriorityDistance(pending.identity.key, camera_x, camera_z, motion),
+                          FarTilePriorityDistance(target.identity.key, camera_x, camera_z, motion));
+                ASSERT_LT(FarTileNearestDistance(target.identity.key, camera_x, camera_z),
+                          FarTileNearestDistance(initial[1].identity.key, camera_x, camera_z));
+                std::size_t producer_calls = 0;
+                const FarVolumeAuthorityProducer producer = [&](const auto& request, auto&) {
+                    ++producer_calls;
+                    return Authority(request);
+                };
+                const auto frame = owner.AdvanceFrame(
+                    camera_x, camera_z, {build_limit, 0, 0, motion}, producer, {});
+                CheckFrameWork(frame);
+                const bool target_planned =
+                    build_limit == 2 && (pending_tier == 5 || result_slots == 3);
+                EXPECT_EQ(frame.build_attempts, (build_limit != 0 ? 1u : 0u) + target_planned);
+                EXPECT_EQ(frame.dispatched, target_planned ? 1u : 0u);
+                EXPECT_EQ(frame.rejected, 0u);
+                EXPECT_EQ(frame.evicted, target_planned ? 1u : 0u);
+                EXPECT_EQ(producer_calls, target_planned ? 1u : 0u);
+                EXPECT_EQ(owner.Resource(initial[1].identity.key),
+                          target_planned ? nullptr : retained);
+                EXPECT_EQ(Observation(owner, initial[1].identity.key).eligibility,
+                          target_planned ? FarVolumeEligibility::BudgetEvicted
+                                         : FarVolumeEligibility::Settled);
+                EXPECT_EQ(Observation(owner, target.identity.key).eligibility,
+                          target_planned ? FarVolumeEligibility::Building
+                                         : FarVolumeEligibility::Wanted);
+                EXPECT_EQ(Observation(owner, pending.identity.key).eligibility,
+                          FarVolumeEligibility::Pending);
+            }
+        }
+    }
 }
 
 namespace {

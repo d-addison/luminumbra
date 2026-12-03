@@ -427,6 +427,16 @@ void FarVolumeResidency::PrepareAdmission(const FarVolumeFrameLimits& limits,
         return;
     std::size_t upload_preflights = 0, build_preflights = 0;
     auto remaining_upload_bytes = limits.upload_bytes;
+    // Pending dispatches need attempts without new authority admission. Reserve
+    // them across all five tiers before selecting any Wanted build's victims,
+    // even if uploads must first free their result slots. Saturate at the limit.
+    for (const auto& tier : tiers_) {
+        for (const auto& entry : RequireEngaged(tier).entries) {
+            if (entry.eligibility == FarVolumeEligibility::Pending &&
+                build_preflights < limits.builds)
+                ++build_preflights;
+        }
+    }
     // Each pass is bounded by the configured V1-V5 entry_slots. Headroom keeps
     // its existing entry_slots squared victim-walk bound, with at most one
     // transactional preflight per frame upload/build allowance. No new scratch grows.
@@ -435,12 +445,14 @@ void FarVolumeResidency::PrepareAdmission(const FarVolumeFrameLimits& limits,
         // Protect retained rebuilds that release bytes on success. Freeze this
         // set before any upload or rejection can release a completion. Compare
         // by subtraction so the retained GPU + CPU sum cannot overflow.
-        std::size_t held = 0;
+        std::size_t held = 0, pending = 0;
         for (auto& entry : tier.entries) {
             held += entry.completion.has_value();
+            pending += entry.eligibility == FarVolumeEligibility::Pending;
             entry.admission_protected = false;
             entry.admission_victim = false;
             entry.admission_build_planned = false;
+            entry.admission_upload_planned = false;
             if (limits.uploads == 0 || entry.eligibility != FarVolumeEligibility::Ready ||
                 !entry.completion || entry.uploaded.gpu_bytes() == 0)
                 continue;
@@ -452,6 +464,8 @@ void FarVolumeResidency::PrepareAdmission(const FarVolumeFrameLimits& limits,
         }
         tier.admission_used = memory_.Pool(n)->used();
         auto build_slots = tier.queue.ResultCapacity(held);
+        // A Pending request may take a result slot before any Wanted request.
+        build_slots -= std::min(build_slots, pending);
         // order is geometric distance, then canonical key, at this point.
         // Select the union of successful headroom preflights against starting
         // charges, without assuming that any backend upload will succeed.
@@ -463,14 +477,17 @@ void FarVolumeResidency::PrepareAdmission(const FarVolumeFrameLimits& limits,
                 entry.eligibility == FarVolumeEligibility::Ready && entry.completion) {
                 ++upload_preflights;
                 const auto bytes = UploadBytes(entry.completion->mesh());
-                if (bytes && *bytes <= remaining_upload_bytes &&
-                    Headroom(n,
-                             *bytes,
-                             RequireEngaged(entry.desired).identity.key,
-                             nullptr,
-                             AdmissionMode::SelectVictims)
-                        .admitted)
-                    remaining_upload_bytes -= *bytes;
+                if (bytes && *bytes <= remaining_upload_bytes) {
+                    // Record failed probes too, but not byte-budget deferrals.
+                    entry.admission_upload_planned = true;
+                    if (Headroom(n,
+                                 *bytes,
+                                 RequireEngaged(entry.desired).identity.key,
+                                 nullptr,
+                                 AdmissionMode::SelectVictims)
+                            .admitted)
+                        remaining_upload_bytes -= *bytes;
+                }
             } else if (has_producer && build_preflights < limits.builds && build_slots != 0 &&
                        entry.eligibility == FarVolumeEligibility::Wanted) {
                 ++build_preflights;
@@ -578,6 +595,10 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
             return;
         const auto& desired = RequireEngaged(entry.desired);
         const bool admitted = Headroom(n, *bytes, desired.identity.key).admitted;
+        // Motion can expose a Ready upload outside the geometric plan. Retain
+        // its completion and attempt until a round can select its own victims.
+        if (!admitted && !entry.admission_upload_planned)
+            return;
         ++result.upload_attempts;
         ++result.tiers[n - 1].upload_attempts;
         if (!admitted) {
