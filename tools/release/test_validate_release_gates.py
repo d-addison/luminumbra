@@ -20,6 +20,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import validate_release_gates as gate
+from test_native_smoke import smoke_record
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -111,11 +112,18 @@ def verdict(commit: str = COMMIT, version: str = VERSION) -> dict:
              "weather_intensity": 0.0, "mean_display_luma": 60.0, "ground_band_luma": None,
              "frame_health": "healthy",
              "frame_health_flags": {"anomalous": False, "likely_black_frame": False,
-                                    "likely_unlit": False, "likely_blown": False}}
+                                    "likely_unlit": False, "likely_blown": False,
+                                    "likely_edge_black_wedge": False, "likely_bright_specks": False},
+             "analysis_width": 800, "analysis_height": 800,
+             "edge_black": {"pixels": 0, "fraction": 0.0, "bbox": [0, 0, 0, 0],
+                            "ring_luma": 0.0,
+                            "touches": {"left": False, "right": False, "top": False, "bottom": False}},
+             "bright_specks": {"count": 0, "per_megapixel": 0.0, "brightest_luma": 0.0,
+                               "precipitation_particles": 0, "evaluated": True}}
     quantities = ("wind_strength", "wind_direction_degrees", "cloud_coverage", "weather_intensity")
     values = ((0.8, 0.40), (60.0, 35.0),
               ({key: {"p90": 0.0, "exceedances": 0} for key in quantities},
-               dict(zip(quantities, (1.0, 90.0, 0.5, 1.0)))), (0, 0))
+               dict(zip(quantities, (1.0, 90.0, 0.5, 1.0)))), (0, 0), (0, 0), (0, 0))
     report = {"schema": "luminumbra.verdict.v1", "engine_version": version, "git_sha": commit[:12],
             "rules_revision": 0, "mode": "timelapse", "weather_pin": "none", "frames": 4,
             "frame_records": [dict(copy.deepcopy(frame), simulation_tick=tick,
@@ -127,7 +135,7 @@ def verdict(commit: str = COMMIT, version: str = VERSION) -> dict:
                         "status": "pass", "detail": "within limit"}
                        for name, (measured, limit) in zip(
                            ("twilight_cliff", "clear_moon_night_underexposed",
-                            "weather_churn", "frame_health"), values)]}
+                            "weather_churn", "frame_health", "edge_black_wedge", "bright_specks"), values)]}
 
 
     # Hand-computed oracle: one setting passage with luma 60/75, no ground
@@ -152,7 +160,7 @@ def derive_checks(report: dict) -> None:
     """
     frames = report["frame_records"]
     report["frames"] = len(frames)
-    twilight, moon, churn, health = report["checks"]
+    twilight, moon, churn, health = report["checks"][:4]
     def clear(frame):
         return (frame["cloud_coverage"] < .6 and frame["storm_intensity"] == 0
                 and frame["rain_intensity"] == 0)
@@ -238,6 +246,9 @@ def derive_checks(report: dict) -> None:
         churn["measured"][field] = dict(p90=p90, exceedances=count)
         failed |= p90 > limit and count >= 3
     churn["status"] = "unmeasured" if len(frames) < 2 else "fail" if failed else "pass"
+    for frame in frames:
+        frame["bright_specks"]["evaluated"] = all(
+            frame[field] == 0 for field in ("weather_intensity", "rain_intensity", "storm_intensity"))
     health["measured"] = sum(f["frame_health_flags"]["anomalous"] for f in frames)
     health["status"] = "fail" if health["measured"] else "pass"
 
@@ -486,7 +497,7 @@ class RecordTests(unittest.TestCase):
     def test_passing_native_verdicts_are_accepted(self):
         self.assertEqual(self.check_verdicts({"a.json": verdict(), "b.json": verdict(),
                                               "notes.txt": "ignored"}), ["a.json", "b.json"])
-        survey = dict(verdict(), mode="survey", checks=[verdict()["checks"][-1]])
+        survey = dict(verdict(), mode="survey", checks=verdict()["checks"][3:])
         self.assertEqual(self.check_verdicts({"survey.json": survey}), ["survey.json"])
         # A build of the qualified commit is accepted when the tag commit adds only the record.
         other = "89abcdef" * 5
@@ -587,6 +598,127 @@ class RecordTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.refuse(report, "frame_records")
 
+    def test_writer_defect_shapes_and_types(self):
+        self.validate(verdict())
+        paths = [("analysis_width",), ("analysis_height",), ("edge_black",), ("bright_specks",)]
+        base = verdict()["frame_records"][0]
+        paths += [(parent, key) for parent in ("edge_black", "bright_specks") for key in base[parent]]
+        paths += [("edge_black", "touches", key) for key in base["edge_black"]["touches"]]
+        for path in paths:
+            wrong_bool = False if path == ("bright_specks", "evaluated") else True
+            for value in (None, wrong_bool, "0", [], {}, -1, 1e309):
+                report = verdict()
+                target = report["frame_records"][0]
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                with self.subTest(path=path, value=value):
+                    self.refuse(report)
+        for path in ((), ("edge_black",), ("edge_black", "touches"), ("bright_specks",)):
+            for extra in (False, True):
+                report = verdict()
+                target = report["frame_records"][0]
+                for key in path:
+                    target = target[key]
+                if extra:
+                    target["unknown"] = 0
+                else:
+                    del target[next(iter(target))]
+                with self.subTest(path=path, extra=extra):
+                    self.refuse(report)
+        report = verdict()
+        report["unknown"] = None
+        self.refuse(report, "report fields")
+
+    def test_writer_defect_metrics_and_bounds(self):
+        self.validate(verdict())
+        for width, height in ((0, 0), (1, 1), (2**31 - 1, 2**31 - 1)):
+            report = verdict()
+            report["frame_records"][0].update(analysis_width=width, analysis_height=height)
+            self.validate(report)
+        changes = ({"analysis_width": 0}, {"analysis_height": 0}, {"analysis_width": 2**31},
+                   {"analysis_height": 2**31}, {"edge_black": {"pixels": 640001}},
+                   {"edge_black": {"fraction": .01}}, {"edge_black": {"ring_luma": .1}},
+                   {"edge_black": {"bbox": [0, 0, 0]}}, {"edge_black": {"bbox": [True, 0, 0, 0]}},
+                   {"edge_black": {"bbox": [0, 0, 0, 2**31]}},
+                   {"edge_black": {"bbox": [0, 0, 0, 1]}},
+                   {"edge_black": {"touches": {"left": True, "right": False, "top": False, "bottom": False}}},
+                   {"bright_specks": {"count": 640001}}, {"bright_specks": {"per_megapixel": .01}},
+                   {"bright_specks": {"brightest_luma": .6}},
+                   {"bright_specks": {"count": 1, "per_megapixel": 1.5625, "brightest_luma": .59}},
+                   {"bright_specks": {"precipitation_particles": -1}},
+                   {"bright_specks": {"precipitation_particles": True}},
+                   {"bright_specks": {"precipitation_particles": 1.0}},
+                   {"bright_specks": {"precipitation_particles": 2**64}})
+        for change in changes:
+            report = verdict()
+            frame = report["frame_records"][0]
+            for key, value in change.items():
+                if type(value) is dict:
+                    frame[key].update(value)
+                else:
+                    frame[key] = value
+            with self.subTest(change=change):
+                self.refuse(report)
+        # ValidDefects accepts an edge component; the defect check must then fail.
+        report = verdict()
+        frame = report["frame_records"][0]
+        edge = {"pixels": 16, "fraction": 16 / 640000, "bbox": [0, 1, 3, 4], "ring_luma": .1,
+                "touches": {"left": True, "right": False, "top": False, "bottom": False}}
+        frame["edge_black"] = edge
+        frame["frame_health_flags"]["likely_edge_black_wedge"] = True
+        self.assertEqual(gate.validate_frame_records(report["frame_records"], "timelapse", "capture.json"), 0)
+        self.refuse(report, "edge_black_wedge")
+        for key, value in (("bbox", [1, 1, 4, 4]), ("bbox", [0, 1, 1, 2]),
+                           ("bbox", [0, 1, 800, 4]), ("fraction", .03), ("fraction", 1e-6),
+                           ("fraction", .001), ("ring_luma", .09),
+                           ("touches", dict(edge["touches"], top=True))):
+            invalid = copy.deepcopy(report)
+            invalid["frame_records"][0]["edge_black"][key] = value
+            with self.subTest(key=key, value=value):
+                self.refuse(invalid, "edge_black metrics")
+
+    def test_writer_defect_checks_and_weather_eligibility(self):
+        self.validate(verdict())
+        report = verdict()
+        frame = report["frame_records"][0]
+        frame["bright_specks"].update(count=1, per_megapixel=1.5625, brightest_luma=.6)
+        self.validate(report)
+        frame["bright_specks"].update(count=6, per_megapixel=9.375)
+        self.refuse(report, "defect flags")
+        frame["frame_health_flags"]["likely_bright_specks"] = True
+        self.refuse(report, "bright_specks")
+        for check in report["checks"]:
+            if check["id"] == "bright_specks":
+                check["measured"] = 1
+        self.refuse(report, "bright_specks")
+        # Live precipitation particles also make specks unmeasurable (rain drains first).
+        draining = verdict()
+        draining.update(mode="survey", checks=draining["checks"][3:])
+        draining["frame_records"][0]["bright_specks"]["precipitation_particles"] = 3
+        self.refuse(draining, "evaluated")
+        draining["frame_records"][0]["bright_specks"]["evaluated"] = False
+        self.validate(draining)
+        for field in ("weather_intensity", "rain_intensity", "storm_intensity"):
+            wet = verdict()
+            wet.update(mode="survey", checks=wet["checks"][3:])
+            wet["frame_records"][0][field] = .1
+            self.refuse(wet, "evaluated")
+            wet["frame_records"][0]["bright_specks"]["evaluated"] = False
+            self.validate(wet)  # Other dry frames still evaluate specks.
+            for record in wet["frame_records"]:
+                record[field] = .1
+                record["bright_specks"]["evaluated"] = False
+            self.refuse(wet, "no evaluated frames")
+        for flag in ("likely_edge_black_wedge", "likely_bright_specks"):
+            report = verdict()
+            report["frame_records"][0]["frame_health_flags"][flag] = True
+            self.refuse(report, "defect flags")
+        for index in (4, 5):
+            report = verdict()
+            report["checks"][index]["measured"] = 1
+            self.refuse(report, "flagged frame count")
+
     def test_numeric_frame_fields_refuse_wrong_types_and_ranges(self):
         bounds = {"sun_elevation_degrees": (-90, 90), "moon_illumination": (0, 1),
                   "cloud_coverage": (0, 1), "storm_intensity": (0, 1), "rain_intensity": (0, 1),
@@ -601,6 +733,9 @@ class RecordTests(unittest.TestCase):
             for value in (low, high):
                 report = verdict()
                 report["frame_records"][0][field] = value
+                for frame in report["frame_records"]:
+                    frame["bright_specks"]["evaluated"] = all(
+                        frame[key] == 0 for key in ("weather_intensity", "rain_intensity", "storm_intensity"))
                 self.assertEqual(gate.validate_frame_records(report["frame_records"], "timelapse", "capture.json"), 0)
         for field, value in (("moon_illumination", 1.5), ("mean_display_luma", 300),
                              ("sun_elevation_degrees", 91), ("wind_direction_degrees", 361)):
@@ -628,7 +763,7 @@ class RecordTests(unittest.TestCase):
 
     def test_frame_count_cap_with_matching_record_count(self):
         report = verdict()
-        report.update(mode="survey", checks=[report["checks"][-1]], frames=10000)
+        report.update(mode="survey", checks=report["checks"][3:], frames=10000)
         report["frame_records"] = [copy.deepcopy(report["frame_records"][0]) for _ in range(10000)]
         self.validate(report)
         report["frames"] = 10001
@@ -640,7 +775,7 @@ class RecordTests(unittest.TestCase):
             report = verdict()
             report["frame_records"][1]["simulation_tick"] = tick
             self.refuse(report, "simulation_tick")
-            report.update(mode="survey", checks=[report["checks"][-1]])
+            report.update(mode="survey", checks=report["checks"][3:])
             self.validate(report)
         report["frame_records"][0]["simulation_tick"] = (1 << 64) - 1
         self.validate(report)
@@ -676,7 +811,7 @@ class RecordTests(unittest.TestCase):
             self.refuse(report, "clear_moon_night_underexposed")
         for value in (-1, 0.0):
             report = verdict()
-            report["checks"][-1]["measured"] = value
+            report["checks"][3]["measured"] = value
             self.refuse(report, "frame_health")
         for index in (0, 1):
             report = verdict()
@@ -692,7 +827,7 @@ class RecordTests(unittest.TestCase):
         for measured in (0, 1):
             report = verdict()
             report["frame_records"][0]["frame_health_flags"]["anomalous"] = True
-            report["checks"][-1]["measured"] = measured
+            report["checks"][3]["measured"] = measured
             self.refuse(report, "frame_health")
 
     def test_churn_recomputes_engine_rule_for_every_quantity(self):
@@ -808,6 +943,11 @@ class RecordTests(unittest.TestCase):
                 gate.read_verdict_directory(root)
 
     def assert_frame_mismatch(self, report, index):
+        # These mutations target the named check, so preserve the independent
+        # writer-derived defect eligibility while retaining its stale check.
+        for frame in report["frame_records"]:
+            frame["bright_specks"]["evaluated"] = all(
+                frame[key] == 0 for key in ("weather_intensity", "rain_intensity", "storm_intensity"))
         check = report["checks"].pop(index)
         report["checks"].insert(0, check)
         self.refuse(report, check["id"] + ".*does not match the frame records")
@@ -2050,6 +2190,7 @@ class _GitFixture:
         self.verdicts_path = self.root / "verdicts"
         self.verdicts_path.mkdir()
         self.write_verdict("timelapse.json")
+        (self.verdicts_path / "smoke.json").write_text(json.dumps(smoke_record(VERSION, self.base)), encoding="utf-8")
 
     def write_verdict(self, name: str, **overrides) -> None:
         report = verdict(self.tag)
@@ -2120,12 +2261,142 @@ class _GitFixture:
                                                stderr.getvalue().encode())
 
 
+class SmokeRecordTests(unittest.TestCase):
+    def validate(self, report):
+        return gate.validate_smoke_record(json.dumps(report).encode(), "smoke.json", VERSION, (COMMIT,))
+
+    def test_honest_smoke(self):
+        self.validate(smoke_record(VERSION, COMMIT))
+
+    def test_windows_platform_qualification_is_mandatory(self):
+        report = smoke_record(VERSION, COMMIT)
+        report.pop("platform", None)
+        with self.assertRaises(gate.GateError):
+            self.validate(report)
+        report = smoke_record(VERSION, COMMIT)
+        report["schema"] = "luminumbra.smoke.v1"
+        with self.assertRaisesRegex(gate.GateError, "schema"):
+            self.validate(report)
+
+    def test_other_or_malformed_platforms_are_refused(self):
+        for platform in (None, {}, "Windows", {"system": "Windows"},
+                         {"system": "Linux", "release": "6", "machine": "x86_64"},
+                         {"system": "windows", "release": "11", "machine": "AMD64"},
+                         {"system": "Windows", "release": "", "machine": "AMD64"},
+                         {"system": "Windows", "release": 11, "machine": "AMD64"},
+                         {"system": "Windows", "release": "11", "machine": None},
+                         {"system": "Windows", "release": "11", "machine": "x" * 257}):
+            with self.subTest(platform=platform), self.assertRaises(gate.GateError):
+                report = smoke_record(VERSION, COMMIT)
+                report["platform"] = platform
+                self.validate(report)
+
+    def test_claimed_pass_contradictions_are_rejected(self):
+        cases = (
+            ("steps.boot-menu", lambda r: r["steps"][0].update(status="fail", failure="nonzero-exit", exit_code=1)),
+            ("unhealthy", lambda r: r["frames"]["records"][0].update(anomalous=True)),
+            ("sun_elevation_min", lambda r: r["frames"].update(sun_elevation_min=0)),
+            ("sun_elevation_max", lambda r: r["frames"].update(sun_elevation_max=0)),
+            ("count", lambda r: r["frames"].update(count=96)),
+            ("world-mismatch", lambda r: r["steps"][3]["evidence"]["phase"].update(world_hash="b" * 16)),
+            ("id/order", lambda r: r["steps"].reverse()),
+            ("duration_ms", lambda r: r["steps"][0].update(duration_ms=999999)),
+            ("elapsed_ms", lambda r: r.update(elapsed_ms=1503000)),
+            ("elapsed_ms", lambda r: r.update(elapsed_ms=0)),
+            ("commit", lambda r: r.update(commit="f" * 40)),
+            ("client.git_sha", lambda r: r["client"].update(git_sha="f" * 12)),
+            ("client.version", lambda r: r["client"].update(version="1.2.3")),
+            ("version_json", lambda r: r["steps"][0]["evidence"].update(version_json="")),
+            ("UTF-8", lambda r: r["steps"][1]["evidence"].update(verdict_json="\ud800")),
+            ("finite", lambda r: r.update(time_budget_seconds=10**1000)),
+            ("exit_code", lambda r: r["steps"][0].update(exit_code=None)),
+            ("keys", lambda r: r.update(extra=True)),
+            ("keys", lambda r: r["steps"][0]["evidence"].update(extra=True)),
+            ("keys", lambda r: r["frames"]["records"][0].update(extra=True)),
+            ("four steps", lambda r: r["steps"].pop()),
+            ("clean_quit", lambda r: r["steps"][0].update(clean_quit=False)),
+            ("client.sha256", lambda r: r["client"].update(sha256="A" * 64)),
+            ("client.size", lambda r: r["client"].update(size=True)),
+            ("verdict_sha256", lambda r: r["frames"].update(verdict_sha256="b" * 64)),
+            ("simulation_tick", lambda r: r["frames"]["records"][1].update(simulation_tick=0)),
+            ("finite", lambda r: r["frames"]["records"][0].update(sun_elevation_degrees=1e309)),
+            ("edited_chunk_ids", lambda r: r["steps"][2]["evidence"]["phase"].update(edited_chunk_ids=[True])),
+            ("missing-artifact", lambda r: r["steps"][2]["evidence"].update(phase=None)),
+            ("failure", lambda r: r.update(failure="forged failure")),
+        )
+        for field, mutate in cases:
+            report = smoke_record(VERSION, COMMIT)
+            mutate(report)
+            with self.subTest(field=field), self.assertRaisesRegex(gate.GateError, field + "|invalid JSON constant"):
+                self.validate(report)
+
+    def test_native_verdict_is_cross_checked_instead_of_trusting_copied_frames(self):
+        report = smoke_record(VERSION, COMMIT)
+        raw = json.loads(report["steps"][1]["evidence"]["verdict_json"])
+        raw["frame_records"][0]["frame_health_flags"]["anomalous"] = True
+        report["steps"][1]["evidence"]["verdict_json"] = json.dumps(raw)
+        report["frames"]["verdict_sha256"] = gate.hashlib.sha256(json.dumps(raw).encode()).hexdigest()
+        with self.assertRaisesRegex(gate.GateError, "records contradict verdict"):
+            self.validate(report)
+
+    def test_directory_refuses_changed_opened_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.json"
+            path.write_text(json.dumps(verdict()), encoding="utf-8")
+            identity = os.lstat(path)
+            other = Path(directory) / "other.txt"
+            other.write_text("replacement", encoding="utf-8")
+            replacement = os.lstat(other)
+            self.assertNotEqual(identity.st_ino, replacement.st_ino)
+            original_lstat = os.lstat
+
+            def swapped_verdict(target, **kwargs):
+                # Only the verdict file's identity changes between lstat and open.
+                if Path(target).name == "capture.json":
+                    return replacement
+                return original_lstat(target, **kwargs)
+
+            with mock.patch.object(gate.os, "lstat", side_effect=swapped_verdict), \
+                    self.assertRaisesRegex(gate.GateError, "same regular file"):
+                gate.validate_native_verdicts(directory, VERSION, (COMMIT,))
+
+    def test_directory_requires_smoke_and_capture_separately(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "capture.json").write_text(json.dumps(verdict()), encoding="utf-8")
+            gate.validate_native_verdicts(root, VERSION, (COMMIT,))
+            with self.assertRaisesRegex(gate.GateError, "requires smoke.json"):
+                gate.validate_native_verdicts(root, VERSION, (COMMIT,), require_smoke=True)
+            (root / "smoke.json").write_text(json.dumps(smoke_record(VERSION, COMMIT)), encoding="utf-8")
+            gate.validate_native_verdicts(root, VERSION, (COMMIT,), require_smoke=True)
+            (root / "duplicate.json").write_bytes((root / "smoke.json").read_bytes())
+            with self.assertRaisesRegex(gate.GateError, "named smoke.json"):
+                gate.validate_native_verdicts(root, VERSION, (COMMIT,), require_smoke=True)
+            (root / "duplicate.json").unlink()
+            (root / "capture.json").unlink()
+            with self.assertRaisesRegex(gate.GateError, "no capture verdicts"):
+                gate.validate_native_verdicts(root, VERSION, (COMMIT,))
+            (root / "capture.json").write_text(json.dumps(verdict()), encoding="utf-8")
+            failed = smoke_record(VERSION, COMMIT)
+            failed["steps"][3].update(status="fail", failure="world-mismatch")
+            failed["steps"][3]["evidence"]["phase"]["world_hash"] = "b" * 16
+            failed.update(result="world-mismatch", failure="reload: world-mismatch")
+            self.validate(failed)
+            (root / "smoke.json").write_text(json.dumps(failed), encoding="utf-8")
+            with self.assertRaisesRegex(gate.GateError, "result is not pass"):
+                gate.validate_native_verdicts(root, VERSION, (COMMIT,), require_smoke=True)
+            (root / "smoke.json").write_text(json.dumps(verdict()), encoding="utf-8")
+            with self.assertRaisesRegex(gate.GateError, "smoke schema"):
+                gate.validate_native_verdicts(root, VERSION, (COMMIT,))
+
+
 class GitTests(_GitFixture, unittest.TestCase):
     def test_version_verdicts_may_be_committed_alongside_gate_record(self):
         directory = f"docs/release-gates/verdicts/v{VERSION}"
         files = dict(self.base_files, **{
             RECORD_PATH: ("100644", json.dumps(record(self.base)).encode()),
             f"{directory}/timelapse.json": ("100644", json.dumps(verdict(self.base)).encode()),
+            f"{directory}/smoke.json": ("100644", json.dumps(smoke_record(VERSION, self.base)).encode()),
         })
         candidate = self.commit(files, self.base)
         self.promote(candidate)
@@ -2433,6 +2704,12 @@ class CliTests(_GitFixture, unittest.TestCase):
         checks = rule_stream(*pages(run(head_sha=self.tag)))
         result = self.invoke_gate([*args, "--verdicts", str(self.verdicts_path)], input=checks)
         self.assertEqual(result.returncode, 0, result.stderr)
+        saved_smoke = (self.verdicts_path / "smoke.json").read_bytes()
+        (self.verdicts_path / "smoke.json").unlink()
+        missing_smoke = self.invoke_gate([*args, "--verdicts", str(self.verdicts_path)], input=checks)
+        self.assertEqual(missing_smoke.returncode, 1)
+        self.assertIn(b"requires smoke.json", missing_smoke.stderr)
+        (self.verdicts_path / "smoke.json").write_bytes(saved_smoke)
         # No directory argument, a missing directory and an empty directory all fail closed.
         empty = self.root / "empty-verdicts"
         empty.mkdir()
@@ -2637,7 +2914,7 @@ class WiringTests(unittest.TestCase):
             r'"\$\{CMAKE_CURRENT_SOURCE_DIR\}/release/test_validate_release_gates.py"\s+([^)]*)\)',
             cmake)
         expected = {
-            "ReleaseGatesScriptContract": "RecordTests ApiTests StatusTests GitCommandTests WiringTests",
+            "ReleaseGatesScriptContract": "RecordTests ApiTests StatusTests GitCommandTests WiringTests SmokeRecordTests",
             "ReleaseGatesGitContract": "GitTests",
             "ReleaseGatesCliContract": "CliTests",
             "ReleaseGatesProtectionContract": "ProtectionTests",
@@ -2662,6 +2939,31 @@ class WiringTests(unittest.TestCase):
         discovered = list(collect_ids(loader.loadTestsFromModule(module)))
         self.assertEqual(sorted(registered), sorted(discovered))
         self.assertEqual(len(registered), len(set(registered)))
+
+    def test_ucrt64_guard_is_the_required_runaway_preparation_bound(self):
+        # The UCRT64 gate ID names the horizon-preparation bound that the UCRT64 lane runs.
+        source = (ROOT / "test/performance/initial_world_loading_perf_test.cpp").read_text(encoding="utf-8")
+        limit = re.search(r"^constexpr double kRunawayPrepLimitMs = ([0-9.]+);$", source, re.MULTILINE)
+        self.assertIsNotNone(limit)
+        self.assertIn("EXPECT_LT(prep_ms, kRunawayPrepLimitMs);", source)
+        ids = [item for item in gate.GATE_IDS if item.startswith("ucrt64-")]
+        self.assertEqual(len(ids), 1)
+        seconds = re.fullmatch(r"ucrt64-(\d+)-second-guard", ids[0])
+        self.assertIsNotNone(seconds, ids[0])
+        self.assertEqual(int(seconds[1]) * 1000, float(limit[1]))
+        # Manual tests are excluded from the lane (-LE manual), so the target must stay unlabelled.
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        branch = cmake.split("_lum_gtest_target STREQUAL initial_world_loading_perf_test)", 1)[1]
+        branch = branch.split("elseif(", 1)[0]
+        self.assertIn("gtest_discover_tests(${_lum_gtest_target}", branch)
+        self.assertNotIn("manual", branch.replace("# ", "").split("gtest_discover_tests", 1)[1])
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ctest_shards", ROOT / "tools/ci/ctest_shards.py")
+        shards = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(shards)
+        self.assertGreater(shards.PROFILES["ucrt64"][2], int(seconds[1]), "the per-test leash must outlast the guard")
+        windows = (ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
+        self.assertIn("ctest_shards.py run --profile ucrt64", windows)
 
     def test_workflow_requires_gates_before_archive_and_publication(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")

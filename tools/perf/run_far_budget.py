@@ -102,8 +102,9 @@ def admit_cell(cell, matrix):
 
 def command(cell, world, matrix, client, capture, script):
     admit_cell(cell, matrix)
-    argv = [str(client), '--no-audio', '--no-menu-backdrop', '--render-benchmark', str(capture),
-            '--render-benchmark-schema', 'v3', '--capture-size', cell['display'],
+    argv = [str(client), '--no-audio', '--no-menu-backdrop', matrix_lib.HIDDEN_WINDOW_FLAG,
+            '--render-benchmark', str(capture), '--render-benchmark-schema', 'v3',
+            '--capture-size', cell['display'],
             '--perf-profile', cell['profile'], '--render-benchmark-warmup', str(matrix['warmup_frames']),
             '--world-preset', world['preset']]
     if cell['workload'] == 'traversal':
@@ -154,6 +155,8 @@ def launch_cell(out, matrix, cell, world, *, client, runtime_root, build_manifes
             retained=selected['retained'], receipt_path=selected['receipt'], timeout_seconds=timeout)
     except subprocess.TimeoutExpired:
         return ['process deadline expired']
+    except qualification.UsageError as error:
+        return ['process refused: ' + str(error)]
     except OSError as error:
         return ['process failed: ' + str(error)]
     if completed.returncode != 0:

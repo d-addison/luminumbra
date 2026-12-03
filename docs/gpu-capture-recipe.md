@@ -34,7 +34,7 @@ a hidden window. Disable vsync in the client's graphics settings for that run.
 
 In a separate timestamp run, add `--gpu-pass-timing`. It writes
 `logs/gpu-pass-timing.csv` and `logs/gpu-pass-timing-summary.csv`, including per-pass
-p50/p99. See [continuous per-pass GPU timing](render-benchmark.md#continuous-per-pass-gpu-timing-issue-1413)
+p50/p99. See "Continuous per-pass GPU timing" in [render-benchmark.md](render-benchmark.md)
 for statuses, unavailable values and the foliage sub-stage coverage limitation.
 These additional queries perturb frame time slightly: keep capture-tool runs and
 timing-flag runs separate. Do not set `LUMIN_GL_DEBUG=1` for timing captures: its

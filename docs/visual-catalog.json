@@ -3591,7 +3591,7 @@
         "status": "source_fixture",
         "description": "Named layer height/SDF slices; all authored presets/biome/river atlas; scales, legend, seed/hash, spawn/topology metrics and matched engine views. Maps are visualizations, not engine screenshots.",
         "source_paths": [
-          "test/shield/test_worldgen_layer_snapshots.cpp"
+          "test/shield/worldgen_layer_snapshots_test.cpp"
         ]
       },
       "required_variants": [
