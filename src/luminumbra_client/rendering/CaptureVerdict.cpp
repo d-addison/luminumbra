@@ -62,6 +62,10 @@ bool ValidWater(const std::optional<WaterMeshHorizonFrame>& water) {
            water->near_vertical_triangles <= water->triangles;
 }
 
+bool HasAnalysisArea(const FrameDefectMetrics& metrics) {
+    return metrics.analysis_width > 0 && metrics.analysis_height > 0;
+}
+
 bool ValidDefects(const FrameDefectMetrics& metrics) {
     const auto& edge = metrics.edge_black;
     if (metrics.analysis_width < 0 || metrics.analysis_height < 0 || !Unit(edge.fraction) ||
@@ -563,7 +567,8 @@ Json DefectCheck(const std::vector<CaptureVerdictFrame>& frames, bool specks) {
     std::string detail = "no flagged frames";
     for (std::size_t index = 0; index < frames.size(); ++index) {
         const auto& frame = frames[index];
-        if (specks && !frame.bright_specks_evaluated()) {
+        // A frame whose analysis image is empty was never scanned, so it is unmeasured, not clean.
+        if (!HasAnalysisArea(frame.defects) || (specks && !frame.bright_specks_evaluated())) {
             continue;
         }
         ++evaluated;
@@ -583,7 +588,8 @@ Json DefectCheck(const std::vector<CaptureVerdictFrame>& frames, bool specks) {
         }
     }
     if (evaluated == 0) {
-        detail = specks ? "no dry frames evaluated" : "no frames";
+        detail = specks ? "no dry frames evaluated"
+                        : (frames.empty() ? "no frames" : "no frames with analysis pixels");
     }
     return Check(specks ? "bright_specks" : "edge_black_wedge",
                  evaluated == 0 ? Json(nullptr) : Json(flagged),
@@ -595,8 +601,8 @@ Json DefectCheck(const std::vector<CaptureVerdictFrame>& frames, bool specks) {
 } // namespace
 
 bool CaptureVerdictFrame::bright_specks_evaluated() const {
-    return weather_intensity <= 0.0 && rain_intensity <= 0.0 && storm_intensity <= 0.0 &&
-           precipitation_particles == 0;
+    return HasAnalysisArea(defects) && weather_intensity <= 0.0 && rain_intensity <= 0.0 &&
+           storm_intensity <= 0.0 && precipitation_particles == 0;
 }
 
 bool CaptureVerdictFrame::likely_bright_specks() const {

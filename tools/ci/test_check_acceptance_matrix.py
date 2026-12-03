@@ -2119,7 +2119,7 @@ raise SystemExit(module["main"](["--root", sys.argv[2], "--matrix", sys.argv[3],
         child = self.start_paused_refresh()
         acquire = MODULE._refresh_lock
         with mock.patch.object(MODULE, "_refresh_lock",
-                               side_effect=lambda root, **kwargs: acquire(root, timeout=0.05, **kwargs)):
+                               side_effect=lambda root, **kwargs: acquire(root, timeout=0.05, **kwargs)):  # short-wait: the held refresh lock must NOT be acquired; a short deadline is what the test asserts
             code, _, err = self.run_main(*self.base_args(), "--refresh-inventory")
         self.assertEqual(code, 2, err)
         self.assertIn("cannot acquire inventory refresh lock within deadline", err)

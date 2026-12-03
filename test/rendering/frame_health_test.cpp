@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <vector>
@@ -295,6 +296,68 @@ TEST(FrameHealth, InvalidBuffersAndDegenerateDimensionsRemainSafe) {
     EXPECT_EQ(report.defects.analysis_width, 481);
     EXPECT_EQ(report.defects.analysis_height, 800);
     ExpectNoEdge(report);
+}
+
+TEST(FrameHealth, EveryMetricStaysFiniteAndAcceptedOnDegenerateSizes) {
+    const auto check = [](int width, int height, const std::vector<unsigned char>& rgb) {
+        const auto report = AnalyzeFrameHealth(width, height, rgb);
+        ASSERT_TRUE(report.ok);
+        for (const double metric : {report.ground_band_mean_luminance,
+                                    report.mean_luminance,
+                                    report.max_luminance,
+                                    report.black_fraction,
+                                    report.white_fraction,
+                                    report.gbuffer_coverage,
+                                    report.albedo_mean_luminance,
+                                    report.defects.edge_black.fraction,
+                                    report.defects.edge_black.ring_luma,
+                                    report.defects.bright_speck_per_megapixel,
+                                    report.defects.brightest_speck_luma}) {
+            EXPECT_TRUE(std::isfinite(metric));
+        }
+        for (const auto& bucket : report.histogram) {
+            EXPECT_TRUE(std::isfinite(bucket.lo));
+            EXPECT_TRUE(std::isfinite(bucket.hi));
+            EXPECT_TRUE(std::isfinite(bucket.fraction));
+        }
+        const auto json = nlohmann::json::parse(FrameHealthToJson(report));
+        const auto no_null = [](const auto& self, const nlohmann::json& node) -> void {
+            EXPECT_FALSE(node.is_null());
+            if (node.is_structured()) {
+                for (const auto& child : node) {
+                    self(self, child);
+                }
+            }
+        };
+        no_null(no_null, json);
+        CaptureVerdict verdict(CaptureVerdictMode::Survey);
+        ASSERT_TRUE(verdict.append(
+            CaptureVerdictFrame{.frame_health = report.verdict, .defects = report.defects}));
+    };
+    for (const auto size : {std::array{1, 1},
+                            std::array{1, 2},
+                            std::array{2, 1},
+                            std::array{1, 1600},
+                            std::array{1600, 1},
+                            std::array{2, 1600},
+                            std::array{1, 2400},
+                            std::array{799, 1},
+                            std::array{1, 801},
+                            std::array{3, 3},
+                            std::array{5, 1601}}) {
+        SCOPED_TRACE(::testing::Message() << size[0] << "x" << size[1]);
+        // The listed dimensions bound each RGB buffer to 24,015 bytes.
+        std::vector<unsigned char> rgb(static_cast<std::size_t>(size[0]) *
+                                       static_cast<std::size_t>(size[1]) * 3);
+        for (std::size_t index = 0; index < rgb.size(); ++index) {
+            rgb[index] = static_cast<unsigned char>((index * 73 + 19) % 256);
+        }
+        check(size[0], size[1], rgb);
+        for (const unsigned char value : std::array<unsigned char, 2>{255, 0}) {
+            std::fill(rgb.begin(), rgb.end(), value);
+            check(size[0], size[1], rgb);
+        }
+    }
 }
 
 } // namespace

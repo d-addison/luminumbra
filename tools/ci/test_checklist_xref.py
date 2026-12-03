@@ -1,6 +1,7 @@
 """Offline regressions for the read-only checklist cross-reference report."""
 
 import copy
+import html
 from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
@@ -29,12 +30,12 @@ sync_tests = load("test_devel_issue_sync")
 xref = load("checklist_xref")
 ApiError = xref.sync.ApiError
 
-MILESTONE = {"number": 10, "title": "v0.3.2"}
+MILESTONE = {"number": 10, "title": "v0.3.2", "state": "open"}
 MERGED = "2026-12-01T10:00:00Z"
 
 
-def tracking(number, body, title="Tracking issue", milestone=MILESTONE):
-    return {"number": number, "title": title, "body": body, "state": "open", "milestone": milestone}
+def tracking(number, body, title="Tracking issue", milestone=MILESTONE, state="open"):
+    return {"number": number, "title": title, "body": body, "state": state, "milestone": milestone}
 
 
 def merged_pr(base="devel"):
@@ -44,9 +45,11 @@ def merged_pr(base="devel"):
 class XrefApi(sync_tests.FakeApi):
     """Read-only fake: milestone listing, issue lookups and pull lookups."""
 
-    def __init__(self, listing, references=None, failures=None):
+    def __init__(self, listing, references=None, failures=None, after_page=None):
         super().__init__(issues={}, failures=failures, pulls={})
         self.listing = listing
+        # Called after each issue listing page is served, to change the repository mid-scan.
+        self.after_page = after_page
         # number -> ("issue", state, state_reason) | ("pull", state, pull body)
         self.references = {} if references is None else references
 
@@ -56,15 +59,26 @@ class XrefApi(sync_tests.FakeApi):
             raise AssertionError(f"checklist report must be read-only, saw {method} {path}")
         if (method, path) in self.failures:
             raise self.failures[method, path]
+        if path.startswith("/milestones?"):
+            query = parse_qs(urlsplit(path).query)
+            milestones = {item["milestone"]["number"]: item["milestone"]
+                          for item in self.listing if item.get("milestone")}
+            return copy.deepcopy([milestone for milestone in milestones.values()
+                                  if query["state"][0] in ("all", milestone["state"])])
         if path.startswith("/issues?"):
             query = parse_qs(urlsplit(path).query)
             page, per_page = int(query["page"][0]), int(query["per_page"][0])
-            assert query["state"] == ["open"]
+            assert query["sort"] == ["created"] and query["direction"] == ["asc"]
             wanted = query["milestone"][0]
+            # GitHub's "*" matches an issue in any milestone, open or closed.
             listed = [item for item in self.listing
-                      if wanted == "*" and item.get("milestone") is not None
-                      or item.get("milestone") and str(item["milestone"]["number"]) == wanted]
-            return copy.deepcopy(listed[(page - 1) * per_page:page * per_page])
+                      if query["state"][0] in ("all", item["state"])
+                      and (wanted == "*" and item.get("milestone") is not None
+                           or item.get("milestone") and str(item["milestone"]["number"]) == wanted)]
+            served = copy.deepcopy(listed[(page - 1) * per_page:page * per_page])
+            if self.after_page is not None:
+                self.after_page(page)
+            return served
         number = int(path.rsplit("/", 1)[1])
         if number not in self.references:
             raise ApiError(f"GET {path} failed: HTTP Error 404: Not Found")
@@ -84,7 +98,26 @@ class XrefApi(sync_tests.FakeApi):
         return [path for _, path in ((method, path) for method, path, _ in self.calls)]
 
     def lookups(self):
-        return [path for path in self.paths() if not path.startswith("/issues?")]
+        return [path for path in self.paths() if not path.startswith(("/issues?", "/milestones?"))]
+
+
+class Quota:
+    def __init__(self, remaining):
+        self.remaining = remaining
+
+
+class MeteredApi(XrefApi):
+    """XrefApi that spends one unit of a shared quota per request, as the API headers would report."""
+
+    def __init__(self, listing, references=None, left=None):
+        super().__init__(listing, references)
+        self.quota = Quota(left)
+
+    def request(self, method, path, data=None):
+        result = super().request(method, path, data)
+        if self.quota.remaining is not None:
+            self.quota.remaining -= 1
+        return result
 
 
 def budgeted(api):
@@ -117,8 +150,74 @@ class ItemParsingTests(unittest.TestCase):
         self.assertEqual(xref.unticked_items("- [ ] one #1\r\n- [ ] two #2\r\n"), ["one #1", "two #2"])
         self.assertEqual(xref.unticked_items(""), [])
 
+    def test_continuation_lines_belong_to_their_task_item(self):
+        body = ("- [ ] first #200\n  and #201\n"
+                "- [ ] lazy #202\nstill the paragraph #203\n"
+                "> - [ ] quoted #204\n>   and #205\n"
+                "1. [ ] ordered #206\n   and #207\n"
+                "- [ ] stops at blank #208\n\n  later paragraph #209\n"
+                "- [ ] stops at next bullet #210\n- plain bullet #211\n"
+                "- [ ] stops at heading #212\n# Heading #213\n"
+                "- [ ] parent #214\n  - [ ] nested #215\n")
+        self.assertEqual(xref.unticked_items(body), [
+            "first #200 and #201", "lazy #202 still the paragraph #203", "quoted #204 and #205",
+            "ordered #206 and #207", "stops at blank #208", "stops at next bullet #210",
+            "stops at heading #212", "parent #214", "nested #215"])
+
+    def test_continuation_keeps_code_masking_and_fences_end_the_paragraph(self):
+        body = ("- [ ] first line #1\n  `#2` and #3\n"
+                "- [ ] fenced #4\n  ```\n  #5\n  ```\n  indented after fence #6\n"
+                "- [ ] fence ends it #7\n  ```\n  #8\n  ```\nunindented after fence #9\n"
+                "- [ ] crlf #8\r\n  and #9\r\n")
+        self.assertEqual(xref.unticked_items(body), [
+            "first line #1 \0 and #3", "fenced #4 indented after fence #6", "fence ends it #7",
+            "crlf #8 and #9"])
+
 
 class ScanTests(unittest.TestCase):
+    def test_reference_on_a_continuation_line_keeps_the_item_partial(self):
+        api = XrefApi([tracking(1, "- [ ] ship #200\n  and #201\n")],
+                      {200: ("pull", "closed", merged_pr()), 201: ("issue", "open", None)})
+        (finding,) = scan(api).findings
+        self.assertEqual(finding.text, "ship #200 and #201")
+        self.assertFalse(finding.complete)
+        self.assertEqual((finding.landed, finding.pending), (((200, "merged PR"),), ((201, "open"),)))
+        self.assertEqual(api.lookups(), ["/issues/200", "/pulls/200", "/issues/201"])
+
+    def test_wildcard_skips_closed_milestones_and_their_references(self):
+        closed = {"number": 3, "title": "v0.3.0", "state": "closed"}
+        listing = [tracking(1, "- [ ] old #200\n", milestone=closed), tracking(2, "- [ ] now #201\n")]
+        api = XrefApi(listing, {200: ("pull", "closed", merged_pr()), 201: ("pull", "closed", merged_pr())})
+        report = scan(api, "*")
+        self.assertEqual([item.issue for item in report.findings], [2])
+        self.assertEqual(report.scanned, 1)
+        self.assertEqual(api.lookups(), ["/issues/201", "/pulls/201"])
+
+    def test_closed_milestone_trackers_do_not_consume_the_request_cap(self):
+        closed = {"number": 3, "title": "v0.3.0", "state": "closed"}
+        old_body = "\n".join(f"- [ ] old #{number}" for number in range(500, 520))
+        listing = [tracking(1, old_body, milestone=closed), tracking(2, "- [ ] now #201\n")]
+        references = {number: ("issue", "open", None) for number in range(500, 520)}
+        references[201] = ("pull", "closed", merged_pr())
+        budget = xref.sync.RequestBudget(XrefApi(listing, references))
+        budget.remaining = 5
+        report = xref.scan(budget, "*")
+        self.assertFalse(report.truncated)
+        self.assertEqual([item.issue for item in report.findings], [2])
+
+    def test_pagination_cannot_skip_open_issues_when_one_closes_mid_scan(self):
+        listing = [tracking(number, "") for number in range(1, 151)]
+        listing[100] = tracking(101, "- [ ] on page two #200\n")
+
+        def close_one_on_page_one(page):
+            if page == 1:
+                listing[4]["state"] = "closed"
+
+        api = XrefApi(listing, {200: ("pull", "closed", merged_pr())}, after_page=close_one_on_page_one)
+        report = scan(api)
+        self.assertEqual([item.issue for item in report.findings], [101])
+        self.assertEqual(report.scanned, 150)
+
     def test_flags_an_unticked_item_whose_pull_request_merged_into_devel(self):
         api = XrefApi([tracking(1169, "- [ ] wave one lands in #200\n")],
                       {200: ("pull", "closed", merged_pr())})
@@ -156,13 +255,28 @@ class ScanTests(unittest.TestCase):
         })
         self.assertEqual(scan(api).findings, ())
 
-    def test_closed_issue_references_are_flagged_with_their_reason(self):
-        api = XrefApi([tracking(1, "- [ ] #300 fixed\n- [ ] #301 dropped\n")], {
-            300: ("issue", "closed", "completed"), 301: ("issue", "closed", "not_planned")})
+    def test_closed_issue_references_are_flagged_as_landed(self):
+        api = XrefApi([tracking(1, "- [ ] #300 fixed\n")], {300: ("issue", "closed", "completed")})
         findings = scan(api).findings
-        self.assertEqual([item.landed for item in findings],
-                         [((300, "closed issue"),), ((301, "closed issue (not planned)"),)])
-        self.assertEqual(api.lookups(), ["/issues/300", "/issues/301"])
+        self.assertEqual([item.landed for item in findings], [((300, "closed issue"),)])
+        self.assertEqual(api.lookups(), ["/issues/300"])
+
+    def test_issue_closed_as_not_planned_needs_review_and_is_not_landed(self):
+        api = XrefApi([tracking(1, "- [ ] #301 dropped\n- [ ] both #300 #301\n")], {
+            300: ("issue", "closed", "completed"), 301: ("issue", "closed", "not_planned")})
+        dropped, both = scan(api).findings
+        self.assertEqual((dropped.landed, dropped.review, dropped.pending),
+                         ((), ((301, "closed as not planned"),), ()))
+        self.assertFalse(dropped.complete)
+        self.assertEqual(both.landed, ((300, "closed issue"),))
+        self.assertEqual(both.review, ((301, "closed as not planned"),))
+        self.assertFalse(both.complete)
+        text = xref.render(scan(XrefApi([tracking(1, "- [ ] #301 dropped\n")],
+                                        {301: ("issue", "closed", "not_planned")})), "10")
+        row = [line for line in text.splitlines() if line.startswith("| #1 |")][0]
+        self.assertIn("needs review", row)
+        self.assertNotIn("all references landed", row)
+        self.assertNotIn("some references landed", row)
 
     def test_pull_request_referenced_twice_is_looked_up_once_and_reported_per_item(self):
         api = XrefApi([tracking(1, "- [ ] first #200 and again #200\n- [ ] second #200\n"),
@@ -201,7 +315,7 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(report.unresolved, (999,))
 
     def test_milestone_filter_and_wildcard(self):
-        other = {"number": 11, "title": "v0.3.3"}
+        other = {"number": 11, "title": "v0.3.3", "state": "open"}
         listing = [tracking(1, "- [ ] a #200\n"), tracking(2, "- [ ] b #200\n", milestone=other),
                    tracking(3, "- [ ] c #200\n", milestone=None)]
         references = {200: ("pull", "closed", merged_pr())}
@@ -214,8 +328,17 @@ class ScanTests(unittest.TestCase):
         report = scan(api)
         self.assertEqual(report.scanned, 150)
         self.assertEqual(api.paths(), [
-            "/issues?state=open&milestone=10&sort=created&direction=asc&per_page=100&page=1",
-            "/issues?state=open&milestone=10&sort=created&direction=asc&per_page=100&page=2"])
+            "/issues?state=all&milestone=10&sort=created&direction=asc&per_page=100&page=1",
+            "/issues?state=all&milestone=10&sort=created&direction=asc&per_page=100&page=2"])
+
+    def test_wildcard_lists_the_open_milestones_then_scans_each_explicitly(self):
+        other = {"number": 11, "title": "v0.3.3", "state": "open"}
+        api = XrefApi([tracking(1, "no checklist"), tracking(2, "no checklist", milestone=other)])
+        scan(api, "*")
+        self.assertEqual(api.paths(), [
+            "/milestones?state=open&per_page=100",
+            "/issues?state=all&milestone=10&sort=created&direction=asc&per_page=100&page=1",
+            "/issues?state=all&milestone=11&sort=created&direction=asc&per_page=100&page=1"])
 
     def test_listing_page_cap_and_malformed_entries_fail_the_scan(self):
         full = [tracking(number, "") for number in range(1, 101)]
@@ -223,13 +346,18 @@ class ScanTests(unittest.TestCase):
             with self.assertRaisesRegex(ApiError, "pagination cap"):
                 scan(XrefApi(full))
         with self.assertRaisesRegex(ValueError, "issue list entry"):
-            scan(XrefApi([{"number": "7", "title": "bad", "body": "", "milestone": MILESTONE}]))
+            scan(XrefApi([{"number": "7", "title": "bad", "body": "", "state": "open", "milestone": MILESTONE}]))
+        with self.assertRaisesRegex(ValueError, "invalid state"):
+            scan(XrefApi([dict(tracking(7, ""), state="merged")]))
 
     def test_listing_failure_propagates(self):
-        path = "/issues?state=open&milestone=10&sort=created&direction=asc&per_page=100&page=1"
+        path = "/issues?state=all&milestone=10&sort=created&direction=asc&per_page=100&page=1"
         api = XrefApi([], failures={("GET", path): ApiError("boom")})
         with self.assertRaises(ApiError):
             scan(api)
+        api = XrefApi([], failures={("GET", "/milestones?state=open&per_page=100"): ApiError("boom")})
+        with self.assertRaises(ApiError):
+            scan(api, "*")
 
 
 class RequestBoundTests(unittest.TestCase):
@@ -238,14 +366,12 @@ class RequestBoundTests(unittest.TestCase):
         references = {number: ("pull", "closed", merged_pr()) for number in range(1000, 1000 + count)}
         return XrefApi([tracking(1, body)], references)
 
-    def test_distinct_references_are_capped_and_the_report_says_so(self):
-        with patch.object(xref, "MAX_REFS", 5):
-            api = self.many(12)
-            report = scan(api)
-        self.assertTrue(report.truncated)
-        self.assertEqual(report.references, 5)
-        self.assertEqual(len(report.findings), 5)
-        self.assertLessEqual(len(api.calls), 1 + 2 * 5)
+    def metered(self, count, left):
+        source = self.many(count)
+        api = MeteredApi(source.listing, source.references, left=left)
+        budget = budgeted(api)
+        budget.quota = api.quota
+        return api, budget
 
     def test_request_budget_is_never_exceeded_and_stops_before_a_half_lookup(self):
         api = self.many(12)
@@ -257,16 +383,86 @@ class RequestBoundTests(unittest.TestCase):
         self.assertEqual(budget.remaining, 1)
         self.assertEqual(len(report.findings), 2)
 
-    def test_budget_fits_inside_the_shared_issue_sync_budget_and_worst_case_is_bounded(self):
-        self.assertLessEqual(xref.MAX_REQUESTS, xref.sync.MAX_REQUESTS // 2)
-        self.assertGreaterEqual(xref.MAX_REQUESTS, xref.MAX_LIST_PAGES + 2 * xref.MAX_REFS)
-
     def test_default_cap_bounds_requests_for_a_large_milestone(self):
-        api = self.many(xref.MAX_REFS + 50)
+        api = self.many(xref.MAX_REQUESTS)
         report = scan(api)
         self.assertTrue(report.truncated)
         self.assertLessEqual(len(api.calls), xref.MAX_REQUESTS)
-        self.assertEqual(report.references, xref.MAX_REFS)
+        self.assertEqual(report.references, (xref.MAX_REQUESTS - 1) // 2)
+
+    def test_fixed_cap_is_modest_and_leaves_the_quota_reserve_in_a_fresh_bucket(self):
+        self.assertEqual((xref.TOKEN_LIMIT, xref.MAX_REQUESTS, xref.QUOTA_RESERVE), (1000, 120, 500))
+        self.assertGreaterEqual(xref.TOKEN_LIMIT - xref.MAX_REQUESTS, xref.QUOTA_RESERVE)
+
+    def test_report_stops_before_a_request_that_would_cut_into_the_reserve(self):
+        api, budget = self.metered(12, xref.QUOTA_RESERVE + 4)
+        report = xref.scan(budget, "10")
+        # One listing request leaves reserve + 3; one full lookup (2) fits, the next would leave 1 spare.
+        self.assertEqual(len(api.calls), 1 + 2)
+        self.assertGreaterEqual(api.quota.remaining, xref.QUOTA_RESERVE)
+        self.assertTrue(report.truncated)
+        self.assertEqual(report.stops, ("quota",))
+        text = xref.render(report, "10")
+        self.assertIn("partial report", text)
+        self.assertIn("shared hourly API quota", text)
+        self.assertNotIn("request cap of", text)
+
+    def test_report_makes_no_request_when_the_quota_is_already_at_the_reserve(self):
+        api, budget = self.metered(3, xref.QUOTA_RESERVE)
+        report = xref.scan(budget, "10")
+        self.assertEqual(api.calls, [])
+        self.assertTrue(report.listing_cut)
+        self.assertEqual(report.stops, ("quota",))
+        self.assertIn("issue listing is incomplete", xref.render(report, "10"))
+
+    def test_unknown_quota_leaves_only_the_fixed_cap_in_force(self):
+        api, budget = self.metered(3, None)
+        report = xref.scan(budget, "10")
+        self.assertEqual((report.stops, report.truncated, len(report.findings)), ((), False, 3))
+
+    def test_quota_meter_records_the_rate_limit_header_of_each_response(self):
+        class Response:
+            def __init__(self, headers):
+                self.headers = headers
+
+        class Opener:
+            def __init__(self, headers):
+                self.headers = headers
+                self.requests = []
+
+            def open(self, request, timeout=None):
+                self.requests.append((request, timeout))
+                return Response(self.headers)
+
+        meter = xref.QuotaMeter(Opener({"X-RateLimit-Remaining": "742"}))
+        self.assertIsNone(meter.remaining)
+        self.assertEqual(meter.open("request", timeout=5).headers, {"X-RateLimit-Remaining": "742"})
+        self.assertEqual((meter.remaining, meter.opener.requests), (742, [("request", 5)]))
+        for headers in ({}, {"X-RateLimit-Remaining": "soon"}, {"X-RateLimit-Remaining": "-1"}):
+            meter.opener.headers = headers
+            meter.open("request")
+            self.assertIsNone(meter.remaining)
+
+    def test_listing_cut_by_the_cap_is_a_partial_report_not_an_error(self):
+        api = XrefApi([tracking(number, "- [ ] x #200\n") for number in range(1, 251)],
+                      {200: ("pull", "closed", merged_pr())})
+        budget = xref.sync.RequestBudget(api)
+        budget.remaining = 2
+        report = xref.scan(budget, "10")
+        self.assertTrue(report.listing_cut)
+        self.assertEqual(report.scanned, 200)
+        self.assertEqual(len(api.calls), 2)
+        text = xref.render(report, "10")
+        self.assertIn("partial report", text)
+        self.assertIn("issue listing is incomplete", text)
+
+    def test_references_cut_by_the_cap_are_a_partial_report(self):
+        api = self.many(12)
+        budget = xref.sync.RequestBudget(api)
+        budget.remaining = 6
+        text = xref.render(xref.scan(budget, "10"), "10")
+        self.assertIn("partial report", text)
+        self.assertIn("some references were not checked", text)
 
     def test_only_get_requests_are_ever_made(self):
         api = self.many(3)
@@ -313,6 +509,47 @@ class ReportTests(unittest.TestCase):
         self.assertIn("...", row)
 
 
+class MarkdownInjectionTests(unittest.TestCase):
+    HOSTILE = [
+        "![tracker](https://evil.example/pixel.png)",
+        "[click me](https://evil.example/phish)",
+        "![ref image][r]",
+        '<img src="https://evil.example/p.png"> <a href="x">y</a>',
+        "https://evil.example/a.png www.evil.example/b.png person@evil.example",
+        "`code` *bold* _em_ ~~gone~~ a|b \\ & &lt;",
+    ]
+
+    @staticmethod
+    def literal(rendered):
+        return html.unescape(re.sub(r"\\(.)", r"\1", rendered))
+
+    def test_cell_renders_hostile_text_as_literal_characters(self):
+        for text in self.HOSTILE:
+            with self.subTest(text=text):
+                rendered = xref.cell(text, 500)
+                self.assertEqual(self.literal(rendered), text)
+                # No Markdown or HTML construct can start: every active character is escaped.
+                self.assertIsNone(re.search(r"(?<!\\)(?:\\\\)*[\[\]()!<>:@`*_~]", rendered), rendered)
+                self.assertNotIn("://", rendered)
+                self.assertNotIn("<", rendered)
+                self.assertNotIn("](", rendered)
+                self.assertNotIn("![", rendered)
+                self.assertNotRegex(rendered, r"(?i)(^|[^A-Za-z0-9])www\.")
+
+    def test_masked_code_placeholder_is_literal_text(self):
+        self.assertEqual(xref.cell("a \0 b"), "a \\[code\\] b")
+
+    def test_step_summary_row_has_no_live_image_link_or_html(self):
+        title = "![x](https://evil.example/t.png)"
+        item = "[go](https://evil.example/i) <img src=https://evil.example/e.png> #200"
+        report = scan(XrefApi([tracking(1, "- [ ] " + item + "\n", title=title)],
+                              {200: ("pull", "closed", merged_pr())}))
+        row = [line for line in xref.render(report, "10").splitlines() if line.startswith("| #1 |")][0]
+        for live in ("![", "](", "<img", "://"):
+            self.assertNotIn(live, row)
+        self.assertIn("\\!\\[x\\]\\(https\\:\\/\\/evil", row)
+
+
 class MainTests(unittest.TestCase):
     def run_main(self, api, argv=(), environment=None, summary=None):
         values = {"GITHUB_REPOSITORY": "owner/repository", "GITHUB_TOKEN": "token"}
@@ -338,14 +575,21 @@ class MainTests(unittest.TestCase):
         self.assertEqual(written.strip(), output.split("::warning", 1)[0].strip())
         self.assertRegex(output, r"::warning title=Checklist drift::1 unticked checklist item")
 
+    def test_client_opener_is_wrapped_to_read_the_rate_limit_headers(self):
+        api = XrefApi([tracking(1, "- [x] done\n")])
+        original = api.opener = object()
+        code, _, _, _ = self.run_main(api)
+        self.assertEqual(code, 0)
+        self.assertIsInstance(api.opener, xref.QuotaMeter)
+        self.assertIs(api.opener.opener, original)
+
     def test_clean_run_emits_no_warning_annotation(self):
         code, output, _, _ = self.run_main(XrefApi([tracking(1, "- [x] done #1\n")]))
         self.assertEqual(code, 0)
         self.assertNotIn("::warning", output)
 
     def test_listing_failure_is_an_error_but_not_a_write(self):
-        path = "/issues?state=open&milestone=*&sort=created&direction=asc&per_page=100&page=1"
-        api = XrefApi([], failures={("GET", path): ApiError("boom")})
+        api = XrefApi([], failures={("GET", "/milestones?state=open&per_page=100"): ApiError("boom")})
         code, _, errors, _ = self.run_main(api)
         self.assertEqual(code, 1)
         self.assertIn("ERROR checklist cross-reference", errors)

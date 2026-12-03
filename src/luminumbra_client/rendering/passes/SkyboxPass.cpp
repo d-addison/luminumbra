@@ -42,8 +42,6 @@ void SkyboxPass::init_shader(const std::filesystem::path& root_path) {
     m_skybox_shader =
         std::make_unique<Shader>((root_path / "res/shaders/skybox.vert").string().c_str(),
                                  (root_path / "res/shaders/skybox.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_skybox_shader ? m_skybox_shader->Id() : 0u, "shader.skybox");
     if (m_skybox_shader && m_skybox_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("skybox");
             layout && !m_skybox_shader->ValidateLayout(*layout)) {
@@ -56,8 +54,6 @@ void SkyboxPass::init_shader(const std::filesystem::path& root_path) {
     m_weather_shader =
         std::make_unique<Shader>((root_path / "res/shaders/ssao.vert").string().c_str(),
                                  (root_path / "res/shaders/weather_system.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_weather_shader ? m_weather_shader->Id() : 0u, "shader.weather_overlay");
     // NB: weather_system.frag declares gPosition but never samples it (stripped) ->
     // the registry entry excludes it, so this validates clean + non-vacuously.
     if (m_weather_shader && m_weather_shader->IsValid()) {
@@ -192,10 +188,11 @@ void SkyboxPass::init_geometry() {
     static_assert(sizeof(skyboxVertices) == 108 * sizeof(float), "skybox cube must be 36 vertices");
     glGenVertexArrays(1, &m_skybox_vao);
     glGenBuffers(1, &m_skybox_vbo);
-    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_skybox_vao, "skybox.vao");
-    PassGl::label_gl_object(GL_BUFFER, m_skybox_vbo, "skybox.vbo");
+
     glBindVertexArray(m_skybox_vao);
+    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_skybox_vao, "skybox.vao");
     glBindBuffer(GL_ARRAY_BUFFER, m_skybox_vbo);
+    PassGl::label_gl_object(GL_BUFFER, m_skybox_vbo, "skybox.vbo");
     glBufferData(GL_ARRAY_BUFFER, sizeof(skyboxVertices), &skyboxVertices, GL_STATIC_DRAW);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)nullptr);

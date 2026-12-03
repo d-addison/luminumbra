@@ -151,7 +151,7 @@ uniform vec2  u_screenSize;            // pixels
 // nothing here writes back into the sim (regression contract, one-way). directSun is
 // scaled by (1 - cloudShadow(worldPos)) so cloud cores throw crawling terrain
 // shadows that drift with the SAME wind scroll as the sky-dome clouds. The fbm/
-// hash/cloudCoverageAt trio below is byte-identical to enhanced_skybox.frag so the
+// hash/cloudCoverageAt trio below is byte-identical to skybox.frag so the
 // dome cloud and its ground shadow stay registered (GLSL has no shared includes).
 //   u_cloudShadowEnabled  - 0 disables the sample entirely (zero added cost)
 //   u_cloudScrollOffset   - wind * tick-phase, world metres (matches the dome)
@@ -170,7 +170,7 @@ uniform vec3  u_cloudSunDir = vec3(0.0, -1.0, 0.0);
 
 const float PI = 3.14159265359;
 
-// ---  cloud coverage field (MUST match enhanced_skybox.frag verbatim) ---
+// ---  cloud coverage field (MUST match skybox.frag verbatim) ---
 float cloud_hash(vec2 p) {
     // Integer lattice hash (pcg2d). The noise lattice is integer valued, so this is
     // exact: the same corner always hashes to the same value whichever cell asks for
@@ -212,7 +212,7 @@ float cloud_fbm(vec2 p, int octaves) {
 float cloudCoverageAt(vec2 worldXZ) {
     // larger cloud clusters (~2400 m feature scale, was 1200) for bolder,
     // more pronounced cloud masses + their cast shadows. MUST stay identical to
-    // enhanced_skybox.frag::cloudCoverageAt so the dome cloud and its ground
+    // skybox.frag::cloudCoverageAt so the dome cloud and its ground
     // shadow remain registered.
     vec2 p = (worldXZ + u_cloudScrollOffset) * (1.0 / 2400.0);
     float base = cloud_fbm(p, 5);

@@ -42,7 +42,8 @@ class RecordsFixture:
             report = verdict(commit, VERSION)
             report["mode"] = mode
             if mode == "survey":
-                report["checks"] = [check for check in report["checks"] if check["id"] == "frame_health"]
+                report["checks"] = [check for check in report["checks"]
+                                    if check["id"] in gates.VERDICT_REQUIRED_CHECK_IDS["survey"]]
             (self.inputs / f"{mode}.json").write_bytes((json.dumps(report, indent=3) + "\n").encode())
 
     def invoke(self, *argv):

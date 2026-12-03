@@ -47,7 +47,8 @@ struct CaptureVerdictFrame {
     std::optional<WaterMeshHorizonFrame> water_mesh_horizon = std::nullopt;
     FrameDefectMetrics defects{};
     std::uint64_t precipitation_particles = 0; // Live rain, snow and splash particles.
-    // Evaluate specks only after weather is dry and rendered precipitation has drained.
+    // Evaluate specks only with a non-empty analysis image, after weather is dry and rendered
+    // precipitation has drained.
     bool bright_specks_evaluated() const;
     bool likely_bright_specks() const;
     // Match overlay weather resolution and retain live rain, snow and impact splash counts.

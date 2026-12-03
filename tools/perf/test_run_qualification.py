@@ -863,6 +863,45 @@ class ProcessFailureTests(RunnerTestBase):
         cell = self.assert_cell('fail', 'floor', {'FAKE_CHECKER_EXIT': '4'})
         self.assertEqual(cell['verdict']['floor']['verdict'], 'fail')
 
+    def test_native_client_argv_without_hidden_window_is_refused(self):
+        native = self.tmp / 'luminumbra_client_app'
+        for command, refused in ((['client', '--no-audio'], True),
+                                 (['client', '--no-audio', '--hidden-window'], False)):
+            with self.subTest(command=command):
+                if refused:
+                    with self.assertRaisesRegex(rq.UsageError, '--hidden-window'):
+                        rq.require_hidden_window(command)
+                    with mock.patch.object(rq.runner, 'run_process') as launch, \
+                            self.assertRaisesRegex(rq.UsageError, '--hidden-window'):
+                        rq.run_client_process(
+                            command, client=native, build_manifest=None,
+                            systems_config=self.tmp / 'data/common/systems.json',
+                            runtime_root=self.tmp, save_root=self.tmp / 'saves',
+                            cwd=self.tmp, environment={}, log=self.tmp / 'x.log',
+                            artifact=self.tmp / 'x.json', retained=self.tmp / 'r.json',
+                            receipt_path=self.tmp / 'r.process.json', timeout_seconds=1)
+                    launch.assert_not_called()
+                else:
+                    rq.require_hidden_window(command)
+
+    def test_cell_with_native_client_argv_lacking_hidden_window_is_not_launched(self):
+        native = Path(self.fake_client).parent / 'luminumbra_client_app'
+        native.write_bytes(b'not a real client')
+        self.addCleanup(native.unlink)
+        build = matrix_lib.build_command
+
+        def without_flag(*args, **kwargs):
+            return [word for word in build(*args, **kwargs) if word != '--hidden-window']
+
+        with mock.patch.object(matrix_lib, 'build_command', side_effect=without_flag), \
+                mock.patch.object(rq.runner, 'run_process') as launch:
+            cell = rq.run_cells(matrix_lib.load_matrix(self.matrix_path), client=native,
+                                out_dir=self.out, root=self.tmp, only=[FOREST_CELL],
+                                checker=self.fake_checker, matrix_canonical=False)[0]
+        launch.assert_not_called()
+        self.assertEqual((cell['state'], cell['reason'][:30]), ('process_failed', 'refusing to launch a native cl'))
+        self.assertIn('--hidden-window', cell['reason'])
+
     def test_checker_exit_1_is_invalid(self):
         self.assert_cell('invalid', 'checker exit 1', {'FAKE_CHECKER_EXIT': '1'})
 

@@ -74,12 +74,6 @@
       "count": 1
     },
     {
-      "rule": "test-file-suffix",
-      "path": "test/shield/test_worldgen_layer_snapshots.cpp",
-      "name": "test_worldgen_layer_snapshots",
-      "count": 1
-    },
-    {
       "rule": "uniform-prefix",
       "path": "res/shaders/basic.frag",
       "name": "lightColor",
