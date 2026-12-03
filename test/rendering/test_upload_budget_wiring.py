@@ -647,6 +647,16 @@ class UploadBudgetWiring(unittest.TestCase):
         refresh_body = body(world, "SHIELD_WorldSystem::refresh_column_water_mesh_border(")
         self.assertNotIn("acknowledge_water_mesh_invalidation", refresh_body)
         self.assertNotIn("column->second.water_layers)", refresh_body)
+        # Published presentation meshes are neighbours too, but only simulated
+        # owners are retained: the scheduler would clear a source-less mesh.
+        refresh_compact = compact(refresh_body)
+        self.assertIn("has_presented_water(neighbour->second.water_layers)", refresh_compact)
+        self.assertIn("if (simulated && m_water_system)", refresh_compact)
+        # Initialization re-captures every in-band owner of a column it changed.
+        self.assertIn("initialized_chunks[index] = true;", initialize)
+        self.assertLess(refresh, prepare.index("initialized = initialized || initialized_chunks[last];"))
+        self.assertLess(prepare.index("initialized = initialized || initialized_chunks[last];"),
+                        mesh_loop)
 
     def test_meshing_snapshot_budget_includes_every_allocated_ring(self):
         world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
@@ -680,6 +690,8 @@ class UploadBudgetWiring(unittest.TestCase):
                      "InitialWaterPresentationBandHasMatchingBorderCornersOnFirstPresentation",
                      "LateNeighbourInitializationRewakesAndRepresentsTheAdjacentOwner",
                      "InitialWaterPresentationCapturesTheRingForGeneratedWater",
+                     "NeighbourSourceChangeRewakesPresentationOnlyOwners",
+                     "PresentationRebuildsOwnersWhoseColumnSourceChangesOnInitialization",
                      "SnapshotByteAccountingIncludesTheNeighbourRing"):
             self.assertIn("TEST(AsyncWaterMeshing, " + name + ")", native)
         self.assertIn("shield/async_water_meshing_test.cpp", read(ROOT / "test/CMakeLists.txt"))

@@ -2045,6 +2045,118 @@ TEST(AsyncWaterMeshing, InitialWaterPresentationCapturesTheRingForGeneratedWater
     ASSERT_NO_FATAL_FAILURE(ExpectPresentationBorderEqual(*owner, *neighbour, resolution));
 }
 
+TEST(AsyncWaterMeshing, NeighbourSourceChangeRewakesPresentationOnlyOwners) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.base_amplitude = 0.0f;
+    params.height_offset = -8.0f;
+    params.caves_enabled = false;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
+    WaterSystem water(nullptr, &world);
+    water.SetBootPaused(true);
+    world.SetWaterSystem(&water);
+    const int resolution = water.sim_resolution();
+    // The east column only ever receives a presentation mesh: its grid is never initialized.
+    const auto source = AdoptPresentationColumn(world, 0, 0, resolution, true, 0.25f);
+    const auto presented = AdoptPresentationColumn(world, 1, 0, resolution, false, 0.0f);
+    const Vec3 source_center(8.0f, -8.0f, 8.0f);
+    const Vec3 presented_center(24.0f, -8.0f, 8.0f);
+    ASSERT_TRUE(world.PrepareInitialWaterPresentationNear(presented_center, 0, false));
+    ASSERT_TRUE(world.PrepareInitialWaterPresentationNear(source_center, 0, false));
+    ASSERT_FALSE(presented->has_water_sim.load());
+    ASSERT_TRUE(presented->water_mesh_generated.load());
+    ASSERT_FALSE(presented->water_mesh_vertices.empty());
+    // Retire adoption wakes so this assertion observes the neighbour change alone.
+    water.acknowledge_mesh_invalidation(presented->get_id());
+    // Raise the shared border cells of the simulated neighbour, then publish that change.
+    for (int z = 0; z < resolution; ++z) {
+        source->water_level_data[static_cast<std::size_t>(z * resolution + resolution - 1)] +=
+            0.125f;
+    }
+    const auto ring_version = presented->water_mesh_ring_version;
+    const auto mesh_version = presented->water_mesh_version.load();
+    const auto stale_vertices = presented->water_mesh_vertices;
+    world.invalidate_column_water_mesh(*source);
+    // The published presentation is stale: it must be re-captured, but it must stay
+    // visible. A water-system wake would clear it, because no simulation owns it.
+    EXPECT_FALSE(presented->water_mesh_generated.load());
+    EXPECT_EQ(presented->water_mesh_ring_version, ring_version + 1u);
+    EXPECT_FALSE(water.mesh_invalidations().contains(presented->get_id()));
+    EXPECT_FALSE(presented->water_mesh_vertices.empty());
+    EXPECT_EQ(presented->water_mesh_version.load(), mesh_version);
+    ASSERT_TRUE(world.PrepareInitialWaterPresentationNear(presented_center, 0, false));
+    ASSERT_TRUE(world.PrepareInitialWaterPresentationNear(source_center, 0, false));
+    EXPECT_EQ(presented->water_mesh_version.load(), mesh_version + 1u);
+    // The rebuilt mesh blends against the neighbour's raised border, exactly like a
+    // fresh mesh built from its temporary grid and the current ring.
+    Chunk expected(presented->get_coords());
+    water.InitializeGeneratedWater(expected);
+    world.capture_water_mesh_ring(
+        *presented, resolution, expected.water_mesh_ring_level, expected.water_mesh_ring_depth_mm);
+    expected.water_mesh_inputs_captured = true;
+    expected.water_mesh_min_y = presented->water_mesh_min_y;
+    expected.water_mesh_max_y = presented->water_mesh_max_y;
+    World::MarchingCubes::GenerateWaterMesh(water, world, expected);
+    ASSERT_FALSE(expected.water_mesh_vertices.empty());
+    ExpectVerticesEqual(presented->water_mesh_vertices, expected.water_mesh_vertices);
+    EXPECT_EQ(presented->water_mesh_indices, expected.water_mesh_indices);
+    // The neighbour change is visible: the rebuilt border no longer matches the stale one.
+    ASSERT_EQ(stale_vertices.size(), presented->water_mesh_vertices.size());
+    bool border_moved = false;
+    for (std::size_t index = 0; index < stale_vertices.size(); ++index) {
+        border_moved = border_moved || stale_vertices[index].position !=
+                                           presented->water_mesh_vertices[index].position;
+    }
+    EXPECT_TRUE(border_moved);
+}
+
+TEST(AsyncWaterMeshing, PresentationRebuildsOwnersWhoseColumnSourceChangesOnInitialization) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.base_amplitude = 0.0f;
+    params.height_offset = -8.0f;
+    params.caves_enabled = false;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
+    WaterSystem water(nullptr, &world);
+    water.SetBootPaused(true);
+    world.SetWaterSystem(&water);
+    const int resolution = water.sim_resolution();
+    // Only the middle layer holds a grid, so it is the lowest complete resident and the
+    // column source. Initializing the Y=0 layer later moves the source to that layer.
+    std::array<std::shared_ptr<Chunk>, 3> layers;
+    for (int y = -2; y <= 0; ++y) {
+        auto layer = std::make_shared<Chunk>(IVec3(0, y, 0));
+        layer->current_lod.store(0);
+        layer->set_state(ChunkState::Ready);
+        if (y == -1) {
+            const auto cells = static_cast<std::size_t>(resolution * resolution);
+            layer->current_water_resolution.store(resolution);
+            layer->has_water_sim.store(true);
+            layer->water_level_data.assign(cells, 0.25f);
+            layer->water_depth_mm.assign(cells, 8000);
+        }
+        ASSERT_TRUE(world.adopt_streamed_chunk(layer));
+        layers[static_cast<std::size_t>(y + 2)] = std::move(layer);
+    }
+    const Vec3 center(8.0f, -8.0f, 8.0f);
+    ASSERT_TRUE(world.PrepareInitialWaterPresentationNear(center, 0, false));
+    for (const auto& layer : layers) {
+        ASSERT_TRUE(layer->water_mesh_generated.load());
+    }
+    ASSERT_EQ(&world.column_water_mesh_source(*layers[2]), layers[1].get());
+    const std::array<std::uint32_t, 3> versions{layers[0]->water_mesh_version.load(),
+                                                layers[1]->water_mesh_version.load(),
+                                                layers[2]->water_mesh_version.load()};
+    ASSERT_TRUE(world.PrepareInitialWaterPresentationNear(center, 0, true));
+    ASSERT_TRUE(layers[2]->has_water_sim.load());
+    ASSERT_EQ(&world.column_water_mesh_source(*layers[1]), layers[2].get());
+    // Every owner of the column is rebuilt from the new source, including the
+    // already simulated one whose own grid did not change.
+    for (std::size_t index = 0; index < layers.size(); ++index) {
+        SCOPED_TRACE(index);
+        EXPECT_TRUE(layers[index]->water_mesh_generated.load());
+        EXPECT_EQ(layers[index]->water_mesh_version.load(), versions[index] + 1u);
+    }
+}
+
 enum class DryWaterExecution : std::uint8_t {
     Inline,
     Worker,
