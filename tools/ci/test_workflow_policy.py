@@ -5733,6 +5733,14 @@ class WorkflowNativeSmokePolicyTests(unittest.TestCase):
         checkout = next(item for item in used if "actions/checkout@" in item)
         self.assertEqual(value(checkout, "persist-credentials", 10), "false")
         self.assertEqual(value(checkout, "ref", 10), "${{ inputs.commit }}")
+        # Every trigger, including manual dispatch, proves the commit is on trusted main before checkout.
+        guard = next(item for item in items if "name: Validate requested commit" in item)
+        self.assertLess(items.index(guard), items.index(checkout))
+        self.assertIsNone(value(guard, "if", 8))
+        guard_run = value(guard, "run", 8)
+        self.assertIn("/compare/$($env:REQUESTED_COMMIT)...main", guard_run)
+        self.assertIn("$comparison.status -notin @('ahead', 'identical') -or $comparison.behind_by -ne 0", guard_run)
+        self.assertIn("throw", guard_run.split("$comparison.behind_by -ne 0", 1)[1])
         build = next(item for item in items if value(item, "id", 8) == "build")
         for command in ("vswhere.exe", "Enter-VsDevShell", "rmlui_source.py init --root build/release",
                         "cmake --preset release", "-DBUILD_TESTING=OFF",

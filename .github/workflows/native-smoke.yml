@@ -51,9 +51,24 @@ jobs:
         shell: pwsh
         env:
           REQUESTED_COMMIT: ${{ inputs.commit }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          $ErrorActionPreference = 'Stop'
           if ($env:REQUESTED_COMMIT -cnotmatch '^[0-9a-fA-F]{40}$') {
             throw 'commit must be a full 40-hex SHA'
+          }
+          # The privileged runner builds only trusted main history: the requested commit must be
+          # main's head or one of its ancestors. Checked by the API before any checkout runs code.
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+          }
+          $uri = "https://api.github.com/repos/$env:GH_REPO/compare/$($env:REQUESTED_COMMIT)...main?per_page=1"
+          $comparison = Invoke-RestMethod -Uri $uri -Headers $headers -Method Get
+          if ($comparison.status -notin @('ahead', 'identical') -or $comparison.behind_by -ne 0) {
+            throw "commit $env:REQUESTED_COMMIT is not on trusted main history (status $($comparison.status))"
           }
       - name: Check out qualified commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
