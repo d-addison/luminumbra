@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import concurrent.futures
 import contextlib
+import functools
 import io
 import hashlib
 import importlib.util
@@ -131,6 +132,86 @@ class StatFields:
 
     def __getattr__(self, field):
         return getattr(self.original, field)
+
+
+@functools.lru_cache(maxsize=None)
+def symlink_denial():
+    """Return why real symlinks cannot be created here, or None when they can.
+
+    Windows accounts without the symlink privilege (and without Developer Mode)
+    fail with WinError 1314; some platforms lack os.symlink altogether. Probe
+    once in a private directory so every real-symlink case shares one answer.
+    """
+    with tempfile.TemporaryDirectory(prefix="rmlui-symlink-probe-") as directory:
+        try:
+            os.symlink("target", os.path.join(directory, "probe"))
+        except (OSError, NotImplementedError, AttributeError) as error:
+            return f"symlink creation unavailable: {error}"
+    return None
+
+
+def require_symlinks():
+    reason = symlink_denial()
+    if reason is not None:
+        raise unittest.SkipTest(reason)
+
+
+def make_symlink(link, target, *, directory=False):
+    """Create a real symlink, skipping the calling test where that is not permitted."""
+    require_symlinks()
+    os.symlink(target, link, target_is_directory=directory)
+
+
+@contextlib.contextmanager
+def reported_as_symlinks(*paths):
+    """Portable stand-in for real symlinks: os.lstat reports these ordinary entries as links.
+
+    The entries must be created as plain files or directories. Nothing here needs
+    link privilege, so the refusal logic is covered on every platform.
+    """
+    links = {Path(path) for path in paths}
+    lstat = os.lstat
+    rmtree = shutil.rmtree
+    def inspect(candidate, *args, **kwargs):
+        info = lstat(candidate, *args, **kwargs)
+        if Path(candidate) in links:
+            return StatFields(info, st_mode=stat.S_IFLNK | 0o777, st_nlink=1)
+        return info
+    def remove_tree(candidate, *args, **kwargs):
+        # Windows' rmtree reads the patched lstat and refuses a reported link; do so on every platform.
+        if Path(candidate) in links:
+            raise OSError("Cannot call rmtree on a symbolic link")
+        return rmtree(candidate, *args, **kwargs)
+    with mock.patch.object(os, "lstat", side_effect=inspect), \
+            mock.patch.object(shutil, "rmtree", side_effect=remove_tree):
+        yield
+
+
+def ungated_symlink_calls(source):
+    """Line numbers of symlink creation that bypasses the capability gate.
+
+    Real creation must go through make_symlink (or the one-time probe). Calls
+    that are replaced by mock.patch.object(..., "symlink") are not real.
+    """
+    names = {"symlink", "symlink_to"}
+    allowed = {"make_symlink", "symlink_denial"}
+    def patches_symlink(item):
+        call = item.context_expr
+        return (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "object"
+                and any(isinstance(a, ast.Constant) and a.value in names for a in call.args))
+    found = []
+    def visit(node, gated):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in allowed:
+            gated = True
+        if isinstance(node, (ast.With, ast.AsyncWith)) and any(patches_symlink(i) for i in node.items):
+            gated = True
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in names and not gated):
+            found.append(node.lineno)
+        for child in ast.iter_child_nodes(node):
+            visit(child, gated)
+    visit(ast.parse(source), False)
+    return sorted(found)
 
 
 def clear_fixture_readonly(path, expected):
@@ -1303,37 +1384,49 @@ class DeliveryRefusals(unittest.TestCase):
     def test_git_post_exit_inventory_refuses_two_link_admin_file(self):
         self.git_with_two_link_inventory(remove_after_live_scan=False)
 
-    def git_with_admin_symlink(self, *, remove_after_live_scan, location=".git"):
+    def git_with_admin_symlink(self, *, remove_after_live_scan, location=".git", real=False):
+        """Plant Git's probe entry mid-scan: a real symlink, or a plain file that lstat reports as one."""
+        if real:
+            require_symlinks()
         root = self.w.root.parent
         (root / ".git").mkdir(parents=True)
         probe = root / location / "tjdVJTC"
         real_inventory = M.inventory
         live_scans = final_scans = 0
+        # Listing the directory observes the entry without lstat, which the portable variant replaces.
+        def present():
+            return probe.name in os.listdir(probe.parent)
         def scan(source, **kwargs):
             nonlocal live_scans, final_scans
             live = kwargs.get("live_git", False)
             if live:
                 live_scans += 1
                 if live_scans == 1:
-                    os.symlink("elsewhere", probe)
+                    if real:
+                        make_symlink(probe, "elsewhere")
+                    else:
+                        probe.write_bytes(b"")
             else:
                 final_scans += 1
             try:
                 result = real_inventory(source, **kwargs)
             finally:
-                if live and remove_after_live_scan and probe.is_symlink():
+                if live and remove_after_live_scan and present():
                     probe.unlink()
             if live:
                 self.assertNotIn(probe.relative_to(root).as_posix(), result)
             return result
-        with mock.patch.object(M, "inventory", side_effect=scan):
+        links = contextlib.nullcontext() if real else reported_as_symlinks(probe)
+        with links, mock.patch.object(M, "inventory", side_effect=scan):
             if remove_after_live_scan:
                 self.assertTrue(M.git(root, "--version").startswith(b"git version"))
             else:
                 pattern = r"nonordinary source entry: " + re.escape(probe.relative_to(root).as_posix()) + r" mode=0o120"
                 with self.assertRaisesRegex(M.Refusal, pattern):
                     M.git(root, "--version")
-                self.assertTrue(probe.is_symlink())
+                self.assertTrue(present())
+                if real:
+                    self.assertTrue(probe.is_symlink())
         self.assertGreaterEqual(live_scans, 1)
         self.assertFalse(self.w.root.exists())
 
@@ -1346,31 +1439,66 @@ class DeliveryRefusals(unittest.TestCase):
     def test_git_live_scan_still_refuses_symlink_outside_git(self):
         self.git_with_admin_symlink(remove_after_live_scan=False, location=".")
 
-    def test_inventory_live_skips_git_symlink_without_following_or_counting_it(self):
+    def test_git_live_scan_skips_transient_git_symlink_probe_real_symlink(self):
+        self.git_with_admin_symlink(remove_after_live_scan=True, real=True)
+
+    def test_git_post_exit_inventory_refuses_git_symlink_real_symlink(self):
+        self.git_with_admin_symlink(remove_after_live_scan=False, real=True)
+
+    def test_git_live_scan_still_refuses_symlink_outside_git_real_symlink(self):
+        self.git_with_admin_symlink(remove_after_live_scan=False, location=".", real=True)
+
+    def inventory_with_git_symlinks(self, *, real):
+        """Real symlinks, or ordinary entries that lstat reports as links (the directory one holds a file)."""
+        if real:
+            require_symlinks()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".git" / "refs").mkdir(parents=True)
             (root / "outside").mkdir()
             (root / "outside" / "large").write_bytes(b"x" * 64)
             (root / "source").write_bytes(b"ok")
-            (root / ".git" / "tjdVJTC").symlink_to(root / "outside", target_is_directory=True)
-            (root / ".git" / "refs" / "probe").symlink_to("source")
-            allowed = {".git", ".git/refs", "outside"}
-            # The storage bound equals the regular file bytes, so a counted link would exceed it.
-            with mock.patch.object(M, "STORAGE_BYTES", 66):
-                live = M.inventory(root, live_git=True, allowed_directories=allowed)
-            self.assertEqual(set(live), {"outside/large", "source"})
-            for kwargs in ({}, {"allowed_directories": allowed}):
-                with self.subTest(strict=kwargs), \
-                        self.assertRaisesRegex(M.Refusal, r"nonordinary source entry: \.git/(tjdVJTC|refs/probe) mode=0o120"):
-                    M.inventory(root, **kwargs)
-            (root / ".git" / "tjdVJTC").unlink()
-            (root / ".git" / "refs" / "probe").unlink()
-            (root / "link").symlink_to("source")
-            for live_git in (False, True):
-                with self.subTest(live_git=live_git), \
-                        self.assertRaisesRegex(M.Refusal, r"nonordinary source entry: link mode=0o120"):
-                    M.inventory(root, live_git=live_git)
+            directory_link = root / ".git" / "tjdVJTC"
+            file_link = root / ".git" / "refs" / "probe"
+            plain_link = root / "link"
+            links = contextlib.nullcontext() if real else reported_as_symlinks(directory_link, file_link, plain_link)
+            with links:
+                if real:
+                    make_symlink(directory_link, root / "outside", directory=True)
+                    make_symlink(file_link, "source")
+                else:
+                    directory_link.mkdir()
+                    (directory_link / "inner").write_bytes(b"x" * 64)
+                    file_link.write_bytes(b"source")
+                allowed = {".git", ".git/refs", "outside"}
+                # The storage bound equals the regular file bytes, so a counted link would exceed it.
+                with mock.patch.object(M, "STORAGE_BYTES", 66):
+                    live = M.inventory(root, live_git=True, allowed_directories=allowed)
+                self.assertEqual(set(live), {"outside/large", "source"})
+                for kwargs in ({}, {"allowed_directories": allowed}):
+                    with self.subTest(strict=kwargs), \
+                            self.assertRaisesRegex(M.Refusal, r"nonordinary source entry: \.git/(tjdVJTC|refs/probe) mode=0o120"):
+                        M.inventory(root, **kwargs)
+                if real:
+                    directory_link.unlink()
+                else:
+                    (directory_link / "inner").unlink()
+                    directory_link.rmdir()
+                file_link.unlink()
+                if real:
+                    make_symlink(plain_link, "source")
+                else:
+                    plain_link.write_bytes(b"source")
+                for live_git in (False, True):
+                    with self.subTest(live_git=live_git), \
+                            self.assertRaisesRegex(M.Refusal, r"nonordinary source entry: link mode=0o120"):
+                        M.inventory(root, live_git=live_git)
+
+    def test_inventory_live_skips_git_symlink_without_following_or_counting_it(self):
+        self.inventory_with_git_symlinks(real=False)
+
+    def test_inventory_live_skips_real_git_symlink_without_following_or_counting_it(self):
+        self.inventory_with_git_symlinks(real=True)
 
     def test_git_zero_link_admin_entry_is_live_only(self):
         root = self.w.root.parent
@@ -4517,6 +4645,94 @@ class ConfigureCallerBoundaries(unittest.TestCase):
                     root.parent.write_bytes(b"occupied parent")
                     self.assertNotEqual(boundary().returncode, 0)
                     self.assertEqual(root.parent.read_bytes(), b"occupied parent")
+
+
+class SymlinkCapabilityGate(unittest.TestCase):
+    REAL_CASES = (
+        (DeliveryRefusals, "test_git_live_scan_skips_transient_git_symlink_probe_real_symlink"),
+        (DeliveryRefusals, "test_git_post_exit_inventory_refuses_git_symlink_real_symlink"),
+        (DeliveryRefusals, "test_git_live_scan_still_refuses_symlink_outside_git_real_symlink"),
+        (DeliveryRefusals, "test_inventory_live_skips_real_git_symlink_without_following_or_counting_it"),
+    )
+    PORTABLE_CASES = (
+        "test_git_live_scan_skips_transient_git_symlink_probe",
+        "test_git_post_exit_inventory_refuses_git_symlink",
+        "test_git_live_scan_still_refuses_symlink_outside_git",
+        "test_inventory_live_skips_git_symlink_without_following_or_counting_it",
+    )
+
+    def setUp(self):
+        symlink_denial.cache_clear()
+        self.addCleanup(symlink_denial.cache_clear)
+
+    def run_case(self, case_type, name):
+        result = unittest.TestResult()
+        case_type(name).run(result)
+        return result
+
+    def test_every_symlink_creation_in_this_suite_is_capability_gated(self):
+        self.assertEqual(ungated_symlink_calls(MODULE_PATH.read_text(encoding="utf-8")), [])
+
+    def test_detector_flags_ungated_creation_and_accepts_gated_or_mocked_calls(self):
+        ungated = textwrap.dedent("""
+            import os
+            def test_a(self):
+                os.symlink("target", "link")
+            def test_b(self):
+                (root / "x").symlink_to("target", target_is_directory=True)
+        """)
+        gated = textwrap.dedent("""
+            import os
+            def make_symlink(link, target):
+                os.symlink(target, link)
+            def test_a(self):
+                make_symlink("link", "target")
+                with mock.patch.object(os, "symlink", side_effect=PermissionError("denied")):
+                    os.symlink("target", "link")
+        """)
+        self.assertEqual(ungated_symlink_calls(ungated), [4, 6])
+        self.assertEqual(ungated_symlink_calls(gated), [])
+
+    def test_real_symlink_cases_run_where_links_can_be_created(self):
+        if os.name != "posix":
+            self.skipTest("Windows link privilege is account dependent")
+        # The gate must not turn the Linux run into a silent skip.
+        self.assertIsNone(symlink_denial())
+        for case_type, name in self.REAL_CASES:
+            with self.subTest(case=name):
+                result = self.run_case(case_type, name)
+                self.assertTrue(result.wasSuccessful(), str(result.errors) + str(result.failures))
+                self.assertEqual(result.skipped, [])
+                self.assertEqual(result.testsRun, 1)
+
+    def test_real_symlink_cases_skip_cleanly_without_link_privilege(self):
+        for failure in (OSError(1314, "A required privilege is not held by the client"),
+                        PermissionError(1, "Operation not permitted"), NotImplementedError("symlink")):
+            with self.subTest(failure=type(failure).__name__), \
+                    mock.patch.object(os, "symlink", side_effect=failure):
+                symlink_denial.cache_clear()
+                self.assertIn("symlink creation unavailable", symlink_denial())
+                for case_type, name in self.REAL_CASES:
+                    result = self.run_case(case_type, name)
+                    self.assertEqual((result.errors, result.failures), ([], []), name)
+                    self.assertEqual(len(result.skipped), 1, name)
+                    self.assertIn("symlink creation unavailable", result.skipped[0][1])
+
+    def test_portable_cases_still_pass_without_link_privilege(self):
+        with mock.patch.object(os, "symlink", side_effect=OSError(1314, "privilege not held")):
+            symlink_denial.cache_clear()
+            for name in self.PORTABLE_CASES:
+                with self.subTest(case=name):
+                    result = self.run_case(DeliveryRefusals, name)
+                    self.assertTrue(result.wasSuccessful(), str(result.errors) + str(result.failures))
+                    self.assertEqual(result.skipped, [])
+                    self.assertEqual(result.testsRun, 1)
+
+    def test_probe_runs_once_per_process(self):
+        with mock.patch.object(os, "symlink") as create:
+            for _ in range(3):
+                self.assertIsNone(symlink_denial())
+            self.assertEqual(create.call_count, 1)
 
 
 class Utf8SourceReads(unittest.TestCase):

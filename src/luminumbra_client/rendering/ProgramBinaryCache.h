@@ -214,14 +214,76 @@ private:
     bool m_known = false;
 };
 
+enum class UnavailableReason {
+    MissingEntryPoints,
+    SwitchOff,
+    NoGlStrings,
+    FormatCountOutOfRange,
+    NoCacheDirectory,
+    Exception
+};
+std::optional<UnavailableReason> ClassifyUnavailable(bool entry_points_present,
+                                                     bool switch_enabled,
+                                                     bool strings_present,
+                                                     int format_count,
+                                                     bool directory_resolved);
+std::string_view ReasonToken(UnavailableReason reason);
+
+enum class StoreSkipReason {
+    ZeroLength,
+    TooLarge,
+    ShortWrite,
+    UnlistedFormat,
+    WriteFailed,
+    Exception
+};
+inline constexpr std::size_t kStoreSkipReasonCount = 6;
+std::string_view ReasonToken(StoreSkipReason reason);
+
 struct CounterSnapshot {
     std::uint64_t hits, misses, rejects, stores;
+    std::array<std::uint64_t, kStoreSkipReasonCount> store_skips{};
 };
 void RecordHit();
 void RecordMiss();
 void RecordReject();
 void RecordStore();
+void RecordStoreSkip(StoreSkipReason reason);
 CounterSnapshot Counters();
+
+enum class AvailabilityState {
+    Unprobed,
+    Enabled,
+    Disabled
+};
+struct SessionAvailabilitySnapshot {
+    AvailabilityState state = AvailabilityState::Unprobed;
+    std::optional<UnavailableReason> reason;
+    int format_count = 0;
+};
+// A successful probe overrides Disabled permanently. Until then, retain the first
+// unavailable reason. A session can warn only once; Enabled never warns.
+// Callers supply the last observed count (zero before any count was read).
+bool NoteSessionUnavailable(UnavailableReason reason, int format_count);
+void NoteSessionAvailable(int format_count);
+SessionAvailabilitySnapshot SessionAvailability();
+
+// Stable diagnostic grammar, without a trailing newline. All numbers are unsigned
+// decimal; invalid negative driver counts are represented as zero in log lines.
+// [shader-cache] summary state=<enabled|disabled|unprobed> reason=<token|none> formats=<n> hits=<n>
+// misses=<n> rejects=<n> stores=<n> skip_zero_length=<n> skip_too_large=<n> skip_short_write=<n>
+// skip_unlisted_format=<n> skip_write_failed=<n> skip_exception=<n>
+//
+// Unavailable warning:
+// [shader-cache] unavailable reason=<token> formats=<n>
+std::string FormatSummaryLine(const CounterSnapshot& counters,
+                              const SessionAvailabilitySnapshot& availability);
+// Reset counters, skip counters and availability; callers must quiesce probes first.
 void ResetCountersForTest();
 
 } // namespace Luminumbra::Rendering::ProgramBinaryCache
+
+namespace Luminumbra::Rendering {
+// Logs the process-wide diagnostic snapshot once, after renderer shutdown.
+void LogShaderCacheSummary();
+} // namespace Luminumbra::Rendering
