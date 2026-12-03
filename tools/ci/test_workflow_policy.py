@@ -5314,7 +5314,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
     def test_release_cut_only_gains_the_attestation_read_permission_and_regressions_registered(self):
         # Bootstrap-sensitive: main must install these exact release-cut bytes.
         self.assertEqual(hashlib.sha256((ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8").encode()).hexdigest(),
-                         "1f8416f530ab33c3936d3404462b40777eb1bb1f05d3d2ade6d5f502b5fea129")
+                         "dce8d2b51f30a529265d511661c79163580958c6c5a846ca7da6a05a6619a314")
         import ci_paths
         self.assertIn("tools/release/test_release_records.py", ci_paths.PYTHON_TESTS)
         self.assertIn("tools/release/release_records.py", ci_paths.PYTHON_MODULES)
@@ -5583,8 +5583,21 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
         cut = cut[cut.index("dispatch=true"):]
         publish = value(steps(jobs(self.workflow)["publish"])[0], "run", 8)
         stub = r'''
+            git() {
+              case "$1" in
+                fetch) return 0 ;;
+                show) cat "$REAL_HELPER" ;;
+                *) echo "Unexpected git call: $*" >&2; return 2 ;;
+              esac
+            }
             gh() {
               case "$1 $2" in
+                "release list")
+                  if test "$PUBLISHED" = true; then
+                    printf '[{"tagName":"%s","isDraft":false}]\n' "$TAG"
+                  else
+                    printf '[{"tagName":"%s","isDraft":true}]\n' "$TAG"
+                  fi ;;
                 "release view")
                   if test "$PUBLISHED" = true; then echo false; else echo true; fi ;;
                 "run list")
@@ -5622,6 +5635,7 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
                    "DISPATCHED": dispatched, "DISPATCH_ERROR": str(dispatch_error).lower(),
                    "LIST_ERROR": str(list_error).lower(), "WATCH_ERROR": str(watch_error).lower(),
                    "GITHUB_OUTPUT": output.as_posix(), "CALLS": calls.as_posix(),
+                   "RUNNER_TEMP": root.as_posix(), "REAL_HELPER": (ROOT / "tools/release/release_cut.py").as_posix(),
                    "GITHUB_STEP_SUMMARY": os.devnull, "GITHUB_REPOSITORY": "owner/repo",
                    "TAG": "v0.3.2-rc.1", "SHA": "a" * 40, "ENABLE_BINARY_RELEASES": "false"}
             result = run_bash_script(textwrap.dedent(stub) + f'\nresume={str(resume).lower()}\nPHASE=cut\n' + cut,

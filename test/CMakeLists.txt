@@ -822,6 +822,7 @@ add_executable(render_smoke_test
     rendering/WaterfallSiteSheetGl_test.cpp
     rendering/FarWorldWaterGl_test.cpp
     rendering/SkyAtmosphereLutGl_test.cpp
+    rendering/AsyncReadbackRingTestPeer.h
     rendering/TerrainCullingTestPeer.h
 )
 
@@ -1395,6 +1396,7 @@ add_executable(ui_smoke_test
     ui/ui_smoke_test.cpp
     ui/graphics_preset_startup_test.cpp
     ui/graphics_blur_style_test.cpp
+    ui/rml_renderer_layer_failure_test.cpp
 ../src/luminumbra_client/ui/core/UIComponent.cpp
 ../src/luminumbra_client/ui/core/UIStateManager.cpp
 )

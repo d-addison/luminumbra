@@ -23,7 +23,7 @@ ground-truth labels + engine-side counters (foliage_draws, particle_draws,
 lightning_active, ...). The objective metrics below are computed from pixels so
 they are an INDEPENDENT check on the engine counters and on the rendered look.
 """
-import sys, os, json
+import sys, os, json, math
 import numpy as np
 from PIL import Image
 
@@ -122,6 +122,99 @@ FIDELITY_FLAGS = {
 # dawn/noon/dusk 0.070/0.060/0.055; sigma-4 blur scores 0.014/0.011/0.021.
 # This scale separates texture from broad terrain shape. Smaller frames stay native.
 DETAIL_REFERENCE_HEIGHT = 400
+
+# SkyDeckMetrics.h issue #1519 native calibration; keep these bounds in sync.
+SKY_DECK_MAX_LOW_ANISOTROPY = 0.38
+SKY_DECK_MIN_HIGH_CONTRAST = 0.08
+SKY_DECK_MIN_CLOUD_COVERAGE = 0.75
+# SkyBandMetrics.h provisional issue #1547 audit bounds, pending native confirmation.
+SKY_BAND_CLEAR_CLOUD_COVERAGE_MAX = 0.6
+HORIZON_ROW_STEP_MAX_EXCESS = 0.75
+HORIZON_BRIGHT_BAND_MAX_EXCESS = 10.0
+AURORA_STEP_MAX_EXCESS = 1.0
+HORIZON_STEP_SLACK = 0.25  # render_smoke_test WorstSingleRowStepExcess
+AURORA_STEP_SLACK = 0.5
+SKY_BAND_MIN_DIMENSION = 8  # SkyBandMetrics.h input minimum
+SKY_BAND_DOWNSAMPLE = 4  # SkyBandMetrics.h 4x box filter
+HORIZON_BAND_TOP_FRACTION = 0.20  # SkyBandMetrics.h issue #1547 framing
+HORIZON_BRIGHT_BAND_ROWS = 8  # SkyBandMetrics.h issue #1547 framing
+AURORA_BAND_TOP_PERCENT = 2  # SkyBandMetrics.h existing seam framing
+AURORA_BAND_BOTTOM_PERCENT = 30  # SkyBandMetrics.h existing seam framing
+SKY_STEP_NEIGHBOUR_RADIUS = 2  # render_smoke_test WorstSingleRowStepExcess
+SKY_BAND_MAX_DIMENSION = 4096  # SkyBandMetrics.h bounded RGB8 contract
+HARD_FLAGS.update({"SKY_DECK_STREAKS_NATIVE", "SKY_DECK_FLAT_NATIVE", "HORIZON_ROW_STEP",
+                   "HORIZON_BRIGHT_BAND", "AURORA_PANEL_STEPS"})
+
+
+def isolated_step(values, slack):
+    steps = np.abs(np.diff(values))
+    if not len(steps):
+        return None, None
+    # At most 1023 steps, five neighbours per candidate, no quadratic scratch.
+    excess = []
+    for i, value in enumerate(steps):
+        neighbours = [steps[j] for j in range(max(0, i-SKY_STEP_NEIGHBOUR_RADIUS), min(len(steps), i+SKY_STEP_NEIGHBOUR_RADIUS+1)) if j != i]
+        excess.append(float(value) - (2*max(neighbours, default=0) + slack))
+    index = int(np.argmax(excess))
+    return excess[index], (index+1)/len(values)
+
+
+def capture_band_metrics(a, m):
+    """Native 4x box reduction, top-counted rows, plus manifest measurements."""
+    metrics, flags = {}, set()
+    h, w = a.shape[:2]
+    angle, tod = m.get("angle"), m.get("tod")
+    level = angle in ("yaw120", "yaw240")
+    coverage = m.get("cloud_coverage", 0.0)
+    coverage = coverage if isinstance(coverage, (int, float)) and math.isfinite(coverage) else 0.0
+    deck = bool(m.get("storm")) and coverage >= SKY_DECK_MIN_CLOUD_COVERAGE and angle in ("yaw120", "yaw240", "up25")
+    horizon = level and (tod == "night" or m.get("storm") or coverage >= SKY_DECK_MIN_CLOUD_COVERAGE)
+    bright = horizon and coverage >= SKY_DECK_MIN_CLOUD_COVERAGE
+    aurora = tod == "night" and not m.get("storm") and coverage < SKY_BAND_CLEAR_CLOUD_COVERAGE_MAX and angle in ("yaw120", "yaw240", "up25")
+    rules = (("deck_low_aniso", "SKY_DECK_STREAKS_NATIVE", SKY_DECK_MAX_LOW_ANISOTROPY, deck and level and m.get("deck_judged"), False),
+             ("deck_high_cv", "SKY_DECK_FLAT_NATIVE", SKY_DECK_MIN_HIGH_CONTRAST, deck and m.get("deck_judged"), True),
+             ("horizon_row_step_excess", "HORIZON_ROW_STEP", HORIZON_ROW_STEP_MAX_EXCESS, horizon, False),
+             ("horizon_bright_band_excess", "HORIZON_BRIGHT_BAND", HORIZON_BRIGHT_BAND_MAX_EXCESS, bright, False),
+             ("aurora_column_step_excess", "AURORA_PANEL_STEPS", AURORA_STEP_MAX_EXCESS, aurora, False))
+    for key, flag, bound, eligible, below in rules:
+        value = m.get(key)
+        metrics[key+"_native"] = value
+        if eligible and isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            if (value < bound if below else value > bound):
+                flags.add(flag)
+    metrics["aurora_worst_column_fraction_native"] = m.get("aurora_worst_column_fraction")
+    for key in ("horizon_row_step_excess", "horizon_bright_band_excess", "aurora_column_step_excess", "aurora_worst_column_fraction"):
+        metrics[key+"_pixel"] = None
+    if (not horizon and not aurora) or min(h, w) < SKY_BAND_MIN_DIMENSION or max(h, w) > SKY_BAND_MAX_DIMENSION:
+        return metrics, flags
+    rows, columns = h//SKY_BAND_DOWNSAMPLE, w//SKY_BAND_DOWNSAMPLE
+    # At most 4096^2 source pixels and 1024^2 reduced samples. Widen the
+    # reduction accumulator without making a full-frame float64 copy.
+    reduced = a[:rows*SKY_BAND_DOWNSAMPLE, :columns*SKY_BAND_DOWNSAMPLE].reshape(rows, SKY_BAND_DOWNSAMPLE, columns, SKY_BAND_DOWNSAMPLE, 3).mean(axis=(1, 3), dtype=np.float64)
+    plane = luma(reduced)
+    if horizon:
+        begin, end = int((0.5*h-HORIZON_BAND_TOP_FRACTION*h)/SKY_BAND_DOWNSAMPLE), int(0.5*h/SKY_BAND_DOWNSAMPLE)
+        if end-begin >= 2:
+            values = np.median(plane[begin:end], axis=1)
+            step, _ = isolated_step(values, HORIZON_STEP_SLACK)
+            band = float(values[-HORIZON_BRIGHT_BAND_ROWS:].max() - np.median(values[:len(values)//2]))
+            metrics["horizon_row_step_excess_pixel"] = step
+            if bright:
+                metrics["horizon_bright_band_excess_pixel"] = band
+            if step > HORIZON_ROW_STEP_MAX_EXCESS:
+                flags.add("HORIZON_ROW_STEP")
+            if bright and band > HORIZON_BRIGHT_BAND_MAX_EXCESS:
+                flags.add("HORIZON_BRIGHT_BAND")
+    if aurora:
+        begin, end = rows*AURORA_BAND_TOP_PERCENT//100, rows*AURORA_BAND_BOTTOM_PERCENT//100
+        if end > begin:
+            step, position = isolated_step(plane[begin:end].mean(axis=0), AURORA_STEP_SLACK)
+            metrics["aurora_column_step_excess_pixel"] = step
+            metrics["aurora_worst_column_fraction_pixel"] = position
+            if step > AURORA_STEP_MAX_EXCESS:
+                flags.add("AURORA_PANEL_STEPS")
+    return metrics, flags
+
 
 def luma(a):  # a: HxWx3 uint8
     return (0.2126*a[...,0] + 0.7152*a[...,1] + 0.0722*a[...,2])
@@ -247,6 +340,9 @@ def analyze_array(a, m):
         "ground_luma": float(luma(region(a,"ground")).mean()),
         "ground_detail_energy": detail_energy(luma(region(a,"ground"))),
     }
+    band_metrics, band_flags = capture_band_metrics(a, m)
+    metrics.update(band_metrics)
+    flags.extend(sorted(band_flags))
     # Brightness-normalized micro-contrast: |Laplacian| / mean-luma is light-independent,
     # so the SAME texture scores identically at noon and dusk (the raw |Laplacian| above
     # scales with luma and spuriously fails dim-but-textured terrain). This is the metric

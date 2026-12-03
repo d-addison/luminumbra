@@ -10,6 +10,7 @@
 #include "passes/PassGlHelpers.h"
 #include "rendering/AttributedGl.h"
 #include <algorithm>
+#include <atomic>
 #include <exception>
 #include <filesystem>
 #include <optional>
@@ -31,33 +32,67 @@ struct BinaryCacheContext {
     BinaryCache::Key key;
 };
 
+// Counts are signed GL outputs; log grammar represents invalid negative counts as zero.
+void NoteUnavailable(BinaryCache::UnavailableReason reason, int count, bool count_read) noexcept {
+    try {
+        const int last_count = count_read ? count : BinaryCache::SessionAvailability().format_count;
+        if (BinaryCache::NoteSessionUnavailable(reason, last_count)) {
+            LUMINUMBRA_CORE_WARN("[shader-cache] unavailable reason={} formats={}",
+                                 BinaryCache::ReasonToken(reason),
+                                 std::max(count, 0));
+        }
+    } catch (const std::exception&) {
+        // Diagnostics must preserve the optional cache's compile fallback.
+    }
+}
+
 std::optional<BinaryCacheContext>
 PrepareBinaryCache(BinaryCache::StageDomain domain,
                    std::string_view vertex_source,
                    std::string_view fragment_source,
                    std::span<const std::string> feedback_varyings) noexcept {
+    GLint count = 0;
+    bool count_read = false;
     try {
-        if (!glad_glGetString || !glad_glGetIntegerv || !glad_glGetProgramBinary ||
-            !glad_glProgramBinary || !glad_glProgramParameteri ||
-            !BinaryCache::CacheEnabledFromEnvironment()) {
-            return std::nullopt;
-        }
-        const auto* vendor = glGetString(GL_VENDOR);
-        const auto* renderer = glGetString(GL_RENDERER);
-        const auto* version = glGetString(GL_VERSION);
-        if (!vendor || !renderer || !version) {
-            return std::nullopt;
-        }
-        GLint count = 0;
-        glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &count);
-        // Loaded entry points and supported formats imply GL 4.1 or the binary extension.
-        // Bound the driver-supplied list before allocating or querying it.
-        if (count <= 0 || count > 64) {
-            return std::nullopt;
-        }
-        const auto directory =
-            BinaryCache::ResolveCacheDirectory(BinaryCache::ReadEnvironmentPaths());
-        if (!directory) {
+        const bool entry_points = glad_glGetString && glad_glGetIntegerv &&
+                                  glad_glGetProgramBinary && glad_glProgramBinary &&
+                                  glad_glProgramParameteri;
+        bool enabled = false;
+        bool strings = false;
+        const GLubyte* vendor = nullptr;
+        const GLubyte* renderer = nullptr;
+        const GLubyte* version = nullptr;
+        std::optional<std::filesystem::path> directory;
+        // Evaluate only the inputs reached by the original early-return sequence.
+        do {
+            if (!entry_points) {
+                break;
+            }
+            enabled = BinaryCache::CacheEnabledFromEnvironment();
+            if (!enabled) {
+                break;
+            }
+            vendor = glGetString(GL_VENDOR);
+            renderer = glGetString(GL_RENDERER);
+            version = glGetString(GL_VERSION);
+            strings = vendor && renderer && version;
+            if (!strings) {
+                break;
+            }
+            glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &count);
+            count_read = true;
+            // Bound the driver-supplied list to 64 before allocating or querying it.
+            if (count <= 0 || count > 64) {
+                break;
+            }
+            directory = BinaryCache::ResolveCacheDirectory(BinaryCache::ReadEnvironmentPaths());
+        } while (false);
+        const auto reason = BinaryCache::ClassifyUnavailable(
+            entry_points, enabled, strings, count, directory.has_value());
+        if (reason || !directory) {
+            NoteUnavailable(reason.value_or(BinaryCache::UnavailableReason::NoCacheDirectory),
+                            count,
+                            count_read);
             return std::nullopt;
         }
         std::vector<GLint> formats(static_cast<std::size_t>(count));
@@ -71,8 +106,10 @@ PrepareBinaryCache(BinaryCache::StageDomain domain,
         }
         const auto key = BinaryCache::DeriveKey(
             domain, vertex_source, fragment_source, feedback_varyings, driver);
+        BinaryCache::NoteSessionAvailable(count);
         return BinaryCacheContext{.driver = std::move(driver), .directory = *directory, .key = key};
     } catch (const std::exception&) {
+        NoteUnavailable(BinaryCache::UnavailableReason::Exception, count, count_read);
         return std::nullopt;
     }
 }
@@ -126,11 +163,16 @@ AttributedGl::Program LoadProgramBinary(const BinaryCacheContext& cache) noexcep
 }
 
 void StoreProgramBinary(const BinaryCacheContext& cache, AttributedGl::Program program) noexcept {
+    bool stored = false;
     try {
         GLint length = 0;
         glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &length);
-        if (length <= 0 ||
-            static_cast<std::uint64_t>(length) > BinaryCache::kMaxEntryPayloadBytes) {
+        if (length <= 0) {
+            BinaryCache::RecordStoreSkip(BinaryCache::StoreSkipReason::ZeroLength);
+            return;
+        }
+        if (static_cast<std::uint64_t>(length) > BinaryCache::kMaxEntryPayloadBytes) {
+            BinaryCache::RecordStoreSkip(BinaryCache::StoreSkipReason::TooLarge);
             return;
         }
         // Driver output is bounded by the 32 MiB entry limit before allocating.
@@ -138,22 +180,32 @@ void StoreProgramBinary(const BinaryCacheContext& cache, AttributedGl::Program p
         GLsizei written = 0;
         GLenum format = 0;
         glGetProgramBinary(program, length, &written, &format, payload.data());
-        if (written <= 0 || written > length ||
-            std::find(cache.driver.binary_formats.begin(),
+        if (written <= 0 || written > length) {
+            BinaryCache::RecordStoreSkip(BinaryCache::StoreSkipReason::ShortWrite);
+            return;
+        }
+        if (std::find(cache.driver.binary_formats.begin(),
                       cache.driver.binary_formats.end(),
                       format) == cache.driver.binary_formats.end()) {
+            BinaryCache::RecordStoreSkip(BinaryCache::StoreSkipReason::UnlistedFormat);
             return;
         }
         payload.resize(static_cast<std::size_t>(written));
         const auto bytes = BinaryCache::EncodeEntry(cache.key, format, payload);
         if (BinaryCache::WriteEntryAtomically(cache.directory, cache.key, bytes)) {
+            stored = true;
             BinaryCache::RecordStore();
             // Every later store and hot reload counts toward the budget, not only the first.
             static BinaryCache::BudgetEnforcer budget(BinaryCache::kDefaultMaxCacheBytes);
             budget.NoteStore(cache.directory, bytes.size());
+        } else {
+            BinaryCache::RecordStoreSkip(BinaryCache::StoreSkipReason::WriteFailed);
         }
     } catch (const std::exception&) {
-        // Cache storage is optional and cannot invalidate a successful source link.
+        // A maintenance exception after a successful store is not a skipped store.
+        if (!stored) {
+            BinaryCache::RecordStoreSkip(BinaryCache::StoreSkipReason::Exception);
+        }
     }
 }
 
@@ -216,6 +268,15 @@ bool LoadShaderSource(const char* path, std::string& output, std::string& diagno
 }
 
 } // namespace
+
+void LogShaderCacheSummary() {
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+        LUMINUMBRA_CORE_INFO("{}",
+                             BinaryCache::FormatSummaryLine(BinaryCache::Counters(),
+                                                            BinaryCache::SessionAvailability()));
+    }
+}
 
 // Compile+link a fresh program from the two source files. Returns a NEW program
 // name, or 0 on any IO/compile/link failure (with m_diagnostic set). Never

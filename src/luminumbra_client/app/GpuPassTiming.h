@@ -11,6 +11,12 @@ namespace Luminumbra::Client::Measurement {
 
 inline constexpr std::size_t kGpuPassTimingFrameRing = 4;
 
+inline std::optional<double> gpu_timestamp_pair_ms(std::uint64_t begin, std::uint64_t end) {
+    if (end <= begin)
+        return std::nullopt;
+    return static_cast<double>(end - begin) / 1e6;
+}
+
 enum class GpuPassTimingStatus : std::uint8_t {
     Ok,
     Dropped,
@@ -192,8 +198,7 @@ public:
                     continue;
                 const auto begin = backend_.result(begin_query);
                 const auto end = backend_.result(end_query);
-                if (end >= begin)
-                    slot.frame.ms[pass] = static_cast<double>(end - begin) / 1e6;
+                slot.frame.ms[pass] = gpu_timestamp_pair_ms(begin, end);
             }
             publish(slot.frame);
             slot.pending = false;

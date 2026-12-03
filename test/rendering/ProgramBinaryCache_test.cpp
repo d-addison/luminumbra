@@ -618,4 +618,158 @@ TEST(ProgramBinaryCache, CountersRecordAndReset) {
     EXPECT_EQ(reset.rejects, 0u);
     EXPECT_EQ(reset.stores, 0u);
 }
+class ProgramBinaryCacheDiagnostics : public testing::Test {
+protected:
+    void SetUp() override {
+        Cache::ResetCountersForTest();
+    }
+    void TearDown() override {
+        Cache::ResetCountersForTest();
+    }
+};
+
+TEST_F(ProgramBinaryCacheDiagnostics, ClassificationAndPrecedence) {
+    using Reason = Cache::UnavailableReason;
+    EXPECT_EQ(Cache::ClassifyUnavailable(false, false, false, 0, false),
+              Reason::MissingEntryPoints);
+    EXPECT_EQ(Cache::ClassifyUnavailable(true, false, false, 0, false), Reason::SwitchOff);
+    EXPECT_EQ(Cache::ClassifyUnavailable(true, true, false, 0, false), Reason::NoGlStrings);
+    for (const int count : {-1, 0, 65}) {
+        EXPECT_EQ(Cache::ClassifyUnavailable(true, true, true, count, false),
+                  Reason::FormatCountOutOfRange);
+        EXPECT_EQ(Cache::ClassifyUnavailable(true, true, true, count, true),
+                  Reason::FormatCountOutOfRange);
+    }
+    for (const int count : {1, 64}) {
+        EXPECT_EQ(Cache::ClassifyUnavailable(true, true, true, count, false),
+                  Reason::NoCacheDirectory);
+        EXPECT_EQ(Cache::ClassifyUnavailable(true, true, true, count, true), std::nullopt);
+    }
+}
+
+TEST_F(ProgramBinaryCacheDiagnostics, TokensAreStable) {
+    using Reason = Cache::UnavailableReason;
+    EXPECT_EQ(Cache::ReasonToken(Reason::MissingEntryPoints), "missing_entry_points");
+    EXPECT_EQ(Cache::ReasonToken(Reason::SwitchOff), "switch_off");
+    EXPECT_EQ(Cache::ReasonToken(Reason::NoGlStrings), "no_gl_strings");
+    EXPECT_EQ(Cache::ReasonToken(Reason::FormatCountOutOfRange), "format_count_out_of_range");
+    EXPECT_EQ(Cache::ReasonToken(Reason::NoCacheDirectory), "no_cache_directory");
+    EXPECT_EQ(Cache::ReasonToken(Reason::Exception), "exception");
+    using Skip = Cache::StoreSkipReason;
+    EXPECT_EQ(Cache::ReasonToken(Skip::ZeroLength), "zero_length");
+    EXPECT_EQ(Cache::ReasonToken(Skip::TooLarge), "too_large");
+    EXPECT_EQ(Cache::ReasonToken(Skip::ShortWrite), "short_write");
+    EXPECT_EQ(Cache::ReasonToken(Skip::UnlistedFormat), "unlisted_format");
+    EXPECT_EQ(Cache::ReasonToken(Skip::WriteFailed), "write_failed");
+    EXPECT_EQ(Cache::ReasonToken(Skip::Exception), "exception");
+}
+
+TEST_F(ProgramBinaryCacheDiagnostics, SnapshotsAndResetIncludeSkipsAndAvailability) {
+    Cache::RecordHit();
+    Cache::RecordMiss();
+    Cache::RecordReject();
+    Cache::RecordStore();
+    // Six reasons, each with a distinct count to detect index/order mistakes.
+    for (std::size_t index = 0; index < Cache::kStoreSkipReasonCount; ++index) {
+        for (std::size_t repeat = 0; repeat <= index; ++repeat) {
+            Cache::RecordStoreSkip(static_cast<Cache::StoreSkipReason>(index));
+        }
+    }
+    const auto snapshot = Cache::Counters();
+    EXPECT_EQ(snapshot.hits, 1u);
+    EXPECT_EQ(snapshot.misses, 1u);
+    EXPECT_EQ(snapshot.rejects, 1u);
+    EXPECT_EQ(snapshot.stores, 1u);
+    EXPECT_EQ(snapshot.store_skips, (std::array<std::uint64_t, 6>{1, 2, 3, 4, 5, 6}));
+    EXPECT_TRUE(Cache::NoteSessionUnavailable(Cache::UnavailableReason::Exception, 7));
+    Cache::ResetCountersForTest();
+    const auto reset = Cache::Counters();
+    EXPECT_EQ(reset.hits, 0u);
+    EXPECT_EQ(reset.misses, 0u);
+    EXPECT_EQ(reset.rejects, 0u);
+    EXPECT_EQ(reset.stores, 0u);
+    EXPECT_EQ(reset.store_skips, (std::array<std::uint64_t, 6>{}));
+    const auto session = Cache::SessionAvailability();
+    EXPECT_EQ(session.state, Cache::AvailabilityState::Unprobed);
+    EXPECT_FALSE(session.reason);
+    EXPECT_EQ(session.format_count, 0);
+    EXPECT_TRUE(Cache::NoteSessionUnavailable(Cache::UnavailableReason::SwitchOff, 0));
+}
+
+TEST_F(ProgramBinaryCacheDiagnostics, FirstReasonIsRetainedUntilAnyProbeSucceeds) {
+    using Reason = Cache::UnavailableReason;
+    EXPECT_TRUE(Cache::NoteSessionUnavailable(Reason::FormatCountOutOfRange, -1));
+    EXPECT_FALSE(Cache::NoteSessionUnavailable(Reason::Exception, 0));
+    auto session = Cache::SessionAvailability();
+    EXPECT_EQ(session.state, Cache::AvailabilityState::Disabled);
+    EXPECT_EQ(session.reason, Reason::FormatCountOutOfRange);
+    EXPECT_EQ(session.format_count, 0);
+    Cache::NoteSessionAvailable(2);
+    session = Cache::SessionAvailability();
+    EXPECT_EQ(session.state, Cache::AvailabilityState::Enabled);
+    EXPECT_FALSE(session.reason);
+    EXPECT_EQ(session.format_count, 2);
+    EXPECT_FALSE(Cache::NoteSessionUnavailable(Reason::NoCacheDirectory, 3));
+    session = Cache::SessionAvailability();
+    EXPECT_EQ(session.state, Cache::AvailabilityState::Enabled);
+    EXPECT_FALSE(session.reason);
+    EXPECT_EQ(session.format_count, 3);
+    Cache::ResetCountersForTest();
+    Cache::NoteSessionAvailable(64);
+    EXPECT_FALSE(Cache::NoteSessionUnavailable(Reason::SwitchOff, 64));
+    EXPECT_EQ(Cache::SessionAvailability().state, Cache::AvailabilityState::Enabled);
+}
+
+TEST_F(ProgramBinaryCacheDiagnostics, ConcurrentUnavailableWarnsOnceAndSkipsAreAtomic) {
+    std::atomic<unsigned> warnings{0};
+    // Eight workers each perform 100 bounded diagnostic updates.
+    std::array<std::thread, 8> workers;
+    for (auto& worker : workers) {
+        worker = std::thread([&warnings] {
+            for (int iteration = 0; iteration < 100; ++iteration) {
+                if (Cache::NoteSessionUnavailable(Cache::UnavailableReason::SwitchOff, 0)) {
+                    warnings.fetch_add(1, std::memory_order_relaxed);
+                }
+                Cache::RecordStoreSkip(Cache::StoreSkipReason::WriteFailed);
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    EXPECT_EQ(warnings.load(), 1u);
+    EXPECT_EQ(Cache::Counters().store_skips[4], 800u);
+}
+
+TEST_F(ProgramBinaryCacheDiagnostics, SummaryGrammarMatchesEvidenceChecker) {
+    // These complete literals are also in test_check_shader_cache_evidence.py.
+    // Keeping both sides pinned prevents the writer and checker grammar drifting.
+    const Cache::CounterSnapshot counters{
+        .hits = 1, .misses = 2, .rejects = 3, .stores = 4, .store_skips = {5, 6, 7, 8, 9, 10}};
+    EXPECT_EQ(Cache::FormatSummaryLine(counters,
+                                       {.state = Cache::AvailabilityState::Enabled,
+                                        .reason = std::nullopt,
+                                        .format_count = 2}),
+              "[shader-cache] summary state=enabled reason=none formats=2 hits=1 misses=2 "
+              "rejects=3 stores=4 skip_zero_length=5 skip_too_large=6 skip_short_write=7 "
+              "skip_unlisted_format=8 skip_write_failed=9 skip_exception=10");
+    EXPECT_EQ(Cache::FormatSummaryLine({},
+                                       {.state = Cache::AvailabilityState::Disabled,
+                                        .reason = Cache::UnavailableReason::FormatCountOutOfRange,
+                                        .format_count = 0}),
+              "[shader-cache] summary state=disabled reason=format_count_out_of_range formats=0 "
+              "hits=0 misses=0 rejects=0 stores=0 skip_zero_length=0 skip_too_large=0 "
+              "skip_short_write=0 skip_unlisted_format=0 skip_write_failed=0 skip_exception=0");
+    EXPECT_EQ(Cache::FormatSummaryLine({}, {}),
+              "[shader-cache] summary state=unprobed reason=none formats=0 hits=0 misses=0 "
+              "rejects=0 stores=0 skip_zero_length=0 skip_too_large=0 skip_short_write=0 "
+              "skip_unlisted_format=0 skip_write_failed=0 skip_exception=0");
+    Cache::NoteSessionUnavailable(Cache::UnavailableReason::FormatCountOutOfRange, -1);
+    EXPECT_EQ(Cache::SessionAvailability().format_count, -1);
+    EXPECT_EQ(Cache::FormatSummaryLine({}, Cache::SessionAvailability()),
+              "[shader-cache] summary state=disabled reason=format_count_out_of_range formats=0 "
+              "hits=0 misses=0 rejects=0 stores=0 skip_zero_length=0 skip_too_large=0 "
+              "skip_short_write=0 skip_unlisted_format=0 skip_write_failed=0 skip_exception=0");
+}
+
 } // namespace

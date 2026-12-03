@@ -217,6 +217,8 @@ private:
     GLuint m_skyview_ssbo = 0;
     // Same-frame publication retains the bounded synchronous ring consumer.
     Luminumbra::Rendering::AsyncReadbackRing m_skyview_readback;
+    // Identity of the newest same-frame submission; a result with another tag is stale.
+    std::uint64_t m_skyview_request_tag = 0;
     // Deferred publication has exactly one persistent read-mapped PBO, bounded
     // to 192 * 108 * 3 floats (248,832 bytes), and one in-flight fence.
     GLuint m_deferred_pbo = 0;

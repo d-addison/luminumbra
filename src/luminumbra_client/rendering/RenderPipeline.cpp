@@ -2761,13 +2761,13 @@ void RenderPipeline::init_gpu_pass_timers() {
     m_gpu_stage_queries_created = false;
 
     // Capability gate: GL_TIMESTAMP queries require GL 3.3+ or
-    // GL_ARB_timer_query, and the glad-resolved entry points must be non-null.
+    // GL_ARB_timer_query, non-null entry points and a positive timestamp counter width.
     const bool loader_ok = glGenQueries != nullptr && glDeleteQueries != nullptr &&
                            glQueryCounter != nullptr && glGetQueryObjectiv != nullptr &&
                            glGetQueryObjectui64v != nullptr;
     const bool capability_ok =
         GLAD_GL_VERSION_3_3 != 0 || gl_extension_present("GL_ARB_timer_query");
-    if (!capability_ok || !loader_ok) {
+    if (!capability_ok || !loader_ok || !GlBenchmarkTimestamps::supported()) {
         LUMINUMBRA_CORE_WARN(
             "Per-pass GPU timers disabled: GL_TIMESTAMP queries are unsupported on this context.");
         return;
@@ -2985,8 +2985,17 @@ void RenderPipeline::collect_gpu_pass_timers() {
             glGetQueryObjectui64v(read_slot.begin_queries[pass], GL_QUERY_RESULT, &begin_ns);
             glGetQueryObjectui64v(read_slot.end_queries[pass], GL_QUERY_RESULT, &end_ns);
             read_slot.issued[pass] = false;
-            m_gpu_timers.last_gpu_ms[pass] =
-                end_ns >= begin_ns ? static_cast<double>(end_ns - begin_ns) / 1.0e6 : 0.0;
+            const auto duration = Client::Measurement::gpu_timestamp_pair_ms(begin_ns, end_ns);
+            if (!duration) {
+                m_gpu_timers.last_gpu_ms[pass] = 0.0;
+                if (m_gpu_timers.non_advancing_pairs == 0) {
+                    LUMINUMBRA_CORE_WARN("Per-pass GPU timers report non-advancing timestamps; "
+                                         "timestamp pairs are treated as unavailable.");
+                }
+                ++m_gpu_timers.non_advancing_pairs;
+                continue;
+            }
+            m_gpu_timers.last_gpu_ms[pass] = *duration;
             resolved_sample_this_frame = true;
         }
     }
@@ -5920,6 +5929,26 @@ bool RenderPipeline::copy_water_mesh_payload(const ChunkMeshSnapshot& chunk,
     return true;
 }
 
+WaterMeshHorizonFrame RenderPipeline::measure_water_horizon(const glm::vec3& eye) const {
+    WaterMeshHorizonFrame result;
+    // Capture-only scan of resident chunk water. FarWorldWaterMesh is out of scope.
+    // Each chunk uses two binary searches over upload-time sorted summaries.
+    for (const auto& [id, data] : m_water_render_data) {
+        (void)id;
+        if (!data.water_mesh_summary.has_value()) {
+            ++result.unaudited_chunks;
+            continue;
+        }
+        const auto counts = CountAboveEye(std::span(&*data.water_mesh_summary, 1), eye.y);
+        result.above_horizon_triangles += counts.above_horizon_triangles;
+        result.tilted_above_horizon_triangles += counts.tilted_above_horizon_triangles;
+        result.near_vertical_triangles += counts.near_vertical_triangles;
+        result.triangles += counts.triangles;
+        result.unaudited_chunks += counts.unaudited_chunks;
+    }
+    return result;
+}
+
 void RenderPipeline::upload_water_mesh(const ChunkMeshSnapshot& chunk,
                                        const ChunkMeshPayload& payload) {
     if (!payload.has_mesh())
@@ -6047,20 +6076,27 @@ void RenderPipeline::upload_water_mesh(const ChunkMeshSnapshot& chunk,
     }
     data.ladder_upload_version = ladder ? std::optional<u32>(payload.mesh_version) : std::nullopt;
     data.water_surface_cells = std::move(water_surface_cells);
+    data.water_mesh_summary.reset();
+    if (m_water_mesh_audit) {
+        const glm::vec3 origin =
+            glm::vec3(chunk.coords) * glm::vec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z);
+        data.water_mesh_summary = SummarizeWaterMesh(payload.vertices, payload.indices, origin);
+    }
     data.element_count = index_count;
     data.mesh_version = payload.mesh_version;
     data.frames_since_inactive = 0;
     if (it == m_water_render_data.end()) {
-        m_water_render_data.emplace(chunk.id, data);
+        m_water_render_data.emplace(chunk.id, std::move(data));
     } else {
-        auto previous = it->second;
-        it->second = data;
+        auto previous = std::move(it->second);
+        it->second = std::move(data);
         previous.mesh_version = previous.element_count = previous.frames_since_inactive = 0;
         previous.ladder_upload_version.reset();
         previous.water_surface_cells.clear();
+        previous.water_mesh_summary.reset();
         // At most kMaxFreeWaterRenderSlots spare GPU slots are retained.
         if (m_free_water_render_slots.size() < kMaxFreeWaterRenderSlots)
-            m_free_water_render_slots.push_back(previous);
+            m_free_water_render_slots.push_back(std::move(previous));
         else
             delete_water_slot(previous, m_render_registry);
     }
@@ -6171,14 +6207,15 @@ void RenderPipeline::upload_chunk_mesh(const ChunkMeshSnapshot& chunk,
 void RenderPipeline::unload_water_resources(ChunkID chunk_id) {
     auto it = m_water_render_data.find(chunk_id);
     if (it != m_water_render_data.end()) {
-        WaterRenderData data = it->second;
+        WaterRenderData data = std::move(it->second);
         data.element_count = 0;
         data.mesh_version = 0;
         data.ladder_upload_version.reset();
         data.water_surface_cells.clear();
+        data.water_mesh_summary.reset();
         data.frames_since_inactive = 0;
         if (m_free_water_render_slots.size() < kMaxFreeWaterRenderSlots) {
-            m_free_water_render_slots.push_back(data);
+            m_free_water_render_slots.push_back(std::move(data));
         } else {
             delete_water_slot(data, m_render_registry);
         }

@@ -138,6 +138,79 @@ def cpp_expression(expression, **bindings):
     return eval(compile(tree, "<production predicate>", "eval"), {"__builtins__": {}}, names)
 
 
+GL_GEN_KINDS = {'Buffers': 'GL_BUFFER', 'Textures': 'GL_TEXTURE', 'Framebuffers': 'GL_FRAMEBUFFER',
+                'VertexArrays': 'GL_VERTEX_ARRAY', 'Renderbuffers': 'GL_RENDERBUFFER',
+                'Queries': 'GL_QUERY'}
+
+
+def call_arguments(text, open_at):
+    depth = 0
+    for index in range(open_at, len(text)):
+        depth += (text[index] == '(') - (text[index] == ')')
+        if depth == 0:
+            return text[open_at + 1:index]
+    return text[open_at + 1:]
+
+
+def unbound_gen_labels(sources):
+    """Keys of glGen* names that are labelled before any bind creates the object.
+
+    glGen* only reserves a name: glIs* stays false and label_gl_object skips it
+    until a bind (or glBeginQuery / glQueryCounter) creates the object. glCreate*
+    objects exist at once and are not looked at. A bind counts when it names the
+    object directly, or when a helper that binds receives the object or its owner.
+    Labels issued from another function are pinned by the allocation test.
+    """
+    masked_sources = {name: mask_cpp(text) for name, text in sources.items()}
+    bind = r'\bgl(?:Bind\w*|BeginQuery\w*|QueryCounter)\('
+
+    def binding_offsets(text, destination):
+        alternatives = [re.escape(destination)]
+        owner = re.split(r'\.|->', destination)[:-1]
+        if owner:
+            alternatives.append(r'(?:\.|->)'.join(re.escape(part) for part in owner))
+        token = r'(?<![\w.>])(?:' + '|'.join(alternatives) + r')(?![\w.\[])'
+        found = [m.start() for m in re.finditer(bind + r'[^;]*?' + token, text)]
+        for call in re.finditer(r'\b(\w+)\s*\(', text):
+            callee = call.group(1)
+            if callee.startswith('gl') or callee in ('if', 'while', 'for', 'switch', 'sizeof'):
+                continue
+            if not re.search(token, call_arguments(text, call.end() - 1)):
+                continue
+            for other_name, other in sources.items():
+                for definition in re.finditer(r'\b' + callee + r'\s*\([^;{}]*\)\s*(?:const\s*)?\{',
+                                              masked_sources[other_name]):
+                    if re.search(bind, block(other, definition.group())):
+                        found.append(call.start())
+        return found
+
+    def leaves_scope(text, begin):
+        depth = 0
+        for char in text[begin:]:
+            depth += (char == '{') - (char == '}')
+            if depth < 0:
+                return True
+        return False
+
+    unbound = set()
+    for name, masked in masked_sources.items():
+        for site in re.finditer(r'glGen(Buffers|Textures|Framebuffers|VertexArrays|Renderbuffers|Queries)'
+                                r'\(([^;]+)\);', masked):
+            kind, arguments = site.groups()
+            destination = compact(arguments.split(',')[-1]).removeprefix('&')
+            end = masked.find('\n}\n', site.end())
+            end = end if end >= 0 else len(masked)
+            label = re.search(r'(?:label_gl_object|LabelGlObject)\(\s*(?:' + GL_GEN_KINDS[kind] +
+                              r'|(?:\w+::)*kLabel\w+),\s*' + re.escape(destination) + r'\s*,',
+                              masked[site.end():end])
+            if not label:
+                continue
+            before = masked[site.end():site.end() + label.start()]
+            if not [at for at in binding_offsets(before, destination) if not leaves_scope(before, at)]:
+                unbound.add((name, kind, destination))
+    return unbound
+
+
 class CaptureGateEvaluation:
     """Interpret the shipping scalar gate; this does not execute C++ or GL."""
 
@@ -713,6 +786,36 @@ class NamedPassWiring(unittest.TestCase):
                                  f'{relative}: label program {program.group(1)} after creation')
         self.assertEqual(used, set(deferred), 'remove stale deferred-label exceptions')
 
+    def test_gen_names_are_labelled_after_their_first_bind(self):
+        sources = {}
+        for path in sorted((CLIENT / 'rendering').rglob('*')) + sorted((CLIENT / 'ui/gl3').rglob('*')):
+            if path.suffix in ('.h', '.cpp', '.ipp'):
+                sources[path.relative_to(CLIENT).as_posix()] = read(path)
+        self.assertEqual(unbound_gen_labels(sources), set(),
+                         'glObjectLabel is skipped before the first bind: label after the bind or use glCreate*')
+
+    def test_first_bind_pin_tells_bound_helper_and_dsa_labels_from_early_ones(self):
+        early = 'void f() { glGenTextures(1, &tex); label_gl_object(GL_TEXTURE, tex, "a"); glBindTexture(GL_TEXTURE_2D, tex); }'
+        bound = 'void f() { glGenTextures(1, &tex); glBindTexture(GL_TEXTURE_2D, tex); label_gl_object(GL_TEXTURE, tex, "a"); }'
+        branch = ('void f() { glGenBuffers(1, &b); if (x) { glBindBuffer(GL_ARRAY_BUFFER, b); }'
+                  ' label_gl_object(GL_BUFFER, b, "a"); }')
+        direct = 'void f() { glCreateTextures(GL_TEXTURE_2D, 1, &tex); label_gl_object(GL_TEXTURE, tex, "a"); }'
+        helper = ('static void fill(unsigned id) { glBindBuffer(GL_ARRAY_BUFFER, id); }\n'
+                  'void f() { glGenBuffers(1, &b); fill(b); label_gl_object(GL_BUFFER, b, "a"); }')
+        owner = ('void Owner::attach(Item& item) { glBindFramebuffer(GL_FRAMEBUFFER, item.id); }\n'
+                 'void f() { glGenFramebuffers(1, &item.id); attach(item); label_gl_object(GL_FRAMEBUFFER, item.id, "a"); }')
+        commented = ('void f() { glGenTextures(1, &tex); label_gl_object(GL_TEXTURE, tex, "a");'
+                     ' // glBindTexture(GL_TEXTURE_2D, tex);\n}')
+        for name, text, expected in (('early', early, {('x', 'Textures', 'tex')}),
+                                     ('bound', bound, set()),
+                                     ('conditional bind', branch, {('x', 'Buffers', 'b')}),
+                                     ('glCreate', direct, set()),
+                                     ('helper', helper, set()),
+                                     ('owner helper', owner, set()),
+                                     ('commented bind', commented, {('x', 'Textures', 'tex')})):
+            with self.subTest(case=name):
+                self.assertEqual(unbound_gen_labels({'x': text}), expected)
+
     def test_sky_lut_objects_are_labelled_after_their_first_bind(self):
         # glObjectLabel is skipped for a generated name that was never bound, so a
         # label placed between glGen and glBind leaves the object unnamed in captures.
@@ -971,6 +1074,33 @@ class GpuStageAttributionWiring(unittest.TestCase):
             self.assertNotIn('glFinish', source)
             self.assertNotIn('glClientWaitSync', source)
 
+
+    def test_gpu_pass_timers_reject_non_advancing_timestamps(self):
+        init = block(self.pipeline, 'void RenderPipeline::init_gpu_pass_timers()')
+        self.assertIn('!GlBenchmarkTimestamps::supported()', init)
+        backend = read(CLIENT / 'rendering/BenchmarkGpuQueries.h')
+        supported = block(backend, 'static bool supported()')
+        self.assertIn('glGetQueryiv && glQueryCounter && glGetQueryObjectui64v', supported)
+        self.assertIn('glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits)', supported)
+        self.assertIn('bits > 0', supported)
+        collect = block(self.pipeline, 'void RenderPipeline::collect_gpu_pass_timers()')
+        self.assertIn('gpu_timestamp_pair_ms(begin_ns, end_ns)', collect)
+        self.assertNotIn('end_ns >= begin_ns', collect)
+        invalid = block(collect, 'if (!duration)')
+        self.assertIn('m_gpu_timers.last_gpu_ms[pass] = 0.0;', invalid)
+        self.assertIn('++m_gpu_timers.non_advancing_pairs;', invalid)
+        self.assertIn('m_gpu_timers.non_advancing_pairs == 0', invalid)
+        self.assertIn('treated as unavailable.', invalid)
+        self.assertIn('continue;', invalid)
+        self.assertNotIn('resolved_sample_this_frame = true', invalid)
+        self.assertLess(collect.index('read_slot.issued[pass] = false;'),
+                        collect.index('if (!duration)'))
+        header = read(CLIENT / 'app/GpuPassTiming.h')
+        self.assertIn('gpu_timestamp_pair_ms(begin, end)', block(header, 'void poll()'))
+        helper = block(header, 'inline std::optional<double> gpu_timestamp_pair_ms(')
+        self.assertIn('end <= begin', helper)
+        measurement = read(CLIENT / 'app/RenderMeasurement.h')
+        self.assertIn('end <= begin', block(measurement, 'std::optional<double> read_interval('))
 
     def test_continuous_gpu_pass_timing_is_opt_in_and_nonblocking(self):
         self.assertIn('set_gpu_pass_timing(HasCommandLineFlag(argc, argv, "--gpu-pass-timing"))', self.main)
@@ -1330,6 +1460,217 @@ class ProgramCreationCoverage(unittest.TestCase):
         owners = [name for name, _ in program_creation_sites(source)]
         self.assertEqual(owners, ["create_compute_program", "StaticDrawPass::Impl::Impl"] +
                          ["StaticDrawPass::Impl::execute"] * 7)
+
+
+class Gl3FramebufferFailureWiring(unittest.TestCase):
+    def setUp(self):
+        self.source = read(CLIENT / "ui/gl3/RmlUi_Renderer_GL3.cpp")
+        self.header = read(CLIENT / "ui/gl3/RmlUi_Renderer_GL3.h")
+
+    def renderer(self, name):
+        return block(self.source, f"RenderInterface_GL3::{name}(")
+
+    def stack(self, name):
+        return block(self.source, f"RenderInterface_GL3::RenderLayerStack::{name}(")
+
+    def test_partial_allocations_share_one_cleanup_before_failure_returns(self):
+        create = block(self.source, "static bool CreateFramebuffer(")
+        cleanup = block(create, "const auto cleanup =")
+        partial = compact(block(cleanup, "FramebufferData partial_fb"))
+        for member in ("width", "height", "framebuffer", "color_tex_buffer",
+                       "color_render_buffer", "depth_stencil_buffer"):
+            self.assertIn(f".{member} = {member}", partial)
+        self.assertIn(".owns_depth_stencil_buffer = !shared_depth_stencil_buffer", partial)
+        self.assertIn("DestroyFramebuffer(partial_fb);", cleanup)
+        for binding in ("glBindFramebuffer(GL_FRAMEBUFFER, 0);",
+                        "glBindTexture(GL_TEXTURE_2D, 0);",
+                        "glBindRenderbuffer(GL_RENDERBUFFER, 0);"):
+            self.assertGreater(cleanup.index(binding), cleanup.index("DestroyFramebuffer("))
+        self.assertIn("out_fb = {};", cleanup)
+        failure = block(create, "if (framebuffer_status != GL_FRAMEBUFFER_COMPLETE)")
+        self.assertIn("Rml::Log::Message", failure)
+        self.assertLess(failure.index("cleanup();"), failure.index("return false;"))
+        self.assertGreater(create.index("out_fb.framebuffer = framebuffer;"),
+                           create.index("if (framebuffer_status != GL_FRAMEBUFFER_COMPLETE)"))
+        # Zero names stop before binding or allocating storage on a default object.
+        for name, generator in (("framebuffer", "glGenFramebuffers"),
+                                ("color_tex_buffer", "glGenTextures"),
+                                ("color_render_buffer", "glGenRenderbuffers"),
+                                ("depth_stencil_buffer", "glGenRenderbuffers")):
+            with self.subTest(name=name):
+                refused = compact(block(create, f"if (!{name})"))
+                self.assertEqual(refused, "cleanup(); return false;")
+                self.assertLess(create.index(f"{generator}(1, &{name});"),
+                                create.index(f"if (!{name})"))
+                self.assertLess(create.index(f"if (!{name})"),
+                                create.index(f', {name});', create.index(f"if (!{name})")))
+
+    def test_shared_depth_stencil_is_deleted_only_by_its_owner(self):
+        destroy = block(self.source, "static void DestroyFramebuffer(FramebufferData& fb) {")
+        self.assertRegex(compact(destroy),
+                         r"if \(fb.owns_depth_stencil_buffer && fb.depth_stencil_buffer\)\s*"
+                         r"(?:\{\s*)?glDeleteRenderbuffers\(1, &fb.depth_stencil_buffer\);")
+        self.assertTrue(compact(destroy).endswith("fb = {};"))
+        teardown = self.stack("DestroyFramebuffers")
+        self.assertIn("Gfx::DestroyFramebuffer(fb);", teardown)
+        self.assertIn("shared_depth_stencil = 0;", teardown)
+        self.assertIn("layer_framebuffers.clear();", teardown)
+
+    def test_layer_retries_failed_slots_and_keeps_balanced_handles(self):
+        push = self.stack("PushLayer")
+        append = block(push, "if (layers_size == (int)fb_layers.size())")
+        self.assertIn("fb_layers.push_back(Gfx::FramebufferData{});", append)
+        self.assertIn("layer_framebuffers.push_back(0);", append)
+        self.assertNotIn("CreateFramebuffer", append)
+        retry = block(push, "if (!fb.IsValid())")
+        success = block(retry, "if (Gfx::CreateFramebuffer(")
+        self.assertIn("shared_depth_stencil = fb.depth_stencil_buffer;", success)
+        self.assertIn("Gfx::FramebufferData& fb = fb_layers[layers_size];", push)
+        self.assertIn("Gfx::FramebufferAttachment::DepthStencil, shared_depth_stencil)",
+                      compact(retry))
+        self.assertLess(push.index("if (!fb.IsValid())"), push.index("layers_size += 1;"))
+        self.assertNotIn("return", retry)
+        self.assertIn("return GetTopLayerHandle();", push)
+        self.assertIn("layers_size -= 1;", self.stack("PopLayer"))
+        self.assertEqual(compact(block(self.source, "bool IsValid() const")),
+                         "return framebuffer != 0;")
+        self.assertEqual(compact(self.stack("IsLayerUsable")), "return GetLayer(layer).IsValid();")
+
+    def test_fallback_bindings_are_cached_per_push_without_scanning_layers(self):
+        push = compact(self.stack("PushLayer"))
+        self.assertIn("layer_framebuffers[layers_size] = fb.IsValid() ? fb.framebuffer : "
+                      "(layers_size > 0 ? layer_framebuffers[layers_size - 1] : 0);", push)
+        binding = self.stack("GetLayerFramebuffer")
+        self.assertIn("return layer_framebuffers[layer];", binding)
+        for body in (push, binding):
+            self.assertNotRegex(body, r"\b(?:for|while)\s*\(")
+        # Covers a usable target, an invalid target above a usable ancestor, and no ancestor.
+        targets = [0, 0, 31, 0, 0, 47, 0]
+        cached = []
+        for target in targets:
+            cached.append(target if target else (cached[-1] if cached else 0))
+        self.assertEqual(cached, [0, 0, 31, 31, 31, 47, 47])
+
+    def test_failed_top_layer_suppresses_content_before_any_gl_changes(self):
+        self.assertIn("bool HasUnusableTopLayer() const;", self.header)
+        self.assertEqual(compact(self.stack("HasUnusableTopLayer")),
+                         "return layers_size > 0 && !fb_layers[layers_size - 1].IsValid();")
+        geometry = self.renderer("RenderGeometry")
+        geometry_guard = ("if (texture != TexturePostprocess && "
+                          "render_layers.HasUnusableTopLayer())")
+        self.assertEqual(compact(block(geometry, geometry_guard)), "return;")
+        self.assertLess(geometry.index(geometry_guard), geometry.index("Gfx::CompiledGeometryData*"))
+        shader = compact(self.renderer("RenderShader"))
+        self.assertTrue(shader.startswith(
+            "RMLUI_ASSERT(shader_handle && geometry_handle); "
+            "if (render_layers.HasUnusableTopLayer()) { return; }"))
+        mask = compact(self.renderer("RenderToClipMask"))
+        self.assertTrue(mask.startswith("if (render_layers.HasUnusableTopLayer()) { return; }"))
+        self.assertLess(mask.index("return;"), mask.index("glClear(GL_STENCIL_BUFFER_BIT);"))
+
+    def test_texture_storage_errors_delete_and_unbind_before_returning_failure(self):
+        create = block(self.source, "static GLuint CreateTexture(")
+        drain = "for (int attempt = 0; attempt < 16 && glGetError() != GL_NO_ERROR; ++attempt)"
+        self.assertIn(drain, compact(create))
+        storage = create.index("glTexImage2D(")
+        check = create.index("if (glGetError() != GL_NO_ERROR)")
+        self.assertLess(create.index("for (int attempt"), storage)
+        self.assertLess(storage, check)
+        self.assertLess(check, create.index("glTexParameteri("))
+        self.assertEqual(compact(block(create, "if (glGetError() != GL_NO_ERROR)")),
+                         "glDeleteTextures(1, &texture_id); "
+                         "glBindTexture(GL_TEXTURE_2D, 0); return 0;")
+
+    def test_postprocess_retries_consume_failure_and_only_allocate_requested_targets(self):
+        ensure = self.stack("EnsureFramebufferPostprocess")
+        failed = block(ensure, "if (!fb.IsValid() &&")
+        self.assertIn("!Gfx::CreateFramebuffer(fb, width, height, 0,", compact(ensure))
+        self.assertEqual(compact(failed), "return fb;")
+        self.assertEqual(ensure.count("Gfx::CreateFramebuffer("), 1)
+        targets = self.stack("HasPostprocessTargets")
+        self.assertIn("count >= 1 && count <= 3", targets)
+        self.assertIn("for (int index = 0; index < count; ++index)", targets)
+        self.assertEqual(compact(block(targets, "if (!EnsureFramebufferPostprocess(index).IsValid())")),
+                         "return false;")
+        self.assertEqual(compact(self.stack("HasBlendMask")),
+                         "return EnsureFramebufferPostprocess(3).IsValid();")
+
+    def test_clears_require_the_layer_itself_and_end_frame_always_unwinds(self):
+        for name, handle in (("BeginFrame", "render_layers.GetTopLayerHandle()"),
+                             ("PushLayer", "layer_handle")):
+            body = self.renderer(name)
+            guard = block(body, f"if (render_layers.IsLayerUsable({handle}))")
+            self.assertIn("glClear(GL_COLOR_BUFFER_BIT);", guard)
+            self.assertEqual(body.count("glClear(GL_COLOR_BUFFER_BIT);"), 1)
+        end = self.renderer("EndFrame")
+        guard = block(end, "if (render_layers.IsLayerUsable(render_layers.GetTopLayerHandle()) &&")
+        self.assertIn("render_layers.HasPostprocessTargets(1)", compact(end))
+        for call in ("glBlitFramebuffer(", "DrawFullscreenQuad();"):
+            self.assertIn(call, guard)
+            self.assertEqual(end.count(call), 1)
+        self.assertNotIn("render_layers.EndFrame();", guard)
+        self.assertIn("} else { glBindFramebuffer(GL_FRAMEBUFFER, 0); } "
+                      "render_layers.EndFrame();", compact(end))
+        self.assertGreater(end.index("render_layers.EndFrame();"), end.index("DrawFullscreenQuad();"))
+        self.assertGreater(end.index("// Restore GL state."), end.index("render_layers.EndFrame();"))
+
+    def test_blits_and_composites_refuse_invalid_sources_and_destinations(self):
+        blit = self.renderer("BlitLayerToPostprocessPrimary")
+        guard = block(blit, "if (!render_layers.IsLayerUsable(layer_handle) ||")
+        self.assertEqual(compact(guard), "return false;")
+        self.assertIn("!render_layers.HasPostprocessTargets(1)", blit)
+        self.assertLess(blit.index("return false;"), blit.index("glBindFramebuffer("))
+        self.assertTrue(compact(blit).endswith("return true;"))
+        composite = self.renderer("CompositeLayers")
+        guard = block(composite, "if (!render_layers.IsLayerUsable(source_handle) ||")
+        for condition in ("!render_layers.IsLayerUsable(destination_handle)",
+                          "!BlitLayerToPostprocessPrimary(source_handle)", "!RenderFilters(filters)"):
+            self.assertIn(condition, compact(composite))
+        self.assertIn("render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle())", guard)
+        self.assertTrue(compact(guard).endswith("return;"))
+        self.assertLess(composite.index("return;"), composite.index("DrawFullscreenQuad();"))
+        for declaration in ("bool BlitLayerToPostprocessPrimary(", "bool RenderFilters("):
+            self.assertIn(declaration, self.header)
+
+    def test_each_filter_checks_all_its_targets_before_rendering(self):
+        filters = self.renderer("RenderFilters")
+        for kind, requirement in (("Passthrough", "!render_layers.HasPostprocessTargets(2)"),
+                                  ("Blur", "!render_layers.HasPostprocessTargets(2)"),
+                                  ("DropShadow", "!render_layers.HasPostprocessTargets(filter.sigma >= 0.5f ? 3 : 2)"),
+                                  ("ColorMatrix", "!render_layers.HasPostprocessTargets(2)"),
+                                  ("MaskImage", "!render_layers.HasPostprocessTargets(2) || !render_layers.HasBlendMask()")):
+            with self.subTest(kind=kind):
+                case = block(filters, f"case FilterType::{kind}:")
+                self.assertEqual(compact(block(case, f"if ({requirement})")), "return false;")
+                self.assertTrue(compact(case).startswith(f"if ({requirement})"))
+                self.assertLess(case.index("return false;"), case.index("UseProgram(" if kind != "Blur"
+                                                                           else "glDisable("))
+        self.assertTrue(compact(filters).endswith("return true;"))
+
+    def test_save_targets_are_checked_before_texture_allocation_or_drawing(self):
+        texture = self.renderer("SaveLayerAsTexture")
+        mask = self.renderer("SaveLayerAsMaskImage")
+        for body, count in ((texture, 2), (mask, 1)):
+            guard = block(body, "if (!render_layers.IsLayerUsable(render_layers.GetTopLayerHandle()) ||")
+            self.assertIn(f"!render_layers.HasPostprocessTargets({count})", body)
+            self.assertIn("return {};", guard)
+            self.assertIn("render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle())", guard)
+            self.assertLess(body.index("return {};"), body.index("DrawFullscreenQuad();") if body is mask
+                            else body.index("Gfx::CreateTexture("))
+        self.assertIn("!render_layers.HasBlendMask()", mask)
+        self.assertIn("!BlitLayerToPostprocessPrimary(render_layers.GetTopLayerHandle())", mask)
+        failure = block(texture, "if (!BlitLayerToPostprocessPrimary(")
+        self.assertLess(failure.index("glDeleteTextures(1, &render_texture);"), failure.index("return {};"))
+        self.assertIn("return {};", block(texture, "if (render_texture == 0)"))
+
+    def test_all_layer_binds_use_the_fallback_helper(self):
+        self.assertNotRegex(self.source, r"Get(?:Top)?Layer\([^;]*?\)\.framebuffer")
+        for name in ("BeginFrame", "PushLayer", "PopLayer", "CompositeLayers",
+                     "SaveLayerAsTexture", "SaveLayerAsMaskImage"):
+            with self.subTest(name=name):
+                body = self.renderer(name)
+                self.assertRegex(body, r"glBindFramebuffer\(GL_FRAMEBUFFER,\s*"
+                                 r"render_layers.GetLayerFramebuffer\(")
 
 
 class FrameAttributionWiring(unittest.TestCase):
@@ -1818,7 +2159,7 @@ class FrameAttributionWiring(unittest.TestCase):
         for marker in ("bool WorldgenPreview::render(", "bool WorldgenPreview::render_to_backbuffer("):
             self.assertIn("Phase::MenuScene", block(preview, marker))
         backend = read(CLIENT / "ui/gl3/RmlUi_Renderer_GL3.cpp")
-        self.assertIn("Phase::UiFilters", block(backend, "void RenderInterface_GL3::RenderFilters("))
+        self.assertIn("Phase::UiFilters", block(backend, "bool RenderInterface_GL3::RenderFilters("))
         self.assertIn("Phase::ShaderLoad", block(backend, "static bool CreateShaders("))
         self.assertIn("AttributedGl::UseProgram(glUseProgram,",
                       block(backend, "void RenderInterface_GL3::UseProgram("))
@@ -4459,6 +4800,48 @@ class WorldVisualSweepWiring(unittest.TestCase):
         cls.sweep = read(CLIENT / "core/scenarios/WorldVisualSweep.cpp")
         cls.capture = block(read(CLIENT / "core/ScenarioRunnerCapture.cpp"),
                             "void ScenarioRunnerImpl::onPreRenderWorldSweep()")
+
+    def test_native_band_measurements_and_water_audit_use_existing_readback(self):
+        main = read(CLIENT / "main_client.cpp")
+        for text in ("HorizonRowFromTop(", "const auto capture_observation =", "glm::radians(static_cast<double>(capture_observation.vertical_fov_degrees))",
+                     "static_cast<double>(capture_observation.forward[1])", "MeasureHorizonGlow(px, vw, vh, horizon_row)",
+                     "MeasureHorizonRowStep(px, vw, vh, horizon_row)",
+                     "health.sky_band_mean_luminance * 255.0",
+                     "if (glow.judged)", "metrics.horizon_glow = glow;",
+                     "if (row_step.judged)",
+                     "metrics.horizon_row_step_excess = row_step.worst_step_excess;",
+                     "metrics.horizon_bright_band_excess = row_step.bright_band_excess;",
+                     "renderPipeline.measure_water_horizon(eye)", "capture_observation.position[1]",
+                     "metrics.water_mesh_horizon = water;", "if (water.unaudited_chunks != 0)",
+                     'mark_unmeasured("water mesh audit incomplete")',
+                     "renderPipeline.set_water_mesh_audit(capture_verdict != nullptr)"):
+            self.assertIn(re.sub(r"\s+", "", text), re.sub(r"\s+", "", main))
+        pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
+        upload = block(pipeline, "void RenderPipeline::upload_water_mesh(")
+        header = read(CLIENT / "rendering/RenderPipeline.h")
+        self.assertIn("bool m_water_mesh_audit = false;", header)
+        public_api = header.split("class RenderPipeline {", 1)[1].split("private:", 1)[0]
+        self.assertIn("measure_water_horizon", public_api)
+        self.assertIn("set_water_mesh_audit", public_api)
+        self.assertIn("auto& renderPipeline = *render_pipeline_owner; "
+                      "renderPipeline.set_water_mesh_audit(capture_verdict != nullptr);", compact(main))
+        self.assertIn("if (m_water_mesh_audit)", upload)
+        self.assertIn("SummarizeWaterMesh(payload.vertices, payload.indices, origin)", compact(upload))
+        self.assertIn("glm::vec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z)", compact(upload))
+        self.assertIn("previous.water_mesh_summary.reset()", upload)
+        measure = block(pipeline, "WaterMeshHorizonFrame RenderPipeline::measure_water_horizon(")
+        self.assertIn("if (!data.water_mesh_summary.has_value())", measure)
+        self.assertIn("++result.unaudited_chunks;", measure)
+        unload = block(pipeline, "void RenderPipeline::unload_water_resources(")
+        self.assertIn("data.water_mesh_summary.reset()", unload)
+        for text in ("MeasureHorizonRowStep(pixels, fb_w, fb_h, fb_h * 0.5)",
+                     "MeasureAuroraColumnSteps(pixels, fb_w, fb_h)",
+                     'failures.push_back("horizon_row_step:" + c.file)',
+                     'failures.push_back("horizon_bright_band:" + c.file)',
+                     'failures.push_back("aurora_panel_steps:" + c.file)',
+                     '"horizon_row_step_excess"', '"horizon_bright_band_excess"',
+                     '"aurora_column_step_excess"', '"aurora_worst_column_fraction"'):
+            self.assertIn(re.sub(r"\s+", "", text), re.sub(r"\s+", "", self.sweep))
 
     def test_produced_sweep_cells_fail_when_expected_deck_metrics_are_unjudged(self):
         source = re.sub(r"\s+", "", compact(self.sweep))
