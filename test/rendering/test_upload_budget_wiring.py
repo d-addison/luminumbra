@@ -3048,6 +3048,7 @@ class UploadBudgetWiring(unittest.TestCase):
             'src/luminumbra_client/core/HardwareInfo.cpp': 1,
             'src/luminumbra_client/rendering/RenderResourceRegistry.cpp': 2,
             'src/luminumbra_client/rendering/passes/ChunkGeometryPool.cpp': 2,
+            'src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp': 1,
         }
         found = {}
         for path in sorted((ROOT / 'src').rglob('*')):
@@ -3059,6 +3060,9 @@ class UploadBudgetWiring(unittest.TestCase):
         for path, count in infrastructure.items():
             self.assertEqual(found.pop(path, None), count)
         self.assertEqual(found, {'src/luminumbra_client/app/WindowModeControls.cpp': 1})
+        texture = body(read(ROOT / 'src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp'),
+                       'static GLuint CreateTexture(')
+        self.assertIn('attempt < 16 && glGetError() != GL_NO_ERROR', texture)
         readback = body(read(ROOT / 'src/luminumbra_client/app/WindowModeControls.cpp'),
                         'bool ReadPhotoCapturePixels(')
         self.assertEqual(readback.count('query < 8'), 2)
