@@ -25,11 +25,15 @@ template<typename Gate>
 struct IsStdFunctionGate : std::false_type {};
 template<typename Signature>
 struct IsStdFunctionGate<std::function<Signature>> : std::true_type {};
+// NullableGate is the marker; nullable_gate is the deprecated pre-#1739 spelling,
+// still recognized so an empty gate of an older type is treated as open.
+// Remove the legacy spelling once issue #1606 closes.
 template<typename Gate>
 inline constexpr bool kNullableGate =
     std::is_pointer_v<std::remove_cvref_t<Gate>> ||
     IsStdFunctionGate<std::remove_cvref_t<Gate>>::value ||
-    requires { typename std::remove_cvref_t<Gate>::NullableGate; };
+    requires { typename std::remove_cvref_t<Gate>::NullableGate; } ||
+    requires { typename std::remove_cvref_t<Gate>::nullable_gate; };
 
 struct ScalarDiffusionStep {
     std::size_t iteration = 0;
