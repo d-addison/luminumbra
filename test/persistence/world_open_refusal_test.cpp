@@ -66,6 +66,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <stop_token>
@@ -2449,6 +2450,84 @@ void BootSnapshotRunner(Server::ServerWorldRunner& runner, bool active_regions) 
     session->GetWorldSystem()->clear_world(session->GetPhysicsSystem());
 }
 
+struct RegionalBootObservation {
+    std::set<ChunkID> anchor_columns;
+    std::set<ChunkID> columns;
+    std::size_t water_chunks = 0;
+    std::size_t uninited = 0;
+};
+
+RegionalBootObservation ExpectedRegionalBootObservation(GameSession& session,
+                                                        const std::vector<Vec3>& anchors,
+                                                        bool loaded) {
+    RegionalBootObservation expected;
+    const auto& clock = session.GetWorldClock();
+    if (loaded && !clock.can_advance(1)) {
+        return expected;
+    }
+    auto ledger = loaded ? session.GetActiveRegionLedger() : world::ActiveRegionLedger{};
+    const auto projected_clock =
+        loaded ? world::WorldClock(clock.tick() + 1, clock.calendar()) : world::WorldClock(1);
+    ledger.schedule(projected_clock,
+                    std::optional<std::span<const Vec3>>(anchors),
+                    {},
+                    [&session](world::RegionKey key) {
+                        return session.GetActiveRegionLedger().records().at(key).frozen_digest;
+                    });
+    // Independent set oracle: do not ask SelectColumns for its own expected output.
+    // At most 64 fixed rings and 256 admitted crests; duplicate anchors/crests coalesce.
+    const auto admitted = [&ledger](const IVec3& coords) {
+        if (coords.y != 0 || coords.x < Chunk::kPackedMinXz || coords.x > Chunk::kPackedMaxXz ||
+            coords.z < Chunk::kPackedMinXz || coords.z > Chunk::kPackedMaxXz) {
+            return false;
+        }
+        const auto owner =
+            world::ActiveRegionLedger::region_at(Vec3(static_cast<float>(coords.x * CHUNK_SIZE_X),
+                                                      0.0f,
+                                                      static_cast<float>(coords.z * CHUNK_SIZE_Z)));
+        const auto found = ledger.records().find(owner);
+        return found != ledger.records().end() && found->second.state != world::RegionState::Frozen;
+    };
+    for (const auto& anchor : anchors) {
+        if (!world::ActiveRegionLedger::valid_anchor(anchor)) {
+            continue;
+        }
+        const auto centre =
+            Systems::SHIELD_WorldSystem::world_to_chunk_coords(Vec3(anchor.x, 0.0f, anchor.z));
+        constexpr int radius = Systems::RegionalWater::kSimulationRingRadius;
+        for (int dz = -radius; dz <= radius; ++dz) {
+            for (int dx = -radius; dx <= radius; ++dx) {
+                const IVec3 coords(centre.x + dx, 0, centre.z + dz);
+                if (admitted(coords)) {
+                    expected.anchor_columns.insert(Chunk::calculate_id(coords));
+                }
+            }
+        }
+    }
+    expected.columns = expected.anchor_columns;
+    std::size_t admitted_crests = 0;
+    auto* ws = session.GetWorldSystem();
+    for (const auto id : ws->waterfall_crest_columns()) {
+        if (admitted_crests == Systems::RegionalWater::kMaxSimulationSources) {
+            break;
+        }
+        if (admitted(Chunk::decode_id(id))) {
+            ++admitted_crests;
+            expected.columns.insert(id);
+        }
+    }
+    for (const auto id : expected.columns) {
+        const auto column = ws->inspect_water_column(Chunk::decode_id(id));
+        if (column && column->has_water_sim.load()) {
+            ++expected.water_chunks;
+        } else if (expected.anchor_columns.contains(id)) {
+            // Crest-only misses are opportunistic, not a fresh-boot readiness failure.
+            ++expected.uninited;
+        }
+    }
+    return expected;
+}
+
 struct ServerWaterHashes {
     std::string world, chunk, checkpoint;
     Persistence::WorldStreamingStateSubHashes sub, checkpoint_sub;
@@ -2508,11 +2587,12 @@ void ExpectSameServerWaterHashes(const ServerWaterHashes& actual,
     ExpectSameServerSubHashes(actual.checkpoint_sub, actual.sub);
 }
 
-std::shared_ptr<Chunk> PrepareServerWaterChange(GameSession& session) {
+std::shared_ptr<Chunk> PrepareServerWaterChange(GameSession& session,
+                                                const IVec3& coords = IVec3(0, 0, 0)) {
     const int resolution = session.GetWorldSystem()->debug_water_sim_resolution();
     const auto side = static_cast<std::size_t>(resolution);
     const auto cells = side * side;
-    auto chunk = std::make_shared<Chunk>(IVec3(0, 0, 0));
+    auto chunk = std::make_shared<Chunk>(coords);
     chunk->set_state(ChunkState::Idle);
     chunk->sdf_data.assign(std::size_t{17} * 17 * 17, -4.0f);
     chunk->mark_sdf_generated_current_params();
@@ -4654,7 +4734,11 @@ TEST_F(WorldOpenRefusal, LoadedRegionalBootCountsCanonicalWaterColumnsWithoutSet
     Server::ServerWorldRunner original(config, {.owner_continuation = true});
     ASSERT_TRUE(original.Boot()) << original.GetBootError();
     ASSERT_TRUE(original.Session()->ActiveRegionsEnabled());
-    ASSERT_EQ(original.GetBootSettleStats().water_chunks, 9u);
+    ASSERT_EQ(original.Avatars().size(), 1u);
+    const auto fresh_observation = ExpectedRegionalBootObservation(
+        *original.Session(), {original.Avatars().front().position}, false);
+    ASSERT_EQ(fresh_observation.uninited, 0u);
+    ASSERT_EQ(original.GetBootSettleStats().water_chunks, fresh_observation.water_chunks);
     ASSERT_EQ(original.RunFixedTicks(1).ticks_executed, 1u);
     ASSERT_GT(original.SaveFullSnapshot(), 0u);
     const auto expected = ReadServerWaterHashes(original);
@@ -4665,11 +4749,15 @@ TEST_F(WorldOpenRefusal, LoadedRegionalBootCountsCanonicalWaterColumnsWithoutSet
 
     Server::ServerWorldRunner restored(config, {.owner_continuation = true});
     ASSERT_TRUE(restored.Boot()) << restored.GetBootError();
+    ASSERT_EQ(restored.Avatars().size(), 1u);
     const auto& stats = restored.GetBootSettleStats();
     EXPECT_TRUE(stats.water_settle_skipped);
     EXPECT_EQ(stats.iterations, 0);
     EXPECT_GT(stats.water_chunks, 0u);
-    EXPECT_EQ(stats.water_chunks, 9u);
+    const auto loaded_observation = ExpectedRegionalBootObservation(
+        *restored.Session(), {restored.Avatars().front().position}, true);
+    EXPECT_EQ(stats.water_chunks, loaded_observation.water_chunks);
+    EXPECT_EQ(stats.uninited, loaded_observation.uninited);
     EXPECT_EQ(stats.uninited, 0u);
     EXPECT_TRUE(stats.contract_ok());
     EXPECT_TRUE(Server::HeavyBootSettleContract(
@@ -4685,6 +4773,60 @@ TEST_F(WorldOpenRefusal, LoadedRegionalBootCountsCanonicalWaterColumnsWithoutSet
     ASSERT_EQ(restored.RunFixedTicks(1).ticks_executed, 1u);
     ExpectSameServerSimulationHashes(ReadServerWaterHashes(restored),
                                      ReadServerWaterHashes(original));
+}
+
+TEST_F(WorldOpenRefusal, LoadedRegionalBootCountsSavedCrestsOnceWithEmptyAndOverlappingAnchors) {
+    auto config = SnapshotRunnerConfig(RootString(), true);
+    Server::ServerWorldRunner original(config);
+    ASSERT_NO_FATAL_FAILURE(BootSnapshotRunner(original, true));
+    auto* original_session = original.Session();
+    const auto& crests = original_session->GetWorldSystem()->waterfall_crest_columns();
+    ASSERT_FALSE(crests.empty());
+    // The first detected crest cannot be truncated by the crest admission cap.
+    const auto coords = Chunk::decode_id(crests.front());
+    const Vec3 crest_position(static_cast<float>(coords.x * CHUNK_SIZE_X),
+                              0.0f,
+                              static_cast<float>(coords.z * CHUNK_SIZE_Z));
+    const auto column = PrepareServerWaterChange(*original_session, coords);
+    column->mark_water_state_dirty();
+    column->mark_water_data_dirty();
+    original_session->NotifyGroundObjectEdit(crest_position);
+    ASSERT_TRUE(original_session->SaveWorldState());
+    config.world_id = original_session->GetMetadata().worldId;
+    const auto saved_bytes = DiskBytes(original_session->GetWorldSaveDir());
+
+    Server::ServerWorldRunner restored(config);
+    ASSERT_TRUE(restored.Boot()) << restored.GetBootError();
+    auto* session = restored.Session();
+    const auto empty = ExpectedRegionalBootObservation(*session, {}, true);
+    ASSERT_TRUE(empty.anchor_columns.empty());
+    ASSERT_TRUE(empty.columns.contains(column->get_id()));
+    ASSERT_EQ(empty.water_chunks, 1u);
+    EXPECT_EQ(restored.GetBootSettleStats().water_chunks, empty.water_chunks);
+    EXPECT_EQ(restored.GetBootSettleStats().uninited, empty.uninited);
+    EXPECT_EQ(restored.GetBootSettleStats().iterations, 0);
+    EXPECT_TRUE(restored.GetBootSettleStats().water_settle_skipped);
+    session->GetWorldSystem()->SetWaterBootPaused(true);
+    const auto ledger = session->GetActiveRegionLedger().canonical_bytes();
+    const auto clock = session->GetWorldClock().canonical_bytes();
+    const auto hashes = ReadServerWaterHashes(restored);
+    for (const auto& anchors : {std::vector<Vec3>{},
+                                std::vector<Vec3>{crest_position},
+                                std::vector<Vec3>{crest_position, crest_position}}) {
+        session->SetReplicatedSimulationAnchors(anchors);
+        const auto expected = ExpectedRegionalBootObservation(*session, anchors, true);
+        GameSession::BootSettleStats stats;
+        ASSERT_TRUE(session->SettleInitialSimulation({}, stats));
+        EXPECT_EQ(stats.water_chunks, expected.water_chunks);
+        EXPECT_EQ(stats.uninited, expected.uninited);
+        EXPECT_EQ(stats.iterations, 0);
+        EXPECT_TRUE(stats.water_settle_skipped);
+        EXPECT_EQ(session->GetActiveRegionLedger().canonical_bytes(), ledger);
+        EXPECT_EQ(session->GetWorldClock().canonical_bytes(), clock);
+        ExpectSameServerSimulationHashes(ReadServerWaterHashes(restored), hashes);
+        EXPECT_EQ(DiskBytes(session->GetWorldSaveDir()), saved_bytes);
+    }
+    session->GetWorldSystem()->SetWaterBootPaused(false);
 }
 
 TEST_F(WorldOpenRefusal, LoadedRegionalBootObservesEmptyLiveAnchorsFromEmptyLedger) {
@@ -4752,43 +4894,46 @@ TEST_F(WorldOpenRefusal, LoadedRegionalBootProjectsTheFirstLiveTickAnchorList) {
         EXPECT_EQ(DiskBytes(save_dir), saved_bytes);
         EXPECT_TRUE(session->GetWorldSystem()->snapshot_streamed_chunks().empty());
     };
-    const auto observe = [&](const std::vector<Vec3>& anchors, std::size_t expected_uninited) {
+    const auto observe = [&](const std::vector<Vec3>& anchors,
+                             const std::vector<Vec3>& projected_anchors) {
+        const auto observation = ExpectedRegionalBootObservation(*session, projected_anchors, true);
         GameSession::BootSettleStats stats;
         ASSERT_TRUE(session->SettleInitialSimulation(anchors, stats));
         EXPECT_EQ(stats.water_chunks, 0u);
-        EXPECT_EQ(stats.uninited, expected_uninited);
+        EXPECT_EQ(stats.uninited, observation.uninited);
+        EXPECT_EQ(stats.water_chunks, observation.water_chunks);
         EXPECT_EQ(stats.iterations, 0);
         EXPECT_TRUE(stats.water_settle_skipped);
         expect_unchanged();
     };
 
     session->SetReplicatedSimulationAnchors({});
-    observe({}, 0u);
+    observe({}, {});
     session->SetReplicatedSimulationAnchors({spawn});
-    observe({}, 9u);
+    observe({}, {spawn});
     session->SetReplicatedSimulationAnchors(
         std::vector<Vec3>(Systems::RegionalWater::kMaxSimulationAnchors, spawn));
-    observe({}, 9u);
+    observe({}, {spawn});
     session->SetReplicatedSimulationAnchors(
         std::vector<Vec3>(Systems::RegionalWater::kMaxSimulationAnchors + 1, spawn));
     GameSession::BootSettleStats refused;
     EXPECT_THROW(session->SettleInitialSimulation({}, refused), std::invalid_argument);
     expect_unchanged();
     // The cap applies only to the selected list; explicit arguments take precedence.
-    observe({spawn}, 9u);
+    observe({spawn}, {spawn});
     for (const bool valid : {true, false}) {
         const Vec3 anchor = valid ? Vec3(1000000.0f, 0.0f, 1000000.0f)
                                   : Vec3(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f);
         session->SetReplicatedSimulationAnchors({anchor});
-        observe({}, valid ? 9u : 0u);
-        observe({spawn}, 9u);
+        observe({}, {anchor});
+        observe({spawn}, {spawn});
     }
     session->SetReplicatedSimulationAnchors({});
-    observe({spawn}, 9u);
+    observe({spawn}, {spawn});
     // Reload clears the publication, restoring the default spawn projection.
     ASSERT_TRUE(session->LoadWorldStateFrom(save_dir)) << session->GetWorldOpenError();
     session->GetWorldSystem()->SetWaterBootPaused(true);
-    observe({}, 9u);
+    observe({}, {spawn});
     session->GetWorldSystem()->SetWaterBootPaused(false);
 }
 
@@ -4805,7 +4950,10 @@ TEST_F(WorldOpenRefusal, LoadedRegionalSmokeBootProjectsTheFirstLiveTickAnchorLi
         return;
     }
     // Fresh boot still settles the spawn footprint, not the published smoke footprint.
-    ASSERT_EQ(original.GetBootSettleStats().water_chunks, 9u);
+    const auto fresh_observation = ExpectedRegionalBootObservation(
+        *original.Session(), {original.Session()->GetMetadata().spawnPoint}, false);
+    ASSERT_EQ(fresh_observation.uninited, 0u);
+    ASSERT_EQ(original.GetBootSettleStats().water_chunks, fresh_observation.water_chunks);
     ASSERT_EQ(original.GetBootSettleStats().uninited, 0u);
     ASSERT_EQ(original.RunFixedTicks(18).ticks_executed, 18u);
     auto* original_world = original.Session()->GetWorldSystem();
@@ -4820,7 +4968,7 @@ TEST_F(WorldOpenRefusal, LoadedRegionalSmokeBootProjectsTheFirstLiveTickAnchorLi
     ASSERT_NE(column, nullptr);
     ASSERT_TRUE(column->has_water_sim.load());
     // Persist one uninitialized smoke column while retaining the settled spawn water.
-    // This makes the two projections observably different even if all nine were seeded.
+    // This distinguishes the projections even if the complete smoke ring was seeded.
     column->clear_water_data();
     column->mark_sdf_loaded_or_edited();
     ASSERT_GT(original.SaveFullSnapshot(), 0u);
@@ -4839,14 +4987,20 @@ TEST_F(WorldOpenRefusal, LoadedRegionalSmokeBootProjectsTheFirstLiveTickAnchorLi
     GameSession::BootSettleStats smoke_observed;
     const bool smoke_observed_ok =
         session->SettleInitialSimulation({*smoke_anchor}, smoke_observed);
+    const auto smoke_expected = ExpectedRegionalBootObservation(*session, {*smoke_anchor}, true);
     session->SetReplicatedSimulationAnchors({spawn});
     GameSession::BootSettleStats spawn_observed;
     const bool spawn_observed_ok = session->SettleInitialSimulation({}, spawn_observed);
+    const auto spawn_expected = ExpectedRegionalBootObservation(*session, {spawn}, true);
     session->GetWorldSystem()->SetWaterBootPaused(false);
     session->SetReplicatedSimulationAnchors({*smoke_anchor});
     ASSERT_TRUE(observed_ok);
     ASSERT_TRUE(smoke_observed_ok);
     ASSERT_TRUE(spawn_observed_ok);
+    EXPECT_EQ(smoke_observed.water_chunks, smoke_expected.water_chunks);
+    EXPECT_EQ(smoke_observed.uninited, smoke_expected.uninited);
+    EXPECT_EQ(spawn_observed.water_chunks, spawn_expected.water_chunks);
+    EXPECT_EQ(spawn_observed.uninited, spawn_expected.uninited);
     ASSERT_TRUE(spawn_observed.water_chunks != observed.water_chunks ||
                 spawn_observed.uninited != observed.uninited);
     EXPECT_EQ(observed.water_chunks, smoke_observed.water_chunks);
@@ -4918,7 +5072,8 @@ TEST_F(WorldOpenRefusal, LoadedRegionalBootObservesMissingAndEmptyColumnSelectio
     GameSession::BootSettleStats at_cap;
     ASSERT_TRUE(session->SettleInitialSimulation(capped, at_cap));
     EXPECT_EQ(at_cap.water_chunks, 0u);
-    EXPECT_EQ(at_cap.uninited, 9u);
+    const auto capped_observation = ExpectedRegionalBootObservation(*session, capped, true);
+    EXPECT_EQ(at_cap.uninited, capped_observation.uninited);
     EXPECT_EQ(at_cap.iterations, 0);
     EXPECT_TRUE(at_cap.water_settle_skipped);
     const std::vector<Vec3> oversized(Systems::RegionalWater::kMaxSimulationAnchors + 1);
@@ -4937,7 +5092,8 @@ TEST_F(WorldOpenRefusal, LoadedRegionalBootObservesMissingAndEmptyColumnSelectio
         EXPECT_TRUE(stats.water_settle_skipped);
         EXPECT_EQ(stats.iterations, 0);
         EXPECT_EQ(stats.water_chunks, 0u);
-        EXPECT_EQ(stats.uninited, valid ? 9u : 0u);
+        const auto observation = ExpectedRegionalBootObservation(*session, {anchor}, true);
+        EXPECT_EQ(stats.uninited, observation.uninited);
         EXPECT_FALSE(Server::HeavyBootSettleContract(
             stats.water_chunks, stats.uninited, stats.water_settle_skipped, true));
     }
@@ -4991,7 +5147,9 @@ TEST_F(WorldOpenRefusal, LoadedRegionalBootObservesMissingAndEmptyColumnSelectio
     GameSession::BootSettleStats frozen_stats;
     ASSERT_TRUE(session->SettleInitialSimulation({}, frozen_stats));
     EXPECT_EQ(frozen_stats.water_chunks, 0u);
-    EXPECT_EQ(frozen_stats.uninited, 9u);
+    const auto frozen_observation =
+        ExpectedRegionalBootObservation(*session, {session->GetMetadata().spawnPoint}, true);
+    EXPECT_EQ(frozen_stats.uninited, frozen_observation.uninited);
     EXPECT_EQ(frozen_stats.iterations, 0);
     EXPECT_TRUE(frozen_stats.water_settle_skipped);
     EXPECT_FALSE(Server::HeavyBootSettleContract(
@@ -5859,6 +6017,16 @@ TEST_F(WorldOpenRefusal, SaveAsWithTrailingSeparatorRetainsCanonicalPendingEdits
             ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
         }
         const auto ledger = session->GetActiveRegionLedger().encode();
+        // A regional tick can acquire generated crest water, including parked columns.
+        // Full export must retain that complete pre-save inventory exactly once.
+        std::set<ChunkID> expected_export;
+        for (const auto& owned : regions
+                                     ? session->GetWorldSystem()->snapshot_authoritative_chunks()
+                                     : session->GetWorldSystem()->snapshot_streamed_chunks()) {
+            ASSERT_NE(owned, nullptr);
+            ASSERT_TRUE(expected_export.insert(owned->get_id()).second);
+        }
+        ASSERT_TRUE(expected_export.contains(chunk->get_id()));
         Write(canonical / "unrelated/retained.txt", "canonical member");
         const auto destination = root / (regions ? "enabled-export" : "legacy-export") / "";
         ASSERT_TRUE(destination.filename().empty());
@@ -5876,7 +6044,13 @@ TEST_F(WorldOpenRefusal, SaveAsWithTrailingSeparatorRetainsCanonicalPendingEdits
         std::vector<std::string> errors;
         ASSERT_TRUE(WorldSaveService{}.load_world(exported, destination, errors));
         EXPECT_TRUE(errors.empty());
-        ASSERT_EQ(exported.size(), 1u);
+        std::set<ChunkID> exported_ids;
+        for (const auto& exported_chunk : exported.snapshot_chunks()) {
+            ASSERT_NE(exported_chunk, nullptr);
+            ASSERT_TRUE(exported_ids.insert(exported_chunk->get_id()).second);
+        }
+        EXPECT_EQ(exported_ids, expected_export);
+        ASSERT_EQ(exported.size(), expected_export.size());
         ASSERT_NE(exported.find_chunk(chunk->get_id()), nullptr);
         EXPECT_EQ(exported.find_chunk(chunk->get_id())->heightmap_data, chunk->heightmap_data);
         ASSERT_TRUE(session->SaveWorldState());
