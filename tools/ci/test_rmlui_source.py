@@ -171,12 +171,19 @@ def reported_as_symlinks(*paths):
     """
     links = {Path(path) for path in paths}
     lstat = os.lstat
+    rmtree = shutil.rmtree
     def inspect(candidate, *args, **kwargs):
         info = lstat(candidate, *args, **kwargs)
         if Path(candidate) in links:
             return StatFields(info, st_mode=stat.S_IFLNK | 0o777, st_nlink=1)
         return info
-    with mock.patch.object(os, "lstat", side_effect=inspect):
+    def remove_tree(candidate, *args, **kwargs):
+        # Windows' rmtree reads the patched lstat and refuses a reported link; do so on every platform.
+        if Path(candidate) in links:
+            raise OSError("Cannot call rmtree on a symbolic link")
+        return rmtree(candidate, *args, **kwargs)
+    with mock.patch.object(os, "lstat", side_effect=inspect), \
+            mock.patch.object(shutil, "rmtree", side_effect=remove_tree):
         yield
 
 
@@ -1475,7 +1482,8 @@ class DeliveryRefusals(unittest.TestCase):
                 if real:
                     directory_link.unlink()
                 else:
-                    shutil.rmtree(directory_link)
+                    (directory_link / "inner").unlink()
+                    directory_link.rmdir()
                 file_link.unlink()
                 if real:
                     make_symlink(plain_link, "source")
