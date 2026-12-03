@@ -11,12 +11,16 @@ The check refuses a literal timeout below ``FLOOR_SECONDS``. It sees:
 
 * a numeric literal, as the ``timeout=`` keyword or as a positional argument
   (the second positional argument of ``acquire``, which takes ``blocking`` first);
-* a name bound exactly once in the file, at module level, to a numeric literal,
+* a name bound exactly once in the file, at module level, to a numeric value,
   and arithmetic over such values, so a constant cannot hide a short limit.
+  Assignments may be annotated, chained name targets, or flat tuple/list
+  unpacking from a tuple/list of equal length without starred elements.
 
 It does not model anything else: a timeout that comes from a parameter, an
-attribute or a call is not inspected. ``acquire(False)`` and ``acquire(blocking=False)``
-do not wait and are not timeouts.
+attribute or a call is not inspected. Augmented assignments, walrus assignments,
+class-level constants (including attribute access) and names bound in function
+scope are not resolved; a name bound more than once is never a known constant.
+``acquire(False)`` and ``acquire(blocking=False)`` do not wait and are not timeouts.
 
 A short limit is correct only where the test asserts that something must NOT
 finish (or paces a polling loop). That line, or any line of the same call, carries
@@ -49,19 +53,37 @@ def is_number(value):
 
 def module_constants(tree):
     """Names bound exactly once in the whole file, at module level, to a number."""
+    declarations = {node.target for node in ast.walk(tree)
+                    if isinstance(node, ast.AnnAssign) and node.value is None
+                    and isinstance(node.target, ast.Name)}
     stores = {}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+        if (isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+                and node not in declarations):
             stores[node.id] = stores.get(node.id, 0) + 1
         elif isinstance(node, ast.arg):
             stores[node.arg] = stores.get(node.arg, 0) + 2
     constants = {}
     for node in tree.body:
-        if (isinstance(node, ast.Assign) and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name) and stores.get(node.targets[0].id) == 1):
-            value = evaluate(node.value, constants)
-            if value is not None:
-                constants[node.targets[0].id] = value
+        if (isinstance(node, ast.AnnAssign) and node.value is not None
+                and isinstance(node.target, ast.Name)):
+            bindings = [(node.target, node.value)]
+        elif isinstance(node, ast.Assign) and all(isinstance(target, ast.Name)
+                                                  for target in node.targets):
+            bindings = [(target, node.value) for target in node.targets]
+        elif (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], (ast.Tuple, ast.List))
+                and isinstance(node.value, (ast.Tuple, ast.List))
+                and len(node.targets[0].elts) == len(node.value.elts)
+                and all(isinstance(target, ast.Name) for target in node.targets[0].elts)
+                and not any(isinstance(value, ast.Starred) for value in node.value.elts)):
+            bindings = list(zip(node.targets[0].elts, node.value.elts))
+        else:
+            continue
+        # Evaluate every right-hand value before binding any of this assignment's names.
+        resolved = [(target.id, evaluate(value, constants)) for target, value in bindings
+                    if stores.get(target.id) == 1]
+        constants.update((name, value) for name, value in resolved if value is not None)
     return constants
 
 
@@ -172,6 +194,66 @@ class WallClockWaitTests(unittest.TestCase):
         # A name bound twice, or a parameter, is not a known constant.
         self.assertEqual(violations("GUARD = 2\nGUARD = 60\nprocess.wait(timeout=GUARD)\n"), [])
         self.assertEqual(violations("GUARD = 2\ndef f(GUARD):\n    process.wait(timeout=GUARD)\n"), [])
+
+    def test_an_annotated_constant_cannot_hide_a_short_limit(self):
+        source = "GUARD: int = 2\nprocess.wait(timeout=GUARD)\nprocess.wait(timeout=GUARD * 3)\n"
+        self.assertEqual([(line, seconds) for line, _, seconds in violations(source)], [(2, 2), (3, 6)])
+        self.assertEqual(violations("GUARD: int = 60\nprocess.wait(timeout=GUARD)\n"), [])
+        self.assertEqual(violations("GUARD: int = 2\nGUARD = 60\nprocess.wait(timeout=GUARD)\n"), [])
+        self.assertEqual(violations("GUARD: int = unknown\nprocess.wait(timeout=GUARD)\n"), [])
+
+    def test_a_value_less_annotation_does_not_bind_a_name(self):
+        for assignment in ("GUARD = 2", "GUARD: int = 2"):
+            with self.subTest(assignment=assignment):
+                source = "GUARD: int\n" + assignment + "\nprocess.wait(timeout=GUARD)\n"
+                self.assertEqual(violations(source), [(3, "wait", 2)])
+        self.assertEqual(violations("GUARD: int\nprocess.wait(timeout=GUARD)\n"), [])
+
+    def test_chained_constants_cannot_hide_a_short_limit(self):
+        source = "A = B = 2\nprocess.wait(timeout=A)\nprocess.wait(timeout=B * 3)\n"
+        self.assertEqual(violations(source), [(2, "wait", 2), (3, "wait", 6)])
+        self.assertEqual(violations("A = B = 60\nprocess.wait(timeout=B)\n"), [])
+        self.assertEqual(violations("A = B = unknown\nprocess.wait(timeout=A)\n"), [])
+        self.assertEqual(violations("A = B = 2\nA = B = 60\nprocess.wait(timeout=A)\n"), [])
+        self.assertEqual(violations("A = B = 2\nA = 60\nprocess.wait(timeout=B)\n"), [(3, "wait", 2)])
+        self.assertEqual(violations("A = obj.guard = 2\nprocess.wait(timeout=A)\n"), [])
+
+    def test_unpacked_constants_cannot_hide_a_short_limit(self):
+        for target in ("A, B", "[A, B]"):
+            for value in ("2, 60", "[2, 60]"):
+                with self.subTest(target=target, value=value):
+                    source = (target + " = " + value + "\nprocess.wait(timeout=A)\n"
+                              "process.wait(timeout=B)\nprocess.wait(timeout=A * 3)\n")
+                    self.assertEqual(violations(source), [(2, "wait", 2), (4, "wait", 6)])
+        self.assertEqual(violations("A, B = 60, 2\nA = 90\nprocess.wait(timeout=B)\n"), [(3, "wait", 2)])
+
+    def test_unsupported_unpacking_is_not_resolved(self):
+        assignments = ("A, *B = 2, 60", "A, B = 2, 60, 90", "A, B = [2]",
+                       "A, B = values", "A, B = 2, *values", "A, obj.guard = 2, 60",
+                       "A, (B, C) = 2, (60, 90)", "A, B = C, D = 2, 60")
+        for assignment in assignments:
+            with self.subTest(assignment=assignment):
+                self.assertEqual(violations(assignment + "\nprocess.wait(timeout=A)\n"), [])
+        self.assertEqual(violations("A, B = unknown, 60\nprocess.wait(timeout=A)\n"), [])
+        self.assertEqual(violations("A, B = 2, A\nprocess.wait(timeout=B)\n"), [])
+        self.assertEqual(violations("A, B = 2, 60\nA = 60\nprocess.wait(timeout=A)\n"), [])
+        self.assertEqual(violations("A, A = 2, 2\nprocess.wait(timeout=A)\n"), [])
+
+    def test_documented_constant_resolution_limits_are_not_flagged(self):
+        sources = ("GUARD = 2\nGUARD += 1\nprocess.wait(timeout=GUARD)\n",
+                   "(GUARD := 2)\nprocess.wait(timeout=GUARD)\n",
+                   "process.wait(timeout=(GUARD := 2))\n",
+                   "GUARD = 60\n(GUARD := 2)\nprocess.wait(timeout=GUARD)\n",
+                   "class Cls:\n    GUARD = 2\nprocess.wait(timeout=Cls.GUARD)\n",
+                   "class Cls:\n    GUARD: int = 2\nprocess.wait(timeout=GUARD)\n",
+                   "class Cls:\n    GUARD: int = 2\n    def f(self):\n"
+                   "        process.wait(timeout=self.GUARD)\n",
+                   "def f():\n    GUARD = 2\n    process.wait(timeout=GUARD)\n",
+                   "def f():\n    GUARD: int = 2\n    process.wait(timeout=GUARD)\n",
+                   "obj.GUARD: int = 2\nprocess.wait(timeout=obj.GUARD)\n")
+        for source in sources:
+            with self.subTest(source=source):
+                self.assertEqual(violations(source), [])
 
     def test_only_waits_on_a_literal_timeout_are_in_scope(self):
         source = ("time.sleep(2)\n"
