@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -172,9 +173,49 @@ class RepositoryTests(unittest.TestCase):
 
     def test_encoded_nul_path_is_broken_without_crashing(self):
         self.track_doc(url(self.first, "src/%00.txt"))
-        findings = gate.check(self.root)
+        with mock.patch.object(gate, "git", wraps=gate.git) as calls:
+            findings = gate.check_links(self.root, gate.scan(self.root), fetch_missing=True)
         self.assertEqual([f.condition for f in findings], ["BROKEN-PIN"])
+        self.assertEqual([call.args[1] for call in calls.call_args_list], ["ls-files"])
         self.assertEqual(self.run_main()[0], 1)
+
+    def test_blob_roots_are_malformed_and_tree_roots_are_valid(self):
+        root = url(self.first)
+        self.track_doc("\n".join((root, root + "/", root + "#L1", root + ".", root + "/.",
+                                  url(self.first, kind="tree"), url(self.first, kind="tree") + "/")))
+        findings = gate.check(self.root)
+        self.assertEqual([(f.link.file, f.link.line, f.condition) for f in findings],
+                         [("docs/links.md", line, "MALFORMED-LINK") for line in range(1, 6)])
+        status, output = self.run_main()
+        self.assertEqual(status, 1)
+        self.assertIn("7 checked, 5 broken, 0 unavailable", output)
+        self.assertIn("a blob link needs a path", output)
+        self.assertIn("use a tree link for the repository root", output)
+
+    def test_malformed_blob_root_never_probes_or_fetches_absent_commit(self):
+        self.track_doc(url("0" * 40))
+        links = gate.scan(self.root)
+        with mock.patch.object(gate, "git", wraps=gate.git) as calls:
+            findings = gate.check_links(self.root, links, fetch_missing=True)
+        self.assertEqual([f.condition for f in findings], ["MALFORMED-LINK"])
+        calls.assert_not_called()
+
+    def test_scan_line_numbers_use_bounded_memory(self):
+        link = url(self.first, "src/old_name.txt")
+        half = 2 * 1024 * 1024
+        self.track_doc("\n" * half + link + "\n" * half + link, "newlines.md")
+        self.track_doc(link + " " + link + "\n\n" + link + "\r" + link + "\n" + link)
+        file_size = (self.root / "newlines.md").stat().st_size
+        tracemalloc.start()
+        try:
+            links = gate.scan(self.root)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual([(item.file, item.line) for item in links],
+                         [("docs/links.md", line) for line in (1, 1, 3, 3, 4)]
+                         + [("newlines.md", half + 1), ("newlines.md", 2 * half + 1)])
+        self.assertLess(peak, 3 * file_size)
 
     def shallow_clone(self):
         self.git("config", "uploadpack.allowAnySHA1InWant", "true")
@@ -204,11 +245,157 @@ class RepositoryTests(unittest.TestCase):
         (clone / "docs/links.md").write_text(url(self.first, "src/new_name.txt"), encoding="utf-8")
         self.assertEqual([f.condition for f in gate.check(clone, fetch_missing=True)], ["BROKEN-PIN"])
 
+    def test_old_git_cannot_lazily_fetch_missing_blobs(self):
+        clone = self.shallow_clone()
+        self.git("fetch", "--no-tags", "--depth=1", "--filter=blob:none", "origin", self.first, root=clone)
+        blob = self.git("rev-parse", self.first + ":src/old_name.txt")
+        self.assertIn("?" + blob, self.git("rev-list", "--objects", self.first, "--missing=print", root=clone))
+        original_run = subprocess.run
+
+        def old_git(*args, **kwargs):
+            kwargs.get("env", {}).pop("GIT_NO_LAZY_FETCH", None)
+            return original_run(*args, **kwargs)
+
+        with mock.patch.object(gate.subprocess, "run", side_effect=old_git):
+            self.assertEqual(gate.check(clone), [])
+            self.assertNotEqual(gate.git(clone, "cat-file", "-e", self.first + ":src/old_name.txt").returncode, 0)
+
+    def test_git_transport_policy_preserves_explicit_fetch_environment(self):
+        clone = self.shallow_clone()
+        with mock.patch.dict(os.environ, GIT_ALLOW_PROTOCOL="file"):
+            with mock.patch.object(gate.subprocess, "run", wraps=subprocess.run) as calls:
+                self.assertEqual(gate.check(clone, fetch_missing=True), [])
+        for call in calls.call_args_list:
+            expected = "file" if call.args[0][1] == "fetch" else "none"
+            self.assertEqual(call.kwargs["env"]["GIT_ALLOW_PROTOCOL"], expected)
+            self.assertEqual(call.kwargs["env"]["GIT_NO_LAZY_FETCH"], "1")
+            self.assertEqual(call.kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+
+        with mock.patch.object(gate.subprocess, "run") as calls:
+            gate.git(clone, "fetch", "origin", self.first, network=True)
+        self.assertNotIn("GIT_ALLOW_PROTOCOL", calls.call_args.kwargs["env"])
+
+    def treeless_clone(self):
+        self.shallow_clone()
+        clone = Path(self.workspace.name) / "treeless"
+        self.git("clone", "--filter=tree:0", self.root.as_uri(), str(clone))
+        return clone
+
+    def test_treeless_clone_reports_unavailable_and_fetches_only_trees(self):
+        clone = self.treeless_clone()
+        historical_path = self.first + ":src/old_name.txt"
+        tree = self.git("rev-parse", self.first + "^{tree}")
+        blob = self.git("rev-parse", historical_path)
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "notes", "add", "-m", "Commit metadata", self.first, root=clone)
+        self.git("config", "log.showNotes", "true", root=clone)
+        # Emulate older Git so transport blocking, rather than version, controls probes.
+        original_run = subprocess.run
+
+        def old_git(*args, **kwargs):
+            kwargs.get("env", {}).pop("GIT_NO_LAZY_FETCH", None)
+            return original_run(*args, **kwargs)
+
+        with mock.patch.object(gate.subprocess, "run", side_effect=old_git):
+            findings = gate.check(clone)
+            self.assertEqual([f.condition for f in findings], ["UNAVAILABLE-TREE"])
+            status, output = self.run_main(clone)
+            self.assertEqual(status, 2)
+            self.assertIn(self.first[:12], output)
+            self.assertIn("trees are unavailable", output)
+            self.assertIn("fetch them or use --fetch-missing", output)
+            self.assertIn("src/old_name.txt", output)
+            self.assertIn("1 checked, 0 broken, 1 unavailable", output)
+            (clone / "docs/links.md").write_text("\n".join((url(self.first, "src/old_name.txt"),
+                                                          url(self.first, "src/space%20name.txt"),
+                                                          url(self.first, "src/old_name.txt"))), encoding="utf-8")
+            with mock.patch.object(gate, "git", wraps=gate.git) as calls:
+                self.assertEqual(gate.check(clone, fetch_missing=True), [])
+            fetches = [call for call in calls.call_args_list if call.args[1] == "fetch"]
+            self.assertEqual([call.args[1:] for call in fetches],
+                             [("fetch", "--no-tags", "--filter=blob:none", "origin", tree)])
+            self.assertTrue(fetches[0].kwargs["network"])
+            self.assertEqual(sum(call.args[1] == "ls-tree" for call in calls.call_args_list), 2)
+            self.assertEqual(self.run_main(clone, "--fetch-missing")[0], 0)
+            self.assertNotEqual(gate.git(clone, "cat-file", "-e", historical_path).returncode, 0)
+            self.assertIn("?" + blob, self.git("rev-list", "--objects", "--all", "--missing=print", root=clone))
+            (clone / "docs/links.md").write_text(url(self.first, "missing"), encoding="utf-8")
+            self.assertEqual([f.condition for f in gate.check(clone, fetch_missing=True)], ["BROKEN-PIN"])
+
+    def test_treeless_fetch_failure_is_cached_and_stays_unavailable(self):
+        clone = self.treeless_clone()
+        (clone / "docs/links.md").write_text("\n".join((url(self.first, "src/old_name.txt"),
+                                                      url(self.first, "missing"),
+                                                      url(self.first, "src/old_name.txt"))), encoding="utf-8")
+        with mock.patch.object(gate, "git", wraps=gate.git) as calls:
+            findings = gate.check(clone, fetch_missing=True, remote="nonexistent")
+        self.assertEqual([f.condition for f in findings], ["UNAVAILABLE-TREE"] * 3)
+        self.assertEqual(sum(call.args[1] == "fetch" for call in calls.call_args_list), 1)
+        self.assertEqual(sum(call.args[1] == "ls-tree" for call in calls.call_args_list), 2)
+        self.assertEqual(self.run_main(clone, "--fetch-missing", "--remote", "nonexistent")[0], 2)
+
+    def test_treeless_unreadable_tree_identity_never_fetches(self):
+        clone = self.treeless_clone()
+        original_git = gate.git
+        for returncode, output in ((1, b""), (0, b""), (0, b"invalid\n")):
+            with self.subTest(returncode=returncode, output=output):
+                def unreadable_tree(root, *arguments, **kwargs):
+                    if arguments[0] == "log":
+                        return subprocess.CompletedProcess(arguments, returncode, output, b"")
+                    return original_git(root, *arguments, **kwargs)
+
+                with mock.patch.object(gate, "git", side_effect=unreadable_tree) as calls:
+                    findings = gate.check(clone, fetch_missing=True)
+                self.assertEqual([f.condition for f in findings], ["UNAVAILABLE-TREE"])
+                self.assertFalse(any(call.args[1] == "fetch" for call in calls.call_args_list))
+
+    def test_treeless_main_fetches_and_mixed_findings_exit_broken(self):
+        clone = self.treeless_clone()
+        valid = url(self.first, "src/old_name.txt")
+        (clone / "docs/links.md").write_text(valid + "\n" + url(self.first), encoding="utf-8")
+        status, output = self.run_main(clone)
+        self.assertEqual(status, 1)
+        self.assertIn("2 checked, 1 broken, 1 unavailable", output)
+        (clone / "docs/links.md").write_text(valid, encoding="utf-8")
+        self.assertEqual(self.run_main(clone, "--fetch-missing")[0], 0)
+        self.assertNotEqual(gate.git(clone, "cat-file", "-e", self.first + ":src/old_name.txt").returncode, 0)
+
+    def test_treeless_failed_fetch_with_partial_trees_stays_unavailable(self):
+        clone = self.treeless_clone()
+        original_git = gate.git
+
+        def fail_after_fetch(root, *arguments, **kwargs):
+            result = original_git(root, *arguments, **kwargs)
+            if arguments[0] == "fetch":
+                self.assertEqual(result.returncode, 0)
+                return subprocess.CompletedProcess(result.args, 1, result.stdout, result.stderr)
+            return result
+
+        with mock.patch.object(gate, "git", side_effect=fail_after_fetch):
+            findings = gate.check(clone, fetch_missing=True)
+        self.assertEqual([f.condition for f in findings], ["UNAVAILABLE-TREE"])
+        self.assertEqual(gate.check(clone), [])
+
+    def test_treeless_successful_fetch_without_trees_stays_unavailable(self):
+        clone = self.treeless_clone()
+        original_git = gate.git
+
+        def fetch_without_trees(root, *arguments, **kwargs):
+            if arguments[0] == "fetch":
+                return subprocess.CompletedProcess(arguments, 0, b"", b"")
+            return original_git(root, *arguments, **kwargs)
+
+        with mock.patch.object(gate, "git", side_effect=fetch_without_trees) as calls:
+            findings = gate.check(clone, fetch_missing=True)
+        self.assertEqual([f.condition for f in findings], ["UNAVAILABLE-TREE"])
+        self.assertEqual(sum(call.args[1] == "fetch" for call in calls.call_args_list), 1)
+        self.assertEqual(sum(call.args[1] == "ls-tree" for call in calls.call_args_list), 2)
+
     def test_fetch_failure_stays_unavailable_and_remote_option(self):
         clone = self.shallow_clone()
         self.git("remote", "rename", "origin", "fixture", root=clone)
         self.assertEqual(self.run_main(clone, "--fetch-missing", "--remote", "fixture")[0], 0)
-        (clone / "docs/links.md").write_text(url("0" * 40, "missing") + "\n" + url("0" * 40), encoding="utf-8")
+        (clone / "docs/links.md").write_text(url("0" * 40, "missing") + "\n" + url("0" * 40, kind="tree"), encoding="utf-8")
         with mock.patch.object(gate, "git", wraps=gate.git) as calls:
             findings = gate.check(clone, fetch_missing=True, remote="fixture")
         self.assertEqual([f.condition for f in findings], ["UNAVAILABLE-COMMIT"] * 2)
@@ -219,8 +406,8 @@ class RepositoryTests(unittest.TestCase):
         clone = self.shallow_clone()
         original_git = gate.git
 
-        def fail_after_fetch(root, *arguments):
-            result = original_git(root, *arguments)
+        def fail_after_fetch(root, *arguments, **kwargs):
+            result = original_git(root, *arguments, **kwargs)
             if arguments[0] == "fetch":
                 self.assertEqual(result.returncode, 0)
                 return subprocess.CompletedProcess(result.args, 1, result.stdout, result.stderr)
