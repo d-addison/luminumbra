@@ -26,6 +26,10 @@
 #include <utility>
 
 namespace Luminumbra::Rendering {
+#if defined(LUMINUMBRA_TEST_RESIDENCY_ADMISSION)
+// Defined by the residency tests only; production builds have no checkpoint calls.
+void FarVolumeResidencyAdmissionCheckpoint(std::size_t tier, bool build, bool rejection);
+#endif
 namespace {
 // Construction and residency selection guarantee these values are present.
 template<typename Optional>
@@ -474,8 +478,12 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
         }
         return best;
     };
-    const auto fits = [](const World::FarVolumeMemoryPool& pool, std::uint64_t bytes) {
-        return bytes <= pool.limit() && pool.used() <= pool.limit() - bytes;
+    const auto fits_at =
+        [](const World::FarVolumeMemoryPool& pool, std::uint64_t used, std::uint64_t bytes) {
+            return bytes <= pool.limit() && used <= pool.limit() - bytes;
+        };
+    const auto fits = [&](const World::FarVolumeMemoryPool& pool, std::uint64_t bytes) {
+        return fits_at(pool, pool.used(), bytes);
     };
     const auto ready = [](const Entry& entry) {
         return entry.eligibility == FarVolumeEligibility::Ready && entry.completion.has_value();
@@ -550,9 +558,12 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
                 break;
             }
         }
-        // Everything else is decided in canonical order. Every step uploads or
-        // rejects one retained completion, so a frame with an attempt progresses.
+        // One restart per tier per frame bounds work if worker charges change.
+        bool restarted = false;
+        // Everything else is decided in canonical order against one charge
+        // snapshot. A step uploads, rejects, restarts once, or stops this tier.
         while (!refused && result.upload_attempts != limits.uploads) {
+            const auto used = pool.used();
             std::array<Entry*, 2> fitting{};
             Entry* farthest_blocked = nullptr;
             Entry* invalid = nullptr;
@@ -564,7 +575,7 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
                 const auto bytes = UploadBytes(entry.completion->mesh());
                 if (!bytes || *bytes > limits.upload_bytes) {
                     invalid = &entry;
-                } else if (!fits(pool, *bytes)) {
+                } else if (!fits_at(pool, used, *bytes)) {
                     if (!farthest_blocked || nearer(*farthest_blocked, entry))
                         farthest_blocked = &entry;
                 } else if (*bytes > limits.upload_bytes - result.upload_bytes) {
@@ -595,6 +606,9 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
                 const auto bytes = UploadBytes(entry.completion->mesh());
                 return bytes && *bytes <= limits.upload_bytes && !fits(pool, *bytes);
             };
+#if defined(LUMINUMBRA_TEST_RESIDENCY_ADMISSION)
+            FarVolumeResidencyAdmissionCheckpoint(n, false, false);
+#endif
             Entry* admitted = nullptr;
             for (auto* entry = next_nearest(tier, nullptr, blocked); entry;
                  entry = next_nearest(tier, entry, blocked)) {
@@ -604,6 +618,19 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
                 }
             }
             if (!admitted) {
+#if defined(LUMINUMBRA_TEST_RESIDENCY_ADMISSION)
+                FarVolumeResidencyAdmissionCheckpoint(n, false, true);
+#endif
+                // The scan found every Ready entry blocked at `used`. A worker
+                // release can invalidate both that set and Headroom's refusal.
+                // Revalidate at the rejection decision; retain all completions
+                // when charges keep changing, for the next frame to retry.
+                if (pool.used() != used) {
+                    if (restarted)
+                        break;
+                    restarted = true;
+                    continue;
+                }
                 count_upload(n);
                 Reject(*farthest_blocked, result);
                 continue;
@@ -687,7 +714,9 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
             }
             return static_cast<Entry*>(nullptr);
         };
+        bool restarted = false;
         for (bool pump = true; !exhausted(); pump = false) {
+            const auto used = pool.used();
             auto* gate = claimant();
             // Motion orders only builds that fit without overtaking the gate.
             for (const auto i : tier.order) {
@@ -738,6 +767,18 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
                            state == FarVolumeEligibility::Building;
                 }))
                 break;
+#if defined(LUMINUMBRA_TEST_RESIDENCY_ADMISSION)
+            FarVolumeResidencyAdmissionCheckpoint(n, true, true);
+#endif
+            // Claimant/blocked walks may have sampled charges before a worker
+            // release. Only latch against the same still-blocked memory state.
+            if (pool.used() != used ||
+                fits_at(pool, used, refused->desired->build_headroom_bytes)) {
+                if (restarted)
+                    break;
+                restarted = true;
+                continue;
+            }
             count_build();
             Reject(*refused, result);
         }

@@ -44,6 +44,50 @@
 #include <vector>
 
 namespace {
+// The common_tests target enables checkpoints in the implementation, without
+// exposing a production-header seam or adding production hot-path work.
+struct AdmissionInterleave;
+AdmissionInterleave*& ActiveAdmissionInterleave() {
+    static thread_local AdmissionInterleave* active = nullptr;
+    return active;
+}
+struct AdmissionInterleave {
+    AdmissionInterleave(Luminumbra::World::FarVolumeMemoryLease& lease,
+                        bool for_build,
+                        bool at_rejection,
+                        std::uint64_t release_bytes,
+                        std::size_t releases)
+        : pressure(lease)
+        , build(for_build)
+        , rejection(at_rejection)
+        , bytes(release_bytes)
+        , remaining(releases)
+        , previous(std::exchange(ActiveAdmissionInterleave(), this)) {}
+    ~AdmissionInterleave() {
+        ActiveAdmissionInterleave() = previous;
+    }
+    Luminumbra::World::FarVolumeMemoryLease& pressure;
+    bool build, rejection;
+    std::uint64_t bytes;
+    std::size_t remaining, calls = 0;
+    AdmissionInterleave* previous;
+};
+} // namespace
+
+namespace Luminumbra::Rendering {
+void FarVolumeResidencyAdmissionCheckpoint(std::size_t tier, bool build, bool rejection) {
+    auto* active = ActiveAdmissionInterleave();
+    if (!active || tier != 4 || active->build != build || active->rejection != rejection)
+        return;
+    ++active->calls;
+    if (active->remaining != 0) {
+        --active->remaining;
+        active->pressure.Uncharge(active->bytes);
+    }
+}
+} // namespace Luminumbra::Rendering
+
+namespace {
 Luminumbra::World::FarWorldAuthorityProducer::CaptureClock SourceCaptureClock() {
     return {[](const void*) noexcept -> std::uint64_t { return 0; }, nullptr, 1};
 }
@@ -1194,6 +1238,179 @@ void AwaitAdmissionCompletion(AdmissionFixture& state,
     }
 }
 } // namespace
+
+TEST_P(FarVolumeResidencyMotion, ScratchReleaseBetweenUploadScanAndDecisionDoesNotLatch) {
+    JobSystem jobs;
+    jobs.startup(2);
+    for (const bool multiple : {false, true}) {
+        for (const bool at_rejection : {false, true}) {
+            SCOPED_TRACE(multiple);
+            SCOPED_TRACE(at_rejection);
+            AdmissionFixture state(jobs, GetParam().motion);
+            const std::array tiles{WetWanted(kAdmissionWest), WetWanted(kAdmissionEast)};
+            const auto requests = std::span(tiles).first(multiple ? 2 : 1);
+            ASSERT_NO_FATAL_FAILURE(
+                ReadyAdmissionTiles(state, requests, AdmissionProducer({kAdmissionWest})));
+            const auto west = state.Observe(kAdmissionWest);
+            ASSERT_GT(west.ready_upload_bytes, 0u);
+            if (multiple) {
+                ASSERT_GT(state.Observe(kAdmissionEast).ready_upload_bytes,
+                          west.ready_upload_bytes);
+                ASSERT_LT(state.Nearest(kAdmissionWest), state.Nearest(kAdmissionEast));
+            }
+            FarVolumeMemoryLease pressure(*state.pool);
+            ASSERT_TRUE(pressure.TryCharge(state.Free()));
+            // Model a worker returning scratch, either before the admission walk
+            // or after Headroom refused. Only the nearer/smaller completion fits.
+            AdmissionInterleave interleave(
+                pressure, false, at_rejection, west.ready_upload_bytes, 1);
+            const auto frame = state.Advance(0, 1);
+            EXPECT_EQ(interleave.calls, 1u);
+            EXPECT_EQ(frame.rejected, 0u);
+            EXPECT_FALSE(frame.horizon_refused);
+            EXPECT_EQ(frame.upload_attempts, 1u);
+            EXPECT_EQ(frame.uploaded, 1u);
+            EXPECT_EQ(frame.evicted, 0u);
+            EXPECT_EQ(state.State(kAdmissionWest), FarVolumeEligibility::Settled);
+            EXPECT_NE(state.owner.Resource(kAdmissionWest), nullptr);
+            if (multiple) {
+                const auto east = state.Observe(kAdmissionEast);
+                EXPECT_EQ(east.eligibility, FarVolumeEligibility::Ready);
+                EXPECT_GT(east.cpu_bytes, 0u);
+                EXPECT_GT(east.ready_upload_bytes, 0u);
+            }
+        }
+    }
+}
+
+TEST_P(FarVolumeResidencyMotion, ChangingUploadChargesRestartOnceThenRetainCompletion) {
+    JobSystem jobs;
+    jobs.startup(2);
+    for (const std::size_t releases : {1u, 2u}) {
+        SCOPED_TRACE(releases);
+        AdmissionFixture state(jobs, GetParam().motion);
+        const std::array tiles{WetWanted(kAdmissionWest)};
+        ASSERT_NO_FATAL_FAILURE(ReadyAdmissionTiles(state, tiles, AdmissionProducer()));
+        const auto ready = state.Observe(kAdmissionWest);
+        ASSERT_GT(ready.ready_upload_bytes, 2u);
+        FarVolumeMemoryLease pressure(*state.pool);
+        ASSERT_TRUE(pressure.TryCharge(state.Free()));
+        AdmissionInterleave interleave(pressure, false, true, 1, releases);
+        const auto frame = state.Advance(0, 1);
+        EXPECT_EQ(interleave.calls, 2u);
+        EXPECT_EQ(frame.evicted, 0u);
+        EXPECT_EQ(frame.uploaded, 0u);
+        if (releases == 1) {
+            // The retry sees stable, insufficient room: preserve the usual latch.
+            EXPECT_EQ(frame.rejected, 1u);
+            EXPECT_EQ(frame.upload_attempts, 1u);
+            EXPECT_EQ(state.State(kAdmissionWest), FarVolumeEligibility::RequestRejected);
+        } else {
+            EXPECT_EQ(frame.rejected, 0u);
+            EXPECT_EQ(frame.upload_attempts, 0u);
+            const auto kept = state.Observe(kAdmissionWest);
+            EXPECT_EQ(kept.eligibility, FarVolumeEligibility::Ready);
+            EXPECT_EQ(kept.cpu_bytes, ready.cpu_bytes);
+            EXPECT_EQ(kept.ready_upload_bytes, ready.ready_upload_bytes);
+            pressure.Reset();
+            const auto retry = state.Advance(0, 1);
+            EXPECT_EQ(retry.rejected, 0u);
+            EXPECT_EQ(retry.uploaded, 1u);
+            EXPECT_EQ(state.State(kAdmissionWest), FarVolumeEligibility::Settled);
+        }
+    }
+}
+
+TEST_P(FarVolumeResidencyMotion, ScratchReleaseBeforeBuildRefusalRestartsWithoutLatch) {
+    JobSystem jobs;
+    jobs.startup(2);
+    // Enough room, still blocked but stable on retry, and repeated changes.
+    for (const std::size_t releases : {0u, 1u, 2u}) {
+        SCOPED_TRACE(releases);
+        AdmissionFixture state(jobs, GetParam().motion);
+        auto request = WetWanted(kAdmissionWest);
+        request.build_headroom_bytes = 1024;
+        ASSERT_NO_FATAL_FAILURE(AddAdmissionTiles(state, std::array{request}));
+        FarVolumeMemoryLease pressure(*state.pool);
+        ASSERT_TRUE(pressure.TryCharge(state.Free()));
+        AdmissionInterleave interleave(pressure,
+                                       true,
+                                       true,
+                                       releases == 0 ? pressure.bytes() : 1,
+                                       releases == 0 ? 1 : releases);
+        const auto frame = state.Advance(1, 0, AdmissionProducer());
+        EXPECT_EQ(frame.evicted, 0u);
+        if (releases == 0) {
+            EXPECT_EQ(interleave.calls, 1u);
+            EXPECT_EQ(frame.rejected, 0u);
+            EXPECT_EQ(frame.build_attempts, 1u);
+            EXPECT_EQ(frame.dispatched, 1u);
+            EXPECT_EQ(state.State(kAdmissionWest), FarVolumeEligibility::Building);
+        } else if (releases == 1) {
+            EXPECT_EQ(interleave.calls, 2u);
+            EXPECT_EQ(frame.rejected, 1u);
+            EXPECT_EQ(frame.build_attempts, 1u);
+            EXPECT_EQ(frame.dispatched, 0u);
+            EXPECT_EQ(state.State(kAdmissionWest), FarVolumeEligibility::RequestRejected);
+        } else {
+            EXPECT_EQ(interleave.calls, 2u);
+            EXPECT_EQ(frame.rejected, 0u);
+            EXPECT_EQ(frame.build_attempts, 0u);
+            EXPECT_EQ(frame.dispatched, 0u);
+            EXPECT_EQ(state.State(kAdmissionWest), FarVolumeEligibility::Wanted);
+            pressure.Reset();
+            const auto retry = state.Advance(1, 0, AdmissionProducer());
+            EXPECT_EQ(retry.rejected, 0u);
+            EXPECT_EQ(retry.dispatched, 1u);
+        }
+    }
+}
+
+TEST_P(FarVolumeResidencyMotion, ScratchReleaseMakesPreviouslyInsufficientVictimAdmissible) {
+    JobSystem jobs;
+    jobs.startup(2);
+    for (const bool build : {false, true}) {
+        SCOPED_TRACE(build);
+        AdmissionFixture state(jobs, GetParam().motion);
+        const std::array parents{Wanted(FarTileParent(kAdmissionSouthEast))};
+        const std::array detail{WetWanted(kAdmissionSouthEast)};
+        ASSERT_NO_FATAL_FAILURE(SettleAdmissionTiles(state, parents, AdmissionProducer()));
+        ASSERT_NO_FATAL_FAILURE(
+            SettleAdmissionTiles(state, detail, AdmissionProducer({kAdmissionSouthEast})));
+        const auto victim = state.Observe(kAdmissionSouthEast);
+        ASSERT_GT(victim.gpu_bytes, 0u);
+        ASSERT_LT(state.Nearest(kAdmissionWest), state.Nearest(kAdmissionSouthEast));
+        auto request = WetWanted(kAdmissionWest);
+        std::uint64_t bytes = 0;
+        if (build) {
+            request.build_headroom_bytes = victim.gpu_bytes + 1;
+            bytes = request.build_headroom_bytes;
+            ASSERT_NO_FATAL_FAILURE(AddAdmissionTiles(state, std::array{request}));
+        } else {
+            ASSERT_NO_FATAL_FAILURE(
+                ReadyAdmissionTiles(state, std::array{request}, AdmissionProducer()));
+            bytes = state.Observe(kAdmissionWest).ready_upload_bytes;
+        }
+        ASSERT_GT(bytes, victim.gpu_bytes);
+        FarVolumeMemoryLease pressure(*state.pool);
+        ASSERT_TRUE(pressure.TryCharge(state.Free()));
+        // Neither the initial charge snapshot nor the release alone suffices.
+        // The retry must discover that release plus this victim now admits work.
+        AdmissionInterleave interleave(pressure, build, true, bytes - victim.gpu_bytes, 1);
+        const auto frame = state.Advance(build ? 1 : 0, build ? 0 : 1, AdmissionProducer());
+        EXPECT_EQ(interleave.calls, 1u);
+        EXPECT_EQ(frame.rejected, 0u);
+        EXPECT_EQ(frame.evicted, 1u);
+        EXPECT_EQ(state.State(kAdmissionSouthEast), FarVolumeEligibility::BudgetEvicted);
+        if (build) {
+            EXPECT_EQ(frame.dispatched, 1u);
+            EXPECT_EQ(state.State(kAdmissionWest), FarVolumeEligibility::Building);
+        } else {
+            EXPECT_EQ(frame.uploaded, 1u);
+            EXPECT_EQ(state.State(kAdmissionWest), FarVolumeEligibility::Settled);
+        }
+    }
+}
 
 // Two equal-size rebuilds are blocked while a shrinking third
 // completion fits. Nothing is refused while a retained completion still fits.
