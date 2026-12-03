@@ -30,7 +30,13 @@ class FrameWriterContractTests(unittest.TestCase):
         entries = re.findall(r"records\.push_back\((\{.*?\})\);", evaluate, re.DOTALL)
         self.assertTrue(entries, "native writer frame initializer not found")
         entries_paths = []
+        # The writer also assigns nullable bands through its record alias.
+        assignments = re.findall(r'(?:record|records\.back\(\))\["([^"\n]+)"\]', evaluate)
+        nested = re.findall(r'record\["([^"\n]+)"\]\s*=\s*(\{\s*\{.*?\}\s*\});', evaluate, re.DOTALL)
         for entry in entries:
+            entry = "{" + entry + "," + ",".join('{"' + key + '",' + value + '}'
+                                                 for key, value in nested) + "}"
+
             paths = set()
             stack = []
             for token in re.finditer(r'\{\s*"([^"]+)"\s*,|\{|\}', entry):
@@ -42,7 +48,7 @@ class FrameWriterContractTests(unittest.TestCase):
                         paths.add(tuple(item for item in stack if item is not None) + (key,))
                     stack.append(key)
             self.assertEqual(stack, [])
-            paths.update((key,) for key in re.findall(r'records\.back\(\)\["([^"]+)"\]', evaluate))
+            paths.update((key,) for key in assignments)
             entries_paths.append(paths)
         paths = set.intersection(*entries_paths)
         self.assertIn(("frame_health_flags", "anomalous"), paths)
@@ -108,7 +114,9 @@ class FrameWriterContractTests(unittest.TestCase):
         paths = {(key,) for key in gates.FRAME_KEYS}
         for parent, keys in (("frame_health_flags", gates.FRAME_HEALTH_FLAGS),
                              ("edge_black", gates.EDGE_BLACK_KEYS),
-                             ("bright_specks", gates.BRIGHT_SPECK_KEYS)):
+                             ("bright_specks", gates.BRIGHT_SPECK_KEYS),
+                             ("horizon_glow", gates.HORIZON_GLOW_KEYS),
+                             ("water_mesh_horizon", gates.WATER_MESH_KEYS)):
             paths.update((parent, key) for key in keys)
         paths.update(("edge_black", "touches", key) for key in gates.EDGE_TOUCH_KEYS)
         self.assertEqual(paths, self.writer_paths())
@@ -117,14 +125,33 @@ class FrameWriterContractTests(unittest.TestCase):
         self.assertEqual(set(re.findall(r'\{\s*"([^"\n]+)"\s*,', check)), gates.VERDICT_CHECK_KEYS)
         twilight = source.split("Json Twilight(", 1)[1].split("Json MoonNight(", 1)[0]
         self.assertEqual(set(re.findall(r'check\["([^"\n]+)"\]', twilight)), gates.TWILIGHT_EXTRA_KEYS)
+        passage = twilight.split("passages.push_back(", 1)[1].split("if (!reason.empty())", 1)[0]
+        self.assertEqual(set(re.findall(r'\{\s*"([^"\n]+)"\s*,', passage)), gates.TWILIGHT_PASSAGE_KEYS)
+        weather = source.split("Json CrossingWeather(", 1)[1].split("std::string WeatherIneligibleReason", 1)[0]
+        self.assertEqual(set(re.findall(r'\{\s*"([^"\n]+)"\s*,', weather)), gates.TWILIGHT_WEATHER_KEYS)
+        moon = source.split("Json MoonNight(", 1)[1].split("void AppendBandChecks(", 1)[0]
+        self.assertEqual(set(re.findall(r'check\["([^"\n]+)"\]', moon)), gates.MOON_NIGHT_EXTRA_KEYS)
+        bands = source.split("void AppendBandChecks(", 1)[1].split("Json Churn(", 1)[0]
+        for name, begin, end in (("predawn_glow", "if (glow_input)", "if (step_input)"),
+                                  ("night_horizon_row_step", "if (step_input)", "if (water_input)"),
+                                  ("water_above_horizon", 'auto check = water_check("water_above_horizon"',
+                                   'checks.push_back(water_check("water_near_vertical"'),
+                                  ("water_near_vertical", 'checks.push_back(water_check("water_near_vertical"', None)):
+            body = bands.split(begin, 1)[1]
+            if end:
+                body = body.split(end, 1)[0]
+            self.assertEqual(set(re.findall(r'check\["([^"\n]+)"\]', body)),
+                             gates.OPTIONAL_CHECK_EXTRA_KEYS[name], name)
         report = source.split("const Json report{", 1)[1].split("return {report.dump()", 1)[0]
         self.assertEqual(set(re.findall(r'\{\s*"([^"\n]+)"\s*,', report)), gates.VERDICT_KEYS)
         check_ids = set(re.findall(r'Check\(\s*"([^"\n]+)"', source)) - {"run_complete"}
         defect_ids = set(re.findall(r'Check\(specks \? "([^"\n]+)" : "([^"\n]+)"', source)[0])
-        self.assertEqual(check_ids | defect_ids, gates.VERDICT_REQUIRED_CHECK_IDS["timelapse"])
+        water_ids = set(re.findall(r'water_check\("([^"\n]+)"', source))
+        self.assertEqual(check_ids | defect_ids | water_ids,
+                         gates.VERDICT_REQUIRED_CHECK_IDS["timelapse"] | gates.OPTIONAL_CHECK_EXTRA_KEYS.keys())
         self.assertEqual({"frame_health"} | defect_ids, gates.VERDICT_REQUIRED_CHECK_IDS["survey"])
-        from test_validate_release_gates import verdict
-        for fixture in (verdict(), sweep_verdict()):
+        from test_validate_release_gates import verdict, RecordTests
+        for fixture in (verdict(), sweep_verdict(), RecordTests.band_report()):
             frame_paths = set()
             def collect(value, prefix=()):
                 for key, child in value.items():
@@ -132,7 +159,11 @@ class FrameWriterContractTests(unittest.TestCase):
                     if isinstance(child, dict):
                         collect(child, prefix + (key,))
             collect(fixture["frame_records"][0])
-            self.assertEqual(frame_paths, self.writer_paths())
+            expected = self.writer_paths()
+            for key in ("horizon_glow", "water_mesh_horizon"):
+                if fixture["frame_records"][0][key] is None:
+                    expected = {path for path in expected if len(path) == 1 or path[0] != key}
+            self.assertEqual(frame_paths, expected)
             gates.validate_verdict(json.dumps(fixture).encode(), "fixture", VERSION, (COMMIT,))
 
     def test_real_nested_frames_are_normalized_and_malformed_frames_refused(self):
