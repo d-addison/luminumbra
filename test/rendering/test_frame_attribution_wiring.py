@@ -1435,6 +1435,185 @@ class ProgramCreationCoverage(unittest.TestCase):
                          ["StaticDrawPass::Impl::execute"] * 7)
 
 
+class Gl3FramebufferFailureWiring(unittest.TestCase):
+    def setUp(self):
+        self.source = read(CLIENT / "ui/gl3/RmlUi_Renderer_GL3.cpp")
+        self.header = read(CLIENT / "ui/gl3/RmlUi_Renderer_GL3.h")
+
+    def renderer(self, name):
+        return block(self.source, f"RenderInterface_GL3::{name}(")
+
+    def stack(self, name):
+        return block(self.source, f"RenderInterface_GL3::RenderLayerStack::{name}(")
+
+    def test_partial_allocations_share_one_cleanup_before_failure_returns(self):
+        create = block(self.source, "static bool CreateFramebuffer(")
+        cleanup = block(create, "const auto cleanup =")
+        partial = compact(block(cleanup, "FramebufferData partial_fb"))
+        for member in ("width", "height", "framebuffer", "color_tex_buffer",
+                       "color_render_buffer", "depth_stencil_buffer"):
+            self.assertIn(f".{member} = {member}", partial)
+        self.assertIn(".owns_depth_stencil_buffer = !shared_depth_stencil_buffer", partial)
+        self.assertIn("DestroyFramebuffer(partial_fb);", cleanup)
+        for binding in ("glBindFramebuffer(GL_FRAMEBUFFER, 0);",
+                        "glBindTexture(GL_TEXTURE_2D, 0);",
+                        "glBindRenderbuffer(GL_RENDERBUFFER, 0);"):
+            self.assertGreater(cleanup.index(binding), cleanup.index("DestroyFramebuffer("))
+        self.assertIn("out_fb = {};", cleanup)
+        failure = block(create, "if (framebuffer_status != GL_FRAMEBUFFER_COMPLETE)")
+        self.assertIn("Rml::Log::Message", failure)
+        self.assertLess(failure.index("cleanup();"), failure.index("return false;"))
+        self.assertGreater(create.index("out_fb.framebuffer = framebuffer;"),
+                           create.index("if (framebuffer_status != GL_FRAMEBUFFER_COMPLETE)"))
+        # Zero names stop before binding or allocating storage on a default object.
+        for name, generator in (("framebuffer", "glGenFramebuffers"),
+                                ("color_tex_buffer", "glGenTextures"),
+                                ("color_render_buffer", "glGenRenderbuffers"),
+                                ("depth_stencil_buffer", "glGenRenderbuffers")):
+            with self.subTest(name=name):
+                refused = compact(block(create, f"if (!{name})"))
+                self.assertEqual(refused, "cleanup(); return false;")
+                self.assertLess(create.index(f"{generator}(1, &{name});"),
+                                create.index(f"if (!{name})"))
+                self.assertLess(create.index(f"if (!{name})"),
+                                create.index(f', {name});', create.index(f"if (!{name})")))
+
+    def test_shared_depth_stencil_is_deleted_only_by_its_owner(self):
+        destroy = block(self.source, "static void DestroyFramebuffer(FramebufferData& fb) {")
+        self.assertRegex(compact(destroy),
+                         r"if \(fb.owns_depth_stencil_buffer && fb.depth_stencil_buffer\)\s*"
+                         r"(?:\{\s*)?glDeleteRenderbuffers\(1, &fb.depth_stencil_buffer\);")
+        self.assertTrue(compact(destroy).endswith("fb = {};"))
+        teardown = self.stack("DestroyFramebuffers")
+        self.assertIn("Gfx::DestroyFramebuffer(fb);", teardown)
+        self.assertIn("shared_depth_stencil = 0;", teardown)
+        self.assertIn("layer_framebuffers.clear();", teardown)
+
+    def test_layer_retries_failed_slots_and_keeps_balanced_handles(self):
+        push = self.stack("PushLayer")
+        append = block(push, "if (layers_size == (int)fb_layers.size())")
+        self.assertIn("fb_layers.push_back(Gfx::FramebufferData{});", append)
+        self.assertIn("layer_framebuffers.push_back(0);", append)
+        self.assertNotIn("CreateFramebuffer", append)
+        retry = block(push, "if (!fb.IsValid())")
+        success = block(retry, "if (Gfx::CreateFramebuffer(")
+        self.assertIn("shared_depth_stencil = fb.depth_stencil_buffer;", success)
+        self.assertIn("Gfx::FramebufferData& fb = fb_layers[layers_size];", push)
+        self.assertIn("Gfx::FramebufferAttachment::DepthStencil, shared_depth_stencil)",
+                      compact(retry))
+        self.assertLess(push.index("if (!fb.IsValid())"), push.index("layers_size += 1;"))
+        self.assertNotIn("return", retry)
+        self.assertIn("return GetTopLayerHandle();", push)
+        self.assertIn("layers_size -= 1;", self.stack("PopLayer"))
+        self.assertEqual(compact(block(self.source, "bool IsValid() const")),
+                         "return framebuffer != 0;")
+        self.assertEqual(compact(self.stack("IsLayerUsable")), "return GetLayer(layer).IsValid();")
+
+    def test_fallback_bindings_are_cached_per_push_without_scanning_layers(self):
+        push = compact(self.stack("PushLayer"))
+        self.assertIn("layer_framebuffers[layers_size] = fb.IsValid() ? fb.framebuffer : "
+                      "(layers_size > 0 ? layer_framebuffers[layers_size - 1] : 0);", push)
+        binding = self.stack("GetLayerFramebuffer")
+        self.assertIn("return layer_framebuffers[layer];", binding)
+        for body in (push, binding):
+            self.assertNotRegex(body, r"\b(?:for|while)\s*\(")
+        # Covers a usable target, an invalid target above a usable ancestor, and no ancestor.
+        targets = [0, 0, 31, 0, 0, 47, 0]
+        cached = []
+        for target in targets:
+            cached.append(target if target else (cached[-1] if cached else 0))
+        self.assertEqual(cached, [0, 0, 31, 31, 31, 47, 47])
+
+    def test_postprocess_retries_consume_failure_and_only_allocate_requested_targets(self):
+        ensure = self.stack("EnsureFramebufferPostprocess")
+        failed = block(ensure, "if (!fb.IsValid() &&")
+        self.assertIn("!Gfx::CreateFramebuffer(fb, width, height, 0,", compact(ensure))
+        self.assertEqual(compact(failed), "return fb;")
+        self.assertEqual(ensure.count("Gfx::CreateFramebuffer("), 1)
+        targets = self.stack("HasPostprocessTargets")
+        self.assertIn("count >= 1 && count <= 3", targets)
+        self.assertIn("for (int index = 0; index < count; ++index)", targets)
+        self.assertEqual(compact(block(targets, "if (!EnsureFramebufferPostprocess(index).IsValid())")),
+                         "return false;")
+        self.assertEqual(compact(self.stack("HasBlendMask")),
+                         "return EnsureFramebufferPostprocess(3).IsValid();")
+
+    def test_clears_require_the_layer_itself_and_end_frame_always_unwinds(self):
+        for name, handle in (("BeginFrame", "render_layers.GetTopLayerHandle()"),
+                             ("PushLayer", "layer_handle")):
+            body = self.renderer(name)
+            guard = block(body, f"if (render_layers.IsLayerUsable({handle}))")
+            self.assertIn("glClear(GL_COLOR_BUFFER_BIT);", guard)
+            self.assertEqual(body.count("glClear(GL_COLOR_BUFFER_BIT);"), 1)
+        end = self.renderer("EndFrame")
+        guard = block(end, "if (render_layers.IsLayerUsable(render_layers.GetTopLayerHandle()) &&")
+        self.assertIn("render_layers.HasPostprocessTargets(1)", compact(end))
+        for call in ("glBlitFramebuffer(", "DrawFullscreenQuad();"):
+            self.assertIn(call, guard)
+            self.assertEqual(end.count(call), 1)
+        self.assertNotIn("render_layers.EndFrame();", guard)
+        self.assertGreater(end.index("render_layers.EndFrame();"), end.index("DrawFullscreenQuad();"))
+        self.assertGreater(end.index("// Restore GL state."), end.index("render_layers.EndFrame();"))
+
+    def test_blits_and_composites_refuse_invalid_sources_and_destinations(self):
+        blit = self.renderer("BlitLayerToPostprocessPrimary")
+        guard = block(blit, "if (!render_layers.IsLayerUsable(layer_handle) ||")
+        self.assertEqual(compact(guard), "return false;")
+        self.assertIn("!render_layers.HasPostprocessTargets(1)", blit)
+        self.assertLess(blit.index("return false;"), blit.index("glBindFramebuffer("))
+        self.assertTrue(compact(blit).endswith("return true;"))
+        composite = self.renderer("CompositeLayers")
+        guard = block(composite, "if (!render_layers.IsLayerUsable(source_handle) ||")
+        for condition in ("!render_layers.IsLayerUsable(destination_handle)",
+                          "!BlitLayerToPostprocessPrimary(source_handle)", "!RenderFilters(filters)"):
+            self.assertIn(condition, compact(composite))
+        self.assertIn("render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle())", guard)
+        self.assertTrue(compact(guard).endswith("return;"))
+        self.assertLess(composite.index("return;"), composite.index("DrawFullscreenQuad();"))
+        for declaration in ("bool BlitLayerToPostprocessPrimary(", "bool RenderFilters("):
+            self.assertIn(declaration, self.header)
+
+    def test_each_filter_checks_all_its_targets_before_rendering(self):
+        filters = self.renderer("RenderFilters")
+        for kind, requirement in (("Passthrough", "!render_layers.HasPostprocessTargets(2)"),
+                                  ("Blur", "!render_layers.HasPostprocessTargets(2)"),
+                                  ("DropShadow", "!render_layers.HasPostprocessTargets(filter.sigma >= 0.5f ? 3 : 2)"),
+                                  ("ColorMatrix", "!render_layers.HasPostprocessTargets(2)"),
+                                  ("MaskImage", "!render_layers.HasPostprocessTargets(2) || !render_layers.HasBlendMask()")):
+            with self.subTest(kind=kind):
+                case = block(filters, f"case FilterType::{kind}:")
+                self.assertEqual(compact(block(case, f"if ({requirement})")), "return false;")
+                self.assertTrue(compact(case).startswith(f"if ({requirement})"))
+                self.assertLess(case.index("return false;"), case.index("UseProgram(" if kind != "Blur"
+                                                                           else "glDisable("))
+        self.assertTrue(compact(filters).endswith("return true;"))
+
+    def test_save_targets_are_checked_before_texture_allocation_or_drawing(self):
+        texture = self.renderer("SaveLayerAsTexture")
+        mask = self.renderer("SaveLayerAsMaskImage")
+        for body, count in ((texture, 2), (mask, 1)):
+            guard = block(body, "if (!render_layers.IsLayerUsable(render_layers.GetTopLayerHandle()) ||")
+            self.assertIn(f"!render_layers.HasPostprocessTargets({count})", body)
+            self.assertIn("return {};", guard)
+            self.assertIn("render_layers.GetLayerFramebuffer(render_layers.GetTopLayerHandle())", guard)
+            self.assertLess(body.index("return {};"), body.index("DrawFullscreenQuad();") if body is mask
+                            else body.index("Gfx::CreateTexture("))
+        self.assertIn("!render_layers.HasBlendMask()", mask)
+        self.assertIn("!BlitLayerToPostprocessPrimary(render_layers.GetTopLayerHandle())", mask)
+        failure = block(texture, "if (!BlitLayerToPostprocessPrimary(")
+        self.assertLess(failure.index("glDeleteTextures(1, &render_texture);"), failure.index("return {};"))
+        self.assertIn("return {};", block(texture, "if (render_texture == 0)"))
+
+    def test_all_layer_binds_use_the_fallback_helper(self):
+        self.assertNotRegex(self.source, r"Get(?:Top)?Layer\([^;]*?\)\.framebuffer")
+        for name in ("BeginFrame", "PushLayer", "PopLayer", "CompositeLayers",
+                     "SaveLayerAsTexture", "SaveLayerAsMaskImage"):
+            with self.subTest(name=name):
+                body = self.renderer(name)
+                self.assertRegex(body, r"glBindFramebuffer\(GL_FRAMEBUFFER,\s*"
+                                 r"render_layers.GetLayerFramebuffer\(")
+
+
 class FrameAttributionWiring(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1921,7 +2100,7 @@ class FrameAttributionWiring(unittest.TestCase):
         for marker in ("bool WorldgenPreview::render(", "bool WorldgenPreview::render_to_backbuffer("):
             self.assertIn("Phase::MenuScene", block(preview, marker))
         backend = read(CLIENT / "ui/gl3/RmlUi_Renderer_GL3.cpp")
-        self.assertIn("Phase::UiFilters", block(backend, "void RenderInterface_GL3::RenderFilters("))
+        self.assertIn("Phase::UiFilters", block(backend, "bool RenderInterface_GL3::RenderFilters("))
         self.assertIn("Phase::ShaderLoad", block(backend, "static bool CreateShaders("))
         self.assertIn("AttributedGl::UseProgram(glUseProgram,",
                       block(backend, "void RenderInterface_GL3::UseProgram("))
