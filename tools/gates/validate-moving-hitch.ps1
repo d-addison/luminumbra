@@ -52,21 +52,33 @@ Start-Sleep -Milliseconds 300
 
 Write-Host "[moving-hitch] running $Exe --profile-fly $Seconds ..."
 & $Exe --auto-create-world --auto-enter-world --profile-fly $Seconds --no-audio --hidden-window *> $log
-Write-Host "[moving-hitch] client exited ($LASTEXITCODE); parsing $log"
+$clientExit = $LASTEXITCODE
+Write-Host "[moving-hitch] client exited ($clientExit); parsing $log"
+if ($clientExit -ne 0) {
+    Write-Host "[moving-hitch] FAIL: client exited ($clientExit); see $log" -ForegroundColor Red
+    exit 1
+}
 
 # Read + strip embedded nulls (UTF-16 / interleaved-null output).
 $raw = [System.IO.File]::ReadAllText((Resolve-Path $log))
 $clean = $raw -replace "`0", ""
-$slowLines  = [regex]::Matches($clean, 'SLOWFRAME[^\r\n]*') | ForEach-Object { $_.Value }
-$splitLines = [regex]::Matches($clean, 'stream-split:[^\r\n]*') | ForEach-Object { $_.Value }
+$slowLines  = @([regex]::Matches($clean, 'SLOWFRAME[^\r\n]*') | ForEach-Object { $_.Value })
+$splitLines = @([regex]::Matches($clean, 'stream-split:[^\r\n]*') | ForEach-Object { $_.Value })
 
-if ($slowLines.Count -eq 0) {
-    throw "no SLOWFRAME lines in $log - did the client enter the world / is the SLOWFRAME logger present?"
+# SLOWFRAME / stream-split records exist only for frames slower than the logger threshold, so a healthy
+# fast run can legitimately have none past warmup. Evidence that the run measured something comes from
+# the world-entry marker the client prints on every run (the fly only starts in-world) plus a clean exit.
+if ($clean -notmatch 'Entering world') {
+    Write-Host "[moving-hitch] FAIL: insufficient measurement evidence: no world-entry marker in $log - the client never entered the world, so no fly was measured" -ForegroundColor Red
+    exit 1
 }
 
 # Skip the world-entry settling window, then take the worst of each phase across the steady state.
-$steady = if ($slowLines.Count -gt $WarmupFrames) { $slowLines[$WarmupFrames..($slowLines.Count - 1)] } else { @() }
-$steadySplit = if ($splitLines.Count -gt $WarmupFrames) { $splitLines[$WarmupFrames..($splitLines.Count - 1)] } else { @() }
+$steady = @(if ($slowLines.Count -gt $WarmupFrames) { $slowLines[$WarmupFrames..($slowLines.Count - 1)] } else { @() })
+$steadySplit = @(if ($splitLines.Count -gt $WarmupFrames) { $splitLines[$WarmupFrames..($splitLines.Count - 1)] } else { @() })
+if (@($steady).Count -eq 0) {
+    Write-Host "[moving-hitch] no slow frames after the $WarmupFrames-record warmup ($($slowLines.Count) SLOWFRAME / $($splitLines.Count) stream-split records); steady-state worst values are 0"
+}
 
 function Max-Phase([string[]]$lines, [string]$key) {
     $m = 0.0

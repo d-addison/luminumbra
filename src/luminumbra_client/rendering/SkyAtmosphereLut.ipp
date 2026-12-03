@@ -772,13 +772,25 @@ bool SkyAtmosphereLut::build_sky_view_gpu(const glm::vec3& sun_dir_world) {
     bool readback_ok = false;
     if (m_skyview_readback.ensure(skyview_bytes) && m_skyview_readback.begin()) {
         m_skyview_readback.copy_region(m_skyview_ssbo, 0, 0, skyview_bytes);
-        m_skyview_readback.submit();
+        // A request that timed out earlier leaves its slot in flight; the ring can deliver that
+        // older payload later. Tag this submission and accept only a result carrying the tag.
+        const std::uint64_t request_tag = ++m_skyview_request_tag;
+        m_skyview_readback.submit(request_tag);
         glFlush();
         const void* mapped = nullptr;
         std::size_t mapped_bytes = 0;
         const auto readback_deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
-        while (!(readback_ok = m_skyview_readback.consume(&mapped, &mapped_bytes))) {
+        for (;;) {
+            std::uint64_t result_tag = 0;
+            if (m_skyview_readback.consume(&mapped, &mapped_bytes, &result_tag)) {
+                if (result_tag == request_tag) {
+                    readback_ok = true;
+                    break;
+                }
+                // consume() has retired that older slot; keep waiting for this request's own.
+                continue;
+            }
             if (std::chrono::steady_clock::now() >= readback_deadline) {
                 break;
             }
@@ -897,7 +909,10 @@ void SkyAtmosphereLut::reduce_sky_view_ambient(const glm::vec3& sun_dir_world) {
 
 void SkyAtmosphereLut::upload_texture(
     GLuint& tex, int width, int height, const std::vector<glm::vec3>& cpu, const char* label) {
-    glGenTextures(1, &tex);
+    // GPU initialization may already have allocated this texture before its readback failed;
+    // reuse the handle so the CPU fallback does not orphan it (destroy() deletes only handles).
+    if (tex == 0)
+        glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
     PassGl::label_gl_object(GL_TEXTURE, tex, label); // a texture name is only labelable once bound
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, width, height, 0, GL_RGB, GL_FLOAT, cpu.data());

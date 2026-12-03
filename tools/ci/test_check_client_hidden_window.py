@@ -67,6 +67,82 @@ class ScanTextTests(unittest.TestCase):
         self.assertEqual(self.flagged("tools/x.ps1", good), [])
         self.assertEqual(self.flagged("tools/x.ps1", "$exe = 'other.exe'\n& $exe --load-world w\n"), [])
 
+    def test_windows_absolute_paths_require_the_flag(self):
+        for binary in (APP, QA):
+            for command in (rf"& C:\build\bin\{binary}.exe", f"C:/build/bin/{binary}.exe",
+                            rf'& "C:\build\bin\{binary}.exe"'):
+                for name, wrap, number in (("tools/x.ps1", str, 1), ("docs/a.md", fence, 2)):
+                    with self.subTest(command=command, name=name):
+                        self.assertEqual(self.flagged(name, wrap(command + " --no-audio")), [number])
+                        self.assertEqual(self.flagged(name, wrap(command + " --no-audio --hidden-window")), [])
+
+    def test_windows_path_values_and_urls_are_not_launches(self):
+        for command in (
+            rf"FOO=C:\x\{APP}.exe --a",
+            rf"--client=C:\x\{APP}.exe",
+            rf"--client C:\x\{APP}.exe",
+            f"https://example.com/{APP} --no-audio",
+        ):
+            for name, wrap in (("tools/x.ps1", str), ("docs/a.md", fence)):
+                with self.subTest(command=command, name=name):
+                    self.assertEqual(self.flagged(name, wrap(command)), [])
+
+    def test_qa_variable_launches_require_the_flag(self):
+        for name, bad in (
+            ("tools/x.ps1", f"$exe = '.\\{QA}.exe'\n& $exe --scenario foliage_visual_smoke"),
+            ("tools/x.sh", f"EXE=build/{QA}\n$EXE --scenario x"),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(self.flagged(name, bad), [2])
+                self.assertEqual(self.flagged(name, bad + " --hidden-window"), [])
+        self.assertEqual(self.flagged("tools/x.sh", "EXE=other\n$EXE --scenario x"), [])
+
+    def test_each_launch_in_a_command_chain_requires_the_flag(self):
+        for separator in (";", "&&", "||", "|"):
+            for first, second in (("--no-audio", "--hidden-window"),
+                                  ("--hidden-window", "--no-audio"),
+                                  ("--hidden-window", "")):
+                command = f"{APP} {first} {separator} {APP} {second}"
+                with self.subTest(command=command):
+                    self.assertEqual(self.flagged("tools/x.sh", command), [1])
+                    good = f"{APP} --hidden-window {separator} {APP} --hidden-window --no-audio"
+                    self.assertEqual(self.flagged("tools/x.sh", good), [])
+        self.assertEqual(self.flagged("tools/x.sh", f"{APP} --no-audio | tee x; {QA} --hidden-window"), [1])
+        self.assertEqual(self.flagged("tools/x.sh", f"{APP} --no-audio --hidden-window | tee log"), [])
+
+    def test_variable_reassignment_stops_tracking_an_unrelated_executable(self):
+        for binary in (APP, QA):
+            for name, assignment, invoke in (("tools/x.ps1", "$exe = ", "& $exe"),
+                                             ("tools/x.sh", "exe=", "$exe")):
+                bad = (f"{assignment}'build/{binary}'\n{invoke} --no-audio\n"
+                       f"{assignment}'other.exe'\n{invoke} --no-audio")
+                with self.subTest(binary=binary, name=name):
+                    self.assertEqual(self.flagged(name, bad), [2])
+                    good = bad.replace(f"{invoke} --no-audio\n", f"{invoke} --no-audio --hidden-window\n")
+                    self.assertEqual(self.flagged(name, good), [])
+
+    def test_flag_on_a_later_non_client_command_does_not_count(self):
+        bad = f"{APP} --no-audio && echo --hidden-window"
+        good = f"{APP} --no-audio --hidden-window && echo --hidden-window"
+        for name, wrap, number in (("tools/x.sh", str, 1), ("docs/a.md", fence, 2),
+                                  ("tools/x.py", lambda line: f'USAGE = "{line}"', 1)):
+            with self.subTest(name=name):
+                self.assertEqual(self.flagged(name, wrap(bad)), [number])
+                self.assertEqual(self.flagged(name, wrap(good)), [])
+
+    def test_each_variable_invocation_requires_the_flag(self):
+        assignment = f"$exe = '{APP}.exe'\n"
+        for first, second in (("--a", "--hidden-window"), ("--hidden-window", "--a")):
+            with self.subTest(first=first):
+                self.assertEqual(self.flagged("tools/x.ps1", assignment + f"& $exe {first}; & $exe {second}"), [2])
+        good = assignment + "& $exe --a --hidden-window; & $exe --hidden-window"
+        self.assertEqual(self.flagged("tools/x.ps1", good), [])
+
+    def test_exemption_marker_covers_a_whole_command_chain(self):
+        command = f"{APP} --no-audio; {QA} --scenario x"
+        self.assertEqual(self.flagged("tools/x.sh", command + f" # {lint.EXEMPT}"), [])
+        self.assertEqual(self.flagged("tools/x.sh", f"# {lint.EXEMPT}\n" + command), [])
+
     def test_non_launch_mentions_are_ignored(self):
         for line in (
             f"cmake --build --preset release --target {APP}",
@@ -93,6 +169,38 @@ class ScanTextTests(unittest.TestCase):
 
     def test_unhidden_recipe_in_a_text_file_is_reported(self):
         self.assertEqual(self.flagged("tools/notes.txt", f"{APP} --no-audio\n"), [1])
+
+
+class MovingHitchGateContractTests(unittest.TestCase):
+    """Static contract for the PowerShell gate: no PowerShell is available to run it here."""
+
+    def setUp(self):
+        self.gate = (ROOT / "tools/gates/validate-moving-hitch.ps1").read_text(encoding="utf-8")
+
+    def test_failed_runs_are_rejected_before_parsing(self):
+        gate = self.gate
+        self.assertIn("$clientExit = $LASTEXITCODE", gate)
+        self.assertRegex(gate, r"if \(\$clientExit -ne 0\) \{[^}]*FAIL:[^}]*\$log[^}]*exit 1")
+        self.assertLess(gate.index("if ($clientExit -ne 0)"), gate.index("ReadAllText"))
+
+    def test_evidence_is_the_world_entry_marker_not_slow_frame_counts(self):
+        gate = self.gate
+        self.assertRegex(gate, r"if \(\$clean -notmatch 'Entering world'\) \{[^}]*insufficient measurement evidence[^}]*exit 1")
+        self.assertIn("Entering world.", (ROOT / "src/luminumbra_client/main_client.cpp").read_text(encoding="utf-8"))
+        # Slow-frame records exist only for slow frames, so their absence must not fail a run:
+        # the only failure exits are the exit code, the entry marker and the ceilings.
+        self.assertEqual(gate.count("exit 1"), 3)
+        self.assertNotIn("throw \"no SLOWFRAME", gate)
+        self.assertNotRegex(gate, r"\$null -eq \$worst")
+        self.assertNotRegex(gate, r"if \(@\(\$steady\)\.Count -eq 0[^{]*\{[^}]*exit 1")
+
+    def test_zero_steady_state_slow_frames_report_zero_and_pass(self):
+        gate = self.gate
+        self.assertRegex(gate, r"if \(@\(\$steady\)\.Count -eq 0\) \{\s*Write-Host[^}]*no slow frames[^}]*\}")
+        self.assertRegex(gate, r"function Max-Phase[^}]*\$m = 0\.0")
+        self.assertNotIn("$m = $null", gate)
+        self.assertLess(gate.index("no slow frames"), gate.index("$worstFoliage = Max-Phase"))
+        self.assertTrue(gate.rstrip().endswith("exit 0"))
 
 
 class RepositoryTests(unittest.TestCase):
