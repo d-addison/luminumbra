@@ -68,6 +68,16 @@ or warm runs without hits are unevaluated (exit 3); malformed input, a malformed
 repeated completion marker, or a marker before the last summary exits 2. All supplied runs must pass for
 exit 0. Store skip counters explain why a cold run may have stored nothing.
 
+Runtime boot metrics use schema `luminumbra.runtime_boot.v2`. The top-level
+`shader_cache` object in `runtime_boot.json` has the same fields, order and tokens
+as the summary line: `state`, `reason`, `formats`, `hits`, `misses`, `rejects`,
+`stores`, `skip_zero_length`, `skip_too_large`, `skip_short_write`,
+`skip_unlisted_format`, `skip_write_failed`, and `skip_exception`. State and reason
+are strings; the other fields are unsigned integers. Both encodings use the same
+in-memory diagnostic source and field formatter. The JSON snapshot is taken when
+the artifacts are written; stores after that point are not included. The CSV
+continues to contain per-frame metrics.
+
 ## Local commands
 
 Use the `perf` preset for comparable measurements and `profile` when collecting a

@@ -269,7 +269,7 @@ void NoteSessionAvailable(int format_count);
 SessionAvailabilitySnapshot SessionAvailability();
 
 // Stable diagnostic grammar, without a trailing newline. All numbers are unsigned
-// decimal; invalid negative driver counts are represented as zero in log lines.
+// decimal; invalid negative driver counts are represented as zero in both formats.
 // [shader-cache] summary state=<enabled|disabled|unprobed> reason=<token|none> formats=<n> hits=<n>
 // misses=<n> rejects=<n> stores=<n> skip_zero_length=<n> skip_too_large=<n> skip_short_write=<n>
 // skip_unlisted_format=<n> skip_write_failed=<n> skip_exception=<n>
@@ -277,6 +277,10 @@ SessionAvailabilitySnapshot SessionAvailability();
 // Unavailable warning:
 // [shader-cache] unavailable reason=<token> formats=<n>
 std::string FormatSummaryLine(const CounterSnapshot& counters,
+                              const SessionAvailabilitySnapshot& availability);
+// Same fields, order and tokens as the summary line, as one JSON object on one line.
+// State and reason are strings; all other fields are unsigned integers.
+std::string FormatSummaryJson(const CounterSnapshot& counters,
                               const SessionAvailabilitySnapshot& availability);
 // Reset counters, skip counters and availability; callers must quiesce probes first.
 void ResetCountersForTest();

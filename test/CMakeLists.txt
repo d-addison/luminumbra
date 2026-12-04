@@ -481,6 +481,10 @@ add_executable(common_tests
     sim/gamelibs_hardening_test.cpp
 )
 
+# Source properties apply in this directory only: the client build has no checkpoints.
+set_property(SOURCE ../src/luminumbra_client/rendering/FarVolumeResidency.cpp
+    APPEND PROPERTY COMPILE_DEFINITIONS LUMINUMBRA_TEST_RESIDENCY_ADMISSION)
+
 target_compile_definitions(common_tests PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
 )
@@ -814,6 +818,7 @@ endif()
 add_executable(render_smoke_test
     ${GPU_FRAME_ARENA_TEST_SOURCES}
     rendering/diagnostic_attribution_test.cpp
+    rendering/RuntimeBootShaderCache_test.cpp
     rendering/render_smoke_test.cpp
     rendering/FarWorldLegacyIsolation_test.cpp
     rendering/FarWorldShadow_test.cpp

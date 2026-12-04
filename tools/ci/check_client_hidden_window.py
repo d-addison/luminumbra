@@ -21,9 +21,24 @@ PowerShell. One recognizer then reads each command's arguments:
   -ArgumentList value or array is joined and split like a Windows command line);
 * a shell wrapper (sh/bash/zsh -c, ssh host, eval, powershell -Command, cmd /c,
   Invoke-Expression, su -c) carries a command string. That string is segmented
-  with the payload's own shell and each command in it is validated on its own;
-  an argument of the wrapper itself never supplies the flag for a launch
-  inside a quoted command string.
+  with the payload's own shell and each command in it is validated on its own.
+  ssh, eval and powershell -Command run their arguments joined with spaces, so
+  a later argument of the wrapper is part of that command; bash -c and cmd /c
+  do not append theirs, so a later argument never supplies the flag there. A
+  payload is validated when it names the client binary or a tracked client
+  variable;
+* wrapper options are parsed (sudo -E and env -i are switches, sudo -u user
+  takes a value), so the client after a wrapper's switches is a launch; echo,
+  printf and the like print their arguments and never launch;
+* a POSIX command substitution stays part of its command (an assignment or a
+  launch around it is one command) and its body is validated as nested commands.
+  The body runs in a subshell, so its assignments end with it. The closing
+  parenthesis search skips quotes, nested substitutions and comments, and text
+  nested deeper than MAX_SUBSTITUTION_DEPTH is rejected when it names the client;
+* env -S / --split-string is a command string and is validated like a payload;
+  ssh and eval leave the launch decision to their payload, and lookup-only
+  modes (command -v, sudo -l) never launch. A tracked client variable is a
+  launch wherever a wrapper runs it (xvfb-run -a "$client").
 
 The flag must be a whole argument of the launching command, after the binary.
 Text inside a quoted argument (for example 'out --hidden-window capture.json')
@@ -74,12 +89,13 @@ CONTINUATION = re.compile(r"(?:\\|`|\^)\s*$")
 FENCE = re.compile(r"^\s*(```|~~~)\s*([\w+-]*)")
 FENCE_LINE = re.compile(r"^\s*(?:```|~~~)[\w+-]*\s*$")
 INLINE_CODE = re.compile(r"`([^`\n]+)`")
-PROMPT = re.compile(r"^\s*(?:PS[^>\n]*>\s*)?(?:[$>]\s+)*")
+# Recognised prompt forms only: `$ ` and a PowerShell `PS C:\\work> `. A leading `>` is a redirection.
+PROMPT = re.compile(r"^\s*(?:PS(?:\s[^>\n]*)?>(?:\s+|$))?(?:\$\s+)*")
 VARIABLE_ASSIGNMENT = re.compile(r"\$\{?(\w+)\}?\s*=(?!=)|(?:^|[\s;])(?:export\s+)?(\w+)=")
 PY_STRING = re.compile(r"""(?P<quote>['"])(?P<body>(?:\\.|(?!(?P=quote)).)*)(?P=quote)""")
 # PowerShell is recognised from command-position syntax only, never from text inside an argument.
-POWERSHELL_START = re.compile(
-    r"^\s*(?:PS[^>\n]*>|&(?=[\s'\"$.(]))|(?:^|[;|&({])\s*(?:Start-Process|saps)(?=\s)", re.IGNORECASE)
+POWERSHELL_PROMPT = re.compile(r"\s*(?:PS[^>\n]*>|&(?=[\s'\"$.(]))", re.IGNORECASE)
+POWERSHELL_COMMAND = re.compile(r"\s*(?:Start-Process|saps)(?=\s)", re.IGNORECASE)
 POWERSHELL_FENCES = {"powershell", "pwsh", "ps1", "ps", "psh"}
 POSIX_FENCES = {"sh", "bash", "shell", "zsh"}
 REDIRECTION = re.compile(r">>|>\||>&|>|<<<|<<|<&|<>|<")
@@ -101,12 +117,43 @@ SSH_VALUE_OPTIONS = set("bcDEeFIiJLlmOopQRSWw")
 PREFIX_WRAPPERS = {"sudo", "doas", "env", "nohup", "time", "timeout", "exec", "command", "nice", "setsid",
                    "stdbuf", "xvfb-run", "wsl", "ssh", "eval", "taskset", "ionice", "unbuffer", "arch", "su",
                    "runuser", "script", "flock", "watch"}
+# Options that take a value, per wrapper. Any other option of a wrapper is a switch (sudo -E, env -i).
+WRAPPER_VALUE_OPTIONS = {
+    "sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t", "--user", "--group", "--host",
+             "--prompt", "--close-from", "--chdir", "--chroot", "--command-timeout", "--other-user", "--role",
+             "--type"},
+    "doas": {"-u", "-C"},
+    "env": {"-u", "-C", "-S", "--unset", "--chdir", "--split-string"},
+    "timeout": {"-s", "-k", "--signal", "--kill-after"},
+    "nice": {"-n", "--adjustment"},
+    "ionice": {"-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"},
+    "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+    "xvfb-run": {"-s", "-n", "-e", "-f", "-w", "-p"},
+    "wsl": {"-d", "-u", "--distribution", "--user", "--cd"},
+    "taskset": {"-c"},
+    "time": {"-f", "-o", "--format", "--output"},
+    "exec": {"-a"},
+    "flock": {"-w", "-E", "--timeout", "--conflict-exit-code"},
+    "watch": {"-n", "--interval"},
+}
+# Positional arguments a wrapper takes before the command it runs (timeout 5 cmd, taskset 0x3 cmd, flock file cmd).
+WRAPPER_POSITIONALS = {"timeout": 1, "taskset": 1, "flock": 1}
+# Wrappers whose options are parsed here; ssh, su and the like carry a command string that _payloads reads.
+OPTION_PARSED_WRAPPERS = set(WRAPPER_VALUE_OPTIONS) | {"nohup", "command", "setsid", "unbuffer", "arch"}
 LEADING_KEYWORDS = {"!", "{", "then", "do", "else"}
 # Programs whose arguments are text, never a command line to run.
 TEXT_PROGRAMS = {"echo", "printf", "print", "write-host", "write-output", "cat", "type"}
 ASSIGNMENT_WORD = re.compile(r"[A-Za-z_]\w*=")
 COMPLEX_ARGUMENT = re.compile(r"[\s;&|<>()]")
 MAX_DEPTH = 6
+MAX_SUBSTITUTION_DEPTH = 32  # Nested $( ) levels the lexer follows before it gives up on the text.
+# Programs whose arguments are a command string that _payloads validates, so the words after them are not a command line.
+COMMAND_STRING_WRAPPERS = {"ssh", "eval"}
+# Option letters that make a wrapper only look a name up or validate credentials, so it never runs the command.
+LOOKUP_LETTERS = {"command": "vV", "sudo": "lvV"}
+LOOKUP_OPTIONS = {"--help", "--version"}
+WRAPPER_LOOKUP_OPTIONS = {"sudo": {"--list", "--validate"}}
+COMMENT_CONTEXT = " \t\r\n;&|()<>"  # A # after one of these starts a shell comment.
 
 
 class Finding(NamedTuple):
@@ -128,6 +175,12 @@ class Command(NamedTuple):
     words: tuple[Word, ...]
     raw: str
     shell: str
+    depth: int = 0  # Substitution nesting: a command in a $( ) body runs in a subshell of its parent
+    masked: str = ""  # raw with the = of nested substitution bodies hidden, so only the command's own assignments show
+
+
+class _NestingLimit(Exception):
+    """Raised when $( ) substitutions nest deeper than MAX_SUBSTITUTION_DEPTH."""
 
 
 def _joined_lines(lines: list[str]) -> list[tuple[int, str]]:
@@ -185,9 +238,11 @@ class _Lexer:
     element separator inside a ( ) group or in a cmdlet's arguments.
     """
 
-    def __init__(self, text: str, shell: str) -> None:
+    def __init__(self, text: str, shell: str, nesting: int = 0) -> None:
         self.text = text
         self.shell = shell
+        self.nesting = nesting
+        self.spans: list[tuple[int, int]] = []
         self.powershell = shell == "powershell"
         self.commands: list[Command] = []
         self.balanced = True
@@ -229,7 +284,9 @@ class _Lexer:
     def boundary(self, index: int, resume: int) -> int:
         self.end_word(index)
         if self.words:
-            self.commands.append(Command(tuple(self.words), self.text[self.segment_start:index].strip(), self.shell))
+            self.commands.append(Command(tuple(self.words), self.text[self.segment_start:index].strip(), self.shell,
+                                         0, self.masked(self.segment_start, index)))
+        self.spans = [span for span in self.spans if span[0] >= index]
         self.words = []
         self.native = True
         self.drop_next = False
@@ -238,6 +295,19 @@ class _Lexer:
         self.glue = False
         self.segment_start = resume
         return resume
+
+    def masked(self, start: int, stop: int) -> str:
+        """Text[start:stop] with the = of each nested substitution hidden: those assignments are not this command's."""
+        pieces: list[str] = []
+        position = start
+        for first, last in self.spans:
+            if first < start or last > stop:
+                continue
+            pieces.append(self.text[position:first])
+            pieces.append(self.text[first:last].replace("=", "\0"))
+            position = last
+        pieces.append(self.text[position:stop])
+        return "".join(pieces).strip()
 
     def single_quote(self, index: int) -> int:
         text = self.text
@@ -275,12 +345,36 @@ class _Lexer:
                 self.chars.append(text[index + 1])
                 index += 2
                 continue
+            if self.shell == "posix" and char == "$" and text.startswith("(", index + 1):
+                index = self.substitution(index)
+                continue
             if self.shell == "cmd" and char == "^" and index + 1 < len(text) and text[index + 1] == '"':
                 self.chars.append('"')
                 index += 2
                 continue
             self.chars.append(char)
             index += 1
+
+    def substitution(self, index: int) -> int:
+        """Consume a POSIX $( ) at index as part of the current word and validate its body as nested commands.
+
+        The enclosing command keeps the whole substitution as one argument, so an
+        assignment or a launch around it stays one command. The body is segmented
+        on its own and its commands follow the enclosing command's own order.
+        """
+        text = self.text
+        if self.nesting >= MAX_SUBSTITUTION_DEPTH:
+            raise _NestingLimit
+        end = _substitution_end(text, index + 2, self.nesting + 1)
+        body = text[index + 2:end - 1] if end is not None else text[index + 2:]
+        nested, balanced = _Lexer(body, self.shell, self.nesting + 1).run()
+        self.commands.extend(command._replace(depth=command.depth + 1) for command in nested)
+        if end is None or not balanced:
+            self.balanced = False
+        stop = end if end is not None else len(text)
+        self.spans.append((index, stop))
+        self.chars.append(text[index:stop])
+        return stop
 
     def run(self) -> tuple[list[Command], bool]:
         text = self.text
@@ -300,7 +394,9 @@ class _Lexer:
             self.glue = False
             following = text[index + 1:index + 2]
             if char == "#" and not self.started and self.shell != "cmd":
-                break
+                while index < length and text[index] not in "\r\n":
+                    index += 1  # A comment runs to the end of its line; the next line is a command again.
+                continue
             if char == "'" and self.shell != "cmd":
                 self.begin_word(index)
                 index = self.single_quote(index + 1)
@@ -324,7 +420,8 @@ class _Lexer:
                     self.end_word(index)
                     index += 1
                 else:
-                    index = self.boundary(index, index + 1)
+                    self.begin_word(index)
+                    index = self.substitution(index)
             elif char == "@" and self.powershell and following in ("(", "{") and not self.started:
                 index += 1
             elif char in "()" and self.powershell:
@@ -392,6 +489,73 @@ class _Lexer:
         return match.end() if match else index + 1
 
 
+def _substitution_end(text: str, index: int, depth: int = 1) -> int | None:
+    """The index after the ) that closes a POSIX $( whose body starts at index, or None if it never closes.
+
+    Single and double quotes, nested substitutions (also inside double quotes)
+    and comments are skipped, so a ) in any of them does not close the body.
+    """
+    if depth > MAX_SUBSTITUTION_DEPTH:
+        raise _NestingLimit
+    start = index
+    parentheses = 1
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == "'":
+            closing = text.find("'", index + 1)
+            if closing == -1:
+                return None
+            index = closing + 1
+            continue
+        if char == '"':
+            closing_quote = _double_quote_end(text, index + 1, depth)
+            if closing_quote is None:
+                return None
+            index = closing_quote
+            continue
+        if char == "$" and text.startswith("(", index + 1):
+            inner = _substitution_end(text, index + 2, depth + 1)
+            if inner is None:
+                return None
+            index = inner
+            continue
+        if char == "#" and (index == start or text[index - 1] in COMMENT_CONTEXT):
+            while index < length and text[index] not in "\r\n":
+                index += 1
+            continue
+        if char == "(":
+            parentheses += 1
+        elif char == ")":
+            parentheses -= 1
+            if parentheses == 0:
+                return index + 1
+        index += 1
+    return None
+
+
+def _double_quote_end(text: str, index: int, depth: int) -> int | None:
+    """The index after the " that closes a double-quoted string whose text starts at index, or None."""
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "\\":
+            index += 2
+        elif char == '"':
+            return index + 1
+        elif char == "$" and text.startswith("(", index + 1):
+            inner = _substitution_end(text, index + 2, depth + 1)
+            if inner is None:
+                return None
+            index = inner
+        else:
+            index += 1
+    return None
+
+
 def _segment(text: str, shell: str) -> tuple[list[Command], bool]:
     """The commands of text under shell's rules, and whether every quote balanced."""
     return _Lexer(text, shell).run()
@@ -399,20 +563,53 @@ def _segment(text: str, shell: str) -> tuple[list[Command], bool]:
 
 def _command_texts(scope: str, syntax: str | None = None) -> list[str]:
     """Source text of each command in a scope (used to track variable assignments)."""
-    commands, _ = _segment(_strip_prompt(scope), _shell_for(scope, syntax))
-    return [command.raw for command in commands]
+    try:
+        commands, _ = _segment(_strip_prompt(scope), _shell_for(scope, syntax))
+    except _NestingLimit:
+        return []
+    return [command.masked for command in commands if command.depth == 0]
 
 
 def _strip_prompt(scope: str) -> str:
-    """Drop a leading shell prompt such as `$ `, `> ` or `PS C:\\work> `."""
+    """Drop a leading shell prompt such as `$ ` or `PS C:\\work> `; a leading `>` is a redirection, not a prompt."""
     return scope[PROMPT.match(scope).end():]
+
+
+def _unquoted_command_positions(text: str) -> list[int]:
+    """Indexes where a command can start outside quoted or escaped text: the start and after each ; | & ( {."""
+    positions = [0]
+    quote = ""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == quote:
+                quote = ""
+            elif quote == '"' and char in "\\`":
+                index += 1  # An escaped quote (POSIX backslash or PowerShell backtick) stays inside the string.
+        elif char in "\\`":
+            index += 1
+        elif char in "'\"":
+            quote = char
+        elif char in ";|&({":
+            positions.append(index + 1)
+        index += 1
+    return positions
+
+
+def _starts_in_powershell(command: str) -> bool:
+    """Whether PowerShell-only syntax appears at command position, outside any quoted or escaped text."""
+    if POWERSHELL_PROMPT.match(command) is not None:
+        return True
+    return any(POWERSHELL_COMMAND.match(command, position) is not None
+               for position in _unquoted_command_positions(command))
 
 
 def _shell_for(command: str, syntax: str | None) -> str:
     """The shell a command is written for: the file or fence decides, else its command-position syntax."""
     if syntax is not None:
         return syntax
-    return "powershell" if POWERSHELL_START.search(command) is not None else "posix"
+    return "powershell" if _starts_in_powershell(command) else "posix"
 
 
 def _fence_syntax(language: str) -> str | None:
@@ -432,10 +629,22 @@ def _split_command_line(text: str) -> tuple[list[str], bool]:
     index = 0
     while index < len(text):
         char = text[index]
-        if char == "\\" and text.startswith('"', index + 1):
-            current.append('"')
+        if char == "\\":
+            run = index
+            while run < len(text) and text[run] == "\\":
+                run += 1
+            count = run - index
             started = True
-            index += 2
+            if text.startswith('"', run):
+                current.append("\\" * (count // 2))  # Backslashes before a quote: half literal, an odd one escapes it.
+                if count % 2:
+                    current.append('"')
+                    index = run + 1
+                else:
+                    index = run
+                continue
+            current.append("\\" * count)
+            index = run
             continue
         if char == '"':
             quoted = not quoted
@@ -520,13 +729,15 @@ def _program(word: Word) -> str:
     return name[:-4] if name.endswith(".exe") else name
 
 
-def _tail_payloads(tail: list[Word], shell: str) -> list[tuple[str, str]]:
+def _tail_payloads(tail: list[Word], shell: str, *, alone: bool = False) -> list[tuple[str, str]]:
     """Command strings a wrapper runs for its remaining arguments.
 
-    The wrapper joins the arguments with spaces and its shell parses the result;
-    every argument that is itself a command string (contains spaces or shell
-    operators) is also validated alone, so a sibling argument of the wrapper can
-    never supply the flag for it.
+    ssh, eval and powershell -Command join the remaining arguments with spaces
+    and run the result, so the joined string is the whole payload and a later
+    argument (ssh host "./client" --hidden-window) reaches the client. cmd /c
+    strips quotes from its command line by rules that depend on its content, so
+    with alone=True every argument that is itself a command string (contains
+    spaces or shell operators) is also validated alone: when in doubt, reject.
     """
     if not tail:
         return []
@@ -535,8 +746,48 @@ def _tail_payloads(tail: list[Word], shell: str) -> list[tuple[str, str]]:
     else:
         joined = " ".join(word.text for word in tail)
     payloads = [(joined, shell)]
-    payloads.extend((word.text, shell) for word in tail if COMPLEX_ARGUMENT.search(word.text) and word.text != joined)
+    if alone:
+        payloads.extend((word.text, shell) for word in tail
+                        if COMPLEX_ARGUMENT.search(word.text) and word.text != joined)
     return payloads
+
+
+def _env_split_payloads(rest: list[Word]) -> list[tuple[str, str]]:
+    """The command string of env -S / --split-string, with the arguments that follow it appended.
+
+    env splits the option value into words and runs them as a command, so the
+    value is validated like any other command string.
+    """
+    values = WRAPPER_VALUE_OPTIONS["env"]
+    index = 0
+    while index < len(rest):
+        text = rest[index].text
+        if text == "--" or len(text) < 2 or not text.startswith("-"):
+            break
+        value: str | None = None
+        consumed = 1
+        if text.startswith("--"):
+            name, equals, attached = text.partition("=")
+            if name == "--split-string":
+                value = attached if equals else (rest[index + 1].text if index + 1 < len(rest) else "")
+                consumed = 1 if equals else 2
+            elif text in values:
+                consumed = 2
+        else:
+            for position, letter in enumerate(text[1:], 1):
+                if letter == "S" or "-" + letter in values:
+                    attached = text[position + 1:]
+                    consumed = 1 if attached else 2
+                    if letter == "S":
+                        value = attached or (rest[index + 1].text if index + 1 < len(rest) else "")
+                    break
+        if value is not None:
+            if not value:
+                return []
+            tail = [word.text for word in rest[index + consumed:]]
+            return [(" ".join([value] + tail), "posix")]
+        index += consumed
+    return []
 
 
 def _payloads(words: list[Word]) -> list[tuple[str, str]]:
@@ -559,7 +810,7 @@ def _payloads(words: list[Word]) -> list[tuple[str, str]]:
         elif program == "cmd":
             for offset, argument in enumerate(rest):
                 if argument.text.lower() in CMD_COMMAND_FLAGS:
-                    found.extend(_tail_payloads(rest[offset + 1:], "cmd"))
+                    found.extend(_tail_payloads(rest[offset + 1:], "cmd", alone=True))
                     break
         elif program == "ssh":
             offset = 0
@@ -569,6 +820,8 @@ def _payloads(words: list[Word]) -> list[tuple[str, str]]:
             found.extend(_tail_payloads(rest[offset + 1:], "posix"))
         elif program == "eval":
             found.extend(_tail_payloads(rest, "posix"))
+        elif program == "env":
+            found.extend(_env_split_payloads(rest))
         elif program in ("invoke-expression", "iex"):
             found.extend(_tail_payloads(rest, "powershell"))
     return found
@@ -576,6 +829,55 @@ def _payloads(words: list[Word]) -> list[tuple[str, str]]:
 
 def _has_flag(words: list[Word]) -> bool:
     return any(word.text == FLAG for word in words)
+
+
+def _wrapped_command(words: list[Word], start: int) -> tuple[int | None, bool]:
+    """The index of the command that the wrappers at start run, and whether that command only looks a name up.
+
+    Wrapper options are parsed so that a switch without a value (sudo -E, env -i)
+    does not hide the command after it, while an option that takes a value
+    consumes it. The index is None when the wrapper is not one whose options are
+    parsed here (ssh, su, eval), so callers keep their conservative reading.
+    """
+    index = start
+    while index < len(words):
+        program = _program(words[index])
+        if program not in PREFIX_WRAPPERS or program in COMMAND_STRING_WRAPPERS:
+            return index, False  # ssh and eval run a command string that _payloads validates.
+        if program not in OPTION_PARSED_WRAPPERS:
+            return None, False
+        values = WRAPPER_VALUE_OPTIONS.get(program, set())
+        positionals = WRAPPER_POSITIONALS.get(program, 0)
+        index += 1
+        while index < len(words):
+            text = words[index].text
+            if text == "--":
+                index += 1
+                break
+            if text.startswith("-") and len(text) > 1:
+                if text in LOOKUP_OPTIONS or text in WRAPPER_LOOKUP_OPTIONS.get(program, ()):
+                    return index, True  # sudo --list, env --version and the like never run the command.
+                consumed = 1
+                if text.startswith("--"):
+                    consumed = 2 if text in values else 1
+                else:
+                    for position, letter in enumerate(text[1:], 1):
+                        if letter in LOOKUP_LETTERS.get(program, ""):
+                            return index, True  # `command -pv name` and `sudo -l name` look up and never run it.
+                        if "-" + letter in values:
+                            consumed = 2 if position == len(text) - 1 else 1  # A value is attached or the next word.
+                            break
+                if consumed == 2 and program == "taskset":
+                    positionals = 0
+                index += consumed
+            elif program in ("env", "sudo", "doas") and ASSIGNMENT_WORD.match(words[index].raw) is not None:
+                index += 1
+            elif positionals > 0:
+                positionals -= 1
+                index += 1
+            else:
+                break
+    return None, False
 
 
 def _is_binary_word(word: Word) -> bool:
@@ -596,15 +898,26 @@ def _command_misses_flag(command: Command, variables: set[str], *, inline: bool,
     if start >= len(words):
         return False
     wrapped = _program(words[start]) in PREFIX_WRAPPERS
+    command_index, lookup = _wrapped_command(words, start) if wrapped else (start, False)
+    if lookup or (command_index is not None and command_index < len(words)
+                  and _program(words[command_index]) in TEXT_PROGRAMS):
+        return False  # The arguments of echo, printf, cat and the like are text, never a command line to run.
 
     def lacks_flag(arguments: list[Word]) -> bool:
         return not (trusted and _has_flag(arguments))
 
+    command_string = (command_index is not None and command_index < len(words)
+                      and _program(words[command_index]) in COMMAND_STRING_WRAPPERS)
     for index in range(start, len(words)):
         if not _is_binary_word(words[index]):
             continue
-        if index > start and words[index - 1].text.startswith("-"):
-            continue  # Value of another option.
+        if command_string and index > command_index:
+            continue  # The wrapper runs a command string; the payload check below decides whether it launches.
+        if (index > start and index != command_index and words[index - 1].text.startswith("-")
+                and not (depth > 0 and words[start].text.startswith("-"))):
+            # Value of another option. A command after a wrapper's switches is not, and neither is anything
+            # in a wrapper's command string that starts with an option (ssh host --flag ./client).
+            continue
         argument = words[index + 1].text if index + 1 < len(words) else None
         at_command = index == start or wrapped
         bare = at_command and not inline and (
@@ -612,17 +925,16 @@ def _command_misses_flag(command: Command, variables: set[str], *, inline: bool,
         option = argument is not None and OPTION_NEXT.match(argument) is not None
         if (bare or option) and lacks_flag(words[index + 1:]):
             return True
+    target = command_index if command_index is not None and command_index < len(words) else start
     for name in variables:
-        if re.fullmatch(r"[\"']?\$\{?" + re.escape(name) + r"\}?[\"']?", words[start].raw) is None:
+        if re.fullmatch(r"[\"']?\$\{?" + re.escape(name) + r"\}?[\"']?", words[target].raw) is None:
             continue
-        argument = words[start + 1].text if start + 1 < len(words) else ""
-        if argument[:1] not in ("=", "+", ".", "[") and lacks_flag(words[start + 1:]):
+        argument = words[target + 1].text if target + 1 < len(words) else ""
+        if argument[:1] not in ("=", "+", ".", "[") and lacks_flag(words[target + 1:]):
             return True
-    if _program(words[start]) in TEXT_PROGRAMS:
-        return False
     for payload, shell in _payloads(words[start:]):
-        if BINARY_PATTERN.search(payload) is None:
-            continue
+        if BINARY_PATTERN.search(payload) is None and not any(name in payload for name in variables):
+            continue  # A payload that names neither the binary nor a tracked client variable cannot launch it.
         if depth >= MAX_DEPTH:
             return True  # Nested too deeply to validate: fail closed.
         if _launches(payload, set(variables), inline=inline, syntax=shell, depth=depth + 1):
@@ -648,12 +960,26 @@ def _launches(scope: str, variables: set[str], *, inline: bool = False, syntax: 
     the command that contains them, including in exempt scopes.
     """
     exempt = EXEMPT in scope
-    commands, balanced = _segment(_strip_prompt(scope), _shell_for(scope, syntax))
+    try:
+        commands, balanced = _segment(_strip_prompt(scope), _shell_for(scope, syntax))
+    except _NestingLimit:
+        # Nested too deeply to validate: fail closed for any text that names the client or a tracked variable.
+        return not exempt and (BINARY_PATTERN.search(scope) is not None or any(name in scope for name in variables))
     found = False
+    saved: list[set[str]] = []
     for command in commands:
+        # A substitution body runs in a subshell: its assignments end with it. Nested commands precede their parent.
+        while len(saved) > command.depth:
+            variables.clear()
+            variables.update(saved.pop())
+        while len(saved) < command.depth:
+            saved.append(set(variables))
         if not exempt and not found:
             found = _command_misses_flag(command, variables, inline=inline, balanced=balanced, depth=depth)
-        _apply_assignments(command.raw, variables)
+        _apply_assignments(command.masked, variables)
+    while saved:
+        variables.clear()
+        variables.update(saved.pop())
     return found
 
 
