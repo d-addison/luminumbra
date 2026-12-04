@@ -14,12 +14,16 @@ itself (for (v : Json::parse(text))) is safe, and so is naming it first:
 
 The check is lexical, not a type analysis. A range-for is flagged when its range
 expression applies ".", "->" or "[" to the result of a call to a parse-like
-function (parse, Parse, parse_x, ParseX; qualified or member calls both count),
-and that result is not first consumed as an argument or element of another call
-or braced list. Which of these chains return a reference is not inspected: every
-member access on the temporary is flagged, including .get<T>() that copies. Bind
-the temporary to a local, or append the marker named by EXEMPT in a comment on
-the for header or the line above it for a deliberate exception.
+function (parse, Parse, parse_x, ParseX; qualified or member calls both count).
+Transparent wrappers are move, as_const, forward<...>, ref and cref (unqualified,
+std:: or ::std::), plus static_cast<...> and const_cast<...> to reference types
+ending in & or &&. Every other enclosing call is assumed owning and stays
+unflagged; enclosing lists and subscripts also hide the parse call. This is the
+supported detection boundary. A wrapped bare parse result with no member chained
+on it, such as std::move(Json::parse(text)), is not flagged. Which chains return a
+reference is not inspected: even .get<T>() that copies is flagged. Bind the
+temporary to a local, or append the marker named by EXEMPT in a comment on the
+for header or the line above it for a deliberate exception.
 
 Comments and string, character and raw-string literals are ignored. Headers that
 span several lines and C++20 range-for init-statements are handled.
@@ -43,10 +47,14 @@ EXEMPT = "range-for-temporary: exempt"
 
 PARSE_CALL = re.compile(r"(?<![\w$])(?:parse|Parse)(?:[_A-Z]\w*)?\s*\(")
 FOR_HEADER = re.compile(r"(?<![\w$.>:])for\s*\(")
+REFERENCE_WRAPPER = re.compile(
+    r"(?<![\w$])(?P<namespace>(?P<global>::\s*)?std\s*::\s*)?"
+    r"(?P<name>move|as_const|forward|ref|cref|static_cast|const_cast)\s*$"
+)
 # Comments and literals are blanked before analysis. Numbers are consumed as a
 # unit so a digit separator (1'000) is never read as a character literal.
 LEXEMES = re.compile(
-    r"(?P<comment>//(?:\\\n|[^\n])*|/\*.*?(?:\*/|\Z))"
+    r"(?P<comment>//(?:\\[ \t]*\r?\n|[^\n\\]|\\)*|/\*.*?(?:\*/|\Z))"
     r'|(?P<raw>(?<![\w$])(?:u8|u|U|L)?R"(?P<delim>[^\s()\\"]{0,16})\(.*?\)(?P=delim)")'
     r"|(?P<number>(?<![\w$])\d(?:[\w.]|'(?=\w)|(?<=[eEpP])[+-])*)"
     r'|(?P<string>"(?:\\.|[^"\\\n])*")'
@@ -123,15 +131,45 @@ def range_expression(header: str) -> tuple[int, str] | None:
     return None
 
 
+def reference_wrapper(before: str) -> bool:
+    """Whether the callee before an opening parenthesis preserves a reference."""
+    target = None
+    if before.endswith(">"):
+        depth = 0
+        for index in range(len(before) - 1, -1, -1):
+            if before[index] == ">":
+                depth += 1
+            elif before[index] == "<":
+                depth -= 1
+                if depth == 0:
+                    target = before[index + 1:-1].rstrip()
+                    before = before[:index].rstrip()
+                    break
+        else:
+            return False
+    match = REFERENCE_WRAPPER.search(before)
+    if not match:
+        return False
+    # A member template call may spell x.template forward<T>(...).
+    prefix = re.sub(r"\btemplate\s*$", "", before[:match.start()]).rstrip()
+    if prefix.endswith((".", "->", "::")):
+        return False
+    if match["global"] and prefix and (prefix[-1].isalnum() or prefix[-1] in "_$>)]"):
+        return False
+    if match["name"] in {"static_cast", "const_cast"}:
+        return not match["namespace"] and target is not None and target.endswith("&")
+    return match["name"] != "forward" or target is not None
+
+
 def enclosing_brackets(expression: str, position: int) -> list[bool]:
-    """For each bracket open at position, whether it is a plain grouping parenthesis."""
+    """For each bracket open at position, whether it groups or transparently wraps."""
     stack = []
     for index in range(position):
         char = expression[index]
         if char in OPENERS:
             before = expression[:index].rstrip()
             is_call = char == "(" and bool(before) and (before[-1].isalnum() or before[-1] in "_>)]")
-            stack.append(char == "(" and not is_call)
+            stack.append(char == "(" and (not is_call or reference_wrapper(before)))
         elif char in CLOSERS and stack:
             stack.pop()
     return stack
@@ -158,7 +196,7 @@ def temporaries_in(expression: str) -> list[tuple[int, str]]:
     found = []
     for match in PARSE_CALL.finditer(expression):
         stack = enclosing_brackets(expression, match.start())
-        if not all(stack):  # The result is an argument or element of another call or list.
+        if not all(stack):  # An owning call, list or subscript consumes the result.
             continue
         close = matching_close(expression, match.end() - 1)
         if close >= 0 and postfix_follows(expression, close + 1, len(stack)):

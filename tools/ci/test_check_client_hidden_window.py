@@ -705,6 +705,111 @@ class ScanTextTests(unittest.TestCase):
         self.assertEqual(self.flagged("tools/x.ps1", f"& .\\bin\\{QA}.exe --hidden-window\n"), [])
 
 
+class ReviewFollowUpTests(unittest.TestCase):
+    """Regressions for the review follow-ups of the shell command lexer and wrapper recognizer."""
+
+    def flagged(self, text: str, name: str = "tools/x.sh") -> list[int]:
+        return [finding.line for finding in lint.scan_text(name, text)]
+
+    def test_substitution_assignments_stay_inside_the_subshell(self):
+        tracked = f"client=./{APP}\n"
+        for body in ('echo "$(client=other)"', "echo $(client=other)", 'echo "$(echo x; client=other)"'):
+            with self.subTest(body=body):
+                self.assertEqual(self.flagged(f'{tracked}{body}\n"$client" --no-audio\n'), [3])
+                self.assertEqual(self.flagged(f'{tracked}{body}\n"$client" --no-audio --hidden-window\n'), [])
+        self.assertEqual(self.flagged(f'client=./{APP}; echo "$(echo x; client=other)"; $client --no-audio\n'), [1])
+        # The other direction: an assignment of the client inside a substitution does not track the name outside it.
+        self.assertEqual(self.flagged(f'client=other\necho "$(client=./{APP})"\n"$client" --no-audio\n'), [])
+        # Inside the substitution the assignment still applies, and a client path from a substitution is tracked.
+        self.assertEqual(self.flagged(f'echo "$(c=./{APP}; "$c" --no-audio)"\n'), [1])
+        self.assertEqual(self.flagged(f'echo "$(c=./{APP}; "$c" --no-audio --hidden-window)"\n'), [])
+        self.assertEqual(self.flagged(f'exe=$(echo ./{APP})\n"$exe" --no-audio\n'), [2])
+
+    def test_closing_parenthesis_scan_follows_nested_quotes_and_substitutions(self):
+        good = f'./{APP} --hidden-window --render-benchmark "$(echo "$(echo ")")")"\n'
+        self.assertEqual(self.flagged(good), [])
+        self.assertEqual(self.flagged(good.replace("--hidden-window ", "")), [1])
+        self.assertEqual(lint._segment('a "$(b "$(c ")")")" d', "posix")[1], True)
+        self.assertEqual(self.flagged(f"./{APP} --hidden-window \"$(echo ')' \\\")\"\n"), [])
+
+    def test_comments_in_a_multiline_substitution_do_not_end_it(self):
+        good = f'x="$(echo a # )\n./{APP} --no-audio --hidden-window\n)"'
+        bad = good.replace(" --hidden-window", "")
+        self.assertFalse(lint._launches(good, set()))
+        self.assertTrue(lint._launches(bad, set()))
+        # A comment runs to the end of its line, and the next line is a command again.
+        self.assertTrue(lint._launches(f"echo a # note\n./{APP} --no-audio", set()))
+        self.assertFalse(lint._launches(f"echo a # note\n./{APP} --no-audio --hidden-window", set()))
+        self.assertTrue(lint._launches(f"echo a # note\ncmd; ./{APP} --no-audio # --hidden-window", set()))
+
+    def test_lookup_only_wrapper_modes_are_not_launches(self):
+        for command in (f"command -pv {APP}", f"command -v ./{APP}", f"command -V ./{APP}", f"command -p -v {APP}",
+                        f"sudo -l ./{APP}", f"sudo -ll ./{APP}", f"sudo --list ./{APP}", f"sudo -lu bob ./{APP}",
+                        f"sudo -v ./{APP}", f"sudo --validate ./{APP}", f"sudo -V ./{APP}",
+                        f"env --version ./{APP}"):
+            with self.subTest(command=command):
+                self.assertEqual(self.flagged(command + "\n"), [])
+        for command in (f"command -p ./{APP} --no-audio", f"sudo -u bob ./{APP} --no-audio",
+                        f"sudo -E -u l ./{APP}", f"sudo -nu v ./{APP}", f"command -p ./{APP}"):
+            with self.subTest(command=command):
+                self.assertEqual(self.flagged(command + "\n"), [1])
+                self.assertEqual(self.flagged(command + " --hidden-window\n"), [])
+
+    def test_runaway_substitution_nesting_is_a_controlled_failure(self):
+        def nested(depth: int) -> str:
+            return f"./{APP} --hidden-window --render-benchmark " + '"$(echo ' * depth + "x" + ')"' * depth + "\n"
+
+        self.assertEqual(self.flagged(nested(8)), [])
+        for depth in (60, 400, 3000):
+            with self.subTest(depth=depth):
+                self.assertEqual(self.flagged(nested(depth)), [1])
+                self.assertEqual(self.flagged(f"client=./{APP}\n" + 'echo $(echo ' * depth + ")" * depth + "\n"), [])
+                self.assertEqual(self.flagged(f"client=./{APP}\n" + '"$client" ' + '$(echo ' * depth + ")" * depth + "\n"),
+                                 [2])
+        self.assertEqual(self.flagged(f"./{APP} --hidden-window\n" + "echo " + "$(" * 400 + ")" * 400 + "\n"), [])
+
+    def test_tracked_variables_are_checked_where_a_wrapper_runs_them(self):
+        tracked = f"client=./{APP}\n"
+        for command in ('xvfb-run -a "$client"', 'sudo -E "$client"', "time $client", 'nice -n 5 "$client"',
+                        'env -i HOME=/tmp "$client"', 'timeout 30 "${client}"', 'xvfb-run -a sudo -u bob "$client"'):
+            with self.subTest(command=command):
+                self.assertEqual(self.flagged(tracked + command + " --no-audio\n"), [2])
+                self.assertEqual(self.flagged(tracked + command + " --no-audio --hidden-window\n"), [])
+        for command in ('xvfb-run -a echo "$client"', 'xvfb-run -a other "$client" --no-audio',
+                        'sudo -l "$client" --no-audio', 'xvfb-run -a "$client=x"'):
+            with self.subTest(command=command):
+                self.assertEqual(self.flagged(tracked + command + "\n"), [])
+
+    def test_command_string_wrappers_leave_launch_decisions_to_the_payload(self):
+        for command in (f"ssh host echo ./{APP} --no-audio", f"ssh -p 22 host printf %s ./{APP} --no-audio",
+                        f"sudo ssh host echo ./{APP} --no-audio", f"eval echo ./{APP} --no-audio",
+                        f"ssh host ./{APP} --no-audio --hidden-window", f"ssh host 'echo ./{APP} --no-audio'"):
+            with self.subTest(command=command):
+                self.assertEqual(self.flagged(command + "\n"), [])
+        for command in (f"ssh host ./{APP} --no-audio", f"ssh -p 22 host ./{APP}", f"sudo ssh host ./{APP} --no-audio",
+                        f"eval ./{APP} --no-audio", f"ssh host 'echo hi; ./{APP} --no-audio'"):
+            with self.subTest(command=command):
+                self.assertEqual(self.flagged(command + "\n"), [1])
+
+    def test_env_split_string_is_validated_as_a_command(self):
+        bad = (f"env -S './{APP} --no-audio'", f"env --split-string './{APP} --no-audio'",
+               f"env --split-string='./{APP} --no-audio'", f"env -S'./{APP} --no-audio'",
+               f"env -iS './{APP} --no-audio'", f"env -i -S 'A=b ./{APP} --no-audio'", f"env -S './{APP}'",
+               f"env -S './{APP}' --no-audio", f"sudo env -S './{APP} --no-audio'", f"env -u X -S './{APP} --x'",
+               f"env -S 'nice ./{APP} --no-audio'")
+        for command in bad:
+            with self.subTest(command=command):
+                self.assertEqual(self.flagged(command + "\n"), [1])
+        good = (f"env -S './{APP} --no-audio --hidden-window'", f"env -S './{APP}' --no-audio --hidden-window",
+                f"env --split-string='./{APP} --hidden-window'", f"env -S 'echo ./{APP} --no-audio'",
+                f"env -S 'echo hi'", f"env -S")
+        for command in good:
+            with self.subTest(command=command):
+                self.assertEqual(self.flagged(command + "\n"), [])
+        self.assertEqual(self.flagged(f"env -S './{APP} --no-audio'\n", "docs/a.md"), [])
+        self.assertEqual(self.flagged(fence(f"env -S './{APP} --no-audio'"), "docs/a.md"), [2])
+
+
 class MovingHitchGateContractTests(unittest.TestCase):
     """Static contract for the PowerShell gate: no PowerShell is available to run it here."""
 

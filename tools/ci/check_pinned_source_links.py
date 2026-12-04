@@ -15,14 +15,18 @@ Commands aimed at that repository drop the caller's repository-selection variabl
 (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, ...), bind GIT_DIR to it explicitly and run
 from the checked clone's directory, so relative transport paths (core.sshCommand,
 credential helpers, certificate files) resolve as they do in the clone. The clone's
-repository-level transport settings (local, worktree and command scope) are replayed
-once into the scratch repository; system and global settings reach it by the usual
-inheritance and are not copied. Config values are never printed.
+effective transport settings (credentials, proxies, certificates; the selected remote's
+proxy and upload-pack renamed to origin's) are compared with what the scratch repository
+reads by itself: what it already inherits from system and global files is not copied again,
+and everything else (repository, worktree and command scope, and includes whose gitdir,
+onbranch or hasconfig condition only the clone meets) is replayed once. Config values are
+never printed.
 Object probes never fetch implicitly, including in partial clones.
 Every path handed to Git is a literal pathspec, never a glob or magic pattern.
 """
 
 import argparse
+from collections import Counter
 from dataclasses import dataclass
 import errno
 import os
@@ -157,10 +161,6 @@ class ScratchStore:
     TRANSPORT = re.compile(r"^(http\.|credential\.|protocol\.|core\.sshcommand$)")
     # Per-remote transport settings; they are copied to the scratch repository's origin.
     REMOTE_TRANSPORT = frozenset(("proxy", "proxyauthmethod", "uploadpack"))
-    # The scratch repository inherits system and global configuration by itself, so
-    # only the scopes it cannot see are replayed; forwarding the others would apply
-    # multivalued settings such as http.extraHeader twice.
-    REPLAYED_SCOPES = frozenset((b"local", b"worktree", b"command"))
 
     def __init__(self, root, remote):
         self.root = root
@@ -189,31 +189,47 @@ class ScratchStore:
             return False
         return True
 
-    def _settings(self):
-        """Key/value pairs of the clone's repository-level configuration, in order."""
-        listed = git(self.root, "config", "-z", "--list", "--show-scope")
-        if listed.returncode == 0:
-            tokens = listed.stdout.split(b"\0")
-            records = [(tokens[index], tokens[index + 1]) for index in range(0, len(tokens) - 1, 2)]
-        else:  # Git before 2.26 cannot name scopes; the repository file is the one that matters.
-            listed = git(self.root, "config", "-z", "--list", "--local")
-            records = [(b"local", entry) for entry in listed.stdout.split(b"\0") if entry] \
-                if listed.returncode == 0 else []
-        for scope, entry in records:
-            if scope not in self.REPLAYED_SCOPES:
-                continue
-            key, separator, value = entry.decode(errors="replace").partition("\n")
-            # An entry with no value at all is the boolean true, not the empty string.
-            yield key, value if separator else "true"
+    @staticmethod
+    def _settings(listed):
+        """Key/value pairs of one `git config -z --list` result, in order."""
+        if listed.returncode != 0:
+            return
+        for entry in listed.stdout.split(b"\0"):
+            if entry:
+                key, separator, value = entry.decode(errors="replace").partition("\n")
+                # An entry with no value at all is the boolean true, not the empty string.
+                yield key, value if separator else "true"
+
+    def _transport(self, listed, remote):
+        """Transport settings of a listing, with remote's per-remote ones renamed to origin's."""
+        prefix = f"remote.{remote}."
+        for key, value in self._settings(listed):
+            if self.TRANSPORT.match(key):
+                yield key, value
+            elif key.startswith(prefix) and key[len(prefix):].lower() in self.REMOTE_TRANSPORT:
+                yield "remote.origin." + key[len(prefix):], value
 
     def _transport_config(self):
-        prefix = f"remote.{self.remote}."
+        """Effective transport settings of the clone that the scratch repository lacks.
+
+        The clone's effective configuration (every scope, conditional includes and
+        worktree configuration resolved by Git itself, no scope reporting needed) is
+        compared with what the scratch repository reads for itself. Whatever the
+        scratch repository already inherits, from system or global files or from
+        includes that match both repositories, is skipped, one occurrence per
+        occurrence, so multivalued settings such as http.extraHeader are never applied
+        twice. Everything else is replayed in the clone's order: repository-level
+        settings, includes whose condition (gitdir, onbranch, hasconfig) only the clone
+        satisfies, and per-remote settings of the selected remote from any scope.
+        """
+        wanted = self._transport(git(self.root, "config", "-z", "--list"), self.remote)
+        inherited = Counter(self._transport(self._git("config", "-z", "--list"), "origin"))
         config = []
-        for key, value in self._settings():
-            if self.TRANSPORT.match(key):
-                config.append((key, value))
-            elif key.startswith(prefix) and key[len(prefix):].lower() in self.REMOTE_TRANSPORT:
-                config.append(("remote.origin." + key[len(prefix):], value))
+        for pair in wanted:
+            if inherited[pair] > 0:
+                inherited[pair] -= 1
+            else:
+                config.append(pair)
         return config
 
     def fetch(self, commit):
