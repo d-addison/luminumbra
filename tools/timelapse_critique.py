@@ -43,6 +43,17 @@ HARD_FLAGS.update("NATIVE_" + identifier.upper() for identifier in NATIVE_CHECKS
 # --strict also rejects a native check that is not a pass (unmeasured, unjudged, missing
 # or unknown status) and any top-level verdict other than "pass".
 HARD_FLAGS.update("NATIVE_UNMEASURED_" + identifier.upper() for identifier in NATIVE_CHECKS)
+# Checks every complete verdict carries, by capture mode (the engine's required set;
+# the band checks after twilight_cliff appear only when their inputs exist). An absent
+# mandatory check or a check id outside NATIVE_CHECKS is also a hard flag, so an empty
+# or incomplete list cannot qualify as a pass.
+DEFECT_CHECKS = ("frame_health", "edge_black_wedge", "bright_specks")
+MANDATORY_CHECKS = {
+    "timelapse": ("twilight_cliff", "clear_moon_night_underexposed", "weather_churn") + DEFECT_CHECKS,
+    "survey": DEFECT_CHECKS,
+}
+HARD_FLAGS.update("NATIVE_MISSING_" + identifier.upper() for identifier in MANDATORY_CHECKS["timelapse"])
+HARD_FLAGS.add("NATIVE_UNKNOWN_CHECK")
 HARD_FLAGS.update(("NATIVE_VERDICT_FAIL", "NATIVE_VERDICT_UNMEASURED", "NATIVE_VERDICT_INVALID"))
 # Offline capture bounds: at most 10k frames, 16M pixels/frame, 1MiB/manifest.
 MAX_FRAMES = 10000
@@ -459,6 +470,11 @@ def read_native_verdict(path):
             flags.append("NATIVE_" + identifier.upper())
         elif status != "pass":
             flags.append("NATIVE_UNMEASURED_" + identifier.upper())
+    # Any mode but "survey" is held to the full time-lapse set, so a malformed mode fails closed.
+    mandatory = MANDATORY_CHECKS["survey" if native.get("mode") == "survey" else "timelapse"]
+    flags.extend("NATIVE_MISSING_" + identifier.upper() for identifier in mandatory if identifier not in known)
+    if any(check.get("id") not in NATIVE_CHECKS for check in checks):
+        flags.append("NATIVE_UNKNOWN_CHECK")
     verdict = native.get("verdict")
     if verdict != "pass":
         flags.append("NATIVE_VERDICT_" + (verdict.upper() if verdict in ("fail", "unmeasured") else "INVALID"))

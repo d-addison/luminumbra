@@ -509,6 +509,42 @@ class SymlinkTests(unittest.TestCase):
         self.assertEqual(errors, [MODULE.UNVERIFIABLE_MESSAGE])
         self.assertNotIn("ghost.frag", "\n".join(errors))
 
+    def test_aborted_scan_does_not_report_unscanned_exemptions_as_stale(self):
+        files = {"docs/a.md": "ghost.frag\n", "docs/b.md": "other.vert\n"}
+        allowed = [entry("docs/a.md", "ghost.frag"), entry("docs/b.md", "other.vert"),
+                   entry("docs/gone.md", "missing.comp")]
+        directory, root = repository(files, allowed)
+        self.addCleanup(directory.cleanup)
+        real_handle_path = MODULE.handle_path
+
+        def allowlist_only(descriptor):
+            """Name the allowlist's location, then lose it for every scanned file."""
+            state["calls"] += 1
+            return real_handle_path(descriptor) if state["calls"] % 2 else None
+
+        def run(call):
+            state["calls"] = 0
+            with mock.patch.object(MODULE, "handle_path", side_effect=allowlist_only):
+                return call()
+
+        state = {"calls": 0}
+        errors, _ = run(lambda: MODULE.scan(root))
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            status = run(lambda: MODULE.main(["--root", str(root)]))
+        self.assertEqual(errors, [MODULE.UNVERIFIABLE_MESSAGE])
+        self.assertNotIn("stale", "\n".join(errors) + err.getvalue())
+        self.assertEqual(status, 1)
+        self.assertIn(MODULE.UNVERIFIABLE_MESSAGE, err.getvalue())
+
+    def test_completed_scan_still_reports_stale_entries_next_to_used_ones(self):
+        files = {"docs/a.md": "ghost.frag\n", "docs/b.md": "fine\n"}
+        directory, root = repository(files, [entry("docs/a.md", "ghost.frag"), entry("docs/b.md", "other.vert")])
+        self.addCleanup(directory.cleanup)
+        errors, _ = MODULE.scan(root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("stale entry 'other.vert' for docs/b.md (no longer a missing-shader mention)", errors[0])
+
     def test_swap_back_and_forth_around_the_fallback_recheck_is_not_trusted(self):
         """The window the path-based fallback left open: the parent points outside at
         open time, is restored while the path is validated again, and points outside

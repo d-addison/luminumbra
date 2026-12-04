@@ -279,6 +279,7 @@ def scan(root: Path) -> tuple[list[str], dict[str, int]]:
         allowed = {}
     used: set[tuple[str, str]] = set()
     checked = count = 0
+    aborted = False
     for relative in files:
         if relative == ALLOWLIST:
             continue
@@ -288,6 +289,7 @@ def scan(root: Path) -> tuple[list[str], dict[str, int]]:
             # Every further file would fail the same way; report it once.
             if str(error) not in errors:
                 errors.append(str(error))
+            aborted = True
             break
         except OutsideRepositoryError as error:
             errors.append(str(error))
@@ -306,7 +308,9 @@ def scan(root: Path) -> tuple[list[str], dict[str, int]]:
             errors.append(f"{relative}:{line}: names shader '{token}', which does not exist under "
                           f"{SHADER_DIR} (fix the name, or list it in {ALLOWLIST} with a reason)")
     present = set(files)
-    for file, names in sorted(allowed.items()):
+    # An aborted scan never read the remaining files, so an exemption that was not
+    # used says nothing about whether it is stale; keep only the refusal error.
+    for file, names in ([] if aborted else sorted(allowed.items())):
         for name in names:
             if (file, name) in used:
                 continue
