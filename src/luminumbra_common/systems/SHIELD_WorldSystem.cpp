@@ -4563,9 +4563,10 @@ bool SHIELD_WorldSystem::update_chunk_activation(const std::vector<Vec3>& anchor
                         continue;
                     }
                     const std::size_t bytes = chunk->estimated_sim_bytes();
-                    if (m_parked_bytes_limit > 0 &&
-                        (m_parked_bytes > m_parked_bytes_limit ||
-                         bytes > m_parked_bytes_limit - m_parked_bytes)) {
+                    if ((!m_parked.contains(id) && m_parked.size() >= World::kMaxParkedChunks) ||
+                        (m_parked_bytes_limit > 0 &&
+                         (m_parked_bytes > m_parked_bytes_limit ||
+                          bytes > m_parked_bytes_limit - m_parked_bytes))) {
                         if (chunk->is_voxel_data_dirty() || chunk->is_water_state_dirty()) {
                             ++m_parking_blocked_dirty;
                             m_persistence_save_requested = true;
@@ -8514,8 +8515,10 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::resolve_water_column(const IVec3& coo
     if (bytes > std::numeric_limits<std::size_t>::max() - retained_bytes) {
         throw std::length_error("Regional water column storage size overflow");
     }
-    if (live == m_streaming_state.chunks.end() && m_parked_bytes_limit > 0 &&
-        (retained_bytes > m_parked_bytes_limit || bytes > m_parked_bytes_limit - retained_bytes)) {
+    if (live == m_streaming_state.chunks.end() &&
+        ((parked == m_parked.end() && m_parked.size() >= World::kMaxParkedChunks) ||
+         (m_parked_bytes_limit > 0 && (retained_bytes > m_parked_bytes_limit ||
+                                       bytes > m_parked_bytes_limit - retained_bytes)))) {
         m_persistence_save_requested = true;
         return nullptr;
     }

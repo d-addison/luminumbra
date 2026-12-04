@@ -1293,9 +1293,10 @@ compare frame times with and without the flag before reading absolute numbers.
 
 Validate a capture with `python3 tools/perf/check_gpu_pass_timing.py
 logs/gpu-pass-timing-summary.csv --timing-csv logs/gpu-pass-timing.csv`.
-The checker rejects all-zero measured passes, reports invalid input separately, and
-returns unevaluated when no pass has measured values. Exit codes are 0 for pass,
-1 for failed evidence, 2 for invalid input, and 3 for unevaluated evidence.
+The checker rejects all-zero measured passes, reports invalid input separately (including a
+numeric cell in a `dropped` or `unsupported` row or in a foliage sub-stage column, which the
+writer never emits), and returns unevaluated when no pass has measured values. Exit codes
+are 0 for pass, 1 for failed evidence, 2 for invalid input, and 3 for unevaluated evidence.
 
 For Windows OpenGL frame captures, named groups and resource labels, use the
 [GPU capture recipe](gpu-capture-recipe.md). It covers RenderDoc, Nsight Graphics,

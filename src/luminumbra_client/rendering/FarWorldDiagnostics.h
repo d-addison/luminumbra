@@ -3,11 +3,36 @@
 #include "FarVolumeResidency.h"
 #include "FarWorldSelection.h"
 #include "world/FarWorldAuthorityProducer.h"
+#include <algorithm>
 #include <memory>
 #include <nlohmann/json_fwd.hpp>
 #include <optional>
+#include <string>
+#include <string_view>
 
 namespace Luminumbra::Rendering {
+const char* FarWorldRefusalName(FarWorldRefusal refusal) noexcept;
+// One binding attempt per world epoch; independent of per-frame selection refusal.
+struct FarLadderBindingReport {
+    bool enabled = false, attempted = false, attached = false, refused = false;
+    const char* refusal = FarWorldRefusalName(FarWorldRefusal::None);
+    std::string error;
+    std::uint64_t epoch = 0;
+    void Refuse(FarWorldRefusal reason, std::string_view message) {
+        attached = false;
+        refused = true;
+        refusal = FarWorldRefusalName(reason);
+        // Host errors are retained once, bounded to 255 bytes.
+        auto length = std::min(message.size(), std::size_t{255});
+        // Preserve a complete UTF-8 code point when truncating host text for JSON.
+        while (length < message.size() && length > 0 &&
+               (static_cast<unsigned char>(message[length]) & 0xc0u) == 0x80u) {
+            --length;
+        }
+        error.assign(message.substr(0, length));
+    }
+};
+
 // Value storage only: no resource pointer, string, callback or growing container.
 // Included in the renderer's integration charge. Serialization allocates only
 // when a recorder/scenario explicitly requests an artifact, never at capture.
@@ -100,7 +125,6 @@ constexpr FarWorldSelection FarWorldSubmissionOverride(FarWorldSelection selecte
     return selected;
 }
 const char* FarWorldModeName(FarWorldMode mode) noexcept;
-const char* FarWorldRefusalName(FarWorldRefusal refusal) noexcept;
 const char* FarWorldSubmissionRefusalName(FarWorldSubmissionRefusal refusal) noexcept;
 // Total projection of typed producer errors; handoff refusals retain their exact enum.
 FarWorldRefusal

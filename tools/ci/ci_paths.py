@@ -8,6 +8,8 @@ import os
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
 # Only reviewed, test-backed files may skip native builds. New files require
@@ -75,6 +77,7 @@ PYTHON_TESTS = (
     "tools/ci/test_check_v03_receipt.py",
     "tools/ci/test_check_docs.py",
     "tools/ci/test_check_client_hidden_window.py",
+    "tools/ci/test_check_workflow_trusted_checkout.py",
     "tools/ci/test_changed_tus.py",
     "tools/ci/test_offline_deps.py",
     "tools/ci/test_jolt_startup.py",
@@ -94,6 +97,7 @@ PYTHON_TESTS = (
     "tools/ci/test_tidy_cache.py",
     "tools/ci/test_check_tidy_suppressions.py",
     "tools/ci/test_check_pinned_source_links.py",
+    "tools/ci/test_check_range_for_temporaries.py",
     "tools/perf/test_capture_active_regions.py",
     "tools/perf/test_capture_regional_cadence.py",
     "tools/perf/test_check_active_regions.py",
@@ -155,11 +159,13 @@ PYTHON_MODULES = {
     "tools/ci/check_v03_receipt.py",
     "tools/ci/ci_paths.py", "tools/ci/ci_shell.py", "tools/ci/check_docs.py",
     "tools/ci/check_client_hidden_window.py",
+    "tools/ci/check_workflow_trusted_checkout.py",
     "tools/ci/self_hosted_admission.py",
     "tools/ci/devel_issue_sync.py",
     "tools/ci/checklist_xref.py",
     "tools/ci/ratchet.py", "tools/ci/check_naming.py", "tools/ci/check_shader_refs.py",
     "tools/ci/check_pinned_source_links.py",
+    "tools/ci/check_range_for_temporaries.py",
     "tools/ci/changed_tus.py", "tools/ci/offline_deps.py", "tools/ci/path_safety.py",
     "tools/ci/check_ctest_junit.py", "tools/ci/slowest_tests.py",
     "tools/ci/validate_performance_measurement.py",
@@ -470,6 +476,85 @@ def python_test_commands(root: Path) -> list[tuple[str, ...]]:
     return commands
 
 
+# Test commands that must not overlap other test files when python-tests runs
+# with --jobs above 1. They run one at a time after the parallel batch. Keep
+# entries here only with a reason; fix the isolation problem when possible.
+PYTHON_TESTS_SERIAL_ONLY: tuple[tuple[str, ...], ...] = ()
+
+DURATION_SUMMARY_LIMIT = 10
+
+
+def _run_python_test_buffered(root: Path, command: tuple[str, ...]) -> tuple[int, str, float]:
+    started = time.monotonic()
+    result = subprocess.run([sys.executable, "-B", *command], cwd=root, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    output = result.stdout.decode("utf-8", errors="replace")
+    return result.returncode, output, time.monotonic() - started
+
+
+def _print_duration_summary(durations: list[tuple[tuple[str, ...], float]], wall: float) -> None:
+    print(f"Slowest python test files (top {DURATION_SUMMARY_LIMIT} of {len(durations)}):")
+    for command, seconds in sorted(durations, key=lambda item: -item[1])[:DURATION_SUMMARY_LIMIT]:
+        print(f"  {seconds:8.1f}s  {' '.join(command)}")
+    print(f"Total test time: {sum(seconds for _, seconds in durations):.1f}s "
+          f"(wall {wall:.1f}s, {len(durations)} files)", flush=True)
+
+
+def run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int = 1,
+                     serial_only: tuple[tuple[str, ...], ...] = PYTHON_TESTS_SERIAL_ONLY) -> int:
+    """Run test commands, serially by default or concurrently with jobs > 1.
+
+    Serial mode streams each file's output live and stops at the first failure.
+    Parallel mode buffers each file's output, prints it as one block when the
+    file finishes, runs serial_only commands afterwards, and reports every
+    failing file. Both modes end with a duration summary.
+    """
+    durations: list[tuple[tuple[str, ...], float]] = []
+    failed: list[tuple[str, ...]] = []
+    started = time.monotonic()
+
+    if jobs <= 1:
+        for command in commands:
+            print("Running:", " ".join(command), flush=True)
+            begin = time.monotonic()
+            code = subprocess.run([sys.executable, "-B", *command], cwd=root).returncode
+            durations.append((command, time.monotonic() - begin))
+            if code != 0:
+                failed.append(command)
+                break
+    else:
+        serial_set = set(serial_only)
+        batch = [command for command in commands if command not in serial_set]
+        tail = [command for command in commands if command in serial_set]
+
+        def report(command: tuple[str, ...], code: int, output: str, seconds: float) -> None:
+            durations.append((command, seconds))
+            if code != 0:
+                failed.append(command)
+            status = "ok" if code == 0 else f"FAILED (exit {code})"
+            block = f"Running: {' '.join(command)}\n{output}"
+            if output and not output.endswith("\n"):
+                block += "\n"
+            block += f"Finished: {' '.join(command)}: {status} in {seconds:.1f}s\n"
+            sys.stdout.write(block)
+            sys.stdout.flush()
+
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            futures = {pool.submit(_run_python_test_buffered, root, command): command for command in batch}
+            for future in as_completed(futures):
+                report(futures[future], *future.result())
+        for command in tail:
+            report(command, *_run_python_test_buffered(root, command))
+
+    _print_duration_summary(durations, time.monotonic() - started)
+    if failed:
+        print(f"{len(failed)} python test file(s) failed:", file=sys.stderr)
+        for command in failed:
+            print("  " + " ".join(command), file=sys.stderr)
+        return 1
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("classify", "classify-performance", "classify-shader-scenes", "python-tests"))
@@ -481,13 +566,14 @@ def main() -> int:
     parser.add_argument("--repository", default=os.environ.get("CI_REPOSITORY", ""))
     parser.add_argument("--head-repository", default=os.environ.get("CI_HEAD_REPOSITORY", ""))
     parser.add_argument("--output", type=Path, default=os.environ.get("GITHUB_OUTPUT"))
+    parser.add_argument("--jobs", type=int, default=1,
+                        help="python-tests: number of test files to run concurrently (default 1, serial)")
     args = parser.parse_args()
     root = args.root.resolve()
     if args.mode == "python-tests":
-        for command in python_test_commands(root):
-            print("Running:", " ".join(command), flush=True)
-            subprocess.run([sys.executable, "-B", *command], cwd=root, check=True)
-        return 0
+        if args.jobs < 1:
+            parser.error("--jobs must be at least 1")
+        return run_python_tests(root, python_test_commands(root), args.jobs)
     if args.mode == "classify-shader-scenes":
         try:
             scenes = classify_shader_scenes(root, args.event, args.base, args.head)

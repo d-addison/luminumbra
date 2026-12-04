@@ -344,6 +344,16 @@ jobs:
       contents: write
       actions: write
     steps:
+      - name: Prove the decided commit is on main
+        shell: bash
+        env:
+          DECIDED_SHA: ${{ needs.decide.outputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$DECIDED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          status=$(gh api "repos/${{ github.repository }}/compare/$DECIDED_SHA...main" --jq '.status')
+          if [[ "$status" != ahead && "$status" != identical ]]; then exit 1; fi
       - name: Check out qualified commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
