@@ -419,7 +419,8 @@ entries. Each record has exactly `simulation_tick` (uint64 integer),
 `horizon_row_step_excess` and `horizon_bright_band_excess` (null or finite numbers),
 `horizon_band_unsupported` (boolean; true when the capture dimensions are outside what the
 horizon band audit can measure, and then the three band measurements above and `horizon_glow`
-must be null), `horizon_glow`, `water_mesh_horizon`, `frame_health` (string of at most 512 characters),
+must be null; a record without this key comes from an engine that predates band coverage
+reporting and is refused with a recapture instruction), `horizon_glow`, `water_mesh_horizon`, `frame_health` (string of at most 512 characters),
 `frame_health_flags`, `analysis_width`, `analysis_height`, `edge_black` and `bright_specks`.
 The flags object has exactly the boolean fields `anomalous`, `likely_black_frame`,
 `likely_unlit`, `likely_blown`, `likely_edge_black_wedge` and `likely_bright_specks`.

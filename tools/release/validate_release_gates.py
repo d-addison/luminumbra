@@ -626,6 +626,15 @@ def validate_frame_records(records: list, mode: str, name: str) -> int:
     previous_tick = -1
     for index, frame in enumerate(records):
         context = f"native verdict {name} frame_records[{index}]"
+        # A v1 record without horizon_band_unsupported comes from an engine that omitted the
+        # band checks for sizes the audit cannot take. Treating the flag as false would accept
+        # exactly that gap, and the flag cannot be rebuilt from the downsampled analysis size.
+        # Such an engine predates every release this gate admits, since verdicts bind to the
+        # release commit and engine version, so it is refused with a recapture instruction.
+        require(type(frame) is not dict or set(frame) != FRAME_KEYS - {"horizon_band_unsupported"},
+                f"{context} predates horizon_band_unsupported; this verdict comes from an engine "
+                "without horizon band coverage reporting and cannot qualify a release; recapture "
+                "it with the release engine")
         require(type(frame) is dict and set(frame) == FRAME_KEYS,
                 f"{context} must contain exactly the engine frame fields")
         tick = frame["simulation_tick"]

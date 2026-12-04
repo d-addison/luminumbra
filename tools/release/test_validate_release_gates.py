@@ -2307,9 +2307,22 @@ class RecordTests(unittest.TestCase):
             report["frame_records"][0]["horizon_band_unsupported"] = value
             with self.subTest(value=value):
                 self.refuse(report, "horizon_band_unsupported must be a boolean")
-        # A record without the key is refused rather than treated as supported.
+        # A legacy v1 record without the key is refused explicitly, never treated as supported.
         report = verdict()
         del report["frame_records"][0]["horizon_band_unsupported"]
+        self.refuse(report, r"frame_records\[0\] predates horizon_band_unsupported.*recapture")
+        # The same holds for a legacy record whose band audit could not run: no band
+        # measurement, so a missing-key-means-false reading would drop the owed checks.
+        report = verdict()
+        for frame in report["frame_records"]:
+            del frame["horizon_band_unsupported"]
+            frame.update(horizon_glow=None, horizon_row_step_excess=None,
+                         horizon_bright_band_excess=None)
+        self.refuse(report, "predates horizon_band_unsupported")
+        # Any other key mismatch keeps the exact-field refusal.
+        report = verdict()
+        del report["frame_records"][0]["horizon_band_unsupported"]
+        report["frame_records"][0]["unexpected"] = 1
         self.refuse(report, "must contain exactly the engine frame fields")
         for field, value in (("horizon_glow", {"judged": False, "excess_rgb": [0.0, 0.0, 0.0],
                                                "excess_luma": 0.0, "chroma_ratio": 0.0,
