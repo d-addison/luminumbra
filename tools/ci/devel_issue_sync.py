@@ -52,18 +52,23 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 # the event omits its number. MAX_REPAIR_REQUESTS bounds that entire issue retry.
 # An inheritance of a title that an earlier restoration marker names (rare) posts
 # one inheritance marker before its PATCH, so a retry without a baseline can tell
-# the sync's own write from that restoration; the marker scan is the overwrite's
-# own, read earlier, so the one extra request stays within the budget's slack.
+# the sync's own write from that restoration. That inheritance also pays for the
+# marker scan (up to 10 comment pages) itself, because it must know the markers
+# before it writes; an overwrite that follows reuses that scan, so the marker
+# POST is the only request it adds, and it stays within the overwrite allowance.
 # The shared budget is a fixed 960 requests, under the GITHUB_TOKEN limit of
 # 1,000 per hour per repository. With at most one page of comments and of events
-# per issue, inheritance costs 8 requests besides the 50 of discovery: 55 issues
-# plus three first-run overwrite allowances cost 631. Allowing three worst-case
-# repair retries instead costs 712. A full landing-comment search costs at most
-# 5 + comment pages + 2 * event pages, or 35 requests per inheriting issue,
-# including a landing POST if absent (one fewer when already present).
-# With 50 discovery requests, 26 such full-history issues fit (21 when allowing
-# three worst-case overwrites or repair retries). Exceeding the request budget
-# is a clean error; the next run resumes because closed issues cost no request.
+# per issue, inheritance costs 8 requests besides the 50 of discovery (10 with the
+# marker scan and POST): 55 issues plus three first-run overwrite allowances cost
+# 735. Allowing three worst-case repair retries instead costs 816. A full
+# landing-comment search costs at most 5 + comment pages + 2 * event pages, or 35
+# requests per inheriting issue, including a landing POST if absent (one fewer
+# when already present). With the marker scan and POST it costs
+# 6 + 2 * comment pages + 2 * event pages, or 46 (MAX_INHERITING_ISSUE_REQUESTS;
+# 45 when the landing comment is present). With 50 discovery requests, 19 such
+# full-history issues fit (17 when allowing three worst-case overwrites or repair
+# retries). Exceeding the request budget is a clean error; the next run resumes
+# because closed issues cost no request.
 # CapacityTests measures these bounds and pins both history scenarios.
 # Exhausting any page, merge, or request cap is an error, never a successful
 # partial scan; writes are idempotent, so the next run resumes with only the
@@ -88,7 +93,11 @@ MAX_OVERWRITE_REQUESTS = (
     MAX_COMMENT_PAGES + MAX_MILESTONE_PAGES + 3 + MAX_COMMENT_PAGES
     + (MAX_RESTORE_WRITES - 1) * (MAX_MILESTONE_PAGES + 2 + MAX_COMMENT_PAGES)
     + MAX_MILESTONE_PAGES + 3)
-MAX_INHERITING_ISSUE_REQUESTS = 5 + 3 * MAX_COMMENT_PAGES
+# The most requests one inheriting issue costs without an overwrite: the issue GET,
+# a comment scan for the landing comment, an event scan, the landing POST, the
+# milestone re-read, a second comment scan for restoration markers, an inheritance
+# marker POST, the milestone PATCH, the final event scan and the close PATCH.
+MAX_INHERITING_ISSUE_REQUESTS = 6 + 4 * MAX_COMMENT_PAGES
 # A retry with a missing landing comment pays an issue GET, a comment scan, two
 # event scans and a landing POST, then the overwrite allowance and a held-title
 # lookup. Its last put-back fails loudly without closing; shorter repairs cost less.
