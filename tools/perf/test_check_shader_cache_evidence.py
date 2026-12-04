@@ -5,11 +5,13 @@ import contextlib
 import io
 import json
 import os
+import stat
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -290,6 +292,34 @@ class ShaderCacheEvidenceTest(unittest.TestCase):
             with mock.patch.object(checker.os, 'fstat', side_effect=OSError('cannot stat')):
                 self.assertEqual(self.cli('--cold', str(path))[0], 2)
         self.assertTrue(source.closed)
+
+    def test_named_identity_and_links_are_refused_without_nofollow(self):
+        path = self.log(COLD)
+        info = os.lstat(path)
+        for mode, inode in ((stat.S_IFLNK | 0o777, info.st_ino),
+                            (info.st_mode, info.st_ino + 1)):
+            changed = list(info)
+            changed[0], changed[1] = mode, inode
+            with self.subTest(mode=mode, inode=inode):
+                with mock.patch.object(checker.os, 'O_NOFOLLOW', 0, create=True):
+                    with mock.patch.object(checker.os, 'lstat', return_value=os.stat_result(changed)):
+                        self.assertEqual(self.cli('--cold', str(path))[0], 2)
+
+    def test_lstat_failure_releases_the_open_stream(self):
+        path = self.log(COLD)
+        with mock.patch.object(checker.os, 'lstat', side_effect=PermissionError('denied')):
+            self.assertEqual(self.cli('--cold', str(path))[0], 2)
+
+    def test_unknown_identity_and_reparse_points_are_refused(self):
+        path = self.log(COLD)
+        info = os.stat(path)
+        for inode, attributes in ((0, 0), (info.st_ino, stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+            metadata = SimpleNamespace(st_mode=info.st_mode, st_ino=inode, st_dev=info.st_dev,
+                                       st_size=info.st_size, st_file_attributes=attributes)
+            with self.subTest(inode=inode, attributes=attributes):
+                with mock.patch.object(checker.os, 'lstat', return_value=metadata):
+                    with mock.patch.object(checker.os, 'fstat', return_value=metadata):
+                        self.assertEqual(self.cli('--cold', str(path))[0], 2)
 
     def test_no_arguments_is_invalid(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
