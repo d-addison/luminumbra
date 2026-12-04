@@ -45,7 +45,8 @@ struct CaptureVerdictFrame {
     std::optional<double> horizon_row_step_excess = std::nullopt;
     std::optional<double> horizon_bright_band_excess = std::nullopt;
     // The capture's dimensions are outside what the horizon band audit can measure, so the
-    // band checks cannot pass for this frame.
+    // band checks cannot pass for this frame. Serialized in the frame records so the release
+    // validator recomputes the same checks; such a frame carries no band measurements.
     bool horizon_band_unsupported = false;
     std::optional<WaterMeshHorizonFrame> water_mesh_horizon = std::nullopt;
     FrameDefectMetrics defects{};

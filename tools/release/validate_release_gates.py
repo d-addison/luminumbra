@@ -129,7 +129,7 @@ WATER_MESH_KEYS = frozenset({"above_horizon_triangles", "tilted_above_horizon_tr
 FRAME_KEYS = frozenset(FRAME_NUMBER_BOUNDS) | {
     "simulation_tick", "frame_health", "frame_health_flags", "ground_band_luma",
     "sky_band_luma", "horizon_row_step_excess", "horizon_bright_band_excess",
-    "horizon_glow", "water_mesh_horizon", "analysis_width", "analysis_height",
+    "horizon_band_unsupported", "horizon_glow", "water_mesh_horizon", "analysis_width", "analysis_height",
     "edge_black", "bright_specks"}
 RESULT_URL = re.compile(
     r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/"
@@ -525,7 +525,7 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
     """Mirror AppendBandChecks; input presence determines which checks exist."""
     # One scan of at most MAX_VERDICT_FRAMES records; only four scalar summaries.
     glow_input = step_input = water_input = False
-    water_unaudited = False
+    water_unaudited = band_unaudited = False
     glow_measured = step_measured = bright_measured = False
     glow_max = step_max = bright_max = -math.inf
     chroma_max = 0.0
@@ -535,9 +535,13 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
     for index, frame in enumerate(records):
         glow = frame["horizon_glow"]
         step = frame["horizon_row_step_excess"]
-        glow_input = glow_input or glow is not None
-        step_input = step_input or step is not None
+        # A capture the band audit cannot take still owes the checks: they are emitted and
+        # cannot pass, exactly as in the engine.
+        unsupported = frame["horizon_band_unsupported"]
+        glow_input = glow_input or glow is not None or unsupported
+        step_input = step_input or step is not None or unsupported
         if frame["sun_elevation_degrees"] < NIGHT_SUN_ELEVATION:
+            band_unaudited = band_unaudited or unsupported
             if glow is not None and glow["judged"]:
                 glow_measured = True
                 glow_max = max(glow_max, float(glow["excess_luma"]))
@@ -560,26 +564,32 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
             above = max(above, water["above_horizon_triangles"])
             tilted = max(tilted, water["tilted_above_horizon_triangles"])
             vertical = max(vertical, water["near_vertical_triangles"])
+    # Unaudited night frames may hide the defect: a measured excess still fails, anything
+    # else is unmeasured.
+    def band_status(measured: bool, maximum: float, limit: float) -> str:
+        if measured and maximum > limit:
+            return "fail"
+        return "unmeasured" if not measured or band_unaudited else "pass"
+
     checks = {}
     if glow_input:
+        status = band_status(glow_measured, glow_max, HORIZON_GLOW_LIMIT)
         checks["predawn_glow"] = {
-            "measured": glow_max if glow_measured else None, "limit": HORIZON_GLOW_LIMIT,
-            "status": ("unmeasured" if not glow_measured
-                       else "fail" if glow_max > HORIZON_GLOW_LIMIT else "pass"),
+            "measured": None if status == "unmeasured" else glow_max,
+            "limit": HORIZON_GLOW_LIMIT, "status": status,
             "achromatic_frames": achromatic,
             "max_chroma_ratio": chroma_max if glow_measured else None,
             "first_flagged_frame": first_flagged}
     if step_input:
+        status = band_status(step_measured, step_max, HORIZON_ROW_STEP_LIMIT)
         checks["night_horizon_row_step"] = {
-            "measured": step_max if step_measured else None, "limit": HORIZON_ROW_STEP_LIMIT,
-            "status": ("unmeasured" if not step_measured
-                       else "fail" if step_max > HORIZON_ROW_STEP_LIMIT else "pass"),
+            "measured": None if status == "unmeasured" else step_max,
+            "limit": HORIZON_ROW_STEP_LIMIT, "status": status,
             "bright_band_max_excess": bright_max if math.isfinite(bright_max) else None}
+        status = band_status(bright_measured, bright_max, HORIZON_BRIGHT_BAND_LIMIT)
         checks["night_horizon_bright_band"] = {
-            "measured": bright_max if bright_measured else None,
-            "limit": HORIZON_BRIGHT_BAND_LIMIT,
-            "status": ("unmeasured" if not bright_measured
-                       else "fail" if bright_max > HORIZON_BRIGHT_BAND_LIMIT else "pass")}
+            "measured": None if status == "unmeasured" else bright_max,
+            "limit": HORIZON_BRIGHT_BAND_LIMIT, "status": status}
     if water_input:
         checks["water_above_horizon"] = {
             "measured": None if water_unaudited and tilted == 0 else tilted, "limit": WATER_TRIANGLE_LIMIT,
@@ -615,6 +625,12 @@ def validate_frame_records(records: list, mode: str, name: str) -> int:
         for field in ("horizon_row_step_excess", "horizon_bright_band_excess"):
             require(frame[field] is None or finite_number(frame[field]),
                     f"{context} {field} must be null or a finite number")
+        require(type(frame["horizon_band_unsupported"]) is bool,
+                f"{context} horizon_band_unsupported must be a boolean")
+        require(not frame["horizon_band_unsupported"]
+                or (frame["horizon_glow"] is None and frame["horizon_row_step_excess"] is None
+                    and frame["horizon_bright_band_excess"] is None),
+                f"{context} horizon_band_unsupported frames cannot carry band measurements")
         validate_horizon_glow(frame["horizon_glow"], context)
         validate_water_mesh(frame["water_mesh_horizon"], context)
         health = frame["frame_health"]

@@ -93,6 +93,7 @@ VERDICT_FRAME_BYTES = _object_bytes({
     "sky_band_luma": VERDICT_DOUBLE_BYTES,
     "horizon_row_step_excess": VERDICT_DOUBLE_BYTES,
     "horizon_bright_band_excess": VERDICT_DOUBLE_BYTES,
+    "horizon_band_unsupported": len("false"),
     "horizon_glow": _object_bytes(dict(judged=5, excess_rgb=2+3*VERDICT_DOUBLE_BYTES+2,
         excess_luma=VERDICT_DOUBLE_BYTES, chroma_ratio=VERDICT_DOUBLE_BYTES,
         peak_column_fraction=VERDICT_DOUBLE_BYTES)),

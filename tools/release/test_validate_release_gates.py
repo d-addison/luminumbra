@@ -112,7 +112,8 @@ def verdict(commit: str = COMMIT, version: str = VERSION) -> dict:
              "rain_intensity": 0.0, "wind_strength": 0.0, "wind_direction_degrees": 0.0,
              "weather_intensity": 0.0, "mean_display_luma": 60.0, "ground_band_luma": None,
              "sky_band_luma": None, "horizon_row_step_excess": None,
-             "horizon_bright_band_excess": None, "horizon_glow": None,
+             "horizon_bright_band_excess": None, "horizon_band_unsupported": False,
+             "horizon_glow": None,
              "water_mesh_horizon": None, "frame_health": "healthy",
              "frame_health_flags": {"anomalous": False, "likely_black_frame": False,
                                     "likely_unlit": False, "likely_blown": False,
@@ -298,30 +299,37 @@ def derive_checks(report: dict) -> None:
     def entry(name, measured, limit, status, **extras):
         return dict(id=name, measured=measured, limit=limit, status=status,
                     detail="within limit", **extras)
-    def verdict_of(value, limit):
-        return "unmeasured" if value is None else "fail" if value > limit else "pass"
     optional = []
     night_frames = [(i, f) for i, f in enumerate(frames) if f["sun_elevation_degrees"] < -18]
-    if any(f["horizon_glow"] is not None for f in frames):
+    # Unaudited (unsupported-dimension) night frames can hide a defect: a measured excess
+    # still fails, anything else is unmeasured.
+    unaudited = any(f["horizon_band_unsupported"] for _, f in night_frames)
+    def verdict_of(value, limit):
+        return ("fail" if value is not None and value > limit
+                else "unmeasured" if value is None or unaudited else "pass")
+    def shown(value, limit):
+        return None if verdict_of(value, limit) == "unmeasured" else value
+    owed = any(f["horizon_band_unsupported"] for f in frames)
+    if owed or any(f["horizon_glow"] is not None for f in frames):
         judged = [(i, f["horizon_glow"]) for i, f in night_frames
                   if f["horizon_glow"] is not None and f["horizon_glow"]["judged"]]
         flagged = [(i, g) for i, g in judged if g["excess_luma"] > 2.0]
         top = max((g["excess_luma"] for _, g in judged), default=None)
         optional.append(entry(
-            "predawn_glow", top, 2.0, verdict_of(top, 2.0),
+            "predawn_glow", shown(top, 2.0), 2.0, verdict_of(top, 2.0),
             achromatic_frames=sum(g["chroma_ratio"] <= .35 for _, g in flagged),
             max_chroma_ratio=max((g["chroma_ratio"] for _, g in judged), default=None) if judged else None,
             first_flagged_frame=flagged[0][0] if flagged else None))
-    if any(f["horizon_row_step_excess"] is not None for f in frames):
+    if owed or any(f["horizon_row_step_excess"] is not None for f in frames):
         steps = [f["horizon_row_step_excess"] for _, f in night_frames
                  if f["horizon_row_step_excess"] is not None]
         bands = [f["horizon_bright_band_excess"] for _, f in night_frames
                  if f["horizon_row_step_excess"] is not None
                  and f["horizon_bright_band_excess"] is not None]
         top = max(steps, default=None)
-        optional.append(entry("night_horizon_row_step", top, .75, verdict_of(top, .75),
+        optional.append(entry("night_horizon_row_step", shown(top, .75), .75, verdict_of(top, .75),
                               bright_band_max_excess=max(bands, default=None)))
-        optional.append(entry("night_horizon_bright_band", max(bands, default=None), 10.0,
+        optional.append(entry("night_horizon_bright_band", shown(max(bands, default=None), 10.0), 10.0,
                               verdict_of(max(bands, default=None), 10.0)))
     meshes = [f["water_mesh_horizon"] for f in frames if f["water_mesh_horizon"] is not None]
     if meshes:
@@ -2063,6 +2071,111 @@ class RecordTests(unittest.TestCase):
             report["mode"] = "survey"
             report["checks"] = report["checks"][-3:]
             self.validate(report)
+
+    @staticmethod
+    def parity_records(scenario: dict) -> list:
+        """Frame records for one shared fixture case, on the full engine record template."""
+        template = verdict()["frame_records"][0]
+        return [dict(copy.deepcopy(template), simulation_tick=tick, **copy.deepcopy(frame))
+                for tick, frame in enumerate(scenario["frames"], 1)]
+
+    def test_band_checks_match_the_shared_engine_parity_fixture(self):
+        # capture_verdict_test.cpp reads the same file and asserts the engine emits these checks.
+        fixture = json.loads((ROOT / "test/rendering/fixtures/horizon_band_parity.json")
+                             .read_text(encoding="utf-8"))
+        self.assertEqual(fixture["limits"], {
+            "predawn_glow": gate.HORIZON_GLOW_LIMIT,
+            "night_horizon_row_step": gate.HORIZON_ROW_STEP_LIMIT,
+            "night_horizon_bright_band": gate.HORIZON_BRIGHT_BAND_LIMIT})
+        names = {scenario["name"] for scenario in fixture["cases"]}
+        self.assertGreaterEqual(len(names), 8)
+        self.assertTrue({"supported_clean_night", "unsupported_night", "unsupported_daylight"}
+                        <= names)
+        self.assertTrue(any(name.startswith("mixed_") for name in names))
+        for scenario in fixture["cases"]:
+            with self.subTest(case=scenario["name"]):
+                records = self.parity_records(scenario)
+                gate.validate_frame_records(records, "timelapse", "capture.json")
+                bands = {key: value for key, value in gate.recompute_band_checks(records).items()
+                         if key in fixture["limits"]}
+                self.assertEqual(set(bands), set(scenario["expected_checks"]))
+                for check_id, expected in scenario["expected_checks"].items():
+                    self.assertEqual(bands[check_id]["status"], expected["status"], check_id)
+                    if expected["measured"] is None:
+                        self.assertIsNone(bands[check_id]["measured"], check_id)
+                    else:
+                        self.assertAlmostEqual(bands[check_id]["measured"], expected["measured"])
+                    self.assertEqual(bands[check_id]["limit"], fixture["limits"][check_id])
+
+    def test_unsupported_dimensions_owe_the_band_checks_and_block_the_release(self):
+        report = self.band_report()
+        for frame in report["frame_records"]:
+            frame.update(horizon_glow=None, horizon_row_step_excess=None,
+                         horizon_bright_band_excess=None)
+        report["frame_records"][2]["horizon_band_unsupported"] = True
+        derive_checks(report)
+        for name in ("predawn_glow", "night_horizon_row_step", "night_horizon_bright_band"):
+            check = self.by_id(report, name)
+            self.assertEqual((check["status"], check["measured"]), ("unmeasured", None), name)
+        self.refuse(report, "predawn_glow.*is not 'pass'")
+        # Omitting the owed checks is refused as stale, not silently accepted.
+        omitted = copy.deepcopy(report)
+        omitted["checks"] = [c for c in omitted["checks"] if c["id"] not in (
+            "predawn_glow", "night_horizon_row_step", "night_horizon_bright_band")]
+        self.refuse(omitted, "band checks do not match the frame records")
+        # Claiming a pass for owed checks is refused against the recomputed status.
+        claimed = copy.deepcopy(report)
+        for name in ("predawn_glow", "night_horizon_row_step", "night_horizon_bright_band"):
+            self.by_id(claimed, name)["status"] = "pass"
+        self.refuse(claimed, "predawn_glow status does not match the frame records")
+        # Without the flag the same records owe no band check at all.
+        report["frame_records"][2]["horizon_band_unsupported"] = False
+        derive_checks(report)
+        self.assertFalse({"predawn_glow", "night_horizon_row_step", "night_horizon_bright_band"}
+                         & {c["id"] for c in report["checks"]})
+        self.validate(report)
+
+    def test_unaudited_night_frame_keeps_a_clean_band_from_passing(self):
+        report = self.band_report()
+        report["frame_records"][1]["horizon_band_unsupported"] = True
+        report["frame_records"][1].update(horizon_row_step_excess=None,
+                                          horizon_bright_band_excess=None)
+        derive_checks(report)
+        # Frame 1 is daylight (sun -5): input is owed but the clean night frames still pass.
+        self.assertEqual(self.by_id(report, "predawn_glow")["status"], "pass")
+        self.validate(report)
+        report["frame_records"][3]["horizon_band_unsupported"] = True
+        report["frame_records"][3].update(horizon_glow=None, horizon_row_step_excess=None,
+                                          horizon_bright_band_excess=None)
+        derive_checks(report)
+        for name in ("predawn_glow", "night_horizon_row_step", "night_horizon_bright_band"):
+            check = self.by_id(report, name)
+            self.assertEqual((check["status"], check["measured"]), ("unmeasured", None), name)
+        recomputed = gate.recompute_band_checks(report["frame_records"])
+        for name in ("predawn_glow", "night_horizon_row_step", "night_horizon_bright_band"):
+            self.assertEqual((recomputed[name]["status"], recomputed[name]["measured"]),
+                             ("unmeasured", None), name)
+        self.refuse(report, "predawn_glow.*is not 'pass'")
+
+    def test_unsupported_flag_is_a_required_boolean_without_band_measurements(self):
+        for value in (None, 0, 1, "false", [], {}):
+            report = verdict()
+            report["frame_records"][0]["horizon_band_unsupported"] = value
+            with self.subTest(value=value):
+                self.refuse(report, "horizon_band_unsupported must be a boolean")
+        # A record without the key is refused rather than treated as supported.
+        report = verdict()
+        del report["frame_records"][0]["horizon_band_unsupported"]
+        self.refuse(report, "must contain exactly the engine frame fields")
+        for field, value in (("horizon_glow", {"judged": False, "excess_rgb": [0.0, 0.0, 0.0],
+                                               "excess_luma": 0.0, "chroma_ratio": 0.0,
+                                               "peak_column_fraction": 0.0}),
+                             ("horizon_row_step_excess", 0.5),
+                             ("horizon_bright_band_excess", 0.5)):
+            report = verdict()
+            report["frame_records"][0].update({"horizon_band_unsupported": True, field: value})
+            with self.subTest(field=field):
+                self.refuse(report, "cannot carry band measurements")
 
     def test_sky_band_missing_samples_and_moon_availability(self):
         report = self.band_report()

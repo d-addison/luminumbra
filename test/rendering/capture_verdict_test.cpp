@@ -13,6 +13,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -29,7 +30,7 @@ using Json = nlohmann::json;
 // Must equal MAX_VERDICT_BYTES in tools/timelapse_critique.py.
 constexpr std::size_t kPythonVerdictByteLimit = 70'254'592;
 // Must equal VERDICT_PRODUCER_BYTES in tools/timelapse_critique.py.
-constexpr std::size_t kPythonVerdictProducerBytes = 55'459'270;
+constexpr std::size_t kPythonVerdictProducerBytes = 55'789'270;
 
 CaptureVerdictFrame Frame(std::uint64_t tick, double elevation, double luma) {
     CaptureVerdictFrame frame;
@@ -312,6 +313,91 @@ TEST(CaptureVerdict, UnsupportedBandAuditDimensionsAreUnmeasuredNotOmitted) {
     clean.horizon_bright_band_excess = kHorizonBrightBandMaxExcess + 1;
     ASSERT_TRUE(mixed.append(clean));
     EXPECT_EQ(FindCheck(mixed, "night_horizon_bright_band").at("status"), "fail");
+}
+
+// tools/release/test_validate_release_gates.py reads the same file and must recompute the
+// same band checks from the serialized frame records.
+TEST(CaptureVerdict, HorizonBandParityFixtureMatchesTheSerializedRecordsAndChecks) {
+    const auto path = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                      "test/rendering/fixtures/horizon_band_parity.json";
+    std::ifstream input(path, std::ios::binary);
+    ASSERT_TRUE(input.is_open());
+    const auto fixture = Json::parse(input);
+    const auto& cases = fixture.at("cases");
+    ASSERT_GE(cases.size(), 8U);
+    const std::array<const char*, 3> band_ids{
+        "predawn_glow", "night_horizon_row_step", "night_horizon_bright_band"};
+    for (const auto& scenario : cases) {
+        SCOPED_TRACE(scenario.at("name").get<std::string>());
+        CaptureVerdict verdict;
+        std::uint64_t tick = 0;
+        for (const auto& record : scenario.at("frames")) {
+            auto frame = Frame(tick++, record.at("sun_elevation_degrees").get<double>(), 40);
+            frame.horizon_band_unsupported = record.at("horizon_band_unsupported").get<bool>();
+            if (!record.at("horizon_glow").is_null()) {
+                const auto& glow = record.at("horizon_glow");
+                frame.horizon_glow =
+                    HorizonGlowFrame{glow.at("judged").get<bool>(),
+                                     {0.0, 0.0, 0.0},
+                                     glow.at("excess_luma").get<double>(),
+                                     glow.at("chroma_ratio").get<double>(),
+                                     glow.at("peak_column_fraction").get<double>()};
+            }
+            if (!record.at("horizon_row_step_excess").is_null()) {
+                frame.horizon_row_step_excess = record.at("horizon_row_step_excess").get<double>();
+            }
+            if (!record.at("horizon_bright_band_excess").is_null()) {
+                frame.horizon_bright_band_excess =
+                    record.at("horizon_bright_band_excess").get<double>();
+            }
+            ASSERT_TRUE(verdict.append(frame));
+        }
+        const auto report = Json::parse(verdict.evaluate().json);
+        // The flag is part of the serialized contract the release validator recomputes from.
+        std::size_t index = 0;
+        for (const auto& record : scenario.at("frames")) {
+            EXPECT_EQ(report.at("frame_records").at(index++).at("horizon_band_unsupported"),
+                      record.at("horizon_band_unsupported"));
+        }
+        const auto& expected = scenario.at("expected_checks");
+        for (const char* id : band_ids) {
+            const Json* actual = nullptr;
+            for (const auto& check : report.at("checks")) {
+                if (check.at("id") == id) {
+                    actual = &check;
+                }
+            }
+            if (!expected.contains(id)) {
+                EXPECT_EQ(actual, nullptr) << id;
+                continue;
+            }
+            ASSERT_NE(actual, nullptr) << id;
+            EXPECT_EQ(actual->at("status"), expected.at(id).at("status")) << id;
+            if (expected.at(id).at("measured").is_null()) {
+                EXPECT_TRUE(actual->at("measured").is_null()) << id;
+            } else {
+                EXPECT_DOUBLE_EQ(actual->at("measured").get<double>(),
+                                 expected.at(id).at("measured").get<double>())
+                    << id;
+            }
+        }
+    }
+}
+
+TEST(CaptureVerdict, UnsupportedFrameCannotAlsoCarryBandMeasurements) {
+    for (const int field : {0, 1, 2}) {
+        CaptureVerdict verdict;
+        auto frame = Frame(0, -21.3, 40);
+        frame.horizon_band_unsupported = true;
+        if (field == 0) {
+            frame.horizon_glow = HorizonGlowFrame{true, {}, 1, .1, .2};
+        } else if (field == 1) {
+            frame.horizon_row_step_excess = 0.5;
+        } else {
+            frame.horizon_bright_band_excess = 1;
+        }
+        EXPECT_FALSE(verdict.append(frame)) << field;
+    }
 }
 
 TEST(CaptureVerdict, NewChecksAreAbsentForLegacyAndUnmeasuredOutsideNight) {
@@ -899,10 +985,11 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
     EXPECT_EQ(report.at("frame_records").size(), CaptureVerdict::kMaxFrames);
     EXPECT_EQ(report.at("frames"), report.at("frame_records").size());
     // The 10,000-frame fixture keeps the compact scalar records below 4 MB, the additive
-    // edge-black and speck detector records below a separate 4 MB, and the five always-present
-    // band fields (null here) below a third 1.5 MB, so the whole document stays below 9.5 MB.
+    // edge-black and speck detector records below a separate 4 MB, and the six always-present
+    // band fields (five null and the unsupported flag here) below a third 1.75 MB, so the whole
+    // document stays below 9.75 MB.
     // The total also stays within the critique reader and release validator byte limit.
-    EXPECT_LT(complete.json.size(), 9'500'000U);
+    EXPECT_LT(complete.json.size(), 9'750'000U);
     auto legacy = report;
     Json detectors = Json::array();
     Json bands = Json::array();
@@ -919,8 +1006,12 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
             flags.erase(key);
         }
         // Keep the existing 4 MB budget for legacy scalar records; the band fields are
-        // five required null fields per legacy frame with their own budget.
+        // five required null fields and the unsupported flag per legacy frame with their own
+        // budget.
         Json band = Json::object();
+        EXPECT_FALSE(record.at("horizon_band_unsupported").get<bool>());
+        band["horizon_band_unsupported"] = record.at("horizon_band_unsupported");
+        EXPECT_EQ(record.erase("horizon_band_unsupported"), 1);
         for (const auto* key : {"sky_band_luma",
                                 "horizon_glow",
                                 "horizon_row_step_excess",
@@ -935,7 +1026,7 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
     }
     EXPECT_LT(legacy.dump().size(), 4'000'000U);
     EXPECT_LT(detectors.dump().size(), 4'000'000U);
-    EXPECT_LT(bands.dump().size(), 1'500'000U);
+    EXPECT_LT(bands.dump().size(), 1'750'000U);
     EXPECT_LE(complete.json.size(), kPythonVerdictByteLimit);
     EXPECT_FALSE(verdict.append(Frame(0, 0, 80)));
     EXPECT_EQ(Json::parse(verdict.evaluate().json).at("frames"), 10000);
@@ -1049,7 +1140,8 @@ TEST(CaptureVerdict, EveryFrameFieldRoundTripsInCaptureOrderForBothModes) {
         for (std::size_t index = 0; index < frames.size(); ++index) {
             const auto& frame = frames[index];
             const auto& record = records.at(index);
-            EXPECT_EQ(record.size(), 22); // Optional fields remain present when unmeasured.
+            EXPECT_EQ(record.size(), 23); // Optional fields remain present when unmeasured.
+            EXPECT_FALSE(record.at("horizon_band_unsupported").get<bool>());
             EXPECT_TRUE(record.at("ground_band_luma").is_null());
             EXPECT_TRUE(record.at("sky_band_luma").is_null());
             EXPECT_TRUE(record.at("horizon_glow").is_null());

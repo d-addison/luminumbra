@@ -126,6 +126,10 @@ bool Valid(const CaptureVerdictFrame& frame) {
            OptionalLuma(frame.sky_band_luma) && ValidGlow(frame.horizon_glow) &&
            OptionalFinite(frame.horizon_row_step_excess) &&
            OptionalFinite(frame.horizon_bright_band_excess) &&
+           // A frame the band audit could not take cannot also carry band measurements.
+           (!frame.horizon_band_unsupported ||
+            (!frame.horizon_glow.has_value() && !frame.horizon_row_step_excess.has_value() &&
+             !frame.horizon_bright_band_excess.has_value())) &&
            ValidWater(frame.water_mesh_horizon) && frame.frame_health.reason.size() <= 512 &&
            ValidDefects(frame.defects);
 }
@@ -744,6 +748,7 @@ CaptureVerdictResult CaptureVerdict::evaluate() const {
         record["horizon_bright_band_excess"] = frame.horizon_bright_band_excess.has_value()
                                                    ? Json(*frame.horizon_bright_band_excess)
                                                    : Json(nullptr);
+        record["horizon_band_unsupported"] = frame.horizon_band_unsupported;
         record["horizon_glow"] = nullptr;
         if (frame.horizon_glow.has_value()) {
             const auto& glow = *frame.horizon_glow;

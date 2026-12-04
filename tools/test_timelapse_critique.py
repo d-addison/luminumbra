@@ -57,7 +57,7 @@ def worst_case_native_verdict():
             moon_illumination=value, cloud_coverage=value, storm_intensity=value,
             rain_intensity=value, wind_strength=value, wind_direction_degrees=value,
             weather_intensity=value, mean_display_luma=value, ground_band_luma=value,
-            sky_band_luma=value, horizon_row_step_excess=value, horizon_bright_band_excess=value,
+            sky_band_luma=value, horizon_row_step_excess=value, horizon_bright_band_excess=value, horizon_band_unsupported=False,
             horizon_glow=dict(judged=False, excess_rgb=[value]*3, excess_luma=value,
                               chroma_ratio=value, peak_column_fraction=value),
             water_mesh_horizon=dict.fromkeys(('above_horizon_triangles', 'tilted_above_horizon_triangles',
