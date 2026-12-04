@@ -5504,7 +5504,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         # Bootstrap-sensitive: main must install these exact release-cut bytes.
         release_cut = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         self.assertEqual(hashlib.sha256(release_cut.encode()).hexdigest(),
-                         "78f1540097c83ca659b68decd50cb42a22136c62b1a21aa44c8027b2241393d3")
+                         "f2d218b4e9f7e299f425056b4eeba8bf644b1982ce71bdf0c5ca0b660d60de6e")
         # The privileged cut job proves the decided commit is on main before it checks it out:
         # the sha arrives through env, must be exactly 40 lowercase hex, and the repository-bound
         # compare API must report it identical to or behind main, failing the job otherwise.
