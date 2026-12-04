@@ -1,0 +1,37 @@
+# Far budget world provenance
+
+The matrix fixes seed 424242, preset revision 8 and ordered camera paths for
+`default`, `mountains`, `cave_dense` and the edited default world. Traversals
+last 60 seconds at 30 ticks/second with speed 8 m/s and cold-cache intent.
+`far-mountains.traversal` follows a surface flight at 260 m; the cave traversal
+starts at 260 m before descending through its tick-zero prepared opening.
+These conservative altitudes and coordinates await headless clearance validation.
+The default settled pose is the first surface-flight point. The edited camera
+observes the recipe site from 120 m throughout its orbit.
+
+Preset identities use FNV-1a over sorted compact JSON without a trailing newline,
+matching `preset_checksum` in `tools/test_frozen_terrain_presets.py`. The oracle
+reproduces default `56ffbe1771cddfa6`, mountains `f723bfc0c4c63dde` and
+cave-dense `a9296ce03a5d9f33`. Matrix input pins instead use SHA-256 of sorted
+compact ASCII JSON with a trailing newline. Traversal SHA-256 pins use decoded
+UTF-8 with universal newline translation, including the final newline.
+
+Mountain and cave-dense content identities are explicitly the placeholder `1`
+in both matrix and scripts. They require replacement with the actual decimal
+`ComputeTerrainParamsHash` from `FarBudgetWorldSpec` and then new traversal
+SHA-256 pins. That headless regression loads each preset through
+`GameSession::CreateTransientWorld`, prints actual identity values on mismatch,
+and compares quantized generated samples across fresh sessions. No native
+identity or clearance verification is claimed here. Default and edited reuse
+the existing default content identity `7583622726659997707`.
+
+The ordered edited recipe is stored in the matrix. Ten overlapping radius-5 m
+digs descend from y=64 to y=-8 at (8,8), cutting a pit about 10 m across.
+Overlapping radius-8 m fills at x=48,56,64,72 and z=8, from y=8 to y=68,
+form a ridge about 40 m long. These coordinates lie within the existing
+surface-flight camera range. The script applies that exact recipe in order
+at distinct positive ticks while observing the site for the full duration.
+The headless test checks the collision surface before and after these edits,
+including the pit and ridge centre signs. It does not establish issue #132's
+committed authority and all-tier bake runtime evidence contract; edited cells
+remain blocked until that contract exists.

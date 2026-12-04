@@ -1,0 +1,53 @@
+luminumbra.traversal.v2
+workload edit
+duration_seconds 60
+tick_rate 30
+speed_mps 8
+seed 424242
+preset default
+preset_revision 8
+preset_identity 56ffbe1771cddfa6
+content_identity 7583622726659997707
+expected_ticks 1800
+cold_cache true
+points 5
+point 0 24 120 64 -74 -54
+point 450 96 120 32 -157 -53
+point 900 64 120 -48 -247 -53
+point 1350 -24 120 -16 -339 -50
+point 1800 24 120 64 -434 -54
+actions 34
+action 40 dig 8 64 8 5
+action 80 dig 8 56 8 5
+action 120 dig 8 48 8 5
+action 160 dig 8 40 8 5
+action 200 dig 8 32 8 5
+action 240 dig 8 24 8 5
+action 280 dig 8 16 8 5
+action 320 dig 8 8 8 5
+action 360 dig 8 0 8 5
+action 400 dig 8 -8 8 5
+action 440 fill 48 8 8 8
+action 480 fill 48 20 8 8
+action 520 fill 48 32 8 8
+action 560 fill 48 44 8 8
+action 600 fill 48 56 8 8
+action 640 fill 48 68 8 8
+action 680 fill 56 8 8 8
+action 720 fill 56 20 8 8
+action 760 fill 56 32 8 8
+action 800 fill 56 44 8 8
+action 840 fill 56 56 8 8
+action 880 fill 56 68 8 8
+action 920 fill 64 8 8 8
+action 960 fill 64 20 8 8
+action 1000 fill 64 32 8 8
+action 1040 fill 64 44 8 8
+action 1080 fill 64 56 8 8
+action 1120 fill 64 68 8 8
+action 1160 fill 72 8 8 8
+action 1200 fill 72 20 8 8
+action 1240 fill 72 32 8 8
+action 1280 fill 72 44 8 8
+action 1320 fill 72 56 8 8
+action 1360 fill 72 68 8 8

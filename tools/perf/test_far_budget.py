@@ -426,7 +426,7 @@ class FarBudgetTests(unittest.TestCase):
         for cell in budget.cells(matrix):
             world = next(w for w in matrix['worlds'] if w['id'] == cell['world'])
             reasons = budget.dependencies(world, cell)
-            ready = cell['world'] == 'default' and cell['workload'] == 'traversal'
+            ready = cell['world'] != 'edited'
             self.assertEqual(not reasons, ready, (cell['id'], reasons))
             self.assertEqual(len(budget.fixture_identity(world)), 64)
 

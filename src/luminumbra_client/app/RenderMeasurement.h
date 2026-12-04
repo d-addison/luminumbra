@@ -479,7 +479,11 @@ struct Traversal {
                  std::all_of(result.actions.begin(),
                              result.actions.end(),
                              [](const Action& a) { return a.tick == 0 && a.name == "dig"; })) ||
-                (result.kind == "edit" && names == std::vector<std::string>{"dig", "fill"}) ||
+                (result.kind == "edit" && !names.empty() &&
+                 std::all_of(
+                     names.begin(),
+                     names.end(),
+                     [](const std::string& name) { return name == "dig" || name == "fill"; })) ||
                 (result.kind == "region_crossing" && names.empty()) ||
                 (result.kind == "save_load" &&
                  names == std::vector<std::string>{"save", "reload"}) ||
