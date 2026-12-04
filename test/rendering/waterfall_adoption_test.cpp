@@ -233,10 +233,10 @@ TEST(WaterfallLatticeStep, ExtremeExtentSurveyIsBoundedByTheSampleBudget) {
         nullptr, nullptr, ShallowRiverParams(), 777);
 
     // A bounded survey reports exactly the lattice it visited.
-    WaterfallDetectParams small;
-    small.half_extent = 32;
+    WaterfallDetectParams compact_params;
+    compact_params.half_extent = 32;
     WaterfallSurveyStats small_stats;
-    (void)DetectWaterfalls(world, small, &small_stats);
+    (void)DetectWaterfalls(world, compact_params, &small_stats);
     EXPECT_EQ(small_stats.lattice.side, 17);
     EXPECT_FLOAT_EQ(small_stats.lattice.step, 4.0f);
     EXPECT_EQ(small_stats.river_samples, 17 * 17);
