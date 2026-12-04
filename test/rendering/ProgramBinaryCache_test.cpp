@@ -2,6 +2,7 @@
 #include "luminumbra_client/rendering/ProgramBinaryCache.h"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -9,6 +10,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -770,6 +772,63 @@ TEST_F(ProgramBinaryCacheDiagnostics, SummaryGrammarMatchesEvidenceChecker) {
               "[shader-cache] summary state=disabled reason=format_count_out_of_range formats=0 "
               "hits=0 misses=0 rejects=0 stores=0 skip_zero_length=0 skip_too_large=0 "
               "skip_short_write=0 skip_unlisted_format=0 skip_write_failed=0 skip_exception=0");
+}
+
+TEST_F(ProgramBinaryCacheDiagnostics, SummaryJsonMatchesGrammarAndLogFields) {
+    const Cache::CounterSnapshot counters{
+        .hits = 1, .misses = 2, .rejects = 3, .stores = 4, .store_skips = {5, 6, 7, 8, 9, 10}};
+    const Cache::SessionAvailabilitySnapshot enabled{
+        .state = Cache::AvailabilityState::Enabled, .reason = std::nullopt, .format_count = 2};
+    const Cache::SessionAvailabilitySnapshot disabled{
+        .state = Cache::AvailabilityState::Disabled,
+        .reason = Cache::UnavailableReason::FormatCountOutOfRange,
+        .format_count = 0};
+    const std::string enabled_json =
+        "{\"state\":\"enabled\",\"reason\":\"none\",\"formats\":2,\"hits\":1,\"misses\":2,"
+        "\"rejects\":3,\"stores\":4,\"skip_zero_length\":5,\"skip_too_large\":6,"
+        "\"skip_short_write\":7,\"skip_unlisted_format\":8,\"skip_write_failed\":9,"
+        "\"skip_exception\":10}";
+    const std::string disabled_json =
+        "{\"state\":\"disabled\",\"reason\":\"format_count_out_of_range\",\"formats\":0,"
+        "\"hits\":0,\"misses\":0,\"rejects\":0,\"stores\":0,\"skip_zero_length\":0,"
+        "\"skip_too_large\":0,\"skip_short_write\":0,\"skip_unlisted_format\":0,"
+        "\"skip_write_failed\":0,\"skip_exception\":0}";
+    const std::string unprobed_json =
+        "{\"state\":\"unprobed\",\"reason\":\"none\",\"formats\":0,\"hits\":0,\"misses\":0,"
+        "\"rejects\":0,\"stores\":0,\"skip_zero_length\":0,\"skip_too_large\":0,"
+        "\"skip_short_write\":0,\"skip_unlisted_format\":0,\"skip_write_failed\":0,"
+        "\"skip_exception\":0}";
+    EXPECT_EQ(Cache::FormatSummaryJson(counters, enabled), enabled_json);
+    EXPECT_EQ(Cache::FormatSummaryJson({}, disabled), disabled_json);
+    EXPECT_EQ(Cache::FormatSummaryJson({}, {}), unprobed_json);
+    auto negative = disabled;
+    negative.format_count = -1;
+    EXPECT_EQ(Cache::FormatSummaryJson({}, negative), disabled_json);
+
+    // Every JSON field is checked against the corresponding key=value log token.
+    for (const auto& availability :
+         {enabled, disabled, Cache::SessionAvailabilitySnapshot{}, negative}) {
+        const auto json = nlohmann::json::parse(Cache::FormatSummaryJson(counters, availability));
+        std::istringstream tokens(Cache::FormatSummaryLine(counters, availability));
+        std::string token;
+        tokens >> token >> token; // Skip the log prefix and summary marker.
+        std::size_t fields = 0;
+        while (tokens >> token) {
+            const auto separator = token.find('=');
+            ASSERT_NE(separator, std::string::npos);
+            const auto name = token.substr(0, separator);
+            const auto value = token.substr(separator + 1);
+            ASSERT_TRUE(json.contains(name));
+            if (json.at(name).is_string()) {
+                EXPECT_EQ(json.at(name).get<std::string>(), value);
+            } else {
+                EXPECT_TRUE(json.at(name).is_number_unsigned());
+                EXPECT_EQ(json.at(name).dump(), value);
+            }
+            ++fields;
+        }
+        EXPECT_EQ(fields, json.size());
+    }
 }
 
 } // namespace
