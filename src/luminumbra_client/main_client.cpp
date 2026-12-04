@@ -2733,6 +2733,9 @@ int main(int argc, char* argv[]) {
                 }};
         renderPipeline.enable_far_ladder_diagnostics(jobSystem, far_session_host);
     }
+    const bool far_ladder_diagnostics_suppressed =
+        HasCommandLineFlag(argc, argv, "--far-ladder-diagnostics") &&
+        !g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder);
     std::optional<Luminumbra::Rendering::FarWorldReportingState> previous_far_report;
     const auto report_far_transition = [&] {
         using namespace Luminumbra::Rendering;
@@ -8401,6 +8404,11 @@ int main(int argc, char* argv[]) {
                 // CPU submit dominates the GPU pass-timer sum.
                 j["bound"] = (cpu > gpu_sum * 1.1) ? "cpu" : "gpu_or_present";
                 Measurement::add_far_world_reporting(j, *measured_samples);
+                auto binding_report = renderPipeline.far_ladder_binding_report();
+                if (far_ladder_diagnostics_suppressed) {
+                    binding_report.error = "systems.json render.far_world_ladder.enabled is false.";
+                }
+                Measurement::add_far_ladder_binding(j, binding_report);
                 Measurement::add_far_budget_reporting(
                     j, *budget_measurement, budget_storage_complete);
                 if (const auto* world = gameSession->GetWorldSystem())
@@ -8770,5 +8778,9 @@ int main(int argc, char* argv[]) {
             exit_code = 2;
         }
     }
+    // Completion marker for tools/perf/check_shader_cache_evidence.py. It follows the
+    // teardown summary and is written only when the whole run succeeded.
+    if (exit_code == 0)
+        LUMINUMBRA_CORE_INFO("[shader-cache] run complete exit_code=0");
     return exit_code;
 }

@@ -6,7 +6,8 @@ and for every unticked "- [ ]" item that names #N, reports whether N is a pull
 request merged into devel or an issue that is now closed (an issue closed as not
 planned is reported for review, never as landed). It writes a step summary and never edits
 an issue. Devel landings do not auto-close or auto-tick, because devel is not
-the default branch, so checklists drift behind the code.
+the default branch, so checklists drift behind the code. Task paragraphs follow
+list and quote containers, including lazy text; code and HTML comments are hidden.
 """
 
 import argparse
@@ -52,8 +53,9 @@ FENCE_MARK = "\x01"
 REPOSITORY = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
 MILESTONE = re.compile(r"[1-9][0-9]{0,18}")
 # GFM task list item, unticked: a bullet or ordered marker, then "[ ]" and text.
-ITEM = re.compile(r"^([ \t]*(?:>[ \t]*)*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)\[ \][ \t]+(\S.*?)[ \t]*$")
-QUOTE_PREFIX = re.compile(r"(?: {0,3}> ?)*")
+ITEM = re.compile(r"(?:[-*+]|[0-9]{1,9}[.)])[ \t]+\[ \][ \t]+(\S.*?)[ \t]*$")
+QUOTE_PREFIX = re.compile(r" {0,3}> ?")
+SPACES = re.compile(r" *")
 LIST_MARKER = re.compile(r"([-*+]|([0-9]{1,9})[.)])(?:[ \t]+(\S)|[ \t]*$)")
 HEADING = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
 # Characters that can start or continue an image, link, autolink, emphasis, code span,
@@ -101,128 +103,206 @@ class Report(NamedTuple):
     quota_left: object = None
 
 
-def split_quotes(line):
-    """Return the block quote depth of a line and the rest of it, tabs expanded."""
-    line = line.expandtabs(4)
-    prefix = QUOTE_PREFIX.match(line)
-    return prefix[0].count(">"), line[prefix.end():]
+class BodyLine(NamedTuple):
+    text: str
+    paragraph: int
+    task: object = None
 
 
-def ends_paragraph(rest, indent, offset):
-    """Whether a line (quotes removed) cannot continue the item's paragraph."""
-    content = rest[min(indent, offset):]
-    if HEADING.match(content) or THEMATIC_BREAK.match(content):
-        return True
-    marker = LIST_MARKER.match(rest.lstrip(" "))
-    if not marker:
+def split_quotes(line, position):
+    """Match one quote after the enclosing containers, in expanded columns."""
+    return QUOTE_PREFIX.match(line, position)
+
+
+def ends_paragraph(line, position, indent, unmatched):
+    """Whether the remainder interrupts a paragraph in its matched containers.
+
+    Indented code cannot interrupt. When a container is missing, any list marker
+    starts an outer list; otherwise only nonempty bullets and ordered 1 interrupt.
+    """
+    if indent >= 4:
         return False
-    # A sibling or outer item always starts a new item. A nested marker only
-    # interrupts a paragraph when it has content and, if ordered, starts at 1.
-    return indent < offset or bool(marker[3] and (marker[2] is None or int(marker[2]) == 1))
+    if (HEADING.match(line, position) or THEMATIC_BREAK.match(line, position)
+            or split_quotes(line, position) or line.startswith("<!--", position + indent)):
+        return True
+    marker = LIST_MARKER.match(line, position + indent)
+    return bool(marker and (unmatched or marker[3] and (marker[2] is None or int(marker[2]) == 1)))
 
 
-def item_continuation(lines, index, depth, offset):
-    """Return the paragraph lines that follow the task item line at lines[index - 1]."""
+def item_continuation(lines, index, paragraph):
+    """Collect text assigned to the task's paragraph by the container walk."""
     parts = []
-    masked = False
     for following in range(index, len(lines)):
         line = lines[following]
-        if line == FENCE_MARK:
-            # Fences lose their container prefixes during masking. They end
-            # the paragraph; later text must be indented into the same item.
-            masked = True
-            continue
-        line_depth, rest = split_quotes(line)
-        if not rest.strip():
+        if line.paragraph != paragraph:
             break
-        indent = len(rest) - len(rest.lstrip(" "))
-        if line_depth != depth or (indent < offset + 4 and ends_paragraph(rest, indent, offset)):
-            break
-        if masked and indent < offset:
-            break
-        masked = False
-        parts.append(rest.strip())
+        if line.text != FENCE_MARK:
+            parts.append(line.text)
     return parts
 
 
 def mask_indented_code(lines):
-    """Mask code and identify paragraph continuations that cannot start items.
+    """Walk list/quote containers once, masking code and HTML comment blocks.
 
-    Container offsets use expanded columns after quote prefixes. The stack and
-    output are bounded by the input lines (issue bodies have MAX_BODY_CHARS).
-    Each container is pushed and popped once.
+    List widths are relative to the enclosing container. Lazy paragraph text
+    keeps unmatched containers open, but cannot introduce a task. Blank lines
+    match list ancestors without walking the stack, and end unmatched quotes.
+    The stack and output are bounded by input size (MAX_BODY_CHARS per body).
+    Matching consumes columns or stops at the first unmatched container; each
+    container is pushed and popped once, so the walk is linear in body size.
     """
+    # A zero width denotes a quote; positive widths denote list item padding.
     containers = []
+    quote_indices = []
     paragraph = False
-    previous_depth = 0
+    group = 0
+    after_fence = False
+    comment = False
     masked = []
-    continuations = set()
-    for index, line in enumerate(lines):
-        if line == FENCE_MARK:
+    for raw in lines:
+        if raw == FENCE_MARK:
             paragraph = False
-            masked.append(line)
+            after_fence = True
+            masked.append(BodyLine(FENCE_MARK, group))
             continue
-        depth, rest = split_quotes(line)
-        if not rest.strip():
-            paragraph = False
-            masked.append(line)
-            continue
-        indent = len(rest) - len(rest.lstrip(" "))
-        offset = containers[-1][1] if containers and containers[-1][0] == depth else 0
-        relative = indent - offset
-        lazy = (paragraph and depth == previous_depth
-                and (relative >= 4 or not ends_paragraph(rest, indent, offset)))
-        if not lazy:
-            while containers and (containers[-1][0] > depth
-                                  or containers[-1][1] > indent):
-                containers.pop()
-            offset = containers[-1][1] if containers and containers[-1][0] == depth else 0
-            relative = indent - offset
-        if relative >= 4:
-            if lazy:
-                # Indented code cannot interrupt a paragraph. Keep the text
-                # visible to its item, but it cannot introduce a task item.
-                continuations.add(index)
-                masked.append(line)
+        line = raw.expandtabs(4)
+        content_end = len(line.rstrip(" "))
+        position = 0
+        matched = 0
+        quote_cursor = 0
+        while matched < len(containers):
+            if position >= content_end:
+                # A blank remainder matches all lists up to the next quote.
+                matched = (quote_indices[quote_cursor] if quote_cursor < len(quote_indices)
+                           else len(containers))
+                break
+            width = containers[matched]
+            if width:
+                end = position + width
+                start = position
+                while position < end and position < len(line) and line[position] == " ":
+                    position += 1
+                if position != end:
+                    position = start
+                    break
             else:
-                masked.append(FENCE_MARK)
-                paragraph = False
+                quote = split_quotes(line, position)
+                if quote is None:
+                    break
+                position = quote.end()
+                quote_cursor += 1
+            matched += 1
+        blank = position >= content_end
+        unmatched = matched < len(containers)
+        if comment:
+            if not unmatched:
+                masked.append(BodyLine(FENCE_MARK, group))
+                comment = "-->" not in line
+                continue
+            # HTML blocks cannot use lazy continuation across a container exit.
+            comment = False
+        indent = SPACES.match(line, position).end() - position
+        lazy = (paragraph and not blank
+                and not ends_paragraph(line, position, indent, unmatched))
+        if lazy:
+            masked.append(BodyLine(line[position:].strip(), group))
+            continue
+        del containers[matched:]
+        del quote_indices[quote_cursor:]
+        if blank:
+            group += 1
+            paragraph = after_fence = False
+            masked.append(BodyLine("", group))
+            continue
+        resume = after_fence and not unmatched
+        after_fence = False
+        paragraph = False
+        task = None
+        # Only a suffix containing spaces and one marker character can be a
+        # thematic break. Find it once, avoiding rescans for nested list markers.
+        thematic_start = content_end
+        if content_end and line[content_end - 1] in "-*_":
+            character = line[content_end - 1]
+            while thematic_start and line[thematic_start - 1] in (" ", character):
+                thematic_start -= 1
+        # Open new containers in the unmatched remainder, each consuming input.
+        while True:
+            indent = SPACES.match(line, position).end() - position
+            if indent >= 4:
+                break
+            quote = split_quotes(line, position)
+            if quote:
+                quote_indices.append(len(containers))
+                containers.append(0)
+                position = quote.end()
+                resume = False
+                continue
+            marker = LIST_MARKER.match(line, position + indent)
+            if not marker or (position >= thematic_start and THEMATIC_BREAK.match(line, position)):
+                break
+            match = ITEM.match(line, position + indent)
+            task = match[1] if match else None
+            width = len(marker[1])
+            spaces = marker.end() - (position + indent) - width - bool(marker[3])
+            padding = spaces if marker[3] and spaces <= 4 else 1
+            containers.append(indent + width + padding)
+            position = min(len(line), position + indent + width + padding)
+            resume = False
+            if task is not None:
+                break
+        if not resume:
+            group += 1
+        if indent >= 4:
+            masked.append(BodyLine(FENCE_MARK, group))
+            after_fence = True
+        elif line.startswith("<!--", position + indent):
+            if resume:
+                group += 1
+            comment = "-->" not in line[position + indent:]
+            masked.append(BodyLine(FENCE_MARK, group))
+        elif HEADING.match(line, position) or THEMATIC_BREAK.match(line, position):
+            if resume:
+                group += 1
+            masked.append(BodyLine(line[position:].strip(), group))
         else:
-            content = rest[min(indent, offset):]
-            block_end = HEADING.match(content) or THEMATIC_BREAK.match(content)
-            marker = LIST_MARKER.match(rest.lstrip(" "))
-            if block_end:
-                paragraph = False
-            elif marker:
-                width = len(marker[1])
-                spaces = marker.end() - width - bool(marker[3])
-                padding = spaces if marker[3] and spaces <= 4 else 1
-                containers.append((depth, indent + width + padding))
-                paragraph = True
-            else:
-                paragraph = True
-            masked.append(line)
-        previous_depth = depth
-    return masked, continuations
+            paragraph = bool(line[position:].strip())
+            masked.append(BodyLine(task if task is not None else line[position:].strip(), group, task))
+    return masked
+
+
+def remove_comments(text):
+    """Remove complete inline comments, retaining an unclosed opener literally."""
+    parts = []
+    position = 0
+    while True:
+        opening = text.find("<!--", position)
+        if opening < 0:
+            break
+        # The short forms <!--> and <!---> overlap the opening delimiter.
+        closing = text.find("-->", opening + 2)
+        if closing < 0:
+            break
+        parts.append(text[position:opening])
+        position = closing + 3
+    if position == 0:
+        return text
+    parts.append(text[position:])
+    return " ".join("".join(parts).split())
 
 
 def unticked_items(body):
-    """Return the text of each unticked task item outside code, in order.
+    """Return unticked task paragraphs outside code and HTML comment blocks.
 
-    An item is its first line plus the lines that continue its paragraph, indented
-    or lazy, up to a blank line or the next block, so a reference on a continuation
-    line is read with the item it belongs to.
+    A single container walk assigns indented and lazy continuation text to its
+    paragraph, including omitted quote prefixes. Inline comments are removed
+    after joining that paragraph, before its references can be extracted.
     """
     items = []
-    lines, continuations = mask_indented_code(sync.visible_body(body, fence_mark=FENCE_MARK).splitlines())
+    lines = mask_indented_code(sync.visible_body(body, fence_mark=FENCE_MARK).splitlines())
     for index, line in enumerate(lines):
-        if index in continuations:
-            continue
-        match = ITEM.match(line)
-        if match:
-            depth, prefix = split_quotes(match[1])
-            parts = [match[2]] + item_continuation(lines, index + 1, depth, len(prefix))
-            items.append(" ".join(parts))
+        if line.task is not None:
+            parts = [line.task] + item_continuation(lines, index + 1, line.paragraph)
+            items.append(remove_comments(" ".join(parts)))
     return items
 
 

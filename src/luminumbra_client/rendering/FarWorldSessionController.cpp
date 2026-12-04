@@ -46,7 +46,7 @@ Producer::FrozenResult PlanFailure(const Plan::Result& result) {
 bool FarWorldSessionQualificationLimits::Complete() const noexcept {
     const auto& read = capture.read;
     if (!rendering.Complete() || !tiles || tiles > Producer::kSlots || !source.index_records ||
-        source.index_records > Producer::kSlots || source.memory || !capture.clock.now ||
+        source.index_records > Producer::kMaxIndexRecords || source.memory || !capture.clock.now ||
         !capture.deadline_frames || !refresh_frames || !sampling.max_regions || sampling.work ||
         sampling.deadline.now || !Finite(source.copy_bytes) || !Finite(source.query_columns) ||
         source.copy_bytes > rendering.budgets.bytes.back() || !Finite(capture.clock.max_ticks) ||

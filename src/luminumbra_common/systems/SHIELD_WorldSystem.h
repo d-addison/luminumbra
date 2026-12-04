@@ -1,5 +1,7 @@
 #pragma once
 
+#include "world/StreamingBounds.h"
+
 #include "../../../include/luminumbra/core/Types.h"
 #include "../core/JobSystem.h"
 #include "../world/ActivationResidencyIndex.h"
@@ -1522,7 +1524,7 @@ private:
     std::shared_ptr<ChunkWaterChanges> m_water_changes = std::make_shared<ChunkWaterChanges>();
     std::vector<ChunkID> m_pending_water_changes;
     u64 m_water_authority_input_items = 0;
-    std::size_t m_parked_bytes_limit = static_cast<std::size_t>(256) * 1024u * 1024u;
+    std::size_t m_parked_bytes_limit = World::kDefaultParkedBytesLimit;
     bool m_persistence_save_requested = false;
     std::int64_t m_persistence_tick = -1;
     std::size_t m_parking_blocked_dirty = 0;
