@@ -78,6 +78,23 @@ in-memory diagnostic source and field formatter. The JSON snapshot is taken when
 the artifacts are written; stores after that point are not included. The CSV
 continues to contain per-frame metrics.
 
+Validate captures before comparing their frame times:
+`python3 -I -B tools/perf/compare_runtime_boot.py --cold COLD --fill FILL --warm WARM --json`.
+Each directory holds a `runtime_boot.json`; any nonempty subset of roles works.
+Warm captures require an enabled cache and at least one hit. Fill captures require
+at least one store. A cold capture is only a baseline and is never refused for its
+cache state. Refusals name the cause, exit 1, and emit no comparison. Invalid input,
+including schema v1 captures that predate cache recording, exits 2. Passing captures
+exit 0; when cold and warm are both supplied, the comparison contains cold divided
+by warm for p50/p95/p99, rounded to four decimal places. Zero warm timings or
+unrepresentable ratios produce JSON `null`. Without `--json`, the tool prints each
+capture and its refusal reason or `OK`.
+
+The manual `test/performance/run_runtime_boot_metrics.ps1` runner accepts
+`-CacheRole fill` or `-CacheRole warm` to apply these checks to its capture before
+budget evaluation. Its default `-CacheRole none` omits cache validation. Every run
+copies `shader_cache` into the observed block of `runtime_boot_summary.json`.
+
 ## Local commands
 
 Use the `perf` preset for comparable measurements and `profile` when collecting a
