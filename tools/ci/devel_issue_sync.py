@@ -216,8 +216,13 @@ def fence_content(fence, line):
     return content
 
 
-def visible_body(body, *, fence_mark="\0"):
-    """Mask fenced blocks and exact-length backtick spans without joining words."""
+def visible_body(body, *, fence_mark="\0", comments=False):
+    """Mask fenced blocks and exact-length backtick spans without joining words.
+
+    With comments=True, HTML comments are parsed together with the spans in
+    source order: a backtick inside a comment is comment text and starts no
+    span. The comments themselves are left in place for the caller to remove.
+    """
     # Reserve NUL for spans and the caller's marker for fenced blocks.
     body = body.replace("\0", "\ufffd").replace(fence_mark, "\ufffd")
     lines = []
@@ -252,16 +257,37 @@ def visible_body(body, *, fence_mark="\0"):
         else:
             lines.append(line)
     # Fences end paragraphs; inline spans cannot cross them.
-    return fence_mark.join(visible_spans(part) for part in "".join(lines).split(fence_mark))
+    return fence_mark.join(visible_spans(part, comments) for part in "".join(lines).split(fence_mark))
 
 
-def visible_spans(text):
+def visible_spans(text, comments=False):
     # A blank line ends a Markdown paragraph, including an unmatched span.
-    return "".join(visible_span_paragraph(part)
+    return "".join(visible_span_paragraph(part, comments)
                    for part in re.split(r"(\r?\n[ \t]*\r?\n)", text))
 
 
-def visible_span_paragraph(text):
+def next_comment(text, start):
+    """Return the (start, end) of the next complete unescaped comment, or None."""
+    search = start
+    while True:
+        opening = text.find("<!--", search)
+        if opening < 0:
+            return None
+        escapes = 0
+        while opening - escapes > 0 and text[opening - escapes - 1] == "\\":
+            escapes += 1
+        if escapes % 2 == 1:
+            search = opening + 1
+            continue
+        # The short forms <!--> and <!---> overlap the opening delimiter.
+        closing = text.find("-->", opening + 2)
+        if closing < 0:
+            # Every later opener is unclosed too.
+            return None
+        return opening, closing + 3
+
+
+def visible_span_paragraph(text, comments=False):
     runs = list(re.finditer(r"`+", text))
     following = {}
     pairs = {}
@@ -282,12 +308,28 @@ def visible_span_paragraph(text):
     parts = []
     start = 0
     index = 0
+    position = 0
+    comment = None
+    searching = comments
     while index < len(runs):
+        if searching:
+            # Source order: a comment that starts first owns every run it covers.
+            if comment is None or comment[0] < position:
+                comment = next_comment(text, position)
+                # No complete comment remains after the last scan.
+                searching = comment is not None
+            if comment is not None and comment[0] < runs[index].start():
+                position = comment[1]
+                while index < len(runs) and runs[index].start() < position:
+                    index += 1
+                continue
         closing = pairs.get(index)
         if closing is None:
+            position = runs[index].end()
             index += 1
             continue
         parts.extend((text[start:runs[index].start()], "\0"))
+        position = runs[closing].end()
         start = runs[closing].end()
         index = closing + 1
     parts.append(text[start:])

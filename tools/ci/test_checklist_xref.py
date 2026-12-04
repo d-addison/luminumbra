@@ -626,6 +626,41 @@ class ReviewFollowupTests(unittest.TestCase):
         self.assertFalse(any(finding.complete for finding in report.findings))
         self.assertEqual(api.lookups(), ["/issues/200", "/issues/201", "/issues/202", "/issues/203"])
 
+    def test_backtick_inside_comment_does_not_pair_with_later_span_opener(self):
+        # Comments and code spans parse in source order: a backtick inside a
+        # comment is comment text, so it cannot hide the visible reference
+        # between the comment and a later span.
+        for body, text, numbers in (
+                ("- [ ] #200 <!-- `old --> #201 and `new`", "#200 #201 and \0", [200, 201]),
+                ("- [ ] #200 <!-- `old --> #201 and `new` #202", "#200 #201 and \0 #202", [200, 201, 202]),
+                ("- [ ] #200 <!-- ``old --> #201 and ``new``", "#200 #201 and \0", [200, 201]),
+                ("- [ ] #200 <!-- `old\n--> #201 and `new`", "#200 #201 and \0", [200, 201])):
+            with self.subTest(body=body):
+                (item,) = xref.unticked_items(body)
+                self.assertEqual(item, text)
+                self.assertEqual(xref.item_references(item), numbers)
+
+    def test_backtick_in_comment_block_does_not_hide_the_next_item(self):
+        self.assertEqual(xref.unticked_items("<!-- `old\n-->\n- [ ] real #201 and `new`"), ["real #201 and \0"])
+
+    def test_comment_openers_inside_code_spans_stay_literal_and_spans_still_hide(self):
+        # The earlier construct wins in either order: a span that opens first
+        # keeps the comment opener literal, and a closed span still hides its
+        # references.
+        for body, text in (("- [ ] a `<!-- ` #200 `-->` b", "a \0 #200 \0 b"),
+                           ("- [ ] a `#200` <!-- #201 --> b", "a \0 b"),
+                           ("- [ ] a <!-- `x` #200 --> b `#201`", "a b \0"),
+                           ("- [ ] a <!-- unclosed `x #200 and `y` #201", "a <!-- unclosed \0y` #201")):
+            with self.subTest(body=body):
+                self.assertEqual(xref.unticked_items(body), [text])
+
+    def test_backtick_in_comment_keeps_report_incomplete(self):
+        api = XrefApi([tracking(1, "- [ ] #200 <!-- `old --> #201 and `new`\n")],
+                      {200: ("issue", "closed", None), 201: ("issue", "open", None)})
+        report = scan(api)
+        self.assertEqual([finding.pending for finding in report.findings], [((201, "open"),)])
+        self.assertFalse(any(finding.complete for finding in report.findings))
+
     def test_comment_blocks_end_items_and_code_delimiters_stay_literal(self):
         self.assertEqual(xref.unticked_items("- [ ] a #1\n  <!--\n  hidden #200\n  -->\n  after #201"),
                          ["a #1"])
