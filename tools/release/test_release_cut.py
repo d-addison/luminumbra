@@ -1407,7 +1407,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_decision_is_read_only_and_trusted(self):
         jobs = job_blocks(self.workflow)
-        self.assertEqual(set(jobs), {"decide", "cut", "promote", "publish"})
+        self.assertEqual(set(jobs), {"decide", "resume-state", "resume", "cut", "promote", "publish"})
         decision = jobs["decide"]
         permissions = decision.split("    permissions:\n", 1)[1].split("    outputs:", 1)[0]
         self.assertEqual(dict(re.findall(r"      ([a-z-]+): ([a-z]+)", permissions)),
@@ -1519,8 +1519,17 @@ class WorkflowTests(unittest.TestCase):
         permissions = job.split("    permissions:\n", 1)[1].split("    steps:", 1)[0]
         self.assertEqual(dict(re.findall(r"      ([a-z-]+): ([a-z]+)", permissions)),
                          {"contents": "write", "actions": "write"})
-        self.assertEqual(len(re.findall(r"(?m)^      contents: write$", self.workflow)), 2)
+        # Write tokens: cut (signs, pushes, dispatches), publish (publishes), and the state job that
+        # lists draft releases, which GitHub returns only to callers with push access. Only cut can
+        # dispatch, and only cut has the environment that holds the signing key.
+        self.assertEqual(len(re.findall(r"(?m)^      contents: write$", self.workflow)), 3)
         self.assertEqual(len(re.findall(r"(?m)^      actions: write$", self.workflow)), 1)
+        state = job_blocks(self.workflow)["resume-state"]
+        self.assertEqual(dict(re.findall(r"      ([a-z-]+): ([a-z]+)",
+                                         state.split("    permissions:\n", 1)[1].split("    steps:", 1)[0])),
+                         {"contents": "write", "actions": "read"})
+        self.assertNotIn("environment:", state)
+        self.assertNotIn("secrets.", state)
         self.assertIn("    environment: release-cut", job)
         self.assertIn("""contains(fromJSON('["CUT-RC","CUT-FINAL","RESUME-CUT"]'), needs.decide.outputs.action)""", job)
         self.assertIn("github.event_name == 'schedule' || inputs.dry_run == false", job)
@@ -1607,14 +1616,28 @@ class WorkflowTests(unittest.TestCase):
                         shell.index("git push origin"))
         self.assertLess(shell.index("git push origin"), shell.index("gh api --method POST"))
         guard = shell[shell.index('if test "$resume" = true; then'):shell.index("gh api --method POST")]
-        self.assertIn('gh run list --workflow release.yml --branch "$TAG"', guard)
-        self.assertIn('gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100"', guard)
-        self.assertNotIn("gh release list", guard)
-        self.assertNotIn("--limit 200", guard)
-        self.assertIn("git fetch --no-tags origin +refs/heads/devel:refs/remotes/origin/devel", guard)
-        self.assertIn("git show refs/remotes/origin/devel:tools/release/release_cut.py", guard)
-        self.assertIn('env -i PATH="$PATH" python3 -I -B "$helper" resume-build', guard)
-        self.assertNotIn("gh release view", guard)
+        # The cut job takes the decision from the resume job and runs no helper and no lookup itself.
+        for name in ("BUILD_ACTION", "RESUME_RUN_ID", "MISSING_DRAFT"):
+            self.assertIn(f"{name}: ${{{{ needs.resume.outputs.", job_blocks(self.workflow)["cut"])
+        self.assertIn("needs: [decide, resume]", job_blocks(self.workflow)["cut"])
+        for forbidden in ("gh run list", "gh api --paginate", "gh release", "git fetch --no-tags origin +refs/heads/devel",
+                          "release_cut.py", "python3", "env -i"):
+            self.assertNotIn(forbidden, shell)
+        self.assertIn('case "$BUILD_ACTION" in', guard)
+        self.assertIn('case "$MISSING_DRAFT" in', guard)
+        self.assertEqual(guard.count("Invalid release build decision; refusing to dispatch."), 2)
+        # The decision jobs: state with the write token (workflow shell only), then the isolated helper job.
+        blocks = job_blocks(self.workflow)
+        state = blocks["resume-state"]
+        self.assertIn('gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100"', state)
+        self.assertIn("gh run list --workflow release.yml --branch \"$TAG\"", state)
+        self.assertNotIn("gh release list", state)
+        self.assertNotIn("--limit 200", state)
+        resume = blocks["resume"]
+        self.assertIn("needs: [decide, resume-state]", resume)
+        self.assertIn("contents/tools/release/release_cut.py?ref=refs/heads/devel", resume)
+        self.assertIn('env -i PATH="$PATH" python3 -I -B "$helper" resume-build', resume)
+        self.assertNotIn("gh release view", self.workflow.split("  cut:\n", 1)[0])
         self.assertIn('Tag $TAG to resume is missing', shell)
 
     def test_promotion_job_resumes_a_branch_without_a_pull_request(self):
@@ -1639,7 +1662,6 @@ class WorkflowTests(unittest.TestCase):
 
     def run_resume_step(self, job, **changes):
         """Execute the actual workflow shell with argv-logging command stubs."""
-        shell = job_blocks(self.workflow)[job].split("        run: |\n", 1)[1]
         stub = r'''#!/usr/bin/env bash
 set -euo pipefail
 tool=${0##*/}
@@ -1648,17 +1670,7 @@ printf '\n' >> "$CALLS"
 case "$tool:$1" in
   git:ls-remote) exit "$REMOTE_STATUS" ;;
   git:rev-parse) printf '%s\n' "$SHA" ;;
-  git:fetch)
-    if [[ "$*" == *refs/heads/devel:* ]] && test "$HELPER_FAILURE" = fetch; then exit 1; fi ;;
-  git:show)
-    test "$HELPER_FAILURE" != show || exit 1
-    test "$2" = refs/remotes/origin/devel:tools/release/release_cut.py || exit 2
-    if test "$HELPER_FAILURE" = invalid; then echo 'raise ValueError("invalid helper")'
-    elif test "$HELPER_FAILURE" = answer; then echo 'print("unexpected")'
-    elif test "$HELPER_FAILURE" = env; then
-      echo 'import os, sys; print("ENV:" + ",".join(sorted(os.environ)), file=sys.stderr); print("dispatch")'
-    else cat "$REAL_HELPER"; fi ;;
-  git:config|git:switch|git:merge|git:add|git:commit|git:push) ;;
+  git:fetch|git:config|git:switch|git:merge|git:add|git:commit|git:push) ;;
   gh:release)
     case "$2" in
       view) echo true ;;
@@ -1669,11 +1681,22 @@ case "$tool:$1" in
     test "$RUN_ERROR" = false || exit 1
     printf '%s\n' "$EXISTING" ;;
   gh:api)
+    if test "$2" = -H; then
+      # The helper download: the devel branch, through the contents API, written to stdout.
+      test "$HELPER_FAILURE" != fetch || exit 1
+      [[ "$4" == "repos/owner/repo/contents/tools/release/release_cut.py?ref=refs/heads/devel" ]] || exit 2
+      if test "$HELPER_FAILURE" = invalid; then echo 'raise ValueError("invalid helper")'
+      elif test "$HELPER_FAILURE" = answer; then echo 'print("unexpected")'
+      elif test "$HELPER_FAILURE" = env; then
+        echo 'import os, sys; print("ENV:" + ",".join(sorted(os.environ)), file=sys.stderr); print("dispatch")'
+      else cat "$REAL_HELPER"; fi
+      exit 0
+    fi
     if test "$2" = --paginate; then
       # The complete release listing: emulates gh applying its --jq to the REST pages.
       test "$RELEASE_ERROR" = false || exit 1
       [[ "$3" == "repos/owner/repo/releases?per_page=100" ]] || exit 2
-      printf '%s\n' "$RELEASES" | jq -c '.[]'
+      printf '%s\n' "$LISTED_RELEASES" | jq -c '.[]'
       exit 0
     fi
     test "$2" = --method && test "$3" = POST || exit 2
@@ -1706,12 +1729,67 @@ esac
                    "REMOTE_STATUS": "0", "RELEASE_ERROR": "false", "RUN_ERROR": "false",
                    "HELPER_FAILURE": "", "EXISTING": "101\tcompleted\tsuccess",
                    "RELEASES": json.dumps([dict(tagName=ResumeBuildTests.TAG, isDraft=True)]), **changes}
-            script = root / "step.sh"
-            script.write_bytes(textwrap.dedent(shell).encode("utf-8"))
-            result = subprocess.run(["bash", "--noprofile", "--norc", script.as_posix()], cwd=root, env=env,
-                                    capture_output=True, text=True, check=False, timeout=15)
+            env["LISTED_RELEASES"] = env["RELEASES"]
+            if job == "cut":
+                # The cut decision spans three jobs. Each step gets only the environment its job
+                # declares (plus stub controls), with earlier jobs' outputs passed as job outputs.
+                result = self.chain(root, env, calls, output, [
+                    ("resume-state", "state"), ("resume", "download"), ("resume", "build"), ("cut", "sign")])
+            else:
+                shell = job_blocks(self.workflow)[job].split("        run: |\n", 1)[1]
+                script = root / "step.sh"
+                script.write_bytes(textwrap.dedent(shell).encode("utf-8"))
+                result = subprocess.run(["bash", "--noprofile", "--norc", script.as_posix()], cwd=root, env=env,
+                                        capture_output=True, text=True, check=False, timeout=15)
             argv = [line.rstrip("\t").split("\t") for line in calls.read_text(encoding="utf-8").splitlines()]
             return result, argv, output.read_text(encoding="utf-8"), summary.read_text(encoding="utf-8")
+
+    def chain(self, root, env, calls, output, sequence):
+        """Run the named steps in order; the cut step writes the returned output file."""
+        secrets = {"GH_TOKEN", "RELEASE_PR_TOKEN", "RELEASE_SIGNING_KEY"}
+        controls = {key: value for key, value in env.items() if key not in secrets and key not in {
+            "TAG", "RELEASES", "ACTION", "BRANCH", "BASE", "NEW_VERSION", "SIGNER_NAME", "SIGNER_EMAIL",
+            "GITHUB_OUTPUT"}}
+        state_output = {}
+        build_output = {}
+        result = None
+        stderr = ""
+        for job, step_id in sequence:
+            blocks = job_blocks(self.workflow)
+            parts = blocks[job].split("\n      - name:")[1:]
+            part = next(item for item in parts if (step_id == "sign" and "Sign" in item.split("\n", 1)[0]
+                        or f"id: {step_id}" in item or step_id == "download" and "Download" in item.split("\n", 1)[0]))
+            declared = re.findall(r"(?m)^          ([A-Z_]+):", part.split("        run: |\n", 1)[0])
+            values = {"GH_REPO": "owner/repo", "TAG": env["TAG"], "RELEASES": state_output.get("releases", ""),
+                      "EXISTING_RUN": state_output.get("existing", ""),
+                      "RUN_LIST_FAILED": state_output.get("run_list_failed", ""),
+                      "BUILD_ACTION": build_output.get("build_action", ""),
+                      "RESUME_RUN_ID": build_output.get("run_id", ""),
+                      "MISSING_DRAFT": build_output.get("missing_draft", "")}
+            step_env = dict(controls)
+            for name in declared:
+                step_env[name] = values[name] if name in values and name != "TAG" else env[name]
+            if step_id == "sign":
+                step_env.update({name: env[name] for name in ("BRANCH", "BASE", "NEW_VERSION", "SIGNER_NAME",
+                                                              "SIGNER_EMAIL", "ACTION")})
+            step_output = root / f"{step_id}-output"
+            step_output.touch()
+            step_env["GITHUB_OUTPUT"] = step_output.as_posix()
+            script = root / f"{step_id}.sh"
+            script.write_bytes(("PHASE=cut\n" + textwrap.dedent(part.split("        run: |\n", 1)[1])).encode("utf-8"))
+            result = subprocess.run(["bash", "--noprofile", "--norc", script.as_posix()], cwd=root, env=step_env,
+                                    capture_output=True, text=True, check=False, timeout=15)
+            stderr += result.stderr
+            fields = dict(line.split("=", 1) for line in step_output.read_text().splitlines() if "=" in line)
+            if step_id == "state":
+                state_output = fields
+            elif step_id == "build":
+                build_output = fields
+            elif step_id == "sign":
+                output.write_text(step_output.read_text(encoding="utf-8"), encoding="utf-8")
+            if result.returncode != 0:
+                break
+        return subprocess.CompletedProcess(result.args, result.returncode, result.stdout, stderr)
 
     def test_resume_pr_refuses_a_branch_deleted_after_decision(self):
         for base in ("main", "devel"):
@@ -1749,7 +1827,7 @@ esac
         for change in (dict(RELEASE_ERROR="true"), dict(RELEASES='{"tagName":"x","isDraft":true}'),
                        dict(RELEASES="[{"),
                        dict(RELEASES='[{"tagName":"v0.3.2-rc.1"}]'),
-                       dict(HELPER_FAILURE="fetch"), dict(HELPER_FAILURE="show"),
+                       dict(HELPER_FAILURE="fetch"),
                        dict(HELPER_FAILURE="invalid"), dict(HELPER_FAILURE="answer"), dict(RUN_ERROR="true"),
                        dict(EXISTING="101\tcompleted\t"), dict(EXISTING="101\tunknown\tsuccess"),
                        dict(EXISTING="101\tcompleted\tsuccess\textra"),
@@ -1776,12 +1854,18 @@ esac
 
     def test_cut_job_never_runs_devel_code_with_secrets(self):
         blocks = job_blocks(self.workflow)
-        for name in ("cut", "promote", "publish"):
-            for line in blocks[name].splitlines():
-                if "python3" in line and not line.lstrip().startswith("#"):
-                    self.assertIn('env -i PATH="$PATH" python3 -I -B', line, (name, line))
-        self.assertNotIn("python3", blocks["publish"])
-        self.assertNotIn("python3", blocks["promote"])
+        # The devel helper runs in exactly one job: the one with a read-only token, no environment
+        # and no secret. The jobs that hold the signing key or a write token run no such code.
+        for name in ("resume-state", "cut", "promote", "publish"):
+            self.assertNotIn("python3", blocks[name], name)
+        for line in blocks["resume"].splitlines():
+            if "python3" in line and not line.lstrip().startswith("#"):
+                self.assertIn('env -i PATH="$PATH" python3 -I -B', line)
+        self.assertEqual(blocks["resume"].count("python3 -I -B"), 2)
+        self.assertNotIn("secrets.", blocks["resume"])
+        self.assertNotIn("environment:", blocks["resume"])
+        self.assertIn("      contents: read\n", blocks["resume"])
+        self.assertNotIn("contents: write", blocks["resume"])
 
     def test_resume_cut_finds_a_release_listed_after_many_others(self):
         others = [dict(tagName=f"v0.1.{number}", isDraft=False) for number in range(250)]
