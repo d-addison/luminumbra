@@ -18,6 +18,10 @@ int32_t quant_mm(float metres) {
     return static_cast<int32_t>(std::lround(static_cast<double>(metres) * 1000.0));
 }
 
+std::uint32_t parameter_bits(float value) {
+    return std::bit_cast<std::uint32_t>(value == 0.0f ? 0.0f : value);
+}
+
 } // namespace
 
 uint64_t HashWaterfallSites(const std::vector<WaterfallSite>& sites) {
@@ -60,17 +64,17 @@ WaterfallDetectKey MakeWaterfallDetectKey(const Luminumbra::Systems::SHIELD_Worl
     key.biomes_enabled = terrain.biomes_enabled;
     key.temperature_frequency_bits = std::bit_cast<std::uint32_t>(terrain.temperature_frequency);
     key.half_extent = params.half_extent;
-    key.lattice_step_milli = quant_mm(params.lattice_step);
-    key.min_drop_milli = quant_mm(params.min_drop);
-    key.min_steepness_milli = quant_mm(params.min_steepness);
-    key.max_run_milli = quant_mm(params.max_run);
-    key.river_threshold_milli = quant_mm(params.river_threshold);
-    key.cluster_radius_milli = quant_mm(params.cluster_radius);
-    key.lake_surface_epsilon_milli = quant_mm(params.lake_surface_epsilon);
-    key.lake_outlet_min_drop_milli = quant_mm(params.lake_outlet_min_drop);
-    key.lake_outlet_min_steepness_milli = quant_mm(params.lake_outlet_min_steepness);
-    key.lake_outlet_max_run_milli = quant_mm(params.lake_outlet_max_run);
-    key.min_crest_water_depth_milli = quant_mm(params.min_crest_water_depth);
+    key.lattice_step_bits = parameter_bits(params.lattice_step);
+    key.min_drop_bits = parameter_bits(params.min_drop);
+    key.min_steepness_bits = parameter_bits(params.min_steepness);
+    key.max_run_bits = parameter_bits(params.max_run);
+    key.river_threshold_bits = parameter_bits(params.river_threshold);
+    key.cluster_radius_bits = parameter_bits(params.cluster_radius);
+    key.lake_surface_epsilon_bits = parameter_bits(params.lake_surface_epsilon);
+    key.lake_outlet_min_drop_bits = parameter_bits(params.lake_outlet_min_drop);
+    key.lake_outlet_min_steepness_bits = parameter_bits(params.lake_outlet_min_steepness);
+    key.lake_outlet_max_run_bits = parameter_bits(params.lake_outlet_max_run);
+    key.min_crest_water_depth_bits = parameter_bits(params.min_crest_water_depth);
     key.water_epoch = world.water_epoch(); // terraform edits re-key
     return key;
 }
@@ -85,18 +89,18 @@ std::size_t WaterfallSiteCache::KeyHash::operator()(const WaterfallDetectKey& k)
     h = Core::Fnv1a64(gates, sizeof(gates), h);
     h = Core::Fnv1a64(&k.temperature_frequency_bits, sizeof(k.temperature_frequency_bits), h);
     h = Core::Fnv1a64(&k.half_extent, sizeof(k.half_extent), h);
-    h = Core::Fnv1a64(&k.lattice_step_milli, sizeof(k.lattice_step_milli), h);
-    h = Core::Fnv1a64(&k.min_drop_milli, sizeof(k.min_drop_milli), h);
-    h = Core::Fnv1a64(&k.min_steepness_milli, sizeof(k.min_steepness_milli), h);
-    h = Core::Fnv1a64(&k.max_run_milli, sizeof(k.max_run_milli), h);
-    h = Core::Fnv1a64(&k.river_threshold_milli, sizeof(k.river_threshold_milli), h);
-    h = Core::Fnv1a64(&k.cluster_radius_milli, sizeof(k.cluster_radius_milli), h);
-    h = Core::Fnv1a64(&k.lake_surface_epsilon_milli, sizeof(k.lake_surface_epsilon_milli), h);
-    h = Core::Fnv1a64(&k.lake_outlet_min_drop_milli, sizeof(k.lake_outlet_min_drop_milli), h);
+    h = Core::Fnv1a64(&k.lattice_step_bits, sizeof(k.lattice_step_bits), h);
+    h = Core::Fnv1a64(&k.min_drop_bits, sizeof(k.min_drop_bits), h);
+    h = Core::Fnv1a64(&k.min_steepness_bits, sizeof(k.min_steepness_bits), h);
+    h = Core::Fnv1a64(&k.max_run_bits, sizeof(k.max_run_bits), h);
+    h = Core::Fnv1a64(&k.river_threshold_bits, sizeof(k.river_threshold_bits), h);
+    h = Core::Fnv1a64(&k.cluster_radius_bits, sizeof(k.cluster_radius_bits), h);
+    h = Core::Fnv1a64(&k.lake_surface_epsilon_bits, sizeof(k.lake_surface_epsilon_bits), h);
+    h = Core::Fnv1a64(&k.lake_outlet_min_drop_bits, sizeof(k.lake_outlet_min_drop_bits), h);
     h = Core::Fnv1a64(
-        &k.lake_outlet_min_steepness_milli, sizeof(k.lake_outlet_min_steepness_milli), h);
-    h = Core::Fnv1a64(&k.lake_outlet_max_run_milli, sizeof(k.lake_outlet_max_run_milli), h);
-    h = Core::Fnv1a64(&k.min_crest_water_depth_milli, sizeof(k.min_crest_water_depth_milli), h);
+        &k.lake_outlet_min_steepness_bits, sizeof(k.lake_outlet_min_steepness_bits), h);
+    h = Core::Fnv1a64(&k.lake_outlet_max_run_bits, sizeof(k.lake_outlet_max_run_bits), h);
+    h = Core::Fnv1a64(&k.min_crest_water_depth_bits, sizeof(k.min_crest_water_depth_bits), h);
     h = Core::Fnv1a64(&k.water_epoch, sizeof(k.water_epoch), h); //
     return static_cast<std::size_t>(h);
 }

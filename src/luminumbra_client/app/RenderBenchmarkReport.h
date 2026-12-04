@@ -13,6 +13,17 @@
 
 namespace Luminumbra::Client::Measurement {
 
+inline void add_far_ladder_binding(nlohmann::json& report,
+                                   const Rendering::FarLadderBindingReport& binding) {
+    report["far_world"]["diagnostics_binding"] = {{"enabled", binding.enabled},
+                                                  {"attempted", binding.attempted},
+                                                  {"attached", binding.attached},
+                                                  {"refused", binding.refused},
+                                                  {"refusal", binding.refusal},
+                                                  {"error", binding.error},
+                                                  {"epoch", binding.epoch}};
+}
+
 inline nlohmann::json optional_value(const std::optional<double>& value) {
     return value ? nlohmann::json(*value) : nlohmann::json(nullptr);
 }

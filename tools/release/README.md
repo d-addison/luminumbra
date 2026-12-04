@@ -311,6 +311,9 @@ pinned SBOM validator dependencies and passes `--source-only` exactly when
 The workflow file must also exist on `main` before `workflow_run` and manual
 dispatch can fire. Its `verify-release-<tag>` artifact retains `verify-report.json`
 for 90 days, including failed checks; the run summary records the overall result.
+A tag with no committed native verdicts (for example one cut before native records
+existed) does not abort extraction: the verifier records a failed `native-verdicts`
+check and still completes the remaining checks and the report.
 Issue #119 remains open until the **v0.3.2 published download** passes verification;
 merging the automation alone does not satisfy that acceptance requirement.
 
@@ -338,8 +341,18 @@ release candidate), `luminumbra-linux.spdx.json` or `luminumbra-windows.spdx.jso
 or SPDX sidecar that is not listed exactly once in its platform checksum file,
 a checksum mismatch, an entry that is not a
 release asset, a package that `validate_package.py` refuses, or a missing or foreign
-provenance attestation is a FAIL, never a skip. Pass `--verdicts DIR` with the native
+provenance attestation is a FAIL, never a skip. Each package also needs a verified SPDX
+SBOM attestation, and its attested predicate must equal the downloaded SPDX sidecar, so a
+replaced sidecar with a rewritten checksum file fails. Pass `--verdicts DIR` with the native
 `luminumbra.verdict.v1` files written by the engine's capture runs; see below.
+
+Before a package is attested or uploaded, each binary job in `release.yml` runs
+`check_binary_identity.py` against the staged install tree. It launches the installed
+`luminumbra_client_app` and `luminumbra_server_app` with `--version-json` and `--version`
+and fails unless both report the tag's version (exactly, or with `+<commit>` appended;
+a `-dev` build never matches) and a `git_sha` that is a prefix of the tag's commit, and
+agree with each other. A missing binary, a failed launch or a mismatch stops that job,
+so `publish-binaries` never runs.
 
 Use `--source-only` only to verify the source-only output produced when
 `ENABLE_BINARY_RELEASES` is not `'true'`. This explicit mode requires exactly the
@@ -365,6 +378,11 @@ files cannot override that committed record. No `--qualified-commit` option is n
 if supplied, it must match the record. A missing, unreadable, pending-template or
 invalid record fails `native-verdicts` even when the option is supplied or the verdict
 matches the tag commit. The diagnostic names the record path.
+
+The verifier reads the supplied and the tagged verdict files one at a time, so it never
+holds every verdict payload at once. It compares each supplied file to its tagged blob,
+then re-lists the supplied directory and refuses a changed set of `.json` names (a file
+added, removed or renamed while it was being read).
 
 The `--python` interpreter must have the pinned schema dependencies from
 `requirements-sbom.txt` installed. The script exits 0 only when every check passes and

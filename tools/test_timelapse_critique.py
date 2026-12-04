@@ -145,8 +145,119 @@ class TemporalTests(unittest.TestCase):
                 self.assertIn(flag, tc.HARD_FLAGS)
                 if identifier == 'twilight_cliff':
                     self.assertEqual(report['native_verdict']['failed_layers'], ['ground_band'])
-            verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', checks=[])), encoding='utf-8')
+            complete = [dict(id=identifier, status='pass') for identifier in tc.MANDATORY_CHECKS['timelapse']]
+            verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', verdict='pass', checks=complete)),
+                               encoding='utf-8')
             self.assertIsNone(tc.read_native_verdict(verdict)['flags'])
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tc.main(['analyze', str(root), '--verdict', str(verdict), '--strict']), 0)
+
+    def test_strict_rejects_every_non_passing_native_verdict(self):
+        # Issue #1771: --strict must not treat unmeasured/unjudged checks or a non-passing
+        # top-level verdict as success; only an all-pass verdict qualifies.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            Image.fromarray(image(80).astype(np.uint8)).save(root/'frame_0.ppm')
+            (root/'frame_0.manifest.json').write_text(json.dumps(manifest(0)), encoding='utf-8')
+            verdict, output = root/'native.json', root/'report.json'
+
+            def run(native, *args):
+                verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', **native)), encoding='utf-8')
+                with contextlib.redirect_stdout(io.StringIO()):
+                    result = tc.main(['analyze', str(root), '--verdict', str(verdict),
+                                      '--json', str(output), *args])
+                return result, json.loads(output.read_text())['flags']
+
+            passing = [dict(id=identifier, status='pass') for identifier in tc.NATIVE_CHECKS]
+            self.assertEqual(run(dict(verdict='pass', checks=passing), '--strict')[0], 0)
+            for identifier in tc.NATIVE_CHECKS:
+                for status in ('unmeasured', None, 'skipped'):
+                    check = dict(id=identifier) if status is None else dict(id=identifier, status=status)
+                    others = [c for c in passing if c['id'] != identifier]
+                    with self.subTest(check=identifier, status=status):
+                        # Even a top-level pass cannot hide a check that was never measured.
+                        result, flags = run(dict(verdict='pass', checks=others + [check]), '--strict')
+                        self.assertEqual(result, 1)
+                        flag = 'NATIVE_UNMEASURED_' + identifier.upper()
+                        self.assertIn(flag, flags)
+                        self.assertIn(flag, tc.HARD_FLAGS)
+                        self.assertEqual(run(dict(verdict='pass', checks=others + [check]))[0], 0)
+            for verdict_value, flag in (('unmeasured', 'NATIVE_VERDICT_UNMEASURED'),
+                                        ('fail', 'NATIVE_VERDICT_FAIL'), (None, 'NATIVE_VERDICT_INVALID'),
+                                        ('PASS', 'NATIVE_VERDICT_INVALID'), (['pass'], 'NATIVE_VERDICT_INVALID')):
+                native = dict(checks=passing) if verdict_value is None else dict(verdict=verdict_value, checks=passing)
+                with self.subTest(verdict=verdict_value):
+                    result, flags = run(native, '--strict')
+                    self.assertEqual(result, 1)
+                    self.assertIn(flag, flags)
+                    self.assertIn(flag, tc.HARD_FLAGS)
+                    self.assertEqual(run(native)[0], 0)
+
+    def test_strict_rejects_incomplete_and_unknown_check_lists(self):
+        # A native verdict labelled pass must still carry every mandatory check, and
+        # only known check ids: an empty or partial list cannot qualify.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            Image.fromarray(image(80).astype(np.uint8)).save(root/'frame_0.ppm')
+            (root/'frame_0.manifest.json').write_text(json.dumps(manifest(0)), encoding='utf-8')
+            verdict, output = root/'native.json', root/'report.json'
+
+            def run(native, *args):
+                verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', verdict='pass', **native)),
+                                   encoding='utf-8')
+                with contextlib.redirect_stdout(io.StringIO()):
+                    result = tc.main(['analyze', str(root), '--verdict', str(verdict),
+                                      '--json', str(output), *args])
+                return result, json.loads(output.read_text())['flags']
+
+            def passing(identifiers):
+                return [dict(id=identifier, status='pass') for identifier in identifiers]
+
+            timelapse = tc.MANDATORY_CHECKS['timelapse']
+            self.assertEqual(run(dict(checks=passing(timelapse)), '--strict')[0], 0)
+            # Optional band checks are allowed when present.
+            optional = ('predawn_glow', 'night_horizon_row_step', 'water_above_horizon', 'water_near_vertical')
+            self.assertEqual(run(dict(checks=passing(timelapse + optional)), '--strict')[0], 0)
+            # An empty list and a missing list both fail strict and name every missing check.
+            for native in (dict(checks=[]), dict()):
+                with self.subTest(native=native):
+                    result, flags = run(native, '--strict')
+                    self.assertEqual(result, 1)
+                    for identifier in timelapse:
+                        self.assertIn('NATIVE_MISSING_' + identifier.upper(), flags)
+                    self.assertEqual(run(native)[0], 0)
+            # Dropping any single mandatory check fails strict; dropping an optional one does not.
+            for missing in timelapse:
+                with self.subTest(missing=missing):
+                    result, flags = run(dict(checks=passing(i for i in timelapse if i != missing)), '--strict')
+                    self.assertEqual(result, 1)
+                    self.assertEqual(flags, ['NATIVE_MISSING_' + missing.upper()])
+                    self.assertIn(flags[0], tc.HARD_FLAGS)
+            # Only present optional checks are judged: a failing one is still hard.
+            result, flags = run(dict(checks=passing(timelapse) + [dict(id='predawn_glow', status='fail')]),
+                                '--strict')
+            self.assertEqual((result, flags), (1, ['NATIVE_PREDAWN_GLOW']))
+            # Unknown ids, including non-string ones, are rejected whatever their status.
+            for unknown in ('made_up_check', 'run_complete', '', None, 7, ['frame_health']):
+                with self.subTest(unknown=unknown):
+                    result, flags = run(dict(checks=passing(timelapse) + [dict(id=unknown, status='pass')]),
+                                        '--strict')
+                    self.assertEqual((result, flags), (1, ['NATIVE_UNKNOWN_CHECK']))
+                    self.assertIn('NATIVE_UNKNOWN_CHECK', tc.HARD_FLAGS)
+                    self.assertEqual(run(dict(checks=passing(timelapse) + [dict(id=unknown, status='pass')]))[0], 0)
+            # A check object without an id is unknown too.
+            result, flags = run(dict(checks=passing(timelapse) + [dict(status='pass')]), '--strict')
+            self.assertEqual((result, flags), (1, ['NATIVE_UNKNOWN_CHECK']))
+            # Survey verdicts need only the defect checks; any other mode keeps the full set.
+            survey = tc.MANDATORY_CHECKS['survey']
+            self.assertEqual(run(dict(mode='survey', checks=passing(survey)), '--strict')[0], 0)
+            for mode in ('timelapse', 'bogus', None):
+                with self.subTest(mode=mode):
+                    result, flags = run(dict(mode=mode, checks=passing(survey)), '--strict')
+                    self.assertEqual(result, 1)
+                    self.assertIn('NATIVE_MISSING_TWILIGHT_CLIFF', flags)
+            result, flags = run(dict(mode='survey', checks=passing(survey[:-1])), '--strict')
+            self.assertEqual((result, flags), (1, ['NATIVE_MISSING_BRIGHT_SPECKS']))
 
     def test_edge_black_wedge_failure_blocks_strict(self):
         self.assert_native_failure_blocks_strict("edge_black_wedge")
@@ -365,16 +476,18 @@ class TemporalTests(unittest.TestCase):
                     return tc.main(['analyze', str(root), '--verdict', str(verdict),
                                     '--json', str(output), *args])
             for status, expected in (('fail', 1), ('pass', 0)):
+                twilight = dict(id='twilight_cliff', status=status, measured=.5,
+                                ground_band_ratio=.2, weather_eligible=True)
                 native = dict(schema='luminumbra.verdict.v1', verdict=status, weather_pin='clear',
-                              checks=[dict(id='twilight_cliff', status=status, measured=.5,
-                                           ground_band_ratio=.2, weather_eligible=True)])
+                              checks=[twilight] + [dict(id=identifier, status='pass')
+                                                   for identifier in tc.MANDATORY_CHECKS['timelapse'][1:]])
                 verdict.write_text(json.dumps(native), encoding='utf-8')
                 self.assertEqual(run('--strict'), expected)
                 self.assertEqual(run(), 0)
                 report = json.loads(output.read_text())
                 self.assertEqual(report['native_verdict'],
-                                 dict(checks={'twilight_cliff': native['checks'][0]},
-                                      flags=['NATIVE_TWILIGHT_CLIFF'] if status == 'fail' else None,
+                                 dict(checks={check['id']: check for check in native['checks']},
+                                      flags=['NATIVE_TWILIGHT_CLIFF', 'NATIVE_VERDICT_FAIL'] if status == 'fail' else None,
                                       failed_layers=None, verdict=status, weather_pin='clear', twilight_status=status,
                                       twilight_measured=.5, ground_band_ratio=.2, weather_eligible=True))
                 self.assertEqual('NATIVE_TWILIGHT_CLIFF' in report['flags'], status == 'fail')
@@ -387,14 +500,17 @@ class TemporalTests(unittest.TestCase):
             (root/'frame_2.manifest.json').write_text(json.dumps(manifest(-5, 3600)), encoding='utf-8')
             Image.fromarray(image(55).astype(np.uint8)).save(root/'frame_2.ppm')
             self.assertIn('NATIVE_TWILIGHT_CLIFF', tc.HARD_FLAGS)
+            # Incomplete native verdicts carry no measurements, and strict mode fails closed on them.
             for native in (dict(schema='luminumbra.verdict.v1'),
                            dict(schema='luminumbra.verdict.v1', checks=[dict(id='twilight_cliff')]),
                            dict(schema='luminumbra.verdict.v1', checks=[dict(id='weather_churn')])):
                 verdict.write_text(json.dumps(native), encoding='utf-8')
-                self.assertEqual(run('--strict'), 0)
+                self.assertEqual(run(), 0)
+                self.assertEqual(run('--strict'), 1)
                 summary = json.loads(output.read_text())['native_verdict']
                 self.assertEqual(summary['checks'], {check['id']: check for check in native.get('checks', [])} or None)
-                self.assertTrue(all(value is None for key, value in summary.items() if key != 'checks'))
+                self.assertTrue(all(value is None for key, value in summary.items() if key not in ('checks', 'flags')))
+                self.assertIn('NATIVE_VERDICT_INVALID', summary['flags'])
             saved = output.read_bytes()
             for payload in ('{"schema":"wrong"}', '{', '[]', '['*2000 + ']'*2000,
                             '{"schema":"luminumbra.verdict.v1","checks":null}',

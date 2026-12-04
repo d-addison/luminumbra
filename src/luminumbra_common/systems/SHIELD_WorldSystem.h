@@ -1148,7 +1148,7 @@ public:
         std::size_t parked_count = 0;
         std::size_t parked_bytes = 0;
         std::int64_t oldest_parked_tick = -1; // m_current_sim_tick at parking time; -1 when empty
-        std::size_t blocked_dirty = 0; // dirty authoritative chunks kept resident by the byte limit
+        std::size_t blocked_dirty = 0; // dirty chunks kept resident by the byte or count limit
         bool save_requested = false;
     };
     void set_durable_residency(bool on);
@@ -1178,7 +1178,7 @@ public:
     bool durable_residency() const {
         return m_durable_residency;
     }
-    // 0 = unlimited. Default 256 MiB.
+    // Byte limit: 0 = unlimited, default 256 MiB. The parked count cap still applies.
     void set_parked_bytes_limit(std::size_t bytes) {
         if (bytes != m_parked_bytes_limit) {
             ++m_dirty_generation; // re-run activation so a changed limit takes effect

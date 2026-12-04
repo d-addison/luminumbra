@@ -70,6 +70,21 @@ public:
         return water_indices_;
     }
 
+    // Owner admission transaction: retain the object while lending its charge.
+    // A lent tile still holds live memory that the pool no longer counts for it,
+    // so the lender must call DestroyLentResource before any lent byte is spent.
+    // Before that point the caller can restore; afterwards the tile is finished.
+    bool LendGpuCharge(World::FarVolumeMemoryLease& storage) noexcept {
+        return charge_ && charge_->LendTo(storage);
+    }
+    bool RestoreGpuCharge(World::FarVolumeMemoryLease& storage, std::uint64_t bytes) noexcept {
+        return charge_ && charge_->RestoreFrom(storage, bytes);
+    }
+    // Destroys the GPU object only; its (lent) charge is not touched.
+    void DestroyLentResource() noexcept {
+        resource_.reset();
+    }
+
 private:
     friend bool UploadFarVolume(const FarVolumeQueueCompletion&,
                                 const World::FarBuildIdentity&,

@@ -50,20 +50,29 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 # A retry can recover an unfinished restoration from events and marker comments.
 # It also looks up the restoration's held title (up to 3 milestone pages) when
 # the event omits its number. MAX_REPAIR_REQUESTS bounds that entire issue retry.
+# A clearing write that a maintainer assignment raced removes that assignment, so
+# its event names the maintainer's title and no marker digest. The retry still
+# recognises it from the marker and the assignment before it, and restores the
+# assignment within the same bound.
 # An inheritance of a title that an earlier restoration marker names (rare) posts
 # one inheritance marker before its PATCH, so a retry without a baseline can tell
-# the sync's own write from that restoration; the marker scan is the overwrite's
-# own, read earlier, so the one extra request stays within the budget's slack.
+# the sync's own write from that restoration. That inheritance also pays for the
+# marker scan (up to 10 comment pages) itself, because it must know the markers
+# before it writes; an overwrite that follows reuses that scan, so the marker
+# POST is the only request it adds, and it stays within the overwrite allowance.
 # The shared budget is a fixed 960 requests, under the GITHUB_TOKEN limit of
 # 1,000 per hour per repository. With at most one page of comments and of events
-# per issue, inheritance costs 8 requests besides the 50 of discovery: 55 issues
-# plus three first-run overwrite allowances cost 631. Allowing three worst-case
-# repair retries instead costs 712. A full landing-comment search costs at most
-# 5 + comment pages + 2 * event pages, or 35 requests per inheriting issue,
-# including a landing POST if absent (one fewer when already present).
-# With 50 discovery requests, 26 such full-history issues fit (21 when allowing
-# three worst-case overwrites or repair retries). Exceeding the request budget
-# is a clean error; the next run resumes because closed issues cost no request.
+# per issue, inheritance costs 8 requests besides the 50 of discovery (10 with the
+# marker scan and POST): 55 issues plus three first-run overwrite allowances cost
+# 735. Allowing three worst-case repair retries instead costs 816. A full
+# landing-comment search costs at most 5 + comment pages + 2 * event pages, or 35
+# requests per inheriting issue, including a landing POST if absent (one fewer
+# when already present). With the marker scan and POST it costs
+# 6 + 2 * comment pages + 2 * event pages, or 46 (MAX_INHERITING_ISSUE_REQUESTS;
+# 45 when the landing comment is present). With 50 discovery requests, 19 such
+# full-history issues fit (17 when allowing three worst-case overwrites or repair
+# retries). Exceeding the request budget is a clean error; the next run resumes
+# because closed issues cost no request.
 # CapacityTests measures these bounds and pins both history scenarios.
 # Exhausting any page, merge, or request cap is an error, never a successful
 # partial scan; writes are idempotent, so the next run resumes with only the
@@ -88,7 +97,11 @@ MAX_OVERWRITE_REQUESTS = (
     MAX_COMMENT_PAGES + MAX_MILESTONE_PAGES + 3 + MAX_COMMENT_PAGES
     + (MAX_RESTORE_WRITES - 1) * (MAX_MILESTONE_PAGES + 2 + MAX_COMMENT_PAGES)
     + MAX_MILESTONE_PAGES + 3)
-MAX_INHERITING_ISSUE_REQUESTS = 5 + 3 * MAX_COMMENT_PAGES
+# The most requests one inheriting issue costs without an overwrite: the issue GET,
+# a comment scan for the landing comment, an event scan, the landing POST, the
+# milestone re-read, a second comment scan for restoration markers, an inheritance
+# marker POST, the milestone PATCH, the final event scan and the close PATCH.
+MAX_INHERITING_ISSUE_REQUESTS = 6 + 4 * MAX_COMMENT_PAGES
 # A retry with a missing landing comment pays an issue GET, a comment scan, two
 # event scans and a landing POST, then the overwrite allowance and a held-title
 # lookup. Its last put-back fails loudly without closing; shorter repairs cost less.
@@ -207,8 +220,13 @@ def fence_content(fence, line):
     return content
 
 
-def visible_body(body, *, fence_mark="\0"):
-    """Mask fenced blocks and exact-length backtick spans without joining words."""
+def visible_body(body, *, fence_mark="\0", comments=False):
+    """Mask fenced blocks and exact-length backtick spans without joining words.
+
+    With comments=True, HTML comments are parsed together with the spans in
+    source order: a backtick inside a comment is comment text and starts no
+    span. The comments themselves are left in place for the caller to remove.
+    """
     # Reserve NUL for spans and the caller's marker for fenced blocks.
     body = body.replace("\0", "\ufffd").replace(fence_mark, "\ufffd")
     lines = []
@@ -243,16 +261,37 @@ def visible_body(body, *, fence_mark="\0"):
         else:
             lines.append(line)
     # Fences end paragraphs; inline spans cannot cross them.
-    return fence_mark.join(visible_spans(part) for part in "".join(lines).split(fence_mark))
+    return fence_mark.join(visible_spans(part, comments) for part in "".join(lines).split(fence_mark))
 
 
-def visible_spans(text):
+def visible_spans(text, comments=False):
     # A blank line ends a Markdown paragraph, including an unmatched span.
-    return "".join(visible_span_paragraph(part)
+    return "".join(visible_span_paragraph(part, comments)
                    for part in re.split(r"(\r?\n[ \t]*\r?\n)", text))
 
 
-def visible_span_paragraph(text):
+def next_comment(text, start):
+    """Return the (start, end) of the next complete unescaped comment, or None."""
+    search = start
+    while True:
+        opening = text.find("<!--", search)
+        if opening < 0:
+            return None
+        escapes = 0
+        while opening - escapes > 0 and text[opening - escapes - 1] == "\\":
+            escapes += 1
+        if escapes % 2 == 1:
+            search = opening + 1
+            continue
+        # The short forms <!--> and <!---> overlap the opening delimiter.
+        closing = text.find("-->", opening + 2)
+        if closing < 0:
+            # Every later opener is unclosed too.
+            return None
+        return opening, closing + 3
+
+
+def visible_span_paragraph(text, comments=False):
     runs = list(re.finditer(r"`+", text))
     following = {}
     pairs = {}
@@ -273,12 +312,28 @@ def visible_span_paragraph(text):
     parts = []
     start = 0
     index = 0
+    position = 0
+    comment = None
+    searching = comments
     while index < len(runs):
+        if searching:
+            # Source order: a comment that starts first owns every run it covers.
+            if comment is None or comment[0] < position:
+                comment = next_comment(text, position)
+                # No complete comment remains after the last scan.
+                searching = comment is not None
+            if comment is not None and comment[0] < runs[index].start():
+                position = comment[1]
+                while index < len(runs) and runs[index].start() < position:
+                    index += 1
+                continue
         closing = pairs.get(index)
         if closing is None:
+            position = runs[index].end()
             index += 1
             continue
         parts.extend((text[start:runs[index].start()], "\0"))
+        position = runs[closing].end()
         start = runs[closing].end()
         index = closing + 1
     parts.append(text[start:])
@@ -752,6 +807,20 @@ def restoration_possible(events, title):
     return possible
 
 
+def overwrote_assignment(human, change, active):
+    """Return whether this sync removal undid the maintainer assignment just before it.
+
+    The removal names the title the maintainer assigned, and that assignment is
+    newer than an active marker's event: the marker was written before the write
+    whose PATCH the assignment raced, but its digest names the held milestone the
+    write meant to remove, so it cannot match this event itself.
+    """
+    kind, changed = change
+    return (kind == "demilestoned" and human is not None and human[1][0] == "milestoned"
+            and human[1][1]["title"] == changed["title"]
+            and any(after < human[0] for after in active.values()))
+
+
 def replay_repairs(events, markers, baseline=None, inheritances=()):
     """Find a recorded restoration's unfinished repair and its final removal.
 
@@ -803,6 +872,14 @@ def replay_repairs(events, markers, baseline=None, inheritances=()):
             pending = None
             restored = False
             maintainer_changed = False
+        elif overwrote_assignment(human, change, active):
+            # A clearing write removes whatever the issue holds when it lands. A
+            # maintainer assignment that raced it is removed instead of the held
+            # milestone, so the event names the maintainer's title and no marker
+            # digest matches it. The marker and the preceding assignment explain it.
+            pending = PendingRepair(human[1], change)
+            restored = True
+            maintainer_changed = True
         if kind == "milestoned":
             active.clear()
     return RepairReplay(pending, recorded_removal, maintainer_changed)

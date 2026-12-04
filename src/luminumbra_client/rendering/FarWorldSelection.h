@@ -37,7 +37,8 @@ enum class FarWorldRefusal {
     InvalidCavePolicy,
     CavePolicyMismatch,
     WaterUnavailable,
-    WaterSpanRefused
+    WaterSpanRefused,
+    HostAttachFailed
 };
 
 constexpr FarWorldMode RequestedFarWorldMode(bool enabled) noexcept {

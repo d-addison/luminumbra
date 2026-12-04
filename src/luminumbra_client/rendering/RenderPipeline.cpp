@@ -1718,8 +1718,10 @@ bool RenderPipeline::capture_ssao_parity(const std::filesystem::path& out_dir,
 
 void RenderPipeline::enable_far_ladder_diagnostics(JobSystem& jobs, const FarSessionHost& host) {
     if (!m_far_session_diagnostics && host.context && host.ready && host.attach && host.prepare &&
-        host.fence)
+        host.fence) {
         m_far_session_diagnostics = std::make_unique<FarSessionDiagnostics>(jobs, host);
+        m_far_ladder_binding.enabled = true;
+    }
 }
 
 void RenderPipeline::resume_far_world_readers() {
@@ -1744,9 +1746,14 @@ void RenderPipeline::prepare_far_session_diagnostics(Systems::SHIELD_WorldSystem
             !world_system.get_streaming_telemetry_stats().quiescent())
             return;
         state.attempted = true;
+        m_far_ladder_binding.attempted = true;
+        m_far_ladder_binding.epoch = m_far_world_epoch;
         const auto caves = m_far_world->CavePolicy(FarWorldPurpose::World).requested;
-        if (!caves)
+        if (!caves) {
+            m_far_ladder_binding.Refuse(FarWorldRefusal::InvalidCavePolicy,
+                                        "Requested cave policy is unavailable.");
             return;
+        }
         const World::FarWorldAuthorityProducer::FrozenPolicy policy{
             World::WorldFarVolumeIdentity(world_system,
                                           *caves,
@@ -1767,21 +1774,28 @@ void RenderPipeline::prepare_far_session_diagnostics(Systems::SHIELD_WorldSystem
         std::string error;
         std::shared_ptr<World::FarWorldAuthorityProducer> producer;
         std::shared_ptr<const Systems::SHIELD_WorldSystem> world;
-        if (configured != FarWorldRefusal::None ||
-            !state.host.attach(
-                state.host.context, controller->SourceConfig(), error, producer, world)) {
+        const auto refusal = FarLadderBindingRefusal(configured, [&] {
+            return state.host.attach(
+                state.host.context, controller->SourceConfig(), error, producer, world);
+        });
+        if (refusal != FarWorldRefusal::None) {
+            if (refusal == FarWorldRefusal::HostAttachFailed && error.empty())
+                error = "Host could not provide the authority source.";
+            m_far_ladder_binding.Refuse(refusal, error);
             LUMINUMBRA_CORE_WARN("Far ladder diagnostics binding refused: {} {}",
-                                 FarWorldRefusalName(configured),
+                                 FarWorldRefusalName(refusal),
                                  error);
             return;
         }
         const auto attached = controller->Attach(producer, world);
         if (attached != FarWorldRefusal::None) {
+            m_far_ladder_binding.Refuse(attached, "Configured source attachment refused.");
             LUMINUMBRA_CORE_WARN("Far ladder diagnostics binding refused: {}",
                                  FarWorldRefusalName(attached));
             return;
         }
         state.controller = std::move(controller);
+        m_far_ladder_binding.attached = true;
     }
     // Preparation runs even while effective selection is still Legacy. Refresh
     // saved authority through the session, but delegate every capture pump to the
@@ -1846,6 +1860,8 @@ void RenderPipeline::prepare_world_swap() {
         m_far_session_diagnostics->controller.reset();
         m_far_session_diagnostics->previous.clear();
         m_far_session_diagnostics->attempted = false;
+        m_far_ladder_binding = {};
+        m_far_ladder_binding.enabled = true;
         m_far_session_diagnostics->paused = false;
     }
     m_far_world->PrepareWorldSwap();
@@ -2779,6 +2795,7 @@ void RenderPipeline::init_gpu_pass_timers() {
                      slot.end_queries.data());
     }
     m_gpu_timers.supported = true;
+    m_gpu_timers.counter_bits = GlBenchmarkTimestamps::counter_bits();
 }
 
 void RenderPipeline::destroy_gpu_pass_timers() {
@@ -2983,7 +3000,8 @@ void RenderPipeline::collect_gpu_pass_timers() {
             glGetQueryObjectui64v(read_slot.begin_queries[pass], GL_QUERY_RESULT, &begin_ns);
             glGetQueryObjectui64v(read_slot.end_queries[pass], GL_QUERY_RESULT, &end_ns);
             read_slot.issued[pass] = false;
-            const auto duration = Client::Measurement::gpu_timestamp_pair_ms(begin_ns, end_ns);
+            const auto duration = Client::Measurement::gpu_timestamp_pair_ms(
+                begin_ns, end_ns, m_gpu_timers.counter_bits);
             if (!duration) {
                 m_gpu_timers.last_gpu_ms[pass] = 0.0;
                 if (m_gpu_timers.non_advancing_pairs == 0) {
@@ -5350,6 +5368,7 @@ void RenderPipeline::cleanup_gpu_resources() {
     // Release allocations while the captured context is current, including
     // startup failure. Repeated shutdown/destruction sees an empty owner.
     m_far_session_diagnostics.reset();
+    m_far_ladder_binding = {};
     m_far_world->Shutdown();
     if (m_farlod) {
         m_farlod->shutdown();

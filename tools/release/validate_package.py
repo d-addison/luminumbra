@@ -11,10 +11,15 @@ from pathlib import Path
 
 
 FORBIDDEN = re.compile(
-    r"(?:^|/)(?:\.banso|references|assets/audio|res/audio|vendor/steamworks)(?:/|$)|"
+    r"^(?:[^/]+/)?references(?:/|$)|"
+    r"(?:^|/)(?:\.banso|assets/audio|res/audio|vendor/steamworks)(?:/|$)|"
     r"\.(?:aac|flac|m4a|mp3|ogg|opus|wav|wma)$",
     re.IGNORECASE,
 )
+
+
+def is_forbidden(name: str) -> bool:
+    return FORBIDDEN.search(name.replace("\\", "/")) is not None
 
 
 def names(path: Path) -> list[str]:
@@ -33,7 +38,7 @@ def main() -> int:
     args = parser.parse_args()
     failed = False
     for archive in args.archives:
-        offenders = [name for name in names(archive) if FORBIDDEN.search(name.replace("\\", "/"))]
+        offenders = [name for name in names(archive) if is_forbidden(name)]
         if offenders:
             failed = True
             for name in offenders:

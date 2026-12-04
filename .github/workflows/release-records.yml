@@ -27,7 +27,7 @@ jobs:
       attestations: read
     outputs:
       version: ${{ steps.plan.outputs.version }}
-      commit: ${{ steps.plan.outputs.commit }}
+      commit: ${{ github.sha }}
       proceed: ${{ steps.plan.outputs.proceed }}
     steps:
       - name: Check out qualified main commit
@@ -53,7 +53,6 @@ jobs:
           fi
           version=$(python3 -I -B tools/release/release_cut.py candidate --branch main --head "$QUALIFIED_COMMIT" --version-file VERSION)
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "commit=$QUALIFIED_COMMIT" >> "$GITHUB_OUTPUT"
           export RECORD_VERSION="$version"
           python3 -I -B - <<'PY'
           import os

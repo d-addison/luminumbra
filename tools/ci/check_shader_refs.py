@@ -76,6 +76,14 @@ class OutsideRepositoryError(ValueError):
     """A listed path resolves outside the checkout; never disclose its target."""
 
 
+UNVERIFIABLE_MESSAGE = ("cannot verify where an opened file is located on this platform; "
+                        "no file was read")
+
+
+class UnverifiableLocationError(OutsideRepositoryError):
+    """The platform cannot name an open handle's location, so containment is unproven."""
+
+
 def contained_path(root: Path, relative: str) -> Path:
     path = (root / relative).resolve()
     if not path.is_relative_to(root.resolve()):
@@ -121,25 +129,20 @@ def handle_path(descriptor: int) -> Path | None:
         return None
 
 
-def check_opened_inside(root: Path, relative: str, descriptor: int, info: os.stat_result) -> None:
+def check_opened_inside(root: Path, relative: str, descriptor: int) -> None:
     """Raise OutsideRepositoryError unless the open handle is a file inside the checkout.
 
     contained_path() validates one path and os.open() resolves it again, so a parent
     directory swapped for a symlink in between would still be followed (O_NOFOLLOW
     guards only the last component). Judging the handle that was actually opened
-    closes that window. Where the platform cannot name a handle's location, the path
-    is validated again after the open and must reach the same file; that is weaker
-    (a swap back after the open goes unseen) but never reads a path that is outside
-    when the open has already happened.
+    closes that window. Where the platform cannot name a handle's location the file
+    is not read: every path-based re-check (resolve, then stat) resolves the path
+    again and can be raced the same way, so none of them can vouch for the handle.
     """
     real = handle_path(descriptor)
-    if real is not None:
-        if not real.is_relative_to(root.resolve()):
-            raise OutsideRepositoryError(
-                f"{relative}: symlink resolves outside the repository; not read")
-        return
-    again = contained_path(root, relative)
-    if not os.path.samestat(info, os.stat(again)):
+    if real is None:
+        raise UnverifiableLocationError(UNVERIFIABLE_MESSAGE)
+    if not real.is_relative_to(root.resolve()):
         raise OutsideRepositoryError(
             f"{relative}: symlink resolves outside the repository; not read")
 
@@ -170,7 +173,7 @@ def read_text(root: Path, relative: str) -> str | None:
                              | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(descriptor, "rb") as stream:
             info = os.fstat(stream.fileno())
-            check_opened_inside(root, relative, stream.fileno(), info)
+            check_opened_inside(root, relative, stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_INPUT:
                 return None
             # Bound the read even if a file grows after fstat.
@@ -276,11 +279,18 @@ def scan(root: Path) -> tuple[list[str], dict[str, int]]:
         allowed = {}
     used: set[tuple[str, str]] = set()
     checked = count = 0
+    aborted = False
     for relative in files:
         if relative == ALLOWLIST:
             continue
         try:
             text = read_text(root, relative)
+        except UnverifiableLocationError as error:
+            # Every further file would fail the same way; report it once.
+            if str(error) not in errors:
+                errors.append(str(error))
+            aborted = True
+            break
         except OutsideRepositoryError as error:
             errors.append(str(error))
             continue
@@ -298,7 +308,9 @@ def scan(root: Path) -> tuple[list[str], dict[str, int]]:
             errors.append(f"{relative}:{line}: names shader '{token}', which does not exist under "
                           f"{SHADER_DIR} (fix the name, or list it in {ALLOWLIST} with a reason)")
     present = set(files)
-    for file, names in sorted(allowed.items()):
+    # An aborted scan never read the remaining files, so an exemption that was not
+    # used says nothing about whether it is stale; keep only the refusal error.
+    for file, names in ([] if aborted else sorted(allowed.items())):
         for name in names:
             if (file, name) in used:
                 continue

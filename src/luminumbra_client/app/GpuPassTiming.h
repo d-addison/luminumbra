@@ -11,12 +11,6 @@ namespace Luminumbra::Client::Measurement {
 
 inline constexpr std::size_t kGpuPassTimingFrameRing = 4;
 
-inline std::optional<double> gpu_timestamp_pair_ms(std::uint64_t begin, std::uint64_t end) {
-    if (end <= begin)
-        return std::nullopt;
-    return static_cast<double>(end - begin) / 1e6;
-}
-
 enum class GpuPassTimingStatus : std::uint8_t {
     Ok,
     Dropped,
@@ -68,6 +62,7 @@ public:
         enabled_ = true;
         supported_ = backend_.supported();
         if (supported_) {
+            counter_bits_ = gpu_timestamp_backend_counter_bits(backend_);
             for (auto& slot : slots_)
                 backend_.create(slot.queries.data(), slot.queries.size());
         }
@@ -198,7 +193,7 @@ public:
                     continue;
                 const auto begin = backend_.result(begin_query);
                 const auto end = backend_.result(end_query);
-                slot.frame.ms[pass] = gpu_timestamp_pair_ms(begin, end);
+                slot.frame.ms[pass] = pair_ms(begin, end);
             }
             publish(slot.frame);
             slot.pending = false;
@@ -223,6 +218,7 @@ public:
         }
         enabled_ = false;
         supported_ = false;
+        counter_bits_ = 0;
         active_ = nullptr;
         presentation_open_ = false;
         presentation_count_ = 0;
@@ -256,7 +252,11 @@ private:
         std::array<bool, kPassCount> begun{}, ended{}, repeated{};
         bool pending = false;
     };
+    std::optional<double> pair_ms(std::uint64_t begin, std::uint64_t end) const {
+        return gpu_timestamp_backend_pair_ms<Backend>(begin, end, counter_bits_);
+    }
     Backend backend_;
+    unsigned counter_bits_ = 0;
     bool enabled_ = false, supported_ = false;
     bool presentation_open_ = false;
     std::uint64_t presentation_count_ = 0;

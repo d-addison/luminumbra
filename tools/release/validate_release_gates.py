@@ -51,10 +51,11 @@ NUMBER = r"(?:0|[1-9][0-9]*)"
 CORE_VERSION = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
 RELEASE_VERSION = re.compile(rf"({CORE_VERSION})(?:-(rc\.[1-9][0-9]*|dev))?")
 VERDICT_SCHEMA = "luminumbra.verdict.v1"
+DEFECT_CHECK_IDS = ("edge_black_wedge", "bright_specks")
 VERDICT_REQUIRED_CHECK_IDS = {
     "timelapse": frozenset({"twilight_cliff", "clear_moon_night_underexposed",
-                            "weather_churn", "frame_health", "edge_black_wedge", "bright_specks"}),
-    "survey": frozenset({"frame_health", "edge_black_wedge", "bright_specks"}),
+                            "weather_churn", "frame_health", *DEFECT_CHECK_IDS}),
+    "survey": frozenset({"frame_health", *DEFECT_CHECK_IDS}),
 }
 VERDICT_KEYS = frozenset({"schema", "engine_version", "git_sha", "rules_revision", "mode",
                           "weather_pin", "frames", "frame_records", "checks", "verdict"})
@@ -98,6 +99,14 @@ WATER_TRIANGLE_LIMIT = 0
 TWILIGHT_LAYER_LIMIT = 0.40
 CHURN_LIMITS = {"wind_strength": 1.0, "wind_direction_degrees": 90.0,
                 "cloud_coverage": 0.5, "weather_intensity": 1.0}
+# Mirror FrameHealth.h's FrameHealthThresholds for the edge-black and bright-speck defects.
+EDGE_BLACK_MIN_FRACTION = 2e-5
+EDGE_BLACK_MAX_FRACTION = 0.02
+EDGE_BLACK_MIN_RING_LUMA = 0.10
+SPECK_MIN_LUMA = 0.6
+SPECK_FLAG_PER_MEGAPIXEL = 8.0
+INT32_MAX = (1 << 31) - 1
+UINT64_MAX = (1 << 64) - 1
 FRAME_HEALTH_LIMIT = 0
 MAX_VERDICT_FRAMES = 10000
 # The engine emits round-trip doubles. Allow only decimal rounding, using this
@@ -420,58 +429,73 @@ def finite_number(value: object) -> bool:
         return False
 
 
-def validate_frame_defects(frame: dict, context: str) -> None:
-    """Mirror ValidDefects and the two derived flags in CaptureVerdict.cpp."""
+def validate_defects(frame: dict, context: str) -> None:
+    """Mirror ValidDefects and the writer's flag derivations for one frame record."""
     width, height = frame["analysis_width"], frame["analysis_height"]
-    require(all(type(value) is int and 0 <= value <= 2**31 - 1 for value in (width, height)),
-            f"{context} analysis dimensions must be non-negative int32 integers")
-    pixels = width * height
-    require(pixels != 0 or width == height == 0, f"{context} analysis dimensions must both be zero or positive")
-    edge, specks = frame["edge_black"], frame["bright_specks"]
-    require(type(edge) is dict and set(edge) == EDGE_BLACK_KEYS, f"{context} edge_black fields")
-    require(type(specks) is dict and set(specks) == BRIGHT_SPECK_KEYS, f"{context} bright_specks fields")
-    for label, count in (("edge_black", edge["pixels"]), ("bright_specks", specks["count"])):
-        require(type(count) is int and 0 <= count <= pixels, f"{context} {label} pixel count")
-    for label, value in (("fraction", edge["fraction"]), ("ring_luma", edge["ring_luma"]),
-                         ("brightest_luma", specks["brightest_luma"])):
-        require(finite_number(value) and 0 <= value <= 1, f"{context} {label} must be in [0, 1]")
-    rate = specks["per_megapixel"]
-    expected_rate = specks["count"] * 1e6 / pixels if pixels else 0.0
-    require(finite_number(rate) and 0 <= rate <= 1e6 and abs(rate - expected_rate) <= 1e-9,
-            f"{context} bright_specks per_megapixel must match count and dimensions")
-    require((specks["brightest_luma"] == 0 if specks["count"] == 0 else specks["brightest_luma"] >= 0.6),
-            f"{context} bright_specks brightest_luma must match count")
+    edge, specks, flags = frame["edge_black"], frame["bright_specks"], frame["frame_health_flags"]
+    require(type(width) is int and type(height) is int
+            and 0 <= width <= INT32_MAX and 0 <= height <= INT32_MAX,
+            f"{context} analysis_width and analysis_height must be non-negative int32 integers")
+    require(type(edge) is dict and set(edge) == EDGE_BLACK_KEYS
+            and type(edge["touches"]) is dict and set(edge["touches"]) == EDGE_TOUCH_KEYS
+            and all(type(value) is bool for value in edge["touches"].values()),
+            f"{context} edge_black must contain exactly the engine edge fields")
+    require(type(specks) is dict and set(specks) == BRIGHT_SPECK_KEYS
+            and type(specks["evaluated"]) is bool,
+            f"{context} bright_specks must contain exactly the engine speck fields")
     particles = specks["precipitation_particles"]
-    require(type(particles) is int and 0 <= particles <= 2**64 - 1,
+    require(type(particles) is int and 0 <= particles <= UINT64_MAX,
             f"{context} bright_specks precipitation_particles must be a non-negative uint64 integer")
-    bbox, touches = edge["bbox"], edge["touches"]
-    require(type(bbox) is list and len(bbox) == 4
-            and all(type(value) is int and -(2**31) <= value <= 2**31 - 1 for value in bbox),
-            f"{context} edge_black bbox must contain four int32 integers")
-    require(type(touches) is dict and set(touches) == EDGE_TOUCH_KEYS
-            and all(type(value) is bool for value in touches.values()), f"{context} edge_black touches flags")
-    if edge["pixels"] == 0:
-        require(edge["fraction"] == edge["ring_luma"] == 0 and bbox == [0, 0, 0, 0]
-                and not any(touches.values()), f"{context} empty edge_black must have zero metrics")
+    pixels, count = edge["pixels"], specks["count"]
+    bbox = edge["bbox"]
+    require(type(pixels) is int and 0 <= pixels <= UINT64_MAX
+            and type(count) is int and 0 <= count <= UINT64_MAX
+            and type(bbox) is list and len(bbox) == 4
+            and all(type(value) is int and -INT32_MAX - 1 <= value <= INT32_MAX for value in bbox),
+            f"{context} edge_black and bright_specks counts must be integers")
+    unit = (edge["fraction"], edge["ring_luma"], specks["brightest_luma"])
+    rate = specks["per_megapixel"]
+    require(all(finite_number(value) and 0 <= value <= 1 for value in unit)
+            and finite_number(rate) and 0 <= rate <= 1e6,
+            f"{context} defect measurements are out of bounds")
+    area = width * height
+    require(pixels <= area and count <= area and (area != 0 or (width == 0 and height == 0)),
+            f"{context} defect counts exceed the analysis image")
+    expected_rate = 0.0 if area == 0 else count * 1e6 / area
+    require(abs(rate - expected_rate) <= 1e-9
+            and (specks["brightest_luma"] == 0 if count == 0
+                 else specks["brightest_luma"] >= SPECK_MIN_LUMA),
+            f"{context} bright_specks values are inconsistent")
+    x0, y0, x1, y1 = bbox
+    touches = edge["touches"]
+    if pixels == 0:
+        require(edge["fraction"] == 0 and edge["ring_luma"] == 0 and not any(bbox)
+                and not any(touches.values()),
+                f"{context} an empty edge_black must be all zero")
     else:
-        x0, y0, x1, y1 = bbox
-        require(0 <= x0 <= x1 < width and 0 <= y0 <= y1 < height
-                and edge["pixels"] <= (x1 - x0 + 1) * (y1 - y0 + 1)
-                and 2e-5 <= edge["fraction"] <= 0.02
-                and abs(edge["fraction"] - edge["pixels"] / pixels) <= 1e-12
-                and edge["ring_luma"] >= 0.10
-                and touches == {"left": x0 == 0, "right": x1 == width - 1,
-                                "top": y0 == 0, "bottom": y1 == height - 1}
-                and any(touches.values()), f"{context} edge_black metrics must match bbox and dimensions")
-    # CaptureVerdictFrame::bright_specks_evaluated(): scanned, dry and no live particles.
-    evaluated = (width > 0 and height > 0 and all(frame[field] <= 0 for field in ("weather_intensity", "rain_intensity", "storm_intensity"))
-                 and particles == 0)
-    require(type(specks["evaluated"]) is bool and specks["evaluated"] == evaluated,
+        box = (x1 - x0 + 1) * (y1 - y0 + 1) if x0 >= 0 and y0 >= 0 and x1 >= x0 and y1 >= y0 else 0
+        require(x0 >= 0 and y0 >= 0 and x1 < width and y1 < height and pixels <= box
+                and EDGE_BLACK_MIN_FRACTION <= edge["fraction"] <= EDGE_BLACK_MAX_FRACTION
+                and abs(edge["fraction"] - pixels / area) <= 1e-12
+                and edge["ring_luma"] >= EDGE_BLACK_MIN_RING_LUMA
+                and touches["left"] == (x0 == 0) and touches["right"] == (x1 == width - 1)
+                and touches["top"] == (y0 == 0) and touches["bottom"] == (y1 == height - 1)
+                and any(touches.values()),
+                f"{context} edge_black values are inconsistent")
+    # CaptureVerdictFrame::bright_specks_evaluated and likely_bright_specks.
+    evaluated = (area > 0 and frame["weather_intensity"] <= 0 and frame["rain_intensity"] <= 0
+                 and frame["storm_intensity"] <= 0 and particles == 0)
+    require(specks["evaluated"] == evaluated,
             f"{context} bright_specks evaluated must match analysis area and rendered weather")
-    flags = frame["frame_health_flags"]
-    require(flags["likely_edge_black_wedge"] == (edge["pixels"] != 0)
-            and flags["likely_bright_specks"] == (evaluated and rate >= 8.0),
-            f"{context} frame_health_flags defect flags must match metrics")
+    require(flags["likely_edge_black_wedge"] == (pixels != 0)
+            and flags["likely_bright_specks"] == (evaluated and rate >= SPECK_FLAG_PER_MEGAPIXEL),
+            f"{context} defect flags do not match the defect measurements")
+
+
+def frame_is_dry(frame: dict) -> bool:
+    """Mirror CaptureVerdict.cpp's IsDry: dry weather and no live precipitation particles."""
+    return (all(frame[field] <= 0 for field in ("weather_intensity", "rain_intensity", "storm_intensity"))
+            and frame["bright_specks"]["precipitation_particles"] == 0)
 
 
 def validate_horizon_glow(glow: object, context: str) -> None:
@@ -501,21 +525,14 @@ def validate_water_mesh(water: object, context: str) -> None:
             f"{context} water_mesh_horizon counts are inconsistent")
 
 
-def band_ratio(records: list, first: int, last: int, plus2: tuple[int, float],
-               minus5: tuple[int, float], field: str) -> float | None:
-    """Mirror CaptureVerdict's BandRatio: null unless every passage frame has the band."""
-    if any(records[index][field] is None for index in range(first, last + 1)):
-        return None
-
-    upper = interpolate(records, plus2, field)
-    return 0.0 if upper <= 0.0 else interpolate(records, minus5, field) / upper
-
-
 def recompute_band_checks(records: list) -> dict[str, dict]:
     """Mirror AppendBandChecks; input presence determines which checks exist."""
     # One scan of at most MAX_VERDICT_FRAMES records; only four scalar summaries.
     glow_input = step_input = water_input = False
     water_unaudited = False
+    # A sample missing from an applicable frame (night frames for glow and row step, every
+    # frame for water) leaves the check unmeasured unless a measured excess already fails it.
+    glow_missing = step_missing = water_missing = False
     glow_measured = step_measured = False
     glow_max = step_max = bright_max = -math.inf
     chroma_max = 0.0
@@ -528,6 +545,8 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
         glow_input = glow_input or glow is not None
         step_input = step_input or step is not None
         if frame["sun_elevation_degrees"] < NIGHT_SUN_ELEVATION:
+            glow_missing = glow_missing or glow is None or not glow["judged"]
+            step_missing = step_missing or step is None
             if glow is not None and glow["judged"]:
                 glow_measured = True
                 glow_max = max(glow_max, float(glow["excess_luma"]))
@@ -543,6 +562,7 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
                 if frame["horizon_bright_band_excess"] is not None:
                     bright_max = max(bright_max, float(frame["horizon_bright_band_excess"]))
         water = frame["water_mesh_horizon"]
+        water_missing = water_missing or water is None
         if water is not None:
             water_input = True
             water_unaudited = water_unaudited or water["unaudited_chunks"] > 0
@@ -551,27 +571,34 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
             vertical = max(vertical, water["near_vertical_triangles"])
     checks = {}
     if glow_input:
+        glow_failed = glow_measured and glow_max > HORIZON_GLOW_LIMIT
+        glow_unmeasured = not glow_failed and (not glow_measured or glow_missing)
         checks["predawn_glow"] = {
-            "measured": glow_max if glow_measured else None, "limit": HORIZON_GLOW_LIMIT,
-            "status": ("unmeasured" if not glow_measured
-                       else "fail" if glow_max > HORIZON_GLOW_LIMIT else "pass"),
+            "measured": None if glow_unmeasured else glow_max, "limit": HORIZON_GLOW_LIMIT,
+            "status": "fail" if glow_failed else "unmeasured" if glow_unmeasured else "pass",
             "achromatic_frames": achromatic,
             "max_chroma_ratio": chroma_max if glow_measured else None,
             "first_flagged_frame": first_flagged}
     if step_input:
+        step_failed = step_measured and step_max > HORIZON_ROW_STEP_LIMIT
+        step_unmeasured = not step_failed and (not step_measured or step_missing)
         checks["night_horizon_row_step"] = {
-            "measured": step_max if step_measured else None, "limit": HORIZON_ROW_STEP_LIMIT,
-            "status": ("unmeasured" if not step_measured
-                       else "fail" if step_max > HORIZON_ROW_STEP_LIMIT else "pass"),
+            "measured": None if step_unmeasured else step_max, "limit": HORIZON_ROW_STEP_LIMIT,
+            "status": "fail" if step_failed else "unmeasured" if step_unmeasured else "pass",
             "bright_band_max_excess": bright_max if math.isfinite(bright_max) else None}
     if water_input:
+        water_incomplete = water_unaudited or water_missing
         checks["water_above_horizon"] = {
-            "measured": None if water_unaudited and tilted == 0 else tilted, "limit": WATER_TRIANGLE_LIMIT,
-            "status": "fail" if tilted > WATER_TRIANGLE_LIMIT else "unmeasured" if water_unaudited else "pass",
+            "measured": None if water_incomplete and tilted <= WATER_TRIANGLE_LIMIT else tilted,
+            "limit": WATER_TRIANGLE_LIMIT,
+            "status": ("fail" if tilted > WATER_TRIANGLE_LIMIT
+                       else "unmeasured" if water_incomplete else "pass"),
             "max_above_horizon_triangles": above}
         checks["water_near_vertical"] = {
-            "measured": None if water_unaudited and vertical == 0 else vertical, "limit": WATER_TRIANGLE_LIMIT,
-            "status": "fail" if vertical > WATER_TRIANGLE_LIMIT else "unmeasured" if water_unaudited else "pass"}
+            "measured": None if water_incomplete and vertical <= WATER_TRIANGLE_LIMIT else vertical,
+            "limit": WATER_TRIANGLE_LIMIT,
+            "status": ("fail" if vertical > WATER_TRIANGLE_LIMIT
+                       else "unmeasured" if water_incomplete else "pass")}
     return checks
 
 
@@ -601,13 +628,21 @@ def validate_frame_records(records: list, mode: str, name: str) -> int:
                     f"{context} {field} must be null or a finite number")
         validate_horizon_glow(frame["horizon_glow"], context)
         validate_water_mesh(frame["water_mesh_horizon"], context)
-        require(type(frame["frame_health"]) is str and len(frame["frame_health"]) <= 512,
-                f"{context} frame_health must be a string of at most 512 characters")
+        health = frame["frame_health"]
+        require(type(health) is str and len(health) <= 512,
+                f"{context} frame_health must be a string of at most 512 UTF-8 bytes")
+        try:
+            # The character bound above caps this temporary encoding at 2048 bytes.
+            health_bytes = health.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise GateError(f"{context} frame_health must be valid UTF-8") from error
+        require(len(health_bytes) <= 512,
+                f"{context} frame_health must be a string of at most 512 UTF-8 bytes")
         flags = frame["frame_health_flags"]
         require(type(flags) is dict and set(flags) == FRAME_HEALTH_FLAGS
                 and all(type(value) is bool for value in flags.values()),
                 f"{context} frame_health_flags must contain exactly the engine boolean flags")
-        validate_frame_defects(frame, context)
+        validate_defects(frame, context)
         anomalous += flags["anomalous"]
     return anomalous
 
@@ -634,6 +669,22 @@ def interpolate(records: list, point: tuple[int, float], field: str) -> float:
     index, fraction = point
     left, right = float(records[index][field]), float(records[index + 1][field])
     return left + (right - left) * fraction
+
+
+def band_ratio(records: list, first: int, last: int, plus2: tuple[int, float],
+               minus5: tuple[int, float], field: str) -> float | None:
+    """Mirror CaptureVerdict's BandRatio: null unless every passage frame has the band."""
+    if any(records[index][field] is None for index in range(first, last + 1)):
+        return None
+
+    def sample(point: tuple[int, float]) -> float:
+        left, right = records[point[0]][field], records[point[0] + 1][field]
+        if left is None or right is None:
+            return 0.0
+        return float(left) + (float(right) - float(left)) * point[1]
+
+    upper = sample(plus2)
+    return 0.0 if upper <= 0.0 else sample(minus5) / upper
 
 
 def weather_ineligible_reason(records: list, first: int, last: int,
@@ -790,6 +841,31 @@ def recompute_churn(records: list) -> dict:
             "status": "unmeasured" if len(records) < 2 else "fail" if failed else "pass"}
 
 
+def recompute_defect_checks(records: list) -> dict[str, dict]:
+    """Mirror CaptureVerdict's DefectCheck over the validated per-frame flags."""
+    checks = {}
+    for check_id, specks in (("edge_black_wedge", False), ("bright_specks", True)):
+        applicable = evaluated = flagged = 0
+        for frame in records:
+            # Speck scans apply only to dry frames. An applicable frame without analysis
+            # pixels was never scanned, so it leaves the check unmeasured, not clean.
+            if specks and not frame_is_dry(frame):
+                continue
+            applicable += 1
+            if frame["analysis_width"] <= 0 or frame["analysis_height"] <= 0:
+                continue
+            evaluated += 1
+            flagged += frame["frame_health_flags"][
+                "likely_bright_specks" if specks else "likely_edge_black_wedge"]
+        # A flagged frame still fails; otherwise every applicable frame must have been scanned.
+        unmeasured = evaluated == 0 or (flagged == 0 and evaluated < applicable)
+        checks[check_id] = {
+            "measured": None if unmeasured else flagged, "limit": 0,
+            "status": "unmeasured" if unmeasured else "fail" if flagged else "pass",
+            "unscanned": applicable - evaluated if evaluated else None}
+    return checks
+
+
 def matches_recomputed(reported: object, expected: object) -> bool:
     """Match native JSON encoding, allowing decimal rounding of finite doubles."""
     if type(expected) is float:
@@ -847,7 +923,20 @@ def validate_check_values(check: dict, records: list, anomalous: int, name: str)
         for field, value in expected.items():
             require(matches_recomputed(check[field], value),
                     f"{context} {field} does not match the frame records")
-    if check_id in OPTIONAL_CHECK_EXTRA_KEYS:
+    if check_id in DEFECT_CHECK_IDS:
+        expected = recompute_defect_checks(records)[check_id]
+        require(expected.pop("unscanned") in (0, None),
+                f"{context} has applicable frames without analysis pixels; it is unmeasured")
+        require(expected["measured"] is not None, f"{context} has no evaluated frames")
+        require(expected["status"] == check["status"] == "pass",
+                f"{context} status does not match the frame records ({expected['status']})")
+        require(matches_recomputed(measured, expected["measured"])
+                and matches_recomputed(limit, expected["limit"]),
+                f"{context} measured and limit do not match the frame records")
+        require(check["detail"] == "no flagged frames",
+                f"{context} detail must be the engine pass detail")
+        passed = True
+    elif check_id in OPTIONAL_CHECK_EXTRA_KEYS:
         expected = recompute_band_checks(records).get(check_id)
         require(expected is not None,
                 f"{context} has no input in the frame records")
@@ -862,21 +951,14 @@ def validate_check_values(check: dict, records: list, anomalous: int, name: str)
     else:
         bound = {"twilight_cliff": TWILIGHT_LIMIT,
                  "clear_moon_night_underexposed": MOON_NIGHT_LIMIT,
-                 "frame_health": FRAME_HEALTH_LIMIT, "edge_black_wedge": 0, "bright_specks": 0}[check_id]
+                 "frame_health": FRAME_HEALTH_LIMIT}[check_id]
         require(finite_number(limit) and limit == bound,
                 f"{context} limit must equal engine limit {bound}")
         require(finite_number(measured), f"{context} measured must be a finite number")
-        if check_id in ("frame_health", "edge_black_wedge", "bright_specks"):
+        if check_id == "frame_health":
             require(type(measured) is int and measured >= 0,
                     f"{context} measured must be a non-negative integer")
-            expected_count = anomalous
-            if check_id != "frame_health":
-                eligible = [frame for frame in records
-                            if frame["analysis_width"] > 0 and frame["analysis_height"] > 0
-                            and (check_id != "bright_specks" or frame["bright_specks"]["evaluated"])]
-                require(bool(eligible), f"{context} has no evaluated frames")
-                expected_count = sum(frame["frame_health_flags"]["likely_" + check_id] for frame in eligible)
-            require(measured == expected_count, f"{context} measured must equal flagged frame count")
+            require(measured == anomalous, f"{context} measured must equal flagged frame count")
             passed = measured <= limit
         else:
             require(check_id != "clear_moon_night_underexposed" or 0 <= measured <= 255,
@@ -1282,8 +1364,64 @@ def read_verdict_file(root: Path, name: str, directory_fd: int | None) -> bytes:
         raise GateError(f"native verdict {name} is unreadable: {error.strerror or error}") from error
 
 
-def read_verdict_directory(directory: object) -> dict[str, bytes]:
-    """Read only regular files from a real directory, with bounded file contents."""
+def scan_verdict_names(source: object) -> list[str]:
+    """List `.json` names in a directory (path or descriptor), stopping one past the file limit."""
+    names: list[str] = []
+    with os.scandir(source) as entries:
+        for entry in entries:
+            if entry.name.endswith(".json"):
+                names.append(entry.name)
+                if len(names) > VERDICT_FILE_LIMIT:
+                    break
+    return sorted(names)
+
+
+class VerdictDirectory(Mapping):
+    """Non-caching name -> bytes view of one pinned verdict directory.
+
+    Each lookup reads and returns one file, so a caller that drops the bytes before the
+    next lookup holds one payload at a time. Call verify_unchanged() once all reads are
+    done: it rejects a directory whose identity or set of `.json` names changed meanwhile.
+    """
+
+    def __init__(self, root: Path, root_stat: os.stat_result, directory_fd: int | None,
+                 names: list[str]) -> None:
+        self._root = root
+        self._root_stat = root_stat
+        self._directory_fd = directory_fd
+        self._names = names
+
+    def __getitem__(self, name: str) -> bytes:
+        if name not in self._names:
+            raise KeyError(name)
+        return read_verdict_file(self._root, name, self._directory_fd)
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._names
+
+    def __iter__(self):
+        return iter(self._names)
+
+    def __len__(self) -> int:
+        return len(self._names)
+
+    def verify_unchanged(self) -> None:
+        try:
+            require(os.path.samestat(self._root_stat, os.lstat(self._root)),
+                    f"native verdict directory changed while reading: {self._root}")
+            current = scan_verdict_names(self._root if self._directory_fd is None else self._directory_fd)
+            require(current == self._names,
+                    f"native verdict directory changed while reading: {self._root}: "
+                    f"added={sorted(set(current) - set(self._names))}, "
+                    f"removed={sorted(set(self._names) - set(current))}")
+        except OSError as error:
+            raise GateError(f"native verdict directory is unreadable: {self._root}: "
+                            f"{error.strerror or error}") from error
+
+
+@contextmanager
+def open_verdict_directory(directory: object):
+    """Pin a real directory and yield a VerdictDirectory over its regular `.json` files."""
     require(directory is not None, "native verdict directory is required (--verdicts)")
     root = Path(directory)
     directory_fd = None
@@ -1298,22 +1436,33 @@ def read_verdict_directory(directory: object) -> dict[str, bytes]:
             directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             require(os.path.samestat(root_stat, os.fstat(directory_fd)),
                     f"native verdict directory changed while opening: {root}")
-        listing = []
-        with os.scandir(root if directory_fd is None else directory_fd) as entries:
-            for entry in entries:
-                if entry.name.endswith(".json"):
-                    listing.append(entry.name)
-                    require(len(listing) <= VERDICT_FILE_LIMIT, "native verdict directory has too many files")
-        require(bool(listing), f"native verdict directory {root} contains no .json verdict files")
-        files = {name: read_verdict_file(root, name, directory_fd) for name in sorted(listing)}
-        require(os.path.samestat(root_stat, os.lstat(root)),
-                f"native verdict directory changed while reading: {root}")
-        return files
-    except OSError as error:
-        raise GateError(f"native verdict directory is unreadable: {root}: {error.strerror or error}") from error
+        names = scan_verdict_names(root if directory_fd is None else directory_fd)
+        require(len(names) <= VERDICT_FILE_LIMIT, "native verdict directory has too many files")
+        require(bool(names), f"native verdict directory {root} contains no .json verdict files")
+    except BaseException as error:
+        if directory_fd is not None:
+            os.close(directory_fd)
+        if isinstance(error, OSError):
+            raise GateError(f"native verdict directory is unreadable: {root}: "
+                            f"{error.strerror or error}") from error
+        raise
+    try:
+        yield VerdictDirectory(root, root_stat, directory_fd, names)
     finally:
         if directory_fd is not None:
             os.close(directory_fd)
+
+
+def read_verdict_directory(directory: object) -> dict[str, bytes]:
+    """Read only regular files from a real directory, with bounded file contents.
+
+    This holds every payload at once. Callers that can handle one file at a time should use
+    open_verdict_directory instead.
+    """
+    with open_verdict_directory(directory) as view:
+        files = {name: view[name] for name in view}
+        view.verify_unchanged()
+        return files
 
 
 def validate_verdict_files(files: Mapping[str, bytes], version: str, commits: tuple[str, ...],

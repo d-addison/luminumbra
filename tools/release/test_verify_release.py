@@ -16,6 +16,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import tracemalloc
 import unittest
 import sys
 from pathlib import Path
@@ -45,7 +46,9 @@ WINDOWS_SPDX = "luminumbra-windows.spdx.json"
 LINUX_SUMS = "SHA256SUMS-linux"
 WINDOWS_SUMS = "SHA256SUMS-windows"
 PLATFORM_PACKAGES = {"linux": LINUX_PACKAGE, "windows": WINDOWS_PACKAGE}
-CHECK_COUNT = 21
+PLATFORM_SPDX = {"linux": LINUX_SPDX, "windows": WINDOWS_SPDX}
+PLATFORM_SUMS = {"linux": LINUX_SUMS, "windows": WINDOWS_SUMS}
+CHECK_COUNT = 25
 SIGNER = f"https://github.com/{REPO}/.github/workflows/release.yml@refs/tags/{TAG}"
 SLSA_PRED = verifier.SLSA_PREDICATE
 SIGNER_CHECKS = ("attestation-provenance-archive", "attestation-provenance-spdx",
@@ -97,7 +100,9 @@ def build_scenario(version: str = VERSION) -> Dict[str, object]:
     sums = (f"{hashlib.sha256(archive).hexdigest()}  {archive_name}\n"
             f"{hashlib.sha256(spdx).hexdigest()}  {spdx_name}\n").encode("utf-8")
     linux_package, windows_package = b"linux package bytes", b"windows package bytes"
-    linux_spdx, windows_spdx = b'{"name": "luminumbra-linux"}\n', b'{"name": "luminumbra-windows"}\n'
+    linux_doc, windows_doc = {"name": "luminumbra-linux"}, {"name": "luminumbra-windows"}
+    linux_spdx = (json.dumps(linux_doc) + "\n").encode("utf-8")
+    windows_spdx = (json.dumps(windows_doc) + "\n").encode("utf-8")
     # Both platform manifests cover the package and its SPDX sidecar.
     linux_sums = (f"{hashlib.sha256(linux_package).hexdigest()}  {LINUX_PACKAGE}\n"
                   f"{hashlib.sha256(linux_spdx).hexdigest()}  {LINUX_SPDX}\n").encode("utf-8")
@@ -136,6 +141,8 @@ def build_scenario(version: str = VERSION) -> Dict[str, object]:
             (archive_name, verifier.SPDX_PREDICATE): (0, attestation(verifier.SPDX_PREDICATE, spdx_doc)),
             (LINUX_PACKAGE, verifier.SLSA_PREDICATE): (0, attestation(verifier.SLSA_PREDICATE, {})),
             (WINDOWS_PACKAGE, verifier.SLSA_PREDICATE): (0, attestation(verifier.SLSA_PREDICATE, {})),
+            (LINUX_PACKAGE, verifier.SPDX_PREDICATE): (0, attestation(verifier.SPDX_PREDICATE, linux_doc)),
+            (WINDOWS_PACKAGE, verifier.SPDX_PREDICATE): (0, attestation(verifier.SPDX_PREDICATE, windows_doc)),
         },
     }
 
@@ -352,7 +359,8 @@ class VerifyReleaseTests(unittest.TestCase):
         self.assertFailed(results, "release-assets")
         self.assertFailed(results, "download-assets")
         for platform in PLATFORM_PACKAGES:
-            for check in ("checksum", "package-validation", "attestation"):
+            for check in ("checksum", "package-validation", "attestation", "sbom-attestation",
+                          "sbom-predicate-matches-spdx"):
                 self.assertFailed(results, f"binary-{platform}-{check}")
 
     def test_source_only_accepts_exact_source_assets(self):
@@ -598,7 +606,7 @@ class VerifyReleaseTests(unittest.TestCase):
         verifier.run_checks(verifier.parse_args(self.cli_args()), runner)
         attest = [c for c in runner.calls if c[:3] == ["gh", "attestation", "verify"]
                   and not c[argv_signer(c)].endswith("/release-records.yml")]
-        self.assertEqual(len(attest), 6)
+        self.assertEqual(len(attest), 8)
         for argv in attest:
             with self.subTest(argv=argv):
                 self.assertIn("--source-digest", argv)
@@ -636,7 +644,7 @@ class VerifyReleaseTests(unittest.TestCase):
         args = verifier.parse_args(["--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT,
                                     "--out", str(self.out)])
         attest = [c for c in verifier.plan_commands(args) if "attestation" in c]
-        self.assertEqual(len(attest), 6)
+        self.assertEqual(len(attest), 8)
         for argv in attest:
             self.assertEqual(argv[argv.index("--source-digest") + 1], COMMIT)
 
@@ -748,6 +756,24 @@ class VerifyReleaseTests(unittest.TestCase):
         self.assertEqual(by_name["tag-github-verified"]["status"], "FAIL")
         self.assertEqual(by_name["release-assets"]["status"], "FAIL")
 
+    def test_tag_without_committed_verdicts_still_completes_the_report(self) -> None:
+        # The workflow hands the verifier an empty directory when the tagged tree has no
+        # verdicts. Their absence is one recorded failure; every other check still runs.
+        (self.verdicts / "timelapse.json").unlink()
+        scenario = copy.deepcopy(self.scenario)
+        scenario["tagged_verdicts"] = {}
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = verifier.main(self.cli_args(), runner=FakeRunner(scenario))
+        self.assertEqual(rc, 1)
+        report = json.loads((self.out / verifier.REPORT_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(report["overall"], "FAIL")
+        by_name = {c["name"]: c for c in report["checks"]}
+        self.assertEqual(len(by_name), CHECK_COUNT)
+        self.assertEqual(by_name["native-verdicts"]["status"], "FAIL")
+        self.assertIn("no .json verdict files", by_name["native-verdicts"]["detail"])
+        self.assertEqual([name for name, check in by_name.items() if check["status"] != "PASS"],
+                         ["native-verdicts"])
+
     # Pre-release versions, binary packages and native verdicts.
 
     def test_release_candidate_tag_verifies_with_prerelease_flag(self) -> None:
@@ -801,7 +827,8 @@ class VerifyReleaseTests(unittest.TestCase):
                 results = self.run_with(scenario)
                 for check in ("release-assets", "download-assets", f"binary-{platform}-checksum",
                               f"binary-{platform}-package-validation",
-                              f"binary-{platform}-attestation"):
+                              f"binary-{platform}-attestation", f"binary-{platform}-sbom-attestation",
+                              f"binary-{platform}-sbom-predicate-matches-spdx"):
                     self.assertFailed(results, check)
 
     def test_wrongly_named_binary_package_fails(self) -> None:
@@ -864,6 +891,61 @@ class VerifyReleaseTests(unittest.TestCase):
         scenario = copy.deepcopy(self.scenario)
         scenario["attest"][(LINUX_PACKAGE, SLSA_PRED)] = (1, "")
         self.assertFailed(self.run_with(scenario), "binary-linux-attestation")
+
+    def test_binary_sbom_attestation_must_exist_and_verify(self):
+        for platform, package in PLATFORM_PACKAGES.items():
+            with self.subTest(platform=platform, case="missing"):
+                self.out = Path(self.tmp.name) / f"out-missing-{platform}"
+                scenario = copy.deepcopy(self.scenario)
+                del scenario["attest"][(package, verifier.SPDX_PREDICATE)]
+                results = self.run_with(scenario)
+                self.assertFailed(results, f"binary-{platform}-sbom-attestation")
+                self.assertFailed(results, f"binary-{platform}-sbom-predicate-matches-spdx")
+                # Provenance for the same package is independent and still passes.
+                self.assertEqual(results[f"binary-{platform}-attestation"].status, "PASS")
+            with self.subTest(platform=platform, case="wrong signer"):
+                self.out = Path(self.tmp.name) / f"out-signer-{platform}"
+                scenario = copy.deepcopy(self.scenario)
+                other = certificate(signer=f"https://github.com/{REPO}/.github/workflows/other.yml@refs/tags/{TAG}")
+                scenario["attest"][(package, verifier.SPDX_PREDICATE)] = (
+                    0, attestation_json(verifier.SPDX_PREDICATE, json.loads(
+                        scenario["assets"][PLATFORM_SPDX[platform]]), other))
+                self.assertFailed(self.run_with(scenario), f"binary-{platform}-sbom-attestation")
+
+    def test_replaced_binary_spdx_sidecar_with_preserved_attestation_fails(self):
+        # An asset-replacing attacker swaps the sidecar and rewrites the checksum manifest to
+        # match, while the attested package and its original SBOM attestation stay in place.
+        for platform, package in PLATFORM_PACKAGES.items():
+            with self.subTest(platform=platform):
+                self.out = Path(self.tmp.name) / f"out-{platform}"
+                scenario = copy.deepcopy(self.scenario)
+                spdx, sums = PLATFORM_SPDX[platform], PLATFORM_SUMS[platform]
+                forged = b'{"name": "forged"}\n'
+                scenario["assets"][spdx] = forged
+                scenario["assets"][sums] = (
+                    f"{hashlib.sha256(scenario['assets'][package]).hexdigest()}  {package}\n"
+                    f"{hashlib.sha256(forged).hexdigest()}  {spdx}\n").encode("utf-8")
+                results = self.run_with(scenario)
+                self.assertEqual(results[f"binary-{platform}-checksum"].status, "PASS")
+                self.assertEqual(results[f"binary-{platform}-attestation"].status, "PASS")
+                self.assertFailed(results, f"binary-{platform}-sbom-predicate-matches-spdx")
+                self.assertEqual(results[f"binary-{platform}-sbom-attestation"].status, "PASS")
+
+    def test_binary_sbom_attestation_failure_is_recorded_not_raised(self):
+        scenario = copy.deepcopy(self.scenario)
+        scenario["attest"][(LINUX_PACKAGE, verifier.SPDX_PREDICATE)] = (0, json.dumps([{"verificationResult": []}]))
+        results = self.run_with(scenario)
+        self.assertFailed(results, "binary-linux-sbom-attestation")
+        self.assertFailed(results, "binary-linux-sbom-predicate-matches-spdx")
+        self.assertEqual(len(results), CHECK_COUNT)
+
+    def test_dry_run_plan_verifies_binary_sbom_attestations(self) -> None:
+        args = verifier.parse_args([
+            "--repo", REPO, "--tag", TAG, "--expected-commit", COMMIT, "--out", str(self.out)])
+        plan = verifier.plan_commands(args)
+        for package in PLATFORM_PACKAGES.values():
+            self.assertIn(verifier.cmd_attest(REPO, Path(args.out) / package, verifier.SPDX_PREDICATE,
+                                              False, COMMIT), plan)
 
     def test_dry_run_plan_covers_binary_packages(self) -> None:
         args = verifier.parse_args([
@@ -1056,7 +1138,9 @@ class VerifyReleaseTests(unittest.TestCase):
             ["git", "--no-replace-objects", "ls-tree", "-z", COMMIT, "--",
              f"docs/release-gates/verdicts/v{VERSION}/"],
             verifier.cmd_git_blob("-s", runner.verdict_blob("timelapse.json")),
-            verifier.cmd_git_blob("blob", runner.verdict_blob("timelapse.json")),
+            # The tagged verdict is read lazily, once each for the byte comparison, the
+            # content validation and the provenance check.
+            *[verifier.cmd_git_blob("blob", runner.verdict_blob("timelapse.json"))] * 3,
         ])
         for call in record_calls:
             self.assertEqual(call.kwargs["cwd"], Path(self.tmp.name))
@@ -1079,6 +1163,67 @@ class VerifyReleaseTests(unittest.TestCase):
                 self.assertIn("timelapse.json" if len(files) == 1 else "extra.json", result.detail)
             else:
                 self.assertIn("no .json verdict files", result.detail)
+
+    def padded_verdicts(self, count: int, size: int) -> Dict[str, bytes]:
+        for path in self.verdicts.iterdir():
+            path.unlink()
+        files = {}
+        for index in range(count):
+            data = json.dumps({"pad": chr(ord("a") + index) * size}).encode()
+            (self.verdicts / f"{index}.json").write_bytes(data)
+            files[f"{index}.json"] = data
+        return files
+
+    def test_verdict_comparison_never_holds_every_payload_at_once(self):
+        # A reader reserves its size bound up front, so shrink the bound to leave the
+        # many-file total clearly above one file plus that reservation.
+        limit, count, size = 1024 * 1024, 16, 512 * 1024
+        self.scenario["tagged_verdicts"] = self.padded_verdicts(count, size)
+        args = verifier.parse_args(self.cli_args())
+        runner = FakeRunner(self.scenario)
+        with mock.patch.object(verifier.gates, "VERDICT_LIMIT", limit):
+            tracemalloc.start()
+            try:
+                checks = {c.name: c for c in verifier.run_checks(args, runner)[0]}
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        # The files match, so the comparison passes and validation reports the padded schema.
+        self.assertNotIn("does not match tagged tree", checks["native-verdicts"].detail)
+        # Holding the supplied payloads alone would take count * size (8 MiB).
+        self.assertLess(peak, 4 * 1024 * 1024, f"peak {peak} bytes for {count} files of {size} bytes")
+
+    def test_verdict_verification_reads_supplied_and_tagged_files_lazily(self):
+        original = verifier.gates.read_verdict_file
+        reads = []
+        files = self.padded_verdicts(3, 64)
+        self.scenario["tagged_verdicts"] = files
+
+        def counting(root, name, directory_fd):
+            reads.append(name)
+            return original(root, name, directory_fd)
+
+        with mock.patch.object(verifier.gates, "read_verdict_directory",
+                               side_effect=AssertionError("bulk read")), \
+                mock.patch.object(verifier.gates, "read_verdict_file", counting):
+            results = self.run_with()
+        self.assertNotIn("bulk read", results["native-verdicts"].detail)
+        # One supplied read per file, taken when its bytes are compared and then dropped.
+        self.assertEqual(sorted(reads), ["0.json", "1.json", "2.json"])
+
+    def test_supplied_directory_membership_change_during_comparison_is_refused(self):
+        original = verifier.gates.read_verdict_file
+
+        def add_after_read(root, name, directory_fd):
+            result = original(root, name, directory_fd)
+            (self.verdicts / "late.json").write_bytes(result)
+            return result
+
+        with mock.patch.object(verifier.gates, "read_verdict_file", add_after_read):
+            result = self.run_with()["native-verdicts"]
+        self.assertEqual(result.status, "FAIL", result.detail)
+        self.assertIn("changed while reading", result.detail)
+        self.assertIn("late.json", result.detail)
 
     def test_tagged_verdict_tree_refusals(self):
         prefix = f"docs/release-gates/verdicts/v{VERSION}/"

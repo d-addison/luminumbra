@@ -481,6 +481,10 @@ add_executable(common_tests
     sim/gamelibs_hardening_test.cpp
 )
 
+# Source properties apply in this directory only: the client build has no checkpoints.
+set_property(SOURCE ../src/luminumbra_client/rendering/FarVolumeResidency.cpp
+    APPEND PROPERTY COMPILE_DEFINITIONS LUMINUMBRA_TEST_RESIDENCY_ADMISSION)
+
 target_compile_definitions(common_tests PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
 )
@@ -3208,6 +3212,11 @@ set_tests_properties(NamingConventionContract PROPERTIES TIMEOUT 60)
 add_test(NAME ShaderReferenceContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_shader_refs.py)
 set_tests_properties(ShaderReferenceContract PROPERTIES TIMEOUT 60)
+# A C++ test or source change alone skips the Python lane, so CTest runs the
+# range-for temporary scan too (#1826).
+add_test(NAME RangeForTemporaryContract COMMAND "${Python3_EXECUTABLE}" -I -B
+    ${CMAKE_SOURCE_DIR}/tools/ci/test_check_range_for_temporaries.py)
+set_tests_properties(RangeForTemporaryContract PROPERTIES TIMEOUT 60)
 add_test(NAME RenderCrashCapturePython COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/perf/test_render_crash_capture.py)
 set_tests_properties(RenderCrashCapturePython PROPERTIES TIMEOUT 30)
