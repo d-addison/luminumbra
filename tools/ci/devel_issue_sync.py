@@ -50,6 +50,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 # A retry can recover an unfinished restoration from events and marker comments.
 # It also looks up the restoration's held title (up to 3 milestone pages) when
 # the event omits its number. MAX_REPAIR_REQUESTS bounds that entire issue retry.
+# A clearing write that a maintainer assignment raced removes that assignment, so
+# its event names the maintainer's title and no marker digest. The retry still
+# recognises it from the marker and the assignment before it, and restores the
+# assignment within the same bound.
 # An inheritance of a title that an earlier restoration marker names (rare) posts
 # one inheritance marker before its PATCH, so a retry without a baseline can tell
 # the sync's own write from that restoration. That inheritance also pays for the
@@ -803,6 +807,20 @@ def restoration_possible(events, title):
     return possible
 
 
+def overwrote_assignment(human, change, active):
+    """Return whether this sync removal undid the maintainer assignment just before it.
+
+    The removal names the title the maintainer assigned, and that assignment is
+    newer than an active marker's event: the marker was written before the write
+    whose PATCH the assignment raced, but its digest names the held milestone the
+    write meant to remove, so it cannot match this event itself.
+    """
+    kind, changed = change
+    return (kind == "demilestoned" and human is not None and human[1][0] == "milestoned"
+            and human[1][1]["title"] == changed["title"]
+            and any(after < human[0] for after in active.values()))
+
+
 def replay_repairs(events, markers, baseline=None, inheritances=()):
     """Find a recorded restoration's unfinished repair and its final removal.
 
@@ -854,6 +872,14 @@ def replay_repairs(events, markers, baseline=None, inheritances=()):
             pending = None
             restored = False
             maintainer_changed = False
+        elif overwrote_assignment(human, change, active):
+            # A clearing write removes whatever the issue holds when it lands. A
+            # maintainer assignment that raced it is removed instead of the held
+            # milestone, so the event names the maintainer's title and no marker
+            # digest matches it. The marker and the preceding assignment explain it.
+            pending = PendingRepair(human[1], change)
+            restored = True
+            maintainer_changed = True
         if kind == "milestoned":
             active.clear()
     return RepairReplay(pending, recorded_removal, maintainer_changed)
