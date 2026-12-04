@@ -2322,7 +2322,8 @@ class RecordTests(unittest.TestCase):
         # Any other key mismatch keeps the exact-field refusal.
         report = verdict()
         del report["frame_records"][0]["horizon_band_unsupported"]
-        report["frame_records"][0]["unexpected"] = 1
+        # update() keeps this deliberately foreign key out of the native-writer fixture contract.
+        report["frame_records"][0].update({"unexpected": 1})
         self.refuse(report, "must contain exactly the engine frame fields")
         for field, value in (("horizon_glow", {"judged": False, "excess_rgb": [0.0, 0.0, 0.0],
                                                "excess_luma": 0.0, "chroma_ratio": 0.0,
