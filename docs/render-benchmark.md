@@ -183,7 +183,10 @@ fields and the settled flag.
 refusal name/error and world epoch separately from per-frame selection refusal.
 With `--far-ladder-diagnostics` active, validation fails if no measured frame has
 effective Ladder, and includes the binding refusal or reports its absence; this
-check applies even without `--ladder-baseline`.
+check applies even without `--ladder-baseline`. The request is detected from
+`debug_overrides.active` or, for v2 captures that omit `debug_overrides`, from
+a `diagnostics_binding` with any of `enabled`, `attempted`, `attached` or
+`refused` true or a non-empty `error`.
 
 Any run submitted as a **Ladder baseline** must use `--ladder-baseline`:
 

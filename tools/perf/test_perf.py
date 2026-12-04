@@ -109,6 +109,19 @@ def refused_diagnostics_capture():
     return data
 
 
+def v2_diagnostics_capture():
+    """A v2-shaped capture: no debug_overrides key, intent recorded only by the binding."""
+    data = refused_diagnostics_capture()
+    data['schema'] = 'luminumbra.render_benchmark.v2'
+    del data['debug_overrides']
+    return data
+
+
+def default_binding():
+    return dict(enabled=False, attempted=False, attached=False, refused=False,
+                refusal='None', error='', epoch=0)
+
+
 class FarModeReportingTest(unittest.TestCase):
     def test_requested_diagnostics_never_ladder_names_binding_refusal(self):
         data = refused_diagnostics_capture()
@@ -118,9 +131,40 @@ class FarModeReportingTest(unittest.TestCase):
                          "'ImmutableAuthorityUnavailable': 240", 'binding refusal None'):
             self.assertIn(fragment, str(raised.exception))
 
-    def test_refused_diagnostics_without_flag_remains_valid(self):
-        data = refused_diagnostics_capture()
-        data['debug_overrides']['active'].clear()
+    def test_legacy_capture_without_diagnostics_remains_valid(self):
+        for schema_v2 in (False, True):
+            data = v2_diagnostics_capture() if schema_v2 else refused_diagnostics_capture()
+            if not schema_v2:
+                data['debug_overrides']['active'].clear()
+            data['far_world']['diagnostics_binding'] = default_binding()
+            with self.subTest(v2=schema_v2):
+                perf.validate_far_world_reporting(data)
+        data = v2_diagnostics_capture()
+        del data['far_world']['diagnostics_binding']
+        perf.validate_far_world_reporting(data)
+
+    def test_v2_diagnostics_without_ladder_frames_is_refused(self):
+        outcomes = (dict(enabled=True, attempted=True, attached=False, refused=True, refusal='None',
+                         error='Source capture membership exceeds its limit.', epoch=7),
+                    dict(enabled=True, attempted=False, attached=False, refused=False,
+                         refusal='None', error='', epoch=0),
+                    dict(enabled=True, attempted=True, attached=True, refused=False,
+                         refusal='None', error='', epoch=3),
+                    dict(enabled=False, attempted=False, attached=False, refused=False,
+                         refusal='None',
+                         error='systems.json render.far_world_ladder.enabled is false.', epoch=0))
+        for binding in outcomes:
+            data = v2_diagnostics_capture()
+            data['far_world']['diagnostics_binding'] = binding
+            self.assertNotIn('debug_overrides', data)
+            with self.subTest(binding=binding), self.assertRaisesRegex(
+                    ValueError, 'diagnostics requested but no Ladder effective mode in 240 measured'):
+                perf.validate_far_world_reporting(data)
+
+    def test_v2_diagnostics_with_a_ladder_frame_is_valid(self):
+        data = v2_diagnostics_capture()
+        data['far_world']['frames'][-1]['effective_mode'] = 'ladder'
+        update_far_summary(data)
         perf.validate_far_world_reporting(data)
 
     def test_requested_diagnostics_with_one_ladder_frame_is_valid(self):
@@ -160,7 +204,7 @@ class FarModeReportingTest(unittest.TestCase):
             with self.subTest(binding=mutation), self.assertRaisesRegex(ValueError, 'diagnostics binding'):
                 perf.validate_far_world_reporting(data)
         for epoch in (0, 2**64 - 1):
-            data['far_world']['diagnostics_binding'] = dict(valid, epoch=epoch)
+            data['far_world']['diagnostics_binding'] = dict(default_binding(), epoch=epoch)
             perf.validate_far_world_reporting(data)
 
     def test_zero_water_resolution_is_valid_for_diagnostic_captures(self):

@@ -16,7 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import perf
 import render_contract as contract
 import validate_render_capture as capture
-from test_perf import far_capture, refused_diagnostics_capture, update_far_summary
+from test_perf import (default_binding, far_capture, refused_diagnostics_capture,
+                       update_far_summary, v2_diagnostics_capture)
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 QUALIFIED = 'NVIDIA GeForce RTX 5070 Ti'
@@ -147,11 +148,30 @@ class RenderContractTests(unittest.TestCase):
             # A complete capture with the flag absent remains accepted by both readers.
             control = copy.deepcopy(data)
             control['debug_overrides'] = dict(active={}, declared={})
+            control['far_world']['diagnostics_binding'] = default_binding()
             reader(control)
+            control['far_world']['diagnostics_binding'] = copy.deepcopy(
+                data['far_world']['diagnostics_binding'])
             control['debug_overrides'] = copy.deepcopy(data['debug_overrides'])
             control['far_world']['frames'][-1]['effective_mode'] = 'ladder'
             update_far_summary(control)
             reader(control)
+
+    def test_v2_diagnostics_binding_is_validated_without_debug_overrides(self):
+        v2_args = args(position=[0, 0, 0], yaw=0, pitch=0, tod=0, qualified_renderer=None)
+        diagnostics = v2_diagnostics_capture()
+        v2 = self.report_capture()
+        v2.update(frames=240, warmup_frames=400, far_world=diagnostics['far_world'])
+        self.assertNotIn('debug_overrides', v2)
+        with self.assertRaisesRegex(ValueError, 'Source capture membership exceeds its limit'):
+            capture.validate(v2, v2_args)
+        control = copy.deepcopy(v2)
+        control['far_world']['diagnostics_binding'] = default_binding()
+        self.assertEqual(capture.validate(control, v2_args)['verdict'], 'PASS')
+        control = copy.deepcopy(v2)
+        control['far_world']['frames'][-1]['effective_mode'] = 'ladder'
+        update_far_summary(control)
+        self.assertEqual(capture.validate(control, v2_args)['verdict'], 'PASS')
 
     def test_session_baseline_rejects_stale_or_missing_authority(self):
         data = artifact()

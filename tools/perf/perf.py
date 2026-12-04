@@ -357,9 +357,16 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
         raise ValueError("far-world capture must be an object")
     overrides = document.get("debug_overrides")
     active = overrides.get("active") if isinstance(overrides, dict) else None
-    diagnostics = (isinstance(active, dict)
-                   and isinstance(active.get("cli:--far-ladder-diagnostics"), str))
     block = document.get("far_world")
+    # v2 captures carry no debug_overrides, so the binding outcome, which every schema
+    # records, also marks the request: a default binding has no flag, attempt or error.
+    recorded = block.get("diagnostics_binding") if isinstance(block, dict) else None
+    diagnostics = ((isinstance(active, dict)
+                    and isinstance(active.get("cli:--far-ladder-diagnostics"), str))
+                   or (isinstance(recorded, dict)
+                       and (any(recorded.get(key) is True for key in (
+                           "enabled", "attempted", "attached", "refused"))
+                            or bool(recorded.get("error")))))
     if block is None and diagnostics:
         raise ValueError(
             f"far-ladder diagnostics requested but no Ladder effective mode in "

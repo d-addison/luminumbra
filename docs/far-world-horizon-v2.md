@@ -38,9 +38,14 @@ suppresses the flag, `error` names the disabled setting. A host attachment
 refusal can have `refusal:"None"` after successful configuration; inspect
 `refused` and `error` together. Missing cave policy records `InvalidCavePolicy`.
 
-The capture validator rejects any capture with
-`cli:--far-ladder-diagnostics` in `debug_overrides.active` whose measured frames
-never have `effective_mode:"ladder"`, even without `--ladder-baseline`. The error
+The capture validator treats a capture as a diagnostics request when
+`cli:--far-ladder-diagnostics` is in `debug_overrides.active` (v3 and later) or
+when `far_world.diagnostics_binding`, which every schema records, shows any
+of `enabled`, `attempted`, `attached` or `refused` true or a non-empty `error`.
+A v2 capture has no `debug_overrides`, so its binding alone carries the request;
+a default binding (all false, empty `error`) is not a request. A request whose
+measured frames never have `effective_mode:"ladder"` is rejected, even without
+`--ladder-baseline`. The error
 includes the measured frame count, effective-mode and selection-refusal counts,
 and binding refusal name/text, or says the binding outcome was not recorded.
 
