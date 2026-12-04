@@ -16,6 +16,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import tracemalloc
 import unittest
 import sys
 from pathlib import Path
@@ -1137,7 +1138,9 @@ class VerifyReleaseTests(unittest.TestCase):
             ["git", "--no-replace-objects", "ls-tree", "-z", COMMIT, "--",
              f"docs/release-gates/verdicts/v{VERSION}/"],
             verifier.cmd_git_blob("-s", runner.verdict_blob("timelapse.json")),
-            verifier.cmd_git_blob("blob", runner.verdict_blob("timelapse.json")),
+            # The tagged verdict is read lazily, once each for the byte comparison, the
+            # content validation and the provenance check.
+            *[verifier.cmd_git_blob("blob", runner.verdict_blob("timelapse.json"))] * 3,
         ])
         for call in record_calls:
             self.assertEqual(call.kwargs["cwd"], Path(self.tmp.name))
@@ -1160,6 +1163,67 @@ class VerifyReleaseTests(unittest.TestCase):
                 self.assertIn("timelapse.json" if len(files) == 1 else "extra.json", result.detail)
             else:
                 self.assertIn("no .json verdict files", result.detail)
+
+    def padded_verdicts(self, count: int, size: int) -> Dict[str, bytes]:
+        for path in self.verdicts.iterdir():
+            path.unlink()
+        files = {}
+        for index in range(count):
+            data = json.dumps({"pad": chr(ord("a") + index) * size}).encode()
+            (self.verdicts / f"{index}.json").write_bytes(data)
+            files[f"{index}.json"] = data
+        return files
+
+    def test_verdict_comparison_never_holds_every_payload_at_once(self):
+        # A reader reserves its size bound up front, so shrink the bound to leave the
+        # many-file total clearly above one file plus that reservation.
+        limit, count, size = 1024 * 1024, 16, 512 * 1024
+        self.scenario["tagged_verdicts"] = self.padded_verdicts(count, size)
+        args = verifier.parse_args(self.cli_args())
+        runner = FakeRunner(self.scenario)
+        with mock.patch.object(verifier.gates, "VERDICT_LIMIT", limit):
+            tracemalloc.start()
+            try:
+                checks = {c.name: c for c in verifier.run_checks(args, runner)[0]}
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        # The files match, so the comparison passes and validation reports the padded schema.
+        self.assertNotIn("does not match tagged tree", checks["native-verdicts"].detail)
+        # Holding the supplied payloads alone would take count * size (8 MiB).
+        self.assertLess(peak, 4 * 1024 * 1024, f"peak {peak} bytes for {count} files of {size} bytes")
+
+    def test_verdict_verification_reads_supplied_and_tagged_files_lazily(self):
+        original = verifier.gates.read_verdict_file
+        reads = []
+        files = self.padded_verdicts(3, 64)
+        self.scenario["tagged_verdicts"] = files
+
+        def counting(root, name, directory_fd):
+            reads.append(name)
+            return original(root, name, directory_fd)
+
+        with mock.patch.object(verifier.gates, "read_verdict_directory",
+                               side_effect=AssertionError("bulk read")), \
+                mock.patch.object(verifier.gates, "read_verdict_file", counting):
+            results = self.run_with()
+        self.assertNotIn("bulk read", results["native-verdicts"].detail)
+        # One supplied read per file, taken when its bytes are compared and then dropped.
+        self.assertEqual(sorted(reads), ["0.json", "1.json", "2.json"])
+
+    def test_supplied_directory_membership_change_during_comparison_is_refused(self):
+        original = verifier.gates.read_verdict_file
+
+        def add_after_read(root, name, directory_fd):
+            result = original(root, name, directory_fd)
+            (self.verdicts / "late.json").write_bytes(result)
+            return result
+
+        with mock.patch.object(verifier.gates, "read_verdict_file", add_after_read):
+            result = self.run_with()["native-verdicts"]
+        self.assertEqual(result.status, "FAIL", result.detail)
+        self.assertIn("changed while reading", result.detail)
+        self.assertIn("late.json", result.detail)
 
     def test_tagged_verdict_tree_refusals(self):
         prefix = f"docs/release-gates/verdicts/v{VERSION}/"
