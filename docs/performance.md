@@ -82,11 +82,25 @@ continues to contain per-frame metrics.
 
 Counters do not prove the cache is safe: the same fixed capture must render the same
 pixels with an empty cache, a populated cache and a cache with a damaged entry.
-`tools/perf/run_shader_cache_identity.py` runs one fixed capture (`--render-benchmark`
-with a screenshot) three times against one cache directory. The corrupt run starts
-after the driver damages the largest entry (`--corrupt-entries N|all`, and
-`--corrupt-mode flip|truncate|garbage`). Every client command carries `--hidden-window`
-and `--no-audio`; `--dry-run` prints the plan without starting anything.
+`tools/perf/run_shader_cache_identity.py` runs one fixed capture three times against
+one cache directory. The corrupt run starts after the driver damages the largest
+entry (`--corrupt-entries N|all`, and `--corrupt-mode flip|truncate|garbage`). Every
+client command carries `--hidden-window` and `--no-audio`; `--dry-run` prints the
+plan without starting anything.
+
+The runs only render the same pixels if presentation time and simulation are pinned
+to the same ticks. Under the default benchmark schema both follow elapsed wall time
+and the foliage shaders use that time for sway, so a cold run and a warm run that
+start up in different amounts of time differ even with a healthy cache. Every run
+therefore uses the render benchmark v4 scripted workload (`--render-benchmark-schema
+v4 --traversal`, see `docs/render-benchmark.md`): presentation time holds zero during
+startup, advances one fixed tick per warmup and measured frame, and holds the final
+script tick for the screenshot frame. The script owns the world preset, the camera
+and the measured tick count, so the runner has no camera, preset or frame options.
+`--traversal` selects the script (default `tools/perf/fixtures/edit.traversal`, a
+`luminumbra.traversal.v2` workload that holds the camera still); the runner copies it
+into the evidence directory and records its digest. `--client` takes a bare name (a
+`PATH` lookup) or a path such as `./luminumbra_client_app`, which is made absolute.
 
 ```sh
 python3 -I -B tools/perf/run_shader_cache_identity.py --client <client> --out <new-dir> --dry-run
@@ -94,15 +108,30 @@ python3 -I -B tools/perf/run_shader_cache_identity.py --client <client> --out <n
 python3 -I -B tools/perf/check_shader_cache_identity.py <new-dir> --json
 ```
 
-The validator requires the warm and corrupt captures to equal the cold capture
-(exact pixels by default; `--max-channel-delta` and `--max-differing-fraction`
-declare a tolerance), requires the warm run to hit the cache, and requires the
-corrupt run to refuse at least as many entries as were damaged, store the
-rebuilds and replace every damaged file. A pixel mismatch, a missing refusal, a
-damaged entry left unchanged or a warm run without hits exits 1. A driver that
-reports no program binary formats yields exit 3 (unevaluated) for the cache claims,
-never exit 0, while pixel identity is still checked. A uniform reference capture is
-also unevaluated, because identical blank images prove nothing.
+The validator requires, in order:
+
+- Pinned workload. Each run's own `benchmark.json` must be a
+  `luminumbra.render_benchmark.v4` record of the recorded script (the script text must
+  hash to the manifest digest) that completed every script tick, with identical
+  adapters in the three runs. A v2 or v3 record, a missing or different script or an
+  unfinished script exits 1. `--qualified-renderer` requires an exact `GL_RENDERER`;
+  the report always names the adapter, so a software renderer is never mistaken for
+  native evidence.
+- Pixel identity: the warm and corrupt captures equal the cold capture (exact pixels
+  by default; `--max-channel-delta` and `--max-differing-fraction` declare a
+  tolerance).
+- Cache behaviour: the warm run hits the cache, and the corrupt run refuses at least
+  as many entries as were damaged, stores at least as many rebuilds, and replaces
+  every damaged file with an entry that decodes (magic, version, key, length and
+  checksum; the driver binary format is only the driver's to judge). A deleted file,
+  a file left as damaged or a replacement that does not decode exits 1, as do a pixel
+  mismatch, a missing refusal and a warm run without hits.
+
+A driver that reports no program binary formats, or a log with no cache summary,
+yields exit 3 (unevaluated) for the cache claims, never exit 0, while pixel identity
+is still checked. A uniform reference capture is also unevaluated, because identical
+blank images prove nothing. Manifests written by the earlier runner (capture schema
+v1, no pinned workload) are refused with exit 2.
 
 ## Local commands
 

@@ -18,10 +18,18 @@ COUNTER_KEYS = ('hits', 'misses', 'rejects', 'stores', 'skip_zero_length', 'skip
                 'skip_short_write', 'skip_unlisted_format', 'skip_write_failed', 'skip_exception')
 
 
-def entry_bytes(payload):
-    """A well-formed entry image: magic, version, key, format, length, checksum, payload."""
-    return (b'LPBC' + (1).to_bytes(4, 'little') + bytes(32) + (7).to_bytes(4, 'little')
-            + len(payload).to_bytes(8, 'little') + hashlib.sha256(payload).digest() + payload)
+def entry_name(index):
+    return f'{index:064x}.lpb'
+
+
+def entry_bytes(payload, index=0):
+    """A well-formed entry image: magic, version, key, format, length, checksum, payload.
+
+    The key stored in the header is the one named by the file, as the cache writes it.
+    """
+    return (b'LPBC' + (1).to_bytes(4, 'little') + bytes.fromhex(entry_name(index)[:64])
+            + (7).to_bytes(4, 'little') + len(payload).to_bytes(8, 'little')
+            + hashlib.sha256(payload).digest() + payload)
 
 
 def summary(state='enabled', reason='none', formats=2, **counters):
@@ -35,12 +43,18 @@ def ppm():
     return b'P6\n4 2\n255\n' + bytes(range(24))
 
 
+ADAPTER = dict(vendor='Test Vendor', renderer='Test Renderer', version='4.6 test')
+
+
 class FakeClient:
     """Stands in for the client: writes a log, a capture and, cold, cache entries."""
 
-    def __init__(self, enabled=True, refuse=True, corrupt_pixels=False, fail_on=None):
+    def __init__(self, enabled=True, refuse=True, corrupt_pixels=False, fail_on=None,
+                 schema=checker.BENCHMARK_SCHEMA, delete_damaged=False, rebuild_invalid=False):
         self.enabled, self.refuse = enabled, refuse
         self.corrupt_pixels, self.fail_on = corrupt_pixels, fail_on
+        self.schema, self.delete_damaged, self.rebuild_invalid = (schema, delete_damaged,
+                                                                  rebuild_invalid)
         self.calls = []
 
     def __call__(self, command, env, log_path, timeout):
@@ -54,23 +68,38 @@ class FakeClient:
             line = summary(state='disabled', reason='format_count_out_of_range', formats=0)
         elif run == 'cold':
             for index, size in enumerate((40, 90, 90)):
-                (cache / f'{index:064x}.lpb').write_bytes(entry_bytes(bytes([index]) * size))
+                (cache / entry_name(index)).write_bytes(
+                    entry_bytes(bytes([index]) * size, index))
             line = summary(misses=3, stores=3)
         elif run == 'warm':
             line = summary(hits=3)
         else:
             damaged = [path for path in cache.iterdir()
-                       if path.read_bytes() != entry_bytes(path.read_bytes()[HEADER:])]
+                       if path.read_bytes() != entry_bytes(path.read_bytes()[HEADER:],
+                                                           int(path.name[:64], 16))]
             line = summary(hits=2, rejects=1 if self.refuse else 0, stores=1 if self.refuse else 0)
             if self.refuse:
                 for path in damaged:
-                    path.write_bytes(entry_bytes(bytes([9]) * 90))
+                    if self.delete_damaged:
+                        path.unlink()
+                    elif self.rebuild_invalid:
+                        path.write_bytes(b'not an entry')
+                    else:
+                        path.write_bytes(entry_bytes(bytes([9]) * 90, int(path.name[:64], 16)))
         log_path.write_text(line + '\n[shader-cache] run complete exit_code=0\n', encoding='utf-8')
         image = ppm()
         if self.corrupt_pixels and run == 'corrupt':
             image = image[:-1] + b'\xff'
         capture = Path(command[command.index('--render-benchmark-screenshot') + 1])
         capture.write_bytes(image)
+        # The client's own record: it echoes the script it was given, as the real one does.
+        script = Path(command[command.index('--traversal') + 1]).read_text(encoding='utf-8')
+        record = dict(schema=self.schema, adapter=ADAPTER)
+        if self.schema == checker.BENCHMARK_SCHEMA:
+            record['workload'] = dict(kind='edit', script=script, expected_ticks=1800,
+                                      actual_ticks=1800)
+        Path(command[command.index('--render-benchmark') + 1]).write_text(
+            json.dumps(record), encoding='utf-8')
         return 0, False
 
 
@@ -98,9 +127,9 @@ class DriverTest(unittest.TestCase):
         self.assertFalse(self.out.exists())
         steps = [json.loads(line) for line in out.splitlines()]
         self.assertEqual([step['step'] for step in steps],
-                         ['cold', 'warm', 'corrupt', 'corrupt'])
-        self.assertEqual(steps[2]['mode'], 'flip')
-        self.assertEqual(steps[2]['entries'], 1)
+                         ['snapshot', 'cold', 'warm', 'corrupt', 'corrupt'])
+        self.assertEqual(steps[3]['mode'], 'flip')
+        self.assertEqual(steps[3]['entries'], 1)
         for step in steps:
             if 'command' in step:
                 self.assertEqual(step['env']['LUMINUMBRA_SHADER_CACHE'], '1')
@@ -118,6 +147,63 @@ class DriverTest(unittest.TestCase):
             self.assertIn('--render-benchmark-screenshot', command)
             self.assertEqual(env['LUMINUMBRA_SHADER_CACHE'], '1')
             self.assertGreater(timeout, driver.DEFAULT_TIMEOUT_SECONDS)
+
+    def test_every_command_pins_presentation_and_simulation_to_fixed_ticks(self):
+        # Wall-clock time drives foliage sway under the default benchmark schema, so cold
+        # and warm runs would differ by startup time alone. Only the v4 scripted workload
+        # holds both clocks on script ticks, and the script owns camera, preset and frames.
+        client = FakeClient()
+        self.assertEqual(self.run_main(client)[0], 0)
+        snapshot = str(self.out.resolve() / driver.TRAVERSAL_NAME)
+        for _, command, _, _ in client.calls:
+            self.assertEqual(command[command.index('--render-benchmark-schema') + 1], 'v4')
+            self.assertEqual(command[command.index('--traversal') + 1], snapshot)
+            for refused in ('--cam-pos', '--cam-yaw', '--cam-pitch', '--world-preset',
+                            '--render-benchmark-frames', '--auto-create-world',
+                            '--auto-enter-world', '--scene-config', '--load-world',
+                            '--temporal-audit-plan'):
+                self.assertNotIn(refused, command)
+        self.assertTrue(checker.BENCHMARK_SCHEMA.endswith('.' + driver.BENCHMARK_SCHEMA_OPTION))
+
+    def test_all_runs_replay_one_snapshot_of_the_script(self):
+        self.assertEqual(self.run_main(FakeClient())[0], 0)
+        snapshot = (self.out / driver.TRAVERSAL_NAME).read_bytes()
+        self.assertEqual(snapshot, driver.DEFAULT_TRAVERSAL.read_bytes())
+        manifest = json.loads((self.out / 'identity.json').read_text(encoding='utf-8'))
+        workload = manifest['workload']
+        self.assertEqual(workload['benchmark_schema'], checker.BENCHMARK_SCHEMA)
+        self.assertEqual(workload['traversal_sha256'], hashlib.sha256(snapshot).hexdigest())
+        self.assertEqual((workload['kind'], workload['expected_ticks']), ('edit', 1800))
+
+    def test_unpinned_v2_capture_is_red_end_to_end(self):
+        # A client that writes the default v2 record (wall-clock time) can never pass.
+        code, out, _ = self.run_main(FakeClient(schema='luminumbra.render_benchmark.v2'))
+        self.assertEqual(code, 1)
+        self.assertIn('pixel identity: fail', out)
+        self.assertIn('time was not pinned to fixed ticks', out)
+
+    def test_traversal_v1_and_unusable_scripts_are_refused_before_any_run(self):
+        fixtures = driver.DEFAULT_TRAVERSAL.parent
+        bad = self.root / 'bad.traversal'
+        bad.write_text('luminumbra.traversal.v2\nworkload unknown\n', encoding='utf-8')
+        for path in (fixtures / 'surface-flight.traversal', bad, self.root / 'absent'):
+            with self.subTest(path=path.name):
+                client = FakeClient()
+                code, _, err = self.run_main(client, '--traversal', str(path))
+                self.assertEqual(code, 2)
+                self.assertIn('unusable traversal script', err)
+                self.assertEqual(client.calls, [])
+                self.assertFalse(self.out.exists())
+
+    def test_explicit_relative_client_path_keeps_its_directory(self):
+        # Path('./client') parses to 'client', which launches by PATH lookup instead.
+        _, out, _ = self.run_main(FakeClient(), '--dry-run')
+        self.assertEqual(json.loads(out.splitlines()[1])['command'][0], 'client')
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            driver.main(['--out', str(self.out), '--client', './client', '--dry-run'])
+        command = json.loads(printed.getvalue().splitlines()[1])['command']
+        self.assertEqual(command[0], str(Path.cwd() / 'client'))
+        self.assertTrue(Path(command[0]).is_absolute())
 
     def test_dry_run_commands_use_the_same_flags(self):
         _, out, _ = self.run_main(FakeClient(), '--dry-run', '--runtime-root',
@@ -137,6 +223,7 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(manifest['schema'], checker.CAPTURE_SCHEMA)
         self.assertEqual(len(manifest['corruption']['entries']), 1)
         record = manifest['corruption']['entries'][0]
+        self.assertTrue(record['valid_after_run'])
         self.assertEqual(record['bytes_before'], HEADER + 90)
         self.assertNotEqual(record['sha256_corrupted'], record['sha256_before'])
         self.assertNotEqual(record['sha256_after_run'], record['sha256_corrupted'])
@@ -147,6 +234,20 @@ class DriverTest(unittest.TestCase):
         code, out, _ = self.run_main(FakeClient(refuse=False))
         self.assertEqual(code, 1)
         self.assertIn('was not refused', out)
+
+    def test_deleted_damaged_entry_is_red_end_to_end(self):
+        code, out, _ = self.run_main(FakeClient(delete_damaged=True))
+        self.assertEqual(code, 1)
+        self.assertIn('removed and not rebuilt', out)
+        manifest = json.loads((self.out / 'identity.json').read_text(encoding='utf-8'))
+        record = manifest['corruption']['entries'][0]
+        self.assertIsNone(record['sha256_after_run'])
+        self.assertFalse(record['valid_after_run'])
+
+    def test_invalid_replacement_is_red_end_to_end(self):
+        code, out, _ = self.run_main(FakeClient(rebuild_invalid=True))
+        self.assertEqual(code, 1)
+        self.assertIn('replaced by an invalid entry', out)
 
     def test_pixel_mismatch_in_corrupt_run_is_red(self):
         code, out, _ = self.run_main(FakeClient(corrupt_pixels=True))
@@ -186,7 +287,7 @@ class DriverTest(unittest.TestCase):
 
     def test_bad_arguments_are_refused(self):
         for extra in (['--corrupt-entries', '0'], ['--corrupt-entries', 'some'],
-                      ['--frames', '0'], ['--timeout', '0'], ['--runtime-root', 'relative']):
+                      ['--warmup', '0'], ['--timeout', '0'], ['--runtime-root', 'relative']):
             with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     driver.main(['--out', str(self.out), *extra, '--dry-run'])
@@ -198,12 +299,45 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(len(manifest['corruption']['entries']), 3)
 
 
+class EntryValidityTest(unittest.TestCase):
+    def test_a_well_formed_entry_is_valid_and_each_defect_is_not(self):
+        name = entry_name(5)
+        good = entry_bytes(b'payload', 5)
+        self.assertTrue(driver.entry_is_valid(name, good))
+        defects = {
+            'empty': b'',
+            'header only': good[:HEADER],
+            'magic': b'XXXX' + good[4:],
+            'version': good[:4] + (2).to_bytes(4, 'little') + good[8:],
+            'key': good[:8] + bytes(32) + good[40:],
+            'length': good[:44] + (3).to_bytes(8, 'little') + good[52:],
+            'zero length': good[:44] + bytes(8) + good[52:HEADER],
+            'checksum': good[:-1] + bytes([good[-1] ^ 1]),
+            'truncated': good[:-2],
+        }
+        for label, data in defects.items():
+            with self.subTest(defect=label):
+                self.assertFalse(driver.entry_is_valid(name, data))
+        self.assertFalse(driver.entry_is_valid(entry_name(6), good))
+
+    def test_flip_and_truncate_make_an_entry_invalid_but_garbage_keeps_it_decodable(self):
+        good = entry_bytes(b'x' * 40, 5)
+        for mode in ('flip', 'truncate'):
+            with self.subTest(mode=mode):
+                self.assertFalse(driver.entry_is_valid(
+                    entry_name(5), driver.corrupted_bytes(good, mode)))
+        # garbage keeps a valid checksum on purpose, so only the driver can refuse it.
+        self.assertTrue(driver.entry_is_valid(
+            entry_name(5), driver.corrupted_bytes(good, 'garbage')))
+
+
 class CorruptionTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.cache = Path(self.temp.name)
         for name, size in (('b', 30), ('a', 30), ('c', 80), ('d', 10)):
-            (self.cache / (name * 64 + '.lpb')).write_bytes(entry_bytes(bytes([ord(name)]) * size))
+            (self.cache / (name * 64 + '.lpb')).write_bytes(
+                entry_bytes(bytes([ord(name)]) * size))
         (self.cache / 'notes.txt').write_text('keep', encoding='utf-8')
 
     def tearDown(self):
@@ -227,6 +361,7 @@ class CorruptionTest(unittest.TestCase):
         self.assertEqual(record['sha256_corrupted'], hashlib.sha256(after).hexdigest())
         self.assertEqual(record['sha256_before'], hashlib.sha256(before).hexdigest())
         self.assertIsNone(record['sha256_after_run'])
+        self.assertFalse(record['valid_after_run'])
 
     def test_truncate_halves_the_entry(self):
         path = self.cache / ('c' * 64 + '.lpb')
