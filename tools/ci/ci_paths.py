@@ -8,6 +8,7 @@ import os
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -484,12 +485,76 @@ PYTHON_TESTS_SERIAL_ONLY: tuple[tuple[str, ...], ...] = ()
 DURATION_SUMMARY_LIMIT = 10
 
 
-def _run_python_test_buffered(root: Path, command: tuple[str, ...]) -> tuple[int, str, float]:
+# Exit status of a lane stopped by Ctrl+C (128 + SIGINT), as shells report it.
+INTERRUPTED_EXIT_CODE = 130
+# How long a terminated test process gets to exit before it is killed.
+INTERRUPT_GRACE_SECONDS = 5.0
+
+
+class LaneInterrupted(Exception):
+    """Raised in a worker that tries to start a test after the lane was interrupted."""
+
+
+class ActiveProcesses:
+    """The test processes of a parallel lane, so an interrupt can stop all of them."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: set[subprocess.Popen] = set()
+        self._stopping = False
+
+    def register(self, process: subprocess.Popen) -> None:
+        """Track a started process; after stop() it is terminated and refused instead."""
+        with self._lock:
+            if not self._stopping:
+                self._active.add(process)
+                return
+        self._terminate([process], 0.0)
+        raise LaneInterrupted
+
+    def release(self, process: subprocess.Popen) -> None:
+        with self._lock:
+            self._active.discard(process)
+
+    def stop(self, grace: float = INTERRUPT_GRACE_SECONDS) -> None:
+        """Refuse new processes, terminate the active ones and reap them (kill after grace)."""
+        with self._lock:
+            self._stopping = True
+            active = list(self._active)
+        self._terminate(active, grace)
+
+    @staticmethod
+    def _terminate(processes: list[subprocess.Popen], grace: float) -> None:
+        for process in processes:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+        for process in processes:
+            try:
+                process.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                process.wait()
+
+
+def _run_python_test_buffered(root: Path, command: tuple[str, ...],
+                              processes: ActiveProcesses) -> tuple[int, str, float]:
     started = time.monotonic()
-    result = subprocess.run([sys.executable, "-B", *command], cwd=root, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    output = result.stdout.decode("utf-8", errors="replace")
-    return result.returncode, output, time.monotonic() - started
+    process = subprocess.Popen([sys.executable, "-B", *command], cwd=root, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        processes.register(process)
+        stdout, _ = process.communicate()
+    finally:
+        processes.release(process)
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    return process.returncode, stdout.decode("utf-8", errors="replace"), time.monotonic() - started
 
 
 def _print_duration_summary(durations: list[tuple[tuple[str, ...], float]], wall: float) -> None:
@@ -539,12 +604,25 @@ def run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int = 1,
             sys.stdout.write(block)
             sys.stdout.flush()
 
-        with ThreadPoolExecutor(max_workers=jobs) as pool:
-            futures = {pool.submit(_run_python_test_buffered, root, command): command for command in batch}
+        processes = ActiveProcesses()
+        pool = ThreadPoolExecutor(max_workers=jobs)
+        try:
+            futures = {pool.submit(_run_python_test_buffered, root, command, processes): command
+                       for command in batch}
             for future in as_completed(futures):
                 report(futures[future], *future.result())
-        for command in tail:
-            report(command, *_run_python_test_buffered(root, command))
+            pool.shutdown()
+            for command in tail:
+                report(command, *_run_python_test_buffered(root, command, processes))
+        except KeyboardInterrupt:
+            # Queued tests must not start, and active ones must not outlive the lane.
+            pool.shutdown(wait=False, cancel_futures=True)
+            processes.stop()
+            pool.shutdown(wait=True)
+            print("python-tests interrupted; queued test files were cancelled.", file=sys.stderr)
+            return INTERRUPTED_EXIT_CODE
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
 
     _print_duration_summary(durations, time.monotonic() - started)
     if failed:

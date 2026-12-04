@@ -11,6 +11,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -919,6 +920,32 @@ class PathGateTests(unittest.TestCase):
         for command in commands:
             self.assertTrue((ROOT / command[0]).is_file(), command)
 
+class FakeProcess:
+    """A stand-in for subprocess.Popen whose exit is driven by terminate() or kill()."""
+
+    def __init__(self, stubborn=False):
+        self.stubborn = stubborn
+        self.exited = threading.Event()
+        self.calls = []
+
+    def terminate(self):
+        self.calls.append("terminate")
+        if not self.stubborn:
+            self.exited.set()
+
+    def kill(self):
+        self.calls.append("kill")
+        self.exited.set()
+
+    def wait(self, timeout=None):
+        if not self.exited.is_set():
+            if timeout is not None:
+                raise subprocess.TimeoutExpired("fake", timeout)
+            self.exited.wait(10)
+        self.calls.append("wait")
+        return -15
+
+
 class PythonTestsRunnerTests(unittest.TestCase):
     """The python-tests lane runs a temp root with fake scripts, never the real list."""
 
@@ -1038,6 +1065,99 @@ class PythonTestsRunnerTests(unittest.TestCase):
             code = gate.run_python_tests(self.root, commands, 3, serial_only=gate.PYTHON_TESTS_SERIAL_ONLY)
         self.assertEqual(code, 0, out.getvalue() + err.getvalue())
         self.assertEqual(log.read_text().split()[-1], "solo")
+
+    def run_interrupted_lane(self, names, serial_only=(), stubborn=(), jobs=2):
+        """Run a fake lane whose first batch is interrupted once the first `jobs` tests are active."""
+        failsafe = 10  # Only bounds a broken run; a working interrupt never waits on it.
+        started, processes_by_name, ready = [], {}, {name: threading.Event() for name in names}
+        lock = threading.Lock()
+
+        def runner(root, command, processes):
+            name = command[0]
+            with lock:
+                started.append(name)
+            process = FakeProcess(stubborn=name in stubborn)
+            processes_by_name[name] = process
+            processes.register(process)
+            try:
+                ready[name].set()
+                process.exited.wait(failsafe)
+            finally:
+                processes.release(process)
+            return -15, "", 0.0
+
+        def interrupting_as_completed(futures):
+            for name in names[:jobs]:
+                self.assertTrue(ready[name].wait(failsafe), name)
+            raise KeyboardInterrupt
+            yield  # pragma: no cover - makes this a generator like as_completed
+
+        out, err = io.StringIO(), io.StringIO()
+        threads_before = threading.active_count()
+        with patch.object(gate, "_run_python_test_buffered", runner), \
+                patch.object(gate, "as_completed", interrupting_as_completed), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = gate.run_python_tests(self.root, [(name,) for name in names], jobs,
+                                         serial_only=tuple((name,) for name in serial_only))
+        # The pool was joined: no worker thread outlives the call.
+        self.assertEqual(threading.active_count(), threads_before)
+        return code, sorted(started), processes_by_name, out.getvalue(), err.getvalue()
+
+    def test_interrupt_cancels_queued_tests_and_reaps_active_processes(self):
+        code, started, processes, out, err = self.run_interrupted_lane(
+            ["a", "b", "c", "d", "e", "solo"], serial_only=("solo",))
+        self.assertEqual(code, gate.INTERRUPTED_EXIT_CODE)
+        self.assertEqual(code, 130)
+        # Only the two active tests ever started: the queued ones were cancelled and
+        # the serial-only test never ran.
+        self.assertEqual(started, ["a", "b"])
+        for name in ("a", "b"):
+            self.assertEqual(processes[name].calls, ["terminate", "wait"], name)
+        self.assertIn("interrupted", err)
+        self.assertNotIn("Slowest python test files", out)
+        self.assertNotIn("failed:", err)
+
+    def test_interrupt_kills_a_process_that_ignores_terminate(self):
+        code, started, processes, out, err = self.run_interrupted_lane(["a", "b", "c"], stubborn=("a",))
+        self.assertEqual(code, 130)
+        self.assertEqual(started, ["a", "b"])
+        self.assertEqual(processes["a"].calls, ["terminate", "kill", "wait"])
+        self.assertEqual(processes["b"].calls, ["terminate", "wait"])
+
+    def test_interrupt_in_serial_only_tail_exits_130(self):
+        def runner(root, command, processes):
+            if command == ("solo",):
+                raise KeyboardInterrupt
+            return 0, "ok\n", 0.0
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(gate, "_run_python_test_buffered", runner), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = gate.run_python_tests(self.root, [("a",), ("solo",)], 2, serial_only=(("solo",),))
+        self.assertEqual(code, 130)
+        self.assertIn("Finished: a: ok", out.getvalue())
+        self.assertNotIn("Slowest python test files", out.getvalue())
+
+    def test_process_registered_after_interrupt_is_terminated_and_refused(self):
+        processes = gate.ActiveProcesses()
+        processes.stop()
+        late = FakeProcess()
+        with self.assertRaises(gate.LaneInterrupted):
+            processes.register(late)
+        self.assertEqual(late.calls, ["terminate", "wait"])
+
+    def test_released_process_is_not_terminated_by_stop(self):
+        processes = gate.ActiveProcesses()
+        finished = FakeProcess()
+        processes.register(finished)
+        processes.release(finished)
+        processes.stop()
+        self.assertEqual(finished.calls, [])
+
+    def test_serial_mode_does_not_catch_interrupts(self):
+        with patch.object(gate.subprocess, "run", side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            gate.run_python_tests(self.root, [("a",)], 1)
 
     def test_serial_only_entries_are_real_commands(self):
         commands = gate.python_test_commands(ROOT)
