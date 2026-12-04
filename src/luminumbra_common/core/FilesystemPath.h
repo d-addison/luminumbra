@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
 
 namespace Luminumbra::Filesystem {
 
@@ -49,6 +50,17 @@ std::filesystem::path AbsolutePath(const std::filesystem::path& path);
 std::filesystem::path LexicallyNormalPath(const std::filesystem::path& path);
 /// Produces generic separators while retaining both leading UNC separators.
 std::string GenericPathString(const std::filesystem::path& path);
+
+// Directory, relative to an install prefix, that holds data/, res/ and worlds/ in a
+// packaged install (the install rules in CMakeLists.txt copy them there). Binaries
+// live in <prefix>/bin, so the runtime root is <exe dir>/../share/luminumbra.
+inline constexpr const char* kInstalledRuntimeRoot = "share/luminumbra";
+/// Appends `start` and each of its ancestors, nearest first. Every ancestor is
+/// followed by its installed-layout runtime root, so a checkout directory
+/// is tried before the installed root beside it and a nearer installed root wins
+/// over a checkout further up. Appends nothing when `start` cannot be made absolute.
+void AppendRuntimeRootCandidates(std::vector<std::filesystem::path>& candidates,
+                                 std::filesystem::path start);
 
 // Explicit UTF-8 conversion, independent of the Windows active code page.
 std::filesystem::path PathFromUtf8(std::string_view text);
