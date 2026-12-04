@@ -1999,7 +1999,7 @@ TEST(GpuQueryRingWidth, IntervalsAcrossNarrowCounterWrapAreProduced) {
     constexpr std::uint64_t kWrap32 = std::uint64_t{1} << 32;
     // Stamps land at wrap-1.5ms, wrap-0.5ms, wrap+0.5ms, wrap+1.5ms: the pass and the frame both
     // cross the 32-bit wrap.
-    const auto samples = run_query_ring_frame<WrapQueries>(32, kWrap32 - 2500000);
+    auto samples = run_query_ring_frame<WrapQueries>(32, kWrap32 - 2500000);
     const auto& sample = samples.at(7);
     ASSERT_TRUE(sample.gpu.has_value());
     EXPECT_DOUBLE_EQ(sample.gpu.value_or(-1.0), 3.0);
@@ -2008,7 +2008,7 @@ TEST(GpuQueryRingWidth, IntervalsAcrossNarrowCounterWrapAreProduced) {
     ASSERT_TRUE(sample.passSum.has_value());
     EXPECT_DOUBLE_EQ(sample.passSum.value_or(-1.0), 1.0);
     // A 30-bit counter wraps the same way.
-    const auto narrow = run_query_ring_frame<WrapQueries>(30, (std::uint64_t{1} << 30) - 2500000);
+    auto narrow = run_query_ring_frame<WrapQueries>(30, (std::uint64_t{1} << 30) - 2500000);
     ASSERT_TRUE(narrow.at(7).gpu.has_value());
     EXPECT_DOUBLE_EQ(narrow.at(7).gpu.value_or(-1.0), 3.0);
     ASSERT_TRUE(narrow.at(7).passSum.has_value());
@@ -2016,7 +2016,7 @@ TEST(GpuQueryRingWidth, IntervalsAcrossNarrowCounterWrapAreProduced) {
 
 TEST(GpuQueryRingWidth, NonWrappingIntervalsAreUnchangedAtEveryWidth) {
     for (const unsigned bits : {30u, 32u, 48u, 64u}) {
-        const auto samples = run_query_ring_frame<WrapQueries>(bits, 0);
+        auto samples = run_query_ring_frame<WrapQueries>(bits, 0);
         const auto& sample = samples.at(7);
         ASSERT_TRUE(sample.gpu.has_value()) << bits;
         EXPECT_DOUBLE_EQ(sample.gpu.value_or(-1.0), 3.0) << bits;
@@ -2028,24 +2028,23 @@ TEST(GpuQueryRingWidth, NonWrappingIntervalsAreUnchangedAtEveryWidth) {
 TEST(GpuQueryRingWidth, UnknownWidthKeepsTheNonWrappingRule) {
     constexpr std::uint64_t kWrap32 = std::uint64_t{1} << 32;
     // A backend with no counter_bits() hook assumes no wrap: a plain pair still works...
-    const auto plain = run_query_ring_frame<WidthlessWrapQueries>(64, 0);
+    auto plain = run_query_ring_frame<WidthlessWrapQueries>(64, 0);
     ASSERT_TRUE(plain.at(7).gpu.has_value());
     EXPECT_DOUBLE_EQ(plain.at(7).gpu.value_or(-1.0), 3.0);
     ASSERT_TRUE(plain.at(7).passSum.has_value());
     // ...and a reversed pair is unavailable, never a wrap.
-    const auto wrapped = run_query_ring_frame<WidthlessWrapQueries>(32, kWrap32 - 2500000);
+    auto wrapped = run_query_ring_frame<WidthlessWrapQueries>(32, kWrap32 - 2500000);
     EXPECT_FALSE(wrapped.at(7).gpu.has_value());
     EXPECT_FALSE(wrapped.at(7).passSum.has_value());
     // A backend that reports width zero has no usable counter: every interval is unavailable.
-    const auto zero = run_query_ring_frame<WrapQueries>(0, 0);
+    auto zero = run_query_ring_frame<WrapQueries>(0, 0);
     EXPECT_FALSE(zero.at(7).gpu.has_value());
     EXPECT_FALSE(zero.at(7).passSum.has_value());
 }
 
 TEST(GpuQueryRingWidth, OutOfWidthResultsStayUnavailable) {
     // Results wider than the advertised counter are not trusted, so no interval is produced.
-    const auto wide =
-        run_query_ring_frame<WrapQueries>(30, (std::uint64_t{1} << 30) - 2500000, true);
+    auto wide = run_query_ring_frame<WrapQueries>(30, (std::uint64_t{1} << 30) - 2500000, true);
     EXPECT_FALSE(wide.at(7).gpu.has_value());
     EXPECT_FALSE(wide.at(7).passSum.has_value());
 }
