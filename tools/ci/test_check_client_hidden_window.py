@@ -211,6 +211,123 @@ class ScanTextTests(unittest.TestCase):
         self.assertEqual(self.flagged("tools/x.ps1", f"& ./{APP} @('--no-audio','a,--hidden-window')\n"), [1])
         self.assertEqual(self.flagged("tools/x.sh", f"./{APP} --title a,--hidden-window\n"), [1])
 
+    def test_posix_comma_joined_arguments_are_one_argument(self):
+        for tail in ("'out.json','--hidden-window'", '"out.json","--hidden-window"',
+                     "out.json,--hidden-window", "'out.json' ,'--hidden-window'"):
+            command = f"./{APP} --render-benchmark {tail}"
+            for name, wrap, number in (("tools/x.sh", str, 1), ("docs/a.md", fence, 2), ("tools/x.txt", str, 1)):
+                with self.subTest(command=command, name=name):
+                    self.assertEqual(self.flagged(name, wrap(command + "\n")), [number])
+        for name, wrap in (("tools/x.sh", str), ("docs/a.md", fence)):
+            with self.subTest(name=name):
+                good = f"./{APP} --render-benchmark 'out.json' '--hidden-window'\n"
+                self.assertEqual(self.flagged(name, wrap(good)), [])
+                self.assertEqual(self.flagged(name, wrap(f"./{APP} --render-benchmark out.json --hidden-window\n")), [])
+
+    def test_powershell_syntax_follows_the_file_the_fence_or_the_command(self):
+        commas = f"./{APP} --render-benchmark 'out.json','--hidden-window'\n"
+        # Not a PowerShell command in a shell file, an sh fence or an untagged fence.
+        self.assertEqual(self.flagged("tools/x.sh", commas), [1])
+        self.assertEqual(self.flagged("docs/a.md", fence(commas)), [2])
+        self.assertEqual(self.flagged("docs/a.md", "```\n" + commas + "```\n"), [2])
+        self.assertEqual(self.flagged("docs/a.md", "```text\n" + commas + "```\n"), [2])
+        # PowerShell by file, by fence language, or by the way the command is written.
+        self.assertEqual(self.flagged("tools/x.ps1", commas), [])
+        self.assertEqual(self.flagged("docs/a.md", "```powershell\n" + commas + "```\n"), [])
+        self.assertEqual(self.flagged("docs/a.md", "```pwsh\n" + commas + "```\n"), [])
+        for command in (f"& ./{APP} --render-benchmark 'out.json','--hidden-window'",
+                        f"PS C:\\work> .\\{APP}.exe @('--render-benchmark','out.json','--hidden-window')",
+                        f"Start-Process ./{APP} -ArgumentList '--render-benchmark','out.json','--hidden-window'"):
+            with self.subTest(command=command):
+                self.assertEqual(self.flagged("docs/a.md", "```\n" + command + "\n```\n"), [])
+                self.assertEqual(self.flagged("tools/x.txt", command + "\n"), [])
+                self.assertEqual(self.flagged("tools/x.py", f"RECIPE = {command!r}\n"), [])
+        # A shell file or sh fence wins over what the command looks like.
+        marked = f"& ./{APP} --render-benchmark 'out.json','--hidden-window'"
+        self.assertEqual(self.flagged("tools/x.sh", marked + "\n"), [1])
+        self.assertEqual(self.flagged("docs/a.md", fence(marked)), [2])
+        # PowerShell arrays still need the flag as an element of their own.
+        self.assertEqual(self.flagged("tools/x.ps1", f"./{APP} --render-benchmark 'out.json','a --hidden-window'\n"), [1])
+        self.assertEqual(self.flagged("tools/x.ps1", f"./{APP} --render-benchmark 'out.json','--hidden-window-x'\n"), [1])
+
+    def test_a_bare_fence_line_is_not_a_backtick_continuation(self):
+        self.assertEqual(self.flagged("docs/a.md", f"```\n./{APP} --no-audio\n```\n"), [2])
+        self.assertEqual(self.flagged("docs/a.md", f"```\n./{APP} --no-audio --hidden-window\n```\n"), [])
+        self.assertEqual(self.flagged("docs/a.md", f"~~~\n& ./{APP} --a 'x','--hidden-window'\n~~~\n"), [])
+
+    def test_text_inside_a_quoted_argument_is_not_a_flag(self):
+        for tail in ("'out --hidden-window capture.json'", '"out --hidden-window capture.json"',
+                     "out\\ --hidden-window\\ capture.json", "'--hidden-window capture.json'",
+                     "'out --hidden-window'", '"say \\"--hidden-window\\" now"',
+                     "'it'\\''s --hidden-window'"):
+            command = f"./{APP} --render-benchmark {tail}"
+            for name, wrap, number in (("tools/x.sh", str, 1), ("docs/a.md", fence, 2)):
+                with self.subTest(command=command, name=name):
+                    self.assertEqual(self.flagged(name, wrap(command + "\n")), [number])
+        for tail in ("'out --hidden-window capture.json'", '"out --hidden-window capture.json"',
+                     "'it''s --hidden-window'", '"it`" --hidden-window"', '"it"" --hidden-window"',
+                     "out` --hidden-window` capture.json"):
+            command = f"& ./{APP} --render-benchmark {tail}"
+            with self.subTest(command=command):
+                self.assertEqual(self.flagged("tools/x.ps1", command + "\n"), [1])
+                self.assertEqual(self.flagged("tools/x.ps1", f"./{APP} @({tail})\n"), [1])
+
+    def test_complete_quoted_and_escaped_arguments_still_pass(self):
+        for tail in ("'out file.json' --hidden-window", '"out file.json" --hidden-window',
+                     "'out file.json' '--hidden-window'", '"out file.json" "--hidden-window"',
+                     "out\\ file.json \\--hidden-window", "--title 'it'\\''s' --hidden-window",
+                     "--title \"say \\\"hi\\\"\" --hidden-window", "--hidden-window --title '#1'"):
+            command = f"./{APP} --render-benchmark {tail}"
+            for name, wrap in (("tools/x.sh", str), ("docs/a.md", fence)):
+                with self.subTest(command=command, name=name):
+                    self.assertEqual(self.flagged(name, wrap(command + "\n")), [])
+        self.assertEqual(self.flagged("tools/x.sh", f"(./{APP} --no-audio --hidden-window)\n"), [])
+        self.assertEqual(self.flagged("tools/x.sh", f"./{APP} --no-audio --hidden-window > out.log 2>&1 &\n"), [])
+        for tail in ("'out file.json' --hidden-window", "\"it`\" s\" '--hidden-window'", "'it''s' \"--hidden-window\"",
+                     "out` file.json --hidden-window", "@('out file.json', '--hidden-window')",
+                     "@('--hidden-window'),'out file.json'"):
+            command = f"& ./{APP} --render-benchmark {tail}"
+            with self.subTest(command=command):
+                self.assertEqual(self.flagged("tools/x.ps1", command + "\n"), [])
+
+    def test_unbalanced_quotes_fail_closed(self):
+        for tail in ("'out.json --hidden-window", '"out.json --hidden-window', "'out.json' --hidden-window '",
+                     '--hidden-window "', "out.json' --hidden-window"):
+            command = f"./{APP} --render-benchmark {tail}"
+            for name, wrap, number in (("tools/x.sh", str, 1), ("tools/x.ps1", str, 1), ("docs/a.md", fence, 2)):
+                with self.subTest(command=command, name=name):
+                    self.assertEqual(self.flagged(name, wrap(command + "\n")), [number])
+        self.assertEqual(self.flagged("tools/x.ps1", f"& ./{APP} @('--hidden-window\n"), [1])
+        self.assertEqual(lint._tokenize("a 'b c", False), None)
+        self.assertEqual(lint._tokenize('a "b c', True), None)
+        self.assertEqual(lint._tokenize("a 'b'' c", True), None)
+
+    def test_quoted_client_launches_inside_another_command_use_their_own_arguments(self):
+        for good in (f"ssh host \"./{APP} --no-audio --hidden-window\"",
+                     f"ssh host './{APP} --no-audio \"--hidden-window\"'"):
+            with self.subTest(command=good):
+                self.assertEqual(self.flagged("tools/x.sh", good + "\n"), [])
+        for bad in (f"ssh host \"./{APP} --render-benchmark 'out --hidden-window'\"",
+                    f"ssh host \"./{APP} --render-benchmark out.json,--hidden-window\"",
+                    f"ssh host \"./{APP} --no-audio\""):
+            with self.subTest(command=bad):
+                self.assertEqual(self.flagged("tools/x.sh", bad + "\n"), [1])
+        # A launch with its own binary argument needs the flag as an argument of the command.
+        self.assertEqual(self.flagged("tools/x.sh", f"./{APP} --title './{APP} --hidden-window'\n"), [1])
+
+    def test_tokenizer_forms_complete_arguments(self):
+        cases = (
+            (False, "a 'b c' \"d e\" f\\ g h'i'", ["a", "b c", "d e", "f g", "hi"]),
+            (False, "a,b 'c','d' ''", ["a,b", "c,d", ""]),
+            (False, "\"a\\\"b\\\\c\\n\" '\\n'", ['a"b\\c\\n', "\\n"]),
+            (False, "(a --f)", ["a", "--f"]),
+            (True, "@('a','b c', \"d\" ,e) 'it''s' \"x`\"y\" \"p\"\"q\" a` b", ["a", "b c", "d", "e", "it's", 'x"y', 'p"q', "a b"]),
+            (True, "--x,--y '--z,--w'", ["--x", "--y", "--z,--w"]),
+        )
+        for powershell, text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(lint._tokenize(text, powershell), expected)
+
     def test_python_string_recipes_keep_their_shell_quotes_and_arguments(self):
         docstring = f'"""Run it:\n\n    "./{APP}" --no-audio\n"""\n'
         self.assertEqual(self.flagged("tools/x.py", docstring), [3])

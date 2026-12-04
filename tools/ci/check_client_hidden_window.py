@@ -16,6 +16,22 @@ Commands split only on unquoted, unescaped separators; an unquoted shell comment
 ends the command, and the flag must be an argument of the launching command.
 Variable assignments and invocations are applied in command order. Python files
 are scanned inside their string literals (and in docstring text outside them).
+
+The flag must be a whole argument. A command is tokenized into complete
+arguments before the comparison, so text inside a quoted argument (for example
+'out --hidden-window capture.json') is never a flag. A command whose quotes do
+not balance cannot be tokenized and counts as lacking the flag.
+
+PowerShell versus POSIX syntax decides how arguments are formed. A .ps1 file,
+a markdown fence tagged powershell/pwsh/ps1, or a command written with the &
+call operator, Start-Process, -ArgumentList, an @( ) array or a PS prompt is
+PowerShell; a .sh file or a fence tagged sh/bash/shell/zsh is POSIX; anything
+else is PowerShell only when the command shows one of those markers. In
+PowerShell an unquoted comma separates array elements, so
+@('--no-audio','--hidden-window') passes the flag, and a single quote inside
+single quotes is doubled while a double-quoted string escapes with a backtick.
+In POSIX an unquoted comma is part of one argument, so 'out.json','--hidden-window'
+is the single argument out.json,--hidden-window and does not pass the flag.
 """
 
 from __future__ import annotations
@@ -41,13 +57,21 @@ BINARY = "luminumbra_client"  # Cheap substring prefilter for the patterns below
 BINARY_PATTERN = re.compile(r"luminumbra_client(?:_qa)?_app(?:\.exe)?(?![\w/\\])")
 OPTION_NEXT = re.compile(r"[\"'`]?\s+--[A-Za-z]")
 CONTINUATION = re.compile(r"(?:\\|`|\^)\s*$")
-FENCE = re.compile(r"^\s*(```|~~~)")
+FENCE = re.compile(r"^\s*(```|~~~)\s*([\w+-]*)")
+FENCE_LINE = re.compile(r"^\s*(?:```|~~~)[\w+-]*\s*$")
 INLINE_CODE = re.compile(r"`([^`\n]+)`")
 COMMAND_PREFIX = re.compile(r"^[\s$>&.]*(?:PS[^>]*>)?[\s$>&.]*$")
 VARIABLE_ASSIGNMENT = re.compile(r"\$\{?(\w+)\}?\s*=(?!=)|(?:^|[\s;])(?:export\s+)?(\w+)=")
 SEPARATORS = ("&&", "||", ";", "|")
 PY_STRING = re.compile(r"""(?P<quote>['"])(?P<body>(?:\\.|(?!(?P=quote)).)*)(?P=quote)""")
-FLAG_PUNCTUATION = "\"'`,()[]{}@"
+POWERSHELL_MARKERS = re.compile(
+    r"^\s*(?:PS[^>]*>\s*)?&(?=[\s'\"$.])|\bStart-Process\b|-ArgumentList\b|(?<![\w$])@\(|^\s*PS[^>]*>",
+    re.IGNORECASE)
+POWERSHELL_FENCES = {"powershell", "pwsh", "ps1", "ps", "psh"}
+POSIX_FENCES = {"sh", "bash", "shell", "zsh"}
+# Unquoted characters that end an argument without being part of it.
+POSIX_DELIMITERS = "()&<>"
+POWERSHELL_DELIMITERS = ",(){}[]@&"
 
 
 class Finding(NamedTuple):
@@ -64,7 +88,7 @@ def _joined_lines(lines: list[str]) -> list[tuple[int, str]]:
     for index, line in enumerate(lines):
         if not pending:
             start = index
-        if CONTINUATION.search(line):
+        if CONTINUATION.search(line) and not FENCE_LINE.match(line):  # A bare ``` fence is not a backtick continuation.
             pending.append(CONTINUATION.sub("", line).rstrip() + " ")
             continue
         pending.append(line)
@@ -131,40 +155,115 @@ def _command_segments(scope: str) -> list[str]:
     return segments
 
 
-def _unquoted_commas(word: str) -> list[str]:
-    """Split a word on commas outside quotes (PowerShell array elements)."""
-    parts: list[str] = []
-    current: list[str] = []
-    quote = ""
-    for char in word:
-        if quote:
-            if char == quote:
-                quote = ""
-        elif char in "'\"":
-            quote = char
-        elif char == ",":
-            parts.append("".join(current))
-            current = []
-            continue
-        current.append(char)
-    parts.append("".join(current))
-    return parts
+def _is_powershell(command: str, syntax: str | None) -> bool:
+    """Whether the command is written in PowerShell (the file or fence decides, else its markers)."""
+    if syntax is not None:
+        return syntax == "powershell"
+    return POWERSHELL_MARKERS.search(command) is not None
 
 
-def _passes_flag(command: str) -> bool:
-    """Whether --hidden-window is an argument of the command, not a substring of one.
+def _fence_syntax(language: str) -> str | None:
+    """The syntax a markdown fence's language tag names, if it names one."""
+    language = language.lower()
+    if language in POWERSHELL_FENCES:
+        return "powershell"
+    return "posix" if language in POSIX_FENCES else None
 
-    A quoted, comma-separated PowerShell array such as @('--no-audio','--hidden-window')
-    is one whitespace word with several elements; an unquoted comma is part of one
-    shell argument.
+
+def _tokenize(text: str, powershell: bool) -> list[str] | None:
+    """Split text into complete shell arguments, or None if its quotes do not balance.
+
+    POSIX: single quotes are literal, double quotes honour a backslash before
+    a quote, backslash, $, backtick or newline, and a backslash outside quotes
+    escapes the next character. PowerShell: a doubled single quote inside single
+    quotes is one quote, a doubled double quote or a backtick escapes inside double
+    quotes, a backtick escapes outside quotes, and an unquoted comma separates
+    array elements.
     """
-    for word in command.split():
-        if word.strip(FLAG_PUNCTUATION) == FLAG:
-            return True
-        if "'" in word or '"' in word:
-            if any(part.strip(FLAG_PUNCTUATION) == FLAG for part in _unquoted_commas(word)):
-                return True
-    return False
+    delimiters = POWERSHELL_DELIMITERS if powershell else POSIX_DELIMITERS
+    escape = "`" if powershell else "\\"
+    tokens: list[str] = []
+    current: list[str] = []
+    started = False
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char.isspace() or char in delimiters:
+            if started:
+                tokens.append("".join(current))
+                current, started = [], False
+            index += 1
+        elif char == "'":
+            started = True
+            index += 1
+            while True:
+                if index >= length:
+                    return None
+                if text[index] == "'":
+                    if powershell and text.startswith("'", index + 1):
+                        current.append("'")
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                current.append(text[index])
+                index += 1
+        elif char == '"':
+            started = True
+            index += 1
+            while True:
+                if index >= length:
+                    return None
+                inner = text[index]
+                if inner == '"':
+                    if powershell and text.startswith('"', index + 1):
+                        current.append('"')
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                if inner == escape and index + 1 < length and (powershell or text[index + 1] in '"\\$`\n'):
+                    current.append(text[index + 1])
+                    index += 2
+                    continue
+                current.append(inner)
+                index += 1
+        elif char == escape:
+            started = True
+            if index + 1 < length:
+                current.append(text[index + 1])
+            index += 2
+        else:
+            started = True
+            current.append(char)
+            index += 1
+    if started:
+        tokens.append("".join(current))
+    return tokens
+
+
+def _has_flag(command: str, powershell: bool) -> bool:
+    """Whether a complete argument of the command is the flag.
+
+    A command that does not name the client binary as an argument of its own
+    (an echo string or a nested `bash -c` script holds it inside one quoted
+    argument) is searched inside that quoted text, tokenized the same way.
+    """
+    tokens = _tokenize(command, powershell)
+    if tokens is None:
+        return False
+    if FLAG in tokens:
+        return True
+    embedded = [token for token in tokens if BINARY_PATTERN.search(token) is not None]
+    if any(not any(char.isspace() for char in token) for token in embedded):
+        return False
+    return any(_has_flag(token, powershell) for token in embedded)
+
+
+def _passes_flag(command: str, syntax: str | None = None) -> bool:
+    """Whether --hidden-window is a whole argument of the command, not text inside one."""
+    return _has_flag(command, _is_powershell(command, syntax))
 
 
 def _apply_assignments(command: str, variables: set[str]) -> None:
@@ -177,7 +276,7 @@ def _apply_assignments(command: str, variables: set[str]) -> None:
             variables.discard(name)
 
 
-def _launches(scope: str, variables: set[str], *, inline: bool = False) -> bool:
+def _launches(scope: str, variables: set[str], *, inline: bool = False, syntax: str | None = None) -> bool:
     """Whether the text scope launches the client without --hidden-window.
 
     Assignments update variables in command order, after the launch check of
@@ -186,7 +285,7 @@ def _launches(scope: str, variables: set[str], *, inline: bool = False) -> bool:
     exempt = EXEMPT in scope
     found = False
     for command in _command_segments(scope):
-        if not exempt and not found and not _passes_flag(command):
+        if not exempt and not found and not _passes_flag(command, syntax):
             found = _command_launches(command, variables, inline=inline)
         _apply_assignments(command, variables)
     return found
@@ -297,11 +396,18 @@ def scan_text(path: str, text: str) -> list[Finding]:
     fenced = False
     markdown = suffix == ".md"
     fence_open: dict[int, bool] = {}
+    fence_syntaxes: dict[int, str | None] = {}
+    fence_language = ""
     for number, line in enumerate(lines, 1):
-        if markdown and FENCE.match(line):
+        opening = FENCE.match(line) if markdown else None
+        if opening:
             fenced = not fenced
+            fence_language = opening.group(2) if fenced else ""
         fence_open[number] = fenced
+        fence_syntaxes[number] = _fence_syntax(fence_language)
+    file_syntax = {".ps1": "powershell", ".sh": "posix"}.get(suffix)
     for number, logical in _joined_lines(lines):
+        syntax = fence_syntaxes[number] if markdown else file_syntax
         if markdown and not fence_open[number]:
             # Prose: spans are fragments, so the line's assignments apply first.
             variables.difference_update(match.group(1) or match.group(2)
@@ -319,7 +425,7 @@ def scan_text(path: str, text: str) -> list[Finding]:
             for command in _command_segments(logical):
                 _apply_assignments(command, variables)
             continue
-        if _launches(logical, variables):
+        if _launches(logical, variables, syntax=syntax):
             findings.append(Finding(path, number, logical.strip()))
     return findings
 
