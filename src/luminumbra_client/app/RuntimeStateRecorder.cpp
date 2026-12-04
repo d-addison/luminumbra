@@ -11,6 +11,7 @@
 #include "luminumbra_common/world/GameSession.h"
 #include "rendering/Camera.h"
 #include "rendering/FarLodSystem.h" // retained Legacy compatibility telemetry
+#include "rendering/ProgramBinaryCache.h"
 #include "rendering/RenderPipeline.h"
 #include "ui/Rml_UIManager.h"
 
@@ -916,10 +917,16 @@ bool RuntimeBootMetricsRecorder::write_json(const std::filesystem::path& path) c
     }
 
     output << "{\n";
-    output << "  \"schema\": \"luminumbra.runtime_boot.v1\",\n";
+    output << "  \"schema\": \"luminumbra.runtime_boot.v2\",\n";
     output << "  \"frames_requested\": " << m_target_frames << ",\n";
     output << "  \"frames_recorded\": " << m_frames.size() << ",\n";
     output << "  \"elapsed_ms\": " << elapsed_ms << ",\n";
+    // Snapshot at artifact write time; stores after this point are not included.
+    output << "  \"shader_cache\": "
+           << Luminumbra::Rendering::ProgramBinaryCache::FormatSummaryJson(
+                  Luminumbra::Rendering::ProgramBinaryCache::Counters(),
+                  Luminumbra::Rendering::ProgramBinaryCache::SessionAvailability())
+           << ",\n";
     output << "  \"frame_time_ms\": {\n";
     output << "    \"p50\": " << p50_ms << ",\n";
     output << "    \"p95\": " << p95_ms << ",\n";
