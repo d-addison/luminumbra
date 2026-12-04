@@ -2237,16 +2237,6 @@ private:
         size_t chunk_count = 0;
         bool valid = false;
     } m_terrainCullingCache;
-
-    // Frustum culling cache
-    struct FrustumCache {
-        glm::vec4 planes[6];
-        glm::vec3 lastCameraPos;
-        glm::vec3 lastCameraFront;
-        float lastZoom = 0.0f;
-        float lastFarPlane = World::kLegacyFarPlaneMeters;
-        bool valid = false;
-    } m_frustumCache;
 };
 
 } // namespace Luminumbra::Rendering

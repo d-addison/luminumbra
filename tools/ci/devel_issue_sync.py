@@ -50,6 +50,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 # A retry can recover an unfinished restoration from events and marker comments.
 # It also looks up the restoration's held title (up to 3 milestone pages) when
 # the event omits its number. MAX_REPAIR_REQUESTS bounds that entire issue retry.
+# An inheritance of a title that an earlier restoration marker names (rare) posts
+# one inheritance marker before its PATCH, so a retry without a baseline can tell
+# the sync's own write from that restoration; the marker scan is the overwrite's
+# own, read earlier, so the one extra request stays within the budget's slack.
 # The shared budget is a fixed 960 requests, under the GITHUB_TOKEN limit of
 # 1,000 per hour per repository. With at most one page of comments and of events
 # per issue, inheritance costs 8 requests besides the 50 of discovery: 55 issues
@@ -98,6 +102,7 @@ MAX_NUMBER = (1 << 63) - 1
 LANDING_AUTHOR = "github-actions[bot]"
 KEYWORD = re.compile(r"\b(fixes|closes|resolves)(?:\s*:\s*|\s+)#(\d+)", re.IGNORECASE)
 RESTORE_MARKER = re.compile(r"<!-- devel-issue-sync:restore pr=[0-9]+ after=([0-9]+) title=([0-9a-f]{16}) -->")
+INHERIT_MARKER = re.compile(r"<!-- devel-issue-sync:inherit pr=[0-9]+ after=([0-9]+) title=([0-9a-f]{16}) -->")
 
 
 class Context(NamedTuple):
@@ -570,9 +575,28 @@ def restoration_comment(pull, after, title):
             f"<!-- devel-issue-sync:restore pr={pull} after={after} title={title_digest(title)} -->")
 
 
-def restoration_markers(path, api):
-    """Return (after, title digest) pairs from the bot's restoration comments."""
-    markers = []
+def inheritance_comment(pull, after, title):
+    """Record that the sync is about to inherit title over an issue without a milestone.
+
+    A restoration marker for the same title can precede the inheritance and,
+    without a baseline on a retry, make the sync's own write look like the
+    restoration it promised. This marker names the newest event the sync had seen
+    before the write, so replay can tell the two apart. It is written, before the
+    PATCH, only when an earlier restoration marker names the same title.
+    """
+    return (f"Inheriting the pull request milestone for the devel issue sync in #{pull}.\n\n"
+            f"<!-- devel-issue-sync:inherit pr={pull} after={after} title={title_digest(title)} -->")
+
+
+class Markers(NamedTuple):
+    """(after, title digest) pairs from the bot's restoration and inheritance comments."""
+    restorations: list
+    inheritances: list
+
+
+def issue_markers(path, api):
+    """Read the bot's restoration and inheritance markers in one comment scan."""
+    markers = Markers([], [])
     for comments in comment_pages(api, path, "comments"):
         for comment in comments:
             if (not isinstance(comment, dict) or not isinstance(comment.get("body"), str)
@@ -580,8 +604,10 @@ def restoration_markers(path, api):
                 raise ValueError("missing, invalid or oversized issue comment body")
             user = comment.get("user")
             if isinstance(user, dict) and user.get("login") == LANDING_AUTHOR:
-                markers.extend((int(match[1]), match[2])
-                               for match in RESTORE_MARKER.finditer(comment["body"]))
+                markers.restorations.extend((int(match[1]), match[2])
+                                            for match in RESTORE_MARKER.finditer(comment["body"]))
+                markers.inheritances.extend((int(match[1]), match[2])
+                                            for match in INHERIT_MARKER.finditer(comment["body"]))
     return markers
 
 
@@ -616,7 +642,31 @@ def milestone_change(event):
     return kind, changed
 
 
-def restoration_event(event, kind, changed, pending, baseline):
+def inheritance_claims(events, restorations, inheritances):
+    """Return the IDs of the sync assignments that inheritance markers name.
+
+    An inheritance marker claims the first sync assignment of its title after the
+    event it names, unless a restoration marker of that title written since then
+    covers it: a restoration is always preceded by its own, newer marker. A claimed
+    assignment is the sync's own inheritance, never a restoration an older marker
+    promised, even when no baseline survives to say so.
+    """
+    claimed = set()
+    for after, digest in inheritances:
+        for event in events:
+            change = milestone_change(event)
+            if (change is None or change[0] != "milestoned" or not event_by_sync(event)
+                    or title_digest(change[1]["title"]) != digest or event_id(event) <= after):
+                continue
+            position = event_id(event)
+            if not any(marked == digest and after < marker < position
+                       for marker, marked in restorations):
+                claimed.add(position)
+            break
+    return claimed
+
+
+def restoration_event(event, kind, changed, pending, baseline, inherited=False):
     """Return whether this milestone event is the restoration a marker covers.
 
     A marker covers the first milestone event after the one it names, and only
@@ -624,7 +674,8 @@ def restoration_event(event, kind, changed, pending, baseline):
     demilestoned event for another title) does not end the claim. Any other
     milestone event retires every marker it follows, so a marker whose restore
     was refused or never happened cannot explain a later, unrelated assignment.
-    The sync's own current write, newer than the baseline, is never a restoration.
+    The sync's own current write, newer than the baseline, is never a restoration,
+    and neither is an assignment an inheritance marker claims (inherited).
     Matched or retired markers are removed from pending.
     """
     if not pending:
@@ -633,7 +684,7 @@ def restoration_event(event, kind, changed, pending, baseline):
     covering = [marker for marker in pending if marker[0] < position]
     if not covering:
         return False
-    ours = event_by_sync(event) and (baseline is None or position <= baseline)
+    ours = event_by_sync(event) and not inherited and (baseline is None or position <= baseline)
     digest = title_digest(changed["title"])
     if ours and any(marked == digest for _, marked in covering):
         pending[:] = [marker for marker in pending if marker not in covering]
@@ -643,14 +694,16 @@ def restoration_event(event, kind, changed, pending, baseline):
     return False
 
 
-def replaced_milestone(events, title, baseline=None, restorations=()):
+def replaced_milestone(events, title, baseline=None, restorations=(), inheritances=()):
     """Replay ordered events and return the milestone our last surviving write replaced.
 
     The result holds the replaced milestone's title and, when the event names it,
     its number. With a baseline, only assignments newer than it count as the
-    current write. A restoration (see restoration_comment) is never a write.
+    current write. A restoration (see restoration_comment) is never a write, but
+    an assignment an inheritance marker claims is, whatever the baseline.
     """
     pending = list(restorations)
+    claimed = inheritance_claims(events, pending, inheritances) if inheritances else ()
     current = None
     removed = None
     replaced = None
@@ -659,7 +712,8 @@ def replaced_milestone(events, title, baseline=None, restorations=()):
         if change is None:
             continue
         kind, changed = change
-        restoring = restoration_event(event, kind, changed, pending, baseline)
+        restoring = restoration_event(event, kind, changed, pending, baseline,
+                                      bool(claimed) and event_id(event) in claimed)
         replaced = None
         if kind == "milestoned":
             if sync_milestoned(event, title) and not restoring:
@@ -698,7 +752,7 @@ def restoration_possible(events, title):
     return possible
 
 
-def replay_repairs(events, markers, baseline=None):
+def replay_repairs(events, markers, baseline=None, inheritances=()):
     """Find a recorded restoration's unfinished repair and its final removal.
 
     Unlike inheritance replay, maintainer changes keep intents alive: they may
@@ -706,8 +760,11 @@ def replay_repairs(events, markers, baseline=None):
     all earlier intents; a sync removal consumes matching intents alone.
     The sync's own current write, newer than the baseline, is never a restoration.
     Without a baseline, an abandoned intent can still explain a later inheritance.
+    An assignment an inheritance marker claims is the sync's own write, whatever
+    the baseline (see inheritance_claims).
     Events are bounded by the event page cap; each marker is activated once.
     """
+    claimed = inheritance_claims(events, markers, inheritances) if inheritances else ()
     ordered = iter(sorted(markers))
     following = next(ordered, None)
     active = {}
@@ -735,7 +792,7 @@ def replay_repairs(events, markers, baseline=None):
             maintainer_changed = restored
             continue
         after = (active.pop(title_digest(changed["title"]), None)
-                 if baseline is None or position <= baseline else None)
+                 if (baseline is None or position <= baseline) and position not in claimed else None)
         if after is not None:
             pending = (PendingRepair(human[1], change)
                        if human is not None and human[0] > after else None)
@@ -781,15 +838,17 @@ def final_event_scan(path, since, api, milestone_title, baseline=None, markers=N
         # A restoration by an earlier run looks like an inheritance, so consult
         # its recorded provenance before treating the claim as ours.
         if markers is None:
-            markers = restoration_markers(path, api)
+            markers = issue_markers(path, api)
         if milestone_title is not None:
-            replaced = replaced_milestone(history, milestone_title, baseline, markers)
-        pending = replay_repairs(history, markers, baseline).pending
+            replaced = replaced_milestone(history, milestone_title, baseline,
+                                          markers.restorations, markers.inheritances)
+        pending = replay_repairs(history, markers.restorations, baseline, markers.inheritances).pending
         if replaced is not None or pending is not None:
             latest = max(event_id(event) for event in history)
     write_seen = (milestone_title is not None
                   and any(sync_write(event, milestone_title, baseline) for event in history))
-    return EventScan(reopened, replaced, write_seen, latest, markers or [], pending)
+    return EventScan(reopened, replaced, write_seen, latest,
+                     markers.restorations if markers is not None else [], pending)
 
 
 def milestone_by_title(api, title):
@@ -1022,9 +1081,10 @@ def sync_pull_issues(context, issues, api, *, dry_run=False, log=print, open_num
                     removal = False
                     maintainer_changed = False
                     if restoration_possible(history, context.milestone_title):
-                        markers = restoration_markers(path, api)
+                        markers = issue_markers(path, api)
                         # No current write exists yet; replay only historical repairs.
-                        replay = replay_repairs(history, markers)
+                        replay = replay_repairs(history, markers.restorations,
+                                                inheritances=markers.inheritances)
                         removal = replay.recorded_removal
                         maintainer_changed = replay.maintainer_changed
                     if removal:
@@ -1035,6 +1095,15 @@ def sync_pull_issues(context, issues, api, *, dry_run=False, log=print, open_num
                             "skipping inheritance")
                     else:
                         baseline = latest
+                        if (markers is not None and context.milestone_title is not None
+                                and (latest, title_digest(context.milestone_title)) not in markers.inheritances
+                                and any(marked == title_digest(context.milestone_title)
+                                        for _, marked in markers.restorations)):
+                            # An earlier restoration of this title would explain the
+                            # write below on a retry that has no baseline. Say so first.
+                            api.request("POST", path + "/comments", {
+                                "body": inheritance_comment(context.number, latest,
+                                                            context.milestone_title)})
                         api.request("PATCH", path, {"milestone": context.milestone})
                         inherited = True
             # A maintainer can assign between the re-read and PATCH; GitHub has

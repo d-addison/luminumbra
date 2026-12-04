@@ -40,6 +40,11 @@ These additional queries perturb frame time slightly: keep capture-tool runs and
 timing-flag runs separate. Do not set `LUMIN_GL_DEBUG=1` for timing captures: its
 synchronous debug callback distorts timing. Capture annotations need no such flag.
 
+Validate timestamp evidence with `python3 tools/perf/check_gpu_pass_timing.py
+logs/gpu-pass-timing-summary.csv`.
+It rejects measured passes that report only zero durations; captures with no measured
+values are unevaluated. Timestamp pairs that do not advance are unavailable.
+
 ## RenderDoc frame
 
 1. In **Launch Application**, select the client executable, set its working
