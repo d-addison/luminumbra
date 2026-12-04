@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # an explicit coverage decision; directory membership never grants an exemption.
 PYTHON_TESTS = (
     "tools/test_visual_critique.py",
+    "tools/test_frame_defects.py",
     "tools/test_timelapse_critique.py",
     "tools/test_visual_critique_gate.py",
     "tools/gates/test_temporal_montages.py",
@@ -228,6 +229,8 @@ AUTHORING_PYTHON_FILES = {
 }
 PYTHON_SELF_CHECKS = {
     "tools/visual_critique.py": ("tools/test_visual_critique.py", "tools/test_visual_critique_gate.py"),
+    "tools/frame_defects.py": ("tools/test_frame_defects.py",),
+    "tools/test_frame_defects.py": ("tools/test_frame_defects.py",),
     "tools/test_visual_critique.py": ("tools/test_visual_critique.py",),
     "tools/test_visual_critique_gate.py": ("tools/test_visual_critique_gate.py",),
     "tools/timelapse_critique.py": ("tools/test_timelapse_critique.py",),
