@@ -776,26 +776,67 @@ SessionAvailabilitySnapshot SessionAvailability() {
     return storage.session;
 }
 
-std::string FormatSummaryLine(const CounterSnapshot& counters,
-                              const SessionAvailabilitySnapshot& availability) {
+namespace {
+// Both diagnostic encodings visit the same fixed set of fields in summary order.
+template<typename Emit>
+void ForEachSummaryField(const CounterSnapshot& counters,
+                         const SessionAvailabilitySnapshot& availability,
+                         const Emit& emit) {
     const auto state = availability.state == AvailabilityState::Enabled    ? "enabled"
                        : availability.state == AvailabilityState::Disabled ? "disabled"
                                                                            : "unprobed";
     const auto reason = availability.state == AvailabilityState::Disabled && availability.reason
                             ? ReasonToken(*availability.reason)
                             : "none";
-    std::string line =
-        "[shader-cache] summary state=" + std::string(state) + " reason=" + std::string(reason) +
-        " formats=" + std::to_string(std::max(availability.format_count, 0)) +
-        " hits=" + std::to_string(counters.hits) + " misses=" + std::to_string(counters.misses) +
-        " rejects=" + std::to_string(counters.rejects) +
-        " stores=" + std::to_string(counters.stores);
+    emit("state", state, true);
+    emit("reason", reason, true);
+    emit("formats", std::to_string(std::max(availability.format_count, 0)), false);
+    emit("hits", std::to_string(counters.hits), false);
+    emit("misses", std::to_string(counters.misses), false);
+    emit("rejects", std::to_string(counters.rejects), false);
+    emit("stores", std::to_string(counters.stores), false);
     for (std::size_t index = 0; index < counters.store_skips.size(); ++index) {
-        line += " skip_";
-        line += ReasonToken(static_cast<StoreSkipReason>(index));
-        line += "=" + std::to_string(counters.store_skips[index]);
+        const auto name = "skip_" + std::string(ReasonToken(static_cast<StoreSkipReason>(index)));
+        emit(name, std::to_string(counters.store_skips[index]), false);
     }
+}
+} // namespace
+
+std::string FormatSummaryLine(const CounterSnapshot& counters,
+                              const SessionAvailabilitySnapshot& availability) {
+    std::string line = "[shader-cache] summary";
+    ForEachSummaryField(
+        counters, availability, [&line](std::string_view name, std::string_view value, bool) {
+            line += " ";
+            line += name;
+            line += "=";
+            line += value;
+        });
     return line;
+}
+
+std::string FormatSummaryJson(const CounterSnapshot& counters,
+                              const SessionAvailabilitySnapshot& availability) {
+    std::string json = "{";
+    ForEachSummaryField(counters,
+                        availability,
+                        [&json](std::string_view name, std::string_view value, bool quoted) {
+                            if (json.size() > 1) {
+                                json += ",";
+                            }
+                            json += "\"";
+                            json += name;
+                            json += "\":";
+                            if (quoted) {
+                                json += "\"";
+                            }
+                            json += value;
+                            if (quoted) {
+                                json += "\"";
+                            }
+                        });
+    json += "}";
+    return json;
 }
 
 } // namespace Luminumbra::Rendering::ProgramBinaryCache
