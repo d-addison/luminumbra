@@ -63,6 +63,7 @@
 #include "passes/WaterfallPass.h"
 #include "rendering/AttributedGl.h"
 #include "rendering/Camera.h"
+#include "rendering/PerfLeverEnvironment.h"
 #include "rendering/Shader.h"
 #include "rendering/TreeImpostorPolicy.h"
 #include <GLFW/glfw3.h>
@@ -4276,8 +4277,9 @@ void RenderPipeline::execute_stage_opaque_snapshot(const Camera& camera) {
     const Rendering::RenderGraphPlan frame_plan = plan_frame_passes();
     m_frame_pruned_passes = frame_plan.pruned;
     // A name the graph does not know is a declaration bug: keep the copy rather than skip it.
-    const bool snapshot_pruned =
-        frame_plan.unknown_inputs.empty() && frame_plan.prunes("opaque_snapshot");
+    const bool snapshot_pruned = PerformanceLevers().Enabled(PerfLever::OpaqueCopyPrune) &&
+                                 frame_plan.unknown_inputs.empty() &&
+                                 frame_plan.prunes("opaque_snapshot");
     if (!snapshot_pruned) {
         begin_gpu_pass_timer(GpuTimerPass::OpaqueSnapshot);
         m_lighting_pass->copy_lighting_color_to_opaque_texture(m_frame_lighting_ctx);

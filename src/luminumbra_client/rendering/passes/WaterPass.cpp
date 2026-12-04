@@ -3,6 +3,7 @@
 #include "../GBufferTargets.h"
 #include "core/Profiler.h"
 #include "rendering/AttributedGl.h"
+#include "rendering/PerfLeverEnvironment.h"
 
 #include "../PassShaderLayouts.h" // enumerable ExpectedLayout registry
 #include "../RenderResourceRegistry.h"
@@ -216,7 +217,7 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
         });
     const WaterPreparationConsumers consumers{.water = water_draws,
                                               .capture = capture_visibility_requested};
-    if (consumers.caustics()) {
+    if (consumers.caustics() || !PerformanceLevers().Enabled(PerfLever::WaterCausticsSkip)) {
         generate_caustics(ctx);
     }
 
