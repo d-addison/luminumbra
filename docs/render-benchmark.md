@@ -179,6 +179,17 @@ suppression/refusal transitions log once per transition. Coverage settling alone
 does not generate a mode-transition log. SLOWFRAME lines include these far-mode
 fields and the settled flag.
 
+`far_world.diagnostics_binding` records diagnostics enablement, attempt, attachment,
+refusal name/error and world epoch separately from per-frame selection refusal.
+With `--far-ladder-diagnostics` active, validation fails if no measured frame has
+effective Ladder, and includes the binding refusal or reports its absence; this
+check applies even without `--ladder-baseline`. The request is detected from
+`debug_overrides.active` or, for v2 captures that omit `debug_overrides`, from
+a `diagnostics_binding` with any of `enabled`, `attempted`, `attached` or
+`refused` true or a non-empty `error`. A binding that contradicts the engine
+lifecycle (`attempted` without `enabled`, `attached` or `refused` without
+`attempted`, or both `attached` and `refused`) is refused as invalid.
+
 Any run submitted as a **Ladder baseline** must use `--ladder-baseline`:
 
 ```sh
