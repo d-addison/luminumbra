@@ -274,29 +274,44 @@ jobs:
           # attestations. Dispatch with the tag ref preserves the tag as github.ref,
           # exactly as a tag push does. Publication happens in the publish job below,
           # not in release.yml, which only ever creates drafts.
-          # Reuse only an active or successful run. A fresh dispatch after any other
-          # completed conclusion gets a new identity, avoiding old failed attempts.
+          # Active runs can still create their draft. Completed successful runs
+          # are reusable only while their draft exists; other completed runs retry.
           dispatch=true
           run_id=
+          missing_draft=false
           if test "$resume" = true; then
-            draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null || true)
-            if test "$draft" = false; then
+            # The qualified commit is on main; load the trusted helper from devel.
+            helper="${RUNNER_TEMP}/release-cut-resume.py"
+            releases="${RUNNER_TEMP}/release-cut-releases.json"
+            if ! git fetch --no-tags origin +refs/heads/devel:refs/remotes/origin/devel ||
+               ! git show refs/remotes/origin/devel:tools/release/release_cut.py > "$helper" ||
+               ! gh release list --limit 200 --json tagName,isDraft > "$releases"; then
+              echo "Could not read release resumption inputs; refusing to dispatch." >&2
+              exit 1
+            fi
+            build_action=$(python3 -I -B "$helper" resume-build --tag "$TAG" --releases "$releases") || exit 1
+            if test "$build_action" = published; then
               echo "$TAG is already published." >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
-            existing=$(gh run list --workflow release.yml --branch "$TAG" --event workflow_dispatch --limit 1 --json databaseId,status,conclusion --jq '.[0] | if . == null then empty else [.databaseId, .status, (.conclusion // "unknown")] | @tsv end')
+            existing=$(gh run list --workflow release.yml --branch "$TAG" --event workflow_dispatch --limit 1 --json databaseId,status,conclusion --jq '.[0] | if . == null then empty else [.databaseId, .status, (.conclusion // (if .status == "completed" then "" else "unknown" end))] | @tsv end')
             if test -n "$existing"; then
               read -r run_id run_status run_conclusion extra <<< "$existing"
               if ! [[ "$run_id" =~ ^[1-9][0-9]*$ ]] || test -z "$run_conclusion" || test -n "$extra"; then
                 echo "Invalid existing release run metadata; refusing to publish." >&2
                 exit 1
               fi
-              case "$run_status" in
-                queued|in_progress|waiting|pending|requested) dispatch=false ;;
-                completed) if test "$run_conclusion" = success; then dispatch=false; fi ;;
-                *) echo "Unknown release run status; refusing to publish." >&2; exit 1 ;;
-              esac
+              build_action=$(python3 -I -B "$helper" resume-build --tag "$TAG" --releases "$releases" \
+                --run-status "$run_status" --run-conclusion "$run_conclusion") || exit 1
+              if test "$build_action" = dispatch && test "$run_status" = completed && test "$run_conclusion" = success; then
+                missing_draft=true
+              fi
             fi
+            case "$build_action" in
+              reuse) dispatch=false ;;
+              dispatch) dispatch=true; run_id= ;;
+              *) echo "Invalid release build decision; refusing to dispatch." >&2; exit 1 ;;
+            esac
           fi
           if test "$dispatch" = true; then
             # Request the dispatch's own ID from GitHub. Looking up the latest run
@@ -304,6 +319,9 @@ jobs:
             run_id=$(gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/workflows/release.yml/dispatches" \
               -f "ref=$TAG" -F return_run_details=true --jq '.workflow_run_id')
             echo "Cut $TAG at $SHA and dispatched the release build." >> "$GITHUB_STEP_SUMMARY"
+            if test "$missing_draft" = true; then
+              echo "The prior run's draft is missing; a fresh build was dispatched." >> "$GITHUB_STEP_SUMMARY"
+            fi
           else
             echo "Resumed $TAG at $SHA; the release build already exists." >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -392,6 +410,10 @@ jobs:
             status=$?
             if test "$status" -ne 2; then
               echo "Could not verify that $BRANCH is absent; refusing." >&2
+              exit 1
+            fi
+            if test "$ACTION" = RESUME-PR; then
+              echo "Branch $BRANCH to resume is missing; refusing to recreate it." >&2
               exit 1
             fi
           fi
