@@ -815,6 +815,7 @@ add_executable(render_smoke_test
     ${GPU_FRAME_ARENA_TEST_SOURCES}
     rendering/diagnostic_attribution_test.cpp
     rendering/RuntimeBootShaderCache_test.cpp
+    rendering/RuntimeRecorderArtifactWrite_test.cpp
     rendering/render_smoke_test.cpp
     rendering/FarWorldLegacyIsolation_test.cpp
     rendering/FarWorldShadow_test.cpp
