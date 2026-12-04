@@ -1142,6 +1142,33 @@ class VerifyReleaseTests(unittest.TestCase):
         for call in record_calls:
             self.assertEqual(call.kwargs["cwd"], Path(self.tmp.name))
 
+    def test_supplied_verdict_payloads_are_not_retained_together(self):
+        # Each supplied payload is compared with its tagged bytes and dropped, so the verifier
+        # never holds every supplied file at once (64 files of 16 MiB would be about 1 GiB).
+        for name in ("a.json", "b.json", "c.json"):
+            self.write_verdict(name)
+        live = {"count": 0, "peak": 0, "reads": 0}
+
+        class Tracked(bytes):
+            def __del__(self) -> None:
+                live["count"] -= 1
+
+        original_read = verifier.gates.read_verdict_file
+
+        def tracked_read(root, name, directory_fd):
+            data = Tracked(original_read(root, name, directory_fd))
+            live["reads"] += 1
+            live["count"] += 1
+            live["peak"] = max(live["peak"], live["count"])
+            return data
+
+        with mock.patch.object(verifier.gates, "read_verdict_file", tracked_read):
+            result = self.run_with()["native-verdicts"]
+        self.assertEqual(result.status, "PASS", result.detail)
+        self.assertEqual(live["reads"], 4)  # timelapse.json from setUp plus the three above
+        self.assertEqual(live["peak"], 1)
+        self.assertEqual(live["count"], 0)
+
     def test_supplied_verdicts_must_match_tagged_bytes_and_names(self):
         original = (self.verdicts / "timelapse.json").read_bytes()
         self.scenario["tagged_verdicts"] = {"timelapse.json": original}

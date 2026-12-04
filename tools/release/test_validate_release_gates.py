@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import io
@@ -1061,6 +1062,39 @@ class RecordTests(unittest.TestCase):
                 (root / f"{index}.json").write_bytes(b"{}")
             with self.assertRaisesRegex(gate.GateError, "too many files"):
                 gate.read_verdict_directory(root)
+
+    def test_json_names_changed_while_reading_fail_closed(self):
+        # The directory inode is unchanged when a name is added or removed, so only a second
+        # listing of the pinned directory can see the membership change.
+        original_read = gate.read_verdict_file
+        for change in ("added", "removed"):
+            for pinned in (True, False):
+                with self.subTest(change=change, pinned=pinned), \
+                        tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    for name in ("a.json", "b.json"):
+                        (root / name).write_text(json.dumps(verdict()), encoding="utf-8")
+                    changed = []
+
+                    def read_then_change(read_root, name, directory_fd):
+                        data = original_read(read_root, name, directory_fd)
+                        if name == "b.json":  # the last file, so every read has succeeded
+                            changed.append(name)
+                            if change == "added":
+                                (root / "late.json").write_text(json.dumps(verdict()), encoding="utf-8")
+                            else:
+                                (root / "a.json").unlink()
+                        return data
+
+                    patches = [mock.patch.object(gate, "read_verdict_file", read_then_change)]
+                    if not pinned:
+                        patches.append(mock.patch.object(gate.os, "supports_dir_fd", set()))
+                    with contextlib.ExitStack() as stack:
+                        for patch in patches:
+                            stack.enter_context(patch)
+                        with self.assertRaisesRegex(gate.GateError, r"\.json names changed while reading"):
+                            gate.validate_native_verdicts(root, VERSION, (COMMIT,))
+                    self.assertTrue(changed)
 
     def assert_frame_mismatch(self, report, index):
         sync_defect_flags(report["frame_records"])

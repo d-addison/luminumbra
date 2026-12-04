@@ -15,7 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from typing import Mapping, NamedTuple
+from typing import Callable, Mapping, NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -1337,8 +1337,23 @@ def read_verdict_file(root: Path, name: str, directory_fd: int | None) -> bytes:
         raise GateError(f"native verdict {name} is unreadable: {error.strerror or error}") from error
 
 
-def read_verdict_directory(directory: object) -> dict[str, bytes]:
-    """Read only regular files from a real directory, with bounded file contents."""
+def list_verdict_names(root: Path, directory_fd: int | None) -> list[str]:
+    """List the .json names through the pinned directory descriptor when one exists."""
+    listing = []
+    with os.scandir(root if directory_fd is None else directory_fd) as entries:
+        for entry in entries:
+            if entry.name.endswith(".json"):
+                listing.append(entry.name)
+                require(len(listing) <= VERDICT_FILE_LIMIT, "native verdict directory has too many files")
+    return listing
+
+
+def walk_verdict_directory(directory: object, visit: Callable[[str, bytes], None]) -> list[str]:
+    """Pass each regular verdict file's bounded bytes to visit() in name order, retaining none.
+
+    Returns the sorted names. The pinned directory is listed again after the reads and a
+    changed set of .json names fails closed, so a file added mid-read cannot be skipped.
+    """
     require(directory is not None, "native verdict directory is required (--verdicts)")
     root = Path(directory)
     directory_fd = None
@@ -1353,22 +1368,28 @@ def read_verdict_directory(directory: object) -> dict[str, bytes]:
             directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             require(os.path.samestat(root_stat, os.fstat(directory_fd)),
                     f"native verdict directory changed while opening: {root}")
-        listing = []
-        with os.scandir(root if directory_fd is None else directory_fd) as entries:
-            for entry in entries:
-                if entry.name.endswith(".json"):
-                    listing.append(entry.name)
-                    require(len(listing) <= VERDICT_FILE_LIMIT, "native verdict directory has too many files")
+        listing = sorted(list_verdict_names(root, directory_fd))
         require(bool(listing), f"native verdict directory {root} contains no .json verdict files")
-        files = {name: read_verdict_file(root, name, directory_fd) for name in sorted(listing)}
+        for name in listing:
+            visit(name, read_verdict_file(root, name, directory_fd))
         require(os.path.samestat(root_stat, os.lstat(root)),
                 f"native verdict directory changed while reading: {root}")
-        return files
+        # The inode check cannot see membership changes: list the same pinned directory again.
+        require(sorted(list_verdict_names(root, directory_fd)) == listing,
+                f"native verdict directory .json names changed while reading: {root}")
+        return listing
     except OSError as error:
         raise GateError(f"native verdict directory is unreadable: {root}: {error.strerror or error}") from error
     finally:
         if directory_fd is not None:
             os.close(directory_fd)
+
+
+def read_verdict_directory(directory: object) -> dict[str, bytes]:
+    """Read only regular files from a real directory, with bounded file contents."""
+    files: dict[str, bytes] = {}
+    walk_verdict_directory(directory, files.__setitem__)
+    return files
 
 
 def validate_verdict_files(files: Mapping[str, bytes], version: str, commits: tuple[str, ...],

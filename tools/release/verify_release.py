@@ -364,13 +364,24 @@ def tagged_verdict_files(args: argparse.Namespace, runner: Runner, source_root: 
         raise gates.GateError(f"{prefix}: {exc}") from exc
 
 
-def require_matching_verdicts(supplied: dict[str, bytes], tagged: dict[str, bytes]) -> None:
-    missing = sorted(tagged.keys() - supplied.keys())
-    extra = sorted(supplied.keys() - tagged.keys())
-    differing = sorted(name for name in supplied.keys() & tagged.keys() if supplied[name] != tagged[name])
+def require_matching_verdicts(directory: object, tagged: dict[str, bytes]) -> None:
+    """Compare the supplied directory with the tagged files one supplied payload at a time.
+
+    The tagged bytes are kept because they are validated and attested next. The supplied
+    bytes are compared as each file is read and dropped, so they are never all held at once.
+    """
+    differing: list[str] = []
+
+    def compare(name: str, data: bytes) -> None:
+        if name in tagged and tagged[name] != data:
+            differing.append(name)
+
+    supplied_names = set(gates.walk_verdict_directory(directory, compare))
+    missing = sorted(tagged.keys() - supplied_names)
+    extra = sorted(supplied_names - tagged.keys())
     gates.require(not (missing or extra or differing),
                   f"native verdict directory does not match tagged tree: missing={missing}, "
-                  f"extra={extra}, differing={differing}")
+                  f"extra={extra}, differing={sorted(differing)}")
 
 
 def cmd_attest(repo: str, subject: Path, predicate: str, signer_workflow: bool,
@@ -726,9 +737,8 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
     try:
         record = tagged_record_bytes(args, runner, source_root, version)
         accepted = (expected, qualified_commit(args, record, version))
-        supplied = gates.read_verdict_directory(args.verdicts)
         tagged = tagged_verdict_files(args, runner, source_root, version)
-        require_matching_verdicts(supplied, tagged)
+        require_matching_verdicts(args.verdicts, tagged)
         names = gates.validate_verdict_files(tagged, version, accepted)
         # Content is not provenance: the record and every verdict need a verified attestation
         # from this repository's records workflow, the same check the publication gate runs.
