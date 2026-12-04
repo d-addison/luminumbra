@@ -2,7 +2,7 @@
 
 Enabled `sim.active_regions` configurations select elapsed foliage consumers,
 fixed-tick regional water and shared simulation-host integration in production.
-Clients, servers and replays use the same profile under authority revision 12.
+Clients, servers and replays use the same profile under authority revision 13.
 Native qualification remains pending for v0.3.2 (in preparation).
 
 ## Planning and execution
@@ -97,6 +97,15 @@ Authority revision 12 (issue #1522) covers the regional water residency changes 
 under it: the window around each simulation anchor widens from 3x3 to 5x5 columns and
 detected waterfall crest columns are admitted alongside explicit flowing-water sources;
 page bytes keep their format.
+
+Revision 13 (issues #1387 and #818) lets distinct colocated infected plants contribute
+disease pressure while excluding the receiving entity itself. Existing soil grids keep
+regenerating toward baseline with no feeders; existing regional soil pages retain staged
+publication and rollback. The page file format is unchanged. Revision-12 enabled recordings
+(`8f3c209a22e1ba6c`) and off identities (`52219fa3a23b5b01`) are refused by admission.
+Enabled configurations retain the regional cadence suffix and identify as `d927d41f80a63381`;
+off configurations identify as `f3262c50214c5f40`.
+
 Revision 11 (issue #1514) replaces the regional weather producer with slow,
 spatially coherent lattice noise and gates Snow on the cold season; page bytes keep their
 format. Revision 10 (issue #1331) applies in both region modes. Crop births
@@ -105,8 +114,8 @@ parent unchanged; senescence completes only after child creation. Recovered plan
 can cross the infection threshold again while retaining acquired resistance.
 Legacy one-tick and elapsed consumers share these rules. The canonical configuration
 hash retains ASCII `regional-cadence:v1:` after the calendar only for enabled
-active regions. Enabled defaults identify as `8f3c209a22e1ba6c`; off defaults
-identify as `52219fa3a23b5b01`. Earlier enabled identities `b371f110a92c82ef`, `a281d995a5f63702`,
+active regions. Enabled defaults identify as `d927d41f80a63381`; off defaults
+identify as `f3262c50214c5f40`. Earlier enabled identities `8f3c209a22e1ba6c`, `b371f110a92c82ef`, `a281d995a5f63702`,
 `c1cfd4e42aa58f8d`, `bf48b15682a969bd` and `45664f7615d96904`, and off revision-8 identity
 `bafe22eabc5fc385`, refuse peer and replay admission before advancement. Existing
 replay envelopes, checkpoints and Hello fields carry the changed identities
@@ -141,7 +150,7 @@ sampled inputs and subsequent commands; they do not establish equivalence for
 unsaved runtime-only participants or historical environmental replay.
 
 Save encodings and disabled-water byte checks remain unchanged. Revision-pinned
-identity and replay expectations require native qualification under revision 12. Broader
+identity and replay expectations require native qualification under revision 13. Broader
 native correctness and representative-world telemetry remain separate evidence
 requirements for issue #138.
 
