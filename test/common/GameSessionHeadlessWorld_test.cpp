@@ -17512,7 +17512,7 @@ TEST(GameSessionHeadlessWorldTest, FoliageSoilWithoutParticipantsRollsBackOnPubl
         const HeadlessRoot root;
         JobSystem jobs;
         jobs.startup(1);
-        GameSession session;
+        GameSession session{kLegacyCadenceProfile, GameSession::AuthorityProfileTestOnly{}};
         const auto ledger = ScheduledFieldLedger(31, {{kFieldOwner, RegionState::Active}});
         FieldPageState fields;
         ASSERT_TRUE(fields.set_soil({8, 8}, 0));
