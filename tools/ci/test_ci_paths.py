@@ -318,9 +318,24 @@ class PathGateTests(unittest.TestCase):
         ), patch.object(gate.subprocess, "run") as run:
             run.return_value.returncode = 0
             self.assertEqual(gate.main(), 0)
-            run.assert_called_once_with([sys.executable, "-B", "tools/ci/test_check_docs.py"], cwd=ROOT)
+            run.assert_called_once_with([sys.executable, "-B", "tools/ci/test_check_docs.py"], cwd=ROOT,
+                                        env=gate.python_test_environment())
             run.return_value.returncode = 1
             self.assertEqual(gate.main(), 1)
+
+    def test_python_runner_scales_child_deadlines_for_loaded_hosts(self):
+        name = gate.PYTHON_TEST_TIMEOUT_SCALE_VARIABLE
+        with patch.dict(os.environ, clear=False):
+            os.environ.pop(name, None)
+            self.assertEqual(gate.python_test_environment()[name], gate.PYTHON_TEST_TIMEOUT_SCALE)
+            os.environ[name] = "3"
+            self.assertEqual(gate.python_test_environment()[name], "3")
+        for jobs in (1, 4):
+            with self.subTest(jobs=jobs), patch.object(gate.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                run.return_value.stdout = b""
+                self.assertEqual(gate.run_python_tests(ROOT, [("tools/ci/test_check_docs.py",)], jobs), 0)
+                self.assertEqual(run.call_args.kwargs["env"], gate.python_test_environment())
 
     def test_runtime_and_qualification_contracts_are_in_standalone_plan(self):
         commands = gate.python_test_commands(ROOT)

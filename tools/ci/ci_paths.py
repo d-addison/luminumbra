@@ -64,6 +64,7 @@ PYTHON_TESTS = (
     "tools/ci/test_self_hosted_admission.py",
     "tools/ci/test_subprocess_env_inherit.py",
     "tools/ci/test_wallclock_waits.py",
+    "tools/ci/test_load_sensitive_tests.py",
     "tools/ci/test_replay_source_contract.py",
     "tools/ci/test_engine_game_boundary.py",
     "test/tools/test_region_fixture_capture_contract.py",
@@ -492,10 +493,25 @@ PYTHON_TESTS_SERIAL_ONLY: tuple[tuple[str, ...], ...] = ()
 DURATION_SUMMARY_LIMIT = 10
 
 
+# Child-process deadlines in the Python tests are tuned for an idle host. This lane
+# runs files concurrently on shared hosts, where load alone can starve a child past
+# them (#1902), so it multiplies those deadlines. A test that honours the variable
+# (tools/ci/test_check_acceptance_matrix.py) caps the product at a hard limit; an
+# explicit value from the caller wins.
+PYTHON_TEST_TIMEOUT_SCALE_VARIABLE = "LUMINUMBRA_TEST_TIMEOUT_SCALE"
+PYTHON_TEST_TIMEOUT_SCALE = "10"
+
+
+def python_test_environment() -> dict[str, str]:
+    environment = dict(os.environ)
+    environment.setdefault(PYTHON_TEST_TIMEOUT_SCALE_VARIABLE, PYTHON_TEST_TIMEOUT_SCALE)
+    return environment
+
+
 def _run_python_test_buffered(root: Path, command: tuple[str, ...]) -> tuple[int, str, float]:
     started = time.monotonic()
     result = subprocess.run([sys.executable, "-B", *command], cwd=root, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=python_test_environment())
     output = result.stdout.decode("utf-8", errors="replace")
     return result.returncode, output, time.monotonic() - started
 
@@ -525,7 +541,8 @@ def run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int = 1,
         for command in commands:
             print("Running:", " ".join(command), flush=True)
             begin = time.monotonic()
-            code = subprocess.run([sys.executable, "-B", *command], cwd=root).returncode
+            code = subprocess.run([sys.executable, "-B", *command], cwd=root,
+                                  env=python_test_environment()).returncode
             durations.append((command, time.monotonic() - begin))
             if code != 0:
                 failed.append(command)
