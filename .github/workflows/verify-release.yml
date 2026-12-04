@@ -136,8 +136,16 @@ jobs:
         run: |
           set -euo pipefail
           verdict_path="docs/release-gates/verdicts/$RELEASE_TAG"
-          git -c core.autocrlf=false -c core.eol=lf archive --format=tar --output="$VERIFY_ROOT/verdicts.tar" "$EXPECTED_COMMIT" "$verdict_path"
-          python -I -B - <<'PY'
+          # A tag without committed verdicts (for example one cut before native records existed)
+          # must not abort here: git archive would fail on the missing path and no verification
+          # report would be produced. List the tree first; a real git failure still aborts.
+          committed=$(git --no-replace-objects ls-tree --name-only "$EXPECTED_COMMIT" -- "$verdict_path/")
+          if test -z "$committed"; then
+            echo "::warning::No committed native verdicts for $RELEASE_TAG; the verifier will record that failure and still check everything else"
+            mkdir -p "$VERIFY_ROOT/verdicts/$verdict_path"
+          else
+            git -c core.autocrlf=false -c core.eol=lf archive --format=tar --output="$VERIFY_ROOT/verdicts.tar" "$EXPECTED_COMMIT" "$verdict_path"
+            python -I -B - <<'PY'
           import os
           from pathlib import Path
           import tarfile
@@ -147,6 +155,7 @@ jobs:
           with tarfile.open(root / "verdicts.tar", "r:") as archive:
               archive.extractall(destination, filter="data")
           PY
+          fi
       - name: Verify downloaded release
         shell: bash
         env:

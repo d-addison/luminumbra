@@ -4804,6 +4804,60 @@ class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
         self.assertIn("--format=tar", verify)
         self.assertIn("fetch-depth: 0", verify)
 
+    def extraction_script(self):
+        verify = jobs(self.workflow())["verify"]
+        return next(value(step, "run", 8) for step in steps(verify)
+                    if "Extract committed native verdicts" in step)
+
+    def test_verdict_extraction_tolerates_tags_without_committed_verdicts(self):
+        # #1731: a tag without verdicts (such as v0.3.0) aborted extraction before the verifier
+        # ran, so no report existed. Run the real step against real commits.
+        script = ('python() { "$PYTHON" "$@"; }\n' + self.extraction_script())
+        with tempfile.TemporaryDirectory(prefix="verdict extraction ") as directory:
+            repo = Path(directory) / "repo"
+            repo.mkdir()
+            environment = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid",
+                               PYTHON=sys.executable, RELEASE_TAG="v1.2.3")
+
+            def git(*arguments):
+                return subprocess.run(["git", "-C", str(repo), *arguments], env=environment, check=True,
+                                      capture_output=True, text=True).stdout.strip()
+
+            git("init", "-q")
+            (repo / "README").write_text("no verdicts\n", encoding="utf-8")
+            git("add", "README")
+            git("commit", "-q", "-m", "without verdicts")
+            absent = git("rev-parse", "HEAD")
+            verdicts = repo / "docs/release-gates/verdicts/v1.2.3"
+            verdicts.mkdir(parents=True)
+            (verdicts / "smoke.json").write_bytes(b'{"schema": "x"}\n')
+            git("add", "docs")
+            git("commit", "-q", "-m", "with verdicts")
+            present = git("rev-parse", "HEAD")
+
+            def extract(commit, name):
+                root = Path(directory) / name
+                root.mkdir()
+                result = run_bash_script(script, env=dict(environment, VERIFY_ROOT=str(root),
+                                                          EXPECTED_COMMIT=commit),
+                                         cwd=repo, capture_output=True, text=True)
+                return root, result
+
+            root, result = extract(absent, "absent")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("::warning::No committed native verdicts for v1.2.3", result.stdout)
+            self.assertEqual(list((root / "verdicts/docs/release-gates/verdicts/v1.2.3").iterdir()), [])
+            root, result = extract(present, "present")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                (root / "verdicts/docs/release-gates/verdicts/v1.2.3/smoke.json").read_bytes(),
+                b'{"schema": "x"}\n')
+            # A real git failure is not mistaken for absent verdicts.
+            root, result = extract("f" * 40, "unknown")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((root / "verdicts").exists())
+
     def test_windows_git_archive_keeps_committed_line_endings(self):
         # #1672 review: Git for Windows converts `* text=auto` files to CRLF in `git archive`
         # unless core.autocrlf=false and core.eol=lf are set, so archived verdicts stop
