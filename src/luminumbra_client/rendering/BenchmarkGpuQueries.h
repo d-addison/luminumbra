@@ -12,6 +12,13 @@ struct GlBenchmarkTimestamps {
             glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits);
         return bits > 0 && glGenQueries && glDeleteQueries && glGetQueryObjectiv;
     }
+    // Width of the GL_TIMESTAMP counter; timestamps wrap modulo 2^width. Zero when unknown.
+    static unsigned counter_bits() {
+        GLint bits = 0;
+        if (glGetQueryiv)
+            glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits);
+        return bits > 0 ? static_cast<unsigned>(bits) : 0u;
+    }
     static void create(std::uint32_t* ids, std::size_t count) {
         // glCreateQueries materialises the objects so the labels below take effect;
         // glGenQueries alone leaves them unlabelable until first use.
