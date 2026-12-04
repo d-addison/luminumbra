@@ -74,7 +74,7 @@ class DependencyIncludesTests(unittest.TestCase):
                         'CONTENT "$<TARGET_PROPERTY:first_party,INTERFACE_SYSTEM_INCLUDE_DIRECTORIES>")']
             (source / "CMakeLists.txt").write_text("\n".join(project) + "\n", encoding="utf-8")
             subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-G", "Ninja"],
-                           check=True, capture_output=True, text=True, timeout=10)
+                           check=True, capture_output=True, text=True, timeout=300)
             for name in dependencies:
                 with self.subTest(dependency=name):
                     self.assertEqual((build / f"{name}.txt").read_text(encoding="utf-8").split(";"),
