@@ -493,7 +493,7 @@ DURATION_SUMMARY_LIMIT = 10
 # Exit status of a lane stopped by Ctrl+C (128 + SIGINT), as shells report it.
 INTERRUPTED_EXIT_CODE = 130
 # How long the test processes get, all together, to exit on their own after the interrupt
-# (SIGINT, so a test's own KeyboardInterrupt cleanup can run). One shared deadline.
+# (SIGINT, or SIGBREAK with a Python handler on Windows). One shared deadline.
 INTERRUPT_GRACE_SECONDS = 5.0
 # How long the survivors then get, all together, after their process groups get SIGTERM.
 TERMINATE_GRACE_SECONDS = 2.0
@@ -509,6 +509,29 @@ PIPE_ABANDON_SECONDS = 2.0
 
 class LaneInterrupted(Exception):
     """Raised in a worker that tries to start a test after the lane was interrupted."""
+
+
+def _python_test_argv(command: tuple[str, ...]) -> list[str]:
+    """Launch script commands with the same KeyboardInterrupt cleanup on Windows.
+
+    Every registered command is a script path followed by its arguments. Ctrl+Break
+    delivers SIGBREAK, whose default action would terminate Python without cleanup.
+    POSIX keeps its original argv and default SIGINT handler. The child retains -B,
+    its script's import directory, and the caller's remaining arguments; run_path
+    supplies __main__ and lets SystemExit propagate unchanged.
+    """
+    if not hasattr(signal, "SIGBREAK"):
+        return [sys.executable, "-B", *command]
+    bootstrap = (
+        "import os, runpy, signal, sys\n"
+        "if hasattr(signal, 'SIGBREAK'):\n"
+        "    signal.signal(signal.SIGBREAK, signal.default_int_handler)\n"
+        "del sys.argv[0]\n"
+        "if not getattr(sys.flags, 'safe_path', False):\n"
+        "    sys.path[0] = os.path.dirname(os.path.abspath(sys.argv[0]))\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+    )
+    return [sys.executable, "-B", "-c", bootstrap, *command]
 
 
 def _new_group_kwargs() -> dict:
@@ -652,7 +675,7 @@ def _run_python_test_buffered(root: Path, command: tuple[str, ...],
     chunks: list[bytes] = []
     reader = None
     note = ""
-    process = subprocess.Popen([sys.executable, "-B", *command], cwd=root, stdin=subprocess.DEVNULL,
+    process = subprocess.Popen(_python_test_argv(command), cwd=root, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **_new_group_kwargs())
     try:
         processes.register(process)
@@ -701,7 +724,7 @@ def run_python_tests(root: Path, commands: list[tuple[str, ...]], jobs: int = 1,
         for command in commands:
             print("Running:", " ".join(command), flush=True)
             begin = time.monotonic()
-            code = subprocess.run([sys.executable, "-B", *command], cwd=root).returncode
+            code = subprocess.run(_python_test_argv(command), cwd=root).returncode
             durations.append((command, time.monotonic() - begin))
             if code != 0:
                 failed.append(command)

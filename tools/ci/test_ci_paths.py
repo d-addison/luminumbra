@@ -321,7 +321,10 @@ class PathGateTests(unittest.TestCase):
         ), patch.object(gate.subprocess, "run") as run:
             run.return_value.returncode = 0
             self.assertEqual(gate.main(), 0)
-            run.assert_called_once_with([sys.executable, "-B", "tools/ci/test_check_docs.py"], cwd=ROOT)
+            expected = gate._python_test_argv(commands[0])
+            if os.name == "posix":
+                self.assertEqual(expected, [sys.executable, "-B", "tools/ci/test_check_docs.py"])
+            run.assert_called_once_with(expected, cwd=ROOT)
             run.return_value.returncode = 1
             self.assertEqual(gate.main(), 1)
 
@@ -996,6 +999,118 @@ class PythonTestsRunnerTests(unittest.TestCase):
     def script(self, name, body):
         (self.root / name).write_text(body, encoding="utf-8")
         return (name,)
+
+    @contextlib.contextmanager
+    def break_launcher(self):
+        """Exercise the Windows launcher in real children on either platform.
+
+        POSIX has no SIGBREAK: expose SIGUSR1 under that name in the parent and
+        before the child's bootstrap executes. No mock crosses the process boundary.
+        """
+        if os.name == "nt":
+            yield
+            return
+        original_popen = subprocess.Popen
+
+        def spawn(argv, **kwargs):
+            if len(argv) > 3 and argv[2] == "-c":
+                argv = [*argv[:3], "import signal; signal.SIGBREAK = signal.SIGUSR1\n" + argv[3], *argv[4:]]
+            return original_popen(argv, **kwargs)
+
+        with patch.object(signal, "SIGBREAK", signal.SIGUSR1, create=True), \
+                patch.object(gate.subprocess, "Popen", spawn):
+            yield
+
+    def test_break_interrupt_runs_finally_in_real_buffered_child(self):
+        command = self.script("test_break.py", (
+            "import os, pathlib, signal, time\n"
+            "handler = signal.getsignal(getattr(signal, 'SIGBREAK', signal.SIGTERM))\n"
+            "assert callable(handler), 'SIGBREAK handler is not callable'\n"
+            "try:\n"
+            "    if os.name == 'nt':\n"
+            "        pathlib.Path('break.ready').write_text('ready')\n"
+            "        time.sleep(30)\n"
+            "    else:\n"
+            "        handler(signal.SIGBREAK, None)\n"
+            "finally:\n"
+            "    print('finally ran', flush=True)\n"
+            "    pathlib.Path('break.cleaned').write_text('cleaned')\n"
+        ))
+        with self.break_launcher():
+            if os.name == "nt":
+                code, _, out, err = self.run_real_interrupted_lane([command], ["break.ready"])
+                self.assertEqual(code, 130, out + err)
+            else:
+                processes = gate.ActiveProcesses()
+                self.addCleanup(processes.stop)
+                code, out, _ = gate._run_python_test_buffered(self.root, command, processes)
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("KeyboardInterrupt", out)
+        self.assertIn("finally ran", out)
+        self.assertEqual((self.root / "break.cleaned").read_text(), "cleaned")
+
+    def test_break_launcher_preserves_script_arguments_and_exit_codes(self):
+        (self.root / "nested").mkdir()
+        (self.root / "nested/sibling.py").write_text("VALUE = 'sibling imported'\n")
+        arguments = ("", "--flag", "space and unicode \u00e9", "3")
+        for jobs, tail in ((1, False), (2, False), (2, True)):
+            for ending, expected in (("pass", 0), ("raise RuntimeError('failure')", 1),
+                                     ("raise SystemExit(3)", 3)):
+                with self.subTest(jobs=jobs, tail=tail, ending=ending):
+                    command = (*self.script("nested/test script.py", (
+                        "import __main__, json, os, pathlib, signal, sys\n"
+                        "import sibling\n"
+                        "handler = signal.getsignal(getattr(signal, 'SIGBREAK', signal.SIGTERM))\n"
+                        "assert callable(handler), 'SIGBREAK handler is not callable'\n"
+                        "pathlib.Path('execution.json').write_text(json.dumps([\n"
+                        "    sys.argv, __name__, __main__.__dict__ is globals(), os.getcwd(),\n"
+                        "    sys.flags.dont_write_bytecode, sys.flags.isolated, sibling.VALUE]))\n"
+                    ) + ending + "\n"), *arguments)
+                    children = []
+                    original_popen = subprocess.Popen
+
+                    def record(argv, **kwargs):
+                        child = original_popen(argv, **kwargs)
+                        children.append(child)
+                        self.addCleanup(self.reap_child, child)
+                        return child
+
+                    with patch.object(gate.subprocess, "Popen", record), self.break_launcher(), \
+                            contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        code = gate.run_python_tests(self.root, [command], jobs, (command,) if tail else ())
+                    self.assertEqual(code, int(expected != 0))
+                    self.assertEqual([child.returncode for child in children], [expected])
+                    self.assertEqual(json.loads((self.root / "execution.json").read_text()), [
+                        list(command), "__main__", True, str(self.root), 1, 0, "sibling imported",
+                    ])
+                    self.assertFalse((self.root / "nested/__pycache__").exists())
+
+    def test_break_launcher_reports_missing_and_invalid_scripts(self):
+        self.script("invalid.py", "this is not valid Python!\n")
+        for name in ("missing.py", "invalid.py"):
+            with self.subTest(name=name), self.break_launcher():
+                processes = gate.ActiveProcesses()
+                self.addCleanup(processes.stop)
+                code, out, _ = gate._run_python_test_buffered(self.root, (name,), processes)
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("SyntaxError" if name == "invalid.py" else "No such file", out)
+
+    def test_break_launcher_preserves_safe_path(self):
+        command = self.script("test_safe_path.py", (
+            "import json, pathlib, sys\n"
+            "pathlib.Path('safe-path.json').write_text(json.dumps([\n"
+            "    sys.argv, sys.path, sys.flags.safe_path, sys.flags.isolated]))\n"
+        ))
+        with patch.dict(os.environ, PYTHONSAFEPATH="1"):
+            baseline = subprocess.run([sys.executable, "-B", *command], cwd=self.root,
+                                      capture_output=True, text=True, check=False)
+            self.assertEqual(baseline.returncode, 0, baseline.stdout + baseline.stderr)
+            expected = json.loads((self.root / "safe-path.json").read_text())
+            for jobs in (1, 2):
+                with self.subTest(jobs=jobs), self.break_launcher(), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(gate.run_python_tests(self.root, [command], jobs), 0)
+                self.assertEqual(json.loads((self.root / "safe-path.json").read_text()), expected)
 
     def barrier_pair(self):
         # Each script creates its own marker, then waits for the other's. Both can
