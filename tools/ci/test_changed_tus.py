@@ -3340,6 +3340,97 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertEqual(len(report["unfinished"]["tidy"]), 1)
         self.assertEqual(report["progress"]["phases"]["compile"], {"total": 3, "finished": 3})
 
+    def write_tidy_timings(self, seconds_by_file, text=None):
+        path = self.root / "tools/ci/fast_tidy_timings.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text if text is not None else json.dumps(
+            {"version": 1, "tidy_seconds": seconds_by_file}), encoding="utf-8")
+
+    def tidied_files(self):
+        return [Path(c[-1]) for c, _ in self.commands if "-p" in c and "-quiet" in c]
+
+    def test_ci_slow_recorded_tidy_unit_after_a_long_scan_is_unjudged_not_budget_exceeded(self):
+        # The #1806 shape: the scans use most of the budget, the compile is short
+        # and the one slow tidy unit cannot fit what is left.
+        clang = self.budget_databases(clang_variants=2)
+        self.write_tidy_timings({"src/a with spaces.cpp": 400})
+        clock = self.fake_clock()
+
+        def slow(command, directory, check=True):
+            if "-M" in command:
+                clock.now += 50
+            elif command[0] == "ccache":
+                clock.now += 10
+            elif "-p" in command and command[-1] == str(self.a):
+                clock.now += 400
+            return self.fake_execute(command, directory, check)
+
+        with patch.object(tus, "execute", side_effect=slow):
+            code = self.run_ci(full_selection=True, clang_build_dir=clang, jobs=1,
+                               time_budget_seconds=700)
+        report = self.ci_evidence()
+        self.assertNotEqual(report["status"], "budget_exceeded")
+        self.assertEqual(report["status"], "unjudged")
+        self.assertEqual(code, tus.CI_UNJUDGED_EXIT_STATUS)
+        self.assertTrue(report["reason"].startswith("unjudged: src/a with spaces.cpp [variant 0]:"))
+        self.assertEqual([u["unit"] for u in report["unjudged"]], ["src/a with spaces.cpp [variant 0]"])
+        self.assertEqual(report["unjudged"][0]["recorded_tidy_seconds"], 400)
+        self.assertGreater(report["unjudged"][0]["remaining_seconds"], 0)
+        self.assertLess(report["unjudged"][0]["remaining_seconds"], 400)
+        self.assertIn("unjudged: src/a with spaces.cpp [variant 0]", self.ci_log)
+        self.assertNotIn("budget_exceeded", self.ci_log)
+        # The unjudged unit is never tidied; the others still are and keep their names.
+        self.assertEqual(self.tidied_files(), [self.b])
+        self.assertFalse(any(str(self.root / "scratch") in " ".join(map(str, c)) and "tidy-0" in " ".join(map(str, c))
+                             for c, _ in self.commands))
+        self.assertEqual(report["progress"]["phases"]["tidy"], {"total": 1, "finished": 1})
+        self.assertEqual(list(report["progress"]["unit_seconds"]["tidy"]), ["src/b.cpp [variant 1]"])
+        self.assertEqual(report["progress"]["phases"]["compile"], {"total": 3, "finished": 3})
+
+    def test_ci_unjudged_is_never_reported_as_a_pass_even_when_every_tidy_unit_is_skipped(self):
+        clang = self.budget_databases(clang_variants=2)
+        self.write_tidy_timings({"src/a with spaces.cpp": 5000, "src/b.cpp": 5000})
+        self.assertEqual(self.run_ci(full_selection=True, clang_build_dir=clang), tus.CI_UNJUDGED_EXIT_STATUS)
+        report = self.ci_evidence()
+        self.assertEqual(report["status"], "unjudged")
+        self.assertEqual(len(report["unjudged"]), 2)
+        self.assertEqual(self.tidied_files(), [])
+        self.assertEqual(report["progress"]["phases"]["tidy"], {"total": 0, "finished": 0})
+        self.assertIn("unjudged: src/a with spaces.cpp [variant 0], src/b.cpp [variant 1]", report["reason"])
+
+    def test_ci_recorded_tidy_time_that_fits_the_budget_is_still_tidied_and_passes(self):
+        clang = self.budget_databases(clang_variants=2)
+        self.write_tidy_timings({"src/a with spaces.cpp": 5, "src/b.cpp": 5})
+        self.assertEqual(self.run_ci(full_selection=True, clang_build_dir=clang), 0)
+        report = self.ci_evidence()
+        self.assertEqual(report["status"], "passed")
+        self.assertNotIn("unjudged", report)
+        self.assertCountEqual(self.tidied_files(), [self.a, self.b])
+
+    def test_ci_tidy_timings_file_is_validated_and_a_missing_one_records_nothing(self):
+        self.assertEqual(tus.load_tidy_timings(self.root), {})
+        for text in ("not json", "[]", '{"version": 2, "tidy_seconds": {}}', '{"version": 1}',
+                     '{"version": 1, "tidy_seconds": {"src/a.cpp": 0}}',
+                     '{"version": 1, "tidy_seconds": {"src/a.cpp": true}}',
+                     '{"version": 1, "tidy_seconds": {"src/a.cpp": "5"}}',
+                     '{"version": 1, "tidy_seconds": {"src/a.cpp": Infinity}}'):
+            with self.subTest(text=text):
+                self.write_tidy_timings(None, text)
+                with self.assertRaisesRegex(tus.SelectionError, "fast_tidy_timings.json"):
+                    tus.load_tidy_timings(self.root)
+        self.write_tidy_timings(None, "not json")
+        self.assertEqual(self.run_ci(), 1)
+        self.assertIn("fast_tidy_timings.json", self.ci_evidence()["error"])
+
+    def test_ci_checked_in_tidy_timings_record_the_slow_render_smoke_unit(self):
+        timings = tus.load_tidy_timings(ROOT)
+        self.assertIn("test/rendering/render_smoke_test.cpp", timings)
+        self.assertTrue((ROOT / "test/rendering/render_smoke_test.cpp").is_file())
+        # The #1806 numbers: 684 s of scans and a 74 s compile leave 441 s of 1200.
+        self.assertGreaterEqual(timings["test/rendering/render_smoke_test.cpp"], 441)
+        entry = {"file": ROOT / "test/rendering/render_smoke_test.cpp"}
+        self.assertEqual(list(tus.tidy_unjudged(ROOT, [entry], timings, 1200 - 684 - 74)), [0])
+
     def test_ci_budget_kills_a_hung_tool_at_the_deadline(self):
         clock = self.fake_clock()
         timeouts = []
