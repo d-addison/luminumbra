@@ -68,6 +68,32 @@ or warm runs without hits are unevaluated (exit 3); malformed input, a malformed
 repeated completion marker, or a marker before the last summary exits 2. All supplied runs must pass for
 exit 0. Store skip counters explain why a cold run may have stored nothing.
 
+### Cold, warm and corrupt identity
+
+Counters do not prove the cache is safe: the same fixed capture must render the same
+pixels with an empty cache, a populated cache and a cache with a damaged entry.
+`tools/perf/run_shader_cache_identity.py` runs one fixed capture (`--render-benchmark`
+with a screenshot) three times against one cache directory. The corrupt run starts
+after the driver damages the largest entry (`--corrupt-entries N|all`, and
+`--corrupt-mode flip|truncate|garbage`). Every client command carries `--hidden-window`
+and `--no-audio`; `--dry-run` prints the plan without starting anything.
+
+```sh
+python3 -I -B tools/perf/run_shader_cache_identity.py --client <client> --out <new-dir> --dry-run
+python3 -I -B tools/perf/run_shader_cache_identity.py --client <client> --out <new-dir>
+python3 -I -B tools/perf/check_shader_cache_identity.py <new-dir> --json
+```
+
+The validator requires the warm and corrupt captures to equal the cold capture
+(exact pixels by default; `--max-channel-delta` and `--max-differing-fraction`
+declare a tolerance), requires the warm run to hit the cache, and requires the
+corrupt run to refuse at least as many entries as were damaged, store the
+rebuilds and replace every damaged file. A pixel mismatch, a missing refusal, a
+damaged entry left unchanged or a warm run without hits exits 1. A driver that
+reports no program binary formats yields exit 3 (unevaluated) for the cache claims,
+never exit 0, while pixel identity is still checked. A uniform reference capture is
+also unevaluated, because identical blank images prove nothing.
+
 ## Local commands
 
 Use the `perf` preset for comparable measurements and `profile` when collecting a
