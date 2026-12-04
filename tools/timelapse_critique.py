@@ -36,8 +36,8 @@ T = {
     "weather_min_exceedances": 3,  # a single legitimate front cannot block
 }
 NATIVE_CHECKS = ("twilight_cliff", "clear_moon_night_underexposed", "weather_churn",
-                 "predawn_glow", "night_horizon_row_step", "water_above_horizon",
-                 "water_near_vertical", "frame_health", "edge_black_wedge", "bright_specks")
+                 "predawn_glow", "night_horizon_row_step", "night_horizon_bright_band",
+                 "water_above_horizon", "water_near_vertical", "frame_health", "edge_black_wedge", "bright_specks")
 HARD_FLAGS = {"NATIVE_TWILIGHT_CLIFF", "TWILIGHT_CLIFF", "CLEAR_MOON_NIGHT_UNDEREXPOSED", "WEATHER_CHURN"}
 HARD_FLAGS.update("NATIVE_" + identifier.upper() for identifier in NATIVE_CHECKS)
 # --strict also rejects a native check that is not a pass (unmeasured, unjudged, missing
@@ -46,13 +46,25 @@ HARD_FLAGS.update("NATIVE_UNMEASURED_" + identifier.upper() for identifier in NA
 # Checks every complete verdict carries, by capture mode (the engine's required set;
 # the band checks after twilight_cliff appear only when their inputs exist). An absent
 # mandatory check or a check id outside NATIVE_CHECKS is also a hard flag, so an empty
-# or incomplete list cannot qualify as a pass.
+# or incomplete list cannot qualify as a pass. In a time-lapse verdict the frame records
+# also owe the band checks whose input some frame carries (BAND_CHECK_INPUTS); omitting
+# one is an absent check too.
 DEFECT_CHECKS = ("frame_health", "edge_black_wedge", "bright_specks")
 MANDATORY_CHECKS = {
     "timelapse": ("twilight_cliff", "clear_moon_night_underexposed", "weather_churn") + DEFECT_CHECKS,
     "survey": DEFECT_CHECKS,
 }
-HARD_FLAGS.update("NATIVE_MISSING_" + identifier.upper() for identifier in MANDATORY_CHECKS["timelapse"])
+# Frame-record key whose presence (non-null) in any frame obliges the engine to emit these
+# checks, mirroring AppendBandChecks in CaptureVerdict.cpp and recompute_band_checks in
+# tools/release/validate_release_gates.py. Timelapse mode only.
+BAND_CHECK_INPUTS = {
+    "horizon_glow": ("predawn_glow",),
+    "horizon_row_step_excess": ("night_horizon_row_step",),
+    "water_mesh_horizon": ("water_above_horizon", "water_near_vertical"),
+}
+HARD_FLAGS.update("NATIVE_MISSING_" + identifier.upper()
+                  for identifier in MANDATORY_CHECKS["timelapse"] + tuple(
+                      check for checks in BAND_CHECK_INPUTS.values() for check in checks))
 HARD_FLAGS.add("NATIVE_UNKNOWN_CHECK")
 HARD_FLAGS.update(("NATIVE_VERDICT_FAIL", "NATIVE_VERDICT_UNMEASURED", "NATIVE_VERDICT_INVALID"))
 # Offline capture bounds: at most 10k frames, 16M pixels/frame, 1MiB/manifest.
@@ -108,6 +120,7 @@ VERDICT_FRAME_BYTES = _object_bytes({
     "sky_band_luma": VERDICT_DOUBLE_BYTES,
     "horizon_row_step_excess": VERDICT_DOUBLE_BYTES,
     "horizon_bright_band_excess": VERDICT_DOUBLE_BYTES,
+    "horizon_band_unsupported": len("false"),
     "horizon_glow": _object_bytes(dict(judged=5, excess_rgb=2+3*VERDICT_DOUBLE_BYTES+2,
         excess_luma=VERDICT_DOUBLE_BYTES, chroma_ratio=VERDICT_DOUBLE_BYTES,
         peak_column_fraction=VERDICT_DOUBLE_BYTES)),
@@ -146,6 +159,7 @@ VERDICT_BAND_CHECK_BYTES = sum(_check_bytes(identifier, VERDICT_DOUBLE_BYTES, VE
     2+len(detail)) for identifier, detail in (
     ("predawn_glow", "maximum judged horizon glow excess: sun < -18"),
     ("night_horizon_row_step", "maximum judged horizon row step excess: sun < -18"),
+    ("night_horizon_bright_band", "maximum judged horizon bright band excess: sun < -18"),
     ("water_above_horizon", "tilted chunk water triangles entirely above the eye plane"),
     ("water_near_vertical", "near-vertical nondegenerate chunk water triangles")))
 VERDICT_BAND_CHECK_BYTES += _object_bytes(dict(achromatic_frames=VERDICT_COUNT_BYTES,
@@ -182,7 +196,7 @@ VERDICT_TOP_LEVEL_BYTES = 1+_object_bytes(dict(
 VERDICT_PRODUCER_BYTES = (VERDICT_TOP_LEVEL_BYTES + MAX_FRAMES*(VERDICT_FRAME_BYTES+1)-1
                           + VERDICT_TWILIGHT_BYTES + VERDICT_MOON_BYTES + VERDICT_CHURN_BYTES
                           + VERDICT_HEALTH_BYTES + VERDICT_REFUSAL_BYTES + VERDICT_BAND_CHECK_BYTES
-                          + VERDICT_EDGE_CHECK_BYTES + VERDICT_SPECK_CHECK_BYTES + 10)  # Commas between eleven checks.
+                          + VERDICT_EDGE_CHECK_BYTES + VERDICT_SPECK_CHECK_BYTES + 11)  # Commas between twelve checks.
 VERDICT_SAFETY_PERCENT = 25  # Allow serialization growth beyond the counted schema.
 VERDICT_MIB = 1024*1024
 MAX_VERDICT_BYTES = ((VERDICT_PRODUCER_BYTES*(100+VERDICT_SAFETY_PERCENT)
@@ -444,6 +458,12 @@ def md(report):
     return "\n".join(lines)
 
 
+def owed_band_checks(records):
+    """Band checks that the frame records oblige a time-lapse verdict to carry."""
+    return tuple(check for key, checks in BAND_CHECK_INPUTS.items()
+                 if any(record.get(key) is not None for record in records) for check in checks)
+
+
 def read_native_verdict(path):
     with regular_file(path) as stream:
         data = stream.read(MAX_VERDICT_BYTES + 1)
@@ -455,6 +475,10 @@ def read_native_verdict(path):
     checks = native.get("checks", [])
     if not isinstance(checks, list) or any(not isinstance(check, dict) for check in checks):
         raise ValueError("native verdict checks must be objects in an array")
+    records = native.get("frame_records")
+    if records is not None and (not isinstance(records, list)
+                                or any(not isinstance(record, dict) for record in records)):
+        raise ValueError("native verdict frame_records must be objects in an array")
     twilight = next((check for check in checks if check.get("id") == "twilight_cliff"), {})
     known = {}
     for check in checks:
@@ -471,8 +495,11 @@ def read_native_verdict(path):
         elif status != "pass":
             flags.append("NATIVE_UNMEASURED_" + identifier.upper())
     # Any mode but "survey" is held to the full time-lapse set, so a malformed mode fails closed.
-    mandatory = MANDATORY_CHECKS["survey" if native.get("mode") == "survey" else "timelapse"]
-    flags.extend("NATIVE_MISSING_" + identifier.upper() for identifier in mandatory if identifier not in known)
+    survey = native.get("mode") == "survey"
+    mandatory = MANDATORY_CHECKS["survey" if survey else "timelapse"]
+    owed = () if survey else owed_band_checks(records or ())
+    flags.extend("NATIVE_MISSING_" + identifier.upper() for identifier in mandatory + owed
+                 if identifier not in known)
     if any(check.get("id") not in NATIVE_CHECKS for check in checks):
         flags.append("NATIVE_UNKNOWN_CHECK")
     verdict = native.get("verdict")

@@ -904,6 +904,10 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                                 Luminumbra::Rendering::MeasureHorizonGlow(px, vw, vh, horizon_row);
                             const auto row_step = Luminumbra::Rendering::MeasureHorizonRowStep(
                                 px, vw, vh, horizon_row);
+                            // A size the helpers cannot take must stay visible: the verdict
+                            // reports the band checks unmeasured instead of omitting them.
+                            metrics.horizon_band_unsupported =
+                                !Luminumbra::Rendering::SkyBandDimensionsSupported(vw, vh);
                             if (glow.judged) {
                                 metrics.horizon_glow = glow;
                             }

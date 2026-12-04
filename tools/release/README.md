@@ -425,7 +425,10 @@ entries. Each record has exactly `simulation_tick` (uint64 integer),
 `wind_direction_degrees` ([-360, 360]), `mean_display_luma` ([0, 255]),
 `ground_band_luma` and `sky_band_luma` (null or a finite number in [0, 255]),
 `horizon_row_step_excess` and `horizon_bright_band_excess` (null or finite numbers),
-`horizon_glow`, `water_mesh_horizon`, `frame_health` (string of at most 512 characters),
+`horizon_band_unsupported` (boolean; true when the capture dimensions are outside what the
+horizon band audit can measure, and then the three band measurements above and `horizon_glow`
+must be null; a record without this key comes from an engine that predates band coverage
+reporting and is refused with a recapture instruction), `horizon_glow`, `water_mesh_horizon`, `frame_health` (string of at most 512 characters),
 `frame_health_flags`, `analysis_width`, `analysis_height`, `edge_black` and `bright_specks`.
 The flags object has exactly the boolean fields `anomalous`, `likely_black_frame`,
 `likely_unlit`, `likely_blown`, `likely_edge_black_wedge` and `likely_bright_specks`.
@@ -455,17 +458,27 @@ non-empty unique string IDs, plus these check-specific fields:
 | `clear_moon_night_underexposed` | `sky_band_min_luma`, `ground_band_min_luma` |
 | `predawn_glow` | `achromatic_frames`, `max_chroma_ratio`, `first_flagged_frame` |
 | `night_horizon_row_step` | `bright_band_max_excess` |
+| `night_horizon_bright_band` | none |
 | `water_above_horizon` | `max_above_horizon_triangles` |
 
 Every report requires `weather_pin` equal to `clear` or `none`; in timelapse mode
 it must match the twilight check's pin. Timelapse requires `twilight_cliff`,
 `clear_moon_night_underexposed`, `weather_churn`, `frame_health`, `edge_black_wedge`
-and `bright_specks`; survey requires the last three. The four band/water checks
+and `bright_specks`; survey requires the last three. The five band/water checks
 are emitted only in timelapse mode when their inputs occur in a frame record:
-`horizon_glow` requires `predawn_glow`, `horizon_row_step_excess` requires
-`night_horizon_row_step`, and `water_mesh_horizon` requires both `water_above_horizon`
+`horizon_glow` or `horizon_band_unsupported` requires `predawn_glow`,
+`horizon_row_step_excess` or `horizon_band_unsupported` requires `night_horizon_row_step`
+and `night_horizon_bright_band`, and `water_mesh_horizon` requires both `water_above_horizon`
 and `water_near_vertical`. Missing conditional checks and checks without inputs
-are refused. Survey does not emit these four checks even when records carry inputs.
+are refused. Survey does not emit these five checks even when records carry inputs.
+A night frame without a sample counts as unsampled for each horizon band check (glow:
+no judged glow; row step: no row step excess; bright band: no row step or bright band
+excess) and leaves that check `unmeasured` unless a measured excess in another frame
+fails it. A night frame with `horizon_band_unsupported` true carries no band sample, so
+it is such an unsampled frame and a verdict containing one cannot pass. An unsupported
+daylight frame is not an applicable frame: it only owes the three checks, so a capture
+whose night frames were all sampled still passes. Reports from before this field existed lack the key
+and are refused as not containing exactly the engine frame fields; they must be regenerated.
 
 Each status must be `pass` and its measured values must pass the engine's fixed
 limits: twilight ratio >= 0.40; moon luma in [0, 255] and >= 35.0; frame health
@@ -486,7 +499,7 @@ cannot pass. Every reported limit must equal the corresponding engine constant.
 The validator recomputes twilight, clear moon-night luma and weather churn from
 `frame_records` with the engine's math, including twilight passage splitting,
 crossing interpolation, weather eligibility, sky/ground diagnostics, moon band minima,
-and all four conditional band/water checks. Reported
+and all five conditional band/water checks. Reported
 measurements and twilight passage fields must match those recomputed values.
 Floating measurements use `math.isclose` with both relative and absolute tolerance
 `1e-9`, solely to allow decimal rounding of the engine's round-trip doubles.
