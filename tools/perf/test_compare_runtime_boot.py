@@ -290,29 +290,29 @@ class CompareRuntimeBootTests(unittest.TestCase):
         self.assertIn("at least one", result.stderr)
 
     def test_runner_and_recorder_wiring(self):
-        runner = (ROOT / "test/performance/run_runtime_boot_metrics.ps1").read_text()
+        runner = (ROOT / "test/performance/run_runtime_boot_metrics.ps1").read_text(encoding="utf-8")
         self.assertIn('[ValidateSet("none", "fill", "warm")]', runner)
         self.assertIn('[string]$CacheRole = "none"', runner)
         self.assertIn("compare_runtime_boot.py", runner)
         self.assertIn('"--$CacheRole"', runner)
         self.assertIn("shader_cache = $metrics.shader_cache", runner)
-        recorder = (ROOT / "src/luminumbra_client/app/RuntimeStateRecorder.cpp").read_text()
+        recorder = (ROOT / "src/luminumbra_client/app/RuntimeStateRecorder.cpp").read_text(encoding="utf-8")
         self.assertIn("luminumbra.runtime_boot.v2", recorder)
         self.assertIn(r'\"shader_cache\"', recorder)
         self.assertIn("FormatSummaryJson(", recorder)
-        workflow = (ROOT / ".github/workflows/performance.yml").read_text()
+        workflow = (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
         self.assertIn("python tools/perf/test_compare_runtime_boot.py", workflow)
 
     def test_schema_and_field_order_match_cpp_literal(self):
         module = runpy.run_path(str(TOOL))
-        source = (ROOT / "test/rendering/ProgramBinaryCache_test.cpp").read_text()
+        source = (ROOT / "test/rendering/ProgramBinaryCache_test.cpp").read_text(encoding="utf-8")
         match = re.search(r'const std::string enabled_json\s*=\s*(.*?);', source, re.S)
         self.assertIsNotNone(match)
         fragments = re.findall(r'"(?:[^"\\]|\\.)*"', match.group(1))
         literal = "".join(json.loads(fragment) for fragment in fragments)
         self.assertEqual(tuple(json.loads(literal)), module["CACHE_FIELDS"])
         self.assertEqual(module["CAPTURE_SCHEMA"], capture()["schema"])
-        recorder_test = (ROOT / "test/rendering/RuntimeBootShaderCache_test.cpp").read_text()
+        recorder_test = (ROOT / "test/rendering/RuntimeBootShaderCache_test.cpp").read_text(encoding="utf-8")
         self.assertIn('"luminumbra.runtime_boot.v2"', recorder_test)
 
 
