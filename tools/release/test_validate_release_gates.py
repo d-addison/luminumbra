@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import io
@@ -299,24 +300,24 @@ def derive_checks(report: dict) -> None:
     def entry(name, measured, limit, status, **extras):
         return dict(id=name, measured=measured, limit=limit, status=status,
                     detail="within limit", **extras)
+    def verdict_of(value, limit, complete=True):
+        # A measured excess fails; otherwise every applicable (night) frame must be sampled.
+        # An unsupported-dimension night frame carries no sample, so it is never complete.
+        return ("fail" if value is not None and value > limit
+                else "unmeasured" if value is None or not complete else "pass")
     optional = []
     night_frames = [(i, f) for i, f in enumerate(frames) if f["sun_elevation_degrees"] < -18]
-    # Unaudited (unsupported-dimension) night frames can hide a defect: a measured excess
-    # still fails, anything else is unmeasured.
-    unaudited = any(f["horizon_band_unsupported"] for _, f in night_frames)
-    def verdict_of(value, limit):
-        return ("fail" if value is not None and value > limit
-                else "unmeasured" if value is None or unaudited else "pass")
-    def shown(value, limit):
-        return None if verdict_of(value, limit) == "unmeasured" else value
+    # A capture whose dimensions the band audit cannot take still owes the checks, even when
+    # the unsupported frame is daylight (which is not an applicable frame itself).
     owed = any(f["horizon_band_unsupported"] for f in frames)
     if owed or any(f["horizon_glow"] is not None for f in frames):
         judged = [(i, f["horizon_glow"]) for i, f in night_frames
                   if f["horizon_glow"] is not None and f["horizon_glow"]["judged"]]
         flagged = [(i, g) for i, g in judged if g["excess_luma"] > 2.0]
         top = max((g["excess_luma"] for _, g in judged), default=None)
+        status = verdict_of(top, 2.0, len(judged) == len(night_frames))
         optional.append(entry(
-            "predawn_glow", shown(top, 2.0), 2.0, verdict_of(top, 2.0),
+            "predawn_glow", None if status == "unmeasured" else top, 2.0, status,
             achromatic_frames=sum(g["chroma_ratio"] <= .35 for _, g in flagged),
             max_chroma_ratio=max((g["chroma_ratio"] for _, g in judged), default=None) if judged else None,
             first_flagged_frame=flagged[0][0] if flagged else None))
@@ -327,15 +328,18 @@ def derive_checks(report: dict) -> None:
                  if f["horizon_row_step_excess"] is not None
                  and f["horizon_bright_band_excess"] is not None]
         top = max(steps, default=None)
-        optional.append(entry("night_horizon_row_step", shown(top, .75), .75, verdict_of(top, .75),
+        status = verdict_of(top, .75, len(steps) == len(night_frames))
+        optional.append(entry("night_horizon_row_step", None if status == "unmeasured" else top, .75, status,
                               bright_band_max_excess=max(bands, default=None)))
-        optional.append(entry("night_horizon_bright_band", shown(max(bands, default=None), 10.0), 10.0,
-                              verdict_of(max(bands, default=None), 10.0)))
+        top = max(bands, default=None)
+        status = verdict_of(top, 10.0, len(bands) == len(night_frames))
+        optional.append(entry("night_horizon_bright_band", None if status == "unmeasured" else top, 10.0,
+                              status))
     meshes = [f["water_mesh_horizon"] for f in frames if f["water_mesh_horizon"] is not None]
     if meshes:
         tilted = max(m["tilted_above_horizon_triangles"] for m in meshes)
         vertical = max(m["near_vertical_triangles"] for m in meshes)
-        unaudited = any(m["unaudited_chunks"] for m in meshes)
+        unaudited = any(m["unaudited_chunks"] for m in meshes) or len(meshes) != len(frames)
         for name, count, extras in (
                 ("water_above_horizon", tilted, dict(max_above_horizon_triangles=max(
                     m["above_horizon_triangles"] for m in meshes))),
@@ -732,11 +736,18 @@ class RecordTests(unittest.TestCase):
 
     def test_writer_defect_metrics_and_bounds(self):
         self.validate(verdict())
-        for width, height in ((0, 0), (1, 1), (2**31 - 1, 2**31 - 1)):
+        for width, height in ((1, 1), (2**31 - 1, 2**31 - 1)):
             report = verdict()
             report["frame_records"][0].update(analysis_width=width, analysis_height=height)
             report["frame_records"][0]["bright_specks"]["evaluated"] = width > 0 and height > 0
             self.validate(report)
+        # An empty analysis image is a valid record, but a frame never scanned leaves both
+        # defect checks unmeasured rather than passing on the other frames alone.
+        report = verdict()
+        report["frame_records"][0].update(analysis_width=0, analysis_height=0)
+        report["frame_records"][0]["bright_specks"]["evaluated"] = False
+        self.assertEqual(gate.validate_frame_records(report["frame_records"], "timelapse", "capture.json"), 0)
+        self.refuse(report, "without analysis pixels")
         changes = ({"analysis_width": 0}, {"analysis_height": 0}, {"analysis_width": 2**31},
                    {"analysis_height": 2**31}, {"edge_black": {"pixels": 640001}},
                    {"edge_black": {"fraction": .01}}, {"edge_black": {"ring_luma": .1}},
@@ -784,7 +795,19 @@ class RecordTests(unittest.TestCase):
         frame = report["frame_records"][0]
         frame.update(analysis_width=0, analysis_height=0)
         frame["bright_specks"]["evaluated"] = False
-        self.validate(report)  # The other three frames were scanned.
+        # The other three frames were scanned, but an unscanned applicable frame means both
+        # defect checks are unmeasured, exactly as CaptureVerdict.cpp's DefectCheck reports.
+        self.refuse(report, "edge_black_wedge.*without analysis pixels")
+        checks = {check["id"]: check for check in report["checks"]}
+        anomalous = 0
+        with self.assertRaisesRegex(gate.GateError, "bright_specks.*without analysis pixels"):
+            gate.validate_check_values(checks["bright_specks"], report["frame_records"], anomalous, "capture.json")
+        # A frame with live precipitation is not a speck candidate, so an unscanned wet frame
+        # leaves bright_specks measured (edge_black_wedge still applies to every frame).
+        frame["bright_specks"]["precipitation_particles"] = 1
+        gate.validate_check_values(checks["bright_specks"], report["frame_records"], anomalous, "capture.json")
+        self.refuse(report, "edge_black_wedge.*without analysis pixels")
+        frame["bright_specks"]["precipitation_particles"] = 0
         frame["bright_specks"]["evaluated"] = True
         self.refuse(report, "evaluated")
         for frame in report["frame_records"]:
@@ -1071,6 +1094,82 @@ class RecordTests(unittest.TestCase):
                 (root / f"{index}.json").write_bytes(b"{}")
             with self.assertRaisesRegex(gate.GateError, "too many files"):
                 gate.read_verdict_directory(root)
+
+    def test_directory_membership_change_during_read_is_refused(self):
+        data = json.dumps(verdict()).encode()
+        original = gate.read_verdict_file
+        for fallback in (False, True):
+            for change in ("added", "removed", "renamed"):
+                with self.subTest(change=change, path_listing=fallback), \
+                        tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    (root / "a.json").write_bytes(data)
+                    (root / "b.json").write_bytes(data)
+                    reads = []
+
+                    def read_then_change(path_root, name, directory_fd):
+                        result = original(path_root, name, directory_fd)
+                        reads.append(name)
+                        if len(reads) == 2:
+                            if change == "added":
+                                (root / "late.json").write_bytes(data)
+                            elif change == "removed":
+                                (root / "a.json").unlink()
+                            else:
+                                (root / "a.json").rename(root / "z.json")
+                        return result
+
+                    patches = [mock.patch.object(gate, "read_verdict_file", read_then_change)]
+                    if fallback:
+                        patches.append(mock.patch.object(gate.os, "supports_dir_fd", set()))
+                    with contextlib.ExitStack() as stack:
+                        for patch in patches:
+                            stack.enter_context(patch)
+                        with self.assertRaisesRegex(gate.GateError, "changed while reading"):
+                            gate.validate_native_verdicts(root, VERSION, (COMMIT,))
+                        self.assertEqual(reads, ["a.json", "b.json"])
+
+    def test_directory_non_json_changes_during_read_are_ignored(self):
+        data = json.dumps(verdict()).encode()
+        original = gate.read_verdict_file
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "a.json").write_bytes(data)
+
+            def read_then_add_other(path_root, name, directory_fd):
+                result = original(path_root, name, directory_fd)
+                (root / "notes.txt").write_bytes(b"unrelated")
+                return result
+
+            with mock.patch.object(gate, "read_verdict_file", read_then_add_other):
+                self.assertEqual(gate.validate_native_verdicts(root, VERSION, (COMMIT,)), ["a.json"])
+
+    def test_verdict_directory_view_reads_one_file_per_lookup_without_caching(self):
+        data = json.dumps(verdict()).encode()
+        original = gate.read_verdict_file
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("b.json", "a.json"):
+                (root / name).write_bytes(data)
+            reads = []
+
+            def counting(path_root, name, directory_fd):
+                reads.append(name)
+                return original(path_root, name, directory_fd)
+
+            with mock.patch.object(gate, "read_verdict_file", counting), \
+                    gate.open_verdict_directory(root) as view:
+                self.assertEqual(list(view), ["a.json", "b.json"])
+                self.assertEqual(len(view), 2)
+                self.assertIn("a.json", view)
+                self.assertNotIn("c.json", view)
+                self.assertEqual(reads, [])
+                self.assertEqual(view["a.json"], data)
+                self.assertEqual(view["a.json"], data)
+                self.assertEqual(reads, ["a.json", "a.json"])
+                with self.assertRaises(KeyError):
+                    view["c.json"]
+                view.verify_unchanged()
 
     def assert_frame_mismatch(self, report, index):
         sync_defect_flags(report["frame_records"])
@@ -1817,6 +1916,8 @@ class RecordTests(unittest.TestCase):
             "near_vertical_triangles": vertical, "triangles": 10, "unaudited_chunks": 0}
         frames[0]["water_mesh_horizon"] = mesh(3, 0, 0)
         frames[1]["water_mesh_horizon"] = mesh(5, 0, 0)
+        frames[2]["water_mesh_horizon"] = mesh(0, 0, 0)
+        frames[3]["water_mesh_horizon"] = mesh(0, 0, 0)
         derive_checks(report)
         return report
 
@@ -1996,6 +2097,49 @@ class RecordTests(unittest.TestCase):
         derive_checks(unmeasured)
         self.assertEqual(self.by_id(unmeasured, "predawn_glow")["status"], "unmeasured")
         self.refuse(unmeasured, "predawn_glow.*is not 'pass'")
+
+    def test_band_checks_with_missing_applicable_samples_are_unmeasured(self):
+        # Night frames are 2 and 3; the daytime frames 0 and 1 never owed a glow or step sample.
+        self.validate(self.band_report())
+        unjudged = lambda f: f[3].update(horizon_glow=dict(f[3]["horizon_glow"], judged=False))
+        cases = {
+            "glow absent": (("predawn_glow",), lambda f: f[3].update(horizon_glow=None)),
+            "glow unjudged": (("predawn_glow",), unjudged),
+            "step absent": (("night_horizon_row_step",), lambda f: f[3].update(
+                horizon_row_step_excess=None, horizon_bright_band_excess=None)),
+            "water absent": (("water_above_horizon", "water_near_vertical"),
+                             lambda f: f[3].update(water_mesh_horizon=None)),
+        }
+        for label, (names, mutate) in cases.items():
+            report = self.band_report()
+            mutate(report["frame_records"])
+            derive_checks(report)
+            recomputed = gate.recompute_band_checks(report["frame_records"])
+            for name in names:
+                with self.subTest(case=label, check=name):
+                    # Measured samples exist, yet the mixed capture is not fully audited.
+                    self.assertEqual(self.by_id(report, name)["status"], "unmeasured")
+                    self.assertEqual(recomputed[name]["status"], "unmeasured")
+                    self.assertIsNone(recomputed[name]["measured"])
+                    first = copy.deepcopy(report)  # Validation reports the first non-pass check.
+                    first["checks"].sort(key=lambda check: check["id"] != name)
+                    self.refuse(first, name + ".*is not 'pass'")
+                    claimed = copy.deepcopy(first)
+                    self.by_id(claimed, name)["status"] = "pass"
+                    self.refuse(claimed, name + ".*status does not match the frame records")
+        # A measured excess still fails when other samples are missing.
+        report = self.band_report()
+        frames = report["frame_records"]
+        frames[2]["horizon_glow"].update(excess_luma=2.5)
+        frames[3]["horizon_glow"] = None
+        frames[2].update(horizon_row_step_excess=0.8)
+        frames[3].update(horizon_row_step_excess=None, horizon_bright_band_excess=None)
+        frames[1]["water_mesh_horizon"].update(tilted_above_horizon_triangles=2, above_horizon_triangles=5)
+        frames[3]["water_mesh_horizon"] = None
+        recomputed = gate.recompute_band_checks(frames)
+        for name in ("predawn_glow", "night_horizon_row_step", "water_above_horizon"):
+            self.assertEqual(recomputed[name]["status"], "fail", name)
+        self.assertEqual(recomputed["water_near_vertical"]["status"], "unmeasured")
 
     def test_band_glow_flags_count_achromatic_and_first_frame(self):
         report = self.band_report()

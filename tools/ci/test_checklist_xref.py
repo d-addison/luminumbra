@@ -445,6 +445,33 @@ class ReviewFollowupTests(unittest.TestCase):
         self.assertEqual(xref.unticked_items("- parent\n    # Heading\n      - [ ] code #200\n"), [])
         self.assertEqual(xref.unticked_items("- parent\n    ---\n      - [ ] code #200\n"), [])
 
+    def test_list_padding_over_four_spaces_makes_indented_code_not_a_task(self):
+        for body in ("-     [ ] example #200\n", "+     [ ] example #200\n", "1.     [ ] example #200\n",
+                     "12)      [ ] example #200\n", "-\t\t[ ] example #200\n", "-" + " " * 40 + "[ ] example #200\n",
+                     "  -     [ ] example #200\n", "> -     [ ] example #200\n",
+                     "- parent\n  -     [ ] example #200\n", "1. parent\n   1.     [ ] example #200\n",
+                     "-     [ ] example #200\n  lazy #201\n"):
+            with self.subTest(body=body):
+                self.assertEqual(xref.unticked_items(body), [])
+        self.assertEqual(xref.unticked_items("-     [ ] example #200\n- [ ] real #201\n"), ["real #201"])
+        self.assertEqual(xref.unticked_items("-     [ ] example #200\n\n- [ ] real #201\n"), ["real #201"])
+
+    def test_list_padding_up_to_four_spaces_stays_a_task(self):
+        for body, text in (("- [ ] a #200", "a #200"), ("-  [ ] a #200", "a #200"),
+                           ("-   [ ] a #200", "a #200"), ("-    [ ] a #200", "a #200"),
+                           ("-\t[ ] a #200", "a #200"), ("1.    [ ] a #200", "a #200"),
+                           ("> -    [ ] a #200", "a #200"), ("- parent\n  -    [ ] a #200", "a #200")):
+            with self.subTest(body=body):
+                self.assertEqual(xref.unticked_items(body), [text])
+
+    def test_indented_code_checkbox_references_cost_no_lookup(self):
+        api = XrefApi([tracking(1, "-     [ ] example #200\n\n- [ ] real #201\n")],
+                      {200: ("issue", "closed", None), 201: ("issue", "closed", None)})
+        report = scan(api)
+        self.assertEqual(api.lookups(), ["/issues/201"])
+        self.assertEqual(report.unticked, 1)
+        self.assertEqual([finding.text for finding in report.findings], ["real #201"])
+
     def test_indented_examples_inside_quotes_are_not_items(self):
         for body in (">     - [ ] ex #200\n", "> >     - [ ] ex #200\n",
                      "> - parent\n>\n>       - [ ] ex #200\n"):
@@ -556,6 +583,48 @@ class ReviewFollowupTests(unittest.TestCase):
 
     def test_inline_comment_spans_lazy_continuation(self):
         self.assertEqual(xref.unticked_items("> - [ ] ship <!-- retired #200\nand #201 --> now #202"), ["ship now #202"])
+
+    def test_escaped_comment_openers_stay_visible(self):
+        # An odd run of backslashes escapes the opener, so GitHub renders it
+        # literally and the references after it are visible.
+        for body, text, numbers in (
+                ("- [ ] #200 and \\<!-- #201 -->", "#200 and \\<!-- #201 -->", [200, 201]),
+                ("- [ ] #200 and \\\\\\<!-- #201 -->", "#200 and \\\\\\<!-- #201 -->", [200, 201]),
+                ("- [ ] a #200\n\\<!-- #201 -->", "a #200 \\<!-- #201 -->", [200, 201]),
+                ("- [ ] \\<!-- #201", "\\<!-- #201", [201])):
+            with self.subTest(body=body):
+                (item,) = xref.unticked_items(body)
+                self.assertEqual(item, text)
+                self.assertEqual(xref.item_references(item), numbers)
+
+    def test_even_backslashes_and_later_openers_still_start_comments(self):
+        self.assertEqual(xref.unticked_items("- [ ] #200 \\\\<!-- #201 --> x"), ["#200 \\\\ x"])
+        self.assertEqual(xref.unticked_items("- [ ] \\<!-- a --> b <!-- #201 --> c #202"),
+                         ["\\<!-- a --> b c #202"])
+        self.assertEqual(xref.unticked_items("- [ ] \\<!-- a <!-- #201 --> c #202"), ["\\<!-- a c #202"])
+        self.assertEqual(xref.unticked_items("- [ ] a <!-- #201 --> \\<!-- #202 -->"),
+                         ["a \\<!-- #202 -->"])
+
+    def test_removed_comments_separate_neighbouring_references(self):
+        for body, text in (("- [ ] #200<!-- note -->#201", "#200 #201"),
+                           ("- [ ] #200<!---->#201", "#200 #201"),
+                           ("- [ ] #200<!--a-->#201<!--b-->#202", "#200 #201 #202"),
+                           ("- [ ] #200<!-- note\n-->#201", "#200 #201"),
+                           ("- [ ] ship<!-- x -->now", "ship now")):
+            with self.subTest(body=body):
+                (item,) = xref.unticked_items(body)
+                self.assertEqual(item, text)
+        self.assertEqual(xref.item_references(xref.unticked_items("- [ ] #200<!-- note -->#201")[0]), [200, 201])
+
+    def test_escaped_opener_and_joined_comment_references_keep_item_incomplete(self):
+        api = XrefApi([tracking(1, "- [ ] #200 and \\<!-- #201 -->\n- [ ] #202<!-- note -->#203\n")],
+                      {200: ("issue", "closed", None), 201: ("issue", "open", None),
+                       202: ("issue", "closed", None), 203: ("issue", "open", None)})
+        report = scan(api)
+        self.assertEqual([finding.pending for finding in report.findings],
+                         [((201, "open"),), ((203, "open"),)])
+        self.assertFalse(any(finding.complete for finding in report.findings))
+        self.assertEqual(api.lookups(), ["/issues/200", "/issues/201", "/issues/202", "/issues/203"])
 
     def test_comment_blocks_end_items_and_code_delimiters_stay_literal(self):
         self.assertEqual(xref.unticked_items("- [ ] a #1\n  <!--\n  hidden #200\n  -->\n  after #201"),

@@ -24,7 +24,7 @@ import sys
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path, PureWindowsPath
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 
 SCHEMA = "luminumbra.verify_release.v1"
@@ -317,9 +317,50 @@ def qualified_commit(args: argparse.Namespace, data: bytes, version: str) -> str
         raise gates.GateError(f"{record_path}: {exc}") from exc
 
 
+class TaggedVerdicts(Mapping):
+    """Non-caching name -> bytes view of the verdict blobs in the expected tagged tree.
+
+    Sizes are probed and bounded up front. Each lookup reads one immutable blob and checks
+    it against its probed size, so a caller that drops the bytes before the next lookup
+    holds one payload at a time instead of every verdict at once.
+    """
+
+    def __init__(self, runner: Runner, source_root: Path, prefix: str, blobs: Dict[str, str],
+                 sizes: Dict[str, int]) -> None:
+        self._runner = runner
+        self._prefix = prefix
+        self._source_root = source_root
+        self._blobs = blobs
+        self._sizes = sizes
+
+    def __getitem__(self, name: str) -> bytes:
+        if name not in self._blobs:
+            raise KeyError(name)
+        try:
+            rc, data, err = self._runner.run_bytes(cmd_git_blob("blob", self._blobs[name]),
+                                                   cwd=self._source_root)
+            gates.require(rc == 0, f"native verdict {name} cannot read blob (exit {rc}): {err.strip()[:200]}")
+            gates.require(len(data) == self._sizes[name], f"native verdict {name} blob size mismatch")
+        except (ValueError, OSError) as exc:
+            raise gates.GateError(f"{self._prefix}: {exc}") from exc
+        return data
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._blobs
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(sorted(self._blobs))
+
+    def __len__(self) -> int:
+        return len(self._blobs)
+
+
 def tagged_verdict_files(args: argparse.Namespace, runner: Runner, source_root: Path,
-                         version: str) -> dict[str, bytes]:
-    """Read regular verdict blobs from the expected commit, probing sizes first."""
+                         version: str) -> TaggedVerdicts:
+    """List regular verdict blobs at the expected commit and probe their sizes.
+
+    The returned mapping reads each blob only when it is looked up.
+    """
     prefix = f"docs/release-gates/verdicts/v{version}/"
     prefix_bytes = prefix.encode("utf-8")
     try:
@@ -345,7 +386,7 @@ def tagged_verdict_files(args: argparse.Namespace, runner: Runner, source_root: 
             blobs[name] = blob
             gates.require(len(blobs) <= gates.VERDICT_FILE_LIMIT, "native verdict directory has too many files")
         gates.require(bool(blobs), "tagged tree contains no .json verdict files")
-        files = {}
+        sizes = {}
         for name, blob in sorted(blobs.items()):
             rc, size_text, err = runner.run_bytes(cmd_git_blob("-s", blob), cwd=source_root)
             gates.require(rc == 0, f"native verdict {name} cannot read size (exit {rc}): {err.strip()[:200]}")
@@ -355,16 +396,14 @@ def tagged_verdict_files(args: argparse.Namespace, runner: Runner, source_root: 
             # Bound each immutable blob before allocation: smoke 64 MiB, captures 16 MiB.
             limit = gates.SMOKE_LIMIT if name == "smoke.json" else gates.VERDICT_LIMIT
             gates.require(size <= limit, f"native verdict {name} exceeds size limit")
-            rc, data, err = runner.run_bytes(cmd_git_blob("blob", blob), cwd=source_root)
-            gates.require(rc == 0, f"native verdict {name} cannot read blob (exit {rc}): {err.strip()[:200]}")
-            gates.require(len(data) == size, f"native verdict {name} blob size mismatch")
-            files[name] = data
-        return files
+            sizes[name] = size
+        return TaggedVerdicts(runner, source_root, prefix, blobs, sizes)
     except (ValueError, OSError) as exc:
         raise gates.GateError(f"{prefix}: {exc}") from exc
 
 
-def require_matching_verdicts(supplied: dict[str, bytes], tagged: dict[str, bytes]) -> None:
+def require_matching_verdicts(supplied: Mapping[str, bytes], tagged: Mapping[str, bytes]) -> None:
+    """Compare names, then bytes one file at a time; lazy mappings keep one pair resident."""
     missing = sorted(tagged.keys() - supplied.keys())
     extra = sorted(supplied.keys() - tagged.keys())
     differing = sorted(name for name in supplied.keys() & tagged.keys() if supplied[name] != tagged[name])
@@ -435,12 +474,45 @@ def plan_commands(args: argparse.Namespace) -> List[List[str]]:
         package = out / entry["package"]
         plan.append(cmd_validate_package(package))
         plan.append(cmd_attest(args.repo, package, SLSA_PREDICATE, True, commit))
+        plan.append(cmd_attest(args.repo, package, SPDX_PREDICATE, False, commit))
     plan += [cmd_gate_record(commit, version), cmd_git_blob("-s", "<gate-record-blob>"),
              cmd_git_blob("blob", "<gate-record-blob>")]
     plan += [["git", "--no-replace-objects", "ls-tree", "-z", commit, "--",
               f"docs/release-gates/verdicts/v{version}/"],
              cmd_git_blob("-s", "<verdict-blob>"), cmd_git_blob("blob", "<verdict-blob>")]
     return plan
+
+
+def check_sbom_attestation(checks: List[Check], runner: Runner, repo: str, tag: str,
+                           expected: str, subject: Path, spdx_path: Path,
+                           attest_check: str, predicate_check: str) -> None:
+    """Verify a package's SPDX SBOM attestation and compare its predicate with the sidecar.
+
+    The attestation must come from this repository's release workflow at the expected
+    commit, and every attested predicate must equal the downloaded SPDX JSON, so replacing
+    the sidecar and its checksum manifest cannot pass while the attested package is kept.
+    """
+    try:
+        argv = cmd_attest(repo, subject, SPDX_PREDICATE, False, expected)
+        ok, results, detail = attestation_results(runner, argv)
+        signer_ok = ok and all(signer_matches(r, repo, tag) for r in results)
+        commit_ok = ok and all(commit_pinned(r, expected) for r in results)
+        add_check(checks, attest_check, ok and signer_ok and commit_ok,
+                  detail or f"{len(results)} SBOM attestation(s); signer identity "
+                  f"{'matches' if signer_ok else 'does NOT match'} "
+                  f"{expected_signer(repo, tag)}; source digest "
+                  f"{'pinned' if commit_ok else 'NOT pinned'} to {expected}")
+        try:
+            local_spdx = json.loads(spdx_path.read_text(encoding="utf-8"))
+        except ValueError:
+            local_spdx = None
+        predicates = [statement_of(r).get("predicate") for r in results] if ok else []
+        pred_ok = ok and local_spdx is not None and all(p == local_spdx for p in predicates)
+        add_check(checks, predicate_check, pred_ok,
+                  f"{len(predicates)} attested predicate(s) compared with downloaded SPDX JSON"
+                  if pred_ok else "attested SBOM predicate differs from downloaded SPDX or was unavailable")
+    except Exception as exc:
+        record_failure(checks, [attest_check, predicate_check], exc)
 
 
 def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], Dict[str, dict]]:
@@ -618,27 +690,8 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
 
     # SBOM attestation: archive subject, SPDX predicate, equal to the downloaded SPDX.
     if present[archive_name] and present[spdx_name]:
-        try:
-            argv = cmd_attest(repo, archive_path, SPDX_PREDICATE, False, expected)
-            ok, results, detail = attestation_results(runner, argv)
-            signer_ok = ok and all(signer_matches(r, repo, tag) for r in results)
-            commit_ok = ok and all(commit_pinned(r, expected) for r in results)
-            add_check(checks, "attestation-sbom", ok and signer_ok and commit_ok,
-                      detail or f"{len(results)} SBOM attestation(s); signer identity "
-                      f"{'matches' if signer_ok else 'does NOT match'} "
-                      f"{expected_signer(repo, tag)}; source digest "
-                      f"{'pinned' if commit_ok else 'NOT pinned'} to {expected}")
-            try:
-                local_spdx = json.loads(spdx_path.read_text(encoding="utf-8"))
-            except ValueError:
-                local_spdx = None
-            predicates = [statement_of(r).get("predicate") for r in results] if ok else []
-            pred_ok = ok and local_spdx is not None and all(p == local_spdx for p in predicates)
-            add_check(checks, "sbom-predicate-matches-spdx", pred_ok,
-                      f"{len(predicates)} attested predicate(s) compared with downloaded SPDX JSON"
-                      if pred_ok else "attested SBOM predicate differs from downloaded SPDX or was unavailable")
-        except Exception as exc:
-            record_failure(checks, ["attestation-sbom", "sbom-predicate-matches-spdx"], exc)
+        check_sbom_attestation(checks, runner, repo, tag, expected, archive_path, spdx_path,
+                               "attestation-sbom", "sbom-predicate-matches-spdx")
     else:
         add_check(checks, "attestation-sbom", False, "archive or SPDX not downloaded")
         add_check(checks, "sbom-predicate-matches-spdx", False, "archive or SPDX not downloaded")
@@ -681,9 +734,19 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
         else:
             add_check(checks, validation_check, False, f"{package_name} not downloaded")
         attest_check = f"binary-{platform}-attestation"
+        sbom_check = f"binary-{platform}-sbom-attestation"
+        sbom_predicate_check = f"binary-{platform}-sbom-predicate-matches-spdx"
         if not present[package_name]:
             add_check(checks, attest_check, False, f"{package_name} not downloaded")
+            add_check(checks, sbom_check, False, f"{package_name} not downloaded")
+            add_check(checks, sbom_predicate_check, False, f"{package_name} not downloaded")
             continue
+        if present[spdx_name]:
+            check_sbom_attestation(checks, runner, repo, tag, expected, paths[package_name],
+                                   paths[spdx_name], sbom_check, sbom_predicate_check)
+        else:
+            add_check(checks, sbom_check, False, f"{spdx_name} not downloaded")
+            add_check(checks, sbom_predicate_check, False, f"{spdx_name} not downloaded")
         try:
             ok, results, detail = attestation_results(
                 runner, cmd_attest(repo, paths[package_name], SLSA_PREDICATE, True, expected))
@@ -702,9 +765,10 @@ def run_checks(args: argparse.Namespace, runner: Runner) -> Tuple[List[Check], D
     try:
         record = tagged_record_bytes(args, runner, source_root, version)
         accepted = (expected, qualified_commit(args, record, version))
-        supplied = gates.read_verdict_directory(args.verdicts)
-        tagged = tagged_verdict_files(args, runner, source_root, version)
-        require_matching_verdicts(supplied, tagged)
+        with gates.open_verdict_directory(args.verdicts) as supplied:
+            tagged = tagged_verdict_files(args, runner, source_root, version)
+            require_matching_verdicts(supplied, tagged)
+            supplied.verify_unchanged()
         names = gates.validate_verdict_files(tagged, version, accepted)
         # Content is not provenance: the record and every verdict need a verified attestation
         # from this repository's records workflow, the same check the publication gate runs.

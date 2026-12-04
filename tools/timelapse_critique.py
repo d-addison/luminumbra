@@ -40,6 +40,10 @@ NATIVE_CHECKS = ("twilight_cliff", "clear_moon_night_underexposed", "weather_chu
                  "water_above_horizon", "water_near_vertical", "frame_health", "edge_black_wedge", "bright_specks")
 HARD_FLAGS = {"NATIVE_TWILIGHT_CLIFF", "TWILIGHT_CLIFF", "CLEAR_MOON_NIGHT_UNDEREXPOSED", "WEATHER_CHURN"}
 HARD_FLAGS.update("NATIVE_" + identifier.upper() for identifier in NATIVE_CHECKS)
+# --strict also rejects a native check that is not a pass (unmeasured, unjudged, missing
+# or unknown status) and any top-level verdict other than "pass".
+HARD_FLAGS.update("NATIVE_UNMEASURED_" + identifier.upper() for identifier in NATIVE_CHECKS)
+HARD_FLAGS.update(("NATIVE_VERDICT_FAIL", "NATIVE_VERDICT_UNMEASURED", "NATIVE_VERDICT_INVALID"))
 # Offline capture bounds: at most 10k frames, 16M pixels/frame, 1MiB/manifest.
 MAX_FRAMES = 10000
 MAX_PIXELS = 16777216
@@ -450,11 +454,20 @@ def read_native_verdict(path):
             if identifier in known:
                 raise ValueError("duplicate native check id")
             known[identifier] = check
+    flags = []
+    for identifier, check in known.items():
+        status = check.get("status")
+        if status == "fail":
+            flags.append("NATIVE_" + identifier.upper())
+        elif status != "pass":
+            flags.append("NATIVE_UNMEASURED_" + identifier.upper())
+    verdict = native.get("verdict")
+    if verdict != "pass":
+        flags.append("NATIVE_VERDICT_" + (verdict.upper() if verdict in ("fail", "unmeasured") else "INVALID"))
     return {"checks": known or None,
-            "flags": ["NATIVE_" + identifier.upper() for identifier, check in known.items()
-                      if check.get("status") == "fail"] or None,
+            "flags": flags or None,
             "failed_layers": twilight.get("failed_layers"),
-            "verdict": native.get("verdict"), "weather_pin": native.get("weather_pin"),
+            "verdict": verdict, "weather_pin": native.get("weather_pin"),
             "twilight_status": twilight.get("status"), "twilight_measured": twilight.get("measured"),
             "ground_band_ratio": twilight.get("ground_band_ratio"),
             "weather_eligible": twilight.get("weather_eligible")}

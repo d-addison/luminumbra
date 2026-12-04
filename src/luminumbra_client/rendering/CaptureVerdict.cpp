@@ -146,6 +146,12 @@ Json Check(std::string_view id,
             {"detail", detail}};
 }
 
+// Dry weather with no live precipitation particles: the only frames a speck scan applies to.
+bool IsDry(const CaptureVerdictFrame& frame) {
+    return frame.weather_intensity <= 0.0 && frame.rain_intensity <= 0.0 &&
+           frame.storm_intensity <= 0.0 && frame.precipitation_particles == 0;
+}
+
 bool Clear(const CaptureVerdictFrame& frame) {
     return frame.cloud_coverage < 0.6 && frame.storm_intensity == 0.0 &&
            frame.rain_intensity == 0.0;
@@ -393,16 +399,32 @@ Json MoonNight(const std::vector<CaptureVerdictFrame>& frames) {
     return check;
 }
 
+// "N of M <noun>" text for a check whose applicable frames were only partly sampled.
+std::string IncompleteCoverage(std::size_t missing, std::size_t applicable, std::string_view noun) {
+    return "incomplete coverage: " + std::to_string(missing) + " of " + std::to_string(applicable) +
+           " " + std::string(noun) + " unsampled";
+}
+
 // Five capture-only checks, emitted only when a producer supplies their input.
+// A check is emitted as soon as any frame supplies its input, but it only passes when every
+// applicable frame was sampled: missing or unjudged samples make it unmeasured, never a pass.
+// A measured excess still fails, because the defect is real whatever else went unsampled.
+// A night frame whose dimensions the band audit cannot take (horizon_band_unsupported) carries
+// no band sample, so it counts as an unsampled night frame for all three band checks. An
+// unsupported daylight frame is not an applicable frame: it only supplies the input.
 void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& frames) {
     bool glow_input = false;
     bool step_input = false;
     bool water_input = false;
     bool water_unaudited = false;
-    bool band_unaudited = false;
     bool glow_measured = false;
     bool step_measured = false;
     bool bright_measured = false;
+    std::size_t night_frames = 0;
+    std::size_t glow_missing = 0;
+    std::size_t step_missing = 0;
+    std::size_t bright_missing = 0;
+    std::size_t water_missing = 0;
     double glow_max = -std::numeric_limits<double>::infinity();
     double step_max = -std::numeric_limits<double>::infinity();
     double bright_max = -std::numeric_limits<double>::infinity();
@@ -418,7 +440,17 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
         step_input = step_input || frame.horizon_row_step_excess.has_value() ||
                      frame.horizon_band_unsupported;
         if (frame.sun_elevation_degrees < kSkyBandNightSunElevationDegrees) {
-            band_unaudited = band_unaudited || frame.horizon_band_unsupported;
+            ++night_frames;
+            if (!frame.horizon_glow.has_value() || !frame.horizon_glow->judged) {
+                ++glow_missing;
+            }
+            if (!frame.horizon_row_step_excess.has_value()) {
+                ++step_missing;
+            }
+            if (!frame.horizon_row_step_excess.has_value() ||
+                !frame.horizon_bright_band_excess.has_value()) {
+                ++bright_missing;
+            }
             if (frame.horizon_glow.has_value() && frame.horizon_glow->judged) {
                 const auto& glow = *frame.horizon_glow;
                 glow_measured = true;
@@ -440,7 +472,9 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
                 }
             }
         }
-        if (frame.water_mesh_horizon.has_value()) {
+        if (!frame.water_mesh_horizon.has_value()) {
+            ++water_missing;
+        } else {
             water_input = true;
             const auto& water = *frame.water_mesh_horizon;
             water_unaudited = water_unaudited || water.unaudited_chunks > 0;
@@ -453,55 +487,58 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
         }
     }
     const bool bright_input = step_input;
-    // Unaudited night frames may hide the defect: a measured excess still fails, anything
-    // else is unmeasured.
-    const auto band_status = [band_unaudited](bool measured, double maximum, double limit) {
-        const bool failed = measured && maximum > limit;
-        return failed ? "fail" : (!measured || band_unaudited ? "unmeasured" : "pass");
-    };
     if (glow_input) {
-        const char* status = band_status(glow_measured, glow_max, kHorizonGlowMaxExcessLuma);
-        const bool unmeasured = std::string_view(status) == "unmeasured";
+        const bool failed = glow_measured && glow_max > kHorizonGlowMaxExcessLuma;
+        const bool unmeasured = !failed && (!glow_measured || glow_missing > 0);
         auto check = Check("predawn_glow",
-                           !unmeasured ? Json(glow_max) : Json(nullptr),
+                           unmeasured ? Json(nullptr) : Json(glow_max),
                            kHorizonGlowMaxExcessLuma,
-                           status,
-                           "maximum judged horizon glow excess: sun < -18");
+                           failed ? "fail" : (unmeasured ? "unmeasured" : "pass"),
+                           unmeasured && glow_measured
+                               ? IncompleteCoverage(glow_missing, night_frames, "night frames")
+                               : "maximum judged horizon glow excess: sun < -18");
         check["achromatic_frames"] = achromatic;
         check["max_chroma_ratio"] = glow_measured ? Json(chroma_max) : Json(nullptr);
         check["first_flagged_frame"] = first_flagged;
         checks.push_back(std::move(check));
     }
     if (step_input) {
-        const char* status = band_status(step_measured, step_max, kHorizonRowStepMaxExcess);
-        const bool unmeasured = std::string_view(status) == "unmeasured";
+        const bool failed = step_measured && step_max > kHorizonRowStepMaxExcess;
+        const bool unmeasured = !failed && (!step_measured || step_missing > 0);
         auto check = Check("night_horizon_row_step",
-                           !unmeasured ? Json(step_max) : Json(nullptr),
+                           unmeasured ? Json(nullptr) : Json(step_max),
                            kHorizonRowStepMaxExcess,
-                           status,
-                           "maximum judged horizon row step excess: sun < -18");
+                           failed ? "fail" : (unmeasured ? "unmeasured" : "pass"),
+                           unmeasured && step_measured
+                               ? IncompleteCoverage(step_missing, night_frames, "night frames")
+                               : "maximum judged horizon row step excess: sun < -18");
         check["bright_band_max_excess"] =
             std::isfinite(bright_max) ? Json(bright_max) : Json(nullptr);
         checks.push_back(std::move(check));
     }
     if (bright_input) {
-        const char* status = band_status(bright_measured, bright_max, kHorizonBrightBandMaxExcess);
-        const bool unmeasured = std::string_view(status) == "unmeasured";
-        checks.push_back(Check("night_horizon_bright_band",
-                               !unmeasured ? Json(bright_max) : Json(nullptr),
-                               kHorizonBrightBandMaxExcess,
-                               status,
-                               "maximum judged horizon bright band excess: sun < -18"));
+        const bool failed = bright_measured && bright_max > kHorizonBrightBandMaxExcess;
+        const bool unmeasured = !failed && (!bright_measured || bright_missing > 0);
+        checks.push_back(
+            Check("night_horizon_bright_band",
+                  unmeasured ? Json(nullptr) : Json(bright_max),
+                  kHorizonBrightBandMaxExcess,
+                  failed ? "fail" : (unmeasured ? "unmeasured" : "pass"),
+                  unmeasured && bright_measured
+                      ? IncompleteCoverage(bright_missing, night_frames, "night frames")
+                      : "maximum judged horizon bright band excess: sun < -18"));
     }
     if (water_input) {
-        // A chunk the audit could not read may hide the defect, so the checks
-        // only pass when every chunk was audited. A measured excess still fails.
-        const auto water_check = [water_unaudited](const char* id,
-                                                   std::uint64_t maximum,
-                                                   std::uint64_t limit,
-                                                   const char* detail) {
+        // A chunk the audit could not read, or a frame with no water sample, may hide the
+        // defect, so the checks only pass when every chunk of every frame was audited.
+        // A measured excess still fails.
+        const bool water_incomplete = water_unaudited || water_missing > 0;
+        const auto water_check = [water_incomplete](const char* id,
+                                                    std::uint64_t maximum,
+                                                    std::uint64_t limit,
+                                                    const char* detail) {
             const bool failed = maximum > limit;
-            const bool unmeasured = water_unaudited && !failed;
+            const bool unmeasured = water_incomplete && !failed;
             return Check(id,
                          unmeasured ? Json(nullptr) : Json(maximum),
                          limit,
@@ -591,12 +628,18 @@ Json Health(const std::vector<CaptureVerdictFrame>& frames) {
                  detail);
 }
 Json DefectCheck(const std::vector<CaptureVerdictFrame>& frames, bool specks) {
-    std::size_t evaluated = 0, flagged = 0;
+    std::size_t applicable = 0, evaluated = 0, flagged = 0;
     std::string detail = "no flagged frames";
     for (std::size_t index = 0; index < frames.size(); ++index) {
         const auto& frame = frames[index];
-        // A frame whose analysis image is empty was never scanned, so it is unmeasured, not clean.
-        if (!HasAnalysisArea(frame.defects) || (specks && !frame.bright_specks_evaluated())) {
+        // Speck scans only apply to dry frames with no live precipitation. A frame the check
+        // applies to whose analysis image is empty was never scanned, so it is unmeasured, not
+        // clean.
+        if (specks && !IsDry(frame)) {
+            continue;
+        }
+        ++applicable;
+        if (!HasAnalysisArea(frame.defects)) {
             continue;
         }
         ++evaluated;
@@ -615,22 +658,25 @@ Json DefectCheck(const std::vector<CaptureVerdictFrame>& frames, bool specks) {
             ++flagged;
         }
     }
+    // A flagged frame still fails; otherwise every applicable frame must have been scanned.
+    const bool unmeasured = flagged == 0 && evaluated < applicable;
     if (evaluated == 0) {
         detail = specks ? "no dry frames evaluated"
                         : (frames.empty() ? "no frames" : "no frames with analysis pixels");
+    } else if (unmeasured) {
+        detail = IncompleteCoverage(applicable - evaluated, applicable, "applicable frames");
     }
     return Check(specks ? "bright_specks" : "edge_black_wedge",
-                 evaluated == 0 ? Json(nullptr) : Json(flagged),
+                 evaluated == 0 || unmeasured ? Json(nullptr) : Json(flagged),
                  0,
-                 evaluated == 0 ? "unmeasured" : (flagged > 0 ? "fail" : "pass"),
+                 evaluated == 0 || unmeasured ? "unmeasured" : (flagged > 0 ? "fail" : "pass"),
                  detail);
 }
 
 } // namespace
 
 bool CaptureVerdictFrame::bright_specks_evaluated() const {
-    return HasAnalysisArea(defects) && weather_intensity <= 0.0 && rain_intensity <= 0.0 &&
-           storm_intensity <= 0.0 && precipitation_particles == 0;
+    return HasAnalysisArea(defects) && IsDry(*this);
 }
 
 bool CaptureVerdictFrame::likely_bright_specks() const {

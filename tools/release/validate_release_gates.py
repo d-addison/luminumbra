@@ -494,6 +494,12 @@ def validate_defects(frame: dict, context: str) -> None:
             f"{context} defect flags do not match the defect measurements")
 
 
+def frame_is_dry(frame: dict) -> bool:
+    """Mirror CaptureVerdict.cpp's IsDry: dry weather and no live precipitation particles."""
+    return (all(frame[field] <= 0 for field in ("weather_intensity", "rain_intensity", "storm_intensity"))
+            and frame["bright_specks"]["precipitation_particles"] == 0)
+
+
 def validate_horizon_glow(glow: object, context: str) -> None:
     """Mirror CaptureVerdict.cpp's ValidGlow."""
     if glow is None:
@@ -523,9 +529,14 @@ def validate_water_mesh(water: object, context: str) -> None:
 
 def recompute_band_checks(records: list) -> dict[str, dict]:
     """Mirror AppendBandChecks; input presence determines which checks exist."""
-    # One scan of at most MAX_VERDICT_FRAMES records; only four scalar summaries.
+    # One scan of at most MAX_VERDICT_FRAMES records; only scalar summaries.
     glow_input = step_input = water_input = False
-    water_unaudited = band_unaudited = False
+    water_unaudited = False
+    # A sample missing from an applicable frame (night frames for glow, row step and bright
+    # band, every frame for water) leaves the check unmeasured unless a measured excess already
+    # fails it. A night frame the band audit cannot take (horizon_band_unsupported) carries no
+    # band sample, so it counts as missing; an unsupported daylight frame is not applicable.
+    glow_missing = step_missing = bright_missing = water_missing = False
     glow_measured = step_measured = bright_measured = False
     glow_max = step_max = bright_max = -math.inf
     chroma_max = 0.0
@@ -535,13 +546,16 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
     for index, frame in enumerate(records):
         glow = frame["horizon_glow"]
         step = frame["horizon_row_step_excess"]
+        bright = frame["horizon_bright_band_excess"]
         # A capture the band audit cannot take still owes the checks: they are emitted and
         # cannot pass, exactly as in the engine.
         unsupported = frame["horizon_band_unsupported"]
         glow_input = glow_input or glow is not None or unsupported
         step_input = step_input or step is not None or unsupported
         if frame["sun_elevation_degrees"] < NIGHT_SUN_ELEVATION:
-            band_unaudited = band_unaudited or unsupported
+            glow_missing = glow_missing or glow is None or not glow["judged"]
+            step_missing = step_missing or step is None
+            bright_missing = bright_missing or step is None or bright is None
             if glow is not None and glow["judged"]:
                 glow_measured = True
                 glow_max = max(glow_max, float(glow["excess_luma"]))
@@ -554,26 +568,26 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
             if step is not None:
                 step_measured = True
                 step_max = max(step_max, float(step))
-                if frame["horizon_bright_band_excess"] is not None:
+                if bright is not None:
                     bright_measured = True
-                    bright_max = max(bright_max, float(frame["horizon_bright_band_excess"]))
+                    bright_max = max(bright_max, float(bright))
         water = frame["water_mesh_horizon"]
+        water_missing = water_missing or water is None
         if water is not None:
             water_input = True
             water_unaudited = water_unaudited or water["unaudited_chunks"] > 0
             above = max(above, water["above_horizon_triangles"])
             tilted = max(tilted, water["tilted_above_horizon_triangles"])
             vertical = max(vertical, water["near_vertical_triangles"])
-    # Unaudited night frames may hide the defect: a measured excess still fails, anything
-    # else is unmeasured.
-    def band_status(measured: bool, maximum: float, limit: float) -> str:
+
+    def band_status(measured: bool, missing: bool, maximum: float, limit: float) -> str:
         if measured and maximum > limit:
             return "fail"
-        return "unmeasured" if not measured or band_unaudited else "pass"
+        return "unmeasured" if not measured or missing else "pass"
 
     checks = {}
     if glow_input:
-        status = band_status(glow_measured, glow_max, HORIZON_GLOW_LIMIT)
+        status = band_status(glow_measured, glow_missing, glow_max, HORIZON_GLOW_LIMIT)
         checks["predawn_glow"] = {
             "measured": None if status == "unmeasured" else glow_max,
             "limit": HORIZON_GLOW_LIMIT, "status": status,
@@ -581,23 +595,29 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
             "max_chroma_ratio": chroma_max if glow_measured else None,
             "first_flagged_frame": first_flagged}
     if step_input:
-        status = band_status(step_measured, step_max, HORIZON_ROW_STEP_LIMIT)
+        status = band_status(step_measured, step_missing, step_max, HORIZON_ROW_STEP_LIMIT)
         checks["night_horizon_row_step"] = {
             "measured": None if status == "unmeasured" else step_max,
             "limit": HORIZON_ROW_STEP_LIMIT, "status": status,
             "bright_band_max_excess": bright_max if math.isfinite(bright_max) else None}
-        status = band_status(bright_measured, bright_max, HORIZON_BRIGHT_BAND_LIMIT)
+        status = band_status(bright_measured, bright_missing, bright_max,
+                             HORIZON_BRIGHT_BAND_LIMIT)
         checks["night_horizon_bright_band"] = {
             "measured": None if status == "unmeasured" else bright_max,
             "limit": HORIZON_BRIGHT_BAND_LIMIT, "status": status}
     if water_input:
+        water_incomplete = water_unaudited or water_missing
         checks["water_above_horizon"] = {
-            "measured": None if water_unaudited and tilted == 0 else tilted, "limit": WATER_TRIANGLE_LIMIT,
-            "status": "fail" if tilted > WATER_TRIANGLE_LIMIT else "unmeasured" if water_unaudited else "pass",
+            "measured": None if water_incomplete and tilted <= WATER_TRIANGLE_LIMIT else tilted,
+            "limit": WATER_TRIANGLE_LIMIT,
+            "status": ("fail" if tilted > WATER_TRIANGLE_LIMIT
+                       else "unmeasured" if water_incomplete else "pass"),
             "max_above_horizon_triangles": above}
         checks["water_near_vertical"] = {
-            "measured": None if water_unaudited and vertical == 0 else vertical, "limit": WATER_TRIANGLE_LIMIT,
-            "status": "fail" if vertical > WATER_TRIANGLE_LIMIT else "unmeasured" if water_unaudited else "pass"}
+            "measured": None if water_incomplete and vertical <= WATER_TRIANGLE_LIMIT else vertical,
+            "limit": WATER_TRIANGLE_LIMIT,
+            "status": ("fail" if vertical > WATER_TRIANGLE_LIMIT
+                       else "unmeasured" if water_incomplete else "pass")}
     return checks
 
 
@@ -850,18 +870,24 @@ def recompute_defect_checks(records: list) -> dict[str, dict]:
     """Mirror CaptureVerdict's DefectCheck over the validated per-frame flags."""
     checks = {}
     for check_id, specks in (("edge_black_wedge", False), ("bright_specks", True)):
-        evaluated = flagged = 0
+        applicable = evaluated = flagged = 0
         for frame in records:
-            if frame["analysis_width"] <= 0 or frame["analysis_height"] <= 0:
+            # Speck scans apply only to dry frames. An applicable frame without analysis
+            # pixels was never scanned, so it leaves the check unmeasured, not clean.
+            if specks and not frame_is_dry(frame):
                 continue
-            if specks and not frame["bright_specks"]["evaluated"]:
+            applicable += 1
+            if frame["analysis_width"] <= 0 or frame["analysis_height"] <= 0:
                 continue
             evaluated += 1
             flagged += frame["frame_health_flags"][
                 "likely_bright_specks" if specks else "likely_edge_black_wedge"]
+        # A flagged frame still fails; otherwise every applicable frame must have been scanned.
+        unmeasured = evaluated == 0 or (flagged == 0 and evaluated < applicable)
         checks[check_id] = {
-            "measured": flagged if evaluated else None, "limit": 0,
-            "status": "unmeasured" if not evaluated else "fail" if flagged else "pass"}
+            "measured": None if unmeasured else flagged, "limit": 0,
+            "status": "unmeasured" if unmeasured else "fail" if flagged else "pass",
+            "unscanned": applicable - evaluated if evaluated else None}
     return checks
 
 
@@ -924,6 +950,8 @@ def validate_check_values(check: dict, records: list, anomalous: int, name: str)
                     f"{context} {field} does not match the frame records")
     if check_id in DEFECT_CHECK_IDS:
         expected = recompute_defect_checks(records)[check_id]
+        require(expected.pop("unscanned") in (0, None),
+                f"{context} has applicable frames without analysis pixels; it is unmeasured")
         require(expected["measured"] is not None, f"{context} has no evaluated frames")
         require(expected["status"] == check["status"] == "pass",
                 f"{context} status does not match the frame records ({expected['status']})")
@@ -1361,8 +1389,64 @@ def read_verdict_file(root: Path, name: str, directory_fd: int | None) -> bytes:
         raise GateError(f"native verdict {name} is unreadable: {error.strerror or error}") from error
 
 
-def read_verdict_directory(directory: object) -> dict[str, bytes]:
-    """Read only regular files from a real directory, with bounded file contents."""
+def scan_verdict_names(source: object) -> list[str]:
+    """List `.json` names in a directory (path or descriptor), stopping one past the file limit."""
+    names: list[str] = []
+    with os.scandir(source) as entries:
+        for entry in entries:
+            if entry.name.endswith(".json"):
+                names.append(entry.name)
+                if len(names) > VERDICT_FILE_LIMIT:
+                    break
+    return sorted(names)
+
+
+class VerdictDirectory(Mapping):
+    """Non-caching name -> bytes view of one pinned verdict directory.
+
+    Each lookup reads and returns one file, so a caller that drops the bytes before the
+    next lookup holds one payload at a time. Call verify_unchanged() once all reads are
+    done: it rejects a directory whose identity or set of `.json` names changed meanwhile.
+    """
+
+    def __init__(self, root: Path, root_stat: os.stat_result, directory_fd: int | None,
+                 names: list[str]) -> None:
+        self._root = root
+        self._root_stat = root_stat
+        self._directory_fd = directory_fd
+        self._names = names
+
+    def __getitem__(self, name: str) -> bytes:
+        if name not in self._names:
+            raise KeyError(name)
+        return read_verdict_file(self._root, name, self._directory_fd)
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._names
+
+    def __iter__(self):
+        return iter(self._names)
+
+    def __len__(self) -> int:
+        return len(self._names)
+
+    def verify_unchanged(self) -> None:
+        try:
+            require(os.path.samestat(self._root_stat, os.lstat(self._root)),
+                    f"native verdict directory changed while reading: {self._root}")
+            current = scan_verdict_names(self._root if self._directory_fd is None else self._directory_fd)
+            require(current == self._names,
+                    f"native verdict directory changed while reading: {self._root}: "
+                    f"added={sorted(set(current) - set(self._names))}, "
+                    f"removed={sorted(set(self._names) - set(current))}")
+        except OSError as error:
+            raise GateError(f"native verdict directory is unreadable: {self._root}: "
+                            f"{error.strerror or error}") from error
+
+
+@contextmanager
+def open_verdict_directory(directory: object):
+    """Pin a real directory and yield a VerdictDirectory over its regular `.json` files."""
     require(directory is not None, "native verdict directory is required (--verdicts)")
     root = Path(directory)
     directory_fd = None
@@ -1377,22 +1461,33 @@ def read_verdict_directory(directory: object) -> dict[str, bytes]:
             directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             require(os.path.samestat(root_stat, os.fstat(directory_fd)),
                     f"native verdict directory changed while opening: {root}")
-        listing = []
-        with os.scandir(root if directory_fd is None else directory_fd) as entries:
-            for entry in entries:
-                if entry.name.endswith(".json"):
-                    listing.append(entry.name)
-                    require(len(listing) <= VERDICT_FILE_LIMIT, "native verdict directory has too many files")
-        require(bool(listing), f"native verdict directory {root} contains no .json verdict files")
-        files = {name: read_verdict_file(root, name, directory_fd) for name in sorted(listing)}
-        require(os.path.samestat(root_stat, os.lstat(root)),
-                f"native verdict directory changed while reading: {root}")
-        return files
-    except OSError as error:
-        raise GateError(f"native verdict directory is unreadable: {root}: {error.strerror or error}") from error
+        names = scan_verdict_names(root if directory_fd is None else directory_fd)
+        require(len(names) <= VERDICT_FILE_LIMIT, "native verdict directory has too many files")
+        require(bool(names), f"native verdict directory {root} contains no .json verdict files")
+    except BaseException as error:
+        if directory_fd is not None:
+            os.close(directory_fd)
+        if isinstance(error, OSError):
+            raise GateError(f"native verdict directory is unreadable: {root}: "
+                            f"{error.strerror or error}") from error
+        raise
+    try:
+        yield VerdictDirectory(root, root_stat, directory_fd, names)
     finally:
         if directory_fd is not None:
             os.close(directory_fd)
+
+
+def read_verdict_directory(directory: object) -> dict[str, bytes]:
+    """Read only regular files from a real directory, with bounded file contents.
+
+    This holds every payload at once. Callers that can handle one file at a time should use
+    open_verdict_directory instead.
+    """
+    with open_verdict_directory(directory) as view:
+        files = {name: view[name] for name in view}
+        view.verify_unchanged()
+        return files
 
 
 def validate_verdict_files(files: Mapping[str, bytes], version: str, commits: tuple[str, ...],

@@ -52,6 +52,7 @@
 #include "luminumbra_common/replay/ReplayStream.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/PlayerAvatar.h"
+#include "luminumbra_common/world/StreamingBounds.h"
 #include "luminumbra_common/world/SurfaceWorkBudget.h"
 
 #include "luminumbra_common/systems/AetherFieldSystem.h"
@@ -391,7 +392,9 @@ int main(int argc, char* argv[]) {
             "[--seed <seed>] [--world-id <id>] [--ticks <n>] [--radius <chunks>] "
             "[--collision-radius <chunks>] [--autosave-ticks <n>] [--parked-bytes-limit <bytes>] "
             "[--clients <n>] "
-            "[--player-id <id>] [--server-mode] [--crash-dir <path>] [--artifact <path>]");
+            "[--player-id <id>] [--server-mode] [--crash-dir <path>] [--artifact <path>] "
+            "(parked chunks also capped at {})",
+            Luminumbra::World::kMaxParkedChunks);
         return 2;
     }
     if (const int profile_status = LoadSimBudgetProfileOption(options); profile_status != 0) {

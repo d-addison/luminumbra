@@ -54,6 +54,18 @@ def job_blocks(text):
             for index, match in enumerate(starts)}
 
 
+def release_script(block):
+    """The shell of the step that signs and dispatches (cut) or the first run step (other jobs).
+
+    The cut job starts with a read-only guard step that proves the decided commit is on
+    main; its shell is covered separately and is not the release script.
+    """
+    marker = "      - name: Sign tag and dispatch release\n"
+    if marker in block:
+        block = block.split(marker, 1)[1]
+    return block.split("        run: |\n", 1)[1]
+
+
 class DecisionTests(unittest.TestCase):
     def noop(self, values, reason):
         decision = cut.decide(**values)
@@ -1528,7 +1540,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('-f "ref=$TAG" -F return_run_details=true', job)
         self.assertEqual(job.count("gh api --method POST"), 1)
         self.assertNotIn("publish=true", job)
-        shell = job.split("        run: |\n", 1)[1]
+        shell = release_script(job)
         self.assertNotIn("${{", shell)
         self.assertLess(shell.index("git ls-remote --exit-code"), shell.index("git tag -s"))
         self.assertIn('test "$status" -ne 2', shell)
@@ -1593,7 +1605,7 @@ class WorkflowTests(unittest.TestCase):
                       self.workflow)
 
     def test_cut_job_resumes_an_existing_tag_only_after_verifying_its_target(self):
-        shell = job_blocks(self.workflow)["cut"].split("        run: |\n", 1)[1]
+        shell = release_script(job_blocks(self.workflow)["cut"])
         self.assertIn("ACTION: ${{ needs.decide.outputs.action }}", job_blocks(self.workflow)["cut"])
         # A plain cut still refuses to replace a tag; only RESUME-CUT may reuse one.
         refusal = shell.index('echo "Refusing to replace existing tag $TAG."')
@@ -1637,7 +1649,7 @@ class WorkflowTests(unittest.TestCase):
 
     def run_resume_step(self, job, **changes):
         """Execute the actual workflow shell with argv-logging command stubs."""
-        shell = job_blocks(self.workflow)[job].split("        run: |\n", 1)[1]
+        shell = release_script(job_blocks(self.workflow)[job])
         stub = r'''#!/usr/bin/env bash
 set -euo pipefail
 tool=${0##*/}

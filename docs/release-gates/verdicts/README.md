@@ -36,5 +36,6 @@ frame requires `ground_band_luma` (null or a finite number in [0, 255]).
 Reported values and twilight passage fields must match the recomputed values;
 floating measurements use relative and absolute `math.isclose` tolerance `1e-9`
 to allow decimal rounding. Integers, booleans, strings and nulls match exactly by
-type. Statuses come from exact recomputed values and must all be `pass`. Values
-outside that tolerance or differing statuses refuse release.
+type. Statuses come from exact recomputed values and must all be `pass`. A check
+whose applicable frames are only partly sampled is `unmeasured`, never `pass`.
+Values outside that tolerance or differing statuses refuse release.

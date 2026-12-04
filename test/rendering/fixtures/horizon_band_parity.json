@@ -1,5 +1,5 @@
 {
-  "description": "Frame records and the band checks the engine verdict must emit for them. Read by capture_verdict_test.cpp and tools/release/test_validate_release_gates.py so both consumers agree on every case. Frames use the frame_records key names; the tick is the frame index.",
+  "description": "Frame records and the band checks the engine verdict must emit for them. Read by capture_verdict_test.cpp and tools/release/test_validate_release_gates.py so both consumers agree on every case. Frames use the frame_records key names; the tick is the frame index. An unsupported night frame counts as an unsampled night frame; an unsupported daylight frame only supplies the input.",
   "limits": {
     "predawn_glow": 2.0,
     "night_horizon_row_step": 0.75,
@@ -272,6 +272,109 @@
         "night_horizon_row_step": {
           "status": "fail",
           "measured": 1.0
+        },
+        "night_horizon_bright_band": {
+          "status": "unmeasured",
+          "measured": null
+        }
+      }
+    },
+    {
+      "name": "mixed_night_frame_missing_only_the_bright_band_sample",
+      "frames": [
+        {
+          "sun_elevation_degrees": -21.3,
+          "horizon_band_unsupported": false,
+          "horizon_glow": {
+            "judged": true,
+            "excess_rgb": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "excess_luma": 1.0,
+            "chroma_ratio": 0.1,
+            "peak_column_fraction": 0.2
+          },
+          "horizon_row_step_excess": 0.5,
+          "horizon_bright_band_excess": 1.0
+        },
+        {
+          "sun_elevation_degrees": -21.0,
+          "horizon_band_unsupported": false,
+          "horizon_glow": {
+            "judged": true,
+            "excess_rgb": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "excess_luma": 1.0,
+            "chroma_ratio": 0.1,
+            "peak_column_fraction": 0.2
+          },
+          "horizon_row_step_excess": 0.5,
+          "horizon_bright_band_excess": null
+        }
+      ],
+      "expected_checks": {
+        "predawn_glow": {
+          "status": "pass",
+          "measured": 1.0
+        },
+        "night_horizon_row_step": {
+          "status": "pass",
+          "measured": 0.5
+        },
+        "night_horizon_bright_band": {
+          "status": "unmeasured",
+          "measured": null
+        }
+      }
+    },
+    {
+      "name": "mixed_unsampled_supported_night_beside_unsupported_daylight",
+      "frames": [
+        {
+          "sun_elevation_degrees": -21.3,
+          "horizon_band_unsupported": false,
+          "horizon_glow": {
+            "judged": true,
+            "excess_rgb": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "excess_luma": 1.0,
+            "chroma_ratio": 0.1,
+            "peak_column_fraction": 0.2
+          },
+          "horizon_row_step_excess": 0.5,
+          "horizon_bright_band_excess": 1.0
+        },
+        {
+          "sun_elevation_degrees": -21.0,
+          "horizon_band_unsupported": false,
+          "horizon_glow": null,
+          "horizon_row_step_excess": null,
+          "horizon_bright_band_excess": null
+        },
+        {
+          "sun_elevation_degrees": 10.0,
+          "horizon_band_unsupported": true,
+          "horizon_glow": null,
+          "horizon_row_step_excess": null,
+          "horizon_bright_band_excess": null
+        }
+      ],
+      "expected_checks": {
+        "predawn_glow": {
+          "status": "unmeasured",
+          "measured": null
+        },
+        "night_horizon_row_step": {
+          "status": "unmeasured",
+          "measured": null
         },
         "night_horizon_bright_band": {
           "status": "unmeasured",

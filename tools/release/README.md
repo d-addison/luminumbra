@@ -311,6 +311,9 @@ pinned SBOM validator dependencies and passes `--source-only` exactly when
 The workflow file must also exist on `main` before `workflow_run` and manual
 dispatch can fire. Its `verify-release-<tag>` artifact retains `verify-report.json`
 for 90 days, including failed checks; the run summary records the overall result.
+A tag with no committed native verdicts (for example one cut before native records
+existed) does not abort extraction: the verifier records a failed `native-verdicts`
+check and still completes the remaining checks and the report.
 Issue #119 remains open until the **v0.3.2 published download** passes verification;
 merging the automation alone does not satisfy that acceptance requirement.
 
@@ -338,7 +341,9 @@ release candidate), `luminumbra-linux.spdx.json` or `luminumbra-windows.spdx.jso
 or SPDX sidecar that is not listed exactly once in its platform checksum file,
 a checksum mismatch, an entry that is not a
 release asset, a package that `validate_package.py` refuses, or a missing or foreign
-provenance attestation is a FAIL, never a skip. Pass `--verdicts DIR` with the native
+provenance attestation is a FAIL, never a skip. Each package also needs a verified SPDX
+SBOM attestation, and its attested predicate must equal the downloaded SPDX sidecar, so a
+replaced sidecar with a rewritten checksum file fails. Pass `--verdicts DIR` with the native
 `luminumbra.verdict.v1` files written by the engine's capture runs; see below.
 
 Use `--source-only` only to verify the source-only output produced when
@@ -365,6 +370,11 @@ files cannot override that committed record. No `--qualified-commit` option is n
 if supplied, it must match the record. A missing, unreadable, pending-template or
 invalid record fails `native-verdicts` even when the option is supplied or the verdict
 matches the tag commit. The diagnostic names the record path.
+
+The verifier reads the supplied and the tagged verdict files one at a time, so it never
+holds every verdict payload at once. It compares each supplied file to its tagged blob,
+then re-lists the supplied directory and refuses a changed set of `.json` names (a file
+added, removed or renamed while it was being read).
 
 The `--python` interpreter must have the pinned schema dependencies from
 `requirements-sbom.txt` installed. The script exits 0 only when every check passes and
@@ -452,9 +462,13 @@ are emitted only in timelapse mode when their inputs occur in a frame record:
 and `night_horizon_bright_band`, and `water_mesh_horizon` requires both `water_above_horizon`
 and `water_near_vertical`. Missing conditional checks and checks without inputs
 are refused. Survey does not emit these five checks even when records carry inputs.
-A night frame with `horizon_band_unsupported` true leaves the three horizon band checks
-`unmeasured` unless a measured excess in another frame fails them, so a verdict
-containing such a frame cannot pass. Reports from before this field existed lack the key
+A night frame without a sample counts as unsampled for each horizon band check (glow:
+no judged glow; row step: no row step excess; bright band: no row step or bright band
+excess) and leaves that check `unmeasured` unless a measured excess in another frame
+fails it. A night frame with `horizon_band_unsupported` true carries no band sample, so
+it is such an unsampled frame and a verdict containing one cannot pass. An unsupported
+daylight frame is not an applicable frame: it only owes the three checks, so a capture
+whose night frames were all sampled still passes. Reports from before this field existed lack the key
 and are refused as not containing exactly the engine frame fields; they must be regenerated.
 
 Each status must be `pass` and its measured values must pass the engine's fixed

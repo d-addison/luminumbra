@@ -1347,7 +1347,8 @@ TEST(CaptureVerdict, ZeroAreaAnalysisNeverCountsAsMeasuredDefectChecks) {
     EXPECT_FALSE(record.at("frame_health_flags").at("likely_bright_specks"));
     EXPECT_FALSE(record.at("frame_health_flags").at("likely_edge_black_wedge"));
 
-    // Zero-area frames add nothing to a measured count: only the scanned frame is evaluated.
+    // Zero-area frames add nothing to a measured count, so a flagged scanned frame still fails
+    // bright_specks, while edge_black_wedge cannot pass with an unscanned frame in the capture.
     auto flagged = Frame(1, 20, 100);
     flagged.defects = {.analysis_width = 1000,
                        .analysis_height = 1000,
@@ -1361,8 +1362,158 @@ TEST(CaptureVerdict, ZeroAreaAnalysisNeverCountsAsMeasuredDefectChecks) {
     EXPECT_EQ(specks.at("measured"), 1);
     EXPECT_EQ(specks.at("detail").get<std::string>().find("first flagged frame index 1:"), 0);
     const auto wedge = FindCheck(verdict, "edge_black_wedge");
-    EXPECT_EQ(wedge.at("status"), "pass");
-    EXPECT_EQ(wedge.at("measured"), 0);
+    EXPECT_EQ(wedge.at("status"), "unmeasured");
+    EXPECT_TRUE(wedge.at("measured").is_null());
+    EXPECT_EQ(wedge.at("detail"), "incomplete coverage: 1 of 2 applicable frames unsampled");
+}
+
+CaptureVerdictFrame DefectFrame() {
+    auto frame = Frame(0, 20, 100);
+    frame.defects = {.analysis_width = 1000,
+                     .analysis_height = 1000,
+                     .edge_black = {.pixels = 200,
+                                    .fraction = 0.0002,
+                                    .x0 = 980,
+                                    .y0 = 490,
+                                    .x1 = 999,
+                                    .y1 = 509,
+                                    .ring_luma = 0.25,
+                                    .left = false,
+                                    .right = true,
+                                    .top = false,
+                                    .bottom = false},
+                     .bright_speck_count = 9,
+                     .bright_speck_per_megapixel = 9.0,
+                     .brightest_speck_luma = 1.0};
+    return frame;
+}
+
+TEST(CaptureVerdict, PartlyScannedDefectChecksAreUnmeasuredNotPassing) {
+    const auto unscanned = [](double rain, std::uint64_t particles) {
+        auto frame = Frame(0, 20, 100);
+        frame.defects = {};
+        frame.rain_intensity = rain;
+        frame.precipitation_particles = particles;
+        return frame;
+    };
+    const auto next = [](CaptureVerdictFrame frame, std::uint64_t tick) {
+        frame.simulation_tick = tick;
+        return frame;
+    };
+    // One scanned clean frame and one frame with no analysis image: not fully audited.
+    CaptureVerdict mixed(CaptureVerdictMode::Survey);
+    ASSERT_TRUE(mixed.append(Frame(0, 20, 100)));
+    ASSERT_TRUE(mixed.append(next(unscanned(0.0, 0), 1)));
+    for (const auto* id : {"edge_black_wedge", "bright_specks"}) {
+        const auto check = FindCheck(mixed, id);
+        EXPECT_EQ(check.at("status"), "unmeasured") << id;
+        EXPECT_TRUE(check.at("measured").is_null()) << id;
+        EXPECT_EQ(check.at("detail"), "incomplete coverage: 1 of 2 applicable frames unsampled")
+            << id;
+    }
+    EXPECT_EQ(mixed.evaluate().status, CaptureVerdictStatus::Unmeasured);
+    // A scanned flagged frame still fails alongside the unscanned one.
+    ASSERT_TRUE(mixed.append(next(DefectFrame(), 2)));
+    for (const auto* id : {"edge_black_wedge", "bright_specks"}) {
+        EXPECT_EQ(FindCheck(mixed, id).at("status"), "fail") << id;
+    }
+    // Precipitating frames are not speck candidates, so skipping their scan keeps bright_specks
+    // measured; edge_black_wedge still applies to every frame.
+    for (const auto& skipped : {unscanned(0.5, 0), unscanned(0.0, 3)}) {
+        CaptureVerdict wet(CaptureVerdictMode::Survey);
+        ASSERT_TRUE(wet.append(Frame(0, 20, 100)));
+        ASSERT_TRUE(wet.append(next(skipped, 1)));
+        EXPECT_EQ(FindCheck(wet, "bright_specks").at("status"), "pass");
+        EXPECT_EQ(FindCheck(wet, "bright_specks").at("measured"), 0);
+        EXPECT_EQ(FindCheck(wet, "edge_black_wedge").at("status"), "unmeasured");
+    }
+}
+
+TEST(CaptureVerdict, PartlySampledNightBandChecksAreUnmeasuredNotPassing) {
+    const auto sampled = [](std::uint64_t tick) {
+        auto frame = Frame(tick, -21.0 - static_cast<double>(tick), 40);
+        frame.horizon_glow = HorizonGlowFrame{true, {1, 1, 1}, 1.0, 0.0, 0.25};
+        frame.horizon_row_step_excess = 0.25;
+        frame.water_mesh_horizon = WaterMeshHorizonFrame{0, 0, 0, 8, 0};
+        return frame;
+    };
+    const auto status = [](const CaptureVerdict& verdict, std::string_view id) {
+        return FindCheck(verdict, id).at("status").get<std::string>();
+    };
+    const std::array<const char*, 4> ids{
+        "predawn_glow", "night_horizon_row_step", "water_above_horizon", "water_near_vertical"};
+    CaptureVerdict complete;
+    for (std::uint64_t tick = 0; tick < 3; ++tick) {
+        ASSERT_TRUE(complete.append(sampled(tick)));
+    }
+    for (const auto* id : ids) {
+        EXPECT_EQ(status(complete, id), "pass") << id;
+    }
+    // A daytime frame owes no glow or row-step sample, but still owes a water sample.
+    auto day = sampled(3);
+    day.sun_elevation_degrees = 30.0;
+    day.horizon_glow.reset();
+    day.horizon_row_step_excess.reset();
+    ASSERT_TRUE(complete.append(day));
+    EXPECT_EQ(status(complete, "predawn_glow"), "pass");
+    EXPECT_EQ(status(complete, "night_horizon_row_step"), "pass");
+
+    enum class Gap {
+        AbsentGlow,
+        UnjudgedGlow,
+        AbsentStep,
+        AbsentWater
+    };
+    for (const auto gap : {Gap::AbsentGlow, Gap::UnjudgedGlow, Gap::AbsentStep, Gap::AbsentWater}) {
+        CaptureVerdict verdict;
+        ASSERT_TRUE(verdict.append(sampled(0)));
+        auto hole = sampled(1);
+        switch (gap) {
+            case Gap::AbsentGlow:
+                hole.horizon_glow.reset();
+                break;
+            case Gap::UnjudgedGlow:
+                hole.horizon_glow->judged = false;
+                break;
+            case Gap::AbsentStep:
+                hole.horizon_row_step_excess.reset();
+                break;
+            case Gap::AbsentWater:
+                hole.water_mesh_horizon.reset();
+                break;
+        }
+        ASSERT_TRUE(verdict.append(hole));
+        ASSERT_TRUE(verdict.append(sampled(2)));
+        for (const auto* id : ids) {
+            const auto check = FindCheck(verdict, id);
+            bool affected = false;
+            if (gap == Gap::AbsentGlow || gap == Gap::UnjudgedGlow) {
+                affected = id == ids[0];
+            } else if (gap == Gap::AbsentStep) {
+                affected = id == ids[1];
+            } else {
+                affected = id == ids[2] || id == ids[3];
+            }
+            EXPECT_EQ(check.at("status"), affected ? "unmeasured" : "pass")
+                << id << " gap " << static_cast<int>(gap);
+            EXPECT_EQ(check.at("measured").is_null(), affected) << id;
+        }
+        EXPECT_EQ(verdict.evaluate().status, CaptureVerdictStatus::Unmeasured);
+    }
+
+    // A measured excess in one frame still fails even when another frame was not sampled.
+    CaptureVerdict failing;
+    auto bad = sampled(0);
+    bad.horizon_glow->excess_luma = 3.0;
+    bad.horizon_row_step_excess = 1.5;
+    bad.water_mesh_horizon = WaterMeshHorizonFrame{4, 4, 4, 8, 0};
+    ASSERT_TRUE(failing.append(bad));
+    auto bare = Frame(1, -22.0, 40);
+    ASSERT_TRUE(failing.append(bare));
+    for (const auto* id : ids) {
+        EXPECT_EQ(status(failing, id), "fail") << id;
+    }
+    EXPECT_EQ(failing.evaluate().status, CaptureVerdictStatus::Fail);
 }
 
 TEST(CaptureVerdict, RenderedWeatherStoresParticleCountForDrivenAndLegacyDryStates) {
@@ -1506,27 +1657,6 @@ TEST(CaptureVerdict, FirstAnomalyAndRollupPrecedenceAndSchema) {
     const auto check = FindCheck(anomalous, "frame_health");
     EXPECT_EQ(check.at("measured"), 2);
     EXPECT_EQ(check.at("detail"), "first anomalous frame index 1: black buffer");
-}
-
-CaptureVerdictFrame DefectFrame() {
-    auto frame = Frame(0, 20, 100);
-    frame.defects = {.analysis_width = 1000,
-                     .analysis_height = 1000,
-                     .edge_black = {.pixels = 200,
-                                    .fraction = 0.0002,
-                                    .x0 = 980,
-                                    .y0 = 490,
-                                    .x1 = 999,
-                                    .y1 = 509,
-                                    .ring_luma = 0.25,
-                                    .left = false,
-                                    .right = true,
-                                    .top = false,
-                                    .bottom = false},
-                     .bright_speck_count = 9,
-                     .bright_speck_per_megapixel = 9.0,
-                     .brightest_speck_luma = 1.0};
-    return frame;
 }
 
 TEST(CaptureVerdict, DefectRecordsChecksAndDryEligibilityAreStable) {
