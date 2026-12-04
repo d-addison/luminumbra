@@ -2093,6 +2093,74 @@ TEST(RegionalWaterPersistence, WaterObservationKeepsLegacyLoadsPermissiveAndStri
     }
 }
 
+TEST(RegionalWaterPersistence, MalformedEncodedWaterIsObservedAndRefusedBeforeSimulationUse) {
+    namespace P = Luminumbra::Persistence;
+    enum class Fault {
+        OversizedGrid,
+        BedSizeMismatch,
+        FluxLength,
+        NegativeDepth,
+        None
+    };
+    for (const Fault fault : {Fault::OversizedGrid,
+                              Fault::BedSizeMismatch,
+                              Fault::FluxLength,
+                              Fault::NegativeDepth,
+                              Fault::None}) {
+        SCOPED_TRACE(static_cast<int>(fault));
+        const bool malformed = fault != Fault::None;
+        Chunk chunk({0, 0, 0});
+        FillWater(chunk, 4);
+        if (fault == Fault::OversizedGrid) {
+            // One cell more than the 32 * 32 bound, with every integer grid mutually consistent.
+            chunk.water_depth_mm.assign(1025u, 1000);
+            chunk.water_bed_mm.assign(1025u, 1000);
+            chunk.water_edge_flux.assign(2050u, 0);
+        } else if (fault == Fault::BedSizeMismatch) {
+            chunk.water_bed_mm.pop_back();
+        } else if (fault == Fault::FluxLength) {
+            chunk.water_edge_flux.pop_back();
+        } else if (fault == Fault::NegativeDepth) {
+            chunk.water_depth_mm.front() = -1;
+        }
+        bool written_valid = !malformed;
+        const auto bytes = P::SerializeChunkRecordPayloadJson(chunk, &written_valid);
+        EXPECT_EQ(written_valid, !malformed);
+
+        // Legacy-compatible loads still decode an encoded record, but never report it as valid.
+        WorldStreamingState restored;
+        std::vector<std::string> errors;
+        bool observed = !malformed;
+        ASSERT_TRUE(P::LoadWorldStreamingStateSnapshotJson(
+            bytes, restored, errors, {.strict_water_valid = &observed}))
+            << (errors.empty() ? "" : errors.front());
+        EXPECT_EQ(observed, !malformed);
+        const auto decoded = restored.find_chunk({0, 0, 0});
+        ASSERT_NE(decoded, nullptr);
+        EXPECT_TRUE(decoded->same_water_state(chunk));
+        // Every consumer that admits water into the simulation asks one of these gates first.
+        EXPECT_EQ(P::HasValidWaterPersistenceState(*decoded), !malformed);
+        EXPECT_EQ(P::HasValidWaterColumnState(*decoded), !malformed);
+        EXPECT_EQ(decoded->has_complete_water_state(), !malformed);
+
+        // Indexed admission refuses the same record with a clear error and no partial state.
+        WorldStreamingState strict;
+        errors.clear();
+        EXPECT_EQ(
+            P::LoadWorldStreamingStateSnapshotJson(bytes, strict, errors, {.strict_water = true}),
+            !malformed);
+        if (malformed) {
+            EXPECT_TRUE(strict.empty());
+            ASSERT_FALSE(errors.empty());
+            EXPECT_NE(errors.front().find("Saved water"), std::string::npos);
+        } else {
+            EXPECT_TRUE(errors.empty());
+            ASSERT_NE(strict.find_chunk({0, 0, 0}), nullptr);
+            EXPECT_TRUE(strict.find_chunk({0, 0, 0})->same_water_state(chunk));
+        }
+    }
+}
+
 TEST(RegionalWaterPersistence, StrictWaterPreservesMissingJsonIntegerDefaults) {
     namespace P = Luminumbra::Persistence;
     for (const bool missing_pair : {false, true}) {
