@@ -262,7 +262,8 @@ TEST(CaptureVerdict, BrightBandOverTheLimitFailsAndUnderItPasses) {
     EXPECT_TRUE(unmeasured.at("measured").is_null());
     CaptureVerdict legacy;
     ASSERT_TRUE(legacy.append(Frame(0, -21.3, 40)));
-    for (const auto& check : Json::parse(legacy.evaluate().json).at("checks")) {
+    const auto legacy_report = Json::parse(legacy.evaluate().json);
+    for (const auto& check : legacy_report.at("checks")) {
         EXPECT_NE(check.at("id"), "night_horizon_bright_band");
     }
 }
@@ -289,7 +290,8 @@ TEST(CaptureVerdict, UnsupportedBandAuditDimensionsAreUnmeasuredNotOmitted) {
     // A supported capture with no band input still omits the checks.
     CaptureVerdict supported;
     ASSERT_TRUE(supported.append(Frame(0, -21.3, 40)));
-    for (const auto& check : Json::parse(supported.evaluate().json).at("checks")) {
+    const auto supported_report = Json::parse(supported.evaluate().json);
+    for (const auto& check : supported_report.at("checks")) {
         EXPECT_NE(check.at("id"), "predawn_glow");
         EXPECT_NE(check.at("id"), "night_horizon_row_step");
     }
