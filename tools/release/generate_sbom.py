@@ -44,6 +44,35 @@ def is_link(info: os.stat_result) -> bool:
         (getattr(info, "st_file_attributes", 0) or 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def package_sha256(path: Path) -> str:
+    """Hash a regular package through one verified handle, refusing links and devices."""
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or is_link(before):
+        raise ValueError(f"unsupported package file (regular files only): {path}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    # Nonblocking open lets fstat refuse a FIFO substituted after lstat on POSIX.
+    flags |= getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(opened.st_mode) or is_link(opened)
+                or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)):
+            raise ValueError(f"package file changed while opening: {path}")
+        digest = hashlib.sha256()
+        # Bound the read to the opened size; each allocation is at most 1 MiB.
+        remaining = opened.st_size
+        while remaining:
+            chunk = stream.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise ValueError(f"package file truncated while hashing: {path}")
+            digest.update(chunk)
+            remaining -= len(chunk)
+        after = os.fstat(stream.fileno())
+        if ((opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)
+                != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+            raise ValueError(f"package file changed while hashing: {path}")
+    return digest.hexdigest()
+
+
 def archive_inventory(path: Path) -> dict[str, list[dict]]:
     """Read regular tar members without extracting or stripping the prefix."""
     inventory = {}
@@ -160,7 +189,8 @@ def document_namespace(document: dict) -> str:
 
 
 def make_document(inventory: dict[str, list[dict]], name: str, version: str,
-                  created: str, time_comment: str) -> dict:
+                  created: str, time_comment: str, *, package_file_name: str | None = None,
+                  package_checksum: str | None = None) -> dict:
     if any(not value.strip() or any(ord(char) < 32 for char in value) for value in (name, version)):
         raise ValueError("name and version must be nonempty single-line values")
     validate_created(created)
@@ -197,6 +227,11 @@ def make_document(inventory: dict[str, list[dict]], name: str, version: str,
             {"spdxElementId": "SPDXRef-Package", "relationshipType": "CONTAINS",
              "relatedSpdxElement": item["SPDXID"]} for item in spdx_files],
     }
+    if package_file_name is not None:
+        document["packages"][0]["packageFileName"] = package_file_name
+    if package_checksum is not None:
+        document["packages"][0]["checksums"] = [
+            {"algorithm": "SHA256", "checksumValue": package_checksum}]
     document["documentNamespace"] = document_namespace(document)
     return document
 
@@ -215,6 +250,7 @@ def main() -> int:
     parser.add_argument("--version", required=True)
     parser.add_argument("--tracked", action="store_true", help="restrict --root to tracked checkout files")
     parser.add_argument("--created", help="UTC timestamp; otherwise SOURCE_DATE_EPOCH or current UTC")
+    parser.add_argument("--package-file", type=Path, help="bind the inventory to this released package archive")
     args = parser.parse_args()
     try:
         if args.tracked and args.root is None:
@@ -224,10 +260,16 @@ def main() -> int:
         if args.archive and (args.archive.resolve() == args.output.resolve()
                              or (args.output.exists() and args.archive.samefile(args.output))):
             raise ValueError("SBOM output must not replace the archive")
+        if args.package_file and (args.package_file.resolve() == args.output.resolve()
+                                  or (args.output.exists() and args.package_file.samefile(args.output))):
+            raise ValueError("SBOM output must not replace the package file")
+        package_checksum = package_sha256(args.package_file) if args.package_file else None
         created, time_comment = creation_time(args.created)
         inventory = (archive_inventory(args.archive) if args.archive
                      else root_inventory(args.root, args.tracked, args.output))
-        document = make_document(inventory, args.name, args.version, created, time_comment)
+        document = make_document(inventory, args.name, args.version, created, time_comment,
+                                 package_file_name=args.package_file.name if args.package_file else None,
+                                 package_checksum=package_checksum)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(canonical_text(document),
                                encoding="utf-8", newline="\n")

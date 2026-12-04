@@ -143,7 +143,7 @@ jobs:
           cmake --build build/package --target package --parallel 4
           cmake --install build/package --prefix build/stage
           python3 tools/release/validate_package.py build/package/luminumbra-*.tar.gz
-          python3 tools/release/generate_sbom.py --root build/stage --name luminumbra-linux --version "${GITHUB_REF_NAME#v}" --output build/package/luminumbra-linux.spdx.json
+          python3 tools/release/generate_sbom.py --root build/stage --name luminumbra-linux --version "${GITHUB_REF_NAME#v}" --package-file build/package/luminumbra-*.tar.gz --output build/package/luminumbra-linux.spdx.json
           cd build/package
           sha256sum luminumbra-*.tar.gz luminumbra-linux.spdx.json > SHA256SUMS-linux
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -190,7 +190,7 @@ jobs:
           cmake --install build/package --prefix build/stage
           $archive = Get-ChildItem build/package/luminumbra-*.zip | Select-Object -First 1
           python tools/release/validate_package.py $archive.FullName
-          python tools/release/generate_sbom.py --root build/stage --name luminumbra-windows --version $env:GITHUB_REF_NAME.TrimStart('v') --output build/package/luminumbra-windows.spdx.json
+          python tools/release/generate_sbom.py --root build/stage --name luminumbra-windows --version $env:GITHUB_REF_NAME.TrimStart('v') --package-file $archive.FullName --output build/package/luminumbra-windows.spdx.json
           Get-FileHash -Path $archive.FullName, build/package/luminumbra-windows.spdx.json -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $([System.IO.Path]::GetFileName($_.Path))" } | Set-Content build/package/SHA256SUMS-windows
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
