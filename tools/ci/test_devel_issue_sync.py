@@ -1539,6 +1539,10 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(sync.visible_body("Closes #1\x01\0", fence_mark="\x01"),
                          "Closes #1\ufffd\ufffd")
 
+    def test_mask_fences_leaves_inline_text_for_the_caller(self):
+        body = "a `#1` <!-- `x\n```\nCloses #3\n```\nb `#2`"
+        self.assertEqual(sync.mask_fences(body, "\x01"), "a `#1` <!-- `x\n\x01\n\x01\n\x01\nb `#2`")
+
     def test_keywords_case_boundaries_multiple_and_deduplication(self):
         self.assertEqual(sync.closing_issues(
             "FIXES #1, cLoSeS\t#2; Resolves\n#3; fixes #1; encloses #4; fixed #5; closes #0006"),

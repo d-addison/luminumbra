@@ -9,9 +9,12 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_binary_identity as identity_check
@@ -157,6 +160,81 @@ class IdentityGateTests(StageCase):
             with self.subTest(version=version, commit=commit), self.assertRaises(gates.GateError):
                 identity_check.check_root(self.root, version, commit, runner)
         self.assertEqual(runner.calls, [])
+
+
+ENDLESS = ("import sys, time\n"
+           "chunk = b'x' * 65536\n"
+           "while True:\n"
+           "    sys.stdout.buffer.write(chunk)\n"
+           "    sys.stdout.buffer.flush()\n"
+           "    time.sleep(0.001)\n")
+
+
+class RunBinaryTests(unittest.TestCase):
+    """Drive the real run_binary against real child processes."""
+
+    TIMEOUT = 6.0
+    CAP = 1024
+
+    def launched(self):
+        started = []
+        real = subprocess.Popen
+
+        def record(*args, **kwargs):
+            started.append(real(*args, **kwargs))
+            return started[-1]
+
+        return started, mock.patch.object(identity_check.subprocess, "Popen", side_effect=record)
+
+    def assert_overflow_is_prompt(self, call):
+        started, patch = self.launched()
+        begin = time.monotonic()
+        with patch, mock.patch.object(identity_check, "OUTPUT_LIMIT", self.CAP):
+            with self.assertRaisesRegex(gates.GateError, f"printed more than {self.CAP} bytes"):
+                call()
+        self.assertLess(time.monotonic() - begin, self.TIMEOUT / 2)
+        self.assertTrue(started)
+        for process in started:
+            self.assertIsNotNone(process.poll(), "the child must be killed and reaped")
+            self.assertTrue(process.stdout.closed, "the pipe must be closed")
+
+    def test_endless_output_is_cut_at_the_cap_long_before_the_timeout(self):
+        self.assert_overflow_is_prompt(
+            lambda: identity_check.run_binary([sys.executable, "-c", ENDLESS], self.TIMEOUT))
+
+    def test_version_flag_output_is_capped_too(self):
+        document = json.dumps(report(), separators=(",", ":"))
+        script = ("import sys\nif sys.argv[1] == '--version-json':\n"
+                  f"    print({document!r})\nelse:\n    exec(sys.argv[2])\n")
+
+        def staged(command, timeout):
+            return identity_check.run_binary(
+                [sys.executable, "-c", script, command[1], ENDLESS], timeout)
+
+        self.assert_overflow_is_prompt(
+            lambda: identity_check.binary_identity(Path("fake"), "0.3.2-rc.1", COMMIT, staged, self.TIMEOUT))
+
+    def test_small_output_is_returned_unchanged_with_crlf_normalised(self):
+        script = "import sys\nsys.stdout.buffer.write(b'one\\r\\ntwo\\n')\nsys.exit(3)\n"
+        self.assertEqual(identity_check.run_binary([sys.executable, "-c", script], self.TIMEOUT),
+                         (3, b"one\ntwo\n"))
+
+    def test_output_exactly_at_the_cap_is_accepted(self):
+        script = f"import sys\nsys.stdout.buffer.write(b'y' * {self.CAP})\n"
+        with mock.patch.object(identity_check, "OUTPUT_LIMIT", self.CAP):
+            self.assertEqual(identity_check.run_binary([sys.executable, "-c", script], self.TIMEOUT),
+                             (0, b"y" * self.CAP))
+
+    def test_a_hung_child_times_out_and_is_reaped(self):
+        started, patch = self.launched()
+        with patch, self.assertRaisesRegex(gates.GateError, "timed out"):
+            identity_check.run_binary([sys.executable, "-c", "import time\ntime.sleep(60)\n"], 0.5)
+        self.assertIsNotNone(started[0].poll())
+        self.assertTrue(started[0].stdout.closed)
+
+    def test_a_launch_error_is_a_gate_failure(self):
+        with self.assertRaisesRegex(gates.GateError, "could not start"):
+            identity_check.run_binary([str(Path("missing") / "no-such-binary"), "--version"], 1.0)
 
 
 class RegistrationTests(unittest.TestCase):

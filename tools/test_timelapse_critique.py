@@ -57,7 +57,7 @@ def worst_case_native_verdict():
             moon_illumination=value, cloud_coverage=value, storm_intensity=value,
             rain_intensity=value, wind_strength=value, wind_direction_degrees=value,
             weather_intensity=value, mean_display_luma=value, ground_band_luma=value,
-            sky_band_luma=value, horizon_row_step_excess=value, horizon_bright_band_excess=value,
+            sky_band_luma=value, horizon_row_step_excess=value, horizon_bright_band_excess=value, horizon_band_unsupported=False,
             horizon_glow=dict(judged=False, excess_rgb=[value]*3, excess_luma=value,
                               chroma_ratio=value, peak_column_fraction=value),
             water_mesh_horizon=dict.fromkeys(('above_horizon_triangles', 'tilted_above_horizon_triangles',
@@ -102,9 +102,10 @@ def worst_case_native_verdict():
                     'per_megapixel=1000000.000000'),
         dict(id='run_complete', measured=None, limit=None, status='unmeasured', detail=reason)]
     checks += [dict(id=identifier, measured=value, limit=2., status='fail', detail='audit')
-               for identifier in ('predawn_glow', 'night_horizon_row_step', 'water_above_horizon', 'water_near_vertical')]
-    checks[-4].update(achromatic_frames=10000, max_chroma_ratio=value, first_flagged_frame=9999)
-    checks[-3]['bright_band_max_excess'] = value
+               for identifier in ('predawn_glow', 'night_horizon_row_step', 'night_horizon_bright_band',
+                                  'water_above_horizon', 'water_near_vertical')]
+    checks[-5].update(achromatic_frames=10000, max_chroma_ratio=value, first_flagged_frame=9999)
+    checks[-4]['bright_band_max_excess'] = value
     checks[-2]['max_above_horizon_triangles'] = 2**64-1
     return dict(schema='luminumbra.verdict.v1' , engine_version='0.3.2-dev', git_sha='0'*12,
                 rules_revision=2**32-1, mode='timelapse', weather_pin='clear', frames=10000,
@@ -286,7 +287,7 @@ class TemporalTests(unittest.TestCase):
             water = dict(above_horizon_triangles=0, tilted_above_horizon_triangles=0,
                          near_vertical_triangles=0, triangles=4, unaudited_chunks=0)
             owed = {'horizon_glow': (glow, ('predawn_glow',)),
-                    'horizon_row_step_excess': (0.0, ('night_horizon_row_step',)),
+                    'horizon_row_step_excess': (0.0, ('night_horizon_row_step', 'night_horizon_bright_band')),
                     'water_mesh_horizon': (water, ('water_above_horizon', 'water_near_vertical'))}
             for key, (value, checks) in owed.items():
                 records = [{'sun_elevation_degrees': -30.0}, {'sun_elevation_degrees': -30.0, key: value}]
@@ -330,17 +331,20 @@ class TemporalTests(unittest.TestCase):
             sys.path.pop(0)
         self.assertEqual({key: set(checks) for key, checks in tc.BAND_CHECK_INPUTS.items()},
                          {'horizon_glow': {'predawn_glow'},
-                          'horizon_row_step_excess': {'night_horizon_row_step'},
+                          'horizon_row_step_excess': {'night_horizon_row_step', 'night_horizon_bright_band'},
                           'water_mesh_horizon': {'water_above_horizon', 'water_near_vertical'}})
         glow = dict(judged=True, excess_rgb=[0, 0, 0], excess_luma=0.0, chroma_ratio=0.0,
                     peak_column_fraction=0.0)
         water = dict(above_horizon_triangles=0, tilted_above_horizon_triangles=0,
                      near_vertical_triangles=0, triangles=4, unaudited_chunks=0)
         base = {'sun_elevation_degrees': -30.0, 'horizon_glow': None, 'horizon_row_step_excess': None,
-                'horizon_bright_band_excess': None, 'water_mesh_horizon': None}
+                'horizon_bright_band_excess': None, 'water_mesh_horizon': None,
+                'horizon_band_unsupported': False}
         for inputs in ({}, {'horizon_glow': glow}, {'horizon_row_step_excess': 0.1},
                        {'water_mesh_horizon': water},
-                       {'horizon_glow': glow, 'horizon_row_step_excess': 0.1, 'water_mesh_horizon': water}):
+                       {'horizon_glow': glow, 'horizon_row_step_excess': 0.1, 'water_mesh_horizon': water},
+                       {'horizon_band_unsupported': True},
+                       {'horizon_band_unsupported': True, 'water_mesh_horizon': water}):
             with self.subTest(inputs=sorted(inputs)):
                 records = [dict(base), dict(base, **inputs)]
                 self.assertEqual(set(tc.owed_band_checks(records)),
