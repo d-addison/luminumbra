@@ -384,7 +384,11 @@ def validate_far_world_reporting(document: Any, ladder_baseline: bool = False) -
                        for key in ("enabled", "attempted", "attached", "refused"))
                 or any(not isinstance(binding[key], str) for key in ("refusal", "error"))
                 or type(binding["epoch"]) is not int or not 0 <= binding["epoch"] < 2**64
-                or (binding["attached"] and binding["refused"])):
+                or (binding["attached"] and binding["refused"])
+                # Mirror the engine lifecycle: only an enabled binding is attempted, and
+                # only an attempted binding attaches or refuses.
+                or (binding["attempted"] and not binding["enabled"])
+                or ((binding["attached"] or binding["refused"]) and not binding["attempted"])):
             raise ValueError("invalid far-world diagnostics binding outcome")
     count, warmup = document.get("frames"), document.get("warmup_frames")
     if type(count) is not int or not 1 <= count <= 18000 or type(warmup) is not int or warmup < 0:

@@ -207,6 +207,33 @@ class FarModeReportingTest(unittest.TestCase):
             data['far_world']['diagnostics_binding'] = dict(default_binding(), epoch=epoch)
             perf.validate_far_world_reporting(data)
 
+    def test_binding_lifecycle_contradictions_are_refused(self):
+        # The engine only attempts an enabled binding and only attaches or refuses an attempted one.
+        contradictions = (dict(default_binding(), attached=True),
+                          dict(default_binding(), refused=True),
+                          dict(default_binding(), attempted=True),
+                          dict(default_binding(), enabled=True, attached=True),
+                          dict(default_binding(), enabled=True, refused=True),
+                          dict(default_binding(), attempted=True, attached=True),
+                          dict(default_binding(), attempted=True, refused=True))
+        for binding in contradictions:
+            for schema_v2 in (False, True):
+                data = v2_diagnostics_capture() if schema_v2 else refused_diagnostics_capture()
+                data['far_world']['diagnostics_binding'] = binding
+                with self.subTest(binding=binding, v2=schema_v2), self.assertRaisesRegex(
+                        ValueError, 'invalid far-world diagnostics binding outcome'):
+                    perf.validate_far_world_reporting(data)
+        for binding in (default_binding(), dict(default_binding(), enabled=True),
+                        dict(default_binding(), enabled=True, attempted=True)):
+            data = refused_diagnostics_capture()
+            data['debug_overrides']['active'].clear()
+            data['far_world']['diagnostics_binding'] = binding
+            with self.subTest(binding=binding):
+                try:
+                    perf.validate_far_world_reporting(data)
+                except ValueError as error:
+                    self.assertNotIn('diagnostics binding outcome', str(error))
+
     def test_zero_water_resolution_is_valid_for_diagnostic_captures(self):
         for index in range(4):
             with self.subTest(index=index):

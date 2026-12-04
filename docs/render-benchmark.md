@@ -186,7 +186,9 @@ effective Ladder, and includes the binding refusal or reports its absence; this
 check applies even without `--ladder-baseline`. The request is detected from
 `debug_overrides.active` or, for v2 captures that omit `debug_overrides`, from
 a `diagnostics_binding` with any of `enabled`, `attempted`, `attached` or
-`refused` true or a non-empty `error`.
+`refused` true or a non-empty `error`. A binding that contradicts the engine
+lifecycle (`attempted` without `enabled`, `attached` or `refused` without
+`attempted`, or both `attached` and `refused`) is refused as invalid.
 
 Any run submitted as a **Ladder baseline** must use `--ladder-baseline`:
 

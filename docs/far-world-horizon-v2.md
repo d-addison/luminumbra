@@ -37,6 +37,9 @@ error text, and `epoch` is the uint64 world epoch passed to configuration.
 suppresses the flag, `error` names the disabled setting. A host attachment
 refusal can have `refusal:"None"` after successful configuration; inspect
 `refused` and `error` together. Missing cave policy records `InvalidCavePolicy`.
+The validator refuses a binding that contradicts this lifecycle: `attempted`
+needs `enabled`, `attached` or `refused` needs `attempted`, and `attached` and
+`refused` are never both true.
 
 The capture validator treats a capture as a diagnostics request when
 `cli:--far-ladder-diagnostics` is in `debug_overrides.active` (v3 and later) or
