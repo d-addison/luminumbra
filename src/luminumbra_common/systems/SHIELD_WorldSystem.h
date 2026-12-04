@@ -1,5 +1,7 @@
 #pragma once
 
+#include "world/StreamingBounds.h"
+
 #include "../../../include/luminumbra/core/Types.h"
 #include "../core/JobSystem.h"
 #include "../world/ActivationResidencyIndex.h"
@@ -685,6 +687,19 @@ public:
 
     static IVec3 world_to_chunk_coords(const Vec3& position);
 
+    // Generated crest columns, sorted and unique by packed Y=0 id. First use
+    // synchronously surveys the default fixed lattice, once per generated identity.
+    // Concurrent readers are safe; as with get_params(), returned references must
+    // not outlive an owner-thread seed/parameter reset. Chunk clearing and water
+    // edits preserve this cache because neither changes generated-world queries.
+    [[nodiscard]] const std::vector<ChunkID>& waterfall_crest_columns() const;
+    // Const diagnostic: completed default scans in the current generated identity.
+    [[nodiscard]] std::uint64_t waterfall_crest_scan_count() const;
+    // Test seam: installs a sorted, unique crest list in place of the detected one
+    // until the next generated-identity reset. Call it on the owner thread before
+    // simulation reads the list, and do not hold references from the accessor across it.
+    void debug_set_waterfall_crest_columns(std::vector<ChunkID> columns);
+
     // --- API for WorldGenViewer ---
     const TerrainGenParams& get_params() const {
         return m_params;
@@ -1198,6 +1213,12 @@ public:
     bool reserve_water_columns(std::span<const ChunkID> ids);
     // Maximum simultaneous unsaved columns, independent of resident storage.
     [[nodiscard]] std::size_t water_column_capacity() const;
+    // Owner-thread, non-loading reservation queries. Headroom accounts for existing
+    // reservations plus every required id, including columns not funded this tick.
+    // Required ids must be sorted and unique, bounded by kMaxSimulationColumns.
+    [[nodiscard]] std::size_t
+    water_column_reservation_headroom(std::span<const ChunkID> required) const;
+    [[nodiscard]] bool has_water_column_reservation(ChunkID id) const;
     // A fixed 128 KiB charge covers full terrain plus a 32x32 water grid;
     // using a fixed charge keeps admission identical across supported ABIs.
     static constexpr std::size_t kWaterColumnReservationBytes = 128 * 1024;
@@ -1206,8 +1227,9 @@ public:
                       std::size_t{32} * 32 *
                           (5 * sizeof(std::int32_t) + 3 * sizeof(float) + sizeof(Vec2)) <=
                   kWaterColumnReservationBytes);
-    // Retire matching unclaimed parked admissions; at most 832 per span. Live
-    // caches keep their reservations until a clean committed save or retirement.
+    // Retire matching unclaimed parked admissions; each span is bounded by
+    // RegionalWater::kMaxSimulationColumns. Live caches keep their reservations
+    // until a clean committed save or retirement.
     void discard_unclaimed_water_columns(std::span<const std::shared_ptr<Chunk>> candidates,
                                          std::span<const ChunkID> reservations = {});
     // Const work diagnostic: full terrain generations performed by column admission.
@@ -1329,6 +1351,8 @@ private:
 
     StreamingState m_streaming_state;
     // the worldgen-epoch gate (see acquire_worldgen_sample_scope).
+    struct WaterfallCrestCache;
+    std::unique_ptr<WaterfallCrestCache> m_waterfall_crest_cache;
     mutable std::shared_mutex m_worldgen_epoch_mutex;
     mutable std::atomic<bool> m_worldgen_writer_pending{false};
     std::atomic<std::uint64_t> m_water_seed_terrain_generation{0};
@@ -1489,7 +1513,8 @@ private:
     // until a clean committed save; at most 4096 fixed charges, also byte-limited.
     static constexpr std::size_t kMaxWaterReservations = 4096;
     std::set<ChunkID> m_water_column_reservations;
-    // Canonical handles after successful resolution; at most 832 candidates.
+    // Canonical handles after successful resolution; at most
+    // RegionalWater::kMaxSimulationColumns candidates.
     // Cleanup and residency retirement release these independently of saving.
     std::unordered_set<ChunkID> m_admitted_water_columns;
     std::uint64_t m_water_columns_generated = 0;
@@ -1499,7 +1524,7 @@ private:
     std::shared_ptr<ChunkWaterChanges> m_water_changes = std::make_shared<ChunkWaterChanges>();
     std::vector<ChunkID> m_pending_water_changes;
     u64 m_water_authority_input_items = 0;
-    std::size_t m_parked_bytes_limit = static_cast<std::size_t>(256) * 1024u * 1024u;
+    std::size_t m_parked_bytes_limit = World::kDefaultParkedBytesLimit;
     bool m_persistence_save_requested = false;
     std::int64_t m_persistence_tick = -1;
     std::size_t m_parking_blocked_dirty = 0;

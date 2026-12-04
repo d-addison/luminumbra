@@ -935,7 +935,7 @@ Fixture: Named layer height/SDF slices; all authored presets/biome/river atlas; 
 
 Source links:
 
-- [test/shield/worldgen_layer_snapshots_test.cpp](https://github.com/d-addison/luminumbra/blob/945ecd295835a838eed0169ff709e7aabc134fa1/test/shield/worldgen_layer_snapshots_test.cpp)
+- [test/shield/test_worldgen_layer_snapshots.cpp](https://github.com/d-addison/luminumbra/blob/945ecd295835a838eed0169ff709e7aabc134fa1/test/shield/test_worldgen_layer_snapshots.cpp) (now `test/shield/worldgen_layer_snapshots_test.cpp`)
 
 Required variants:
 

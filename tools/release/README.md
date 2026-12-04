@@ -116,7 +116,7 @@ These IDs follow the pre-publication requirements in the
 Evidence must identify the results and coverage for the qualified revision, including
 the applicable native/manual results, the unchanged 120-second UCRT64 guard,
 server-load qualification, both performance gates,
-and the owner's complete native Windows client/save/reload/server smoke. Set each
+and the automated native Windows client/save/reload smoke. Set each
 status to exactly `passed`. Every gate, including each native gate, requires an
 evidence string of exactly two whitespace-separated fields: the full
 `qualified_commit` SHA and a concrete record URL. The SHA comparison ignores
@@ -141,13 +141,8 @@ the approval gate; passing syntax checks does not establish qualification or own
 approval. Keep evidence available for review, including archiving expiring CI
 artifacts. Pending native coverage stays pending.
 
-Native Windows smoke reports use `luminumbra.smoke.v2`. The runner and validator
-require a `platform` object with `system` equal to `Windows` and nonempty `release`
-and `machine` strings, each at most 256 characters. A host that cannot supply this
-qualification produces a failing diagnostic report before launching the client;
-the validator refuses reports with missing or invalid platform metadata, including
-older smoke schemas. Offline fixtures inject Windows metadata to test the report
-contract; native qualification remains pending until a Windows run succeeds.
+Gate 6 uses the [automated native Windows smoke](#automated-native-windows-smoke-gate-6)
+record described below.
 
 Commit the completed record after qualification. The qualified commit must be an
 ancestor of (or equal to) the tagged commit, and both commits must lie on `main`'s
@@ -395,8 +390,9 @@ commit or of the qualified commit. A missing option, an unreadable or empty dire
 file that fails, is `unmeasured`, or belongs to another build blocks the release. The
 release workflow reads `docs/release-gates/verdicts/v<version>/` from the tagged tree,
 including the full `-rc.N` suffix for release candidates. Commit the unmodified engine
-reports through a reviewed PR alongside the gate record; that reviewed commit supplies
-their provenance. Gate records remain at `docs/release-gates/v<version>.json`.
+reports through a reviewed PR alongside the gate record. A review is not provenance:
+every record and verdict also needs a verified attestation (see "Native record
+attestations"). Gate records remain at `docs/release-gates/v<version>.json`.
 The external verifier reads the direct JSON children of that directory from
 `--expected-commit` using Git with replacement objects disabled. It refuses unless
 the supplied directory has exactly the same JSON names and byte-identical contents,
@@ -515,14 +511,23 @@ final. The release goes through these steps, each decided from captured inputs a
 idempotent:
 
 1. `PROMOTE` (decided on `devel`): `devel` is at `X.Y.Z-dev`, the milestone is empty
-   (one open milestone, no open issues, at least one closed), every latest check run on
-   the `devel` head completed successfully, the `devel` head is not already part of
+   (one open milestone, no open issues, at least one closed), every check the `devel`
+   ruleset (or classic branch protection) requires succeeded on the `devel` head, no other
+   latest check run failed or is unfinished, the `devel` head is not already part of
    `main`, and no release pull request for `X.Y.Z` is open. The `promote` job pushes
    `release/vX.Y.Z-rc.N` (the `devel` head, a merge of `main`, then one signed commit
    setting VERSION to `X.Y.Z-rc.N`) and opens a pull request to `main` with auto-merge.
    `N` is one more than the highest existing `vX.Y.Z-rc.*` tag, or than the RC already on
    `main` when that was never tagged, and is 1 for the first. The `devel` readiness check
-   is deliberately CI only: the gate record and the native verdicts name the RC version
+   is deliberately CI only (`release_cut.py devel-ready`): a required check that was skipped,
+   neutral, missing or still running is not ready, while a skipped check the ruleset does
+   not require does not block. Ruleset `integration_id` and classic `checks[].app_id`
+   bindings require a successful check run from that exact App; commit statuses have no
+   App identity and cannot satisfy a binding. Unbound contexts retain name matching and
+   successful commit-status fallback. The one exception for an unbound context is a workflow
+   that runs only on pull requests (derived from the checked-out `.github/workflows/*.yml`,
+   never listed by hand): it has no check run on a push commit, so it may be absent, but when it
+   is present it must succeed. The gate record and the native verdicts name the RC version
    and are committed on `main` afterwards.
 2. `CUT-RC` (decided on `main`): `main` is at `X.Y.Z-rc.N`, the tag `vX.Y.Z-rc.N` does not
    exist, the milestone is empty, and both `release-gates` and `native-evidence` pass for
@@ -554,6 +559,32 @@ idempotent:
    milestone version above the released one; with none, nothing happens. Merging `main`
    first keeps the next promotion free of VERSION conflicts.
 
+Two resumptions repair a run that failed after its first irreversible step, without
+repeating that step:
+
+- `RESUME-CUT` (decided on `main`): the tag `vX.Y.Z-rc.N` (or `vX.Y.Z`) already points at
+  exactly the `main` head, both gates pass at the head, and the release list shows no
+  published release for the tag (the dispatch failed after the tag push, or publication
+  never finished). The milestone no longer gates it, because it cannot undo the cut.
+  The `cut` job never creates or moves a tag in this case: it fetches the tag, refuses
+  unless it points at the decided commit, and skips dispatch if the release is already
+  published. Otherwise it reuses the newest queued or active `release.yml` dispatch
+  for the tag. A completed successful run is reused only when its draft still exists;
+  if the draft is absent, a fresh build is dispatched. A completed run with any other
+  non-empty conclusion also triggers a new dispatch; unknown status or an empty
+  completed conclusion fails closed.
+  The dispatch API returns the new run ID, which the `cut` job passes to `publish`;
+  publication watches that exact ID even if another run appears later. An unreadable
+  release list fails closed before dispatch. The decision checks `devel` before selecting a deferred
+  `RESUME-CUT`: a ready promotion proceeds even after repeated release build failures,
+  while a `devel` NOOP falls back to resuming the cut.
+- `RESUME-PR` (decided on `devel` or `main`): the exact release branch exists with no
+  pull request in any state, its tip carries exactly its own version in `VERSION` and
+  contains the head the decision was made for, and no release pull request for the same
+  version is open. The `promote` job creates only the pull request and enables auto-merge;
+  it re-verifies the same conditions first and fails closed if the branch has vanished,
+  refusing to push or recreate it.
+
 A fix after an RC lands on `devel` as usual; the next run promotes it as
 `X.Y.Z-rc.N+1` through step 1, which merges `main` into the release branch first so the
 pull request has no VERSION conflict. Beyond VERSION and the release records and verdicts,
@@ -562,12 +593,13 @@ first; a published RC with unpromoted same-version changes returns NOOP so the l
 can reach `devel` and promote `rc.N+1` when its gates pass. An
 existing final tag prevents any further cut for that version, an RC tag that points at
 another commit is never moved or repeated, and each pull request step is skipped when
-its branch exists, or a release pull request for the same version is open.
+its branch exists and cannot be resumed (it has, or had, a pull request, or does not
+match), or a release pull request for the same version is open.
 
 The decision tool reads the `candidate` version only for `main` (its `VERSION`); `devel`
 has no candidate. In the `decide` job the validator, the committed record and the
 verdict directory are consulted only for `main`; `devel` reports readiness from the
-check-runs API. The job takes no secrets. `release.yml` verifies that the tag equals
+check-runs API and its own required status checks. The job takes no secrets. `release.yml` verifies that the tag equals
 `v` plus `VERSION` through `release_cut.py check-tag`, which accepts `X.Y.Z-rc.N` and
 `X.Y.Z` and refuses `X.Y.Z-dev`; the CMake version module and the validator already
 accept `-rc.N` in VERSION.
@@ -587,14 +619,13 @@ the `RELEASE_PR_TOKEN` secret (a fine-grained personal access token for this
 repository only, with Contents and Pull requests read and write permission),
 the `RELEASE_SIGNING_KEY` secret (an SSH private signing key registered for
 GitHub signature verification), and `RELEASE_SIGNER_NAME` / `RELEASE_SIGNER_EMAIL`
-variables identifying that signer. Enable `ENABLE_BINARY_RELEASES=true` to allow
-automatic publication. The cut dispatches `release.yml` at the signed tag, so
-the run sees the tag as its ref exactly as for a tag push. A separate `publish`
+variables identifying that signer. Set `ENABLE_BINARY_RELEASES=true` to include
+binary packages in automatic publication. The cut dispatches `release.yml` at the signed
+tag, so the run sees the tag as its ref exactly as for a tag push. A separate `publish`
 job in the release-cut workflow waits for that run and publishes the draft only
-after the source job and the binary package upload job both succeeded. RCs are
-prereleases and finals are marked latest. With binary releases disabled the
-release stays a draft. Manual tag pushes continue to create drafts for owner
-publication; `release.yml` never publishes.
+after the source job succeeded and the binary package upload job succeeded or was
+skipped with binary releases disabled. RCs are prereleases and finals are marked latest.
+Manual tag pushes continue to create drafts for owner publication; `release.yml` never publishes.
 
 ## Automatic release records
 
@@ -622,12 +653,12 @@ The frame count, sampling, world choice, 120-second readiness timeout and
 | `ucrt64-120-second-guard` | This run's successful called `windows-build.yml` UCRT64 result for the qualified commit. |
 | `server-load-qualification` | Successful `performance.yml` dispatch with `qualification_capture=true`, matching `expected_sha`, and successful qualification-capture job. |
 | `paired-performance-gates` | Successful `performance.yml` push run on main at the qualified commit. |
-| `owner-native-windows-smoke` | None here. An automated producer for the launch, create, edit, save, quit, reload, persistence and server smoke receipt is tracked in #1655; until it lands, no source exists. |
+| `owner-native-windows-smoke` | This run's successful called `native-smoke.yml` job, with output `result=pass` and a validated `luminumbra.smoke.v2` record committed as `smoke.json`. |
 
-The last gate comes from #1655, not from this workflow, and currently blocks
-record creation and pull requests. The workflow still gathers the other five
-sources and reports all six gates in its summary. It never substitutes a workflow
-URL or a placeholder record for the missing owner smoke. The 120-second UCRT64
+The workflow reports all six gates in its summary. A missing or failing smoke
+record, failed reusable job or output other than `pass` prevents gate 6 evidence
+and record creation. Gate evidence names the qualified commit and this Actions
+run, which contains the called native-smoke job. The 120-second UCRT64
 guard is the runaway horizon-preparation bound in
 `test/performance/initial_world_loading_perf_test.cpp` (`kRunawayPrepLimitMs`),
 which the UCRT64 lane runs in its required, non-manual suite; a successful UCRT64
@@ -636,15 +667,19 @@ leash in `tools/ci/ctest_shards.py`. `WiringTests` pins the bound, its gate ID a
 its required-suite registration.
 
 Qualification dispatch is idempotent: its run title identifies both capture
-inputs even while queued. Assembly does not poll. Missing or late performance
-evidence fails assembly; re-run the failed job after evidence succeeds, or
-dispatch again on the same main commit with `dry_run=false`. A failing,
+inputs even while queued. Assembly checks for queued or running qualification
+captures up to 90 times, waiting 60 seconds between checks. Missing or late
+performance evidence after that bound fails assembly; re-run the failed job after
+evidence succeeds, or dispatch again on the same main commit with `dry_run=false`. A failing,
 unmeasured, incomplete, stale-version or wrong-commit verdict writes no record
 and opens no pull request. Diagnostics name failing files and check ids.
 
 Assembly copies raw verdict bytes unchanged into the flat
 `docs/release-gates/verdicts/v<version>/` directory and validates the record and
-every evidence URL with the existing release validator. A records pull request
+every evidence URL with the existing release validator. Assembly and apply require
+exactly one passing `smoke.json` bound to the qualified commit, as well as the
+writer-complete timelapse and survey verdicts. The smoke record uses its larger
+64 MiB limit; capture verdicts retain their 16 MiB limit. A records pull request
 may change only `docs/release-gates/v<version>.json` and direct verdict `*.json`
 children for that version. Apply and guard refuse other paths, links, renames
 and deletions. The branch starts at the qualified main commit, and publication
@@ -663,3 +698,134 @@ After the records pull request merges, the existing six-hourly `release-cut.yml`
 schedule sees the record and verdicts at the main head and performs the release
 hand-off. A records merge does not change `VERSION`, so it does not start another
 records run. No release-cut trigger, required check or ruleset changes are needed.
+
+### Native record attestations
+
+Release gates 1 to 6 accept committed JSON whose platform and run evidence are claims
+inside the same unsigned file, so a fabricated record could pass every content check.
+Content validation therefore no longer decides alone: the gate record and every native
+verdict file (including `smoke.json`) must also carry a verified GitHub artifact
+attestation.
+
+Producers attest what they write, with `actions/attest-build-provenance` pinned by full
+SHA. The `capture` job attests the raw verdict files; the `assemble` job attests the
+assembled gate record and the validated, byte-for-byte copy of `smoke.json` after
+assembly succeeds. The reusable smoke job also attests its original record after
+validation. The records workflow attestation on main at the qualified commit is
+the provenance accepted for the committed smoke file. Git attributes preserve
+record and verdict bytes on add and checkout, including Windows CRLF newlines.
+All three producing jobs hold exactly `contents: read`, `id-token: write` and
+`attestations: write` (assemble also keeps `actions: read`). The attestations are stored
+by GitHub and fetched through `gh attestation verify`, not committed next to the records:
+a committed bundle would add files the records-only guard must otherwise refuse, would
+have to be created after the bytes it covers, and could be swapped with a record in the
+same pull request. `tools/ci/test_workflow_policy.py` discovers every workflow job that
+runs a record-producing command and refuses one that lacks the attest step, its pin, its
+subject path or its permissions.
+
+`validate_release_gates.py` refuses a record, or any verdict file, unless
+`gh attestation verify <the exact bytes> --repo <repository> --signer-workflow
+<repository>/.github/workflows/release-records.yml --source-ref refs/heads/main
+--cert-oidc-issuer https://token.actions.githubusercontent.com --predicate-type
+https://slsa.dev/provenance/v1` succeeds and the returned certificate names that workflow
+on `refs/heads/main`, this repository, a source digest equal to the qualified commit, and a
+statement subject whose SHA-256 is the file's digest. A native capture verdict made after
+the record-only tag change may instead name the tag commit. `smoke.json` carries its
+`commit` and client SHA-256 inside the attested bytes, and `validate_smoke_record` already
+ties both to the qualified commit, so the attestation binds them too. A missing or
+unrunnable `gh`, a timeout, a network failure, an absent attestation or an unverifiable
+bundle is a named refusal, never a pass. The `release-cut.yml` decision, the release
+workflow's gate step and `verify_release.py` (`native-verdicts`) all run this same check;
+the verifying jobs need the built-in token and `attestations: read` or `write`. Plan also
+verifies an existing record, so a record without a verified attestation is regenerated.
+
+Records produced before this change cannot verify and must be regenerated by the
+producing workflows; they are never edited or attested by hand. The records workflow
+calls the smoke producer and attests the assembled smoke bytes without rewriting
+them. A different accepted producing workflow must update `RECORD_PRODUCERS` in
+`validate_release_gates.py` and the policy inventory with it.
+
+## Automated native Windows smoke (gate 6)
+
+`native_smoke.py` runs the build-tree client from the repository checkout. The
+package excludes audio directories needed by the runtime-root sentinel, so a
+packaged client is not suitable. Use `luminumbra_client_qa_app`: the shipping
+`luminumbra_client_app` rejects `--scenario` with exit code 6, while the existing
+QA target links the persistence harness. The workflow builds that QA target and
+the record names and hashes it. The QA target is available with
+`BUILD_TESTING=OFF`, so this build does not configure the test suite. For example:
+
+```powershell
+python -I -B tools/release/native_smoke.py run --client build/release/bin/luminumbra_client_qa_app.exe --version 0.3.2 --commit <qualified_commit> --out smoke-out
+python -I -B tools/release/native_smoke.py validate smoke-out/smoke.json --version 0.3.2 --commit <qualified_commit>
+```
+
+Native Windows smoke reports use `luminumbra.smoke.v2`. The runner and validator
+require a `platform` object with `system` equal to `Windows` and nonempty `release`
+and `machine` strings, each at most 256 characters. A host that cannot supply this
+qualification produces a failing diagnostic report before launching the client;
+the validator refuses reports with missing or invalid platform metadata, including
+older smoke schemas. Offline fixtures inject Windows metadata to test the report
+contract; native qualification remains pending until a Windows run succeeds.
+
+Before launching, the runner copies the client into a private output directory,
+hashing the bytes written to that copy, and stages its app-local DLL dependencies.
+Every launch uses the copied client; the report records its SHA-256 and size.
+Resources still come from the checkout through `--runtime-root`.
+
+The four separate processes boot the menu, create and enter a default world and
+sweep time of day, save an edited persistence scenario, and reload the same
+session. Every process uses a hidden window, disabled audio, its own artifact,
+crash and save directories, a hang watchdog and a timeout. Menu screenshot mode
+requires UI enabled; only that process omits `--no-ui`. The remaining processes
+disable UI. Reload receives a copy of the successful save-phase artifact because
+the client reads edited chunk IDs from its own artifact directory. The sweep uses 97 frames, daystep 1/96, TOD 0, 60 ticks, clear weather
+and `LUMIN_MOON=1`, with diagnostic capture and visual sweep environment overrides
+removed. Save/load reuse the persistence session directory and must report equal
+world hashes with at least one saved edited chunk ID. Clean quit requires exit
+code zero and both `complete` and `jobs_drained` true in `shutdown.json`.
+
+The default total budget is 1500 seconds and the default step timeout is 360
+seconds; both are configurable. Use a fresh output directory. `--dry-print`
+prints argument arrays without launching the client. Production uses direct
+process arguments, without a shell. The runner writes `smoke.json` after success
+or failure, retains per-step stdout/stderr logs, stops on the first failure and
+marks later steps skipped. Exit status is zero only for pass. Results are `pass`,
+`crash`, `hang`, `nonzero-exit`, `unhealthy-frames`, `unclean-shutdown`,
+`world-mismatch`, `missing-artifact` and `internal-error`.
+
+The smoke v2 record identifies gate, version, full qualified commit, Windows platform,
+client SHA-256 and size, client-reported version identity, total duration and
+budget, and ordered step observations with durations, timeouts, exit codes and
+shutdown evidence. An initialization failure or deadline before hashing may
+have empty client hash and identity fields; it cannot qualify a pass. The record
+retains the original sweep verdict text, its SHA-256 and
+copied frame observations. The validator recomputes summaries and the verdict
+digest, checks frame observations against that verdict, checks strictly increasing
+simulation ticks, requires exactly 97 healthy sweep frames spanning at least 90
+degrees of sun elevation, and derives each step and overall result from evidence.
+It checks the client's version response, accounting for the display suffix on
+untagged builds, and requires its git prefix to match the qualified commit.
+It rejects unknown keys and contradictory claims. As with other native records,
+authenticity depends on the reviewed commit and Actions run; self-consistency
+alone is not an attestation.
+
+Commit the passing record as
+`docs/release-gates/verdicts/v<version>/smoke.json` alongside at least one native
+capture verdict. Release qualification uses the shared verdict validator with
+`require_smoke=True`. Package verification validates smoke when present but does
+not require it. Smoke does not count toward the capture-verdict minimum and the
+64-file directory cap includes it. Gate 6 evidence remains the usual
+`<qualified_commit> <actions run URL>` string; the URL identifies the release-records
+run containing the called native smoke job. Existing pending gate records remain
+pending until native qualification.
+
+`.github/workflows/native-smoke.yml` exposes `workflow_call` inputs `commit` and
+optional `version`, and output `result`. It builds on `lum-windows`, validates
+the record and always attempts to upload `windows-smoke-record` containing the
+record and step logs. The release-records workflow calls it with the qualified
+`commit` and `version`, downloads `windows-smoke-record`, copies its unmodified record beside the capture
+verdicts, and commits it as `docs/release-gates/verdicts/v<version>/smoke.json`.
+It accepts gate 6 evidence only after job success, output `result=pass` and local
+record validation against that version and commit. No secrets are required.
+Manual dispatch accepts `commit` and requires the workflow ref to be `main`.

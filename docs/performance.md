@@ -22,6 +22,52 @@ logs only while displaying them. Capture overrides suppress developer widgets
 without changing saved preferences. See [Developer console](developer-console.md)
 for bindings, commands, registration and focus behavior.
 
+## Shader program binary cache launch evidence
+
+The cache is on by default. `LUMINUMBRA_SHADER_CACHE=0` disables it;
+`LUMINUMBRA_SHADER_CACHE_DIR` overrides the cache directory. Graphics and compute
+programs share the diagnostics. An unavailable cache emits one WARN line:
+
+```text
+[shader-cache] unavailable reason=<token> formats=<n>
+```
+
+Reason tokens are `missing_entry_points`, `switch_off`, `no_gl_strings`,
+`format_count_out_of_range`, `no_cache_directory`, and `exception`. Store skip
+tokens are `zero_length`, `too_large`, `short_write`, `unlisted_format`,
+`write_failed`, and `exception`.
+
+Client teardown emits this INFO line after renderer shutdown, in this exact order:
+
+```text
+[shader-cache] summary state=<enabled|disabled|unprobed> reason=<token|none> formats=<n> hits=<n> misses=<n> rejects=<n> stores=<n> skip_zero_length=<n> skip_too_large=<n> skip_short_write=<n> skip_unlisted_format=<n> skip_write_failed=<n> skip_exception=<n>
+```
+
+Numbers are unsigned decimal. `formats` is the last observed driver format count,
+or zero before it was read; invalid negative counts are logged as zero. A successful
+probe makes the session enabled, overriding earlier unavailability. Otherwise the
+first unavailable reason is retained. `reason=none` applies to enabled and unprobed
+sessions. Diagnostic fallback still compiles from source.
+
+Teardown prints that summary on refused and failed runs too, so counters alone do
+not prove a run. The client also logs one INFO line, only on its successful exit
+path (exit code 0), after the summary:
+
+```text
+[shader-cache] run complete exit_code=0
+```
+
+Cold/warm launch evidence is only judgeable with that summary line followed by the
+completion marker. Run
+`python3 -I -B tools/perf/check_shader_cache_evidence.py --cold COLD.log --warm WARM.log --json`
+(or supply either log alone). The checker judges the last summary in each log.
+Enabled cold evidence needs stores and zero hits; enabled warm evidence needs hits
+and zero rejects. Cold hits or warm rejects fail (exit 1). Missing summaries,
+missing completion markers, disabled/unprobed sessions, cold runs storing nothing,
+or warm runs without hits are unevaluated (exit 3); malformed input, a malformed or
+repeated completion marker, or a marker before the last summary exits 2. All supplied runs must pass for
+exit 0. Store skip counters explain why a cold run may have stored nothing.
+
 ## Local commands
 
 Use the `perf` preset for comparable measurements and `profile` when collecting a
@@ -283,6 +329,10 @@ measurement so a change can be traced from end-to-end symptoms to a subsystem an
 then to code.
 
 ## Render capture state
+
+For Windows OpenGL GPU evidence with RenderDoc or Nsight Graphics, follow the
+[GPU capture recipe](gpu-capture-recipe.md), including the separate timestamp run
+and CPU-side PIX comparison.
 
 The default `--render-benchmark` camera is `(8,56,8)`, yaw `35`, pitch `-6`,
 with render time of day `0.04`. Streaming and rendering use that pose after

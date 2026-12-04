@@ -6,7 +6,8 @@ and for every unticked "- [ ]" item that names #N, reports whether N is a pull
 request merged into devel or an issue that is now closed (an issue closed as not
 planned is reported for review, never as landed). It writes a step summary and never edits
 an issue. Devel landings do not auto-close or auto-tick, because devel is not
-the default branch, so checklists drift behind the code.
+the default branch, so checklists drift behind the code. Task paragraphs follow
+list and quote containers, including lazy text; code and HTML comments are hidden.
 """
 
 import argparse
@@ -16,6 +17,7 @@ from pathlib import Path
 import re
 import sys
 from typing import NamedTuple
+from urllib.error import HTTPError
 
 
 # The GitHub client, request budget and Markdown masking belong to the devel
@@ -26,15 +28,13 @@ _SPEC.loader.exec_module(sync)
 
 
 # Request bound. The GITHUB_TOKEN allows 1,000 requests per hour per repository,
-# shared with the devel issue sync, whose own budget (960 requests at most, but
-# a few dozen in a normal run) is independent of this report's. Two bounds keep
-# the report from starving it:
-#   - a modest fixed cap of 120 requests per run, and
-#   - a quota reserve: the X-RateLimit-Remaining header of every response is
-#     read, and the report stops before a request that would leave fewer than 500
-#     requests of the hour. A run that starts with the bucket mostly spent stops
-#     at once; a fresh bucket can never be drawn below 880.
-# One request lists the open milestones, one lists each page of 100 issues of a
+# shared with the devel issue sync. Reserve its full request budget and cap this
+# report at the remainder, so even without quota headers both runs fit in the
+# hourly limit. The report is deliberately small (40 requests today); its cap
+# can never be raised without lowering the sync's cap. Read the remaining-quota
+# header on every response, including HTTP errors, and stop before drawing the
+# bucket below the reserve needed by a full sync run.
+# One request lists each page of open milestones and each page of 100 issues of a
 # milestone, then one issue GET per distinct reference plus one pull GET when
 # that reference is a closed pull request. The whole listing is read first, so
 # the cheap part is never starved by lookups. When either bound is reached the
@@ -42,18 +42,20 @@ _SPEC.loader.exec_module(sync)
 # listing failure or the page cap is still an error. A missing header leaves
 # only the fixed cap in force.
 TOKEN_LIMIT = 1000
-QUOTA_RESERVE = 500
+QUOTA_RESERVE = sync.MAX_REQUESTS
 MAX_LIST_PAGES = 10
-MAX_REQUESTS = 120
+MAX_REQUESTS = TOKEN_LIMIT - QUOTA_RESERVE
 PER_PAGE = 100
 LANDING_BRANCH = "devel"
 TEXT_LIMIT = 120
+FENCE_MARK = "\x01"
 
 REPOSITORY = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
 MILESTONE = re.compile(r"[1-9][0-9]{0,18}")
 # GFM task list item, unticked: a bullet or ordered marker, then "[ ]" and text.
-ITEM = re.compile(r"^([ \t]*(?:>[ \t]*)*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)\[ \][ \t]+(\S.*?)[ \t]*$")
-QUOTE_PREFIX = re.compile(r"(?: {0,3}> ?)*")
+ITEM = re.compile(r"(?:[-*+]|[0-9]{1,9}[.)])[ \t]+\[ \][ \t]+(\S.*?)[ \t]*$")
+QUOTE_PREFIX = re.compile(r" {0,3}> ?")
+SPACES = re.compile(r" *")
 LIST_MARKER = re.compile(r"([-*+]|([0-9]{1,9})[.)])(?:[ \t]+(\S)|[ \t]*$)")
 HEADING = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
 # Characters that can start or continue an image, link, autolink, emphasis, code span,
@@ -101,63 +103,206 @@ class Report(NamedTuple):
     quota_left: object = None
 
 
-def split_quotes(line):
-    """Return the block quote depth of a line and the rest of it, tabs expanded."""
-    line = line.expandtabs(4)
-    prefix = QUOTE_PREFIX.match(line)
-    return prefix[0].count(">"), line[prefix.end():]
+class BodyLine(NamedTuple):
+    text: str
+    paragraph: int
+    task: object = None
 
 
-def ends_paragraph(rest, indent, offset):
-    """Whether a line (quotes removed) cannot continue the item's paragraph."""
-    if HEADING.match(rest) or THEMATIC_BREAK.match(rest):
-        return True
-    marker = LIST_MARKER.match(rest.lstrip(" "))
-    if not marker:
+def split_quotes(line, position):
+    """Match one quote after the enclosing containers, in expanded columns."""
+    return QUOTE_PREFIX.match(line, position)
+
+
+def ends_paragraph(line, position, indent, unmatched):
+    """Whether the remainder interrupts a paragraph in its matched containers.
+
+    Indented code cannot interrupt. When a container is missing, any list marker
+    starts an outer list; otherwise only nonempty bullets and ordered 1 interrupt.
+    """
+    if indent >= 4:
         return False
-    # A sibling or outer item always starts a new item. A nested marker only
-    # interrupts a paragraph when it has content and, if ordered, starts at 1.
-    return indent < offset or bool(marker[3] and (marker[2] is None or int(marker[2]) == 1))
+    if (HEADING.match(line, position) or THEMATIC_BREAK.match(line, position)
+            or split_quotes(line, position) or line.startswith("<!--", position + indent)):
+        return True
+    marker = LIST_MARKER.match(line, position + indent)
+    return bool(marker and (unmatched or marker[3] and (marker[2] is None or int(marker[2]) == 1)))
 
 
-def item_continuation(lines, index, depth, offset):
-    """Return the paragraph lines that follow the task item line at lines[index - 1]."""
+def item_continuation(lines, index, paragraph):
+    """Collect text assigned to the task's paragraph by the container walk."""
     parts = []
-    masked = False
-    for line in lines[index:]:
-        if not line.strip():
+    for following in range(index, len(lines)):
+        line = lines[following]
+        if line.paragraph != paragraph:
             break
-        line_depth, rest = split_quotes(line)
-        indent = len(rest) - len(rest.lstrip(" "))
-        if line_depth > depth or ends_paragraph(rest, indent, offset):
-            break
-        if rest.strip() == "\0":
-            # A masked fence or code span: no references, and a fence ends the
-            # paragraph, so later lines must be indented into the item.
-            masked = True
-            continue
-        if masked and indent < offset:
-            break
-        masked = False
-        parts.append(rest.strip())
+        if line.text != FENCE_MARK:
+            parts.append(line.text)
     return parts
 
 
-def unticked_items(body):
-    """Return the text of each unticked task item outside code, in order.
+def mask_indented_code(lines):
+    """Walk list/quote containers once, masking code and HTML comment blocks.
 
-    An item is its first line plus the lines that continue its paragraph, indented
-    or lazy, up to a blank line or the next block, so a reference on a continuation
-    line is read with the item it belongs to.
+    List widths are relative to the enclosing container. Lazy paragraph text
+    keeps unmatched containers open, but cannot introduce a task. Blank lines
+    match list ancestors without walking the stack, and end unmatched quotes.
+    The stack and output are bounded by input size (MAX_BODY_CHARS per body).
+    Matching consumes columns or stops at the first unmatched container; each
+    container is pushed and popped once, so the walk is linear in body size.
+    """
+    # A zero width denotes a quote; positive widths denote list item padding.
+    containers = []
+    quote_indices = []
+    paragraph = False
+    group = 0
+    after_fence = False
+    comment = False
+    masked = []
+    for raw in lines:
+        if raw == FENCE_MARK:
+            paragraph = False
+            after_fence = True
+            masked.append(BodyLine(FENCE_MARK, group))
+            continue
+        line = raw.expandtabs(4)
+        content_end = len(line.rstrip(" "))
+        position = 0
+        matched = 0
+        quote_cursor = 0
+        while matched < len(containers):
+            if position >= content_end:
+                # A blank remainder matches all lists up to the next quote.
+                matched = (quote_indices[quote_cursor] if quote_cursor < len(quote_indices)
+                           else len(containers))
+                break
+            width = containers[matched]
+            if width:
+                end = position + width
+                start = position
+                while position < end and position < len(line) and line[position] == " ":
+                    position += 1
+                if position != end:
+                    position = start
+                    break
+            else:
+                quote = split_quotes(line, position)
+                if quote is None:
+                    break
+                position = quote.end()
+                quote_cursor += 1
+            matched += 1
+        blank = position >= content_end
+        unmatched = matched < len(containers)
+        if comment:
+            if not unmatched:
+                masked.append(BodyLine(FENCE_MARK, group))
+                comment = "-->" not in line
+                continue
+            # HTML blocks cannot use lazy continuation across a container exit.
+            comment = False
+        indent = SPACES.match(line, position).end() - position
+        lazy = (paragraph and not blank
+                and not ends_paragraph(line, position, indent, unmatched))
+        if lazy:
+            masked.append(BodyLine(line[position:].strip(), group))
+            continue
+        del containers[matched:]
+        del quote_indices[quote_cursor:]
+        if blank:
+            group += 1
+            paragraph = after_fence = False
+            masked.append(BodyLine("", group))
+            continue
+        resume = after_fence and not unmatched
+        after_fence = False
+        paragraph = False
+        task = None
+        # Only a suffix containing spaces and one marker character can be a
+        # thematic break. Find it once, avoiding rescans for nested list markers.
+        thematic_start = content_end
+        if content_end and line[content_end - 1] in "-*_":
+            character = line[content_end - 1]
+            while thematic_start and line[thematic_start - 1] in (" ", character):
+                thematic_start -= 1
+        # Open new containers in the unmatched remainder, each consuming input.
+        while True:
+            indent = SPACES.match(line, position).end() - position
+            if indent >= 4:
+                break
+            quote = split_quotes(line, position)
+            if quote:
+                quote_indices.append(len(containers))
+                containers.append(0)
+                position = quote.end()
+                resume = False
+                continue
+            marker = LIST_MARKER.match(line, position + indent)
+            if not marker or (position >= thematic_start and THEMATIC_BREAK.match(line, position)):
+                break
+            match = ITEM.match(line, position + indent)
+            task = match[1] if match else None
+            width = len(marker[1])
+            spaces = marker.end() - (position + indent) - width - bool(marker[3])
+            padding = spaces if marker[3] and spaces <= 4 else 1
+            containers.append(indent + width + padding)
+            position = min(len(line), position + indent + width + padding)
+            resume = False
+            if task is not None:
+                break
+        if not resume:
+            group += 1
+        if indent >= 4:
+            masked.append(BodyLine(FENCE_MARK, group))
+            after_fence = True
+        elif line.startswith("<!--", position + indent):
+            if resume:
+                group += 1
+            comment = "-->" not in line[position + indent:]
+            masked.append(BodyLine(FENCE_MARK, group))
+        elif HEADING.match(line, position) or THEMATIC_BREAK.match(line, position):
+            if resume:
+                group += 1
+            masked.append(BodyLine(line[position:].strip(), group))
+        else:
+            paragraph = bool(line[position:].strip())
+            masked.append(BodyLine(task if task is not None else line[position:].strip(), group, task))
+    return masked
+
+
+def remove_comments(text):
+    """Remove complete inline comments, retaining an unclosed opener literally."""
+    parts = []
+    position = 0
+    while True:
+        opening = text.find("<!--", position)
+        if opening < 0:
+            break
+        # The short forms <!--> and <!---> overlap the opening delimiter.
+        closing = text.find("-->", opening + 2)
+        if closing < 0:
+            break
+        parts.append(text[position:opening])
+        position = closing + 3
+    if position == 0:
+        return text
+    parts.append(text[position:])
+    return " ".join("".join(parts).split())
+
+
+def unticked_items(body):
+    """Return unticked task paragraphs outside code and HTML comment blocks.
+
+    A single container walk assigns indented and lazy continuation text to its
+    paragraph, including omitted quote prefixes. Inline comments are removed
+    after joining that paragraph, before its references can be extracted.
     """
     items = []
-    lines = sync.visible_body(body).splitlines()
+    lines = mask_indented_code(sync.visible_body(body, fence_mark=FENCE_MARK).splitlines())
     for index, line in enumerate(lines):
-        match = ITEM.match(line)
-        if match:
-            depth, prefix = split_quotes(match[1])
-            parts = [match[2]] + item_continuation(lines, index + 1, depth, len(prefix))
-            items.append(" ".join(parts))
+        if line.task is not None:
+            parts = [line.task] + item_continuation(lines, index + 1, line.paragraph)
+            items.append(remove_comments(" ".join(parts)))
     return items
 
 
@@ -182,14 +327,25 @@ def check_entries(entries, what):
 
 
 def open_milestones(api, milestone):
-    """Return the milestone numbers to scan; "*" means every open milestone."""
+    """Return (milestone numbers, stop reason); "*" is every open milestone."""
     if milestone != "*":
-        return [milestone]
-    milestones = api.request("GET", f"/milestones?state=open&per_page={PER_PAGE}")
-    check_entries(milestones, "milestone")
-    if len(milestones) == PER_PAGE:
-        raise sync.ApiError("more open milestones than one listing page")
-    return [str(entry["number"]) for entry in milestones if entry["state"] == "open"]
+        return [milestone], None
+    numbers = []
+    seen = set()
+    for page in range(1, MAX_LIST_PAGES + 1):
+        reason = stop_reason(api, 1)
+        if reason:
+            return numbers, reason
+        milestones = api.request("GET", f"/milestones?state=open&per_page={PER_PAGE}&page={page}")
+        check_entries(milestones, "milestone")
+        for entry in milestones:
+            number = str(entry["number"])
+            if entry["state"] == "open" and number not in seen:
+                seen.add(number)
+                numbers.append(number)
+        if len(milestones) < PER_PAGE:
+            return numbers, None
+    raise sync.ApiError("milestone pagination cap exhausted")
 
 
 class QuotaMeter:
@@ -200,10 +356,21 @@ class QuotaMeter:
         self.remaining = None
 
     def open(self, request, timeout=None):
-        response = self.opener.open(request, timeout=timeout)
-        value = response.headers.get("X-RateLimit-Remaining")
-        self.remaining = int(value) if isinstance(value, str) and value.isdigit() else None
+        try:
+            response = self.opener.open(request, timeout=timeout)
+        except HTTPError as error:
+            self.record(error.headers)
+            raise
+        self.record(response.headers)
         return response
+
+    def record(self, headers):
+        value = None if headers is None else headers.get("X-RateLimit-Remaining")
+        try:
+            self.remaining = int(value) if isinstance(value, str) and value.isdigit() else None
+        except ValueError:
+            # Digit-like Unicode and oversized integers are invalid headers.
+            self.remaining = None
 
 
 def quota_left(budget):
@@ -232,7 +399,8 @@ def open_issues(api, milestone):
     if reason:
         return [], reason
     issues = []
-    for number in open_milestones(api, milestone):
+    milestones, listing_stop = open_milestones(api, milestone)
+    for number in milestones:
         for page in range(1, MAX_LIST_PAGES + 1):
             reason = stop_reason(api, 1)
             if reason:
@@ -245,7 +413,7 @@ def open_issues(api, milestone):
                 break
         else:
             raise sync.ApiError("issue pagination cap exhausted")
-    return issues, None
+    return issues, listing_stop
 
 
 def reference_state(api, number):
@@ -331,7 +499,7 @@ def cell(text, limit=TEXT_LIMIT):
     so every character that can start an image, link, autolink, emphasis, code or
     HTML is escaped or entity-encoded, and nothing external can load or link.
     """
-    text = " ".join(text.replace("\0", "[code]").split())
+    text = " ".join(text.replace("\0", "[code]").replace(FENCE_MARK, "\ufffd").split())
     if len(text) > limit:
         text = text[:limit - 3].rstrip() + "..."
     # Backslash escapes split the text, which also stops GFM extended autolinks
