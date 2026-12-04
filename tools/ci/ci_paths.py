@@ -134,6 +134,7 @@ PYTHON_TESTS = (
     "tools/release/test_sbom.py",
     "tools/release/test_sbom_schema.py",
     "tools/release/test_sbom_requirements.py",
+    "tools/release/test_validate_package.py",
     "tools/release/test_verify_release.py",
     "tools/release/test_release_cut.py",
     "tools/release/test_release_records.py",
