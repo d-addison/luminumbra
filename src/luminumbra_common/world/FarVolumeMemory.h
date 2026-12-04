@@ -56,8 +56,17 @@ public:
     // this thread refill it, so failure can return lent charges without admission.
     // Other threads still use the ordinary atomic pool limit. Nesting is lexical;
     // a scope and its reservation must stay on one thread until the scope ends.
+    //
+    // Collateral is charged memory that is still live. The scope therefore has a
+    // commit point: immediately before the first collateral byte is spent, the
+    // optional commit callback destroys whatever the collateral still backs, so
+    // the spender never allocates while that memory is alive. A refusal before the
+    // commit spends nothing and leaves the collateral intact; after it, the
+    // collateral is gone and its unspent bytes stay charged until the owner of
+    // the reservation releases them.
     class Prepayment {
     public:
+        using CommitCallback = void (*)(void*) noexcept;
         Prepayment(FarVolumeMemoryPool* pool, std::uint64_t& available) noexcept
             : pool_(pool)
             , available_(available)
@@ -103,7 +112,24 @@ public:
                 return false;
             }
             Admitted();
+            Commit();
             return true;
+        }
+        // Registers what destroys the memory the collateral still backs. It runs at
+        // most once, on this thread, and must not touch the pool.
+        void OnCommit(CommitCallback callback, void* context) noexcept {
+            commit_ = callback;
+            context_ = context;
+        }
+        bool committed() const noexcept {
+            return committed_;
+        }
+        void Commit() noexcept {
+            if (committed_)
+                return;
+            committed_ = true;
+            if (commit_)
+                commit_(context_);
         }
         bool changed() const noexcept {
             return changed_;
@@ -123,7 +149,9 @@ public:
         std::uint64_t& available_;
         Prepayment* previous_;
         std::uint64_t expected_ = 0;
-        bool check_snapshot_ = false, changed_ = false;
+        CommitCallback commit_ = nullptr;
+        void* context_ = nullptr;
+        bool check_snapshot_ = false, changed_ = false, committed_ = false;
     };
     // Checks the selection snapshot and admits the uncollateralized portion in
     // ONE atomic step. Even a zero-byte check must observe that exact snapshot.
@@ -165,6 +193,10 @@ public:
                 break;
         }
         if (prepaid && prepaid->pool() == this) {
+            // The admission cannot fail now. Spending collateral first retires the
+            // memory it backs, so live bytes never exceed the charged bytes.
+            if (covered != 0)
+                prepaid->Commit();
             prepaid->Take(covered);
             prepaid->Admitted();
         }

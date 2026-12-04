@@ -190,7 +190,9 @@ private:
     const Entry* Find(const World::FarTileKey&, FarVolumeAdmissionWork* = nullptr) const;
     // Transaction: victims are selected against one charge snapshot. A refusal
     // or a null result changes nothing. Charges are lent while GPU objects stay
-    // intact; only successful admission retires them. Failure restores ownership.
+    // alive and charged; the first spend of a lent byte destroys every lent
+    // victim first, so live memory never exceeds the charges. A refusal before
+    // that point restores ownership; after it the victims are evicted.
     template<typename Operation>
     bool Headroom(std::size_t tier,
                   std::uint64_t bytes,

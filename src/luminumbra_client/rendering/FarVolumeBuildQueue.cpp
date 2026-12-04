@@ -430,6 +430,15 @@ bool FarVolumeBuildQueue::WaitingForWorker(const World::FarTileKey& key) const {
     return descriptor.pending && descriptor.slot && !slots_[*descriptor.slot].ready;
 }
 
+bool FarVolumeBuildQueue::WorkerRunning(const World::FarTileKey& key) const {
+    CheckOwner();
+    const auto index = Find(key);
+    if (!index)
+        return false;
+    const auto& descriptor = descriptors_[*index];
+    return descriptor.slot && !slots_[*descriptor.slot].ready;
+}
+
 void FarVolumeBuildQueue::Cancel(const World::FarTileKey& key) {
     CheckOwner();
     const auto index = Find(key);

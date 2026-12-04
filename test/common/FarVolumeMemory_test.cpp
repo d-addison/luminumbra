@@ -250,6 +250,76 @@ TEST(FarVolumeResidencyAdmissionReservation, UnchargedDispatchValidatesPinnedSna
     EXPECT_EQ(pool.used(), 0u);
 }
 
+TEST(FarVolumeResidencyAdmissionReservation, CommitRunsOnceBeforeFirstCollateralSpend) {
+    FarVolumeMemoryPool pool(100);
+    FarVolumeMemoryLease bank(pool), payload(pool);
+    ASSERT_TRUE(bank.TryCharge(60));
+    ASSERT_TRUE(pool.TryReserve(40));
+    struct Observed {
+        unsigned calls = 0;
+        std::uint64_t bank_bytes = 0, used = 0;
+        FarVolumeMemoryLease* bank = nullptr;
+        FarVolumeMemoryPool* pool = nullptr;
+    } observed{0, 0, 0, &bank, &pool};
+    {
+        auto prepayment = bank.Prepay();
+        prepayment.OnCommit(
+            [](void* context) noexcept {
+                auto& seen = *static_cast<Observed*>(context);
+                ++seen.calls;
+                seen.bank_bytes = seen.bank->bytes();
+                seen.used = seen.pool->used();
+            },
+            &observed);
+        // Refused attempts spend nothing and never commit.
+        EXPECT_FALSE(payload.TryCharge(61));
+        pool.RefuseAttemptsFrom(pool.attempts());
+        EXPECT_FALSE(payload.TryCharge(1));
+        pool.RefuseAttemptsFrom(std::numeric_limits<std::uint64_t>::max());
+        EXPECT_EQ(observed.calls, 0u);
+        EXPECT_FALSE(prepayment.committed());
+        ASSERT_TRUE(payload.TryCharge(10));
+        // The callback saw the collateral still intact, before any spend.
+        EXPECT_EQ(observed.calls, 1u);
+        EXPECT_EQ(observed.bank_bytes, 60u);
+        EXPECT_EQ(observed.used, 100u);
+        EXPECT_TRUE(prepayment.committed());
+        ASSERT_TRUE(payload.TryCharge(10));
+        prepayment.Commit();
+        EXPECT_EQ(observed.calls, 1u);
+    }
+    payload.Reset();
+    bank.Reset();
+    pool.Release(40);
+    EXPECT_EQ(pool.used(), 0u);
+}
+
+TEST(FarVolumeResidencyAdmissionReservation, AdmitCommitsOnlyAfterTheSnapshotHolds) {
+    FarVolumeMemoryPool pool(100);
+    FarVolumeMemoryLease bank(pool);
+    ASSERT_TRUE(bank.TryCharge(60));
+    ASSERT_TRUE(pool.TryReserve(40));
+    unsigned calls = 0;
+    {
+        auto prepayment = bank.Prepay();
+        prepayment.Pin(100);
+        prepayment.OnCommit([](void* context) noexcept { ++*static_cast<unsigned*>(context); },
+                            &calls);
+        std::thread worker([&] { pool.Release(1); });
+        worker.join();
+        EXPECT_FALSE(prepayment.Admit());
+        EXPECT_EQ(calls, 0u);
+        prepayment.Pin(pool.used());
+        EXPECT_TRUE(prepayment.Admit());
+        EXPECT_EQ(calls, 1u);
+        EXPECT_TRUE(prepayment.Admit());
+        EXPECT_EQ(calls, 1u);
+    }
+    bank.Reset();
+    pool.Release(39);
+    EXPECT_EQ(pool.used(), 0u);
+}
+
 TEST(FarVolumeMemory, LeaseMoveAssignAdoptsThenReleasesOld) {
     FarVolumeMemoryPool pool(1000);
     FarVolumeMemoryLease a(pool), b(pool);

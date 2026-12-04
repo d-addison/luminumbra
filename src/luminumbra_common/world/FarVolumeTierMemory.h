@@ -27,7 +27,9 @@ public:
     }
 
     // Lends an existing GPU reservation while retaining its resource. Restore
-    // uses the same reservation, including after injected admission refusal.
+    // uses the same reservation, including after injected admission refusal. The
+    // resource is still live, so the lender must destroy it before any lent byte
+    // is spent; restoring is valid only until then.
     bool LendTo(FarVolumeMemoryLease& storage) noexcept {
         const auto count = lease_.bytes();
         if (!gpu_ || !lease_.TransferTo(storage, count))

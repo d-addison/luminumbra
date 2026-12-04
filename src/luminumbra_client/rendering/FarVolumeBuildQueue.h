@@ -149,6 +149,8 @@ public:
     // A replacement cannot dispatch until its cancelled predecessor is reaped.
     // Const owner diagnostic; no worker-owned request is read or changed.
     bool WaitingForWorker(const World::FarTileKey& key) const;
+    // True while a worker still owns the key's slot, before any new Submit.
+    bool WorkerRunning(const World::FarTileKey& key) const;
     void Cancel(const World::FarTileKey& key);
     // End the key's contract immediately; returning work may use fresh intent.
     // Cancelled worker storage stays reserved until its handle is reaped.

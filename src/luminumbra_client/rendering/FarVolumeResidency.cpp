@@ -430,10 +430,27 @@ bool FarVolumeResidency::Headroom(std::size_t number,
         const auto credited = std::min(live, reservation.bytes());
         return bytes <= pool->limit() && live - credited <= pool->limit() - bytes;
     };
+    // A victim stays charged until its GPU object is destroyed, and lent bytes
+    // are spent only after that. The first spend commits the transaction: it
+    // destroys every lent victim before the spender allocates, so live memory
+    // never exceeds the charged bytes. Until then a refusal restores everything.
+    struct Retire {
+        std::span<const std::size_t> order;
+        Tier& tier;
+        static void Run(void* self) noexcept {
+            auto& retire = *static_cast<Retire*>(self);
+            for (const auto index : retire.order) {
+                auto& entry = retire.tier.entries[index];
+                if (entry.lent_gpu_bytes != 0)
+                    entry.uploaded.DestroyLentResource();
+            }
+        }
+    } retire{order, tier};
     bool success = false;
     {
         auto prepayment = reservation.Prepay();
         prepayment.Pin(expected);
+        prepayment.OnCommit(&Retire::Run, &retire);
 #if defined(LUMINUMBRA_TEST_RESIDENCY_ADMISSION)
         FarVolumeResidencyAdmissionCheckpoint(number, false, false, 2);
 #endif
@@ -450,7 +467,7 @@ bool FarVolumeResidency::Headroom(std::size_t number,
             if (!entry.uploaded.LendGpuCharge(reservation))
                 std::terminate();
             // Preserve the established callback observation during admission;
-            // both the latch and charge ownership roll back on any refusal.
+            // eligibility rolls back with the charge while nothing was spent.
             entry.eligibility_before_lending = entry.eligibility;
             entry.eligibility = FarVolumeEligibility::BudgetEvicted;
             if (--remaining == 0)
@@ -461,8 +478,15 @@ bool FarVolumeResidency::Headroom(std::size_t number,
 #endif
         if (funded() && pool->TryReserveIfUnchanged(0, expected))
             success = operation(reservation, prepayment);
-        // Each walk is bounded by entry_slots. Failure returns the original
-        // charges without admission; the GPU objects have never been destroyed.
+        // A successful operation holds the new memory, so the victims must go
+        // even if it never needed their bytes.
+        if (success)
+            prepayment.Commit();
+        const bool spent = prepayment.committed();
+        // Each walk is bounded by entry_slots. Before the commit a failure returns
+        // the original charges without admission; the GPU objects were never
+        // destroyed. After it the victims are gone and only their unspent bytes
+        // return to the pool, with the reservation.
         auto lent = selected - remaining;
         for (const auto index : order) {
             if (lent == 0)
@@ -470,7 +494,7 @@ bool FarVolumeResidency::Headroom(std::size_t number,
             auto& entry = tier.entries[index];
             if (entry.lent_gpu_bytes == 0)
                 continue;
-            if (success) {
+            if (spent) {
                 tier.queue.Forget(RequireEngaged(entry.desired).identity.key);
                 entry.uploaded = FarVolumeUploadedTile{};
                 entry.eligibility = FarVolumeEligibility::BudgetEvicted;
@@ -505,6 +529,13 @@ bool FarVolumeResidency::StartBuild(Entry& entry,
         }
         return false;
     };
+    // A replacement waits for its cancelled predecessor's worker. Decide that
+    // before the producer allocates: a spend commits the lent victims, and they
+    // must not die for a build that cannot dispatch yet.
+    if (prepaid && tier.queue.WorkerRunning(desired.identity.key)) {
+        entry.eligibility = FarVolumeEligibility::Wanted;
+        return false;
+    }
     std::optional<World::FarVolumeAuthority> authority;
     try {
         authority = producer(desired, *memory_.Pool(n));
