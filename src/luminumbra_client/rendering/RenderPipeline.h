@@ -1527,6 +1527,7 @@ private:
         bool first_sample_logged = false;
         u64 frame_index = 0;
         u64 non_advancing_pairs = 0;
+        unsigned counter_bits = 0;
         std::array<GpuTimerFrameSlot, kGpuTimerFrameRing> slots{};
         std::array<double, kGpuTimerPassCount> last_gpu_ms{};
     };
