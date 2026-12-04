@@ -30,27 +30,43 @@ struct LipCandidate {
 
 WaterfallLattice MakeWaterfallLattice(int half_extent, float lattice_step) {
     constexpr float kMinStep = 0.5f;
-    constexpr double kMaxSide = static_cast<double>(std::numeric_limits<int>::max() - 1);
+    constexpr double kMaxSide = static_cast<double>(kMaxWaterfallLatticeSide);
+    static_assert(kMaxWaterfallLatticeSide <= std::numeric_limits<int>::max());
     WaterfallLattice lattice;
     lattice.step = std::isfinite(lattice_step) ? std::max(kMinStep, lattice_step)
                                                : WaterfallDetectParams{}.lattice_step;
     lattice.half = std::max(0, half_extent);
     const double span = 2.0 * static_cast<double>(lattice.half);
-    const double count = std::floor(span / static_cast<double>(lattice.step)) + 1.0;
-    lattice.side = static_cast<int>(std::min(count, kMaxSide));
+    const auto count_for = [span](float step) {
+        return std::floor(span / static_cast<double>(step)) + 1.0;
+    };
+    if (count_for(lattice.step) > kMaxSide) {
+        // count <= kMaxSide holds exactly when span / step < kMaxSide, so start at the
+        // rounded threshold and advance one float at a time until it fits.
+        lattice.step = std::max(lattice.step, static_cast<float>(span / kMaxSide));
+        while (count_for(lattice.step) > kMaxSide) {
+            lattice.step = std::nextafter(lattice.step, std::numeric_limits<float>::infinity());
+        }
+    }
+    lattice.side = static_cast<int>(count_for(lattice.step));
     return lattice;
 }
 
 std::vector<WaterfallSite> DetectWaterfalls(const Luminumbra::Systems::SHIELD_WorldSystem& world,
-                                            const WaterfallDetectParams& params) {
+                                            const WaterfallDetectParams& params,
+                                            WaterfallSurveyStats* stats) {
     std::vector<WaterfallSite> sites;
+    const WaterfallLattice lattice = MakeWaterfallLattice(params.half_extent, params.lattice_step);
+    if (stats != nullptr) {
+        *stats = WaterfallSurveyStats{};
+        stats->lattice = lattice;
+    }
 
     // Rivers and lake outlets are independent sources of waterfall lips.
     if (!world.get_params().rivers_enabled && !world.get_params().lakes_enabled) {
         return sites;
     }
 
-    const WaterfallLattice lattice = MakeWaterfallLattice(params.half_extent, params.lattice_step);
     const float step = lattice.step;
     const int half = lattice.half;
     const int side = lattice.side;
@@ -64,6 +80,9 @@ std::vector<WaterfallSite> DetectWaterfalls(const Luminumbra::Systems::SHIELD_Wo
     // function of (seed, params) via RiverInfluenceAt + GetTerrainHeightAt.
     if (world.get_params().rivers_enabled) {
         for (int zi = 0; zi < side; ++zi) {
+            if (stats != nullptr) {
+                stats->river_samples += side;
+            }
             const float cz = static_cast<float>(-half) + static_cast<float>(zi) * step;
             for (int xi = 0; xi < side; ++xi) {
                 const float cx = static_cast<float>(-half) + static_cast<float>(xi) * step;
@@ -159,6 +178,9 @@ std::vector<WaterfallSite> DetectWaterfalls(const Luminumbra::Systems::SHIELD_Wo
         const float lake_eps = std::max(0.0f, params.lake_surface_epsilon);
         const int lake_max_steps = std::max(1, static_cast<int>(params.lake_outlet_max_run / step));
         for (int zi = 0; zi < side; ++zi) {
+            if (stats != nullptr) {
+                stats->lake_samples += side;
+            }
             const float cz = static_cast<float>(-half) + static_cast<float>(zi) * step;
             for (int xi = 0; xi < side; ++xi) {
                 const float cx = static_cast<float>(-half) + static_cast<float>(xi) * step;

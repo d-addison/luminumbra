@@ -19,8 +19,9 @@ using World::WaterfallDetectParams;
 using World::WaterfallSite;
 
 // Stable, hashable key for the per-world site cache: seed, terrain generation
-// identity, water epoch and all (quantized) detection parameters. The terrain
-// identity uses ComputeTerrainParamsHash plus exact scan gates and relief inputs
+// identity, water epoch and exact float bits of all detection parameters (signed
+// zero normalized to positive zero). The terrain identity uses
+// ComputeTerrainParamsHash plus exact scan gates and relief inputs
 // omitted by that hash. This is an in-memory key, never serialized or hashed as
 // raw struct bytes. New output-affecting inputs must update the builder,
 // equality, member-wise hash and parameter coverage tables together; struct size
@@ -35,17 +36,17 @@ struct WaterfallDetectKey {
     bool biomes_enabled = false;
     std::uint32_t temperature_frequency_bits = 0;
     int half_extent = 0;
-    int lattice_step_milli = 0;
-    int min_drop_milli = 0;
-    int min_steepness_milli = 0;
-    int max_run_milli = 0;
-    int river_threshold_milli = 0;
-    int cluster_radius_milli = 0;
-    int lake_surface_epsilon_milli = 0;
-    int lake_outlet_min_drop_milli = 0;
-    int lake_outlet_min_steepness_milli = 0;
-    int lake_outlet_max_run_milli = 0;
-    int min_crest_water_depth_milli = 0;
+    std::uint32_t lattice_step_bits = 0;
+    std::uint32_t min_drop_bits = 0;
+    std::uint32_t min_steepness_bits = 0;
+    std::uint32_t max_run_bits = 0;
+    std::uint32_t river_threshold_bits = 0;
+    std::uint32_t cluster_radius_bits = 0;
+    std::uint32_t lake_surface_epsilon_bits = 0;
+    std::uint32_t lake_outlet_min_drop_bits = 0;
+    std::uint32_t lake_outlet_min_steepness_bits = 0;
+    std::uint32_t lake_outlet_max_run_bits = 0;
+    std::uint32_t min_crest_water_depth_bits = 0;
     // terraform bed edits advance the sim's water epoch; folding it
     // here makes a dammed/dug river trigger ONE bounded re-survey (a new cache
     // entry) instead of per-frame re-detection or a stale-forever site set.
@@ -56,16 +57,15 @@ struct WaterfallDetectKey {
                rivers_enabled == o.rivers_enabled && lakes_enabled == o.lakes_enabled &&
                biomes_enabled == o.biomes_enabled &&
                temperature_frequency_bits == o.temperature_frequency_bits &&
-               half_extent == o.half_extent && lattice_step_milli == o.lattice_step_milli &&
-               min_drop_milli == o.min_drop_milli && min_steepness_milli == o.min_steepness_milli &&
-               max_run_milli == o.max_run_milli &&
-               river_threshold_milli == o.river_threshold_milli &&
-               cluster_radius_milli == o.cluster_radius_milli &&
-               lake_surface_epsilon_milli == o.lake_surface_epsilon_milli &&
-               lake_outlet_min_drop_milli == o.lake_outlet_min_drop_milli &&
-               lake_outlet_min_steepness_milli == o.lake_outlet_min_steepness_milli &&
-               lake_outlet_max_run_milli == o.lake_outlet_max_run_milli &&
-               min_crest_water_depth_milli == o.min_crest_water_depth_milli &&
+               half_extent == o.half_extent && lattice_step_bits == o.lattice_step_bits &&
+               min_drop_bits == o.min_drop_bits && min_steepness_bits == o.min_steepness_bits &&
+               max_run_bits == o.max_run_bits && river_threshold_bits == o.river_threshold_bits &&
+               cluster_radius_bits == o.cluster_radius_bits &&
+               lake_surface_epsilon_bits == o.lake_surface_epsilon_bits &&
+               lake_outlet_min_drop_bits == o.lake_outlet_min_drop_bits &&
+               lake_outlet_min_steepness_bits == o.lake_outlet_min_steepness_bits &&
+               lake_outlet_max_run_bits == o.lake_outlet_max_run_bits &&
+               min_crest_water_depth_bits == o.min_crest_water_depth_bits &&
                water_epoch == o.water_epoch;
     }
 };
