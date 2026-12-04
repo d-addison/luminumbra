@@ -325,6 +325,7 @@ const char* FarWorldRefusalName(FarWorldRefusal refusal) noexcept {
         FW_REASON(CavePolicyMismatch);
         FW_REASON(WaterUnavailable);
         FW_REASON(WaterSpanRefused);
+        FW_REASON(HostAttachFailed);
 #undef FW_REASON
     }
     return "Unknown";

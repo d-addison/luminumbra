@@ -1774,12 +1774,16 @@ void RenderPipeline::prepare_far_session_diagnostics(Systems::SHIELD_WorldSystem
         std::string error;
         std::shared_ptr<World::FarWorldAuthorityProducer> producer;
         std::shared_ptr<const Systems::SHIELD_WorldSystem> world;
-        if (configured != FarWorldRefusal::None ||
-            !state.host.attach(
-                state.host.context, controller->SourceConfig(), error, producer, world)) {
-            m_far_ladder_binding.Refuse(configured, error);
+        const auto refusal = FarLadderBindingRefusal(configured, [&] {
+            return state.host.attach(
+                state.host.context, controller->SourceConfig(), error, producer, world);
+        });
+        if (refusal != FarWorldRefusal::None) {
+            if (refusal == FarWorldRefusal::HostAttachFailed && error.empty())
+                error = "Host could not provide the authority source.";
+            m_far_ladder_binding.Refuse(refusal, error);
             LUMINUMBRA_CORE_WARN("Far ladder diagnostics binding refused: {} {}",
-                                 FarWorldRefusalName(configured),
+                                 FarWorldRefusalName(refusal),
                                  error);
             return;
         }
