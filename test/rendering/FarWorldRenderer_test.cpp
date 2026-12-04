@@ -1,3 +1,5 @@
+#include "../fixtures/TerrainFixtureParams.h"
+#include "../support/UniqueTempPath.h"
 #include "core/JobSystem.h"
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/FarVolumeGpuBackend.h"
@@ -20,6 +22,7 @@
 #include "world/FarVolumeRuntime.h"
 #include "world/FarVolumeTile.h"
 #include "world/FarWantedSet.h"
+#include "world/WorldStreamingState.h"
 
 #include <array>
 #include <atomic>
@@ -27,6 +30,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <glm/matrix.hpp>
 #include <gtest/gtest.h>
@@ -38,7 +42,10 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <system_error>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -59,6 +66,8 @@ struct DriverState {
     bool destroyed = false, released_with_context = true, fixture_released = false;
     std::size_t uploads = 0, held_build_drains = 0;
     BuildGate* release_on_drain = nullptr;
+    std::weak_ptr<const FarFrozenObservation> session_image;
+    bool session_image_alive_during_drain = false;
 };
 // Fixed storage: fake operations neither load GL nor allocate hidden buffers.
 class Driver final : public FarVolumeGpuDriver {
@@ -103,6 +112,7 @@ public:
             auto* gate = std::exchange(state_.release_on_drain, nullptr);
             EXPECT_TRUE(gate->entered.try_wait());
             EXPECT_FALSE(gate->exited.try_wait());
+            state_.session_image_alive_during_drain = !state_.session_image.expired();
             ++state_.held_build_drains;
             gate->release.count_down();
         }
@@ -369,6 +379,7 @@ TEST(FarWorldRenderer, DefaultExplicitRefusedAndPreviewSelection) {
     const auto legacy = std::make_unique<const FarWorldRenderer>(FarWorldMode::Legacy);
     EXPECT_EQ(legacy->Selection(FarWorldPurpose::World).requested, FarWorldMode::Legacy);
     EXPECT_EQ(legacy->Selection(FarWorldPurpose::World).effective, FarWorldMode::Legacy);
+    EXPECT_EQ(legacy->Selection(FarWorldPurpose::World).refusal, FarWorldRefusal::None);
     const auto refused = std::make_unique<const FarWorldRenderer>();
     const auto normal = refused->Selection(FarWorldPurpose::World);
     EXPECT_EQ(normal.requested, FarWorldMode::Ladder);
@@ -552,6 +563,110 @@ TEST(FarWorldRenderer, UploadedDrawMetadataAndSynchronousBorrowing) {
     EXPECT_EQ(stats.draws, 1u);
     EXPECT_EQ(stats.refused, 0u);
     EXPECT_EQ(owner.State().draws, 1u);
+}
+
+TEST(FarWorldRenderer, ConfirmedTerrainCoverageRestoresTreeImpostors) {
+    Owner owner;
+    const auto& coverage = owner.Renderer().TerrainCoverage();
+    const auto confirmed = [&] {
+        return coverage.Covers({200, 0, 0});
+    };
+    EXPECT_FALSE(confirmed());
+    ASSERT_TRUE(owner.WaitSettled(Request()));
+    EXPECT_FALSE(confirmed()); // Resident but unconfirmed.
+    owner.Renderer().BeginLiveOwnership(owner.Frame());
+    ASSERT_TRUE(owner.Renderer().FinishLiveOwnership());
+    const auto prepare = [](const auto&) {
+        return true;
+    };
+    ASSERT_EQ(owner.Renderer().Submit({0, 0, 0}, prepare).draws, 1u);
+    EXPECT_TRUE(confirmed());
+    owner.State().fail_draw = true;
+    EXPECT_EQ(owner.Renderer().Submit({0, 0, 0}, prepare).draws, 0u);
+    EXPECT_FALSE(confirmed());
+    owner.State().fail_draw = false;
+    ASSERT_EQ(owner.Renderer().Submit({0, 0, 0}, prepare).draws, 1u);
+    EXPECT_EQ(owner.Renderer().Submit({0, 0, 0}, [](const auto&) { return false; }).draws, 0u);
+    EXPECT_FALSE(confirmed());
+    EXPECT_THROW(owner.Renderer().Submit({0, 0, 0},
+                                         [](const FarWorldDrawCommand&) -> bool {
+                                             throw std::runtime_error("prepare failed");
+                                         }),
+                 std::runtime_error);
+    EXPECT_FALSE(confirmed());
+    ASSERT_EQ(owner.Renderer().Submit({0, 0, 0}, prepare).draws, 1u);
+    EXPECT_EQ(owner.Renderer().Submit({0, 0, 0}, {}).draws, 0u);
+    EXPECT_FALSE(confirmed());
+    ASSERT_EQ(owner.Renderer().Submit({0, 0, 0}, prepare).draws, 1u);
+    owner.Renderer().BeginLiveOwnership(owner.Frame() + 1);
+    EXPECT_FALSE(confirmed());
+    EXPECT_EQ(owner.Renderer().Submit({0, 0, 0}, prepare).draws, 0u);
+    EXPECT_FALSE(confirmed());
+    owner.Renderer().BeginLiveOwnership(owner.Frame());
+    ASSERT_TRUE(owner.Renderer().FinishLiveOwnership());
+    ASSERT_EQ(owner.Renderer().Submit({0, 0, 0}, prepare).draws, 1u);
+    owner.Renderer().PrepareWorldSwap();
+    EXPECT_FALSE(confirmed());
+}
+
+TEST(FarWorldTerrainCoverage, BoundedLookupRefusesMissingClippedReplacedAndEmptyTerrain) {
+    FarWorldTerrainCoverage coverage;
+    FarVolumeDrawRecord record;
+    record.identity.key = {1, 0, 0};
+    record.request.span = {-16, 16};
+    record.horizontal_outer_clip_meters = 1024;
+    record.terrain_indices = 3;
+    coverage.Begin({0, 0, 0});
+    EXPECT_FALSE(coverage.Covers({200, 0, 0}));
+    coverage.RecordSubmitted(record);
+    EXPECT_TRUE(coverage.Covers({200, -16, 0}));
+    EXPECT_TRUE(coverage.Covers({200, 16, 0}));
+    EXPECT_FALSE(coverage.Covers({200, -17, 0}));
+    EXPECT_FALSE(coverage.Covers({200, 17, 0}));
+    EXPECT_FALSE(coverage.Covers({175, 0, 0}));
+    EXPECT_TRUE(coverage.Covers({176, 0, 0}));
+    EXPECT_FALSE(coverage.Covers({512, 0, 0})); // Half-open tile boundary.
+    EXPECT_FALSE(coverage.Covers({200, std::numeric_limits<double>::quiet_NaN(), 0}));
+    EXPECT_FALSE(coverage.Covers({std::numeric_limits<double>::infinity(), 0, 0}));
+    EXPECT_FALSE(coverage.Covers({1e38, 0, 0}));
+    record.arrival = {true, 1024, {{{-16, 16}, {-16, 16}, {-16, 16}, {-16, 16}}}};
+    coverage.RecordSubmitted(record);
+    EXPECT_FALSE(coverage.Covers({200, 0, 0})); // Finer terrain owns this fragment.
+    record.arrival.children[0] = {-8, 8};
+    coverage.RecordSubmitted(record);
+    EXPECT_TRUE(coverage.Covers({200, 12, 0})); // Coarse span still owns higher terrain.
+    record.arrival.finer_outer_radius_meters = 180;
+    coverage.RecordSubmitted(record);
+    EXPECT_TRUE(coverage.Covers({200, 0, 0})); // Outside the finer clip.
+    record.arrival.eligible = false;
+    record.identity.key = {1, -1, -1};
+    coverage.RecordSubmitted(record);
+    EXPECT_TRUE(coverage.Covers({-200, 0, -200}));
+    coverage.Begin({-2000, 0, -2000});
+    coverage.RecordSubmitted(record);
+    EXPECT_FALSE(coverage.Covers({-200, 0, -200})); // Outside horizontal clip.
+    coverage.Begin({0, 0, 0});
+    record.terrain_indices = 0;
+    coverage.RecordSubmitted(record);
+    EXPECT_FALSE(coverage.Covers({-200, 0, -200})); // Empty/water-only pair.
+    record.terrain_indices = 3;
+    record.identity.key = {0, 0, 0};
+    coverage.RecordSubmitted(record);
+    record.identity.key.tier = 6;
+    coverage.RecordSubmitted(record);
+    EXPECT_FALSE(coverage.Covers({200, 0, 0}));
+    record.identity.key = {1, 0, 0};
+    coverage.RecordSubmitted(record);
+    record.identity.key.tx = 8; // Off-window manifest draws cannot overwrite visible coverage.
+    coverage.RecordSubmitted(record);
+    EXPECT_TRUE(coverage.Covers({200, 0, 0}));
+    EXPECT_FALSE(coverage.Covers({4296, 0, 0}));
+    coverage.Clear();
+    EXPECT_FALSE(coverage.Covers({200, 0, 0}));
+    coverage.Begin({0, std::numeric_limits<double>::quiet_NaN(), 0});
+    record.identity.key = {1, 0, 0};
+    coverage.RecordSubmitted(record);
+    EXPECT_FALSE(coverage.Covers({200, 0, 0}));
 }
 
 TEST(FarWorldRenderer, SaveFencePreservesBindingOwnershipAndDraws) {
@@ -1089,6 +1204,62 @@ TEST(FarWorldRenderer, UploadByteAdmissionRefusesBeforeAnyNativeAllocation) {
     }
     EXPECT_EQ(owner.State().live, 0u);
     EXPECT_EQ(owner.State().deletes, 0u);
+}
+
+TEST(FarWorldRenderer, FixtureCameraMotionBiasesPrepareFrameAndDirectAdvanceRemainsStationary) {
+    auto limits = FarWorldDevelopmentLimits();
+    limits.frame.builds = limits.frame.uploads = 1;
+    const auto edge = static_cast<double>(FarTileEdgeMeters(5));
+    const std::array<double, 3> camera{edge / 2.0, 0.0, 1.5 * edge};
+    for (const bool moving : {false, true}) {
+        SCOPED_TRACE(moving);
+        Owner owner(limits);
+        // Settle the containing tile so the next dispatch compares adjacent tiles.
+        auto containing = Request({5, 0, 1});
+        containing.intent.extra_span = FarVolumeCoverageSpan{0, 0};
+        ASSERT_TRUE(owner.WaitSettled(containing));
+        constexpr unsigned warmup_frames = 60;
+        for (unsigned sample = 0; sample < warmup_frames; ++sample) {
+            const auto offset = moving ? static_cast<double>(warmup_frames - sample) * 0.5 : 0.0;
+            owner.Renderer().SetCameraHeading(1.0, 0.0, 1.0 / 60.0);
+            // Repeated frames sample motion without scheduling more work.
+            ASSERT_FALSE(owner.Renderer().PrepareFrame(owner.Frame(),
+                                                       {camera[0] - offset, camera[1], camera[2]}));
+        }
+        owner.Renderer().SetCameraHeading(1.0, 0.0, 1.0 / 60.0);
+        ASSERT_TRUE(owner.Renderer().PrepareFrame(++owner.Frame(), camera));
+        EXPECT_EQ(owner.Renderer().LastFrame().dispatched, 1u);
+        const FarTileKey selected = moving ? FarTileKey{5, 1, 1} : FarTileKey{5, 0, 0};
+        const FarTileKey waiting = moving ? FarTileKey{5, 0, 0} : FarTileKey{5, 1, 1};
+        const auto dispatched = owner.Renderer().Residency()->Observe(selected);
+        const auto deferred = owner.Renderer().Residency()->Observe(waiting);
+        ASSERT_TRUE(dispatched);
+        ASSERT_TRUE(deferred);
+        if (!dispatched || !deferred) {
+            return;
+        }
+        EXPECT_TRUE(dispatched->eligibility == FarVolumeEligibility::Building ||
+                    dispatched->eligibility == FarVolumeEligibility::Pending);
+        EXPECT_EQ(deferred->eligibility, FarVolumeEligibility::Wanted);
+
+        ASSERT_TRUE(owner.Renderer().AdvanceFrame(++owner.Frame(), camera, {}));
+        std::array manifest{Request({5, -1, 1}), Request({5, 1, 1})};
+        for (auto& request : manifest) {
+            request.intent.extra_span = FarVolumeCoverageSpan{0, 0};
+            request.build_headroom_bytes = limits.build_headroom_bytes;
+        }
+        ASSERT_TRUE(owner.Renderer().AdvanceFrame(++owner.Frame(), camera, manifest));
+        const auto first = owner.Renderer().Residency()->Observe(manifest[0].identity.key);
+        const auto second = owner.Renderer().Residency()->Observe(manifest[1].identity.key);
+        ASSERT_TRUE(first);
+        ASSERT_TRUE(second);
+        if (!first || !second) {
+            return;
+        }
+        EXPECT_TRUE(first->eligibility == FarVolumeEligibility::Building ||
+                    first->eligibility == FarVolumeEligibility::Pending);
+        EXPECT_EQ(second->eligibility, FarVolumeEligibility::Wanted);
+    }
 }
 
 TEST(FarWorldRenderer, CameraXZWantedSetSpanGrowthAndRejectedExtensionAreTransactional) {
@@ -1800,7 +1971,8 @@ RendererHandoffInput(FarWorldHandoffRenderer& renderer,
                      std::uint64_t generation,
                      bool mixed,
                      FarCaveMode caves = FarCaveMode::BandLimited,
-                     FarVolumeNumericProfile numeric = FarVolumeNumericProfile::RawFloat) {
+                     FarVolumeNumericProfile numeric = FarVolumeNumericProfile::RawFloat,
+                     FarFrozenUse use = FarFrozenUse::Committed) {
     FarVolumeWantedRequest wanted;
     EXPECT_TRUE(ToFarVolumeTileKey(key, wanted.intent.key));
     wanted.identity = {1, 100 + generation, static_cast<std::uint8_t>(caves), key, generation, 1};
@@ -1811,6 +1983,7 @@ RendererHandoffInput(FarWorldHandoffRenderer& renderer,
     source.pristine.numeric = numeric;
     source.content_identity = source.pristine.field_identity = wanted.identity.content_hash;
     source.durable = {generation, FarEditedImageState::Committed};
+    source.use = use;
     source.committed = [](std::uint8_t, const FarVolumePosition&) {
         return FarFrozenOverride<FarVolumeSample>{FarFrozenPresence::Absent, {}};
     };
@@ -1926,6 +2099,49 @@ TEST(FarWorldHandoffRenderer, EveryTierAndProfileCapturesInTheBoundMemoryDomain)
     }
 }
 
+TEST(FarWorldHandoffRenderer, IdleRetirementMakesCompleteDiagnosticsSafeForHistoryReclamation) {
+    JobSystem jobs;
+    DriverState state;
+    state.fixture_released = true;
+    FarWorldHandoffRenderer renderer;
+    EXPECT_EQ(renderer.RetireIdleHistory(), 0u);
+    renderer.InstallBackend(std::make_unique<Driver>(state));
+    ASSERT_TRUE(renderer.Bind(jobs,
+                              1,
+                              FarCaveMode::BandLimited,
+                              FarVolumeNumericProfile::RawFloat,
+                              RendererHandoffBudgets(),
+                              RendererHandoffLimits()));
+    EXPECT_EQ(renderer.RetireIdleHistory(), 0u);
+    EXPECT_TRUE(renderer.Diagnostic().captured);
+    EXPECT_TRUE(renderer.Diagnostic().complete);
+    EXPECT_EQ(renderer.Diagnostic().tile_count, 0u);
+    const std::array first{RendererHandoffInput(renderer, {5, -1, 0}, 1, false)};
+    const std::array next{RendererHandoffInput(renderer, {5, 1, 0}, 2, false)};
+    ASSERT_TRUE(renderer.StageTarget(RendererHandoffManifest(1, first)));
+    ASSERT_TRUE(renderer.StageTarget(RendererHandoffManifest(2, next)));
+    auto returned = std::array{RendererHandoffInput(renderer, {5, -1, 0}, 3, false)};
+    returned[0].wanted.intent.extra_span = FarVolumeCoverageSpan{-128, 64};
+    EXPECT_FALSE(renderer.StageTarget(RendererHandoffManifest(3, returned)));
+    EXPECT_EQ(renderer.AdmissionRefusal(), FarWorldRefusal::SpanRejected);
+    ASSERT_TRUE(renderer.Diagnostic().complete);
+    ASSERT_EQ(renderer.Diagnostic().tile_count, 1u);
+    EXPECT_EQ(renderer.Diagnostic().tiles[0].key, next[0].wanted.identity.key);
+    EXPECT_EQ(renderer.Submit({0, 0, 0}, [](const auto&) { return true; }).refused, 1u);
+    ASSERT_EQ(renderer.Diagnostic().submission.refused, 1u);
+    EXPECT_EQ(renderer.RetireIdleHistory(), 1u);
+    EXPECT_TRUE(renderer.Diagnostic().captured);
+    EXPECT_TRUE(renderer.Diagnostic().complete);
+    ASSERT_EQ(renderer.Diagnostic().tile_count, 1u);
+    EXPECT_EQ(renderer.Diagnostic().tiles[0].key, next[0].wanted.identity.key);
+    EXPECT_EQ(renderer.Diagnostic().submission.refused, 0u);
+    EXPECT_EQ(renderer.AdmissionRefusal(), FarWorldRefusal::SpanRejected);
+    EXPECT_EQ(renderer.RetireIdleHistory(), 0u);
+    EXPECT_TRUE(renderer.StageTarget(RendererHandoffManifest(3, returned)));
+    renderer.PrepareWorldSwap();
+    EXPECT_EQ(renderer.RetireIdleHistory(), 0u);
+}
+
 TEST(FarWorldHandoffRenderer, SaveFencePreservesBindingOwnershipAndDraws) {
     JobSystem jobs;
     jobs.startup(1);
@@ -1974,6 +2190,64 @@ TEST(FarWorldHandoffRenderer, SaveFencePreservesBindingOwnershipAndDraws) {
     EXPECT_EQ(state.live, 0u);
     EXPECT_TRUE(state.released_with_context);
     state.fixture_released = true; // Handoff inputs do not install a Fixture owner.
+    renderer.Shutdown();
+    jobs.shutdown();
+}
+
+TEST(FarWorldHandoffRenderer, ConfirmedServingTerrainCoverageRestoresTreeImpostors) {
+    JobSystem jobs;
+    jobs.startup(1);
+    DriverState state;
+    state.fixture_released = true;
+    FarWorldHandoffRenderer renderer;
+    renderer.InstallBackend(std::make_unique<Driver>(state));
+    ASSERT_TRUE(renderer.Bind(jobs,
+                              1,
+                              FarCaveMode::BandLimited,
+                              FarVolumeNumericProfile::RawFloat,
+                              RendererHandoffBudgets(),
+                              RendererHandoffLimits()));
+    const auto& coverage = renderer.TerrainCoverage();
+    const auto confirmed = [&] {
+        return coverage.Covers({200, 0, 0});
+    };
+    EXPECT_FALSE(confirmed());
+    const std::array inputs{RendererHandoffInput(renderer, {5, 0, 0}, 1, true)};
+    ASSERT_TRUE(renderer.StageTarget(RendererHandoffManifest(1, inputs)));
+    EXPECT_FALSE(confirmed());
+    std::uint64_t frame = 0;
+    ASSERT_TRUE(RendererHandoffWait([&] {
+        renderer.AdvanceFrame(++frame, {0, 0, 0}, {1, 1, 16ULL * 1024 * 1024});
+        return renderer.Handoff()->State().serving_serial == 1;
+    }));
+    EXPECT_FALSE(confirmed());
+    renderer.BeginLiveOwnership(frame);
+    ASSERT_TRUE(renderer.FinishLiveOwnership());
+    const auto prepare = [](const auto&) {
+        return true;
+    };
+    ASSERT_EQ(renderer.Submit({0, 0, 0}, prepare).draws, 1u);
+    EXPECT_TRUE(confirmed());
+    state.fail_draw = true;
+    EXPECT_EQ(renderer.Submit({0, 0, 0}, prepare).draws, 0u);
+    EXPECT_FALSE(confirmed());
+    state.fail_draw = false;
+    ASSERT_EQ(renderer.Submit({0, 0, 0}, prepare).draws, 1u);
+    EXPECT_EQ(renderer.Submit({0, 0, 0}, {}).draws, 0u);
+    EXPECT_FALSE(confirmed());
+    ASSERT_EQ(renderer.Submit({0, 0, 0}, prepare).draws, 1u);
+    EXPECT_EQ(renderer.Submit({0, 0, 0}, [](const auto&) { return false; }).draws, 0u);
+    EXPECT_FALSE(confirmed());
+    ASSERT_EQ(renderer.Submit({0, 0, 0}, prepare).draws, 1u);
+    renderer.BeginLiveOwnership(frame + 1);
+    ASSERT_TRUE(renderer.FinishLiveOwnership());
+    EXPECT_EQ(renderer.Submit({0, 0, 0}, prepare).draws, 0u);
+    EXPECT_FALSE(confirmed());
+    renderer.BeginLiveOwnership(frame);
+    ASSERT_TRUE(renderer.FinishLiveOwnership());
+    ASSERT_EQ(renderer.Submit({0, 0, 0}, prepare).draws, 1u);
+    renderer.PrepareWorldSwap();
+    EXPECT_FALSE(confirmed());
     renderer.Shutdown();
     jobs.shutdown();
 }
@@ -2201,4 +2475,1665 @@ TEST(FarWorldHandoffRenderer, ExternalCaptureAliasesKeepOneMemoryDomainAliveAfte
     EXPECT_TRUE(weak.expired());
     state.fixture_released = true;
     renderer.Shutdown();
+}
+
+namespace {
+class SessionRendererTest : public testing::Test {
+protected:
+    using Producer = FarWorldAuthorityProducer;
+    using Save = Persistence::WorldSaveService;
+    std::filesystem::path root = TestSupport::CreateUniqueTempDirectory("session_renderer_");
+    DriverState state;
+    JobSystem jobs;
+    FarWorldRenderer renderer;
+    Producer producer{{512,
+                       4u * 1024u * 1024u,
+                       300'000,
+                       std::make_shared<FarVolumeMemoryPool>(64u * 1024u * 1024u)}};
+    std::unique_ptr<Systems::SHIELD_WorldSystem> world;
+    Producer::FrozenPolicy policy;
+    FarWorldExperimentalLimits limits = FarWorldDevelopmentLimits();
+    FarFrozenCaptureLimits capture_limits{1, 100'000, 20'000'000, 200'000, 64u * 1024u * 1024u};
+    FarFrozenCaptureWork::Counts samples{400'000, 40'000'000, 480'000};
+    std::uint64_t frame = 0;
+    const std::array<Save::AuthorityWindow, 1> windows{{{-6, 518, -6, 518}}};
+    void SetUp() override {
+        jobs.startup(1);
+        auto params = Luminumbra::Test::SyntheticTerrainParams();
+        params.caves_enabled = false;
+        params.base_amplitude = params.peaks_amplitude = 0;
+        params.height_offset = -8;
+        params.continental_spline = {{-1, 0}, {1, 0}};
+        world = std::make_unique<Systems::SHIELD_WorldSystem>(nullptr, nullptr, params, 1337);
+        policy = {WorldFarVolumeIdentity(
+                      *world, FarCaveMode::BandLimited, FarVolumeNumericProfile::RawFloat, 4),
+                  FarCaveMode::BandLimited,
+                  FarVolumeNumericProfile::RawFloat,
+                  4};
+        WorldStreamingState disk;
+        ASSERT_TRUE(Save{}.save_world(disk, root));
+        const Save::AuthorityReadLimits reads{
+            512, 512, 1024, 8192, 4194304, 16777216, 4194304, 16777216, 131072};
+        std::string error;
+        ASSERT_TRUE(producer.admit_saved_source(root, reads, error)) << error;
+        const Producer::CaptureClock clock{
+            [](const void*) noexcept -> std::uint64_t { return 0; }, nullptr, 1};
+        ASSERT_TRUE(producer.configure_capture({reads, 4, clock}));
+        ASSERT_TRUE(producer.request_capture(windows));
+        producer.pump_capture();
+        producer.pump_capture();
+        ASSERT_TRUE(producer.capture_status().latest_ready);
+        limits.residency = RendererHandoffLimits();
+        renderer.InstallBackend(std::make_unique<Driver>(state));
+        ASSERT_EQ(renderer.BindSession(jobs, 1, policy.caves, policy.numeric, limits),
+                  FarWorldRefusal::None);
+    }
+    void TearDown() override {
+        renderer.PrepareWorldSwap();
+        state.fixture_released = true;
+        renderer.Shutdown();
+        jobs.shutdown();
+        std::error_code error;
+        std::filesystem::remove_all(root, error);
+    }
+    std::array<FarSessionHandoffTile, 2> Tiles() const {
+        std::array<FarSessionHandoffTile, 2> result{};
+        const std::array<FarTileKey, 2> keys{{{1, 0, 0}, {5, 0, 0}}};
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            auto& tile = result[i];
+            const auto& key = keys[i];
+            tile.wanted.identity = {1, policy.pristine_identity, 0, key, 0, 1};
+            EXPECT_TRUE(ToFarVolumeTileKey(key, tile.wanted.intent.key));
+            tile.wanted.intent.extra_span =
+                key.tier == 1 ? FarVolumeCoverageSpan{-256, 0} : FarVolumeCoverageSpan{-256, 512};
+            tile.wanted.build_headroom_bytes = limits.build_headroom_bytes;
+            // Include the -8 m surface's 256 m interior depth at each brick alignment.
+            tile.capture = {tile.wanted.intent.key,
+                            key.tier == 1 ? FarVolumeSpan{-272, 16} : FarVolumeSpan{-512, 768},
+                            policy.pristine_identity};
+        }
+        return result;
+    }
+    bool Stage() {
+        const auto tiles = Tiles();
+        return renderer.StageSessionTarget(
+            producer, *world, tiles, policy, capture_limits, samples);
+    }
+    bool Settle() {
+        return RendererHandoffWait([&] {
+            if (!renderer.PrepareFrame(++frame, {0, 0, 0})) {
+                return false;
+            }
+            const auto* diagnostic = renderer.SessionDiagnostic();
+            return diagnostic &&
+                   diagnostic->state.serving_serial == diagnostic->state.target_serial &&
+                   FarWorldHandoffTargetReady(*diagnostic);
+        });
+    }
+    void Capture(const FarWorldSubmitStats& stats = {}) {
+        renderer.CaptureDiagnostic(renderer.Selection(FarWorldPurpose::World),
+                                   frame,
+                                   {0, 0, 0},
+                                   kFarPlaneMeters,
+                                   true,
+                                   stats.draws,
+                                   stats.indices);
+    }
+};
+} // namespace
+
+TEST(FarWorldRenderer, IdleRetirementWithoutSessionIsAnIdempotentNoOp) {
+    for (const auto mode : {FarWorldMode::Ladder, FarWorldMode::Legacy}) {
+        FarWorldRenderer renderer(mode);
+        const auto before = renderer.Selection(FarWorldPurpose::World);
+        EXPECT_EQ(renderer.RetireIdleHistory(), 0u);
+        EXPECT_EQ(renderer.RetireIdleHistory(), 0u);
+        EXPECT_EQ(renderer.SessionDiagnostic(), nullptr);
+        EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal, before.refusal);
+    }
+}
+
+TEST(FarWorldRenderer, IdleRetirementRequiresTheOwnerThreadEvenWhenUnbound) {
+    FarWorldRenderer renderer;
+    bool refused = false;
+    std::thread worker([&] {
+        try {
+            renderer.RetireIdleHistory();
+        } catch (const std::logic_error&) {
+            refused = true;
+        }
+    });
+    worker.join();
+    EXPECT_TRUE(refused);
+    EXPECT_EQ(renderer.RetireIdleHistory(), 0u);
+}
+
+TEST_F(SessionRendererTest, IdleRetirementMatchesHandoffCountAndAdmitsFreshReturns) {
+    DriverState direct_state;
+    direct_state.fixture_released = true;
+    FarWorldHandoffRenderer direct;
+    direct.InstallBackend(std::make_unique<Driver>(direct_state));
+    ASSERT_TRUE(
+        direct.Bind(jobs, 1, policy.caves, policy.numeric, limits.budgets, limits.residency));
+    const auto stage = [&](std::span<const FarSessionHandoffTile> tiles) {
+        const bool accepted =
+            renderer.StageSessionTarget(producer, *world, tiles, policy, capture_limits, samples);
+        EXPECT_EQ(
+            accepted,
+            direct.StageSessionTarget(producer, *world, tiles, policy, capture_limits, samples));
+        EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal, direct.AdmissionRefusal());
+        return accepted;
+    };
+    const auto tiles = Tiles();
+    EXPECT_EQ(renderer.RetireIdleHistory(), 0u);
+    ASSERT_TRUE(stage(tiles));
+    EXPECT_EQ(renderer.RetireIdleHistory(), 0u); // Target descriptors remain protected.
+    ASSERT_TRUE(producer.request_capture(windows));
+    producer.pump_capture();
+    producer.pump_capture();
+    ASSERT_TRUE(producer.capture_status().latest_ready);
+    ASSERT_TRUE(stage(std::span(tiles).subspan(1)));
+    ASSERT_TRUE(producer.request_capture(windows));
+    producer.pump_capture();
+    producer.pump_capture();
+    ASSERT_TRUE(producer.capture_status().latest_ready);
+    auto returned = tiles;
+    returned[0].wanted.intent.extra_span = FarVolumeCoverageSpan{-128, 0};
+    EXPECT_FALSE(stage(returned));
+    // A new capture serial with unchanged content still reuses the tile identity.
+    // Changed metadata under that retained identity is an invalid request.
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal, FarWorldRefusal::InvalidRequests);
+    const auto* diagnostic = renderer.SessionDiagnostic();
+    ASSERT_NE(diagnostic, nullptr);
+    ASSERT_TRUE(diagnostic->captured);
+    ASSERT_TRUE(diagnostic->complete);
+    ASSERT_EQ(diagnostic->tile_count, 1u);
+    EXPECT_EQ(diagnostic->tiles[0].key, tiles[1].wanted.identity.key);
+    const auto retired = direct.RetireIdleHistory();
+    ASSERT_EQ(retired, 1u);
+    EXPECT_EQ(renderer.RetireIdleHistory(), retired);
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal, FarWorldRefusal::InvalidRequests);
+    EXPECT_EQ(renderer.RetireIdleHistory(), 0u);
+    EXPECT_EQ(direct.RetireIdleHistory(), 0u);
+    ASSERT_TRUE(stage(returned));
+    EXPECT_EQ(renderer.RetireIdleHistory(), 0u);
+    renderer.PrepareWorldSwap();
+    EXPECT_EQ(renderer.RetireIdleHistory(), 0u);
+}
+
+TEST_F(SessionRendererTest, LegacyIdleRetirementPreservesBoundSessionHistory) {
+    renderer.SetRequested(FarWorldMode::Legacy);
+    ASSERT_EQ(renderer.BindSession(jobs, 1, policy.caves, policy.numeric, limits),
+              FarWorldRefusal::None);
+    const auto tiles = Tiles();
+    ASSERT_TRUE(
+        renderer.StageSessionTarget(producer, *world, tiles, policy, capture_limits, samples));
+    ASSERT_TRUE(producer.request_capture(windows));
+    producer.pump_capture();
+    producer.pump_capture();
+    ASSERT_TRUE(producer.capture_status().latest_ready);
+    ASSERT_TRUE(renderer.StageSessionTarget(
+        producer, *world, std::span(tiles).subspan(1), policy, capture_limits, samples));
+    const auto* diagnostic = renderer.SessionDiagnostic();
+    ASSERT_NE(diagnostic, nullptr);
+    const auto target = diagnostic->state.target_serial;
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).effective, FarWorldMode::Legacy);
+    EXPECT_EQ(renderer.RetireIdleHistory(), 0u);
+    EXPECT_EQ(renderer.RetireIdleHistory(), 0u);
+    EXPECT_EQ(diagnostic->state.target_serial, target);
+    ASSERT_TRUE(producer.request_capture(windows));
+    producer.pump_capture();
+    producer.pump_capture();
+    ASSERT_TRUE(producer.capture_status().latest_ready);
+    auto returned = tiles;
+    returned[0].wanted.intent.extra_span = FarVolumeCoverageSpan{-128, 0};
+    EXPECT_FALSE(
+        renderer.StageSessionTarget(producer, *world, returned, policy, capture_limits, samples));
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal, FarWorldRefusal::InvalidRequests);
+    EXPECT_EQ(renderer.RetireIdleHistory(), 0u);
+    EXPECT_EQ(diagnostic->state.target_serial, target);
+    // A different capture support changes the identity, exposing the retained
+    // extra-span constraint rather than the equal-identity metadata check.
+    returned[0].capture.span.max_y += 16;
+    EXPECT_FALSE(
+        renderer.StageSessionTarget(producer, *world, returned, policy, capture_limits, samples));
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal, FarWorldRefusal::SpanRejected);
+    EXPECT_EQ(diagnostic->state.target_serial, target);
+}
+
+TEST_F(SessionRendererTest, SessionSelectionPreservesAdmissionRefusalsAndPurposeOverrides) {
+    for (const auto mode : {FarWorldMode::Ladder, FarWorldMode::Legacy}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        renderer.SetRequested(mode);
+        ASSERT_EQ(renderer.BindSession(jobs, 1, policy.caves, policy.numeric, limits),
+                  FarWorldRefusal::None);
+        const auto check = [&](FarWorldRefusal refusal) {
+            for (const bool enabled : {false, true}) {
+                const auto selection = renderer.Selection(FarWorldPurpose::World, enabled);
+                EXPECT_EQ(selection.refusal, refusal);
+                EXPECT_EQ(selection.effective,
+                          refusal == FarWorldRefusal::None ? mode : FarWorldMode::Legacy);
+                EXPECT_EQ(selection.advance, enabled);
+                EXPECT_EQ(selection.submit, enabled);
+                const auto preview = renderer.Selection(FarWorldPurpose::Preview, enabled);
+                EXPECT_EQ(preview.refusal, FarWorldRefusal::PreviewOverride);
+                EXPECT_EQ(preview.effective, FarWorldMode::Legacy);
+                EXPECT_EQ(preview.advance, enabled);
+                EXPECT_EQ(preview.submit, enabled);
+                const auto offscreen =
+                    renderer.Selection(FarWorldPurpose::OffscreenPreview, enabled);
+                EXPECT_EQ(offscreen.refusal, FarWorldRefusal::OffscreenSuppressed);
+                EXPECT_EQ(offscreen.effective, FarWorldMode::Legacy);
+                EXPECT_FALSE(offscreen.advance);
+                EXPECT_FALSE(offscreen.submit);
+            }
+        };
+        check(FarWorldRefusal::ImmutableAuthorityUnavailable);
+        ASSERT_TRUE(Stage());
+        check(FarWorldRefusal::None);
+        state.current = false;
+        check(FarWorldRefusal::BackendUnavailable);
+        state.current = true;
+        check(FarWorldRefusal::None);
+        const auto target = renderer.SessionDiagnostic()->state.target_serial;
+        auto invalid = Tiles();
+        invalid[0].capture.span.min_y += 1;
+        EXPECT_FALSE(renderer.StageSessionTarget(
+            producer, *world, invalid, policy, capture_limits, samples));
+        check(FarWorldRefusal::SpanRejected);
+        EXPECT_FALSE(
+            renderer.StageSessionTarget(producer, *world, {}, policy, capture_limits, samples));
+        check(FarWorldRefusal::InvalidRequests);
+        auto unknown = policy;
+        unknown.numeric = static_cast<FarVolumeNumericProfile>(255);
+        EXPECT_FALSE(renderer.StageSessionTarget(
+            producer, *world, Tiles(), unknown, capture_limits, samples));
+        check(FarWorldRefusal::InvalidRequests);
+        unknown = policy;
+        unknown.caves = static_cast<FarCaveMode>(255);
+        EXPECT_FALSE(renderer.StageSessionTarget(
+            producer, *world, Tiles(), unknown, capture_limits, samples));
+        check(FarWorldRefusal::CavePolicyMismatch);
+        auto incomplete = capture_limits;
+        incomplete.max_bytes = 0;
+        EXPECT_FALSE(
+            renderer.StageSessionTarget(producer, *world, Tiles(), policy, incomplete, samples));
+        check(FarWorldRefusal::MissingLimits);
+        auto partial = samples;
+        partial.density = 1;
+        EXPECT_FALSE(renderer.StageSessionTarget(
+            producer, *world, Tiles(), policy, capture_limits, partial));
+        check(FarWorldRefusal::AdmissionFailed);
+        auto expired = capture_limits;
+        expired.deadline = {[](const void*) noexcept -> std::uint64_t { return 1; }, nullptr, 1};
+        EXPECT_FALSE(
+            renderer.StageSessionTarget(producer, *world, Tiles(), policy, expired, samples));
+        check(FarWorldRefusal::AdmissionFailed);
+        producer.fence_source_reads(true);
+        EXPECT_FALSE(Stage());
+        check(FarWorldRefusal::AdmissionFailed);
+        producer.fence_source_reads(false);
+        EXPECT_EQ(renderer.SessionDiagnostic()->state.target_serial, target);
+        EXPECT_EQ(renderer.SessionDiagnostic()->state.serving_serial, 0u);
+        ASSERT_TRUE(Stage());
+        check(FarWorldRefusal::None);
+    }
+}
+
+TEST_F(SessionRendererTest, ProducerSessionInputsBindAndSubmitHeterogeneousTileFingerprints) {
+    EXPECT_EQ(renderer.Residency(), nullptr);
+    const auto& terrain = renderer.TerrainCoverage();
+    EXPECT_FALSE(terrain.Covers({200, -8, 0}));
+    ASSERT_TRUE(Stage()) << FarWorldRefusalName(renderer.Selection(FarWorldPurpose::World).refusal);
+    ASSERT_TRUE(Settle());
+    renderer.BeginLiveOwnership(frame);
+    ASSERT_TRUE(renderer.FinishLiveOwnership());
+    const auto stats = renderer.Submit({0, 0, 0}, [](const auto&) { return true; });
+    EXPECT_TRUE(terrain.Covers({200, -8, 0}));
+    Capture(stats);
+    const auto& snapshot = renderer.Diagnostic();
+    ASSERT_EQ(snapshot.tile_count, 2u);
+    EXPECT_GT(stats.water_indices, 0u);
+    EXPECT_NE(snapshot.tiles[0].accepted_content_identity,
+              snapshot.tiles[1].accepted_content_identity);
+    EXPECT_EQ(snapshot.authority_kind, FarWorldAuthorityKind::Session);
+    EXPECT_EQ(snapshot.bake_generation, 0u);
+    const std::array<FarTileKey, 2> expected{{{1, 0, 0}, {5, 0, 0}}};
+    EXPECT_EQ(CheckFarWorldStation(snapshot, expected, 1), FarWorldStationRefusal::None);
+    EXPECT_EQ(FarWorldDiagnosticJson(snapshot)["authority_kind"], "session");
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::Preview).effective, FarWorldMode::Legacy);
+    EXPECT_FALSE(renderer.AdvanceFrame(++frame, {0, 0, 0}, {}));
+    state.current = false;
+    EXPECT_EQ(renderer.Submit({0, 0, 0}, [](const auto&) { return true; }).draws, 0u);
+    EXPECT_FALSE(terrain.Covers({200, -8, 0}));
+    state.current = true;
+}
+
+TEST_F(SessionRendererTest, TargetSerialPendingSourceAndRefusalsCannotQualifyOldServing) {
+    ASSERT_TRUE(Stage()) << FarWorldRefusalName(renderer.Selection(FarWorldPurpose::World).refusal);
+    ASSERT_TRUE(Settle());
+    const auto serving = renderer.SessionDiagnostic()->state.serving_serial;
+    producer.fence_source_reads(true);
+    EXPECT_FALSE(Stage());
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal, FarWorldRefusal::AdmissionFailed);
+    EXPECT_EQ(renderer.SessionDiagnostic()->state.serving_serial, serving);
+    producer.fence_source_reads(false);
+    ASSERT_TRUE(Stage()) << FarWorldRefusalName(renderer.Selection(FarWorldPurpose::World).refusal);
+    ASSERT_TRUE(producer.request_capture(windows));
+    EXPECT_FALSE(Stage());
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal, FarWorldRefusal::AdmissionFailed);
+    EXPECT_EQ(renderer.SessionDiagnostic()->state.serving_serial, serving);
+    producer.pump_capture();
+    producer.pump_capture();
+    const auto target = renderer.SessionDiagnostic()->state.target_serial;
+    const auto complete = Tiles();
+    for (std::size_t i = 0; i < complete.size(); ++i) {
+        auto truncated = complete;
+        truncated[i].capture.span.min_y = -256;
+        EXPECT_FALSE(renderer.StageSessionTarget(
+            producer, *world, truncated, policy, capture_limits, samples))
+            << i;
+        EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal, FarWorldRefusal::SpanRejected)
+            << i;
+        EXPECT_EQ(renderer.SessionDiagnostic()->state.serving_serial, serving) << i;
+        EXPECT_EQ(renderer.SessionDiagnostic()->state.target_serial, target) << i;
+    }
+    ASSERT_TRUE(Stage()) << FarWorldRefusalName(renderer.Selection(FarWorldPurpose::World).refusal);
+    Capture();
+    const std::array<FarTileKey, 2> expected{{{1, 0, 0}, {5, 0, 0}}};
+    EXPECT_NE(CheckFarWorldStation(renderer.Diagnostic(), expected, 1),
+              FarWorldStationRefusal::None);
+    EXPECT_EQ(renderer.Diagnostic().serving_serial, serving);
+    EXPECT_GT(renderer.Diagnostic().target_serial, serving);
+    auto bad = Tiles();
+    bad[0].capture.span.min_y = -255;
+    EXPECT_FALSE(
+        renderer.StageSessionTarget(producer, *world, bad, policy, capture_limits, samples));
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal, FarWorldRefusal::SpanRejected);
+    EXPECT_EQ(renderer.SessionDiagnostic()->state.serving_serial, serving);
+    auto no_work = samples;
+    no_work.density = 1;
+    EXPECT_FALSE(
+        renderer.StageSessionTarget(producer, *world, Tiles(), policy, capture_limits, no_work));
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal, FarWorldRefusal::AdmissionFailed);
+    Capture();
+    EXPECT_EQ(renderer.Diagnostic().source_failure.capture, FarFrozenCaptureError::WorkLimit);
+    auto expired = capture_limits;
+    expired.deadline = {[](const void*) noexcept -> std::uint64_t { return 1; }, nullptr, 1};
+    EXPECT_FALSE(renderer.StageSessionTarget(producer, *world, Tiles(), policy, expired, samples));
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal, FarWorldRefusal::AdmissionFailed);
+    Capture();
+    EXPECT_EQ(renderer.Diagnostic().source_failure.capture,
+              FarFrozenCaptureError::DeadlineExceeded);
+    ASSERT_TRUE(Stage()) << FarWorldRefusalName(renderer.Selection(FarWorldPurpose::World).refusal);
+    ASSERT_TRUE(Settle());
+}
+
+TEST_F(SessionRendererTest, FreshCompletedSerialStagesUnderQueuedAndActiveCapturesButNeverFences) {
+    ASSERT_TRUE(Stage());
+    for (const bool active : {false, true}) {
+        SCOPED_TRACE(active);
+        ASSERT_TRUE(producer.request_capture(windows));
+        producer.pump_capture();
+        producer.pump_capture();
+        ASSERT_TRUE(producer.capture_status().latest_ready);
+        const auto completed = producer.capture_status().serving_serial;
+        const auto previous = renderer.SessionDiagnostic()->state.target_serial;
+        ASSERT_GT(completed, previous);
+        ASSERT_TRUE(producer.request_capture(windows));
+        if (active) {
+            producer.pump_capture();
+            ASSERT_TRUE(producer.capture_status().active);
+        } else {
+            ASSERT_TRUE(producer.capture_status().queued);
+        }
+        producer.fence_source_reads(true);
+        EXPECT_FALSE(Stage()); // Even a fresh completed serial cannot cross a source fence.
+        EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal,
+                  FarWorldRefusal::AdmissionFailed);
+        EXPECT_EQ(renderer.SessionDiagnostic()->state.target_serial, previous);
+        producer.fence_source_reads(false);
+        ASSERT_TRUE(Stage());
+        EXPECT_EQ(renderer.SessionDiagnostic()->state.target_serial, completed);
+        EXPECT_FALSE(Stage()); // The same completed serial cannot qualify pending work again.
+        EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal,
+                  FarWorldRefusal::AdmissionFailed);
+        EXPECT_EQ(renderer.SessionDiagnostic()->state.target_serial, completed);
+        producer.pump_capture();
+        producer.pump_capture();
+        ASSERT_TRUE(producer.capture_status().latest_ready);
+        ASSERT_TRUE(Stage());
+        EXPECT_EQ(renderer.SessionDiagnostic()->state.target_serial,
+                  producer.capture_status().serving_serial);
+        EXPECT_TRUE(Stage()); // Latest-ready duplicate staging remains idempotent.
+    }
+}
+
+TEST_F(SessionRendererTest,
+       SessionStationChecksAcceptedIdentityPoliciesSpansKeysAndActualSubmission) {
+    ASSERT_TRUE(Stage()) << FarWorldRefusalName(renderer.Selection(FarWorldPurpose::World).refusal);
+    ASSERT_TRUE(Settle());
+    renderer.BeginLiveOwnership(frame);
+    ASSERT_TRUE(renderer.FinishLiveOwnership());
+    const auto stats = renderer.Submit({0, 0, 0}, [](const auto&) { return true; });
+    Capture(stats);
+    const std::array<FarTileKey, 2> expected{{{1, 0, 0}, {5, 0, 0}}};
+    const auto accepted = std::make_unique<FarWorldDiagnosticSnapshot>(renderer.Diagnostic());
+    ASSERT_TRUE(FarWorldStationReady(*accepted, expected, 1));
+    auto changed = std::make_unique<FarWorldDiagnosticSnapshot>();
+    for (int fault = 0; fault < 16; ++fault) {
+        *changed = *accepted;
+        auto& tile = changed->tiles[0];
+        switch (fault) {
+            case 0:
+                ++tile.accepted_content_identity;
+                break;
+            case 1:
+                ++tile.desired.world_epoch;
+                break;
+            case 2:
+                ++tile.desired.bake_generation;
+                break;
+            case 3:
+                tile.desired.cave_policy = 1;
+                break;
+            case 4:
+                tile.numeric = FarVolumeNumericProfile::LegacySigned16;
+                break;
+            case 5:
+                ++tile.request.field_identity;
+                break;
+            case 6:
+                tile.request.span = {0, 16};
+                break;
+            case 7:
+                tile.water_complete = false;
+                break;
+            case 8:
+                --changed->tile_count;
+                break;
+            case 9:
+                changed->target_serial = 0;
+                break;
+            case 10:
+                changed->latest_target_ready = false;
+                break;
+            case 11:
+                changed->authority_kind = FarWorldAuthorityKind::Fixture;
+                break;
+            case 12:
+                changed->numeric = static_cast<FarVolumeNumericProfile>(255);
+                break;
+            case 13:
+                ++tile.request.span.max_y;
+                break;
+            case 14:
+                tile.request.span.min_y = -16777216;
+                break;
+            case 15:
+                changed->submitted_water_indices = 0;
+                break;
+        }
+        EXPECT_FALSE(FarWorldStationReady(*changed, expected, 1)) << fault;
+    }
+    const std::array<FarTileKey, 2> duplicates{{{1, 0, 0}, {1, 0, 0}}};
+    EXPECT_FALSE(FarWorldStationReady(*accepted, duplicates, 1));
+    state.fail_draw = true;
+    Capture(renderer.Submit({0, 0, 0}, [](const auto&) { return true; }));
+    EXPECT_FALSE(FarWorldStationReady(renderer.Diagnostic(), expected, 1));
+    EXPECT_EQ(renderer.Diagnostic().draws, 0u);
+    EXPECT_GT(renderer.Diagnostic().tiers[4].resident.retained_gpu_bytes, 0u);
+}
+
+TEST(FarWorldRenderer, EveryProducerAndCaptureRefusalHasAnExactDiagnosticProjection) {
+    using E = FarWorldAuthorityProducer::Error;
+    using C = FarFrozenCaptureError;
+    using R = FarWorldRefusal;
+    const std::array source{std::pair{E::None, R::None},
+                            std::pair{E::InvalidLimits, R::MissingLimits},
+                            std::pair{E::InvalidWindow, R::SpanRejected},
+                            std::pair{E::IndexCapacity, R::AdmissionFailed},
+                            std::pair{E::CopyLimit, R::AdmissionFailed},
+                            std::pair{E::AuthorityUnavailable, R::ImmutableAuthorityUnavailable},
+                            std::pair{E::WaterUnavailable, R::WaterUnavailable},
+                            std::pair{E::AllocationFailure, R::AdmissionFailed},
+                            std::pair{E::DeadlineExceeded, R::AdmissionFailed},
+                            std::pair{E::CommittedReadRefused, R::AdmissionFailed},
+                            std::pair{E::SourceReadExpired, R::AdmissionFailed}};
+    for (const auto& [error, expected] : source) {
+        EXPECT_EQ(FarWorldProducerRefusal({error, C::None}), expected);
+    }
+    const std::array capture{std::pair{C::None, R::None},
+                             std::pair{C::InvalidSource, R::ImmutableAuthorityUnavailable},
+                             std::pair{C::InvalidRegion, R::SpanRejected},
+                             std::pair{C::CoordinateRange, R::SpanRejected},
+                             std::pair{C::WorkLimit, R::AdmissionFailed},
+                             std::pair{C::ByteLimit, R::AdmissionFailed},
+                             std::pair{C::Unavailable, R::ImmutableAuthorityUnavailable},
+                             std::pair{C::NonFiniteSample, R::ImmutableAuthorityUnavailable},
+                             std::pair{C::IdentityMismatch, R::ImmutableAuthorityUnavailable},
+                             std::pair{C::AllocationFailure, R::AdmissionFailed},
+                             std::pair{C::DeadlineExceeded, R::AdmissionFailed}};
+    for (const auto& [error, expected] : capture) {
+        EXPECT_EQ(FarWorldProducerRefusal({E::None, error}), expected);
+        EXPECT_EQ(FarWorldProducerRefusal({E::WaterUnavailable, error}), R::WaterUnavailable);
+    }
+    EXPECT_EQ(FarWorldProducerRefusal({static_cast<E>(255), C::None}), R::InvalidRequests);
+    EXPECT_EQ(FarWorldProducerRefusal({E::None, static_cast<C>(255)}), R::InvalidRequests);
+}
+
+TEST(FarWorldHandoffRenderer, SessionImageLivesThroughHeldWorkerBackendTransfer) {
+    JobSystem jobs;
+    jobs.startup(1);
+    DriverState state;
+    BuildGate barrier;
+    RendererHandoffGate gate(barrier);
+    FarWorldHandoffRenderer renderer;
+    struct ReleaseHeldWorker {
+        BuildGate& barrier;
+        ~ReleaseHeldWorker() {
+            barrier.release.count_down();
+        }
+    };
+    renderer.InstallBackend(std::make_unique<Driver>(state));
+    ASSERT_TRUE(renderer.Bind(jobs,
+                              1,
+                              FarCaveMode::BandLimited,
+                              FarVolumeNumericProfile::RawFloat,
+                              RendererHandoffBudgets(),
+                              RendererHandoffLimits(),
+                              &gate));
+    auto input = RendererHandoffInput(renderer,
+                                      {5, 0, 0},
+                                      1,
+                                      true,
+                                      FarCaveMode::BandLimited,
+                                      FarVolumeNumericProfile::RawFloat,
+                                      FarFrozenUse::SessionRender);
+    ASSERT_TRUE(input.observation);
+    state.session_image = input.observation;
+    ASSERT_TRUE(renderer.StageTarget(RendererHandoffManifest(1, {&input, 1})));
+    input = {};
+    gate.Arm();
+    ReleaseHeldWorker release{barrier};
+    ASSERT_TRUE(renderer.AdvanceFrame(1, {0, 0, 0}, {1, 1, 64ULL * 1024 * 1024}));
+    ASSERT_TRUE(RendererHandoffWait([&] { return barrier.entered.try_wait(); }));
+    state.release_on_drain = &barrier;
+    auto backend = renderer.TakeBackend();
+    EXPECT_TRUE(state.session_image_alive_during_drain);
+    EXPECT_TRUE(barrier.exited.try_wait());
+    EXPECT_TRUE(state.session_image.expired());
+    EXPECT_EQ(state.held_build_drains, 1u);
+    EXPECT_EQ(renderer.Handoff(), nullptr);
+    EXPECT_EQ(state.live, 0u);
+    state.fixture_released = true;
+    renderer.InstallBackend(std::move(backend));
+    renderer.Shutdown();
+    jobs.shutdown();
+}
+
+TEST_F(SessionRendererTest, BackendAndFixtureTransitionsDrainSessionBeforeRebinding) {
+    ASSERT_TRUE(Stage()) << FarWorldRefusalName(renderer.Selection(FarWorldPurpose::World).refusal);
+    ASSERT_TRUE(Settle());
+    renderer.PrepareWorldSwap();
+    EXPECT_EQ(renderer.SessionDiagnostic(), nullptr);
+    EXPECT_EQ(state.live, 0u);
+    auto fixture = std::make_shared<Fixture>(state);
+    ASSERT_EQ(renderer.BindFixture(jobs, fixture, 2, 1, limits), FarWorldRefusal::None);
+    fixture.reset();
+    ASSERT_EQ(renderer.BindSession(jobs, 3, policy.caves, policy.numeric, limits),
+              FarWorldRefusal::None);
+    EXPECT_TRUE(state.fixture_released);
+    EXPECT_EQ(renderer.Residency(), nullptr);
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal,
+              FarWorldRefusal::ImmutableAuthorityUnavailable);
+    renderer.SetRequestedCavePolicy(FarCaveMode::BoxFiltered);
+    EXPECT_EQ(renderer.SessionDiagnostic(), nullptr);
+    EXPECT_EQ(renderer.BindSession(jobs, 4, policy.caves, policy.numeric, limits),
+              FarWorldRefusal::CavePolicyMismatch);
+}
+
+TEST(FarWorldRenderer, StationRejectsUnknownNumericPolicyAndRepeatedExpectedKeys) {
+    Owner owner;
+    const auto empty = Request({5, 1, 1});
+    ASSERT_TRUE(owner.WaitSettled(empty));
+    owner.Renderer().CaptureDiagnostic(owner.Renderer().Selection(FarWorldPurpose::World),
+                                       owner.Frame(),
+                                       {0, 0, 0},
+                                       kFarPlaneMeters,
+                                       true,
+                                       0,
+                                       0);
+    auto snapshot = std::make_unique<FarWorldDiagnosticSnapshot>(owner.Renderer().Diagnostic());
+    ASSERT_TRUE(FarWorldStationReady(*snapshot, {&empty.identity.key, 1}, 1));
+    snapshot->numeric = static_cast<FarVolumeNumericProfile>(255);
+    EXPECT_EQ(CheckFarWorldStation(*snapshot, {&empty.identity.key, 1}, 1),
+              FarWorldStationRefusal::InvalidBinding);
+    snapshot->numeric = FarVolumeNumericProfile::LegacySigned16;
+    snapshot->tiles[1] = snapshot->tiles[0];
+    ++snapshot->tiles[1].desired.key.tx;
+    ++snapshot->tiles[1].built.key.tx;
+    snapshot->tile_count = 2;
+    auto& counters = snapshot->tiers[4].resident;
+    counters.wanted = counters.covering = counters.settled = counters.empty_pairs =
+        counters.water_known_dry_tiles = 2;
+    const std::array<FarTileKey, 2> duplicate{{empty.identity.key, empty.identity.key}};
+    EXPECT_EQ(CheckFarWorldStation(*snapshot, duplicate, 1),
+              FarWorldStationRefusal::ExpectedSetMismatch);
+}
+
+TEST_F(SessionRendererTest, SessionProjectionRefusesMalformedBoundsAndStaleFrame) {
+    ASSERT_TRUE(Stage()) << FarWorldRefusalName(renderer.Selection(FarWorldPurpose::World).refusal);
+    ASSERT_TRUE(Settle());
+    Capture();
+    auto input = std::make_unique<FarWorldHandoffDiagnosticSnapshot>(*renderer.SessionDiagnostic());
+    auto output = std::make_unique<FarWorldDiagnosticSnapshot>(renderer.Diagnostic());
+    const auto tiles = input->tile_count;
+    input->tile_count = input->tiles.size() + 1;
+    ProjectFarWorldSessionDiagnostic(*input, policy.numeric, *output);
+    EXPECT_FALSE(output->complete);
+    EXPECT_FALSE(output->latest_target_ready);
+    input->tile_count = tiles;
+    input->draw_count = input->draws.size() + 1;
+    *output = renderer.Diagnostic();
+    ProjectFarWorldSessionDiagnostic(*input, policy.numeric, *output);
+    EXPECT_FALSE(output->complete);
+    input->draw_count = 0;
+    *output = renderer.Diagnostic();
+    ++output->frame;
+    ProjectFarWorldSessionDiagnostic(*input, policy.numeric, *output);
+    EXPECT_FALSE(output->advanced);
+    EXPECT_EQ(output->draws, 0u);
+    *output = renderer.Diagnostic();
+    ++output->world_epoch;
+    ProjectFarWorldSessionDiagnostic(*input, policy.numeric, *output);
+    EXPECT_FALSE(output->complete);
+}
+
+TEST_F(SessionRendererTest, SessionProjectionKeepsLegacyFallbackTotals) {
+    ASSERT_TRUE(Stage()) << FarWorldRefusalName(renderer.Selection(FarWorldPurpose::World).refusal);
+    ASSERT_TRUE(Settle());
+    Capture();
+    auto input = std::make_unique<FarWorldHandoffDiagnosticSnapshot>(*renderer.SessionDiagnostic());
+    auto output = std::make_unique<FarWorldDiagnosticSnapshot>(renderer.Diagnostic());
+    input->submission.draws = 3;
+    input->submission.indices = 9;
+    input->submission.water_indices = 4;
+    output->selection.effective = FarWorldMode::Legacy;
+    output->draws = 7;
+    output->indices = 21;
+    output->submitted_water_indices = 0;
+    output->submission_occurred = true;
+    ProjectFarWorldSessionDiagnostic(*input, policy.numeric, *output);
+    EXPECT_EQ(output->draws, 7u);
+    EXPECT_EQ(output->indices, 21u);
+    EXPECT_EQ(output->submitted_water_indices, 0u);
+    EXPECT_TRUE(output->submission_occurred);
+    output->selection.effective = FarWorldMode::Ladder;
+    output->selection.submit = true;
+    output->frame = input->frame;
+    ProjectFarWorldSessionDiagnostic(*input, policy.numeric, *output);
+    EXPECT_EQ(output->draws, 3u);
+    EXPECT_EQ(output->indices, 9u);
+    EXPECT_EQ(output->submitted_water_indices, 4u);
+    EXPECT_TRUE(output->submission_occurred);
+}
+
+TEST_F(SessionRendererTest, SessionAdmissionKeepsTypedBindingAndInputRefusals) {
+    auto invalid = policy;
+    invalid.caves = FarCaveMode::BoxFiltered;
+    EXPECT_FALSE(
+        renderer.StageSessionTarget(producer, *world, Tiles(), invalid, capture_limits, samples));
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal,
+              FarWorldRefusal::CavePolicyMismatch);
+    invalid = policy;
+    invalid.numeric = FarVolumeNumericProfile::LegacySigned16;
+    EXPECT_FALSE(
+        renderer.StageSessionTarget(producer, *world, Tiles(), invalid, capture_limits, samples));
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal, FarWorldRefusal::InvalidRequests);
+    EXPECT_FALSE(
+        renderer.StageSessionTarget(producer, *world, {}, policy, capture_limits, samples));
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal, FarWorldRefusal::InvalidRequests);
+    auto incomplete = capture_limits;
+    incomplete.max_bytes = 0;
+    EXPECT_FALSE(
+        renderer.StageSessionTarget(producer, *world, Tiles(), policy, incomplete, samples));
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal, FarWorldRefusal::MissingLimits);
+    ASSERT_TRUE(Stage()) << FarWorldRefusalName(renderer.Selection(FarWorldPurpose::World).refusal);
+    EXPECT_EQ(renderer.BindSession(jobs, 0, policy.caves, policy.numeric, limits),
+              FarWorldRefusal::InvalidRequests);
+    EXPECT_EQ(renderer.BindSession(jobs, 1, static_cast<FarCaveMode>(255), policy.numeric, limits),
+              FarWorldRefusal::InvalidCavePolicy);
+    EXPECT_EQ(renderer.BindSession(
+                  jobs, 1, policy.caves, static_cast<FarVolumeNumericProfile>(255), limits),
+              FarWorldRefusal::InvalidRequests);
+    auto no_limits = limits;
+    no_limits.frame.builds = 0;
+    EXPECT_EQ(renderer.BindSession(jobs, 1, policy.caves, policy.numeric, no_limits),
+              FarWorldRefusal::MissingLimits);
+    auto tiny = limits;
+    tiny.budgets.bytes.fill(1);
+    EXPECT_EQ(renderer.BindSession(jobs, 1, policy.caves, policy.numeric, tiny),
+              FarWorldRefusal::AdmissionFailed);
+    state.current = false;
+    EXPECT_EQ(renderer.BindSession(jobs, 1, policy.caves, policy.numeric, limits),
+              FarWorldRefusal::BackendUnavailable);
+    state.current = true;
+    renderer.SetRequestedCavePolicy(std::nullopt);
+    EXPECT_EQ(renderer.BindSession(jobs, 1, policy.caves, policy.numeric, limits),
+              FarWorldRefusal::InvalidCavePolicy);
+    EXPECT_FALSE(Stage());
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal,
+              FarWorldRefusal::InvalidCavePolicy);
+}
+
+namespace {
+class HandoffAdmissionTest : public testing::Test {
+protected:
+    JobSystem jobs;
+    DriverState state;
+    FarWorldHandoffRenderer renderer;
+    void SetUp() override {
+        renderer.InstallBackend(std::make_unique<Driver>(state));
+        auto residency = RendererHandoffLimits();
+        // Exercise the maximum manifest without allocating frozen images for
+        // invalid descriptors: admission must yield before a later refusal.
+        residency.entry_slots.back() = FarWorldAuthorityProducer::kSlots;
+        residency.queues.back().descriptor_slots = FarWorldAuthorityProducer::kSlots;
+        ASSERT_TRUE(renderer.Bind(jobs,
+                                  1,
+                                  FarCaveMode::BandLimited,
+                                  FarVolumeNumericProfile::RawFloat,
+                                  RendererHandoffBudgets(),
+                                  residency));
+    }
+    void TearDown() override {
+        renderer.PrepareWorldSwap();
+        state.fixture_released = true;
+        renderer.Shutdown();
+    }
+    std::uint64_t Complete(std::uint64_t budget) {
+        std::uint64_t columns = 0;
+        // Two tiles need fewer than 34,000 coverage units at budget one.
+        for (std::size_t pump = 0; pump < 34'000; ++pump) {
+            const auto result = renderer.PumpAdmission(budget);
+            EXPECT_LE(result.work, budget);
+            EXPECT_LE(result.height_observations, result.work);
+            columns += result.height_observations;
+            if (result.status != FarHandoffAdmissionStatus::Pending) {
+                EXPECT_EQ(result.status, FarHandoffAdmissionStatus::Complete);
+                return columns;
+            }
+        }
+        ADD_FAILURE() << "Admission failed to terminate within its column bound";
+        return columns;
+    }
+};
+} // namespace
+
+TEST_F(HandoffAdmissionTest, ColumnBudgetsPreservePrivateInputsAndSynchronousTileBytes) {
+    const std::array inputs{RendererHandoffInput(renderer, {5, 0, 0}, 1, false),
+                            RendererHandoffInput(renderer, {5, 1, 0}, 1, false)};
+    auto manifest = RendererHandoffManifest(1, inputs);
+    ASSERT_TRUE(renderer.StageTarget(manifest));
+    const auto expected = FarWorldHandoffDiagnosticJson(renderer.Diagnostic())["tiles"].dump();
+    std::array<FarVolumeRequest, 2> resolved{};
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        const auto request =
+            renderer.Handoff()->TargetCoverageRequest(inputs[i].wanted.identity.key);
+        ASSERT_TRUE(request);
+        if (request) {
+            resolved[i] = *request;
+            EXPECT_EQ(request->span, (FarVolumeSpan{-256, 256}));
+        }
+    }
+    for (const std::uint64_t budget : {1u, 7u, 64u}) {
+        ++manifest.publication_serial;
+        ASSERT_EQ(renderer.StartTarget(manifest), FarHandoffAdmissionStatus::Pending);
+        EXPECT_EQ(renderer.PumpAdmission(0).work, 0u);
+        const auto before = renderer.Handoff()->State().target_serial;
+        const auto first = renderer.PumpAdmission(budget);
+        EXPECT_LE(first.work, budget);
+        EXPECT_LE(first.height_observations, first.work);
+        EXPECT_EQ(first.status, FarHandoffAdmissionStatus::Pending);
+        EXPECT_EQ(renderer.Handoff()->State().target_serial, before);
+        EXPECT_EQ(renderer.Handoff()->State().serving_serial, 0u);
+        EXPECT_EQ(FarWorldHandoffDiagnosticJson(renderer.Diagnostic())["tiles"].dump(), expected);
+        EXPECT_EQ(first.height_observations + Complete(budget), 2u * 129u * 129u);
+        EXPECT_EQ(renderer.Handoff()->State().target_serial, manifest.publication_serial);
+        for (std::size_t i = 0; i < inputs.size(); ++i) {
+            EXPECT_EQ(renderer.Handoff()->TargetCoverageRequest(inputs[i].wanted.identity.key),
+                      std::optional{resolved[i]});
+        }
+        EXPECT_EQ(FarWorldHandoffDiagnosticJson(renderer.Diagnostic())["tiles"].dump(), expected);
+    }
+    // Inputs are retained independently of the caller's manifest storage.
+    auto owned = inputs;
+    ++manifest.publication_serial;
+    manifest.tiles = owned;
+    ASSERT_EQ(renderer.StartTarget(manifest), FarHandoffAdmissionStatus::Pending);
+    owned = {};
+    EXPECT_EQ(Complete(64), 2u * 129u * 129u);
+}
+
+TEST_F(HandoffAdmissionTest, StartDefersManifestScansAndSortToBudgetedPumps) {
+    const std::array inputs{RendererHandoffInput(renderer, {5, 2, 0}, 1, false),
+                            RendererHandoffInput(renderer, {5, 1, 0}, 1, false),
+                            RendererHandoffInput(renderer, {5, 0, 0}, 1, false)};
+    auto manifest = RendererHandoffManifest(1, inputs);
+    ASSERT_EQ(renderer.StartTarget(manifest), FarHandoffAdmissionStatus::Pending);
+    const auto* handoff = renderer.Handoff();
+    ASSERT_NE(handoff, nullptr);
+    EXPECT_EQ(handoff->AdmissionWork().descriptor_visits, 0u);
+    EXPECT_EQ(handoff->AdmissionWork().key_comparisons, 0u);
+    EXPECT_EQ(renderer.PumpAdmission(0).work, 0u);
+    EXPECT_EQ(handoff->AdmissionWork().descriptor_visits, 0u);
+    EXPECT_EQ(handoff->AdmissionWork().key_comparisons, 0u);
+    // Input indexing and all comparisons must be charged before coverage begins.
+    std::uint64_t columns = 0;
+    for (std::size_t pump = 0; pump < 1024; ++pump) {
+        const auto before = handoff->AdmissionWork();
+        const auto result = renderer.PumpAdmission(1);
+        EXPECT_EQ(result.work, 1u);
+        EXPECT_EQ(result.status, FarHandoffAdmissionStatus::Pending);
+        // Frame preparation must not overwrite the pending sort's scratch.
+        renderer.AdvanceFrame(pump, {0, 0, 0}, {});
+        const auto after = handoff->AdmissionWork();
+        EXPECT_LE(after.descriptor_visits - before.descriptor_visits, result.work);
+        EXPECT_LE(after.key_comparisons - before.key_comparisons, result.work);
+        columns += result.height_observations;
+        if (columns != 0) {
+            break;
+        }
+    }
+    ASSERT_EQ(columns, 1u);
+    EXPECT_EQ(columns + Complete(64), 3u * 129u * 129u);
+    const auto expected = FarWorldHandoffDiagnosticJson(renderer.Diagnostic())["tiles"].dump();
+    auto sorted = inputs;
+    std::reverse(sorted.begin(), sorted.end());
+    // Reordering and republishing retain the observations' committed generation.
+    manifest.publication_serial = 2;
+    manifest.tiles = sorted;
+    ASSERT_TRUE(renderer.StageTarget(manifest));
+    EXPECT_EQ(FarWorldHandoffDiagnosticJson(renderer.Diagnostic())["tiles"].dump(), expected);
+    // A published target makes frame preparation actively overwrite its own
+    // ordering buffer between merge emissions and the eventual publication.
+    manifest.publication_serial = 3;
+    manifest.tiles = inputs;
+    ASSERT_EQ(renderer.StartTarget(manifest), FarHandoffAdmissionStatus::Pending);
+    columns = 0;
+    for (std::size_t pump = 0; pump < 1024; ++pump) {
+        const auto result = renderer.PumpAdmission(1);
+        ASSERT_EQ(result.status, FarHandoffAdmissionStatus::Pending);
+        EXPECT_EQ(result.work, 1u);
+        renderer.AdvanceFrame(1024 + pump, {0, 0, 0}, {});
+        columns += result.height_observations;
+        if (columns != 0) {
+            break;
+        }
+    }
+    ASSERT_EQ(columns, 1u);
+    EXPECT_EQ(columns + Complete(64), 3u * 129u * 129u);
+    EXPECT_EQ(FarWorldHandoffDiagnosticJson(renderer.Diagnostic())["tiles"].dump(), expected);
+    // Duplicate serials still validate the full set, without observing heights.
+    ASSERT_EQ(renderer.StartTarget(manifest), FarHandoffAdmissionStatus::Pending);
+    EXPECT_EQ(Complete(64), 0u);
+    auto incomplete = manifest;
+    incomplete.tiles = incomplete.tiles.first(2);
+    ASSERT_EQ(renderer.StartTarget(incomplete), FarHandoffAdmissionStatus::Pending);
+    FarHandoffAdmissionPump refused;
+    for (std::size_t pump = 0; pump < 1024; ++pump) {
+        refused = renderer.PumpAdmission(1);
+        EXPECT_EQ(refused.height_observations, 0u);
+        if (refused.status != FarHandoffAdmissionStatus::Pending) {
+            break;
+        }
+    }
+    EXPECT_EQ(refused.status, FarHandoffAdmissionStatus::Refused);
+    EXPECT_EQ(renderer.AdmissionRefusal(), FarWorldRefusal::InvalidRequests);
+    EXPECT_EQ(renderer.Handoff()->State().target_serial, 3u);
+}
+
+TEST_F(HandoffAdmissionTest, BudgetedPreparationRefusesInvalidSetsWithoutPublication) {
+    const auto input = RendererHandoffInput(renderer, {5, 0, 0}, 1, false);
+    for (int invalid = 0; invalid < 6; ++invalid) {
+        SCOPED_TRACE(invalid);
+        std::array tiles{input, input};
+        auto manifest = RendererHandoffManifest(1, tiles);
+        auto expected = FarWorldRefusal::InvalidRequests;
+        if (invalid == 1) {
+            tiles[1].observation.reset();
+            expected = FarWorldRefusal::ImmutableAuthorityUnavailable;
+        } else if (invalid == 2) {
+            tiles[1].wanted.identity.key.tier = 0;
+        } else if (invalid == 3) {
+            tiles[1].wanted.identity.world_epoch = 0;
+        } else if (invalid == 4) {
+            tiles[1].wanted.identity.cave_policy = 255;
+        } else if (invalid == 5) {
+            tiles[0].wanted.identity.key.tier = 1;
+            ASSERT_TRUE(
+                ToFarVolumeTileKey(tiles[0].wanted.identity.key, tiles[0].wanted.intent.key));
+            manifest.tiles = {tiles.data(), 1}; // No coarsest fallback.
+        }
+        ASSERT_EQ(renderer.StartTarget(manifest), FarHandoffAdmissionStatus::Pending);
+        FarHandoffAdmissionPump result;
+        for (std::size_t pump = 0; pump < 1024; ++pump) {
+            result = renderer.PumpAdmission(1);
+            EXPECT_LE(result.work, 1u);
+            EXPECT_EQ(result.height_observations, 0u);
+            if (result.status != FarHandoffAdmissionStatus::Pending) {
+                break;
+            }
+        }
+        EXPECT_EQ(result.status, FarHandoffAdmissionStatus::Refused);
+        EXPECT_EQ(renderer.AdmissionRefusal(), expected);
+        EXPECT_EQ(renderer.Handoff()->State().target_serial, 0u);
+    }
+}
+
+TEST_F(HandoffAdmissionTest, PerTierCapacityRefusesBeforeSortingOrCoverage) {
+    std::array<FarHandoffTileInput, FarWorldAuthorityProducer::kSlots + 1> inputs{};
+    inputs.fill(RendererHandoffInput(renderer, {5, 0, 0}, 1, false));
+    ASSERT_EQ(renderer.StartTarget(RendererHandoffManifest(1, inputs)),
+              FarHandoffAdmissionStatus::Pending);
+    FarHandoffAdmissionPump result;
+    for (std::size_t index = 0; index < inputs.size(); ++index) {
+        result = renderer.PumpAdmission(1);
+        EXPECT_EQ(result.work, 1u);
+        EXPECT_EQ(result.height_observations, 0u);
+    }
+    EXPECT_EQ(result.status, FarHandoffAdmissionStatus::Refused);
+    EXPECT_EQ(renderer.AdmissionRefusal(), FarWorldRefusal::AdmissionFailed);
+    EXPECT_EQ(renderer.Handoff()->State().target_serial, 0u);
+}
+
+TEST_F(HandoffAdmissionTest, MaximumManifestYieldsAtColumnsBeforeLaterInputRefusal) {
+    std::array<FarHandoffTileInput, FarWorldAuthorityProducer::kSlots> inputs{};
+    inputs.fill(RendererHandoffInput(renderer, {5, 0, 0}, 1, false));
+    for (std::size_t index = 1; index < inputs.size(); ++index) {
+        const FarTileKey key{5, static_cast<std::int64_t>(index), 0};
+        inputs[index].wanted.identity.key = key;
+        ASSERT_TRUE(ToFarVolumeTileKey(key, inputs[index].wanted.intent.key));
+    }
+    ASSERT_EQ(renderer.StartTarget(RendererHandoffManifest(1, inputs)),
+              FarHandoffAdmissionStatus::Pending);
+    EXPECT_EQ(renderer.Handoff()->AdmissionWork().descriptor_visits, 0u);
+    EXPECT_EQ(renderer.Handoff()->AdmissionWork().key_comparisons, 0u);
+    std::uint64_t columns = 0;
+    for (std::size_t pump = 0; pump < 300; ++pump) {
+        const auto result = renderer.PumpAdmission(64);
+        EXPECT_LE(result.work, 64u);
+        EXPECT_LE(result.height_observations, result.work);
+        columns += result.height_observations;
+        EXPECT_EQ(renderer.Handoff()->State().target_serial, 0u);
+        EXPECT_EQ(renderer.Handoff()->State().serving_serial, 0u);
+        if (result.status != FarHandoffAdmissionStatus::Pending) {
+            EXPECT_EQ(result.status, FarHandoffAdmissionStatus::Refused);
+            EXPECT_EQ(renderer.AdmissionRefusal(), FarWorldRefusal::WaterUnavailable);
+            EXPECT_EQ(columns, 129u * 129u);
+            EXPECT_EQ(renderer.Diagnostic().tile_count, 0u);
+            return;
+        }
+    }
+    FAIL() << "Maximum manifest did not refuse its invalid second image";
+}
+
+TEST_F(HandoffAdmissionTest, CancelReleasesChargesAndRetainsHistoryUntilRestartFinishes) {
+    auto first = std::array{RendererHandoffInput(renderer, {5, -1, 0}, 1, false)};
+    auto next = std::array{RendererHandoffInput(renderer, {5, 1, 0}, 2, false)};
+    ASSERT_TRUE(renderer.StageTarget(RendererHandoffManifest(1, first)));
+    ASSERT_TRUE(renderer.StageTarget(RendererHandoffManifest(2, next)));
+    auto returned = std::array{RendererHandoffInput(renderer, {5, -1, 0}, 3, false)};
+    returned[0].wanted.intent.extra_span = FarVolumeCoverageSpan{-128, 64};
+    const auto pool = renderer.MemoryPool(kFarTierCount);
+    const auto baseline = pool->used();
+    ASSERT_EQ(renderer.StartTarget(RendererHandoffManifest(3, returned)),
+              FarHandoffAdmissionStatus::Pending);
+    EXPECT_GT(pool->used(), baseline);
+    EXPECT_EQ(renderer.PumpAdmission(64).status, FarHandoffAdmissionStatus::Pending);
+    EXPECT_EQ(renderer.RetireIdleHistory(), 0u);
+    ASSERT_TRUE(renderer.Diagnostic().complete);
+    ASSERT_EQ(renderer.Diagnostic().tile_count, 2u);
+    // Complete diagnostics retain the idle key that the transaction references.
+    EXPECT_EQ(renderer.Diagnostic().tiles[0].key, first[0].wanted.identity.key);
+    EXPECT_EQ(renderer.CancelAdmission(), FarHandoffAdmissionStatus::Idle);
+    EXPECT_EQ(pool->used(), baseline);
+    EXPECT_EQ(renderer.Handoff()->State().target_serial, 2u);
+    ASSERT_EQ(renderer.StartTarget(RendererHandoffManifest(3, returned)),
+              FarHandoffAdmissionStatus::Pending);
+    FarHandoffAdmissionPump refused;
+    for (std::size_t pump = 0; pump < 300; ++pump) {
+        refused = renderer.PumpAdmission(64);
+        if (refused.status != FarHandoffAdmissionStatus::Pending) {
+            break;
+        }
+    }
+    EXPECT_EQ(refused.status, FarHandoffAdmissionStatus::Refused);
+    EXPECT_EQ(renderer.AdmissionRefusal(), FarWorldRefusal::SpanRejected);
+    EXPECT_EQ(pool->used(), baseline);
+    EXPECT_EQ(renderer.RetireIdleHistory(), 1u);
+    ASSERT_EQ(renderer.StartTarget(RendererHandoffManifest(3, returned)),
+              FarHandoffAdmissionStatus::Pending);
+    EXPECT_EQ(Complete(64), 129u * 129u);
+    EXPECT_EQ(renderer.Handoff()->State().target_serial, 3u);
+}
+
+TEST_F(HandoffAdmissionTest, MetadataAndLateRefusalsRemainAtomicAndRestartable) {
+    const std::array input{RendererHandoffInput(renderer, {5, 0, 0}, 1, false)};
+    auto manifest = RendererHandoffManifest(1, input);
+    for (int invalid = 0; invalid < 6; ++invalid) {
+        auto bad = manifest;
+        auto tiles = input;
+        bad.tiles = tiles;
+        switch (invalid) {
+            case 0:
+                bad.world_epoch = 0;
+                break;
+            case 1:
+                bad.publication_serial = 0;
+                break;
+            case 2:
+                bad.caves = static_cast<FarCaveMode>(255);
+                break;
+            case 3:
+                bad.numeric = static_cast<FarVolumeNumericProfile>(255);
+                break;
+            case 4:
+                bad.tiles = {};
+                break;
+            case 5:
+                tiles[0].observation.reset();
+                break;
+        }
+        if (invalid == 5) {
+            ASSERT_EQ(renderer.StartTarget(bad), FarHandoffAdmissionStatus::Pending);
+            EXPECT_EQ(renderer.PumpAdmission(1).status, FarHandoffAdmissionStatus::Refused);
+        } else {
+            EXPECT_EQ(renderer.StartTarget(bad), FarHandoffAdmissionStatus::Refused);
+        }
+        EXPECT_EQ(renderer.AdmissionStatus(), FarHandoffAdmissionStatus::Refused);
+        EXPECT_EQ(renderer.PumpAdmission(1).work, 0u);
+        EXPECT_EQ(renderer.Handoff()->State().target_serial, 0u);
+    }
+    ASSERT_EQ(renderer.StartTarget(manifest), FarHandoffAdmissionStatus::Pending);
+    EXPECT_EQ(Complete(7), 129u * 129u);
+    auto retired = manifest;
+    retired.publication_serial = 2;
+    retired.committed_generation = 0;
+    EXPECT_EQ(renderer.StartTarget(retired), FarHandoffAdmissionStatus::Refused);
+    EXPECT_EQ(renderer.AdmissionRefusal(), FarWorldRefusal::ImmutableAuthorityUnavailable);
+    EXPECT_EQ(renderer.Handoff()->State().target_serial, 1u);
+}
+
+TEST(FarWorldRenderer, BoundedAdmissionIsTypedNotApplicableWithoutSessionOrInLegacy) {
+    for (const auto mode : {FarWorldMode::Legacy, FarWorldMode::Ladder}) {
+        FarWorldRenderer renderer(mode);
+        EXPECT_EQ(renderer.StartSessionTarget({}, {}, {}, {}, {}, {}),
+                  FarHandoffAdmissionStatus::NotApplicable);
+        EXPECT_EQ(renderer.PumpAdmission(1).status, FarHandoffAdmissionStatus::NotApplicable);
+        EXPECT_EQ(renderer.CancelAdmission(), FarHandoffAdmissionStatus::NotApplicable);
+        EXPECT_EQ(renderer.AdmissionStatus(), FarHandoffAdmissionStatus::NotApplicable);
+    }
+    FarWorldHandoffRenderer renderer;
+    EXPECT_EQ(renderer.StartTarget({}), FarHandoffAdmissionStatus::NotApplicable);
+    EXPECT_EQ(renderer.StartSessionTarget({}, {}, {}, {}, {}, {}),
+              FarHandoffAdmissionStatus::NotApplicable);
+    EXPECT_EQ(renderer.PumpAdmission(1).status, FarHandoffAdmissionStatus::NotApplicable);
+    EXPECT_EQ(renderer.CancelAdmission(), FarHandoffAdmissionStatus::NotApplicable);
+    EXPECT_EQ(renderer.AdmissionStatus(), FarHandoffAdmissionStatus::NotApplicable);
+}
+
+namespace {
+class SessionAdmissionTest : public SessionRendererTest {
+protected:
+    // Declared before the producer so every capture clock borrower dies first.
+    std::uint64_t capture_now = 0;
+    std::shared_ptr<Producer> source;
+    std::shared_ptr<const Systems::SHIELD_WorldSystem> sampling_world;
+    void SetUp() override {
+        SessionRendererTest::SetUp();
+        if (HasFatalFailure()) {
+            return;
+        }
+        sampling_world = std::move(world);
+        source = std::make_shared<Producer>(
+            Producer::Limits{512,
+                             4u * 1024u * 1024u,
+                             300'000,
+                             std::make_shared<FarVolumeMemoryPool>(64u * 1024u * 1024u)});
+        const Save::AuthorityReadLimits reads{
+            512, 512, 1024, 8192, 4194304, 16777216, 4194304, 16777216, 131072};
+        std::string error;
+        ASSERT_TRUE(source->admit_saved_source(root, reads, error)) << error;
+        const Producer::CaptureClock clock{
+            [](const void*) noexcept -> std::uint64_t { return 0; }, nullptr, 1};
+        ASSERT_TRUE(source->configure_capture({reads, 4, clock}));
+        ASSERT_TRUE(source->request_capture(windows));
+        source->pump_capture();
+        source->pump_capture();
+        ASSERT_TRUE(source->capture_status().latest_ready);
+    }
+    FarHandoffAdmissionStatus Start(const FarFrozenCaptureLimits& capture) {
+        return renderer.StartSessionTarget(
+            source, sampling_world, Tiles(), policy, capture, samples);
+    }
+    bool ReachAdmission() {
+        for (std::size_t pump = 0; pump < 10'000; ++pump) {
+            const auto result = renderer.PumpAdmission(4096);
+            EXPECT_LE(result.work, 4096u);
+            if (result.height_observations != 0) {
+                EXPECT_EQ(result.status, FarHandoffAdmissionStatus::Pending);
+                return true;
+            }
+            if (result.status != FarHandoffAdmissionStatus::Pending) {
+                return false;
+            }
+        }
+        return false;
+    }
+    bool CompleteSession() {
+        for (std::size_t pump = 0; pump < 10'000; ++pump) {
+            const auto result = renderer.PumpAdmission(4096);
+            EXPECT_LE(result.work, 4096u);
+            EXPECT_LE(result.height_observations, result.work);
+            if (result.status != FarHandoffAdmissionStatus::Pending) {
+                return result.status == FarHandoffAdmissionStatus::Complete;
+            }
+        }
+        return false;
+    }
+};
+} // namespace
+
+TEST_F(SessionAdmissionTest, PrivateAdmissionAndCancellationKeepPublishedSelection) {
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).effective, FarWorldMode::Legacy);
+    ASSERT_EQ(Start(capture_limits), FarHandoffAdmissionStatus::Pending);
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).effective, FarWorldMode::Legacy);
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal,
+              FarWorldRefusal::ImmutableAuthorityUnavailable);
+    ASSERT_TRUE(ReachAdmission());
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).effective, FarWorldMode::Legacy);
+    EXPECT_EQ(renderer.CancelAdmission(), FarHandoffAdmissionStatus::Idle);
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).effective, FarWorldMode::Legacy);
+    EXPECT_EQ(renderer.PumpAdmission(0).status, FarHandoffAdmissionStatus::Idle);
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).effective, FarWorldMode::Legacy);
+    EXPECT_EQ(
+        renderer.StartSessionTarget({}, sampling_world, Tiles(), policy, capture_limits, samples),
+        FarHandoffAdmissionStatus::Refused);
+    EXPECT_EQ(renderer.CancelAdmission(), FarHandoffAdmissionStatus::Idle);
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).effective, FarWorldMode::Legacy);
+    ASSERT_EQ(Start(capture_limits), FarHandoffAdmissionStatus::Pending);
+    ASSERT_TRUE(CompleteSession());
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).effective, FarWorldMode::Ladder);
+    ASSERT_TRUE(source->request_capture(windows));
+    source->pump_capture();
+    source->pump_capture();
+    ASSERT_EQ(Start(capture_limits), FarHandoffAdmissionStatus::Pending);
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).effective, FarWorldMode::Ladder);
+    EXPECT_EQ(renderer.CancelAdmission(), FarHandoffAdmissionStatus::Idle);
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).effective, FarWorldMode::Ladder);
+    // A refused replacement does not erase the published target on cancellation.
+    EXPECT_EQ(
+        renderer.StartSessionTarget({}, sampling_world, Tiles(), policy, capture_limits, samples),
+        FarHandoffAdmissionStatus::Refused);
+    EXPECT_EQ(renderer.CancelAdmission(), FarHandoffAdmissionStatus::Idle);
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).effective, FarWorldMode::Ladder);
+}
+
+TEST_F(SessionAdmissionTest, BetweenPumpSourceFailuresRetainTypedDiagnostics) {
+    const Save::AuthorityReadLimits reads{
+        512, 512, 1024, 8192, 4194304, 16777216, 4194304, 16777216, 131072};
+    std::string error;
+    for (const bool deadline : {false, true}) {
+        SCOPED_TRACE(deadline);
+        ASSERT_TRUE(source->admit_saved_source(root, reads, error)) << error;
+        capture_now = 0;
+        const Producer::CaptureClock clock{[](const void* context) noexcept -> std::uint64_t {
+                                               return *static_cast<const std::uint64_t*>(context);
+                                           },
+                                           &capture_now,
+                                           1};
+        ASSERT_TRUE(source->configure_capture({reads, 4, clock}));
+        ASSERT_TRUE(source->request_capture(windows));
+        source->pump_capture();
+        source->pump_capture();
+        ASSERT_EQ(Start(capture_limits), FarHandoffAdmissionStatus::Pending);
+        ASSERT_TRUE(ReachAdmission());
+        if (deadline) {
+            capture_now = 1;
+        } else {
+            ASSERT_FALSE(source->admit_saved_source(root / "missing", reads, error));
+            ASSERT_EQ(source->capture_status().error, Producer::Error::CommittedReadRefused);
+        }
+        const auto result = renderer.PumpAdmission(1);
+        EXPECT_EQ(result.status, FarHandoffAdmissionStatus::Refused);
+        EXPECT_EQ(result.work, 0u);
+        EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal,
+                  FarWorldRefusal::AdmissionFailed);
+        renderer.CaptureDiagnostic(renderer.Selection(FarWorldPurpose::World),
+                                   0,
+                                   {0, 0, 0},
+                                   kLegacyFarPlaneMeters,
+                                   false,
+                                   0,
+                                   0);
+        EXPECT_EQ(renderer.Diagnostic().source_failure.source,
+                  deadline ? Producer::Error::SourceReadExpired
+                           : Producer::Error::CommittedReadRefused);
+        EXPECT_EQ(renderer.Diagnostic().source_failure.capture, FarFrozenCaptureError::None);
+        EXPECT_EQ(renderer.SessionDiagnostic()->state.target_serial, 0u);
+        EXPECT_FALSE(source->frozen_active());
+    }
+    // A fresh source capture permits restart after either refusal.
+    const Producer::CaptureClock clock{
+        [](const void*) noexcept -> std::uint64_t { return 0; }, nullptr, 1};
+    ASSERT_TRUE(source->configure_capture({reads, 4, clock}));
+    ASSERT_TRUE(source->request_capture(windows));
+    source->pump_capture();
+    source->pump_capture();
+    ASSERT_EQ(Start(capture_limits), FarHandoffAdmissionStatus::Pending);
+    ASSERT_TRUE(CompleteSession());
+}
+
+TEST_F(SessionAdmissionTest, CaptureAndAdmissionComposeWithOwnedInputsAndIdenticalBytes) {
+    ASSERT_TRUE(renderer.StageSessionTarget(
+        *source, *sampling_world, Tiles(), policy, capture_limits, samples));
+    const auto expected =
+        FarWorldHandoffDiagnosticJson(*renderer.SessionDiagnostic())["tiles"].dump();
+    // A fresh serial forces coverage discovery after the capture cursors finish.
+    ASSERT_TRUE(source->request_capture(windows));
+    source->pump_capture();
+    source->pump_capture();
+    ASSERT_EQ(Start(capture_limits), FarHandoffAdmissionStatus::Pending);
+    ASSERT_TRUE(ReachAdmission());
+    EXPECT_EQ(renderer.SessionDiagnostic()->state.target_serial, 1u);
+    EXPECT_EQ(renderer.SessionDiagnostic()->state.serving_serial, 0u);
+    const std::weak_ptr<Producer> source_owner = source;
+    const std::weak_ptr<const Systems::SHIELD_WorldSystem> world_owner = sampling_world;
+    source.reset();
+    sampling_world.reset();
+    EXPECT_FALSE(source_owner.expired());
+    EXPECT_FALSE(world_owner.expired());
+    ASSERT_TRUE(CompleteSession());
+    EXPECT_TRUE(source_owner.expired());
+    EXPECT_TRUE(world_owner.expired());
+    EXPECT_EQ(renderer.SessionDiagnostic()->state.target_serial, 2u);
+    EXPECT_EQ(FarWorldHandoffDiagnosticJson(*renderer.SessionDiagnostic())["tiles"].dump(),
+              expected);
+}
+
+TEST_F(SessionAdmissionTest, SourceReplacementFenceAndGenerationRetirementRefuseAfterCapture) {
+    for (int change = 0; change < 4; ++change) {
+        SCOPED_TRACE(change);
+        ASSERT_EQ(Start(capture_limits), FarHandoffAdmissionStatus::Pending);
+        ASSERT_TRUE(ReachAdmission());
+        EXPECT_EQ(renderer.SessionDiagnostic()->state.target_serial, 0u);
+        if (change == 0) {
+            source->invalidate_source();
+        } else if (change == 1) {
+            ASSERT_TRUE(source->request_capture(windows));
+            source->pump_capture();
+            source->pump_capture();
+        } else if (change == 2) {
+            source->fence_source_reads(true);
+        } else {
+            // The retained world owner remains alive, but its generation retires.
+            auto mutable_world =
+                std::const_pointer_cast<Systems::SHIELD_WorldSystem>(sampling_world);
+            mutable_world->set_seed(2);
+        }
+        const auto result = renderer.PumpAdmission(1);
+        EXPECT_EQ(result.status, FarHandoffAdmissionStatus::Refused);
+        EXPECT_EQ(result.work, 0u);
+        EXPECT_EQ(result.height_observations, 0u);
+        EXPECT_EQ(renderer.SessionDiagnostic()->state.target_serial, 0u);
+        EXPECT_EQ(renderer.SessionDiagnostic()->state.serving_serial, 0u);
+        EXPECT_FALSE(source->frozen_active());
+        source->fence_source_reads(false);
+        auto mutable_world = std::const_pointer_cast<Systems::SHIELD_WorldSystem>(sampling_world);
+        mutable_world->set_seed(1337);
+        if (change == 0) {
+            EXPECT_FALSE(source->request_capture(windows));
+            const Save::AuthorityReadLimits reads{
+                512, 512, 1024, 8192, 4194304, 16777216, 4194304, 16777216, 131072};
+            std::string error;
+            ASSERT_TRUE(source->admit_saved_source(root, reads, error)) << error;
+        }
+        ASSERT_TRUE(source->request_capture(windows));
+        source->pump_capture();
+        source->pump_capture();
+    }
+    ASSERT_EQ(Start(capture_limits), FarHandoffAdmissionStatus::Pending);
+    ASSERT_TRUE(CompleteSession());
+}
+
+TEST_F(SessionAdmissionTest, CancelCaptureAndAdmissionReleaseOwnershipAndRestart) {
+    const auto baseline = source->counters();
+    ASSERT_EQ(Start(capture_limits), FarHandoffAdmissionStatus::Pending);
+    EXPECT_EQ(renderer.PumpAdmission(64).status, FarHandoffAdmissionStatus::Pending);
+    EXPECT_EQ(renderer.CancelAdmission(), FarHandoffAdmissionStatus::Idle);
+    EXPECT_FALSE(source->frozen_active());
+    EXPECT_EQ(source->counters().copied_records, baseline.copied_records);
+    ASSERT_EQ(Start(capture_limits), FarHandoffAdmissionStatus::Pending);
+    ASSERT_TRUE(ReachAdmission());
+    EXPECT_EQ(renderer.CancelAdmission(), FarHandoffAdmissionStatus::Idle);
+    EXPECT_EQ(renderer.SessionDiagnostic()->state.target_serial, 0u);
+    ASSERT_EQ(Start(capture_limits), FarHandoffAdmissionStatus::Pending);
+    ASSERT_TRUE(CompleteSession());
+}
+
+TEST_F(SessionAdmissionTest, PromotionRefusesStaleAdmissionStateAndAllowsRestart) {
+    ASSERT_TRUE(renderer.StageSessionTarget(
+        *source, *sampling_world, Tiles(), policy, capture_limits, samples));
+    ASSERT_TRUE(source->request_capture(windows));
+    source->pump_capture();
+    source->pump_capture();
+    ASSERT_EQ(Start(capture_limits), FarHandoffAdmissionStatus::Pending);
+    EXPECT_EQ(renderer.PumpAdmission(64).status, FarHandoffAdmissionStatus::Pending);
+    ASSERT_TRUE(Settle());
+    const auto result = renderer.PumpAdmission(1);
+    EXPECT_EQ(result.status, FarHandoffAdmissionStatus::Refused);
+    EXPECT_EQ(result.work, 0u);
+    EXPECT_EQ(renderer.SessionDiagnostic()->state.serving_serial, 1u);
+    EXPECT_EQ(renderer.SessionDiagnostic()->state.target_serial, 1u);
+    EXPECT_FALSE(source->frozen_active());
+    ASSERT_EQ(Start(capture_limits), FarHandoffAdmissionStatus::Pending);
+    ASSERT_TRUE(CompleteSession());
+    EXPECT_EQ(renderer.SessionDiagnostic()->state.target_serial, 2u);
+}
+
+TEST_F(SessionAdmissionTest, MissingOwnersInvalidLimitsAndExpiredDeadlinePermitRestart) {
+    EXPECT_EQ(
+        renderer.StartSessionTarget({}, sampling_world, Tiles(), policy, capture_limits, samples),
+        FarHandoffAdmissionStatus::Refused);
+    EXPECT_EQ(renderer.StartSessionTarget(source, {}, Tiles(), policy, capture_limits, samples),
+              FarHandoffAdmissionStatus::Refused);
+    EXPECT_EQ(
+        renderer.StartSessionTarget(source, sampling_world, {}, policy, capture_limits, samples),
+        FarHandoffAdmissionStatus::Refused);
+    const std::array<FarSessionHandoffTile, Producer::kSlots + 1> oversized{};
+    EXPECT_EQ(renderer.StartSessionTarget(
+                  source, sampling_world, oversized, policy, capture_limits, samples),
+              FarHandoffAdmissionStatus::Refused);
+    auto invalid = capture_limits;
+    invalid.max_height_samples = 0;
+    EXPECT_EQ(Start(invalid), FarHandoffAdmissionStatus::Refused);
+    EXPECT_EQ(
+        renderer.StartSessionTarget(source, sampling_world, Tiles(), policy, capture_limits, {}),
+        FarHandoffAdmissionStatus::Refused);
+    auto mismatched = Tiles();
+    mismatched[0].capture.key.x = 1;
+    ASSERT_EQ(renderer.StartSessionTarget(
+                  source, sampling_world, mismatched, policy, capture_limits, samples),
+              FarHandoffAdmissionStatus::Pending);
+    EXPECT_EQ(renderer.PumpAdmission(1).status, FarHandoffAdmissionStatus::Refused);
+    std::uint64_t now = 0;
+    auto expiring = capture_limits;
+    expiring.deadline = {[](const void* context) noexcept -> std::uint64_t {
+                             return *static_cast<const std::uint64_t*>(context);
+                         },
+                         &now,
+                         1};
+    ASSERT_EQ(Start(expiring), FarHandoffAdmissionStatus::Pending);
+    ASSERT_TRUE(ReachAdmission());
+    now = 1;
+    const auto refused = renderer.PumpAdmission(1);
+    EXPECT_EQ(refused.status, FarHandoffAdmissionStatus::Refused);
+    EXPECT_EQ(refused.work, 0u);
+    EXPECT_EQ(renderer.Selection(FarWorldPurpose::World).refusal, FarWorldRefusal::AdmissionFailed);
+    renderer.CaptureDiagnostic(renderer.Selection(FarWorldPurpose::World),
+                               0,
+                               {0, 0, 0},
+                               kLegacyFarPlaneMeters,
+                               false,
+                               0,
+                               0);
+    EXPECT_EQ(renderer.Diagnostic().source_failure.capture,
+              FarFrozenCaptureError::DeadlineExceeded);
+    EXPECT_EQ(renderer.SessionDiagnostic()->state.target_serial, 0u);
+    ASSERT_EQ(Start(capture_limits), FarHandoffAdmissionStatus::Pending);
+    ASSERT_TRUE(CompleteSession());
+}
+
+TEST_F(HandoffAdmissionTest, AllocationRefusalOversizeAndReplacementReleasePendingState) {
+    const std::array input{RendererHandoffInput(renderer, {5, 0, 0}, 1, false)};
+    const auto manifest = RendererHandoffManifest(1, input);
+    const auto pool = renderer.MemoryPool(kFarTierCount);
+    const auto used = pool->used();
+    {
+        FarVolumeMemoryLease exhausted(*pool);
+        ASSERT_TRUE(exhausted.TryCharge(pool->limit() - used));
+        EXPECT_EQ(renderer.StartTarget(manifest), FarHandoffAdmissionStatus::Refused);
+        EXPECT_EQ(renderer.AdmissionRefusal(), FarWorldRefusal::AdmissionFailed);
+    }
+    EXPECT_EQ(pool->used(), used);
+    for (const std::uint64_t allocation : {0u, 1u, 2u, 3u}) {
+        pool->RefuseAttemptsFrom(pool->attempts() + allocation);
+        EXPECT_EQ(renderer.StartTarget(manifest), FarHandoffAdmissionStatus::Refused);
+        EXPECT_EQ(renderer.Handoff()->State().target_serial, 0u);
+        EXPECT_EQ(pool->used(), used);
+        pool->RefuseAttemptsFrom(std::numeric_limits<std::uint64_t>::max());
+    }
+    ASSERT_EQ(renderer.StartTarget(manifest), FarHandoffAdmissionStatus::Pending);
+    EXPECT_EQ(renderer.PumpAdmission(64).status, FarHandoffAdmissionStatus::Pending);
+    const auto residency = RendererHandoffLimits();
+    auto capacity = FarWorldAuthorityProducer::kSlots;
+    for (std::size_t tier = 0; tier + 1 < residency.entry_slots.size(); ++tier) {
+        capacity += residency.entry_slots[tier];
+    }
+    std::vector<FarHandoffTileInput> oversized(capacity + 1);
+    EXPECT_EQ(renderer.StartTarget(RendererHandoffManifest(1, oversized)),
+              FarHandoffAdmissionStatus::Refused);
+    EXPECT_EQ(pool->used(), used);
+    ASSERT_EQ(renderer.StartTarget(manifest), FarHandoffAdmissionStatus::Pending);
+    EXPECT_TRUE(renderer.StageTarget(manifest)); // Synchronous replacement drains its cursor.
+    EXPECT_EQ(renderer.AdmissionStatus(), FarHandoffAdmissionStatus::Complete);
+    EXPECT_EQ(pool->used(), used);
+    EXPECT_EQ(renderer.PumpAdmission(1).work, 0u);
+}
+
+TEST(FarWorldRenderer, BoundedAdmissionOperationsRequireOwnerThreadWhenUnbound) {
+    FarWorldRenderer renderer;
+    FarWorldHandoffRenderer direct;
+    std::size_t refusals = 0;
+    std::thread worker([&] {
+        const auto check = [&refusals](const auto& operation) {
+            try {
+                operation();
+            } catch (const std::logic_error&) {
+                ++refusals;
+            }
+        };
+        check([&] { renderer.StartSessionTarget({}, {}, {}, {}, {}, {}); });
+        check([&] { renderer.PumpAdmission(1); });
+        check([&] { renderer.CancelAdmission(); });
+        check([&] { renderer.AdmissionStatus(); });
+        check([&] { direct.StartTarget({}); });
+        check([&] { direct.StartSessionTarget({}, {}, {}, {}, {}, {}); });
+        check([&] { direct.PumpAdmission(1); });
+        check([&] { direct.CancelAdmission(); });
+        check([&] { direct.AdmissionStatus(); });
+    });
+    worker.join();
+    EXPECT_EQ(refusals, 9u);
+}
+
+TEST_F(HandoffAdmissionTest, RegionSearchIsChargedAndIndexedColumnsPreserveCoverage) {
+    const FarTileKey key{5, 0, 0};
+    const auto edge = FarTileEdgeMeters(key.tier);
+    FarFrozenCaptureSource source;
+    source.pristine.field_identity = source.content_identity = 123;
+    source.durable = {1, FarEditedImageState::Committed};
+    source.pristine.height = [](std::int64_t x, std::int64_t z) {
+        return float((x + z) / 64 % 7);
+    };
+    source.pristine.density = [](const FarVolumePosition&, float, std::uint32_t, FarCaveMode) {
+        return FarVolumeSample{3, 7};
+    };
+    source.committed = [](std::uint8_t, const FarVolumePosition&) {
+        return FarFrozenOverride<FarVolumeSample>{FarFrozenPresence::Absent, {}};
+    };
+    source.water = [](std::int64_t, std::int64_t) {
+        return FarFrozenWaterSample{false, 0};
+    };
+    const std::array<FarFrozenRegion, 2> regions{
+        {{5, {{-2 * edge, -512, 0}, {-edge, 512, edge}}}, {5, {{0, -512, 0}, {edge, 512, edge}}}}};
+    std::shared_ptr<const FarFrozenObservation> image;
+    ASSERT_EQ(CaptureFarFrozenObservation(regions,
+                                          source,
+                                          {2, 100'000, 20'000'000, 100'000, 32ULL * 1024 * 1024},
+                                          renderer.MemoryPool(key.tier),
+                                          image),
+              FarFrozenCaptureError::None);
+    ASSERT_TRUE(image);
+    EXPECT_FALSE(image->RegionHeight(2, 0, 0));
+    EXPECT_FALSE(image->RegionHeight(0, std::numeric_limits<std::size_t>::max(), 0));
+    EXPECT_FALSE(image->RegionHeight(0, 0, std::numeric_limits<std::size_t>::max()));
+    FarVolumeWantedRequest wanted;
+    wanted.identity = {1, image->content_identity(), 0, key, 1, 1};
+    ASSERT_TRUE(ToFarVolumeTileKey(key, wanted.intent.key));
+    FarVolumeRequest expected;
+    ASSERT_TRUE(ResolveFarVolumeCoverage(wanted.intent, source.pristine, {100'000, 0}, expected));
+    expected.field_identity = image->content_identity();
+    const auto input = MakeFarHandoffTileInput(wanted, image);
+    ASSERT_TRUE(input);
+    if (input) {
+        ASSERT_EQ(renderer.StartTarget(RendererHandoffManifest(1, {&*input, 1})),
+                  FarHandoffAdmissionStatus::Pending);
+    }
+    std::uint64_t columns = 0, units = 0;
+    for (std::size_t pump = 0; pump < 5000; ++pump) {
+        const auto result = renderer.PumpAdmission(7);
+        EXPECT_LE(result.work, 7u);
+        EXPECT_LE(result.height_observations, result.work);
+        columns += result.height_observations;
+        units += result.work;
+        if (result.status != FarHandoffAdmissionStatus::Pending) {
+            EXPECT_EQ(result.status, FarHandoffAdmissionStatus::Complete);
+            EXPECT_EQ(columns, 129u * 129u);
+            EXPECT_GT(units, columns);
+            EXPECT_EQ(renderer.Handoff()->TargetCoverageRequest(key), std::optional{expected});
+            return;
+        }
+    }
+    FAIL() << "Indexed multi-region coverage failed to terminate";
+}
+
+TEST_F(HandoffAdmissionTest, EveryYieldKeepsTheWholeCandidateInvisible) {
+    const std::array inputs{RendererHandoffInput(renderer, {5, 0, 0}, 1, false),
+                            RendererHandoffInput(renderer, {5, 1, 0}, 1, false)};
+    ASSERT_EQ(renderer.StartTarget(RendererHandoffManifest(1, inputs)),
+              FarHandoffAdmissionStatus::Pending);
+    std::uint64_t columns = 0;
+    for (std::size_t pump = 0; pump < 600; ++pump) {
+        const auto result = renderer.PumpAdmission(64);
+        EXPECT_LE(result.work, 64u);
+        columns += result.height_observations;
+        if (result.status != FarHandoffAdmissionStatus::Pending) {
+            ASSERT_EQ(result.status, FarHandoffAdmissionStatus::Complete);
+            EXPECT_EQ(columns, 2u * 129u * 129u);
+            EXPECT_EQ(renderer.Handoff()->State().target_serial, 1u);
+            for (const auto& input : inputs) {
+                EXPECT_TRUE(renderer.Handoff()->Observe(input.wanted.identity.key));
+            }
+            return;
+        }
+        EXPECT_EQ(renderer.Handoff()->State().target_serial, 0u);
+        EXPECT_EQ(renderer.Handoff()->State().serving_serial, 0u);
+        for (const auto& input : inputs) {
+            EXPECT_FALSE(renderer.Handoff()->Observe(input.wanted.identity.key));
+            EXPECT_FALSE(renderer.Handoff()->TargetCoverageRequest(input.wanted.identity.key));
+        }
+    }
+    FAIL() << "Candidate did not publish within the column bound";
+}
+
+TEST(FarWorldRenderer, CoverageAccumulatorRefusalsPreserveOutputAndPermitRestart) {
+    FarVolumeCoverageCursor cursor;
+    FarVolumeRequest held{{5, 1, 1}, {-256, 256}, 7};
+    const auto unchanged = held;
+    EXPECT_EQ(cursor.Finish(held), FarVolumeFacadeError::InvalidIntent);
+    EXPECT_EQ(cursor.Observe(0), FarVolumeFacadeError::InvalidIntent);
+    EXPECT_EQ(held, unchanged);
+    EXPECT_EQ(cursor.Start({{0, 0, 0}, {}}, 1), FarVolumeFacadeError::InvalidIntent);
+    EXPECT_EQ(cursor.Start({{5, std::numeric_limits<std::int64_t>::max(), 0}, {}}, 1),
+              FarVolumeFacadeError::CoordinateRange);
+    EXPECT_EQ(cursor.Start({{5, 0, 0}, FarVolumeCoverageSpan{1, 0}}, 1),
+              FarVolumeFacadeError::InvalidIntent);
+    EXPECT_EQ(cursor.Start({{5, 0, 0}, {}}, 1), FarVolumeFacadeError::None);
+    EXPECT_EQ(cursor.Observe({}), FarVolumeFacadeError::SamplerFailure);
+    EXPECT_EQ(cursor.Observe(std::numeric_limits<float>::quiet_NaN()),
+              FarVolumeFacadeError::NonFiniteSample);
+    EXPECT_EQ(cursor.Observe(float(kFarVolumeExactCoordinateLimitMeters)),
+              FarVolumeFacadeError::CoordinateRange);
+    EXPECT_EQ(cursor.Finish(held), FarVolumeFacadeError::InvalidIntent);
+    EXPECT_EQ(held, unchanged);
+    for (std::uint8_t tier = 1; tier <= kFarTierCount; ++tier) {
+        const FarVolumeCoverageIntent intent{{tier, -1, -1}, FarVolumeCoverageSpan{-1000, 1000}};
+        ASSERT_EQ(cursor.Start(intent, 42), FarVolumeFacadeError::None);
+        FarVolumeAuthority authority;
+        authority.field_identity = 42;
+        authority.height = [](std::int64_t x, std::int64_t z) {
+            return float((x + z) % 9);
+        };
+        authority.density = [](const FarVolumePosition&, float, std::uint32_t, FarCaveMode) {
+            return FarVolumeSample{};
+        };
+        for (std::size_t column = 0; column < 129u * 129u; ++column) {
+            const auto [x, z] = cursor.Column();
+            ASSERT_EQ(cursor.Observe(authority.height(x, z)), FarVolumeFacadeError::None);
+        }
+        EXPECT_TRUE(cursor.Complete());
+        EXPECT_EQ(cursor.Observe(0), FarVolumeFacadeError::InvalidIntent);
+        ASSERT_EQ(cursor.Finish(held), FarVolumeFacadeError::None);
+        FarVolumeRequest synchronous;
+        ASSERT_TRUE(ResolveFarVolumeCoverage(intent, authority, {129u * 129u, 0}, synchronous));
+        EXPECT_EQ(held, synchronous);
+    }
+    ASSERT_EQ(cursor.Start({{5, 0, 0}, FarVolumeCoverageSpan{-8'388'000, 0}}, 42),
+              FarVolumeFacadeError::None);
+    for (std::size_t column = 0; column < 129u * 129u; ++column) {
+        ASSERT_EQ(cursor.Observe(0), FarVolumeFacadeError::None);
+    }
+    held = unchanged;
+    EXPECT_EQ(cursor.Finish(held), FarVolumeFacadeError::CoordinateRange);
+    EXPECT_EQ(held, unchanged);
+}
+
+TEST_F(SessionAdmissionTest, BusyProducerCursorIsRefusedWithoutCancellingItsOwner) {
+    const auto pool = std::make_shared<FarVolumeMemoryPool>(64u * 1024u * 1024u);
+    const auto request = Tiles()[1].capture;
+    ASSERT_TRUE(source->start_frozen(sampling_world, request, policy, capture_limits, pool).ok());
+    EXPECT_EQ(Start(capture_limits), FarHandoffAdmissionStatus::Refused);
+    EXPECT_TRUE(source->frozen_active());
+    source->cancel_frozen();
+    ASSERT_EQ(Start(capture_limits), FarHandoffAdmissionStatus::Pending);
+    ASSERT_TRUE(source->start_frozen(sampling_world, request, policy, capture_limits, pool).ok());
+    EXPECT_EQ(renderer.PumpAdmission(1).status, FarHandoffAdmissionStatus::Refused);
+    EXPECT_TRUE(source->frozen_active());
+    EXPECT_EQ(renderer.SessionDiagnostic()->state.target_serial, 0u);
+    source->cancel_frozen();
+    ASSERT_EQ(Start(capture_limits), FarHandoffAdmissionStatus::Pending);
+    EXPECT_EQ(renderer.CancelAdmission(), FarHandoffAdmissionStatus::Idle);
+}
+
+TEST_F(SessionAdmissionTest, AdmissionHeightLimitSharesCaptureChargesAndRestartsCleanly) {
+    auto bounded = samples;
+    // Terrain and base water in both images consume 4 * 131 * 131 height
+    // observations. The remainder cannot admit the first 129 * 129 coverage
+    // pass; per-image limits still fit.
+    bounded.height = 80'000;
+    ASSERT_EQ(renderer.StartSessionTarget(
+                  source, sampling_world, Tiles(), policy, capture_limits, bounded),
+              FarHandoffAdmissionStatus::Pending);
+    ASSERT_TRUE(ReachAdmission());
+    EXPECT_FALSE(CompleteSession());
+    EXPECT_EQ(renderer.AdmissionStatus(), FarHandoffAdmissionStatus::Refused);
+    EXPECT_EQ(renderer.SessionDiagnostic()->state.target_serial, 0u);
+    EXPECT_EQ(renderer.SessionDiagnostic()->state.serving_serial, 0u);
+    Capture();
+    EXPECT_EQ(renderer.Diagnostic().source_failure.capture, FarFrozenCaptureError::WorkLimit);
+    ASSERT_EQ(Start(capture_limits), FarHandoffAdmissionStatus::Pending);
+    ASSERT_TRUE(CompleteSession());
 }

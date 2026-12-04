@@ -1,5 +1,6 @@
 #include "SmokeArtifact.h"
 #include "../SimBudgetArtifact.h"
+#include "JsonArtifact.h"
 #include "luminumbra_common/core/Log.h"
 #include <algorithm>
 #include <filesystem>
@@ -304,6 +305,8 @@ int WriteSmokeArtifact(const ServerCliOptions& options,
 
     if (!first.effective_simulation.empty())
         artifact["effective_simulation"] = first.effective_simulation;
+    Luminumbra::Server::AppendRegionalCadenceArtifact(
+        artifact, first.ticks.regional_cadence, replay.ticks.regional_cadence);
     Luminumbra::Server::AppendSimBudgetArtifact(artifact, first.sim_budget, replay.sim_budget);
     if (options.sim_budget_profile) {
         Luminumbra::Server::AppendSimBudgetEnforcement(artifact,
@@ -319,11 +322,9 @@ int WriteSmokeArtifact(const ServerCliOptions& options,
             fs::create_directories(artifact_path.parent_path(), ec);
         }
         std::ofstream out(artifact_path);
-        if (!out.is_open()) {
-            LUMINUMBRA_CORE_ERROR("Failed to write smoke artifact: {}", options.artifact_path);
+        if (!Luminumbra::Server::WriteJsonArtifact(out, artifact, options.artifact_path)) {
             return 1;
         }
-        out << artifact.dump(2) << "\n";
         LUMINUMBRA_CORE_INFO("Smoke artifact written: {}", options.artifact_path);
     }
 

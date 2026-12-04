@@ -5,12 +5,16 @@
 #include "../components/ForagingComponents.h"
 #include "../components/ScavengerComponent.h"
 #include "../components/ThirstComponents.h"
+#include "../core/ModuleRegistry.h"
+#include "../core/PhaseScheduler.h"
 #include "../core/SystemConfig.h"
 #include "../persistence/WorkerBoundary.h"
 #include "../simulation/SimBudgetTelemetry.h"
 #include "ActiveRegionLedger.h"
 #include "Chunk.h"
 #include "FarWorldAuthorityProducer.h"
+#include "SurfaceWorkBudget.h"
+#include "TerrainCollision.h"
 #include "entt/entity/fwd.hpp"
 #include "entt/entt.hpp"
 #include "luminumbra/core/Types.h"
@@ -21,6 +25,7 @@
 #include "../ai/CreatureReproductionSystem.h" // Generational evolution.
 #include "../ai/CreatureTickAdmission.h"
 #include "../ai/DecompositionSystem.h" // Releases nutrients after death.
+#include "../ai/EcologyHash.h"
 #include "../ai/EcologyTuningConfig.h"
 #include "../ai/ForagingSystem.h"  // ant-trail foraging (Deneubourg double-bridge)
 #include "../ai/HerdAlarmSystem.h" // Collective-vigilance alarm.
@@ -63,6 +68,7 @@
 #include "../core/JobSystem.h"
 #include "../core/Log.h"
 #include "../fields/EnergyFieldState.h"
+#include "../game/WorldClockAuthorityAdapter.h"
 #include "../persistence/CreatedWorldArtifacts.h"
 #include "../persistence/PlantPersistence.h"
 #include "../persistence/SaveTransaction.h"
@@ -75,14 +81,19 @@
 #include "../simulation/SimWorkCounters.h"
 #include "../systems/AetherFieldSystem.h"
 #include "../systems/CropLifecycleSystem.h"
+#include "../systems/FarmingSystem.h"
 #include "../systems/FieldEmitterSystem.h" // Gathers field-emitter deposits.
 #include "../systems/FireSpreadSystem.h"   // Fire propagation.
 #include "../systems/FoliageRegistryStage.h"
 #include "../systems/IrrigationSystem.h" // Soil-moisture irrigation.
 #include "../systems/PhysicsSystem.h"
+#include "../systems/PlantCoarse.h"
 #include "../systems/PlantDiseaseSystem.h" // Plant disease propagation.
 #include "../systems/PlantGrowthSystem.h"  // Plant growth tick.
-#include "../systems/PollinationSystem.h"  // Cross-pollination.
+#include "../systems/PlantTerrainCache.h"
+#include "../systems/PollinationSystem.h" // Cross-pollination.
+#include "../systems/RegionalFoliage.h"
+#include "../systems/RegionalWater.h"
 #include "../systems/SHIELD_WorldSystem.h" // This includes TerrainGenParams
 #include "../systems/SoilNutrientSystem.h" // Soil-nutrient cycling.
 #include "../systems/WaterSystem.h"
@@ -110,6 +121,7 @@
 #include <system_error>
 
 #include <algorithm> // explicit: stabilise std template instantiation for entt storage helpers
+#include <array>
 #include <bit>
 #include <chrono>
 
@@ -141,6 +153,59 @@ namespace fs = std::filesystem;
 using Luminumbra::Systems::TerrainGenParams;
 
 namespace {
+bool CompleteContinuationChunk(const Luminumbra::Chunk& chunk) {
+    constexpr std::size_t lattice = static_cast<std::size_t>(Luminumbra::CHUNK_SIZE_X + 1) *
+                                    (Luminumbra::CHUNK_SIZE_Y + 1) * (Luminumbra::CHUNK_SIZE_Z + 1);
+    constexpr std::size_t heights =
+        static_cast<std::size_t>(Luminumbra::CHUNK_SIZE_X + 1) * (Luminumbra::CHUNK_SIZE_Z + 1);
+    return (chunk.sdf_data.empty() || chunk.sdf_data.size() == lattice) &&
+           (chunk.heightmap_data.empty() || chunk.heightmap_data.size() == heights);
+}
+bool PrepareContinuationResidency(Luminumbra::WorldStreamingState& chunks,
+                                  const std::vector<Luminumbra::ChunkID>& residents,
+                                  const std::vector<Luminumbra::IVec3>& inventory,
+                                  const std::stop_token& stop,
+                                  std::string& error) {
+    // At most 8192 exact residents; payload sizes were admitted by the shared reader.
+    for (const auto id : residents) {
+        if (stop.stop_requested()) {
+            error = "Saved-world validation cancelled.";
+            return false;
+        }
+        const auto chunk = chunks.find_chunk(id);
+        if (!chunk || !CompleteContinuationChunk(*chunk)) {
+            error = "Saved-input admission refused: missing or partial resident chunk.";
+            return false;
+        }
+    }
+    // The reader can stage repaired cold water flags (within its 256 MiB budget).
+    // Every such chunk is in the admitted inventory. Retire those staging handles
+    // without copying the chunk store; their payloads remain in cold inventory.
+    for (const auto& coords : inventory) {
+        if (stop.stop_requested()) {
+            error = "Saved-world validation cancelled.";
+            return false;
+        }
+        const auto id = Luminumbra::Chunk::calculate_id(coords);
+        if (!std::binary_search(residents.begin(), residents.end(), id)) {
+            chunks.erase_chunk(id);
+        }
+    }
+    return true;
+}
+
+std::span<const Luminumbra::Vec3>
+RegionalWaterAnchors(const std::optional<std::vector<Luminumbra::Vec3>>& replicated,
+                     const std::optional<Luminumbra::Vec3>& local) {
+    if (replicated) {
+        return *replicated;
+    }
+    if (local) {
+        return {&*local, 1};
+    }
+    return {};
+}
+
 constexpr float kSpawnEyeHeight = 1.95f;
 constexpr int kScentFieldCells = 128;
 constexpr int kScentFieldChannels = 4;
@@ -256,16 +321,270 @@ void StepCreatureAvatars(entt::registry& registry,
         const auto& motor = view.get<Comp::CreaturePhysicsComponent>(entity);
         view.get<Comp::TransformComponent>(entity).position =
             physics.get_avatar_position(motor.avatar_index);
+        registry.patch<Comp::TransformComponent>(entity);
     }
 }
 } // namespace
 
 namespace Luminumbra::world {
 
+bool GameSession::PrepareInitialSimulation(int surface_radius,
+                                           int collision_radius,
+                                           const std::stop_token& stop) {
+    if (stop.stop_requested() || !m_worldSystem || !m_physicsSystem ||
+        !World::SurfaceRadiiSupported(surface_radius, collision_radius)) {
+        return false;
+    }
+    const bool loaded =
+        RestoredOwnerContinuation() || RestoredWorldSnapshot() || GetLastLoadedChunkCount() > 0;
+    struct WaterPauseGuard {
+        Systems::SHIELD_WorldSystem& world;
+        bool loaded;
+        ~WaterPauseGuard() {
+            if (loaded)
+                world.SetWaterBootPaused(false);
+        }
+    } pause_guard{*m_worldSystem, loaded};
+    if (loaded)
+        m_worldSystem->SetWaterBootPaused(true);
+    if (!RestoredOwnerContinuation() &&
+        !m_worldSystem->EnsureSurfaceReadyNear(
+            m_metadata.spawnPoint, m_physicsSystem.get(), surface_radius, collision_radius)) {
+        return false;
+    }
+    BootSettleStats stats;
+    if (!SettleInitialSimulation({}, stats, stop))
+        return false;
+    if (loaded)
+        m_worldSystem->SetWaterBootPaused(false);
+    m_worldSystem->sync_water_authority();
+    return true;
+}
+
+bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
+                                          BootSettleStats& stats,
+                                          const std::stop_token& stop) {
+    if (stop.stop_requested() || !m_worldSystem || !m_physicsSystem)
+        return false;
+    auto* ws = m_worldSystem.get();
+    auto* phys = m_physicsSystem.get();
+    const auto* continuation = RestoredOwnerContinuation();
+    const bool water_loaded_from_save =
+        continuation || RestoredWorldSnapshot() || GetLastLoadedChunkCount() > 0;
+    const bool regional_boot = m_activeRegionsEnabled && m_authorityProfile.regional_water;
+    // Regional boot uses the shipping selector and cell budget, on a transient
+    // uncounted timeline. Only canonical columns participate; render layers
+    // continue to query those columns without acquiring their own water payloads.
+    ActiveRegionLedger boot_ledger;
+    std::uint64_t boot_tick = 0;
+    std::set<ChunkID> boot_water_columns;
+    // Anchor-ring and explicit-source columns of the same selections. A column that only
+    // the crest list selected can drop out again when its owner region leaves the active set
+    // during boot, so it never counts against fresh-boot readiness.
+    std::set<ChunkID> boot_anchor_columns;
+    const auto select_boot_columns = [&](std::span<const Vec3> boot_anchors,
+                                         const ActiveRegionLedger& ledger) {
+        const auto all = Systems::RegionalWater::SelectColumns(
+            boot_anchors, {}, ledger, ws->waterfall_crest_columns());
+        boot_water_columns.insert(all.ids.begin(),
+                                  all.ids.begin() + static_cast<std::ptrdiff_t>(all.size));
+        const auto ring = Systems::RegionalWater::SelectColumns(boot_anchors, {}, ledger);
+        boot_anchor_columns.insert(ring.ids.begin(),
+                                   ring.ids.begin() + static_cast<std::ptrdiff_t>(ring.size));
+    };
+    const std::vector<Vec3> spawn_anchor{m_metadata.spawnPoint};
+    const auto& settle_anchors = anchors.empty() ? spawn_anchor : anchors;
+    if (regional_boot && water_loaded_from_save && m_worldClock.can_advance(1)) {
+        const auto projected_anchors = anchors.empty() && m_replicatedSimulationAnchors
+                                           ? std::span<const Vec3>(*m_replicatedSimulationAnchors)
+                                           : std::span<const Vec3>(settle_anchors);
+        if (projected_anchors.size() > Systems::RegionalWater::kMaxSimulationAnchors) {
+            throw std::invalid_argument("Regional water simulation input cap exceeded");
+        }
+        // Project first-tick anchor admission on a private ledger, preserving an
+        // explicitly empty published list. Without one, retain the spawn fallback.
+        // Restored records can be absent or Frozen until that schedule wakes them.
+        // The copy is bounded by kMaxRegions; selection by
+        // RegionalWater::kMaxSimulationAnchors rings plus kMaxSimulationSources
+        // explicit source/crest columns.
+        boot_ledger = m_activeRegionLedger;
+        boot_ledger.schedule(WorldClock(m_worldClock.tick() + 1, m_worldClock.calendar()),
+                             std::optional<std::span<const Vec3>>(projected_anchors),
+                             {},
+                             [this](RegionKey key) {
+                                 // Remote budget transitions cannot affect anchor admission. Their
+                                 // hypothetical digests are never inspected or published by boot.
+                                 return m_activeRegionLedger.records().at(key).frozen_digest;
+                             });
+        select_boot_columns(projected_anchors, boot_ledger);
+    }
+    const auto settle_water = [&] {
+        if (!regional_boot || !m_waterSystem)
+            return;
+        const auto schedule = boot_ledger.schedule(
+            WorldClock(++boot_tick), std::optional<std::span<const Vec3>>(settle_anchors));
+        select_boot_columns(settle_anchors, boot_ledger);
+        std::vector<RegionWork> completed;
+        m_waterSystem->UpdateRegionalFromSimulation(
+            m_registry, settle_anchors, boot_ledger, schedule, completed);
+        const auto& visits = m_waterSystem->regional_work().visits;
+        // At most RegionalWater::kMaxSimulationColumns unique columns, as
+        // enforced by the regional executor before admission and allocation.
+        boot_water_columns.insert(visits.begin(), visits.end());
+    };
+    const auto water_snapshot = [&] {
+        if (!regional_boot)
+            return ws->snapshot_streamed_chunks();
+        std::vector<std::shared_ptr<Chunk>> columns;
+        columns.reserve(boot_water_columns.size());
+        for (const auto id : boot_water_columns)
+            columns.push_back(ws->inspect_water_column(Chunk::decode_id(id)));
+        return columns;
+    };
+    // Crest-only columns are admitted opportunistically: they are settled as far as the
+    // funded windows reach, but a column whose owner region left the active set during boot
+    // is never initialized and must not fail readiness.
+    const auto is_boot_crest_only = [&](ChunkID id) {
+        const auto& crest = ws->waterfall_crest_columns();
+        return !boot_anchor_columns.contains(id) &&
+               std::binary_search(crest.begin(), crest.end(), id);
+    };
+    // Count the uninitialized columns that readiness requires. In a regional boot the
+    // snapshot lists boot_water_columns in order; crest-only entries go to `crest_pending`.
+    const auto count_uninited = [&](const std::vector<std::shared_ptr<Chunk>>& chunks,
+                                    std::size_t& crest_pending) {
+        std::size_t required = 0;
+        crest_pending = 0;
+        auto id_it = boot_water_columns.begin();
+        for (const auto& c : chunks) {
+            const bool crest_only = regional_boot && is_boot_crest_only(*id_it);
+            if (regional_boot)
+                ++id_it;
+            if (c && c->has_water_sim.load(std::memory_order_acquire))
+                continue;
+            if (crest_only)
+                ++crest_pending;
+            else
+                ++required;
+        }
+        return required;
+    };
+    const auto stream_once = [&] {
+        if (anchors.empty()) {
+            ws->update(
+                m_registry, continuation ? continuation->anchor : m_metadata.spawnPoint, phys);
+        } else {
+            ws->update(m_registry, anchors, phys);
+        }
+        ws->wait_for_streaming_jobs();
+    };
+    // Residency: at most 400 streaming barriers, ending after eight stable counts.
+    // Each update retains the streamer's existing radius/chunk budgets; snapshots
+    // visit only that bounded resident set. No counted simulation ticks run here.
+    std::size_t last_count = static_cast<std::size_t>(-1);
+    int stable = 0;
+    for (int i = 0; !continuation && i < 400 && stable < 8; ++i) {
+        if (stop.stop_requested())
+            return false;
+        stream_once();
+        const std::size_t count = ws->snapshot_streamed_chunks().size();
+        stable = (count == last_count) ? stable + 1 : 0;
+        last_count = count;
+    }
+    // Wet/dry seams can perpetually wake neighbours. Keep the original bounded
+    // transient budget unless the complete boot state admits an exact continuation.
+    // Loaded/continued water must not advance.
+    int settle_iters = 0;
+    if (!continuation && !water_loaded_from_save) {
+        ws->SetWaterBootSettleMode(true);
+        struct SettleModeGuard {
+            Systems::SHIELD_WorldSystem& world;
+            Systems::WaterSystem* regional_water;
+            ~SettleModeGuard() {
+                world.SetWaterBootSettleMode(false);
+                if (regional_water)
+                    regional_water->ResetRegionalTimeline();
+            }
+        } settle_guard{*ws, regional_boot ? m_waterSystem.get() : nullptr};
+        // 2a: init the full backlog (boot mode seeds ALL pending per update; the
+        // loop tolerates late streamers). Bounded.
+        constexpr int kInitSettleCap = 50;
+        std::size_t uninited_now = 0;
+        for (int i = 0; i < kInitSettleCap; ++i) {
+            ++settle_iters;
+            if (stop.stop_requested())
+                return false;
+            stream_once();
+            settle_water();
+            std::size_t crest_pending = 0;
+            uninited_now = count_uninited(water_snapshot(), crest_pending);
+            if (uninited_now == 0)
+                break;
+        }
+        // 2b: at most 240 full-set passes. Once all water and streaming state is
+        // fixed, continue non-timing observations exactly for the omitted suffix.
+        // The synchronous loop keeps anchors, registry and configuration unchanged.
+        constexpr int kPostInitSettleTicks = 240;
+        for (int i = 0; i < kPostInitSettleTicks; ++i) {
+            ++settle_iters;
+            if (stop.stop_requested())
+                return false;
+            stream_once();
+            settle_water();
+            const auto skipped = static_cast<std::uint64_t>(kPostInitSettleTicks - i - 1);
+            if (ws->TryCompleteBootWaterSettle(m_registry, settle_anchors, phys, skipped))
+                break;
+        }
+        // Consume the final regional write's render invalidations before resetting
+        // its transient timeline. One additional streaming barrier, no water step.
+        if (regional_boot)
+            stream_once();
+    }
+    if (stop.stop_requested())
+        return false;
+    // Settle-exit summary: the heavy oracle asserts the settle CONTRACT —
+    // fresh boots initialize participating water; loaded boots skip the settle
+    // (water paused, state preserved). awake > 0 is EXPECTED (the network flows
+    // perpetually); reproducibility comes from the pause + persisted cursor.
+    {
+        std::size_t water_chunks = 0, awake = 0, crest_pending = 0;
+        const auto chunks = water_snapshot();
+        const std::size_t uninited = count_uninited(chunks, crest_pending);
+        for (const auto& c : chunks) {
+            if (c && c->has_water_sim.load(std::memory_order_acquire)) {
+                ++water_chunks;
+                if (!c->is_water_sleeping.load(std::memory_order_relaxed))
+                    ++awake;
+            }
+        }
+        LUMINUMBRA_CORE_INFO(
+            "Boot water settle exit: {} water-inited ({} awake), {} NOT water-inited, {} "
+            "crest-only columns not yet inited, {} chunks total, {} settle passes{}",
+            water_chunks,
+            awake,
+            uninited,
+            crest_pending,
+            chunks.size(),
+            settle_iters,
+            water_loaded_from_save ? " [loaded: water settle skipped, state preserved]" : "");
+        stats.water_chunks = water_chunks;
+        stats.awake = awake;
+        stats.uninited = uninited;
+        stats.iterations = settle_iters;
+        stats.water_settle_skipped = water_loaded_from_save;
+    }
+    return !regional_boot || water_loaded_from_save ||
+           (stats.water_chunks > 0 && stats.uninited == 0);
+}
+
 struct GameSession::LoadedWorldState {
     WorldStreamingState chunks;
     std::vector<IVec3> durable_inventory;
     WorldClock clock;
+    std::shared_ptr<const Systems::WeatherSchedule> weather_schedule;
+    std::unique_ptr<Systems::WeatherSystem> weather_system;
+    std::uint64_t weather_schedule_tick = 0;
+    Vec3 weather_schedule_anchor{};
     std::size_t water_sim_cursor = 0;
     std::optional<Vec3> ambient_anchor;
     std::optional<WorldCalendar> render_calendar;
@@ -276,63 +595,1066 @@ struct GameSession::LoadedWorldState {
     bool snapshot_present = false;
     bool requires_index = false;
     Ecs::EntityRegistrySnapshot plants;
+    std::shared_ptr<Persistence::OwnerContinuation> continuation;
+    std::unique_ptr<Systems::PhysicsSystem> owner_physics;
     bool input_refused = false;
     std::optional<luminumbra::fields::EnergyFieldState> energy;
 };
 
-struct GameSession::FoliageStep {
-    luminumbra::foliage::FoliageRegistryStage registry;
-    std::unique_ptr<luminumbra::foliage::SoilGrid> soil;
-    std::unique_ptr<luminumbra::foliage::IrrigationGrid> irrigation;
-    std::uint64_t published_tick = 0;
-    bool active = false, soil_staged = false, irrigation_staged = false;
-
-    static FoliageStep* Prepare(GameSession& session) {
-        if (!session.m_activeRegionsEnabled || session.m_regionSchedule.due.empty())
-            return nullptr;
-        auto& step = session.m_foliageStep;
-        if (!step)
-            step = std::make_unique<FoliageStep>();
-        // The regional gate selects foliage work; creature admission was captured
-        // before movement, and telemetry counts the full participant roster.
-        if (!luminumbra::foliage::FoliageRegistryStage::HasWork(session.m_registry))
-            return nullptr;
-        step->Begin(session);
-        return step.get();
+namespace {
+std::unique_ptr<Systems::WeatherSystem> PrepareWeatherSystem(
+    int seed, const std::shared_ptr<const Systems::WeatherSchedule>& schedule, std::string& error) {
+    auto weather = std::make_unique<Systems::WeatherSystem>(seed);
+    if (schedule && !weather->SetSchedule(*schedule)) {
+        error = "Weather schedule installation refused: invalid schedule or setup already locked.";
+        LUMINUMBRA_CORE_ERROR("World open refused: {}", error);
+        return nullptr;
     }
-    void Begin(GameSession& session) {
-        registry.Begin(session.m_registry, session.m_activeRegionLedger.next_persistent_id());
-        soil_staged = !registry.registry().view<const Components::SoilFeederComponent>().empty();
-        irrigation_staged =
-            !registry.registry().view<const Components::WaterSourceComponent>().empty();
-        // Legacy grids have a fixed 256 * 256 cell bound. Reuse their buffers;
-        // regional soil and irrigation storage is handled separately.
-        if (soil_staged && session.m_soilGrid) {
+    // The session owns the schedule identity; nothing installs one after setup.
+    weather->LockSchedule();
+    return weather;
+}
+
+bool FoliageOwnsRegion(const FoliageFieldPages& channel, RegionKey owner) {
+    if (owner.x < -32768 || owner.x > 32767 || owner.z < -32768 || owner.z > 32767) {
+        return false;
+    }
+    const auto x = owner.x * 32, z = owner.z * 32;
+    // A 512 m owner contains 32 page columns. Probe each column once, so a
+    // missing owner never scans dormant pages elsewhere in the same X stripe.
+    for (int offset = 0; offset < 32; ++offset) {
+        const auto found = channel.pages().lower_bound({x + offset, z});
+        if (found != channel.pages().end() && found->first.x == x + offset &&
+            found->first.z < z + 32) {
+            return true;
+        }
+    }
+    return false;
+}
+std::uint64_t FoliageInputPriorTick(const ActiveRegionRecord& record) {
+    const auto prior = luminumbra::foliage::FoliagePriorTick(record);
+    return record.frozen_at == 0 ? std::max(prior, record.first_active) : prior;
+}
+bool FoliageHistoryExpired(const ActiveRegionRecord& record, std::uint64_t tick) {
+    const auto prior = FoliageInputPriorTick(record);
+    return record.state != RegionState::Frozen && prior <= tick &&
+           tick - prior >= luminumbra::foliage::FoliageWindowReplay::kStepBudget;
+}
+// Runtime-only owner membership. Signals queue topology/ownership changes; mutable
+// payloads are read when selecting. Membership is bounded by EnTT's entity mask;
+// the queue records changed components only, never a per-tick roster copy.
+class FoliageParticipants {
+public:
+    explicit FoliageParticipants(entt::registry& original, bool secondary)
+        : m_original(original)
+        , m_secondary(secondary) {
+        luminumbra::foliage::stage_detail::Participants(
+            [&]<typename T> {
+                for (const auto entity : original.view<const T>()) {
+                    ++m_visits;
+                    Changed(original, entity);
+                }
+            },
+            m_secondary);
+        try {
+            Tracked([&]<typename T> {
+                original.on_construct<T>().template connect<&FoliageParticipants::Changed>(*this);
+                original.on_update<T>().template connect<&FoliageParticipants::Changed>(*this);
+                original.on_destroy<T>().template connect<&FoliageParticipants::Changed>(*this);
+            });
+        } catch (...) {
+            Disconnect();
+            throw;
+        }
+    }
+    ~FoliageParticipants() {
+        Disconnect();
+    }
+    FoliageParticipants(const FoliageParticipants&) = delete;
+    FoliageParticipants& operator=(const FoliageParticipants&) = delete;
+    FoliageParticipants(FoliageParticipants&&) = delete;
+    FoliageParticipants& operator=(FoliageParticipants&&) = delete;
+
+    void Changed(entt::registry&, entt::entity entity) {
+        auto& slot = ChangeSlot(entity);
+        if (slot == kAbsent) {
+            m_changes.push_back(entity);
+            slot = m_changes.size() - 1;
+        } else {
+            // Retain the newest generation, even across many idle-tick births.
+            m_changes[slot] = entity;
+        }
+    }
+    // At most one queued entry per entity slot, including recycled handles.
+    // Reserve only the actual birth slots before the no-throw commit, including
+    // sparse handles beyond an unrelated roster. No whole-index expansion.
+    void ReservePublication(std::span<const entt::entity> births) {
+        const auto count = births.size();
+        const auto limit = m_changes.max_size();
+        if (count > limit - m_selected || count + m_selected > limit - m_changes.size()) {
+            throw std::length_error("Foliage change queue too large");
+        }
+        for (const auto entity : births) {
+            ChangeSlot(entity);
+        }
+        m_changes.reserve(std::min(kSlotCount, m_changes.size() + count + m_selected));
+    }
+    entt::registry Select(const luminumbra::foliage::RegionalFoliageWindows& windows,
+                          const luminumbra::ai::CreatureTickAdmission* admission = nullptr) {
+        namespace Comp = Luminumbra::Components;
+        std::set<entt::entity> candidates;
+        for (const auto entity : m_changes) {
+            ++m_visits;
+            const auto index = static_cast<std::size_t>(entt::to_entity(entity));
+            const auto old = m_members.find(index);
+            if (old != m_members.end()) {
+                auto& bucket = m_owners.at(old->second.owner);
+                bucket.erase(old->second.entity);
+                if (bucket.empty()) {
+                    m_owners.erase(old->second.owner);
+                }
+                m_members.erase(old);
+            }
+            bool participant = false;
+            if (m_original.valid(entity)) {
+                luminumbra::foliage::stage_detail::Participants(
+                    [&]<typename T> { participant = participant || m_original.all_of<T>(entity); },
+                    m_secondary);
+            }
+            if (!participant) {
+                continue;
+            }
+            const auto* owner = m_original.try_get<const Comp::PlantRegionComponent>(entity);
+            const auto* transform = m_original.try_get<const Comp::TransformComponent>(entity);
+            std::optional<RegionKey> key;
+            if (owner) {
+                key = RegionKey{owner->owner_x, owner->owner_z};
+            } else if (transform && ActiveRegionLedger::valid_anchor(transform->position)) {
+                key = ActiveRegionLedger::region_at(transform->position);
+            }
+            // Invalid anchors are distinct from incomplete opt-ins and cannot
+            // participate through the fallback bucket.
+            if (key || !transform) {
+                m_members.emplace(index, Member{entity, key});
+                m_owners[key].insert(entity);
+            }
+            // An admitted mover can have left its due owner since capture.
+            if (admission && m_original.all_of<Comp::CreatureComponent>(entity) &&
+                admission->Allows(entity)) {
+                candidates.insert(entity);
+            }
+        }
+        for (const auto entity : m_changes) {
+            ChangeSlot(entity) = kAbsent;
+        }
+        m_changes.clear();
+        for (const auto& [key, elapsed] : windows.elapsed) {
+            const auto found = m_owners.find(key);
+            if (found != m_owners.end()) {
+                candidates.insert(found->second.begin(), found->second.end());
+            }
+        }
+        const auto unowned = m_owners.find(std::nullopt);
+        if (!windows.elapsed.empty() && unowned != m_owners.end()) {
+            candidates.insert(unowned->second.begin(), unowned->second.end());
+        }
+        std::vector<entt::entity> ordered;
+        for (const auto entity : candidates) {
+            ++m_visits;
+            const auto* owner = m_original.try_get<const Comp::PlantRegionComponent>(entity);
+            const auto* transform = m_original.try_get<const Comp::TransformComponent>(entity);
+            bool include = (!owner && !transform && !windows.elapsed.empty()) ||
+                           (owner && windows.elapsed.contains({owner->owner_x, owner->owner_z}));
+            if (!owner && transform && ActiveRegionLedger::valid_anchor(transform->position)) {
+                const auto found =
+                    windows.elapsed.find(ActiveRegionLedger::region_at(transform->position));
+                include = found != windows.elapsed.end() && found->second != 0;
+            }
+            if (admission && m_original.all_of<Comp::CreatureComponent>(entity)) {
+                include = admission->Allows(entity);
+            }
+            if (include) {
+                ordered.push_back(entity);
+            }
+        }
+        auto selected = luminumbra::foliage::stage_detail::CopySelectedFoliage(
+            m_original, ordered, m_secondary);
+        for (const auto entity : ordered) {
+            ++m_visits;
+            if (m_original.all_of<Comp::CreatureComponent>(entity)) {
+                Changed(m_original, entity);
+            }
+        }
+        m_selected = ordered.size();
+        return selected;
+    }
+    [[nodiscard]] std::uint64_t visits() const {
+        return m_visits;
+    }
+
+private:
+    void Disconnect() {
+        Tracked([&]<typename T> {
+            if (std::as_const(m_original).storage<T>()) {
+                m_original.on_construct<T>().template disconnect<&FoliageParticipants::Changed>(
+                    *this);
+                m_original.on_update<T>().template disconnect<&FoliageParticipants::Changed>(*this);
+                m_original.on_destroy<T>().template disconnect<&FoliageParticipants::Changed>(
+                    *this);
+            }
+        });
+    }
+    template<typename Function>
+    void Tracked(const Function& function) {
+        luminumbra::foliage::stage_detail::Participants(function, m_secondary);
+        function.template operator()<Components::TransformComponent>();
+        function.template operator()<Components::PlantRegionComponent>();
+    }
+    struct Member {
+        entt::entity entity;
+        std::optional<RegionKey> owner;
+    };
+    static constexpr auto kAbsent = std::numeric_limits<std::size_t>::max();
+    static constexpr std::size_t kSlotCount =
+        static_cast<std::size_t>(entt::entt_traits<entt::entity>::entity_mask) + 1;
+    static constexpr std::size_t kSlotPageSize = 1024;
+    using SlotPage = std::array<std::size_t, kSlotPageSize>;
+    std::size_t& ChangeSlot(entt::entity entity) {
+        const auto index = static_cast<std::size_t>(entt::to_entity(entity));
+        auto& page = m_slots[index / kSlotPageSize];
+        if (!page) {
+            auto prepared = std::make_unique<SlotPage>();
+            prepared->fill(kAbsent);
+            page = std::move(prepared);
+        }
+        return (*page)[index % kSlotPageSize];
+    }
+    entt::registry& m_original;
+    bool m_secondary = false;
+    std::map<std::optional<RegionKey>, std::set<entt::entity>> m_owners;
+    std::map<std::size_t, Member> m_members;
+    // At most entity_mask + 1 slots/changes, independent of elapsed ticks.
+    // Slot payloads allocate only for changed handles, in 1024-entry pages.
+    std::array<std::unique_ptr<SlotPage>, (kSlotCount - 1) / kSlotPageSize + 1> m_slots{};
+    std::vector<entt::entity> m_changes;
+    std::size_t m_selected = 0;
+    std::uint64_t m_visits = 0;
+};
+} // namespace
+
+struct GameSession::FoliageStep {
+    explicit FoliageStep(entt::registry& original, bool elapsed)
+        : participants(original, elapsed) {}
+    FoliageParticipants participants;
+    luminumbra::foliage::FoliageRegistryStage registry;
+    luminumbra::foliage::RegionalFoliageWindows windows;
+    FieldPageState pages;
+    std::vector<std::int32_t> border_fluxes;
+    std::map<RegionKey, std::uint32_t> field_windows;
+    luminumbra::foliage::FoliageEdges borders;
+    // Owner indexes are capped by kMaxRegions and pruned using retention deltas.
+    std::map<RegionKey, std::uint64_t> last_ticks, committed_ticks;
+    std::set<RegionKey> pending, field_owners;
+    std::map<std::uint8_t, std::set<RegionKey>> border_owners;
+    std::uint64_t published_tick = 0;
+    std::unique_ptr<luminumbra::foliage::FoliageWindowReplay> replay;
+    std::map<RegionKey, std::uint64_t> replay_work;
+    std::map<std::uint8_t, std::map<std::uint32_t, std::set<RegionKey>>> cadence_owners;
+    std::map<RegionKey, std::pair<std::uint8_t, std::uint32_t>> cadences;
+    std::set<RegionKey> deferred;
+    entt::registry idle_registry;
+    std::map<RegionKey, std::pair<RegionState, std::pair<std::uint8_t, std::uint32_t>>> states;
+    bool has_registry_work = false;
+    std::uint64_t target_tick = 0, replay_cell_visits = 0;
+    std::uint32_t advanced_steps = 0;
+    std::uint64_t staged_pages = 0, preparation_pages = 0;
+    bool active = false, blocked = false, prepared = false, advanced = false;
+    // Runtime-only fence for scheduled work that has not reached live foliage.
+    bool incomplete = false;
+    // At most one deadline and stale marker per retained participating owner.
+    std::map<std::uint64_t, std::set<RegionKey>> input_deadlines;
+    std::map<RegionKey, std::uint64_t> owner_deadlines;
+    std::set<RegionKey> stale_inputs;
+    // Prepared deadline nodes follow the same kMaxRegions bound and transfer at commit.
+    std::map<std::uint64_t, std::set<RegionKey>> publication_deadlines;
+    std::map<RegionKey, std::uint64_t> publication_owner_deadlines;
+    std::uint64_t persistence_owner_visits = 0;
+
+    void RemoveDeadline(RegionKey key) {
+        const auto found = owner_deadlines.find(key);
+        if (found != owner_deadlines.end()) {
+            auto& owners = input_deadlines.at(found->second);
+            owners.erase(key);
+            if (owners.empty()) {
+                input_deadlines.erase(found->second);
+            }
+            owner_deadlines.erase(found);
+        }
+        stale_inputs.erase(key);
+    }
+    void TrackInputs(RegionKey key, std::uint64_t prior) {
+        RemoveDeadline(key);
+        const auto deadline = prior + luminumbra::foliage::FoliageWindowReplay::kStepBudget;
+        input_deadlines[deadline].insert(key);
+        owner_deadlines.emplace(key, deadline);
+    }
+    bool InputsPending(std::uint64_t tick) const {
+        // The earliest deadline also identifies the earliest unfinished input
+        // window. Even one unreplayed tick must seal its historical sources.
+        return blocked || !stale_inputs.empty() ||
+               (!input_deadlines.empty() &&
+                input_deadlines.begin()->first -
+                        luminumbra::foliage::FoliageWindowReplay::kStepBudget <
+                    tick);
+    }
+    void UpdateFarmingGate(GameSession& session) const {
+        auto& gate = session.m_registry.ctx().get<luminumbra::foliage::FarmingReplayGate>();
+        gate.blocked = session.m_regionFault || blocked || !stale_inputs.empty();
+        gate.inputs_pending = InputsPending(session.m_worldClock.tick());
+        gate.owner_deadlines = &owner_deadlines;
+        gate.owner_ledger = &session.m_activeRegionLedger;
+        gate.current_deadline =
+            session.m_worldClock.tick() + luminumbra::foliage::FoliageWindowReplay::kStepBudget;
+    }
+    void RefreshInputGate(GameSession& session) {
+        // Each deadline is removed once; idle owners are never polled per tick.
+        while (!input_deadlines.empty() &&
+               input_deadlines.begin()->first <= session.m_worldClock.tick()) {
+            for (const auto key : input_deadlines.begin()->second) {
+                stale_inputs.insert(key);
+                owner_deadlines.erase(key);
+            }
+            input_deadlines.erase(input_deadlines.begin());
+        }
+        UpdateFarmingGate(session);
+    }
+    static bool IndexedPersistencePending(const GameSession& session) {
+        const auto* step = session.m_foliageStep.get();
+        // Rollback proves stamp ownership, not load admission. A fault can
+        // precede RefreshInputGate on the very tick that history expires.
+        return step && (step->incomplete || !step->stale_inputs.empty() ||
+                        (!step->input_deadlines.empty() &&
+                         step->input_deadlines.begin()->first <= session.m_worldClock.tick()) ||
+                        (!session.m_regionFault && (step->blocked || step->prepared)));
+    }
+    static bool PersistencePending(const GameSession& session) {
+        if (!session.m_activeRegionsEnabled) {
+            return false;
+        }
+        const auto* step = session.m_foliageStep.get();
+        if ((step && step->incomplete) ||
+            (!session.m_regionFault && IndexedPersistencePending(session))) {
+            return true;
+        }
+        // Save boundaries only: a fault can precede indexing a thaw, and
+        // plants can be created between ticks. Check exactly the persisted
+        // field/plant owners against the loader's rule before any save effects.
+        // At most two kMaxPages channels and entity_mask + 1 plant handles.
+        const auto expired = [&](RegionKey key) {
+            const auto& records = session.m_activeRegionLedger.records();
+            const auto found = records.find(key);
+            return found != records.end() &&
+                   FoliageHistoryExpired(found->second, session.m_worldClock.tick());
+        };
+        for (const bool soil : {true, false}) {
+            const auto& channel =
+                soil ? session.m_fieldPages.soil() : session.m_fieldPages.irrigation();
+            for (const auto& [key, page] : channel.pages()) {
+                if (expired(FieldPageState::region_of_scent_cell({key.x * 16, key.z * 16}))) {
+                    return true;
+                }
+            }
+        }
+        for (const auto entity : session.m_registry.view<const Components::PlantTag,
+                                                         const Components::PlantGrowthComponent,
+                                                         const Components::PlantGenomeComponent,
+                                                         const Components::TransformComponent>()) {
+            const auto* owner =
+                session.m_registry.try_get<const Components::PlantRegionComponent>(entity);
+            const auto& position =
+                session.m_registry.get<const Components::TransformComponent>(entity).position;
+            if (owner) {
+                if (expired({owner->owner_x, owner->owner_z})) {
+                    return true;
+                }
+            } else if (ActiveRegionLedger::valid_anchor(position) &&
+                       expired(ActiveRegionLedger::region_at(position))) {
+                return true;
+            }
+        }
+        return false;
+    }
+    static bool LoadPending(const GameSession& session) {
+        // A validated replacement can recover even an unrestorable fault.
+        // Async adoption can be polled each frame; consult only the O(1) index.
+        return !session.m_regionFault && IndexedPersistencePending(session);
+    }
+
+    void IndexOwner(RegionKey key, const ActiveRegionRecord& record) {
+        if (record.state != RegionState::Frozen) {
+            cadence_owners[record.cadence_shift][record.cadence_phase].insert(key);
+            cadences[key] = {record.cadence_shift, record.cadence_phase};
+        }
+    }
+    void RemoveCadence(RegionKey key) {
+        const auto found = cadences.find(key);
+        if (found != cadences.end()) {
+            const auto [shift, phase] = found->second;
+            auto& phases = cadence_owners.at(shift);
+            auto& owners = phases.at(phase);
+            owners.erase(key);
+            if (owners.empty()) {
+                phases.erase(phase);
+            }
+            if (phases.empty()) {
+                cadence_owners.erase(shift);
+            }
+            cadences.erase(found);
+        }
+    }
+    void EraseOwner(RegionKey key) {
+        last_ticks.erase(key);
+        committed_ticks.erase(key);
+        pending.erase(key);
+        deferred.erase(key);
+        field_owners.erase(key);
+        for (auto& [shift, owners] : border_owners) {
+            owners.erase(key);
+        }
+        RemoveCadence(key);
+        RemoveDeadline(key);
+    }
+    static void Initialize(GameSession& session) {
+        if (!session.m_activeRegionsEnabled || session.m_foliageStep) {
+            return;
+        }
+        auto candidate = std::make_unique<FoliageStep>(
+            session.m_registry, session.m_authorityProfile.elapsed_consumers);
+        auto& step = *candidate;
+        for (const auto& [key, record] : session.m_activeRegionLedger.records()) {
+            step.last_ticks.emplace(key, luminumbra::foliage::FoliagePriorTick(record));
+            step.committed_ticks.emplace(key, record.last_ticked);
+            step.IndexOwner(key, record);
+            if (record.frozen_at != 0 && record.state != RegionState::Frozen) {
+                step.pending.insert(key);
+            }
+        }
+        std::set<RegionKey> history_owners;
+        // Persisted initialized cells are the participation record, including
+        // sparse pages whose admitting plant or source has since disappeared.
+        for (const bool soil : {true, false}) {
+            const auto& channel =
+                soil ? session.m_fieldPages.soil() : session.m_fieldPages.irrigation();
+            for (const auto& [key, page] : channel.pages()) {
+                const auto owner = FieldPageState::region_of_scent_cell({key.x * 16, key.z * 16});
+                const auto found = session.m_activeRegionLedger.records().find(owner);
+                if (found == session.m_activeRegionLedger.records().end()) {
+                    continue;
+                }
+                const auto& record = found->second;
+                step.field_owners.insert(owner);
+                history_owners.insert(owner);
+                if (record.frozen_at != 0 && record.state != RegionState::Frozen) {
+                    step.pending.insert(owner);
+                }
+                if (!soil && record.state != RegionState::Frozen) {
+                    step.border_owners[record.cadence_shift].insert(owner);
+                }
+            }
+        }
+        // Bootstrap only: participants without field pages still own history.
+        // Match selection's explicit-owner precedence and incomplete opt-ins.
+        bool unowned = false;
+        luminumbra::foliage::stage_detail::Participants(
+            [&]<typename T> {
+                for (const auto entity : session.m_registry.view<const T>()) {
+                    const auto* owner =
+                        session.m_registry.try_get<const Components::PlantRegionComponent>(entity);
+                    const auto* transform =
+                        session.m_registry.try_get<const Components::TransformComponent>(entity);
+                    if (owner) {
+                        history_owners.insert({owner->owner_x, owner->owner_z});
+                    } else if (transform && ActiveRegionLedger::valid_anchor(transform->position)) {
+                        history_owners.insert(ActiveRegionLedger::region_at(transform->position));
+                    } else if (!transform) {
+                        unowned = true;
+                    }
+                }
+            },
+            session.m_authorityProfile.elapsed_consumers);
+        // Bootstrap runs once, bounded by the participant roster and kMaxRegions.
+        for (const auto& [key, record] : session.m_activeRegionLedger.records()) {
+            if ((unowned || history_owners.contains(key)) && record.state != RegionState::Frozen) {
+                step.TrackInputs(key, FoliageInputPriorTick(record));
+            }
+        }
+        session.m_registry.ctx().emplace<luminumbra::foliage::FarmingReplayGate>();
+        step.RefreshInputGate(session);
+        session.m_foliageStep = std::move(candidate);
+    }
+    void StageOwner(const GameSession& session, RegionKey key) {
+        for (const bool soil : {false, true}) {
+            const auto& channel =
+                soil ? session.m_fieldPages.soil() : session.m_fieldPages.irrigation();
+            const luminumbra::foliage::FlatFoliageCells cells(channel, key);
+            staged_pages += cells.prepared_pages();
+            for (const auto& [cell, value] : cells) {
+                if (!(soil ? pages.set_soil(cell, value) : pages.set_irrigation(cell, value))) {
+                    throw std::runtime_error("Foliage staging refused");
+                }
+            }
+        }
+    }
+    void UpdateIndexes(GameSession& session) {
+        const auto& records = session.m_activeRegionLedger.records();
+        for (const auto key : session.m_regionSchedule.evicted) {
+            EraseOwner(key);
+        }
+        for (const auto& transition : session.m_regionSchedule.transitions) {
+            const auto found = records.find(transition.key);
+            if (found == records.end()) {
+                continue;
+            }
+            const auto& record = found->second;
+            RemoveCadence(transition.key);
+            IndexOwner(transition.key, record);
+            if (record.frozen_at != 0 && record.state != RegionState::Frozen) {
+                pending.insert(transition.key);
+            } else if (record.state == RegionState::Frozen) {
+                pending.erase(transition.key);
+                deferred.erase(transition.key);
+                RemoveDeadline(transition.key);
+            }
+            for (auto& [shift, owners] : border_owners) {
+                owners.erase(transition.key);
+            }
+            if (record.state != RegionState::Frozen && field_owners.contains(transition.key) &&
+                FoliageOwnsRegion(session.m_fieldPages.irrigation(), transition.key)) {
+                border_owners[record.cadence_shift].insert(transition.key);
+            }
+        }
+        for (std::size_t index = 0; index < session.m_regionSchedule.due.size(); ++index) {
+            const auto key = session.m_regionSchedule.due[index];
+            // A new owner's committed stamp precedes scheduling, even when
+            // Prepare is its first encounter with the runtime foliage index.
+            committed_ticks.try_emplace(key, session.m_regionSchedule.prior_ticks[index]);
+            if (!cadences.contains(key)) {
+                const auto found = records.find(key);
+                if (found != records.end()) {
+                    IndexOwner(key, found->second);
+                }
+            }
+        }
+    }
+    void Begin(GameSession& session,
+               std::span<const RegionKey> owners_due,
+               const WorldClock& clock,
+               const luminumbra::ai::CreatureTickAdmission* admission) {
+        const auto& ledger = session.m_activeRegionLedger;
+        auto& step = *this;
+        // Guard even a partial preparation: every refusing allocation and
+        // admission must abort and retain the incomplete-save refusal.
+        prepared = true;
+        target_tick = clock.tick();
+        states.clear();
+        staged_pages = preparation_pages = 0;
+        step.windows = luminumbra::foliage::BuildRegionalFoliageWindows(
+            ledger, owners_due, step.last_ticks, step.pending, clock);
+        if (step.windows.elapsed.empty()) {
+            // Pending resumes were included above. With no participating owners,
+            // avoid traversing even the opted-in foliage component pools.
+            step.pages = {};
+            step.borders.clear();
+            step.border_fluxes.clear();
+            step.field_windows.clear();
+            step.has_registry_work = false;
+            step.replay = std::make_unique<luminumbra::foliage::FoliageWindowReplay>(
+                step.pages, step.field_windows, target_tick, true);
+            replay_work.clear();
+            return;
+        }
+        // Reserve history for every scheduled owner, even while it is empty.
+        // Window construction must see a missing first tick before insertion;
+        // successful publication advances all entries without allocation.
+        for (const auto& [key, elapsed] : step.windows.elapsed) {
+            const auto found = ledger.records().find(key);
+            states.emplace(
+                key,
+                std::pair{found->second.state,
+                          std::pair{found->second.cadence_shift, found->second.cadence_phase}});
+            step.last_ticks.try_emplace(key, luminumbra::foliage::FoliagePriorTick(found->second));
+            step.committed_ticks.try_emplace(key, found->second.last_ticked);
+        }
+        DiscoverBorders(session.m_fieldPages, ledger.records());
+        step.pages = {};
+        std::set<RegionKey> staged;
+        for (const auto& [key, elapsed] : step.windows.elapsed) {
+            if (step.field_owners.contains(key)) {
+                step.StageOwner(session, key);
+                staged.insert(key);
+            }
+        }
+        for (const auto& [cell, next] : step.borders) {
+            for (const auto endpoint : {cell, next}) {
+                const auto owner = FieldPageState::region_of_scent_cell(endpoint);
+                if (staged.insert(owner).second) {
+                    step.StageOwner(session, owner);
+                }
+                if (!luminumbra::foliage::ActivateFoliagePage(step.pages, endpoint, false)) {
+                    throw std::runtime_error("Border page admission refused");
+                }
+                step.field_owners.insert(owner);
+                step.border_owners[ledger.records().at(owner).cadence_shift].insert(owner);
+            }
+        }
+        auto selected = participants.Select(step.windows, admission);
+        // Admission is shared by every creation/load path through the sealed
+        // registry selection. No live page is inserted before publication.
+        const auto admit = [&](entt::entity entity, bool soil) {
+            const auto* transform = selected.try_get<const Components::TransformComponent>(entity);
+            if (!transform || !ActiveRegionLedger::valid_anchor(transform->position)) {
+                return;
+            }
+            const auto cell = luminumbra::foliage::FoliageCell(transform->position);
+            const auto owner = FieldPageState::region_of_scent_cell(cell);
+            const auto window = step.windows.elapsed.find(owner);
+            if (window == step.windows.elapsed.end() || window->second == 0) {
+                return;
+            }
+            if (staged.insert(owner).second) {
+                step.StageOwner(session, owner);
+            }
+            const auto& record = ledger.records().at(owner);
+            if (!luminumbra::foliage::ActivateFoliagePage(step.pages, cell, soil)) {
+                throw std::runtime_error("Foliage page admission refused");
+            }
+            step.field_owners.insert(owner);
             if (!soil) {
-                soil = std::make_unique<luminumbra::foliage::SoilGrid>(*session.m_soilGrid);
-            } else {
-                *soil = *session.m_soilGrid;
+                step.border_owners[record.cadence_shift].insert(owner);
             }
-        } else if (soil_staged) {
-            soil.reset();
+        };
+        // Plant-only history follows the surviving publication roster below;
+        // only activated pages leave a persistent field-owner entry.
+        for (const auto entity : selected.view<const Components::PlantTag,
+                                               const Components::SoilFeederComponent,
+                                               const Components::PlantGrowthComponent>()) {
+            admit(entity, true);
         }
-        if (irrigation_staged && session.m_irrigationGrid) {
-            if (!irrigation) {
-                irrigation = std::make_unique<luminumbra::foliage::IrrigationGrid>(
-                    *session.m_irrigationGrid);
-            } else {
-                *irrigation = *session.m_irrigationGrid;
+        for (const auto entity : selected.view<const Components::WaterSourceComponent>()) {
+            admit(entity, false);
+        }
+        step.field_windows.clear();
+        for (const auto& [key, elapsed] : step.windows.elapsed) {
+            if (step.field_owners.contains(key)) {
+                // A fresh page has no historical field state to replay.
+                const bool fresh = !FoliageOwnsRegion(session.m_fieldPages.soil(), key) &&
+                                   !FoliageOwnsRegion(session.m_fieldPages.irrigation(), key);
+                step.field_windows.emplace(key,
+                                           fresh ? std::min(elapsed, std::uint32_t{1}) : elapsed);
             }
-        } else if (irrigation_staged) {
-            irrigation.reset();
         }
-        if (soil_staged) {
-            soil.swap(session.m_soilGrid);
+        has_registry_work = luminumbra::foliage::FoliageRegistryStage::HasWork(
+            selected, session.m_authorityProfile.elapsed_consumers);
+        if (has_registry_work || !step.pages.empty() || !windows.resumes.empty()) {
+            step.registry.Begin(selected,
+                                ledger.next_persistent_id(),
+                                session.m_authorityProfile.elapsed_consumers);
         }
-        if (irrigation_staged) {
-            irrigation.swap(session.m_irrigationGrid);
+        step.replay = std::make_unique<luminumbra::foliage::FoliageWindowReplay>(
+            step.pages, step.field_windows, target_tick, true);
+        replay_work.clear();
+    }
+    // Tick-local capture and candidate gates share these windows through publication.
+    luminumbra::foliage::RegionalFoliageWindows consumer_windows;
+    std::vector<RegionKey> consumer_due;
+    std::vector<entt::entity> growth_entities;
+    void CaptureWindows(GameSession& session) {
+        UpdateIndexes(session);
+        // Due and deferred rosters each have the ledger's kMaxRegions bound;
+        // the captured maps and membership contain at most kMaxRegions distinct owners.
+        std::vector<RegionKey> selected(session.m_regionSchedule.due);
+        selected.insert(selected.end(), deferred.begin(), deferred.end());
+        consumer_windows = luminumbra::foliage::BuildRegionalFoliageWindows(
+            session.m_activeRegionLedger, selected, last_ticks, pending, session.m_worldClock);
+        consumer_due.clear();
+        for (const auto& [key, elapsed] : consumer_windows.elapsed) {
+            if (elapsed != 0) {
+                consumer_due.push_back(key);
+            }
         }
-        active = true;
+    }
+    std::vector<RegionKey> due;
+    static RegionConsumerGate
+    Gate(GameSession& session, const entt::registry& candidate, const FoliageStep* step) {
+        if (!session.m_activeRegionsEnabled) {
+            return {};
+        }
+        if (session.m_authorityProfile.elapsed_consumers) {
+            return RegionConsumerGate(
+                candidate,
+                session.m_foliageStep->consumer_due,
+                session.m_consumerGateScratch,
+                RegionConsumerGate::PlantIdentity::Legacy,
+                RegionElapsedTicks(session.m_foliageStep->consumer_windows.elapsed),
+                session.m_worldClock.tick());
+        }
+        const auto& owners = step ? step->due : session.m_regionSchedule.due;
+        return RegionConsumerGate(candidate, owners, session.m_consumerGateScratch);
+    }
+    void AdvanceReplay() {
+        if (advanced || !replay || replay->remaining_steps() == 0) {
+            return;
+        }
+        advanced = true;
+        const auto remaining = replay->remaining_steps();
+        for (const auto& [key, work] : replay->Advance(registry.registry(), pages)) {
+            replay_work[key] += work;
+        }
+        advanced_steps = remaining - replay->remaining_steps();
+        replay_cell_visits = replay->work().evolved_cells;
+        preparation_pages = staged_pages + replay->work().preparation_pages;
+    }
+    // Replay stalls the next simulation tick, not the host update. Only the
+    // participating cadence buckets are visited. Pending persistence is refused.
+    static bool ReadyForTick(GameSession& session) {
+        Initialize(session);
+        if (!session.m_activeRegionsEnabled) {
+            return true;
+        }
+        auto& step = *session.m_foliageStep;
+        step.advanced = false;
+        step.advanced_steps = 0;
+        if (!step.blocked) {
+            return true;
+        }
+        if (!step.prepared) {
+            if (!session.m_worldClock.can_advance(1)) {
+                throw std::overflow_error("World clock tick limit reached");
+            }
+            auto clock = session.m_worldClock;
+            clock.set_tick(clock.tick() + 1);
+            std::set<RegionKey> selected(step.deferred);
+            for (const auto& [shift, phases] : step.cadence_owners) {
+                const auto phase =
+                    static_cast<std::uint32_t>(clock.tick() & ((std::uint64_t{1} << shift) - 1));
+                const auto found = phases.find(phase);
+                if (found != phases.end()) {
+                    selected.insert(found->second.begin(), found->second.end());
+                }
+            }
+            const std::vector<RegionKey> owners(selected.begin(), selected.end());
+            step.Begin(session, owners, clock, nullptr);
+        }
+        step.AdvanceReplay();
+        return step.replay->remaining_history_steps() == 0 &&
+               step.advanced_steps < luminumbra::foliage::FoliageWindowReplay::kStepBudget;
+    }
+    static bool PauseBatch(GameSession& session,
+                           const luminumbra::core::SimulationClock& prior_clock,
+                           std::uint32_t completed) {
+        if (!session.m_activeRegionsEnabled || !session.m_foliageStep->blocked) {
+            return false;
+        }
+        // The host clock planned the whole batch before its first tick. Retain
+        // only completed ticks and the prior fractional accumulator while replay
+        // waits; discard the rest of this frame just as ReadyForTick does.
+        // This loop is bounded by SimulationClock's catch-up cap (four ticks).
+        auto clock = prior_clock;
+        for (std::uint32_t tick = 0; tick < completed; ++tick) {
+            clock.advance(clock.fixed_dt());
+        }
+        session.m_simulationClock = clock;
+        return true;
+    }
+    static FoliageStep* Prepare(GameSession& session) {
+        if (!session.m_activeRegionsEnabled) {
+            return nullptr;
+        }
+        auto& step = *session.m_foliageStep;
+        step.UpdateIndexes(session);
+        std::vector<RegionKey> selected_due(session.m_regionSchedule.due);
+        selected_due.insert(selected_due.end(), step.deferred.begin(), step.deferred.end());
+        const auto actual =
+            luminumbra::foliage::BuildRegionalFoliageWindows(session.m_activeRegionLedger,
+                                                             selected_due,
+                                                             step.last_ticks,
+                                                             step.pending,
+                                                             session.m_worldClock);
+        const bool same_states =
+            std::all_of(step.states.begin(), step.states.end(), [&](const auto& entry) {
+                const auto found = session.m_activeRegionLedger.records().find(entry.first);
+                return found != session.m_activeRegionLedger.records().end() &&
+                       entry.second == std::pair{found->second.state,
+                                                 std::pair{found->second.cadence_shift,
+                                                           found->second.cadence_phase}};
+            });
+        if (step.prepared &&
+            (!same_states || step.target_tick != session.m_worldClock.tick() ||
+             step.windows.elapsed != actual.elapsed || step.windows.resumes != actual.resumes)) {
+            // Scheduling may freeze an owner or wake another while preparing the
+            // next tick. Rebuild from committed state, never publish stale work.
+            step.prepared = false;
+            step.registry.Abort();
+        }
+        if (!step.prepared) {
+            step.Begin(session,
+                       selected_due,
+                       session.m_worldClock,
+                       session.m_registry.ctx().find<luminumbra::ai::CreatureTickAdmission>());
+        } else {
+            // Early tick consumers move creatures and may allocate identities.
+            // Refresh their live payloads; only feeder absorption changed during
+            // historical replay, whose sources stayed sealed between updates.
+            auto selected = step.participants.Select(
+                step.windows,
+                session.m_registry.ctx().find<luminumbra::ai::CreatureTickAdmission>());
+            for (auto entity :
+                 step.registry.registry().view<const Components::SoilFeederComponent>()) {
+                if (auto* feeder = selected.try_get<Components::SoilFeederComponent>(entity)) {
+                    *feeder =
+                        step.registry.registry().get<const Components::SoilFeederComponent>(entity);
+                }
+            }
+            step.has_registry_work = luminumbra::foliage::FoliageRegistryStage::HasWork(
+                selected, session.m_authorityProfile.elapsed_consumers);
+            step.registry.Abort();
+            step.registry.Begin(selected,
+                                session.m_activeRegionLedger.next_persistent_id(),
+                                session.m_authorityProfile.elapsed_consumers);
+        }
+        // A newly discovered long window waits for preflight on the next update.
+        // Do not consume a partial tick into the isolated candidate here.
+        if (step.replay->remaining_steps() >
+                luminumbra::foliage::FoliageWindowReplay::kStepBudget ||
+            (step.advanced && step.replay->remaining_history_steps() != 0)) {
+            step.blocked = true;
+            step.UpdateFarmingGate(session);
+            step.deferred.clear();
+            for (const auto& [key, elapsed] : step.field_windows) {
+                if (elapsed > luminumbra::foliage::FoliageWindowReplay::kStepBudget) {
+                    step.deferred.insert(key);
+                }
+            }
+            step.prepared = false;
+            step.registry.Abort();
+            if (!step.RestoreUnpublishedTicks(session)) {
+                throw std::runtime_error("Foliage stamp rollback refused");
+            }
+            return nullptr;
+        }
+        if (!step.RestoreUnpublishedTicks(session)) {
+            throw std::runtime_error("Foliage stamp rollback refused");
+        }
+        step.AdvanceReplay();
+        auto live_owners = step.AdmitLiveSources(session);
+        step.AdmitHistoricalBorders(session, live_owners);
+        step.border_fluxes =
+            luminumbra::foliage::FoliageBorderFluxes(step.pages.irrigation(), step.borders);
+        for (const auto& [key, work] :
+             step.replay->FinishLiveTick(step.registry.registry(), step.pages, live_owners)) {
+            step.replay_work[key] += work;
+        }
+        step.replay_cell_visits = step.replay->work().evolved_cells;
+        step.due.clear();
+        for (const auto& [key, elapsed] : step.windows.elapsed) {
+            if (elapsed != 0) {
+                step.due.push_back(key);
+            }
+        }
+        for (const auto& [key, work] : step.replay_work) {
+            session.m_regionCompletedWork.push_back({key, 0, 0, 0, work});
+        }
+        for (const auto& [key, work] : luminumbra::foliage::ExchangeFoliageBorders(
+                 step.pages, step.border_fluxes, step.borders)) {
+            session.m_regionCompletedWork.push_back({key, 0, 0, 0, work});
+        }
+        step.blocked = false;
+        step.deferred.clear();
+        if (!step.has_registry_work && step.pages.empty() && step.windows.resumes.empty()) {
+            step.prepared = false;
+            step.registry.Abort();
+            step.RefreshInputGate(session);
+            return nullptr;
+        }
+        step.active = true;
+        return &step;
+    }
+    void DiscoverBorders(const FieldPageState& source,
+                         const std::map<RegionKey, ActiveRegionRecord>& records) {
+        // At most kMaxRegions admitted owners; dormant index entries are not traversed.
+        std::vector<RegionKey> owners;
+        for (const auto& [key, elapsed] : windows.elapsed) {
+            const auto indexed = border_owners.find(records.at(key).cadence_shift);
+            if (elapsed != 0 && indexed != border_owners.end() && indexed->second.contains(key)) {
+                owners.push_back(key);
+            }
+        }
+        borders = luminumbra::foliage::SelectFoliageBorderEdges(
+            luminumbra::foliage::FoliageBorderEdges(source, records, owners, true),
+            records,
+            target_tick);
+        std::erase_if(borders, [&](const auto& edge) {
+            for (const auto endpoint : {edge.first, edge.second}) {
+                const auto window =
+                    windows.elapsed.find(FieldPageState::region_of_scent_cell(endpoint));
+                if (window == windows.elapsed.end() || window->second == 0) {
+                    return true;
+                }
+            }
+            return false;
+        });
+    }
+    bool AdmitLivePage(ScentCellKey cell, bool soil) {
+        const auto floor16 = [](int value) {
+            return value >= 0 ? value / 16 : (value - 15) / 16;
+        };
+        const auto& channel = soil ? pages.soil() : pages.irrigation();
+        const auto page = channel.pages().find({floor16(cell.x), floor16(cell.z)});
+        const bool complete =
+            page != channel.pages().end() &&
+            std::all_of(page->second.mask.begin(), page->second.mask.end(), [](auto mask) {
+                return mask == std::numeric_limits<std::uint64_t>::max();
+            });
+        if (!complete && !luminumbra::foliage::ActivateFoliagePage(pages, cell, soil)) {
+            throw std::runtime_error("Live foliage page admission refused");
+        }
+        return !complete;
+    }
+    void AdmitHistoricalBorders(const GameSession& session, std::vector<RegionKey>& live_owners) {
+        // History can wet an initially dry boundary. Discover from the completed
+        // candidate, then admit privately before flux or live topology preparation.
+        DiscoverBorders(pages, session.m_activeRegionLedger.records());
+        // At most two endpoints per discovered edge (2048 per due owner).
+        // Complete pages are probed once per endpoint and never re-expanded.
+        for (const auto& [cell, next] : borders) {
+            for (const auto endpoint : {cell, next}) {
+                const auto owner = FieldPageState::region_of_scent_cell(endpoint);
+                if (AdmitLivePage(endpoint, false)) {
+                    live_owners.push_back(owner);
+                }
+                field_owners.insert(owner);
+                border_owners[session.m_activeRegionLedger.records().at(owner).cadence_shift]
+                    .insert(owner);
+            }
+        }
+        if (!session.m_fieldPages.can_adopt_foliage(pages)) {
+            throw std::runtime_error("Foliage page capacity reached");
+        }
+        std::sort(live_owners.begin(), live_owners.end());
+        live_owners.erase(std::unique(live_owners.begin(), live_owners.end()), live_owners.end());
+    }
+    std::vector<RegionKey> AdmitLiveSources(const GameSession& session) {
+        std::set<RegionKey> owners;
+        if (!has_registry_work) {
+            return {};
+        }
+        const auto& selected = registry.registry();
+        const auto admit = [&](entt::entity entity, bool soil) {
+            const auto* transform = selected.try_get<const Components::TransformComponent>(entity);
+            if (!transform || !ActiveRegionLedger::valid_anchor(transform->position)) {
+                return;
+            }
+            const auto cell = luminumbra::foliage::FoliageCell(transform->position);
+            const auto owner = FieldPageState::region_of_scent_cell(cell);
+            const auto window = windows.elapsed.find(owner);
+            if (window == windows.elapsed.end() || window->second == 0) {
+                return;
+            }
+            const auto* identity = selected.try_get<const Components::PlantRegionComponent>(entity);
+            if (identity && RegionKey{identity->owner_x, identity->owner_z} != owner) {
+                return;
+            }
+            if (AdmitLivePage(cell, soil)) {
+                owners.insert(owner);
+            }
+            field_owners.insert(owner);
+            if (!soil) {
+                border_owners[session.m_activeRegionLedger.records().at(owner).cadence_shift]
+                    .insert(owner);
+            }
+        };
+        for (const auto entity : selected.view<const Components::PlantTag,
+                                               const Components::SoilFeederComponent,
+                                               const Components::PlantGrowthComponent>()) {
+            admit(entity, true);
+        }
+        for (const auto entity : selected.view<const Components::WaterSourceComponent>()) {
+            admit(entity, false);
+        }
+        if (!session.m_fieldPages.can_adopt_foliage(pages)) {
+            throw std::runtime_error("Foliage page capacity reached");
+        }
+        return {owners.begin(), owners.end()};
+    }
+    bool RestoreUnpublishedTicks(GameSession& session) const noexcept {
+        auto& ledger = session.m_activeRegionLedger;
+        // Use the ledger's retained result: the session copy may itself have
+        // refused allocation after scheduling published its record changes.
+        const auto* schedule = ledger.last_schedule();
+        const bool scheduled = incomplete && ledger.tick() == session.m_worldClock.tick();
+        const bool unpublished = target_tick > published_tick;
+        if (scheduled && (!schedule || schedule->tick != ledger.tick() ||
+                          schedule->prior_ticks.size() != schedule->due.size())) {
+            return false;
+        }
+        // Missing owners, changed resume tokens, or a frozen stamp requiring
+        // mutation cannot be restored:
+        // keep persistence fenced rather than save an unverifiable history.
+        // Two passes validate before changing any stamp. Both are bounded by
+        // due owners and the retained replay window, never the resident world.
+        const auto restore = [&](bool apply) {
+            const auto stamp = [&](RegionKey key, std::uint64_t tick) {
+                const auto owner = ledger.records().find(key);
+                if (owner == ledger.records().end() || tick > ledger.tick()) {
+                    return false;
+                }
+                if (owner->second.state == RegionState::Frozen) {
+                    return owner->second.last_ticked == tick;
+                }
+                return !apply || ledger.set_foliage_tick(key, tick);
+            };
+            if (unpublished) {
+                for (const auto& [key, token] : windows.resumes) {
+                    const auto owner = ledger.records().find(key);
+                    if (owner == ledger.records().end() || owner->second.frozen_at != token) {
+                        return false;
+                    }
+                }
+                for (const auto& [key, elapsed] : windows.elapsed) {
+                    const auto prior = committed_ticks.find(key);
+                    if (prior == committed_ticks.end() || !stamp(key, prior->second)) {
+                        return false;
+                    }
+                }
+            }
+            if (scheduled && schedule) {
+                for (std::size_t index = 0; index < schedule->due.size(); ++index) {
+                    const auto key = schedule->due[index];
+                    const auto prior = committed_ticks.find(key);
+                    if (!stamp(key,
+                               prior == committed_ticks.end() ? schedule->prior_ticks[index]
+                                                              : prior->second)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        return restore(false) && restore(true);
+    }
+    static std::int32_t Sample(const GameSession& session, const Vec3& position, bool soil) {
+        namespace fol = luminumbra::foliage;
+        if (session.m_activeRegionsEnabled) {
+            const auto& pages = session.m_foliageStep->pages;
+            return (soil ? pages.soil() : pages.irrigation())
+                .sample(fol::FoliageCell(position), soil ? FieldPageState::kSoilBaseline : 0);
+        }
+        const auto x = session.m_metadata.spawnPoint.x - 128.0f;
+        const auto z = session.m_metadata.spawnPoint.z - 128.0f;
+        if (soil) {
+            return fol::NutrientAt(*session.m_soilGrid, position.x, position.z, x, z, 1.0f);
+        }
+        return fol::MoistureAt(*session.m_irrigationGrid, position.x, position.z, x, z, 1.0f);
     }
     static bool AllocateIdentity(GameSession& session,
                                  std::uint64_t tick,
@@ -355,33 +1677,146 @@ struct GameSession::FoliageStep {
         }
         return true;
     }
+    void PreparePublication(GameSession& session) {
+        for (auto entity :
+             registry.registry()
+                 .view<Components::PlantRegionComponent, Components::PlantGrowthComponent>()) {
+            auto& owner = registry.registry().get<Components::PlantRegionComponent>(entity);
+            if (windows.elapsed.contains({owner.owner_x, owner.owner_z})) {
+                owner.region_stamp = session.m_worldClock.tick();
+                registry.registry().get<Components::PlantGrowthComponent>(entity).last_tick =
+                    session.m_worldClock.tick();
+            }
+        }
+        if (!session.m_fieldPages.can_adopt_foliage(pages)) {
+            throw std::runtime_error("Foliage page capacity reached");
+        }
+        registry.PreparePublication(session.m_registry);
+        participants.ReservePublication(registry.birth_handles());
+        RefreshInputGate(session);
+        publication_deadlines.clear();
+        publication_owner_deadlines.clear();
+        const auto deadline =
+            session.m_worldClock.tick() + luminumbra::foliage::FoliageWindowReplay::kStepBudget;
+        const auto retain = [&](RegionKey key) {
+            if (windows.elapsed.contains(key)) {
+                publication_deadlines[deadline].insert(key);
+                publication_owner_deadlines.emplace(key, deadline);
+            }
+        };
+        for (const auto& [key, elapsed] : windows.elapsed) {
+            if (field_owners.contains(key)) {
+                retain(key);
+            }
+        }
+        // Only the selected candidate roster is visited, bounded by the entity
+        // mask. Persisted plant ownership takes precedence over its position,
+        // exactly as in bootstrap, selection, and load admission.
+        for (const auto entity : registry.registry().view<const Components::PlantTag>()) {
+            ++persistence_owner_visits;
+            const auto* owner =
+                registry.registry().try_get<const Components::PlantRegionComponent>(entity);
+            const auto* transform =
+                registry.registry().try_get<const Components::TransformComponent>(entity);
+            if (owner) {
+                retain({owner->owner_x, owner->owner_z});
+            } else if (transform && ActiveRegionLedger::valid_anchor(transform->position)) {
+                retain(ActiveRegionLedger::region_at(transform->position));
+            }
+        }
+    }
+    void PublishInputDeadlines() noexcept {
+        // Drop obsolete windows too, including a now-empty owner's last plant.
+        // Prepared replacement nodes transfer without allocating at commit.
+        for (const auto& [key, elapsed] : windows.elapsed) {
+            RemoveDeadline(key);
+        }
+        owner_deadlines.merge(publication_owner_deadlines);
+        for (auto& [deadline, owners] : publication_deadlines) {
+            const auto found = input_deadlines.find(deadline);
+            if (found != input_deadlines.end()) {
+                found->second.merge(owners);
+            }
+        }
+        input_deadlines.merge(publication_deadlines);
+        publication_deadlines.clear();
+    }
     void Commit(GameSession& session) noexcept {
         registry.Commit(session.m_registry);
+        session.m_fieldPages.adopt_foliage(std::move(pages));
+        for (const auto& [key, token] : windows.resumes) {
+            session.m_activeRegionLedger.acknowledge_resume(key, token);
+            pending.erase(key);
+        }
+        CommitTicks(session);
         published_tick = session.m_worldClock.tick();
         active = false;
+        prepared = false;
+        replay.reset();
+        UpdateFarmingGate(session);
+    }
+    void CommitTicks(GameSession& session) noexcept {
+        PublishInputDeadlines();
+        for (const auto& [key, elapsed] : windows.elapsed) {
+            last_ticks.find(key)->second = session.m_worldClock.tick();
+            committed_ticks.find(key)->second = session.m_worldClock.tick();
+            session.m_activeRegionLedger.set_foliage_tick(key, session.m_worldClock.tick());
+        }
+        incomplete = false;
+        UpdateFarmingGate(session);
+    }
+    void CompleteIdleTicks(GameSession& session) noexcept {
+        if (blocked) {
+            RestoreUnpublishedTicks(session);
+        } else {
+            CommitTicks(session);
+        }
     }
     struct Guard {
         GameSession& session;
         ~Guard() {
-            if (auto* step = session.m_foliageStep.get(); step && step->active) {
+            if (auto* step = session.m_foliageStep.get();
+                step && (step->incomplete || step->prepared)) {
+                step->blocked = true;
                 step->registry.Abort();
-                if (step->soil_staged) {
-                    step->soil.swap(session.m_soilGrid);
-                }
-                if (step->irrigation_staged) {
-                    step->irrigation.swap(session.m_irrigationGrid);
-                }
                 step->active = false;
+                step->prepared = false;
+                step->replay.reset();
+            }
+            if (auto* step = session.m_foliageStep.get();
+                step && step->published_tick != session.m_worldClock.tick()) {
+                step->RestoreUnpublishedTicks(session);
             }
         }
     };
 };
 
+std::uint64_t GameSession::GetFoliageSelectionVisits() const {
+    return m_foliageStep ? m_foliageStep->participants.visits() : 0;
+}
 std::uint64_t GameSession::GetFoliageRegistryStageVisits() const {
     return m_foliageStep ? m_foliageStep->registry.visits() : 0;
 }
 std::uint64_t GameSession::GetFoliageRegistryPublications() const {
     return m_foliageStep ? m_foliageStep->registry.publications() : 0;
+}
+std::uint64_t GameSession::GetFoliagePersistenceOwnerVisits() const {
+    return m_foliageStep ? m_foliageStep->persistence_owner_visits : 0;
+}
+std::size_t GameSession::GetFoliageHistorySize() const {
+    return m_foliageStep ? m_foliageStep->last_ticks.size() : 0;
+}
+std::uint32_t GameSession::GetFoliageReplayRemainingSteps() const {
+    return m_foliageStep && m_foliageStep->replay ? m_foliageStep->replay->remaining_steps() : 0;
+}
+std::uint64_t GameSession::GetFoliageReplayCellVisits() const {
+    return m_foliageStep ? m_foliageStep->replay_cell_visits : 0;
+}
+std::uint64_t GameSession::GetFoliageReplayPreparationPages() const {
+    return m_foliageStep ? m_foliageStep->preparation_pages : 0;
+}
+std::uint64_t GameSession::GetPlantTerrainQueryMisses() const {
+    return m_plantTerrainCache ? m_plantTerrainCache->misses() : 0;
 }
 const luminumbra::foliage::SoilGrid* GameSession::GetFoliageSoilGrid() const {
     return m_soilGrid.get();
@@ -430,13 +1865,21 @@ GameSession::WorldPreparationOptions GameSession::CaptureWorldPreparationOptions
                                  : std::vector<IVec3>{},
             .ledger_config = m_activeRegionLedger.config(),
             .scheduler_override = m_regionSchedulerOverride,
+            .weather_schedule = m_weatherSchedule,
             .energy_anchor = m_metadata.spawnPoint,
             .simulation_tick = GetSimulationTickCount(),
             .world_revision = WorldRevision(),
             .active_regions = m_activeRegionsEnabled,
+            .regional_water = m_authorityProfile.regional_water,
             .aether_state = m_aetherStateEnabled,
             .job_system_available = m_jobSystem != nullptr,
-            .transient_creation = false};
+            .transient_creation = false,
+            .owner_continuation = m_continuationOptions.owner_continuation,
+            .owner_world_seed = m_numericSeed,
+            .owner_preset_identity = m_presetContentHash,
+            .owner_roster_count = m_ownerRosterCount,
+            .owner_moving_anchor = m_ownerMovingAnchor,
+            .owner_water_smoke = m_ownerWaterSmoke};
 }
 
 std::vector<IVec3> GameSession::TakeInitialChunkLoadList() {
@@ -455,7 +1898,8 @@ std::string GameSession::WorldPreparationError(const WorldPreparation& prepared)
 
 bool GameSession::AdoptPreparedWorld(const std::shared_ptr<WorldPreparation>& prepared,
                                      Persistence::CreatedWorldArtifacts* artifacts) {
-    if (!prepared || (!prepared->create && !IsSimulationTickBoundary()))
+    if (!prepared ||
+        (!prepared->create && (!IsSimulationTickBoundary() || FoliageStep::LoadPending(*this))))
         return false;
     m_worldOpenError = WorldPreparationError(*prepared);
     if (!prepared->ready || !m_worldOpenError.empty())
@@ -469,12 +1913,34 @@ bool GameSession::AdoptPreparedWorld(const std::shared_ptr<WorldPreparation>& pr
     if (options.root_path != m_rootPath || options.configured_save_root != GetSaveRootPath() ||
         options.required_assets != m_requiredClientAssets ||
         options.active_regions != m_activeRegionsEnabled ||
+        options.regional_water != m_authorityProfile.regional_water ||
         options.aether_state != m_aetherStateEnabled ||
         options.ledger_config != m_activeRegionLedger.config() ||
         options.scheduler_override != m_regionSchedulerOverride ||
+        options.weather_schedule != m_weatherSchedule ||
+        options.owner_continuation != m_continuationOptions.owner_continuation ||
+        options.owner_roster_count != m_ownerRosterCount ||
+        options.owner_moving_anchor != m_ownerMovingAnchor ||
+        options.owner_water_smoke != m_ownerWaterSmoke ||
         (prepared->state_only &&
          (!m_worldUsable || !m_worldSystem || options.world_revision != WorldRevision()))) {
         m_worldOpenError = "World preparation no longer matches session configuration.";
+        return false;
+    }
+    // Install before any durable creation writes or publication of replacement state.
+    const auto& schedule = prepared->create ? m_weatherSchedule : prepared->loaded.weather_schedule;
+    if (prepared->create || m_weatherSchedule || schedule) {
+        const int seed = prepared->create ? static_cast<int>(prepared->metadata.resolvedSeed)
+                                          : (prepared->state_only ? static_cast<int>(m_numericSeed)
+                                                                  : prepared->world_seed);
+        prepared->loaded.weather_system = PrepareWeatherSystem(seed, schedule, m_worldOpenError);
+        if (!prepared->loaded.weather_system) {
+            return false;
+        }
+    }
+    if (prepared->state_only && prepared->loaded.continuation &&
+        !m_registry.view<Luminumbra::Components::CreaturePhysicsComponent>().empty()) {
+        m_worldOpenError = "Owner continuation cannot replace unbound creature controllers.";
         return false;
     }
     // Consuming a prepared result twice must never replace live state twice.
@@ -486,39 +1952,188 @@ bool GameSession::AdoptPreparedWorld(const std::shared_ptr<WorldPreparation>& pr
     return prepared->create ? AdoptCreatedWorld(*prepared, artifacts) : AdoptLoadedWorld(*prepared);
 }
 
-GameSession::GameSession() {
+// Session composition only: systems remain owned by the session. No stored hooks or
+// borrowed callbacks survive execution of a tick.
+struct GameSession::EcologySchedule {
+    ModuleRegistry modules;
+    PhaseScheduler scheduler;
+
+    EcologySchedule() {
+        // Two fixed tasks. Dependency order deliberately differs from ASCII order.
+        const std::vector<PhaseTask> tasks{{"ecology.disease", "Ecology", {"ecology.pollination"}},
+                                           {"ecology.pollination", "Ecology", {}}};
+        for (const auto& task : tasks) {
+            if (modules.register_module({.id = task.id,
+                                         .provides = {task.id},
+                                         .requires_services = task.after,
+                                         .startup = nullptr,
+                                         .shutdown = nullptr,
+                                         .context = nullptr}) != ModuleResult::Ok) {
+                throw std::logic_error("Invalid ecology module registration");
+            }
+        }
+        if (scheduler.compile({"Ecology"}, tasks) != ScheduleResult::Ok ||
+            modules.startup() != ModuleResult::Ok) {
+            throw std::logic_error("Invalid ecology schedule");
+        }
+    }
+    void RunPlantEcology(entt::registry& foliage_registry,
+                         std::uint64_t current_tick,
+                         const RegionConsumerGate& foliage_gate,
+                         const Vec2& windXZ,
+                         float mutation_rate,
+                         bool elapsed_consumers,
+                         luminumbra::simulation::SimBudgetTelemetry::TickScope& budget) {
+        namespace Comp = Components;
+        namespace TelemetryComp = Components;
+        namespace fol = luminumbra::foliage;
+        using Stage = luminumbra::simulation::SimBudgetStage;
+        // Compile once at session startup; dispatch only these two tasks per tick.
+        scheduler.execute(0, [&](std::string_view id) {
+            if (id == "ecology.pollination") {
+                budget.Next(Stage::Pollination, [&] {
+                    return SimParticipantCount<TelemetryComp::PollinationTag,
+                                               TelemetryComp::PlantGenomeComponent,
+                                               TelemetryComp::PlantGrowthComponent,
+                                               TelemetryComp::TransformComponent,
+                                               TelemetryComp::PollinationComponent>(
+                        foliage_registry);
+                });
+                if (!foliage_registry.view<Comp::PlantGenomeComponent>().empty()) {
+                    if (elapsed_consumers) {
+                        fol::RunPollinationRegional(
+                            foliage_registry, current_tick, foliage_gate, windXZ, 0, mutation_rate);
+                    } else {
+                        fol::RunPollinationOnTick(
+                            foliage_registry, current_tick, windXZ, 0, mutation_rate, foliage_gate);
+                    }
+                }
+            } else {
+                budget.Next(Stage::Disease, [&] {
+                    return SimParticipantCount<TelemetryComp::PlantTag,
+                                               TelemetryComp::PlantHealthComponent,
+                                               TelemetryComp::TransformComponent>(foliage_registry);
+                });
+                if (!foliage_registry.view<Comp::PlantHealthComponent>().empty()) {
+                    if (elapsed_consumers) {
+                        fol::RunPlantDiseaseRegional(foliage_registry, current_tick, foliage_gate);
+                    } else {
+                        fol::RunPlantDiseaseOnTick(foliage_registry, current_tick, 0, foliage_gate);
+                    }
+                }
+            }
+        });
+    }
+    static void SpreadFire(GameSession& session,
+                           entt::registry& foliage_registry,
+                           std::uint64_t current_tick,
+                           const Vec2& windXZ,
+                           const RegionConsumerGate& foliage_gate,
+                           const luminumbra::ai::CreatureTickAdmission* creature_admission,
+                           bool elapsed_consumers) {
+        namespace Comp = Components;
+        std::vector<luminumbra::sim::FireIgnitionSource> weather_ignitions;
+        if (session.m_weatherSystem) {
+            for (const Systems::StrikeEvent& strike : session.m_weatherSystem->StrikesThisTick()) {
+                weather_ignitions.push_back({
+                    glm::vec2(strike.world_x, strike.world_z),
+                    3.0f + strike.magnitude * 5.0f,
+                    std::max(0.25f, strike.magnitude),
+                });
+            }
+        }
+        if (elapsed_consumers) {
+            const auto admission_for = [&](entt::entity entity) {
+                if (creature_admission &&
+                    foliage_registry.all_of<Comp::CreatureComponent>(entity)) {
+                    return RegionConsumerGate::Admission{creature_admission->Allows(entity),
+                                                         creature_admission->ElapsedTicks(entity)};
+                }
+                return foliage_gate.AdmissionFor(entity);
+            };
+            luminumbra::sim::RunFireSpreadOnTick<false, true>(foliage_registry,
+                                                              current_tick,
+                                                              windXZ,
+                                                              weather_ignitions,
+                                                              foliage_gate,
+                                                              admission_for);
+        } else {
+            luminumbra::sim::RunFireSpreadOnTick(
+                foliage_registry, current_tick, windXZ, weather_ignitions, foliage_gate);
+        }
+    }
+};
+
+std::uint64_t GameSession::GetEcologyScheduleTraceHash() const {
+    return m_ecologySchedule->scheduler.execution_trace_hash();
+}
+
+GameSession::GameSession()
+    : GameSession(AuthorityProfileOptions{.regional_water = true,
+                                          .simulation_host_integration = true,
+                                          .elapsed_consumers = true},
+                  AuthorityProfileTag{}) {
+    static_assert(
+        luminumbra::core::SimulationIdentityValues::kRegionalActivationAuthorityRulesRevision == 9);
+}
+
+// The public test-only opt-in constructor is deliberately NOT defined in src/
+// (see GameSession.h); its only definition is the test seam source.
+GameSession::GameSession(const AuthorityProfileOptions& authority_profile,
+                         AuthorityProfileTag /*tag*/)
+    : m_authorityProfile(authority_profile)
+    , m_ecologySchedule(std::make_unique<EcologySchedule>()) {
     m_scriptState = std::make_unique<Luminumbra::scripting::LuaState>();
     m_registry.on_destroy<Luminumbra::Components::CreaturePhysicsComponent>()
         .connect<&RemoveCreatureAvatar>(*this);
 }
 
+GameSession::GameSession(const OwnerContinuationOptions& options)
+    : GameSession() {
+    m_continuationOptions = options;
+}
+
 GameSession::~GameSession() {
+    m_registry.ctx().erase<luminumbra::foliage::FarmingReplayGate>();
     DisableFarWorldAuthorityProducer();
-    m_registry.on_destroy<Luminumbra::Components::CreaturePhysicsComponent>()
-        .disconnect<&RemoveCreatureAvatar>(*this);
+    m_regionalEnergyStep.reset();
+    m_foliageStep.reset();
     // Jobs can read world, water, weather and physics. Drain before member destruction.
     if (m_worldSystem)
         m_worldSystem->quiesce_streaming_jobs_for_save();
+    // Component destructors and destruction signals borrow world and physics services.
+    m_registry.clear();
+    m_registry.on_destroy<Luminumbra::Components::CreaturePhysicsComponent>()
+        .disconnect<&RemoveCreatureAvatar>(*this);
     if (m_physicsSystem)
         m_physicsSystem->set_world_system(nullptr);
+    if (m_worldSystem)
+        m_worldSystem->release_session_services(Systems::SHIELD_WorldSystem::SessionServicesKey{});
     m_worldSystem.reset();
 }
 
 void GameSession::ResetWorldSystems() {
     DisableFarWorldAuthorityProducer();
     m_regionalEnergyStep.reset();
+    m_registry.ctx().erase<luminumbra::foliage::FarmingReplayGate>();
     m_foliageStep.reset();
+    m_plantTerrainCache.reset();
     m_worldUsable = false;
     if (m_worldSystem)
         m_worldSystem->quiesce_streaming_jobs_for_save();
-    // Keep all dependencies alive while the world destructor fences admitted work.
+    m_registry.clear();
+    // Keep dependencies alive through the world's final service fence.
     if (m_physicsSystem)
         m_physicsSystem->set_world_system(nullptr);
+    if (m_worldSystem)
+        m_worldSystem->release_session_services(Systems::SHIELD_WorldSystem::SessionServicesKey{});
     ++m_worldRevision;
     m_worldSystem.reset();
     m_physicsSystem.reset();
     m_waterSystem.reset();
-    m_registry.clear();
+    m_restoredOwnerContinuation.reset();
+    m_ownerStreamTick = 0;
+    m_ownerAnchorSet = false;
     m_soilGrid.reset();
     m_irrigationGrid.reset();
     m_simulationClock.reset();
@@ -542,6 +2157,7 @@ void GameSession::ResetWorldSystems() {
     m_regionRequiresIndex = false;
     m_simulationEventBus.clear();
     m_lastLoadedChunkCount = 0;
+    m_restoredWorldSnapshot = false;
     m_preparedInitialChunks.reset();
     m_lastSaveTick = -1;
     m_lastSaveMs = 0.0;
@@ -598,9 +2214,21 @@ void GameSession::ApplySystemConfig(const luminumbra::core::SystemConfig& config
     SetThirstTuning(luminumbra::ai::ResolveThirstTuning(config));
     SetScavengingTuning(luminumbra::ai::ResolveScavengingTuning(config));
     SetForagingTuning(luminumbra::ai::ResolveForagingTuning(config));
+    // ReproductionTuning also carries the fixed species-capacity and lifespan defaults;
+    // retain the existing config identity slots and save format.
     SetReproductionTuning(luminumbra::ai::ResolveReproductionTuning(config));
     SetCircadianAmplitude(luminumbra::ai::ResolveCircadianAmplitude(config));
     SetPlantMutationRate(luminumbra::ai::ResolvePlantMutationRate(config));
+}
+
+void GameSession::SetReproductionTuning(const luminumbra::ai::ReproductionTuning& tuning) {
+    constexpr luminumbra::ai::ReproductionTuning defaults;
+    if (tuning.species_capacity != defaults.species_capacity ||
+        tuning.lifespan_ticks != defaults.lifespan_ticks) {
+        throw std::invalid_argument("Session reproduction capacity/lifespan overrides require "
+                                    "a versioned config identity");
+    }
+    m_reproductionTuning = tuning;
 }
 
 std::map<std::string, bool> GameSession::EffectiveSimulationGates() const {
@@ -618,7 +2246,16 @@ std::string GameSession::SystemConfigIdentity() const {
 }
 
 std::string GameSession::LegacyRevision3SystemConfigIdentity() const {
+    if (m_weatherSchedule)
+        return SystemConfigIdentity();
     return EffectiveIdentityValues().ComputeLegacyRevision3Identity();
+}
+
+bool GameSession::SetWeatherSchedule(const Systems::WeatherSchedule& schedule) {
+    if (m_worldSystem || !schedule.valid())
+        return false;
+    m_weatherSchedule = std::make_shared<const Systems::WeatherSchedule>(schedule);
+    return true;
 }
 
 std::string GameSession::SystemConfigIdentity(const WorldCalendar& calendar) const {
@@ -628,7 +2265,11 @@ std::string GameSession::SystemConfigIdentity(const WorldCalendar& calendar) con
     values.daylight_numerator = calendar.daylightNumerator;
     values.daylight_denominator = calendar.daylightDenominator;
     values.lunar_cycle_days = calendar.lunarCycleDays;
-    return values.ComputeIdentity();
+    const auto identity = values.ComputeIdentity();
+    return m_weatherSchedule
+               ? std::string(Systems::WeatherSchedule::kIdentityPrefix) +
+                     Persistence::StableChecksum(identity + m_weatherSchedule->canonical_bytes())
+               : identity;
 }
 
 luminumbra::core::SimulationIdentityValues GameSession::EffectiveIdentityValues() const {
@@ -727,6 +2368,8 @@ void GameSession::ApplyWaterResolutionWiring() {
     if (!m_worldSystem) {
         return;
     }
+    m_waterSystem->SetRegionalScheduling(m_activeRegionsEnabled &&
+                                         m_authorityProfile.regional_water);
     m_worldSystem->SetWaterSimResolution(static_cast<int>(m_waterHighResEnabled
                                                               ? Systems::WaterDetailLevel::High
                                                               : Systems::WaterDetailLevel::Medium));
@@ -779,6 +2422,16 @@ void BlendCreatureSurvivalWishes(entt::registry& registry,
 
 } // namespace
 
+// Regional water runs after the tick's events and before its completed work is published.
+void GameSession::UpdateRegionalWaterFromSimulation() {
+    if (m_activeRegionsEnabled && m_authorityProfile.regional_water && m_waterSystem) {
+        const auto anchors = RegionalWaterAnchors(m_replicatedSimulationAnchors,
+                                                  m_activeRegionLedger.local_anchor());
+        m_waterSystem->UpdateRegionalFromSimulation(
+            m_registry, anchors, m_activeRegionLedger, m_regionSchedule, m_regionCompletedWork);
+    }
+}
+
 std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_authority) {
     if (m_regionFault)
         return 0;
@@ -801,6 +2454,15 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
         bool m_previous;
     };
     const BatchGuard guard(m_simulationBatchInProgress, m_activeRegionsEnabled);
+    try {
+        if (frame_dt > 0 && !FoliageStep::ReadyForTick(*this)) {
+            return 0;
+        }
+    } catch (const std::exception& error) {
+        LatchRegionFault(m_worldClock.tick(), error.what());
+        return 0;
+    }
+    const auto prior_clock = m_simulationClock;
     std::uint32_t ticks_executed;
     if (m_activeRegionsEnabled) {
         auto advanced_clock = m_simulationClock;
@@ -820,6 +2482,20 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
     const std::uint64_t first_tick = m_simulationClock.tick_count() - ticks_executed + 1;
     for (std::uint32_t i = 0; i < ticks_executed; ++i) {
         const std::uint64_t current_tick = first_tick + i;
+        // Standalone session hosts also step creature controllers. Reuse a host's
+        // successful barrier for this tick; otherwise prepare before any tick writes.
+        if (!PrepareSimulationCollisions(current_tick)) {
+            m_simulationClock.return_unconsumed_ticks(ticks_executed - i);
+            SettleWaterAuthority(defer_water_authority);
+            return i; // Retry this unconsumed tick with the same simulation inputs.
+        }
+        StepHostPhysics();
+        if (i != 0 && m_foliageStep) {
+            // Each fixed simulation update has its own replay allowance, even
+            // when several updates share one host frame.
+            m_foliageStep->advanced = false;
+            m_foliageStep->advanced_steps = 0;
+        }
         using Stage = luminumbra::simulation::SimBudgetStage;
         namespace TelemetryComp = Luminumbra::Components;
         luminumbra::simulation::SimBudgetTelemetry::TickScope budget(m_simBudgetTelemetry,
@@ -830,6 +2506,13 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
         try {
             if (m_activeRegionsEnabled)
                 m_regionCompletedWork.clear();
+            FoliageStep::Initialize(*this);
+            if (m_activeRegionsEnabled) {
+                // From scheduling through publication, saved stamps must
+                // never claim foliage work that has not reached the live fields.
+                m_foliageStep->incomplete = true;
+            }
+            const FoliageStep::Guard foliage_guard{*this};
             RunRegionScheduler(current_tick);
             if (m_regionFault)
                 return i + 1;
@@ -838,11 +2521,12 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                 if (m_regionFault)
                     return i + 1;
             }
-            const FoliageStep::Guard foliage_guard{*this};
-            const auto creature_gate =
-                m_activeRegionsEnabled
-                    ? RegionConsumerGate(m_registry, m_regionSchedule.due, m_consumerGateScratch)
-                    : RegionConsumerGate{};
+            const bool elapsed_consumers =
+                m_activeRegionsEnabled && m_authorityProfile.elapsed_consumers;
+            if (elapsed_consumers) {
+                m_foliageStep->CaptureWindows(*this);
+            }
+            const auto creature_gate = FoliageStep::Gate(*this, m_registry, nullptr);
             luminumbra::ai::CreatureTickAdmission* const creature_admission =
                 CaptureCreatureTickAdmission(m_registry, m_activeRegionsEnabled, creature_gate);
             auto scheduled_fields = PrepareScheduledFieldPages(current_tick);
@@ -1016,7 +2700,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                     // 2e-phys: TRUE-PHYSICS locomotion bridge. Creatures carrying a
                     // CreaturePhysicsComponent are driven by the deterministic Jolt avatar
                     // controller (the same one player/networked avatars use): push the brain's
-                    // wish velocity in, step the avatars once at the fixed dt (index-ordered =
+                    // wish velocity in, step the avatars once at the fixed dt (creation-ordered =
                     // deterministic same-binary, mirrors ServerWorldRunner), and read the
                     // terrain-resolved position (gravity/collision/slopes) back into the
                     // transform. Gated on a physics system + at least one physics creature, so
@@ -1139,7 +2823,9 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
             const RegionalEnergyStep::Guard energy_guard{scheduled_energy};
 
             auto* foliage_step = FoliageStep::Prepare(*this);
-            auto& foliage_registry = foliage_step ? foliage_step->registry.registry() : m_registry;
+            auto& foliage_registry = foliage_step             ? foliage_step->registry.registry()
+                                     : m_activeRegionsEnabled ? m_foliageStep->idle_registry
+                                                              : m_registry;
             // 5b.: the soil-nutrient + irrigation-moisture FIELDS update BEFORE plant
             // growth (slot 6) so growth reads FRESH availability, not last tick's (the prior order
             // had growth at slot 6 reading grids that only updated at slot 7 -> a 1-tick-stale
@@ -1153,11 +2839,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                 m_metadata.spawnPoint.x - kFoliageFieldCells * kFoliageFieldCell * 0.5f;
             const float foliageOriginZ =
                 m_metadata.spawnPoint.z - kFoliageFieldCells * kFoliageFieldCell * 0.5f;
-            const auto foliage_gate = m_activeRegionsEnabled
-                                          ? RegionConsumerGate(foliage_registry,
-                                                               m_regionSchedule.due,
-                                                               m_consumerGateScratch)
-                                          : RegionConsumerGate{};
+            const auto foliage_gate = FoliageStep::Gate(*this, foliage_registry, foliage_step);
             {
                 namespace Comp = Luminumbra::Components;
                 namespace fol = luminumbra::foliage;
@@ -1168,7 +2850,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                                ? static_cast<std::uint64_t>(kFoliageFieldCells) * kFoliageFieldCells
                                : 0ull;
                 });
-                if ((!m_activeRegionsEnabled || !m_regionSchedule.due.empty()) &&
+                if (!m_activeRegionsEnabled &&
                     !foliage_registry.view<Comp::WaterSourceComponent>().empty()) {
                     if (!m_irrigationGrid)
                         m_irrigationGrid = std::make_unique<fol::IrrigationGrid>(
@@ -1187,7 +2869,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                                ? static_cast<std::uint64_t>(kFoliageFieldCells) * kFoliageFieldCells
                                : 0ull;
                 });
-                if ((!m_activeRegionsEnabled || !m_regionSchedule.due.empty()) &&
+                if (!m_activeRegionsEnabled &&
                     !foliage_registry.view<Comp::SoilFeederComponent>().empty()) {
                     if (!m_soilGrid)
                         m_soilGrid =
@@ -1214,116 +2896,92 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
             // growth runs AFTER weather. Integer/fixed-point + id-ordered = run==replay.
             // Temperature, light, soil, weather, and irrigation are sampled below.
             if (!foliage_registry.view<const Luminumbra::Components::PlantTag>().empty()) {
-                const luminumbra::foliage::EnvSampler plant_env =
-                    [this, foliageOriginX, foliageOriginZ, current_tick](
-                        const Luminumbra::Components::TransformComponent& tf) {
-                        luminumbra::foliage::PlantEnvSample s;
-                        const Luminumbra::Vec3 p = tf.position;
-                        // Moisture: weather precipitation (rain -> growth) + irrigation (player
-                        // watering).
-                        const float precip =
-                            m_weatherSystem ? m_weatherSystem->PrecipitationAt(p) : 0.0f;
-                        s.moisture = luminumbra::foliage::clamp01(0.30f + precip * 0.70f);
-                        // fold the freshly-updated IRRIGATION grid (milli 0..1000) into moisture —
-                        // watered cells grow better (watered-beats-dry). No grid -> unchanged.
-                        if (m_irrigationGrid) {
-                            const int moist = luminumbra::foliage::MoistureAt(*m_irrigationGrid,
-                                                                              p.x,
-                                                                              p.z,
-                                                                              foliageOriginX,
-                                                                              foliageOriginZ,
-                                                                              kFoliageFieldCell);
-                            s.moisture = luminumbra::foliage::clamp01(
-                                s.moisture + static_cast<float>(moist) / 1000.0f * 0.5f);
-                        }
-                        // Soil + temperature from the TERRAIN: surface-material favourability
-                        // (grass/soil rich, sand/stone poor) and an altitude lapse (higher
-                        // ground is colder -> alpine vs lowland growth). The real atmospheric/
-                        // terrain coupling. (Only runs for opt-in sim plants, so the per-plant
-                        // world queries are bounded.)
-                        float soil = 0.5f, temp = 0.55f;
-                        if (m_worldSystem) {
-                            const float th = m_worldSystem->GetTerrainHeightAt(p.x, p.z);
-                            switch (m_worldSystem->SurfaceVertexMaterial(p.x, p.z, th)) {
-                                case Luminumbra::MaterialType::Grass:
-                                    soil = 0.95f;
-                                    break;
-                                case Luminumbra::MaterialType::Soil:
-                                    soil = 0.85f;
-                                    break;
-                                case Luminumbra::MaterialType::Sand:
-                                    soil = 0.45f;
-                                    break;
-                                case Luminumbra::MaterialType::Stone:
-                                    soil = 0.30f;
-                                    break;
-                                default:
-                                    soil = 0.25f;
-                                    break;
-                            }
-                            const float altitude = th - static_cast<float>(Luminumbra::SEA_LEVEL);
-                            temp = luminumbra::foliage::clamp01(
-                                0.60f - (altitude > 0.0f ? altitude : 0.0f) * 0.00045f);
-                        }
-                        s.soil_quality = soil;
-                        // fold the freshly-updated SOIL-NUTRIENT grid (milli 0..1000) into soil
-                        // quality. Foragers/feeders DEPLETE the cell, so a monoculture on one cell
-                        // starves itself (monoculture-starves). No grid -> unchanged terrain
-                        // quality.
-                        if (m_soilGrid) {
-                            const int nut = luminumbra::foliage::NutrientAt(*m_soilGrid,
-                                                                            p.x,
-                                                                            p.z,
-                                                                            foliageOriginX,
-                                                                            foliageOriginZ,
-                                                                            kFoliageFieldCell);
-                            // NutrientAt is milli-of-milli (kSoilBaseline == 1.0 nutrient), so
-                            // normalise by kSoilBaseline (NOT 1000) to a [0,1] fraction before
-                            // blending.
-                            const float nutFrac =
-                                static_cast<float>(nut) /
-                                static_cast<float>(luminumbra::foliage::kSoilBaseline);
-                            s.soil_quality = luminumbra::foliage::clamp01(s.soil_quality * 0.5f +
-                                                                          nutFrac * 0.5f);
-                        }
-                        s.temperature = temp;
-                        // Real day/night light from the sim clock. Triangular day
-                        // curve peaking at noon, with a twilight floor so growth slows (not halts)
-                        // at night. kTicksPerDay = 20-min day @30Hz (mirrors the circadian slot).
-                        constexpr std::uint64_t kTicksPerDay = 30ull * 60ull * 20ull;
-                        const float tod01 =
-                            m_activeRegionsEnabled
-                                ? static_cast<float>(m_worldClock.solar_phase(current_tick))
-                                : static_cast<float>(current_tick % kTicksPerDay) /
-                                      static_cast<float>(kTicksPerDay);
-                        const float noonDist = tod01 < 0.5f ? (0.5f - tod01) : (tod01 - 0.5f);
-                        const float day = 1.0f - 2.0f * noonDist; // 0 at midnight -> 1 at noon
-                        s.light = luminumbra::foliage::clamp01(0.15f + 0.85f * day);
-                        //  (season): a deterministic ANNUAL temperature swing folded onto the
-                        //  terrain
-                        // temp so growth varies across the year — colder in winter (slower growth +
-                        // cold stress), warmer in summer. Triangular (libm-free) over a year of
-                        // kSeasonDays in-game days; tick-based -> run==replay (kSeasonSeedOffset 37
-                        // reserved, no RNG). Only opt-in plant rosters run this, so the canonical
-                        // (no-plant) world is unchanged.
-                        constexpr std::uint64_t kSeasonDays = 8ull;
-                        const std::uint64_t kTicksPerYear = kTicksPerDay * kSeasonDays;
-                        const float season01 =
-                            m_activeRegionsEnabled
-                                ? static_cast<float>(m_worldClock.year_phase(current_tick))
-                                : static_cast<float>(current_tick % kTicksPerYear) /
-                                      static_cast<float>(kTicksPerYear);
-                        const float midDist =
-                            season01 < 0.5f ? (0.5f - season01) : (season01 - 0.5f);
-                        const float warmth =
-                            1.0f - 2.0f * midDist;                // 0 = midwinter -> 1 = midsummer
-                        constexpr float kSeasonAmplitude = 0.30f; // +-0.15 temperature swing
-                        s.temperature = luminumbra::foliage::clamp01(
-                            s.temperature + (warmth - 0.5f) * kSeasonAmplitude);
-                        return s;
-                    };
-                luminumbra::foliage::RunPlantGrowthSystemOnTick(
-                    foliage_registry, current_tick, plant_env, foliage_gate);
+                if (!m_plantTerrainCache) {
+                    m_plantTerrainCache =
+                        std::make_unique<luminumbra::foliage::PlantTerrainCache>();
+                }
+                m_plantTerrainCache->BeginTick(m_worldSystem.get());
+                const auto plant_env = [this, current_tick](
+                                           const Luminumbra::Components::TransformComponent& tf) {
+                    luminumbra::foliage::PlantEnvSample s;
+                    const Luminumbra::Vec3 p = tf.position;
+                    // Moisture: weather precipitation (rain -> growth) + irrigation (player
+                    // watering).
+                    const float precip =
+                        m_weatherSystem ? m_weatherSystem->PrecipitationAt(p) : 0.0f;
+                    s.moisture = luminumbra::foliage::clamp01(0.30f + precip * 0.70f);
+                    // fold the freshly-updated IRRIGATION grid (milli 0..1000) into moisture —
+                    // watered cells grow better (watered-beats-dry). No grid -> unchanged.
+                    if (m_activeRegionsEnabled || m_irrigationGrid) {
+                        const int moist = FoliageStep::Sample(*this, p, false);
+                        s.moisture = luminumbra::foliage::clamp01(
+                            s.moisture + static_cast<float>(moist) / 1000.0f * 0.5f);
+                    }
+                    const auto terrain = m_plantTerrainCache->At(m_worldSystem.get(), p.x, p.z);
+                    s.soil_quality = terrain.soil;
+                    // fold the freshly-updated SOIL-NUTRIENT grid (milli 0..1000) into soil
+                    // quality. Foragers/feeders DEPLETE the cell, so a monoculture on one cell
+                    // starves itself (monoculture-starves). No grid -> unchanged terrain
+                    // quality.
+                    if ((m_activeRegionsEnabled && m_foliageStep->pages.soil().initialized(
+                                                       luminumbra::foliage::FoliageCell(p))) ||
+                        m_soilGrid) {
+                        const int nut = FoliageStep::Sample(*this, p, true);
+                        // NutrientAt is milli-of-milli (kSoilBaseline == 1.0 nutrient), so
+                        // normalise by kSoilBaseline (NOT 1000) to a [0,1] fraction before
+                        // blending.
+                        const float nutFrac =
+                            static_cast<float>(nut) /
+                            static_cast<float>(luminumbra::foliage::kSoilBaseline);
+                        s.soil_quality =
+                            luminumbra::foliage::clamp01(s.soil_quality * 0.5f + nutFrac * 0.5f);
+                    }
+                    s.temperature = terrain.temperature;
+                    // Real day/night light from the sim clock. Triangular day
+                    // curve peaking at noon, with a twilight floor so growth slows (not halts)
+                    // at night. kTicksPerDay = 20-min day @30Hz (mirrors the circadian slot).
+                    constexpr std::uint64_t kTicksPerDay = 30ull * 60ull * 20ull;
+                    const float tod01 =
+                        m_activeRegionsEnabled
+                            ? static_cast<float>(m_worldClock.solar_phase(current_tick))
+                            : static_cast<float>(current_tick % kTicksPerDay) /
+                                  static_cast<float>(kTicksPerDay);
+                    const float noonDist = tod01 < 0.5f ? (0.5f - tod01) : (tod01 - 0.5f);
+                    const float day = 1.0f - 2.0f * noonDist; // 0 at midnight -> 1 at noon
+                    s.light = luminumbra::foliage::clamp01(0.15f + 0.85f * day);
+                    //  (season): a deterministic ANNUAL temperature swing folded onto the
+                    //  terrain
+                    // temp so growth varies across the year — colder in winter (slower growth +
+                    // cold stress), warmer in summer. Triangular (libm-free) over a year of
+                    // kSeasonDays in-game days; tick-based -> run==replay (kSeasonSeedOffset 37
+                    // reserved, no RNG). Only opt-in plant rosters run this, so the canonical
+                    // (no-plant) world is unchanged.
+                    constexpr std::uint64_t kSeasonDays = 8ull;
+                    const std::uint64_t kTicksPerYear = kTicksPerDay * kSeasonDays;
+                    const float season01 =
+                        m_activeRegionsEnabled
+                            ? static_cast<float>(m_worldClock.year_phase(current_tick))
+                            : static_cast<float>(current_tick % kTicksPerYear) /
+                                  static_cast<float>(kTicksPerYear);
+                    const float midDist = season01 < 0.5f ? (0.5f - season01) : (season01 - 0.5f);
+                    const float warmth = 1.0f - 2.0f * midDist; // 0 = midwinter -> 1 = midsummer
+                    constexpr float kSeasonAmplitude = 0.30f;   // +-0.15 temperature swing
+                    s.temperature = luminumbra::foliage::clamp01(
+                        s.temperature + (warmth - 0.5f) * kSeasonAmplitude);
+                    return s;
+                };
+                if (elapsed_consumers) {
+                    luminumbra::foliage::RunRegionalPlantGrowthOnTick(
+                        foliage_registry,
+                        current_tick,
+                        plant_env,
+                        foliage_gate,
+                        m_foliageStep->growth_entities);
+                } else {
+                    luminumbra::foliage::RunPlantGrowthSystemOnTick(
+                        foliage_registry, current_tick, plant_env, foliage_gate);
+                }
+                m_plantTerrainCache->EndTick();
             }
 
             // 7. LIVING-WORLD SYSTEMS: pollination / disease / fire / wildlife-grazing /
@@ -1343,28 +3001,13 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                     m_windFieldSystem ? m_windFieldSystem->SampleWind(m_metadata.spawnPoint)
                                       : ::Luminumbra::Vec2(0.0f);
 
-                budget.Next(Stage::Pollination, [&] {
-                    return SimParticipantCount<TelemetryComp::PollinationTag,
-                                               TelemetryComp::PlantGenomeComponent,
-                                               TelemetryComp::PlantGrowthComponent,
-                                               TelemetryComp::TransformComponent,
-                                               TelemetryComp::PollinationComponent>(
-                        foliage_registry);
-                });
-                if (!foliage_registry.view<Comp::PlantGenomeComponent>().empty())
-                    fol::RunPollinationOnTick(foliage_registry,
-                                              current_tick,
-                                              windXZ,
-                                              0,
-                                              m_plantMutationRate,
-                                              foliage_gate);
-                budget.Next(Stage::Disease, [&] {
-                    return SimParticipantCount<TelemetryComp::PlantTag,
-                                               TelemetryComp::PlantHealthComponent,
-                                               TelemetryComp::TransformComponent>(foliage_registry);
-                });
-                if (!foliage_registry.view<Comp::PlantHealthComponent>().empty())
-                    fol::RunPlantDiseaseOnTick(foliage_registry, current_tick, 0, foliage_gate);
+                m_ecologySchedule->RunPlantEcology(foliage_registry,
+                                                   current_tick,
+                                                   foliage_gate,
+                                                   windXZ,
+                                                   m_plantMutationRate,
+                                                   elapsed_consumers,
+                                                   budget);
                 //  germination: ripe plants senesce -> annual dies + reseeds, perennial
                 // resets + reseeds (child genome = the pollination cross, computed just above, or
                 // self). Runs AFTER pollination so next_genome is fresh. Opt-in via
@@ -1380,8 +3023,13 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                                                        std::uint64_t& id) {
                         return FoliageStep::AllocateIdentity(*this, current_tick, foliage_step, id);
                     };
-                    fol::RunCropLifecycleOnTick(
-                        foliage_registry, current_tick, 0, foliage_gate, allocate_identity);
+                    if (elapsed_consumers) {
+                        fol::RunCropLifecycleRegional(
+                            foliage_registry, current_tick, foliage_gate, 0, allocate_identity);
+                    } else {
+                        fol::RunCropLifecycleOnTick(
+                            foliage_registry, current_tick, 0, foliage_gate, allocate_identity);
+                    }
                     if (m_regionFault) {
                         return i + 1;
                     }
@@ -1391,39 +3039,48 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                                                TelemetryComp::TransformComponent>(foliage_registry);
                 });
                 if (!foliage_registry.view<Comp::CombustibleComponent>().empty()) {
-                    std::vector<luminumbra::sim::FireIgnitionSource> weather_ignitions;
-                    if (m_weatherSystem) {
-                        for (const Systems::StrikeEvent& strike :
-                             m_weatherSystem->StrikesThisTick()) {
-                            weather_ignitions.push_back({
-                                glm::vec2(strike.world_x, strike.world_z),
-                                3.0f + strike.magnitude * 5.0f,
-                                std::max(0.25f, strike.magnitude),
-                            });
-                        }
-                    }
-                    luminumbra::sim::RunFireSpreadOnTick(
-                        foliage_registry, current_tick, windXZ, weather_ignitions, foliage_gate);
+                    EcologySchedule::SpreadFire(*this,
+                                                foliage_registry,
+                                                current_tick,
+                                                windXZ,
+                                                foliage_gate,
+                                                creature_admission,
+                                                elapsed_consumers);
                 }
                 budget.Next(Stage::Grazing, [&] {
                     return SimParticipantCount<TelemetryComp::GrazeableComponent,
                                                TelemetryComp::TransformComponent>(foliage_registry);
                 });
-                if (!foliage_registry.view<Comp::GrazeableComponent>().empty())
-                    luminumbra::ai::RunWildlifeFoliageOnTick(foliage_registry,
-                                                             current_tick,
-                                                             m_wildlifeFoliageTuning,
-                                                             foliage_gate,
-                                                             creature_admission);
+                if (!foliage_registry.view<Comp::GrazeableComponent>().empty()) {
+                    if (elapsed_consumers) {
+                        luminumbra::ai::RunWildlifeFoliageOnTick<true>(foliage_registry,
+                                                                       current_tick,
+                                                                       m_wildlifeFoliageTuning,
+                                                                       foliage_gate,
+                                                                       creature_admission);
+                    } else {
+                        luminumbra::ai::RunWildlifeFoliageOnTick(foliage_registry,
+                                                                 current_tick,
+                                                                 m_wildlifeFoliageTuning,
+                                                                 foliage_gate,
+                                                                 creature_admission);
+                    }
+                }
                 budget.Next(Stage::Lifespan, [&] {
                     return SimParticipantCount<TelemetryComp::MortalComponent>(foliage_registry);
                 });
-                if (!foliage_registry.view<Comp::MortalComponent>().empty())
-                    luminumbra::ai::RunLifespanOnTick(
-                        foliage_registry, current_tick, foliage_gate, creature_admission);
+                if (!foliage_registry.view<Comp::MortalComponent>().empty()) {
+                    if (elapsed_consumers) {
+                        luminumbra::ai::RunLifespanOnTick<true>(
+                            foliage_registry, current_tick, foliage_gate, creature_admission);
+                    } else {
+                        luminumbra::ai::RunLifespanOnTick(
+                            foliage_registry, current_tick, foliage_gate, creature_admission);
+                    }
+                }
             }
             {
-                auto& living_registry = foliage_step ? foliage_registry : m_registry;
+                auto& living_registry = foliage_registry;
                 namespace Comp = Luminumbra::Components;
                 // Herd alarm: propagate collective vigilance among same-role creatures. The brain
                 // (slot 2e) sets AlarmComponent.alarmed when a prey senses a threat and reads the
@@ -1431,26 +3088,37 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                 budget.Next(Stage::Alarm, [&] {
                     return SimParticipantCount<TelemetryComp::AlarmComponent,
                                                TelemetryComp::CreatureComponent,
-                                               TelemetryComp::TransformComponent>(living_registry);
+                                               TelemetryComp::TransformComponent>(foliage_registry);
                 });
                 if (!living_registry.view<Comp::AlarmComponent>().empty())
                     luminumbra::ai::RunHerdAlarmOnTick(
                         living_registry,
                         static_cast<float>(m_simulationClock.fixed_dt()),
-                        creature_admission);
+                        creature_admission,
+                        elapsed_consumers);
                 // Decomposition: dead creatures decay + release nutrient (consumed by the soil
                 // loop).
-                budget.Next(Stage::Decay, [&] {
-                    return SimParticipantCount<TelemetryComp::DecayComponent>(living_registry);
-                });
-                if (!living_registry.view<Comp::DecayComponent>().empty())
-                    luminumbra::ai::RunDecompositionOnTick(
-                        living_registry, current_tick, creature_admission, foliage_gate);
+                // A detached stage is cleared and re-copied each tick. Borrow the live
+                // roster (same handles) so the copy's signals never churn index nodes.
+                const auto& decay_participants = luminumbra::ai::DecompositionParticipants(
+                    foliage_step ? m_registry : living_registry);
+                budget.Next(Stage::Decay, [&] { return decay_participants.size(); });
+                // A detached stage is bounded by its staged decay pool as well as the live roster.
+                luminumbra::ai::RunDecompositionStage(living_registry,
+                                                      current_tick,
+                                                      creature_admission,
+                                                      foliage_gate,
+                                                      decay_participants,
+                                                      foliage_step,
+                                                      elapsed_consumers);
+                auto& assignment_registry = elapsed_consumers ? living_registry : m_registry;
+                const auto* elapsed_gate = elapsed_consumers ? &foliage_gate : nullptr;
                 // Circadian: diurnal/nocturnal activity from a tick-derived day fraction.
                 budget.Next(Stage::Circadian, [&] {
-                    return SimParticipantCount<TelemetryComp::CircadianComponent>(m_registry);
+                    return SimParticipantCount<TelemetryComp::CircadianComponent>(
+                        assignment_registry);
                 });
-                if (!m_registry.view<Comp::CircadianComponent>().empty()) {
+                if (!assignment_registry.view<Comp::CircadianComponent>().empty()) {
                     constexpr std::uint64_t kTicksPerDay =
                         30ull * 60ull * 20ull; // 20-min day @30Hz
                     const float tod01 =
@@ -1458,18 +3126,22 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                             ? static_cast<float>(m_worldClock.solar_phase(current_tick))
                             : static_cast<float>(current_tick % kTicksPerDay) /
                                   static_cast<float>(kTicksPerDay);
-                    luminumbra::ai::RunCircadianOnTick(
-                        m_registry, tod01, m_circadianAmplitude, creature_admission);
+                    luminumbra::ai::RunCircadianOnTick(assignment_registry,
+                                                       tod01,
+                                                       m_circadianAmplitude,
+                                                       creature_admission,
+                                                       elapsed_gate);
                 }
                 // Territory: claim home + emit a homing bias (movement blends it like
                 // mate-seeking).
                 budget.Next(Stage::Territory, [&] {
                     return SimParticipantCount<TelemetryComp::TerritoryComponent,
-                                               TelemetryComp::TransformComponent>(m_registry);
+                                               TelemetryComp::TransformComponent>(
+                        assignment_registry);
                 });
-                if (!m_registry.view<Comp::TerritoryComponent>().empty())
+                if (!assignment_registry.view<Comp::TerritoryComponent>().empty())
                     luminumbra::ai::RunTerritoryOnTick(
-                        m_registry, current_tick, creature_admission);
+                        assignment_registry, current_tick, creature_admission, elapsed_gate);
                 // Predator pack: flanking coordination (a pack surrounds the prey).
                 budget.Next(Stage::Packs, [&] {
                     return SimParticipantCount<TelemetryComp::PackHunterComponent,
@@ -1478,29 +3150,32 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
                 });
                 if (!living_registry.view<Comp::PackHunterComponent>().empty())
                     luminumbra::ai::RunPredatorPackOnTick(
-                        living_registry, current_tick, creature_admission);
+                        living_registry, current_tick, creature_admission, elapsed_gate);
                 // Migration: seasonal drive toward a moving target (tick-derived year fraction).
                 budget.Next(Stage::Migration, [&] {
                     return SimParticipantCount<TelemetryComp::MigratoryComponent,
-                                               TelemetryComp::TransformComponent>(m_registry);
+                                               TelemetryComp::TransformComponent>(
+                        assignment_registry);
                 });
-                if (!m_registry.view<Comp::MigratoryComponent>().empty()) {
+                if (!assignment_registry.view<Comp::MigratoryComponent>().empty()) {
                     constexpr std::uint64_t kTicksPerYear = 30ull * 60ull * 60ull; // ~1h year @30Hz
                     const float season01 =
                         m_activeRegionsEnabled
                             ? static_cast<float>(m_worldClock.spring_phase(current_tick))
                             : static_cast<float>(current_tick % kTicksPerYear) /
                                   static_cast<float>(kTicksPerYear);
-                    luminumbra::ai::RunMigrationOnTick(m_registry, season01, creature_admission);
+                    luminumbra::ai::RunMigrationOnTick(
+                        assignment_registry, season01, creature_admission, elapsed_gate);
                 }
             }
 
             const auto deliver_events = [&] {
                 budget.Next(Stage::Events, [&] { return m_simulationEventBus.pending_count(); });
                 if (m_activeRegionsEnabled) {
-                    m_simulationEventBus.drain(current_tick, [this] { return !m_regionFault; });
+                    m_simulationEventBus.drain_without_capture(current_tick,
+                                                               [this] { return !m_regionFault; });
                 } else {
-                    m_simulationEventBus.drain(current_tick);
+                    m_simulationEventBus.drain_without_capture(current_tick);
                 }
                 budget.Finish();
             };
@@ -1510,23 +3185,38 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
             if (m_regionFault)
                 return i + 1;
             if (m_activeRegionsEnabled) {
-                PublishRegionCompletedWork(
-                    field_candidate, scheduled_energy, defer_water_authority);
+                PublishRegionConsumers(field_candidate, scheduled_energy, defer_water_authority);
             } else {
                 SettleWaterAuthority(defer_water_authority);
             }
-            m_regionalFieldView = nullptr;
             if (foliage_step) {
                 foliage_step->Commit(*this);
                 // Callbacks use the live registry. Publish first so they observe
                 // same-tick births/deaths and their writes cannot be overwritten.
                 // Foliage IDs reach the shared allocator before callback allocations.
                 deliver_events();
-                SettleWaterAuthority(defer_water_authority);
-                if (m_regionFault) {
-                    return i + 1;
+                if (!m_authorityProfile.regional_water) {
+                    SettleWaterAuthority(defer_water_authority);
                 }
+            } else if (m_activeRegionsEnabled) {
+                m_foliageStep->CompleteIdleTicks(*this);
             }
+            if (m_regionFault) {
+                return i + 1;
+            }
+            UpdateRegionalWaterFromSimulation();
+            // All tick consumers/callbacks have finished and staged decay is live.
+            // Later hash/render consumers build fresh views of the published roster.
+            luminumbra::ai::CleanupNewbornCarcasses(m_registry);
+            // Foliage callbacks and regional water can still refuse after their registry
+            // publication. Keep ambient authority staged until every consumer succeeds.
+            PublishRegionCompletedWork(scheduled_energy, defer_water_authority);
+            if (field_candidate) {
+                m_activeRegionLedger.commit_owner_adoption();
+                m_fieldPages.adopt_weather_state(*field_candidate);
+                m_fieldPages.adopt_scheduled_pages(std::move(*field_candidate));
+            }
+            m_regionalFieldView = nullptr;
         } catch (const std::exception& error) {
             if (!m_activeRegionsEnabled)
                 throw;
@@ -1536,6 +3226,9 @@ std::uint32_t GameSession::TickSimulation(double frame_dt, bool defer_water_auth
             if (!m_activeRegionsEnabled)
                 throw;
             LatchRegionFault(current_tick, "Unknown simulation consumer fault");
+            return i + 1;
+        }
+        if (FoliageStep::PauseBatch(*this, prior_clock, i + 1)) {
             return i + 1;
         }
     }
@@ -1837,10 +3530,9 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
 
     // 1. Create the World System
     m_worldSystem =
-        std::make_unique<Systems::SHIELD_WorldSystem>(m_jobSystem, nullptr, params, world_seed);
-    // Worldgen seam for audio-raycast surface materials (non-owning; physics
-    // is destroyed before the world system by member order, so the pointer
-    // cannot dangle).
+        std::make_shared<Systems::SHIELD_WorldSystem>(m_jobSystem, nullptr, params, world_seed);
+    // Physics borrows the world for procedural audio queries. Teardown detaches
+    // this pointer before releasing the world's session services.
     m_physicsSystem->set_world_system(m_worldSystem.get());
     LUMINUMBRA_CORE_INFO("World system initialized for seed {}.", world_seed);
 
@@ -1865,7 +3557,7 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     // 5.  : the deterministic weather core. Pure function of the world
     //    seed (uses seed+12 for its pressure/climate noise + storm schedule);
     //    updated per tick AFTER wind (advects storm cells by the wind grid).
-    m_weatherSystem = std::make_unique<Systems::WeatherSystem>(world_seed);
+    m_weatherSystem = std::move(prepared.loaded.weather_system);
     LUMINUMBRA_CORE_INFO("Weather system initialized.");
 
     // 6.: the deterministic Aether scalar field. Pure function of the
@@ -1922,13 +3614,13 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
 }
 
 bool GameSession::LoadWorld(const std::string& worldId) {
-    if (!IsSimulationTickBoundary())
+    if (FoliageStep::LoadPending(*this) || !IsSimulationTickBoundary())
         return false;
     return AdoptPreparedWorld(PrepareWorldLoad(CaptureWorldPreparationOptions(), worldId));
 }
 
 bool GameSession::LoadWorldFrom(const std::string& worldId, const fs::path& save_root) {
-    if (!IsSimulationTickBoundary())
+    if (FoliageStep::LoadPending(*this) || !IsSimulationTickBoundary())
         return false;
     auto options = CaptureWorldPreparationOptions();
     options.save_root = save_root;
@@ -2020,6 +3712,8 @@ GameSession::PrepareWorldLoad(const WorldPreparationOptions& options,
                                                 ? ResolveWorldSeed(saved.metadata.seed, 0)
                                                 : saved.metadata.resolvedSeed);
     auto state_options = options;
+    state_options.owner_world_seed = static_cast<std::uint32_t>(prepared->world_seed);
+    state_options.owner_preset_identity = preset.preset_content_hash;
     if (options.active_regions) {
         TerrainGenParams params = preset.params;
         ClampTerrainParams(params);
@@ -2089,10 +3783,9 @@ bool GameSession::AdoptLoadedWorld(WorldPreparation& prepared) {
     m_physicsSystem->startup();
 
     m_worldSystem =
-        std::make_unique<Systems::SHIELD_WorldSystem>(m_jobSystem, nullptr, params, world_seed);
-    // Worldgen seam for audio-raycast surface materials (non-owning; physics
-    // is destroyed before the world system by member order, so the pointer
-    // cannot dangle).
+        std::make_shared<Systems::SHIELD_WorldSystem>(m_jobSystem, nullptr, params, world_seed);
+    // Physics borrows the world for procedural audio queries. Teardown detaches
+    // this pointer before releasing the world's session services.
     m_physicsSystem->set_world_system(m_worldSystem.get());
     m_waterSystem = std::make_unique<Systems::WaterSystem>(m_jobSystem, m_worldSystem.get());
     m_worldSystem->SetWaterSystem(m_waterSystem.get());
@@ -2107,6 +3800,7 @@ bool GameSession::AdoptLoadedWorld(WorldPreparation& prepared) {
     // fields at the saved absolute tick in LoadWorldStateFrom, before any tick.
     m_windFieldSystem = std::make_unique<Systems::WindFieldSystem>(world_seed);
     m_weatherSystem = std::make_unique<Systems::WeatherSystem>(world_seed);
+    m_weatherSystem->LockSchedule(); // schedules install only through PrepareWeatherSystem
     m_aetherFieldSystem = std::make_unique<Systems::AetherFieldSystem>(world_seed);
 
     // unlike the re-derivable trio above, the stateful
@@ -2173,6 +3867,18 @@ void GameSession::RunRegionScheduler(std::uint64_t current_tick) {
         std::optional<std::set<RegionKey>> owned_regions;
         std::optional<Persistence::RegionDigestOperation> digest_operation;
         try {
+            // Publish the representative at the counted boundary, not during
+            // host preflight or restored boot. A refused preparation and a
+            // save/reopen checkpoint must retain the last committed anchor.
+            if (m_pendingLocalSimulationAnchor) {
+                m_activeRegionLedger.set_local_anchor(*m_pendingLocalSimulationAnchor);
+                m_pendingLocalSimulationAnchor.reset();
+            }
+            if (SimulationHostIntegrationEnabled() && m_replicatedSimulationAnchors &&
+                !m_replicatedSimulationAnchors->empty() &&
+                ActiveRegionLedger::valid_anchor(m_replicatedSimulationAnchors->front())) {
+                m_activeRegionLedger.set_local_anchor(m_replicatedSimulationAnchors->front());
+            }
             m_regionSchedule = m_activeRegionLedger.schedule(
                 m_worldClock,
                 anchors,
@@ -2204,7 +3910,7 @@ void GameSession::RunRegionScheduler(std::uint64_t current_tick) {
                                 static_cast<char>((age->second >> (8 * i)) & 255));
                     }
                     std::uint64_t digest = 0;
-                    RunWorkerBoundary(m_jobSystem, [&] {
+                    RunWorkerBoundary(m_jobSystem, "region-freeze-digest", [&] {
                         if (!digest_operation) {
                             digest_operation.emplace(directory, m_regionRequiresIndex);
                         }
@@ -2230,6 +3936,10 @@ void GameSession::RunRegionScheduler(std::uint64_t current_tick) {
                                     entity);
                             owned_regions->insert({owner.owner_x, owner.owner_z});
                         }
+                    }
+                    if (m_authorityProfile.residency_free_eviction) {
+                        // Anchors refresh proximity; the ledger retains durable edits.
+                        return owned_regions->contains(key);
                     }
                     return owned_regions->contains(key) ||
                            (m_worldSystem && m_worldSystem->has_region_members(key.x, key.z));
@@ -2299,14 +4009,16 @@ bool HasDueWeatherBoundary(RegionKey owner,
 } // namespace
 
 std::optional<FieldPageState> GameSession::PrepareScheduledFieldPages(std::uint64_t tick) {
+    m_regionalFieldActivationVisits = 0;
     m_regionalWeatherParticipating = false;
     m_regionalWeatherProjectionCount = 0;
     m_regionalWeatherScanCount = 0;
     m_regionalWeatherScheduleVisits = 0;
     m_regionalWeatherProjectionVisitCount = 0;
-    // Empty authority retains the legacy weather path, including its save bytes.
-    if (!m_activeRegionsEnabled || !m_worldSystem || !m_fieldPages.has_ambient())
+    if (!m_activeRegionsEnabled || !m_worldSystem)
         return std::nullopt;
+    if (!m_activeRegionLedger.prepare_owner_adoption({}))
+        throw std::runtime_error("Regional weather owner reset refused");
     const auto& records = m_activeRegionLedger.records();
     const auto refresh_boundary = [this](RegionKey changed) {
         // Stored velocity is capped at 32 m/s, so only immediate neighbours can target it.
@@ -2354,7 +4066,7 @@ std::optional<FieldPageState> GameSession::PrepareScheduledFieldPages(std::uint6
         }
         return false;
     }();
-    if (m_fieldPages.page_count() == 0 && !weather_due && !boundary_due)
+    if (due.empty() && m_fieldPages.page_count() == 0 && !weather_due && !boundary_due)
         return std::nullopt;
     std::set<RegionKey> page_owners(due.begin(), due.end());
     for (const auto& [shift, owners] : m_regionalAmbientOwners) {
@@ -2363,25 +4075,82 @@ std::optional<FieldPageState> GameSession::PrepareScheduledFieldPages(std::uint6
         }
     }
     const std::vector<RegionKey> page_participants(page_owners.begin(), page_owners.end());
-    const auto previous = m_fieldPages.page_count() == 0
-                              ? FieldPageState{}
-                              : m_fieldPages.scheduled_snapshot(page_participants);
-    if (previous.page_count() == 0 && !weather_due && !boundary_due)
+    const auto previous = m_fieldPages.scheduled_snapshot(page_participants);
+    if (due.empty() && previous.page_count() == 0 && !weather_due && !boundary_due)
         return std::nullopt;
     // The candidate holds only the participating pages, so a tick copies a bounded snapshot rather
     // than the whole store. The live state stays untouched even if a later consumer or work
     // publication fails; publication assigns the stepped pages back without allocating.
     auto next = previous;
     const auto seed = static_cast<std::uint64_t>(m_numericSeed);
-    const auto work = next.step_scheduled(records, due, seed, tick, &previous);
+    std::map<RegionKey, std::uint64_t> activation_work;
+    // The schedule bounds this pass. Each owner has at most 22 x 22 ambient cells;
+    // activation checks the combined live/staged page cap before allocating its nodes.
+    for (const auto owner : due) {
+        ++m_regionalFieldActivationVisits;
+        const auto found = records.find(owner);
+        if (found == records.end() || found->second.state == RegionState::Frozen)
+            continue;
+        const auto initialized = m_fieldPages.owned_initialized_cells(owner);
+        if (!next.activate_region(owner, seed, tick))
+            throw std::runtime_error("Regional ambient activation refused");
+        const auto added = next.owned_initialized_cells(owner) - initialized;
+        if (added != 0)
+            activation_work.emplace(owner, added);
+    }
+    auto work = next.step_scheduled(records, due, seed, tick, &previous);
+    for (const auto& [owner, updates] : activation_work)
+        work[owner] += updates;
     // A shared physical page can contain only frozen cells. It contributes no candidate work.
     if (work.empty() && !weather_due && !boundary_due)
         return std::nullopt;
     m_regionalWeatherParticipating = true;
     next.begin_weather_update(m_fieldPages);
+    if (!m_fieldPages.has_ambient())
+        StageProceduralStorms(next, tick);
     for (const auto& [owner, updates] : work)
         m_regionCompletedWork.push_back(RegionWork{owner, 0, 0, 0, updates});
     return next;
+}
+
+void GameSession::StageProceduralStorms(FieldPageState& fields, std::uint64_t tick) {
+    if (!m_weatherSystem || m_weatherSchedule)
+        return;
+    const auto& storms = m_weatherSystem->StormCells();
+    if (storms.size() > static_cast<std::size_t>(Systems::kMaxStormCells))
+        throw std::runtime_error("Procedural storm admission refused");
+    m_regionalWeatherScanCount += storms.size();
+    // Handover runs once, before binding the first ambient candidate. Both the scan
+    // and owner storage are bounded by the existing 16-cell procedural storm cap.
+    std::vector<RegionKey> owners;
+    owners.reserve(storms.size());
+    for (const auto& storm : storms) {
+        if (storm.spawn_tick >= tick || tick - 1 - storm.spawn_tick >= storm.lifetime_ticks)
+            throw std::runtime_error("Procedural storm age refused");
+        const auto owner =
+            ActiveRegionLedger::region_at(Vec3(storm.center_world.x, 0.0f, storm.center_world.y));
+        fields.stage_weather_owner(owner).storms.push_back(
+            {owner,
+             std::bit_cast<std::uint32_t>(storm.center_world.x),
+             std::bit_cast<std::uint32_t>(storm.center_world.y),
+             std::bit_cast<std::uint32_t>(storm.velocity.x),
+             std::bit_cast<std::uint32_t>(storm.velocity.y),
+             std::bit_cast<std::uint32_t>(storm.intensity),
+             storm.spawn_tick,
+             storm.lifetime_ticks,
+             storm.seed_salt,
+             static_cast<std::uint32_t>(tick - 1 - storm.spawn_tick)});
+        owners.push_back(owner);
+    }
+    std::sort(owners.begin(), owners.end());
+    owners.erase(std::unique(owners.begin(), owners.end()), owners.end());
+    if (!fields.prepare_weather_update())
+        throw std::runtime_error("Procedural storm state admission refused");
+    m_regionalWeatherScanCount += fields.weather_validation_visits();
+    if (!m_activeRegionLedger.prepare_owner_adoption(owners))
+        throw std::runtime_error("Procedural storm owner admission refused");
+    // The completed tick's strikes have already been delivered. The first regional
+    // tick schedules only its own strikes, using each adopted storm's active age.
 }
 
 GameSession::RegionalEnergyStep* GameSession::AdvanceEnergy(std::uint64_t tick) {
@@ -2427,13 +4196,15 @@ GameSession::RegionalEnergyStep* GameSession::AdvanceEnergy(std::uint64_t tick) 
     return &step;
 }
 
-void GameSession::PublishRegionCompletedWork(FieldPageState* fields,
-                                             RegionalEnergyStep* energy,
-                                             bool defer_water_authority) {
+void GameSession::PublishRegionConsumers(FieldPageState* fields,
+                                         RegionalEnergyStep* energy,
+                                         bool defer_water_authority) {
     static_assert(std::is_nothrow_move_assignable_v<FieldPageState>);
     m_regionalFieldView = fields;
-    // Water observers still see the original registry and committed regional state.
-    SettleWaterAuthority(defer_water_authority);
+    // Preserve legacy observer ordering. Regional water settles after foliage and events.
+    if (!m_authorityProfile.regional_water) {
+        SettleWaterAuthority(defer_water_authority);
+    }
     if (m_regionFault) {
         throw std::runtime_error("Water authority settlement refused");
     }
@@ -2445,11 +4216,21 @@ void GameSession::PublishRegionCompletedWork(FieldPageState* fields,
                              : std::span<const std::pair<RegionKey, std::uint64_t>>{};
     const auto next_id =
         foliage ? foliage->registry.next_id() : m_activeRegionLedger.next_persistent_id();
+    // Validate all known work before publishing foliage or energy. A consumer may have
+    // invalidated an owner; final admission also rechecks callbacks and regional water.
     if (!m_activeRegionLedger.prepare_energy_work(ages, m_regionCompletedWork, next_id)) {
         throw std::runtime_error("Regional registers refused");
     }
     if (foliage) {
-        foliage->registry.PreparePublication(m_registry);
+        for (const auto& [key, token] : foliage->windows.resumes) {
+            const auto found = m_activeRegionLedger.records().find(key);
+            if (found == m_activeRegionLedger.records().end() ||
+                found->second.state == RegionState::Frozen || token == 0 ||
+                found->second.frozen_at != token) {
+                throw std::runtime_error("Stale foliage resume token");
+            }
+        }
+        foliage->PreparePublication(*this);
     }
     // Backend bindings and weather projections can allocate. Prepare them against
     // the candidate before publishing any regional registers or foliage payloads.
@@ -2459,22 +4240,48 @@ void GameSession::PublishRegionCompletedWork(FieldPageState* fields,
         BindRegionalFieldQueries();
         ProjectRegionalWeather(m_worldClock.tick(), false);
     }
+    // Callbacks need ages and IDs now, but work remains private until ambient commit.
+    // The full preparation above already reserved the bounded publication scratch.
+    if (!m_activeRegionLedger.prepare_energy_work(ages, {}, next_id)) {
+        throw std::runtime_error("Regional registers refused");
+    }
     m_activeRegionLedger.commit_energy_work();
     if (energy) {
         energy->transaction.commit();
     }
     if (fields) {
-        m_fieldPages.adopt_weather_state(*fields);
         m_fieldPages.adopt_scent_state(*fields);
         if (fields->scent_capture_visits() != 0) {
             fields->reuse_scent_buffers(m_scentChangeBuffers);
         }
-        m_fieldPages.adopt_scheduled_pages(std::move(*fields));
     }
     if (std::exchange(m_scentRecenterPending, false)) {
         // Event callbacks can move the spawn after capture; project the committed candidate.
         RestoreRegionalScent();
     }
+}
+
+void GameSession::PublishRegionCompletedWork(RegionalEnergyStep* energy,
+                                             bool defer_water_authority) {
+    if (!m_activeRegionsEnabled) {
+        return;
+    }
+    // Consumers already published scent, foliage, energy ages and foliage IDs before callbacks.
+    // Publish the combined totals exactly once, including this tick's water.
+    if (m_authorityProfile.regional_water) {
+        SettleWaterAuthority(defer_water_authority);
+    }
+    if (m_regionFault) {
+        throw std::runtime_error("Water authority settlement refused");
+    }
+    // Reuse only participating ages, preserving the sparse publication diagnostic
+    // across the final work pass. These ages were already admitted before callbacks.
+    const auto ages = energy ? energy->transaction.ages()
+                             : std::span<const std::pair<RegionKey, std::uint64_t>>{};
+    if (!m_activeRegionLedger.prepare_energy_work(ages, m_regionCompletedWork)) {
+        throw std::runtime_error("Regional registers refused");
+    }
+    m_activeRegionLedger.commit_energy_work();
     m_regionCompletedWork.clear();
 }
 
@@ -2508,6 +4315,54 @@ std::string GameSession::RegionalAmbientHash(std::uint8_t channels, bool weather
     return Persistence::StableChecksum(bytes);
 }
 
+std::string GameSession::ComputeRegionalWindSubHash() const {
+    return RegionalAmbientHash(3, false);
+}
+
+std::string GameSession::ComputeRegionalWeatherSubHash() const {
+    return RegionalAmbientHash(12, true);
+}
+
+std::string GameSession::ComputeRegionalAetherSubHash() const {
+    return RegionalAmbientHash(16, false);
+}
+
+Vec2 GameSession::SampleRegionalWind(const Vec3& position, Systems::WindLayer layer) const {
+    // Stored signed words are 1/1024 m/s. Higher layers use exact powers of two.
+    const float scale = layer == Systems::WindLayer::Ground ? 1.0f
+                        : layer == Systems::WindLayer::Mid  ? 2.0f
+                                                            : 4.0f;
+    return Vec2(
+        static_cast<float>(std::bit_cast<std::int16_t>(SampleRegionalChannel(0, position))) *
+            (scale / 1024.0f),
+        static_cast<float>(std::bit_cast<std::int16_t>(SampleRegionalChannel(1, position))) *
+            (scale / 1024.0f));
+}
+
+Systems::WeatherSample GameSession::SampleRegionalWeather(const Vec3& position) const {
+    Systems::WeatherSample sample;
+    const auto moisture = SampleRegionalChannel(2, position);
+    const auto front = SampleRegionalChannel(3, position);
+    const auto phase = m_worldClock.spring_phase(m_worldClock.tick());
+    const bool cold_season = phase >= 0.5625 && phase < 0.9375;
+    sample.category = front < 13107   ? Systems::WeatherCategory::Clear
+                      : front < 26214 ? Systems::WeatherCategory::Overcast
+                      : front < 39321 ? Systems::WeatherCategory::Rain
+                      : front < 52428 ? (cold_season ? Systems::WeatherCategory::Snow
+                                                     : Systems::WeatherCategory::Rain)
+                                      : Systems::WeatherCategory::Fog;
+    sample.precip_intensity = sample.category == Systems::WeatherCategory::Rain ||
+                                      sample.category == Systems::WeatherCategory::Snow
+                                  ? static_cast<float>(moisture) / 65535.0f
+                                  : 0.0f;
+    sample.wind = m_windFieldSystem ? m_windFieldSystem->SampleWind(position) : Vec2(0.0f);
+    return sample;
+}
+
+float GameSession::SampleRegionalAether(const Vec3& position) const {
+    return static_cast<float>(SampleRegionalChannel(4, position)) / 65535.0f;
+}
+
 void GameSession::BindRegionalFieldQueries() {
     if (!m_windFieldSystem || !m_weatherSystem || !m_aetherFieldSystem)
         return;
@@ -2525,43 +4380,9 @@ void GameSession::BindRegionalFieldQueries() {
         return;
     }
     m_regionalFieldsBound = true;
-    m_windFieldSystem->BindRegionalBackend(
-        [this](const Vec3& position, Systems::WindLayer layer) {
-            // Stored signed words are 1/1024 m/s. Higher layers use exact powers of two.
-            const float scale = layer == Systems::WindLayer::Ground ? 1.0f
-                                : layer == Systems::WindLayer::Mid  ? 2.0f
-                                                                    : 4.0f;
-            return Vec2(static_cast<float>(
-                            std::bit_cast<std::int16_t>(SampleRegionalChannel(0, position))) *
-                            (scale / 1024.0f),
-                        static_cast<float>(
-                            std::bit_cast<std::int16_t>(SampleRegionalChannel(1, position))) *
-                            (scale / 1024.0f));
-        },
-        [this] { return RegionalAmbientHash(3, false); });
-    m_weatherSystem->BindRegionalBackend(
-        [this](const Vec3& position) {
-            Systems::WeatherSample sample;
-            const auto moisture = SampleRegionalChannel(2, position);
-            const auto front = SampleRegionalChannel(3, position);
-            sample.category = front < 13107   ? Systems::WeatherCategory::Clear
-                              : front < 26214 ? Systems::WeatherCategory::Overcast
-                              : front < 39321 ? Systems::WeatherCategory::Rain
-                              : front < 52428 ? Systems::WeatherCategory::Snow
-                                              : Systems::WeatherCategory::Fog;
-            sample.precip_intensity = sample.category == Systems::WeatherCategory::Rain ||
-                                              sample.category == Systems::WeatherCategory::Snow
-                                          ? static_cast<float>(moisture) / 65535.0f
-                                          : 0.0f;
-            sample.wind = m_windFieldSystem->SampleWind(position);
-            return sample;
-        },
-        [this] { return RegionalAmbientHash(12, true); });
-    m_aetherFieldSystem->BindRegionalBackend(
-        [this](const Vec3& position) {
-            return static_cast<float>(SampleRegionalChannel(4, position)) / 65535.0f;
-        },
-        [this] { return RegionalAmbientHash(16, false); });
+    m_windFieldSystem->BindRegionalSession(*this);
+    m_weatherSystem->BindRegionalSession(*this);
+    m_aetherFieldSystem->BindRegionalSession(*this);
 }
 
 namespace {
@@ -2746,6 +4567,15 @@ void GameSession::StepRegionalWeather(FieldPageState* fields, std::uint64_t tick
             m_weatherSystem->RefreshRegionalWeather(tick, m_ambientFieldAnchor);
         return;
     }
+    if (!m_regionalFieldsBound) {
+        // First activation binds all three samplers to the borrowed candidate before any
+        // consumer advances. There is no live ambient authority to flatten or reindex here;
+        // AdvanceRegionalWeather indexes only participating owners. Fault recovery unbinds
+        // these queries and reconstructs presentation from the unchanged live authority.
+        BindRegionalFieldQueries();
+        if (m_weatherSystem)
+            m_weatherSystem->AdoptRegionalWeather(tick, m_ambientFieldAnchor, {}, {}, true);
+    }
     const auto work = AdvanceRegionalWeather(*fields, tick);
     if (m_weatherSystem) {
         m_weatherSystem->ResetRegionalProjectionWork();
@@ -2765,9 +4595,8 @@ std::map<RegionKey, std::uint64_t> GameSession::AdvanceRegionalWeather(FieldPage
     const std::set<RegionKey> scheduled_due(m_regionSchedule.due.begin(),
                                             m_regionSchedule.due.end());
     auto due_list = m_regionSchedule.due;
-    std::erase_if(due_list, [this](RegionKey owner) {
-        return !m_fieldPages.owns_weather(owner) &&
-               m_fieldPages.owned_initialized_cells(owner) == 0;
+    std::erase_if(due_list, [this, &fields](RegionKey owner) {
+        return !m_fieldPages.owns_weather(owner) && fields.owned_initialized_cells(owner) == 0;
     });
     std::sort(due_list.begin(), due_list.end());
     const std::set<RegionKey> due(due_list.begin(), due_list.end());
@@ -2889,13 +4718,18 @@ std::map<RegionKey, std::uint64_t> GameSession::AdvanceRegionalWeather(FieldPage
                 continue;
             const auto wind =
                 m_windFieldSystem->SampleWind(Vec3{x, 5, z}, Systems::WindLayer::Ground);
-            vx = wind.x;
-            vz = wind.y;
+            // Persisted lifetime also defines the storm's propagation/envelope time scale.
+            // Existing short-lived cells retain their continuation until they expire.
+            const float time_scale =
+                std::max(1.0f, static_cast<float>(storm.lifetime_ticks) / 240.0f);
+            vx = wind.x / time_scale;
+            vz = wind.y / time_scale;
             storm.velocity_x = std::bit_cast<std::uint32_t>(vx);
             storm.velocity_z = std::bit_cast<std::uint32_t>(vz);
             const auto remaining = storm.lifetime_ticks - storm.active_age;
-            const float intensity =
-                std::min(1.0f, static_cast<float>(std::min(storm.active_age, remaining)) / 45.0f);
+            const float intensity = std::min(
+                1.0f,
+                static_cast<float>(std::min(storm.active_age, remaining)) / (45.0f * time_scale));
             storm.intensity = std::bit_cast<std::uint32_t>(intensity);
         }
         float px = x + vx * (1.0f / 30.0f), pz = z + vz * (1.0f / 30.0f);
@@ -2927,12 +4761,15 @@ std::map<RegionKey, std::uint64_t> GameSession::AdvanceRegionalWeather(FieldPage
         }
         storm.center_x = std::bit_cast<std::uint32_t>(px);
         storm.center_z = std::bit_cast<std::uint32_t>(pz);
-        // Strike cadence follows the storm's own active age, not elapsed absolute ticks.
+        // Strike cadence uses active age and scales with the storm's time scale,
+        // like velocity and the intensity envelope.
+        const auto strike_interval = FieldPageState::storm_strike_interval(storm.lifetime_ticks);
         const float intensity = std::bit_cast<float>(storm.intensity);
-        if (interior_due && storm.active_age % 18 == 0 && intensity >= 0.45f) {
-            auto key = mix((seed + 40) ^ 0x535452494b455300ull ^
+        if (interior_due && storm.active_age % strike_interval == 0 && intensity >= 0.45f) {
+            auto key = mix((seed + FieldPageState::kWeatherSeedOffset) ^
+                           FieldPageState::kWeatherStrikeDomain ^
                            (static_cast<std::uint64_t>(storm.seed_salt) * 0x9e3779b97f4a7c15ull));
-            key = mix(key ^ ((storm.active_age / 18) * 0xff51afd7ed558ccdull));
+            key = mix(key ^ ((storm.active_age / strike_interval) * 0xff51afd7ed558ccdull));
             if (unit(key) < 0.4f * intensity) {
                 const float sx = px + (unit(key ^ 0x1111222233334444ull) * 2.0f - 1.0f) * 180.0f;
                 const float sz = pz + (unit(key ^ 0x5555666677778888ull) * 2.0f - 1.0f) * 180.0f;
@@ -2973,9 +4810,11 @@ std::map<RegionKey, std::uint64_t> GameSession::AdvanceRegionalWeather(FieldPage
             storm_total >= FieldPageState::kMaxStorms)
             continue;
         const auto age = fields.stage_weather_owner(owner).clock.value_or(0);
-        if (age % 45 != 0)
+        if (age % FieldPageState::kStormSpawnEpochTicks != 0)
             continue;
-        auto key = mix((seed + 40) ^ 0x535041574e000000ull ^ ((age / 45) * 0x100000001b3ull));
+        auto key =
+            mix((seed + FieldPageState::kWeatherSeedOffset) ^ FieldPageState::kWeatherSpawnDomain ^
+                ((age / FieldPageState::kStormSpawnEpochTicks) * 0x100000001b3ull));
         key ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(owner.x)) * 0x9e3779b1u;
         key ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(owner.z)) * 0x85ebca77u;
         if (unit(key) >= 0.55f)
@@ -2989,16 +4828,17 @@ std::map<RegionKey, std::uint64_t> GameSession::AdvanceRegionalWeather(FieldPage
         if (fields.has_storm_identity(tick, salt) || !identities.emplace(tick, salt).second) {
             continue;
         }
-        fields.stage_weather_owner(owner).storms.push_back({owner,
-                                                            std::bit_cast<std::uint32_t>(x),
-                                                            std::bit_cast<std::uint32_t>(z),
-                                                            std::bit_cast<std::uint32_t>(wind.x),
-                                                            std::bit_cast<std::uint32_t>(wind.y),
-                                                            0,
-                                                            tick,
-                                                            240,
-                                                            salt,
-                                                            0});
+        fields.stage_weather_owner(owner).storms.push_back(
+            {owner,
+             std::bit_cast<std::uint32_t>(x),
+             std::bit_cast<std::uint32_t>(z),
+             std::bit_cast<std::uint32_t>(wind.x / FieldPageState::kStormTimeScale),
+             std::bit_cast<std::uint32_t>(wind.y / FieldPageState::kStormTimeScale),
+             0,
+             tick,
+             FieldPageState::kStormLifetimeTicks,
+             salt,
+             0});
         ++storm_counts[owner];
         ++storm_total;
         ++work[owner];
@@ -3027,6 +4867,7 @@ void GameSession::SetRegionSchedulerConfig(RegionSchedulerConfig config) {
 }
 void GameSession::ReplaceActiveRegionLedger(ActiveRegionLedger ledger) {
     m_activeRegionLedger = std::move(ledger);
+    m_pendingLocalSimulationAnchor.reset();
     // Retain the effective settings when create/transient/reset clears region state.
     m_regionSchedulerConfig = m_activeRegionLedger.config();
 }
@@ -3040,6 +4881,21 @@ void GameSession::LatchRegionFault(std::uint64_t tick, const std::string& messag
     if (m_regionFault)
         return; // first fault wins
     m_regionFault = RegionSchedulerFault{tick, message};
+    if (m_foliageStep) {
+        // Begin and admission can refuse before the candidate becomes active,
+        // including preflight before the per-tick guard exists.
+        if (m_foliageStep->published_tick != m_worldClock.tick()) {
+            m_foliageStep->incomplete = !m_foliageStep->RestoreUnpublishedTicks(*this);
+        }
+        if (m_foliageStep->incomplete || m_foliageStep->prepared || m_foliageStep->active) {
+            m_foliageStep->blocked = true;
+        }
+        m_foliageStep->registry.Abort();
+        m_foliageStep->active = false;
+        m_foliageStep->prepared = false;
+        m_foliageStep->replay.reset();
+        m_foliageStep->UpdateFarmingGate(*this);
+    }
     m_simulationClock.reset(tick);
     m_activeRegionLedger.acknowledge_world_clock(m_worldClock);
     m_activeRegionLedger.clear_completed_work();
@@ -3049,12 +4905,157 @@ void GameSession::LatchRegionFault(std::uint64_t tick, const std::string& messag
     LUMINUMBRA_CORE_ERROR("Region scheduler fault at tick {}: {}", tick, message);
 }
 void GameSession::SetLocalPlayerSimulationPosition(const Vec3& feet, bool walking) {
-    if (m_activeRegionsEnabled && walking && !m_activeRegionLedger.try_set_local_anchor(feet))
+    if (!m_activeRegionsEnabled || !walking) {
+        return;
+    }
+    if (!ActiveRegionLedger::valid_anchor(feet)) {
         ++m_regionInputRejections.anchors;
+        return;
+    }
+    if (SimulationHostIntegrationEnabled()) {
+        m_pendingLocalSimulationAnchor = feet;
+    } else {
+        m_activeRegionLedger.set_local_anchor(feet);
+    }
 }
 void GameSession::SetReplicatedSimulationAnchors(std::vector<Vec3> anchors) {
     if (m_activeRegionsEnabled)
         m_replicatedSimulationAnchors = std::move(anchors);
+}
+std::span<const Vec3> GameSession::SimulationAnchors() const {
+    if (SimulationHostIntegrationEnabled() && !m_replicatedSimulationAnchors &&
+        m_pendingLocalSimulationAnchor) {
+        return {&*m_pendingLocalSimulationAnchor, 1};
+    }
+    return RegionalWaterAnchors(m_replicatedSimulationAnchors, m_activeRegionLedger.local_anchor());
+}
+bool GameSession::SetHostSimulationAnchors(std::span<const Vec3> anchors) {
+    if (!SimulationHostIntegrationEnabled()) {
+        return true;
+    }
+    // R2 admits at most 64 total owners. Retain capacity across host ticks;
+    // explicit empty input stays distinct from the local-player fallback.
+    if (anchors.size() > Systems::PhysicsSystem::kSimulationOwnerBudget ||
+        !std::all_of(anchors.begin(), anchors.end(), ActiveRegionLedger::valid_anchor)) {
+        return false;
+    }
+    if (!m_replicatedSimulationAnchors) {
+        std::vector<Vec3> prepared;
+        prepared.reserve(Systems::PhysicsSystem::kSimulationOwnerBudget);
+        m_replicatedSimulationAnchors.emplace(std::move(prepared));
+    } else {
+        m_replicatedSimulationAnchors->reserve(Systems::PhysicsSystem::kSimulationOwnerBudget);
+    }
+    m_replicatedSimulationAnchors->assign(anchors.begin(), anchors.end());
+    return true;
+}
+void GameSession::StepHostPhysics() {
+    if (SimulationHostIntegrationEnabled() && m_physicsSystem) {
+        // Host rigid bodies use the same fixed boundary as regional consumers.
+        // Creature avatars are stepped by their admitted consumer below.
+        const auto fixed_dt = static_cast<float>(m_simulationClock.fixed_dt());
+        m_physicsSystem->update(fixed_dt);
+        const auto physics_creatures = m_registry.view<Components::CreaturePhysicsComponent,
+                                                       Components::CreatureComponent,
+                                                       Components::TransformComponent>();
+        if (physics_creatures.begin() == physics_creatures.end()) {
+            m_physicsSystem->update_avatars(fixed_dt);
+        }
+    }
+}
+bool GameSession::PrepareSimulationCollisions(std::uint64_t tick) {
+    if (!m_activeRegionsEnabled) {
+        return true;
+    }
+    if (SimulationHostIntegrationEnabled() && m_regionFault) {
+        return false;
+    }
+    if (!m_physicsSystem) {
+        return true;
+    }
+    const auto anchors =
+        SimulationHostIntegrationEnabled() ? SimulationAnchors() : std::span<const Vec3>{};
+    // The scheduler and water selector reject malformed replicated anchors
+    // individually. Collision admission must use the same valid subset. Fixed
+    // storage and a checked input cap bound this pass to 64 owners.
+    std::array<Vec3, Systems::PhysicsSystem::kSimulationOwnerBudget> valid{};
+    if (anchors.size() > valid.size()) {
+        return false;
+    }
+    std::size_t count = 0;
+    for (const auto& anchor : anchors) {
+        if (ActiveRegionLedger::valid_anchor(anchor)) {
+            valid[count++] = anchor;
+        }
+    }
+    return m_physicsSystem->prepare_simulation_collisions({valid.data(), count}, tick);
+}
+std::optional<Vec3> GameSession::DefaultSimulationSmokeAnchor() const {
+    if (!m_worldSystem) {
+        return std::nullopt;
+    }
+    // 81 fixed seams, <=34 paired terrain/water samples each, selected once at host boot.
+    // The selected water ring spans the selected 512 m region boundary.
+    const int resolution = m_waterHighResEnabled ? 16 : 8;
+    const float cell = static_cast<float>(CHUNK_SIZE_X) / static_cast<float>(resolution);
+    for (int z = -4; z <= 4; ++z) {
+        for (int x = -4; x <= 4; ++x) {
+            const float boundary = static_cast<float>(x * 512);
+            const float centre_z = static_cast<float>(z * 512 + 8);
+            const float left = m_worldSystem->GetTerrainHeightAt(boundary - 8.0f, centre_z);
+            const float right = m_worldSystem->GetTerrainHeightAt(boundary + 8.0f, centre_z);
+            if (m_worldSystem->WaterLevelAt(boundary - 8.0f, centre_z) > left + 0.25f &&
+                m_worldSystem->WaterLevelAt(boundary + 8.0f, centre_z) > right + 0.25f) {
+                for (int row = 0; row < resolution; ++row) {
+                    const float edge_z =
+                        static_cast<float>(z * 512) + (static_cast<float>(row) + 0.5f) * cell;
+                    const float edge_left =
+                        m_worldSystem->GetTerrainHeightAt(boundary - 0.5f * cell, edge_z);
+                    const float edge_right =
+                        m_worldSystem->GetTerrainHeightAt(boundary + 0.5f * cell, edge_z);
+                    if (m_worldSystem->WaterLevelAt(boundary - 0.5f * cell, edge_z) >
+                            edge_left + 0.25f &&
+                        m_worldSystem->WaterLevelAt(boundary + 0.5f * cell, edge_z) >
+                            edge_right + 0.25f) {
+                        return Vec3(boundary - 8.0f, std::max(left, right) + 2.0f, centre_z);
+                    }
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+int GameSession::SimulationSmokeWetRegionSeamPairs(const Vec3& anchor) const {
+    if (!m_worldSystem || !ActiveRegionLedger::valid_anchor(anchor)) {
+        return 0;
+    }
+    const auto coords = Systems::SHIELD_WorldSystem::world_to_chunk_coords({anchor.x, 0, anchor.z});
+    if (coords.x >= Chunk::kPackedMaxXz || (coords.x + 1) % (512 / CHUNK_SIZE_X) != 0) {
+        return 0;
+    }
+    // Called once after a smoke batch, never per tick: two canonical lookups may
+    // read at most two committed columns. Loading storage belongs to a worker and
+    // must not be inspected. Fresh smoke grids have at most 16 rows.
+    const auto left = m_worldSystem->find_authoritative_chunk(coords);
+    const auto right = m_worldSystem->find_authoritative_chunk({coords.x + 1, 0, coords.z});
+    if (!left || !right || left->get_state() == ChunkState::Loading ||
+        right->get_state() == ChunkState::Loading || !left->has_water_authority() ||
+        !right->has_water_authority()) {
+        return 0;
+    }
+    const int resolution = left->current_water_resolution.load();
+    if ((resolution != 8 && resolution != 16) ||
+        right->current_water_resolution.load() != resolution || !left->has_complete_water_state() ||
+        !right->has_complete_water_state()) {
+        return 0;
+    }
+    const auto side = static_cast<std::size_t>(resolution);
+    int wet_pairs = 0;
+    for (std::size_t row = 0; row < side; ++row) {
+        wet_pairs += left->water_depth_mm[row * side + side - 1] > 0 &&
+                     right->water_depth_mm[row * side] > 0;
+    }
+    return wet_pairs;
 }
 void GameSession::NotifyGroundObjectEdit(const Vec3& position) {
     if (!m_activeRegionsEnabled)
@@ -3386,58 +5387,179 @@ void GameSession::RecordPersistenceSaveOutcome(bool ok, double elapsed_ms) {
 }
 
 std::string GameSession::ComputeChunkStateHash() {
-    // Ownership is settled by the host's completed tick, never by observing its hash.
-    if (!m_worldSystem)
-        return {};
-    if (!m_activeRegionsEnabled) {
-        const auto live = m_worldSystem->snapshot_streamed_chunks();
-        WorldStreamingState state;
-        for (const auto& chunk : live)
-            state.insert_chunk(chunk);
-        return Persistence::ComputeWorldStreamingStateHash(
-            state, m_worldSystem->GetWaterSimWindowCursor());
+    const auto result = CaptureAuthorityHashes({}, Persistence::AuthorityCaptureParts::Chunk);
+    return result.capture ? result.capture->chunk : std::string();
+}
+
+Persistence::AuthorityCaptureResult
+GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
+                                    Persistence::AuthorityCaptureParts parts,
+                                    Persistence::AuthoritySubHashMask requested,
+                                    Persistence::AuthorityHashWork* work) {
+    using Persistence::AuthorityCaptureParts;
+    using Persistence::AuthorityCaptureStatus;
+    using Persistence::AuthoritySubHashMask;
+    if (!Persistence::IsValidSubHashMask(requested)) {
+        return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
     }
-    const auto keys = m_worldSystem->authority_region_keys();
-    const auto directory =
-        m_regionDurableDirectory.empty() ? GetWorldSaveDir() : m_regionDurableDirectory;
-    std::string projection =
-        "authoritative_chunks:v2:" + std::to_string(m_worldSystem->GetWaterSimWindowCursor()) + ":";
+    // The regional projection only feeds the chunk slot; scent, ecology and plant only
+    // feed the composite. Consumers that discard them skip the work.
+    const bool want_chunk = parts == AuthorityCaptureParts::All ||
+                            parts == AuthorityCaptureParts::Composite ||
+                            parts == AuthorityCaptureParts::Chunk;
+    const bool want_composite =
+        parts == AuthorityCaptureParts::All || parts == AuthorityCaptureParts::Composite;
+    const bool want_sub = parts == AuthorityCaptureParts::All ||
+                          parts == AuthorityCaptureParts::SubHashes ||
+                          parts == AuthorityCaptureParts::StreamedAndSubHashes;
+    const auto want_runtime = [&](AuthoritySubHashMask slot) {
+        return want_composite || (want_sub && Persistence::RequestsSubHash(requested, slot));
+    };
+    if (!want_chunk && parts != AuthorityCaptureParts::SubHashes &&
+        parts != AuthorityCaptureParts::StreamedAndSubHashes) {
+        return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
+    }
+    if (!m_worldSystem || !m_waterSystem) {
+        return {AuthorityCaptureStatus::MissingCursor, std::nullopt};
+    }
+    // A latched scheduler fault does not refuse capture by itself: the faulted session stays
+    // savable and hashable, as the legacy slots were. A failing regional read still refuses below.
+    if (!m_worldUsable || !IsSimulationTickBoundary()) {
+        return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
+    }
     try {
-        std::optional<Persistence::RegionDigestOperation> operation;
-        RunWorkerBoundary(m_jobSystem,
-                          [&] { operation.emplace(directory, m_regionRequiresIndex); });
-        for (const auto& [rx, rz] : keys) {
-            const RegionKey key{rx, rz};
-            const auto record = m_activeRegionLedger.records().find(key);
-            std::uint64_t digest = 0;
-            if (record != m_activeRegionLedger.records().end() &&
-                record->second.state == RegionState::Frozen && !record->second.wake_pending) {
-                digest = record->second.frozen_digest;
-            } else {
-                auto inputs = m_worldSystem->region_digest_inputs(rx, rz);
-                inputs.require_index = m_regionRequiresIndex;
-                RunWorkerBoundary(m_jobSystem, [&] {
-                    if (operation) {
-                        digest = operation->digest(key, inputs);
-                    }
-                });
+        // Observation fences worker writes without publishing streaming work or settling
+        // water ownership. Both belong to the host's simulation boundary: publishing here
+        // would change chunk lifecycle state and make later captures depend on read order.
+        m_worldSystem->quiesce_streaming_jobs_for_save();
+        const auto cursor = m_worldSystem->GetWaterSimWindowCursor();
+        WorldStreamingState state;
+        for (const auto& chunk : m_worldSystem->snapshot_streamed_chunks()) {
+            if (chunk && chunk->has_simulation_authority() &&
+                chunk->get_state() == ChunkState::Loading) {
+                return {AuthorityCaptureStatus::IncompleteOwner, std::nullopt};
             }
-            projection += std::to_string(key.x) + "," + std::to_string(key.z) + ":" +
-                          std::to_string(digest) + ";";
+            state.insert_chunk(chunk);
         }
+        std::optional<std::string> projection;
+        // Streamed/sub-hash captures never read regional owners or the save index.
+        if (m_activeRegionsEnabled && want_chunk) {
+            const auto keys = m_worldSystem->authority_region_keys();
+            const auto directory =
+                m_regionDurableDirectory.empty() ? GetWorldSaveDir() : m_regionDurableDirectory;
+            std::string regional = "authoritative_chunks:v2:" + std::to_string(cursor) + ":";
+            std::optional<Persistence::RegionDigestOperation> operation;
+            RunWorkerBoundary(m_jobSystem, "authority-digest-open", [&] {
+                operation.emplace(directory, m_regionRequiresIndex);
+            });
+            struct RegionInput {
+                RegionKey key;
+                std::uint64_t digest;
+            };
+            // One entry per participating authority region, only at explicit hash capture.
+            std::vector<RegionInput> regions;
+            regions.reserve(keys.size());
+            for (const auto& [rx, rz] : keys) {
+                const RegionKey key{rx, rz};
+                const auto record = m_activeRegionLedger.records().find(key);
+                RegionInput input{key, 0};
+                if (record != m_activeRegionLedger.records().end() &&
+                    record->second.state == RegionState::Frozen && !record->second.wake_pending) {
+                    input.digest = record->second.frozen_digest;
+                } else {
+                    auto inputs = m_worldSystem->region_digest_inputs(rx, rz);
+                    inputs.require_index = m_regionRequiresIndex;
+                    for (const auto& parked : inputs.parked) {
+                        if (parked && parked->has_simulation_authority() &&
+                            parked->get_state() == ChunkState::Loading) {
+                            return {AuthorityCaptureStatus::IncompleteOwner, std::nullopt};
+                        }
+                    }
+                    std::optional<Persistence::PreparedRegionDigest> prepared;
+                    RunWorkerBoundary(m_jobSystem, "authority-digest-prepare", [&] {
+                        if (operation) {
+                            prepared = operation->prepare(key, inputs);
+                        }
+                    });
+                    if (!prepared.has_value()) {
+                        return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
+                    }
+                    // Release decoded durable chunks before preparing the next region.
+                    input.digest = Persistence::HashPreparedRegionDigest(*prepared);
+                }
+                regions.push_back(input);
+            }
+            // All refusals from regional reads precede the first authority hash fold.
+            for (const auto& input : regions) {
+                regional += std::to_string(input.key.x) + "," + std::to_string(input.key.z) + ":" +
+                            std::to_string(input.digest) + ";";
+            }
+            projection = std::move(regional);
+        }
+        Persistence::AuthorityRuntimeHashes runtime;
+        const auto record_runtime = [&] {
+            if (work) {
+                ++work->runtime_hashes;
+            }
+        };
+        if (want_runtime(AuthoritySubHashMask::Wind) && m_windFieldSystem) {
+            runtime.wind = m_windFieldSystem->ComputeWindSubHash();
+            record_runtime();
+        }
+        if (want_runtime(AuthoritySubHashMask::Weather) && m_weatherSystem) {
+            runtime.weather = m_weatherSystem->ComputeWeatherSubHash();
+            record_runtime();
+        }
+        if (want_runtime(AuthoritySubHashMask::Aether) ||
+            (want_sub &&
+             Persistence::RequestsSubHash(requested, AuthoritySubHashMask::AetherState))) {
+            runtime.aether_state = ComputeAetherStateSubHash();
+            record_runtime();
+        }
+        if (want_runtime(AuthoritySubHashMask::Aether)) {
+            std::string aether;
+            if (m_aetherFieldSystem) {
+                aether = m_aetherFieldSystem->ComputeAetherSubHash();
+                record_runtime();
+            }
+            runtime.aether =
+                runtime.aether_state.empty()
+                    ? aether
+                    : Persistence::StableChecksum(aether + "|state:" + runtime.aether_state);
+        }
+        if (want_composite) {
+            runtime.scent = ComputeScentSubHash();
+            runtime.ecology =
+                FoldClockIntoEcologyHash(luminumbra::ai::ComputeEcologySubHash(m_registry));
+            runtime.plant = ComputePlantSubHash();
+        }
+        return Persistence::CaptureAuthorityHashes(
+            state, cursor, projection, entity_snapshot_json, runtime, parts, requested, work);
     } catch (const std::exception& error) {
         LatchRegionFault(m_worldClock.tick(), error.what());
+        return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
     }
-    return Persistence::StableChecksum(projection);
+}
+
+Persistence::AuthorityCaptureResult
+GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
+                                    Persistence::AuthorityCaptureParts parts) {
+    return CaptureAuthorityHashes(
+        entity_snapshot_json, parts, Persistence::AuthoritySubHashMask::All);
+}
+
+Persistence::AuthorityCaptureResult
+GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json) {
+    return CaptureAuthorityHashes(entity_snapshot_json, Persistence::AuthorityCaptureParts::All);
 }
 
 std::string GameSession::FoldClockIntoEcologyHash(const std::string& ecology_hash) const {
     return m_activeRegionsEnabled
-               ? Persistence::StableChecksum(ecology_hash + m_worldClock.canonical_bytes() +
-                                             m_activeRegionLedger.canonical_bytes() +
-                                             m_groundObjects.canonical_bytes() +
-                                             CaptureGroundNotifications().canonical_bytes() +
-                                             m_fieldPages.canonical_bytes())
+               ? Persistence::StableChecksum(
+                     ecology_hash + Game::WorldClockAuthorityAdapter::CanonicalBytes(m_worldClock) +
+                     m_activeRegionLedger.canonical_bytes() + m_groundObjects.canonical_bytes() +
+                     CaptureGroundNotifications().canonical_bytes() +
+                     m_fieldPages.canonical_bytes())
                : ecology_hash;
 }
 
@@ -3457,6 +5579,9 @@ GroundNotifications GameSession::CaptureGroundNotifications() const {
 void GameSession::RestoreWorldClock(const WorldClock& clock) {
     m_worldClock = clock;
     m_simulationClock.reset(clock.tick());
+    if (m_activeRegionsEnabled && m_authorityProfile.regional_water && m_waterSystem) {
+        m_waterSystem->ResetRegionalTimeline();
+    }
     if (m_energyFieldState)
         m_energyFieldState->ResetEmptyAtTick(clock.tick());
     RestoreAmbientFieldsAtTick(clock.tick());
@@ -3470,8 +5595,12 @@ void GameSession::RestoreAmbientFieldsAtTick(std::uint64_t tick) {
         ProjectRegionalWeather(tick, true);
     if (m_weatherSystem && m_windFieldSystem)
         m_weatherSystem->RestoreAtTick(tick, m_ambientFieldAnchor, *m_windFieldSystem);
-    if (m_aetherFieldSystem)
-        m_aetherFieldSystem->Update(tick, m_ambientFieldAnchor, m_windFieldSystem.get());
+    if (m_aetherFieldSystem) {
+        // Nonregional tick zero is the constructor's emission-only initial state.
+        const bool initial_schedule = !m_activeRegionsEnabled && m_weatherSchedule && tick == 0;
+        m_aetherFieldSystem->Update(
+            tick, m_ambientFieldAnchor, initial_schedule ? nullptr : m_windFieldSystem.get());
+    }
 }
 
 namespace {
@@ -3604,6 +5733,10 @@ bool GameSession::EnableFarWorldAuthorityProducer(const World::FarWorldAuthority
         error = "Source capture attachment requires settled streaming publication.";
         return false;
     }
+    if (m_farWorldBindingEpoch == std::numeric_limits<std::uint64_t>::max()) {
+        error = "Source capture binding epoch exhausted.";
+        return false;
+    }
     try {
         if (!config.source.memory) {
             error = "Source capture requires a memory domain.";
@@ -3614,15 +5747,17 @@ bool GameSession::EnableFarWorldAuthorityProducer(const World::FarWorldAuthority
             error = "Source capture control admission refused.";
             return false;
         }
-        auto candidate =
-            std::make_unique<World::FarWorldAuthorityProducer>(config.source, std::move(control));
+        auto candidate = std::allocate_shared<World::FarWorldAuthorityProducer>(
+            World::FarVolumePoolAllocator<World::FarWorldAuthorityProducer>(config.source.memory),
+            config.source,
+            std::move(control));
         if (!candidate->configure_capture(config.capture)) {
             error = "Source capture requires finite limits.";
             return false;
         }
         m_worldSystem->quiesce_streaming_jobs_for_save();
         bool admitted = false;
-        RunWorkerBoundary(m_jobSystem, [&] {
+        RunWorkerBoundary(m_jobSystem, "far-source-admit", [&] {
             admitted = candidate->admit_saved_source(GetWorldSaveDir(), config.capture.read, error);
         });
         if (!admitted) {
@@ -3632,7 +5767,12 @@ bool GameSession::EnableFarWorldAuthorityProducer(const World::FarWorldAuthority
             error = "Source capture membership exceeds its limit.";
             return false;
         }
+        // Membership attachment is transactional. Retire the previous epoch only
+        // after every candidate admission succeeds, before releasing its owner.
+        if (m_farWorldAuthorityProducer)
+            m_farWorldAuthorityProducer->retire();
         m_farWorldAuthorityProducer = std::move(candidate);
+        ++m_farWorldBindingEpoch;
         m_farWorldSourceNeedsRefresh = false;
         return true;
     } catch (const std::bad_alloc&) {
@@ -3646,47 +5786,61 @@ bool GameSession::EnableFarWorldAuthorityProducer(const World::FarWorldAuthority
 World::FarWorldAuthorityProducer* GameSession::GetFarWorldAuthorityProducer() {
     return m_farWorldAuthorityProducer.get();
 }
-void GameSession::PumpFarWorldAuthorityCapture() {
+bool GameSession::FarCaptureBinding::current() const {
+    return producer && world && epoch != 0 && !producer->retired();
+}
+GameSession::FarCaptureBinding GameSession::AcquireFarWorldCaptureBinding() const {
+    if (!m_worldUsable || !m_worldSystem || !m_farWorldAuthorityProducer ||
+        !IsSimulationTickBoundary()) {
+        return {};
+    }
+    return {m_farWorldAuthorityProducer, m_worldSystem, m_worldRevision, m_farWorldBindingEpoch};
+}
+bool GameSession::PumpFarWorldAuthorityCapture(bool prepare_only) {
     if (!m_farWorldAuthorityProducer || !m_worldUsable || !IsSimulationTickBoundary()) {
-        return;
+        return false;
     }
     if (m_farWorldAuthorityProducer->capture_status().paused) {
-        m_farWorldAuthorityProducer->pump_capture();
-        return;
+        if (!prepare_only)
+            m_farWorldAuthorityProducer->pump_capture();
+        return false;
     }
     if (m_farWorldSourceNeedsRefresh) {
         if (Persistence::SaveTransaction::active_for(GetWorldSaveDir())) {
             const bool paused = m_farWorldAuthorityProducer->capture_status().paused;
             FenceFarWorldAuthorityReads(true);
-            m_farWorldAuthorityProducer->pump_capture();
+            if (!prepare_only)
+                m_farWorldAuthorityProducer->pump_capture();
             FenceFarWorldAuthorityReads(paused);
-            return;
+            return false;
         }
         std::string error;
         bool refreshed = false;
         try {
-            RunWorkerBoundary(m_jobSystem, [&] {
+            RunWorkerBoundary(m_jobSystem, "far-source-refresh", [&] {
                 refreshed =
                     m_farWorldAuthorityProducer->refresh_saved_source(GetWorldSaveDir(), error);
             });
         } catch (const std::exception& failure) {
             LUMINUMBRA_CORE_ERROR("Source refresh refused: {}", failure.what());
-            return;
+            return false;
         }
         if (!refreshed) {
-            return;
+            return false;
         }
         m_farWorldSourceNeedsRefresh = false;
     }
     if (m_farWorldAuthorityProducer->needs_capture_boundary()) {
         m_worldSystem->quiesce_streaming_jobs_for_save();
     }
+    if (prepare_only)
+        return true;
     if (m_farWorldAuthorityProducer->capture_status().active) {
         // Only an active capture reads committed bytes. Keep idle pumps and
         // published-memory capture on the owner without per-frame job allocation.
         bool pump_started = false;
         try {
-            RunWorkerBoundary(m_jobSystem, [&] {
+            RunWorkerBoundary(m_jobSystem, "far-source-capture", [&] {
                 pump_started = true;
                 m_farWorldAuthorityProducer->pump_capture();
             });
@@ -3709,6 +5863,7 @@ void GameSession::PumpFarWorldAuthorityCapture() {
     } else {
         m_farWorldAuthorityProducer->pump_capture();
     }
+    return true;
 }
 void GameSession::FenceFarWorldAuthorityReads(bool paused) {
     if (m_farWorldAuthorityProducer) {
@@ -3718,6 +5873,9 @@ void GameSession::FenceFarWorldAuthorityReads(bool paused) {
 void GameSession::DisableFarWorldAuthorityProducer() {
     m_farWorldSourceNeedsRefresh = false;
     if (m_farWorldAuthorityProducer) {
+        // Cancel retained sampling before membership detach can publish work or
+        // any world service can be destroyed. External owners remain retired.
+        m_farWorldAuthorityProducer->retire();
         if (m_worldSystem) {
             m_worldSystem->set_far_world_authority_changes({});
         }
@@ -3731,11 +5889,12 @@ bool GameSession::SaveWorld() {
     return SaveWorldStateToImpl(GetWorldSaveDir(), nullptr, false, true);
 }
 
-bool GameSession::ReconcileWorldStateMetadataTo(const fs::path& save_dir) {
-    if (m_activeRegionsEnabled || m_renderCalendar.has_value())
-        return SaveWorldMetadataTo(save_dir);
+bool GameSession::ReconcileWorldStateMetadataTo(const fs::path& save_dir,
+                                                const std::string* owner_bytes) {
+    if (m_activeRegionsEnabled || m_renderCalendar.has_value() || m_weatherSchedule)
+        return SaveWorldMetadataTo(save_dir, nullptr, owner_bytes);
     std::string bytes;
-    if (!PrepareWorldMetadataTo(save_dir, false, bytes))
+    if (!PrepareWorldMetadataTo(save_dir, false, bytes, owner_bytes))
         return false;
     if (bytes.empty())
         return true;
@@ -3818,15 +5977,16 @@ bool PersistSavedPreset(const fs::path& save_dir,
 } // namespace
 
 bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
-                                      Persistence::CreatedWorldArtifacts* artifacts) const {
-    if (!IsSimulationTickBoundary() || save_dir.empty() ||
+                                      Persistence::CreatedWorldArtifacts* artifacts,
+                                      const std::string* owner_bytes) const {
+    if (FoliageStep::PersistencePending(*this) || !IsSimulationTickBoundary() || save_dir.empty() ||
         !ClockConfigurationCompatible(save_dir) ||
         ((m_transientWorld || m_metadata.worldId.empty()) &&
          (m_activeRegionsEnabled || !m_renderCalendar)) ||
         !m_worldUsable || !SavedPresetCompatible(save_dir))
         return false;
     std::string bytes;
-    if (!PrepareWorldMetadataTo(save_dir, true, bytes))
+    if (!PrepareWorldMetadataTo(save_dir, true, bytes, owner_bytes))
         return false;
     if (!Persistence::WorldSaveService::validate_save(save_dir))
         return false;
@@ -3852,25 +6012,98 @@ bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
 
 bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
                                          bool full_metadata,
-                                         std::string& bytes) const {
-    if (!full_metadata && !m_activeRegionsEnabled && !m_renderCalendar) {
-        nlohmann::json metadata;
+                                         std::string& bytes,
+                                         const std::string* owner_bytes) const {
+    nlohmann::json owner_metadata;
+    bool owner_metadata_missing = true;
+    if (owner_bytes) {
+        // Admit the destination before choosing a metadata writer. A transient
+        // calendar also takes the full-writer path, but must retain destination
+        // identity and extensions and budget the combined document before writes.
+        if (!Persistence::ReadSavedJson(save_dir / "world_info.json",
+                                        Persistence::SavedInputLimits::kMetadataBytes,
+                                        owner_metadata,
+                                        owner_metadata_missing) ||
+            (!owner_metadata_missing &&
+             (!owner_metadata.is_object() || !Persistence::AdmitMetadata(owner_metadata) ||
+              !ValidateWorldSeedMetadata(owner_metadata).empty()))) {
+            return false;
+        }
+        if (!owner_metadata_missing && owner_metadata.contains("seed")) {
+            const auto& seed_text = owner_metadata.at("seed").get_ref<const std::string&>();
+            // Empty legacy seed text requests randomness; it cannot identify an
+            // existing destination deterministically.
+            if (seed_text.empty()) {
+                return false;
+            }
+            const auto seed = owner_metadata.contains("seedConversionVersion")
+                                  ? owner_metadata.at("resolvedSeed").get<std::uint32_t>()
+                                  : ResolveWorldSeed(seed_text, 0);
+            if (seed != m_numericSeed) {
+                return false;
+            }
+        }
+    }
+    if (!owner_bytes) {
+        nlohmann::json existing;
         bool missing = false;
         if (!Persistence::ReadSavedJson(save_dir / "world_info.json",
                                         Persistence::SavedInputLimits::kMetadataBytes,
-                                        metadata,
+                                        existing,
                                         missing) ||
-            (!missing && (!metadata.is_object() || !Persistence::AdmitMetadata(metadata))))
+            (!missing && existing.contains("owner_continuation"))) {
             return false;
+        }
+    }
+    const bool transient_owners = owner_bytes && m_transientWorld;
+    if ((!full_metadata && !m_activeRegionsEnabled && !m_renderCalendar && !m_weatherSchedule) ||
+        transient_owners) {
+        nlohmann::json metadata;
+        bool missing = false;
+        if (owner_bytes) {
+            metadata = std::move(owner_metadata);
+            missing = owner_metadata_missing;
+        } else if (!Persistence::ReadSavedJson(save_dir / "world_info.json",
+                                               Persistence::SavedInputLimits::kMetadataBytes,
+                                               metadata,
+                                               missing) ||
+                   (!missing && (!metadata.is_object() || !Persistence::AdmitMetadata(metadata)))) {
+            return false;
+        }
         const auto cursor = m_worldSystem->GetWaterSimWindowCursor();
-        if (missing && cursor == 0) {
+        if (missing && cursor == 0 && !owner_bytes) {
             bytes.clear();
             return true;
         }
         if (missing)
             metadata = {{"container_version", Persistence::WorldSaveService::kContainerVersion}};
         metadata.erase("renderCalendar");
+        if (transient_owners && m_renderCalendar) {
+            metadata["renderCalendar"] = WorldClock(0, *m_renderCalendar).calendar_metadata();
+        }
+        // Partial writes preserve unrelated legacy metadata, but must not
+        // reinstall a schedule removed by snapshot adoption.
+        metadata.erase("weatherSchedule");
+        metadata.erase("weatherScheduleTick");
+        metadata.erase("weatherScheduleAnchor");
+        if (metadata.contains("container_version") &&
+            metadata.at("container_version") == Persistence::kScheduledWeatherMetadataVersion) {
+            metadata["container_version"] =
+                metadata.contains("snapshotFormat")
+                    ? Persistence::WorldSaveService::kIndexedMetadataVersion
+                    : Persistence::WorldSaveService::kContainerVersion;
+        }
         metadata["waterSimCursor"] = cursor;
+        if (owner_bytes) {
+            metadata["owner_continuation"] = *owner_bytes;
+        }
+        if (transient_owners && m_weatherSchedule) {
+            metadata["container_version"] = Persistence::kScheduledWeatherMetadataVersion;
+            metadata["weatherSchedule"] = m_weatherSchedule->canonical_bytes();
+            metadata["weatherScheduleTick"] = GetSimulationTickCount();
+            const auto& anchor = m_weatherSystem->ScheduleAnchor();
+            metadata["weatherScheduleAnchor"] = {anchor.x, anchor.y, anchor.z};
+        }
         if (!Persistence::BoundedJsonDump(
                 metadata, Persistence::SavedInputLimits::kMetadataBytes, bytes, 4) ||
             !Persistence::WorldSaveService::admit_metadata_bytes(bytes)) {
@@ -3908,7 +6141,7 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
     if (!m_activeRegionsEnabled && m_renderCalendar)
         metadata_json["renderCalendar"] = WorldClock(0, *m_renderCalendar).calendar_metadata();
     if (m_activeRegionsEnabled) {
-        m_worldClock.write_metadata(metadata_json);
+        Game::WorldClockAuthorityAdapter::WriteMetadata(m_worldClock, metadata_json);
         metadata_json["ambientFieldAnchor"] = {{"x", m_ambientFieldAnchor.x},
                                                {"y", m_ambientFieldAnchor.y},
                                                {"z", m_ambientFieldAnchor.z}};
@@ -3916,6 +6149,16 @@ bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
         // inside a snapshot transaction, so the marker and the index always appear together.
         metadata_json["snapshotFormat"] = 1;
         metadata_json["container_version"] = Persistence::WorldSaveService::kIndexedMetadataVersion;
+    }
+    if (m_weatherSchedule) {
+        metadata_json["container_version"] = Persistence::kScheduledWeatherMetadataVersion;
+        metadata_json["weatherSchedule"] = m_weatherSchedule->canonical_bytes();
+        metadata_json["weatherScheduleTick"] = GetSimulationTickCount();
+        const auto& anchor = m_weatherSystem->ScheduleAnchor();
+        metadata_json["weatherScheduleAnchor"] = {anchor.x, anchor.y, anchor.z};
+    }
+    if (owner_bytes) {
+        metadata_json["owner_continuation"] = *owner_bytes;
     }
     if (!Persistence::AdmitMetadata(metadata_json) ||
         !Persistence::BoundedJsonDump(
@@ -3937,7 +6180,42 @@ std::filesystem::path GameSession::GetWorldSaveDir() const {
     return GetSaveRootPath() / "worlds/saves" / m_metadata.worldId;
 }
 
+namespace {
+
+void ResetSaveWork(WorldStateSaveReport* report) {
+    if (report) {
+        report->work = {};
+    }
+}
+
+// Publishes the save work performed between construction and destruction on this thread.
+class SaveWorkScope {
+public:
+    explicit SaveWorkScope(WorldStateSaveReport* report)
+        : m_report(report)
+        , m_before(Persistence::WorldSaveService::work_counts()) {}
+    SaveWorkScope(const SaveWorkScope&) = delete;
+    SaveWorkScope& operator=(const SaveWorkScope&) = delete;
+    SaveWorkScope(SaveWorkScope&&) = delete;
+    SaveWorkScope& operator=(SaveWorkScope&&) = delete;
+    ~SaveWorkScope() {
+        if (m_report) {
+            m_report->work = Persistence::WorldSaveService::work_counts() - m_before;
+        }
+    }
+
+private:
+    WorldStateSaveReport* m_report;
+    Persistence::SaveWorkCounts m_before;
+};
+
+} // namespace
+
 bool GameSession::SaveWorldState(WorldStateSaveReport* report) {
+    ResetSaveWork(report);
+    if (FoliageStep::PersistencePending(*this)) {
+        return false;
+    }
     if (report) {
         *report = {};
     }
@@ -3960,12 +6238,28 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                                        WorldStateSaveReport* report,
                                        bool full_snapshot,
                                        bool write_metadata) {
+    ResetSaveWork(report);
+    if (!m_worldUsable || FoliageStep::PersistencePending(*this)) {
+        return false;
+    }
     // Drain before lending session state to the worker: a one-worker pool must
     // never wait for generation queued behind its own save job. Do not publish.
     if (m_worldSystem) {
         m_worldSystem->quiesce_streaming_jobs_for_save();
     }
+    std::string owner_bytes;
+    if (m_continuationOptions.owner_continuation &&
+        (!m_worldUsable || !m_worldSystem || !IsSimulationTickBoundary() ||
+         !CaptureOwnerContinuation(owner_bytes))) {
+        return false;
+    }
+    const auto* owner_record = m_continuationOptions.owner_continuation ? &owner_bytes : nullptr;
+    full_snapshot = full_snapshot || m_continuationOptions.owner_continuation;
+    write_metadata = write_metadata || m_continuationOptions.owner_continuation;
     const auto save = [&]() {
+        // Capture on the executing thread, including validation, nested writers and failures.
+        // Report work independently of dirty acknowledgement or transaction success.
+        const SaveWorkScope work_report{report};
         const auto save_started = std::chrono::steady_clock::now();
         const auto elapsed_ms = [&save_started]() {
             return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
@@ -4052,6 +6346,14 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         for (const auto& chunk : m_activeRegionsEnabled
                                      ? m_worldSystem->snapshot_authoritative_chunks()
                                      : m_worldSystem->snapshot_streamed_chunks()) {
+            // Incremental indexed saves regenerate unowned terrain and water. Full snapshots
+            // retain the complete resident set, including clean generated chunks.
+            // Dirty water has already acquired ownership above; keep all owned state,
+            // including calm counters, even when its depth and flux match generation.
+            if (m_activeRegionsEnabled && !full_snapshot && chunk &&
+                chunk->sdf_provenance() == ChunkSdfProvenance::GeneratedCurrentParams &&
+                !chunk->needs_authority() && !chunk->is_voxel_data_dirty())
+                continue;
             state.insert_chunk(chunk);
         }
         result.chunks_total = state.size();
@@ -4081,18 +6383,26 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             if (!m_activeRegionsEnabled || !canonical_save)
                 return;
             std::vector<IVec3> covered;
-            for (const auto& chunk : state.snapshot_chunks())
+            std::vector<IVec3> retired;
+            for (const auto& chunk : state.snapshot_chunks()) {
                 if (chunk && chunk->needs_authority())
                     covered.push_back(chunk->get_coords());
+                else if (chunk && chunk->has_pending_water_retirement())
+                    retired.push_back(chunk->get_coords());
+            }
             const auto completed_ms = elapsed_ms();
-            auto committed =
-                [this, directory = save_dir, covered = std::move(covered), completed_ms]() {
-                    m_regionDurableDirectory = directory;
-                    m_regionRequiresIndex = true;
-                    m_worldSystem->remember_durable_chunks(covered);
-                    m_worldSystem->release_clean_parked_chunks();
-                    RecordPersistenceSaveOutcome(true, completed_ms);
-                };
+            auto committed = [this,
+                              directory = save_dir,
+                              covered = std::move(covered),
+                              retired = std::move(retired),
+                              completed_ms]() {
+                m_regionDurableDirectory = directory;
+                m_regionRequiresIndex = true;
+                m_worldSystem->remember_durable_chunks(covered);
+                m_worldSystem->forget_durable_chunks(retired);
+                m_worldSystem->release_clean_parked_chunks();
+                RecordPersistenceSaveOutcome(true, completed_ms);
+            };
             if (auto* transaction = Persistence::SaveTransaction::active_for(save_dir))
                 transaction->defer_until_commit(std::move(committed));
         };
@@ -4125,7 +6435,7 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             (retarget && std::ranges::any_of(state.snapshot_chunks(), [](const auto& chunk) {
                  return chunk && chunk->needs_authority();
              }));
-        // A first chunk snapshot includes all residents. Later incremental saves
+        // A first chunk snapshot includes all selected residents. Later incremental saves
         // replace only dirty regions, even when unrelated residents exceed writer caps.
         const bool has_snapshot =
             !write_chunks || full_snapshot
@@ -4144,7 +6454,7 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             write_fields = !input.missing();
         }
         if (!PrepareWorldMetadataTo(
-                save_dir, write_metadata && !m_transientWorld, metadata_bytes) ||
+                save_dir, write_metadata && !m_transientWorld, metadata_bytes, owner_record) ||
             !prepared_plants.prepare(plant_snapshot, &errors) ||
             (write_fields && !prepared_fields.prepare(m_fieldPages, &errors)) ||
             (write_chunks &&
@@ -4187,7 +6497,8 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
             }
         }
         std::unique_ptr<OuterSaveTransaction> outer;
-        if ((m_activeRegionsEnabled || Persistence::snapshot_index_exists(save_dir)) &&
+        if ((m_activeRegionsEnabled || m_continuationOptions.owner_continuation ||
+             Persistence::snapshot_index_exists(save_dir)) &&
             !Persistence::SaveTransaction::active_for(save_dir)) {
             outer =
                 StartOuterSave(save_dir, m_worldClock.tick(), m_activeRegionLedger.local_anchor());
@@ -4281,8 +6592,8 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         // after every payload succeeds, before acknowledging any dirty chunks.
         write_metadata = write_metadata && !m_transientWorld;
         if (ok)
-            ok = write_metadata ? SaveWorldMetadataTo(save_dir)
-                                : ReconcileWorldStateMetadataTo(save_dir);
+            ok = write_metadata ? SaveWorldMetadataTo(save_dir, nullptr, owner_record)
+                                : ReconcileWorldStateMetadataTo(save_dir, owner_record);
         for (const auto& error : errors)
             LUMINUMBRA_CORE_ERROR("World state save failed: {}", error);
         if (!ok)
@@ -4337,7 +6648,7 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
     }
     bool saved = false;
     try {
-        RunWorkerBoundary(m_jobSystem, [&] { saved = save(); });
+        RunWorkerBoundary(m_jobSystem, "world-save", [&] { saved = save(); });
     } catch (const WorkerBoundaryUnavailable& error) {
         if (report) {
             *report = {};
@@ -4356,7 +6667,7 @@ bool GameSession::LoadWorldState() {
 }
 
 bool GameSession::LoadWorldStateFrom(const std::filesystem::path& save_dir) {
-    if (!IsSimulationTickBoundary())
+    if (FoliageStep::LoadPending(*this) || !IsSimulationTickBoundary())
         return false;
     if (!m_worldUsable || !m_worldSystem || save_dir.empty()) {
         return false;
@@ -4364,14 +6675,31 @@ bool GameSession::LoadWorldStateFrom(const std::filesystem::path& save_dir) {
 
     LoadedWorldState state;
     if (!ReadWorldStateFrom(save_dir, state)) {
-        if (!state.input_refused) {
-            ++m_worldRevision;
-            m_lastLoadedChunkCount = 0;
-            m_worldUsable = false;
-            // Refused snapshots invalidate resident chunks, but never publish staged members.
-            m_worldSystem->clear_world(m_physicsSystem.get());
+        // Recovery refusal leaves the faulted session available for another replacement.
+        if (!m_regionFault) {
+            if (!state.input_refused) {
+                DisableFarWorldAuthorityProducer();
+                ++m_worldRevision;
+                m_lastLoadedChunkCount = 0;
+                m_restoredWorldSnapshot = false;
+                m_worldUsable = false;
+                // Refused snapshots invalidate resident chunks, but never publish staged members.
+                m_worldSystem->clear_world(m_physicsSystem.get());
+            }
         }
         return false;
+    }
+    if (state.continuation &&
+        !m_registry.view<Luminumbra::Components::CreaturePhysicsComponent>().empty()) {
+        m_worldOpenError = "Owner continuation cannot replace unbound creature controllers.";
+        return false;
+    }
+    if (m_weatherSchedule || state.weather_schedule) {
+        state.weather_system = PrepareWeatherSystem(
+            static_cast<int>(m_numericSeed), state.weather_schedule, m_worldOpenError);
+        if (!state.weather_system) {
+            return false;
+        }
     }
     AdoptWorldStateFrom(save_dir, state);
     return true;
@@ -4428,6 +6756,21 @@ bool GameSession::ReadPreparedWorldState(
             return false;
         }
     }
+    if (!Persistence::ReadWeatherSchedule(save_dir,
+                                          state.weather_schedule,
+                                          state.weather_schedule_tick,
+                                          &errors,
+                                          stop,
+                                          &state.weather_schedule_anchor)) {
+        error = errors.empty() ? "Corrupt weather schedule." : errors.front();
+        // Preserve legacy damaged-snapshot invalidation, including an unscheduled session
+        // refusing a future metadata container version. Schedule admission failures leave
+        // the live session intact.
+        state.input_refused = options.owner_continuation || options.weather_schedule ||
+                              error.find("weather schedule") != std::string::npos ||
+                              error.starts_with("Saved-input admission refused:");
+        return false;
+    }
     if (!Persistence::WorldSaveService::load_plant_entities(
             state.plants, save_dir, &errors, stop) ||
         !luminumbra::foliage::ValidatePlantEntitySnapshot(state.plants)) {
@@ -4436,11 +6779,60 @@ bool GameSession::ReadPreparedWorldState(
                                : errors.front();
         return false;
     }
-    // The 25-by-25 initial surface-column set bounds retained chunks. Cold decodes
-    // outside it remain available in the bounded cache for subsequent activation.
+    {
+        nlohmann::json metadata;
+        bool missing = false;
+        if (!Persistence::ReadSavedJson(save_dir / "world_info.json",
+                                        Persistence::SavedInputLimits::kMetadataBytes,
+                                        metadata,
+                                        missing,
+                                        true,
+                                        nullptr,
+                                        stop)) {
+            state.input_refused = true;
+            error = "Saved-input admission refused: unreadable owner metadata.";
+            return false;
+        }
+        if (!missing && metadata.contains("owner_continuation")) {
+            state.continuation = std::make_shared<Persistence::OwnerContinuation>();
+            state.input_refused = true; // Continuation refusals never invalidate live state.
+            const auto& value = metadata.at("owner_continuation");
+            if (!options.owner_continuation || !value.is_string() ||
+                !Persistence::DecodeOwnerContinuation(value.get_ref<const std::string&>(),
+                                                      *state.continuation)) {
+                error = "Saved-input admission refused: unsupported or invalid owner continuation.";
+                return false;
+            }
+            if (state.continuation->version == 1) {
+                error = "Saved-input admission refused: legacy owner continuation v1 lacks exact "
+                        "ambient and resident state.";
+                return false;
+            }
+            if (state.continuation->ambient.has_value() !=
+                    (!options.active_regions && !state.weather_schedule) ||
+                state.continuation->world_seed != options.owner_world_seed ||
+                state.continuation->preset_identity != options.owner_preset_identity ||
+                (options.owner_roster_count &&
+                 state.continuation->avatars.size() != *options.owner_roster_count) ||
+                state.continuation->moving_anchor != options.owner_moving_anchor ||
+                state.continuation->water_smoke != options.owner_water_smoke) {
+                state.input_refused = true;
+                error = "Saved-input admission refused: unsupported, invalid or conflicting owner "
+                        "continuation.";
+                return false;
+            }
+        }
+    }
+    // Continuations retain exactly the quiesced resident set, including empty.
+    // Ordinary regional loads retain the bounded 25-by-25 spawn footprint.
     std::unordered_set<ChunkID> wanted;
-    for (const auto& coords : options.wanted_chunks)
-        wanted.insert(Chunk::calculate_id(coords));
+    if (state.continuation) {
+        wanted.insert(state.continuation->resident_chunks.begin(),
+                      state.continuation->resident_chunks.end());
+    } else {
+        for (const auto& coords : options.wanted_chunks)
+            wanted.insert(Chunk::calculate_id(coords));
+    }
     state.requires_index = Persistence::snapshot_index_exists(save_dir);
     if (cancelled())
         return false;
@@ -4449,11 +6841,14 @@ bool GameSession::ReadPreparedWorldState(
                            save_dir,
                            errors,
                            stop,
-                           options.active_regions ? &wanted : nullptr,
-                           options.active_regions ? &state.durable_inventory : nullptr);
+                           (options.active_regions || state.continuation) ? &wanted : nullptr,
+                           options.active_regions ? &state.durable_inventory : nullptr,
+                           nullptr,
+                           options.active_regions && options.regional_water);
     if (!state.snapshot_present && !errors.empty()) {
         error = errors.front();
-        state.input_refused = error.find("Saved-input admission refused:") == 0 ||
+        state.input_refused = state.continuation ||
+                              error.find("Saved-input admission refused:") == 0 ||
                               error.find("Corrupt regional energy record:") == 0 ||
                               error.find("Corrupt plant authority:") == 0;
         for (const std::string& diagnostic : errors)
@@ -4476,17 +6871,34 @@ bool GameSession::ReadPreparedWorldState(
         error = errors.empty()
                     ? "Incompatible configuration: this world requires sim.active_regions."
                     : errors.front();
-        state.input_refused = error.find("Saved-input admission refused:") == 0 ||
+        state.input_refused = state.continuation ||
+                              error.find("Saved-input admission refused:") == 0 ||
                               error.find("Corrupt regional energy record:") == 0 ||
                               error.find("Corrupt plant authority:") == 0;
         return false;
     }
     if (cancelled())
         return false;
+    if (state.continuation && state.weather_schedule &&
+        state.continuation->simulation_tick != state.weather_schedule_tick) {
+        state.input_refused = true;
+        error = "Saved-input admission refused: owner continuation weather clock disagreement.";
+        return false;
+    }
     if (options.active_regions) {
+        if (state.continuation && state.continuation->simulation_tick != state.clock.tick()) {
+            state.input_refused = true;
+            error = "Saved-input admission refused: owner continuation clock disagreement.";
+            return false;
+        }
         // Presentation-only saves recorded the calendar but no simulation tick.
         if (state.render_calendar)
             state.clock = WorldClock(0, *state.render_calendar);
+        // A legacy scheduled save has an absolute tick even without a regional clock.
+        // Seed migration before loading either an absent or an older ledger and
+        // its energy cadence. Admission already checked any explicit clock agrees.
+        if (state.weather_schedule)
+            state.clock.set_tick(state.weather_schedule_tick);
         state.ledger.emplace(options.ledger_config);
         if (!Persistence::WorldSaveService::load_active_regions(
                 *state.ledger, save_dir, &errors, state.clock, stop)) {
@@ -4510,6 +6922,53 @@ bool GameSession::ReadPreparedWorldState(
             error = errors.empty() ? "Corrupt field pages." : errors.front();
             return false;
         }
+        const auto& history_records = state.ledger->records();
+        const auto admit_history_owner = [&](RegionKey owner) {
+            const auto found = history_records.find(owner);
+            if (found == history_records.end() || found->second.state == RegionState::Frozen) {
+                return true;
+            }
+            if (FoliageHistoryExpired(found->second, state.clock.tick())) {
+                state.input_refused = true;
+                error = "Pending foliage history cannot be loaded.";
+                return false;
+            }
+            return true;
+        };
+        for (const bool soil : {true, false}) {
+            const auto& channel = soil ? state.field_pages.soil() : state.field_pages.irrigation();
+            for (const auto& [key, page] : channel.pages()) {
+                if (!admit_history_owner(
+                        FieldPageState::region_of_scent_cell({key.x * 16, key.z * 16}))) {
+                    return false;
+                }
+            }
+        }
+        // Save/load only: admitted page and plant limits bound these owner lookups.
+        // Use the same explicit-owner precedence as live participant selection.
+        for (const auto& plant : state.plants.entities) {
+            if (cancelled())
+                return false;
+            if (plant.name != "plant")
+                continue;
+            const auto* owner = luminumbra::foliage::pp_detail::ComponentData(plant, "PlantRegion");
+            const auto* transform =
+                luminumbra::foliage::pp_detail::ComponentData(plant, "Transform");
+            if (owner) {
+                if (!admit_history_owner({owner->at("owner_x").get<std::int32_t>(),
+                                          owner->at("owner_z").get<std::int32_t>()})) {
+                    return false;
+                }
+            } else if (transform) {
+                const Vec3 position{transform->at("x").get<float>(),
+                                    transform->at("y").get<float>(),
+                                    transform->at("z").get<float>()};
+                if (ActiveRegionLedger::valid_anchor(position) &&
+                    !admit_history_owner(ActiveRegionLedger::region_at(position))) {
+                    return false;
+                }
+            }
+        }
         if (options.scheduler_override && state.ledger->config() != *options.scheduler_override) {
             error = "Incompatible configuration: persisted region scheduler differs "
                     "from explicit override.";
@@ -4527,9 +6986,14 @@ bool GameSession::ReadPreparedWorldState(
         if (cancelled())
             return false;
         const Persistence::SavedInputFile input(save_dir / "aether_state.efs");
-        const auto tick_base = options.active_regions
-                                   ? state.clock.tick()
-                                   : (resetting_clock ? std::uint64_t{0} : options.simulation_tick);
+        const auto tick_base =
+            state.continuation ? state.continuation->simulation_tick
+            : options.active_regions
+                ? state.clock.tick()
+                : (state.weather_schedule
+                       ? state.weather_schedule_tick
+                       : (resetting_clock || options.weather_schedule ? std::uint64_t{0}
+                                                                      : options.simulation_tick));
         // Only the synchronous snapshot wrapper supplies existing energy. Worker
         // preparation passes nullptr and never reads a live session object.
         // Regional absence always denotes the default two channels.
@@ -4590,15 +7054,137 @@ bool GameSession::ReadPreparedWorldState(
             return false;
         }
     }
+    if (state.continuation && !PrepareContinuationResidency(state.chunks,
+                                                            state.continuation->resident_chunks,
+                                                            state.durable_inventory,
+                                                            stop,
+                                                            error)) {
+        return false;
+    }
+    if (state.continuation) {
+        auto physics = std::make_unique<Systems::PhysicsSystem>();
+        physics->startup();
+        bool restored = true;
+        // Startup-only index, bounded by the admitted saved chunks. Legacy body
+        // continuation must use the same descending slab projection as live edits.
+        std::map<std::pair<i32, i32>, std::map<i32, const Chunk*, std::greater<i32>>>
+            terrain_layers;
+        for (const auto& source : state.chunks.snapshot_chunks()) {
+            if (source && source->has_terrain_authority() && !source->sdf_data.empty()) {
+                const auto coords = source->get_coords();
+                terrain_layers[{coords.x, coords.z}].emplace(coords.y, source.get());
+            }
+        }
+        for (const auto& terrain : state.continuation->terrain) {
+            const auto chunk = state.chunks.find_chunk(terrain.chunk_id);
+            std::array<float, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)> heights{};
+            bool valid_heights = chunk && chunk->heightmap_data.size() == heights.size();
+            if (valid_heights) {
+                std::copy(
+                    chunk->heightmap_data.begin(), chunk->heightmap_data.end(), heights.begin());
+                const auto coords = chunk->get_coords();
+                const auto layers = terrain_layers.find({coords.x, coords.z});
+                if (layers != terrain_layers.end()) {
+                    for (const auto& [slab_y, source] : layers->second) {
+                        (void)slab_y;
+                        if (!World::OverlayTerrainCollision(*source, heights)) {
+                            valid_heights = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (cancelled() || !chunk || !valid_heights ||
+                !physics->add_chunk_collision(*chunk, JPH::BodyID(terrain.body_id), heights) ||
+                physics->chunk_collision_body(terrain.chunk_id) != JPH::BodyID(terrain.body_id)) {
+                restored = false;
+                break;
+            }
+        }
+        restored =
+            restored && physics->restore_simulation_terrain(state.continuation->simulation_terrain);
+        Systems::PhysicsSystem::BodySetState bodies;
+        bodies.slot_count = state.continuation->slot_count;
+        bodies.free_slots = state.continuation->free_slots;
+        bodies.owners.reserve(state.continuation->bodies.size());
+        for (const auto& body : state.continuation->bodies) {
+            bodies.owners.push_back(body.state);
+        }
+        std::vector<JPH::BodyID> body_ids(bodies.owners.size());
+        restored = restored && physics->restore_body_owners(bodies, body_ids);
+        // C2 owns capsule adoption, reference checks and allocator validation.
+        // All frozen bodies are already present, so no future reservations are needed.
+        Systems::PhysicsSystem::OwnerContinuation owners(*physics);
+        for (const auto& avatar : state.continuation->avatars) {
+            std::size_t index = 0;
+            if (!restored || cancelled() || !owners.restore_avatar_owner(avatar.physics, index)) {
+                restored = false;
+                break;
+            }
+        }
+        const auto& saved_player = state.continuation->player;
+        if (restored && saved_player.has_value()) {
+            const auto& player = *saved_player;
+            restored = owners.restore_player_owner(player.state);
+            const auto actual = physics->get_player_position();
+            for (int axis = 0; axis < 3; ++axis) {
+                restored = restored && std::bit_cast<std::uint32_t>(actual[axis]) ==
+                                           std::bit_cast<std::uint32_t>(player.anchor[axis]);
+            }
+        }
+        if (!restored) {
+            state.input_refused = true;
+            error = "Saved-input admission refused: owner continuation topology.";
+            return false;
+        }
+        state.owner_physics = std::move(physics);
+    }
     return !cancelled();
 }
 
 void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState& saved) {
     DisableFarWorldAuthorityProducer();
+    if (saved.owner_physics) {
+        m_worldSystem->quiesce_streaming_jobs_for_save();
+        m_worldSystem->clear_world(m_physicsSystem.get());
+        if (m_physicsSystem) {
+            m_physicsSystem->set_world_system(nullptr);
+        }
+        m_physicsSystem = std::move(saved.owner_physics);
+        Systems::PhysicsSystem::OwnerContinuation(*m_physicsSystem)
+            .attach_world_system(m_worldSystem.get());
+    }
+    m_restoredOwnerContinuation = std::move(saved.continuation);
+    if (m_restoredOwnerContinuation) {
+        m_ownerOrigin = m_restoredOwnerContinuation->origin;
+        m_ownerAnchor = m_restoredOwnerContinuation->anchor;
+        m_ownerStreamTick = m_restoredOwnerContinuation->stream_tick;
+        m_ownerAnchorSet = true;
+        // The validated resident set is adopted below. Do not expand it on the first update.
+        m_worldSystem->finish_continuation_adoption();
+    }
+
     // All refusing readers have passed; publish the staged state together.
+    m_registry.ctx().erase<luminumbra::foliage::FarmingReplayGate>();
+    m_foliageStep.reset();
+    m_plantTerrainCache.reset();
     m_lastLoadedChunkCount = 0;
+    m_restoredWorldSnapshot = false;
+    // Owner physics was restored above after clearing the previous world. A
+    // second clear would destroy its admitted collision horizon and BodyIDs.
+    if (m_activeRegionsEnabled && m_authorityProfile.regional_water &&
+        !m_restoredOwnerContinuation) {
+        m_worldSystem->clear_world(m_physicsSystem.get());
+    }
     m_fieldPages = std::move(saved.field_pages);
     m_renderCalendar = saved.render_calendar;
+    const bool replace_weather = m_weatherSchedule || saved.weather_schedule;
+    m_weatherSchedule = std::move(saved.weather_schedule);
+    if (replace_weather) {
+        // Installation passed before publication; restoration may move backwards in time.
+        m_weatherSystem = std::move(saved.weather_system);
+        ApplyWeatherRainWiring();
+    }
     if (saved.ledger) {
         m_ambientFieldAnchor = saved.ambient_anchor.value_or(m_metadata.spawnPoint);
         // Interrupted pairs may have an older ledger. Rebase without scheduling.
@@ -4619,8 +7205,39 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
         m_replicatedSimulationAnchors.reset();
         RestoreWorldClock(saved.clock);
     }
+    if (!saved.ledger && replace_weather) {
+        m_simulationClock.reset(m_weatherSchedule ? saved.weather_schedule_tick : 0);
+        if (m_weatherSchedule) {
+            m_ambientFieldAnchor = saved.weather_schedule_anchor;
+            RestoreAmbientFieldsAtTick(saved.weather_schedule_tick);
+        } else {
+            // Match a fresh legacy load: all three ambient constructors seed tick
+            // zero at the origin, with emission-only aether and no wind advection.
+            const int world_seed = static_cast<int>(m_numericSeed);
+            m_windFieldSystem = std::make_unique<Systems::WindFieldSystem>(world_seed);
+            m_aetherFieldSystem = std::make_unique<Systems::AetherFieldSystem>(world_seed);
+        }
+    }
+    if (saved.ledger && m_weatherSchedule && m_weatherSystem && m_windFieldSystem) {
+        // The respawn and ambient anchors may have changed since weather's saved tick.
+        m_weatherSystem->RestoreAtTick(
+            saved.weather_schedule_tick, saved.weather_schedule_anchor, *m_windFieldSystem);
+    }
     if (m_energyFieldState && saved.energy)
         *m_energyFieldState = std::move(*saved.energy);
+    if (m_restoredOwnerContinuation && !m_activeRegionsEnabled) {
+        m_simulationClock.reset(m_restoredOwnerContinuation->simulation_tick);
+        const auto& ambient_state = m_restoredOwnerContinuation->ambient;
+        if (ambient_state.has_value()) {
+            const auto& ambient = *ambient_state;
+            m_weatherSystem->RestoreContinuation(ambient, *m_windFieldSystem);
+            m_ambientFieldAnchor = ambient.anchor;
+            m_aetherFieldSystem->Update(ambient.tick,
+                                        ambient.anchor,
+                                        ambient.constructor_state ? nullptr
+                                                                  : m_windFieldSystem.get());
+        }
+    }
     if (!saved.snapshot_present && !m_activeRegionsEnabled) {
         m_worldSystem->SetWaterSimWindowCursor(saved.water_sim_cursor);
         return; // legacy fresh world
@@ -4628,15 +7245,18 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
     auto& loaded = saved.chunks;
     std::size_t adopted = 0;
     for (const auto& chunk : loaded.snapshot_chunks()) {
-        if (!chunk || (m_activeRegionsEnabled && !chunk->needs_authority())) {
+        if (!chunk || (m_activeRegionsEnabled && !m_restoredOwnerContinuation &&
+                       !chunk->needs_authority() && !chunk->has_pending_water_retirement())) {
             continue;
         }
 
-        // Runtime-only flags do not survive process boundaries: physics
-        // colliders and in-flight mesh jobs from the saving process do not
-        // exist here, so normalize them before the streaming systems see the
-        // chunk. Voxel data (sdf/heightmap) and meshes are kept verbatim.
-        chunk->has_collision.store(false, std::memory_order_release);
+        // A continuation restores physics before adoption, including satisfied
+        // collision work that required no body. Retain its saved flag: BodyID
+        // presence alone cannot reconstruct that state. Ordinary loads rebuild
+        // colliders. In-flight mesh jobs never survive either kind of load.
+        if (!m_restoredOwnerContinuation) {
+            chunk->has_collision.store(false, std::memory_order_release);
+        }
         chunk->pending_mesh_ready.store(false, std::memory_order_release);
         chunk->pending_mesh_failed.store(false, std::memory_order_release);
         chunk->pending_lod.store(-1, std::memory_order_release);
@@ -4659,7 +7279,8 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
         }
     }
 
-    // boot-time water-resolution migration: a save written at another
+    // Legacy boot-time water-resolution migration (regional water defers resizing
+    // to funded preparation): a save written at another
     // sim resolution (sim.water_high_res flipped between sessions) must converge
     // BEFORE the first live tick. Left to the live path it would resize at
     // MAX_WATER_RESIZES_PER_TICK=1 while the seam pass — which hard-gates on equal
@@ -4689,9 +7310,17 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
     }
     luminumbra::foliage::ApplyPlantEntitySnapshot(m_registry, saved.plants);
 
+    // Restore the farming refusal before input can reach an unfinished window,
+    // including the interval between loading and the first simulation update.
+    FoliageStep::Initialize(*this);
+
     // Commit the validated cursor only after every refusing load step passes.
     m_worldSystem->SetWaterSimWindowCursor(saved.water_sim_cursor);
     m_lastLoadedChunkCount = adopted;
+    // An empty initial snapshot is still a fresh world. Cold canonical water
+    // may exist only in the durable inventory, outside the retained footprint.
+    m_restoredWorldSnapshot =
+        saved.snapshot_present && (loaded.size() > 0 || !saved.durable_inventory.empty());
     LUMINUMBRA_CORE_INFO("World state loaded: {} chunks adopted ({} in snapshot) from {}",
                          adopted,
                          loaded.size(),
@@ -4896,7 +7525,7 @@ void GameSession::InitializeScentField(const Vec3& /*anchor*/) {
     m_scentField = std::make_unique<luminumbra::ai::ScentField>(
         kScentFieldCells, kScentFieldCells, kScentFieldChannels);
     if (m_activeRegionsEnabled) {
-        m_scentField->BindDepositGate([this](int x, int z) { return ScentCellDue(x, z); });
+        m_scentField->BindSessionAdmission(*this);
         RestoreRegionalScent();
     }
     LUMINUMBRA_CORE_INFO("Scent field initialized: {}x{} cells, {} channel(s), cell_size={}",
@@ -4926,7 +7555,7 @@ bool GameSession::ScentOwnerDue(RegionKey owner) const {
     }
     const auto& record = found->second;
     return m_regionSchedule.ledger_records != 0 && m_regionSchedule.tick == m_worldClock.tick() &&
-           record.last_ticked == m_regionSchedule.tick && record.cadence_shift < 63 &&
+           record.last_decision == m_regionSchedule.tick && record.cadence_shift < 63 &&
            (m_regionSchedule.tick & ((std::uint64_t{1} << record.cadence_shift) - 1)) ==
                record.cadence_phase;
 }
@@ -5272,6 +7901,151 @@ std::string GameSession::ComputePlantSubHash() const {
               << g.growth_points << ',' << g.stress_points << ';';
     }
     return Persistence::StableChecksum(bytes.str());
+}
+
+} // namespace Luminumbra::world
+
+bool luminumbra::ai::ScentField::SessionCellAllowed(int x, int z) const {
+    return m_admissionSession->ScentCellDue(x, z);
+}
+
+namespace Luminumbra::world {
+void GameSession::ConfigureOwnerContinuation(const std::vector<World::PlayerAvatar>& avatars,
+                                             std::uint32_t expected_count,
+                                             bool moving_anchor,
+                                             bool water_smoke) {
+    m_ownerAvatarSources = &avatars;
+    m_ownerRosterCount = expected_count;
+    m_ownerMovingAnchor = moving_anchor;
+    m_ownerWaterSmoke = water_smoke;
+}
+
+void GameSession::SetOwnerContinuationSimulationAnchors(std::span<const Vec3> anchors) {
+    if (!m_continuationOptions.owner_continuation || !m_activeRegionsEnabled) {
+        return;
+    }
+    if (!m_replicatedSimulationAnchors ||
+        anchors.size() > m_replicatedSimulationAnchors->capacity()) {
+        throw std::logic_error("Reserve replicated anchors before supplying simulation anchors");
+    }
+    m_replicatedSimulationAnchors->assign(anchors.begin(), anchors.end());
+}
+
+void GameSession::SetOwnerContinuationAnchor(const Vec3& origin,
+                                             const Vec3& anchor,
+                                             std::uint64_t tick) {
+    m_ownerOrigin = origin;
+    m_ownerAnchor = anchor;
+    m_ownerStreamTick = tick;
+    m_ownerAnchorSet = true;
+}
+
+const Persistence::OwnerContinuation* GameSession::RestoredOwnerContinuation() const {
+    return m_restoredOwnerContinuation.get();
+}
+
+bool GameSession::CaptureOwnerContinuation(std::string& bytes) const {
+    if (!m_physicsSystem) {
+        return false;
+    }
+    Persistence::OwnerContinuation record;
+    if (!m_worldSystem ||
+        !m_worldSystem->capture_resident_chunk_ids(record.resident_chunks,
+                                                   Persistence::kOwnerContinuationResidentChunks)) {
+        return false;
+    }
+    for (const auto id : record.resident_chunks) {
+        const auto chunk = m_worldSystem->find_streamed_chunk(Chunk::decode_id(id));
+        if (!chunk || !CompleteContinuationChunk(*chunk)) {
+            return false;
+        }
+    }
+    if (!m_activeRegionsEnabled && !m_weatherSchedule) {
+        if (!m_weatherSystem || !m_windFieldSystem || !m_aetherFieldSystem ||
+            m_weatherSystem->last_tick() != GetSimulationTickCount() ||
+            m_windFieldSystem->last_tick() != GetSimulationTickCount() ||
+            m_aetherFieldSystem->last_tick() != GetSimulationTickCount()) {
+            return false;
+        }
+        record.ambient.emplace();
+        if (!m_weatherSystem->CaptureContinuation(*m_windFieldSystem, *record.ambient)) {
+            return false;
+        }
+    }
+    record.world_seed = m_numericSeed;
+    record.preset_identity = m_presetContentHash;
+    record.simulation_tick = GetSimulationTickCount();
+    record.stream_tick = m_ownerStreamTick;
+    record.origin = m_ownerAnchorSet ? m_ownerOrigin : m_metadata.spawnPoint;
+    record.anchor = m_ownerAnchorSet ? m_ownerAnchor : m_metadata.spawnPoint;
+    record.moving_anchor = m_ownerMovingAnchor;
+    record.water_smoke = m_ownerWaterSmoke;
+    const auto roster_size = m_ownerAvatarSources ? m_ownerAvatarSources->size() : 0;
+    if (m_physicsSystem->avatar_character_slot_count() != roster_size) {
+        return false;
+    }
+    if (m_ownerAvatarSources) {
+        if (m_ownerAvatarSources->size() > Systems::PhysicsSystem::kMaxRestoredAvatars ||
+            (m_ownerRosterCount && m_ownerAvatarSources->size() != *m_ownerRosterCount)) {
+            return false;
+        }
+        for (std::size_t i = 0; i < m_ownerAvatarSources->size(); ++i) {
+            World::PlayerAvatarOwnerState avatar;
+            if (!CaptureAvatarOwner((*m_ownerAvatarSources)[i], i, avatar)) {
+                return false;
+            }
+            record.avatars.push_back(avatar);
+        }
+    } else if (m_restoredOwnerContinuation) {
+        // Unbound callers must bind their live projections before saving moving owners.
+        if (!m_restoredOwnerContinuation->avatars.empty()) {
+            return false;
+        }
+    }
+    Systems::PhysicsSystem::BodySetState body_set;
+    if (!m_physicsSystem->capture_body_owners(body_set) ||
+        !m_physicsSystem->capture_simulation_terrain(record.simulation_terrain)) {
+        return false;
+    }
+    record.slot_count = body_set.slot_count;
+    record.free_slots = std::move(body_set.free_slots);
+    record.bodies.reserve(body_set.owners.size());
+    for (const auto& state : body_set.owners) {
+        // Body scalar v2 stores the exact BodyID at byte 8 in both precision variants.
+        std::uint32_t id = 0;
+        for (unsigned i = 0; i < 4; ++i) {
+            id |= static_cast<std::uint32_t>(state.bytes[8 + i]) << (8 * i);
+        }
+        record.bodies.push_back({.owner_id = id,
+                                 .anchor = m_physicsSystem->get_body_position(JPH::BodyID(id)),
+                                 .state = state});
+    }
+    std::sort(record.bodies.begin(), record.bodies.end(), [](const auto& left, const auto& right) {
+        return left.owner_id < right.owner_id;
+    });
+    if (!record.avatars.empty()) {
+        record.anchor = record.avatars.front().avatar.position;
+    }
+    if (m_physicsSystem->has_player_controller()) {
+        record.player.emplace();
+        record.player->anchor = m_physicsSystem->get_player_position();
+        if (!CapturePlayerOwner(record.player->state)) {
+            return false;
+        }
+    }
+    if (!m_worldSystem) {
+        return false;
+    }
+    std::vector<std::pair<ChunkID, JPH::BodyID>> terrain;
+    if (!m_physicsSystem->capture_chunk_collision_owners(terrain)) {
+        return false;
+    }
+    record.terrain.reserve(terrain.size());
+    for (const auto& [chunk_id, body] : terrain) {
+        record.terrain.push_back(
+            {.chunk_id = chunk_id, .body_id = body.GetIndexAndSequenceNumber()});
+    }
+    return Persistence::EncodeOwnerContinuation(record, bytes);
 }
 
 } // namespace Luminumbra::world

@@ -6,6 +6,7 @@
 
 #include "PassGlHelpers.h"
 #include "core/Log.h"
+#include "rendering/Shader.h"
 
 #include <fstream>
 #include <sstream>
@@ -13,66 +14,30 @@
 namespace Luminumbra::Rendering {
 
 namespace {
-
-GLuint create_compute_shader(const char* source) {
-    GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
-    glShaderSource(shader, 1, &source, nullptr);
-    {
-        LUMIN_PROFILE_ZONE_N("Shader compile");
-        glCompileShader(shader);
-    }
-
-    GLint success;
-    glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
-    if (!success) {
-        char infoLog[512];
-        glGetShaderInfoLog(shader, 512, nullptr, infoLog);
-        LUMINUMBRA_CORE_ERROR("Compute shader compilation failed: {}", infoLog);
-        glDeleteShader(shader);
-        return 0;
-    }
-
-    return shader;
-}
-
+// Matches the 512-byte info-log buffer the pass used before the shared factory.
+constexpr std::size_t kLuminanceInfoLogChars = 511;
 } // namespace
 
 AttributedGl::Program create_compute_program(const char* compute_source) {
-    const Luminumbra::Client::Attribution::PhaseScope shader_phase(
-        Luminumbra::Client::Attribution::Phase::ShaderLoad);
-    GLuint compute_shader = create_compute_shader(compute_source);
-    if (compute_shader == 0)
-        return {};
-
-    auto program = Luminumbra::Rendering::AttributedGl::CreateProgram(glCreateProgram);
-    glAttachShader(program, compute_shader);
-    {
-        LUMIN_PROFILE_ZONE_N("Shader link");
-        glLinkProgram(program);
+    auto result = CreateCachedComputeProgram(compute_source);
+    if (result.failure == ComputeProgramFailure::Compile) {
+        LUMINUMBRA_CORE_ERROR("Compute shader compilation failed: {}",
+                              result.log.substr(0, kLuminanceInfoLogChars));
+    } else if (result.failure == ComputeProgramFailure::Link) {
+        LUMINUMBRA_CORE_ERROR("Compute program linking failed: {}",
+                              result.log.substr(0, kLuminanceInfoLogChars));
     }
-
-    GLint success;
-    glGetProgramiv(program, GL_LINK_STATUS, &success);
-    if (!success) {
-        char infoLog[512];
-        glGetProgramInfoLog(program, 512, nullptr, infoLog);
-        LUMINUMBRA_CORE_ERROR("Compute program linking failed: {}", infoLog);
-        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, program);
-        program = {};
-    }
-
-    glDeleteShader(compute_shader);
-    return program;
+    return result.program;
 }
 
 LuminanceMeterPass::LuminanceMeterPass() = default;
 LuminanceMeterPass::~LuminanceMeterPass() = default;
 
-bool LuminanceMeterPass::execute(const RenderContext& ctx, const std::filesystem::path& root_path) {
-    LUMIN_PROFILE_ZONE_N("GL LuminanceMeterPass.execute");
+bool LuminanceMeterPass::ensure_reduce_program(const std::filesystem::path& root_path) {
     if (m_reduce_program == 0) {
         const Client::Attribution::PhaseScope shader_phase(Client::Attribution::Phase::ShaderLoad);
-        // Lazy init: compile the reduce kernel + the 1-float SSBO on first use.
+        // Build the reduce kernel and 1-float SSBO during world-entry prewarm, or
+        // lazily on the first metered frame when prewarm did not run.
         Filesystem::ContentInput file(root_path / "res/shaders/luminance_reduce.comp");
         if (!file) {
             LUMINUMBRA_CORE_ERROR("luminance_meter: missing res/shaders/luminance_reduce.comp");
@@ -87,17 +52,37 @@ bool LuminanceMeterPass::execute(const RenderContext& ctx, const std::filesystem
         }
         PassGl::label_gl_object(GL_PROGRAM, m_reduce_program, "shader.luminance_reduce");
         glGenBuffers(1, &m_reduce_ssbo);
+        if (m_reduce_ssbo == 0) {
+            Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, m_reduce_program);
+            m_reduce_program = {};
+            return false;
+        }
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_reduce_ssbo);
         glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(float), nullptr, GL_DYNAMIC_COPY);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
         PassGl::label_gl_object(GL_BUFFER, m_reduce_ssbo, "luminance_reduce.ssbo");
+    }
+    return true;
+}
+
+bool LuminanceMeterPass::prewarm(const RenderContext& ctx, const std::filesystem::path& root_path) {
+    if (ctx.frozen_replay) {
+        return false;
+    }
+    return ensure_reduce_program(root_path);
+}
+
+bool LuminanceMeterPass::execute(const RenderContext& ctx, const std::filesystem::path& root_path) {
+    LUMIN_PROFILE_ZONE_N("GL LuminanceMeterPass.execute");
+    if (!ensure_reduce_program(root_path)) {
+        return false;
     }
     Luminumbra::Rendering::AttributedGl::UseProgram(glUseProgram, m_reduce_program);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, ctx.lit_scene_color.id);
     glUniform1i(glGetUniformLocation(m_reduce_program, "u_scene"), 0);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, m_reduce_ssbo);
-    Luminumbra::Rendering::AttributedGl::Submit(glDispatchCompute, 1, 1, 1);
+    Luminumbra::Rendering::AttributedGl::Submit(glDispatchCompute, GLuint{1}, GLuint{1}, GLuint{1});
     // The ring's GPU->GPU copy must observe the SSBO write.
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, 0);

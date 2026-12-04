@@ -1,6 +1,14 @@
 #version 450 core
 
+#ifdef LUMIN_DIAG_IDS
+layout (location = 0)
+#endif
 out vec4 o_frag_color;
+
+#ifdef LUMIN_DIAG_IDS
+layout (location = 6) out uvec4 gDiagnosticIds;
+uniform uvec4 u_diagnosticIds;
+#endif
 
 in VS_OUT {
     vec3 world_pos;
@@ -116,6 +124,20 @@ vec3 world_pos_from_depth(float depth, vec2 screen_uv) {
     view_space_pos /= view_space_pos.w;
     vec4 world_pos = u_inverse_view * view_space_pos;
     return world_pos.xyz;
+}
+
+// Blinn specular lobe. Both inputs point away from the surface (surface-to-light
+// and surface-to-eye). When they are opposite the sum is zero and normalize()
+// is undefined, so a near-zero half vector contributes no highlight instead of
+// a NaN or an arbitrary direction.
+float water_specular_power(vec3 surface_normal, vec3 to_light, vec3 to_eye)
+{
+    vec3 half_sum = to_light + to_eye;
+    if (dot(half_sum, half_sum) < 1e-6) {
+        return 0.0;
+    }
+    vec3 half_vector = normalize(half_sum);
+    return pow(max(0.0, dot(surface_normal, half_vector)), 64.0);
 }
 
 void main()
@@ -310,8 +332,8 @@ void main()
     water_color *= light_scale;
 
     // --- 8. Specular Highlight ---
-    vec3 half_vector = normalize(u_sun_direction - view_dir);
-    float specular_power = pow(max(0.0, dot(surface_normal, half_vector)), 64.0);
+    // Both inputs point toward the surface; Blinn needs surface-to-light + surface-to-eye.
+    float specular_power = water_specular_power(surface_normal, -u_sun_direction, -view_dir);
     vec3 specular_highlight = u_sun_color * specular_power * fresnel * 2.0;
 
     // --- 9. Enhanced Caustics ---
@@ -403,4 +425,7 @@ void main()
     // the band stays bright over any background.
     alpha = clamp(alpha + foam_factor * 0.25, 0.58, 0.97);
     o_frag_color = vec4(final_color, alpha);
+#ifdef LUMIN_DIAG_IDS
+    gDiagnosticIds = u_diagnosticIds;
+#endif
 }

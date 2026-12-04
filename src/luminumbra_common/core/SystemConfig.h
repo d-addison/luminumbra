@@ -116,7 +116,10 @@ enum class SysParam : std::uint8_t {
 struct SimulationIdentityValues {
     // Bump whenever compiled authority membership/advancement rules change.
     // Negotiated by every transport and recorded in replay admission identity.
-    static constexpr std::uint32_t kAuthorityRulesRevision = 7;
+    static constexpr std::uint32_t kAuthorityRulesRevision = 12;
+    // Historical issue #136/#138 activation revision; applies only with active regions.
+    static constexpr std::uint32_t kRegionalActivationAuthorityRulesRevision = 9;
+    static constexpr std::uint32_t kPreActivationAuthorityRulesRevision = 8;
     static constexpr std::uint32_t kLegacyAuthorityRulesRevision = 3;
     std::array<bool, static_cast<std::size_t>(SysKey::Count)> enabled{};
     std::array<double, static_cast<std::size_t>(SysParam::Count)> scalars{};
@@ -135,6 +138,7 @@ struct SimulationIdentityValues {
     std::uint32_t lunar_cycle_days = 8;
 
     SimulationIdentityValues();
+    [[nodiscard]] std::uint32_t EffectiveAuthorityRulesRevision() const;
     [[nodiscard]] std::string ComputeIdentity() const;
     // Frozen revision-3 encoder for explicit historical inspection, never live admission.
     [[nodiscard]] std::string ComputeLegacyRevision3Identity() const;

@@ -103,7 +103,12 @@ struct RegionRejections {
 struct RegionSchedule {
     std::uint64_t tick = 0, work = 0;
     std::vector<RegionKey> due; // Unique keys in scheduler rank/proximity order.
+    // Runtime-only rollback stamps parallel to due, bounded by kMaxRegions.
+    // Neither these stamps nor the schedule result enter persistence or hashes.
+    std::vector<std::uint64_t> prior_ticks;
     std::vector<RegionTransition> transitions;
+    // Runtime-only retention delta, bounded by kMaxRegions; never encoded or hashed.
+    std::vector<RegionKey> evicted;
     RegionRejections rejected;
     std::string digest;
     // Measurement hook: ledger record count after retention ran this tick.
@@ -152,8 +157,8 @@ public:
     // Copies retain authoritative registers and start with fresh publication scratch.
     ActiveRegionLedger(const ActiveRegionLedger& other);
     ActiveRegionLedger& operator=(const ActiveRegionLedger& other);
-    ActiveRegionLedger(ActiveRegionLedger&&) noexcept = default;
-    ActiveRegionLedger& operator=(ActiveRegionLedger&&) noexcept = default;
+    ActiveRegionLedger(ActiveRegionLedger&& other) noexcept;
+    ActiveRegionLedger& operator=(ActiveRegionLedger&& other) noexcept;
     [[nodiscard]] const std::map<RegionKey, ActiveRegionRecord>& records() const {
         return m_records;
     }
@@ -181,6 +186,16 @@ public:
     // Returns false and changes nothing once next_persistent_id() reaches kPersistentIdLimit.
     // Throws std::length_error without mutation when the allocator TLV exceeds the file cap.
     bool allocate_persistent_id(std::uint64_t& id);
+    // Detached preparation only: reserve [next_persistent_id(), next_id) or restore a
+    // saved cursor in O(1). Accepts [current, kPersistentIdLimit], including exhaustion.
+    // Invalid/backward cursors or insufficient envelope capacity refuse without mutation.
+    // Discard a candidate reservation only while no identity has escaped its storage.
+    [[nodiscard]] bool reserve_persistent_ids(std::uint64_t next_id) noexcept;
+    // Const diagnostic: cumulative record inspections maintaining frozen-history capacity
+    // accounting. Allocation/reservation and capacity queries must add zero visits.
+    [[nodiscard]] std::uint64_t capacity_record_visits() const noexcept {
+        return m_capacityRecordVisits;
+    }
     using WaterDebts = std::map<RegionKey, std::uint64_t>;
     static constexpr std::uint64_t kMaxWaterDebt = std::uint64_t{1} << 62;
     [[nodiscard]] const WaterDebts& water_debts() const noexcept {
@@ -248,6 +263,17 @@ public:
     // stamps, so a saved frozen_at cannot cause catch-up twice. Commits last_ticked to tick(),
     // including a thaw between Reduced due phases, so consumers cannot replay that window.
     bool acknowledge_resume(const RegionKey& key, std::uint64_t frozen_at);
+    // Restore an unpublished window's prior stamp, or advance it after payload
+    // publication. Unknown/frozen records and ticks past tick() refuse unchanged.
+    bool set_foliage_tick(RegionKey key, std::uint64_t tick) noexcept {
+        const auto found = m_records.find(key);
+        if (found == m_records.end() || found->second.state == RegionState::Frozen ||
+            tick > m_tick) {
+            return false;
+        }
+        found->second.last_ticked = tick;
+        return true;
+    }
     using EnergyAges = std::map<RegionKey, std::uint64_t>;
     [[nodiscard]] const EnergyAges& energy_ages() const noexcept {
         return m_energyAges;
@@ -285,6 +311,14 @@ public:
     // Activate and wake a consumer-owned region without a persistent terrain edit.
     // The consumer must retain it through the scheduler's ownership probe.
     void activate_owned(RegionKey key, const WorldClock& clock);
+    // Stage a bounded, sorted unique owner set without waking existing records. New
+    // records start at tick(), with no historical resume window. Empty input discards
+    // pending adoption. Register preparation reserves the combined envelope capacity.
+    // Refusal leaves both live records and the previous preparation unchanged.
+    bool prepare_owner_adoption(std::span<const RegionKey> owners);
+    // Publish prepared owners only after successful register preparation, on the same
+    // owner thread. Transfers preallocated nodes; existing records stay untouched.
+    void commit_owner_adoption() noexcept;
     // Wake an edited owner without publishing foliage completion.
     void mark_edited(RegionKey key, const WorldClock& clock);
     // Only call after foliage materialization completes. Publishes its exclusive
@@ -337,6 +371,12 @@ public:
              std::span<const RegionWork> work = {},
              const DurableDigest& durable_digest = {},
              const OwnershipProbe& owned = {});
+    // The retained runtime result supports rollback even if copying schedule()
+    // to a consumer throws. Null before scheduling; valid until the next call.
+    [[nodiscard]] const RegionSchedule* last_schedule() const noexcept;
+    // Const diagnostic: cumulative comparisons maintaining runtime priority order.
+    // An unchanged rank/proximity/membership adds zero; never persisted or hashed.
+    [[nodiscard]] std::uint64_t priority_comparisons() const noexcept;
     [[nodiscard]] std::string canonical_bytes() const;
     // Throws std::length_error if the envelope would exceed kMaxFileBytes.
     [[nodiscard]] std::string encode() const;
@@ -344,14 +384,13 @@ public:
     static bool decode(std::string_view bytes, ActiveRegionLedger& out, std::string& error);
 
 private:
-    // Drops idle, unowned, non-pinned, unedited, unpopulated records with no water cursor,
-    // energy age, water debt, completed work or foliage completion, including due records.
-    void evict_idle(const WorldClock& clock, const OwnershipProbe& owned);
+    void swap(ActiveRegionLedger& other) noexcept;
     ActiveRegionRecord& activate(RegionKey key, const WorldClock& clock);
     void visit(const Vec3& anchor, const WorldClock& clock, RegionRejections& rejected);
     std::string payload(bool observational) const;
     // True when any record has been frozen (now or in the past).
     bool any_frozen_history() const;
+    bool inspect_frozen_history(const ActiveRegionRecord& record) noexcept;
     // Whether the combined envelope fits kMaxFileBytes with the proposed owner counts.
     // Omitted completed/foliage owners and the allocator flag retain current registers.
     bool encodable_with_counts(std::size_t energy_owners,
@@ -374,6 +413,9 @@ private:
     // Preserve the v1 envelope until every retained legacy digest is refreshed or evicted.
     // This bookkeeping is excluded from the canonical projection.
     std::set<RegionKey> m_legacyFrozenDigests;
+    // Derived accounting only; never encoded or hashed. At most kMaxRegions histories.
+    std::size_t m_frozenHistoryCount = 0;
+    std::uint64_t m_capacityRecordVisits = 0;
     std::optional<Vec3> m_localAnchor;
     std::uint64_t m_tick = 0;
     std::uint64_t m_headerTick = 0;

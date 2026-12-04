@@ -3591,7 +3591,7 @@
         "status": "source_fixture",
         "description": "Named layer height/SDF slices; all authored presets/biome/river atlas; scales, legend, seed/hash, spawn/topology metrics and matched engine views. Maps are visualizations, not engine screenshots.",
         "source_paths": [
-          "test/shield/test_worldgen_layer_snapshots.cpp"
+          "test/shield/worldgen_layer_snapshots_test.cpp"
         ]
       },
       "required_variants": [
@@ -3625,7 +3625,10 @@
       ],
       "reconciliation": {
         "source_commit": "945ecd295835a838eed0169ff709e7aabc134fa1",
-        "finding": "Source fixture or supporting assertions are present. Current native screenshots, all required variants and performance have not been qualified for this catalog."
+        "finding": "Source fixture or supporting assertions are present. Current native screenshots, all required variants and performance have not been qualified for this catalog.",
+        "source_paths_at_commit": {
+          "test/shield/worldgen_layer_snapshots_test.cpp": "test/shield/test_worldgen_layer_snapshots.cpp"
+        }
       },
       "runtime_selector": null,
       "execution_state": "not_captured",
@@ -4989,7 +4992,7 @@
         "status": "missing",
         "description": "Bounded static morph compilation, validation and CPU evaluation are implemented. The complete general-character source-to-installed-target fixture and native render packet remain missing; engine executable/library hashes must stay unchanged through authored edits.",
         "source_paths": [
-          "test/tools/test_morph_asset.cpp",
+          "test/tools/morph_asset_test.cpp",
           "src/luminumbra_common/animation/MorphMesh.cpp"
         ]
       },
@@ -5020,7 +5023,10 @@
       ],
       "reconciliation": {
         "source_commit": "6b5f955d928bc6c443fc79cc0ac4a06a38765b55",
-        "finding": "Bounded static morph compilation, validation and CPU evaluation are implemented. General character and native target-render acceptance remain outstanding; static preview does not implement general morph animation."
+        "finding": "Bounded static morph compilation, validation and CPU evaluation are implemented. General character and native target-render acceptance remain outstanding; static preview does not implement general morph animation.",
+        "source_paths_at_commit": {
+          "test/tools/morph_asset_test.cpp": "test/tools/test_morph_asset.cpp"
+        }
       },
       "runtime_selector": null,
       "execution_state": "not_captured",

@@ -9,8 +9,10 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/CrashHandler.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/HangWatchdog.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/DebugOverlays.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PhotoEnvironment.h
     ${CMAKE_CURRENT_LIST_DIR}/app/FrameAudio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/GameAssets.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/UiInputService.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/UiInputRouter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/InputCallbacks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/MenuScreens.cpp
@@ -49,19 +51,24 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/player/PlayerController.cpp
 
     # Rendering
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/GpuFrameArena.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/GpuFrameArena.h
     ${CMAKE_CURRENT_LIST_DIR}/rendering/AsyncReadbackRing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureHooks.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/DiagnosticCapture.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureManifest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureManifestLive.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarLodSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarWorldWaterMesh.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeRenderMesh.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/NearTerrainRefinement.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeBuildQueue.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeUpload.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeGpuBackend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeGlBackend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarWorldReplayGl.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarWorldDiagnostics.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/FarWorldSessionController.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarWorldRenderer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeHandoff.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarWorldHandoffRenderer.cpp
@@ -72,6 +79,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FarVolumeResidency.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FoliageSurface.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameScan.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureVerdict.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/FrameHealth.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/GlDebugOutput.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ImpostorBake.cpp
@@ -85,6 +93,7 @@ set(CLIENT_INTERNAL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/rendering/WaterfallDetect.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/RenderSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/Shader.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/ProgramBinaryCache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/ShaderSource.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/GBufferTargets.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rendering/static_preview/RenderView.cpp
@@ -151,6 +160,7 @@ set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/ui/gl3/RmlUi_Renderer_GL3.
 # bodies moved out of main_client.cpp's frame loop (core/ScenarioRunner.h is
 # the seam main() talks to).
 set(CLIENT_QA_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/core/ScenarioRunnerFactoryQa.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/RuntimeScenarioHarness.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/AtmosphereAudio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/scenarios/CloudShadow.cpp
@@ -183,10 +193,18 @@ set(CLIENT_QA_SOURCES
 # Third-party implementation sources are owned by their dependency targets.
 set(CLIENT_VENDOR_SOURCES)
 
-# Main client executable sources.
+# Shared client main body.
 set(CLIENT_APP_SOURCES
-    ${CMAKE_CURRENT_LIST_DIR}/../startup/RuntimeEntry.cpp
     ${CMAKE_CURRENT_LIST_DIR}/main_client.cpp
+)
+
+# Baseline startup wrapper compiled for each executable.
+set(CLIENT_ENTRY_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/../startup/RuntimeEntry.cpp
+)
+
+set(CLIENT_SHIPPING_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/core/ScenarioRunnerFactoryShipping.cpp
 )
 
 # Preserve the implementation TU's ISA while routing both client binaries
@@ -194,11 +212,14 @@ set(CLIENT_APP_SOURCES
 set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/main_client.cpp PROPERTIES
     COMPILE_DEFINITIONS "main=LuminumbraApplicationMain")
 
-# Both client executables need room for the entry TU's COFF sections on MSVC.
+# The shared main body needs room for its COFF sections on MSVC.
 if(MSVC)
     set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/main_client.cpp PROPERTIES
         COMPILE_OPTIONS "/bigobj")
 endif()
+
+# GL-free temporal plan admission (shared by both client source sets).
+list(APPEND CLIENT_INTERNAL_SOURCES ${CMAKE_CURRENT_LIST_DIR}/rendering/TemporalAudit.cpp)
 
 # Complete executable source set for legacy consumers that include this file
 # directly.
@@ -207,6 +228,7 @@ set(CLIENT_SOURCES
     ${CLIENT_QA_SOURCES}
     ${CLIENT_VENDOR_SOURCES}
     ${CLIENT_APP_SOURCES}
+    ${CLIENT_ENTRY_SOURCES}
 )
 
 # RuntimeScenarioHarness.cpp instantiates enough EnTT storage
@@ -231,3 +253,9 @@ if(MINGW)
     set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/core/ScenarioRunnerDrive.cpp
         PROPERTIES COMPILE_OPTIONS "-Wa,-mbig-obj")
 endif()
+
+# GL-free capture feature resolution and capability serialization.
+list(APPEND CLIENT_INTERNAL_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureFeatureProfile.cpp)
+list(APPEND CLIENT_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/rendering/CaptureFeatureProfile.cpp)

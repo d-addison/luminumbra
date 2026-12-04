@@ -8,6 +8,7 @@
 
 #include <array>
 #include <glad/glad.h>
+#include <glm/ext/matrix_clip_space.hpp>
 #include <glm/glm.hpp>
 #include <string>
 
@@ -43,11 +44,8 @@ inline void label_gl_object(GLenum identifier, GLuint name, const std::string& l
     if (name == 0) {
         return;
     }
-    if (!is_valid_gl_object_name(identifier, name)) {
-        return;
-    }
 #ifdef GL_VERSION_4_3
-    if (glObjectLabel) {
+    if (glObjectLabel && is_valid_gl_object_name(identifier, name)) {
         glObjectLabel(identifier, name, -1, label.c_str());
     }
 #else
@@ -69,7 +67,7 @@ inline int& debug_group_depth() {
 
 inline void push_debug_group(const std::string& label) {
 #ifdef GL_VERSION_4_3
-    if (glPushDebugGroup) {
+    if (glPushDebugGroup && glPopDebugGroup) {
         glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0u, -1, label.c_str());
         ++debug_group_depth();
     }
@@ -150,6 +148,12 @@ inline std::array<glm::vec4, 8> cascade_frustum_corners_world(const glm::mat4& p
                 corners[index++] = point / point.w;
             }
     return corners;
+}
+
+// Bounds are signed light-view coordinates. GLM's right-handed orthographic
+// projection takes distances along -Z, so the closest plane is -maximum.z.
+inline glm::mat4 shadow_projection_from_bounds(const glm::vec3& minimum, const glm::vec3& maximum) {
+    return glm::orthoRH_NO(minimum.x, maximum.x, minimum.y, maximum.y, -maximum.z, -minimum.z);
 }
 
 inline void set_default_shadow_cascade_splits(ShadowMap& shadow_map) {

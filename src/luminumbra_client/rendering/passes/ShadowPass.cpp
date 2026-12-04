@@ -13,6 +13,7 @@
 #include "../RenderContext.h"
 #include "../RenderInputs.h"
 #include "../TerrainSubmit.h"
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <glm/ext/matrix_float4x4.hpp>
@@ -22,21 +23,39 @@
 
 namespace Luminumbra::Rendering {
 
+namespace {
+enum TintUniform : std::size_t {
+    kTintModel,
+    kTintColor,
+    kTintThickness,
+    kTintLightSpaceMatrix,
+};
+constexpr std::array<const char*, 4> kTintUniformNames{
+    "u_model", "u_tint", "u_thickness", "u_lightSpaceMatrix"};
+static_assert(kTintLightSpaceMatrix + 1 == kTintUniformNames.size());
+
+GLint QueryUniformLocation(std::uint32_t program, const char* name) {
+    return glGetUniformLocation(program, name);
+}
+} // namespace
+
 ShadowPass::ShadowPass() = default;
 ShadowPass::~ShadowPass() = default;
 
 void ShadowPass::init_shader(const std::filesystem::path& root_path) {
+    m_tint_locations.Reset();
     m_shadow_shader =
         std::make_unique<Shader>((root_path / "res/shaders/shadow_map.vert").string().c_str(),
                                  (root_path / "res/shaders/shadow_map.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_shadow_shader ? m_shadow_shader->Id() : 0u, "shader.shadow");
+    m_caster_shader =
+        std::make_unique<Shader>((root_path / "res/shaders/shadow_map.vert").string().c_str(),
+                                 (root_path / "res/shaders/shadow_map.frag").string().c_str(),
+                                 std::vector<std::string>{},
+                                 std::vector<std::string>{"LUMIN_SHADOW_CASTER 1"});
     // the tinted-transmission occluder shader.
     m_tint_shader =
         std::make_unique<Shader>((root_path / "res/shaders/shadow_tint.vert").string().c_str(),
                                  (root_path / "res/shaders/shadow_tint.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_tint_shader ? m_tint_shader->Id() : 0u, "shader.shadow_tint");
 }
 
 bool ShadowPass::init_shadow_map(RenderResourceRegistry& registry) {
@@ -123,6 +142,7 @@ bool ShadowPass::init_shadow_map(RenderResourceRegistry& registry) {
         return false;
     }
     clear_tint();
+    m_schedule.invalidate();
     return true;
 }
 
@@ -151,6 +171,8 @@ bool ShadowPass::set_resolution(RenderResourceRegistry& registry, u32 resolution
         clear_tint();
     }
     m_shadow_map.resolution = resolution;
+    // The replaced depth array is empty: every cascade must render before it is sampled.
+    m_schedule.invalidate();
     return true;
 }
 
@@ -180,7 +202,7 @@ void ShadowPass::clear_tint() {
     glColorMask(color_mask[0], color_mask[1], color_mask[2], color_mask[3]);
     if (scissor)
         glEnable(GL_SCISSOR_TEST);
-    m_tint_dirty = false;
+    m_tint_layer_dirty.fill(false);
 }
 
 void ShadowPass::destroy_shadow_map(RenderResourceRegistry& registry) {
@@ -193,21 +215,56 @@ void ShadowPass::destroy_shadow_map(RenderResourceRegistry& registry) {
     m_shadow_map.depth_texture_array = 0;
     m_tint_fbo = 0;
     m_tint_texture_array = 0;
-    m_tint_dirty = false;
+    m_tint_layer_dirty.fill(false);
+    m_schedule.invalidate();
     m_shadow_map.light_space_matrices.clear();
     m_shadow_map.cascade_splits.clear();
 }
 
 void ShadowPass::reset_shader() {
+    m_tint_locations.Reset();
     m_shadow_shader.reset();
+    m_caster_shader.reset();
     m_tint_shader.reset();
+    // The reloaded shader renders every cascade again before any stale layer is trusted.
+    m_schedule.invalidate();
+}
+
+ShadowPass::CallerState ShadowPass::CallerState::QueryExternal() {
+    GLint origin = 0, mode = 0, face = 0;
+    GLdouble clear = 0;
+    glGetIntegerv(GL_CLIP_ORIGIN, &origin);
+    glGetIntegerv(GL_CLIP_DEPTH_MODE, &mode);
+    glGetDoublev(GL_DEPTH_CLEAR_VALUE, &clear);
+    glGetIntegerv(GL_CULL_FACE_MODE, &face);
+    return {.depth = PassDepthState::QueryExternal(),
+            .clip_origin = static_cast<GLenum>(origin),
+            .clip_depth = static_cast<GLenum>(mode),
+            .clear_depth = clear,
+            .cull_face = static_cast<GLenum>(face),
+            .cull_enabled = glIsEnabled(GL_CULL_FACE)};
+}
+
+void ShadowPass::CallerState::Restore() const {
+    glClipControl(clip_origin, clip_depth);
+    glClearDepth(clear_depth);
+    depth.Restore();
+    glCullFace(cull_face);
+    if (cull_enabled)
+        glEnable(GL_CULL_FACE);
+    else
+        glDisable(GL_CULL_FACE);
 }
 
 std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT>
-ShadowPass::execute(const RenderContext& ctx, const ShadowPassInput& input) {
+ShadowPass::execute_external(const RenderContext& ctx, const ShadowPassInput& input) {
+    LUMIN_PROFILE_ZONE_N("GL ShadowPass.execute_external");
+    return execute(ctx, input, CallerState::QueryExternal());
+}
+
+std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> ShadowPass::execute(
+    const RenderContext& ctx, const ShadowPassInput& input, const CallerState& caller) {
     LUMIN_PROFILE_ZONE_N("GL ShadowPass.execute");
-    (void)
-        ctx; // Shadow reads no RenderContext fields; its inputs are m_shadow_map + ShadowPassInput.
     std::array<TerrainSubmitStats, ShadowMap::CASCADE_COUNT> cascade_stats{};
     if (!m_shadow_shader || m_shadow_map.fbo_id == 0 || m_shadow_map.depth_texture_array == 0) {
         LUMINUMBRA_CORE_ERROR("Shadow pass skipped because shadow resources are not initialized.");
@@ -223,15 +280,20 @@ ShadowPass::execute(const RenderContext& ctx, const ShadowPassInput& input) {
 
     // Shadow coordinates and shader PCF remain conventional. Restore the caller's
     // scene convention after both opaque and tinted shadow draws.
-    GLint clip_origin = 0, clip_depth = 0, depth_func = 0;
-    GLdouble clear_depth = 0;
-    glGetIntegerv(GL_CLIP_ORIGIN, &clip_origin);
-    glGetIntegerv(GL_CLIP_DEPTH_MODE, &clip_depth);
-    glGetIntegerv(GL_DEPTH_FUNC, &depth_func);
-    glGetDoublev(GL_DEPTH_CLEAR_VALUE, &clear_depth);
+    ReplayRollback restore_raster([&caller]() noexcept { caller.Restore(); });
     glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
 
-    m_shadow_map.light_space_matrices = light_space_matrices;
+    // Cascades the schedule skips keep their depth layer and the light-space matrix they
+    // were rendered with; the lighting pass reads these matrices, so they stay paired.
+    const ShadowCascadeSchedule::Mask render_cascade =
+        m_schedule.plan({.frame_index = input.frame_index,
+                         .camera_position = input.camera_position,
+                         .camera_forward = input.camera_forward,
+                         .light_direction = input.light_direction,
+                         .resize_generation = input.resize_generation,
+                         .force_full_refresh = input.force_full_refresh});
+    ShadowCascadeSchedule::MergeMatrices(
+        m_shadow_map.light_space_matrices, light_space_matrices, render_cascade);
     glViewport(0,
                0,
                static_cast<GLsizei>(m_shadow_map.resolution),
@@ -251,6 +313,8 @@ ShadowPass::execute(const RenderContext& ctx, const ShadowPassInput& input) {
     // uniform path is left compiled but unused for live chunks.
     m_shadow_shader->setInt("u_useInstanceOrigin", 1);
     for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
+        if (!render_cascade[static_cast<std::size_t>(i)])
+            continue;
         glFramebufferTextureLayer(
             GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, m_shadow_map.depth_texture_array, 0, i);
         // Reset each selected layer. Clearing before the loop only resets the
@@ -267,6 +331,20 @@ ShadowPass::execute(const RenderContext& ctx, const ShadowPassInput& input) {
         // (reproduces CullHierarchical + draw_chunks_mdi exactly). Returns the
         // per-cascade counts; the call site folds them into stats with =/+=.
         cascade_stats[static_cast<std::size_t>(i)] = input.submit_terrain(cascade_planes);
+        // Frozen replay can swap the G-buffer group map; never cast from that replay's groups.
+        if (m_tree_casters_enabled && !ctx.frozen_replay && i < kTreeCasterCascades &&
+            m_tree_caster_draw && m_caster_shader && m_caster_shader->IsValid()) {
+            m_caster_shader->use();
+            m_caster_shader->setMat4("u_lightSpaceMatrix",
+                                     light_space_matrices[static_cast<std::size_t>(i)]);
+            m_tree_caster_draw(*m_caster_shader, i);
+            glCullFace(GL_FRONT);
+            if (caller.cull_enabled)
+                glEnable(GL_CULL_FACE);
+            else
+                glDisable(GL_CULL_FACE);
+            m_shadow_shader->use();
+        }
     }
     glCullFace(GL_BACK);
 
@@ -280,7 +358,16 @@ ShadowPass::execute(const RenderContext& ctx, const ShadowPassInput& input) {
     const bool have_glass = input.glass_items && !input.glass_items->empty() &&
                             input.glass_vao != 0 && m_tint_shader && m_tint_shader->IsValid() &&
                             m_tint_fbo != 0;
-    if ((have_glass || m_tint_dirty) && m_tint_fbo != 0) {
+    // A tint layer is touched when its cascade rendered this frame, or when glass left
+    // and the layer still needs its one identity clear.
+    const auto tint_layer_active = [&](int layer) {
+        const auto index = static_cast<std::size_t>(layer);
+        return have_glass ? render_cascade[index] : m_tint_layer_dirty[index];
+    };
+    bool any_tint_layer = false;
+    for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i)
+        any_tint_layer = any_tint_layer || tint_layer_active(i);
+    if (any_tint_layer && m_tint_fbo != 0) {
         glBindFramebuffer(GL_FRAMEBUFFER, m_tint_fbo);
         PreserveReplayObject(ReplayObjectKind::LayerFramebuffer, m_tint_fbo);
         glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
@@ -290,10 +377,15 @@ ShadowPass::execute(const RenderContext& ctx, const ShadowPassInput& input) {
         glDisable(GL_CULL_FACE); // panes are double-sided occluders
         glEnable(GL_BLEND);
         glBlendFunc(GL_DST_COLOR, GL_ZERO); // multiply accumulate
+        PassUniformLocations<4>::Locations tint_loc{};
         if (have_glass) {
             m_tint_shader->use();
+            tint_loc = ResolvePassUniformLocations(
+                m_tint_locations, *m_tint_shader, kTintUniformNames, QueryUniformLocation);
         }
         for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
+            if (!tint_layer_active(i))
+                continue;
             glFramebufferTextureLayer(
                 GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, m_tint_texture_array, 0, i);
             glFramebufferTextureLayer(
@@ -302,29 +394,29 @@ ShadowPass::execute(const RenderContext& ctx, const ShadowPassInput& input) {
             glDisable(GL_BLEND);
             glClear(GL_COLOR_BUFFER_BIT);
             glEnable(GL_BLEND);
+            m_tint_layer_dirty[static_cast<std::size_t>(i)] = have_glass;
             if (!have_glass)
                 continue;
-            m_tint_shader->setMat4("u_lightSpaceMatrix",
-                                   light_space_matrices[static_cast<std::size_t>(i)]);
+            glUniformMatrix4fv(tint_loc[kTintLightSpaceMatrix],
+                               1,
+                               GL_FALSE,
+                               &light_space_matrices[static_cast<std::size_t>(i)][0][0]);
             glBindVertexArray(input.glass_vao);
             for (const GlassPaneItem& pane : *input.glass_items) {
-                m_tint_shader->setMat4("u_model", pane.model);
-                m_tint_shader->setVec3("u_tint", pane.tint);
-                m_tint_shader->setFloat("u_thickness", pane.thickness);
-                Luminumbra::Rendering::AttributedGl::Submit(glDrawArrays, GL_TRIANGLES, 0, 6);
+                glUniformMatrix4fv(tint_loc[kTintModel], 1, GL_FALSE, &pane.model[0][0]);
+                glUniform3fv(tint_loc[kTintColor], 1, &pane.tint[0]);
+                glUniform1f(tint_loc[kTintThickness], pane.thickness);
+                Luminumbra::Rendering::AttributedGl::Submit(
+                    glDrawArrays, GLenum{GL_TRIANGLES}, 0, 6);
             }
             glBindVertexArray(0);
         }
         glDisable(GL_BLEND);
         glEnable(GL_CULL_FACE);
         glDepthMask(GL_TRUE);
-        m_tint_dirty = have_glass;
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glClipControl(static_cast<GLenum>(clip_origin), static_cast<GLenum>(clip_depth));
-    glDepthFunc(static_cast<GLenum>(depth_func));
-    glClearDepth(clear_depth);
     return cascade_stats;
 }
 

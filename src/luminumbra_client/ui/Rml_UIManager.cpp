@@ -1,9 +1,12 @@
 #include "ui/Rml_UIManager.h"
 #include "app/FrameAttribution.h"
+#include "audio/AudioAcceptance.h"
 #include "audio/IAudioManager.h"
+#include "core/StrictNumeric.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/FramePacing.h"
 #include "rendering/PixelIo.h"
+#include "rendering/passes/PassGlHelpers.h"
 #include <GLFW/glfw3.h>
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/Elements/ElementFormControl.h>
@@ -263,11 +266,8 @@ Rml_UIManager::PreviewState Rml_UIManager::GetWorldCreationPreviewState() const 
     // Time-of-day slider.
     if (Rml::Element* tod = doc->GetElementById("preview_tod")) {
         const std::string v = ReadFormControlValue(tod, "0.24");
-        try {
-            st.tod = std::stof(v);
-        } catch (...) {
-            st.tod = 0.24f;
-        }
+        st.tod = 0.24f;
+        Core::ParseNumber(v, st.tod); // Malformed input keeps the preview default.
     }
 
     // The diorama is full-screen, so there is no bounded pane rect to report; the
@@ -374,6 +374,7 @@ void Rml_UIManager::Update() {
 }
 
 void Rml_UIManager::Render() {
+    Luminumbra::Rendering::PassGl::ScopedDebugGroup group("rml_ui");
     const Luminumbra::Client::Attribution::PhaseScope phase_scope(
         Luminumbra::Client::Attribution::Phase::UiRender);
     if (!m_context)
@@ -552,6 +553,8 @@ void Rml_UIManager::PopulateWorlds(Rml::ElementDocument* document,
                 if (std::strftime(date, sizeof(date), "%Y-%m-%d %H:%M", time))
                     description += " · created " + std::string(date);
             }
+            if (!world.payloads_verified)
+                description += " · payloads unverified; checked when opened";
         } else {
             description = world.error;
         }
@@ -1122,6 +1125,28 @@ void Rml_UIManager::SetBackdropBlurQuality(luminumbra::core::UiBlurQuality quali
     }
 }
 
+AudioControlState Rml_UIManager::AudioControlsState() const {
+    if (!m_context) {
+        return {};
+    }
+    auto* document = m_context->GetDocument("settings");
+    if (!document) {
+        return {};
+    }
+    AudioControlState state;
+    // Fixed bound: the three shipped volume controls, never the document tree.
+    for (const char* id : {"setting_audio_master", "setting_audio_sfx", "setting_audio_music"}) {
+        if (const auto* control =
+                dynamic_cast<Rml::ElementFormControl*>(document->GetElementById(id))) {
+            ++state.present;
+            if (control->HasAttribute("disabled")) {
+                ++state.disabled;
+            }
+        }
+    }
+    return state;
+}
+
 void Rml_UIManager::RefreshGraphicsSettings() {
     if (m_context) {
         for (int i = 0; i < m_context->GetNumDocuments(); ++i) {
@@ -1397,6 +1422,8 @@ void Rml_UIManager::PopulateGraphicsForm(Rml::ElementDocument* document) {
                     std::to_string(values.volumetric_quality));
     SetControlValue(document->GetElementById("graphics_grass_enabled"),
                     values.grass_enabled ? "on" : "off");
+    SetControlValue(document->GetElementById("graphics_terrain_near_refinement"),
+                    values.terrain_near_refinement ? "on" : "off");
     SetControlValue(document->GetElementById("graphics_ui_blur"),
                     values.ui_blur == luminumbra::core::UiBlurQuality::Off    ? "off"
                     : values.ui_blur == luminumbra::core::UiBlurQuality::Half ? "half"
@@ -1430,11 +1457,9 @@ void Rml_UIManager::ApplySettingFromElement(Rml::Element* element) {
     Rml::ElementDocument* doc = element->GetOwnerDocument();
 
     auto as_float = [&value](float fallback) {
-        try {
-            return std::stof(value);
-        } catch (...) {
-            return fallback;
-        }
+        float parsed = fallback;
+        Core::ParseNumber(value, parsed);
+        return parsed;
     };
 
     if (id == "setting_resolution") {
@@ -1556,7 +1581,7 @@ void Rml_UIManager::BindSettingsListeners(Rml::ElementDocument* document) {
                 const auto text = ReadFormControlValue(target, "");
                 if (edit.key == "ui_blur") {
                     edit.value = text;
-                } else if (edit.key == "grass_enabled") {
+                } else if (edit.key == "grass_enabled" || edit.key == "terrain_near_refinement") {
                     if (text != "on" && text != "off")
                         return;
                     edit.value = text == "on";
