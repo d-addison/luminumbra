@@ -1,8 +1,13 @@
 # CMakeLists.txt
 cmake_minimum_required(VERSION 3.20)
-project(Luminumbra VERSION 0.3.0 LANGUAGES C CXX)
+include(cmake/engine_version.cmake)
+luminumbra_read_version()
+project(Luminumbra VERSION "${LUMINUMBRA_VERSION_NUMERIC}" LANGUAGES C CXX)
 
 include(CTest)
+
+# Header contracts have no game, content or third-party dependencies.
+add_subdirectory(tools/sdk)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -119,7 +124,15 @@ function(luminumbra_configure_first_party_target TARGET_NAME)
       target_compile_options(${TARGET_NAME} PRIVATE $<$<CONFIG:Debug>:/fsanitize=address>)
       target_link_options(${TARGET_NAME} ${_lea_link_scope} $<$<CONFIG:Debug>:/INCREMENTAL:NO>)
     else()
-      target_compile_options(${TARGET_NAME} PRIVATE $<$<CONFIG:Debug>:-fsanitize=address>)
+      # Debug ASan code builds at -O1 so trivial helpers inline instead of each
+      # paying a fake-stack frame (15-19% of the render runners at -O0, #617).
+      # Detection and Debug assertions are unchanged; FP pinning still applies.
+      # GCC 13 reports a false maybe-uninitialized inside libstdc++'s std::regex
+      # compiler at -O1 under ASan. The one translation unit that compiles
+      # std::regex under the strict warning policy demotes it to a warning in
+      # test/CMakeLists.txt; every other first-party unit keeps it fatal.
+      target_compile_options(${TARGET_NAME} PRIVATE
+        $<$<CONFIG:Debug>:-fsanitize=address> $<$<CONFIG:Debug>:-O1>)
       target_link_options(${TARGET_NAME} ${_lea_link_scope} $<$<CONFIG:Debug>:-fsanitize=address>)
     endif()
   endif()
@@ -165,7 +178,7 @@ function(luminumbra_pin_fp_determinism TARGET_NAME)
   endif()
 endfunction()
 
-include(cmake/engine_version.cmake)
+luminumbra_configure_engine_version()
 
 # Fetch all third-party dependencies from a central file
 # This makes our project self-contained and portable.
@@ -264,7 +277,7 @@ add_dependencies(process_assets copy_data)
 # Add the main game source code subdirectory
 add_subdirectory(src)
 
-foreach(CLIENT_EXE_TARGET IN ITEMS luminumbra_client_app luminumbra_client_qa_app)
+foreach(CLIENT_EXE_TARGET IN ITEMS luminumbra_client_app luminumbra_client_qa_app luminumbra_client_main)
   target_compile_definitions(${CLIENT_EXE_TARGET} PRIVATE
       LUMINUMBRA_BUILD_DATA_DIR="${DATA_OUTPUT_DIR}"
       LUMINUMBRA_SOURCE_DATA_DIR="${DATA_SOURCE_DIR}"
@@ -292,11 +305,44 @@ add_dependencies(luminumbra_client_qa_app process_assets)
 # packaging-only builds with -DBUILD_TESTING=OFF.
 if(BUILD_TESTING)
   add_subdirectory(test)
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME ServerVersionJson
+    COMMAND "${Python3_EXECUTABLE}" -I -B -c [=[
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import unittest
+
+executable, header, config = sys.argv[1:]
+constants = dict(re.findall(r'kEngine(\w+)\s*=\s*"([^"\n]*)";', Path(header).read_text(encoding="utf-8")))
+revision = int(re.search(r'kAuthorityRulesRevision = ([0-9]+);', Path(config).read_text(encoding="utf-8"))[1])
+expected = {"version": constants["VersionString"], "numeric": constants["VersionNumeric"],
+            "prerelease": constants["VersionPrerelease"], "git_sha": constants["GitSha"],
+            "authority_rules_revision": revision}
+case = unittest.TestCase()
+for flags in (("--version-json",), ("--root", "--version-json"), ("--version-json", "--version")):
+    result = subprocess.run([executable, *flags], capture_output=True, text=True, timeout=5)
+    case.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    case.assertEqual(len(result.stdout.splitlines()), 1)
+    case.assertEqual(result.stderr, "")
+    case.assertEqual(json.loads(result.stdout), expected)
+    case.assertIs(type(json.loads(result.stdout)["authority_rules_revision"]), int)
+result = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=5)
+case.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+case.assertEqual(result.stdout, f'{expected["version"]} git_sha={expected["git_sha"]} authority_rules_revision={revision}\n')
+case.assertEqual(result.stderr, "")
+]=] "$<TARGET_FILE:luminumbra_server_app>" "${LUMINUMBRA_ENGINE_VERSION_HEADER}"
+      "${CMAKE_SOURCE_DIR}/src/luminumbra_common/core/SystemConfig.h")
+  set_tests_properties(ServerVersionJson PROPERTIES TIMEOUT 30)
 endif()
 
 foreach(FIRST_PARTY_TARGET IN ITEMS
   asset_processor
   luminumbra_common
+  luminumbra_client_main
+  luminumbra_client_shipping
   luminumbra_client_app
   luminumbra_client_qa_app
   world_generation_test

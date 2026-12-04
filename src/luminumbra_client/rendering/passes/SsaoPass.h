@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../RenderContext.h"
+#include "PassUniformLocations.h"
 #include "SsaoData.h"
 
 #include <filesystem>
@@ -49,6 +50,9 @@ public:
     }
 
 private:
+    // Location of u_samples[0] in the legacy SSAO program. The kernel is uploaded as one
+    // array, so the per-frame path does no uniform name lookups.
+    PassUniformLocations<1> m_sample_location;
     SSAOData m_ssao;
 };
 

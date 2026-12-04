@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Client-process regression tests for the opt-in render measurement runner."""
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,10 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
+
+# Resolve sibling modules for direct execution with isolated Python.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import render_crash_capture as crash_capture
 
@@ -95,7 +101,7 @@ def _report_timeout(receipt, log):
         complete_lines = complete_lines[1:]
     complete_lines = [line for line in complete_lines if line.endswith('\n')]
     phases = [line for line in complete_lines
-              if SURFACE_READY_PHASE.search(line)]
+              if not receipt.get('log_truncated', False) and SURFACE_READY_PHASE.search(line)]
     last_phase = phases[-1].strip() if phases else None
     receipt.update(log_tail=tail, last_observed_phase=last_phase)
     # Diagnostics are best effort: a closed or failing stderr must not replace
@@ -103,10 +109,17 @@ def _report_timeout(receipt, log):
     try:
         print(f"render runner: timed out after {receipt['timeout_seconds']} s", file=sys.stderr)
         print(tail, file=sys.stderr)
-        print('last EnsureSurfaceReadyNear phase: ' + (last_phase or '(none observed)'),
+        phase_text = ('(unknown; log retention incomplete)' if receipt.get('log_truncated', False)
+                      else last_phase or '(none observed)')
+        print('last EnsureSurfaceReadyNear phase: ' + phase_text,
               file=sys.stderr)
     except (OSError, ValueError):
         pass
+
+
+# Per-client-process limit. ASan builds pass a scaled limit through CMake,
+# because the shared boot water settle (#1210) runs about 12x slower there.
+PROCESS_TIMEOUT_SECONDS = 180
 
 
 def _run_process(command, *, cwd, environment, log, artifact, retained, receipt_path,
@@ -117,21 +130,21 @@ def _run_process(command, *, cwd, environment, log, artifact, retained, receipt_
         path.unlink(missing_ok=True)
     receipt = dict(schema='luminumbra.render_runner_process.v1', command=command,
                    cwd=str(cwd), binary_path=command[0], binary_sha256=None,
-                   timeout_seconds=180, elapsed_seconds=None, outcome='spawn_error',
+                   timeout_seconds=PROCESS_TIMEOUT_SECONDS, elapsed_seconds=None, outcome='spawn_error',
                    return_code=None, capture_status='missing', capture_path=None,
                    capture_sha256=None, evidence_errors=[])
     try:
         executable = process_runner.resolve_executable(command[0], cwd, environment)
         command = [str(executable), *command[1:]]
         receipt.update(command=command, binary_path=command[0])
-        with process_runner.verified_binary(receipt), log.open('wb') as output:
+        with process_runner.verified_binary(receipt), process_runner.bounded_log(log, receipt) as output:
             started = time.perf_counter()
             try:
                 result = crash_capture.run(command, receipt=receipt,
                                            evidence_parent=receipt_path.parent, expected_exit=expected_exit,
                                            cwd=cwd, env=environment,
                                            stdout=output, stderr=subprocess.STDOUT,
-                                           timeout=180, check=False)
+                                           timeout=PROCESS_TIMEOUT_SECONDS, check=False)
                 receipt.update(outcome='returned', return_code=result.returncode)
             finally:
                 receipt['elapsed_seconds'] = time.perf_counter() - started
@@ -152,6 +165,136 @@ def _run_process(command, *, cwd, environment, log, artifact, retained, receipt_
 def _require_evidence(errors):
     if errors:
         raise RuntimeError('Render runner evidence could not be retained: ' + '; '.join(errors))
+
+
+class RenderRunnerLogTests(unittest.TestCase):
+    """Device-free contracts also collected by the deferred-stack CI suite."""
+
+    def test_timeout_incomplete_retention_suppresses_prefix_phase(self):
+        payload = b'EnsureSurfaceReadyNear/generation-drain\r\n'
+        for report in (_report_timeout, process_runner.report_timeout):
+            for truncated in (False, True):
+                with self.subTest(report=report.__module__, truncated=truncated):
+                    receipt = dict(timeout_seconds=180, evidence_errors=[], log_truncated=truncated)
+                    log = mock.Mock()
+                    log.open.return_value = io.BytesIO(payload)
+                    diagnostic = io.StringIO()
+                    with contextlib.redirect_stderr(diagnostic):
+                        report(receipt, log)
+                    self.assertEqual(receipt['log_tail'], payload.decode())
+                    self.assertEqual(receipt['last_observed_phase'],
+                                     None if truncated else payload.decode().strip())
+                    if truncated:
+                        self.assertIn('unknown; log retention incomplete', diagnostic.getvalue())
+
+    def test_retention_failures_mark_logs_incomplete(self):
+        prefix = b'EnsureSurfaceReadyNear/generation-drain\n'
+        for failure in ('write', 'short_write', 'flush', 'read'):
+            with self.subTest(failure=failure):
+                receipt = dict(timeout_seconds=180, evidence_errors=[])
+                sink = io.BytesIO()
+                blocks = iter((prefix, b'later output', b'discarded output', b''))
+                writes = []
+
+                def write(block):
+                    writes.append(block)
+                    if len(writes) == 2:
+                        if failure == 'write':
+                            raise OSError('synthetic write failure')
+                        if failure == 'short_write':
+                            return sink.write(block[:1])
+                    return sink.write(block)
+
+                def read_block():
+                    block = next(blocks)
+                    if failure == 'read' and block == b'later output':
+                        raise OSError('synthetic read failure')
+                    return block
+
+                output = mock.Mock(wraps=sink)
+                output.write.side_effect = write
+                if failure == 'flush':
+                    output.flush.side_effect = OSError('synthetic flush failure')
+                log = mock.Mock()
+                log.open.return_value = contextlib.nullcontext(output)
+                with mock.patch.object(process_runner, '_log_pipe_reader', return_value=read_block):
+                    with process_runner.bounded_log(log, receipt):
+                        pass
+                self.assertTrue(receipt['log_truncated'])
+                self.assertTrue(receipt['evidence_errors'])
+                self.assertEqual(receipt['log_bytes_retained'], len(sink.getvalue()))
+                self.assertFalse(any('byte cap' in error for error in receipt['evidence_errors']))
+                if failure in ('write', 'short_write'):
+                    self.assertEqual(writes, [prefix, b'later output'])
+                log.open.return_value = io.BytesIO(sink.getvalue())
+                with contextlib.redirect_stderr(io.StringIO()):
+                    process_runner.report_timeout(receipt, log)
+                self.assertIsNone(receipt['last_observed_phase'])
+
+    def test_close_failure_never_replaces_the_process_exception(self):
+        class FailingClose:
+            def __init__(self):
+                self.sink = io.BytesIO()
+
+            def __enter__(self):
+                return self.sink
+
+            def __exit__(self, *exc):
+                raise OSError('synthetic close flush failure')
+
+        pending = (subprocess.TimeoutExpired(['server'], 1), OSError('synthetic spawn failure'), None)
+        for error in pending:
+            with self.subTest(error=type(error).__name__):
+                receipt = dict(timeout_seconds=180, evidence_errors=[])
+                log = mock.Mock()
+                log.open.return_value = FailingClose()
+                blocks = iter((b'EnsureSurfaceReadyNear/generation-drain\n', b''))
+                with mock.patch.object(process_runner, '_log_pipe_reader',
+                                       return_value=lambda: next(blocks)):
+                    try:
+                        with process_runner.bounded_log(log, receipt):
+                            if error is not None:
+                                raise error
+                    except (subprocess.TimeoutExpired, OSError) as raised:
+                        self.assertIs(raised, error)
+                    else:
+                        self.assertIsNone(error)
+                self.assertTrue(receipt['log_truncated'])
+                self.assertIn('log close: synthetic close flush failure', receipt['evidence_errors'])
+                log.open.return_value = io.BytesIO(b'EnsureSurfaceReadyNear/generation-drain\n')
+                with contextlib.redirect_stderr(io.StringIO()):
+                    process_runner.report_timeout(receipt, log)
+                self.assertIsNone(receipt['last_observed_phase'])
+
+    def test_unexpected_drainer_failures_reach_the_receipt(self):
+        # Non-OSError failures, such as a write to a closed file, used to end the
+        # drainer silently and leave the log marked complete.
+        failures = (ValueError('write to closed file'), RuntimeError('synthetic reader failure'))
+        for failure in failures:
+            for stage in ('read', 'write'):
+                with self.subTest(failure=type(failure).__name__, stage=stage):
+                    receipt = dict(timeout_seconds=180, evidence_errors=[])
+                    sink = io.BytesIO()
+                    output = mock.Mock(wraps=sink)
+                    if stage == 'write':
+                        output.write.side_effect = failure
+                    log = mock.Mock()
+                    log.open.return_value = contextlib.nullcontext(output)
+                    blocks = iter((b'EnsureSurfaceReadyNear/generation-drain\n', b''))
+
+                    def read_block():
+                        if stage == 'read':
+                            raise failure
+                        return next(blocks)
+
+                    with mock.patch.object(process_runner, '_log_pipe_reader', return_value=read_block):
+                        with mock.patch.object(process_runner.threading, 'excepthook') as excepthook:
+                            with process_runner.bounded_log(log, receipt):
+                                pass
+                    excepthook.assert_not_called()
+                    self.assertTrue(receipt['log_truncated'])
+                    self.assertIn(f'log drain: {type(failure).__name__}: {failure}',
+                                  receipt['evidence_errors'])
 
 
 class RenderRunnerTests(unittest.TestCase):
@@ -265,7 +408,31 @@ class RenderRunnerTests(unittest.TestCase):
     def test_v4_save_load_success(self):
         self.validate_save_load_capture(audio=True)
 
+    def assert_shipping_scenario_refusal(self):
+        for scenario in ('world_visual_sweep', 'unknown_scenario'):
+            for option in (['--scenario', scenario], ['--scenario=' + scenario]):
+                with self.subTest(option=option):
+                    log = self.log_path('scenario-refused')
+                    artifact = self.root / 'scenario-result.json'
+                    result, errors = _run_process(
+                        [str(OPTIONS.client), '--no-audio', *option], cwd=self.root,
+                        environment=self.environment, log=log, artifact=artifact,
+                        retained=log.with_suffix('.json'),
+                        receipt_path=log.with_suffix('.process.json'), expected_exit=6)
+                    output = log.read_text(encoding='utf-8', errors='replace')
+                    self.assertEqual(result.returncode, 6, output)
+                    self.assertIn(
+                        f"--scenario '{scenario}' requested but this binary was built without "
+                        'the QA scenario harness. Use luminumbra_client_qa_app for scenario runs.',
+                        output)
+                    self.assertIn(
+                        'error: --scenario is not available in luminumbra_client_app; '
+                        'use luminumbra_client_qa_app (exit 6)\n', output)
+                    self.assertFalse(artifact.exists())
+                    _require_evidence(errors)
+
     def test_stream_radius_refusal(self):
+        self.assert_shipping_scenario_refusal()
         flag = '--render-benchmark-stream-radius'
         script = self.short_save_load_script()
         for value in ('', '-1', '13', '0junk', '1e38', '99999999999999999999'):
@@ -514,6 +681,11 @@ if __name__ == '__main__':
     parser.add_argument('--assets', type=Path, required=True,
                         help='Synthetic content root containing config/ and game-assets/')
     parser.add_argument('--artifacts', type=Path, required=True)
+    parser.add_argument('--process-timeout', type=int, default=PROCESS_TIMEOUT_SECONDS,
+                        help='seconds allowed for each client process')
     OPTIONS, remaining = parser.parse_known_args()
+    if OPTIONS.process_timeout <= 0:
+        parser.error('--process-timeout must be positive')
+    PROCESS_TIMEOUT_SECONDS = OPTIONS.process_timeout
     OPTIONS.artifacts.mkdir(parents=True, exist_ok=True)
     unittest.main(argv=[__file__, *remaining])

@@ -1,16 +1,22 @@
 #include "../fixtures/TerrainFixtureParams.h"
+#include "../support/GameSessionTestWorld.h"
+#include "../support/UniqueTempPath.h"
 #include "luminumbra/core/Types.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/WaterAttribution.h"
 #include "luminumbra_common/core/WaterComponents.h"
 #include "luminumbra_common/core/WaterSeedInputs.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
+#include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
+#include "luminumbra_common/systems/RegionalWater.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/WaterfallSites.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
 #include <entt/entity/registry.hpp>
 
@@ -28,6 +34,7 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -160,7 +167,7 @@ void ExpectInlineSeed(SeedFixture& fixture, int resolution) {
     }
     EXPECT_EQ(chunk.water_bed_mm, beds);
     EXPECT_EQ(chunk.water_depth_mm, depths);
-    std::uint64_t expected_hash = 1469598103934665603ull;
+    std::uint64_t expected_hash = Luminumbra::Core::kFnv1a64HistoricalBasis;
     const auto mix = [&expected_hash](std::uint64_t value) {
         expected_hash ^= value;
         expected_hash *= 1099511628211ull;
@@ -582,6 +589,32 @@ MigratedWaterOracle(const std::vector<std::int32_t>& source, int old_res, int ne
     return result;
 }
 
+std::vector<std::int32_t>
+MigratedDepthOracle(const std::vector<std::int32_t>& source, int old_res, int new_res) {
+    std::vector<std::int32_t> result(static_cast<std::size_t>(new_res * new_res));
+    const int covered_side = std::max(1, old_res / new_res);
+    const int covered_area = covered_side * covered_side;
+    std::int64_t cumulative = 0;
+    std::int64_t rounded_previous = 0;
+    for (int z = 0; z < new_res; ++z) {
+        for (int x = 0; x < new_res; ++x) {
+            // Integrate each destination footprint, then difference rounded
+            // cumulative volume. Refinement's footprint lies in one source cell.
+            for (int sz = z * old_res / new_res; sz < z * old_res / new_res + covered_side; ++sz) {
+                for (int sx = x * old_res / new_res; sx < x * old_res / new_res + covered_side;
+                     ++sx) {
+                    cumulative += std::max(0, source[static_cast<std::size_t>(sz * old_res + sx)]);
+                }
+            }
+            const auto rounded = (cumulative + covered_area / 2) / covered_area;
+            result[static_cast<std::size_t>(z * new_res + x)] =
+                static_cast<std::int32_t>(rounded - rounded_previous);
+            rounded_previous = rounded;
+        }
+    }
+    return result;
+}
+
 TEST(WaterSeedInputs, MigrationKeepsInt32ExtremesInBothDirections) {
     constexpr std::int32_t kMax = std::numeric_limits<std::int32_t>::max();
     constexpr std::int32_t kMin = std::numeric_limits<std::int32_t>::min();
@@ -995,6 +1028,15 @@ TEST(WaterSeedInputs, WorldSurfaceProbesAndPersistenceKeepWideSurface) {
     chunk.water_edge_flux.assign(512, std::numeric_limits<std::int32_t>::min());
     chunk.sdf_data.resize(17u * 17u * 17u);
     const float surface = static_cast<float>(std::int64_t{2} * kMax) / 1000.0f;
+    // Diagnostics require editable terrain at the bed, independently of the
+    // Y=0 water owner (issue #478). Keep the wide-surface arithmetic exercised.
+    EXPECT_EQ(fixture.world().debug_deepest_water_pos(nullptr), Vec3(0));
+    auto terrain = std::make_shared<Chunk>(IVec3(
+        chunk.get_coords().x,
+        SHIELD_WorldSystem::world_to_chunk_coords(Vec3(0, static_cast<float>(kMax) / 1000.0f, 0)).y,
+        chunk.get_coords().z));
+    terrain->sdf_data.assign(17u * 17u * 17u, 1.0f);
+    ASSERT_TRUE(fixture.world().adopt_streamed_chunk(terrain));
     EXPECT_FLOAT_EQ(fixture.world().debug_deepest_water_pos(nullptr).y, surface);
     Vec3 water_pos(0);
     float land_x = 0, land_z = 0, water_surface = 0, bank_height = 0;
@@ -1162,7 +1204,14 @@ TEST(WaterSeedInputs, EditedChannelAndDamSurviveMigrationAndSavedContinuation) {
             EXPECT_EQ(fixture.water().MigrateChunksToSimResolution(fixture.chunks()),
                       old_res == new_res ? 0u : 1u);
             EXPECT_EQ(chunk.water_bed_mm, MigratedWaterOracle(beds, old_res, new_res));
-            EXPECT_EQ(chunk.water_depth_mm, MigratedWaterOracle(depths, old_res, new_res));
+            EXPECT_EQ(chunk.water_depth_mm, MigratedDepthOracle(depths, old_res, new_res));
+            const auto old_mass = std::accumulate(depths.begin(), depths.end(), std::int64_t{0});
+            const auto new_mass = std::accumulate(
+                chunk.water_depth_mm.begin(), chunk.water_depth_mm.end(), std::int64_t{0});
+            // Volume is depth times cell area. Only one destination-cell mm
+            // quantum can be rounded, regardless of the number of cells.
+            EXPECT_LE(std::abs(new_mass * old_res * old_res - old_mass * new_res * new_res),
+                      old_res * old_res / 2);
             if (old_res == new_res) {
                 EXPECT_EQ(chunk.water_edge_flux, flux);
             } else {
@@ -1225,7 +1274,7 @@ TEST(WaterSeedInputs,
     fixture.water().SetSimResolution(16);
     EXPECT_EQ(fixture.water().MigrateChunksToSimResolution(fixture.chunks()), 1u);
     EXPECT_EQ(chunk.water_bed_mm, MigratedWaterOracle(beds, old_res, 16));
-    EXPECT_EQ(chunk.water_depth_mm, MigratedWaterOracle(depths, old_res, 16));
+    EXPECT_EQ(chunk.water_depth_mm, MigratedDepthOracle(depths, old_res, 16));
     const auto complete_beds = chunk.water_bed_mm;
     const auto complete_depths = chunk.water_depth_mm;
     fixture.water().SetSimResolution(8);
@@ -2286,6 +2335,338 @@ TEST(WaterSeedInputs, ExistingGenerationWorkersPrepareBeforeActivation) {
     jobs.shutdown();
 }
 
+void ExpectPreparedConsumption(SHIELD_WorldSystem& world,
+                               WaterSystem& water,
+                               const std::shared_ptr<Chunk>& chunk,
+                               bool deterministic_authority = false) {
+    ASSERT_NE(chunk, nullptr);
+    const auto* inputs = chunk->water_seed_inputs();
+    ASSERT_NE(inputs, nullptr);
+    ASSERT_TRUE(inputs->ready_for(16));
+    EXPECT_EQ(inputs->generation,
+              (WaterSeedGeneration{world.water_seed_terrain_generation(),
+                                   chunk->water_seed_edit_generation()}));
+    const auto coords = chunk->get_coords();
+    // Independent fallback arithmetic and scalar query order, including hydro seams.
+    {
+        const auto scope = world.acquire_worldgen_sample_scope();
+        for (int z = 0; z < 16; ++z) {
+            for (int x = 0; x < 16; ++x) {
+                const float wx = static_cast<float>(coords.x * CHUNK_SIZE_X) +
+                                 (static_cast<float>(x) + 0.5f) * (CHUNK_SIZE_X / 16.0f);
+                const float wz = static_cast<float>(coords.z * CHUNK_SIZE_Z) +
+                                 (static_cast<float>(z) + 0.5f) * (CHUNK_SIZE_Z / 16.0f);
+                const auto cell = static_cast<std::size_t>(z * 16 + x);
+                EXPECT_EQ(std::bit_cast<std::uint32_t>(inputs->rest[cell]),
+                          std::bit_cast<std::uint32_t>(world.WaterLevelAt(wx, wz)));
+                EXPECT_EQ(std::bit_cast<std::uint32_t>(inputs->terrain[cell]),
+                          std::bit_cast<std::uint32_t>(world.GetTerrainHeightAt(wx, wz)));
+            }
+        }
+    }
+    chunk->is_water_sleeping.store(true);
+    WorldStreamingState saved, restored;
+    ASSERT_TRUE(saved.insert_chunk(chunk));
+    std::vector<std::string> errors;
+    ASSERT_TRUE(Persistence::LoadWorldStreamingStateSnapshotJson(
+        Persistence::SerializeWorldStreamingStateSnapshotJson(saved, true), restored, errors));
+    ASSERT_TRUE(errors.empty());
+    const auto reference = restored.find_chunk(coords);
+    ASSERT_NE(reference, nullptr);
+    SHIELD_WorldSystem inline_world(nullptr, nullptr, world.get_params(), world.get_seed());
+    WaterSystem inline_water(nullptr, &inline_world);
+    ASSERT_TRUE(inline_world.adopt_streamed_chunk(reference));
+    ASSERT_FALSE(reference->water_seed_inputs());
+    const std::unordered_map<ChunkID, std::shared_ptr<Chunk>> prepared_chunks{
+        {chunk->get_id(), chunk}};
+    const std::unordered_map<ChunkID, std::shared_ptr<Chunk>> inline_chunks{
+        {reference->get_id(), reference}};
+    entt::registry registry;
+    for (int tick = 0; tick < 3; ++tick) {
+        water.update(registry, prepared_chunks, deterministic_authority);
+        inline_water.update(registry, inline_chunks, deterministic_authority);
+        if (tick == 0) {
+            EXPECT_EQ(water.dbg_seed_attribution().precomputed_columns, 1u);
+            EXPECT_EQ(water.dbg_seed_attribution().fallback_columns, 0u);
+            EXPECT_EQ(water.dbg_seed_attribution().stale_columns, 0u);
+            EXPECT_EQ(inline_water.dbg_seed_attribution().fallback_columns, 1u);
+        }
+        EXPECT_TRUE(chunk->same_water_state(*reference));
+        EXPECT_EQ(world.debug_water_state_hash().hash, inline_world.debug_water_state_hash().hash);
+        EXPECT_EQ(Persistence::SerializeChunkRecordPayloadJson(*chunk),
+                  Persistence::SerializeChunkRecordPayloadJson(*reference));
+        ASSERT_EQ(chunk->water_rest_level.size(), reference->water_rest_level.size());
+        for (std::size_t cell = 0; cell < chunk->water_rest_level.size(); ++cell) {
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(chunk->water_rest_level[cell]),
+                      std::bit_cast<std::uint32_t>(reference->water_rest_level[cell]));
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(chunk->water_sim_terrain_height[cell]),
+                      std::bit_cast<std::uint32_t>(reference->water_sim_terrain_height[cell]));
+        }
+    }
+}
+
+TEST(WaterSeedInputs, ExistingMeshWorkersPrepareEditRestoreCrossingAndGenerationKeys) {
+    JobSystem jobs;
+    jobs.startup(2);
+    // Five event paths, both execution backends and both terrain consumers.
+    // Each fixture admits one mesh candidate; generation and publication counts stay fixed.
+    for (const bool workers : {false, true}) {
+        for (const bool authority : {false, true}) {
+            for (int path = 0; path < 5; ++path) {
+                SCOPED_TRACE(::testing::Message() << workers << ',' << authority << ',' << path);
+                auto params = SeedParams();
+                params.base_amplitude = 0.0f;
+                params.caves_enabled = false;
+                SHIELD_WorldSystem world(workers ? &jobs : nullptr, nullptr, params, 777);
+                WaterSystem water(workers ? &jobs : nullptr, &world);
+                world.SetWaterSystem(&water);
+                world.debug_set_streaming_radius_cap(1);
+                const IVec3 coords(-4, 0, -2);
+                world.dispatch_generation_jobs(std::vector<IVec3>{coords});
+                world.wait_for_streaming_jobs();
+                auto chunk = world.find_streamed_chunk(coords);
+                ASSERT_NE(chunk, nullptr);
+                ASSERT_NE(chunk->water_seed_inputs(), nullptr);
+                if (path == 0) {
+                    ASSERT_EQ(
+                        world.EditTerrainVoxel(Vec3(-56.0f, 8.0f, -24.0f), 2.0f, true, nullptr), 1);
+                } else if (path == 1) {
+                    WorldStreamingState saved, restored;
+                    ASSERT_TRUE(saved.insert_chunk(chunk));
+                    const auto bytes =
+                        Persistence::SerializeWorldStreamingStateSnapshotJson(saved, true);
+                    world.clear_world(nullptr);
+                    std::vector<std::string> errors;
+                    ASSERT_TRUE(
+                        Persistence::LoadWorldStreamingStateSnapshotJson(bytes, restored, errors));
+                    ASSERT_TRUE(errors.empty());
+                    chunk = restored.find_chunk(coords);
+                    ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+                    ASSERT_FALSE(chunk->water_seed_inputs());
+                } else if (path == 2) {
+                    // Cross the committed-region seam to a parked, unseeded column.
+                    world.clear_world(nullptr);
+                    world.set_durable_residency(true);
+                    chunk = world.resolve_water_column(
+                        {Persistence::WorldSaveService::kRegionChunkSpan, 0, -2});
+                    ASSERT_NE(chunk, nullptr);
+                    ASSERT_TRUE(world.unpark_chunk(chunk->get_id()));
+                    ASSERT_FALSE(chunk->water_seed_inputs());
+                } else if (path == 3) {
+                    world.set_seed(778);
+                } else {
+                    params.height_offset += 5.0f;
+                    world.set_params(params);
+                }
+                // Empty anchors exercise only the resident candidate: no fresh generation
+                // can accidentally prepare it in place of the meshing worker under test.
+                entt::registry registry;
+                world.update(registry, std::vector<Vec3>{}, nullptr, false);
+                EXPECT_EQ(world.get_last_streaming_budget_stats().scheduled_meshing, 1u);
+                EXPECT_EQ(world.get_last_streaming_budget_stats().scheduled_generation, 0u);
+                world.wait_for_streaming_jobs();
+                ASSERT_NO_FATAL_FAILURE(ExpectPreparedConsumption(world, water, chunk, authority));
+            }
+        }
+    }
+}
+
+TEST(WaterSeedInputs, ExistingCommittedReadWorkerPreparesColdRestoreAndHydroCrossing) {
+    JobSystem jobs;
+    jobs.startup(1);
+    auto params = SeedParams();
+    params.hydro_enabled = true;
+    params.hydro_iterations = 1;
+    SHIELD_WorldSystem world(&jobs, nullptr, params, 777);
+    WaterSystem water(&jobs, &world);
+    world.SetWaterSystem(&water);
+    world.set_durable_residency(true);
+    // Both sides of the negative/positive hydro and committed-region seams.
+    for (const int x : {-1, 0, Persistence::WorldSaveService::kRegionChunkSpan}) {
+        const IVec3 coords(x, 0, -1);
+        auto saved = std::make_shared<Chunk>(coords);
+        world.GenerateChunkData(*saved);
+        saved->mark_sdf_loaded_or_edited();
+        saved->normalize_for_park();
+        const auto bytes = Persistence::SerializeChunkRecordPayloadJson(*saved);
+        // Foreign data with coincident numeric keys must never suppress preparation.
+        auto foreign = std::make_shared<HighWaterSeedInputs>();
+        foreign->generation = {world.water_seed_terrain_generation(),
+                               saved->water_seed_edit_generation()};
+        foreign->terrain.fill(10000.0f);
+        foreign->resolution = 16;
+        foreign->ready.store(true, std::memory_order_release);
+        saved->stage_water_seed_inputs(std::move(foreign));
+        world.remember_durable_chunks({coords});
+        std::atomic<unsigned> reads{0};
+        std::atomic<bool> off_owner{false};
+        world.set_durable_chunk_loader(
+            [&](const IVec3& requested) {
+                EXPECT_EQ(requested, coords);
+                ++reads;
+                off_owner.store(jobs.io_executor().is_current_worker(), std::memory_order_release);
+                return saved;
+            },
+            {});
+        ASSERT_TRUE(world.restore_authoritative_chunk(coords));
+        ASSERT_FALSE(world.durable_read_failed());
+        EXPECT_EQ(reads.load(), 1u);
+        EXPECT_TRUE(off_owner.load(std::memory_order_acquire));
+        EXPECT_EQ(Persistence::SerializeChunkRecordPayloadJson(*saved), bytes);
+        ASSERT_NO_FATAL_FAILURE(ExpectPreparedConsumption(world, water, saved));
+        world.clear_world(nullptr);
+    }
+}
+
+TEST(WaterSeedInputs, MeshPreparationRetainsReadyInputsAndReplacesInvalidRequests) {
+    JobSystem jobs;
+    jobs.startup(1);
+    for (int payload = 0; payload < 5; ++payload) {
+        SCOPED_TRACE(payload);
+        SHIELD_WorldSystem world(&jobs, nullptr, SeedParams(), 777);
+        WaterSystem water(&jobs, &world);
+        world.SetWaterSystem(&water);
+        auto chunk = std::make_shared<Chunk>(IVec3(-4, 0, -2));
+        world.GenerateChunkData(*chunk);
+        chunk->set_state(ChunkState::Idle);
+        ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+        auto previous = std::make_shared<HighWaterSeedInputs>();
+        previous->generation = {world.water_seed_terrain_generation(),
+                                chunk->water_seed_edit_generation()};
+        if (payload == 0 || payload >= 3) {
+            const auto scope = world.acquire_worldgen_sample_scope();
+            ComputeHighWaterSeedInputs(*previous, chunk->get_coords(), world);
+        } else if (payload == 2) {
+            previous->resolution = 8;
+            previous->ready.store(true, std::memory_order_release);
+        }
+        if (payload == 3)
+            ++previous->generation.terrain;
+        if (payload == 4)
+            ++previous->generation.edit;
+        chunk->stage_water_seed_inputs(previous);
+        entt::registry registry;
+        world.update(registry, std::vector<Vec3>{}, nullptr, false);
+        world.wait_for_streaming_jobs();
+        EXPECT_EQ(chunk->water_seed_inputs() == previous.get(), payload == 0);
+        ASSERT_NO_FATAL_FAILURE(ExpectPreparedConsumption(world, water, chunk));
+        const auto consumed_bytes = Persistence::SerializeChunkRecordPayloadJson(*chunk);
+        // Even a retained late producer can only change retired derived storage.
+        ComputeHighWaterSeedInputs(*previous, chunk->get_coords(), world);
+        EXPECT_EQ(Persistence::SerializeChunkRecordPayloadJson(*chunk), consumed_bytes);
+    }
+}
+
+TEST(WaterSeedInputs, CommittedReadPreparationRespectsWaterAndPresetEligibility) {
+    JobSystem jobs;
+    jobs.startup(1);
+    for (const bool workers : {false, true}) {
+        for (const bool lakes : {false, true}) {
+            for (const int resolution : {2, 4, 8, 16}) {
+                for (const bool initialized : {false, true}) {
+                    SCOPED_TRACE(::testing::Message() << workers << ',' << lakes << ','
+                                                      << resolution << ',' << initialized);
+                    auto params = SeedParams();
+                    params.lakes_enabled = lakes;
+                    SHIELD_WorldSystem world(workers ? &jobs : nullptr, nullptr, params, 777);
+                    WaterSystem water(workers ? &jobs : nullptr, &world);
+                    water.SetSimResolution(resolution);
+                    world.SetWaterSystem(&water);
+                    world.set_durable_residency(true);
+                    const IVec3 coords(-4, 0, -2);
+                    auto saved = std::make_shared<Chunk>(coords);
+                    world.GenerateChunkData(*saved);
+                    if (initialized)
+                        water.InitializeGeneratedWater(*saved);
+                    saved->normalize_for_park();
+                    const auto bytes = Persistence::SerializeChunkRecordPayloadJson(*saved);
+                    world.remember_durable_chunks({coords});
+                    world.set_durable_chunk_loader([&](const IVec3&) { return saved; }, {});
+                    ASSERT_TRUE(world.restore_authoritative_chunk(coords));
+                    ASSERT_FALSE(world.durable_read_failed());
+                    EXPECT_EQ(Persistence::SerializeChunkRecordPayloadJson(*saved), bytes);
+                    EXPECT_EQ(saved->water_seed_inputs() != nullptr,
+                              lakes && resolution == 16 && !initialized);
+                }
+            }
+        }
+    }
+}
+
+TEST(WaterSeedInputs, CommittedReadPreparationRefusesInvalidPayloadsBeforeSamplingOrAdoption) {
+    JobSystem jobs;
+    jobs.startup(1);
+    for (const bool workers : {false, true}) {
+        for (int failure = 0; failure < 4; ++failure) {
+            SCOPED_TRACE(::testing::Message() << workers << ',' << failure);
+            SHIELD_WorldSystem world(workers ? &jobs : nullptr, nullptr, SeedParams(), 777);
+            WaterSystem water(workers ? &jobs : nullptr, &world);
+            world.SetWaterSystem(&water);
+            world.set_durable_residency(true);
+            const IVec3 coords(-4, 0, -2);
+            auto invalid =
+                failure == 0
+                    ? std::shared_ptr<Chunk>{}
+                    : std::make_shared<Chunk>(failure == 1 ? coords + IVec3(1, 0, 0) : coords);
+            if (failure == 1)
+                world.GenerateChunkData(*invalid);
+            world.remember_durable_chunks({coords});
+            unsigned reads = 0, faults = 0;
+            world.set_durable_chunk_loader(
+                [&](const IVec3&) -> std::shared_ptr<Chunk> {
+                    ++reads;
+                    if (failure == 3)
+                        throw std::runtime_error("unreadable committed chunk");
+                    return invalid;
+                },
+                [&](const std::string&) { ++faults; });
+            const auto before = world.debug_water_state_hash().hash;
+            ASSERT_TRUE(world.restore_authoritative_chunk(coords));
+            EXPECT_TRUE(world.durable_read_failed());
+            EXPECT_EQ(reads, 1u);
+            EXPECT_EQ(faults, 1u);
+            EXPECT_EQ(world.find_streamed_chunk(coords), nullptr);
+            EXPECT_EQ(world.debug_water_state_hash().hash, before);
+            if (invalid) {
+                EXPECT_FALSE(invalid->water_seed_inputs());
+            }
+            EXPECT_TRUE(world.restore_authoritative_chunk(coords));
+            EXPECT_EQ(reads, 1u);
+            EXPECT_EQ(faults, 1u);
+        }
+    }
+}
+
+TEST(WaterSeedInputs, ReadOnlyCommittedProbesLeaveSeedPreparationToRestoration) {
+    JobSystem jobs;
+    jobs.startup(1);
+    SHIELD_WorldSystem world(&jobs, nullptr, SeedParams(), 777);
+    WaterSystem water(&jobs, &world);
+    world.SetWaterSystem(&water);
+    world.set_durable_residency(true);
+    const IVec3 coords(-4, 0, -2);
+    auto saved = std::make_shared<Chunk>(coords);
+    world.GenerateChunkData(*saved);
+    saved->normalize_for_park();
+    const auto bytes = Persistence::SerializeChunkRecordPayloadJson(*saved);
+    world.remember_durable_chunks({coords});
+    unsigned reads = 0;
+    world.set_durable_chunk_loader(
+        [&](const IVec3&) {
+            ++reads;
+            return saved;
+        },
+        {});
+    EXPECT_EQ(world.find_authoritative_chunk(coords), saved);
+    EXPECT_EQ(world.inspect_water_column(coords), saved);
+    EXPECT_EQ(reads, 2u);
+    EXPECT_FALSE(saved->water_seed_inputs());
+    EXPECT_EQ(Persistence::SerializeChunkRecordPayloadJson(*saved), bytes);
+    ASSERT_TRUE(world.restore_authoritative_chunk(coords));
+    EXPECT_EQ(reads, 3u);
+    ASSERT_NO_FATAL_FAILURE(ExpectPreparedConsumption(world, water, saved));
+}
+
 TEST(WaterSeedInputs, BootSurfaceJobsPrepareHighInputsAndMediumKeepsExistingPath) {
     for (const int resolution : {8, 16}) {
         SHIELD_WorldSystem world(nullptr, nullptr, SeedParams(), 777);
@@ -3002,8 +3383,2314 @@ TEST(WaterSeedInputs, AdmittedWakeAndStepClaimOnlyWaterOwnership) {
             EXPECT_EQ(chunk->has_water_authority(), admitted);
             EXPECT_EQ(chunk->voxel_revision(), 0u);
             EXPECT_EQ(chunk->water_bed_mm, std::vector<std::int32_t>(64, 100000));
+            EXPECT_EQ(chunk->water_depth_mm, std::vector<std::int32_t>(64, 0));
+            EXPECT_EQ(chunk->water_edge_flux, std::vector<std::int32_t>(128, 0));
         }
     }
 }
 
+TEST(WaterSeedInputs, GeneratedRiverConsumesPreparedInputsAndSavedDryStateIsNotReseeded) {
+    SeedFixture prepared;
+    SeedFixture direct;
+    auto params = SeedParams();
+    params.height_offset = 200.0f;
+    params.rivers_enabled = true;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    params.lake_threshold = 2.0f;
+    prepared.world().set_params(params);
+    direct.world().set_params(params);
+    prepared.water().SetHydrology(true, 0, 0);
+    direct.water().SetHydrology(true, 0, 0);
+    auto& chunk = *prepared.chunks().begin()->second;
+    chunk.is_water_sleeping.store(true);
+    prepared.prepare(chunk);
+    prepared.tick();
+    ASSERT_EQ(prepared.water().dbg_seed_attribution().precomputed_columns, 1u);
+    direct.water().InitializeGeneratedWater(*direct.chunks().begin()->second);
+    ExpectSameWater(prepared, direct);
+    const float wx = static_cast<float>(chunk.get_coords().x * CHUNK_SIZE_X) + 0.5f;
+    const float wz = static_cast<float>(chunk.get_coords().z * CHUNK_SIZE_Z) + 0.5f;
+    const auto expected = static_cast<std::int32_t>(
+        std::lround(params.river_depth * prepared.world().RiverInfluenceAt(wx, wz) * 1000.0f));
+    ASSERT_GT(prepared.world().GetTerrainHeightAt(wx, wz), SEA_LEVEL);
+    ASSERT_GT(expected, 20);
+    EXPECT_NEAR(chunk.water_depth_mm[0], expected, 1);
+
+    // Persist an intentionally drained grid. The normal load/adopt/update path
+    // must retain the saved volume even though worldgen now supplies river water.
+    std::fill(chunk.water_depth_mm.begin(), chunk.water_depth_mm.end(), 0);
+    chunk.water_level_data = chunk.water_sim_terrain_height;
+    chunk.mark_water_data_dirty();
+    WorldStreamingState saved;
+    ASSERT_TRUE(saved.insert_chunk(prepared.chunks().begin()->second));
+    WorldStreamingState restored;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(Persistence::LoadWorldStreamingStateSnapshotJson(
+        Persistence::SerializeWorldStreamingStateSnapshotJson(saved), restored, errors));
+    ASSERT_TRUE(errors.empty());
+    const auto loaded = restored.snapshot_chunks();
+    ASSERT_EQ(loaded.size(), 1u);
+    ASSERT_TRUE(loaded[0]);
+    ASSERT_TRUE(loaded[0]->has_water_authority());
+    loaded[0]->is_water_sleeping.store(false);
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    WaterSystem water(nullptr, &world);
+    water.SetHydrology(true, 0, 0);
+    ASSERT_TRUE(world.adopt_streamed_chunk(loaded[0]));
+    const std::unordered_map<ChunkID, std::shared_ptr<Chunk>> chunks{
+        {loaded[0]->get_id(), loaded[0]}};
+    entt::registry registry;
+    water.update(registry, chunks);
+    EXPECT_EQ(loaded[0]->water_depth_mm, std::vector<std::int32_t>(256, 0));
+    EXPECT_EQ(water.cells_stepped_last_update(), 256u);
+    EXPECT_EQ(water.debug_source_injected_mm(), 0);
+}
+
+TEST(WaterSeedInputs, GeneratedRiverDepthIsNonnegativeAndBoundedByCarvedBank) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.base_amplitude = params.peaks_amplitude = 0.0f;
+    params.continental_spline = {{-1, 0}, {1, 0}};
+    params.rivers_enabled = true;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    for (const float depth : {-4.0f, 0.0f, 4.0f}) {
+        for (const float carve_limit : {0.0f, 1.0f, 10.0f}) {
+            params.river_depth = depth;
+            params.river_max_carve = carve_limit;
+            SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+            WaterSystem water(nullptr, &world);
+            Chunk chunk({0, 0, 0});
+            water.InitializeGeneratedWater(chunk);
+            const float influence = world.RiverInfluenceAt(0.5f, 0.5f);
+            const float expected =
+                std::min(std::max(0.0f, depth * influence), carve_limit * influence);
+            EXPECT_NEAR(chunk.water_depth_mm[0],
+                        static_cast<std::int32_t>(std::lround(expected * 1000.0f)),
+                        1);
+            EXPECT_LE(world.WaterLevelAt(0.5f, 0.5f), params.height_offset);
+        }
+    }
+    params.river_depth = 4.0f;
+    params.river_max_carve = 10.0f;
+    params.rivers_enabled = false;
+    SHIELD_WorldSystem disabled(nullptr, nullptr, params, 777);
+    EXPECT_EQ(disabled.WaterLevelAt(0.5f, 0.5f), SEA_LEVEL);
+    params.rivers_enabled = true;
+    params.height_offset = -100.0f;
+    SHIELD_WorldSystem ocean(nullptr, nullptr, params, 777);
+    EXPECT_EQ(ocean.WaterLevelAt(0.5f, 0.5f), SEA_LEVEL);
+    params.height_offset = 200.0f;
+    params.lakes_enabled = true;
+    params.lake_threshold = -2.0f;
+    SHIELD_WorldSystem lake(nullptr, nullptr, params, 777);
+    EXPECT_EQ(lake.WaterLevelAt(0.5f, 0.5f), params.height_offset - params.lake_bank_offset);
+}
+
+TEST(WaterSeedInputs, CanonicalSeedBatchMatchesScalarDepthBitsWithRiversAndHydro) {
+    auto params = SeedParams();
+    params.height_offset = 200.0f;
+    params.rivers_enabled = true;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    params.lake_threshold = 2.0f;
+    params.cliffs_enabled = true;
+    for (const bool hydro : {false, true}) {
+        SCOPED_TRACE(hydro);
+        params.hydro_enabled = hydro;
+        const SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+        // Independent oracle: the original scalar quadrature and integer remap.
+        const auto scalar_seed = [&world](std::span<std::int32_t> destination,
+                                          const IVec3& coords,
+                                          int resolution,
+                                          bool& river_bearing) {
+            std::array<std::int32_t, 256> depths{};
+            for (int z = 0; z < 16; ++z) {
+                for (int x = 0; x < 16; ++x) {
+                    const float wx =
+                        static_cast<float>(coords.x * CHUNK_SIZE_X) + static_cast<float>(x) + 0.5f;
+                    const float wz =
+                        static_cast<float>(coords.z * CHUNK_SIZE_Z) + static_cast<float>(z) + 0.5f;
+                    const float rest = world.WaterLevelAt(wx, wz);
+                    const float bed = world.GetTerrainHeightAt(wx, wz);
+                    river_bearing = river_bearing || rest > bed;
+                    const double depth = std::round(static_cast<double>(rest - bed) * 1000.0);
+                    // Match the inline initializer's saturating quantization boundary.
+                    depths[static_cast<std::size_t>(z * 16 + x)] =
+                        std::isnan(depth)
+                            ? 0
+                            : static_cast<std::int32_t>(std::clamp(
+                                  depth,
+                                  0.0,
+                                  static_cast<double>(std::numeric_limits<std::int32_t>::max())));
+                }
+            }
+            return ResampleWaterDepths(depths, 16, destination, resolution);
+        };
+        // Include negative chunks and both sides of hydro-region boundaries.
+        for (const IVec3 coords :
+             {IVec3(-1, 0, -1), IVec3(0), IVec3(31, 0, 31), IVec3(-33, 0, -33)}) {
+            SCOPED_TRACE(::testing::Message() << "x=" << coords.x << " z=" << coords.z);
+            bool river_bearing = false;
+            for (const int resolution : {8, 32, 64}) {
+                SCOPED_TRACE(resolution);
+                const auto cells = static_cast<std::size_t>(resolution * resolution);
+                std::vector<std::int32_t> scalar(cells, -1);
+                std::vector<std::int32_t> batched(cells, -1);
+                ASSERT_TRUE(scalar_seed(scalar, coords, resolution, river_bearing));
+                ASSERT_TRUE(ComputeConservativeWaterSeedDepths(batched, coords, resolution, world));
+                EXPECT_EQ(batched, scalar);
+            }
+            ASSERT_TRUE(river_bearing);
+        }
+    }
+}
+
+TEST(WaterSeedInputs, CanonicalSeedUsesOneHeightBatchAndNoScalarTerrainQueries) {
+    struct RecordingSampler {
+        mutable std::size_t batch_calls = 0;
+        mutable std::size_t scalar_calls = 0;
+        mutable std::vector<std::pair<float, float>> batch_positions;
+        mutable std::vector<std::pair<float, float>> water_positions;
+
+        float WaterLevelAt(float x, float z) const {
+            water_positions.emplace_back(x, z);
+            return 0.0f;
+        }
+        float GetTerrainHeightAt(float, float) const {
+            ++scalar_calls;
+            return -1.0f;
+        }
+        void ComputeShapedHeightsAtPositions(const float* xs,
+                                             const float* zs,
+                                             std::size_t count,
+                                             float* beds) const {
+            ++batch_calls;
+            EXPECT_TRUE(water_positions.empty());
+            ASSERT_EQ(count, 256u);
+            for (std::size_t cell = 0; cell < count; ++cell) {
+                batch_positions.emplace_back(xs[cell], zs[cell]);
+                beds[cell] = -1.0f;
+            }
+        }
+    };
+    const RecordingSampler sampler;
+    const IVec3 coords(-2, 0, 3);
+    std::array<std::int32_t, 64> depths{};
+    ASSERT_TRUE(ComputeConservativeWaterSeedDepths(depths, coords, 8, sampler));
+    EXPECT_EQ(sampler.batch_calls, 1u);
+    EXPECT_EQ(sampler.scalar_calls, 0u);
+    ASSERT_EQ(sampler.batch_positions.size(), 256u);
+    ASSERT_EQ(sampler.water_positions.size(), 256u);
+    for (std::size_t cell = 0; cell < 256; ++cell) {
+        const float wx =
+            static_cast<float>(coords.x * CHUNK_SIZE_X) + static_cast<float>(cell % 16) + 0.5f;
+        const float wz =
+            static_cast<float>(coords.z * CHUNK_SIZE_Z) + static_cast<float>(cell / 16) + 0.5f;
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(sampler.batch_positions[cell].first),
+                  std::bit_cast<std::uint32_t>(wx));
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(sampler.batch_positions[cell].second),
+                  std::bit_cast<std::uint32_t>(wz));
+        EXPECT_EQ(sampler.water_positions[cell], sampler.batch_positions[cell]);
+    }
+    EXPECT_TRUE(
+        std::all_of(depths.begin(), depths.end(), [](auto depth) { return depth == 1000; }));
+}
+
+TEST(WaterSeedInputs, CanonicalSeedRetainsSubCellChannelAndRoundsVolumeOnce) {
+    struct ChannelSampler {
+        mutable int water_queries = 0;
+        mutable int terrain_queries = 0;
+        float WaterLevelAt(float x, float z) const {
+            ++water_queries;
+            return x == -15.5f && z == -15.5f ? 201.001f : 200.0f;
+        }
+        float GetTerrainHeightAt(float, float) const {
+            ++terrain_queries;
+            return 200.0f;
+        }
+        void ComputeShapedHeightsAtPositions(const float* xs,
+                                             const float* zs,
+                                             std::size_t count,
+                                             float* beds) const {
+            for (std::size_t cell = 0; cell < count; ++cell) {
+                beds[cell] = GetTerrainHeightAt(xs[cell], zs[cell]);
+            }
+        }
+    };
+    const ChannelSampler sampler;
+    for (const int resolution : {2, 4, 8, 16, 32}) {
+        SCOPED_TRACE(resolution);
+        std::vector<std::int32_t> depths(static_cast<std::size_t>(resolution * resolution));
+        const int previous_water_queries = sampler.water_queries;
+        const int previous_terrain_queries = sampler.terrain_queries;
+        ASSERT_TRUE(ComputeConservativeWaterSeedDepths(depths, {-1, 0, -1}, resolution, sampler));
+        EXPECT_EQ(sampler.water_queries - previous_water_queries, 256);
+        EXPECT_EQ(sampler.terrain_queries - previous_terrain_queries, 256);
+        const auto sum = std::accumulate(depths.begin(), depths.end(), std::int64_t{0});
+        // Compare in quarter-mm*m^2 units, including regional's 0.5 m grid.
+        const std::int64_t area_quarters = 1024 / (resolution * resolution);
+        EXPECT_LE(std::abs(sum * area_quarters - 1001 * 4), area_quarters / 2);
+        EXPECT_GT(depths.front(), 0);
+        EXPECT_EQ(depths.back(), 0);
+    }
+    // A cell-centre probe on Medium misses this entire 1 m channel.
+    EXPECT_EQ(sampler.WaterLevelAt(-15.0f, -15.0f), 200.0f);
+}
+
+TEST(WaterSeedInputs, RiverShapesConserveCanonicalVolumeThrough64CellsPerSide) {
+    struct RiverSampler {
+        int shape;
+        float WaterLevelAt(float x, float z) const {
+            const int column = static_cast<int>(x + 16.0f);
+            const int row = static_cast<int>(z + 16.0f);
+            bool wet = false;
+            switch (shape) {
+                case 0:
+                    wet = column == 7 || column == 8;
+                    break;
+                case 1:
+                    wet = std::abs(column - row) <= 1;
+                    break;
+                case 2:
+                    wet = column == 0 || row == 15; // Channel touches two chunk edges.
+                    break;
+                default:
+                    wet = column == (row / 4) * 3;
+                    break;
+            }
+            return wet ? static_cast<float>(1001 + row * 37) / 1000.0f : 0.0f;
+        }
+        float GetTerrainHeightAt(float x, float) const {
+            // Include standing sea/lake water alongside each channel.
+            return x < -12.0f ? -0.125f : 0.0f;
+        }
+        void ComputeShapedHeightsAtPositions(const float* xs,
+                                             const float* zs,
+                                             std::size_t count,
+                                             float* beds) const {
+            for (std::size_t cell = 0; cell < count; ++cell) {
+                beds[cell] = GetTerrainHeightAt(xs[cell], zs[cell]);
+            }
+        }
+    };
+    for (const int shape : {0, 1, 2, 3}) {
+        SCOPED_TRACE(shape);
+        const RiverSampler sampler{shape};
+        std::int64_t canonical_volume = 0;
+        for (int z = 0; z < 16; ++z) {
+            for (int x = 0; x < 16; ++x) {
+                const float wx = -15.5f + static_cast<float>(x);
+                const float wz = -15.5f + static_cast<float>(z);
+                canonical_volume += static_cast<std::int32_t>(
+                    std::round(static_cast<double>(sampler.WaterLevelAt(wx, wz) -
+                                                   sampler.GetTerrainHeightAt(wx, wz)) *
+                               1000.0));
+            }
+        }
+        ASSERT_GT(canonical_volume, 0);
+        for (const int resolution : {8, 16, 32, 64}) {
+            SCOPED_TRACE(resolution);
+            std::vector<std::int32_t> depths(static_cast<std::size_t>(resolution * resolution), -1);
+            ASSERT_TRUE(
+                ComputeConservativeWaterSeedDepths(depths, {-1, 0, -1}, resolution, sampler));
+            const auto sum = std::accumulate(depths.begin(), depths.end(), std::int64_t{0});
+            // Sixteenth-mm*m^2 units represent even the 0.25 m grid exactly.
+            const std::int64_t area = 4096 / (resolution * resolution);
+            EXPECT_LE(std::abs(sum * area - canonical_volume * 16), area / 2);
+            EXPECT_TRUE(std::all_of(depths.begin(), depths.end(), [](auto d) { return d >= 0; }));
+        }
+    }
+}
+
+TEST(WaterSeedInputs, CanonicalSeedRejectsInvalidExtentWithoutQueriesOrWrites) {
+    struct RefusingSampler {
+        float WaterLevelAt(float, float) const {
+            ADD_FAILURE() << "invalid extent must be refused before sampling";
+            return 0;
+        }
+        float GetTerrainHeightAt(float, float) const {
+            ADD_FAILURE() << "invalid extent must be refused before sampling";
+            return 0;
+        }
+        void
+        ComputeShapedHeightsAtPositions(const float*, const float*, std::size_t, float*) const {
+            ADD_FAILURE() << "invalid extent must be refused before sampling";
+        }
+    };
+    const RefusingSampler sampler;
+    const std::vector<float> heightmap(17u * 17u, 1.0f);
+    for (const int resolution : {std::numeric_limits<int>::min(),
+                                 -1,
+                                 0,
+                                 1,
+                                 3,
+                                 17,
+                                 33,
+                                 65,
+                                 128,
+                                 std::numeric_limits<int>::max()}) {
+        std::array<std::int32_t, 64> depths;
+        depths.fill(42);
+        EXPECT_FALSE(ComputeConservativeWaterSeedDepths(depths, {0, 0, 0}, resolution, sampler));
+        EXPECT_TRUE(
+            std::all_of(depths.begin(), depths.end(), [](auto value) { return value == 42; }));
+        std::array<float, 64> terrain;
+        terrain.fill(42.0f);
+        EXPECT_FALSE(SampleWaterSeedHeightmap(terrain, heightmap, resolution));
+        EXPECT_EQ(terrain.front(), 42.0f);
+        EXPECT_EQ(terrain.back(), 42.0f);
+    }
+    for (const std::size_t cells : {0u, 63u, 65u}) {
+        std::vector<std::int32_t> depths(cells, 42);
+        EXPECT_FALSE(ComputeConservativeWaterSeedDepths(depths, {0, 0, 0}, 8, sampler));
+        EXPECT_EQ(depths, std::vector<std::int32_t>(cells, 42));
+        std::vector<float> terrain(cells, 42.0f);
+        EXPECT_FALSE(SampleWaterSeedHeightmap(terrain, heightmap, 8));
+        EXPECT_EQ(terrain, std::vector<float>(cells, 42.0f));
+    }
+    for (const std::size_t cells : {0u, 1u, 288u, 290u}) {
+        const std::vector<float> partial(cells, -1000.0f);
+        std::array<float, 64> terrain;
+        terrain.fill(42.0f);
+        EXPECT_FALSE(SampleWaterSeedHeightmap(terrain, partial, 8));
+        EXPECT_TRUE(std::all_of(terrain.begin(), terrain.end(), [](auto h) { return h == 42.0f; }));
+    }
+}
+
+TEST(WaterSeedInputs, GeneratedRiverSeedsConservePhysicalVolumeAcrossSessionResolutions) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.rivers_enabled = true;
+    params.river_frequency = 0.09f;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    WaterSystem water(nullptr, &world);
+    for (const IVec3 coords : {IVec3(-1, 0, -1), IVec3(0), IVec3(3, 0, 2)}) {
+        Chunk canonical(coords);
+        water.SetSimResolution(16);
+        water.InitializeGeneratedWater(canonical);
+        const auto canonical_volume = std::accumulate(
+            canonical.water_depth_mm.begin(), canonical.water_depth_mm.end(), std::int64_t{0});
+        ASSERT_GT(canonical_volume, 0);
+        for (const int resolution : {2, 4, 8}) {
+            SCOPED_TRACE(resolution);
+            Chunk seeded(coords);
+            water.SetSimResolution(resolution);
+            water.InitializeGeneratedWater(seeded);
+            std::vector<std::int32_t> expected(seeded.water_depth_mm.size());
+            ASSERT_TRUE(ResampleWaterDepths(canonical.water_depth_mm, 16, expected, resolution));
+            EXPECT_EQ(seeded.water_depth_mm, expected);
+            const auto volume = std::accumulate(
+                seeded.water_depth_mm.begin(), seeded.water_depth_mm.end(), std::int64_t{0});
+            const std::int64_t area = (16 / resolution) * (16 / resolution);
+            EXPECT_LE(std::abs(volume * area - canonical_volume), area / 2);
+        }
+    }
+}
+
+TEST(WaterSeedInputs, CanonicalSeedQuantizationMatchesInlineBoundary) {
+    struct ConstantSampler {
+        float surface;
+        float WaterLevelAt(float, float) const {
+            return surface;
+        }
+        float GetTerrainHeightAt(float, float) const {
+            return 0.0f;
+        }
+        void ComputeShapedHeightsAtPositions(const float* xs,
+                                             const float* zs,
+                                             std::size_t count,
+                                             float* beds) const {
+            for (std::size_t cell = 0; cell < count; ++cell) {
+                beds[cell] = GetTerrainHeightAt(xs[cell], zs[cell]);
+            }
+        }
+    };
+    const std::array cases{
+        std::pair{-std::numeric_limits<float>::infinity(), std::int32_t{0}},
+        std::pair{-1.0f, std::int32_t{0}},
+        std::pair{0.0f, std::int32_t{0}},
+        std::pair{0.001f, std::int32_t{1}},
+        std::pair{std::numeric_limits<float>::max(), std::numeric_limits<std::int32_t>::max()},
+        std::pair{std::numeric_limits<float>::infinity(), std::numeric_limits<std::int32_t>::max()},
+        std::pair{std::numeric_limits<float>::quiet_NaN(), std::int32_t{0}}};
+    for (const auto& [surface, expected] : cases) {
+        const ConstantSampler sampler{surface};
+        std::array<std::int32_t, 64> depths{};
+        ASSERT_TRUE(ComputeConservativeWaterSeedDepths(depths, {0, 0, 0}, 8, sampler));
+        for (const auto depth : depths) {
+            EXPECT_EQ(depth, expected);
+        }
+    }
+}
+
+TEST(WaterSeedInputs, RiverConservationPreservesSuppliedEditedBeds) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.rivers_enabled = true;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    WaterSystem water(nullptr, &world);
+    for (const int resolution : {8, 16}) {
+        water.SetSimResolution(resolution);
+        for (const float bed : {-100.0f, 10000.0f}) {
+            Chunk chunk({0, 0, 0});
+            chunk.mark_sdf_loaded_or_edited();
+            const std::vector<float> terrain(static_cast<std::size_t>(resolution * resolution),
+                                             bed);
+            water.InitializeGeneratedWater(chunk, terrain);
+            for (int z = 0; z < resolution; ++z) {
+                for (int x = 0; x < resolution; ++x) {
+                    const float wx =
+                        (static_cast<float>(x) + 0.5f) * (16.0f / static_cast<float>(resolution));
+                    const float wz =
+                        (static_cast<float>(z) + 0.5f) * (16.0f / static_cast<float>(resolution));
+                    const auto expected = std::max<std::int32_t>(
+                        0,
+                        static_cast<std::int32_t>(std::round(
+                            static_cast<double>(world.WaterLevelAt(wx, wz) - bed) * 1000.0)));
+                    const auto cell = static_cast<std::size_t>(z * resolution + x);
+                    EXPECT_EQ(chunk.water_depth_mm[cell], expected);
+                    EXPECT_EQ(chunk.water_bed_mm[cell], static_cast<std::int32_t>(bed * 1000.0f));
+                }
+            }
+        }
+    }
+}
+
+TEST(WaterSeedInputs, RiverConservationSkipsEditedOwnersWithCompleteOrPartialHeightmaps) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.height_offset = 200.0f;
+    params.rivers_enabled = true;
+    params.river_frequency = 0.09f;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    WaterSystem water(nullptr, &world);
+    for (const int resolution : {2, 4, 8, 16}) {
+        SCOPED_TRACE(resolution);
+        water.SetSimResolution(resolution);
+        for (const std::size_t heightmap_size : {0u, 1u, 288u, 289u, 290u}) {
+            SCOPED_TRACE(heightmap_size);
+            Chunk chunk({0, 0, 0});
+            chunk.mark_sdf_loaded_or_edited();
+            chunk.current_lod.store(2);
+            chunk.heightmap_data.assign(heightmap_size, 10000.0f);
+            if (heightmap_size == 289u) {
+                for (int z = 0; z < 17; ++z) {
+                    for (int x = 0; x < 17; ++x) {
+                        chunk.heightmap_data[static_cast<std::size_t>(z * 17 + x)] +=
+                            static_cast<float>(x) * 0.25f + static_cast<float>(z) * 0.5f;
+                    }
+                }
+            }
+            // A partial explicit bed cannot conceal a complete edited heightmap.
+            const std::vector<float> partial(static_cast<std::size_t>(resolution * resolution - 1),
+                                             -10000.0f);
+            water.InitializeGeneratedWater(chunk, partial);
+            for (int z = 0; z < resolution; ++z) {
+                for (int x = 0; x < resolution; ++x) {
+                    const float wx =
+                        (static_cast<float>(x) + 0.5f) * (16.0f / static_cast<float>(resolution));
+                    const float wz =
+                        (static_cast<float>(z) + 0.5f) * (16.0f / static_cast<float>(resolution));
+                    const float bed = heightmap_size == 289u ? 10000.0f + wx * 0.25f + wz * 0.5f
+                                                             : world.GetTerrainHeightAt(wx, wz);
+                    const auto cell = static_cast<std::size_t>(z * resolution + x);
+                    const auto expected = std::max<std::int32_t>(
+                        0,
+                        static_cast<std::int32_t>(std::round(
+                            static_cast<double>(world.WaterLevelAt(wx, wz) - bed) * 1000.0)));
+                    EXPECT_EQ(chunk.water_bed_mm[cell],
+                              static_cast<std::int32_t>(std::round(bed * 1000.0f)));
+                    EXPECT_EQ(chunk.water_depth_mm[cell], expected);
+                }
+            }
+        }
+    }
+}
+
+TEST(WaterSeedInputs, ResolutionChangesConserveRepresentableVolumeInsteadOfDepthInterpolation) {
+    for (const int source_resolution : {2, 4, 8, 16, 32}) {
+        for (const int destination_resolution : {2, 4, 8, 16}) {
+            SeedFixture fixture;
+            auto& chunk = *fixture.chunks().begin()->second;
+            const auto cells = static_cast<std::size_t>(source_resolution * source_resolution);
+            chunk.has_water_sim.store(true);
+            chunk.current_water_resolution.store(source_resolution);
+            chunk.water_bed_mm.assign(cells, 1000);
+            chunk.water_depth_mm.assign(cells, 0);
+            chunk.water_depth_mm[0] = 1024;
+            fixture.water().SetSimResolution(destination_resolution);
+            fixture.water().MigrateChunksToSimResolution(fixture.chunks());
+            const auto sum = std::accumulate(
+                chunk.water_depth_mm.begin(), chunk.water_depth_mm.end(), std::int64_t{0});
+            EXPECT_EQ(sum * source_resolution * source_resolution,
+                      1024 * destination_resolution * destination_resolution);
+        }
+    }
+    // Invalid/partial grids refuse before modifying any output storage.
+    const std::array<std::int32_t, 4> source{1, -1, 2, 3};
+    std::array<std::int32_t, 16> output{};
+    output.fill(123);
+    const auto unchanged = output;
+    for (const int resolution : {0, 1, 3, 64, std::numeric_limits<int>::max()}) {
+        EXPECT_FALSE(ResampleWaterDepths(source, resolution, output, 4));
+        EXPECT_FALSE(ResampleWaterDepths(source, 2, output, resolution));
+        EXPECT_EQ(output, unchanged);
+    }
+    EXPECT_FALSE(ResampleWaterDepths(source, 2, std::span(output).first(15), 4));
+    EXPECT_FALSE(ResampleWaterDepths(std::span(source).first(3), 2, output, 4));
+    EXPECT_FALSE(ResampleWaterDepths({}, 2, output, 4));
+    EXPECT_EQ(output, unchanged);
+    ASSERT_TRUE(ResampleWaterDepths(source, 2, output, 4));
+    EXPECT_EQ(std::accumulate(output.begin(), output.end(), 0), 24);
+}
+
+} // namespace
+
+namespace {
+struct ColumnFixture {
+    SHIELD_WorldSystem world{nullptr, nullptr, SeedParams(), 777};
+    WaterSystem water{nullptr, &world};
+
+    ColumnFixture() {
+        world.SetWaterSystem(&water);
+        world.set_durable_residency(true);
+    }
+
+    std::shared_ptr<Chunk> saved_column(const IVec3& coords = IVec3(0)) {
+        auto chunk = std::make_shared<Chunk>(coords);
+        world.GenerateChunkData(*chunk);
+        water.InitializeGeneratedWater(*chunk);
+        chunk->set_water_authority();
+        chunk->set_state(ChunkState::Idle);
+        return chunk;
+    }
+};
+
+TEST(WaterSeedInputs, CommittedLoadingColumnsSettleBeforeAdmissionAcrossCacheStates) {
+    for (int cache = 0; cache < 4; ++cache) {
+        for (const auto state : {ChunkState::Loading, ChunkState::Idle, ChunkState::Ready}) {
+            SCOPED_TRACE(::testing::Message() << cache << ',' << static_cast<int>(state));
+            ColumnFixture fixture;
+            auto saved = fixture.saved_column();
+            saved->set_state(state);
+            const auto depths = saved->water_depth_mm;
+            const auto beds = saved->water_bed_mm;
+            const auto flux = saved->water_edge_flux;
+            if (cache != 0) {
+                const auto placeholder = std::make_shared<Chunk>(IVec3(0));
+                ASSERT_TRUE(fixture.world.adopt_streamed_chunk(placeholder));
+                placeholder->set_state(cache == 1   ? ChunkState::Loading
+                                       : cache == 2 ? ChunkState::Idle
+                                                    : ChunkState::Ready);
+            }
+            fixture.world.remember_durable_chunks({IVec3(0)});
+            int reads = 0;
+            fixture.world.set_durable_chunk_loader(
+                [&](const IVec3&) {
+                    ++reads;
+                    return saved;
+                },
+                {});
+            const auto inspected = fixture.world.inspect_water_column(IVec3(0));
+            ASSERT_EQ(inspected, saved);
+            EXPECT_EQ(inspected->get_state(),
+                      state == ChunkState::Loading ? ChunkState::Idle : state);
+            const auto admitted = fixture.world.resolve_water_column(IVec3(0));
+            ASSERT_EQ(admitted, saved);
+            const auto reads_after_admission = reads;
+            EXPECT_EQ(fixture.world.inspect_water_column(IVec3(0)), admitted);
+            EXPECT_EQ(fixture.world.resolve_water_column(IVec3(0)), admitted);
+            EXPECT_EQ(reads, reads_after_admission);
+            EXPECT_NE(admitted->get_state(), ChunkState::Loading);
+            EXPECT_EQ(admitted->water_depth_mm, depths);
+            EXPECT_EQ(admitted->water_bed_mm, beds);
+            EXPECT_EQ(admitted->water_edge_flux, flux);
+            EXPECT_FALSE(fixture.world.durable_read_failed());
+            EXPECT_EQ(fixture.world.water_columns_generated(), 0u);
+        }
+    }
+}
+
+TEST(WaterSeedInputs, CanonicalColumnsIgnoreRendererWaterLodAndLoadingStorage) {
+    for (int cache_kind = 0; cache_kind < 5; ++cache_kind) {
+        SCOPED_TRACE(cache_kind);
+        ColumnFixture absent, cached;
+        auto renderer = std::make_shared<Chunk>(IVec3(0));
+        if (cache_kind != 0) {
+            cached.world.GenerateChunkData(*renderer, cache_kind == 1 ? 4 : 1);
+        }
+        if (cache_kind == 2) {
+            cached.water.InitializeGeneratedWater(*renderer);
+        }
+        if (cache_kind == 3) {
+            renderer->water_depth_mm.push_back(1234);
+            renderer->is_water_sleeping.store(true);
+        }
+        ASSERT_TRUE(cached.world.adopt_streamed_chunk(renderer));
+        // Funding precedes resolution. A reserved renderer handle has not yet
+        // been admitted and must still pass the normal loading/cache checks.
+        const std::array reserved{renderer->get_id()};
+        ASSERT_TRUE(cached.world.reserve_water_columns(reserved));
+        if (cache_kind == 0) {
+            renderer->set_state(ChunkState::Loading);
+            auto unpublished = std::make_shared<HighWaterSeedInputs>();
+            unpublished->terrain.fill(10000.0f);
+            renderer->stage_water_seed_inputs(unpublished);
+        }
+        if (cache_kind == 0) {
+            // A bare Loading placeholder is neither read nor treated as authority.
+            EXPECT_EQ(cached.world.inspect_water_column({0, 0, 0}), nullptr);
+            EXPECT_EQ(cached.world.water_columns_generated(), 0u);
+        }
+        const auto first = absent.world.resolve_water_column({0, 0, 0});
+        const auto second = cached.world.resolve_water_column({0, 0, 0});
+        ASSERT_NE(first, nullptr);
+        ASSERT_NE(second, nullptr);
+        EXPECT_TRUE(first->same_water_state(*second));
+        EXPECT_EQ(first->sdf_data, second->sdf_data);
+        EXPECT_EQ(first->heightmap_data, second->heightmap_data);
+        EXPECT_EQ(first->material_data, second->material_data);
+        EXPECT_FALSE(second->has_water_sim.load());
+        EXPECT_FALSE(second->needs_authority());
+        EXPECT_TRUE(second->water_depth_mm.empty());
+        EXPECT_EQ(second == renderer, cache_kind == 4);
+        EXPECT_EQ(cached.world.water_columns_generated(), cache_kind == 4 ? 0u : 1u);
+        if (cache_kind == 0) {
+            // Generation supersedes the placeholder without touching worker storage.
+            EXPECT_EQ(cached.world.find_streamed_chunk({0, 0, 0}), second);
+            EXPECT_EQ(renderer->get_state(), ChunkState::Loading);
+            EXPECT_TRUE(renderer->sdf_data.empty());
+        }
+        EXPECT_EQ(cached.world.resolve_water_column({0, 0, 0}), second);
+        EXPECT_EQ(absent.world.resolve_water_column({0, 0, 0}), first);
+        EXPECT_EQ(absent.world.water_columns_generated(), 1u);
+        EXPECT_EQ(absent.world.inspect_water_column({0, 0, 0}), first);
+        cached.world.clear_world(nullptr);
+        EXPECT_EQ(cached.world.water_columns_generated(), 0u);
+    }
+}
+
+TEST(WaterSeedInputs, CanonicalColumnValidationAndParkingPressurePreserveOwners) {
+    ColumnFixture fixture;
+    for (const auto coords : {IVec3(0, 1, 0),
+                              IVec3(Chunk::kPackedMinXz - 1, 0, 0),
+                              IVec3(Chunk::kPackedMaxXz + 1, 0, 0),
+                              IVec3(0, 0, Chunk::kPackedMinXz - 1),
+                              IVec3(0, 0, Chunk::kPackedMaxXz + 1)}) {
+        EXPECT_THROW(fixture.world.resolve_water_column(coords), std::invalid_argument);
+        EXPECT_THROW(fixture.world.inspect_water_column(coords), std::invalid_argument);
+    }
+    fixture.world.SetWaterSystem(nullptr);
+    EXPECT_THROW(fixture.world.resolve_water_column({0, 0, 0}), std::invalid_argument);
+    fixture.world.SetWaterSystem(&fixture.water);
+    fixture.world.set_durable_residency(false);
+    EXPECT_THROW(fixture.world.resolve_water_column({0, 0, 0}), std::invalid_argument);
+    fixture.world.set_durable_residency(true);
+    EXPECT_EQ(fixture.world.water_columns_generated(), 0u);
+    fixture.world.set_parked_bytes_limit(1);
+    for (int retry = 0; retry < 3; ++retry) {
+        EXPECT_EQ(fixture.world.resolve_water_column({0, 0, 0}), nullptr);
+        EXPECT_EQ(fixture.world.water_columns_generated(), 0u);
+    }
+    EXPECT_TRUE(fixture.world.persistence_save_requested());
+    EXPECT_EQ(fixture.world.parking_status().parked_bytes, 0u);
+    EXPECT_TRUE(fixture.world.snapshot_authoritative_chunks().empty());
+    fixture.world.set_parked_bytes_limit(0);
+    const auto owner = fixture.world.resolve_water_column({0, 0, 0});
+    ASSERT_NE(owner, nullptr);
+    const auto parked_bytes = fixture.world.parking_status().parked_bytes;
+    fixture.world.set_parked_bytes_limit(parked_bytes);
+    for (int retry = 0; retry < 3; ++retry) {
+        EXPECT_EQ(fixture.world.resolve_water_column({1, 0, 0}), nullptr);
+        EXPECT_EQ(fixture.world.water_columns_generated(), 1u);
+    }
+    EXPECT_EQ(fixture.world.resolve_water_column({0, 0, 0}), owner);
+    EXPECT_EQ(fixture.world.parking_status().parked_bytes, parked_bytes);
+    EXPECT_EQ(fixture.world.parking_status().parked_count, 1u);
+}
+
+void ExpectRefusedColumnAuthority(int damage) {
+    SCOPED_TRACE(damage);
+    ColumnFixture fixture;
+    const auto chunk = fixture.saved_column();
+    switch (damage) {
+        case 0:
+            chunk->water_edge_flux.clear();
+            break;
+        case 1:
+            chunk->water_depth_mm.pop_back();
+            break;
+        case 2:
+            chunk->water_bed_mm.clear();
+            break;
+        case 3:
+            chunk->water_level_data.clear();
+            break;
+        case 4:
+            chunk->water_flow_data.clear();
+            break;
+        case 5:
+            chunk->current_water_resolution.store(3);
+            break;
+        case 6:
+            chunk->ticks_below_threshold = -1;
+            break;
+        case 7:
+            chunk->water_depth_mm.front() = -1;
+            break;
+        case 8:
+            chunk->water_sim_terrain_height.front() = std::numeric_limits<float>::infinity();
+            break;
+        case 9:
+            chunk->water_level_data.front() = std::numeric_limits<float>::quiet_NaN();
+            break;
+    }
+    ASSERT_TRUE(fixture.world.adopt_streamed_chunk(chunk));
+    const auto before = Persistence::SerializeChunkAuthoritySnapshotJson(*chunk);
+    EXPECT_THROW(fixture.world.resolve_water_column({0, 0, 0}), std::invalid_argument);
+    EXPECT_EQ(Persistence::SerializeChunkAuthoritySnapshotJson(*chunk), before);
+    EXPECT_EQ(fixture.world.find_streamed_chunk({0, 0, 0}), chunk);
+    EXPECT_EQ(fixture.world.water_columns_generated(), 0u);
+}
+
+void ExpectRefusedPendingColumn(int pending) {
+    SCOPED_TRACE(pending);
+    ColumnFixture legacy;
+    auto terrain = std::make_shared<Chunk>(IVec3(0));
+    legacy.world.GenerateChunkData(*terrain);
+    if (pending == 0) {
+        terrain->mark_sdf_loaded_or_edited();
+    } else {
+        legacy.water.InitializeGeneratedWater(*terrain);
+        terrain->mark_water_state_dirty();
+        if (pending == 2) {
+            terrain->clear_water_state_dirty();
+        }
+    }
+    ASSERT_TRUE(legacy.world.adopt_streamed_chunk(terrain));
+    const auto before = Persistence::SerializeChunkAuthoritySnapshotJson(*terrain);
+    EXPECT_THROW(legacy.world.resolve_water_column({0, 0, 0}), std::invalid_argument);
+    EXPECT_EQ(Persistence::SerializeChunkAuthoritySnapshotJson(*terrain), before);
+    EXPECT_EQ(legacy.world.find_streamed_chunk({0, 0, 0}), terrain);
+    EXPECT_EQ(terrain->has_water_sim.load(), pending != 0);
+    EXPECT_EQ(terrain->is_water_state_dirty(), pending == 1);
+    EXPECT_EQ(terrain->water_revision(), pending == 0 ? 0u : 1u);
+    EXPECT_EQ(legacy.world.water_columns_generated(), 0u);
+}
+
+TEST(WaterSeedInputs, CanonicalColumnsRefuseIncompleteAndLegacyAuthorityWithoutMutation) {
+    // Sweep integer grids, mirrors, resolution and persisted bookkeeping.
+    for (int damage = 0; damage < 10; ++damage) {
+        ExpectRefusedColumnAuthority(damage);
+    }
+    for (int pending = 0; pending < 3; ++pending) {
+        ExpectRefusedPendingColumn(pending);
+    }
+}
+
+void ExpectCanonicalDurableColumn(int cache_kind, int failure) {
+    SCOPED_TRACE(cache_kind);
+    SCOPED_TRACE(failure);
+    ColumnFixture fixture;
+    std::shared_ptr<Chunk> cache;
+    if (cache_kind != 0) {
+        cache = std::make_shared<Chunk>(IVec3(0));
+        if (cache_kind == 2) {
+            fixture.world.GenerateChunkData(*cache);
+            fixture.water.InitializeGeneratedWater(*cache);
+        }
+        ASSERT_TRUE(fixture.world.adopt_streamed_chunk(cache));
+        cache->set_state(cache_kind == 1 ? ChunkState::Loading : ChunkState::Idle);
+    }
+    auto saved = fixture.saved_column(failure == 3 ? IVec3(1, 0, 0) : IVec3(0));
+    if (failure == 4) {
+        saved->sdf_data.clear();
+        saved->heightmap_data.clear();
+    }
+    if (failure == 5) {
+        saved->water_edge_flux.clear();
+    }
+    if (failure == 6) {
+        saved->clear_water_data();
+        saved->mark_sdf_loaded_or_edited();
+    }
+    if (failure == 7) {
+        saved->water_bed_mm.pop_back();
+    }
+    const auto before = Persistence::SerializeChunkAuthoritySnapshotJson(*saved);
+    int reads = 0;
+    fixture.world.set_durable_chunk_loader(
+        [&](const IVec3&) -> std::shared_ptr<Chunk> {
+            ++reads;
+            if (failure == 1) {
+                return nullptr;
+            }
+            if (failure == 2) {
+                throw std::runtime_error("unreadable committed column");
+            }
+            return saved;
+        },
+        {});
+    fixture.world.remember_durable_chunks({IVec3(0)});
+    // A bare Loading placeholder carries no authority: committed data supersedes
+    // it exactly as if the column were absent, and its storage is never read.
+    // A water-only committed column (failure 4) with complete authority is a
+    // valid durable read, as legacy migration writes water-only Y=0 owners.
+    if (failure != 0 && failure != 4) {
+        EXPECT_THROW(fixture.world.resolve_water_column({0, 0, 0}), std::invalid_argument);
+        if (failure < 5) {
+            EXPECT_THROW(fixture.world.resolve_water_column({0, 0, 0}), std::invalid_argument);
+        }
+        EXPECT_EQ(fixture.world.find_streamed_chunk({0, 0, 0}), cache);
+        EXPECT_EQ(Persistence::SerializeChunkAuthoritySnapshotJson(*saved), before);
+        EXPECT_EQ(fixture.world.durable_read_failed(), failure < 5);
+        EXPECT_EQ(fixture.world.parking_status().parked_count, 0u);
+    } else {
+        EXPECT_EQ(fixture.world.resolve_water_column({0, 0, 0}), saved);
+        EXPECT_EQ(fixture.world.resolve_water_column({0, 0, 0}), saved);
+        EXPECT_EQ(fixture.world.find_authoritative_chunk({0, 0, 0}), saved);
+        EXPECT_EQ(fixture.world.parking_status().parked_count, cache ? 0u : 1u);
+        EXPECT_EQ(Persistence::SerializeChunkAuthoritySnapshotJson(*saved), before);
+    }
+    EXPECT_EQ(reads, 1);
+    EXPECT_EQ(fixture.world.water_columns_generated(), 0u);
+    if (cache_kind == 1) {
+        EXPECT_EQ(cache->get_state(), ChunkState::Loading);
+        EXPECT_TRUE(cache->sdf_data.empty());
+    }
+}
+
+TEST(WaterSeedInputs, CanonicalDurableColumnsSupersedeCachesAndFailedReadsNeverRegenerate) {
+    for (int cache_kind = 0; cache_kind < 3; ++cache_kind) {
+        for (int failure = 0; failure < 8; ++failure) {
+            ExpectCanonicalDurableColumn(cache_kind, failure);
+        }
+    }
+}
+
+TEST(WaterSeedInputs, FreshCommittedDecodesNeverReplaceAdmittedUnclaimedHandles) {
+    for (const bool live : {false, true}) {
+        for (const bool committed : {false, true}) {
+            SCOPED_TRACE(live);
+            SCOPED_TRACE(committed);
+            ColumnFixture fixture;
+            // A real codec produces a different handle on every read. This state
+            // deliberately has no simulation authority to stand in for admission.
+            auto saved = fixture.saved_column();
+            saved->clear_water_data();
+            const auto bytes = Persistence::SerializeChunkAuthoritySnapshotJson(*saved);
+            int reads = 0;
+            fixture.world.set_durable_chunk_loader(
+                [&](const IVec3& coords) {
+                    ++reads;
+                    WorldStreamingState decoded;
+                    std::vector<std::string> errors;
+                    if (!Persistence::LoadWorldStreamingStateSnapshotJson(bytes, decoded, errors)) {
+                        throw std::runtime_error("committed column decode failed");
+                    }
+                    return decoded.find_chunk(coords);
+                },
+                {});
+            if (committed) {
+                fixture.world.remember_durable_chunks({IVec3(0)});
+            }
+            const auto first = fixture.world.resolve_water_column({0, 0, 0});
+            ASSERT_NE(first, nullptr);
+            ASSERT_FALSE(first->needs_authority());
+            if (live) {
+                ASSERT_TRUE(fixture.world.unpark_chunk(first->get_id()));
+            }
+            // A save may publish a committed record after admission too.
+            fixture.world.remember_durable_chunks({IVec3(0)});
+            for (int repeat = 0; repeat < 3; ++repeat) {
+                EXPECT_EQ(fixture.world.inspect_water_column({0, 0, 0}), first);
+                EXPECT_EQ(fixture.world.resolve_water_column({0, 0, 0}), first);
+                EXPECT_EQ(fixture.world.find_authoritative_chunk({0, 0, 0}), first);
+            }
+            EXPECT_EQ(reads, committed ? 1 : 0);
+            EXPECT_FALSE(first->has_water_sim.load());
+            EXPECT_FALSE(first->needs_authority());
+            EXPECT_EQ(fixture.world.water_columns_generated(), committed ? 0u : 1u);
+            const std::array candidates{first};
+            fixture.world.discard_unclaimed_water_columns(candidates);
+            const auto next = fixture.world.resolve_water_column({0, 0, 0});
+            ASSERT_NE(next, nullptr);
+            if (live) {
+                // Cleanup releases only parked candidates: the live handle stays canonical.
+                EXPECT_EQ(next, first);
+                EXPECT_EQ(fixture.world.inspect_water_column({0, 0, 0}), first);
+                EXPECT_EQ(fixture.world.find_authoritative_chunk({0, 0, 0}), first);
+                EXPECT_EQ(reads, committed ? 1 : 0);
+            } else {
+                EXPECT_NE(next, first); // explicit parked retirement permits a new decode
+                EXPECT_EQ(reads, committed ? 2 : 1);
+            }
+        }
+    }
+}
+
+TEST(WaterSeedInputs, CleanupPreservesInitializedAdmissionUntilAuthorityIsPublished) {
+    for (const bool live : {false, true}) {
+        ColumnFixture fixture;
+        const auto owner = fixture.world.resolve_water_column({0, 0, 0});
+        ASSERT_NE(owner, nullptr);
+        fixture.water.InitializeGeneratedWater(*owner);
+        ASSERT_FALSE(owner->needs_authority());
+        if (live) {
+            ASSERT_TRUE(fixture.world.unpark_chunk(owner->get_id()));
+        }
+        fixture.world.remember_durable_chunks({IVec3(0)});
+        int reads = 0;
+        fixture.world.set_durable_chunk_loader(
+            [&](const IVec3&) {
+                ++reads;
+                return fixture.saved_column();
+            },
+            {});
+        const std::array candidates{owner};
+        fixture.world.discard_unclaimed_water_columns(candidates);
+        EXPECT_EQ(fixture.world.inspect_water_column({0, 0, 0}), owner);
+        EXPECT_EQ(fixture.world.resolve_water_column({0, 0, 0}), owner);
+        EXPECT_EQ(reads, 0);
+    }
+}
+
+TEST(WaterSeedInputs, CommittedSaveReleasesCapacityWithoutRetiringAdmittedHandles) {
+    for (const bool live : {false, true}) {
+        SCOPED_TRACE(live);
+        ColumnFixture fixture;
+        fixture.world.set_parked_bytes_limit(SHIELD_WorldSystem::kWaterColumnReservationBytes);
+        const auto owner = fixture.world.resolve_water_column({0, 0, 0});
+        ASSERT_NE(owner, nullptr);
+        if (live) {
+            ASSERT_TRUE(fixture.world.unpark_chunk(owner->get_id()));
+        }
+        int reads = 0;
+        fixture.world.set_durable_chunk_loader(
+            [&](const IVec3&) {
+                ++reads;
+                return fixture.saved_column();
+            },
+            {});
+        fixture.world.remember_durable_chunks({IVec3(0)});
+        owner->clear_voxel_data_dirty();
+        owner->clear_water_state_dirty();
+        fixture.world.note_persistence_outcome(true);
+        const std::array next{Chunk::calculate_id({1, 0, 0})};
+        ASSERT_TRUE(fixture.world.reserve_water_columns(next));
+        EXPECT_EQ(fixture.world.inspect_water_column({0, 0, 0}), owner);
+        fixture.world.discard_unclaimed_water_columns({}, next);
+        EXPECT_EQ(fixture.world.resolve_water_column({0, 0, 0}), owner);
+        EXPECT_EQ(reads, 0);
+        EXPECT_EQ(fixture.world.water_columns_generated(), 1u);
+    }
+}
+
+TEST(WaterSeedInputs, LoadingAdmittedAndPublishedHandlesRefuseWithoutReadingStorage) {
+    for (const bool published : {false, true}) {
+        for (const bool live : {false, true}) {
+            ColumnFixture fixture;
+            const auto owner = fixture.world.resolve_water_column({0, 0, 0});
+            ASSERT_NE(owner, nullptr);
+            if (published) {
+                fixture.water.InitializeGeneratedWater(*owner);
+                owner->set_water_authority();
+            }
+            if (live) {
+                ASSERT_TRUE(fixture.world.unpark_chunk(owner->get_id()));
+            }
+            owner->set_state(ChunkState::Loading);
+            fixture.world.remember_durable_chunks({IVec3(0)});
+            int reads = 0;
+            fixture.world.set_durable_chunk_loader(
+                [&](const IVec3&) {
+                    ++reads;
+                    return fixture.saved_column();
+                },
+                {});
+            const auto before = Persistence::SerializeChunkAuthoritySnapshotJson(*owner);
+            const auto parked_bytes = fixture.world.parking_status().parked_bytes;
+            EXPECT_THROW(fixture.world.inspect_water_column({0, 0, 0}), std::invalid_argument);
+            EXPECT_THROW(fixture.world.resolve_water_column({0, 0, 0}), std::invalid_argument);
+            const std::array candidates{owner};
+            fixture.world.discard_unclaimed_water_columns(candidates);
+            EXPECT_EQ(reads, 0);
+            EXPECT_EQ(fixture.world.parking_status().parked_bytes, parked_bytes);
+            EXPECT_EQ(Persistence::SerializeChunkAuthoritySnapshotJson(*owner), before);
+            EXPECT_EQ(fixture.world.find_authoritative_chunk({0, 0, 0}), owner);
+            owner->set_state(ChunkState::Idle);
+            EXPECT_EQ(fixture.world.resolve_water_column({0, 0, 0}), owner);
+            EXPECT_EQ(reads, 0);
+        }
+    }
+}
+
+TEST(WaterSeedInputs, AdmissionCapRefusesBeforeGenerationAndCleanupReleasesParkedCapacity) {
+    constexpr auto cap = Systems::RegionalWater::kMaxSimulationColumns;
+    constexpr auto cap_coord = static_cast<int>(cap);
+    ColumnFixture fixture;
+    std::vector<std::shared_ptr<Chunk>> candidates;
+    candidates.reserve(cap);
+    // Full pristine live caches plus one generated parked admission exercise the
+    // kMaxSimulationColumns cap while generating terrain only twice. At most
+    // kMaxSimulationColumns fixed 17^3 lattices are retained.
+    for (int x = 0; x < cap_coord - 1; ++x) {
+        auto chunk = std::make_shared<Chunk>(IVec3(x, 0, 0));
+        chunk->sdf_data.resize(17u * 17u * 17u);
+        chunk->heightmap_data.resize(17u * 17u);
+        chunk->set_state(ChunkState::Idle);
+        ASSERT_TRUE(fixture.world.adopt_streamed_chunk(chunk));
+        ASSERT_EQ(fixture.world.resolve_water_column(chunk->get_coords()), chunk);
+        candidates.push_back(chunk);
+    }
+    const auto parked = fixture.world.resolve_water_column({cap_coord - 1, 0, 0});
+    ASSERT_NE(parked, nullptr);
+    ASSERT_EQ(fixture.world.parking_status().parked_count, 1u);
+    candidates.push_back(parked);
+    EXPECT_THROW(fixture.world.resolve_water_column({cap_coord, 0, 0}), std::invalid_argument);
+    EXPECT_EQ(fixture.world.water_columns_generated(), 1u);
+    EXPECT_EQ(fixture.world.resolve_water_column({0, 0, 0}), candidates.front());
+    const std::array stale{std::make_shared<Chunk>(IVec3(0)), std::shared_ptr<Chunk>{}};
+    fixture.world.discard_unclaimed_water_columns(stale);
+    EXPECT_THROW(fixture.world.resolve_water_column({cap_coord, 0, 0}), std::invalid_argument);
+    // The admission-cap exception must roll back only its own reservation.
+    fixture.world.set_parked_bytes_limit((cap + 1) *
+                                         SHIELD_WorldSystem::kWaterColumnReservationBytes);
+    const std::array last_slot{Chunk::calculate_id({cap_coord + 1, 0, 0})};
+    ASSERT_TRUE(fixture.world.reserve_water_columns(last_slot));
+    // Funding generates nothing: only the earlier parked admission was generated.
+    EXPECT_EQ(fixture.world.water_columns_generated(), 1u);
+    fixture.world.discard_unclaimed_water_columns({}, last_slot);
+    fixture.world.discard_unclaimed_water_columns(candidates);
+    // Only the parked candidate is released; live admissions keep their handles.
+    EXPECT_EQ(fixture.world.parking_status().parked_count, 0u);
+    EXPECT_EQ(fixture.world.resolve_water_column({0, 0, 0}), candidates.front());
+    EXPECT_NE(fixture.world.resolve_water_column({cap_coord, 0, 0}), nullptr);
+    EXPECT_EQ(fixture.world.water_columns_generated(), 2u);
+    EXPECT_THROW(fixture.world.resolve_water_column({cap_coord + 1, 0, 0}), std::invalid_argument);
+    fixture.world.clear_world(nullptr);
+    EXPECT_NE(fixture.world.resolve_water_column({0, 0, 0}), nullptr);
+}
+
+TEST(WaterSeedInputs, DormantOwnershipAcceptsEveryPersistedGridShapeWithoutSeeding) {
+    ColumnFixture producer;
+    const auto saved = producer.saved_column();
+    saved->has_water_sim.store(false);
+    for (const int resolution : {0, 2, 4, 8, 16, 32}) {
+        for (int shape = 0; shape < 6; ++shape) {
+            SCOPED_TRACE(resolution);
+            SCOPED_TRACE(shape);
+            saved->current_water_resolution.store(resolution);
+            saved->water_depth_mm.clear();
+            saved->water_bed_mm.clear();
+            saved->water_edge_flux.clear();
+            saved->water_level_data.clear();
+            saved->water_flow_data.clear();
+            saved->water_sim_terrain_height.clear();
+            saved->water_rest_level.clear();
+            if (shape != 0) {
+                // Persistence also stores partial initialization, but column
+                // admission requires a coherent grid. Off retains any former
+                // supported grid independently of its cleared resolution.
+                constexpr std::array former_resolutions{2, 4, 8, 16, 32};
+                const int grid = resolution == 0
+                                     ? former_resolutions[static_cast<std::size_t>(shape - 1)]
+                                     : resolution;
+                const auto cells = static_cast<std::size_t>(grid * grid);
+                saved->water_depth_mm.assign(cells, 123);
+                saved->water_bed_mm.assign(cells, -100);
+                saved->water_edge_flux.assign(2u * cells, 1);
+                if (shape >= 2) {
+                    saved->water_level_data.assign(cells, 1.0f);
+                    saved->water_flow_data.assign(cells, Vec2(0.25f, -0.5f));
+                    saved->water_sim_terrain_height.assign(cells, -1.0f);
+                }
+            }
+            bool valid = false;
+            const auto encoded = Persistence::SerializeChunkRecordPayloadJson(*saved, &valid);
+            ASSERT_TRUE(valid);
+            for (const auto& bytes :
+                 {encoded, Persistence::SerializeChunkAuthoritySnapshotJson(*saved)}) {
+                ColumnFixture fixture;
+                WorldStreamingState decoded;
+                std::vector<std::string> errors;
+                ASSERT_TRUE(
+                    Persistence::LoadWorldStreamingStateSnapshotJson(bytes, decoded, errors));
+                const auto restored = decoded.find_chunk(IVec3(0));
+                ASSERT_NE(restored, nullptr);
+                ASSERT_TRUE(restored->has_water_authority());
+                ASSERT_TRUE(fixture.world.adopt_streamed_chunk(restored));
+                const auto before = Persistence::SerializeChunkAuthoritySnapshotJson(*restored);
+                EXPECT_EQ(fixture.world.resolve_water_column({0, 0, 0}), restored);
+                EXPECT_FALSE(restored->has_water_sim.load());
+                EXPECT_TRUE(restored->has_water_authority());
+                EXPECT_EQ(Persistence::SerializeChunkAuthoritySnapshotJson(*restored), before);
+                EXPECT_EQ(fixture.world.water_columns_generated(), 0u);
+            }
+        }
+    }
+}
+
+TEST(WaterSeedInputs, DormantAndOffAuthorityRefusesMalformedPersistedWaterWithoutMutation) {
+    for (const bool off : {false, true}) {
+        for (int damage = 0; damage < 20; ++damage) {
+            SCOPED_TRACE(off);
+            SCOPED_TRACE(damage);
+            ColumnFixture fixture;
+            const auto chunk = fixture.saved_column();
+            chunk->has_water_sim.store(false);
+            chunk->current_water_resolution.store(off ? 0 : 8);
+            switch (damage) {
+                case 0:
+                    chunk->current_water_resolution.store(-1);
+                    break;
+                case 1:
+                    chunk->current_water_resolution.store(3);
+                    break;
+                case 2:
+                    chunk->current_water_resolution.store(33);
+                    break;
+                case 3:
+                    chunk->ticks_below_threshold = -1;
+                    break;
+                case 4:
+                    chunk->max_water_delta_last_tick = std::numeric_limits<float>::infinity();
+                    break;
+                case 5:
+                    chunk->water_depth_mm.resize(1025);
+                    break;
+                case 6:
+                    chunk->water_bed_mm.resize(1025);
+                    break;
+                case 7:
+                    chunk->water_edge_flux.resize(2049);
+                    break;
+                case 8:
+                    chunk->water_level_data.resize(1025);
+                    break;
+                case 9:
+                    chunk->water_flow_data.front().x = std::numeric_limits<float>::quiet_NaN();
+                    break;
+                case 10:
+                    chunk->water_sim_terrain_height.front() =
+                        std::numeric_limits<float>::infinity();
+                    break;
+                case 11:
+                    chunk->water_bed_mm.pop_back();
+                    break;
+                case 12:
+                    chunk->water_depth_mm.front() = -1;
+                    break;
+                case 13:
+                    chunk->water_level_data = {1.0f, 2.0f};
+                    break;
+                case 14:
+                    chunk->water_flow_data = {Vec2(0.25f, -0.5f)};
+                    break;
+                case 15:
+                    chunk->water_sim_terrain_height = {-1.0f};
+                    break;
+                case 16:
+                    chunk->water_depth_mm = {123};
+                    chunk->water_bed_mm.clear();
+                    chunk->water_edge_flux.clear();
+                    break;
+                case 17:
+                    chunk->water_depth_mm = {123};
+                    chunk->water_bed_mm.clear();
+                    chunk->water_edge_flux = {2, -3};
+                    break;
+                case 18:
+                    chunk->water_depth_mm.assign(off ? 2u : 1024u, 123);
+                    chunk->water_bed_mm.assign(off ? 2u : 1024u, -100);
+                    chunk->water_edge_flux.assign(off ? 4u : 2048u, 1);
+                    chunk->water_level_data.clear();
+                    chunk->water_flow_data.clear();
+                    chunk->water_sim_terrain_height.clear();
+                    chunk->water_rest_level.clear();
+                    break;
+                case 19:
+                    chunk->water_rest_level.assign(64, std::numeric_limits<float>::infinity());
+                    break;
+            }
+            ASSERT_TRUE(fixture.world.adopt_streamed_chunk(chunk));
+            const auto before = Persistence::SerializeChunkAuthoritySnapshotJson(*chunk);
+            EXPECT_THROW(fixture.world.resolve_water_column({0, 0, 0}), std::invalid_argument);
+            EXPECT_EQ(Persistence::SerializeChunkAuthoritySnapshotJson(*chunk), before);
+            EXPECT_EQ(fixture.world.find_streamed_chunk({0, 0, 0}), chunk);
+            EXPECT_EQ(fixture.world.water_columns_generated(), 0u);
+        }
+    }
+}
+
+TEST(WaterSeedInputs, PublishedWaterOwnersPrecedeCommittedCopies) {
+    for (const bool live : {false, true}) {
+        SCOPED_TRACE(live);
+        ColumnFixture fixture;
+        const auto owner = fixture.world.resolve_water_column({0, 0, 0});
+        ASSERT_NE(owner, nullptr);
+        fixture.water.InitializeGeneratedWater(*owner);
+        owner->set_water_authority();
+        if (live) {
+            ASSERT_TRUE(fixture.world.unpark_chunk(owner->get_id()));
+        }
+        fixture.world.remember_durable_chunks({IVec3(0)});
+        int reads = 0;
+        fixture.world.set_durable_chunk_loader(
+            [&](const IVec3&) -> std::shared_ptr<Chunk> {
+                ++reads;
+                throw std::runtime_error("superseded committed copy must not be read");
+            },
+            {});
+        const auto before = Persistence::SerializeChunkAuthoritySnapshotJson(*owner);
+        EXPECT_EQ(fixture.world.inspect_water_column({0, 0, 0}), owner);
+        EXPECT_EQ(fixture.world.resolve_water_column({0, 0, 0}), owner);
+        EXPECT_EQ(Persistence::SerializeChunkAuthoritySnapshotJson(*owner), before);
+        EXPECT_EQ(reads, 0);
+        EXPECT_FALSE(fixture.world.durable_read_failed());
+    }
+}
+
+void ExpectColumnRestorationParity(int saved_resolution, int session_resolution, int state) {
+    SCOPED_TRACE(saved_resolution);
+    SCOPED_TRACE(session_resolution);
+    SCOPED_TRACE(state);
+    ColumnFixture producer, streaming, cold;
+    producer.water.SetSimResolution(saved_resolution);
+    auto saved = producer.saved_column();
+    if (state == 2) {
+        saved->clear_water_data();
+        saved->current_water_resolution.store(saved_resolution);
+    } else if (state == 3) {
+        saved->clear_water_data();
+        producer.water.InitializeGeneratedWater(*saved);
+        saved->has_water_sim.store(false);
+        saved->set_water_authority();
+    } else if (state == 4 || state == 5) {
+        saved->current_water_resolution.store(0);
+        saved->has_water_sim.store(state == 5);
+        // Off keeps the complete former grid; short arrays are refusal inputs.
+        const auto cells = saved->water_depth_mm.size();
+        saved->water_depth_mm.assign(cells, 123);
+        saved->water_depth_mm[1] = 456;
+        saved->water_bed_mm.assign(cells, -321);
+        saved->water_bed_mm[1] = -654;
+        saved->water_edge_flux.assign(2u * cells, 1);
+        saved->water_edge_flux[1] = -2;
+        saved->water_edge_flux[2] = 3;
+        saved->water_edge_flux[3] = -4;
+        saved->water_level_data.assign(cells, 0.5f);
+        saved->water_flow_data.assign(cells, Vec2(0.25f, -0.5f));
+        saved->water_sim_terrain_height.assign(cells, -0.5f);
+        saved->water_sim_terrain_height[1] = 1.0f;
+    } else {
+        saved->is_water_sleeping.store(state == 0);
+        saved->ticks_below_threshold = state == 0 ? 120 : 7;
+        saved->max_water_delta_last_tick = state == 0 ? 0.0f : 0.25f;
+        for (std::size_t cell = 0; cell < saved->water_depth_mm.size(); ++cell) {
+            saved->water_depth_mm[cell] = static_cast<std::int32_t>(cell) + 123;
+            saved->water_bed_mm[cell] = static_cast<std::int32_t>(cell) - 321;
+        }
+    }
+    if (state >= 3) {
+        saved->is_water_sleeping.store(true);
+        saved->ticks_below_threshold = 37;
+        saved->max_water_delta_last_tick = 0.125f;
+        saved->water_mesh_dirty_ticks = 9;
+    }
+    const auto bytes = Persistence::SerializeChunkAuthoritySnapshotJson(*saved);
+    bool persistence_valid = false;
+    Persistence::SerializeChunkRecordPayloadJson(*saved, &persistence_valid);
+    ASSERT_TRUE(persistence_valid);
+    WorldStreamingState left_saved, right_saved;
+    for (auto* snapshot : {&left_saved, &right_saved}) {
+        std::vector<std::string> errors;
+        ASSERT_TRUE(Persistence::LoadWorldStreamingStateSnapshotJson(bytes, *snapshot, errors));
+        ASSERT_TRUE(errors.empty());
+    }
+    const auto left = left_saved.find_chunk(IVec3(0));
+    const auto cold_saved = right_saved.find_chunk(IVec3(0));
+    ASSERT_NE(left, nullptr);
+    ASSERT_NE(cold_saved, nullptr);
+    for (auto* fixture : {&streaming, &cold}) {
+        fixture->water.SetSimResolution(session_resolution);
+        fixture->world.remember_durable_chunks({IVec3(0)});
+    }
+    streaming.world.set_durable_chunk_loader([&](const IVec3&) { return left; }, {});
+    cold.world.set_durable_chunk_loader([&](const IVec3&) { return cold_saved; }, {});
+    ASSERT_TRUE(streaming.world.restore_authoritative_chunk({0, 0, 0}));
+    ASSERT_FALSE(streaming.world.durable_read_failed());
+    const auto right = cold.world.resolve_water_column({0, 0, 0});
+    ASSERT_NE(right, nullptr);
+    EXPECT_EQ(right, cold_saved);
+    EXPECT_EQ(left->current_water_resolution.load(),
+              state >= 4 ? 0 : (state >= 2 ? saved_resolution : session_resolution));
+    EXPECT_EQ(right->current_water_resolution.load(), left->current_water_resolution.load());
+    EXPECT_EQ(right->has_water_sim.load(), state < 2 || state == 5);
+    EXPECT_EQ(left->has_water_authority(), state != 2);
+    EXPECT_EQ(right->has_water_authority(), state != 2);
+    if (state >= 2) {
+        EXPECT_EQ(left->water_depth_mm, saved->water_depth_mm);
+        EXPECT_EQ(left->water_bed_mm, saved->water_bed_mm);
+        EXPECT_EQ(left->water_edge_flux, saved->water_edge_flux);
+    }
+    EXPECT_EQ(right->is_water_sleeping.load(), state == 0 || state >= 3);
+    if (state >= 3) {
+        EXPECT_EQ(right->ticks_below_threshold, 37);
+        EXPECT_EQ(right->max_water_delta_last_tick, 0.125f);
+        EXPECT_EQ(right->water_mesh_dirty_ticks, 9);
+        EXPECT_EQ(right->water_level_data, saved->water_level_data);
+        EXPECT_EQ(right->water_flow_data, saved->water_flow_data);
+        EXPECT_EQ(right->water_sim_terrain_height, saved->water_sim_terrain_height);
+    }
+    EXPECT_TRUE(left->same_water_state(*right));
+    EXPECT_EQ(left->water_rest_level, right->water_rest_level);
+    EXPECT_EQ(left->water_src_mm, right->water_src_mm);
+    EXPECT_EQ(Persistence::SerializeChunkAuthoritySnapshotJson(*left),
+              Persistence::SerializeChunkAuthoritySnapshotJson(*right));
+    WorldStreamingState left_state, right_state;
+    ASSERT_TRUE(left_state.insert_chunk(left));
+    ASSERT_TRUE(right_state.insert_chunk(right));
+    EXPECT_EQ(Persistence::ComputeRegionContentHash(left_state),
+              Persistence::ComputeRegionContentHash(right_state));
+    EXPECT_EQ(cold.world.resolve_water_column({0, 0, 0}), right);
+    EXPECT_EQ(cold.world.water_columns_generated(), 0u);
+}
+
+TEST(WaterSeedInputs, StreamingAndColdColumnRestorationHaveIdenticalWaterAndAuthority) {
+    for (const int saved_resolution : {4, 8, 16}) {
+        for (const int session_resolution : {8, 16}) {
+            // Sleeping, awake, never-seeded, owned dormant and both Off stamps.
+            for (int state = 0; state < 6; ++state) {
+                ExpectColumnRestorationParity(saved_resolution, session_resolution, state);
+            }
+        }
+    }
+}
+
+TEST(WaterSeedInputs, UnclaimedColumnCleanupIsBoundedAndChecksIdentityAfterPartialFailure) {
+    ColumnFixture fixture;
+    std::array<std::shared_ptr<Chunk>, 5> columns;
+    for (int index = 0; index < 5; ++index) {
+        columns[static_cast<std::size_t>(index)] =
+            fixture.world.resolve_water_column({index, 0, 0});
+        ASSERT_NE(columns[static_cast<std::size_t>(index)], nullptr);
+    }
+    const auto stale = std::make_shared<Chunk>(IVec3(0));
+    const std::array stale_candidates{stale, std::shared_ptr<Chunk>{}};
+    fixture.world.discard_unclaimed_water_columns(stale_candidates);
+    EXPECT_EQ(fixture.world.find_authoritative_chunk({0, 0, 0}), columns[0]);
+    // Preserve each kind of claim, even if the authority bit has not been synchronized yet.
+    fixture.water.InitializeGeneratedWater(*columns[1]);
+    columns[1]->set_water_authority();
+    columns[2]->has_water_sim.store(true);
+    columns[3]->mark_water_state_dirty();
+    columns[3]->clear_water_state_dirty();
+    ASSERT_TRUE(fixture.world.unpark_chunk(columns[4]->get_id()));
+    const std::vector<std::shared_ptr<Chunk>> oversized(
+        Systems::RegionalWater::kMaxSimulationColumns + 1);
+    const auto before = fixture.world.parking_status().parked_bytes;
+    EXPECT_THROW(fixture.world.discard_unclaimed_water_columns(oversized), std::invalid_argument);
+    EXPECT_EQ(fixture.world.parking_status().parked_bytes, before);
+    fixture.world.discard_unclaimed_water_columns({});
+    fixture.world.discard_unclaimed_water_columns(columns);
+    EXPECT_EQ(fixture.world.find_authoritative_chunk({0, 0, 0}), nullptr);
+    for (int index = 1; index < 5; ++index) {
+        EXPECT_EQ(fixture.world.find_authoritative_chunk({index, 0, 0}),
+                  columns[static_cast<std::size_t>(index)]);
+    }
+    const auto retained_bytes = fixture.world.parking_status().parked_bytes;
+    fixture.world.discard_unclaimed_water_columns(columns);
+    EXPECT_EQ(fixture.world.parking_status().parked_bytes, retained_bytes);
+    // The caller rolls back its earlier candidates when a later column refuses.
+    const auto earlier = fixture.world.resolve_water_column({0, 0, 0});
+    ASSERT_NE(earlier, nullptr);
+    columns[1]->water_edge_flux.clear();
+    const auto incomplete = Persistence::SerializeChunkAuthoritySnapshotJson(*columns[1]);
+    EXPECT_THROW(fixture.world.resolve_water_column({1, 0, 0}), std::invalid_argument);
+    const std::array partial{earlier, columns[1]};
+    fixture.world.discard_unclaimed_water_columns(partial);
+    EXPECT_EQ(fixture.world.find_authoritative_chunk({0, 0, 0}), nullptr);
+    EXPECT_EQ(fixture.world.parking_status().parked_bytes, retained_bytes);
+    EXPECT_EQ(Persistence::SerializeChunkAuthoritySnapshotJson(*columns[1]), incomplete);
+}
+
+TEST(WaterSeedInputs, ExplicitRegionalOffRetainsLegacyHashAndSaveBytes) {
+    SeedFixture implicit(2), explicit_off(2);
+    explicit_off.water().SetRegionalScheduling(false);
+    for (int tick = 0; tick < 4; ++tick) {
+        implicit.tick();
+        explicit_off.tick();
+        ExpectSameWater(implicit, explicit_off);
+        WorldStreamingState a, b;
+        for (const auto& [id, chunk] : implicit.chunks()) {
+            a.insert_chunk(chunk);
+            b.insert_chunk(explicit_off.chunks().at(id));
+            EXPECT_EQ(Persistence::SerializeChunkRecordPayloadJson(*chunk),
+                      Persistence::SerializeChunkRecordPayloadJson(*explicit_off.chunks().at(id)));
+        }
+        EXPECT_EQ(Persistence::ComputeWorldStreamingStateHash(a),
+                  Persistence::ComputeWorldStreamingStateHash(b));
+    }
+}
+} // namespace
+
+namespace {
+namespace {
+// Ticks until the crest column carries a live grid with generated depth. Columns that
+// straddle a region seam fund their interior windows after the seam faces, so the
+// number of ticks varies with the anchor offset; the cap only bounds a failing run.
+void TickUntilCrestHasLiveWater(world::GameSession& session,
+                                const Vec3& anchor,
+                                const Vec3& crest) {
+    constexpr int kMaxTicks = 400;
+    auto* ws = session.GetWorldSystem();
+    ASSERT_NE(ws, nullptr);
+    for (int tick = 0; tick < kMaxTicks; ++tick) {
+        ws->update(session.GetRegistry(), anchor, session.GetPhysicsSystem());
+        ws->wait_for_streaming_jobs();
+        ASSERT_EQ(session.TickSimulation(1.0 / 30.0), 1u);
+        ws->wait_for_streaming_jobs();
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        if (tick >= 29 && ws->debug_water_grid_at(crest.x, crest.z) &&
+            ws->live_water_surface_at(crest.x, crest.z) - ws->GetTerrainHeightAt(crest.x, crest.z) >
+                0.05f) {
+            return;
+        }
+    }
+}
+} // namespace
+
+TEST(WaterSeedInputs, WaterCrestChunkTwoChunksFromAnchorGetsLiveGrid) {
+    const TestSupport::HeadlessRoot root;
+    const Vec3 crest(60.0f, 18.08f, -452.0f);
+    // Repeat (2,0) in a fresh session to compare exact surfaces and grid membership.
+    const std::array<std::array<int, 2>, 8> offsets{
+        {{2, 0}, {0, 2}, {2, 2}, {-2, 0}, {0, 0}, {1, 0}, {3, 0}, {2, 0}}};
+    std::uint32_t reference_surface = 0;
+    std::vector<IVec3> reference_grids;
+    for (std::size_t run = 0; run < offsets.size(); ++run) {
+        const auto& offset = offsets[run];
+        SCOPED_TRACE(::testing::Message() << run << ':' << offset[0] << ',' << offset[1]);
+        JobSystem jobs;
+        jobs.startup(2);
+        world::GameSession session;
+        session.SetJobSystem(&jobs);
+        session.SetRootPath(root.root_string());
+        ASSERT_TRUE(session.CreateWorld("Water crest " + std::to_string(run), "424242", "default"));
+        auto* ws = session.GetWorldSystem();
+        ASSERT_NE(ws, nullptr);
+        ws->debug_set_streaming_radius_cap(8);
+        const auto anchor = crest + Vec3(static_cast<float>(offset[0] * CHUNK_SIZE_X),
+                                         0.0f,
+                                         static_cast<float>(offset[1] * CHUNK_SIZE_Z));
+        ws->update(session.GetRegistry(), anchor, session.GetPhysicsSystem());
+        ASSERT_TRUE(ws->EnsureSurfaceReadyNear(anchor, session.GetPhysicsSystem(), 12, 4));
+        ws->wait_for_streaming_jobs();
+        session.SetLocalPlayerSimulationPosition(anchor, true);
+        const std::array anchors{anchor};
+        ASSERT_TRUE(session.SetHostSimulationAnchors(anchors));
+        ASSERT_NO_FATAL_FAILURE(TickUntilCrestHasLiveWater(session, anchor, crest));
+        // Detected crests also admit the three-chunk offset beyond the ring.
+        EXPECT_TRUE(ws->debug_water_grid_at(crest.x, crest.z));
+        {
+            // The funded columns seed over several ticks, so the live depth is
+            // checked once the tick loop has seen the crest wet.
+            const float depth = ws->live_water_surface_at(crest.x, crest.z) -
+                                ws->GetTerrainHeightAt(crest.x, crest.z);
+            EXPECT_GT(depth, 0.05f);
+        }
+        if (offset[0] == 2 && offset[1] == 0) {
+            const auto surface =
+                std::bit_cast<std::uint32_t>(ws->live_water_surface_at(crest.x, crest.z));
+            const auto grids = ws->debug_water_grid_chunk_coords(10000);
+            if (run == 0) {
+                reference_surface = surface;
+                reference_grids = grids;
+            } else {
+                EXPECT_EQ(surface, reference_surface);
+                EXPECT_EQ(grids, reference_grids);
+            }
+        }
+    }
+}
+
+TEST(WaterSeedInputs, WaterCrestChunkDistantFromEveryAnchorGetsLiveGrid) {
+    const TestSupport::HeadlessRoot root;
+    const Vec3 crest(60.0f, 18.08f, -452.0f);
+    // Every anchor remains in crest owner (0,-1), including the negative X offset.
+    // Repeat four chunks in fresh sessions to pin columns and live surface bits.
+    const std::array<std::array<int, 2>, 7> offsets{
+        {{3, 0}, {0, 3}, {3, 3}, {-3, 0}, {6, 0}, {4, 0}, {4, 0}}};
+    std::vector<ChunkID> reference_crests;
+    std::vector<IVec3> reference_grids;
+    std::uint32_t reference_surface = 0;
+    for (std::size_t run = 0; run < offsets.size(); ++run) {
+        SCOPED_TRACE(run);
+        JobSystem jobs;
+        jobs.startup(2);
+        world::GameSession session;
+        session.SetJobSystem(&jobs);
+        session.SetRootPath(root.root_string());
+        ASSERT_TRUE(
+            session.CreateWorld("Distant water crest " + std::to_string(run), "424242", "default"));
+        auto* ws = session.GetWorldSystem();
+        ASSERT_NE(ws, nullptr);
+        ws->debug_set_streaming_radius_cap(8);
+        const auto& offset = offsets[run];
+        const auto anchor = crest + Vec3(static_cast<float>(offset[0] * CHUNK_SIZE_X),
+                                         0.0f,
+                                         static_cast<float>(offset[1] * CHUNK_SIZE_Z));
+        EXPECT_EQ(world::ActiveRegionLedger::region_at(anchor),
+                  world::ActiveRegionLedger::region_at(crest));
+        ws->update(session.GetRegistry(), anchor, session.GetPhysicsSystem());
+        ASSERT_TRUE(ws->EnsureSurfaceReadyNear(anchor, session.GetPhysicsSystem(), 12, 4));
+        ws->wait_for_streaming_jobs();
+        session.SetLocalPlayerSimulationPosition(anchor, true);
+        const std::array anchors{anchor};
+        ASSERT_TRUE(session.SetHostSimulationAnchors(anchors));
+        ASSERT_NO_FATAL_FAILURE(TickUntilCrestHasLiveWater(session, anchor, crest));
+        EXPECT_TRUE(ws->debug_water_grid_at(crest.x, crest.z));
+        // The funded columns seed over several ticks, so the live depth is checked
+        // once the tick loop has seen the crest wet.
+        EXPECT_GT(ws->live_water_surface_at(crest.x, crest.z) -
+                      ws->GetTerrainHeightAt(crest.x, crest.z),
+                  0.05f);
+        if (offset[0] == 4) {
+            const auto surface =
+                std::bit_cast<std::uint32_t>(ws->live_water_surface_at(crest.x, crest.z));
+            const auto grids = ws->debug_water_grid_chunk_coords(10000);
+            if (run == 5) {
+                reference_crests = ws->waterfall_crest_columns();
+                reference_grids = grids;
+                reference_surface = surface;
+            } else {
+                EXPECT_EQ(ws->waterfall_crest_columns(), reference_crests);
+                EXPECT_EQ(grids, reference_grids);
+                EXPECT_EQ(surface, reference_surface);
+            }
+        }
+    }
+}
+
+TEST(WaterSeedInputs, GeneratedCrestColumnsMatchUnfilteredSitesAndCacheAcrossReaders) {
+    for (const int seed : {424242, 777}) {
+        SCOPED_TRACE(seed);
+        SHIELD_WorldSystem world(nullptr, nullptr, Systems::TerrainGenParams{}, seed);
+        EXPECT_EQ(world.waterfall_crest_scan_count(), 0u);
+        const auto sites = World::DetectWaterfalls(world);
+        std::vector<ChunkID> expected;
+        for (const auto& site : sites) {
+            const auto coords =
+                SHIELD_WorldSystem::world_to_chunk_coords({site.crest.x, 0.0f, site.crest.z});
+            if (coords.x >= Chunk::kPackedMinXz && coords.x <= Chunk::kPackedMaxXz &&
+                coords.z >= Chunk::kPackedMinXz && coords.z <= Chunk::kPackedMaxXz) {
+                expected.push_back(Chunk::calculate_id(coords));
+            }
+        }
+        std::sort(expected.begin(), expected.end());
+        expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
+        std::array<std::vector<ChunkID>, 2> results;
+        std::thread first([&] { results[0] = world.waterfall_crest_columns(); });
+        std::thread second([&] { results[1] = world.waterfall_crest_columns(); });
+        first.join();
+        second.join();
+        EXPECT_EQ(results[0], expected);
+        EXPECT_EQ(results[1], expected);
+        const auto& cached = world.waterfall_crest_columns();
+        EXPECT_EQ(&cached, &world.waterfall_crest_columns());
+        EXPECT_EQ(cached, expected);
+        EXPECT_EQ(world.waterfall_crest_scan_count(), 1u);
+        WaterSystem water(nullptr, &world);
+        world.SetWaterSystem(&water);
+        const auto chunk = std::make_shared<Chunk>(IVec3(0));
+        water.InitializeGeneratedWater(*chunk);
+        const std::unordered_map<ChunkID, std::shared_ptr<Chunk>> chunks{{chunk->get_id(), chunk}};
+        const auto epoch = world.water_epoch();
+        EXPECT_GT(water.EditTerrainBed(Vec3(8, 0, 8), 100, 16.0f, &chunks), 0);
+        EXPECT_GT(world.water_epoch(), epoch);
+        EXPECT_EQ(world.waterfall_crest_columns(), expected);
+        EXPECT_EQ(world.waterfall_crest_scan_count(), 1u);
+        world.SetWaterSystem(nullptr);
+        world.clear_world(nullptr);
+        EXPECT_EQ(world.waterfall_crest_columns(), expected);
+        EXPECT_EQ(world.waterfall_crest_scan_count(), 1u);
+        auto params = world.get_params();
+        params.rivers_enabled = false;
+        params.lakes_enabled = false; // An empty survey requires both sources to be disabled.
+        world.set_params(params);
+        EXPECT_EQ(world.waterfall_crest_scan_count(), 0u);
+        EXPECT_TRUE(world.waterfall_crest_columns().empty());
+        EXPECT_EQ(world.waterfall_crest_scan_count(), 1u);
+        world.set_seed(seed + 1);
+        EXPECT_EQ(world.waterfall_crest_scan_count(), 0u);
+        EXPECT_TRUE(world.waterfall_crest_columns().empty());
+        EXPECT_EQ(world.waterfall_crest_scan_count(), 1u);
+    }
+}
+
+TEST(WaterSeedInputs, SessionRegionalParticipantsIgnoreCameraStreamingAndWorkerReadiness) {
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    const world::GameSession::AuthorityProfileOptions profile{.regional_water = true};
+    world::GameSession left(profile, world::GameSession::AuthorityProfileTestOnly{});
+    world::GameSession right(profile, world::GameSession::AuthorityProfileTestOnly{});
+    for (auto* session : {&left, &right}) {
+        session->SetJobSystem(&jobs);
+        session->SetRootPath(root.root_string());
+        session->SetActiveRegionsEnabled(true);
+        session->SetWeatherRainEnabled(false);
+        ASSERT_TRUE(session->CreateTransientWorld("Water participants", "777", "default"));
+        // The funded ring and source columns are the subject here, not crest funding.
+        session->GetWorldSystem()->debug_set_waterfall_crest_columns({});
+        session->SetReplicatedSimulationAnchors({Vec3(40, 0, 40)});
+        const auto source = session->GetRegistry().create();
+        session->GetRegistry().emplace<Components::TransformComponent>(source).position =
+            Vec3(40, -100, 40);
+        session->GetRegistry().emplace<Components::FlowingWaterSourceComponent>(source).flow_rate =
+            1.0f;
+    }
+    // Model opposite owner-thread publication orders without timing or worker sleeps.
+    // The ready peer has coarser renderer data; the other still has Loading placeholders.
+    std::unordered_map<ChunkID, std::shared_ptr<Chunk>> left_streamed, right_streamed;
+    for (int index = 0; index < 3; ++index) {
+        auto pending = std::make_shared<Chunk>(IVec3(index, 0, 1));
+        ASSERT_TRUE(left.GetWorldSystem()->adopt_streamed_chunk(pending));
+        pending->set_state(ChunkState::Loading);
+        auto poison = std::make_shared<HighWaterSeedInputs>();
+        poison->terrain.fill(10000.0f);
+        pending->stage_water_seed_inputs(poison);
+        left_streamed.emplace(pending->get_id(), pending);
+        auto ready = std::make_shared<Chunk>(IVec3(2 - index, 0, 2));
+        right.GetWorldSystem()->GenerateChunkData(*ready, 4);
+        ready->set_state(ChunkState::Idle);
+        ASSERT_TRUE(right.GetWorldSystem()->adopt_streamed_chunk(ready));
+        auto payload = std::make_shared<HighWaterSeedInputs>();
+        {
+            const auto scope = right.GetWorldSystem()->acquire_worldgen_sample_scope();
+            ComputeHighWaterSeedInputs(*payload, ready->get_coords(), *right.GetWorldSystem());
+        }
+        ready->stage_water_seed_inputs(payload);
+        right_streamed.emplace(ready->get_id(), ready);
+    }
+    // Different renderer subsets also include an unrelated, pristine column.
+    const auto unrelated = std::make_shared<Chunk>(IVec3(100, 0, 100));
+    ASSERT_TRUE(right.GetWorldSystem()->adopt_streamed_chunk(unrelated));
+    right_streamed.emplace(unrelated->get_id(), unrelated);
+    for (auto* session : {&left, &right}) {
+        const auto camera = session->GetRegistry().create();
+        session->GetRegistry().emplace<Components::TransformComponent>(camera).position =
+            session == &left ? Vec3(24, 200, 24) : Vec3(-65536, 500, 65536);
+        session->GetWaterSystem()->set_camera_entity(camera);
+    }
+    for (int tick = 0; tick < 4; ++tick) {
+        SCOPED_TRACE(tick);
+        left.GetWaterSystem()->update(left.GetRegistry(), left_streamed);
+        right.GetWaterSystem()->update(right.GetRegistry(), right_streamed);
+        ASSERT_EQ(left.TickSimulation(SECONDS_PER_TICK), 1u);
+        ASSERT_EQ(right.TickSimulation(SECONDS_PER_TICK), 1u);
+        ASSERT_FALSE(left.GetRegionSchedulerFault().has_value());
+        ASSERT_FALSE(right.GetRegionSchedulerFault().has_value());
+        EXPECT_EQ(left.GetActiveRegionLedger().encode(), right.GetActiveRegionLedger().encode());
+        EXPECT_EQ(left.ComputeChunkStateHash(), right.ComputeChunkStateHash());
+        EXPECT_EQ(left.GetWaterSystem()->regional_work(), right.GetWaterSystem()->regional_work());
+        const std::array anchors{Vec3(24, 0, 24)};
+        const std::array sources{Vec3(24, -100, 24)};
+        const auto columns =
+            Systems::RegionalWater::SelectColumns(anchors,
+                                                  sources,
+                                                  left.GetActiveRegionLedger(),
+                                                  left.GetWorldSystem()->waterfall_crest_columns());
+        EXPECT_EQ(left.GetWaterSystem()->regional_work().residents_visited, columns.size);
+        EXPECT_LE(left.GetWaterSystem()->regional_work().total_cells, 4096u);
+        WorldStreamingState a, b;
+        for (int z = 0; z <= 4; ++z) {
+            for (int x = 0; x <= 4; ++x) {
+                const auto first = left.GetWorldSystem()->find_authoritative_chunk({x, 0, z});
+                const auto second = right.GetWorldSystem()->find_authoritative_chunk({x, 0, z});
+                EXPECT_EQ(first && first->has_water_authority(),
+                          second && second->has_water_authority());
+                if (!first || !second) {
+                    for (const auto& unclaimed : {first, second}) {
+                        if (unclaimed) {
+                            EXPECT_FALSE(unclaimed->has_water_authority());
+                            EXPECT_FALSE(unclaimed->has_water_sim.load());
+                        }
+                    }
+                    continue;
+                }
+                ASSERT_NE(first, nullptr);
+                ASSERT_NE(second, nullptr);
+                EXPECT_EQ(first->water_depth_mm, second->water_depth_mm);
+                EXPECT_EQ(first->water_bed_mm, second->water_bed_mm);
+                EXPECT_EQ(first->water_edge_flux, second->water_edge_flux);
+                ASSERT_EQ(first->water_level_data.size(), second->water_level_data.size());
+                for (std::size_t cell = 0; cell < first->water_level_data.size(); ++cell) {
+                    EXPECT_EQ(std::bit_cast<std::uint32_t>(first->water_level_data[cell]),
+                              std::bit_cast<std::uint32_t>(second->water_level_data[cell]));
+                }
+                a.insert_chunk(first);
+                b.insert_chunk(second);
+            }
+        }
+        EXPECT_EQ(Persistence::ComputeWorldStreamingStateSubHashes(a).water,
+                  Persistence::ComputeWorldStreamingStateSubHashes(b).water);
+    }
+    EXPECT_GT(left.GetWaterSystem()->debug_source_injected_mm(), 0);
+}
+
+} // namespace
+
+namespace {
+TEST(WaterSeedInputs, ExplicitLegacyAuthorityProfileKeepsLegacyWaterWithActiveRegionsOn) {
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    const world::GameSession::AuthorityProfileOptions profile{.regional_water = false};
+    world::GameSession session(profile, world::GameSession::AuthorityProfileTestOnly{});
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    session.SetActiveRegionsEnabled(true);
+    session.SetParkedBytesLimit(1);
+    ASSERT_TRUE(session.CreateTransientWorld("Legacy regional water", "777", "default"));
+    session.SetReplicatedSimulationAnchors({Vec3(24, 0, 24)});
+    const auto chunk = std::make_shared<Chunk>(IVec3(0));
+    ASSERT_TRUE(session.GetWorldSystem()->adopt_streamed_chunk(chunk));
+    std::unordered_map<ChunkID, std::shared_ptr<Chunk>> chunks{{chunk->get_id(), chunk}};
+    session.GetWaterSystem()->SetHydrology(true, 1, 0);
+    session.GetWaterSystem()->update(session.GetRegistry(), chunks);
+    ASSERT_TRUE(chunk->has_complete_water_state());
+    session.GetWorldSystem()->sync_water_authority();
+    const auto before = Persistence::SerializeChunkRecordPayloadJson(*chunk);
+    ASSERT_EQ(session.TickSimulation(SECONDS_PER_TICK), 1u);
+    EXPECT_FALSE(session.GetRegionSchedulerFault().has_value());
+    EXPECT_EQ(session.GetWaterSystem()->regional_work().total_cells, 0u);
+    EXPECT_EQ(session.GetWorldSystem()->water_columns_generated(), 0u);
+    EXPECT_EQ(Persistence::SerializeChunkRecordPayloadJson(*chunk), before);
+}
+
+TEST(WaterSeedInputs, RegionalPressureDefersIdenticallyWithOppositeRendererResidency) {
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    const world::GameSession::AuthorityProfileOptions profile{.regional_water = true};
+    world::GameSession absent(profile, world::GameSession::AuthorityProfileTestOnly{});
+    world::GameSession resident(profile, world::GameSession::AuthorityProfileTestOnly{});
+    for (auto* session : {&absent, &resident}) {
+        session->SetRootPath(root.root_string());
+        session->SetJobSystem(&jobs);
+        session->SetActiveRegionsEnabled(true);
+        session->SetParkedBytesLimit(1);
+        ASSERT_TRUE(session->CreateTransientWorld("Water pressure", "777", "default"));
+        session->SetReplicatedSimulationAnchors({Vec3(24, 0, 24)});
+    }
+    for (int z = 0; z < 3; ++z) {
+        for (int x = 0; x < 3; ++x) {
+            const auto chunk = std::make_shared<Chunk>(IVec3(x, 0, z));
+            ASSERT_TRUE(resident.GetWorldSystem()->adopt_streamed_chunk(chunk));
+        }
+    }
+    for (int tick = 0; tick < 3; ++tick) {
+        for (auto* session : {&absent, &resident}) {
+            ASSERT_EQ(session->TickSimulation(SECONDS_PER_TICK), 1u);
+            EXPECT_FALSE(session->GetRegionSchedulerFault().has_value());
+            EXPECT_TRUE(session->GetWaterSystem()->regional_work().visits.empty());
+            EXPECT_EQ(session->GetWorldSystem()->water_columns_generated(), 0u);
+            EXPECT_TRUE(session->GetWorldSystem()->persistence_save_requested());
+        }
+        EXPECT_EQ(absent.GetWaterSystem()->regional_work(),
+                  resident.GetWaterSystem()->regional_work());
+        EXPECT_EQ(TestSupport::SessionWorldHash(absent), TestSupport::SessionWorldHash(resident));
+        EXPECT_EQ(absent.GetActiveRegionLedger().encode(),
+                  resident.GetActiveRegionLedger().encode());
+    }
+}
+
+TEST(WaterSeedInputs, RegionalWaterRewindMatchesUninterruptedSavedTimeline) {
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    const world::GameSession::AuthorityProfileOptions profile{.regional_water = true};
+    world::GameSession rewind(profile, world::GameSession::AuthorityProfileTestOnly{});
+    world::GameSession control(profile, world::GameSession::AuthorityProfileTestOnly{});
+    for (auto* session : {&rewind, &control}) {
+        session->SetRootPath(root.root_string());
+        session->SetJobSystem(&jobs);
+        session->SetActiveRegionsEnabled(true);
+    }
+    ASSERT_TRUE(rewind.CreateWorld("Water rewind", "777", "default"));
+    ASSERT_TRUE(control.CreateTransientWorld("Water control", "777", "default"));
+    rewind.SetReplicatedSimulationAnchors({Vec3(24, 0, 24)});
+    ASSERT_EQ(rewind.TickSimulation(SECONDS_PER_TICK), 1u);
+    const auto saved_tick = rewind.GetSimulationTickCount();
+    const auto snapshot = root.path() / "water-snapshot";
+    ASSERT_TRUE(rewind.SaveWorldStateTo(snapshot));
+    ASSERT_TRUE(control.LoadWorldStateFrom(snapshot));
+    for (int tick = 0; tick < 3; ++tick) {
+        ASSERT_EQ(rewind.TickSimulation(SECONDS_PER_TICK), 1u);
+    }
+    ASSERT_GT(rewind.GetSimulationTickCount(), saved_tick);
+    ASSERT_TRUE(rewind.LoadWorldStateFrom(snapshot));
+    EXPECT_EQ(rewind.GetSimulationTickCount(), saved_tick);
+    EXPECT_EQ(TestSupport::SessionWorldHash(rewind), TestSupport::SessionWorldHash(control));
+    EXPECT_EQ(rewind.GetActiveRegionLedger().encode(), control.GetActiveRegionLedger().encode());
+    for (int tick = 0; tick < 3; ++tick) {
+        for (auto* session : {&rewind, &control}) {
+            ASSERT_EQ(session->TickSimulation(SECONDS_PER_TICK), 1u);
+            ASSERT_FALSE(session->GetRegionSchedulerFault().has_value());
+        }
+        EXPECT_EQ(TestSupport::SessionWorldHash(rewind), TestSupport::SessionWorldHash(control));
+        EXPECT_EQ(rewind.ComputeChunkStateHash(), control.ComputeChunkStateHash());
+        EXPECT_EQ(rewind.GetActiveRegionLedger().encode(),
+                  control.GetActiveRegionLedger().encode());
+        EXPECT_EQ(rewind.GetWaterSystem()->regional_work(),
+                  control.GetWaterSystem()->regional_work());
+    }
+}
+
+TEST(WaterSeedInputs, RegionalSimulationAnchorsPreferReplicatedIncludingEmpty) {
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    const world::GameSession::AuthorityProfileOptions profile{.regional_water = true};
+    world::GameSession session(profile, world::GameSession::AuthorityProfileTestOnly{});
+    session.SetJobSystem(&jobs);
+    session.SetRootPath(root.root_string());
+    session.SetActiveRegionsEnabled(true);
+    ASSERT_TRUE(session.CreateTransientWorld("Water anchors", "777", "default"));
+    // With no replicated set, use the ledger's local simulation anchor.
+    ASSERT_EQ(session.TickSimulation(SECONDS_PER_TICK), 1u);
+    ASSERT_FALSE(session.GetRegionSchedulerFault().has_value());
+    const auto& fallback_anchor = session.GetActiveRegionLedger().local_anchor();
+    ASSERT_TRUE(fallback_anchor.has_value());
+    const auto& crests = session.GetWorldSystem()->waterfall_crest_columns();
+    if (fallback_anchor) {
+        const std::array fallback{*fallback_anchor};
+        const auto initial = Systems::RegionalWater::SelectColumns(
+            fallback, {}, session.GetActiveRegionLedger(), crests);
+        EXPECT_EQ(session.GetWaterSystem()->regional_work().residents_visited, initial.size);
+    }
+    session.SetReplicatedSimulationAnchors({});
+    ASSERT_EQ(session.TickSimulation(SECONDS_PER_TICK), 1u);
+    ASSERT_FALSE(session.GetRegionSchedulerFault().has_value());
+    const auto crest_only =
+        Systems::RegionalWater::SelectColumns({}, {}, session.GetActiveRegionLedger(), crests);
+    EXPECT_EQ(session.GetWaterSystem()->regional_work().residents_visited, crest_only.size);
+    session.SetReplicatedSimulationAnchors({Vec3(1064, 0, 1064)});
+    ASSERT_EQ(session.TickSimulation(SECONDS_PER_TICK), 1u);
+    ASSERT_FALSE(session.GetRegionSchedulerFault().has_value());
+    const std::array published{Vec3(1064, 0, 1064)};
+    const auto selected = Systems::RegionalWater::SelectColumns(
+        published, {}, session.GetActiveRegionLedger(), crests);
+    EXPECT_EQ(session.GetWaterSystem()->regional_work().residents_visited, selected.size);
+    ASSERT_FALSE(session.GetWaterSystem()->regional_work().visits.empty());
+    for (const auto id : session.GetWaterSystem()->regional_work().visits) {
+        EXPECT_TRUE(
+            std::binary_search(selected.ids.begin(),
+                               selected.ids.begin() + static_cast<std::ptrdiff_t>(selected.size),
+                               id));
+    }
+}
+
+TEST(WaterSeedInputs, RegionalWaterInvalidSourcesLatchFaultBeforeAdmission) {
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    const world::GameSession::AuthorityProfileOptions profile{.regional_water = true};
+    for (const bool overflow : {false, true}) {
+        SCOPED_TRACE(overflow);
+        world::GameSession session(profile, world::GameSession::AuthorityProfileTestOnly{});
+        session.SetJobSystem(&jobs);
+        session.SetRootPath(root.root_string());
+        session.SetActiveRegionsEnabled(true);
+        ASSERT_TRUE(session.CreateTransientWorld("Invalid water", "777", "default"));
+        session.SetReplicatedSimulationAnchors({});
+        const std::size_t count = overflow ? Systems::RegionalWater::kMaxSimulationSources + 1 : 1;
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto source = session.GetRegistry().create();
+            session.GetRegistry().emplace<Components::TransformComponent>(source).position =
+                Vec3(24, 0, 24);
+            session.GetRegistry()
+                .emplace<Components::FlowingWaterSourceComponent>(source)
+                .flow_rate = overflow ? 1.0f : -1.0f;
+        }
+        ASSERT_EQ(session.TickSimulation(SECONDS_PER_TICK), 1u);
+        ASSERT_TRUE(session.GetRegionSchedulerFault().has_value());
+        EXPECT_EQ(session.GetWorldSystem()->water_columns_generated(), 0u);
+        EXPECT_TRUE(session.GetWorldSystem()->snapshot_authoritative_chunks().empty());
+        EXPECT_TRUE(session.GetWaterSystem()->regional_work().visits.empty());
+        const auto ledger = session.GetActiveRegionLedger().encode();
+        EXPECT_EQ(session.TickSimulation(SECONDS_PER_TICK), 0u);
+        EXPECT_EQ(session.GetActiveRegionLedger().encode(), ledger);
+    }
+}
+
+void PrepareRegionalWaterSnapshot(world::GameSession& session,
+                                  const TestSupport::HeadlessRoot& root,
+                                  const std::filesystem::path& snapshot,
+                                  const std::string& saved,
+                                  const std::vector<IVec3>& inventory,
+                                  const std::string& name) {
+    session.SetRootPath(root.root_string());
+    session.SetActiveRegionsEnabled(true);
+    session.SetWeatherRainEnabled(false);
+    // Regional saves refuse transient worlds, so each peer owns a named world.
+    ASSERT_TRUE(session.CreateWorld(name, "777", "default"));
+    ASSERT_EQ(session.GetWaterSystem()->sim_resolution(), 16);
+    session.NotifyGroundObjectEdit(Vec3(24, 0, 24));
+    WorldStreamingState state;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(Persistence::LoadWorldStreamingStateSnapshotJson(saved, state, errors));
+    ASSERT_TRUE(errors.empty());
+    for (const auto& chunk : state.snapshot_chunks()) {
+        ASSERT_TRUE(session.GetWorldSystem()->adopt_streamed_chunk(chunk));
+    }
+    ASSERT_TRUE(session.SaveWorldStateTo(snapshot, nullptr, true));
+    ASSERT_TRUE(session.LoadWorldStateFrom(snapshot));
+    EXPECT_EQ(session.GetWorldSystem()->durable_chunk_inventory().size(), inventory.size());
+    // Keep the session's real committed reader and index, varying only residency.
+    session.GetWorldSystem()->clear_world(session.GetPhysicsSystem());
+    session.GetWorldSystem()->replace_durable_chunks(inventory);
+    session.SetReplicatedSimulationAnchors({Vec3(40, 0, 40)});
+}
+
+TEST(WaterSeedInputs, RegionalSavedResolutionParityAcrossBootStreamingAndColdResolution) {
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    const world::GameSession::AuthorityProfileOptions profile{.regional_water = true};
+    for (const bool sleeping : {false, true}) {
+        SCOPED_TRACE(sleeping);
+        world::GameSession streamed(profile, world::GameSession::AuthorityProfileTestOnly{});
+        world::GameSession cold(profile, world::GameSession::AuthorityProfileTestOnly{});
+        std::vector<IVec3> inventory;
+        WorldStreamingState original;
+        for (int z = 0; z <= 4; ++z) {
+            for (int x = 0; x <= 4; ++x) {
+                const auto chunk = std::make_shared<Chunk>(IVec3(x, 0, z));
+                chunk->heightmap_data.assign(289, 1.0f);
+                chunk->has_water_sim.store(true);
+                chunk->current_water_resolution.store(8);
+                chunk->water_bed_mm.assign(64, 1000);
+                chunk->water_depth_mm.assign(64, 2000);
+                chunk->water_edge_flux.assign(128, 0);
+                chunk->water_level_data.assign(64, 3.0f);
+                chunk->water_sim_terrain_height.assign(64, 1.0f);
+                chunk->water_flow_data.assign(64, Vec2(0));
+                chunk->is_water_sleeping.store(sleeping);
+                chunk->ticks_below_threshold = sleeping ? 120 : 0;
+                chunk->set_water_authority();
+                ASSERT_TRUE(chunk->has_complete_water_state());
+                ASSERT_TRUE(original.insert_chunk(chunk));
+                inventory.push_back(chunk->get_coords());
+            }
+        }
+        const auto saved = Persistence::SerializeWorldStreamingStateSnapshotJson(original, true);
+        for (auto* session : {&streamed, &cold}) {
+            session->SetJobSystem(&jobs);
+            const auto snapshot = root.path() / (sleeping ? "sleeping-water" : "awake-water") /
+                                  (session == &streamed ? "streamed" : "cold");
+            const std::string name = std::string(sleeping ? "Sleeping" : "Awake") + " water " +
+                                     (session == &streamed ? "streamed" : "cold");
+            ASSERT_NO_FATAL_FAILURE(
+                PrepareRegionalWaterSnapshot(*session, root, snapshot, saved, inventory, name));
+        }
+        // Exercise both eager callers. The cold peer resolves only after funding.
+        for (const auto& coords : inventory) {
+            ASSERT_TRUE(streamed.GetWorldSystem()->restore_authoritative_chunk(coords));
+            ASSERT_FALSE(streamed.GetWorldSystem()->durable_read_failed());
+        }
+        EXPECT_EQ(streamed.GetWorldSystem()->MigrateWaterSimResolution(), 0u);
+        for (const auto& coords : inventory) {
+            const auto chunk = streamed.GetWorldSystem()->find_streamed_chunk(coords);
+            ASSERT_NE(chunk, nullptr);
+            EXPECT_EQ(chunk->current_water_resolution.load(), 8);
+            EXPECT_EQ(chunk->is_water_sleeping.load(), sleeping);
+        }
+        for (int tick = 0; tick < 3; ++tick) {
+            for (auto* session : {&streamed, &cold}) {
+                ASSERT_EQ(session->TickSimulation(SECONDS_PER_TICK), 1u);
+                ASSERT_FALSE(session->GetRegionSchedulerFault().has_value());
+                ASSERT_FALSE(session->ComputeChunkStateHash().empty());
+                EXPECT_LE(session->GetWaterSystem()->regional_work().total_cells, 4096u);
+            }
+            if (tick == 0) {
+                EXPECT_GT(streamed.GetWaterSystem()->regional_work().preparation_cells, 0u);
+            }
+            EXPECT_EQ(streamed.GetWaterSystem()->regional_work(),
+                      cold.GetWaterSystem()->regional_work());
+            EXPECT_EQ(streamed.GetActiveRegionLedger().encode(),
+                      cold.GetActiveRegionLedger().encode());
+            EXPECT_EQ(streamed.ComputeChunkStateHash(), cold.ComputeChunkStateHash());
+            EXPECT_EQ(TestSupport::SessionWorldHash(streamed), TestSupport::SessionWorldHash(cold));
+            for (const auto& coords : inventory) {
+                const auto first = streamed.GetWorldSystem()->find_authoritative_chunk(coords);
+                const auto second = cold.GetWorldSystem()->find_authoritative_chunk(coords);
+                ASSERT_NE(first, nullptr);
+                ASSERT_NE(second, nullptr);
+                EXPECT_TRUE(first->same_water_state(*second));
+                EXPECT_EQ(Persistence::SerializeChunkRecordPayloadJson(*first),
+                          Persistence::SerializeChunkRecordPayloadJson(*second));
+            }
+        }
+    }
+}
+
+TEST(WaterSeedInputs, RegionalWaterProfileIsDormantWithActiveRegionsOff) {
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    const world::GameSession::AuthorityProfileOptions profile{.regional_water = true};
+    const world::GameSession::AuthorityProfileOptions legacy_profile{.regional_water = false};
+    world::GameSession legacy(legacy_profile, world::GameSession::AuthorityProfileTestOnly{});
+    world::GameSession candidate(profile, world::GameSession::AuthorityProfileTestOnly{});
+    for (auto* session : {&legacy, &candidate}) {
+        session->SetRootPath(root.root_string());
+        session->SetJobSystem(&jobs);
+        session->SetActiveRegionsEnabled(false);
+        ASSERT_TRUE(session->CreateWorld("Legacy water", "777", "default"));
+        session->GetWaterSystem()->SetHydrology(true, 1, 0);
+    }
+    std::unordered_map<ChunkID, std::shared_ptr<Chunk>> legacy_chunks, candidate_chunks;
+    for (auto* chunks : {&legacy_chunks, &candidate_chunks}) {
+        const auto chunk = std::make_shared<Chunk>(IVec3(0));
+        chunks->emplace(chunk->get_id(), chunk);
+    }
+    ASSERT_TRUE(legacy.GetWorldSystem()->adopt_streamed_chunk(legacy_chunks.begin()->second));
+    ASSERT_TRUE(candidate.GetWorldSystem()->adopt_streamed_chunk(candidate_chunks.begin()->second));
+    for (int tick = 0; tick < 2; ++tick) {
+        legacy.GetWaterSystem()->update(legacy.GetRegistry(), legacy_chunks);
+        candidate.GetWaterSystem()->update(candidate.GetRegistry(), candidate_chunks);
+        for (auto* session : {&legacy, &candidate}) {
+            ASSERT_EQ(session->TickSimulation(SECONDS_PER_TICK), 1u);
+            ASSERT_FALSE(session->GetRegionSchedulerFault().has_value());
+            EXPECT_EQ(session->GetWaterSystem()->regional_work().total_cells, 0u);
+        }
+        EXPECT_TRUE(legacy_chunks.begin()->second->has_complete_water_state());
+        EXPECT_TRUE(candidate_chunks.begin()->second->has_complete_water_state());
+        EXPECT_EQ(TestSupport::SessionWorldHash(legacy), TestSupport::SessionWorldHash(candidate));
+        EXPECT_EQ(Persistence::SerializeChunkRecordPayloadJson(*legacy_chunks.begin()->second),
+                  Persistence::SerializeChunkRecordPayloadJson(*candidate_chunks.begin()->second));
+    }
+    const auto legacy_save = root.path() / "legacy-water-snapshot";
+    const auto candidate_save = root.path() / "candidate-water-snapshot";
+    ASSERT_TRUE(legacy.SaveWorldStateTo(legacy_save));
+    ASSERT_TRUE(candidate.SaveWorldStateTo(candidate_save));
+    const auto saved_bytes = TestSupport::ReadClockTestFile(
+        Persistence::WorldSaveService::region_file_path(legacy_save, 0, 0));
+    ASSERT_FALSE(saved_bytes.empty());
+    EXPECT_EQ(saved_bytes,
+              TestSupport::ReadClockTestFile(
+                  Persistence::WorldSaveService::region_file_path(candidate_save, 0, 0)));
+    legacy.GetWaterSystem()->update(legacy.GetRegistry(), legacy_chunks);
+    candidate.GetWaterSystem()->update(candidate.GetRegistry(), candidate_chunks);
+    ASSERT_EQ(legacy.TickSimulation(SECONDS_PER_TICK), 1u);
+    ASSERT_EQ(candidate.TickSimulation(SECONDS_PER_TICK), 1u);
+    ASSERT_TRUE(legacy.LoadWorldStateFrom(legacy_save));
+    ASSERT_TRUE(candidate.LoadWorldStateFrom(candidate_save));
+    EXPECT_EQ(TestSupport::SessionWorldHash(legacy), TestSupport::SessionWorldHash(candidate));
+    const auto legacy_chunk = legacy.GetWorldSystem()->find_authoritative_chunk({0, 0, 0});
+    const auto candidate_chunk = candidate.GetWorldSystem()->find_authoritative_chunk({0, 0, 0});
+    ASSERT_NE(legacy_chunk, nullptr);
+    ASSERT_NE(candidate_chunk, nullptr);
+    EXPECT_EQ(Persistence::SerializeChunkRecordPayloadJson(*legacy_chunk),
+              Persistence::SerializeChunkRecordPayloadJson(*candidate_chunk));
+}
+
+TEST(WaterSeedInputs, FlagOffPreparedAndDirectLoadsPreserveIndependentLegacyWater) {
+    const TestSupport::HeadlessRoot root;
+    const TestSupport::ScopedTempFile storage("water-world-", ".world");
+    JobSystem jobs;
+    jobs.startup(1);
+    WorldStreamingState original;
+    const Persistence::WorldSaveService service;
+    std::vector<std::string> errors;
+    for (const bool prepared : {false, true}) {
+        SCOPED_TRACE(prepared);
+        const world::GameSession::AuthorityProfileOptions profile{.regional_water = false};
+        world::GameSession session(profile, world::GameSession::AuthorityProfileTestOnly{});
+        session.SetJobSystem(&jobs);
+        session.SetRootPath(root.root_string());
+        session.SetActiveRegionsEnabled(true);
+        ASSERT_TRUE(session.CreateTransientWorld("Legacy water", "777", "default"));
+        for (const int y : {1, 3}) {
+            const auto chunk = original.get_or_create_chunk({0, y, 0});
+            session.GetWaterSystem()->InitializeGeneratedWater(*chunk,
+                                                               std::vector<float>(64, 100.0f));
+            chunk->water_depth_mm[0] = y;
+            // Legacy per-chunk admission accepts absent render mirrors. They
+            // must not trigger the stricter regional migration admission.
+            if (y == 1)
+                chunk->water_flow_data.clear();
+        }
+        ASSERT_TRUE(service.save_world(original, storage.Path(), &errors));
+        // Session entry repairs absent derived mirrors at the saved resolution.
+        // Integer water and the independent layer identities must stay unchanged.
+        const auto repaired = original.find_chunk({0, 1, 0});
+        ASSERT_NE(repaired, nullptr);
+        repaired->water_flow_data.assign(repaired->water_depth_mm.size(), Vec2(0.0f));
+        if (prepared) {
+            const auto options = session.CaptureWorldPreparationOptions();
+            EXPECT_FALSE(options.regional_water);
+            const auto candidate = world::GameSession::PrepareWorldState(options, storage.Path());
+            ASSERT_TRUE(session.AdoptPreparedWorld(candidate)) << session.GetWorldOpenError();
+        } else {
+            ASSERT_TRUE(session.LoadWorldStateFrom(storage.Path())) << session.GetWorldOpenError();
+        }
+        for (const int y : {1, 3}) {
+            const auto chunk = session.GetWorldSystem()->find_authoritative_chunk({0, y, 0});
+            ASSERT_NE(chunk, nullptr);
+            EXPECT_TRUE(chunk->same_water_state(*original.find_chunk({0, y, 0})));
+            EXPECT_FALSE(chunk->has_pending_water_retirement());
+        }
+    }
+}
+
+TEST(WaterSeedInputs, PreparedWaterProfileMismatchRefusesBeforeLiveWorldChanges) {
+    const TestSupport::HeadlessRoot root;
+    const TestSupport::ScopedTempFile storage("water-world-", ".world");
+    JobSystem jobs;
+    jobs.startup(1);
+    for (const bool regional_water : {false, true}) {
+        SCOPED_TRACE(regional_water);
+        const world::GameSession::AuthorityProfileOptions profile{.regional_water = regional_water};
+        world::GameSession session(profile, world::GameSession::AuthorityProfileTestOnly{});
+        session.SetJobSystem(&jobs);
+        session.SetRootPath(root.root_string());
+        session.SetActiveRegionsEnabled(true);
+        ASSERT_TRUE(session.CreateTransientWorld("Water profile", "777", "default"));
+        WorldStreamingState original;
+        const auto source = original.get_or_create_chunk({0, 1, 0});
+        session.GetWaterSystem()->InitializeGeneratedWater(*source, std::vector<float>(64, 100.0f));
+        const Persistence::WorldSaveService service;
+        std::vector<std::string> errors;
+        ASSERT_TRUE(service.save_world(original, storage.Path(), &errors));
+        auto options = session.CaptureWorldPreparationOptions();
+        options.regional_water = !regional_water;
+        const auto candidate = world::GameSession::PrepareWorldState(options, storage.Path());
+        ASSERT_NE(candidate, nullptr);
+        ASSERT_TRUE(world::GameSession::WorldPreparationError(*candidate).empty());
+        const auto live_hash = session.ComputeChunkStateHash();
+        EXPECT_FALSE(session.AdoptPreparedWorld(candidate));
+        EXPECT_EQ(session.GetWorldOpenError(),
+                  "World preparation no longer matches session configuration.");
+        EXPECT_EQ(session.ComputeChunkStateHash(), live_hash);
+        EXPECT_EQ(session.GetWorldSystem()->find_authoritative_chunk({0, 1, 0}), nullptr);
+    }
+}
+
+TEST(WaterSeedInputs, RefusedLegacyWaterMigrationPreservesLiveWorldAndLegacyOpening) {
+    const TestSupport::HeadlessRoot root;
+    const TestSupport::ScopedTempFile storage("water-world-", ".world");
+    JobSystem jobs;
+    jobs.startup(1);
+    const world::GameSession::AuthorityProfileOptions profile{.regional_water = true};
+    world::GameSession regional(profile, world::GameSession::AuthorityProfileTestOnly{});
+    world::GameSession legacy;
+    for (auto* session : {&regional, &legacy}) {
+        session->SetJobSystem(&jobs);
+        session->SetRootPath(root.root_string());
+    }
+    regional.SetActiveRegionsEnabled(true);
+    legacy.SetActiveRegionsEnabled(false);
+    ASSERT_TRUE(regional.CreateTransientWorld("Water refusal", "777", "default"));
+    ASSERT_TRUE(legacy.CreateTransientWorld("Legacy water", "777", "default"));
+    const auto live = std::make_shared<Chunk>(IVec3(0, 0, 0));
+    regional.GetWaterSystem()->InitializeGeneratedWater(*live, std::vector<float>(64, 100.0f));
+    live->mark_water_data_dirty();
+    ASSERT_TRUE(regional.GetWorldSystem()->adopt_streamed_chunk(live));
+    const auto live_bytes = Persistence::SerializeChunkAuthoritySnapshotJson(*live);
+    const auto live_hash = regional.ComputeChunkStateHash();
+
+    WorldStreamingState original;
+    for (const int y : {1, 3}) {
+        const auto chunk = original.get_or_create_chunk({0, y, 0});
+        legacy.GetWaterSystem()->InitializeGeneratedWater(*chunk, std::vector<float>(64, 100.0f));
+        chunk->water_depth_mm[0] = y;
+        if (y == 3) {
+            // Conflicting layers now migrate; a malformed layer still refuses.
+            chunk->water_edge_flux.pop_back();
+        }
+    }
+    const Persistence::WorldSaveService service;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(service.save_world(original, storage.Path(), &errors));
+    EXPECT_FALSE(regional.LoadWorldStateFrom(storage.Path()));
+    EXPECT_TRUE(regional.GetWorldOpenError().starts_with("Saved-input admission refused:"));
+    EXPECT_EQ(regional.ComputeChunkStateHash(), live_hash);
+    EXPECT_EQ(regional.GetWorldSystem()->find_authoritative_chunk({0, 0, 0}), live);
+    EXPECT_EQ(Persistence::SerializeChunkAuthoritySnapshotJson(*live), live_bytes);
+    ASSERT_TRUE(legacy.LoadWorldStateFrom(storage.Path()));
+    for (const int y : {1, 3}) {
+        const auto restored = legacy.GetWorldSystem()->find_authoritative_chunk({0, y, 0});
+        ASSERT_NE(restored, nullptr);
+        EXPECT_EQ(restored->water_depth_mm[0], y);
+    }
+}
+
+TEST(WaterSeedInputs, WaterOnlyLegacyRetirementsStayDirtyUntilCanonicalCommit) {
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    const world::GameSession::AuthorityProfileOptions profile{.regional_water = true};
+    world::GameSession session(profile, world::GameSession::AuthorityProfileTestOnly{});
+    session.SetJobSystem(&jobs);
+    session.SetRootPath(root.root_string());
+    session.SetActiveRegionsEnabled(true);
+    ASSERT_TRUE(session.CreateWorld("Water migration", "777", "default"));
+    const auto path = session.GetWorldSaveDir();
+    WorldStreamingState original;
+    const IVec3 layer(0, 2, 0);
+    const auto source = original.get_or_create_chunk(layer);
+    session.GetWaterSystem()->InitializeGeneratedWater(*source, std::vector<float>(64, 100.0f));
+    source->set_state(ChunkState::Loading); // persisted lifecycle has no job in this session
+    const Persistence::WorldSaveService service;
+    std::vector<std::string> errors;
+    {
+        Persistence::SaveTransaction transaction(
+            path, 0, {}, &Persistence::WorldSaveService::member_digest);
+        ASSERT_TRUE(transaction.begin(&errors));
+        ASSERT_TRUE(service.save_world(original, path, &errors));
+        ASSERT_TRUE(Persistence::WorldSaveService::finalize_indexed_envelope(path, &errors));
+        ASSERT_TRUE(transaction.commit(&errors));
+    }
+    ASSERT_TRUE(session.LoadWorldStateFrom(path)) << session.GetWorldOpenError();
+    const auto retired = session.GetWorldSystem()->find_authoritative_chunk(layer);
+    ASSERT_NE(retired, nullptr);
+    EXPECT_EQ(retired->get_state(), ChunkState::Idle);
+    const auto migrated = session.GetWorldSystem()->find_authoritative_chunk({0, 0, 0});
+    ASSERT_NE(migrated, nullptr);
+    EXPECT_EQ(migrated->get_state(), ChunkState::Idle);
+    EXPECT_TRUE(migrated->same_water_state(*source));
+    EXPECT_TRUE(retired->is_voxel_data_dirty());
+    EXPECT_FALSE(retired->has_terrain_authority());
+    EXPECT_FALSE(retired->has_water_authority());
+    EXPECT_FALSE(retired->has_water_sim.load());
+    EXPECT_TRUE(retired->sdf_data.empty());
+    const auto before = session.GetWorldSystem()->durable_chunk_inventory();
+    EXPECT_NE(std::find(before.begin(), before.end(), layer), before.end());
+    ASSERT_TRUE(session.SaveWorldState());
+    EXPECT_FALSE(retired->is_voxel_data_dirty());
+    const auto after = session.GetWorldSystem()->durable_chunk_inventory();
+    EXPECT_EQ(std::find(after.begin(), after.end(), layer), after.end());
+    EXPECT_NE(std::find(after.begin(), after.end(), IVec3(0, 0, 0)), after.end());
+    WorldStreamingState reopened;
+    std::vector<IVec3> inventory;
+    ASSERT_TRUE(service.load_world(reopened, path, errors, {}, nullptr, &inventory));
+    const auto owner = reopened.find_chunk({0, 0, 0});
+    ASSERT_NE(owner, nullptr);
+    EXPECT_TRUE(owner->has_complete_water_state());
+    const auto saved_retirement = reopened.find_chunk(layer);
+    ASSERT_NE(saved_retirement, nullptr);
+    EXPECT_FALSE(saved_retirement->has_simulation_authority());
+    EXPECT_FALSE(saved_retirement->has_water_sim.load());
+}
 } // namespace

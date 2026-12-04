@@ -3,10 +3,12 @@
 #include "../components/CoreComponents.h"
 #include "../components/PlantComponents.h"
 #include "../world/ActiveRegionLedger.h"
+#include "RegionElapsedTicks.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -20,16 +22,47 @@ namespace Luminumbra::world {
 // steady-state tick allocates nothing. Sources and targets share one membership per tick.
 class RegionConsumerGate {
 public:
+    enum class PlantIdentity {
+        Legacy,
+        Simulation
+    };
+    struct Admission {
+        bool allowed;
+        std::uint32_t elapsed_ticks;
+    };
     RegionConsumerGate() = default;
-    RegionConsumerGate(const entt::registry& registry, std::span<const RegionKey> due)
-        : m_registry(&registry)
-        , m_due(due) {}
+    explicit RegionConsumerGate(PlantIdentity identity)
+        : m_simulationIdentity(identity == PlantIdentity::Simulation) {}
     RegionConsumerGate(const entt::registry& registry,
                        std::span<const RegionKey> due,
-                       std::vector<std::uint64_t>& scratch)
+                       const RegionElapsedTicks& elapsed = {},
+                       std::optional<std::uint64_t> due_tick = {})
         : m_registry(&registry)
         , m_due(due)
-        , m_scratch(&scratch) {}
+        , m_elapsed(elapsed)
+        , m_dueTick(due_tick) {}
+    RegionConsumerGate(const entt::registry& registry,
+                       std::span<const RegionKey> due,
+                       std::vector<std::uint64_t>& scratch,
+                       PlantIdentity identity = PlantIdentity::Legacy,
+                       const RegionElapsedTicks& elapsed = {},
+                       std::optional<std::uint64_t> due_tick = {})
+        : m_registry(&registry)
+        , m_due(due)
+        , m_scratch(&scratch)
+        , m_simulationIdentity(identity == PlantIdentity::Simulation)
+        , m_elapsed(elapsed)
+        , m_dueTick(due_tick) {}
+
+    // Explicit candidate selection, independent of regional scheduling. Shipping
+    // construction keeps the legacy identity/ordering path until activation.
+    [[nodiscard]] bool UsesSimulationPlantIdentity() const {
+        return m_simulationIdentity;
+    }
+    // Candidate callers retain the gate across ticks to reuse radix-order storage.
+    [[nodiscard]] std::vector<entt::entity>& PlantIdentityScratch() const {
+        return m_plantIdentityScratch;
+    }
 
     // Installed gates select persistent IDs and tagged legacy IDs for simulation streams.
     [[nodiscard]] bool UsesPersistentPlantIdentity() const {
@@ -37,20 +70,53 @@ public:
     }
 
     [[nodiscard]] bool Allows(entt::entity entity) const {
+        return AdmissionFor(entity).allowed;
+    }
+
+    // Elapsed windows are observational: a due owner with a zero window remains allowed
+    // for legacy consumers. Elapsed consumers must explicitly query the tick count.
+    [[nodiscard]] std::uint32_t ElapsedTicks(entt::entity entity) const {
+        return AdmissionFor(entity).elapsed_ticks;
+    }
+
+    // Resolve membership and elapsed ownership together, once, before creature movement.
+    [[nodiscard]] Admission AdmissionFor(entt::entity entity) const {
         if (!m_registry) {
-            return true;
+            return {true, 1};
         }
+        Admission result{false, 0};
         if (const auto* owner =
                 m_registry->try_get<const Components::PlantRegionComponent>(entity)) {
-            return Contains({owner->owner_x, owner->owner_z});
+            result = ForOwner({owner->owner_x, owner->owner_z});
+        } else if (const auto* transform =
+                       m_registry->try_get<const Components::TransformComponent>(entity)) {
+            result = AtPosition(transform->position);
         }
-        const auto* transform = m_registry->try_get<const Components::TransformComponent>(entity);
-        return transform && AllowsPosition(transform->position);
+        // Optional due-time binding clips plant windows to their birth. Later consumers
+        // can see crop children created in this transaction, but never pre-birth history.
+        // Gates without due-time binding retain their existing owner-window semantics.
+        if (m_dueTick && result.elapsed_ticks != 0) {
+            if (const auto* growth =
+                    m_registry->try_get<const Components::PlantGrowthComponent>(entity)) {
+                if (growth->planted_tick > *m_dueTick) {
+                    result.elapsed_ticks = 0;
+                } else {
+                    const auto age = *m_dueTick - growth->planted_tick;
+                    if (age < result.elapsed_ticks) {
+                        result.elapsed_ticks = static_cast<std::uint32_t>(age) + 1u;
+                    }
+                }
+            }
+        }
+        return result;
     }
 
     [[nodiscard]] bool AllowsPosition(const Vec3& position) const {
-        return !m_registry || (ActiveRegionLedger::valid_anchor(position) &&
-                               Contains(ActiveRegionLedger::region_at(position)));
+        return AtPosition(position).allowed;
+    }
+
+    [[nodiscard]] std::uint32_t ElapsedTicksAtPosition(const Vec3& position) const {
+        return AtPosition(position).elapsed_ticks;
     }
 
     // Observational work count only (membership builds plus lookups); never persisted or hashed.
@@ -59,6 +125,18 @@ public:
     }
 
 private:
+    [[nodiscard]] Admission AtPosition(const Vec3& position) const {
+        if (!m_registry) {
+            return {true, 1};
+        }
+        return ActiveRegionLedger::valid_anchor(position)
+                   ? ForOwner(ActiveRegionLedger::region_at(position))
+                   : Admission{false, 0};
+    }
+    [[nodiscard]] Admission ForOwner(RegionKey owner) const {
+        const bool allowed = Contains(owner);
+        return {allowed, allowed ? m_elapsed.ForOwner(owner) : 0};
+    }
     [[nodiscard]] bool Contains(RegionKey key) const {
         std::vector<std::uint64_t>& members = Members();
         ++m_ownerVisits;
@@ -85,6 +163,10 @@ private:
     const entt::registry* m_registry = nullptr;
     std::span<const RegionKey> m_due;
     std::vector<std::uint64_t>* m_scratch = nullptr;
+    bool m_simulationIdentity = false;
+    RegionElapsedTicks m_elapsed;
+    std::optional<std::uint64_t> m_dueTick;
+    mutable std::vector<entt::entity> m_plantIdentityScratch;
     mutable std::vector<std::uint64_t> m_owned;
     mutable bool m_built = false;
     mutable std::size_t m_ownerVisits = 0;

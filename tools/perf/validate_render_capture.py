@@ -11,6 +11,10 @@ import json
 import math
 from pathlib import Path
 import struct
+import sys
+
+# Support the documented isolated invocation without ambient Python imports.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fixture_paths import read_text
 import render_budget

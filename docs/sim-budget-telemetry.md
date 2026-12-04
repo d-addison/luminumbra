@@ -1,5 +1,12 @@
 # Simulation budget telemetry
 
+Regional resume can revisit a stage several times during one host tick. The
+collector sums those visits into one stage sample for that tick, including their
+work and measured durations. Integer work-item observations remain independent.
+The parameterised 3,600-tick parity test retains three passes per region mode,
+comparing telemetry work, world hashes and saves without adding another long test
+to the sanitizer shards.
+
 The additive time-free work-item traces and standard CI fixture ceilings for
 issue #396 are documented in [Deterministic work budgets](deterministic-work-budgets.md).
 
@@ -194,7 +201,7 @@ Build the existing `perf` preset, then run from the repository:
 ```sh
 python3 tools/perf/capture_sim_budget.py \
   --binary build/perf/bin/luminumbra_server_app \
-  --evidence-dir build/campaign-archives-20260907/slice-A3/before
+  --evidence-dir ../sim-budget-captures/before
 ```
 
 Repeat with another named directory after simulation work. The default workload
@@ -203,6 +210,17 @@ mountains and archipelago, with the existing ecology and planted rosters and
 `--no-audio`. The script fails on missing binaries, existing output directories,
 server errors, invalid artifacts or vacuous plant/creature/scent/field work.
 It retains partial evidence on failure and does not publish a success manifest.
+Add `--check-neutrality` to also run a telemetry-off smoke counterpart immediately
+after each preset's traced capture. This opt-in mode requires an evidence directory
+outside the checkout. The counterpart uses the same executable, root, preset,
+seed, rosters, tick count, radii and 30-tick autosave cadence; only `--sim-budget`
+and the artifact output argument differ. Both counterpart world hashes must match
+the traced hash, both artifacts must report exactly two complete smoke runs and
+identical effective simulation gates, and the disabled artifact must omit
+`sim_budget` entirely. Successful process exits and smoke verdicts are required.
+The traced artifact still passes every population, field-path, per-tick work
+and replay check. Fixture identities are checked again after all requested runs.
+The default invocation continues to capture only telemetry-on evidence.
 The committed shipping-default work-budget baseline and CI capture use 600 ticks
 instead. To check or re-pin that baseline, pass `--ticks 600 --seed 1337 --radius 1
 --collision-radius 1` explicitly and follow the
@@ -223,7 +241,13 @@ are populated starting worlds, not an enforced constant entity population.
 
 Each directory contains `<preset>.json` (the smoke artifact), `<preset>.log`
 (diagnostic stdout/stderr) and, only after all captures validate, `capture.json`.
-The latter is a new UTF-8 JSON evidence record with schema
+With `--check-neutrality`, it also retains `<preset>-telemetry-off.json` and
+`<preset>-telemetry-off.log`. Each manifest run then has an optional `telemetry_off`
+object containing the counterpart's relative `artifact` and exact `command`,
+using the existing manifest schema. Its presence in a successful manifest records
+that the neutrality checks passed; absence does not establish neutrality.
+Failures retain artifacts and diagnostics and prevent success-manifest publication.
+The manifest is a UTF-8 JSON evidence record with schema
 `luminumbra.sim_budget_capture.v1` and required keys `revision`, `source_dirty`,
 `binary_sha256`, `fixture_hash`,
 `seed`, `ticks`, `surface_radius`, `collision_radius`, and `runs`. Each run has
@@ -259,6 +283,214 @@ Missing, malformed or duplicate-key selected presets and non-string biome-table
 paths refuse capture before launching the executable or creating evidence.
 Inputs are hashed again before publication; changes refuse a success manifest.
 
+## Regional cadence capture and comparison
+
+The diagnostic capture tool for issue #138 uses `--regional-cadence-workload`
+with `--regional-cadence-anchors <n>`: 1, 8, 32 or 64 distant anchored regions
+and one unanchored control, each with a plant, resource participant and water
+source. The server defaults to eight and refuses other counts, missing values
+or a count without the workload flag before boot. The capture tool's `--anchors`
+list (default `8`) adds counts to the preset/seed/repetition matrix. Use a stable
+executable and isolated runtime content tree, with evidence outside both the
+repository and runtime tree:
+
+```sh
+python3 -I -B tools/perf/capture_regional_cadence.py capture \
+  --root <runtime-directory> --binary <server-executable> \
+  --evidence-dir <new-evidence-directory> \
+  --presets default mountains archipelago --seeds 1337 \
+  --anchors 1 8 32 64 --repeats 2 --ticks 3600 --cell-timeout 1800
+python3 -I -B tools/perf/capture_regional_cadence.py compare \
+  <before-evidence-directory> <after-evidence-directory> > <comparison-file>
+```
+
+Each command runs standalone smoke twice internally. Independent repetitions
+are configurable (default two); `capture` refuses fewer than two so every cell
+is compared with an independent run. The example has 24 cells within the
+unchanged 32-cell bound. Earlier single-repetition captures still load and
+compare, but are flagged `determinism_unchecked`: the divergent-trace check
+cannot run on them, so they are never reported as deterministic.
+
+Commands include no-audio, simulation telemetry,
+30-tick autosaves and explicit surface/collision radii (both default to one).
+Inherited `LUMINUMBRA_` overrides are removed from the child environment.
+Capture-only admission bounds are 32 matrix cells, 36,000 ticks per run,
+64 MiB per JSON artifact, 512 MiB total artifact input and a 512 MiB executable.
+Each process has a deadline of `--cell-timeout` seconds (default 600, accepted
+60 to 7,200; it is not a workload input) and retains at most 16 MiB of combined
+stdout/stderr. On a quiet host, a 64-anchor cell at 3,600 ticks needs about
+11 minutes for its two internal runs, so the full matrix above uses 1,800. Truncation or log I/O failure refuses publication; a per-cell
+`cell-N.log.json` records retained bytes, the limit, truncation and log completeness,
+including after process failure or timeout. Unmeasured status fields are null if
+log setup fails. These bounds do not change shipping simulation limits. Larger workloads
+require separate qualification.
+
+The layout retains the original three-column grid at 2,048-metre spacing:
+owner-centre offsets `(i % 3, i / 3) * 2048`, with the control last. At 64 anchors
+the control offset is `(2048, 43008)` metres. All positions are validated against
+the existing coordinate envelope before entity creation; unsuitable origins
+refuse the workload. There are at most 65 participants, below the unchanged
+256-source cap, and at most 64 anchors. Storage is sized once, and diagnostic
+visits stay bounded by participant count and granted interior windows.
+
+Eight-anchor positions, creation order and artifact bytes retain their legacy
+identity `eight_distant_regions_v1` and regional artifact schema
+`luminumbra.regional_cadence.v1`. Other counts use `distant_regions_v2` and regional
+artifact v2 with the same fields and actual counts. Capture workload identities
+use `distant_regions_v2` with each count in its canonical workload digest;
+legacy capture v1/v2 archives remain readable with their original identity.
+Comparisons refuse different counts or workload identities, including a legacy
+capture compared with a new capture.
+
+At the default 16×16 water resolution, the existing 4,096-cell budget funds
+seven worst-case windows per tick (`4096 / (2*16*16 + 4*16)`). Fractional owner
+credit and persisted debt allow 32 and 64 owners to share those windows over
+time; owners do not need a window on the same tick. This is no native service
+guarantee: parking deferrals and changing eligibility still require the
+3,600-tick capture to demonstrate interior service for every anchored owner.
+Qualification below applies independently to every count, without exceptions.
+
+Only a complete validated matrix publishes `capture.json`, schema
+`luminumbra.regional_cadence_capture.v3`. It binds argument arrays with executable
+and runtime paths replaced by role labels plus their SHA-256 digests, and artifact
+paths relative to the evidence directory. The capture root is recorded as `.`.
+Comparison also redacts these paths in legacy archives. Other bindings are source
+revision and dirty flag, executable SHA-256, the shared resolved-content hash,
+a canonical workload SHA-256, and canonical artifact digests. Source, executable
+and content identities are checked again before publication. Partial artifacts
+and logs remain diagnostic evidence after failure; existing evidence directories
+are refused. Capture directories and input trees are operator-owned and stable
+during capture; the tool does not provide concurrent-writer isolation or prove
+that an executable was built from its recorded source revision.
+
+Qualification checks both complete smoke runs, all shipping simulation gates,
+all telemetry-v2 stages and integer work-item traces, matching simulation truth
+hashes, and the optional `regional_cadence` diagnostic block from each run.
+Every anchored owner has positive plant service, elapsed resource steps and
+interior water service. Missing participants, incomplete observations, frozen
+plant/water service, advancement of the unanchored control, divergent repeated
+integer traces, and water work exceeding the existing 4,096-cell cap refuse
+publication. Diagnostic water maxima include preparation and seam endpoint work;
+per-tick `water_cells` traces are checked separately. Foliage replay cell/page
+visits are last-pass and maximum observations, never summed as cumulative work.
+Per-owner service gaps are simulation ticks; water service counts interior
+windows, while border windows remain global observations. The tool retains
+remaining replay steps and deferred water samples without interpreting them as
+completed work or claiming native correctness.
+
+Comparison revalidates complete matrices, commands, identities and artifact
+digests. Workload, resolved content and effective gates agree across endpoints;
+source revisions and executable digests may differ and remain in the report.
+The `luminumbra.regional_cadence_compare.v3` report separates
+`integer_work_and_service` (raw integer traces, counts, service gaps and truth
+hashes for both endpoints, with equality) from `duration_ms` (per-stage
+p50/p95/p99/maximum distributions). Duration changes and render-only mesh hashes
+do not affect deterministic comparisons. Different integer trajectories across
+revisions are reported; divergence within a repeated workload is refused. The
+report's `determinism_unchecked` object states, per endpoint, whether the
+capture had a single repetition and so could not be checked for divergence;
+duration distributions and the before/after integer comparison are unchanged.
+Version 3 added `determinism_unchecked` to version 2; the identifier changes
+whenever the report's key set changes, and no reader accepts version 2.
+There are no timing thresholds or new shipping-limit proposals. Representative
+native runs, batching/save continuation correctness and release acceptance are
+still separate evidence requirements. `RegionalCadenceCaptureContract` registers
+synthetic regressions without launching the engine.
+
+## Synthetic ledger and indexed-save measurements
+
+The optional `LUMINUMBRA_BUILD_TOOLS` target `luminumbra_active_regions_bench`
+measures bounded synthetic fixtures without procedural streaming. Collect its
+raw samples and report outside the source tree with:
+
+```sh
+python3 -I -B tools/perf/active_region_scale.py \
+  --binary build/perf/bin/luminumbra_active_regions_bench \
+  --evidence-dir <new-evidence-directory>
+```
+
+Defaults are ledger sizes 8 and 32, four adopted durable chunks and three
+independent repetitions. `--sizes`, `--chunks` and `--repeats` select the matrix;
+the fixture caps are 524,288 ledger records, 4,096 chunks and 128 total runs
+(at most 16 sizes and 32 repetitions). These are tool allocation bounds,
+independent of shipping scheduler limits. Large runs require separate native
+qualification; this documentation records no measured timing values.
+
+Each run measures cold priority admission, unchanged warm priorities, an anchor
+change, reduction, freezing and idle eviction. Alternating records are marked
+populated and retained; other records are empty and unowned. Synthetic pressure
+uses a fixture-local finite configuration and a deterministic digest provider.
+Indexed saves include the requested number of pinned fixture ledger records and
+measure first publication, an unchanged save and a one-chunk SDF edit. Pairs of
+chunks share a region so sparse edits include a clean sibling;
+each pair occupies a separate region. These saves use real indexed persistence,
+with nonempty SDF and height payloads, without advancing simulation ticks.
+
+`sample-<size>-<repeat>.json` retains the command, workload, source revision,
+dirty flag, binary SHA-256, resolved fixture hash and fixture recipe version.
+Each native sample has schema `luminumbra.active_region_scale_samples.v1`.
+Only a complete, identity-consistent matrix publishes `report.json`, schema
+`luminumbra.active_region_scale_report.v1`. Missing, duplicate, malformed or
+mixed-identity samples refuse publication. Source, content and executable
+identity are checked again before publishing. Failed captures retain partial
+evidence and their synthetic saves; they never replace an existing directory.
+
+The report preserves individual `SaveWorkCounts`, snapshot-copy and priority
+comparison observations and interpolates elapsed p50/p95/p99/maximum using the
+same percentile convention as stage telemetry. Memory observations are logical
+record-value bytes, encoded scheduler/save ledger bytes and SDF/height value
+bytes, reported separately from populated/empty record counts. They exclude container nodes,
+scratch, allocator overhead and process RSS; they are not peak-memory estimates.
+Encoding and memory accounting occur outside the scheduler timer. Cache-dependent
+clean-sibling serialization counts remain separate raw observations.
+
+The fast `ActiveRegionScale` gtests check schedule and encoded-byte parity with
+and without observation, unchanged priority comparisons, and sparse-save work
+using four chunks. `ActiveRegionScaleReportContract` checks the Python report
+and capture refusal paths without launching the engine. Native execution and
+large-world measurements remain pending. Continue using
+`capture_sim_budget.py` for representative default, mountains and archipelago
+per-system telemetry; this synthetic harness adds no replacement stage telemetry,
+enforced limits, shipping simulation inputs, save fields or replay bytes.
+
+## Representative comparison report
+
+Capture both endpoints with `--check-neutrality`, then write the report outside
+the checkout, retaining the original capture directories unchanged:
+
+```sh
+python3 -I -B tools/perf/report_sim_budget.py \
+  ../sim-budget-captures/before ../sim-budget-captures/after \
+  > ../sim-budget-captures/comparison.json
+```
+
+The JSON report retains all three presets and all 30 stage identities, including
+inactive stages. Each endpoint includes its measured revision, dirty flag,
+binary digest, resolved-input fixture hash, preset hash, seed, tick count and
+radii. Per-stage rows retain the original p50/p95/p99 and maximum milliseconds,
+sample count, total integer work and maximum per-tick work. Inactive durations
+remain null. Per-preset neutrality results include both runs' world/replay
+hashes, replay-work equality and effective simulation gates.
+
+The report revalidates the original artifacts and requires complete telemetry-off
+counterparts and the capture harness's populated roster, no-audio and 30-tick
+autosave workload. Both endpoints must match the strict comparator's seed,
+ticks, fixture hash, preset hash and radii, as well as effective gates. Different
+revisions and binary digests are retained; world hashes may differ across
+revisions. Missing or incompatible evidence refuses the report before writing
+any JSON to stdout. Timing ratios are advisory after/before ratios (null for
+inactive stages, a zero denominator or an unrepresentable ratio) and require
+the same host and build conditions to interpret; the tool cannot verify those
+conditions from the capture manifest.
+
+The existing proposal emitter supplies the after endpoint's `proposal` and
+`integer_proposal` with default integer headroom 3/2 (adjustable using
+`--headroom-num` and `--headroom-den`). Only the proposal's advisory p99 fields
+depend on durations; the integer proposal does not. Scheduler `RegionWork`
+remains unevaluated. This report hands a proposal to issue #141 and does not
+change enforced limits or establish native acceptance. `SimBudgetReportContract`
+registers the two-tick synthetic regressions without launching the engine.
+
 ## Executable checks
 
 Seven `SimBudgetTelemetry` gtests cover complete production artifact byte equality
@@ -273,7 +505,14 @@ mutually exclusive wind/weather stage coverage and exact field work totals,
 starting plant/creature counts, and ordinary save bytes (including plants,
 metadata and clock) across a telemetry toggle at the same tick. Active regions
 intentionally changes the simulation; equality is required across telemetry
-settings, not across active-regions settings. `SimBudgetCaptureContract` runs
-seven Python command and refusal tests, including both field paths, refusal
-of mixed coverage, and wrongly typed or malformed world hashes. Discovered totals, the measured delta against current devel,
+settings, not across active-regions settings. That parity test pins historical
+terrain and disables other simulation gates. The opt-in shipping-workload capture
+supplements it by exercising current shipping gates on all three presets; it does
+not replace the historical test's two active-region modes.
+`SimBudgetNeutralityContract` runs four mocked-launch Python tests on tiny synthetic
+artifacts, covering command equality, hash/gate mismatch, disabled telemetry
+refusal and failure publication ordering without an engine launch.
+`SimBudgetCaptureContract` runs Python command and refusal tests, including both
+field paths, refusal of mixed coverage, and wrongly typed or malformed world hashes.
+Discovered totals, the measured delta against current devel,
 execution results and qualification limitations are in the campaign receipt.

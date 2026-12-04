@@ -131,7 +131,7 @@ jobs:
     needs: [changes, fast-lane]
     if: ${{ !cancelled() && ((github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) != 'false') || needs.changes.outputs.needs_cpp != 'false') && (github.event_name != 'pull_request' || toJSON(github.event.pull_request.draft) != 'false' || needs.fast-lane.result == 'success') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -143,7 +143,7 @@ jobs:
       CC: gcc
       CXX: g++
       CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 600M
+      CCACHE_MAXSIZE: 1200M
     steps:
       - name: Reject draft pull requests
         shell: bash
@@ -220,7 +220,7 @@ jobs:
           python3 tools/ci/ctest_shards.py plan --profile asan --shard ${{ matrix.shard }} --directory build/debug-asan --timings tools/ci/asan_timings.json --require-suite SimBudgetWorldParity. --require-suite AmbientDeterminismReceipt. --needs-heavy "$CI_NEEDS_HEAVY"
           # Recheck the ordered roster in the same context immediately before CTest.
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
-            xvfb-run -a python3 tools/ci/ctest_shards.py run --profile asan --directory build/debug-asan
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" python3 tools/ci/ctest_shards.py run --profile asan --directory build/debug-asan
       - name: Bind manual qualification shard evidence
         if: always() && (github.event_name == 'workflow_dispatch' && inputs.qualification_capture)
         env:

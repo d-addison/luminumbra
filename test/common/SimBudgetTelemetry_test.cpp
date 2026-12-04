@@ -1,5 +1,6 @@
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
@@ -7,26 +8,108 @@
 
 #include <gtest/gtest.h>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <nlohmann/json_fwd.hpp>
+#include <set>
+#include <streambuf>
 #include <string>
 #include <unordered_map>
 
 #include "../fixtures/smoke_artifact/FixedInputs.h"
+#include "luminumbra_common/components/MortalComponents.h"
+#include "luminumbra_common/core/WaterComponents.h"
 #include "luminumbra_common/simulation/SimBudgetProfile.h"
 #include "luminumbra_common/simulation/SimBudgetTelemetry.h"
+#include "luminumbra_common/systems/FarmingSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_server/ServerStreamingBudget.h"
 #include "luminumbra_server/SimBudgetArtifact.h"
+#include "luminumbra_server/modes/JsonArtifact.h"
 #include "luminumbra_server/modes/SmokeArtifact.h"
 
 namespace {
 using luminumbra::simulation::SimBudgetStage;
 using luminumbra::simulation::SimBudgetTelemetry;
+
+TEST(JsonArtifact, SuccessfulWriteClosesAndPreservesPayload) {
+    const Luminumbra::TestSupport::ScopedTempFile file("json_artifact_", ".json");
+    const nlohmann::json artifact{{"passed", true}, {"ticks", 7}};
+    std::ofstream output(file.Path());
+    ASSERT_TRUE(output.is_open());
+    EXPECT_TRUE(Luminumbra::Server::WriteJsonArtifact(output, artifact, file.Path().string()));
+    EXPECT_FALSE(output.is_open());
+    std::ifstream input(file.Path());
+    ASSERT_TRUE(input.is_open());
+    const std::string actual((std::istreambuf_iterator<char>(input)), {});
+    EXPECT_EQ(actual, artifact.dump(2) + "\n");
+}
+
+TEST(JsonArtifact, DirectoryOutputReturnsFailure) {
+    const Luminumbra::TestSupport::ScopedTempFile file("json_artifact_", ".json");
+    const auto directory = file.Path().parent_path();
+    std::ofstream output(directory);
+    ASSERT_FALSE(output.is_open());
+    EXPECT_FALSE(
+        Luminumbra::Server::WriteJsonArtifact(output, {{"passed", true}}, directory.string()));
+    EXPECT_FALSE(output.is_open());
+    EXPECT_TRUE(std::filesystem::is_directory(directory));
+}
+
+class ShortArtifactBuffer final : public std::streambuf {
+    std::streamsize xsputn(const char*, std::streamsize count) override {
+        return count > 0 ? count - 1 : 0;
+    }
+    int_type overflow(int_type) override {
+        return traits_type::eof();
+    }
+};
+
+TEST(JsonArtifact, ShortWriteReturnsFailureAndClosesOutput) {
+    const Luminumbra::TestSupport::ScopedTempFile file("json_artifact_", ".json");
+    ShortArtifactBuffer short_buffer;
+    std::ofstream output(file.Path());
+    ASSERT_TRUE(output.is_open());
+    // Replace the standard ostream buffer through its public API. The file
+    // still owns its original filebuf, so close must release it after the failure.
+    std::ostream& stream = output;
+    auto* original_buffer = stream.rdbuf(&short_buffer);
+    EXPECT_FALSE(
+        Luminumbra::Server::WriteJsonArtifact(output, {{"passed", true}}, file.Path().string()));
+    EXPECT_FALSE(output.is_open());
+    stream.rdbuf(original_buffer);
+}
+
+TEST(SimBudgetTelemetry, SmokeArtifactDirectoryOutputReturnsFailure) {
+    const Luminumbra::TestSupport::ScopedTempFile file("smoke_artifact_", ".json");
+    ServerCliOptions options;
+    Luminumbra::Server::SmokeRunResult first, replay;
+    FixedSmokeInputs(0, options, first, replay);
+    options.artifact_path = file.Path().parent_path().string();
+    EXPECT_NE(Luminumbra::Server::WriteSmokeArtifact(options, first, replay), 0);
+    EXPECT_TRUE(std::filesystem::is_directory(file.Path().parent_path()));
+}
+
+#ifdef __linux__
+TEST(JsonArtifact, FullDeviceReturnsFailureAndClosesOutput) {
+    std::ofstream output("/dev/full");
+    ASSERT_TRUE(output.is_open());
+    EXPECT_FALSE(Luminumbra::Server::WriteJsonArtifact(output, {{"passed", true}}, "/dev/full"));
+    EXPECT_FALSE(output.is_open());
+}
+
+TEST(SimBudgetTelemetry, SmokeArtifactFullDeviceReturnsFailure) {
+    ServerCliOptions options;
+    Luminumbra::Server::SmokeRunResult first, replay;
+    FixedSmokeInputs(0, options, first, replay);
+    options.artifact_path = "/dev/full";
+    EXPECT_NE(Luminumbra::Server::WriteSmokeArtifact(options, first, replay), 0);
+}
+#endif
 
 TEST(SimBudgetTelemetry, DisabledProductionArtifactMatchesDevelBytes) {
     namespace fs = std::filesystem;
@@ -63,6 +146,432 @@ TEST(SimBudgetTelemetry, DisabledProductionArtifactMatchesDevelBytes) {
         baseline = std::move(native);
 #endif
         EXPECT_EQ(actual, baseline);
+    }
+}
+
+void PopulateRegionalWorkload(Luminumbra::Server::RegionalCadenceWorkload& workload,
+                              entt::registry& registry) {
+    namespace F = luminumbra::foliage;
+    namespace C = Luminumbra::Components;
+    F::SpeciesTemplate species;
+    species.id = "regional_smoke_crop";
+    species.perennial = true;
+    species.lifespan_ticks = 900;
+    species.gene_lo.fill(0.3f);
+    species.gene_hi.fill(0.7f);
+    auto rng = luminumbra::core::DeterministicRng::seeded(F::kPlantSeedOffset, 9001u, 7u);
+    workload.Populate(registry, [&](entt::registry& output, const Luminumbra::Vec3& position) {
+        const auto entity = F::MakePlantFromSpecies(output, position, species, rng, 0);
+        output.remove<C::CropLifecycleComponent>(entity);
+        output.emplace<C::MortalComponent>(entity);
+        output.emplace<C::FlowingWaterSourceComponent>(entity);
+        return entity;
+    });
+}
+
+// Exercise the shipping profile through small in-memory sessions; no engine boot,
+// disk world or streaming workers are needed for these bounded consumer checks.
+TEST(SimBudgetTelemetry, RegionalWorkloadSmokeIsDeterministic) {
+    using namespace Luminumbra;
+    using namespace Luminumbra::Server;
+    world::GameSession first, replay;
+    RegionalCadenceWorkload workload(Vec3(0));
+    RegionalCadenceWorkload repeated(Vec3(0));
+    PopulateRegionalWorkload(workload, first.GetRegistry());
+    PopulateRegionalWorkload(repeated, replay.GetRegistry());
+    // Unrelated entities must not add diagnostic visits.
+    for (int index = 0; index < 64; ++index) {
+        static_cast<void>(first.GetRegistry().create());
+        static_cast<void>(replay.GetRegistry().create());
+    }
+    ASSERT_TRUE(first.SetHostSimulationAnchors(workload.Anchors()));
+    ASSERT_TRUE(replay.SetHostSimulationAnchors(repeated.Anchors()));
+    std::set<world::RegionKey> owners;
+    for (const auto& position : workload.positions)
+        owners.insert(world::ActiveRegionLedger::region_at(position));
+    EXPECT_EQ(owners.size(), RegionalCadenceWorkload::kParticipants);
+    EXPECT_EQ(first.GetRegistry().view<Components::SoilFeederComponent>().size(), 9u);
+    EXPECT_EQ(first.GetRegistry().view<Components::FlowingWaterSourceComponent>().size(), 9u);
+    EXPECT_TRUE(first.GetRegistry().view<Components::CropLifecycleComponent>().empty());
+    auto observed = RegionalCadenceDiagnostics::Start<Components::PlantGrowthComponent,
+                                                      Components::MortalComponent>(
+        workload, first.GetRegistry(), 0, nullptr);
+    auto observed_replay = RegionalCadenceDiagnostics::Start<Components::PlantGrowthComponent,
+                                                             Components::MortalComponent>(
+        repeated, replay.GetRegistry(), 0, nullptr);
+    for (int step = 0; step < 4; ++step) {
+        ASSERT_EQ(first.TickSimulation(1.0 / 30.0), 1u);
+        ASSERT_EQ(replay.TickSimulation(1.0 / 30.0), 1u);
+        ASSERT_FALSE(first.GetRegionSchedulerFault());
+        ASSERT_FALSE(replay.GetRegionSchedulerFault());
+        observed.Observe<Components::PlantGrowthComponent, Components::MortalComponent>(
+            first, first.GetRegistry(), workload, nullptr);
+        observed_replay.Observe<Components::PlantGrowthComponent, Components::MortalComponent>(
+            replay, replay.GetRegistry(), repeated, nullptr);
+        EXPECT_EQ(observed, observed_replay);
+        EXPECT_EQ(first.ComputePlantSubHash(), replay.ComputePlantSubHash());
+        EXPECT_EQ(first.GetActiveRegionLedger().encode(), replay.GetActiveRegionLedger().encode());
+        EXPECT_EQ(first.GetFieldPages().serialize(), replay.GetFieldPages().serialize());
+    }
+    for (std::size_t index = 0; index < RegionalCadenceWorkload::kAnchors; ++index) {
+        EXPECT_EQ(observed.owners[index].services, 4u);
+        EXPECT_EQ(observed.owners[index].elapsed_steps, 4u);
+        EXPECT_EQ(observed.owners[index].max_service_gap, 1u);
+    }
+    EXPECT_EQ(observed.owners.back().services, 0u);
+    EXPECT_EQ(observed.owners.back().elapsed_steps, 0u);
+    EXPECT_EQ(observed.owners.back().unadmitted_samples, 4u);
+    EXPECT_EQ(observed.owners.back().service_gap, 4u);
+    EXPECT_EQ(observed.owner_visits, 4u * RegionalCadenceWorkload::kParticipants);
+    EXPECT_EQ(observed.water_window_visits, 0u);
+    const auto before = first.ComputePlantSubHash();
+    EXPECT_THROW(PopulateRegionalWorkload(workload, first.GetRegistry()), std::invalid_argument);
+    EXPECT_EQ(first.ComputePlantSubHash(), before);
+    RegionalCadenceWorkload refused(Vec3(0));
+    entt::registry empty_registry;
+    EXPECT_THROW(
+        refused.Populate(empty_registry, [](entt::registry&, const Vec3&) { return entt::null; }),
+        std::invalid_argument);
+    EXPECT_TRUE(empty_registry.view<Components::PlantTag>().empty());
+    EXPECT_THROW(RegionalCadenceWorkload(Vec3(std::numeric_limits<float>::infinity())),
+                 std::invalid_argument);
+    EXPECT_THROW(RegionalCadenceWorkload(Vec3(16777000.0f, 0, 0)), std::invalid_argument);
+}
+
+TEST(SimBudgetTelemetry, RegionalEightAnchorsPreserveLegacyBytesAndOrder) {
+    using namespace Luminumbra;
+    using namespace Luminumbra::Server;
+    RegionalCadenceWorkload defaults(Vec3(0)), explicit_eight(Vec3(0), 8);
+    entt::registry registry, repeated_registry;
+    PopulateRegionalWorkload(defaults, registry);
+    PopulateRegionalWorkload(explicit_eight, repeated_registry);
+    const std::array expected = {Vec3(256, 0, 256),
+                                 Vec3(2304, 0, 256),
+                                 Vec3(4352, 0, 256),
+                                 Vec3(256, 0, 2304),
+                                 Vec3(2304, 0, 2304),
+                                 Vec3(4352, 0, 2304),
+                                 Vec3(256, 0, 4352),
+                                 Vec3(2304, 0, 4352),
+                                 Vec3(4352, 0, 4352)};
+    ASSERT_EQ(defaults.positions.size(), expected.size());
+    EXPECT_EQ(defaults.positions, explicit_eight.positions);
+    EXPECT_EQ(defaults.plants, explicit_eight.plants);
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        EXPECT_EQ(defaults.positions[index], expected[index]);
+        EXPECT_EQ(entt::to_integral(defaults.plants[index]), index);
+        EXPECT_EQ(registry.get<Components::TransformComponent>(defaults.plants[index]).position,
+                  expected[index]);
+    }
+    // Empty registries pin the original complete block, including every zero counter.
+    const entt::registry empty_registry;
+    const auto diagnostic = RegionalCadenceDiagnostics::Start<Components::PlantGrowthComponent,
+                                                              Components::MortalComponent>(
+        defaults, empty_registry, 0, nullptr);
+    nlohmann::json artifact;
+    AppendRegionalCadenceArtifact(artifact, diagnostic, diagnostic);
+    const auto bytes = artifact.dump();
+    std::uint64_t checksum = 14695981039346656037ull;
+    for (const char byte : bytes) {
+        checksum = (checksum ^ static_cast<unsigned char>(byte)) * 1099511628211ull;
+    }
+    EXPECT_EQ(bytes.size(), 6625u);
+    EXPECT_EQ(checksum, 16082233747223072135ull);
+}
+
+TEST(SimBudgetTelemetry, RegionalOneAndSixtyFourAnchorSmokeKeepsDiagnosticsOutsideAuthority) {
+    using namespace Luminumbra;
+    using namespace Luminumbra::Server;
+    for (const std::size_t count : {1u, 64u}) {
+        world::GameSession observed_session, baseline;
+        RegionalCadenceWorkload workload(Vec3(0), count), repeated(Vec3(0), count);
+        PopulateRegionalWorkload(workload, observed_session.GetRegistry());
+        PopulateRegionalWorkload(repeated, baseline.GetRegistry());
+        ASSERT_EQ(workload.Anchors().size(), count);
+        ASSERT_EQ(workload.positions.size(), count + 1);
+        ASSERT_TRUE(observed_session.SetHostSimulationAnchors(workload.Anchors()));
+        ASSERT_TRUE(baseline.SetHostSimulationAnchors(repeated.Anchors()));
+        observed_session.SetSimBudgetTelemetryEnabled(true);
+        baseline.SetSimBudgetTelemetryEnabled(true);
+        auto diagnostic = RegionalCadenceDiagnostics::Start<Components::PlantGrowthComponent,
+                                                            Components::MortalComponent>(
+            workload, observed_session.GetRegistry(), 0, nullptr);
+        ASSERT_EQ(diagnostic.owners.size(), count + 1);
+        const auto* storage = diagnostic.owners.data();
+        std::set<world::RegionKey> keys;
+        for (const auto& position : workload.positions) {
+            EXPECT_TRUE(world::ActiveRegionLedger::valid_anchor(position));
+            keys.insert(world::ActiveRegionLedger::region_at(position));
+        }
+        EXPECT_EQ(keys.size(), count + 1);
+        for (int step = 0; step < 4; ++step) {
+            ASSERT_EQ(observed_session.TickSimulation(1.0 / 30.0), 1u);
+            ASSERT_EQ(baseline.TickSimulation(1.0 / 30.0), 1u);
+            ASSERT_FALSE(observed_session.GetRegionSchedulerFault());
+            ASSERT_FALSE(baseline.GetRegionSchedulerFault());
+            diagnostic.Observe<Components::PlantGrowthComponent, Components::MortalComponent>(
+                observed_session, observed_session.GetRegistry(), workload, nullptr);
+            EXPECT_EQ(diagnostic.owners.data(), storage);
+            EXPECT_EQ(observed_session.ComputePlantSubHash(), baseline.ComputePlantSubHash());
+            EXPECT_EQ(observed_session.GetActiveRegionLedger().encode(),
+                      baseline.GetActiveRegionLedger().encode());
+            EXPECT_EQ(observed_session.GetFieldPages().serialize(),
+                      baseline.GetFieldPages().serialize());
+            EXPECT_EQ(observed_session.SystemConfigIdentity(), baseline.SystemConfigIdentity());
+            EXPECT_TRUE(observed_session.GetSimBudgetTelemetry().WorkMatches(
+                baseline.GetSimBudgetTelemetry()));
+        }
+        for (std::size_t index = 0; index < count; ++index) {
+            EXPECT_EQ(diagnostic.owners[index].services, 4u);
+            EXPECT_EQ(diagnostic.owners[index].elapsed_steps, 4u);
+        }
+        EXPECT_EQ(diagnostic.owners.back().services, 0u);
+        EXPECT_EQ(diagnostic.owners.back().elapsed_steps, 0u);
+        EXPECT_EQ(diagnostic.owners.back().unadmitted_samples, 4u);
+        EXPECT_EQ(diagnostic.owner_visits, 4u * (count + 1));
+        const auto columns = Systems::RegionalWater::SelectColumns(
+            workload.Anchors(), workload.positions, observed_session.GetActiveRegionLedger());
+        EXPECT_EQ(columns.size, Systems::RegionalWater::kSimulationRingColumns * count);
+        nlohmann::json artifact;
+        AppendRegionalCadenceArtifact(artifact, diagnostic, diagnostic);
+        EXPECT_EQ(artifact["regional_cadence"]["schema"], "luminumbra.regional_cadence.v2");
+        EXPECT_EQ(artifact["regional_cadence"]["anchors"], count);
+        EXPECT_EQ(artifact["regional_cadence"]["participants"], count + 1);
+    }
+}
+
+TEST(SimBudgetTelemetry, RegionalAnchorCountsRefuseInvalidAndRequireWorkload) {
+    using namespace Luminumbra;
+    using namespace Luminumbra::Server;
+    for (const std::size_t count : {std::size_t{0},
+                                    std::size_t{2},
+                                    std::size_t{7},
+                                    std::size_t{9},
+                                    std::size_t{31},
+                                    std::size_t{33},
+                                    std::size_t{63},
+                                    std::size_t{65},
+                                    std::numeric_limits<std::size_t>::max()}) {
+        EXPECT_THROW(RegionalCadenceWorkload(Vec3(0), count), std::invalid_argument);
+    }
+    for (const auto text : {"",
+                            "0",
+                            "2",
+                            "7",
+                            "9",
+                            "31",
+                            "33",
+                            "63",
+                            "65",
+                            "-1",
+                            "+8",
+                            "08",
+                            "8x",
+                            "8.0",
+                            " 8",
+                            "18446744073709551616"}) {
+        ServerCliOptions options;
+        EXPECT_FALSE(options.regional_cadence_workload.SetAnchors(text));
+        EXPECT_EQ(options.regional_cadence_workload.anchors, 8u);
+        EXPECT_FALSE(options.regional_cadence_workload.anchors_explicit);
+    }
+    for (const auto text : {"1", "8", "32", "64"}) {
+        ServerCliOptions before_flag, after_flag;
+        EXPECT_TRUE(before_flag.regional_cadence_workload.SetAnchors(text));
+        EXPECT_FALSE(before_flag.regional_cadence_workload.Valid());
+        before_flag.regional_cadence_workload = true;
+        after_flag.regional_cadence_workload = true;
+        EXPECT_TRUE(after_flag.regional_cadence_workload.SetAnchors(text));
+        EXPECT_TRUE(before_flag.regional_cadence_workload.Valid());
+        EXPECT_TRUE(after_flag.regional_cadence_workload.Valid());
+        EXPECT_EQ(before_flag.regional_cadence_workload.anchors,
+                  after_flag.regional_cadence_workload.anchors);
+        ServerWorldRunnerConfig config;
+        config.regional_cadence_workload = before_flag.regional_cadence_workload;
+        EXPECT_EQ(config.regional_cadence_workload.anchors,
+                  before_flag.regional_cadence_workload.anchors);
+    }
+}
+
+TEST(SimBudgetTelemetry, RegionalDiagnosticsDoNotChangeAuthority) {
+    using namespace Luminumbra;
+    using namespace Luminumbra::Server;
+    world::GameSession observed_session, baseline;
+    RegionalCadenceWorkload workload(Vec3(0)), unobserved(Vec3(0));
+    PopulateRegionalWorkload(workload, observed_session.GetRegistry());
+    PopulateRegionalWorkload(unobserved, baseline.GetRegistry());
+    ASSERT_TRUE(observed_session.SetHostSimulationAnchors(workload.Anchors()));
+    ASSERT_TRUE(baseline.SetHostSimulationAnchors(unobserved.Anchors()));
+    observed_session.SetSimBudgetTelemetryEnabled(true);
+    baseline.SetSimBudgetTelemetryEnabled(true);
+    auto diagnostic = RegionalCadenceDiagnostics::Start<Components::PlantGrowthComponent,
+                                                        Components::MortalComponent>(
+        workload, observed_session.GetRegistry(), 0, nullptr);
+    for (int step = 0; step < 4; ++step) {
+        ASSERT_EQ(observed_session.TickSimulation(1.0 / 30.0), 1u);
+        ASSERT_EQ(baseline.TickSimulation(1.0 / 30.0), 1u);
+        diagnostic.Observe<Components::PlantGrowthComponent, Components::MortalComponent>(
+            observed_session, observed_session.GetRegistry(), workload, nullptr);
+        const auto once = diagnostic;
+        diagnostic.Observe<Components::PlantGrowthComponent, Components::MortalComponent>(
+            observed_session, observed_session.GetRegistry(), workload, nullptr);
+        EXPECT_EQ(diagnostic, once); // Repeated opportunities never double count.
+        EXPECT_EQ(observed_session.ComputePlantSubHash(), baseline.ComputePlantSubHash());
+        EXPECT_EQ(observed_session.GetActiveRegionLedger().encode(),
+                  baseline.GetActiveRegionLedger().encode());
+        EXPECT_EQ(observed_session.GetFieldPages().serialize(),
+                  baseline.GetFieldPages().serialize());
+        EXPECT_EQ(observed_session.SystemConfigIdentity(), baseline.SystemConfigIdentity());
+        EXPECT_TRUE(
+            observed_session.GetSimBudgetTelemetry().WorkMatches(baseline.GetSimBudgetTelemetry()));
+    }
+    EXPECT_EQ(diagnostic.observations, 4u);
+    EXPECT_EQ(diagnostic.water_deferred_samples, 4u);
+    observed_session.GetRegistry().destroy(workload.plants[0]);
+    ASSERT_EQ(observed_session.TickSimulation(1.0 / 30.0), 1u);
+    diagnostic.Observe<Components::PlantGrowthComponent, Components::MortalComponent>(
+        observed_session, observed_session.GetRegistry(), workload, nullptr);
+    EXPECT_EQ(diagnostic.owners[0].missing_samples, 1u);
+
+    nlohmann::json artifact;
+    AppendRegionalCadenceArtifact(artifact, diagnostic, std::nullopt);
+    EXPECT_FALSE(artifact.at("regional_cadence").at("observations_replay_match").get<bool>());
+    EXPECT_TRUE(artifact.at("regional_cadence").at("replay").is_null());
+    AppendRegionalCadenceArtifact(artifact, diagnostic, diagnostic);
+    EXPECT_TRUE(artifact.at("regional_cadence").at("observations_replay_match").get<bool>());
+}
+
+TEST(SimBudgetTelemetry, RegionalDiagnosticsObserveReducedFrozenAndWaterPublications) {
+    using namespace Luminumbra;
+    using namespace Luminumbra::Server;
+    world::GameSession session;
+    session.SetRegionSchedulerConfig({.work_limit = 0, .hold_ticks = 1, .reduced_shift = 1});
+    RegionalCadenceWorkload workload(Vec3(0));
+    PopulateRegionalWorkload(workload, session.GetRegistry());
+    ASSERT_TRUE(session.SetHostSimulationAnchors(workload.Anchors()));
+    const auto control = world::ActiveRegionLedger::region_at(workload.positions.back());
+    session.PinActiveRegion(control, true);
+    session.PinActiveRegion(control, false);
+    Systems::SHIELD_WorldSystem shield(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    Systems::WaterSystem water(nullptr, &shield);
+    water.SetRegionalScheduling(true);
+    water.SetSimResolution(8);
+    water.SetHydrology(false, 0, 0);
+    const auto position = workload.positions.front();
+    auto chunk = std::make_shared<Chunk>(IVec3(static_cast<int>(position.x) / CHUNK_SIZE_X,
+                                               0,
+                                               static_cast<int>(position.z) / CHUNK_SIZE_Z));
+    chunk->set_state(ChunkState::Idle);
+    chunk->has_water_sim = true;
+    chunk->current_water_resolution = 8;
+    chunk->water_depth_mm.assign(64, 1000);
+    chunk->water_bed_mm.assign(64, 1000);
+    chunk->water_edge_flux.assign(128, 0);
+    chunk->water_level_data.assign(64, 2.0f);
+    chunk->water_flow_data.assign(64, Vec2(0.0f));
+    chunk->water_sim_terrain_height.assign(64, 1.0f);
+    ASSERT_TRUE(chunk->has_complete_water_state());
+    const std::array residents{chunk};
+    auto diagnostic = RegionalCadenceDiagnostics::Start<Components::PlantGrowthComponent,
+                                                        Components::MortalComponent>(
+        workload, session.GetRegistry(), 0, &water);
+    bool saw_reduced = false, saw_frozen = false;
+    for (int step = 0; step < 5; ++step) {
+        // Deterministic pressure input exercises the existing scheduler policy.
+        session.RecordActiveRegionWork({control, 1, 0, 0, 0});
+        ASSERT_EQ(session.TickSimulation(1.0 / 30.0), 1u);
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        const auto state = session.GetActiveRegionLedger().records().at(control).state;
+        saw_reduced = saw_reduced || state == world::RegionState::Reduced;
+        saw_frozen = saw_frozen || state == world::RegionState::Frozen;
+        if (step == 0) {
+            auto ledger = session.GetActiveRegionLedger();
+            std::vector<world::RegionWork> completed;
+            water.UpdateRegional(
+                session.GetRegistry(), residents, ledger, session.GetRegionSchedule(), completed);
+            ASSERT_GT(water.regional_work().allocated_windows, 0u);
+            ASSERT_GT(water.regional_work().water_cells, 0u);
+        }
+        diagnostic.Observe<Components::PlantGrowthComponent, Components::MortalComponent>(
+            session, session.GetRegistry(), workload, &water);
+    }
+    EXPECT_TRUE(saw_reduced);
+    EXPECT_TRUE(saw_frozen);
+    EXPECT_GT(diagnostic.owners.back().frozen_samples, 0u);
+    EXPECT_EQ(diagnostic.owners.back().frozen_services, 0u);
+    EXPECT_EQ(diagnostic.water_publications, 1u);
+    EXPECT_EQ(diagnostic.water_deferred_samples, 4u);
+    EXPECT_EQ(diagnostic.water_granted_windows, water.regional_work().allocated_windows);
+    EXPECT_EQ(diagnostic.water_completed_cells, water.regional_work().water_cells);
+    EXPECT_LE(diagnostic.water_total_cells_max, 4096u);
+    EXPECT_EQ(diagnostic.owners.front().water_services, 1u);
+    EXPECT_EQ(diagnostic.owners.front().water_service_gap, 4u);
+    EXPECT_EQ(diagnostic.owners.front().water_interior_windows, diagnostic.water_granted_windows);
+    EXPECT_EQ(diagnostic.owner_visits, 5u * RegionalCadenceWorkload::kParticipants);
+    EXPECT_EQ(diagnostic.water_window_visits,
+              RegionalCadenceWorkload::kParticipants * water.regional_work().visits.size());
+}
+
+TEST(SimBudgetTelemetry, RegionalWorkloadRefusesConflictingModesBeforeBoot) {
+    ServerCliOptions options;
+    EXPECT_TRUE(options.SupportsRegionalCadenceWorkload());
+    const std::array incompatible = {&ServerCliOptions::lockstep_loopback,
+                                     &ServerCliOptions::heavy,
+                                     &ServerCliOptions::weather_bench,
+                                     &ServerCliOptions::aether_bench,
+                                     &ServerCliOptions::wind_bench,
+                                     &ServerCliOptions::net_soak,
+                                     &ServerCliOptions::net_soak_client,
+                                     &ServerCliOptions::net_host,
+                                     &ServerCliOptions::net_join,
+                                     &ServerCliOptions::replicate,
+                                     &ServerCliOptions::ecology_roster,
+                                     &ServerCliOptions::planted_roster,
+                                     &ServerCliOptions::moving,
+                                     &ServerCliOptions::water_smoke};
+    for (const auto flag : incompatible) {
+        options.*flag = true;
+        EXPECT_FALSE(options.SupportsRegionalCadenceWorkload());
+        options.*flag = false;
+    }
+    const std::array paths = {&ServerCliOptions::mutate_replay_fixture,
+                              &ServerCliOptions::replay_path,
+                              &ServerCliOptions::record_path,
+                              &ServerCliOptions::world_id};
+    for (const auto path : paths) {
+        options.*path = "input";
+        EXPECT_FALSE(options.SupportsRegionalCadenceWorkload());
+        (options.*path).clear();
+    }
+    for (const int avatars : {-1, 1, 64}) {
+        options.avatars = avatars;
+        EXPECT_FALSE(options.SupportsRegionalCadenceWorkload());
+    }
+    options.avatars = 0;
+    options.smoke = options.sim_budget = options.availability_trace = options.water_hash_trace =
+        true;
+    EXPECT_TRUE(options.SupportsRegionalCadenceWorkload());
+}
+
+TEST(SimBudgetTelemetry, DisabledRegionalDiagnosticsPreserveArtifactBytes) {
+    using namespace Luminumbra::Server;
+    for (const bool budget_enabled : {false, true}) {
+        SimBudgetTelemetry budget;
+        budget.SetEnabled(budget_enabled);
+        budget.Record(SimBudgetStage::Plants, 1, 9, 1.0);
+        nlohmann::json artifact = {{"schema", "luminumbra.server_tick.v1"},
+                                   {"world_hash", "fixed"}};
+        AppendSimBudgetArtifact(artifact, budget, budget);
+        const auto before = artifact.dump(2);
+        AppendRegionalCadenceArtifact(artifact, std::nullopt, std::nullopt);
+        EXPECT_EQ(artifact.dump(2), before);
+        AppendRegionalCadenceArtifact(artifact, std::nullopt, RegionalCadenceDiagnostics{});
+        EXPECT_EQ(artifact.dump(2), before);
+        EXPECT_FALSE(artifact.contains("regional_cadence"));
+        if (budget_enabled) {
+            EXPECT_EQ(artifact.at("sim_budget").at("schema"), "luminumbra.sim_budget.v2");
+        }
     }
 }
 
@@ -429,5 +938,26 @@ TEST(SimBudgetTelemetry, SmokeFailsOnlyWhenBudgetProfileStageIsExceeded) {
         EXPECT_EQ(block.at("no_violation").get<bool>(), !violated);
         EXPECT_EQ(block.at("profile_bytes"), 123);
     }
+}
+} // namespace
+
+namespace {
+TEST(SimBudgetTelemetry, RegionalSubstepsAggregateWithinHostTickAndRemainSeparateAcrossTicks) {
+    SimBudgetTelemetry telemetry;
+    telemetry.SetEnabled(true);
+    telemetry.Record(SimBudgetStage::Plants, 100, 2, 1.5);
+    telemetry.Record(SimBudgetStage::Soil, 100, 256, 2.0);
+    telemetry.Record(SimBudgetStage::Plants, 100, 3, 0.5);
+    telemetry.Record(SimBudgetStage::Plants, 101, 4, 3.0);
+    const auto& plants =
+        telemetry.SamplesByStage()[static_cast<std::size_t>(SimBudgetStage::Plants)];
+    ASSERT_EQ(plants.size(), 2u);
+    EXPECT_EQ(plants[0].tick, 100u);
+    EXPECT_EQ(plants[0].work, 5u);
+    EXPECT_DOUBLE_EQ(plants[0].duration_ms, 2.0);
+    EXPECT_EQ(plants[1].tick, 101u);
+    EXPECT_EQ(plants[1].work, 4u);
+    EXPECT_DOUBLE_EQ(plants[1].duration_ms, 3.0);
+    EXPECT_EQ(telemetry.Summarize(SimBudgetStage::Soil).work_total, 256u);
 }
 } // namespace

@@ -33,6 +33,8 @@ See [world format compatibility](engine-guide.md).
   test tiers, and local validation.
 - [Performance measurement](performance.md) documents the relative regression
   gate and its statistical interpretation.
+- [OpenGL GPU capture recipe](gpu-capture-recipe.md) covers named passes, resource
+  labels, RenderDoc and Nsight Graphics evidence, and separate CPU-side PIX timing.
 - [Visual regression](visual-regression.md) explains maintained captures and
   visual evidence.
 - [Installed static prefab preview](static-preview.md) describes the neutral
@@ -41,6 +43,8 @@ See [world format compatibility](engine-guide.md).
   complete-state updates and installed-host acceptance, with remaining Blender work.
 - [SHIELD signed-distance-field contract](shield/sdf-contract.md) defines the
   terrain sampling and meshing invariants.
+- [Terrain resolution options](development/terrain-resolution-options.md) compares
+  a new-world band-limited preset with a versioned half-metre authoritative grid.
 - [Distant world and distant simulation contract](distant-world.md) defines
   the 16 km volumetric far representation, persistent active regions, the
   per-system distant policy, format additions and the performance contract.
@@ -88,6 +92,7 @@ Run the client from the repository root, or exercise the same simulation
 without a window through the deterministic server smoke path:
 
 ```sh
+# hidden-window-lint: exempt (interactive play needs the window)
 build/debug/bin/luminumbra_client_app --no-audio
 build/debug/bin/luminumbra_server_app --smoke --root . --preset default --seed 1337 --ticks 90 --autosave-ticks 30
 ```

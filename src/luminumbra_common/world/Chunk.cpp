@@ -1,5 +1,6 @@
 #include "Chunk.h"
 #include "../core/Log.h"
+#include "ChunkLifecycleChanges.h"
 #include "FarLodStore.h"
 #include "core/Profiler.h"
 #include "luminumbra/core/Types.h"
@@ -11,6 +12,19 @@
 #include <utility>
 
 namespace Luminumbra {
+
+void Chunk::bind_lifecycle_changes(const std::shared_ptr<ChunkLifecycleChanges>& changes) {
+    const std::lock_guard lock(m_lifecycle_mutex);
+    m_lifecycle_changes = changes;
+}
+
+void Chunk::notify_lifecycle_change() const {
+    // Keep the binding locked through enqueue: unbind must fence every old
+    // notification before the owner erases/drains its pending IDs on retirement.
+    const std::lock_guard lock(m_lifecycle_mutex);
+    if (const auto changes = m_lifecycle_changes.lock())
+        changes->enqueue(m_id);
+}
 
 Chunk::Chunk(const IVec3& coords)
     : m_coords(coords)
@@ -53,9 +67,9 @@ bool Chunk::has_complete_water_state() const {
 bool Chunk::same_water_state(const Chunk& rhs) const {
     const auto& lhs = *this;
     // Legacy containers have no per-layer water revision or precedence. Only
-    // equal evolution-relevant state can represent duplicate copies of a column.
-    // Persisted mirrors gate queries/sources and resizing, so ambiguous mirrors
-    // also refuse migration. Render counters and source masks are accelerators.
+    // equal evolution-relevant state represents duplicate copies of a column.
+    // Persisted mirrors gate queries/sources and resizing, so they participate
+    // in equality. Render counters and source masks are accelerators.
     return lhs.water_depth_mm == rhs.water_depth_mm && lhs.water_bed_mm == rhs.water_bed_mm &&
            lhs.water_edge_flux == rhs.water_edge_flux &&
            lhs.water_level_data == rhs.water_level_data &&
@@ -105,9 +119,10 @@ Chunk::capture_far_lod_sdf(std::size_t& bytes_copied) const {
         static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Y + 1) * (CHUNK_SIZE_Z + 1);
     if (sdf_data.size() != kSamples || (!material_data.empty() && material_data.size() != kSamples))
         return nullptr;
-    const auto kind = sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited
-                          ? World::FarLodBrickSourceKind::Authoritative
-                          : World::FarLodBrickSourceKind::RegenerableCache;
+    // Water ownership shares save provenance with edited terrain, but its
+    // generated SDF remains regenerable and must not become a terrain overlay.
+    const auto kind = has_terrain_authority() ? World::FarLodBrickSourceKind::Authoritative
+                                              : World::FarLodBrickSourceKind::RegenerableCache;
     const std::size_t sdf_bytes = kSamples * sizeof(f32);
     // Byte comparison also handles generation resetting revision to zero,
     // material-only replacement, NaNs and signed zero without changing results.
@@ -156,12 +171,15 @@ bool Chunk::is_valid_state_transition(ChunkState from, ChunkState to) {
 }
 
 bool Chunk::try_set_state(ChunkState expected_state, ChunkState new_state) {
-    LUMIN_PROFILE_LOCK(std::lock_guard<std::mutex>, lock, m_state_mutex, "Chunk state lock wait");
-    if (m_state != expected_state || !is_valid_state_transition(m_state, new_state)) {
-        return false;
-    }
-
-    m_state = new_state;
+    auto current_state = m_state.load(std::memory_order_acquire);
+    do {
+        if (current_state != expected_state ||
+            !is_valid_state_transition(current_state, new_state)) {
+            return false;
+        }
+    } while (!m_state.compare_exchange_weak(
+        current_state, new_state, std::memory_order_acq_rel, std::memory_order_acquire));
+    notify_lifecycle_change();
     return true;
 }
 

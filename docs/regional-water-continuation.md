@@ -1,0 +1,153 @@
+# Regional water continuation
+
+Enabled `sim.active_regions` configurations select elapsed foliage consumers,
+fixed-tick regional water and shared simulation-host integration in production.
+Clients, servers and replays use the same profile under authority revision 12.
+Native qualification remains pending for v0.3.2 (in preparation).
+
+## Planning and execution
+
+The planner consumes a bounded participation snapshot selected from simulation
+anchors, physical sources and generated waterfall crests. Residency does not define
+that simulation horizon.
+Only funded columns may read committed payloads or generate terrain. Missing or
+frozen owners are sealed, and parking pressure can defer the entire opportunity.
+Planning leaves chunks, debt and cursors unchanged.
+
+The shared pure waterfall detector surveys the default 768 m half-extent lattice
+at 4 m spacing. Its full site vector supplies sorted, unique packed Y=0 crest
+columns, cached once per generated seed and terrain parameters, independent of edits.
+Admission appends anchor rings in input order (each row-major), explicit sources
+in input order, then crest columns in ascending packed-id order. Every column
+requires a present, non-Frozen ledger owner. Invalid crest columns are skipped.
+After that gate, crest entries consume the remaining `256 - sources.size()` slots;
+explicit sources retain priority, and duplicates consume slots before the final
+sort and unique. Boot projection and simulation ticks use this same crest list.
+A fresh regional boot settles every selected column as far as its funded windows reach,
+but readiness requires initialization only of columns that the anchor rings, explicit
+sources or executed work selected. A column selected solely through the crest list can
+leave the active set during boot, so it is counted separately and never fails readiness.
+
+Each admitted owner has a canonical candidate order. Budgeted preparation can
+initialize or resize a selected grid; kernels and seams consume the same bounded
+cell budget. Source input is captured before execution, checked for representable
+integer conversion and sorted canonically. Physical sources use
+`FlowingWaterSourceComponent`; irrigation uses the distinct u16
+`WaterSourceComponent`. A physical source component does not acquire a new plant
+serialization or hash binding through this integration.
+
+Shared faces retain canonical positive-X or positive-Z orientation. Both owners'
+persisted cadence phases must admit a cross-owner face. Reservations fund both
+endpoints together and seal unfunded faces. Same-owner pairs consume funded owner
+windows. The planner rotates eligible pairs and cross-owner faces under its
+existing conditional service rules. Changing eligibility or available funding
+provides no unconditional starvation bound.
+
+Grant accounting is separate from completed work. Unselected grants retain their
+Q32 debt under the current allocator policy. Completed work counts only actual
+preparation, kernel and face work, including both endpoints of a same-owner face.
+A larger grant never repeats rain, source injection, damping or sleep advancement
+on a selected interior in the same opportunity.
+
+The approved allocation policy credits proportional awake candidate demand in
+Q32 units, distributes fractional remainders by remainder descending and region
+key ascending, then services post-credit debt in a fixed descending order with
+region-key ties. Scheduler priority does not replace this ranking. Serviceable
+demand caps new credit; unused grants retain debt, and zero-candidate, sleeping
+or frozen owners retain their existing registers when no work is admitted.
+
+The `RegionalWaterCadence` regressions qualify the existing policy with this
+bounded matrix; native execution remains pending:
+
+| Coverage | Inputs | Checked result |
+| --- | --- | --- |
+| Budget and preparation | Resolutions 8/16/32; zero, subwindow and whole-window budgets; initialized, uninitialized, resized and unready grids | Independently counted preparation, interiors and both seam endpoints stay within the global cap; unready owners defer |
+| Paired seams and sealing | Same-owner pairs; cross-owner awake/sleeping endpoints; all sleeping, frozen, off-phase and absent-due controls | Both endpoints are funded together; sealed owners retain volume, water state, debt and cursor |
+| Ranking and continuation | Unequal candidate demand, carried and fractional debt, key ties, maximal cursor, zero and excess funding; resident, source and due permutations | Independent integer credit/service oracle and canonical plans agree before and after existing ledger encode/decode |
+
+## Validation and publication
+
+The checked kernels reject malformed depth, bed, momentum and mirror shapes
+before live mutation. Source, interior and seam additions check representability.
+A transaction stages only participating water and sparse ledger patches; it
+validates the whole plan before publishing chunks, revisions, mesh invalidations,
+cursors, debt and completed work. A failed plan preserves prior published state.
+Repeated or backward transaction ticks refuse. The host profile executes this
+work at a fixed simulation boundary and restores saved continuation without
+elapsed-time catch-up.
+
+Durable indexed reads use the current strict validation and retain the distinction
+between absent authority and a read error. An error cannot fall back to generation
+or the permissive legacy missing-flux repair. Existing snapshot transactions commit
+the current chunk, plant, field, ledger and metadata members together. Current
+metadata, manifest, journal, plant and ledger versions remain unchanged.
+
+## Foliage and compatibility
+
+Existing foliage pages store soil and irrigation in exact one-metre integer legacy
+units, with 16-by-16 cells per page and bounded page counts. Existing field-page
+sections 5 and 6, persistent plant identities and owner stamps are retained.
+Due growth and bounded resume acknowledgement use the current staged consumer
+implementation and its replay limits. Soil, irrigation and decomposition keep
+the current region admission gates. Irrigation seam exchange samples prior-state
+flux and applies paired transfers limited by current donor moisture and recipient
+capacity, preserving their combined quantity.
+
+Authority revision 12 (issue #1522) covers the regional water residency changes that land
+under it: the window around each simulation anchor widens from 3x3 to 5x5 columns and
+detected waterfall crest columns are admitted alongside explicit flowing-water sources;
+page bytes keep their format.
+Revision 11 (issue #1514) replaces the regional weather producer with slow,
+spatially coherent lattice noise and gates Snow on the cold season; page bytes keep their
+format. Revision 10 (issue #1331) applies in both region modes. Crop births
+check farming admission before allocating identity, and refused births leave the
+parent unchanged; senescence completes only after child creation. Recovered plants
+can cross the infection threshold again while retaining acquired resistance.
+Legacy one-tick and elapsed consumers share these rules. The canonical configuration
+hash retains ASCII `regional-cadence:v1:` after the calendar only for enabled
+active regions. Enabled defaults identify as `8f3c209a22e1ba6c`; off defaults
+identify as `52219fa3a23b5b01`. Earlier enabled identities `b371f110a92c82ef`, `a281d995a5f63702`,
+`c1cfd4e42aa58f8d`, `bf48b15682a969bd` and `45664f7615d96904`, and off revision-8 identity
+`bafe22eabc5fc385`, refuse peer and replay admission before advancement. Existing
+replay envelopes, checkpoints and Hello fields carry the changed identities
+without a codec change. World, water, foliage and field state projections are unchanged.
+
+Historical saves continue through the existing validated readers, not a historical
+simulation lane: admitted saves resume under the current enabled rules. Existing
+owner stamps, field sections, water grids, Q32 debt and cursors supply continuation;
+no new durable state or save version is introduced. Invalid continuation still
+refuses before adoption. Water resumes at the restored clock without catch-up.
+The explicitly disabled path retains the legacy consumers and water policy.
+The parameterised 3,600-tick budget parity coverage retains its existing
+three passes per region mode; it is not duplicated in sanitizer shards.
+
+The continuation boundary is covered by the following registered regressions;
+native execution of this coverage remains pending:
+
+| Regression | Boundary pinned |
+| --- | --- |
+| `RegionalCadenceIntegration.ReopenPreservesNextDueWindow` | Production-profile save/reopen in Reduced and Frozen states; subsequent due sets, prior ticks, schedule digests, plant snapshots and field pages match uninterrupted execution through thaw |
+| `GameSessionHeadlessWorldTest.RegionalCadencePendingReplayRefusesSaveThenReopens` | A 64-tick cadence with a plant and sparse soil page refuses saves and replacement loads while history is pending, preserves existing disk members, then matches continuation after bounded replay publication and reopen |
+| `RegionalWaterCadence.ReopenPreservesCursorDebtAndSealedMass` | Four 8-by-8 grids retain integer depth, bed, momentum, mirrors, sleep state, Q32 debt and cursors through indexed save/load and subsequent funded work; the frozen neighbour stays sealed and total mass is conserved |
+| `ReplayModeAdmission.RegionalCadenceRejectsIncompatibleAuthority` | Current production recordings remain readable and admissible in the existing boot envelope; historical identities and mismatched authority descriptors refuse before world boot or artifact replacement |
+
+These cases pin existing LMR payload version 2, indexed metadata version 3,
+ARL1 version 3 when debt is present, and LREC boot version 5. They do not extend
+those codecs. Pending replay is an explicit refusal boundary: its staged registry,
+history and publication state are not a durable queue. A request to save that
+in-progress work would require a separate durable-state design and compatibility
+review. Successful reopen comparisons cover completed publications with the same
+sampled inputs and subsequent commands; they do not establish equivalence for
+unsaved runtime-only participants or historical environmental replay.
+
+Save encodings and disabled-water byte checks remain unchanged. Revision-pinned
+identity and replay expectations require native qualification under revision 12. Broader
+native correctness and representative-world telemetry remain separate evidence
+requirements for issue #138.
+
+The added diffusion regression compares measured and unmeasured solver evolution
+against an independent integer-indexed reference with exact floating-point bit
+comparisons. Telemetry sums repeated stage visits within one host tick while
+retaining the independent work-item trace. These changes introduce no authority
+state. Native replays, sanitizers, performance qualification and cross-platform
+execution still require the normal native gates.

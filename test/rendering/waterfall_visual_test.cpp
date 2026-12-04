@@ -215,7 +215,9 @@ WaterfallPixelStats AnalyzeWaterfall(const std::vector<unsigned char>& rgba, int
         h / 3; // top third in OpenGL bottom-up == top of frame after flip; we read raw
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
-            const std::size_t i = (static_cast<std::size_t>(y) * w + x) * 4u;
+            const std::size_t i = (static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
+                                   static_cast<std::size_t>(x)) *
+                                  4u;
             const int r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
             const int luma = (r * 54 + g * 183 + b * 19) >> 8;
             // Skip the dark clear background.
@@ -250,7 +252,9 @@ void WritePpm(const fs::path& path, int w, int h, const std::vector<unsigned cha
     out << "P6\n" << w << " " << h << "\n255\n";
     for (int y = h - 1; y >= 0; --y) {
         for (int x = 0; x < w; ++x) {
-            const std::size_t i = (static_cast<std::size_t>(y) * w + x) * 4u;
+            const std::size_t i = (static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
+                                   static_cast<std::size_t>(x)) *
+                                  4u;
             const unsigned char rgb[3] = {rgba[i], rgba[i + 1], rgba[i + 2]};
             out.write(reinterpret_cast<const char*>(rgb), 3);
         }
@@ -289,7 +293,7 @@ TEST(WaterfallVisualTest, SiteDetectionDeterministicAndDressed) {
     EXPECT_EQ(hash_a1, hash_b1) << "same seed must yield the same sites for every replay";
     EXPECT_EQ(sites_a1.size(), sites_b1.size());
 
-    // The cache keys on (seed, window) and returns the same set.
+    // The cache keys on (seed, epoch, all detection parameters) and returns the same set.
     WaterfallSiteCache cache;
     const std::vector<WaterfallSite>& cached = cache.sites_for(world_a, dp);
     EXPECT_EQ(HashWaterfallSites(cached), hash_a1);
@@ -305,12 +309,39 @@ TEST(WaterfallVisualTest, SiteDetectionDeterministicAndDressed) {
            "SEA_LEVEL through 70 m relief; if this fires, the drop/steepness thresholds "
            "in WaterfallDetectParams need retuning for the shipped preset)";
 
-    // Every detected site is a genuine steep drop.
+    // Both creation paths produce steep drops, with their own admission bounds.
+    std::size_t river_lips = 0;
+    std::size_t lake_outlets = 0;
     for (const WaterfallSite& site : sites_a1) {
-        EXPECT_GE(site.drop_height, dp.min_drop);
-        EXPECT_GE(site.steepness, dp.min_steepness);
+        if (site.lake_outlet) {
+            EXPECT_GE(site.drop_height, dp.lake_outlet_min_drop);
+            EXPECT_GE(site.steepness, dp.lake_outlet_min_steepness);
+            ++lake_outlets;
+        } else {
+            EXPECT_GE(site.drop_height, dp.min_drop);
+            EXPECT_GE(site.steepness, dp.min_steepness);
+            ++river_lips;
+        }
         EXPECT_GT(site.crest.y, site.foot.y);
     }
+    EXPECT_GT(river_lips, 0u);
+    EXPECT_GT(lake_outlets, 0u);
+
+    // Lake outlets remain detectable when river carving is disabled (issue #1623).
+    ASSERT_TRUE(params.lakes_enabled);
+    auto lake_params = params;
+    lake_params.rivers_enabled = false;
+    const SHIELD_WorldSystem lake_world(nullptr, nullptr, lake_params, kSeed);
+    const auto lake_sites = DetectWaterfalls(lake_world, dp);
+    ASSERT_FALSE(lake_sites.empty());
+    for (const auto& site : lake_sites) {
+        EXPECT_TRUE(site.lake_outlet);
+    }
+    lake_params.lakes_enabled = false;
+    const SHIELD_WorldSystem dry_world(nullptr, nullptr, lake_params, kSeed);
+    EXPECT_TRUE(DetectWaterfalls(dry_world, dp).empty());
+    // Independent scans preserve the original rivers-on traversal and site ordering.
+    EXPECT_EQ(HashWaterfallSites(DetectWaterfalls(world_a, dp)), hash_a1);
 
     // Pick the steepest+tallest site for the dressing capture.
     const WaterfallSite* best = &sites_a1.front();
@@ -634,6 +665,8 @@ LiveWaterRun RunLiveWaterScenario(const std::string& root) {
         Luminumbra::world::GameSession session;
         session.SetJobSystem(&jobs);
         session.SetRootPath(root);
+        // This fixture drives legacy frame water directly through world updates.
+        session.SetActiveRegionsEnabled(false);
         // This crest-edit fixture needs the replenished standing-water rest level;
         // finite catchment depletion is covered by the hydrology tests.
         session.SetFiniteHydrologyEnabled(false);
