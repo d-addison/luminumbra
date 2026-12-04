@@ -7,6 +7,7 @@ set(COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ai/InstinctSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/InstinctLocomotionSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/StimulusChannels.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ai/CreaturePersistence.cpp
 
     # Fields
     ${CMAKE_CURRENT_LIST_DIR}/fields/ScalarFieldDiffusion.cpp
