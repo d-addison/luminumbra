@@ -77,7 +77,6 @@ Usage: check_workflow_trusted_checkout.py [--root DIR] [WORKFLOW.yml ...]
 from __future__ import annotations
 
 import argparse
-import functools
 import itertools
 import re
 import sys
@@ -716,6 +715,10 @@ class _Taint:
         self._exact_memo: dict[tuple[str, int | None, str], bool] = {}
         # Shell-variable expansions of git commands, resolved once per (job, step, name, depth).
         self.shell_memo: dict[tuple[str, int, str, int], tuple[tuple[Any, ...], frozenset[str]]] = {}
+        # Parsed commands live only for this workflow and share its work/storage bound.
+        self.git_memo: dict[str, tuple[tuple[int, str, str, str], ...]] = {}
+        self.git_bodies: dict[str, str] = {}
+        self.git_scan_remaining = 0
 
     def charge(self, amount: int = 1) -> bool:
         """Spend shared work budget; False once it is exhausted (the workflow then fails closed)."""
@@ -880,7 +883,7 @@ class _Taint:
         checked_out = False
         # The producing step itself can move HEAD before it reads the revision, so it is
         # examined like every earlier step.
-        if isinstance(source.get("run"), str) and _moves_head(source["run"]):
+        if isinstance(source.get("run"), str) and _moves_head(source["run"], self):
             return unresolved
         for earlier in self._job_steps(job_id):
             if earlier is source:
@@ -888,7 +891,7 @@ class _Taint:
             if _is_checkout(earlier):
                 checked_out = True
                 atoms |= self.checkout_atoms(job_id, job, earlier)
-            elif isinstance(earlier.get("run"), str) and _moves_head(earlier["run"]):
+            elif isinstance(earlier.get("run"), str) and _moves_head(earlier["run"], self):
                 return unresolved
         if not checked_out:
             return unresolved
@@ -1024,10 +1027,10 @@ class _Taint:
             return False
         if _can_ignore_failure(job):
             return False
-        if isinstance(source.get("run"), str) and _moves_head(source["run"]):
+        if isinstance(source.get("run"), str) and _moves_head(source["run"], self):
             return False
         before = self._steps_before(job_id, source)
-        if any(isinstance(item.get("run"), str) and _moves_head(item["run"]) for item in before):
+        if any(isinstance(item.get("run"), str) and _moves_head(item["run"], self) for item in before):
             return False
         for event in pull_request_events(self.document):
             if not _may_run_on_event(job.get("if"), event):
@@ -1078,12 +1081,14 @@ _MOVES_HEAD_COMMANDS = re.compile(
 _HEAD_PRESERVING_ACTIONS: frozenset[str] = frozenset()
 
 
-def _moves_head(script: str) -> bool:
+def _moves_head(script: str, taint: _Taint | None = None) -> bool:
     """True when a script may move HEAD; an invocation that cannot be parsed counts as moving it."""
-    for _, tool, sub, _args in _git_commands(script):
+    for _, tool, sub, _args in _git_commands(script, taint):
+        if sub == UNPARSED_GIT:
+            return True
         if tool == "gh" and sub == "pr checkout":
             return True
-        if tool == "git" and (sub == UNPARSED_GIT or _MOVES_HEAD_COMMANDS.fullmatch(sub)):
+        if tool == "git" and _MOVES_HEAD_COMMANDS.fullmatch(sub):
             return True
     return False
 
@@ -1764,8 +1769,25 @@ def pull_request_events(document: dict[str, Any]) -> tuple[str, ...]:
 _GIT_WORKTREE_COMMANDS = (
     "checkout|switch|reset|merge|pull|rebase|cherry-pick|clone|worktree|am|read-tree|restore"
 )
-_GH_COMMAND = re.compile(r"\bgh\s+(?P<sub>pr\s+checkout|repo\s+clone)(?![\w-])(?P<args>[^\n]*)")
-_SHELL_VARIABLE = re.compile(r"\$env:(?P<ps>\w+)|\$\{(?P<brace>\w+)[^}]*\}|\$(?P<plain>\w+|[@*#?!$-])", re.I)
+# Shell prefixes leave the following word in command position.
+_COMMAND_PREFIX = re.compile(
+    r"(?:(?:if|elif|then|else|do|while|until|!|\.|command|exec|sudo|env|call)[ \t]+"
+    r"|(?:export[ \t]+)?(?:\$env:|\$)?[A-Za-z_]\w*[ \t]*=(?!=))"
+)
+_GIT_EXECUTABLE = re.compile(r"(?:.*[/\\])?(git|gh)(?:\.exe)?", re.I)
+_GIT_LITERAL = re.compile(r"(?<![\w-])(?:git|gh)(?:\.exe)?(?=[\"']?[ \t])", re.I)
+_COMMAND_NAME = re.compile(
+    r"""(?:(?:[^\s'";&|()]*[/\\])?(?:git|gh|eval|bash|sh|zsh|ksh|pwsh|powershell|cmd)(?:\.exe)?"""
+    r'|"(?:[^"\n]*[/\\])?(?:git|gh|eval|bash|sh|zsh|ksh|pwsh|powershell|cmd)(?:\.exe)?"'
+    r"""|'(?:[^'\n]*[/\\])?(?:git|gh|eval|bash|sh|zsh|ksh|pwsh|powershell|cmd)(?:\.exe)?'"""
+    r"""|["']?(?:\$\{\{[^}\n]*\}\}|\$\{[^}\n]+\}|\$(?:env:)?\w+|%\w+%)[^ \t\n;&|()]*)"""
+    r"(?=[ \t\n;&|()]|$)", re.I
+)
+_VARIABLE_EXPRESSION = re.compile(r"[ \t]*(?:[<>]|-(?:eq|ne|lt|le|gt|ge|and|or|not|[ci]?notmatch)\b)", re.I)
+_FOREACH_BINDING = re.compile(r"foreach[ \t]*\([ \t]*\$\w+[ \t]+in[ \t]+", re.I)
+_SHELL_VARIABLE = re.compile(
+    r"\$env:(?P<ps>\w+)|\$\{(?P<brace>\w+)[^}]*\}|\$(?P<plain>\w+|[@*#?!$-])|%(?P<cmd>\w+)%", re.I
+)
 _MAX_SHELL_DEPTH = 4
 
 
@@ -1789,6 +1811,20 @@ _GIT_FLAG_OPTIONS = frozenset({
     "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs", "--no-optional-locks", "--no-advice",
     "--no-lazy-fetch", "--html-path", "--man-path", "--info-path", "-v", "--version", "-h", "--help",
 })
+# Only reviewed built-ins may bypass the unknown-subcommand refusal. In particular,
+# user aliases and git-<name> executables are never assumed to preserve HEAD.
+_GIT_READ_ONLY_COMMANDS = frozenset("""
+    annotate archive blame cat-file check-attr check-ignore check-mailmap check-ref-format
+    column count-objects describe diff diff-files diff-index diff-tree for-each-ref
+    get-tar-commit-id grep help log ls-files ls-remote ls-tree merge-base merge-tree
+    name-rev patch-id range-diff rev-list rev-parse shortlog show show-branch show-index
+    show-ref status verify-commit verify-pack verify-tag version whatchanged
+""".split())
+_GIT_KNOWN_COMMANDS = (_GIT_READ_ONLY_COMMANDS | frozenset(_GIT_WORKTREE_COMMANDS.split("|"))
+                       | frozenset(_MOVES_HEAD_COMMANDS.pattern.split("|"))
+                       | {"fetch", "config", "checkout-index", "add", "rm", "mv", "clean", "gc",
+                          "hash-object", "init", "branch", "tag", "remote", "push", "reflog",
+                          "fsck", "notes", "pack-refs", "repack", "prune", "maintenance"})
 _SHELL_WORD_END = " \t\n;&|<>()"
 
 
@@ -1882,28 +1918,243 @@ def _git_invocation(text: str, pos: int) -> tuple[str | None, int]:
                 pos = end
                 continue
             if re.fullmatch(r"[a-z][\w-]*", token):
-                return token, end
-            if re.search(r"[$`]", token):
-                return UNPARSED_GIT, end
-            return None, end
+                return (token if token in _GIT_KNOWN_COMMANDS else UNPARSED_GIT), end
+            return UNPARSED_GIT, end
     except _Unparsable:
         return UNPARSED_GIT, len(text)
 
 
-@functools.lru_cache(maxsize=256)
-def _git_commands(script: str) -> tuple[tuple[int, str, str, str], ...]:
-    """(position, tool, subcommand, argument text) of each `git`/`gh` command of a script, in order."""
+def _simple_command_end(text: str, pos: int, taint: _Taint) -> int | None:
+    """End of one simple command; quoted/escaped operators and expressions are arguments."""
+    quote = ""
+    expression = False
+    while pos < len(text):
+        # Nested candidates may revisit text: at most 256 constant-time scan
+        # iterations per charged unit, shared across all workflow boundary scans.
+        if taint.git_scan_remaining == 0:
+            if not taint.charge():
+                return None
+            taint.git_scan_remaining = 256
+        taint.git_scan_remaining -= 1
+        char = text[pos]
+        if expression:
+            if text.startswith("}}", pos):
+                expression = False
+                pos += 2
+            else:
+                pos += 1
+            continue
+        if text.startswith("${{", pos):
+            expression = True
+            pos += 3
+            continue
+        if char in "\\`" and quote != "'":
+            pos += 2
+            continue
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char in ";&|\n)":
+            return pos
+        pos += 1
+    return len(text)
+
+
+def _command_positions(text: str):
+    """Candidate executable words, skipping literal strings but entering substitutions.
+
+    This is one linear pass over the already charged input, including non-git commands.
+    The quote stack has at most one entry per input character.
+    """
+    pos = 0
+    quote = ""
+    outer_quotes: list[tuple[str, bool]] = []
+    command_start = True
+    wrapped = False
+    in_test = False
+    while pos < len(text):
+        char = text[pos]
+        if char in "\\`" and quote != "'":
+            pos += 2
+            continue
+        if quote:
+            if text.startswith("${{", pos):
+                close = text.find("}}", pos + 3)
+                pos = len(text) if close < 0 else close + 2
+                continue
+            if quote == '"' and text.startswith("$(", pos):
+                outer_quotes.append((quote, in_test))
+                quote = ""
+                command_start = True
+                in_test = False
+                pos += 2
+                continue
+            if char == quote:
+                quote = ""
+            pos += 1
+            continue
+        if char in " \t":
+            pos += 1
+            continue
+        if command_start:
+            binding = _FOREACH_BINDING.match(text, pos)
+            if binding:
+                pos = binding.end()
+                command_start = False
+                continue
+            if text.startswith("[[", pos):
+                in_test = True
+                command_start = False
+                pos += 2
+                continue
+            prefix = _COMMAND_PREFIX.match(text, pos)
+            if prefix:
+                if prefix.group(0).split()[0] in ("sudo", "env", "command", "exec", "call"):
+                    wrapped = True
+                pos = prefix.end()
+                continue
+            name = _COMMAND_NAME.match(text, pos)
+            if name:
+                yield pos
+                pos = name.end()
+                command_start = False
+                continue
+            command_start = False
+        # Unknown wrapper options make following executable positions ambiguous;
+        # retain dynamic words as opaque calls, including quoted executable paths.
+        elif (wrapped or char not in "'\"") and (pos == 0 or text[pos - 1] in " \t"):
+            literal = _COMMAND_NAME.match(text, pos)
+            if literal and (_GIT_EXECUTABLE.fullmatch(literal.group(0).strip("'\""))
+                            or (wrapped and re.search(r"[$%]", literal.group(0)))):
+                yield pos
+                pos = literal.end()
+                continue
+        if text.startswith("${{", pos):
+            close = text.find("}}", pos + 3)
+            pos = len(text) if close < 0 else close + 2
+            continue
+        if text.startswith("$(", pos):
+            outer_quotes.append(("", in_test))
+            command_start = True
+            in_test = False
+            pos += 2
+            continue
+        if char in "'\"":
+            quote = char
+        elif in_test and text.startswith("]]", pos):
+            in_test = False
+            pos += 2
+            continue
+        elif char in ";&|\n" and not in_test:
+            command_start = True
+            wrapped = False
+        elif char == "(" and not in_test:
+            outer_quotes.append(("", in_test))
+            command_start = True
+        elif char == "{":
+            command_start = True
+        elif char == ")" and outer_quotes:
+            quote, in_test = outer_quotes.pop()
+            command_start = False
+        elif char == ")" and not in_test:
+            # A case pattern ends here; the following word is its command.
+            command_start = True
+            wrapped = False
+        pos += 1
+
+
+def _git_commands(script: str, taint: _Taint | None = None) -> tuple[tuple[int, str, str, str], ...]:
+    """(position, tool, subcommand, arguments), in order; opaque calls retain their executable too."""
+    if taint is None:
+        taint = _Taint({})
+    refused = ((0, "git", UNPARSED_GIT, ""),)
+    if taint.exceeded:
+        return refused
+    if len(script) > 256 * taint.budget:
+        taint.charge(taint.budget + 1)
+        return refused
+    cached = taint.git_memo.get(script)
+    if cached is not None:
+        return cached
+    # At most 256 input characters per budget unit, and one unit per candidate command.
+    # Charge BEFORE normalization, slicing or allocating results. Copied argument text
+    # never overlaps and is bounded by 256 * the workflow work budget characters;
+    # normalization and memo storage are also linear in that charged input bound.
+    if not taint.charge(max(1, (len(script) + 255) // 256)):
+        return refused
     joined = re.sub(r"(?:\\|`)[ \t]*\n", " ", _script_body(script))
     found: list[tuple[int, str, str, str]] = []
-    for match in re.finditer(r"\bgit\b(?=[ \t])", joined):
-        sub, end = _git_invocation(joined, match.end())
-        if sub is None:
+    consumed = 0
+    for start in _command_positions(joined):
+        if start < consumed:
             continue
-        line_end = joined.find("\n", end)
-        found.append((match.start(), "git", sub, joined[end:line_end if line_end >= 0 else len(joined)]))
-    for match in _GH_COMMAND.finditer(joined):
-        found.append((match.start(), "gh", re.sub(r"\s+", " ", match.group("sub")), match.group("args")))
-    return tuple(sorted(found))
+        try:
+            word = _shell_word(joined, start)
+        except _Unparsable:
+            taint.charge()
+            found.append((start, "git", UNPARSED_GIT, ""))
+            break
+        if word is None:
+            continue
+        name, end = word
+        executable = _GIT_EXECUTABLE.fullmatch(name)
+        dynamic = re.search(r"[$`%]", name) is not None
+        inline_shell = False
+        explicit_inline = False
+        if executable is None and not dynamic:
+            # Inline evaluation and command strings are opaque. External helpers
+            # remain outside this check unless their arguments contain git text.
+            try:
+                option = _shell_word(joined, end)
+                explicit_inline = name.lower().replace("\\", "/").rsplit("/", 1)[-1] in ("eval", "eval.exe")
+                if option is not None and option[0].lower() in {
+                        "-c", "-command", "-encodedcommand", "/c", "/k"}:
+                    explicit_inline = True
+                    if _shell_word(joined, option[1]) is None:
+                        raise _Unparsable
+            except _Unparsable:
+                taint.charge()
+                found.append((start, "git", UNPARSED_GIT, ""))
+                break
+            dynamic = True
+            inline_shell = True
+        # PowerShell comparisons and redirects contain values, not executable names.
+        if executable is None and (not dynamic or _VARIABLE_EXPRESSION.match(joined, end)):
+            continue
+        command_end = _simple_command_end(joined, end, taint)
+        if command_end is None:
+            found.append((start, "git", UNPARSED_GIT, ""))
+            break
+        if inline_shell and not explicit_inline and _GIT_LITERAL.search(joined, end, command_end) is None:
+            continue
+        if executable is None and not joined[end:command_end].strip():
+            continue
+        if not taint.charge():
+            found.append((start, "git", UNPARSED_GIT, ""))
+            break
+        command = joined[start:command_end]
+        offset = end - start
+        tool = executable.group(1).lower() if executable is not None else "dynamic"
+        if tool == "git":
+            sub, offset = _git_invocation(command, offset)
+        elif tool == "gh":
+            gh = re.match(r"[ \t]+(pr[ \t]+checkout|repo[ \t]+clone)(?![\w-])", command[offset:])
+            sub = re.sub(r"[ \t]+", " ", gh.group(1)) if gh else None
+            offset += gh.end() if gh else 0
+        else:
+            sub = UNPARSED_GIT
+        if sub is not None:
+            args = command if tool == "dynamic" else command[offset:]
+            if "$(" in args and tool != "dynamic":
+                sub = UNPARSED_GIT
+            found.append((start, tool, sub, args))
+            consumed = command_end
+    result = tuple(found)
+    taint.git_memo[script] = result
+    taint.git_bodies[script] = joined.strip().removesuffix("\nexit $LASTEXITCODE")
+    return result
 
 
 def _shell_assignments(script: str, name: str) -> list[str] | None:
@@ -1961,8 +2212,15 @@ def _argument_items(taint: _Taint, text: str, script: str, job_id: str, step: di
     if "$(" in rest or "`" in rest:
         hard.add("unresolved command substitution in a git command")
     step_env = step.get("env") if isinstance(step.get("env"), dict) else {}
+    # Percent pairs are literal refs in known Bash/PowerShell scripts. Unknown
+    # shells stay conservative; explicit inline cmd text is opaque. Scan once.
+    percent_literals = ("%" in rest
+                        and _effective_shell(step, _lookup(taint.jobs, job_id) or {}, taint.document) in ("bash", "pwsh")
+                        and re.search(r"\bcmd(?:\.exe)?[ \t]+/[ck]\b", text, re.I) is None)
     for variable in _SHELL_VARIABLE.finditer(rest):
-        name = variable.group("ps") or variable.group("brace") or variable.group("plain")
+        if variable.group("cmd") and percent_literals:
+            continue
+        name = variable.group("ps") or variable.group("brace") or variable.group("plain") or variable.group("cmd")
         upper = name.upper()
         if upper in _KNOWN_RUNNER_REFERENCES:
             items[_RefItem(None, frozenset(taint.reference_atoms(_KNOWN_RUNNER_REFERENCES[upper], job_id, step)),
@@ -1978,13 +2236,52 @@ def _argument_items(taint: _Taint, text: str, script: str, job_id: str, step: di
             continue
         if upper.startswith(("GITHUB_", "RUNNER_")):
             continue
-        if variable.group("ps"):
+        if variable.group("ps") or variable.group("cmd"):
             hard.add(f"unresolved environment variable {name}")
             continue
         nested, nested_hard = _shell_variable_items(taint, name, script, job_id, step, depth)
         items.update(dict.fromkeys(nested))
         hard |= nested_hard
     return list(items), hard
+
+
+def _setup_python_command(command: str, body: str, step: dict[str, Any],
+                          steps: list[dict[str, Any]], index: int, taint: _Taint) -> bool:
+    """Prove a single invocation uses setup-python's executable, without shell rebinding.
+
+    This exemption is deliberately limited to one command with a direct expression or
+    a step-local environment binding; scripts containing other commands remain unparsed.
+    """
+    if body not in (command.strip(), "& " + command.strip()):
+        return False
+    try:
+        word = _shell_word(command, 0)
+    except _Unparsable:
+        return False
+    if word is None:
+        return False
+    name, _ = word
+    variable = _SHELL_VARIABLE.fullmatch(name)
+    if variable:
+        name = variable.group("ps") or variable.group("brace") or variable.group("plain") or variable.group("cmd")
+        env = step.get("env")
+        if not isinstance(env, dict):
+            return False
+        if not taint.charge(len(env)):
+            return False
+        bindings = [value for key, value in env.items() if str(key).lower() == name.lower()]
+        if len(bindings) != 1:
+            return False
+        name = bindings[0]
+    expression = _simple_value(name) if isinstance(name, str) else None
+    source = re.fullmatch(r"steps\.([\w-]+)\.outputs\.python-path", expression or "", re.I)
+    if source is None:
+        return False
+    if not taint.charge(index):
+        return False
+    producers = [item for item in itertools.islice(steps, index)
+                 if str(item.get("id", "")).lower() == source.group(1).lower()]
+    return len(producers) == 1 and _action_name(producers[0]) == "actions/setup-python"
 
 
 def _git_run_findings(path: str, job_id: str, job: dict[str, Any], step: dict[str, Any], index: int,
@@ -1998,15 +2295,27 @@ def _git_run_findings(path: str, job_id: str, job: dict[str, Any], step: dict[st
     default_events = tuple(event for event in taint.default_events
                            if _may_run_on_event(job.get("if"), event) and _may_run_on_event(step.get("if"), event))
     results: list[Finding] = []
-    for _, tool, sub, args in _git_commands(script):
-        unparsed = tool == "git" and sub == UNPARSED_GIT
+    for _, tool, sub, args in _git_commands(script, taint):
+        if tool == "dynamic" and _setup_python_command(args, taint.git_bodies[script], step, steps, index, taint):
+            continue
+        unparsed = sub == UNPARSED_GIT
         moves = unparsed or (re.fullmatch(_GIT_WORKTREE_COMMANDS, sub) if tool == "git" else True)
         if tool == "git" and sub != "fetch" and not moves:
             continue
-        items, hard = _argument_items(taint, args, script, job_id, step)
+        argument_text = args
+        if tool == "dynamic":
+            # Only arguments taint an otherwise unknown executable. A direct workflow
+            # expression selecting the executable is itself an argument to the shell.
+            word = _shell_word(args, 0)
+            if (word is not None and re.search(r"[$`%]", word[0])
+                    and not EXPRESSION.search(word[0])):
+                argument_text = args[word[1]:]
+        items, hard = _argument_items(taint, argument_text, script, job_id, step)
         atoms: set[str] = set(hard)
-        if unparsed:
+        if unparsed and (tool != "dynamic" or hard or fetched or any(item.atoms for item in items)):
             atoms.add("unparsable git command")
+        if taint.exceeded:
+            atoms.add(BUDGET_ATOM)
         for item in items:
             found = set(item.atoms)
             if not default_events:
@@ -2019,7 +2328,7 @@ def _git_run_findings(path: str, job_id: str, job: dict[str, Any], step: dict[st
                     and taint.exact_head_sha(item.head_sha_text, job_id, step)):
                 continue
             atoms |= found
-        command = f"{tool} {sub}{args}".strip()
+        command = f"{tool} {sub}{args if tool != 'dynamic' else ' ' + args}".strip()
         if sub == "fetch" and tool == "git":
             fetched |= atoms
             continue
@@ -2027,6 +2336,8 @@ def _git_run_findings(path: str, job_id: str, job: dict[str, Any], step: dict[st
         if atoms:
             results.append(Finding(path, str(job_id), _step_label(step, index), "run", command,
                                    tuple(sorted(atoms)), tuple(reasons)))
+        if taint.exceeded:
+            break
     return results
 
 
