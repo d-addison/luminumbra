@@ -4780,7 +4780,8 @@ class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
             result = run_bash_script(fake + script, env=environment, capture_output=True, text=True)
             self.assertEqual(result.returncode, exit_status, result.stderr)
             arguments = result.stdout.splitlines()
-            self.assertEqual(arguments.count("--source-only"), int(source_only == "true"))
+            # Whatever the environment says, the verifier is never downgraded to source-only.
+            self.assertNotIn("--source-only", arguments)
             for flag, expected in (("--repo", "owner/repo"), ("--tag", "v1.2.3"),
                                    ("--expected-commit", "a" * 40),
                                    ("--python", "verification space/sbom-validator/Scripts/python.exe"),
@@ -4792,9 +4793,9 @@ class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
         entries = steps(verify)
         check = next(step for step in entries if "tools/release/verify_release.py" in (value(step, "run", 8) or ""))
         self.assertIsNone(value(check, "continue-on-error", 8))
-        self.assertIn("--source-only", check)
-        self.assertIn("SOURCE_ONLY: ${{ vars.ENABLE_BINARY_RELEASES != 'true' }}", check)
-        self.assertIn('"$SOURCE_ONLY" = true', check)
+        # The verifier always runs in its strict default mode, which requires both binary packages.
+        self.assertNotIn("--source-only", check)
+        self.assertNotIn("SOURCE_ONLY", check)
         upload = next(step for step in entries if "uses: actions/upload-artifact@" in step)
         self.assertEqual(value(upload, "if", 8), "${{ always() }}")
         for pin in ("verify-report.json", "if-no-files-found: error", "retention-days: 90",
@@ -5504,7 +5505,7 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
         # Bootstrap-sensitive: main must install these exact release-cut bytes.
         release_cut = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
         self.assertEqual(hashlib.sha256(release_cut.encode()).hexdigest(),
-                         "78f1540097c83ca659b68decd50cb42a22136c62b1a21aa44c8027b2241393d3")
+                         "9f72e4cb09902e6444213e87d29d6d259183c3befcc4796f4953a509599a7536")
         # The privileged cut job proves the decided commit is on main before it checks it out:
         # the sha arrives through env, must be exactly 40 lowercase hex, and the repository-bound
         # compare API must report it identical to or behind main, failing the job otherwise.
@@ -5775,6 +5776,59 @@ class WorkflowNativeRecordAttestationPolicyTests(unittest.TestCase):
                               else '--repository "${GITHUB_REPOSITORY}"', job)
 
 
+class ReleaseBinaryPackagesFailClosedTests(unittest.TestCase):
+    """Every release must ship Windows and Linux binaries; no variable may skip them."""
+
+    WORKFLOWS = ("release.yml", "release-cut.yml", "verify-release.yml")
+
+    def read(self, name):
+        return (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+
+    def test_no_workflow_consults_the_binary_release_variable(self):
+        for name in sorted(path.name for path in (ROOT / ".github/workflows").glob("*.yml")):
+            text = self.read(name)
+            with self.subTest(workflow=name):
+                self.assertNotRegex(text, r"vars\.ENABLE_BINARY_RELEASES")
+                # The CMake cache option -DENABLE_BINARY_RELEASES=ON/OFF is a different switch.
+                self.assertEqual([line for line in text.splitlines()
+                                  if "ENABLE_BINARY_RELEASES" in line and "-DENABLE_BINARY_RELEASES=" not in line],
+                                 [])
+
+    def test_binary_jobs_have_no_skip_condition_and_stay_on_hosted_runners(self):
+        release_jobs = jobs(self.read("release.yml"))
+        expected = {"binary-linux": "ubuntu-24.04", "binary-windows": "windows-2025",
+                    "publish-binaries": "ubuntu-24.04"}
+        for name, runner in expected.items():
+            with self.subTest(job=name):
+                self.assertIn(name, release_jobs)
+                job = release_jobs[name].split("\n    steps:", 1)[0]
+                self.assertIsNone(value(job, "if", 4), "a binary job must not be conditional")
+                self.assertEqual(value(job, "runs-on", 4), runner)
+        self.assertEqual(value(release_jobs["publish-binaries"], "needs", 4),
+                         "[source, binary-linux, binary-windows]")
+
+    def test_publish_requires_every_binary_job_to_succeed(self):
+        shell = jobs(self.read("release-cut.yml"))["publish"].split("        run: |\n", 1)[1]
+        loop = shell[shell.index("for job in "):shell.index("\n          done\n")]
+        for name in ("Signed source release", "Dormant binary package / Linux",
+                     "Dormant binary package / Windows", "Publish enabled binary packages"):
+            self.assertIn(f'"{name}"', loop)
+        # The only accepted conclusion is success: no skipped-job exemption remains.
+        self.assertNotIn("skipped", loop)
+        self.assertEqual(loop.count("continue"), 1)
+        self.assertIn("test \"$result\" = success; then continue; fi", loop)
+
+    def test_verify_release_never_downgrades_to_source_only(self):
+        self.assertNotIn("--source-only", self.read("verify-release.yml"))
+        self.assertNotIn("SOURCE_ONLY", self.read("verify-release.yml"))
+
+    def test_release_job_names_match_the_publish_gate(self):
+        release_jobs = jobs(self.read("release.yml"))
+        names = {value(job.split("\n    steps:", 1)[0], "name", 4) for job in release_jobs.values()}
+        self.assertTrue({"Signed source release", "Dormant binary package / Linux",
+                         "Dormant binary package / Windows", "Publish enabled binary packages"} <= names)
+
+
 class ReleaseCutRecoveryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -5866,7 +5920,7 @@ class ReleaseCutRecoveryTests(unittest.TestCase):
                    "DOWNLOAD_ERROR": str(download_error).lower(), "CALLS": calls.as_posix(),
                    "RUNNER_TEMP": root.as_posix(), "REAL_HELPER": (ROOT / "tools/release/release_cut.py").as_posix(),
                    "GITHUB_STEP_SUMMARY": os.devnull, "GITHUB_REPOSITORY": "owner/repo",
-                   "TAG": "v0.3.2-rc.1", "SHA": "a" * 40, "ENABLE_BINARY_RELEASES": "false"}
+                   "TAG": "v0.3.2-rc.1", "SHA": "a" * 40}
             cut_env = {"BUILD_ACTION": "", "RESUME_RUN_ID": "", "MISSING_DRAFT": ""}
             result = None
             if resume:
@@ -6437,6 +6491,7 @@ POLICY_CLASS_PARTITIONS = {
     "WorkflowReleaseRecordsPolicyTests": "0",
     "WorkflowNativeRecordAttestationPolicyTests": "0",
     "ReleaseCutRecoveryTests": "0",
+    "ReleaseBinaryPackagesFailClosedTests": "0",
     "MutableHelperIsolationTests": "0",
     "WorkflowTestingConfigurePolicyTests": "0",
     "WorkflowPartitionSelectionTests": "0",

@@ -43,9 +43,9 @@ untracked sidecar. Subdirectories, Git metadata directories, and bare repositori
 are refused. The root check uses Git's worktree status and relative prefix, so
 MSYS Git and native Windows Python need not share an absolute path spelling.
 This is not the source-release path: Git text normalization and export attributes
-can make checkout files differ from the archive. Existing dormant binary jobs retain
+can make checkout files differ from the archive. The binary package jobs retain
 their staged-directory inventory; exact binary archive membership is outside
-the source validation gate. Binary release activation remains a separate gate.
+the source validation gate.
 
 The validator combines the [pinned official schema](spdx/README.md) with checks
 for this tool's single-package profile: timestamps, SHA-1/SHA-256, unique IDs and
@@ -305,8 +305,8 @@ on the self-hosted Windows runner from trusted refs only: manual dispatches use
 `main` or `devel`, and automatic runs require a successful same-repository cut on
 the default branch. Trusted workflow code is checked out separately from the
 committed verdicts extracted at the expected commit. The workflow installs the
-pinned SBOM validator dependencies and passes `--source-only` exactly when
-`vars.ENABLE_BINARY_RELEASES != 'true'`.
+pinned SBOM validator dependencies and always verifies in the strict default mode:
+it never passes `--source-only`, so a release without both binary packages fails.
 
 The workflow file must also exist on `main` before `workflow_run` and manual
 dispatch can fire. Its `verify-release-<tag>` artifact retains `verify-report.json`
@@ -330,9 +330,9 @@ verifies the provenance and SBOM attestations with `gh attestation verify --sour
 `sourceRepositoryDigest` must equal the expected commit, and `buildSignerDigest` must
 equal it when present. Malformed responses are reported as FAIL checks.
 
-The default mode requires binary packages and matches the release workflow when
-`vars.ENABLE_BINARY_RELEASES == 'true'`. Project policy requires Windows and Linux
-binaries for every release, so use this strict default for normal releases. For each
+The default mode requires binary packages and matches the release workflow, whose
+binary jobs always run. Project policy requires Windows and Linux
+binaries for every release, so use this strict default for every release. For each
 of Linux and Windows the release must hold
 the package named by CPack (`luminumbra-X.Y.Z-Linux-x86_64.tar.gz`,
 `luminumbra-X.Y.Z-Windows-AMD64.zip`; the name uses the numeric `X.Y.Z` even for a
@@ -346,8 +346,8 @@ SBOM attestation, and its attested predicate must equal the downloaded SPDX side
 replaced sidecar with a rewritten checksum file fails. Pass `--verdicts DIR` with the native
 `luminumbra.verdict.v1` files written by the engine's capture runs; see below.
 
-Use `--source-only` only to verify the source-only output produced when
-`ENABLE_BINARY_RELEASES` is not `'true'`. This explicit mode requires exactly the
+Use `--source-only` only to inspect a historical source-only release or a manual tag-push
+draft that lacks binaries; no workflow passes it. This explicit mode requires exactly the
 source archive, source SPDX file and `SHA256SUMS`, with the same source checksum,
 package and attestation checks. Any binary package, platform SPDX file, platform
 checksum file or other unexpected asset fails verification, including partial
@@ -358,7 +358,7 @@ python3 tools/release/verify_release.py --repo OWNER/NAME --tag vX.Y.Z \
   --expected-commit <40-hex commit> --out verify-out \
   --python /path/to/sbom-venv/bin/python --verdicts docs/release-gates/verdicts/vX.Y.Z
 python3 tools/release/verify_release.py ... --dry-run-plan   # print commands only
-python3 tools/release/verify_release.py ... --source-only    # binary jobs disabled
+python3 tools/release/verify_release.py ... --source-only    # historical source-only release
 python3 tools/release/test_verify_release.py                 # offline, fake runner
 ```
 
@@ -629,12 +629,13 @@ the `RELEASE_PR_TOKEN` secret (a fine-grained personal access token for this
 repository only, with Contents and Pull requests read and write permission),
 the `RELEASE_SIGNING_KEY` secret (an SSH private signing key registered for
 GitHub signature verification), and `RELEASE_SIGNER_NAME` / `RELEASE_SIGNER_EMAIL`
-variables identifying that signer. Set `ENABLE_BINARY_RELEASES=true` to include
-binary packages in automatic publication. The cut dispatches `release.yml` at the signed
+variables identifying that signer. Binary packages are not optional: no repository
+variable switches them off. The cut dispatches `release.yml` at the signed
 tag, so the run sees the tag as its ref exactly as for a tag push. A separate `publish`
 job in the release-cut workflow waits for that run and publishes the draft only
-after the source job succeeded and the binary package upload job succeeded or was
-skipped with binary releases disabled. RCs are prereleases and finals are marked latest.
+after the source job, the Linux and Windows binary package jobs and the binary package
+upload job all succeeded; a skipped, cancelled or missing job leaves the draft
+unpublished. RCs are prereleases and finals are marked latest.
 Manual tag pushes continue to create drafts for owner publication; `release.yml` never publishes.
 
 ## Automatic release records

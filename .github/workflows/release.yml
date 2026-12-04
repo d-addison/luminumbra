@@ -122,7 +122,6 @@ jobs:
 
   binary-linux:
     name: Dormant binary package / Linux
-    if: vars.ENABLE_BINARY_RELEASES == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     permissions:
@@ -163,7 +162,6 @@ jobs:
 
   binary-windows:
     name: Dormant binary package / Windows
-    if: vars.ENABLE_BINARY_RELEASES == 'true'
     runs-on: windows-2025
     timeout-minutes: 90
     permissions:
@@ -209,7 +207,6 @@ jobs:
 
   publish-binaries:
     name: Publish enabled binary packages
-    if: vars.ENABLE_BINARY_RELEASES == 'true'
     needs: [source, binary-linux, binary-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
