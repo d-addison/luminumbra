@@ -14,6 +14,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
+import time
 
 sys.path.append(str(Path(__file__).resolve().parent))
 import validate_release_gates as gates
@@ -22,19 +24,65 @@ import validate_release_gates as gates
 BINARIES = ("luminumbra_client_app", "luminumbra_server_app")
 IDENTITY_KEYS = frozenset({"version", "numeric", "prerelease", "git_sha", "authority_rules_revision"})
 OUTPUT_LIMIT = gates.RECORD_LIMIT
+READ_CHUNK = 64 * 1024
 
 
-def run_binary(command: list[str], timeout: float) -> tuple[int, bytes]:
-    """Run one bounded invocation; a hang, launch error or oversized output is a failure."""
+def run_binary(command: list[str], timeout: float, limit: int | None = None) -> tuple[int, bytes]:
+    """Run one bounded invocation; a hang, launch error or oversized output is a failure.
+
+    Stdout is read in a helper thread that stops after limit + 1 bytes, so a binary that
+    streams forever is killed and reaped as soon as it passes the cap instead of filling
+    runner memory until the timeout. One code path serves POSIX and Windows pipes.
+    """
+    label = f"{Path(command[0]).name} {command[1]}"
+    limit = OUTPUT_LIMIT if limit is None else limit
     try:
-        done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, timeout=timeout, check=False)
-    except subprocess.TimeoutExpired as error:
-        raise gates.GateError(f"{Path(command[0]).name} {command[1]} timed out") from error
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, bufsize=0)
     except OSError as error:
         raise gates.GateError(f"{Path(command[0]).name} could not start: {error}") from error
+    chunks: list[bytes] = []
+    finished = threading.Event()
+
+    def read_capped() -> None:
+        received = 0
+        try:
+            while received <= limit:
+                chunk = process.stdout.read(min(READ_CHUNK, limit + 1 - received))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                received += len(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            finished.set()
+
+    reader = threading.Thread(target=read_capped, daemon=True)
+    reader.start()
+    deadline = time.monotonic() + timeout
+    failure = None
+    try:
+        if not finished.wait(timeout):
+            failure = f"{label} timed out"
+        elif sum(map(len, chunks)) > limit:
+            failure = f"{label} printed more than {limit} bytes"
+        else:
+            try:
+                process.wait(max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                failure = f"{label} timed out"
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        reader.join(5.0)
+        if not reader.is_alive():
+            process.stdout.close()
+    if failure is not None:
+        raise gates.GateError(failure)
     # The Windows C runtime writes text-mode newlines as CRLF.
-    return done.returncode, done.stdout.replace(b"\r\n", b"\n")
+    return process.returncode, b"".join(chunks).replace(b"\r\n", b"\n")
 
 
 def binary_path(root: Path, name: str) -> Path:
