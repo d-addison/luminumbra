@@ -574,15 +574,16 @@ class ActiveProcesses:
     def register(self, process: subprocess.Popen) -> None:
         """Track a started process; after stop() it is killed and refused instead."""
         with self._lock:
+            self._active.add(process)
             if not self._stopping:
-                self._active.add(process)
                 return
         self._shutdown([process], 0.0, 0.0)
         raise LaneInterrupted
 
     def release(self, process: subprocess.Popen) -> None:
         with self._lock:
-            self._active.discard(process)
+            if process.poll() is not None:
+                self._active.discard(process)
 
     def stop(self, grace: float = INTERRUPT_GRACE_SECONDS) -> None:
         """Refuse new processes and stop the active ones, with their process trees, and reap them.
@@ -594,30 +595,32 @@ class ActiveProcesses:
             repeated = self._stopping
             self._stopping = True
             active = list(self._active)
-            self._active.clear()
         if repeated:
             grace = 0.0
         self._shutdown(active, grace, min(grace, TERMINATE_GRACE_SECONDS))
 
-    @staticmethod
-    def _shutdown(processes: list[subprocess.Popen], grace: float, terminate_grace: float) -> None:
+    def _shutdown(self, processes: list[subprocess.Popen], grace: float, terminate_grace: float) -> None:
         """Graceful interrupt, one shared deadline, then SIGTERM, then SIGKILL of every group."""
-        for process in processes:
-            _interrupt(process)
-        survivors = _wait_all(processes, grace)
-        for process in survivors:
-            _stop_tree(process, force=False)
-        _wait_all(survivors, terminate_grace)
-        # Whatever is left of every test's group dies now, including descendants of a test
-        # that exited on its own. The leader is reaped only afterwards, so its pid stays
-        # reserved for the group until the signal was delivered.
-        for process in processes:
-            _stop_tree(process, force=True)
-        for process in processes:
-            try:
-                process.wait(timeout=REAP_SECONDS)
-            except subprocess.TimeoutExpired:
-                pass
+        try:
+            for process in processes:
+                _interrupt(process)
+            survivors = _wait_all(processes, grace)
+            for process in survivors:
+                _stop_tree(process, force=False)
+            _wait_all(survivors, terminate_grace)
+        finally:
+            # Even a second interrupt must kill every group before waiting for any leader.
+            # Include descendants of tests that exited during the graceful phases.
+            for process in processes:
+                _stop_tree(process, force=True)
+            for process in processes:
+                try:
+                    process.wait(timeout=REAP_SECONDS)
+                except subprocess.TimeoutExpired:
+                    pass
+                finally:
+                    # A timed-out reap retains ownership for the next stop().
+                    self.release(process)
 
 
 def _drain(stream, chunks: list[bytes]) -> None:
@@ -642,14 +645,15 @@ def _run_python_test_buffered(root: Path, command: tuple[str, ...],
     descendant outside that group still holds the pipe, reports the output read so far.
     """
     started = time.monotonic()
+    chunks: list[bytes] = []
+    reader = None
+    note = ""
     process = subprocess.Popen([sys.executable, "-B", *command], cwd=root, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **_new_group_kwargs())
-    chunks: list[bytes] = []
-    reader = threading.Thread(target=_drain, args=(process.stdout, chunks), daemon=True)
-    reader.start()
-    note = ""
     try:
         processes.register(process)
+        reader = threading.Thread(target=_drain, args=(process.stdout, chunks), daemon=True)
+        reader.start()
         process.wait()
         reader.join(INTERRUPT_DRAIN_SECONDS if processes.stopping else PIPE_DRAIN_SECONDS)
         if reader.is_alive():
@@ -662,7 +666,7 @@ def _run_python_test_buffered(root: Path, command: tuple[str, ...],
         # which interrupts it gracefully first; it stays registered until then.
         if process.poll() is not None:
             processes.release(process)
-            if not reader.is_alive() and process.stdout is not None:
+            if (reader is None or not reader.is_alive()) and process.stdout is not None:
                 process.stdout.close()
     output = b"".join(chunks).decode("utf-8", errors="replace") + note
     return process.returncode, output, time.monotonic() - started

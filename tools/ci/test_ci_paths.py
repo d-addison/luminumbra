@@ -1195,15 +1195,186 @@ class PythonTestsRunnerTests(unittest.TestCase):
         processes = gate.ActiveProcesses()
         finished = FakeProcess()
         processes.register(finished)
+        finished.exited.set()
+        finished.wait()
         processes.release(finished)
         interrupt_patch, stop_patch = fake_signals()
         with interrupt_patch, stop_patch:
             processes.stop()
         self.assertEqual(finished.calls, [])
 
+    def test_release_keeps_a_running_process_registered(self):
+        processes = gate.ActiveProcesses()
+        child = FakeProcess(stubborn=True)
+        processes.register(child)
+        processes.release(child)
+        self.assertEqual(processes._active, {child})
+        interrupt_patch, stop_patch = fake_signals()
+        with interrupt_patch, stop_patch:
+            processes.stop(0.0)
+        self.assertEqual(child.calls, ["SIGINT", "SIGTERM", "SIGKILL"])
+        self.assertEqual(processes._active, set())
+
+    def test_reap_timeout_retains_target_for_repeated_stop(self):
+        processes = gate.ActiveProcesses()
+        child = FakeProcess(stubborn=True)
+        processes.register(child)
+        with patch.object(gate, "_interrupt"), patch.object(gate, "_stop_tree"), \
+                patch.object(gate, "_wait_all", return_value=[child]), \
+                patch.object(child, "wait", side_effect=subprocess.TimeoutExpired("fake", gate.REAP_SECONDS)):
+            processes.stop(0.0)
+        self.assertEqual(processes._active, {child})
+        interrupt_patch, stop_patch = fake_signals()
+        with interrupt_patch, stop_patch, patch.object(gate, "_wait_all", wraps=gate._wait_all) as waits:
+            processes.stop()
+        self.assertTrue(all(call.args[1] == 0.0 for call in waits.call_args_list))
+        self.assertEqual(child.calls, ["SIGINT", "SIGTERM", "SIGKILL"])
+        self.assertEqual(processes._active, set())
+
+    def test_late_registration_interrupted_during_cleanup_keeps_ownership_until_reap(self):
+        processes = gate.ActiveProcesses()
+        processes.stop()
+        child = FakeProcess(stubborn=True)
+        registered = []
+        original_wait = child.wait
+
+        def wait(timeout=None):
+            registered.append(child in processes._active)
+            return original_wait(timeout=timeout)
+
+        interrupt_patch, stop_patch = fake_signals()
+        with interrupt_patch, stop_patch, patch.object(child, "wait", wait), \
+                patch.object(gate, "_wait_all", side_effect=KeyboardInterrupt("late cleanup")), \
+                self.assertRaisesRegex(KeyboardInterrupt, "late cleanup"):
+            processes.register(child)
+        self.assertEqual(registered, [True])
+        self.assertEqual(child.calls, ["SIGINT", "SIGKILL"])
+        self.assertEqual(processes._active, set())
+
     # ---- Real processes: the interrupt must reach the whole tree of each test. ----
 
     POSIX_ONLY = unittest.skipUnless(os.name == "posix", "process groups and signals are POSIX only")
+
+    def reap_child(self, process):
+        """Keep a failing regression from leaving its real child or output pipe behind."""
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        if process.stdout is not None:
+            process.stdout.close()
+
+    def test_second_interrupt_during_grace_kills_and_reaps_all_targets(self):
+        for phase in ("interrupt", "terminate"):
+            with self.subTest(phase=phase):
+                self.assert_interrupted_grace_reaps_targets(phase)
+
+    def assert_interrupted_grace_reaps_targets(self, phase):
+        processes = gate.ActiveProcesses()
+        children = []
+        body = (
+            "import signal, time\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "if hasattr(signal, 'SIGBREAK'):\n"
+            "    signal.signal(signal.SIGBREAK, signal.SIG_IGN)\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        for _ in range(2):
+            child = subprocess.Popen([sys.executable, "-I", "-B", "-c", body],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     **gate._new_group_kwargs())
+            self.addCleanup(self.reap_child, child)
+            children.append(child)
+            processes.register(child)
+            self.assertEqual(child.stdout.readline().strip(), b"ready")
+
+        registered_during_grace = []
+        registered_during_reap = []
+        killed = []
+        original_stop = gate._stop_tree
+
+        def interrupted_wait(targets, timeout):
+            registered_during_grace.append(set(processes._active))
+            if phase == "terminate" and len(registered_during_grace) == 1:
+                return targets
+            raise KeyboardInterrupt("second interrupt")
+
+        def stop_tree(child, force):
+            if force:
+                killed.append(child)
+            original_stop(child, force)
+
+        def observe_wait(child, original):
+            def wait(timeout=None):
+                self.assertEqual(set(killed), set(children), "reaping started before all trees were killed")
+                registered_during_reap.append(child in processes._active)
+                return original(timeout=timeout)
+            return wait
+
+        with contextlib.ExitStack() as stack:
+            for child in children:
+                stack.enter_context(patch.object(child, "wait", observe_wait(child, child.wait)))
+            stack.enter_context(patch.object(gate, "_wait_all", interrupted_wait))
+            stack.enter_context(patch.object(gate, "_stop_tree", stop_tree))
+            with self.assertRaisesRegex(KeyboardInterrupt, "second interrupt"):
+                processes.stop()
+        self.assertTrue(all(child.returncode is not None for child in children),
+                        "the second interrupt left a child running or unreaped")
+        self.assertEqual(registered_during_grace, [set(children)] * (1 if phase == "interrupt" else 2))
+        self.assertEqual(registered_during_reap, [True, True])
+        self.assertEqual(processes._active, set())
+        for child in children:
+            self.assertFalse(pid_alive(child.pid), "a child survived cleanup")
+
+    def test_reader_start_failure_still_terminates_and_reaps_test(self):
+        for failure in (RuntimeError, KeyboardInterrupt):
+            for boundary in ("construct", "start", "started"):
+                for tail in (False, True):
+                    with self.subTest(failure=failure.__name__, boundary=boundary, tail=tail):
+                        self.assert_reader_failure_reaps_test(failure, boundary, tail)
+
+    def assert_reader_failure_reaps_test(self, failure, boundary, tail):
+        command = self.script("test_reader_start.py", "import time\ntime.sleep(30)\n")
+        children = []
+        original_popen = subprocess.Popen
+        original_init = threading.Thread.__init__
+        original_start = threading.Thread.start
+
+        def spawn(*args, **kwargs):
+            child = original_popen(*args, **kwargs)
+            # Windows tree cleanup also spawns taskkill, which owns its own wait.
+            if kwargs.get("cwd") == self.root:
+                children.append(child)
+                self.addCleanup(self.reap_child, child)
+            return child
+
+        def initialize(thread, *args, **kwargs):
+            if boundary == "construct" and kwargs.get("daemon"):
+                raise failure("reader start failed")
+            original_init(thread, *args, **kwargs)
+
+        def start(thread):
+            if boundary in ("start", "started") and thread.daemon:
+                if boundary == "started":
+                    original_start(thread)
+                raise failure("reader start failed")
+            return original_start(thread)
+
+        with patch.object(gate.subprocess, "Popen", spawn), \
+                patch.object(threading.Thread, "__init__", initialize), \
+                patch.object(threading.Thread, "start", start), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            serial_only = (command,) if tail else ()
+            if failure is KeyboardInterrupt:
+                self.assertEqual(gate.run_python_tests(self.root, [command], 2, serial_only), 130)
+            else:
+                with self.assertRaisesRegex(failure, "reader start failed"):
+                    gate.run_python_tests(self.root, [command], 2, serial_only)
+        self.assertEqual(len(children), 1)
+        self.assertIsNotNone(children[0].returncode,
+                             "reader-start failure left the test running or unreaped")
 
     def interrupt_once_started(self, markers, failsafe=30.0):
         """An as_completed stand-in that raises KeyboardInterrupt once every marker file exists."""
