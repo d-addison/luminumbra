@@ -298,17 +298,37 @@ class ShaderCacheEvidenceTest(unittest.TestCase):
         info = os.lstat(path)
         for mode, inode in ((stat.S_IFLNK | 0o777, info.st_ino),
                             (info.st_mode, info.st_ino + 1)):
-            changed = list(info)
-            changed[0], changed[1] = mode, inode
+            # os.stat_result(sequence) drops the Windows-only st_file_attributes field (it
+            # reads back as None), so build the named identity explicitly on every host.
+            named = SimpleNamespace(st_mode=mode, st_ino=inode, st_dev=info.st_dev,
+                                    st_size=info.st_size,
+                                    st_file_attributes=getattr(info, 'st_file_attributes', 0))
             with self.subTest(mode=mode, inode=inode):
                 with mock.patch.object(checker.os, 'O_NOFOLLOW', 0, create=True):
-                    with mock.patch.object(checker.os, 'lstat', return_value=os.stat_result(changed)):
+                    with mock.patch.object(checker.os, 'lstat', return_value=named):
                         self.assertEqual(self.cli('--cold', str(path))[0], 2)
 
     def test_lstat_failure_releases_the_open_stream(self):
         path = self.log(COLD)
         with mock.patch.object(checker.os, 'lstat', side_effect=PermissionError('denied')):
             self.assertEqual(self.cli('--cold', str(path))[0], 2)
+
+    def test_unexpected_validation_errors_still_release_the_open_stream(self):
+        # A non-OSError raised while validating the opened descriptor must not leak it; on
+        # Windows a leaked handle also blocks removing the log (WinError 32).
+        path = self.log(COLD)
+        source = path.open('rb')
+        original_fdopen = os.fdopen
+
+        def wrap(descriptor, mode):
+            original_fdopen(descriptor, mode).close()
+            return source
+
+        with mock.patch.object(checker.os, 'fdopen', side_effect=wrap):
+            with mock.patch.object(checker.os, 'lstat', side_effect=RuntimeError('unexpected')):
+                with self.assertRaises(RuntimeError):
+                    checker.open_input(str(path))
+        self.assertTrue(source.closed)
 
     def test_unknown_identity_and_reparse_points_are_refused(self):
         path = self.log(COLD)

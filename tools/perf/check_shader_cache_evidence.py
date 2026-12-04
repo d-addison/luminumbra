@@ -65,13 +65,15 @@ def open_input(path, limit=None):
             # does not), and refuses links where O_NOFOLLOW is unavailable.
             named = os.lstat(path)
             if (not stat.S_ISREG(info.st_mode) or not stat.S_ISREG(named.st_mode)
-                    or getattr(named, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or (getattr(named, 'st_file_attributes', 0) or 0)
+                    & stat.FILE_ATTRIBUTE_REPARSE_POINT
                     or not info.st_ino or not named.st_ino
                     or (info.st_dev, info.st_ino) != (named.st_dev, named.st_ino)):
                 raise InputError(f'input is not a regular file or changed: {path}')
             if info.st_size > limit:
                 raise InputError(f'input exceeds {limit} byte cap: {path}')
-        except (OSError, InputError):
+        except BaseException:
+            # Any validation failure, not only OSError, must release the opened stream.
             source.close()
             raise
         return source
