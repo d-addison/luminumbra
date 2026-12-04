@@ -3,12 +3,14 @@
 
 Links use github.com/d-addison/luminumbra/blob/<sha>/<path> (or tree).
 Absent commits and unavailable trees fail separately from broken paths.
---fetch-missing opts into one blobless depth-one fetch per absent commit and
-one blobless depth-one commit fetch, without negotiation, per commit whose root
-or ancestor trees are unavailable. Requests name commits, never tree IDs, so
-remotes that refuse arbitrary object IDs still serve them. Fetching is
+--fetch-missing opts into one blobless depth-one fetch per commit that is absent
+or whose root or ancestor trees are unavailable. Requests name commits, never tree
+IDs, so remotes that refuse arbitrary object IDs still serve them. Fetching is
 deterministic: a pinned commit is reachable from the remote or reported by name.
-It is opt-in because it writes to the clone's object store; CI workspaces are throwaway.
+Fetches go into a temporary repository that probes read as an alternate object
+store and that is deleted afterwards, so the checked clone keeps its refs, history,
+object store and shallow boundary exactly as they were; a depth-limited fetch into
+the clone itself would graft the pinned commit as parentless in a full-history clone.
 Object probes never fetch implicitly, including in partial clones.
 """
 
@@ -18,9 +20,11 @@ import errno
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from urllib.parse import unquote
 
 
@@ -64,13 +68,81 @@ class Finding:
         return f"{prefix} commit {commit} has no path {self.link.path!r}"
 
 
-def git(root, *arguments, network=False):
+def git(root, *arguments, network=False, alternate=None, config=()):
     environment = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
     if not network:
         # Older Git ignores GIT_NO_LAZY_FETCH; block transports for probes too.
         environment["GIT_ALLOW_PROTOCOL"] = "none"
+    if alternate:
+        environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.pathsep.join(
+            filter(None, (environment.get("GIT_ALTERNATE_OBJECT_DIRECTORIES"), alternate)))
+    if config:
+        count = int(environment.get("GIT_CONFIG_COUNT") or 0)
+        for offset, (key, value) in enumerate(config):
+            environment[f"GIT_CONFIG_KEY_{count + offset}"] = key
+            environment[f"GIT_CONFIG_VALUE_{count + offset}"] = value
+        environment["GIT_CONFIG_COUNT"] = str(count + len(config))
     return subprocess.run(["git", *arguments], cwd=root, env=environment,
                           capture_output=True, check=False)
+
+
+class ScratchStore:
+    """Temporary bare repository that receives the run's bounded fetches.
+
+    A depth-limited fetch writes a shallow boundary into the repository that
+    receives it, which would graft an already-present pinned commit as parentless
+    in the checked clone. Fetching here instead leaves the clone untouched;
+    probes read this store as an alternate, and close() deletes it.
+    """
+
+    # Transport settings of the checked clone (credentials, proxies) that a fresh
+    # repository would otherwise lack; the values travel by environment, not argv.
+    TRANSPORT = re.compile(r"^(http\.|credential\.|protocol\.|core\.sshcommand$)")
+
+    def __init__(self, root, remote):
+        self.root = root
+        self.remote = remote
+        self.path = None
+
+    @property
+    def objects(self):
+        return os.path.join(self.path, "objects") if self.path else None
+
+    def _open(self):
+        if self.path:
+            return True
+        resolved = git(self.root, "ls-remote", "--get-url", self.remote)
+        address = resolved.stdout.decode(errors="replace").strip() if resolved.returncode == 0 else self.remote
+        candidate = Path(self.root, address)
+        if candidate.exists():
+            address = str(candidate.resolve())  # a relative path is relative to the clone
+        self.path = tempfile.mkdtemp(prefix="pinned-links-")
+        if (git(self.path, "init", "-q", "--bare").returncode != 0
+                or git(self.path, "remote", "add", "origin", address).returncode != 0):
+            return False
+        return True
+
+    def fetch(self, commit):
+        """Fetch one commit and its trees; True only when Git reports success."""
+        if not self._open():
+            return False
+        settings = git(self.root, "config", "-z", "--get-regexp", r"^(http|credential|protocol|core)\.")
+        config = []
+        for entry in settings.stdout.split(b"\0") if settings.returncode == 0 else ():
+            key, _, value = entry.decode(errors="replace").partition("\n")
+            if self.TRANSPORT.match(key):
+                config.append((key, value))
+        fetched = git(self.path, "fetch", "--no-tags", "--depth=1", "--filter=blob:none", "origin", commit,
+                      network=True, config=config)
+        return fetched.returncode == 0
+
+    def close(self):
+        if self.path:
+            def writable(function, path, _):
+                os.chmod(path, stat.S_IWUSR | stat.S_IRUSR | stat.S_IXUSR)
+                function(path)
+            shutil.rmtree(self.path, onerror=writable)
+            self.path = None
 
 
 def read_text(path):
@@ -129,20 +201,31 @@ def scan(root):
 
 
 def check_links(root, links, fetch_missing=False, remote="origin"):
+    store = ScratchStore(root, remote)
+    try:
+        return _check_links(root, links, fetch_missing, store)
+    finally:
+        store.close()
+
+
+def _check_links(root, links, fetch_missing, store):
     available = {}
     exists = {}
     tree_fetches = {}
     findings = []
 
+    def probe_git(*arguments):
+        return git(root, *arguments, alternate=store.objects)
+
     def present(object_name):
-        return git(root, "cat-file", "-e", object_name).returncode == 0
+        return probe_git("cat-file", "-e", object_name).returncode == 0
 
     def path_exists(link):
         object_name = f"{link.commit}:{link.path}"
         if present(object_name):
             return True
         # Blobless fetches omit contents; resolving a tree entry needs no blob.
-        return git(root, "rev-parse", "--verify", object_name).returncode == 0
+        return probe_git("rev-parse", "--verify", object_name).returncode == 0
 
     def probe(link):
         """Classify a link as ok, broken or missing (trees to fetch).
@@ -152,7 +235,7 @@ def check_links(root, links, fetch_missing=False, remote="origin"):
         """
         if link.path and path_exists(link):
             return "ok"
-        if git(root, "ls-tree", "-z", "--full-tree", "--name-only", link.commit).returncode != 0:
+        if probe_git("ls-tree", "-z", "--full-tree", "--name-only", link.commit).returncode != 0:
             return "missing"
         if not link.path:
             return "ok"
@@ -160,7 +243,7 @@ def check_links(root, links, fetch_missing=False, remote="origin"):
         directories = parts if link.path.endswith("/") else parts[:-1]
         for count in range(1, len(directories) + 1):
             prefix = "/".join(directories[:count])
-            entry = git(root, "ls-tree", "-z", "--full-tree", link.commit, "--", prefix)
+            entry = probe_git("ls-tree", "-z", "--full-tree", link.commit, "--", prefix)
             fields = entry.stdout.split(b"\t", 1)[0].split()
             if entry.returncode != 0 or len(fields) != 3 or fields[1] != b"tree":
                 return "broken"
@@ -171,12 +254,9 @@ def check_links(root, links, fetch_missing=False, remote="origin"):
     def fetch_trees(commit):
         """Fetch one commit's trees once; True only when Git reports success."""
         if commit not in tree_fetches:
-            # A commit already present locally is a negotiated "have", so a plain fetch of it
-            # sends nothing. Skipping negotiation makes the remote send its trees, and asking
-            # for the commit (not a tree ID) works on remotes that refuse arbitrary object IDs.
-            fetched = git(root, "-c", "fetch.negotiationAlgorithm=noop", "fetch", "--no-tags",
-                          "--depth=1", "--filter=blob:none", remote, commit, network=True)
-            tree_fetches[commit] = fetched.returncode == 0
+            # The scratch repository has no copy of the commit, so the remote sends its trees.
+            # Asking for the commit (not a tree ID) works on remotes that refuse arbitrary object IDs.
+            tree_fetches[commit] = store.fetch(commit)
         return tree_fetches[commit]
 
     def resolve(link):
@@ -196,10 +276,8 @@ def check_links(root, links, fetch_missing=False, remote="origin"):
         if link.commit not in available:
             present_commit = present(link.commit + "^{commit}")
             if not present_commit and fetch_missing:
-                fetched = git(root, "fetch", "--no-tags", "--depth=1", "--filter=blob:none", remote, link.commit,
-                              network=True)
-                present_commit = present(link.commit + "^{commit}")
-                present_commit = present_commit and fetched.returncode == 0
+                fetched = store.fetch(link.commit)
+                present_commit = fetched and present(link.commit + "^{commit}")
                 # The fetch sent this commit's trees; repeating it would ask for the same thing.
                 tree_fetches[link.commit] = present_commit
             available[link.commit] = present_commit
