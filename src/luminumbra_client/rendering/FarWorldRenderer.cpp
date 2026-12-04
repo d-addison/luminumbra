@@ -1,5 +1,7 @@
 #include "FarWorldRenderer.h"
+#include "FarWorldHandoffRenderer.h"
 #include "core/JobSystem.h"
+#include "core/Log.h"
 #include "luminumbra_client/rendering/FarVolumeBuildQueue.h"
 #include "luminumbra_client/rendering/FarVolumeGpuBackend.h"
 #include "luminumbra_client/rendering/FarVolumeResidency.h"
@@ -33,6 +35,76 @@
 
 namespace Luminumbra::Rendering {
 using namespace World;
+
+void FarWorldTerrainCoverage::Clear() noexcept {
+    for (auto& tier : entries_)
+        for (auto& entry : tier)
+            entry.present = false;
+}
+
+void FarWorldTerrainCoverage::Begin(const std::array<double, 3>& camera) noexcept {
+    Clear();
+    camera_ = camera;
+}
+
+void FarWorldTerrainCoverage::RecordSubmitted(const FarVolumeDrawRecord& record) noexcept {
+    const auto& key = record.identity.key;
+    if (key.tier == 0 || key.tier > World::kFarTierCount || record.terrain_indices == 0)
+        return;
+    const auto edge = World::kFarTierTable[key.tier - 1].tile_edge_meters;
+    const auto offset_x = static_cast<double>(key.tx) * edge - camera_[0];
+    const auto offset_z = static_cast<double>(key.tz) * edge - camera_[2];
+    const auto distance_x = std::max({offset_x, -offset_x - edge, 0.0});
+    const auto distance_z = std::max({offset_z, -offset_z - edge, 0.0});
+    if (std::hypot(distance_x, distance_z) > record.horizontal_outer_clip_meters)
+        return;
+    entries_[key.tier - 1][Slot(key.tx, key.tz)] = {
+        key, record.request.span, record.arrival, record.horizontal_outer_clip_meters, true};
+}
+
+bool FarWorldTerrainCoverage::Covers(const std::array<double, 3>& position) const noexcept {
+    for (const auto coordinate : position)
+        if (!std::isfinite(coordinate) ||
+            std::abs(coordinate) > World::kFarVolumeExactCoordinateLimitMeters)
+            return false;
+    const std::array relative{
+        position[0] - camera_[0], position[1] - camera_[1], position[2] - camera_[2]};
+    // Coordinates are bounded before arithmetic. Match the fragment's squared
+    // distance comparisons once per tree, without a square root per tier.
+    const double horizontal_squared = relative[0] * relative[0] + relative[2] * relative[2];
+    const double spatial_squared = horizontal_squared + relative[1] * relative[1];
+    if (!std::isfinite(spatial_squared) ||
+        spatial_squared < kFarWorldInnerRadiusMeters * kFarWorldInnerRadiusMeters)
+        return false;
+    for (std::size_t tier = 0; tier < World::kFarTierCount; ++tier) {
+        const auto edge = World::kFarTierTable[tier].tile_edge_meters;
+        const auto tile_x = static_cast<std::int64_t>(std::floor(position[0] / edge));
+        const auto tile_z = static_cast<std::int64_t>(std::floor(position[2] / edge));
+        const auto& entry = entries_[tier][Slot(tile_x, tile_z)];
+        if (!entry.present || entry.key.tx != tile_x || entry.key.tz != tile_z ||
+            position[1] < static_cast<double>(entry.span.min_y) ||
+            position[1] > static_cast<double>(entry.span.max_y) || !(entry.outer_radius > 0) ||
+            horizontal_squared > entry.outer_radius * entry.outer_radius)
+            continue;
+        const std::array local{
+            static_cast<float>(position[0] - static_cast<double>(tile_x) * edge),
+            static_cast<float>(position[1] - static_cast<double>(entry.span.min_y)),
+            static_cast<float>(position[2] - static_cast<double>(tile_z) * edge)};
+        if (!FarWorldArrivalReplaces(entry.arrival,
+                                     static_cast<float>(edge),
+                                     local,
+                                     entry.span.min_y,
+                                     relative[0],
+                                     relative[2]))
+            return true;
+    }
+    return false;
+}
+
+std::size_t FarWorldTerrainCoverage::Slot(std::int64_t tile_x, std::int64_t tile_z) noexcept {
+    return static_cast<std::size_t>((static_cast<std::uint64_t>(tile_x) & 7u) +
+                                    8u * (static_cast<std::uint64_t>(tile_z) & 7u));
+}
 
 FarWorldSelection SelectFarWorld(FarWorldMode requested,
                                  FarWorldPurpose purpose,
@@ -215,19 +287,196 @@ FarWorldRenderer::BindFixture(JobSystem& jobs,
         throw;
     }
 }
+FarWorldRefusal FarWorldRenderer::BindSession(JobSystem& jobs,
+                                              std::uint64_t epoch,
+                                              FarCaveMode caves,
+                                              FarVolumeNumericProfile numeric,
+                                              const FarWorldExperimentalLimits& limits) {
+    CheckOwner();
+    Drain();
+    if (!requested_caves_) {
+        return refusal_ = FarWorldRefusal::InvalidCavePolicy;
+    }
+    if (!limits.Complete()) {
+        return refusal_ = FarWorldRefusal::MissingLimits;
+    }
+    if (!epoch || (numeric != FarVolumeNumericProfile::RawFloat &&
+                   numeric != FarVolumeNumericProfile::LegacySigned16)) {
+        return refusal_ = FarWorldRefusal::InvalidRequests;
+    }
+    if (caves != FarCaveMode::BandLimited && caves != FarCaveMode::BoxFiltered) {
+        return refusal_ = FarWorldRefusal::InvalidCavePolicy;
+    }
+    if (caves != *requested_caves_) {
+        return refusal_ = FarWorldRefusal::CavePolicyMismatch;
+    }
+    if (!driver_ || !driver_->ValidContext()) {
+        return refusal_ = FarWorldRefusal::BackendUnavailable;
+    }
+    if (limits.budgets.bytes.back() <
+        sizeof(*this) + sizeof(FarWorldHandoffRenderer) + sizeof(FarVolumeHandoff)) {
+        return refusal_ = FarWorldRefusal::AdmissionFailed;
+    }
+    try {
+        session_ = std::make_unique<FarWorldHandoffRenderer>();
+        session_->InstallBackend(std::move(driver_));
+        if (!session_->Bind(jobs, epoch, caves, numeric, limits.budgets, limits.residency)) {
+            Drain();
+            return refusal_ = FarWorldRefusal::AdmissionFailed;
+        }
+        integration_charge_.emplace(*session_->MemoryPool(kFarTierCount));
+        if (!integration_charge_->TryCharge(sizeof(*this))) {
+            Drain();
+            return refusal_ = FarWorldRefusal::AdmissionFailed;
+        }
+        limits_ = limits;
+        world_epoch_ = epoch;
+        session_caves_ = caves;
+        session_numeric_ = numeric;
+        stopping_ = false;
+        // The binding has no eligible immutable target until staging succeeds.
+        refusal_ = FarWorldRefusal::ImmutableAuthorityUnavailable;
+        return FarWorldRefusal::None;
+    } catch (const std::bad_alloc&) {
+        Drain();
+        return refusal_ = FarWorldRefusal::AdmissionFailed;
+    }
+}
+bool FarWorldRenderer::StageSessionTarget(const FarWorldAuthorityProducer& producer,
+                                          const Systems::SHIELD_WorldSystem& world,
+                                          std::span<const FarSessionHandoffTile> tiles,
+                                          const FarWorldAuthorityProducer::FrozenPolicy& policy,
+                                          const FarFrozenCaptureLimits& limits,
+                                          const FarFrozenCaptureWork::Counts& samples) {
+    CheckOwner();
+    if (!session_) {
+        refusal_ = FarWorldRefusal::InvalidRequests;
+        return false;
+    }
+    const bool accepted =
+        session_->StageSessionTarget(producer, world, tiles, policy, limits, samples);
+    refusal_ = session_->AdmissionRefusal();
+    return accepted;
+}
+FarHandoffAdmissionStatus FarWorldRenderer::StartSessionTarget(
+    const std::shared_ptr<FarWorldAuthorityProducer>& producer,
+    const std::shared_ptr<const Systems::SHIELD_WorldSystem>& world,
+    std::span<const FarSessionHandoffTile> tiles,
+    const FarWorldAuthorityProducer::FrozenPolicy& policy,
+    const FarFrozenCaptureLimits& limits,
+    const FarFrozenCaptureWork::Counts& samples) {
+    CheckOwner();
+    if (requested_ != FarWorldMode::Ladder || !session_ || stopping_)
+        return FarHandoffAdmissionStatus::NotApplicable;
+    const auto result =
+        session_->StartSessionTarget(producer, world, tiles, policy, limits, samples);
+    refusal_ = result == FarHandoffAdmissionStatus::Refused ? session_->AdmissionRefusal()
+               : session_->Diagnostic().state.target_serial != 0
+                   ? FarWorldRefusal::None
+                   : FarWorldRefusal::ImmutableAuthorityUnavailable;
+    return result;
+}
+std::shared_ptr<FarVolumeMemoryPool> FarWorldRenderer::SessionMemoryPool(std::size_t tier) const {
+    CheckOwner();
+    return session_ ? session_->MemoryPool(tier) : nullptr;
+}
+FarWorldAuthorityProducer::FrozenResult FarWorldRenderer::SessionCaptureFailure() const {
+    CheckOwner();
+    return session_ ? session_->SessionCaptureFailure() : FarWorldAuthorityProducer::FrozenResult{};
+}
+FarWorldRefusal FarWorldRenderer::SessionAdmissionRefusal() const {
+    CheckOwner();
+    return session_ ? session_->AdmissionRefusal() : FarWorldRefusal::ImmutableAuthorityUnavailable;
+}
+void FarWorldRenderer::SetSessionRefresh(FarWorldRefusal refusal,
+                                         const FarWorldAuthorityProducer::FrozenResult& failure,
+                                         const FarWorldRefreshWork& work) {
+    CheckOwner();
+    if (session_) {
+        refresh_refusal_ = refusal;
+        refresh_failure_ = failure;
+        refresh_work_ = work;
+    }
+}
+FarHandoffAdmissionPump FarWorldRenderer::PumpAdmission(std::uint64_t budget) {
+    CheckOwner();
+    if (requested_ != FarWorldMode::Ladder || !session_ || stopping_)
+        return {};
+    const auto result = session_->PumpAdmission(budget);
+    if (result.status != FarHandoffAdmissionStatus::Pending &&
+        result.status != FarHandoffAdmissionStatus::Idle) {
+        refusal_ = session_->AdmissionRefusal();
+    }
+    return result;
+}
+FarHandoffAdmissionStatus FarWorldRenderer::CancelAdmission() {
+    CheckOwner();
+    if (requested_ != FarWorldMode::Ladder || !session_ || stopping_)
+        return FarHandoffAdmissionStatus::NotApplicable;
+    const auto result = session_->CancelAdmission();
+    refusal_ = session_->Diagnostic().state.target_serial != 0
+                   ? FarWorldRefusal::None
+                   : FarWorldRefusal::ImmutableAuthorityUnavailable;
+    return result;
+}
+FarHandoffAdmissionStatus FarWorldRenderer::AdmissionStatus() const {
+    CheckOwner();
+    return requested_ == FarWorldMode::Ladder && session_ && !stopping_
+               ? session_->AdmissionStatus()
+               : FarHandoffAdmissionStatus::NotApplicable;
+}
+std::size_t FarWorldRenderer::RetireIdleHistory() {
+    CheckOwner();
+    return requested_ == FarWorldMode::Ladder && session_ ? session_->RetireIdleHistory() : 0;
+}
+const FarWorldHandoffDiagnosticSnapshot* FarWorldRenderer::SessionDiagnostic() const {
+    CheckOwner();
+    return session_ ? &session_->Diagnostic() : nullptr;
+}
+void FarWorldRenderer::BeginLiveOwnership(std::uint64_t frame, std::size_t limit) {
+    CheckOwner();
+    terrain_coverage_.Clear();
+    if (session_) {
+        session_->BeginLiveOwnership(frame, limit);
+    } else {
+        ownership_.Begin(frame, limit);
+    }
+}
+bool FarWorldRenderer::AddLiveUpload(const FarWorldLiveUpload& upload) {
+    CheckOwner();
+    return session_ ? session_->AddLiveUpload(upload) : ownership_.Add(upload);
+}
+bool FarWorldRenderer::FinishLiveOwnership() {
+    CheckOwner();
+    return session_ ? session_->FinishLiveOwnership() : ownership_.Finish();
+}
+const FarWorldOwnership& FarWorldRenderer::LiveOwnership() const noexcept {
+    return session_ ? session_->LiveOwnership() : ownership_;
+}
 FarWorldSelection FarWorldRenderer::Selection(FarWorldPurpose purpose,
                                               bool enabled) const noexcept {
     auto prerequisite = refusal_;
+    if (refresh_refusal_ != FarWorldRefusal::None &&
+        (prerequisite == FarWorldRefusal::None ||
+         prerequisite == FarWorldRefusal::ImmutableAuthorityUnavailable))
+        prerequisite = refresh_refusal_;
     if (requested_ == FarWorldMode::Ladder && !requested_caves_)
         prerequisite = FarWorldRefusal::InvalidCavePolicy;
-    if (prerequisite == FarWorldRefusal::None && (!driver_ || !driver_->ValidContext()))
+    if (prerequisite == FarWorldRefusal::None &&
+        !(session_ ? session_->BackendAvailable() : driver_ && driver_->ValidContext()))
         prerequisite = FarWorldRefusal::BackendUnavailable;
-    return SelectFarWorld(requested_, purpose, prerequisite, enabled);
+    auto selection = SelectFarWorld(requested_, purpose, prerequisite, enabled);
+    // Explicit Legacy still reports admission failures from a bound session.
+    // Preview purposes retain their own selection refusals.
+    if (session_ && purpose == FarWorldPurpose::World) {
+        selection.refusal = prerequisite;
+    }
+    return selection;
 }
 
 FarWorldCavePolicy FarWorldRenderer::CavePolicy(const FarWorldSelection& selection) const noexcept {
     return SelectFarWorldCavePolicy(
-        requested_caves_, fixture_ ? std::optional(fixture_->caves()) : std::nullopt, selection);
+        requested_caves_, fixture_ ? std::optional(fixture_->caves()) : session_caves_, selection);
 }
 
 FarVolumeAuthorityProducer FarWorldRenderer::Producer() const {
@@ -381,10 +630,38 @@ FarWorldRenderer::ValidateAndRecordRequests(std::span<const FarVolumeWantedReque
     return FarWorldRefusal::None;
 }
 
+void FarWorldRenderer::SetCameraHeading(double view_x, double view_z, double delta_seconds) {
+    CheckOwner();
+    camera_view_x_ = view_x;
+    camera_view_z_ = view_z;
+    if (std::isfinite(delta_seconds) && delta_seconds > 0.0) {
+        pending_seconds_ =
+            std::min(std::numeric_limits<double>::max(), pending_seconds_ + delta_seconds);
+    }
+}
+
 bool FarWorldRenderer::PrepareFrame(std::uint64_t frame,
                                     const std::array<double, 3>& camera,
                                     std::span<const FarVolumeCoverageSpan> extensions) {
     CheckOwner();
+    const auto motion = motion_smoother_.Update(
+        camera[0], camera[2], camera_view_x_, camera_view_z_, pending_seconds_);
+    pending_seconds_ = 0.0;
+    if (session_) {
+        if (stopping_ || !extensions.empty() ||
+            Selection(FarWorldPurpose::World).effective != FarWorldMode::Ladder ||
+            (advanced_frame_ && frame <= *advanced_frame_)) {
+            return false;
+        }
+        auto frame_limits = limits_.frame;
+        frame_limits.motion = motion;
+        if (!session_->AdvanceFrame(frame, camera, frame_limits)) {
+            return false;
+        }
+        advanced_frame_ = frame;
+        last_frame_ = session_->Diagnostic().upload;
+        return true;
+    }
     if (!residency_ || Selection(FarWorldPurpose::World).effective != FarWorldMode::Ladder)
         return false;
     if (advanced_frame_ && frame <= *advanced_frame_)
@@ -400,6 +677,7 @@ bool FarWorldRenderer::PrepareFrame(std::uint64_t frame,
         refusal_ = FarWorldRefusal::AdmissionFailed;
         return false;
     }
+    frame_motion_ = motion;
     return AdvanceFrame(frame, camera, std::span(requests_.data(), count));
 }
 
@@ -407,11 +685,14 @@ bool FarWorldRenderer::AdvanceFrame(std::uint64_t frame,
                                     const std::array<double, 3>& camera,
                                     std::span<const FarVolumeWantedRequest> requests) {
     CheckOwner();
+    auto frame_limits = limits_.frame;
+    frame_limits.motion = std::exchange(frame_motion_, World::FarCameraMotion{});
     if (!residency_ || stopping_ ||
         Selection(FarWorldPurpose::World).effective != FarWorldMode::Ladder ||
         (advanced_frame_ && frame <= *advanced_frame_))
         return false;
     advanced_frame_ = frame;
+    terrain_coverage_.Clear();
     for (auto& tier : diagnostic_tiers_) {
         tier.resident.submitted_water_indices = 0;
         tier.draws = 0;
@@ -498,7 +779,7 @@ bool FarWorldRenderer::AdvanceFrame(std::uint64_t frame,
             observed && observed->eligibility == FarVolumeEligibility::BudgetEvicted;
     }
     last_frame_ = residency_->AdvanceFrame(
-        camera[0], camera[2], limits_.frame, Producer(), [this](const auto& mesh) {
+        camera[0], camera[2], frame_limits, Producer(), [this](const auto& mesh) {
             return UploadFarVolumeGpu(mesh, *driver_);
         });
     for (std::size_t i = 0; i < requests.size(); ++i) {
@@ -521,6 +802,9 @@ bool MakeFarWorldDrawCommand(const FarVolumeDrawRecord& record,
                                        static_cast<double>(record.origin_meters.y),
                                        static_cast<double>(record.origin_meters.z)};
     FarWorldDrawCommand candidate;
+    candidate.diagnostic_identity = record.identity;
+    candidate.diagnostic_span = {record.request.span.min_y, record.request.span.max_y};
+    candidate.diagnostic_water_indices = record.water_indices;
     for (std::size_t i = 0; i < origin.size(); ++i) {
         if (!std::isfinite(camera[i]) ||
             std::abs(origin[i]) > kFarVolumeExactCoordinateLimitMeters ||
@@ -559,7 +843,24 @@ bool MakeFarWorldDrawCommand(const FarVolumeDrawRecord& record,
 FarWorldSubmitStats FarWorldRenderer::Submit(const std::array<double, 3>& camera,
                                              const FarWorldPrepareDraw& prepare) {
     CheckOwner();
+    terrain_coverage_.Begin(camera);
     FarWorldSubmitStats stats;
+    if (session_) {
+        if (stopping_ || Selection(FarWorldPurpose::World).effective != FarWorldMode::Ladder) {
+            // Empty preparation clears delegated confirmation without drawing.
+            (void)session_->Submit(camera, {});
+            return stats;
+        }
+        submitting_ = true;
+        try {
+            stats = session_->Submit(camera, prepare);
+        } catch (...) {
+            submitting_ = false;
+            throw;
+        }
+        submitting_ = false;
+        return stats;
+    }
     for (auto& tier : diagnostic_tiers_) {
         tier.resident.submitted_water_indices = 0;
         tier.draws = 0;
@@ -584,11 +885,36 @@ FarWorldSubmitStats FarWorldRenderer::Submit(const std::array<double, 3>& camera
         }
         ownership_gpu_charge_.emplace(std::move(*charge));
     }
+    const auto finish_submission = [&](bool failed) {
+        driver_->UnbindLiveOwnership();
+        const auto drained_errors = driver_->TakeDrainedErrorCount();
+        if (!failed && drained_errors == 0)
+            return;
+        // Errors have pass-wide attribution. Invalidate every provisional
+        // success, including the fixed five-tier diagnostic counters.
+        // Report each provisional draw as refused, or one pass refusal when
+        // only binding/restoration failed and no draw was issued.
+        stats.refused += std::max(stats.draws, std::size_t{1});
+        stats.draws = 0;
+        stats.indices = 0;
+        stats.water_indices = 0;
+        terrain_coverage_.Clear();
+        submission_refusal_ = FarWorldSubmissionRefusal::DrawRejected;
+        for (auto& tier : diagnostic_tiers_) {
+            tier.draw_refusals += tier.draws;
+            tier.draws = 0;
+            tier.indices = 0;
+            tier.resident.submitted_water_indices = 0;
+        }
+        if (drained_errors != 0)
+            LUMINUMBRA_CORE_WARN("Far-volume pass rejected: {} drained GL errors", drained_errors);
+    };
     if (!driver_->BindLiveOwnership(ownership_.cells())) {
         submission_refusal_ = FarWorldSubmissionRefusal::BackendUnavailable;
         driver_->ReleaseLiveOwnership();
         ownership_gpu_charge_.reset();
         ++stats.refused;
+        finish_submission(false);
         return stats;
     }
     struct Visit {
@@ -597,6 +923,12 @@ FarWorldSubmitStats FarWorldRenderer::Submit(const std::array<double, 3>& camera
         const FarWorldPrepareDraw& prepare;
         FarWorldSubmitStats& stats;
     } context{*this, camera, prepare, stats};
+    struct ResetSubmission {
+        bool& submitting;
+        ~ResetSubmission() {
+            submitting = false;
+        }
+    } const reset_submission{submitting_};
     submitting_ = true;
     try {
         residency_->VisitDraws(
@@ -622,6 +954,7 @@ FarWorldSubmitStats FarWorldRenderer::Submit(const std::array<double, 3>& camera
                     return;
                 }
                 tier_stats.resident.submitted_water_indices += record.water_indices;
+                v.owner.terrain_coverage_.RecordSubmitted(record);
                 ++v.stats.draws;
                 ++tier_stats.draws;
                 tier_stats.indices += static_cast<std::size_t>(command.index_count);
@@ -630,12 +963,10 @@ FarWorldSubmitStats FarWorldRenderer::Submit(const std::array<double, 3>& camera
             },
             &context);
     } catch (...) {
-        driver_->UnbindLiveOwnership();
-        submitting_ = false;
+        finish_submission(true);
         throw;
     }
-    driver_->UnbindLiveOwnership();
-    submitting_ = false;
+    finish_submission(false);
     return stats;
 }
 
@@ -669,6 +1000,14 @@ void FarWorldRenderer::CaptureDiagnostic(FarWorldSelection selection,
     diagnostic_.submission_occurred = draws != 0;
     if (advanced && selection.effective == FarWorldMode::Ladder)
         diagnostic_.upload = last_frame_;
+    if (session_) {
+        ProjectFarWorldSessionDiagnostic(session_->Diagnostic(), session_numeric_, diagnostic_);
+        diagnostic_.source_failure = refresh_work_ && !refresh_failure_.ok()
+                                         ? refresh_failure_
+                                         : session_->SessionCaptureFailure();
+        diagnostic_.refresh_work = refresh_work_;
+        return;
+    }
     if (fixture_) {
         if (selection.effective == FarWorldMode::Ladder) {
             diagnostic_.water_capability = fixture_->WaterCapability();
@@ -720,7 +1059,21 @@ void FarWorldRenderer::CaptureDiagnostic(FarWorldSelection selection,
     }
 }
 
+const FarWorldTerrainCoverage& FarWorldRenderer::TerrainCoverage() const {
+    CheckOwner();
+    return session_ ? session_->TerrainCoverage() : terrain_coverage_;
+}
+
 void FarWorldRenderer::Drain() {
+    motion_smoother_.Reset();
+    frame_motion_ = {};
+    camera_view_x_ = 0.0;
+    camera_view_z_ = 0.0;
+    pending_seconds_ = 0.0;
+    refresh_refusal_ = FarWorldRefusal::None;
+    refresh_failure_ = {};
+    refresh_work_.reset();
+    terrain_coverage_.Clear();
     stopping_ = true;
     // Stop submission and unbind before any queue mutation or GPU retirement.
     // Drawing restores the caller's bindings, but retirement also handles a
@@ -739,6 +1092,14 @@ void FarWorldRenderer::Drain() {
     fixture_.reset();
     ownership_gpu_charge_.reset();
     ownership_.Begin(0);
+    if (session_) {
+        // Keep the memory domain alive through draining and the facade lease.
+        const auto pool = session_->MemoryPool(kFarTierCount);
+        driver_ = session_->TakeBackend();
+        integration_charge_.reset();
+        session_.reset();
+    }
+    session_caves_.reset();
     // Free retained scratch before its charge, including failed bindings.
     std::vector<World::FarTileKey>{}.swap(wanted_);
     integration_charge_.reset();

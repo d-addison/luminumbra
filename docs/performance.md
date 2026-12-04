@@ -22,6 +22,62 @@ logs only while displaying them. Capture overrides suppress developer widgets
 without changing saved preferences. See [Developer console](developer-console.md)
 for bindings, commands, registration and focus behavior.
 
+## Shader program binary cache launch evidence
+
+The cache is on by default. `LUMINUMBRA_SHADER_CACHE=0` disables it;
+`LUMINUMBRA_SHADER_CACHE_DIR` overrides the cache directory. Graphics and compute
+programs share the diagnostics. An unavailable cache emits one WARN line:
+
+```text
+[shader-cache] unavailable reason=<token> formats=<n>
+```
+
+Reason tokens are `missing_entry_points`, `switch_off`, `no_gl_strings`,
+`format_count_out_of_range`, `no_cache_directory`, and `exception`. Store skip
+tokens are `zero_length`, `too_large`, `short_write`, `unlisted_format`,
+`write_failed`, and `exception`.
+
+Client teardown emits this INFO line after renderer shutdown, in this exact order:
+
+```text
+[shader-cache] summary state=<enabled|disabled|unprobed> reason=<token|none> formats=<n> hits=<n> misses=<n> rejects=<n> stores=<n> skip_zero_length=<n> skip_too_large=<n> skip_short_write=<n> skip_unlisted_format=<n> skip_write_failed=<n> skip_exception=<n>
+```
+
+Numbers are unsigned decimal. `formats` is the last observed driver format count,
+or zero before it was read; invalid negative counts are logged as zero. A successful
+probe makes the session enabled, overriding earlier unavailability. Otherwise the
+first unavailable reason is retained. `reason=none` applies to enabled and unprobed
+sessions. Diagnostic fallback still compiles from source.
+
+Teardown prints that summary on refused and failed runs too, so counters alone do
+not prove a run. The client also logs one INFO line, only on its successful exit
+path (exit code 0), after the summary:
+
+```text
+[shader-cache] run complete exit_code=0
+```
+
+Cold/warm launch evidence is only judgeable with that summary line followed by the
+completion marker. Run
+`python3 -I -B tools/perf/check_shader_cache_evidence.py --cold COLD.log --warm WARM.log --json`
+(or supply either log alone). The checker judges the last summary in each log.
+Enabled cold evidence needs stores and zero hits; enabled warm evidence needs hits
+and zero rejects. Cold hits or warm rejects fail (exit 1). Missing summaries,
+missing completion markers, disabled/unprobed sessions, cold runs storing nothing,
+or warm runs without hits are unevaluated (exit 3); malformed input, a malformed or
+repeated completion marker, or a marker before the last summary exits 2. All supplied runs must pass for
+exit 0. Store skip counters explain why a cold run may have stored nothing.
+
+Runtime boot metrics use schema `luminumbra.runtime_boot.v2`. The top-level
+`shader_cache` object in `runtime_boot.json` has the same fields, order and tokens
+as the summary line: `state`, `reason`, `formats`, `hits`, `misses`, `rejects`,
+`stores`, `skip_zero_length`, `skip_too_large`, `skip_short_write`,
+`skip_unlisted_format`, `skip_write_failed`, and `skip_exception`. State and reason
+are strings; the other fields are unsigned integers. Both encodings use the same
+in-memory diagnostic source and field formatter. The JSON snapshot is taken when
+the artifacts are written; stores after that point are not included. The CSV
+continues to contain per-frame metrics.
+
 ## Local commands
 
 Use the `perf` preset for comparable measurements and `profile` when collecting a
@@ -270,7 +326,9 @@ Use the lowest layer that reproduces the regression, then correlate upward:
 - Tracy supplies cross-platform CPU zones and frame timelines when enabled in a
   dedicated profiling build.
 - Windows Performance Recorder/Analyzer and GPUView diagnose scheduling, I/O, and
-  CPU/GPU queue interaction; RenderDoc captures frame state.
+  CPU/GPU queue interaction; RenderDoc or Nsight Graphics captures OpenGL frame state.
+  PIX captures D3D12 only, so the client's PIX capture leg reports unsupported on
+  OpenGL and names RenderDoc and Nsight instead of reporting a capture as started.
 - Linux `perf` supplies sampled call stacks and hardware counters where runner
   permissions allow it.
 - macOS Instruments and `xctrace` provide time, allocation, and GPU traces.
@@ -281,6 +339,10 @@ measurement so a change can be traced from end-to-end symptoms to a subsystem an
 then to code.
 
 ## Render capture state
+
+For Windows OpenGL GPU evidence with RenderDoc or Nsight Graphics, follow the
+[GPU capture recipe](gpu-capture-recipe.md), including the separate timestamp run
+and CPU-side PIX comparison.
 
 The default `--render-benchmark` camera is `(8,56,8)`, yaw `35`, pitch `-6`,
 with render time of day `0.04`. Streaming and rendering use that pose after
@@ -380,3 +442,86 @@ requires effective active regions, High water, finite hydrology, weather rain/ev
 and allocated stateful aether. Its repeated stage traces supply the existing budget
 proposal process. CI enforces the committed work ceilings with `--require-complete`;
 changing them requires captured evidence and review, not automatic re-pinning.
+
+## Regional admission measurement reports
+
+`tools/perf/regional_admission_report.py` produces a file-only diagnostic report;
+measurements on representative native worlds remain pending. Workload recipes are
+inventoried in `tools/perf/fixtures/regional-admission-workloads.json`: populated
+shipping rosters, mixed cadence with boundary crossings, and growing frozen history
+with fixed active work. Recipes describe required evidence; they do not configure
+or launch those workloads. Ordinary smoke captures alone do not establish the
+mixed-cadence or frozen-history cases.
+
+Use `capture_sim_budget.py` for captures; its command already selects both
+`--planted-roster` and `--ecology-roster`. For the committed budget identity, use
+seed `1337`, `--ticks 600 --radius 1 --collision-radius 1`. Retain all three preset
+artifacts and `capture.json` externally. The report reuses the validated loader:
+shipping simulation gates, populated work, complete timer/work traces and matching
+replay hashes are required. It requires the resolved fixture hash and preset-tree
+hash, and retains source revision, dirty status and executable SHA-256.
+
+Add `regional-admission.json` inside each capture directory with schema
+`luminumbra.regional_admission_evidence.v1` and these fields:
+
+- `workload`: one recipe identifier from the workload manifest.
+- `setup`: an `{ "artifact": "setup.json", "sha256": "<64 lowercase hex>" }`
+  pin. Hash the actual UTF-8 file bytes, including line endings.
+- `build`: nonempty strings for `compiler`, `build_type`, `cmake_options` and
+  `instrumentation` (use an explicit `none` where appropriate).
+- `host`: nonempty strings for `os`, `cpu`, `gpu`, `driver`, `power_profile`,
+  `cpu_affinity` and `background_services`. Include relevant versions/settings.
+- Optional `path_evidence`: a map from preset name to an artifact/SHA-256 pin for
+  a path receipt. Missing receipts leave coverage unevaluated; invalid, stale,
+  unreadable or escaping references refuse the report.
+
+The setup document uses schema `luminumbra.regional_admission_setup.v1`, a
+nonempty `preparation` procedure, an `inputs` list of artifact/SHA-256 pins for
+all additional preparation inputs (empty for ordinary shipping rosters), positive
+`active_regions`, nonnegative `frozen_history_records` and `boundary_transitions`,
+and distinct positive integer `cadence_ticks`. Mixed workloads require at least
+two cadences and a positive transition count; history workloads require positive
+frozen history. These setup values describe the intended preparation; path
+receipts must separately establish what ran. Hash every additional resolved input,
+including initial-state data, rather than recording only a filename. References
+are confined to the capture directory and use the shared portable regular-file
+reader. Diagnostic bounds are three preset artifacts of at most 64 MiB each,
+1 MiB per metadata/setup/receipt JSON, and sixteen additional inputs of at most
+64 MiB each. These bounds do not alter simulation limits.
+
+First run the report without path receipts to obtain `workload_sha256` and each
+preset's `capture_sha256`. This hashes the canonical object containing
+`artifact_sha256` and `build` from the report, binding the receipt to the source
+revision, dirty flag and executable hash even if two builds emit identical artifacts.
+`artifact_sha256` hashes canonical artifact JSON (sorted keys, compact separators,
+ASCII escapes), rather than original artifact bytes. Attach observations
+from retained native diagnostic traces in a receipt with schema
+`luminumbra.regional_admission_paths.v1`, those two hashes, and `observations`:
+`[{ "path": "entity_admission", "tick": 1, "count": 3 }]`. Use the path names
+in the workload manifest. Each path/tick pair must be unique, ticks must be inside
+the capture, and counts must be unsigned 64-bit integers. Only positive counts
+establish exercise; empty or zero observations remain unevaluated. Receipts are
+supplied evidence, not instrumentation generated by this tool. In particular,
+nonzero `crops` or `events` stage work does not prove crop birth or event
+continuation, and no stage total proves ground settlement. Preserve the source
+traces and the procedure used to derive each receipt alongside the evidence.
+
+```sh
+python3 -I -B tools/perf/test_regional_admission_report.py
+python3 -I -B tools/perf/regional_admission_report.py EVIDENCE_DIRECTORY > REPORT.json
+python3 -I -B tools/perf/regional_admission_report.py BEFORE_DIRECTORY --compare AFTER_DIRECTORY > COMPARISON.json
+python3 -B tools/perf/check_sim_budgets.py EVIDENCE_DIRECTORY tools/perf/baselines/sim-budgets.json --require-complete
+```
+
+Reports retain p50/p95/p99/maximum timings, complete deterministic stage and
+available work-item traces, world/replay hashes, path coverage and workload
+identity. Historical captures without work-item counters label that comparison
+unevaluated. Timings are observational and never override changed work or hashes.
+Comparison reuses `sim_budget_compare.py` and requires identical recipe, setup,
+resolved fixture/preset hashes, seed, ticks, radii, build settings and host settings;
+revision and executable hashes may differ and remain visible on both sides.
+Different frozen-history sizes are separate workloads: inspect their reports
+while holding active preparation fixed, rather than treating them as a matched
+timing pair. Run the existing budget checker separately; a report is not a budget
+pass, and committed operation ceilings remain enforced and unchanged. No speedup,
+regression or native operation-bound qualification is claimed by this tooling.

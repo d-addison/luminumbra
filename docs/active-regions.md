@@ -4,17 +4,18 @@ The host ledger implements the persistent-active scheduling foundation in
 [distant-world.md](distant-world.md). It is gated by the existing
 `sim.active_regions` switch, enabled in compiled and packaged defaults for
 v0.3.0. Explicitly disabling it retains the legacy simulation periods and hash
-behavior. Budgets remain unlimited in shipped configuration. No distant system
-consumes this schedule yet; field pages, creature records, water shares,
-diagnostics and measured budget activation remain separate work.
+behavior. Budgets remain unlimited in shipped configuration. Landed consumers
+include ground objects, regional fields/weather/scent/energy and regional
+foliage/water; consumer-specific activation and qualification remain separate
+from the ledger switch.
 
-Indexed authority durability and rehydration are in preparation with native qualification pending.
-Durable completed work and ground-object continuation, durable regional fields/weather/scent/energy, regional foliage/water
-continuation (issue #242), and strict distant policy and distant creatures (S8)
-are planned for v0.3.1. Regional continuation performance/default enablement is planned for v0.4.0
+Indexed authority durability and rehydration are implemented, with native qualification pending.
+Durable completed work and ground-object continuation, durable regional fields/weather/scent/energy
+and regional foliage/water continuation (issue #242) are implemented for v0.3.2
+(in preparation), with native qualification pending. Regional continuation performance/default enablement is planned for v0.4.0
 as [issue #320](https://github.com/d-addison/luminumbra/issues/320). These consumers
-are outside the shipping scheduler foundation. The dedicated server autosaves
-every five minutes; this does not implement those continuation consumers.
+retain their individual activation gates. The dedicated server autosaves
+every five minutes; this does not qualify those continuation consumers.
 
 ## Planned shared simulation identity
 
@@ -32,8 +33,9 @@ Keys are signed persistence region coordinates: floor(world X / 512),
 floor(world Z / 512), bounded to [-32768, 32768) by the existing packed chunk
 identity. The fixed 512 metre XZ disc intersects the region's closed square;
 edge tangencies count, corner squares outside the circle do not. Vertical
-position and adaptive streaming radii do not affect membership. Regions remain
-in the ledger after departure. The host's last walking feet position is stored
+position and adaptive streaming radii do not affect membership. Regions survive departure until the 108,000-tick idle retention check evicts an
+unowned, unedited, unpinned, unpopulated record with no water cursor or durable
+extension state. The host's last walking feet position is stored
 as an optional anchor and restored before ticking. Camera movement and noclip
 updates cannot replace it. Replicated server avatar positions are supplied at
 the host tick boundary; avatar persistence remains outside this slice. An absent
@@ -75,15 +77,17 @@ due, frozen never is. All stamps use WorldClock, with no load-time restart.
 Repeated/backward scheduler ticks refuse. Frozen scheduling metadata can change;
 its simulation cursor, last-ticked stamp and frozen content digest do not advance.
 
-Idle retention probes ownership only for otherwise evictable records. The host
-builds one set of pending work keys and all resident chunk region keys per tick,
-including pristine and `Loading` chunks. These residents protect scheduling
+Idle retention probes ownership only for otherwise evictable records. On the first
+ownership probe of a tick, the host builds one set of pending work keys and all
+resident chunk region keys, including pristine and `Loading` chunks. These residents protect scheduling
 history even when they contribute no frozen content. Consumed work stops owning
 records on the next tick.
 
 Invalid host input never throws out of the session. Non-finite or out-of-range
-(outside -2^24 <= x,z < 2^24) walking anchors, ground-object edit positions and region pins are
-ignored and counted (observational, never hashed or saved). Invalid replicated anchors, work for
+(outside -2^24 <= x,z < 2^24) walking anchors and ground-object edit positions are
+ignored and counted once per refused call, as are pin requests outside
+-32768 <= x,z < 32768, while unpinning an unknown region is an uncounted no-op
+(observational, never hashed or saved). Invalid replicated anchors, work for
 regions the ledger does not know, and visit-time ledger exhaustion are skipped inside the scheduler
 and counted in the schedule's `rejected` triple; the schedule digest appends that triple only when
 it is non-zero, so valid input keeps its digest.
@@ -124,13 +128,19 @@ Valid legacy metadata v2 and manifest v1 saves, including clock/ledger pairs, lo
 LMR1 payload version 2 and the snapshot index schema remain unchanged; older readers refuse the new envelope.
 Previously stripped draft saves cannot be distinguished retroactively from valid legacy saves, and fingerprints do not authenticate history.
 
-Journal v4 binds undo, publication and quarantine identities before either POSIX move; the snapshot index publishes last as the durable commit point.
+Journal v6 binds undo, publication and quarantine identities before either POSIX move, retains historical v4 and v5 decoding, and records identity-bound receipts discoverable as `<save>/journal.receipts.<txn_id>.<volume>.<file_id_high>.<file_id_low>` after control-file cleanup; the snapshot index publishes last as the durable commit point.
 Before that point, successful rollback restores the complete previous committed member tree and leaves dirty and revision acknowledgements pending.
 After that point, cleanup failure preserves the new commit and leaves recovery work.
 Failed rollback of any transaction with a previous commit retains the recovery journal and refuses further admission until recovery succeeds.
-Creation alone may retire its journal before artifact rollback, because no previous commit exists and the created-artifacts registry retains identities and failed-rollback evidence until cleanup succeeds.
+Initial creation completes admitted snapshot files through the v6 journal before clearing registry identities, while remaining artifact rollback may follow journal retirement because no previous commit exists and the registry retains failed-cleanup evidence.
 Rollback and journal retirement refuse foreign occupants and unknown contents; Windows checks the bound handle at deletion and POSIX verifies a quarantined entry before unlinking it.
 Journal control records are limited to 16 MiB and snapshot membership to 1,048,576 entries, with overflow-safe admission before allocation.
+Receipt phases record namespace completion, a later successful same-volume NTFS file flush qualified by equal known stable identities for artifact and journal, and separate receipt retirement while POSIX repeats directory fsync, with immutable per-path generations starting at zero and advancing only after retirement or explicit reset.
+On ReFS, FAT/exFAT, network and unknown volumes, receipts remain retained and durability remains unqualified, including missing artifact or journal identities and serial-only Windows v5 receipts even with recorded flush completion until superseded by a new v6 transaction.
+Recovery verifies identities again, refuses removal of foreign and unknown artifacts, and re-deletes resurrected owned names before completing their receipts.
+Receipt streams write journal v6 with stable_volume as two unsigned 64-bit words encoding exact Windows volume GUID bits from the verified open handle independent of drive-letter remounts and filename aliases, or POSIX {st_dev, 1}, reserve {0, 0} for unavailable identity, retain v5 decoding, preserve immutable receipt identities across phase records, retain the 16 MiB journal limit, reserve completion capacity before forward publication, and bound save-root discovery by the existing member ceiling.
+NTFS abrupt VM reset qualification remains pending in a later native slice.
+World-owned v6 removal, publication retirement and recorded staging cleanup use explicit namespace completion, with empty never-committed save-root, chunks and chunks/region directories excluded because they hold no committed state and non-world removals plus ledger staging cleanup excluded and unqualified on Windows under issue #1324.
 Client periodic and pressure saves use the same entry, digest and capture-content refusal gate as exit saves.
 Region digest operations copy only each region's inputs and admit the index once per operation, invalidating that admission on publication while checking actual region bytes on every read, and water authority synchronization visits only queued dirty chunks.
 
@@ -191,7 +201,7 @@ ceiling starts at the restored WorldClock tick without executing a tick, so
 an immediate edit or pin can be saved before simulation advances.
 No old-world migration occurs. Corrupt, truncated, oversized, duplicate,
 misordered or inconsistent records refuse with `Corrupt active-region ledger.`
-A valid magic followed by a version greater than 2 refuses distinctly with
+A valid magic followed by a version greater than 3 refuses distinctly with
 `Unsupported future active-region ledger version.` Version zero is corrupt.
 A save containing the ledger requires `sim.active_regions`; opening or writing
 with it off refuses as incompatible configuration. Older engine builds refuse
@@ -267,7 +277,7 @@ hash term.
 The footer is one LE u64 FNV-1a-64 checksum over every preceding byte, including
 the extension length and TLVs (offset basis 14695981039346656037, multiplier
 1099511628211). Total length must be exactly 56 + count * 104 + 8 for version 1,
-or 56 + count * 104 + 4 + ext_len + 8 for version 2. Files are capped at
+or 56 + count * 104 + 4 + ext_len + 8 for versions 2 and 3. Files are capped at
 109,051,979 bytes before allocation. No trailing bytes, padding, native structs,
 section omission or alternate encodings are accepted. Stamps cannot exceed the
 validation ceiling, counters cannot exceed the hold or both be nonzero, phases
@@ -359,10 +369,35 @@ save/load sequence under test. Their hashes are computed in the same build.
 `hashes.json` retains the historical capture values; it is not a save member or a
 portable hash oracle. Missing or changed fixture bytes still fail the tests.
 
+### Moving-anchor field diagnostics
+
+`regional_field_evidence --diagnostic-pressure --out <packet.json>` writes a
+seed-1337 axial 20,000 m packet with scheduler work limit 10, hold 2 and reduced
+shift 1, recording four ticks at each 128 m stop through the production session activation path using the
+local walking anchor and no replicated roster with ambient page updates supplying
+completed work and pressure, with the JSON packet written separately from
+production logs.
+`regional_field_evidence --shipped-settings --out <packet.json>` retains the
+shipped scheduler limits for separate simulation-only tick and save/load timing
+observations with field capture outside the tick timer and unrelated water, rain, event and energy work
+disabled in this empty-world fixture.
+The packet records walking anchors, schedule and authority digests, due owners,
+completed work, owner states, physical page masks, exact frozen-owner byte checks
+and exact field/ledger equality on reopen and two continuation ticks.
+`python3 -I -B tools/perf/field_page_evidence.py <packet.json>` validates per-owner
+mask counts and consecutive over-limit holds for pressure proof and
+`--measurement` also accepts shipped-settings observations without requiring
+freezing.
+`RegionalFieldEvidence.ShortRouteRecordsActivationFreezeAndReopen` covers a
+2,048 m route in the existing common test target and `FieldPageEvidenceContract`
+checks synthetic refusals, while the full-route executable is outside CTest.
+Native route qualification, representative-world performance, paired oracle
+artifacts and client quit/reload evidence for issue #136 remain pending.
+
 ### Historical ambient hash portability investigation
 
 The historical world-hash literals encode the ambient fields' selected FastNoise
-instruction set. At the time of the C2 investigation, terrain used `NewWorldNoise`
+instruction set. At the time of the terrain-consumer investigation, terrain used `NewWorldNoise`
 with an AVX2 cap; wind, weather and aether used automatic CPU dispatch. With identical GCC ASan objects,
 changing only the diagnostic dispatch from native AVX-512 to AVX2 reproduces every
 reported CI value:
@@ -383,7 +418,7 @@ regression. An identical runner image does not guarantee identical CPU features.
 The dispatch-only reproduction establishes the cause of these failures without
 relying on uninitialized memory or pointer ordering.
 
-That C2 change left ambient runtime behavior unchanged and did not resolve
+That terrain-consumer change left ambient runtime behavior unchanged and did not resolve
 cross-CPU ambient hash equality. These persistence tests use expected sessions computed in
 the same build, retain the exact devel save bytes, and print all seven actual and
 expected component hashes on mismatch. Diagnostic sources, component values,
@@ -397,6 +432,7 @@ Debug/Release controls and native qualification retain their own source identiti
 the historical table above is not relabelled as post-repair evidence. Integrated
 and native acceptance remain tracked by [issue #163](https://github.com/d-addison/luminumbra/issues/163).
 The wind input-padding defect tracked by [issue #173](https://github.com/d-addison/luminumbra/issues/173) was fixed afterwards on devel (df8a6716, e9b122e5); the evidence above is unchanged and pre-dates that fix.
+Here “afterwards” refers to the investigation: both fixes were included in the ledger merge.
 
 `RegionRecordingOverwrite` runs the shipping recorder/player with
 `--test-streaming-radius-cap 1` on every invocation. This diagnostic option applies
@@ -434,3 +470,23 @@ and format-patch artifacts, not engine inputs. Absence supplies no commit;
 corruption or an unsupported bundle version is refused by Git's bundle verifier,
 and a patch with invalid context is refused by Git's patch application. Neither
 artifact grants permission to alter another checkout.
+
+
+## Snapshot decoding and peer admission
+
+Plain JSON terrain snapshots stream SDF and heightmap samples into native float arrays while retaining the existing snapshot schema, record encoding and serialization bytes.
+Duplicate terrain keys and noncanonical containers use the legacy decoder with its last-key-wins semantics, and both paths reject boolean samples consistently across all four float arrays.
+Snapshot publication follows complete record validation, preserves serialized insertion order and leaves no partial world on refusal.
+
+A terminal Hello refusal prevents later inputs, checkpoints, replay output and simulation ticks while draining received frames under the existing receive budgets.
+A connected peer with no Hello yet or a transient send refusal can retry, and a successfully sent Hello is not transmitted twice.
+
+The current authority rules revision remains 8, and existing captures already bind the persisted raw water-scheduler cursor in both active-region modes without introducing another hash envelope.
+Both world load entries restore that cursor, including empty and below-budget worlds whose later continuation can depend on its unnormalized value.
+
+## Regional continuation compatibility
+
+The [regional continuation implementation](regional-water-continuation.md) retains bounded foliage pages, persistent plant identities, due growth, capped resume acknowledgement and conserving irrigation seam transfers.
+Fixed-tick regional water remains behind the test-only authority profile, which the active-region switch alone does not select.
+The current transaction planner validates immutable inputs, funds preparation and seam reservations, and publishes only completed work without elapsed-time catch-up on restore.
+This integration preserves authority revision 8, existing hash bindings and all save, replay, checkpoint, Hello and configuration layouts.

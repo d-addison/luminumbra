@@ -857,11 +857,14 @@ class CTestShardTests(unittest.TestCase):
     def test_asan_long_test_observations_balance_a_partial_roster(self):
         timings = shards.read_json(ROOT / "tools/ci/asan_timings.json")
         observed = {
-            "CapturePresets/SimBudgetAutosave.StationaryCaptureStaysSettledAcrossAutosaves/archipelago": 329,
-            "CapturePresets/SimBudgetAutosave.StationaryCaptureStaysSettledAcrossAutosaves/default": 225,
-            "CapturePresets/SimBudgetAutosave.StationaryCaptureStaysSettledAcrossAutosaves/mountains": 339,
-            "RegionalEnergy.RecordByteBoundariesCoverWriterDecoderAndCachedTick": 205,
+            "ActiveRegions/SimBudgetWorldParity.PollinationIndexMatchesBruteForceWorldHash/Disabled": 76,
+            "FarLodWorker.CameraRegionCoveragePreservesLiveTerrainAndWaterOwnership": 85,
+            "RegionalEnergy.RecordByteBoundariesCoverWriterDecoderAndCachedTick": 86,
+            "RenderTraversalIntegrated": 68,
+            "SessionRendererTest.IdleRetirementMatchesHandoffCountAndAdmitsFreshReturns": 40,
+            "WaterfallSiteSheetGl.TallestBakedSitesDrawAtTheirTerrainAfterSessionTicksDeterministically": 110,
         }
+        self.assertEqual({name: timings[name] for name in observed}, observed)
         rows = [test(name) for name in observed] + [test(f"Quick.Case{index}") for index in range(30)]
         names = [row["name"] for row in rows]
         parts = shards.partition(rows, names, "asan", timings)
@@ -875,10 +878,10 @@ class CTestShardTests(unittest.TestCase):
                                   if line.strip().startswith("python3 tools/ci/ctest_shards.py plan ")))
         timing_path = ROOT / command[command.index("--timings") + 1]
         timings = shards.read_json(timing_path)
-        render_timings = {"RenderBenchmarkIsolationSubmission": 78,
-                          "RenderBenchmarkOverrideCollection": 174,
-                          "RenderTraversalEmbeddedPresetRefusal": 214,
-                          "RenderTraversalIntegrated": 156}
+        render_timings = {"RenderBenchmarkIsolationSubmission": 19,
+                          "RenderBenchmarkOverrideCollection": 56,
+                          "RenderTraversalEmbeddedPresetRefusal": 63,
+                          "RenderTraversalIntegrated": 68}
         self.assertEqual({name: timings[name] for name in render_timings}, render_timings)
         rows = self.policy_roster("asan")
         existing = {row["name"] for row in rows}
@@ -1771,7 +1774,8 @@ class CTestShardTests(unittest.TestCase):
         self.assertIn('list(FIND ${_lum_cost_test_list} "${_lum_cost_name}" _lum_cost_index)', hook)
         self.assertIn('set_tests_properties("${_lum_cost_name}" PROPERTIES COST "${_lum_cost_seconds}")', hook)
         self.assertIn('TEST_LIST ${_lum_gtest_target}_TESTS\n'
-                      '            PROPERTIES RESOURCE_LOCK luminumbra_gl_context)', cmake)
+                      '            PROPERTIES RESOURCE_LOCK luminumbra_gl_context\n'
+                      '                       ENVIRONMENT "LUMINUMBRA_SHADER_CACHE=0")', cmake)
         self.assertIn('TEST_LIST ${_lum_gtest_target}_TESTS)', cmake)
         self.assertIn("NO_PRETTY_VALUES\n            TEST_LIST LUMINUMBRA_WORLD_OPEN_TESTS\n            PROPERTIES TIMEOUT 1800", cmake)
         self.assertGreater(cmake.index('"${CMAKE_CURRENT_SOURCE_DIR}/HeavyTestsCTest.cmake"'),
@@ -2370,7 +2374,7 @@ runpy.run_path(script, run_name='__main__', init_globals={'OwnedCases': OwnedCas
                                 self.assertIn(b"CASE START " + second.encode() + b"\n",
                                               log.read_bytes().replace(b"\r\n", b"\n"))
                                 with self.assertRaises(subprocess.TimeoutExpired):
-                                    process.communicate(timeout=0)
+                                    process.communicate(timeout=0)  # short-wait: the owned child must still be waiting; zero asks only whether it has finished
                             finally:
                                 process.kill()
                                 process.communicate()

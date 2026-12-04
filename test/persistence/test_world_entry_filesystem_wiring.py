@@ -27,6 +27,26 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
     def setUp(self):
         self.journal = (PERSISTENCE / "CreatedWorldArtifacts.h").read_text(encoding="utf-8")
 
+    def test_conflicting_legacy_water_uses_validated_surface_before_copy_budget(self):
+        service = (ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text(
+            encoding="utf-8")
+        migrate = body(service, "void MigrateLegacyWaterColumns(")
+        self.assertNotIn("conflicting legacy water records", migrate)
+        self.assertLess(migrate.index("!HasValidWaterColumnState(*source)"),
+                        migrate.index("columns.emplace("))
+        selection = body(migrate, "if (HasPersistedWater(*destination))")
+        self.assertLess(selection.index("!HasValidWaterColumnState(*destination)"),
+                        selection.index("source = destination;"))
+        self.assertIn("if (!EqualLegacyWater(*destination, *source))", selection)
+        self.assertLess(migrate.index("source = destination;"),
+                        migrate.index("const auto copy_bytes = source->estimated_heap_bytes();"))
+        native = (ROOT / "test/common/RegionalWater_test.cpp").read_text(encoding="utf-8")
+        for name in ("ConflictingLayersKeepSurfaceBytesAcrossFormatsAndRetention",
+                     "EnabledFrameWaterSaveReopensWithProductionRegionalProfile"):
+            case = body(native, f"TEST(RegionalWaterMigration, {name})")
+            self.assertIn("EXPECT_EQ(saved.bytes(), bytes);", case)
+            self.assertIn("owner->same_water_state(*surface)", case)
+
     def test_retention_uses_an_explicit_volume_and_releases_the_named_creation_handle(self):
         retention = body(self.journal, "static ScopedFile duplicate_file(")
         self.assertIn("::OpenFileById(volume.get(),", retention)
@@ -249,8 +269,14 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         self.assertIn("identity_from(m_container.get())", quarantine)
         self.assertIn("O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC", quarantine)
         prepare = body(transaction, "bool SaveTransaction::prepare_publication(")
-        self.assertLess(prepare.index("input.identity(entry->incoming_identity)"),
+        record = body(transaction, "bool SaveTransaction::record_publication(")
+        self.assertLess(record.index("input.identity(entry->incoming_identity)"),
+                        record.index("transaction->m_changed_entries.push_back("))
+        self.assertLess(prepare.index("record_publication(destination, incoming, errors)"),
                         prepare.index("transaction->write_journal(errors)"))
+        batch = body(transaction, "bool SaveTransaction::prepare_publications(")
+        self.assertLess(batch.index("record_publication(publication.destination"),
+                        batch.index("transaction->write_journal(errors)"))
         stages = body(transaction, "bool SaveTransaction::publication_stages(")
         self.assertIn('"incoming", destination', stages)
         self.assertIn('"retired", destination', stages)
@@ -259,6 +285,28 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         for regression in ("EveryJournaledPublicationMoveRecoversThePreviousCommit",
                            "RecoveryRefusesUnknownAndSubstitutedPublicationSlots"):
             self.assertIn(regression, native)
+
+    def test_group_publication_records_every_incoming_before_installing_members(self):
+        writer = (PERSISTENCE / "WorldSaveService.cpp").read_text(encoding="utf-8")
+        publish = body(writer, "bool MemberPublicationBatch::publish(")
+        self.assertLess(publish.index("SaveTransaction::prepare_publications("),
+                        publish.index("ReplaceMember("))
+        self.assertLess(publish.index("ReplaceMember("),
+                        publish.index("directories.flush(errors)"))
+        world = body(writer, "bool WorldSaveService::PreparedWorldWrite::publish(")
+        self.assertLess(world.index("WriteRegionFile("), world.index("publications.publish(errors)"))
+        self.assertLess(world.index("publications.publish(errors)"), world.index("scope.commit(errors)"))
+
+    def test_group_reclaims_staging_before_incoming_temps_accumulate(self):
+        writer = (PERSISTENCE / "WorldSaveService.cpp").read_text(encoding="utf-8")
+        world = body(writer, "bool WorldSaveService::PreparedWorldWrite::publish(")
+        self.assertLess(world.rindex("ReclaimAbandonedStaging("),
+                        world.index("MemberPublicationBatch publications(scope.engaged());"))
+        self.assertIn("WriteRegionFile(path, records, errors, !scope.engaged())", world)
+        region = body(writer, "bool WriteRegionFile(")
+        reclamation = body(region, "if (reclaim_staging)")
+        self.assertIn("ReclaimAbandonedStaging(staging, true)", reclamation)
+        self.assertIn("ReclaimAbandonedStaging(staging)", reclamation)
 
     def test_journal_and_durable_writer_never_convert_native_paths_through_the_code_page(self):
         writer = (PERSISTENCE / "WorldSaveService.cpp").read_text(encoding="utf-8")
@@ -276,7 +324,7 @@ class WorldEntryFilesystemWiring(unittest.TestCase):
         writer = (PERSISTENCE / "WorldSaveService.cpp").read_text(encoding="utf-8")
         metadata = body(writer, "bool WorldSaveService::save_metadata(")
         self.assertIn("const SaveGuard guard;", metadata)
-        self.assertIn("clock.write_metadata(metadata);", metadata)
+        self.assertIn("Game::WorldClockAuthorityAdapter::WriteMetadata(clock, metadata);", metadata)
         self.assertIn('metadata["renderCalendar"] = world::WorldClock(0, *calendar).calendar_metadata();',
                       metadata)
         self.assertRegex(metadata, r"WriteDurableRegionTemp\(destination, output_bytes, temp, errors, artifacts\)")

@@ -11,6 +11,7 @@
 #include "luminumbra_client/rendering/passes/FarWorldPassUniforms.h"
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/game/PhotoMode.h"
+#include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 
 #include "../support/UniqueTempPath.h"
@@ -27,6 +28,7 @@
 #include <glm/geometric.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <sstream>
@@ -39,18 +41,24 @@ struct WaterUploadTestPeer {
     static void Upload(RenderPipeline& pipeline,
                        u32 version,
                        std::size_t count,
-                       FarWorldMode effective = FarWorldMode::Ladder) {
+                       FarWorldMode effective = FarWorldMode::Ladder,
+                       int storage_y = 0,
+                       float surface_y = 0) {
         pipeline.m_frame_far_selection.effective = effective;
         RenderPipeline::ChunkMeshSnapshot chunk;
         chunk.id = 42;
+        chunk.coords.y = storage_y;
         chunk.water_mesh_version = version;
         RenderPipeline::ChunkMeshPayload payload;
         payload.mesh_version = version;
         payload.vertices.resize(count);
         payload.indices.resize(count);
         for (std::size_t index = 0; index < count; ++index) {
-            payload.vertices[index].position = {
-                static_cast<float>(version), static_cast<float>(index), 0};
+            payload.vertices[index].position = {static_cast<float>(version),
+                                                surface_y -
+                                                    static_cast<float>(storage_y) * CHUNK_SIZE_Y +
+                                                    static_cast<float>(index),
+                                                0};
             payload.indices[index] = static_cast<u32>(index);
         }
         pipeline.upload_water_mesh(chunk, payload);
@@ -404,6 +412,8 @@ TEST_F(FarWorldWaterGl, ProductionUploadedSeaPixelsOwnershipArrivalAndActualSubm
         upload.water_uploaded_indices = 6;
         upload.water_valid_allocation = water_ready;
         upload.water_pass_eligible = water_ready;
+        const std::array<std::int32_t, 1> surface_cells{0};
+        upload.water_surface_cells = surface_cells;
         EXPECT_TRUE(renderer.AddLiveUpload(upload));
         EXPECT_TRUE(renderer.FinishLiveOwnership());
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -484,6 +494,7 @@ protected:
         EXPECT_EQ(failed_data.vbo_id, old_data.vbo_id);
         EXPECT_EQ(failed_data.ebo_id, old_data.ebo_id);
         EXPECT_EQ(failed_data.ladder_upload_version, old_data.ladder_upload_version);
+        EXPECT_EQ(failed_data.water_surface_cells, old_data.water_surface_cells);
         EXPECT_TRUE(failed_data.LadderUploadValid());
         glBindVertexArray(failed_data.vao_id);
         glBindBuffer(GL_ARRAY_BUFFER, failed_data.vbo_id);
@@ -1769,7 +1780,8 @@ TEST_F(FarWorldWaterGl, WithinSlotBlockErrorsNeverFallThroughToResidentReuse) {
     completion.result = GL_ALREADY_SIGNALED;
     vertices[0].position = {4, 5, 6};
     indices[0] = 2;
-    for (const GLenum target : {GL_ARRAY_BUFFER, GL_ELEMENT_ARRAY_BUFFER}) {
+    for (const GLenum target :
+         std::initializer_list<GLenum>{GL_ARRAY_BUFFER, GL_ELEMENT_ARRAY_BUFFER}) {
         for (const bool storage_failure : {false, true}) {
             FailedPoolBlock failure(target, storage_failure);
             EXPECT_EQ(
@@ -2476,6 +2488,150 @@ private:
     unsigned failures_ = 0;
 };
 
+TEST_F(FarWorldWaterGl, PeakDiagnosticsObserveCentreDepthAndStableMeshInputs) {
+    RenderPipeline pipeline;
+    EXPECT_EQ(pipeline.terrain_peak_diagnostics({0, 0, 0}).at("status"), "no_prepared_frame");
+    ASSERT_TRUE(pipeline.startup(9, 9, LUMINUMBRA_SOURCE_ROOT));
+    pipeline.set_taau_enabled(false);
+    pipeline.set_far_lod_enabled(false);
+    Systems::TerrainGenParams params;
+    params.biomes_enabled = params.structures_enabled = params.hydro_enabled = false;
+    params.caves_enabled = params.surface_breaks_enabled = params.island_mask_enabled = false;
+    params.cliffs_enabled = params.rivers_enabled = params.lakes_enabled = false;
+    params.base_amplitude = 0;
+    params.height_offset = 4.5f;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 424242);
+    entt::registry registry;
+    Camera camera({8, 8, 8}, {0, 1, 0}, -90, -89);
+    pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Settled);
+    EXPECT_EQ(pipeline.terrain_peak_diagnostics({8, 4.5f, 8}).at("status"), "background");
+    Systems::PhysicsSystem physics;
+    physics.startup();
+    ASSERT_TRUE(world.EnsureSurfaceReadyNear({8, 8, 8}, &physics, 3, 0));
+    for (const int column : {0, 1, 3}) {
+        SCOPED_TRACE(column);
+        camera.Position.x = static_cast<float>(column * CHUNK_SIZE_X + 8);
+        const glm::vec3 target(camera.Position.x, 4.5f, 8);
+        // The admitted radius contains at most 147 chunks; 64 upload passes
+        // exceed the unchanged eight-adoption budget without changing it.
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            pipeline.render_frame(
+                registry, world, camera, 0.0f, false, UploadPresentation::Settled);
+            if (pipeline.render_uploads_settled()) {
+                break;
+            }
+        }
+        ASSERT_TRUE(pipeline.render_uploads_settled());
+        const auto diagnostic = pipeline.terrain_peak_diagnostics(target);
+        ASSERT_EQ(diagnostic.at("status"), "observed");
+        for (const auto* location : {"centre", "target"}) {
+            const auto& point = diagnostic.at(location);
+            EXPECT_EQ(point.at("chunk"), (nlohmann::json{column, 0, 0}));
+            EXPECT_EQ(point.at("lod"), column == 0 ? 0 : (column == 1 ? 1 : 2));
+            EXPECT_EQ(point.at("sample_step_m"), column == 0 ? 1 : (column == 1 ? 2 : 4));
+            EXPECT_EQ(point.at("mesh_path"), column == 0 ? "sdf" : "heightfield");
+            EXPECT_EQ(point.at("mesh_metadata_status"), "current");
+            EXPECT_EQ(point.at("terrain_owner"), "live");
+            EXPECT_EQ(point.at("live_upload_current"), true);
+        }
+        EXPECT_NEAR(diagnostic.at("centre").at("position").at(1).get<double>(), 4.5, 1e-3);
+    }
+}
+
+TEST_F(FarWorldWaterGl, PeakDiagnosticsDoNotGuessPendingUnknownOrInvalidMeshPaths) {
+    RenderPipeline pipeline;
+    ASSERT_TRUE(pipeline.startup(9, 9, LUMINUMBRA_SOURCE_ROOT));
+    pipeline.set_taau_enabled(false);
+    pipeline.set_far_lod_enabled(false);
+    Systems::TerrainGenParams params;
+    params.biomes_enabled = params.structures_enabled = params.hydro_enabled = false;
+    params.caves_enabled = params.surface_breaks_enabled = params.island_mask_enabled = false;
+    params.cliffs_enabled = params.rivers_enabled = params.lakes_enabled = false;
+    params.base_amplitude = 0;
+    params.height_offset = 4.5f;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 424242);
+    Systems::PhysicsSystem physics;
+    physics.startup();
+    ASSERT_TRUE(world.EnsureSurfaceReadyNear({8, 8, 8}, &physics, 0, 0));
+    entt::registry registry;
+    Camera camera({8, 8, 8}, {0, 1, 0}, -90, -89);
+    pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Settled);
+    Chunk* source = nullptr;
+    for (auto* chunk : world.get_renderable_chunks()) {
+        if (chunk->get_coords() == IVec3(0, 0, 0)) {
+            source = chunk;
+        }
+    }
+    ASSERT_NE(source, nullptr);
+    const glm::vec3 target(8, 4.5f, 8);
+    source->pending_lod.store(1);
+    auto diagnostic = pipeline.terrain_peak_diagnostics(target);
+    EXPECT_EQ(diagnostic.at("target").at("mesh_path"), "unknown");
+    EXPECT_EQ(diagnostic.at("target").at("mesh_metadata_status"), "mesh_publication_pending");
+    source->pending_lod.store(-1);
+    source->current_lod.store(-1);
+    diagnostic = pipeline.terrain_peak_diagnostics(target);
+    EXPECT_EQ(diagnostic.at("target").at("mesh_metadata_status"), "unknown_lod");
+    source->current_lod.store(0);
+    ASSERT_FALSE(source->sdf_data.empty());
+    const auto density = source->sdf_data.back();
+    source->sdf_data.pop_back();
+    diagnostic = pipeline.terrain_peak_diagnostics(target);
+    EXPECT_EQ(diagnostic.at("target").at("mesh_path"), "unknown");
+    EXPECT_EQ(diagnostic.at("target").at("mesh_metadata_status"), "invalid_lattice");
+    source->sdf_data.push_back(density);
+    source->mesh_version.fetch_add(1);
+    diagnostic = pipeline.terrain_peak_diagnostics(target);
+    EXPECT_EQ(diagnostic.at("target").at("mesh_metadata_status"), "mesh_version_unavailable");
+    source->mesh_version.fetch_sub(1);
+    diagnostic = pipeline.terrain_peak_diagnostics({std::numeric_limits<float>::quiet_NaN(), 0, 0});
+    EXPECT_EQ(diagnostic.at("target").at("mesh_metadata_status"), "invalid_position");
+    diagnostic = pipeline.terrain_peak_diagnostics({10000, 0, 10000});
+    EXPECT_EQ(diagnostic.at("target").at("mesh_metadata_status"), "no_snapshot");
+    EXPECT_EQ(diagnostic.at("target").at("terrain_owner"), "unresolved");
+    pipeline.set_far_lod_preview_anchor({0, 0, 0}, 16);
+    EXPECT_EQ(pipeline.terrain_peak_diagnostics(target).at("status"),
+              "preview_ownership_unavailable");
+    pipeline.clear_far_lod_preview_anchor();
+
+    GLuint pack_buffer = 0;
+    glGenBuffers(1, &pack_buffer);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pack_buffer);
+    glBufferData(GL_PIXEL_PACK_BUFFER, 64, nullptr, GL_STREAM_READ);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 7);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 2);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 1);
+    diagnostic = pipeline.terrain_peak_diagnostics(target);
+    EXPECT_EQ(diagnostic.at("status"), "observed");
+    GLint state = 0;
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &state);
+    EXPECT_EQ(static_cast<GLuint>(state), pack_buffer);
+    glGetIntegerv(GL_PACK_ROW_LENGTH, &state);
+    EXPECT_EQ(state, 7);
+    glGetIntegerv(GL_PACK_SKIP_ROWS, &state);
+    EXPECT_EQ(state, 2);
+    glGetIntegerv(GL_PACK_SKIP_PIXELS, &state);
+    EXPECT_EQ(state, 1);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glDeleteBuffers(1, &pack_buffer);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    {
+        PhotoReadbackError failure;
+        diagnostic = pipeline.terrain_peak_diagnostics(target);
+        EXPECT_EQ(failure.failures(), 1u);
+        EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_INVALID_ENUM));
+    }
+    // A refused read leaves the diagnostic's NaN sentinel intact.
+    const auto original_read = glad_glReadPixels;
+    glad_glReadPixels = [](GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*) {
+    };
+    diagnostic = pipeline.terrain_peak_diagnostics(target);
+    glad_glReadPixels = original_read;
+    EXPECT_EQ(diagnostic.at("status"), "invalid_depth");
+}
+
 TEST_F(FarWorldWaterGl, FrameRenderErrorsStillRefuseEveryCapture) {
     RenderPipeline pipeline;
     const std::filesystem::path root(LUMINUMBRA_SOURCE_ROOT);
@@ -2588,6 +2744,41 @@ TEST_F(FarWorldWaterGl, LegacyUploadDoesNotPublishLadderCertificate) {
     EXPECT_FALSE(data.LadderUploadValid());
 }
 
+TEST_F(FarWorldWaterGl, SeabedWaterUploadRetainsSurfaceCellsUntilReplacementAdoption) {
+    RenderPipeline pipeline;
+    WaterUploadTestPeer::Upload(pipeline, 8, 3, FarWorldMode::Ladder, -3);
+    EXPECT_EQ(WaterUploadTestPeer::Data(pipeline).water_surface_cells,
+              (std::vector<std::int32_t>{0}));
+    {
+        FailedWaterUpload failure(true, GL_ELEMENT_ARRAY_BUFFER);
+        WaterUploadTestPeer::Upload(pipeline, 9, 6, FarWorldMode::Ladder, -3, 32);
+        EXPECT_EQ(failure.failures(), 1);
+    }
+    auto upload = WaterUploadTestPeer::PresentedUpload(pipeline);
+    upload.cell.y = -3;
+    FarWorldOwnership mask;
+    mask.Begin(1);
+    ASSERT_TRUE(mask.Add(upload));
+    ASSERT_TRUE(mask.Finish());
+    EXPECT_TRUE(mask.OwnsWater({-248, 0, -248}));
+    EXPECT_FALSE(mask.OwnsWater({-248, -40, -248}));
+    EXPECT_FALSE(mask.OwnsWater({-248, 32, -248}));
+    WaterUploadTestPeer::Upload(pipeline, 9, 6, FarWorldMode::Ladder, -3, 32);
+    EXPECT_EQ(WaterUploadTestPeer::Data(pipeline).water_surface_cells,
+              (std::vector<std::int32_t>{2}));
+    {
+        FailedWaterUpload failure(false, GL_ELEMENT_ARRAY_BUFFER);
+        WaterUploadTestPeer::Upload(
+            pipeline, 10, 3, FarWorldMode::Ladder, -3, std::numeric_limits<float>::infinity());
+        EXPECT_EQ(failure.failures(), 0); // Metadata refusal precedes GPU writes.
+    }
+    EXPECT_EQ(WaterUploadTestPeer::Data(pipeline).mesh_version, 9u);
+    EXPECT_EQ(WaterUploadTestPeer::Data(pipeline).water_surface_cells,
+              (std::vector<std::int32_t>{2}));
+    WaterUploadTestPeer::AdoptEmpty(pipeline, FarWorldMode::Ladder);
+    EXPECT_FALSE(WaterUploadTestPeer::HasWater(pipeline));
+}
+
 struct WaterSnapshot {
     WaterRenderData data{};
     std::vector<unsigned char> vertices;
@@ -2626,6 +2817,7 @@ void ExpectRetainedWater(const RenderPipeline& pipeline, const WaterSnapshot& ex
     EXPECT_EQ(actual.data.vertex_capacity, expected.data.vertex_capacity);
     EXPECT_EQ(actual.data.index_capacity, expected.data.index_capacity);
     EXPECT_EQ(actual.data.ladder_upload_version, expected.data.ladder_upload_version);
+    EXPECT_EQ(actual.data.water_surface_cells, expected.data.water_surface_cells);
     EXPECT_EQ(actual.data.LadderUploadValid(), expected.data.LadderUploadValid());
     EXPECT_EQ(actual.vertices, expected.vertices);
     EXPECT_EQ(actual.indices, expected.indices);

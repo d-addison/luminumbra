@@ -30,7 +30,7 @@ both Visual C++ and MSYS2 UCRT64 through `.github/workflows/windows-build.yml`.
 | `coverage` | GCC/Clang coverage instrumentation |
 | `debug-simo0` | Simulation optimization-parity investigation |
 
-In GNU Debug ASan builds, `luminumbra_client` uses `-O1` while retaining Debug assertions.
+Debug ASan builds compile first-party targets at `-O1` on GCC and Clang, keeping Debug assertions and all sanitizer checks. In GNU Debug ASan builds, `luminumbra_client` uses `-O1` too. GCC Debug ASan builds keep `maybe-uninitialized` a warning rather than an error for `test/rendering/diagnostic_bundle_test.cpp` only, because GCC 13 reports a false positive inside libstdc++'s `std::regex` at `-O1` there. Every other first-party source, and GCC release builds, still treat it as an error.
 
 Configure, build, and test a preset with matching names:
 
@@ -49,10 +49,14 @@ with CMake scripts on all platforms. On Windows with CMake 3.21+, `NetworkingRun
 (labels `ci;tools;net`, timeout 90 seconds) configures and builds a small DLL
 fixture through the real staging module and PE scanner. It tests the current
 generator and Ninja Multi-Config, building both Debug and Release for the latter.
+The inner configure installs the outer compiler metadata before enabling C++
+and reuses its binary-inspection tools, avoiding repeated compiler and tool discovery.
 The fixture checks generated input files, configuration-specific stamps, and
 staged DLL hashes, then deletes a scanned transitive DLL and rebuilds only the
 application to require repair without relinking. Both Windows CI lanes run these
 labels in their full test suite and provide the compiler and Ninja.
+UCRT64 speed qualification remains pending: the timeout stays at 90 seconds until
+configure, build and the complete test fit a 30-second deadline over 20 consecutive runs.
 
 The earlier post-build-only wiring cannot repair a deleted DLL when the
 application is already up to date. Its combined configuration inputs also admit
@@ -76,25 +80,26 @@ ctest --preset release -L manual \
 
 ## Continuous integration
 
-The Linux/GCC and ASan lanes use bounded ccache at 400M and 600M respectively.
-Diligent RHI, preview-frame and paired performance use 250M each; UCRT64 and MSVC
-use 1200M (1.2 GB) each on the daily runner's disk. Qualification captures bypass
+The Linux/GCC and ASan lanes use bounded ccache at 400M and 1200M respectively.
+Diligent RHI, preview-frame and paired performance use 250M each; UCRT64 uses
+1200M (1.2 GB) and MSVC 4G on the daily runner's disk, outside the repository
+cache limit. Qualification captures bypass
 the cache. Hosted lanes' immutable save keys include
 the commit SHA; restores prefer the matching CMake configuration prefix where
 available, then the lane prefix. Caches are trimmed with `ccache --cleanup`
 before saving, and cache-save failures cannot
 fail a job. At the five hosted lanes' configured caps, one generation per branch totals
-400 + 600 + 250 + 250 + 250 = 1750 MB (1.75 GB), or 3.5 GB across
-main/devel, fitting within the 9.5 GB cleanup budget with 6 GB to spare. That
-leaves 6.5 GB of the repository's 10 GB cache limit for package and analysis
+400 + 1200 + 250 + 250 + 250 = 2350 MB (2.35 GB), or 4.7 GB across
+main/devel, fitting within the 9.5 GB cleanup budget with 4.8 GB to spare. That
+leaves 5.3 GB of the repository's 10 GB cache limit for package and analysis
 caches, grace-window generations and saves in progress. Devel receives frequent pushes; main rarely
 does. Main's newest caches remain reserved even when old, so infrequent main
 pushes do not create more headroom. The hosted lanes use standard runners and the
 existing cache actions, with zero extra cache spend and no paid cache service.
 Fast compile also saves verified FetchContent sources under an exact dependency
 key, with a 500 MB uncompressed save cap and one retained generation per branch.
-Those two source generations add at most 1 GB to the 3.5 GB compiler-cache total,
-leaving 5 GB within the unchanged 9.5 GB cleanup budget for other caches and
+Those two source generations add at most 1 GB to the 4.7 GB compiler-cache total,
+leaving 3.8 GB within the unchanged 9.5 GB cleanup budget for other caches and
 protected generations. See [fast hosted validation](ci/local-checks.md).
 
 All Actions caches, including performance, clang-tidy results, and MSYS2 packages,
@@ -114,17 +119,21 @@ It retains the newest generation by creation time per branch and lane across
 configuration changes and SHA keys, protecting both live branch heads' keys and
 the triggering SHA (`workflow_run.head_sha`)
 even when cleanup is delayed until the branch advances. The named `RECENCY_GRACE`
-constant in `cache-cleanup.yml` is six hours: caches whose creation or last access
-(whichever is later) falls within that window are never deleted, preserving caches
-for queued reruns and in-flight runs, including concurrent saves. It also
+constant in `cache-cleanup.yml` is one hour: caches created within that window are
+never deleted, preserving concurrent saves. Access time is ignored, because every
+pull-request restore refreshes it through the lane prefix; counting it kept every
+generation of a frequently pushed branch inside the window. Instead, cleanup lists
+requested, pending, waiting, queued and in-progress workflow runs and keeps every
+cache whose key ends in one of their SHAs, so queued or running reruns of older
+pushes keep their caches. If that listing fails, cleanup deletes nothing. It also
 targets 9.5 GB total repository cache storage, including package and other caches,
 when reserved caches fit that budget. Both branches' newest compiler generations
-at the hosted caps total 3.5 GB, leaving cleanup room to retire obsolete generations outside
+at the hosted caps total 4.7 GB, leaving cleanup room to retire obsolete generations outside
 the grace window. Extra protected or grace-window caches can exceed the budget
-and force cleanup to skip deletion. The 6.5 GB margin below the 10 GB
+and force cleanup to skip deletion. The 5.3 GB margin below the 10 GB
 repository limit must accommodate all other caches and grace-window generations;
 GitHub's free least-recently-used eviction can still apply at that limit. Frequent
-devel saves and the six-hour grace window can retain multiple generations;
+devel saves within the one-hour grace window can retain more than one generation;
 eviction can remove reusable caches, including main's rarely refreshed caches.
 The margin is therefore not a guarantee against cache churn.
 Cleanup uses trusted inline workflow code with no checkout or PR triggers;
@@ -173,7 +182,7 @@ cleanup, dependencies and resource locks stay together; CTest keeps its existing
 qualification still sees all required cases. Explicit serial NetSoak, packaging
 checks and diagnostic artifacts remain enabled.
 
-The shared helper partitions ASan across three shards with a 75-minute job
+The shared helper partitions ASan across three shards with a 90-minute job
 deadline. Fixture groups and each of `SimBudgetWorldParity.` and
 `AmbientDeterminismReceipt.` stay together. Groups are assigned in descending
 cost order to the least-loaded shard, with stable name and shard-index ties.
@@ -268,6 +277,59 @@ selected coverage succeeds, and then print `heavy subset deferred:` with a reaso
 ASan also supports light and keeps both heavy cases together on the full route.
 Full native validation and the existing platform limits remain required after
 merge; offline policy tests do not establish hosted-runner qualification.
+
+### Linux worker admission tooling
+
+`tools/ci/self_hosted_admission.py` supplies a one-shot admission component for a
+trusted Linux listener adapter. No workflow calls it and no Linux job is routed
+to a self-hosted runner. The existing Windows daily runner is unchanged.
+`LUM_SELF_HOSTED` remains an opt-in and kill switch: the host-owned launch plan
+defaults to disabled and accepts only the case-insensitive string `true`.
+Changing a workflow, its environment or its runner labels cannot supply that plan.
+
+The threat model treats workflow code, action code, shell startup files, event
+files and the job account as hostile, including leftovers from an earlier job.
+The operating system, root supervisor, separately privileged listener, installed
+worker adapter and their configuration are trusted. The supervisor must start
+with an absolute protected Python interpreter, `-I -B`, a clean environment and
+root-protected imports outside the checkout. This Python module cannot protect
+its own interpreter startup. A stock job-start hook cannot enforce admission:
+`always()`, `failure()` and shell startup can execute despite hook denial.
+
+The listener must authenticate the service assignment, derive its normalized
+metadata, and supply the corresponding private `LaunchPlan` before job code can
+execute. The supervisor verifies Linux Unix-stream peer PID and UID against that
+plan, then reads a four-byte network-order length, at most 65536 UTF-8 JSON bytes,
+and EOF from the listener's write-half closure. One channel carries one assignment.
+Duplicate keys, unknown or missing fields, invalid identities, external head/base
+repositories and cancellation refuse execution. Job UUID, run ID and attempt must
+match the private plan. Only same-repository push and pull-request events are
+accepted; other events fail closed. Pull requests bind head and execution revisions
+and their merge ref; pushes bind matching head/execution revisions and their ref.
+Reads and the final pre-launch decision share a five-second monotonic deadline.
+
+Before creating a worker, the supervisor opens a fixed native ELF executable
+through retained directory descriptors, refuses symlinks and job-writable or
+non-root-owned components, and executes that same descriptor. The exact admitted
+JSON bytes become sealed anonymous stdin. The child receives only fixed PATH and
+LANG settings, no supplementary groups, a separate non-root account, a private
+session and a restrictive umask. No shell, checkout import or job environment is
+consulted. Any exception is a terminal refusal; the listener must never fall back
+to an alternate worker. The returned process belongs to the trusted listener.
+The worker adapter must consume this stdin contract; a stock Runner.Worker is
+not compatible with it. The registered `SelfHostedAdmissionContract` covers policy,
+refusals, process creation, descriptor binding and shell-startup sentinels; it
+models privileged ownership and account transitions and is not host qualification.
+
+Activation still requires a pinned listener/worker adapter with no alternate
+launch path, authenticated assignment normalization, supervisor credential and
+filesystem isolation, and per-job descendant containment established before
+launch. The listener must enforce cancellation, startup and lifetime deadlines,
+stop and reap every job descendant, and prevent replay before taking another job.
+Host qualification must exercise direct label requests, status and cancellation
+conditions, action preparation, containers, pre/post actions, startup injection,
+prior-job tampering and independent runner instances. Keep Linux instances offline
+and `LUM_SELF_HOSTED` unset until that integrated qualification succeeds.
 
 For ready pull requests needing native validation, ASan first runs a Python-only
 fast lane with the `ChangedTranslationUnitsContract` and
@@ -437,21 +499,27 @@ on the current head rather than an old draft-event rerun. Persistent stale
 merge-ref checks require a fresh pull request event/ref, such as closing and
 reopening the pull request.
 
-The required `Linux / GCC` job always runs on ready PRs.
-When `needs_cpp=false`, it installs only numpy, Pillow and jsonschema
-and runs `ci_paths.py python-tests`, skipping native dependencies, compiler caches,
-configure/build/CTest, native qualification, packaging and native artifacts.
-The job logs and summarizes `route: python-only (native build skipped by Classify
-changed paths)` and expose a `route` job output of `python-only`. When `needs_cpp`
+The required `Linux / GCC` aggregate waits for both GCC shards and the separate
+`Linux / Python contracts` job. The Python job runs on Ubuntu 24.04 with a
+20-minute timeout and the same draft rejection as the GCC producer. It installs
+numpy, Pillow and jsonschema and runs `ci_paths.py python-tests` when
+`needs_cpp=false` or `needs_python` is true or missing. This retains standalone
+coverage for documentation-only, mixed Python/native and full push/manual runs.
+The GCC shards retain their 60-minute timeouts and run no standalone Python plan.
+
+When `needs_cpp=false`, the GCC producer skips native dependencies, compiler
+caches, configure/build/CTest, native qualification, packaging and native artifacts.
+It logs and summarizes `route: python-only (native build skipped by Classify
+changed paths)` and exposes a `route` job output of `python-only`. When `needs_cpp`
 is true or missing, it reports and exposes `native` and retains its full native
 path. Consumers requiring native qualification must check that output alongside
-the job conclusion; a successful Python route provides Python coverage.
+the job conclusion; a successful Python route provides Python coverage through
+the separate Python job.
 
-The standalone plan also runs whenever `needs_python=true` or its output is
-missing, including mixed Python/native PRs and full push/manual runs, with numpy,
-Pillow and jsonschema installed. It includes `tools/ci/test_ci_paths.py` and cache
-retention regression tests. Python failures block merging through the existing
-required Linux contexts on either route; daily Windows failures are report-only for landings.
+The standalone plan includes `tools/ci/test_ci_paths.py` and cache retention
+regression tests. The required Linux aggregate rejects an unsuccessful or skipped
+Python job and unsuccessful classification on either route; daily Windows failures
+are report-only for landings.
 
 The standalone plan explicitly lists tests in `tools/ci`, `tools/perf`,
 `tools/release`, `tools/assets`, `tools/audio`, `tools/persistence`, and
@@ -476,8 +544,9 @@ edits use the distinct skipped names described above. Native lanes depend
 directly on the classifier, which runs for every admitted validation event. The
 clang-tidy aggregate also depends on the shards and reports their result, including routed skips.
 Workflow cancellation stops aggregates with valid dependencies; invalid
-dependencies reach an explicit failure step. Linux/GCC selects its native or Python
-steps. Other unaffected heavy lanes report a terminal `skipped` conclusion,
+dependencies reach an explicit failure step. Linux/GCC selects its native steps
+and waits for the separate Python job. Other unaffected heavy lanes report a
+terminal `skipped` conclusion,
 which GitHub accepts for required checks, rather than leaving a missing status
 pending. Public tree, Format, Doxygen, and runner contracts run independently
 of the classifier. Assuming those checks pass, the following table describes listed-docs-only and
@@ -604,6 +673,62 @@ restoration remain explicit failures; the script does not repair dependencies or
 claim a measurement for an unavailable intervention. A run with a different setup
 has a different provisioning profile, so its observations must retain that identity.
 
+## Deferred persistence evidence
+
+For issue #617, `tools/perf/capture_deferred_stack.py` wraps the four existing
+render regressions and both unchanged 3600-tick SimBudget parity cases. Capture
+uses 180 seconds for each render process and 1800 seconds for each parity case.
+It does not change registered native test limits. Run this only on a native host
+with the built client, `world_open_refusal_test`, and synthetic render content
+prepared by the existing `RenderBenchmarkAssets` fixture.
+
+Supply an external build record produced for those exact binaries. It is a JSON
+object with `source_sha` (the full clean Git SHA), `source_root` (the absolute
+`CMAKE_HOME_DIRECTORY` used to compile all supplied binaries), `binaries` (SHA-256 strings keyed
+by `client` and `parity`, plus `server` when supplying `--server`), and
+`build_flags` (the complete `configuration` object from the existing
+`performance-build.json`: `build_type`, `effective_flags_sha256`, `asan`,
+`coverage`, `diligent`, `frame_pointers`, `tracy`, and `warnings_as_errors`, with
+all switches recorded as `ON` or `OFF`). The record is operator-supplied
+build provenance; the wrapper verifies its SHA and executable hashes before and
+after capture. The source root must match `--source`: parity fixtures read from
+that compiled root. Keep evidence outside the source checkout and use a new directory
+for every capture:
+
+```sh
+python3 -I -B tools/perf/capture_deferred_stack.py capture \
+  --source . --assets "$renderAssets" --client "$clientBinary" \
+  --parity "$parityBinary" --build-record "$buildRecord" --evidence-dir "$evidenceDir"
+python3 -I -B tools/perf/capture_deferred_stack.py report --evidence-dir "$evidenceDir"
+```
+
+Failures retain process receipts, logs and available captures. A report classifies
+observed boot breadcrumbs, streaming-drain waits and save stages; absent
+breadcrumbs remain unknown. Missing durations and profiles are JSON `null`, never
+inferred as zero. The report always leaves native qualification pending; this
+capture alone cannot close the epic. The capture directory cannot be reused.
+
+Optional `report --populated-capture "$populatedDir/capture.json"` validates the
+existing `capture_sim_budget.py` artifacts against the same source, server binary
+(supply `capture --server`) and resolved fixture identity. These observations
+supplement the parity cases. They do not replace either parity workload.
+
+For profiler attribution, supply `report --profile "$profileExport"`. This export
+uses schema `luminumbra.deferred_stack_profile.v1`, the capture's complete
+`identity`, and a `runs` array. Each row contains `case`, `commands_sha256`
+(SHA-256 of the report process commands list encoded as UTF-8, ASCII-escaped JSON with sorted keys,
+two-space indentation and a final newline), `artifacts` (relative contained file
+paths beside the export), and `samples` (symbolized `stack` string arrays and positive integer
+`samples` counts). Include worker and blocked-wait stacks in the export. The report
+hashes the artifacts and counts inclusive samples for `SaveTransaction::commit`,
+`WorldSaveService::member_digest`, `DecodeChunkRecord`, and
+`quiesce_streaming_jobs_for_save`. Sample counts are observations, not durations.
+Empty sample sets remain missing. Record profiled and unprofiled executions in
+separate capture directories because profiling changes elapsed time. JSON, logs
+and attached artifacts are limited to 16 MiB each, with at most 4096 stacks of
+128 frames and 64 artifacts per profile row. The fast, mocked contracts are
+registered as `DeferredStackEvidenceSmoke` and `DeferredStackEvidenceContract`.
+
 ## Local validation
 
 Run the preset that matches the affected platform and configuration. At minimum:
@@ -635,11 +760,12 @@ records.
 
 `tools/ci/acceptance_requirements.json` accounts for every extracted prose, bullet,
 and table statement in `docs/distant-world.md` and `docs/active-regions.md`.
-`tools/ci/acceptance_matrix.json` maps requirement IDs to evidence and status.
-Validate both inventories and the generated view with:
+`tools/ci/acceptance/rows/` maps requirement IDs to evidence and status.
+Validate both inventories with the command below. Generate the optional view
+using the [acceptance refresh recipe](ci/acceptance-refresh.md).
 
 ```sh
-python3 -I -B tools/ci/check_acceptance_matrix.py --check-doc docs/acceptance-matrix.md
+python3 -I -B tools/ci/check_acceptance_matrix.py
 python3 -I -B tools/ci/validate_public_tree.py --root .
 ```
 
@@ -678,8 +804,8 @@ Any unresolved decision or static validation error makes refresh exit unsuccessf
 without changing any outputs. Repeating refresh reports the same decisions until
 the inventory and mappings are explicitly resolved.
 
-Refresh regenerates `docs/acceptance-matrix.md` through the existing renderer when
-the view changes and all decisions and validation errors are resolved. Writers
+Refresh updates changed acceptance row files and the requirement inventory when
+all decisions and validation errors are resolved. Writers
 hold an operating-system lock in the checkout's Git metadata from input reads
 through the final replacement. Lock acquisition fails clearly after two seconds;
 a crashed holder releases its lock automatically. The persistent lock file stays
@@ -689,7 +815,7 @@ publication, refusing changes made while it was running. All output bytes and
 rollback copies are staged before replacing any file. A failed replacement,
 including a locked file on Windows, restores the previous outputs. Close the
 locking program and retry after resolving concurrent source edits. After manual
-accounting or evidence edits, use `--write-doc docs/acceptance-matrix.md` with a new
+accounting or evidence edits, use `--write-doc build/acceptance-matrix.md` with a new
 `--preparation-receipt-file` outside the checkout and Git metadata, and rerun
 `--check-doc`.
 The inventory-completeness error for `iss.126` clears exactly when the inventory

@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.2 — in preparation
+
+- Prewarm the luminance meter program and reduction buffer during world entry so enabling metered exposure later avoids a shader compile hitch (issue #1416).
+- Stream plain-JSON terrain snapshot samples into native arrays while preserving fallback decoding and complete-load validation.
+- Make terminal Hello refusals stop input admission and simulation while allowing pending connected handshakes to retry.
+
 ## v0.3.1 — in preparation
 
 - Development continues on top of v0.3.0.

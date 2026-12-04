@@ -1,8 +1,11 @@
+#include "../support/IndexedAuthoritySnapshot.h"
 #include "../support/IndexedSaveFixture.h"
 #include <gtest/gtest.h>
 
 #include "../support/UniqueTempPath.h"
 #include "../support/WorldgenTestData.h"
+#include "luminumbra_common/core/Log.h"
+#include "luminumbra_common/core/LogDispatcherSink.h"
 
 #include "luminumbra_client/app/RenderConfiguration.h"
 #include "luminumbra_client/app/SessionExit.h"
@@ -12,12 +15,15 @@
 #include "luminumbra_common/replay/RegionScheduleTrace.h"
 #include "luminumbra_server/modes/ModeHelpers.h"
 #include "luminumbra_server/modes/Modes.h"
+#include "luminumbra_server/modes/SmokeArtifact.h"
 #include <stdexcept>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -103,10 +109,8 @@ void RemoveHostFaultFile(const GameSession& session) {
 }
 
 std::string LiveAuthoritativeContents(GameSession& session) {
-    session.GetWorldSystem()->quiesce_streaming_jobs_for_save();
     Luminumbra::WorldStreamingState state;
-    for (const auto& chunk : session.GetWorldSystem()->snapshot_streamed_chunks())
-        state.insert_chunk(chunk);
+    Luminumbra::TestSupport::CaptureIndexedAuthority(session, state);
     return Luminumbra::Persistence::ComputeRegionContentHash(state);
 }
 
@@ -119,8 +123,29 @@ void DirtyHostChunk(GameSession& session) {
             return;
         }
     }
-    FAIL() << "Boot must supply a chunk to make recovery persistence non-vacuous";
+    // Regional boot can retain only water-owned columns whose saved terrain is
+    // regenerable. Supply a CPU terrain edit so recovery still owes a real write.
+    auto* world = session.GetWorldSystem();
+    ASSERT_NE(world, nullptr);
+    const auto coords = world->world_to_chunk_coords(session.GetMetadata().spawnPoint);
+    const auto existing = world->find_streamed_chunk(coords);
+    // Preserve any canonical water owner already resident at this identity.
+    const auto chunk = existing ? existing : std::make_shared<Luminumbra::Chunk>(coords);
+    world->GenerateChunkData(*chunk);
+    ASSERT_FALSE(chunk->sdf_data.empty());
+    chunk->sdf_data.front() = 1234.5f;
+    chunk->mark_sdf_loaded_or_edited();
+    chunk->mark_voxel_data_dirty();
+    chunk->set_state(Luminumbra::ChunkState::Idle);
+    if (!existing) {
+        ASSERT_TRUE(world->adopt_streamed_chunk(chunk));
+    }
 }
+
+struct PreparationReads;
+void InstallPreparationRefusal(Luminumbra::Server::ServerWorldRunner& runner,
+                               const std::shared_ptr<PreparationReads>& reads,
+                               bool after_first_tick);
 
 struct HostFaultObservation {
     bool inject_fault = true;
@@ -131,8 +156,21 @@ struct HostFaultObservation {
     std::size_t availability_ticks = 0;
     fs::path save_dir;
     std::string expected_contents;
+    std::string expected_fields;
     std::string fault_message;
     std::string metadata_at_shutdown;
+    // Script only the mode/runner boundary; real preparation is exercised below.
+    std::uint64_t refused_calls = 0;
+    std::uint64_t refusals_remaining = 0;
+    std::uint64_t calls = 0;
+    std::uint64_t refuse_call = 0;
+    std::uint64_t hash_captures = 0;
+    std::uint64_t snapshots = 0;
+    bool permanent_refusal = false;
+    bool terminal_report = false;
+    bool complete_fault_report = false;
+    bool partial_report = false;
+    std::shared_ptr<PreparationReads> preparation;
 };
 
 // GTest runs these cases sequentially within this executable. Each fixture
@@ -146,7 +184,8 @@ HostFaultObservation*& HostObservation() {
 namespace Luminumbra::Server {
 // Compile the shipping mode bodies below against this test-only adapter. Only
 // setup, removal of injected corruption and observations wrap the real runner;
-// RunFixedTicks, fault reporting and Shutdown/save all execute production code.
+// Unscripted RunFixedTicks, fault reporting and Shutdown/save execute production
+// code. Scripted reports isolate the shipping modes' retry and completion decisions.
 class SchedulerFaultTestRunner : public ServerWorldRunner {
 public:
     using ServerWorldRunner::ServerWorldRunner;
@@ -161,10 +200,30 @@ public:
                 return false;
             DirtyHostChunk(*Session());
         }
+        if (HostObservation()->preparation) {
+            InstallPreparationRefusal(*this, HostObservation()->preparation, true);
+        }
         return !testing::Test::HasFatalFailure();
     }
 
     ServerTickReport RunFixedTicks(std::uint64_t count) {
+        auto& observation = *HostObservation();
+        ++observation.calls;
+        if (observation.permanent_refusal || observation.refusals_remaining != 0 ||
+            observation.calls == observation.refuse_call) {
+            ++observation.refused_calls;
+            if (observation.refusals_remaining != 0) {
+                --observation.refusals_remaining;
+            }
+            ServerTickReport refused;
+            refused.region_fault = observation.terminal_report;
+            if (observation.complete_fault_report) {
+                refused.ticks_executed = count;
+            } else if (observation.partial_report && count != 0) {
+                refused.ticks_executed = count - 1;
+            }
+            return refused;
+        }
         const auto report = ServerWorldRunner::RunFixedTicks(count);
         HostObservation()->ticks += report.ticks_executed;
         HostObservation()->frames += report.frames_executed;
@@ -175,16 +234,37 @@ public:
             EXPECT_EQ(Session()->GetSimulationTickCount(), kFaultTick);
             RemoveHostFaultFile(*Session());
             HostObservation()->expected_contents = LiveAuthoritativeContents(*Session());
+            HostObservation()->expected_fields = Session()->GetFieldPages().canonical_bytes();
+            EXPECT_FALSE(Session()->GetFieldPages().empty());
         }
         return report;
     }
 
-    void Shutdown() {
+    std::string ComputeWorldHash() {
+        ++HostObservation()->hash_captures;
+        return ServerWorldRunner::ComputeWorldHash();
+    }
+
+    void ComputeWorldHashAndSubHashes(std::string& hash,
+                                      Persistence::WorldStreamingStateSubHashes& sub) {
+        ++HostObservation()->hash_captures;
+        ServerWorldRunner::ComputeWorldHashAndSubHashes(hash, sub);
+    }
+
+    std::size_t SaveFullSnapshot() {
+        ++HostObservation()->snapshots;
+        return ServerWorldRunner::SaveFullSnapshot();
+    }
+
+    void Shutdown(world::WorldStateSaveReport* requested_report = nullptr) {
         // Capture before the destructor can save: removing RunServer's explicit
         // Shutdown must fail even though the real runner also saves on destruction.
         HostObservation()->explicit_shutdown = true;
         world::WorldStateSaveReport report;
         ServerWorldRunner::Shutdown(&report);
+        if (requested_report) {
+            *requested_report = report;
+        }
         HostObservation()->recovery_saved = report.saved;
         HostObservation()->metadata_at_shutdown =
             ReadHostFile(HostObservation()->save_dir / "world_info.json");
@@ -201,13 +281,22 @@ public:
 #define RunReplay RunSchedulerFaultReplay
 #define RunMutateReplayFixture RunSchedulerFaultMutateReplayFixture
 #define RunServer RunSchedulerFaultServer
+#define RunSmoke RunSchedulerFaultSmoke
+#define RunHeavy RunSchedulerFaultHeavy
+#include "../../src/luminumbra_server/modes/Heavy.cpp"
 #include "../../src/luminumbra_server/modes/Replay.cpp"
 #include "../../src/luminumbra_server/modes/Server.cpp"
+#include "../../src/luminumbra_server/modes/Smoke.cpp"
+#undef RunHeavy
+#undef RunSmoke
 #undef RunServer
 #undef RunMutateReplayFixture
 #undef RunReplay
 #undef RunRecord
 #undef ServerWorldRunner
+// The existing target links Replay.cpp directly; compile smoke's production
+// artifact writer here so the included shipping mode has its normal verdict.
+#include "../../src/luminumbra_server/modes/SmokeArtifact.cpp"
 
 namespace {
 class HostSchedulerFault : public testing::Test {
@@ -215,10 +304,9 @@ protected:
     fs::path root;
     HostFaultObservation observation;
     std::ostringstream log_output;
-    std::shared_ptr<spdlog::logger> previous_logger;
+    std::shared_ptr<spdlog::sinks::ostream_sink_mt> log_sink;
 
     void SetUp() override {
-        previous_logger = Log::GetCoreLogger();
         root = Luminumbra::TestSupport::CreateUniqueTempDirectory("luminumbra_host_fault_");
         fs::create_directories(root / "worlds/atlas/presets");
         fs::copy_file(fs::path(LUMINUMBRA_SOURCE_ROOT) / "worlds/atlas/presets/default.json",
@@ -226,17 +314,16 @@ protected:
         Luminumbra::TestSupport::CopyWorldgenTestData(LUMINUMBRA_SOURCE_ROOT, root);
         WriteHostFile(root / "data/common/systems.json",
                       R"({"sim":{"active_regions":{"enabled":true}}})");
-        auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(log_output);
-        auto logger = std::make_shared<spdlog::logger>("host-fault-test", sink);
-        logger->set_pattern("%v");
-        Log::GetCoreLogger() = std::move(logger);
+        log_sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(log_output);
+        log_sink->set_pattern("%v");
+        Log::GetDispatcherSink()->Attach(log_sink);
         HostObservation() = &observation;
     }
 
     void TearDown() override {
         WorldSaveService::set_interrupt_before_region_replace_for_testing(false);
         HostObservation() = nullptr;
-        Log::GetCoreLogger() = previous_logger;
+        Log::GetDispatcherSink()->Detach(log_sink);
         std::error_code error;
         if (!root.empty())
             fs::remove_all(root, error);
@@ -255,7 +342,9 @@ protected:
         return options;
     }
 
-    void ExpectRecoveryWorld(const fs::path& directory, const std::string& expected_contents) {
+    void ExpectRecoveryWorld(const fs::path& directory,
+                             const std::string& expected_contents,
+                             const std::string& expected_fields) {
         ASSERT_TRUE(WorldSaveService::validate_save(directory));
         Luminumbra::WorldStreamingState saved;
         std::vector<std::string> errors;
@@ -275,9 +364,307 @@ protected:
         EXPECT_EQ(saved_ledger.records().at(kFaultRegion).last_save, kFaultTick);
         Luminumbra::world::FieldPageState saved_fields;
         ASSERT_TRUE(WorldSaveService::load_field_pages(saved_fields, directory, &errors));
-        EXPECT_TRUE(saved_fields.empty());
+        // Recovery persists authority committed before the fault, including ambient pages.
+        EXPECT_FALSE(saved_fields.empty());
+        EXPECT_EQ(saved_fields.canonical_bytes(), expected_fields);
     }
 };
+
+struct PreparationReads {
+    std::uint64_t refusals = 0;
+    std::uint64_t calls = 0;
+};
+
+// A distant registered body needs committed terrain without streaming that
+// column into the render set. An incomplete heightmap refuses preparation but
+// remains a readable, correctly identified record, so it cannot latch a fault.
+void InstallPreparationRefusal(Luminumbra::Server::ServerWorldRunner& runner,
+                               const std::shared_ptr<PreparationReads>& reads,
+                               bool after_first_tick) {
+    auto* session = runner.Session();
+    auto* world = session->GetWorldSystem();
+    auto* physics = session->GetPhysicsSystem();
+    world->set_durable_residency(true);
+    constexpr int kColumn = 10000;
+    constexpr float kCentre = static_cast<float>(kColumn * Luminumbra::CHUNK_SIZE_X + 8);
+    const float height = world->GetTerrainHeightAt(kCentre, kCentre);
+    const Luminumbra::IVec3 coords(
+        kColumn, static_cast<int>(std::floor(height / Luminumbra::CHUNK_SIZE_Y)), kColumn);
+    ASSERT_FALSE(
+        physics->create_dynamic_sphere({kCentre, height + 4, kCentre}, {}, 0.2f).IsInvalid());
+    const auto arm = [world, physics, reads, coords, height] {
+        physics->clear_simulation_collisions();
+        world->set_durable_residency(true);
+        world->remember_durable_chunks({coords});
+        world->set_durable_chunk_loader(
+            [reads, height](const Luminumbra::IVec3& requested) {
+                ++reads->calls;
+                const bool refused = reads->refusals != 0;
+                if (refused) {
+                    --reads->refusals;
+                }
+                auto chunk = std::make_shared<Luminumbra::Chunk>(requested);
+                chunk->set_state(Luminumbra::ChunkState::Meshing);
+                // One bounded collision column: either partial or the full 17x17 lattice.
+                constexpr std::size_t kSamples =
+                    (Luminumbra::CHUNK_SIZE_X + 1) * (Luminumbra::CHUNK_SIZE_Z + 1);
+                chunk->heightmap_data.assign(refused ? 1u : kSamples, height);
+                chunk->mark_sdf_loaded_or_edited();
+                return chunk;
+            },
+            nullptr);
+    };
+    if (after_first_tick) {
+        session->GetSimulationEventBus().subscribe([arm](const auto& event) {
+            if (event.tick == 1) {
+                arm();
+            }
+        });
+        session->GetSimulationEventBus().publish(1, "preparation-retry", "");
+    } else {
+        arm();
+    }
+}
+
+// The armed durable chunk has no region file, so a regional chunk-slot capture
+// would latch a scheduler fault. Observe resident state and runtime sub-hashes only.
+std::string ResidentStateHash(Luminumbra::Server::ServerWorldRunner& runner) {
+    // Compare the complete admitted work, including batches due after the last tick.
+    // Hash capture only observes; the host's streaming barrier publishes explicitly.
+    runner.Session()->GetWorldSystem()->wait_for_streaming_jobs();
+    const auto result = runner.Session()->CaptureAuthorityHashes(
+        {}, Luminumbra::Persistence::AuthorityCaptureParts::StreamedAndSubHashes);
+    EXPECT_EQ(result.status, Luminumbra::Persistence::AuthorityCaptureStatus::Ready);
+    if (!result.capture) {
+        return {};
+    }
+    const auto& sub = result.capture->sub;
+    return result.capture->streamed + "|" + sub.terrain + "|" + sub.mesh + "|" + sub.water + "|" +
+           sub.wind + "|" + sub.weather + "|" + sub.aether + "|" + sub.aether_state;
+}
+
+TEST_F(HostSchedulerFault, BatchPreparationRetryPreservesCompleteRunAndTraceIndices) {
+    for (const bool after_first_tick : {false, true}) {
+        std::string expected_hash;
+        std::vector<std::pair<std::uint64_t, std::string>> expected_trace;
+        for (const std::uint64_t refusals : {0u, 1u}) {
+            auto options = Options();
+            options.ticks = 2;
+            options.water_smoke = true;
+            options.moving = true;
+            auto reads = std::make_shared<PreparationReads>();
+            reads->refusals = refusals;
+            Luminumbra::Server::ServerWorldRunner runner(RunnerConfigFrom(options));
+            ASSERT_TRUE(runner.Boot());
+            ASSERT_NO_FATAL_FAILURE(InstallPreparationRefusal(runner, reads, after_first_tick));
+            const auto report = runner.RunFixedTicks(options.ticks);
+            ASSERT_FALSE(report.region_fault);
+            ASSERT_EQ(report.ticks_executed, options.ticks);
+            EXPECT_EQ(report.frames_executed, options.ticks);
+            EXPECT_EQ(reads->calls, refusals + 1);
+            EXPECT_EQ(runner.Session()->GetSimulationTickCount(), options.ticks);
+            ASSERT_EQ(runner.AvailabilityTrace().size(), options.ticks);
+            EXPECT_EQ(runner.AvailabilityTrace().front().first, 1u);
+            EXPECT_EQ(runner.AvailabilityTrace().back().first, options.ticks);
+            if (refusals == 0) {
+                expected_hash = ResidentStateHash(runner);
+                EXPECT_FALSE(expected_hash.empty());
+                expected_trace = runner.AvailabilityTrace();
+            } else {
+                EXPECT_EQ(ResidentStateHash(runner), expected_hash);
+                EXPECT_EQ(runner.AvailabilityTrace(), expected_trace);
+            }
+        }
+    }
+}
+
+TEST_F(HostSchedulerFault, PermanentPreparationRefusalIsBoundedAndLeavesTheTickPending) {
+    for (const bool after_first_tick : {false, true}) {
+        auto options = Options();
+        options.ticks = 2;
+        auto reads = std::make_shared<PreparationReads>();
+        reads->refusals = std::numeric_limits<std::uint64_t>::max();
+        Luminumbra::Server::ServerWorldRunner runner(RunnerConfigFrom(options));
+        ASSERT_TRUE(runner.Boot());
+        ASSERT_NO_FATAL_FAILURE(InstallPreparationRefusal(runner, reads, after_first_tick));
+        EXPECT_EQ(runner.RunFixedTicks(0).ticks_executed, 0u);
+        EXPECT_EQ(reads->calls, 0u);
+        const auto before = ResidentStateHash(runner);
+        EXPECT_FALSE(before.empty());
+        const auto refused = runner.RunFixedTicks(options.ticks);
+        const std::uint64_t advanced = after_first_tick ? 1u : 0u;
+        EXPECT_FALSE(refused.region_fault);
+        EXPECT_EQ(refused.ticks_executed, advanced);
+        EXPECT_EQ(refused.frames_executed, advanced);
+        EXPECT_EQ(reads->calls, options.ticks + 1);
+        EXPECT_EQ(runner.Session()->GetSimulationTickCount(), advanced);
+        EXPECT_EQ(runner.AvailabilityTrace().size(), advanced);
+        if (!after_first_tick) {
+            EXPECT_EQ(ResidentStateHash(runner), before);
+        }
+        reads->refusals = 0;
+        const auto resumed = runner.RunFixedTicks(options.ticks - advanced);
+        EXPECT_FALSE(resumed.region_fault);
+        EXPECT_EQ(resumed.ticks_executed, options.ticks - advanced);
+    }
+}
+
+TEST_F(HostSchedulerFault, PreparationReadFaultIsTerminalBeforeAnyTickIsConsumed) {
+    Luminumbra::Server::ServerWorldRunner runner(RunnerConfigFrom(Options()));
+    ASSERT_TRUE(runner.Boot());
+    auto* session = runner.Session();
+    auto* world = session->GetWorldSystem();
+    constexpr int kColumn = 10000;
+    constexpr float kCentre = static_cast<float>(kColumn * Luminumbra::CHUNK_SIZE_X + 8);
+    const float height = world->GetTerrainHeightAt(kCentre, kCentre);
+    const Luminumbra::IVec3 coords(
+        kColumn, static_cast<int>(std::floor(height / Luminumbra::CHUNK_SIZE_Y)), kColumn);
+    ASSERT_TRUE(world->durable_residency());
+    ASSERT_FALSE(session->GetPhysicsSystem()
+                     ->create_dynamic_sphere({kCentre, height + 4, kCentre}, {}, 0.2f)
+                     .IsInvalid());
+    // Retain GameSession's real loader and fault callback; the missing committed
+    // record must latch its terminal fault during collider preparation itself.
+    world->remember_durable_chunks({coords});
+    const auto faulted = runner.RunFixedTicks(2);
+    ASSERT_TRUE(faulted.region_fault);
+    ASSERT_TRUE(session->GetRegionSchedulerFault().has_value());
+    EXPECT_FALSE(faulted.region_fault_message.empty());
+    EXPECT_EQ(faulted.ticks_executed, 0u);
+    EXPECT_EQ(faulted.frames_executed, 0u);
+    EXPECT_EQ(session->GetSimulationTickCount(), 0u);
+    const auto latched = runner.RunFixedTicks(2);
+    EXPECT_TRUE(latched.region_fault);
+    EXPECT_EQ(latched.region_fault_message, faulted.region_fault_message);
+    EXPECT_EQ(latched.ticks_executed, 0u);
+}
+
+TEST_F(HostSchedulerFault, ServerRetriesPreparationAfterPartialProgressBeforeCompleteExit) {
+    observation.inject_fault = false;
+    observation.preparation = std::make_shared<PreparationReads>();
+    observation.preparation->refusals = 1;
+    auto server_options = Options();
+    server_options.ticks = 2;
+    EXPECT_EQ(RunSchedulerFaultServer(server_options), 0);
+    EXPECT_EQ(observation.calls, 1u);
+    EXPECT_EQ(observation.ticks, server_options.ticks);
+    EXPECT_EQ(observation.frames, server_options.ticks);
+    EXPECT_EQ(observation.availability_ticks, server_options.ticks);
+    EXPECT_EQ(observation.preparation->calls, 2u);
+    EXPECT_TRUE(observation.explicit_shutdown);
+}
+
+TEST_F(HostSchedulerFault, RecordRetriesWithoutDuplicatingUnconsumedInputs) {
+    observation.inject_fault = false;
+    observation.refusals_remaining = 1;
+    auto record_options = Options();
+    record_options.ticks = 1;
+    ASSERT_EQ(RunSchedulerFaultRecord(record_options), 0);
+    EXPECT_EQ(observation.refused_calls, 1u);
+    EXPECT_EQ(observation.ticks, 1u);
+    const auto recording = Luminumbra::Replay::ReadReplay(record_options.record_path);
+    ASSERT_TRUE(recording.has_value());
+    if (!recording.has_value()) {
+        return;
+    }
+    ASSERT_EQ(recording->inputs.size(), 1u);
+    EXPECT_EQ(recording->inputs.front().tick, 1u);
+    EXPECT_EQ(recording->tick_count, 1u);
+    Luminumbra::Replay::RegionScheduleTrace trace;
+    std::string error;
+    ASSERT_TRUE(
+        Luminumbra::Replay::ReadRegionScheduleTrace(record_options.record_path, 1, trace, error));
+    ASSERT_EQ(trace.size(), 1u);
+    EXPECT_EQ(trace.front().first, 1u);
+}
+
+TEST_F(HostSchedulerFault, PermanentRecordRefusalPreservesThePublishedPair) {
+    observation.inject_fault = false;
+    observation.permanent_refusal = true;
+    auto record_options = Options();
+    record_options.ticks = 1;
+    WriteHostFile(record_options.record_path, "previous replay");
+    WriteHostFile(record_options.record_path + ".regions.json", "previous trace");
+    EXPECT_EQ(RunSchedulerFaultRecord(record_options), 1);
+    EXPECT_EQ(observation.calls, record_options.ticks + 1);
+    EXPECT_EQ(observation.ticks, 0u);
+    EXPECT_EQ(ReadHostFile(record_options.record_path), "previous replay");
+    EXPECT_EQ(ReadHostFile(record_options.record_path + ".regions.json"), "previous trace");
+}
+
+TEST_F(HostSchedulerFault, ReplayRetriesTheSameInputAndStopsOnExhaustionOrFault) {
+    observation.inject_fault = false;
+    auto replay_options = Options();
+    replay_options.ticks = 1;
+    ASSERT_EQ(RunSchedulerFaultRecord(replay_options), 0);
+    replay_options.replay_path = replay_options.record_path;
+    for (const int outcome : {0, 1, 2}) {
+        observation = {};
+        observation.inject_fault = false;
+        observation.refusals_remaining = 1;
+        observation.permanent_refusal = outcome == 1;
+        observation.terminal_report = outcome == 2;
+        EXPECT_EQ(RunSchedulerFaultReplay(replay_options), outcome == 0 ? 0 : 1);
+        EXPECT_EQ(observation.calls, outcome == 2 ? 1u : 2u);
+        EXPECT_EQ(observation.ticks, outcome == 0 ? 1u : 0u);
+    }
+}
+
+TEST_F(HostSchedulerFault, SmokeNeverCapturesAnIncompleteOrFaultedRun) {
+    for (const int outcome : {0, 1, 2}) {
+        observation = {};
+        observation.inject_fault = false;
+        observation.permanent_refusal = true;
+        observation.terminal_report = outcome == 2;
+        observation.complete_fault_report = outcome == 2;
+        observation.partial_report = outcome == 1;
+        auto options = Options();
+        options.ticks = 2;
+        const auto result = RunSmokeOnce(options, "refused");
+        EXPECT_FALSE(result.ok);
+        EXPECT_TRUE(result.world_hash.empty());
+        EXPECT_EQ(observation.hash_captures, 0u);
+        EXPECT_TRUE(observation.explicit_shutdown);
+        EXPECT_FALSE(fs::exists(observation.save_dir));
+    }
+}
+
+TEST_F(HostSchedulerFault, HeavyNeverSnapshotsOrComparesAnIncompleteOrFaultedRun) {
+    for (const std::uint64_t refused_call : {1u, 2u, 3u}) {
+        for (const int outcome : {0, 1, 2}) {
+            observation = {};
+            observation.inject_fault = false;
+            observation.refuse_call = refused_call;
+            observation.terminal_report = outcome == 2;
+            observation.complete_fault_report = outcome == 2;
+            observation.partial_report = outcome == 1;
+            auto options = Options();
+            options.ticks = 2;
+            options.heavy_resim = 2;
+            EXPECT_EQ(RunSchedulerFaultHeavy(options), 1);
+            EXPECT_EQ(observation.calls, refused_call);
+            EXPECT_EQ(observation.snapshots, refused_call == 1 ? 0u : 1u);
+            EXPECT_EQ(observation.hash_captures, refused_call == 1 ? 0u : 2u);
+        }
+    }
+}
+
+TEST_F(HostSchedulerFault, SmokeComparesOnlyTwoCompleteRuns) {
+    for (const std::uint64_t refused_call : {1u, 2u}) {
+        observation = {};
+        observation.inject_fault = false;
+        observation.refuse_call = refused_call;
+        auto options = Options();
+        // Seed both smoke seam endpoints so the first complete run reaches
+        // the separately injected second refusal.
+        options.ticks = 18;
+        options.artifact_path = (root / "smoke.json").string();
+        WriteHostFile(options.artifact_path, "previous complete artifact");
+        EXPECT_EQ(RunSchedulerFaultSmoke(options), 1);
+        EXPECT_EQ(observation.calls, refused_call);
+        EXPECT_EQ(ReadHostFile(options.artifact_path), "previous complete artifact");
+    }
+}
 
 TEST_F(HostSchedulerFault, ServerSavesTheFaultedWorldBeforeReturningExitThree) {
     const auto options = Options();
@@ -294,8 +681,8 @@ TEST_F(HostSchedulerFault, ServerSavesTheFaultedWorldBeforeReturningExitThree) {
     EXPECT_EQ(metadata.at("simulationTick"), kFaultTick);
     EXPECT_EQ(metadata.at("seed"), "1337");
     EXPECT_EQ(metadata.at("name"), "Headless Server World");
-    ASSERT_NO_FATAL_FAILURE(
-        ExpectRecoveryWorld(observation.save_dir, observation.expected_contents));
+    ASSERT_NO_FATAL_FAILURE(ExpectRecoveryWorld(
+        observation.save_dir, observation.expected_contents, observation.expected_fields));
 }
 
 TEST_F(HostSchedulerFault, RecordFaultAbortsWithoutPublishingReplayOrRegionTrace) {
@@ -487,7 +874,7 @@ TEST_F(HostSchedulerFault, ReplayRefusalRestoresRemovedStaleTrace) {
 TEST_F(HostSchedulerFault, ClientFaultRequestsQuitAndSavesStateBeforeSpawnMetadata) {
     Luminumbra::JobSystem jobs;
     jobs.startup(1);
-    GameSession session;
+    GameSession session({}, GameSession::AuthorityProfileTestOnly{});
     session.SetJobSystem(&jobs);
     session.SetRootPath(root.generic_string() + "/");
     session.SetActiveRegionsEnabled(true);
@@ -507,6 +894,7 @@ TEST_F(HostSchedulerFault, ClientFaultRequestsQuitAndSavesStateBeforeSpawnMetada
     for (std::uint64_t tick = 1; tick <= kFaultTick; ++tick)
         ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
     ASSERT_TRUE(session.GetRegionSchedulerFault().has_value());
+    const auto expected_fields = session.GetFieldPages().canonical_bytes();
     Luminumbra::Client::PollSessionFault(session, [&] { quit_requested = true; });
     ASSERT_TRUE(quit_requested);
     EXPECT_NE(log_output.str().find("; saving and quitting"), std::string::npos);
@@ -520,6 +908,7 @@ TEST_F(HostSchedulerFault, ClientFaultRequestsQuitAndSavesStateBeforeSpawnMetada
         [] { FAIL() << "A failed state save must not be reported as successful"; });
     EXPECT_TRUE(failed_spawn_captured);
     EXPECT_TRUE(quit_requested);
+    EXPECT_EQ(session.GetFieldPages().canonical_bytes(), expected_fields);
     ASSERT_NO_FATAL_FAILURE(RemoveHostFaultFile(session));
     const auto expected_contents = LiveAuthoritativeContents(session);
     const auto directory = session.GetWorldSaveDir();
@@ -548,7 +937,7 @@ TEST_F(HostSchedulerFault, ClientFaultRequestsQuitAndSavesStateBeforeSpawnMetada
     EXPECT_TRUE(saved_reported);
     // GLFW loop exit and renderer reader draining remain NEEDS-NATIVE. This
     // test covers the production quit/save decisions without simulating a window.
-    ASSERT_NO_FATAL_FAILURE(ExpectRecoveryWorld(directory, expected_contents));
+    ASSERT_NO_FATAL_FAILURE(ExpectRecoveryWorld(directory, expected_contents, expected_fields));
 }
 
 TEST_F(HostSchedulerFault, CapturePersistencePolicy) {
@@ -678,7 +1067,7 @@ TEST_F(HostSchedulerFault, VerifiedSnapshotLoadsOriginalAfterLiveSaveReplacement
 TEST_F(HostSchedulerFault, ClientMetadataSaveFailureSuppressesSuccessAndAllowsRetry) {
     Luminumbra::JobSystem jobs;
     jobs.startup(1);
-    GameSession session;
+    GameSession session({}, GameSession::AuthorityProfileTestOnly{});
     session.SetJobSystem(&jobs);
     session.SetRootPath(root.generic_string() + "/");
     session.SetActiveRegionsEnabled(true);
@@ -697,6 +1086,7 @@ TEST_F(HostSchedulerFault, ClientMetadataSaveFailureSuppressesSuccessAndAllowsRe
     if (!fault_optional.has_value())
         return;
     const auto& fault = fault_optional.value();
+    const auto expected_fields = session.GetFieldPages().canonical_bytes();
     const auto expect_consistent_session = [&] {
         const auto& current_fault = session.GetRegionSchedulerFault();
         ASSERT_TRUE(current_fault.has_value());
@@ -707,6 +1097,7 @@ TEST_F(HostSchedulerFault, ClientMetadataSaveFailureSuppressesSuccessAndAllowsRe
         EXPECT_EQ(session.GetSimulationTickCount(), kFaultTick);
         EXPECT_TRUE(session.IsSimulationTickBoundary());
         EXPECT_TRUE(session.GetWorldOpenError().empty());
+        EXPECT_EQ(session.GetFieldPages().canonical_bytes(), expected_fields);
     };
 
     // Establish the state-save failure baseline: edits and save stamps remain pending.
@@ -790,6 +1181,52 @@ TEST_F(HostSchedulerFault, ClientMetadataSaveFailureSuppressesSuccessAndAllowsRe
     EXPECT_EQ(retried_metadata.at("spawnPoint").at("y"), exit_spawn.y);
     EXPECT_EQ(retried_metadata.at("spawnPoint").at("z"), exit_spawn.z);
     ASSERT_NO_FATAL_FAILURE(expect_consistent_session());
-    ASSERT_NO_FATAL_FAILURE(ExpectRecoveryWorld(directory, expected_contents));
+    ASSERT_NO_FATAL_FAILURE(ExpectRecoveryWorld(directory, expected_contents, expected_fields));
 }
 } // namespace
+
+TEST_F(HostSchedulerFault, FailedEntryReleasesRegistryBeforePhysics) {
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    struct PhysicsLifetimeProbe {
+        GameSession* session = nullptr;
+        bool* released = nullptr;
+        ~PhysicsLifetimeProbe() {
+            EXPECT_NE(session->GetWorldSystem(), nullptr);
+            auto* physics = session->GetPhysicsSystem();
+            EXPECT_NE(physics, nullptr);
+            if (physics) {
+                EXPECT_FALSE(physics->audio_raycast({0, 2, 0}, {0, 1, 0}).hit);
+            }
+            *released = true;
+        }
+    };
+    for (const bool reset : {false, true}) {
+        SCOPED_TRACE(reset);
+        bool released = false;
+        {
+            GameSession session;
+            session.SetJobSystem(&jobs);
+            session.SetRootPath(root.generic_string() + "/");
+            session.SetActiveRegionsEnabled(true);
+            ASSERT_TRUE(session.CreateTransientWorld("Failed entry cleanup", "1337", "default"));
+            auto probe = std::make_shared<PhysicsLifetimeProbe>();
+            probe->session = &session;
+            probe->released = &released;
+            session.GetRegistry().emplace<std::shared_ptr<PhysicsLifetimeProbe>>(
+                session.GetRegistry().create(), std::move(probe));
+            const auto directory = root / "corrupt-entry";
+            const auto spawn = session.GetMetadata().spawnPoint;
+            const auto key = Luminumbra::world::ActiveRegionLedger::region_at(spawn);
+            WriteHostFile(WorldSaveService::region_file_path(directory, key.x, key.z), "partial");
+            EXPECT_FALSE(session.LoadWorldStateFrom(directory));
+            EXPECT_FALSE(session.GetWorldOpenError().empty());
+            EXPECT_EQ(session.GetSimulationTickCount(), 0u);
+            if (reset) {
+                ASSERT_TRUE(session.CreateTransientWorld("Replacement", "1337", "default"));
+                EXPECT_TRUE(released);
+            }
+        }
+        EXPECT_TRUE(released);
+    }
+}

@@ -438,6 +438,7 @@ bool ParseGraphicsSection(const nlohmann::json& data,
             !graphics.contains("preset_revision") ||
             !graphics["preset_revision"].is_number_integer() ||
             (graphics["preset_revision"] != 1 && graphics["preset_revision"] != 2 &&
+             graphics["preset_revision"] != 3 &&
              graphics["preset_revision"] != kGraphicsPresetRevision) ||
             !graphics.contains("overrides") || !graphics["overrides"].is_object()) {
             error = "invalid graphics preset, revision or overrides";
@@ -707,8 +708,12 @@ SimulationIdentityValues::SimulationIdentityValues() {
     }
 }
 
+std::uint32_t SimulationIdentityValues::EffectiveAuthorityRulesRevision() const {
+    return kAuthorityRulesRevision;
+}
+
 std::string SimulationIdentityValues::ComputeIdentity() const {
-    return ComputeIdentityForRevision(kAuthorityRulesRevision);
+    return ComputeIdentityForRevision(EffectiveAuthorityRulesRevision());
 }
 
 std::string SimulationIdentityValues::ComputeLegacyRevision3Identity() const {
@@ -785,6 +790,14 @@ std::string SimulationIdentityValues::ComputeIdentityForRevision(std::uint32_t r
         integer(daylight_numerator, 32);
         integer(daylight_denominator, 32);
         integer(lunar_cycle_days, 32);
+        if (revision >= kRegionalActivationAuthorityRulesRevision &&
+            enabled[static_cast<std::size_t>(SysKey::SimActiveRegions)]) {
+            // Distinguish enabled recordings made before elapsed consumers and
+            // fixed-tick water joined the shared activation revision. Off and
+            // historical inspection projections retain their exact bytes.
+            for (const char ch : std::string("regional-cadence:v1:"))
+                byte(static_cast<std::uint8_t>(static_cast<unsigned char>(ch)));
+        }
     }
     // Hex digits are emitted explicitly so even the result is independent of locale.
     constexpr char digits[] = "0123456789abcdef";

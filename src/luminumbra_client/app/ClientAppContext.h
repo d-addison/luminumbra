@@ -1,4 +1,5 @@
 #pragma once
+#include "rendering/CaptureFeatureProfile.h"
 #include "rendering/RenderingDefaults.h"
 
 // The frame loop's non-scenario state clusters, grouped verbatim from the
@@ -12,6 +13,8 @@
 
 #include "app/DeveloperUiPolicy.h"
 #include "app/FarmSpeciesCache.h"
+#include "app/FrameAudioState.h"
+#include "app/PhotoEnvironment.h"
 
 #include "../../../include/luminumbra/core/Types.h"
 #include "core/HardwareInfo.h"
@@ -37,17 +40,14 @@
 #include <unordered_map>
 #include <vector>
 
+namespace Luminumbra::Rendering {
+class CaptureVerdict;
+}
+
 namespace Luminumbra::Client::App {
 
-// ->: thunder cues queued by the live lightning
-// consumer (strike sim tick + distance + magnitude); the audio tick drains them
-// with the physical sound delay (distance / 343 m/s). Client-only, never sim.
-struct PendingThunder {
-    std::uint64_t strike_tick = 0;
-    double fired_at_seconds = 0.0; // wall clock when the bolt rendered
-    float distance_m = 0.0f;
-    float magnitude = 0.0f;
-};
+using Rendering::CaptureFeaturePolicy;
+using Rendering::CaptureGameplayFeatures;
 
 struct TimelapseDrainState {
     bool init = false;
@@ -56,7 +56,7 @@ struct TimelapseDrainState {
     float surf = 0.0f;
 };
 
-// let the world stream/settle before frame 0
+// extra frames rendered after world presentation is ready, before frame 0
 inline constexpr int kTimelapseSettleFrames = 45;
 // let chunks stream + atmosphere settle
 inline constexpr int kFrameScanSettleFrames = 90;
@@ -73,6 +73,9 @@ inline constexpr int kFrameScanWatchdogFrames = 4000;
 // the RML documents are only touched when the content actually changes.
 struct HudState {
     luminumbra::game::PhotoModeState photoMode;
+    PhotoEnvironmentOverride photoEnvironment;
+    PhotoExposureOverride photoExposure;
+    PhotoWeatherOverride photoWeather;
     bool photoModeUiShown = false; //  photo_mode.rml vs hud.rml is the active in-game overlay
     luminumbra::game::PhotoCodex photoCodex;
     // Data-driven creature species metadata (display names + rarity) the
@@ -87,6 +90,8 @@ struct HudState {
     bool objectivesInit = false;
     std::string objHudSig;
     std::string farmHudSig;
+    // Document generation last observed by the cached HUD signatures.
+    std::uint64_t hudDocumentGeneration = 0;
     // Creature codex browse overlay (client-only). codexOpen toggles via the
     // ToggleCodex key; codexSig throttles re-population so rows are rebuilt
     // only when discovery changes.
@@ -135,6 +140,9 @@ struct OverlayState {
 // render-benchmark / survey / bake-impostor / fixed-cam / play-paths /
 // timeScale. See main_client.cpp's CLI parse for each flag's contract.
 struct CaptureModes {
+    CaptureFeaturePolicy feature_policy;
+    // Borrowed from ClientRuntimeState; the owner outlives this render-only context.
+    Luminumbra::Rendering::CaptureVerdict* verdict = nullptr;
     // host_timescale-style engine time control (Source/GMod-like). 1.0 = real
     // time, 0 = paused, <1 slow-mo, >1 fast-forward. Render/client playback
     // rate: scales how many FIXED 30 Hz sim ticks run per real frame, NOT the
@@ -149,7 +157,7 @@ struct CaptureModes {
     float timelapse_daystep =
         0.0f; // time-of-day advance per frame [0,1] (shade/sky drift); 0 = leave
     int timelapse_captured = 0;
-    int timelapse_settle = 0;
+    int timelapse_settle = 0;   // post-readiness settle frames rendered so far
     bool timelapse_dig = false; // progressively carve a trench mid-capture (terraform demo)
     bool timelapse_drain =
         false; //  money shot: anchor on a real river/lake, breach the bank, drain it
@@ -167,6 +175,12 @@ struct CaptureModes {
                                    // during a timelapse, so the scent trail / rest poses show
     bool timelapse_calm = false;   // calm (no-predator) grazing herd -> reproduction/evolution demo
     bool timelapse_fire = false;   // ignite a patch of combustible foliage -> sim.fire spread demo
+    // Sky showcase: a low camera near the horizon looking toward the setting sun (-x), so the sky
+    // fills the upper half of the frame. Render-only; takes precedence over the other framings.
+    bool timelapse_vista = false;
+    float timelapse_pan = 0.0f; // vista only: degrees of yaw added per captured frame (0 = fixed)
+    // Frames rendered before frame 0 so terrain, far LOD and foliage stream in.
+    int timelapse_settle_frames = kTimelapseSettleFrames;
     // --render-benchmark <path>: averages the per-pass GPU timers over
     // render_benchmark_frames settled in-world frames and writes a JSON report
     // (per-pass avg ms + total + cloud_quality) before exiting. Empty = off.
@@ -286,11 +300,6 @@ struct MouseLookState {
     bool firstMouse = true;
 };
 
-// Frame-audio bookkeeping (the thunder cue queue).
-struct FrameAudioState {
-    std::vector<PendingThunder> pendingThunder;
-};
-
 // Live forager presentation caches and diagnostics. The environment-gated
 // scent switch retains function-local-static lazy initialization semantics.
 struct ForagerRenderState {
@@ -308,6 +317,12 @@ struct ForagerRenderState {
 struct ProfileFlyState {
     bool initialized = false;
     double start = 0.0;
+    // Measurement window: the first driven frame through the frame that closes the window.
+    // Slow frames inside it are logged without the general slow-frame cap.
+    bool completed = false;        // elapsed passed the requested duration
+    double elapsed = 0.0;          // seconds since start at the last driven frame
+    std::uint64_t frames = 0;      // frames attributed inside the window
+    std::uint64_t slow_frames = 0; // SLOWFRAME records logged inside the window
 };
 
 // One-time live-world dressing state. Skeleton and clip addresses remain
@@ -422,17 +437,19 @@ struct ClientAppContext {
 
 inline bool DeveloperUiAllowed(const ClientAppContext& app) {
     const auto& capture = app.capture;
-    return DeveloperUiAllowed(DeveloperUiPolicy{app.overlay.imgui_enabled,
-                                                app.scenario_active,
-                                                capture.timelapse_frames != 0,
-                                                capture.scene_active,
-                                                !capture.frame_scan_path.empty(),
-                                                capture.render_parity_active,
-                                                !capture.render_benchmark_path.empty(),
-                                                !capture.survey_dir.empty(),
-                                                !capture.bake_impostor_path.empty(),
-                                                !capture.ui_screenshot_screen.empty(),
-                                                capture.ui_thumbs != 0});
+    const bool legacy_ui =
+        DeveloperUiAllowed(DeveloperUiPolicy{app.overlay.imgui_enabled,
+                                             app.scenario_active,
+                                             capture.timelapse_frames != 0,
+                                             capture.scene_active,
+                                             !capture.frame_scan_path.empty(),
+                                             capture.render_parity_active,
+                                             !capture.render_benchmark_path.empty(),
+                                             !capture.survey_dir.empty(),
+                                             !capture.bake_impostor_path.empty(),
+                                             !capture.ui_screenshot_screen.empty(),
+                                             capture.ui_thumbs != 0});
+    return capture.feature_policy.Apply(CaptureGameplayFeatures{.ui = legacy_ui}, false).ui;
 }
 
 } // namespace Luminumbra::Client::App

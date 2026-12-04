@@ -8,6 +8,8 @@
 #include "PassGlHelpers.h"
 #include "rendering/Shader.h"
 
+#include <limits>
+
 namespace Luminumbra::Rendering {
 
 TaauPass::TaauPass() = default;
@@ -18,20 +20,21 @@ void TaauPass::init_shader(const std::filesystem::path& root_path) {
     m_shader =
         std::make_unique<Shader>((root_path / "res/shaders/ssao.vert").string().c_str(),
                                  (root_path / "res/shaders/taau_resolve.frag").string().c_str());
-    PassGl::label_gl_object(GL_PROGRAM, m_shader ? m_shader->Id() : 0u, "shader.taau_resolve");
     if (m_shader && m_shader->IsValid()) {
-        if (const ExpectedLayout* layout = FindPassExpectedLayout("taau_resolve"))
-            m_shader->ValidateLayout(*layout);
+        if (const ExpectedLayout* layout = FindPassExpectedLayout("taau_resolve");
+            layout && !m_shader->ValidateLayout(*layout)) {
+            m_shader.reset();
+        }
     }
 }
 
 void TaauPass::init(RenderResourceRegistry& registry, u32 width, u32 height) {
     if (width == 0 || height == 0)
         return;
-    glGenFramebuffers(1, &m_fbo);
-    glGenFramebuffers(1, &m_replay_fbo);
-    PassGl::label_gl_object(GL_FRAMEBUFFER, m_replay_fbo, "taau.replay_fbo");
+    glCreateFramebuffers(1, &m_fbo);
+    glCreateFramebuffers(1, &m_replay_fbo);
     PassGl::label_gl_object(GL_FRAMEBUFFER, m_fbo, "taau.fbo");
+    PassGl::label_gl_object(GL_FRAMEBUFFER, m_replay_fbo, "taau.replay_fbo");
     // the ping-pong resolved-color history textures are
     // registry-owned with History lifetime (they persist across frames by design;
     // resize recreates them without content preservation, matching the
@@ -40,7 +43,7 @@ void TaauPass::init(RenderResourceRegistry& registry, u32 width, u32 height) {
     // execute_taau_resolve - not a fixed-layout render target the registry can own.
     // The desc reproduces the retired glTexImage2D/glTexParameter calls exactly
     // (RGBA16F, LINEAR, CLAMP_TO_EDGE).
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 2; ++i) {
         TextureDesc history;
         history.width = width;
         history.height = height;
@@ -54,20 +57,46 @@ void TaauPass::init(RenderResourceRegistry& registry, u32 width, u32 height) {
         history.lifetime = ResourceLifetime::History;
         history.expected_layout = "color_attachment";
         history.debug_label = "taau.history";
-        if (i < 2)
-            m_history[i] =
-                registry.create_texture(i == 0 ? "taau_history_0" : "taau_history_1", history).id;
-        else {
-            history.lifetime = ResourceLifetime::History;
-            history.debug_label = "taau.replay_output";
-            m_replay_output = registry.create_texture("taau_replay_output", history).id;
-        }
+        m_history[i] =
+            registry.create_texture(i == 0 ? "taau_history_0" : "taau_history_1", history).id;
     }
     m_history_write = 0;
     m_history_valid = false; // no usable history until the first resolve fills it
 }
 
+bool TaauPass::prepare_replay(RenderResourceRegistry& registry) {
+    if (replay_available())
+        return true;
+    const auto* history = registry.owned_texture_desc("taau_history_0");
+    if (!m_replay_fbo || !m_history[0] || !m_history[1] || !history || history->width == 0 ||
+        history->height == 0 ||
+        history->width > static_cast<u32>(std::numeric_limits<GLsizei>::max()) ||
+        history->height > static_cast<u32>(std::numeric_limits<GLsizei>::max()) ||
+        static_cast<std::size_t>(history->width) >
+            std::numeric_limits<std::size_t>::max() / history->height / 8u)
+        return false;
+    // One output-sized RGBA16F texture (8 bytes/texel), retained only during replay.
+    auto replay = *history;
+    replay.debug_label = "taau.replay_output";
+    // Null storage data must not be interpreted as an offset into a caller's PBO.
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    m_replay_output = registry.create_texture("taau_replay_output", replay).id;
+    return replay_available();
+}
+
+void TaauPass::release_replay(RenderResourceRegistry& registry) {
+    if (!m_replay_output)
+        return;
+    // Deletion alone can retain storage on an unbound framebuffer attachment.
+    // A prepared but undispatched replay has not instantiated its FBO yet.
+    if (glIsFramebuffer(m_replay_fbo))
+        glNamedFramebufferTexture(m_replay_fbo, GL_COLOR_ATTACHMENT0, 0, 0);
+    registry.destroy_owned("taau_replay_output");
+    m_replay_output = 0;
+}
+
 void TaauPass::destroy(RenderResourceRegistry& registry) {
+    release_replay(registry);
     if (m_fbo) {
         glDeleteFramebuffers(1, &m_fbo);
         m_fbo = 0;
@@ -79,8 +108,6 @@ void TaauPass::destroy(RenderResourceRegistry& registry) {
     // The history textures are registry-owned.
     registry.destroy_owned("taau_history_0");
     registry.destroy_owned("taau_history_1");
-    registry.destroy_owned("taau_replay_output");
-    m_replay_output = 0;
     m_history[0] = 0;
     m_history[1] = 0;
     m_history_valid = false;
@@ -138,9 +165,12 @@ void TaauPass::execute(const RenderContext& ctx, const TaauHistoryState* frozen)
     glBindTexture(GL_TEXTURE_2D, plan.read_texture);
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, ctx.motion_vectors.id);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, ctx.gbuffer_depth.id);
     m_shader->setInt("u_current", 0);
     m_shader->setInt("u_history", 1);
     m_shader->setInt("u_motion", 2);
+    m_shader->setInt("u_sceneDepth", 3);
     m_shader->setVec2(
         "u_texel",
         glm::vec2(1.0f / (float)ctx.internal_w(),
@@ -167,8 +197,8 @@ void TaauPass::execute(const RenderContext& ctx, const TaauHistoryState* frozen)
                       ctx.screen_height,
                       0,
                       0,
-                      ctx.screen_width,
-                      ctx.screen_height,
+                      ctx.internal_w(),
+                      ctx.internal_h(),
                       GL_COLOR_BUFFER_BIT,
                       GL_NEAREST);
 

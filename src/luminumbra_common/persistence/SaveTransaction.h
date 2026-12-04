@@ -18,7 +18,10 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <shared_mutex>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -33,6 +36,23 @@ class TransactionOwnership;
 struct BoundPublicationStage;
 
 namespace detail {
+// Internal phase barrier. Call flush before dependent work; destruction only cancels
+// deferral, so a failed phase retains its journal for ordinary recovery.
+class DirectoryFlushBatch {
+public:
+    DirectoryFlushBatch();
+    ~DirectoryFlushBatch();
+    DirectoryFlushBatch(const DirectoryFlushBatch&) = delete;
+    DirectoryFlushBatch& operator=(const DirectoryFlushBatch&) = delete;
+    bool flush(std::vector<std::string>* errors);
+    static bool defer(const std::filesystem::path& directory);
+    static bool barrier(std::vector<std::string>* errors);
+
+private:
+    static DirectoryFlushBatch*& active();
+    DirectoryFlushBatch* m_previous;
+    std::set<std::filesystem::path> m_directories;
+};
 // Indexed publication excludes readers until commit/rollback. Reentrant reads and
 // writer-owned reads do not reacquire the shared mutex; readers never take writer ownership.
 class SnapshotReadOwnership {
@@ -80,7 +100,7 @@ struct SnapshotIndex {
 };
 
 inline constexpr const char* kSnapshotIndexSchema = "luminumbra.snapshot.v1";
-inline constexpr const char* kJournalSchema = "luminumbra.journal.v4";
+inline constexpr const char* kJournalSchema = "luminumbra.journal.v6";
 inline constexpr std::size_t kMaxSnapshotMembers = 1'048'576;
 inline constexpr std::size_t kMaxSnapshotIndexBytes = 16u * 1024u * 1024u;
 inline constexpr const char* kSnapshotIndexRelativePath = "chunks/region/snapshot.json";
@@ -118,14 +138,16 @@ bool hash_file(const std::filesystem::path& path,
                std::vector<std::string>* errors,
                const std::stop_token& stop = {});
 
-// True when <save>/journal exists. Read-only; used by the catalog.
+// True when a journal or independent receipt carrier exists. Read-only; used by the catalog.
 bool journal_pending(const std::filesystem::path& save_dir);
 
 enum class RecoveryOutcome : std::uint8_t {
     NothingToDo,
     DiscardedStale,
     RolledBack,
-    Failed
+    Failed,
+    // Loading is safe, but absent containers cannot isolate incomplete evidence.
+    RetainedIncomplete
 };
 
 // Idempotent recovery follows the protected identities and undo records. Failed appends a
@@ -178,14 +200,33 @@ public:
     static bool prepare_publication(const std::filesystem::path& destination,
                                     const std::filesystem::path& incoming,
                                     std::vector<std::string>* errors);
+    struct Publication {
+        std::filesystem::path destination;
+        std::filesystem::path incoming;
+    };
+    // All incoming bytes must be flushed first. Installs may start only on success.
+    static bool prepare_publications(std::span<const Publication> publications,
+                                     std::vector<std::string>* errors);
     static bool publication_identity(const std::filesystem::path& destination,
                                      std::array<std::uint64_t, 3>& expected,
                                      std::array<std::uint64_t, 3>& incoming);
     static bool publication_stages(const std::filesystem::path& destination,
                                    BoundPublicationStage& source,
                                    BoundPublicationStage& retired);
+    // Completes only ownership admitted by the active journal inventory. nullopt means
+    // this caller is outside that transaction; false preserves evidence for retry.
+    // publication=false admits recorded staging only, never adopts scanned debris.
+    static std::optional<bool> complete_owned_removal(const std::filesystem::path& path,
+                                                      std::vector<std::string>* errors,
+                                                      bool publication = true);
     static bool check_publication_target(const std::filesystem::path& destination,
                                          std::vector<std::string>* errors);
+    // Copy retained versions from a still-live matching writer for same-handle
+    // recovery checks. Without that writer, leave recorded recovery state unchanged.
+    static bool recovery_versions(const std::filesystem::path& destination,
+                                  const std::array<std::uint64_t, 3>& control,
+                                  std::array<std::array<std::uint64_t, 8>, 3>& versions,
+                                  std::vector<std::string>* errors);
     // A writer may supply a digest of its admitted output, bound to the installed native
     // version. Commit reuses it only for the standard member validator and an unchanged file.
     void remember_written_digest(const std::filesystem::path& destination,
@@ -198,8 +239,20 @@ public:
     // Joined writers acknowledge memory only at this transaction's durable commit point.
     // Aborted transactions discard their callbacks.
     void defer_until_commit(std::function<void()> action);
-    // Rolls back (Open -> RolledBack). No-op after commit.
+    // Rolls back; an explicit retry completes interrupted cleanup. No-op after commit.
     void abort(std::vector<std::string>* errors);
+
+    // Control bytes reserved for rollback and namespace completion, for admission diagnostics.
+    [[nodiscard]] std::size_t rollback_reserve_bytes() const {
+        return m_rollback_reserve;
+    }
+
+    // Const work diagnostic: journal records parsed and inventory entries visited
+    // by this live writer, including reloads. Recovery after the writer closes is excluded.
+    [[nodiscard]] std::array<std::size_t, 2> journal_work() const;
+    // Const work diagnostic: successful full live control-byte comparisons,
+    // including checked appends. No recovery work after this writer closes.
+    [[nodiscard]] std::size_t journal_byte_comparisons() const;
 
     [[nodiscard]] bool committed() const {
         return m_state == State::Committed;
@@ -224,6 +277,7 @@ private:
         Committing,
         Committed,
         RollingBack,
+        CleanupPending,
         RolledBack
     };
     struct Entry {
@@ -246,12 +300,18 @@ private:
         std::array<std::uint64_t, 8> installed_version{};
         std::array<std::uint64_t, 8> incoming_version{};
     };
+    static bool record_publication(const std::filesystem::path& destination,
+                                   const std::filesystem::path& incoming,
+                                   std::vector<std::string>* errors);
     bool check_member_version(const Entry& entry, std::vector<std::string>* errors) const;
+    bool read_live_journal(std::vector<std::string>* errors);
     bool write_journal(std::vector<std::string>* errors);
     // Hands the thread's active slot back once this transaction can no longer publish.
     void release_registration() noexcept;
 
     std::unique_ptr<TransactionOwnership> m_ownership;
+    struct JournalState;
+    std::unique_ptr<JournalState> m_journal_state;
     std::filesystem::path m_save_dir;
     std::uint64_t m_tick = 0;
     std::vector<std::array<float, 3>> m_anchors;
@@ -275,6 +335,7 @@ private:
     std::vector<std::function<void()>> m_committed_actions;
     std::uint64_t m_next_undo = 0;
     bool m_registered = false;
+    bool m_protection_complete = true;
     std::array<std::uint64_t, 3> m_journal_identity{};
     std::array<std::uint64_t, 3> m_undo_directory_identity{};
     std::array<std::uint64_t, 3> m_control_identity{};
@@ -283,10 +344,21 @@ private:
 // Test hook: invoked at real publication sites ("journal-published", "before-replace",
 // "after-retire", "after-replace", "before-delete", "after-delete", "commit-point",
 // "journal-unlinked", "before-rollback", "rollback-entry", "publication-quarantined",
-// "retirement-quarantined").
+// "retirement-quarantined", "crash-before-restoration-completion",
+// "crash-before-namespace-completion", "crash-receipt-carrier-published",
+// "crash-before-receipt-retirement").
 using SnapshotStepHook = void (*)(const char* step, const std::filesystem::path& path);
 void set_snapshot_step_hook_for_testing(SnapshotStepHook hook);
 void report_snapshot_step(const char* step, const std::filesystem::path& path);
+
+// Observational, thread-local durability diagnostics. Never part of saved state.
+struct DurabilityCounts {
+    std::size_t journal_appends = 0;
+    std::size_t directory_flushes = 0;
+    std::size_t file_flushes = 0;
+};
+void reset_durability_counts_for_testing();
+DurabilityCounts read_durability_counts_for_testing();
 
 // File callbacks can mutate an otherwise exclusively owned publication. A writer
 // may transfer observations across rename only while this revision is unchanged.

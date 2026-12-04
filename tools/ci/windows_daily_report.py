@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import subprocess
 
 TITLE = "Daily Windows run"
@@ -25,6 +26,7 @@ def pages(endpoint: str) -> list[dict]:
 
 
 def report(environment: dict[str, str]) -> None:
+    version = (Path(__file__).resolve().parents[2] / "VERSION").read_text(encoding="utf-8").strip()
     repository = environment["GITHUB_REPOSITORY"]
     run_id = environment["GITHUB_RUN_ID"]
     attempt = environment["GITHUB_RUN_ATTEMPT"]
@@ -54,7 +56,7 @@ def report(environment: dict[str, str]) -> None:
             gh("label", "create", LABEL, "--repo", repository, "--description", "Daily Windows validation failures")
     if issue is None:
         issue_url = gh("issue", "create", "--repo", repository, "--title", TITLE,
-                       "--label", LABEL, "--body", "Daily Windows proof is report-only for landings and gates the v0.3.1 tag.\n\n" + body).strip()
+                       "--label", LABEL, "--body", f"Daily Windows proof is report-only for landings and gates the v{version} tag.\n\n" + body).strip()
         gh("issue", "comment", issue_url, "--repo", repository, "--body", body)
     else:
         gh("issue", "comment", str(issue["number"]), "--repo", repository, "--body", body)

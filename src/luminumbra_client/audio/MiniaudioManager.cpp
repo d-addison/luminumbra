@@ -423,7 +423,7 @@ bool MiniaudioManager::LoadBank(const std::string& bankPath) {
         def.is_looping = event_def_json.value("looping", false);
         def.is_streaming = is_streaming;
 
-        // Enhanced 3D Audio Properties
+        // 3D audio properties
         def.min_distance = event_def_json.value("min_distance", 1.0f);
         def.max_distance = event_def_json.value("max_distance", 100.0f);
         def.rolloff_factor = event_def_json.value("rolloff_factor", 1.0f);
@@ -478,7 +478,7 @@ bool MiniaudioManager::PlayEvent(const AudioEventID& eventID, AudioEventHandle& 
         return false;
     }
 
-    // Apply enhanced audio properties
+    // Apply the volume and looping properties
     ma_sound_set_volume(sound.get(), def->volume);
     ma_sound_set_looping(sound.get(), def->is_looping);
 
@@ -822,7 +822,7 @@ const AudioEventDefinition* MiniaudioManager::GetEventDefinition(const AudioEven
     return &it->second;
 }
 
-// === ENHANCED AUDIO FEATURES ===
+// === ENVIRONMENT EFFECTS ===
 
 void MiniaudioManager::SetEnvironment(const AudioEnvironment& environment) {
     m_currentEnvironment = environment;

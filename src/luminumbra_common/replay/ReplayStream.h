@@ -43,22 +43,51 @@
 #include <vector>
 
 #include "../HashCheckpoint.h"
+#include "../core/IntegerPrimitives.h"
+#include "../world/AuthorityBootDescriptor.h"
 #include "RegionScheduleTrace.h"
 
 namespace Luminumbra::Persistence {
 class ReplayPairReadGuard;
 }
 
+namespace Luminumbra::world {
+class GameSession;
+struct WorldCalendar;
+} // namespace Luminumbra::world
+
 namespace Luminumbra::Replay {
 
-// On-wire constants. Bump kLrec1Version on ANY incompatible layout change and
-// move the gate goldens deliberately in the same commit (determinism discipline
-// section 13: replay LREC1 is versioned).
+// On-wire constants. Allocate a new version on incompatible layout changes;
+// existing version layouts remain frozen (determinism discipline section 13).
 inline constexpr char kLrec1Magic[5] = {'L', 'R', 'E', 'C', '1'};
 inline constexpr std::uint16_t kLrec1Version = 3;
-// Version 3 remains byte-identical for complete streams. Only diagnostic
-// streams with ElidedPrefix require version 4; readers accept both layouts.
+// Legacy complete/suffix family, with frozen byte-identical layouts.
 inline constexpr std::uint16_t kLrec1ElidedVersion = 4;
+// Opt-in complete/suffix family with a bounded authority boot descriptor.
+// Fresh authority recordings use this family; legacy layouts remain frozen.
+inline constexpr std::uint16_t kLrec1BootVersion = 5;
+inline constexpr std::uint16_t kLrec1BootElidedVersion = 6;
+// Schedule-only complete/suffix family: the frozen 3/4 layout followed by a
+// u32 little-endian length and canonical WSC1 bytes after preset_content_hash.
+inline constexpr std::uint16_t kLrec1WeatherVersion = 7;
+inline constexpr std::uint16_t kLrec1WeatherElidedVersion = 8;
+[[nodiscard]] inline bool SupportedVersion(std::uint16_t version) {
+    return version >= kLrec1Version && version <= kLrec1WeatherElidedVersion;
+}
+[[nodiscard]] inline bool WeatherVersion(std::uint16_t version) {
+    return version == kLrec1WeatherVersion || version == kLrec1WeatherElidedVersion;
+}
+// Suffixes require separate admission: they cannot boot from a seed.
+[[nodiscard]] inline bool PlaybackVersion(std::uint16_t version) {
+    return version == kLrec1Version || version == kLrec1ElidedVersion ||
+           version == kLrec1BootVersion || version == kLrec1BootElidedVersion ||
+           WeatherVersion(version);
+}
+[[nodiscard]] inline bool ElidedVersion(std::uint16_t version) {
+    return version == kLrec1ElidedVersion || version == kLrec1BootElidedVersion ||
+           version == kLrec1WeatherElidedVersion;
+}
 inline constexpr char kLrec1Trailer[8] = {'L', 'R', 'E', 'C', 'E', 'N', 'D', '1'};
 // Upper word 1 tags a resolved uint32 seed in the existing u64 header slot.
 inline constexpr std::uint64_t kResolvedSeedTag = UINT64_C(1) << 32;
@@ -67,7 +96,7 @@ inline constexpr std::uint64_t kResolvedSeedTag = UINT64_C(1) << 32;
 enum class RecordType : std::uint8_t {
     Input = 0x01,        // per-tick input set (may be empty -- valid + compact)
     Checkpoint = 0x02,   // world_hash + authoritative sub-hashes at a tick
-    ElidedPrefix = 0x03, // version 4 diagnostic suffix: tick and digest of removed prefix
+    ElidedPrefix = 0x03, // versions 4/6/8 diagnostic suffix: tick and removed-prefix digest
 };
 
 // Session boot parameters -- everything ServerWorldRunner boots from, so a
@@ -80,7 +109,7 @@ struct ReplayHeader {
     // seed_string with legacy conversion. Legacy strtoull returns 0 or UINT64_MAX
     // when stoull cannot parse the text, so it cannot collide with the tag. A legacy
     // numeric seed with upper word 1 already has the same resolved low word.
-    // Lockstep producers continue storing untagged numeric seeds.
+    // Engine-generic legacy lockstep callers may store untagged numeric seeds.
     std::uint64_t seed = 0;
     std::string seed_string;
     std::string preset;            // preset name (worlds/atlas/presets/<preset>.json)
@@ -93,13 +122,52 @@ struct ReplayHeader {
     // Canonical resolved preset plus sorted data_root-relative dependency paths
     // and exact-byte file hashes (TerrainPresetLoadResult::preset_content_hash).
     std::string preset_content_hash;
+    // Required only for versions 5/6; absent in every other version.
+    std::optional<world::AuthorityBootDescriptor> authority_boot = std::nullopt;
+    // Canonical WSC1, at most 856 bytes; present only in versions 7/8.
+    std::string weather_schedule;
 };
 
-// Required in addition to the existing start/checkpoint world-hash comparisons.
+// Shared producer capture. Workload fields (rosters, anchor policy and parked
+// budget) come from the caller; effective simulation settings come from session.
+[[nodiscard]] world::AuthorityBootDescriptor
+CaptureReplayBoot(const world::GameSession& session,
+                  std::uint32_t seed,
+                  const world::WorldCalendar& calendar,
+                  world::AuthorityBootDescriptor workload = {});
+[[nodiscard]] ReplayHeader CaptureReplayHeader(const world::GameSession& session,
+                                               std::uint32_t surface_radius,
+                                               std::uint32_t collision_radius,
+                                               world::AuthorityBootDescriptor workload = {});
+
+// Establish refusal before attempting publication: own a failure companion or
+// retire the retained generation. Complete clears only this attempt's companion,
+// after payload publication. A failed precondition never attempts publication.
+class ReplayFinalization {
+public:
+    ReplayFinalization(const std::string& destination, const std::string& message);
+    ~ReplayFinalization();
+    ReplayFinalization(const ReplayFinalization&) = delete;
+    ReplayFinalization& operator=(const ReplayFinalization&) = delete;
+    [[nodiscard]] bool ready() const;
+    [[nodiscard]] bool Complete();
+
+private:
+    struct State;
+    std::unique_ptr<State> m_state;
+};
+
+// Playback admission, required in addition to start/checkpoint hashes.
+// Descriptor versions additionally require an exact effective boot comparison by the consumer.
 [[nodiscard]] inline bool ConfigurationMatches(const ReplayHeader& header,
                                                const std::string& live_identity,
                                                const std::string& live_preset_hash) {
-    return (header.version == kLrec1Version || header.version == kLrec1ElidedVersion) &&
+    return PlaybackVersion(header.version) &&
+           ((header.version == kLrec1BootVersion || header.version == kLrec1BootElidedVersion) ==
+            header.authority_boot.has_value()) &&
+           (!header.authority_boot.has_value() ||
+            header.authority_boot->system_config_identity == live_identity) &&
+           WeatherVersion(header.version) == !header.weather_schedule.empty() &&
            !live_identity.empty() && !header.system_config_identity.empty() &&
            header.system_config_identity == live_identity && !live_preset_hash.empty() &&
            !header.preset_content_hash.empty() && header.preset_content_hash == live_preset_hash;
@@ -194,15 +262,19 @@ private:
 // seed alone cannot reconstruct the suffix. Such an artifact is diagnostic only.
 // A whole-tick sink. Calls are serialized by QueuedReplayRecorder; implementations
 // may perform blocking I/O here, never in the simulation's enqueue operation.
+// Regional recording requires 29 additional private segment bytes per tick within
+// max_tick_bytes. Published replay bytes and elided-prefix digests exclude them.
 class ReplayTickSink {
 public:
     virtual ~ReplayTickSink() = default;
     virtual bool Configure(std::size_t max_tick_bytes, std::uint64_t unconfirmed_ticks) = 0;
-    virtual bool Open(const std::string& destination, const ReplayHeader& header) = 0;
+    virtual bool
+    Open(const std::string& destination, const ReplayHeader& header, bool regions = false) = 0;
     virtual bool RecordTick(std::uint64_t tick,
                             const std::vector<std::uint8_t>& inputs,
                             const std::array<std::string_view, 4>* hashes,
-                            std::uint64_t confirmed_tick) = 0;
+                            std::uint64_t confirmed_tick,
+                            std::string_view schedule_digest = {}) = 0;
     virtual bool Finalize(const std::string& destination,
                           std::uint64_t tick_count,
                           std::uint64_t divergence_tick) = 0;
@@ -234,11 +306,13 @@ public:
     // Checks the disk bound before any recording allocation: unconfirmed_ticks
     // * max_tick_bytes + three segments (a segment may hold one maximum tick).
     bool Configure(std::size_t max_tick_bytes, std::uint64_t unconfirmed_ticks) override;
-    bool Open(const std::string& destination, const ReplayHeader& header) override;
+    bool
+    Open(const std::string& destination, const ReplayHeader& header, bool regions = false) override;
     bool RecordTick(std::uint64_t tick,
                     const std::vector<std::uint8_t>& inputs,
                     const std::array<std::string_view, 4>* hashes,
-                    std::uint64_t confirmed_tick) override;
+                    std::uint64_t confirmed_tick,
+                    std::string_view schedule_digest = {}) override;
     bool Finalize(const std::string& destination,
                   std::uint64_t tick_count,
                   std::uint64_t divergence_tick) override;
@@ -270,6 +344,7 @@ private:
     // and returns false so Open can refuse in one statement.
     bool Refused(int formatted);
 
+    bool m_regions = false;
     ReplayHeader m_header;
     std::string m_directory;
     std::ofstream m_output;
@@ -277,9 +352,9 @@ private:
     std::size_t m_max_tick_bytes = 0;
     std::size_t m_byte_limit = 0;
     std::size_t m_bytes = 0;
-    std::uint64_t m_digest = 1469598103934665603ULL;
+    std::uint64_t m_digest = Core::kFnv1a64StandardBasis;
     std::uint64_t m_elided_tick = 0;
-    std::uint64_t m_elided_digest = 1469598103934665603ULL;
+    std::uint64_t m_elided_digest = Core::kFnv1a64StandardBasis;
     std::uint64_t m_last_tick = 0;
     std::array<char, kOpenRefusalBytes> m_open_refusal{};
     std::size_t m_open_refusal_length = 0;
@@ -290,8 +365,9 @@ private:
 // Outstanding work (including the active tick) is bounded by both 4096 ticks and
 // max(64 MiB, maximum encoded tick) bytes, plus fixed-size queue metadata. Full
 // queues latch failure without waiting: simulation never depends on disk progress.
-// Finalize drains accepted ticks and reports failure with a .incomplete companion
-// containing the first rejected/failed tick and reason. Close drains then removes
+// Finalize drains accepted ticks and establishes refusal with a .incomplete
+// companion containing the first rejected/failed tick and reason, or by retiring
+// the previous artifact if companion publication fails. Close drains then removes
 // working files; an in-sync shutdown does not publish an artifact.
 class QueuedReplayRecorder {
 public:
@@ -312,11 +388,12 @@ public:
     // limits. Zero bytes selects the default above; ticks must be in [1,4096].
     bool Configure(std::size_t max_tick_bytes, std::uint64_t unconfirmed_ticks);
     bool Configure(std::size_t max_tick_bytes, std::uint64_t unconfirmed_ticks, QueueLimits limits);
-    bool Open(const std::string& destination, const ReplayHeader& header);
+    bool Open(const std::string& destination, const ReplayHeader& header, bool regions = false);
     bool RecordTick(std::uint64_t tick,
                     std::shared_ptr<const std::vector<std::uint8_t>> inputs,
                     std::shared_ptr<const CheckpointRecord> checkpoint,
-                    std::uint64_t confirmed_tick);
+                    std::uint64_t confirmed_tick,
+                    std::string_view schedule_digest = {});
     // Explicit blocking lifecycle barrier, never called by the tick path.
     bool Flush();
     bool Finalize(const std::string& destination,
@@ -355,11 +432,13 @@ struct ReplayReadLimits {
     std::size_t records = 1'000'000;
 };
 
-// The one-argument ReadReplay uses the defaults above. Versions 3 and 4, opaque
+// The one-argument ReadReplay uses the defaults above. Frozen versions 3–6, opaque
 // blobs (including blobs larger than 64 MiB), sparse ticks, and field encodings
 // are unchanged. Limits do not constrain tick values or the encoded file size.
 // Admission, resource, seek, read, and allocation failures return nullopt;
-// malformed record tails retain their parsed prefix with truncated=true.
+// Malformed 3/4/7/8 record tails retain their parsed prefix with truncated=true.
+// Versions 5/6 require a valid descriptor and a complete, exact stream.
+// Versions 7/8 require a valid canonical WSC1 schedule before publishing any state.
 std::optional<ReplayContents> ReadReplay(const std::string& path);
 std::optional<ReplayContents> ReadReplay(const std::string& path, ReplayReadLimits limits);
 
@@ -367,6 +446,12 @@ std::optional<ReplayContents> ReadReplay(const std::string& path, ReplayReadLimi
 // The caller retains ownership and must prevent concurrent modification. Stream
 // exceptions are contained by the same refusal boundary as file reads.
 std::optional<ReplayContents> ReadReplay(std::istream& input, ReplayReadLimits limits = {});
+// Diagnostic overloads. Versions 5/6 reject every malformed tail atomically;
+// versions 3/4/7/8 retain parsed-prefix/truncated behaviour.
+std::optional<ReplayContents>
+ReadReplay(const std::string& path, ReplayReadLimits limits, std::string& error);
+std::optional<ReplayContents>
+ReadReplay(std::istream& input, ReplayReadLimits limits, std::string& error);
 
 // Returns the input record for `tick`, or nullptr if none was recorded. O(n)
 // scan; replay drives ticks in order so callers typically iterate `inputs`.
