@@ -21,6 +21,7 @@ are scanned inside their string literals (and in docstring text outside them).
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import re
 import sys
@@ -130,9 +131,40 @@ def _command_segments(scope: str) -> list[str]:
     return segments
 
 
+def _unquoted_commas(word: str) -> list[str]:
+    """Split a word on commas outside quotes (PowerShell array elements)."""
+    parts: list[str] = []
+    current: list[str] = []
+    quote = ""
+    for char in word:
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char == ",":
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(char)
+    parts.append("".join(current))
+    return parts
+
+
 def _passes_flag(command: str) -> bool:
-    """Whether --hidden-window is an argument of the command, not a substring of one."""
-    return any(word.strip(FLAG_PUNCTUATION) == FLAG for word in command.split())
+    """Whether --hidden-window is an argument of the command, not a substring of one.
+
+    A quoted, comma-separated PowerShell array such as @('--no-audio','--hidden-window')
+    is one whitespace word with several elements; an unquoted comma is part of one
+    shell argument.
+    """
+    for word in command.split():
+        if word.strip(FLAG_PUNCTUATION) == FLAG:
+            return True
+        if "'" in word or '"' in word:
+            if any(part.strip(FLAG_PUNCTUATION) == FLAG for part in _unquoted_commas(word)):
+                return True
+    return False
 
 
 def _apply_assignments(command: str, variables: set[str]) -> None:
@@ -186,6 +218,67 @@ def _command_launches(command: str, variables: set[str], *, inline: bool) -> boo
     return False
 
 
+def _python_string_texts(text: str) -> list[tuple[int, str]] | None:
+    """(first line, decoded text) of every string literal, or None if text is not valid Python.
+
+    The decoded text keeps the shell quotes and arguments inside the string. An
+    f-string is one text with {} where an expression is substituted, so its
+    literal pieces stay one command.
+    """
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+    texts: list[tuple[int, str]] = []
+
+    def visit(node: ast.AST) -> None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            texts.append((node.lineno, node.value))
+        elif isinstance(node, ast.JoinedStr):
+            texts.append((node.lineno, "".join(
+                part.value if isinstance(part, ast.Constant) and isinstance(part.value, str) else "{}"
+                for part in node.values)))
+        else:
+            for child in ast.iter_child_nodes(node):
+                visit(child)
+
+    visit(tree)
+    return texts
+
+
+def _scan_python(path: str, text: str, lines: list[str]) -> list[Finding]:
+    """Client launches inside Python string literals and docstrings."""
+    def exempt(number: int) -> bool:
+        return (1 <= number <= len(lines) and EXEMPT in lines[number - 1]) or (
+            2 <= number <= len(lines) + 1 and EXEMPT in lines[number - 2])
+
+    texts = _python_string_texts(text)
+    findings: list[Finding] = []
+    if texts is None:
+        # Not parseable: fall back to the quoted literals of each line.
+        for number, line in enumerate(lines, 1):
+            if BINARY_PATTERN.search(line) is None or exempt(number):
+                continue
+            literals = [match.group("body") for match in PY_STRING.finditer(line)
+                        if BINARY_PATTERN.search(match.group("body")) is not None]
+            if any(_launches(scope, set(), inline=True) for scope in literals or [line]):
+                findings.append(Finding(path, number, line.strip()))
+        return findings
+    reported: set[int] = set()
+    for start, body in texts:
+        if BINARY_PATTERN.search(body) is None:
+            continue
+        for offset, logical in _joined_lines(body.splitlines()):
+            number = start + offset - 1
+            if number in reported or BINARY_PATTERN.search(logical) is None or exempt(number):
+                continue
+            if _launches(logical, set(), inline=True):
+                reported.add(number)
+                shown = lines[number - 1].strip() if number <= len(lines) else logical.strip()
+                findings.append(Finding(path, number, shown))
+    return sorted(findings, key=lambda finding: finding.line)
+
+
 def scan_text(path: str, text: str) -> list[Finding]:
     """Return the client command lines in text that lack --hidden-window."""
     if BINARY not in text and not _client_variables(text):
@@ -199,16 +292,7 @@ def scan_text(path: str, text: str) -> list[Finding]:
         return number >= 2 and EXEMPT in lines[number - 2]
 
     if suffix == ".py":
-        for number, line in enumerate(lines, 1):
-            if BINARY_PATTERN.search(line) is None or exempt(number) or EXEMPT in line:
-                continue
-            literals = [match.group("body") for match in PY_STRING.finditer(line)
-                        if BINARY_PATTERN.search(match.group("body")) is not None]
-            # A string literal is a command on its own; docstring text has no quotes.
-            scopes = literals or [line]
-            if any(_launches(scope, set(), inline=True) for scope in scopes):
-                findings.append(Finding(path, number, line.strip()))
-        return findings
+        return _scan_python(path, text, lines)
 
     fenced = False
     markdown = suffix == ".md"

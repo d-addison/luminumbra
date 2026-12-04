@@ -78,6 +78,21 @@ struct WaterfallDetectParams {
     float min_crest_water_depth = 0.05f;
 };
 
+// Square survey lattice over [-half_extent, +half_extent] on both axes. Sample i sits at
+// -half_extent + i * step for i in [0, side), so the last sample never passes +half_extent
+// and lies less than one step short of it.
+struct WaterfallLattice {
+    float step = 4.0f;
+    int half = 0;
+    int side = 1;
+};
+
+// Validates the spacing and counts the samples with floating-point division, so any step
+// (not just integral ones) surveys the requested window. A non-finite step falls back to
+// the default spacing, a step below 0.5 m is raised to 0.5 m, a negative half extent is 0,
+// and the per-axis count is bounded so the conversion to int cannot overflow.
+WaterfallLattice MakeWaterfallLattice(int half_extent, float lattice_step);
+
 // Returns the full unfiltered site vector in quantised (x, z, y) order.
 std::vector<WaterfallSite> DetectWaterfalls(const Systems::SHIELD_WorldSystem& world,
                                             const WaterfallDetectParams& params = {});

@@ -1523,6 +1523,7 @@ private:
         bool labeled = false;
         bool first_sample_logged = false;
         u64 frame_index = 0;
+        u64 non_advancing_pairs = 0;
         std::array<GpuTimerFrameSlot, kGpuTimerFrameRing> slots{};
         std::array<double, kGpuTimerPassCount> last_gpu_ms{};
     };
@@ -2236,16 +2237,6 @@ private:
         size_t chunk_count = 0;
         bool valid = false;
     } m_terrainCullingCache;
-
-    // Frustum culling cache
-    struct FrustumCache {
-        glm::vec4 planes[6];
-        glm::vec3 lastCameraPos;
-        glm::vec3 lastCameraFront;
-        float lastZoom = 0.0f;
-        float lastFarPlane = World::kLegacyFarPlaneMeters;
-        bool valid = false;
-    } m_frustumCache;
 };
 
 } // namespace Luminumbra::Rendering

@@ -83,6 +83,67 @@ def contained_path(root: Path, relative: str) -> Path:
     return path
 
 
+def handle_path(descriptor: int) -> Path | None:
+    """Return the real location of an open file from the kernel, or None if unavailable.
+
+    The path comes from the open handle itself, so it names the file that was really
+    opened whatever a parent directory pointed at when the path was first checked.
+    """
+    try:
+        if os.name == "nt":
+            import ctypes
+            import msvcrt
+            from ctypes import wintypes
+            get_final = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+            get_final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+            get_final.restype = wintypes.DWORD
+            handle = msvcrt.get_osfhandle(descriptor)
+            size = 1024
+            while True:
+                buffer = ctypes.create_unicode_buffer(size)
+                length = get_final(handle, buffer, size, 0)
+                if length == 0:
+                    return None
+                if length < size:
+                    break
+                size = length + 1
+            name = buffer.value
+            if name.startswith("\\\\?\\UNC\\"):
+                name = "\\\\" + name[8:]
+            elif name.startswith("\\\\?\\"):
+                name = name[4:]
+            return Path(name)
+        if sys.platform == "darwin":
+            import fcntl
+            return Path(os.fsdecode(fcntl.fcntl(descriptor, fcntl.F_GETPATH, b"\0" * 1024)).split("\0", 1)[0])
+        return Path(os.readlink(f"/proc/self/fd/{descriptor}"))
+    except (OSError, ImportError, AttributeError, ValueError):
+        return None
+
+
+def check_opened_inside(root: Path, relative: str, descriptor: int, info: os.stat_result) -> None:
+    """Raise OutsideRepositoryError unless the open handle is a file inside the checkout.
+
+    contained_path() validates one path and os.open() resolves it again, so a parent
+    directory swapped for a symlink in between would still be followed (O_NOFOLLOW
+    guards only the last component). Judging the handle that was actually opened
+    closes that window. Where the platform cannot name a handle's location, the path
+    is validated again after the open and must reach the same file; that is weaker
+    (a swap back after the open goes unseen) but never reads a path that is outside
+    when the open has already happened.
+    """
+    real = handle_path(descriptor)
+    if real is not None:
+        if not real.is_relative_to(root.resolve()):
+            raise OutsideRepositoryError(
+                f"{relative}: symlink resolves outside the repository; not read")
+        return
+    again = contained_path(root, relative)
+    if not os.path.samestat(info, os.stat(again)):
+        raise OutsideRepositoryError(
+            f"{relative}: symlink resolves outside the repository; not read")
+
+
 def listed(root: Path) -> tuple[list[str], list[str]]:
     """Return existing in-scope files and containment errors, both sorted."""
     output = subprocess.check_output(
@@ -109,6 +170,7 @@ def read_text(root: Path, relative: str) -> str | None:
                              | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(descriptor, "rb") as stream:
             info = os.fstat(stream.fileno())
+            check_opened_inside(root, relative, stream.fileno(), info)
             if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_INPUT:
                 return None
             # Bound the read even if a file grows after fstat.

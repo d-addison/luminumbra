@@ -294,7 +294,7 @@ private:
     std::optional<double> read_interval(const Slot& slot, std::size_t offset) {
         const auto begin = backend_.result(slot.queries[offset]);
         const auto end = backend_.result(slot.queries[offset + 1]);
-        if (end < begin)
+        if (end <= begin)
             return std::nullopt;
         return static_cast<double>(end - begin) / 1.0e6;
     }

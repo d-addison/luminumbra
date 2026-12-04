@@ -199,9 +199,7 @@ def _finalize(core, rc_tag, head_sha, releases, branches, open_prs, devel_in_mai
         return _noop("Whether main already contains the devel head is required to finalize.")
     if not devel_in_main and _core(devel_version)[0] == core:
         return _noop(f"Devel has {core} changes absent from main; finalization waits for re-promotion as rc.N+1.")
-    if not isinstance(releases, list) or any(
-            not isinstance(release, dict) or not isinstance(release.get("tagName"), str)
-            or type(release.get("isDraft")) is not bool for release in releases):
+    if not _valid_releases(releases):
         return _noop("The release list is required to finalize.")
     if not any(release["tagName"] == rc_tag and not release["isDraft"] for release in releases):
         return _noop(f"Release {rc_tag} is not published yet; finalization waits for it.")
@@ -215,6 +213,43 @@ def _finalize(core, rc_tag, head_sha, releases, branches, open_prs, devel_in_mai
                     f"release/v{core}", "main", core)
 
 
+def _valid_releases(releases):
+    return isinstance(releases, list) and all(
+        isinstance(release, dict) and isinstance(release.get("tagName"), str)
+        and type(release.get("isDraft")) is bool for release in releases)
+
+
+def release_state(releases, tag):
+    """Classify a tag only after validating the complete captured release list."""
+    if not _valid_releases(releases):
+        return None
+    state = "absent"
+    for release in releases:
+        if release["tagName"] == tag:
+            if not release["isDraft"]:
+                return "published"
+            state = "draft"
+    return state
+
+
+def resume_build(releases, tag, run_status, run_conclusion):
+    """Choose a build without reusing a successful run whose draft was deleted."""
+    state = release_state(releases, tag)
+    if state is None:
+        raise ValueError("Invalid release list; refusing to resume the release build.")
+    if state == "published":
+        return "published"
+    if run_status is None and run_conclusion is None:
+        return "dispatch"
+    if run_status in ("queued", "in_progress", "waiting", "pending", "requested"):
+        return "reuse"
+    if run_status == "completed":
+        if not isinstance(run_conclusion, str) or not run_conclusion:
+            raise ValueError("Completed release run has no conclusion; refusing to resume.")
+        return "reuse" if run_conclusion == "success" and state == "draft" else "dispatch"
+    raise ValueError("Unknown release run status; refusing to resume.")
+
+
 def _resume_cut(tag, head_sha, releases):
     """Return RESUME-CUT when the tag exists at the qualified head with no published release.
 
@@ -222,11 +257,7 @@ def _resume_cut(tag, head_sha, releases):
     gates pass for it. A missing or draft release means dispatch or publication did
     not finish; a published release, or an unreadable release list, resumes nothing.
     """
-    if not isinstance(releases, list) or any(
-            not isinstance(release, dict) or not isinstance(release.get("tagName"), str)
-            or type(release.get("isDraft")) is not bool for release in releases):
-        return None
-    if any(release["tagName"] == tag and not release["isDraft"] for release in releases):
+    if release_state(releases, tag) in (None, "published"):
         return None
     return Decision("RESUME-CUT", tag, head_sha,
                     f"{tag} exists at the qualified head but its release is not published; "
@@ -716,7 +747,23 @@ def main(argv=None):
     for argument in ("main-file", "devel-file"):
         drift_parser.add_argument("--" + argument, required=True)
     drift_parser.add_argument("--github-summary")
+    resume_parser = commands.add_parser("resume-build")
+    for argument in ("tag", "releases"):
+        resume_parser.add_argument("--" + argument, required=True)
+    for argument in ("run-status", "run-conclusion"):
+        resume_parser.add_argument("--" + argument)
     args = parser.parse_args(argv)
+    if args.command == "resume-build":
+        try:
+            if (args.run_status is None) != (args.run_conclusion is None):
+                raise ValueError("--run-status and --run-conclusion must be given together.")
+            result = resume_build(json.loads(_read_text(args.releases)), args.tag,
+                                  args.run_status, args.run_conclusion)
+        except (OSError, ValueError, RecursionError) as exc:
+            print("Release build refused: " + " ".join(str(exc).splitlines()), file=sys.stderr)
+            return 1
+        print(result)
+        return 0
     if args.command == "workflow-drift":
         status = workflow_drift(args.main_file, args.devel_file)
         if status == "identical":

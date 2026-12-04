@@ -1275,7 +1275,8 @@ The process writes two files to `logs/` in its working directory:
   row counts values beyond the reservoir capacity, including values that replace stored samples.
 
 A pass cell is a number only when its measurement is complete. `unavailable` means the
-timestamps were unsupported, not ready, incomplete or repeated within the presentation
+timestamps were unsupported, not ready, incomplete, repeated within the presentation,
+or did not advance (the end timestamp was less than or equal to the begin timestamp)
 (it is never written as 0). `not_run` means no instrumented submission of that pass occurred
 between the previous present and this present. Cached menu presentations and upload-settling
 or hidden-entry drain presentations still produce a row: every covered pass is `not_run`

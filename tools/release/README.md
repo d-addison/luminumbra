@@ -568,18 +568,22 @@ repeating that step:
   never finished). The milestone no longer gates it, because it cannot undo the cut.
   The `cut` job never creates or moves a tag in this case: it fetches the tag, refuses
   unless it points at the decided commit, and skips dispatch if the release is already
-  published. Otherwise it reuses the newest queued, active or successful `release.yml`
-  dispatch for the tag; a completed run with any other conclusion triggers a new dispatch.
+  published. Otherwise it reuses the newest queued or active `release.yml` dispatch
+  for the tag. A completed successful run is reused only when its draft still exists;
+  if the draft is absent, a fresh build is dispatched. A completed run with any other
+  non-empty conclusion also triggers a new dispatch; unknown status or an empty
+  completed conclusion fails closed.
   The dispatch API returns the new run ID, which the `cut` job passes to `publish`;
   publication watches that exact ID even if another run appears later. An unreadable
-  release list resumes nothing. The decision checks `devel` before selecting a deferred
+  release list fails closed before dispatch. The decision checks `devel` before selecting a deferred
   `RESUME-CUT`: a ready promotion proceeds even after repeated release build failures,
   while a `devel` NOOP falls back to resuming the cut.
 - `RESUME-PR` (decided on `devel` or `main`): the exact release branch exists with no
   pull request in any state, its tip carries exactly its own version in `VERSION` and
   contains the head the decision was made for, and no release pull request for the same
   version is open. The `promote` job creates only the pull request and enables auto-merge;
-  it does not push or recreate the branch, and re-verifies the same conditions first.
+  it re-verifies the same conditions first and fails closed if the branch has vanished,
+  refusing to push or recreate it.
 
 A fix after an RC lands on `devel` as usual; the next run promotes it as
 `X.Y.Z-rc.N+1` through step 1, which merges `main` into the release branch first so the

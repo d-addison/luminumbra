@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace Luminumbra::World {
 namespace {
@@ -27,6 +28,19 @@ struct LipCandidate {
 
 } // namespace
 
+WaterfallLattice MakeWaterfallLattice(int half_extent, float lattice_step) {
+    constexpr float kMinStep = 0.5f;
+    constexpr double kMaxSide = static_cast<double>(std::numeric_limits<int>::max() - 1);
+    WaterfallLattice lattice;
+    lattice.step = std::isfinite(lattice_step) ? std::max(kMinStep, lattice_step)
+                                               : WaterfallDetectParams{}.lattice_step;
+    lattice.half = std::max(0, half_extent);
+    const double span = 2.0 * static_cast<double>(lattice.half);
+    const double count = std::floor(span / static_cast<double>(lattice.step)) + 1.0;
+    lattice.side = static_cast<int>(std::min(count, kMaxSide));
+    return lattice;
+}
+
 std::vector<WaterfallSite> DetectWaterfalls(const Luminumbra::Systems::SHIELD_WorldSystem& world,
                                             const WaterfallDetectParams& params) {
     std::vector<WaterfallSite> sites;
@@ -36,9 +50,10 @@ std::vector<WaterfallSite> DetectWaterfalls(const Luminumbra::Systems::SHIELD_Wo
         return sites;
     }
 
-    const float step = std::max(0.5f, params.lattice_step);
-    const int half = std::max(0, params.half_extent);
-    const int side = (2 * half) / static_cast<int>(step) + 1;
+    const WaterfallLattice lattice = MakeWaterfallLattice(params.half_extent, params.lattice_step);
+    const float step = lattice.step;
+    const int half = lattice.half;
+    const int side = lattice.side;
 
     std::vector<LipCandidate> lips;
 
