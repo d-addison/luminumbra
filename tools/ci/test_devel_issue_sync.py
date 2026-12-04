@@ -1192,6 +1192,95 @@ class MilestoneVerificationTests(unittest.TestCase):
         self.assertEqual(self.restore_markers(api), markers)
         self.assertEqual([item["id"] for item in api.served_events(EVENTS)], list(range(1, 8)))
 
+    def refused_restoration_api(self, **kwargs):
+        """Restoration of "maintainer" refused (a maintainer assigns "later"), then removed."""
+        def assign_later(api):
+            api.events[EVENTS].append(milestone_event("demilestoned", "v0.3.2"))
+            api.maintainer_assigns()
+
+        api = MilestoneRaceApi(hooks=[(
+            lambda m, p, d: m == "POST" and "devel-issue-sync:restore" in d["body"],
+            assign_later)], **kwargs)
+        api.next_event_id = 0
+        self.assertEqual(self.run_sync(api)[0], 0)
+        self.assertEqual(api.issues[1], issue(milestone={"number": 9}))
+        api.hooks.clear()
+        api.race = False
+        api.events[EVENTS].append(milestone_event("demilestoned", "later"))
+        api.issues[1]["milestone"] = None
+        api.pulls[LOOKUP][0]["milestone"] = {"number": 8, "title": "maintainer"}
+        api.calls.clear()
+        return api
+
+    def test_an_inheritance_whose_close_failed_is_not_cleared_by_an_abandoned_restoration(self):
+        api = self.refused_restoration_api()
+        markers = self.restore_markers(api)
+        self.assertEqual(len(markers), 1)
+        # The later run inherits the very milestone the refused restoration named,
+        # then fails to close. Its retry has no baseline: the milestone exists.
+        api.close_error = sync.ApiError("close unavailable")
+        result, messages = self.run_sync(api)
+        self.assertEqual(result, 1)
+        self.assertEqual(self.patches(api), [{"milestone": 8}, {"state": "closed"}])
+        self.assertEqual(api.issues[1], issue(milestone={"number": 8}))
+        api.calls.clear()
+        result, messages = self.run_sync(api)
+        self.assertEqual(result, 0)
+        self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 8}))
+        self.assertEqual(self.patches(api), [{"state": "closed"}])
+        self.assertFalse(any(message.startswith("WARNING") for message in messages))
+        self.assertEqual(self.restore_markers(api), markers)
+        # The inheritance left its own marker, which later readings of the history use.
+        recorded = sync.issue_markers("/issues/1", api)
+        self.assertEqual(recorded.restorations, markers)
+        self.assertEqual(len(recorded.inheritances), 1)
+        self.assertEqual(recorded.inheritances[0][1], markers[0][1])
+        history = api.served_events(EVENTS)
+        self.assertIsNone(sync.replay_repairs(history, markers, None, recorded.inheritances).pending)
+        self.assertIsNone(sync.replaced_milestone(history, "maintainer", None, markers,
+                                                  recorded.inheritances))
+        # Without that marker the same history is read as the restoration it resembles.
+        self.assertIsNotNone(sync.replay_repairs(history, markers).pending)
+
+    def test_the_inheritance_marker_is_written_once_and_only_for_a_marked_title(self):
+        def inherit_comments(api):
+            return [comment["body"] for comment in api.comments.get(COMMENTS, [])
+                    if "devel-issue-sync:inherit" in comment["body"]]
+
+        # An earlier restoration of the same title: the write is preceded by one marker,
+        # and a failed PATCH leaves it for the retry to reuse rather than repeat.
+        api = self.refused_restoration_api()
+        patch_failure = sync.ApiError("write unavailable")
+        api.failures[("PATCH", "/issues/1")] = patch_failure
+        self.assertEqual(self.run_sync(api)[0], 1)
+        self.assertEqual(len(inherit_comments(api)), 1)
+        del api.failures[("PATCH", "/issues/1")]
+        self.assertEqual(self.run_sync(api)[0], 0)
+        self.assertEqual(len(inherit_comments(api)), 1)
+        self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 8}))
+        match = sync.INHERIT_MARKER.search(inherit_comments(api)[0])
+        self.assertEqual(match[2], sync.title_digest("maintainer"))
+        # No restoration marker names the title: the inheritance needs no marker.
+        api = MilestoneRaceApi(race=False, close_error=sync.ApiError("close unavailable"))
+        self.assertEqual(self.run_sync(api)[0], 1)
+        self.assertEqual(self.run_sync(api)[0], 0)
+        self.assertEqual(inherit_comments(api), [])
+        self.assertEqual(api.issues[1], issue(state="closed", milestone={"number": 4}))
+
+    def test_a_later_restoration_still_follows_its_own_marker_over_an_inheritance_marker(self):
+        history = [milestone_event("milestoned", "maintainer", "maintainer", id=1),
+                   milestone_event("demilestoned", "maintainer", sync.LANDING_AUTHOR, id=3),
+                   milestone_event("milestoned", "v0.3.2", sync.LANDING_AUTHOR, id=4)]
+        inheritance = [(2, sync.title_digest("v0.3.2"))]
+        # The restoration of "maintainer" over the inherited v0.3.2 follows a later marker.
+        history += [milestone_event("demilestoned", "v0.3.2", sync.LANDING_AUTHOR, id=6),
+                    milestone_event("milestoned", "maintainer", sync.LANDING_AUTHOR, id=7)]
+        restoration = [(5, sync.title_digest("maintainer"))]
+        self.assertIsNone(sync.replaced_milestone(history, "v0.3.2", 0, restoration))
+        self.assertEqual(sync.replaced_milestone(history[:3], "v0.3.2", None, restoration, inheritance),
+                         {"title": "maintainer"})
+        self.assertIsNone(sync.replaced_milestone(history, "v0.3.2", None, restoration, inheritance))
+
     def test_reopen_during_the_restore_is_seen_before_closing(self):
         api = MilestoneRaceApi()
         original_request = api.request
