@@ -40,13 +40,21 @@ The analysis fails closed. A value counts as trusted only when it is proven:
 * A step output is untrusted (`unresolved ...`) unless a recognized write (`echo`,
   `printf` or a PowerShell string redirect to GITHUB_OUTPUT) establishes its exact value
   from trusted expressions, step `env` or known runner references. Any other script,
-  an action step, or a reassigned variable leaves the output unresolved, and that
-  propagates through `needs.<job>.outputs.*`.
+  an action step, a reassigned variable or any command beside the modelled writes
+  (`set`, `echo`, `printf`, a `git rev-parse HEAD` capture) leaves the output
+  unresolved, and that propagates through `needs.<job>.outputs.*`.
 * An output computed from the workspace (`git rev-parse HEAD`) carries the refs of the
   checkouts that ran earlier in the producing job; an unprovable checkout, a moved HEAD
-  or a checkout into a sub-path is unresolved. The trust label credits such a value
-  only when the producer job carries the label condition and the value is exactly
-  `github.event.pull_request.head.sha`.
+  (including a checkout, switch, reset, read-tree or `gh pr checkout` inside the
+  producing step itself) or a checkout into a sub-path is unresolved. The trust label
+  credits a value only when the producer job carries the label condition and the value
+  is proven to be exactly the unchanged `github.event.pull_request.head.sha`; taint
+  tracing alone is not enough.
+* Git checkouts in `run` steps (`git checkout`, `switch`, `reset`, `read-tree`,
+  `worktree add`, `gh pr checkout`, and any of them after a `git fetch` of an untrusted
+  ref) are held to the same rules as `actions/checkout`.
+* A runner label counts as hosted only when it is a GitHub-hosted image label; unknown
+  labels, a missing `runs-on` and non-hosted matrix values are privileged.
 * API guards are bound to the trusted repository identity: the compare API path must
   name `${{ github.repository }}`, this repository's literal owner and name, or a
   `GH_REPO` variable bound to one of those. A foreign, unbound or unknown repository is
@@ -550,6 +558,13 @@ class Finding(NamedTuple):
     reasons: tuple[str, ...]
 
     def render(self) -> str:
+        if self.field == "run":
+            return (
+                f"{self.path}: job '{self.job}' step '{self.step}': run command `{self.expression}` selects "
+                f"untrusted {', '.join(self.atoms)}; the job is privileged ({'; '.join(self.reasons)}) and "
+                "has no trusted-history guard (a successful guard of the exact full-SHA value and main/devel "
+                "ancestry, or an immutable head SHA with a same-repository trust-label job condition)"
+            )
         return (
             f"{self.path}: job '{self.job}' step '{self.step}': checkout `{self.field}` "
             f"`{self.expression}` derives from untrusted {', '.join(self.atoms)}; the job is "
@@ -596,18 +611,49 @@ _KNOWN_RUNNER_REFERENCES = {
 }
 
 
+# Lines of an output-producing script that cannot rewrite the step output file: shell
+# options, inert variable assignments (no command substitution but the workspace
+# revision), and `echo`/`printf` without a redirect or substitution. Every other command
+# (an interpreter, a tool, a function, control flow) inherits the output-file variable
+# and may append to it, so it makes every output of the step unprovable.
+_ECHO_ARGUMENTS = r"(?:\$\{\w+\}|[^$`\\<>|;&(){}\n]|\$(?![({]))*"
+_INERT_LINES = (
+    re.compile(r"set\s+[-+]\w+(?:\s+\w+)?"),
+    re.compile(r"\$ErrorActionPreference\s*=\s*'Stop'", re.I),
+    re.compile(r"(?:true|:)"),
+    re.compile(r"(?:echo|printf)(?:\s+" + _ECHO_ARGUMENTS + r")?"),
+    # name=literal, name=$OTHER, name=$(git rev-parse HEAD)
+    re.compile(r"[A-Za-z_]\w*=(?:\$\(\s*git rev-parse HEAD\s*\)|" + _ECHO_ARGUMENTS + r")"),
+    re.compile(r"\$[A-Za-z_]\w*\s*=\s*(?:git rev-parse HEAD|'[^'\n]*')"),
+    # PowerShell failure checks: if ($LASTEXITCODE -ne 0 -or $sha -notmatch '...') { throw '...' }
+    re.compile(r"if \((?:\$\w+ -\w+ (?:\d+|'[^'\n]*')(?: -(?:or|and) )?)+\) \{"),
+    re.compile(r"throw '[^'\n]*'"),
+    re.compile(r"\}"),
+)
+
+
+def _inert_line(line: str) -> bool:
+    return any(pattern.fullmatch(line) for pattern in _INERT_LINES)
+
+
 def _output_writes(script: str) -> tuple[dict[str, list[tuple[str, str]]], bool]:
     """Recognized `name=value` writes to the step output file, and whether any other use exists.
 
     Only whole-line `echo`, `printf` and PowerShell string redirections are modelled. A
     line that mentions the output file in any other way (a tool, a heredoc, a grouped
-    command, a redirect split over lines) makes every output of the step unprovable.
+    command, a redirect split over lines) makes every output of the step unprovable, and
+    so does any other command in the script: it inherits the output-file variable and can
+    append an input-selected value after a recognized write.
     """
     writes: dict[str, list[tuple[str, str]]] = {}
     opaque = False
     for raw in script.splitlines():
         line = raw.strip()
+        if not line:
+            continue
         if "GITHUB_OUTPUT" not in line.upper():
+            if not _inert_line(line):
+                opaque = True
             continue
         recognized = False
         for pattern in _OUTPUT_WRITERS:
@@ -813,6 +859,10 @@ class _Taint:
         job = _lookup(self.jobs, job_id) or {}
         atoms: set[str] = set()
         checked_out = False
+        # The producing step itself can move HEAD before it reads the revision, so it is
+        # examined like every earlier step.
+        if isinstance(source.get("run"), str) and _MOVES_HEAD.search(_script_body(source["run"])):
+            return unresolved
         for earlier in self._job_steps(job_id):
             if earlier is source:
                 break
@@ -826,6 +876,134 @@ class _Taint:
         if atoms and not label_guard_holds(job.get("if"), pull_request_events(self.document)):
             atoms.add(f"unresolved {reference}")
         return atoms
+
+    # -- exact head SHA ---------------------------------------------------------------
+
+    def exact_head_sha(self, text: str, job_id: str, step: dict[str, Any] | None) -> bool:
+        """True only when `text` is provably nothing but the unchanged pull request head SHA.
+
+        Taint says the head SHA reaches a value; identity says the value IS the head SHA.
+        `${{ github.event.pull_request.head.sha && 'other' }}` carries the head-SHA atom but
+        evaluates to another ref, so only a complete, untransformed context reference counts,
+        followed through job outputs, step outputs and environment bindings. Anything else
+        (an operator, a function, a script, a moved HEAD) is not identity.
+        """
+        return self._exact_text(text, job_id, step, frozenset())
+
+    def _exact_text(self, text: str, job_id: str, step: dict[str, Any] | None, seen: frozenset[Any]) -> bool:
+        expression = _simple_value(text)
+        found = references(text)
+        if expression is None or len(found) != 1 or found[0].lower() != expression.lower():
+            return False
+        return self._exact_reference(found[0], job_id, step, seen)
+
+    def _exact_reference(self, reference: str, job_id: str, step: dict[str, Any] | None, seen: frozenset[Any]) -> bool:
+        if reference.lower() == PULL_REQUEST_HEAD_SHA:
+            return True
+        key = (str(job_id).lower(), id(step) if step is not None else None, reference.lower())
+        if key in seen:
+            return False
+        seen = seen | {key}
+        needs = NEEDS_REFERENCE.fullmatch(reference)
+        if needs:
+            source_job, name = needs.groups()
+            declared = _lookup(_lookup(_lookup(self.jobs, source_job), "outputs"), name)
+            return isinstance(declared, str) and self._exact_text(declared, source_job, None, seen)
+        steps = STEPS_REFERENCE.fullmatch(reference)
+        if steps:
+            step_id, name = steps.groups()
+            source = next((item for item in self._job_steps(job_id) if str(item.get("id")).lower() == step_id.lower()), None)
+            return source is not None and self._exact_step_output(job_id, source, name, seen)
+        env = ENV_REFERENCE.fullmatch(reference)
+        if env:
+            name = env.group(1)
+            job = _lookup(self.jobs, job_id) or {}
+            for scope in (step or {}, job, self.document):
+                bindings = scope.get("env", {})
+                if not isinstance(bindings, dict):
+                    return False
+                if any(str(key_).lower() == name.lower() for key_ in bindings):
+                    if scope is not step and any("run" in earlier or "uses" in earlier
+                                                 for earlier in self._steps_before(job_id, step)):
+                        return False
+                    declared = _lookup(bindings, name)
+                    return isinstance(declared, str) and self._exact_text(declared, job_id, step, seen)
+        return False
+
+    def _steps_before(self, job_id: str, step: dict[str, Any] | None) -> list[dict[str, Any]]:
+        steps = self._job_steps(job_id)
+        for position, item in enumerate(steps):
+            if item is step:
+                return steps[:position]
+        return steps
+
+    def _exact_step_output(self, job_id: str, source: dict[str, Any], name: str, seen: frozenset[Any]) -> bool:
+        script = source.get("run")
+        if not isinstance(script, str):
+            return False
+        body = _script_body(script)
+        writes, opaque = _output_writes(body)
+        values = writes.get(name.lower())
+        if opaque or not values:
+            return False
+        for quote, value in values:
+            if EXPRESSION.fullmatch(value):
+                if not self._exact_text(value, job_id, source, seen):
+                    return False
+                continue
+            if quote != '"':
+                return False
+            if _WORKSPACE_REVISION_SUBSTITUTION.fullmatch(value):
+                if not self._workspace_is_head_sha(job_id, source, seen):
+                    return False
+                continue
+            variable = re.fullmatch(r"\$(?:env:)?(\{[A-Za-z_]\w*\}|[A-Za-z_]\w*)", value)
+            if variable is None:
+                return False
+            variable_name = variable.group(1).strip("{}")
+            bindings = source.get("env")
+            if (isinstance(bindings, dict) and any(str(key).lower() == variable_name.lower() for key in bindings)
+                    and not _reassigned(body, variable_name)):
+                if not self._exact_reference(f"env.{variable_name}", job_id, source, seen):
+                    return False
+            elif (not value.startswith("$env:") and _workspace_variable(body, variable_name)
+                    and self._workspace_is_head_sha(job_id, source, seen)):
+                continue
+            else:
+                return False
+        return True
+
+    def _workspace_is_head_sha(self, job_id: str, source: dict[str, Any], seen: frozenset[Any]) -> bool:
+        """`git rev-parse HEAD` equals the head SHA on every pull request event.
+
+        On each event the job can run on, the last checkout that may run must be certain to
+        run and select exactly the head SHA, and nothing may move HEAD afterwards.
+        """
+        job = _lookup(self.jobs, job_id) or {}
+        if not label_guard_holds(job.get("if"), pull_request_events(self.document)):
+            return False
+        if _can_ignore_failure(job):
+            return False
+        if isinstance(source.get("run"), str) and _MOVES_HEAD.search(_script_body(source["run"])):
+            return False
+        before = self._steps_before(job_id, source)
+        if any(isinstance(item.get("run"), str) and _MOVES_HEAD.search(item["run"]) for item in before):
+            return False
+        for event in pull_request_events(self.document):
+            if not _may_run_on_event(job.get("if"), event):
+                continue
+            candidates = [item for item in before if _is_checkout(item) and _may_run_on_event(item.get("if"), event)]
+            if not candidates:
+                return False
+            last = candidates[-1]
+            if not _must_run_on_event(last.get("if"), event) or _can_ignore_failure(last):
+                return False
+            with_block = last.get("with") if isinstance(last.get("with"), dict) else {}
+            inputs = {str(key).lower(): item for key, item in with_block.items()}
+            ref = inputs.get("ref")
+            if str(inputs.get("path", "")).strip() or not isinstance(ref, str) or not self._exact_text(ref, job_id, last, seen):
+                return False
+        return True
 
     def checkout_atoms(self, job_id: str, job: dict[str, Any], step: dict[str, Any]) -> set[str]:
         """Untrusted sources that select the commit one checkout step produces."""
@@ -849,8 +1027,11 @@ class _Taint:
 
 _WORKSPACE_REVISION = r"git rev-parse HEAD"
 _WORKSPACE_REVISION_SUBSTITUTION = re.compile(r"\$\(\s*" + _WORKSPACE_REVISION + r"\s*\)")
+_GIT_OPTIONS = r"(?:\s+(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?|-[\w]+))*"
 _MOVES_HEAD = re.compile(
-    r"\bgit\s+(?:-C\s+\S+\s+)?(?:checkout|switch|reset|pull|merge|rebase|cherry-pick|am|commit|update-ref|symbolic-ref|worktree)(?![\w-])"
+    r"\bgit\b" + _GIT_OPTIONS
+    + r"\s+(?:checkout|switch|reset|pull|merge|rebase|cherry-pick|am|commit|update-ref|symbolic-ref|worktree|read-tree)(?![\w-])"
+    r"|\bgh\s+pr\s+checkout(?![\w-])"
 )
 
 
@@ -890,21 +1071,37 @@ def _matrix_values(job: dict[str, Any], key: str) -> list[str] | None:
     return values or None
 
 
+# Labels GitHub itself serves with ephemeral runners. Any other label, including a
+# custom one such as `lum-windows`, can route to a persistent runner the repository owns,
+# so it counts as privileged unless it is proven to be one of these.
+_HOSTED_LABEL = re.compile(
+    r"(?:ubuntu|windows|macos)-(?:latest|\d{2}(?:\.\d{2})?|\d{4})(?:-arm|-intel)?|ubuntu-slim", re.I
+)
+
+
+def _hosted_label(label: str) -> bool:
+    return _HOSTED_LABEL.fullmatch(label.strip()) is not None
+
+
 def privilege_reasons(job: dict[str, Any], workflow_permissions: Any, permissions_declared: bool) -> list[str]:
     reasons: list[str] = []
     runs_on = job.get("runs-on")
     labels = _strings(runs_on)
     if isinstance(runs_on, dict) and "group" in runs_on:
         reasons.append("runs-on names a runner group")
+    if not [label for label in labels if label.strip()]:
+        reasons.append("runs-on is missing, so the runner is unknown")
     for label in labels:
         if "${{" in label:
             body = label.strip()
             matrix = re.fullmatch(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}", body)
             values = _matrix_values(job, matrix.group(1)) if matrix else None
-            if values is None or any("${{" in value or "self-hosted" in value.lower() for value in values):
+            if values is None or any("${{" in value or not _hosted_label(value) for value in values):
                 reasons.append(f"runs-on `{body}` can select runner labels")
         elif "self-hosted" in label.lower():
             reasons.append("runs-on names self-hosted")
+        elif label.strip() and not _hosted_label(label) and not any("self-hosted" in item.lower() for item in labels):
+            reasons.append(f"runs-on label `{label.strip()}` is not a proven GitHub-hosted runner")
     if "permissions" in job:
         permissions: Any = job["permissions"]
         declared = True
@@ -1422,6 +1619,28 @@ def _may_run_on_event(condition: Any, event: str) -> bool:
                for values in itertools.product((False, True), repeat=len(free)))
 
 
+def _must_run_on_event(condition: Any, event: str) -> bool:
+    """Prove that a condition is true on an event whatever its other atoms evaluate to."""
+    if condition is None:
+        return True
+    body = EXPRESSION.sub(lambda match: match.group(1), str(condition)).strip()
+    tree = _split_condition(body)
+    if tree is None:
+        return False
+    fixed: dict[str, bool] = {}
+    free: list[str] = []
+    for atom in dict.fromkeys(_atoms_of(tree)):
+        match = _EVENT_NAME.fullmatch(re.sub(r"\s+", "", atom).lower())
+        if match:
+            fixed[atom] = (event == match.group(2)) == (match.group(1) == "==")
+        else:
+            free.append(atom)
+    if len(free) > 12:
+        return False
+    return all(_evaluate(tree, {**fixed, **dict(zip(free, values))})
+               for values in itertools.product((False, True), repeat=len(free)))
+
+
 # --------------------------------------------------------------------------------------
 # Workflow analysis
 # --------------------------------------------------------------------------------------
@@ -1468,6 +1687,160 @@ def pull_request_events(document: dict[str, Any]) -> tuple[str, ...]:
     )
 
 
+# --------------------------------------------------------------------------------------
+# Git commands in run steps
+# --------------------------------------------------------------------------------------
+
+# Commands that put a chosen commit into the working tree or HEAD. `git fetch` alone does not, but
+# a fetched untrusted ref is remembered so a later `git checkout FETCH_HEAD` is caught.
+_GIT_WORKTREE_COMMANDS = (
+    "checkout|switch|reset|merge|pull|rebase|cherry-pick|clone|worktree|am|read-tree|restore"
+)
+_GIT_COMMAND = re.compile(r"\bgit\b" + _GIT_OPTIONS + r"\s+(?P<sub>[a-z][\w-]*)(?![\w-])(?P<args>[^\n]*)")
+_GH_COMMAND = re.compile(r"\bgh\s+(?P<sub>pr\s+checkout|repo\s+clone)(?![\w-])(?P<args>[^\n]*)")
+_SHELL_VARIABLE = re.compile(r"\$env:(?P<ps>\w+)|\$\{(?P<brace>\w+)[^}]*\}|\$(?P<plain>\w+|[@*#?!$-])", re.I)
+_MAX_SHELL_DEPTH = 4
+
+
+class _RefItem(NamedTuple):
+    """One value reaching a Git command: the complete expression a guard may prove, its taint, its identity check."""
+
+    expression: str | None
+    atoms: frozenset[str]
+    head_sha_text: str | None
+
+
+def _git_commands(script: str) -> list[tuple[int, str, str, str]]:
+    """(position, tool, subcommand, argument text) of each `git`/`gh` command of a script, in order."""
+    joined = re.sub(r"(?:\\|`)[ \t]*\n", " ", _script_body(script))
+    found: list[tuple[int, str, str, str]] = []
+    for match in _GIT_COMMAND.finditer(joined):
+        found.append((match.start(), "git", match.group("sub"), match.group("args")))
+    for match in _GH_COMMAND.finditer(joined):
+        found.append((match.start(), "gh", re.sub(r"\s+", " ", match.group("sub")), match.group("args")))
+    return sorted(found)
+
+
+def _shell_assignments(script: str, name: str) -> list[str] | None:
+    """Right-hand sides assigned to a shell variable, or None when it may be bound another way."""
+    body = _script_body(script)
+    escaped = re.escape(name)
+    if re.search(r"(?<![\w$])(?:read|eval|unset|declare|typeset|local|for|mapfile|readarray)\b[^\n]*?(?<![\w$])\$?" + escaped + r"\b", body, re.I):
+        return None
+    values = re.findall(r"(?m)^[ \t]*(?:export[ \t]+|readonly[ \t]+)?" + escaped + r"[ \t]*\+?=[ \t]*(.*)$", body)
+    values += re.findall(r"(?mi)^[ \t]*\$" + escaped + r"[ \t]*\+?=[ \t]*(.*)$", body)
+    return values or None
+
+
+def _argument_items(taint: _Taint, text: str, script: str, job_id: str, step: dict[str, Any],
+                    depth: int = 0) -> tuple[list[_RefItem], set[str]]:
+    """Values flowing into a command's arguments, and atoms that no guard can ever credit."""
+    items: list[_RefItem] = []
+    hard: set[str] = set()
+    for match in EXPRESSION.finditer(text):
+        items.append(_RefItem(_simple_value(match.group(0)), frozenset(taint.atoms(match.group(0), job_id, step)),
+                              match.group(0)))
+    rest = EXPRESSION.sub("", text)
+    if "$(" in rest or "`" in rest:
+        hard.add("unresolved command substitution in a git command")
+    step_env = step.get("env") if isinstance(step.get("env"), dict) else {}
+    for variable in _SHELL_VARIABLE.finditer(rest):
+        name = variable.group("ps") or variable.group("brace") or variable.group("plain")
+        upper = name.upper()
+        if upper in _KNOWN_RUNNER_REFERENCES:
+            items.append(_RefItem(None, frozenset(taint.reference_atoms(_KNOWN_RUNNER_REFERENCES[upper], job_id, step)), None))
+            continue
+        bound = any(str(key).lower() == name.lower()
+                    for scope in (step_env, (_lookup(taint.jobs, job_id) or {}).get("env"), taint.document.get("env"))
+                    if isinstance(scope, dict) for key in scope)
+        if bound:
+            expression = _simple_value(_lookup(step_env, name)) if isinstance(_lookup(step_env, name), str) else None
+            items.append(_RefItem(expression, frozenset(taint.reference_atoms(f"env.{name}", job_id, step)),
+                                  "${{ env." + name + " }}"))
+            continue
+        if upper.startswith(("GITHUB_", "RUNNER_")):
+            continue
+        if variable.group("ps"):
+            hard.add(f"unresolved environment variable {name}")
+            continue
+        simple = re.fullmatch(r"[A-Za-z_]\w*", name) is not None
+        assigned = _shell_assignments(script, name) if simple and depth < _MAX_SHELL_DEPTH else None
+        if not assigned:
+            hard.add(f"unresolved shell variable {name}")
+            continue
+        for value in assigned:
+            nested, nested_hard = _argument_items(taint, value, script, job_id, step, depth + 1)
+            items.extend(nested)
+            hard |= nested_hard
+    return items, hard
+
+
+def _git_run_findings(path: str, job_id: str, job: dict[str, Any], step: dict[str, Any], index: int,
+                      steps: list[dict[str, Any]], reasons: list[str], taint: _Taint,
+                      guards: list[tuple[int, set[str]]], label_ok: bool, document: dict[str, Any],
+                      fetched: set[str]) -> list[Finding]:
+    """Findings for a privileged run step that checks out an untrusted ref with Git commands."""
+    script = step.get("run")
+    if not isinstance(script, str):
+        return []
+    default_events = tuple(event for event in taint.default_events
+                           if _may_run_on_event(job.get("if"), event) and _may_run_on_event(step.get("if"), event))
+    results: list[Finding] = []
+    for _, tool, sub, args in _git_commands(script):
+        moves = re.fullmatch(_GIT_WORKTREE_COMMANDS, sub) if tool == "git" else True
+        if tool == "git" and sub != "fetch" and not moves:
+            continue
+        items, hard = _argument_items(taint, args, script, job_id, step)
+        atoms: set[str] = set(hard)
+        for item in items:
+            found = set(item.atoms)
+            if not default_events:
+                found = {atom for atom in found if not CONTEXT_REF_SOURCE.fullmatch(atom)}
+            if not found:
+                continue
+            if item.expression is not None and _guarded_expression(item.expression, step, index, steps, guards, job, document):
+                continue
+            if (label_ok and item.head_sha_text is not None and all(atom.lower() == PULL_REQUEST_HEAD_SHA for atom in found)
+                    and taint.exact_head_sha(item.head_sha_text, job_id, step)):
+                continue
+            atoms |= found
+        command = f"{tool} {sub}{args}".strip()
+        if sub == "fetch" and tool == "git":
+            fetched |= atoms
+            continue
+        atoms |= fetched
+        if atoms:
+            results.append(Finding(path, str(job_id), _step_label(step, index), "run", command,
+                                   tuple(sorted(atoms)), tuple(reasons)))
+    return results
+
+
+def _guarded_expression(expression: str, step: dict[str, Any], index: int, steps: list[dict[str, Any]],
+                        guards: list[tuple[int, set[str]]], job: dict[str, Any], document: dict[str, Any]) -> bool:
+    """True when a successful guard proved this exact complete value before `step` uses it."""
+    if not _requires_success(step):
+        return False
+    if any(expression in received and _same_env_binding(
+            expression, steps[position], step, steps[position + 1:index], job, document)
+           for position, received in guards):
+        return True
+    # Across jobs, only workflow-global references have identical
+    # scope. No symbol/atom overlap or output-alias equivalence.
+    if expression.startswith(("inputs.", "github.event.")) or expression in {
+            "github.head_ref", "github.sha", "github.ref", "github.ref_name"}:
+        needs = job.get("needs")
+        dependencies = needs if isinstance(needs, list) else [needs]
+        if _requires_success(job):
+            for dependency in dependencies:
+                producer = _lookup(document["jobs"], str(dependency))
+                if not isinstance(producer, dict):
+                    continue
+                for earlier in producer.get("steps") or []:
+                    if isinstance(earlier, dict) and expression in (_guard_references(earlier, producer, document) or set()):
+                        return True
+    return False
+
+
 def analyze(path: str, document: Any) -> Analysis:
     findings: list[Finding] = []
     examined = 0
@@ -1485,7 +1858,13 @@ def analyze(path: str, document: Any) -> Analysis:
             continue
         steps = [step if isinstance(step, dict) else {} for step in job["steps"]]
         label_ok = label_guard_holds(job.get("if"), events)
+        fetched: set[str] = set()
         for index, step in enumerate(steps):
+            if isinstance(step.get("run"), str):
+                guards = [(position, received) for position, earlier in enumerate(steps[:index])
+                          if (received := _guard_references(earlier, job, document))]
+                findings.extend(_git_run_findings(path, str(job_id), job, step, index, steps, reasons, taint,
+                                                  guards, label_ok, document, fetched))
             if not _is_checkout(step):
                 continue
             examined += 1
@@ -1520,26 +1899,7 @@ def analyze(path: str, document: Any) -> Analysis:
                     )
                 unguarded: set[str] = set()
                 expression = _simple_value(text)
-                step_ok = expression is not None and _requires_success(step) and any(
-                    expression in received and _same_env_binding(
-                        expression, steps[position], step, steps[position + 1:index], job, document)
-                    for position, received in guards)
-                # Across jobs, only workflow-global references have identical
-                # scope. No symbol/atom overlap or output-alias equivalence.
-                if expression is not None and (
-                    expression.startswith(("inputs.", "github.event."))
-                    or expression in {"github.head_ref", "github.sha", "github.ref", "github.ref_name"}
-                ):
-                    needs = job.get("needs")
-                    dependencies = needs if isinstance(needs, list) else [needs]
-                    if _requires_success(job) and _requires_success(step):
-                        for dependency in dependencies:
-                            producer = _lookup(document["jobs"], str(dependency))
-                            if not isinstance(producer, dict):
-                                continue
-                            for earlier in producer.get("steps") or []:
-                                if isinstance(earlier, dict) and expression in (_guard_references(earlier, producer, document) or set()):
-                                    step_ok = True
+                step_ok = expression is not None and _guarded_expression(expression, step, index, steps, guards, job, document)
                 for reference in references(text):
                     atoms = taint.reference_atoms(reference, job_id, step)
                     if not default_events:
@@ -1549,7 +1909,8 @@ def analyze(path: str, document: Any) -> Analysis:
                     # The label guard covers the immutable head SHA, named directly or reached
                     # through outputs that provably carry nothing else (never an unresolved value).
                     label_value_ok = (field == "ref" and expression is not None and label_ok
-                                      and all(atom.lower() == PULL_REQUEST_HEAD_SHA for atom in atoms))
+                                      and all(atom.lower() == PULL_REQUEST_HEAD_SHA for atom in atoms)
+                                      and taint.exact_head_sha(text, job_id, step))
                     if step_ok or label_value_ok:
                         continue
                     unguarded.update(atoms)

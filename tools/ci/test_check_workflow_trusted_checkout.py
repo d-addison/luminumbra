@@ -1570,6 +1570,254 @@ class ReleaseCutGuardShapeTests(unittest.TestCase):
                               if item.job == "cut"]), 1)
 
 
+class OutputScriptCommandTests(unittest.TestCase):
+    """#1856: an unmodelled command in an output-producing script can rewrite the output file."""
+
+    def checkout_of(self, script, *, shell="bash"):
+        before = f"- id: pick\n  shell: {shell}\n  run: |\n" + textwrap.indent(script, "    ")
+        return findings(workflow(privileged_job("${{ steps.pick.outputs.sha }}", before=before)))
+
+    def test_commands_beside_a_trusted_write_leave_the_output_unresolved(self):
+        for script in (
+            'echo "sha=main" >> "$GITHUB_OUTPUT"\npython3 choose.py\n',
+            'python3 choose.py\necho "sha=main" >> "$GITHUB_OUTPUT"\n',
+            'echo "sha=main" >> "$GITHUB_OUTPUT"\n./choose.sh "${{ inputs.commit }}"\n',
+            'echo "sha=main" >> "$GITHUB_OUTPUT"\nmake pick\n',
+            'echo "sha=main" >> "$GITHUB_OUTPUT"\nbash -c \'echo "sha=$X" >> "$0"\' "${GITHUB_OUTPUT}"\n',
+            'echo "sha=main" >> "$GITHUB_OUTPUT"\nif true; then\n  python3 choose.py\nfi\n',
+            'echo "sha=main" >> "$GITHUB_OUTPUT"\necho "$(python3 choose.py)"\n',
+            'echo "sha=main" >> "$GITHUB_OUTPUT"\nchoose() {\n  python3 choose.py\n}\n',
+            'echo () { python3 choose.py; }\necho "sha=main" >> "$GITHUB_OUTPUT"\n',
+        ):
+            with self.subTest(script=script):
+                result = self.checkout_of(script)
+                self.assertEqual([item.atoms for item in result], [("unresolved steps.pick.outputs.sha",)])
+
+    def test_powershell_commands_beside_a_trusted_write_are_unresolved(self):
+        script = "'sha=main' >> $env:GITHUB_OUTPUT\n.\\choose.ps1\n"
+        self.assertEqual([item.atoms for item in self.checkout_of(script, shell="pwsh")],
+                         [("unresolved steps.pick.outputs.sha",)])
+
+    def test_inert_lines_around_a_trusted_write_stay_quiet(self):
+        for script, shell in (
+            ('set -euo pipefail\necho "building"\nsha=main\necho "sha=${{ github.sha }}" >> "$GITHUB_OUTPUT"\n', "bash"),
+            ('printf \'a=1\\nsha=${{ github.sha }}\\n\' >> "$GITHUB_OUTPUT"\n', "bash"),
+            ("$ErrorActionPreference = 'Stop'\n'sha=${{ github.sha }}' >> $env:GITHUB_OUTPUT\n", "pwsh"),
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(self.checkout_of(script, shell=shell), [])
+
+
+class WorkspaceProducerStepTests(unittest.TestCase):
+    """#1856: the producing step's own commands can move HEAD before it reads the revision."""
+
+    DEVEL = "    - uses: actions/checkout@v4\n      with:\n        ref: devel\n"
+
+    def producer(self, script):
+        document = checker.load_yaml(workflow(prepare_job(script, checkout=self.DEVEL), on=DISPATCH))
+        taint = checker._Taint(document)
+        source = next(step for step in document["jobs"]["prep"]["steps"] if step.get("id") == "rev")
+        return taint._workspace_atoms("steps.rev.outputs.sha", "prep", source)
+
+    def test_a_checkout_inside_the_producing_step_makes_the_revision_unresolved(self):
+        for script in (
+            'git checkout "$REQUESTED"\necho "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n',
+            'git -c advice.detachedHead=false checkout "$REQUESTED"\necho "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n',
+            'git switch --detach "$REQUESTED"\nrev=$(git rev-parse HEAD)\necho "sha=$rev" >> "$GITHUB_OUTPUT"\n',
+            'gh pr checkout 5\necho "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n',
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(self.producer(script), {"unresolved steps.rev.outputs.sha"})
+
+    def test_a_revision_read_without_moving_head_keeps_the_checkout_taint(self):
+        self.assertEqual(self.producer('echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n'), set())
+
+    def test_the_moved_revision_cannot_feed_a_privileged_checkout(self):
+        script = 'git checkout "$REQUESTED"\necho "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n'
+        result = findings(workflow(prepare_job(script, checkout=self.DEVEL), on=DISPATCH) + consumer_of_prepared())
+        self.assertEqual([item.atoms for item in result], [("unresolved steps.rev.outputs.sha",)])
+
+
+class HeadShaIdentityTests(unittest.TestCase):
+    """#1856: the trust label credits a proven, unchanged head SHA, not a value that merely carries its taint."""
+
+    HEAD = "github.event.pull_request.head.sha"
+
+    def consumer(self, producer_job_outputs, producer_steps="", *, job_if=WINDOWS_PROOF_IF, producer_env=""):
+        producer = (
+            "prep:\n  runs-on: ubuntu-24.04\n" + producer_env + "  outputs:\n    sha: " + producer_job_outputs
+            + "\n  steps:\n" + textwrap.indent(producer_steps or "- run: echo hello\n", "    ")
+        )
+        return findings(workflow(producer, on=PULL_REQUEST) + consumer_of_prepared(job_if))
+
+    def test_an_expression_that_only_carries_the_head_sha_taint_is_not_the_head_sha(self):
+        for output in (
+            "${{ " + self.HEAD + " && 'other-branch' }}",
+            "${{ " + self.HEAD + " || 'other-branch' }}",
+            "${{ format('{0}-x', " + self.HEAD + ") }}",
+            "${{ github.event.pull_request.head.sha }}-suffix",
+            "${{ fromJSON(toJSON(" + self.HEAD + ")) }}",
+        ):
+            with self.subTest(output=output):
+                result = self.consumer(output.replace("prep.outputs.sha", "x"))
+                self.assertEqual(len(result), 1)
+                self.assertEqual(result[0].expression, "${{ needs.prep.outputs.sha }}")
+
+    def test_aliases_that_rewrite_the_head_sha_are_not_credited(self):
+        for outputs, steps, env in (
+            ("${{ steps.pick.outputs.sha }}",
+             "- id: pick\n  run: |\n    echo \"sha=${{ " + self.HEAD + " && 'other-branch' }}\" >> \"$GITHUB_OUTPUT\"\n", ""),
+            ("${{ steps.pick.outputs.sha }}",
+             "- id: pick\n  env:\n    SHA: ${{ " + self.HEAD + " || 'other-branch' }}\n  run: |\n"
+             "    echo \"sha=$SHA\" >> \"$GITHUB_OUTPUT\"\n", ""),
+            ("${{ steps.pick.outputs.sha }}",
+             "- id: pick\n  env:\n    SHA: ${{ " + self.HEAD + " }}\n  run: |\n"
+             "    echo \"sha=${SHA}-other\" >> \"$GITHUB_OUTPUT\"\n", ""),
+            ("${{ env.SHA }}", "", "  env:\n    SHA: ${{ " + self.HEAD + " && 'other-branch' }}\n"),
+        ):
+            with self.subTest(outputs=outputs, steps=steps, env=env):
+                self.assertEqual(len(self.consumer(outputs, steps, producer_env=env)), 1)
+
+    def test_an_unchanged_head_sha_through_every_alias_keeps_the_label_credit(self):
+        for outputs, steps, env in (
+            ("${{ " + self.HEAD + " }}", "", ""),
+            ("${{ steps.pick.outputs.sha }}",
+             "- id: pick\n  run: |\n    echo \"sha=${{ " + self.HEAD + " }}\" >> \"$GITHUB_OUTPUT\"\n", ""),
+            ("${{ steps.pick.outputs.sha }}",
+             "- id: pick\n  env:\n    SHA: ${{ " + self.HEAD + " }}\n  run: |\n    echo \"sha=$SHA\" >> \"$GITHUB_OUTPUT\"\n", ""),
+        ):
+            with self.subTest(outputs=outputs, steps=steps, env=env):
+                self.assertEqual(self.consumer(outputs, steps, producer_env=env), [])
+
+    def test_direct_consumer_expressions_that_only_carry_the_taint_are_not_credited(self):
+        for ref in ("${{ " + self.HEAD + " && 'other-branch' }}", "${{ " + self.HEAD + " }}-x"):
+            with self.subTest(ref=ref):
+                self.assertEqual(len(findings(workflow(privileged_job(ref, job_if=WINDOWS_PROOF_IF), on=PULL_REQUEST))), 1)
+        self.assertEqual(findings(workflow(privileged_job("${{ " + self.HEAD + " }}", job_if=WINDOWS_PROOF_IF),
+                                           on=PULL_REQUEST)), [])
+
+    def test_a_workspace_revision_is_the_head_sha_only_when_the_last_checkout_is(self):
+        guarded = prepare_job(condition=WINDOWS_PROOF_IF)
+        self.assertEqual(findings(workflow(guarded, on=PULL_REQUEST) + consumer_of_prepared(WINDOWS_PROOF_IF)), [])
+        other = HEAD_CHECKOUT + "    - uses: actions/checkout@v4\n      with:\n        ref: other-branch\n"
+        result = findings(workflow(prepare_job(condition=WINDOWS_PROOF_IF, checkout=other), on=PULL_REQUEST)
+                          + consumer_of_prepared(WINDOWS_PROOF_IF))
+        self.assertEqual(len(result), 1)
+        skipped = HEAD_CHECKOUT.replace("    - uses", "    - if: ${{ always() }}\n      uses")
+        result = findings(workflow(prepare_job(condition=WINDOWS_PROOF_IF, checkout=skipped), on=PULL_REQUEST)
+                          + consumer_of_prepared(WINDOWS_PROOF_IF))
+        self.assertEqual(len(result), 1)
+
+
+class RunnerLabelPrivilegeTests(unittest.TestCase):
+    """#1856: a label that is not provably GitHub-hosted can select the repository's persistent runner."""
+
+    def run_job(self, header: str) -> list:
+        text = workflow(
+            f"build:\n{textwrap.indent(header, '  ')}\n  steps:\n    - uses: actions/checkout@v4\n      with:\n"
+            "        ref: ${{ inputs.commit }}\n"
+        )
+        return findings(text)
+
+    def test_custom_labels_are_privileged(self):
+        for header in (
+            "runs-on: lum-windows",
+            "runs-on: [lum-windows]",
+            "runs-on:\n  - ubuntu-24.04\n  - lum-gpu",
+            "runs-on:\n  labels: lum-windows",
+            "runs-on: ubuntu-24.04-lum",
+            "runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n    os: [ubuntu-24.04, lum-windows]",
+            "runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n    include:\n      - os: ubuntu-24.04\n      - os: lum-windows",
+            "runs-on: ''",
+        ):
+            with self.subTest(header=header):
+                self.assertEqual(len(self.run_job(header)), 1)
+
+    def test_a_job_without_runs_on_is_privileged(self):
+        self.assertEqual(len(self.run_job("timeout-minutes: 5")), 1)
+
+    def test_github_hosted_labels_stay_unprivileged(self):
+        for label in ("ubuntu-latest", "ubuntu-24.04", "ubuntu-24.04-arm", "ubuntu-22.04", "windows-latest",
+                      "windows-2025", "windows-11-arm", "macos-latest", "macos-14", "macos-15-intel"):
+            with self.subTest(label=label):
+                self.assertEqual(self.run_job(f"runs-on: {label}"), [])
+        hosted = "runs-on: ${{ matrix.os }}\nstrategy:\n  matrix:\n    os: [ubuntu-24.04, windows-2025]"
+        self.assertEqual(self.run_job(hosted), [])
+
+
+class GitRunStepCheckoutTests(unittest.TestCase):
+    """#1856: a privileged run step must not check out an untrusted ref with Git commands."""
+
+    ENV = "env:\n  REQUESTED: ${{ inputs.commit }}\n"
+
+    def run_step(self, script, env="", *, shell="bash", before="", job_if="", on=None, header=SELF_HOSTED):
+        step = f"- name: Move\n  shell: {shell}\n" + textwrap.indent(env, "  ") + "  run: |\n" + textwrap.indent(script, "    ")
+        job = privileged_job("devel", extra_steps=step, before=before, job_if=job_if).replace(SELF_HOSTED, header, 1)
+        return findings(workflow(job, **({"on": on} if on else {})))
+
+    def test_git_checkouts_of_untrusted_refs_are_rejected(self):
+        for script, env, shell in (
+            ('git checkout "$REQUESTED"\n', self.ENV, "bash"),
+            ('git checkout ${{ inputs.commit }}\n', "", "bash"),
+            ('git -c advice.detachedHead=false checkout --detach "$REQUESTED"\n', self.ENV, "bash"),
+            ('git switch --detach "${REQUESTED}"\n', self.ENV, "bash"),
+            ('git reset --hard "$REQUESTED"\n', self.ENV, "bash"),
+            ('git merge --ff-only "$REQUESTED"\n', self.ENV, "bash"),
+            ('git cherry-pick "$REQUESTED"\n', self.ENV, "bash"),
+            ('git worktree add ../work "$REQUESTED"\n', self.ENV, "bash"),
+            ('git fetch --depth=1 origin "$REQUESTED"\ngit checkout FETCH_HEAD\n', self.ENV, "bash"),
+            ('git fetch origin "+${{ inputs.commit }}:refs/pr"\ngit checkout refs/pr\n', "", "bash"),
+            ('ref="$REQUESTED"\ngit checkout "$ref"\n', self.ENV, "bash"),
+            ('git checkout "$(cat requested.txt)"\n', "", "bash"),
+            ('git checkout "$PICK"\n', "", "bash"),
+            ('git checkout $env:REQUESTED\n', self.ENV, "pwsh"),
+            ('git checkout $env:UNBOUND\n', "", "pwsh"),
+            ('gh pr checkout ${{ github.event.pull_request.number }}\n', "", "bash"),
+        ):
+            with self.subTest(script=script, env=env):
+                result = self.run_step(script, env, shell=shell, on="on:\n  pull_request:\n")
+                self.assertGreaterEqual(len(result), 1)
+                self.assertEqual({item.field for item in result}, {"run"})
+                self.assertIn("run command", result[0].render())
+
+    def test_dispatch_input_checkout_atoms_are_reported(self):
+        result = self.run_step('git checkout "$REQUESTED"\n', self.ENV)
+        self.assertEqual([item.atoms for item in result], [("inputs.commit",)])
+
+    def test_trusted_literals_and_fetches_without_a_checkout_are_quiet(self):
+        for script, env in (
+            ('git checkout main\n', ""),
+            ('git fetch --no-tags origin main devel\ngit checkout devel\n', ""),
+            ('git fetch origin "$REQUESTED"\n', self.ENV),
+            ('git checkout "$BASE"\n', "env:\n  BASE: ${{ github.sha }}\n"),
+            ('ref=devel\ngit checkout "$ref"\n', ""),
+            ('git checkout -- "$GITHUB_WORKSPACE/file"\n', ""),
+            ('git ls-files -z | git checkout-index --force -z --stdin\n', ""),
+            ('echo "$REQUESTED"\ngit log --oneline -n 1\n', self.ENV),
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(self.run_step(script, env), [])
+
+    def test_unprivileged_jobs_are_quiet(self):
+        self.assertEqual(self.run_step('git checkout "$REQUESTED"\n', self.ENV, header="ubuntu-24.04"), [])
+
+    def test_a_trusted_history_guard_credits_the_exact_value(self):
+        script = 'git checkout "$REQUESTED"\n'
+        self.assertEqual(self.run_step(script, self.ENV, before=PROOF_STEP), [])
+        other = self.ENV.replace("inputs.commit", "inputs.other")
+        self.assertEqual(len(self.run_step(script, other, before=PROOF_STEP)), 1)
+
+    def test_the_trust_label_credits_only_an_unchanged_head_sha(self):
+        on = "on:\n  pull_request:\n"
+        head = "env:\n  PR_HEAD: ${{ github.event.pull_request.head.sha }}\n"
+        self.assertEqual(self.run_step('git checkout "$PR_HEAD"\n', head, job_if=WINDOWS_PROOF_IF, on=on), [])
+        self.assertEqual(len(self.run_step('git checkout "$PR_HEAD"\n', head)), 1)
+        branch = "env:\n  PR_HEAD: ${{ github.event.pull_request.head.ref }}\n"
+        self.assertEqual(len(self.run_step('git checkout "$PR_HEAD"\n', branch, job_if=WINDOWS_PROOF_IF, on=on)), 1)
+        rewritten = "env:\n  PR_HEAD: ${{ github.event.pull_request.head.sha && 'other' }}\n"
+        self.assertEqual(len(self.run_step('git checkout "$PR_HEAD"\n', rewritten, job_if=WINDOWS_PROOF_IF, on=on)), 1)
+
+
 class CommandLineTests(unittest.TestCase):
     def test_malformed_flow_is_a_named_cli_parse_failure(self):
         with tempfile.TemporaryDirectory() as directory:
