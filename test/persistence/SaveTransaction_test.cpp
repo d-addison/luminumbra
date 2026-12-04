@@ -3237,6 +3237,305 @@ TEST(SaveTransaction, TornJournalTailsRestoreCompletedOwnershipAndAllowTheNextSa
     }
 }
 
+namespace {
+// One group-committed append: the journal bytes before it and its record lines.
+struct BatchFixture {
+    std::string prefix;
+    std::vector<std::string> lines;
+};
+
+const std::vector<std::string>& BatchMembers() {
+    static const std::vector<std::string> members{
+        "world_info.json", "aether_state.efs", "chunks/region/world-manifest.json"};
+    return members;
+}
+
+// Staged undo temporaries of an interrupted protect stay in the save root by design; the
+// committed tree is everything else.
+TreeMap CommittedTree(const fs::path& save) {
+    auto tree = Tree(save);
+    for (auto it = tree.begin(); it != tree.end();) {
+        if (it->first.find('/') == std::string::npos &&
+            it->first.find(".tmp.") != std::string::npos)
+            it = tree.erase(it);
+        else
+            ++it;
+    }
+    return tree;
+}
+
+TempSave& CommitBatchBaseline(TempSave& save) {
+    EXPECT_TRUE(CommitOnce(save.path(),
+                           1,
+                           {{"world_info.json", "old metadata"},
+                            {"aether_state.efs", "old energy"},
+                            {"chunks/region/world-manifest.json", "old manifest"}}));
+    return save;
+}
+
+// The header publishes first; protect then appends one single-entry record per protected
+// member (the snapshot index and each named member) with one write and one flush.
+BatchFixture ReadBatchFixture(const fs::path& root) {
+    std::istringstream input(Get(journal_directory(root) / "txn.json"));
+    BatchFixture fixture;
+    std::string line;
+    if (!std::getline(input, line))
+        throw std::runtime_error("missing journal header");
+    fixture.prefix = line + "\n";
+    while (std::getline(input, line))
+        fixture.lines.push_back(line);
+    if (fixture.lines.size() < BatchMembers().size())
+        throw std::runtime_error("protect did not append one record per member");
+    return fixture;
+}
+
+// Stops the transaction right after the batch flush, as a kill would: the journal holds its
+// header and the whole batch, while the undo copies are still staged and unpublished.
+BatchFixture ProtectAsBatch(const fs::path& root, SaveTransaction& transaction) {
+    if (!transaction.begin(nullptr))
+        throw std::runtime_error("cannot begin batch fixture");
+    {
+        const HookGuard hook(+[](const char* step, const fs::path& path) {
+            if (std::string_view(step) == "crash-record-body-flushed" &&
+                path.filename() == "txn.json")
+                throw std::runtime_error("batch flushed");
+        });
+        if (transaction.protect(BatchMembers(), nullptr))
+            throw std::runtime_error("batch fixture was not interrupted");
+    }
+    return ReadBatchFixture(root);
+}
+
+// Power-loss shape: bytes [begin, end) of the batch region read back as zeros.
+std::string ZeroedBatch(const BatchFixture& fixture, std::size_t begin, std::size_t end) {
+    std::string batch;
+    for (const auto& line : fixture.lines)
+        batch += line + "\n";
+    std::fill(batch.begin() + static_cast<std::ptrdiff_t>(begin),
+              batch.begin() + static_cast<std::ptrdiff_t>(end),
+              '\0');
+    return batch;
+}
+
+std::size_t LineStart(const BatchFixture& fixture, std::size_t index) {
+    std::size_t start = 0;
+    for (std::size_t i = 0; i < index; ++i)
+        start += fixture.lines[i].size() + 1u;
+    return start;
+}
+
+std::size_t BatchBytes(const BatchFixture& fixture) {
+    return LineStart(fixture, fixture.lines.size());
+}
+
+// The middle of the batch from inside line `first` through the byte before its last delimiter.
+std::string TornBatch(const BatchFixture& fixture, std::size_t first) {
+    return ZeroedBatch(fixture, LineStart(fixture, first) + 10u, BatchBytes(fixture) - 1u);
+}
+
+std::string IntactBatch(const BatchFixture& fixture) {
+    return ZeroedBatch(fixture, 0, 0);
+}
+} // namespace
+
+TEST(SaveTransaction, TornBatchWithZeroedMiddleAndIntactDelimiterRollsBackToTheLastValidRecord) {
+    // The first torn line is index 0, 1 or 2: zeros run from inside it to the final delimiter,
+    // with no newline inside the zeroed span. Lines before it stay intact.
+    for (const std::size_t first : {0u, 1u, 2u}) {
+        SCOPED_TRACE(first);
+        TempSave save;
+        CommitBatchBaseline(save);
+        const auto baseline = CommittedTree(save.path());
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        const auto fixture = ProtectAsBatch(save.path(), transaction);
+        const auto control = journal_directory(save.path()) / "txn.json";
+        Put(control, fixture.prefix + TornBatch(fixture, first));
+        ASSERT_EQ(Get(control).back(), '\n');
+        std::vector<std::string> errors;
+        ASSERT_EQ(recover_pending_journal(save.path(), &errors), RecoveryOutcome::RolledBack)
+            << (errors.empty() ? "" : errors.front());
+        EXPECT_EQ(CommittedTree(save.path()), baseline);
+        EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
+    }
+}
+
+TEST(SaveTransactionDeathTest, TornBatchSurvivesKillAtEveryRecoveryStep) {
+    ::testing::GTEST_FLAG(death_test_style) = "fast";
+    static int kill_at = 0;
+    bool completed = false;
+    for (int step = 1; step <= 400 && !completed; ++step) {
+        SCOPED_TRACE(step);
+        TempSave save;
+        CommitBatchBaseline(save);
+        const auto baseline = CommittedTree(save.path());
+        // The writer is killed right after its batch flush, so no live transaction survives.
+        EXPECT_EXIT(
+            {
+                set_snapshot_step_hook_for_testing(
+                    +[](const char* hook_step, const fs::path& path) {
+                        if (std::string_view(hook_step) == "crash-record-body-flushed" &&
+                            path.filename() == "txn.json")
+                            std::_Exit(7);
+                    });
+                SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+                if (!transaction.begin(nullptr))
+                    std::_Exit(9);
+                transaction.protect(BatchMembers(), nullptr);
+                std::_Exit(8);
+            },
+            ::testing::ExitedWithCode(7),
+            "");
+        const auto fixture = ReadBatchFixture(save.path());
+        Put(journal_directory(save.path()) / "txn.json", fixture.prefix + TornBatch(fixture, 1));
+        kill_at = step;
+        // The child dies at the Nth recovery event, disk events included; exit 0 means the
+        // recovery ran to the end without being killed.
+        EXPECT_EXIT(
+            {
+                int events = 0;
+                static int* counter = nullptr;
+                counter = &events;
+                set_snapshot_step_hook_for_testing(+[](const char*, const fs::path&) {
+                    if (++*counter == kill_at)
+                        std::_Exit(7);
+                });
+                std::_Exit(recover_pending_journal(save.path(), nullptr) ==
+                                   RecoveryOutcome::RolledBack
+                               ? 0
+                               : 9);
+            },
+            KilledOrFinished,
+            "");
+        completed = DeathState().last_exit_code == 0;
+        if (!completed) {
+            ASSERT_EQ(DeathState().last_exit_code, 7);
+            // A kill before the receipt published resumes the rollback itself; later kills
+            // resume as the retirement of the finished rollback, which has nothing left to undo.
+            std::vector<std::string> errors;
+            const auto resumed = recover_pending_journal(save.path(), &errors);
+            ASSERT_TRUE(resumed == RecoveryOutcome::RolledBack ||
+                        resumed == RecoveryOutcome::DiscardedStale ||
+                        resumed == RecoveryOutcome::NothingToDo)
+                << (errors.empty() ? "" : errors.front());
+            EXPECT_EQ(CommittedTree(save.path()), baseline);
+            EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
+        }
+    }
+    EXPECT_TRUE(completed);
+}
+
+TEST(SaveTransaction, TornBatchTruncationLeavesOnlyTheValidPrefixBeforeAnyRecoveryRecord) {
+    TempSave save;
+    CommitBatchBaseline(save);
+    SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+    const auto fixture = ProtectAsBatch(save.path(), transaction);
+    const auto control = journal_directory(save.path()) / "txn.json";
+    const auto valid = fixture.prefix + fixture.lines.front() + "\n";
+    Put(control, fixture.prefix + TornBatch(fixture, 1));
+    static std::string observed;
+    observed.clear();
+    {
+        const HookGuard hook(+[](const char* step, const fs::path& path) {
+            if (std::string_view(step) == "crash-record-tail-truncated" && observed.empty())
+                observed = Get(path);
+        });
+        ASSERT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::RolledBack);
+    }
+    EXPECT_EQ(observed, valid);
+}
+
+TEST(SaveTransaction, CorruptLineFollowedByAValidRecordIsRefusedNotTreatedAsATear) {
+    const auto zeroed_line = [](const BatchFixture& fixture, std::size_t index) {
+        auto line = fixture.lines[index];
+        std::fill(line.begin() + 10, line.end() - 1, '\0');
+        return line;
+    };
+    for (const int shape : {0, 1, 2}) {
+        SCOPED_TRACE(shape);
+        TempSave save;
+        CommitBatchBaseline(save);
+        const auto baseline = CommittedTree(save.path());
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        const auto fixture = ProtectAsBatch(save.path(), transaction);
+        const auto control = journal_directory(save.path()) / "txn.json";
+        std::string torn = fixture.prefix;
+        if (shape == 2) {
+            torn += zeroed_line(fixture, 0) + "\n" + fixture.lines[1] + "\n";
+        } else {
+            torn += fixture.lines[0] + "\n" + zeroed_line(fixture, 1) + "\n";
+            if (shape == 1)
+                torn += "{partial}\n";
+        }
+        torn += fixture.lines.back() + "\n";
+        Put(control, torn);
+        const auto evidence = Tree(save.path());
+        std::vector<std::string> errors;
+        EXPECT_EQ(recover_pending_journal(save.path(), &errors), RecoveryOutcome::Failed);
+        ASSERT_FALSE(errors.empty());
+        EXPECT_TRUE(errors.front().starts_with("corrupt snapshot journal"));
+        EXPECT_EQ(Tree(save.path()), evidence);
+        EXPECT_EQ(Get(control), torn);
+        // The complete journal is intact again, so the owner can still roll back.
+        Put(control, fixture.prefix + IntactBatch(fixture));
+        ASSERT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::RolledBack);
+        EXPECT_EQ(CommittedTree(save.path()), baseline);
+    }
+}
+
+TEST(SaveTransaction, NulFreeCompleteBadLinesAreStillRefusedAfterValidRecords) {
+    // A flushed single record is never zero filled, so a complete line without NUL bytes is
+    // corruption, including JSON that is not a journal record.
+    for (const std::string_view bad : {"{partial}", "{}", "null", "[]", "{\"record\":\"entry\"}"}) {
+        for (const bool nul_follows : {false, true}) {
+            SCOPED_TRACE(std::string(bad) + (nul_follows ? " then NUL line" : ""));
+            TempSave save;
+            CommitBatchBaseline(save);
+            SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+            const auto fixture = ProtectAsBatch(save.path(), transaction);
+            const auto control = journal_directory(save.path()) / "txn.json";
+            std::string torn = fixture.prefix + fixture.lines[0] + "\n" + std::string(bad) + "\n";
+            if (nul_follows)
+                torn += std::string(64, '\0') + "\n";
+            Put(control, torn);
+            const auto evidence = Tree(save.path());
+            EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+            EXPECT_EQ(Tree(save.path()), evidence);
+        }
+    }
+}
+
+TEST(SaveTransaction, AllNulJournalSuffixIsAnUnpublishedTail) {
+    const std::string zeros(4096, '\0');
+    // Zero-filled suffix pages, with and without delimiters, after zero or more intact lines.
+    for (const std::size_t intact : {0u, 1u, 3u}) {
+        for (const int shape : {0, 1, 2, 3}) {
+            SCOPED_TRACE(std::to_string(intact) + "/" + std::to_string(shape));
+            TempSave save;
+            CommitBatchBaseline(save);
+            const auto baseline = CommittedTree(save.path());
+            SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+            const auto fixture = ProtectAsBatch(save.path(), transaction);
+            std::string bytes = fixture.prefix;
+            for (std::size_t i = 0; i < intact; ++i)
+                bytes += fixture.lines[i] + "\n";
+            if (shape == 0)
+                bytes += zeros; // No delimiter at all: already an unpublished tail.
+            else if (shape == 1)
+                bytes += zeros + "\n";
+            else if (shape == 2)
+                bytes += zeros + "\n" + zeros + "\n" + zeros;
+            else
+                bytes += zeros + "\n" + std::string(7, '\0') + "\n";
+            Put(journal_directory(save.path()) / "txn.json", bytes);
+            std::vector<std::string> errors;
+            ASSERT_EQ(recover_pending_journal(save.path(), &errors), RecoveryOutcome::RolledBack)
+                << (errors.empty() ? "" : errors.front());
+            EXPECT_EQ(CommittedTree(save.path()), baseline);
+            EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
+        }
+    }
+}
+
 TEST(SaveTransaction, RecoveryRetiresTheRecordedPublicationAliasAndRefusesForeignLinks) {
     for (const bool foreign : {false, true}) {
         SCOPED_TRACE(foreign);

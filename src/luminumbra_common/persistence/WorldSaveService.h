@@ -711,6 +711,14 @@ public:
                                       detail::NamespaceFlushObservation* observation = nullptr,
                                       std::array<std::uint64_t, 8>* version = nullptr,
                                       const std::string* expected_bytes = nullptr);
+    // Recovery discards a torn multi-record append by truncating the owned journal to its
+    // valid prefix. The bound object must still have expected_size bytes, keep must be a
+    // nonzero offset inside them, and the shortened file is flushed before success.
+    static bool truncate_journal_tail(const std::filesystem::path& path,
+                                      const ArtifactIdentity& expected,
+                                      std::uint64_t expected_size,
+                                      std::uint64_t keep,
+                                      std::vector<std::string>* errors);
     // Recovery operations require the recorded object, including at the destructive operation.
     // A file with more than max_links names is reported as neither identified nor missing.
     // Optional stable volume metadata comes from that same inspected handle; zero is unknown.

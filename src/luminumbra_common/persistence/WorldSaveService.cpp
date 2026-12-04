@@ -7792,6 +7792,74 @@ bool WorldSaveService::append_journal_record(const std::filesystem::path& path,
     return true;
 }
 
+bool WorldSaveService::truncate_journal_tail(const std::filesystem::path& path,
+                                             const ArtifactIdentity& expected,
+                                             std::uint64_t expected_size,
+                                             std::uint64_t keep,
+                                             std::vector<std::string>* errors) {
+    const SaveOwnership ownership;
+    if (keep == 0 || keep >= expected_size || expected_size > kMaxSnapshotIndexBytes) {
+        AddError(errors, "invalid snapshot journal truncation");
+        return false;
+    }
+    const auto publish = LockPublication(path);
+#if defined(_WIN32)
+    const HANDLE file = ::CreateFileW(path.c_str(),
+                                      GENERIC_READ | GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                                      FILE_SHARE_READ,
+                                      nullptr,
+                                      OPEN_EXISTING,
+                                      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH,
+                                      nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        AddError(errors, "cannot open owned snapshot journal");
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    LARGE_INTEGER length{};
+    bool ok =
+        ::GetFileInformationByHandle(file, &info) &&
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0 &&
+        ::GetFileSizeEx(file, &length) && length.QuadPart >= 0;
+    const ArtifactIdentity actual{
+        info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow};
+    ok = ok && (actual[1] != 0 || actual[2] != 0) && actual == expected &&
+         static_cast<std::uint64_t>(length.QuadPart) == expected_size;
+    LARGE_INTEGER position{};
+    position.QuadPart = static_cast<LONGLONG>(keep);
+    ok = ok && ::SetFilePointerEx(file, position, nullptr, FILE_BEGIN) != 0 &&
+         ::SetEndOfFile(file) != 0 && ::FlushFileBuffers(file) != 0;
+    const bool closed = ::CloseHandle(file) != 0;
+#else
+    const int file = ::open(path.c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (file < 0) {
+        AddError(errors, "cannot open owned snapshot journal");
+        return false;
+    }
+    struct stat info {};
+    bool ok =
+        ::fstat(file, &info) == 0 && S_ISREG(info.st_mode) && info.st_size >= 0 && info.st_ino != 0;
+    const ArtifactIdentity actual{
+        static_cast<std::uint64_t>(info.st_dev), static_cast<std::uint64_t>(info.st_ino), 0};
+    ok = ok && actual == expected && static_cast<std::uint64_t>(info.st_size) == expected_size;
+    ok = ok && ::ftruncate(file, static_cast<off_t>(keep)) == 0;
+    if (ok) {
+        int result = -1;
+        do {
+            result = ::fsync(file);
+        } while (result != 0 && errno == EINTR);
+        ok = result == 0;
+    }
+    const bool closed = ::close(file) == 0;
+#endif
+    if (!ok || !closed) {
+        AddError(errors, "cannot discard torn snapshot journal batch");
+        return false;
+    }
+    report_snapshot_step("crash-record-tail-truncated", path);
+    return true;
+}
+
 bool WorldSaveService::artifact_identity(const std::filesystem::path& path,
                                          ArtifactIdentity& result,
                                          bool& missing,
