@@ -125,6 +125,59 @@ class DocumentTests(unittest.TestCase):
             self.assertLessEqual(parsed, after)
             self.assertIn("wall clock", comment)
 
+    def test_creation_time_explicit_epoch_and_environment_precedence(self):
+        with patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "invalid"}):
+            self.assertEqual(generator.creation_time(CREATED, "also-invalid"),
+                             (CREATED, "Creation timestamp explicitly supplied with --created."))
+            created, comment = generator.creation_time(None, "0")
+            self.assertEqual(created, "1970-01-01T00:00:00Z")
+            self.assertIn("SOURCE_DATE_EPOCH", comment)
+            for bad in ("-1", "+1", "1.5", "", " 0", "0\n", "invalid", "9" * 100):
+                with self.subTest(epoch=bad), self.assertRaises((ValueError, OverflowError, OSError)):
+                    generator.creation_time(None, bad)
+        with patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "1"}):
+            self.assertEqual(generator.creation_time(None, None), generator.creation_time(None, "1"))
+
+    def test_reproduction_rejects_metadata_inventory_and_namespace_changes(self):
+        epoch = str(int(dt.datetime.fromisoformat(CREATED.replace("Z", "+00:00")).timestamp()))
+        original = fixture_document()
+        original["creationInfo"]["created"], original["creationInfo"]["comment"] = generator.creation_time(None, epoch)
+        original["documentNamespace"] = generator.document_namespace(original)
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / "source.tar.gz"
+            write_archive(archive, [("pkg/a.txt", b"same"), ("pkg/b.txt", b"same"), ("pkg/c.bin", b"\0\xff")])
+            validator.validate_reproduction(original, archive, epoch)
+            with self.assertRaisesRegex(ValueError, "not the reproducible regeneration for the source epoch"):
+                validator.validate_reproduction(original, archive, str(int(epoch) + 1))
+            mutations = {
+                "document name": lambda d: d.update(name="foreign-document"),
+                "created": lambda d: d["creationInfo"].update(created="1970-01-01T00:00:00Z"),
+                "comment": lambda d: d["creationInfo"].update(comment="Foreign convention."),
+                "name": lambda d: d["packages"][0].update(name="foreign"),
+                "version": lambda d: d["packages"][0].update(versionInfo="9.9.9"),
+                "digest": lambda d: d["files"][0]["checksums"][0].update(checksumValue="0" * 40),
+                "extra": lambda d: d.update(extra="metadata"),
+                "reordered": lambda d: d["files"].reverse(),
+                "namespace": lambda d: d.update(documentNamespace="https://example.org/foreign"),
+            }
+            for label, mutate in mutations.items():
+                changed = copy.deepcopy(original)
+                mutate(changed)
+                sha1s = [c["checksumValue"] for f in changed["files"] for c in f["checksums"]
+                         if c["algorithm"] == "SHA1"]
+                changed["packages"][0]["packageVerificationCode"]["packageVerificationCodeValue"] = hashlib.sha1(
+                    "".join(sorted(sha1s)).encode("ascii"), usedforsecurity=False).hexdigest()
+                if label != "namespace":
+                    changed["documentNamespace"] = generator.document_namespace(changed)
+                with self.subTest(label=label), self.assertRaisesRegex(
+                        ValueError, "not the reproducible regeneration for the source epoch"):
+                    validator.validate_reproduction(changed, archive, epoch)
+            for packages in ([], [original["packages"][0]] * 2):
+                changed = copy.deepcopy(original)
+                changed["packages"] = packages
+                with self.subTest(packages=len(packages)), self.assertRaisesRegex(ValueError, "expected one"):
+                    validator.validate_reproduction(changed, archive, epoch)
+
     def test_semantics_reject_original_defects_and_corruptions(self):
         mutations = {
             "missing created": lambda d: d["creationInfo"].pop("created"),
@@ -194,6 +247,9 @@ class InputTests(SbomFixture):
         self.cli("--root", self.root)
         self.assertEqual(self.output.read_bytes(), first)
         document = json.loads(first)
+        self.assertEqual(generator.canonical_text(document).encode("utf-8"), first)
+        self.assertEqual(generator.canonical_text({"z": 1, "a": "雪"}),
+                         json.dumps({"z": 1, "a": "雪"}, indent=2, sort_keys=True) + "\n")
         self.assertEqual(document["files"][0]["checksums"][1]["checksumValue"],
                          hashlib.sha256(b"hello\r\n").hexdigest())
         validator.validate_semantics(document)
