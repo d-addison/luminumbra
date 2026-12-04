@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <limits>
@@ -35,6 +36,127 @@ auto ParsePaths(std::vector<std::string> arguments) {
         argv.push_back(argument.data());
     return Luminumbra::Client::ScenarioHarness::ParseRuntimePathOptions(
         static_cast<int>(argv.size()), argv.data());
+}
+
+template<class Parser>
+auto ParseNumericOption(std::vector<std::string> arguments, const Parser& parser) {
+    std::vector<char*> argv;
+    for (auto& argument : arguments)
+        argv.push_back(argument.data());
+    return parser(static_cast<int>(argv.size()), argv.data(), "--value");
+}
+
+template<class Parser>
+void ExpectInvalidNumericOption(const std::vector<std::string>& arguments, const Parser& parser) {
+    decltype(ParseNumericOption(arguments, parser)) result;
+    EXPECT_THROW(
+        {
+            try {
+                result = ParseNumericOption(arguments, parser);
+            } catch (const std::invalid_argument& error) {
+                EXPECT_NE(std::string(error.what()).find("--value"), std::string::npos);
+                throw;
+            }
+        },
+        std::invalid_argument);
+    EXPECT_FALSE(result.has_value()) << "no partial result may escape a failed parse";
+}
+
+TEST(RuntimeSurfaceOptionsTest, StrictFloatOperandsDistinguishAbsentValidAndInvalid) {
+    using Luminumbra::Client::ScenarioHarness::ParseCommandLineFloatOption;
+    struct ValidCase {
+        std::vector<std::string> arguments;
+        std::optional<float> expected;
+    };
+    const ValidCase valid[] = {
+        {{"client"}, std::nullopt},
+        {{"client", "--other=3", "--value-extra=4"}, std::nullopt},
+        {{"client", "--value", "0"}, 0.0f},
+        {{"client", "--value=-2.5"}, -2.5f},
+        {{"client", "--value", "-2.5"}, -2.5f},
+        {{"client", "--value=+3.5"}, 3.5f},
+        {{"client", "--value", "+3.5"}, 3.5f},
+        {{"client", "--value", "1", "--value=2"}, 1.0f},
+        {{"client", "--value=2", "--value", "1"}, 2.0f},
+        {{"client", "--value=2", "--value"}, 2.0f},
+    };
+    for (const auto& test : valid) {
+        SCOPED_TRACE(testing::PrintToString(test.arguments));
+        EXPECT_EQ(ParseNumericOption(test.arguments, ParseCommandLineFloatOption), test.expected);
+    }
+    const std::vector<std::string> invalid[] = {
+        {"client", "--value"},
+        {"client", "--value="},
+        {"client", "--value", ""},
+        {"client", "--value", "--other", "3"},
+        {"client", "--value=", "--value", "2"},
+        {"client", "--value", "", "--value=2"},
+    };
+    for (const auto& arguments : invalid) {
+        SCOPED_TRACE(testing::PrintToString(arguments));
+        ExpectInvalidNumericOption(arguments, ParseCommandLineFloatOption);
+    }
+    for (const std::string operand :
+         {"1abc", " 1", "1 ", "\t1", "1\n", "nan", "inf", "-inf", "1e9999"}) {
+        SCOPED_TRACE(operand);
+        ExpectInvalidNumericOption({"client", "--value", operand}, ParseCommandLineFloatOption);
+        ExpectInvalidNumericOption({"client", "--value=" + operand}, ParseCommandLineFloatOption);
+    }
+}
+
+TEST(RuntimeSurfaceOptionsTest, StrictFloat3OperandsDistinguishAbsentValidAndInvalid) {
+    using Luminumbra::Client::ScenarioHarness::ParseCommandLineFloat3Option;
+    struct ValidCase {
+        std::vector<std::string> arguments;
+        std::optional<std::array<float, 3>> expected;
+    };
+    const ValidCase valid[] = {
+        {{"client"}, std::nullopt},
+        {{"client", "--value-extra=1,2,3"}, std::nullopt},
+        {{"client", "--value", "0,-2.5,+3.5"}, std::array{0.0f, -2.5f, 3.5f}},
+        {{"client", "--value=+1,-2,3"}, std::array{1.0f, -2.0f, 3.0f}},
+        {{"client", "--value", "1,2,3", "--value=4,5,6"}, std::array{1.0f, 2.0f, 3.0f}},
+        {{"client", "--value=4,5,6", "--value", "1,2,3"}, std::array{4.0f, 5.0f, 6.0f}},
+        {{"client", "--value=4,5,6", "--value"}, std::array{4.0f, 5.0f, 6.0f}},
+    };
+    for (const auto& test : valid) {
+        SCOPED_TRACE(testing::PrintToString(test.arguments));
+        EXPECT_EQ(ParseNumericOption(test.arguments, ParseCommandLineFloat3Option), test.expected);
+    }
+    const std::vector<std::string> invalid[] = {
+        {"client", "--value"},
+        {"client", "--value="},
+        {"client", "--value", ""},
+        {"client", "--value", "--other", "3"},
+        {"client", "--value=", "--value", "1,2,3"},
+        {"client", "--value", "", "--value=1,2,3"},
+    };
+    for (const auto& arguments : invalid) {
+        SCOPED_TRACE(testing::PrintToString(arguments));
+        ExpectInvalidNumericOption(arguments, ParseCommandLineFloat3Option);
+    }
+    for (const std::string operand : {"1,2",
+                                      "1,2,3,4",
+                                      "1,,3",
+                                      ",2,3",
+                                      "1,2,",
+                                      "1,2,3,",
+                                      "1,2,3abc",
+                                      " 1,2,3",
+                                      "1,2,3 ",
+                                      "1, 2,3",
+                                      "1,2,\t3",
+                                      "nan,2,3",
+                                      "1,inf,3",
+                                      "1,2,nan",
+                                      "1,2,inf",
+                                      "1,2,-inf",
+                                      "1,2,1e9999",
+                                      "1e9999,2,3"}) {
+        SCOPED_TRACE(operand);
+        ExpectInvalidNumericOption({"client", "--value", operand}, ParseCommandLineFloat3Option);
+        ExpectInvalidNumericOption({"client", "--value=" + operand}, ParseCommandLineFloat3Option);
+    }
 }
 
 class TemporaryDirectory {

@@ -821,7 +821,7 @@ void Rml_UIManager::BindEventListeners(Rml::ElementDocument* document) {
                 if (auto* modal = document->GetElementById("preset_overwrite_modal"))
                     modal->SetClass("hidden", false);
                 if (auto* label = document->GetElementById("preset_overwrite_name"))
-                    label->SetInnerRML(name);
+                    label->SetInnerRML(Rml::StringUtilities::EncodeRml(name));
                 return;
             }
             this->CommitSavePreset(document, name);
@@ -1029,7 +1029,7 @@ void Rml_UIManager::PopulateUserPresets(Rml::ElementDocument* document) {
             continue;
         chip->SetClassNames("preset-chip user-preset-chip");
         chip->SetAttribute("data-preset", type);
-        chip->SetInnerRML(name);
+        chip->SetInnerRML(Rml::StringUtilities::EncodeRml(name));
         // A small delete affordance per user chip (curated chips have none). The id encodes
         // the preset type so the e2e can target a specific chip's delete control.
         Rml::ElementPtr delete_control = document->CreateElement("span");
@@ -1066,7 +1066,7 @@ void Rml_UIManager::PopulateUserPresets(Rml::ElementDocument* document) {
                             modal->SetAttribute("data-pending", del);
                         }
                         if (auto* lbl = document->GetElementById("preset_delete_name"))
-                            lbl->SetInnerRML(disp);
+                            lbl->SetInnerRML(Rml::StringUtilities::EncodeRml(disp));
                         return;
                     }
                     if (!t->GetAttribute<Rml::String>("data-preset", "").empty())
