@@ -141,9 +141,12 @@ def check_raw(path):
             if cell in ('unavailable', 'not_run', 'not_instrumented'):
                 continue
             value = duration(cell)
-            if row[2] == 'ok' and name not in UNCOVERED:
-                numeric[name] = True
-                positive[name] |= value > 0.0
+            if row[2] != 'ok':
+                raise InputError('numeric timing in a ' + row[2] + ' row')
+            if name in UNCOVERED:
+                raise InputError('numeric timing in uninstrumented pass ' + name)
+            numeric[name] = True
+            positive[name] |= value > 0.0
     return [{'code': 'pass_zero_in_every_frame', 'pass': name}
             for name in PASS_NAMES if numeric[name] and not positive[name]]
 
