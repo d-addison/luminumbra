@@ -2,6 +2,8 @@
 
 from pathlib import Path
 from itertools import product
+import contextlib
+import io
 import json
 import os
 import re
@@ -314,13 +316,11 @@ class PathGateTests(unittest.TestCase):
         with patch.object(sys, "argv", ["ci_paths.py", "python-tests"]), patch.object(
             gate, "python_test_commands", return_value=commands
         ), patch.object(gate.subprocess, "run") as run:
+            run.return_value.returncode = 0
             self.assertEqual(gate.main(), 0)
-            run.assert_called_once_with(
-                [sys.executable, "-B", "tools/ci/test_check_docs.py"], cwd=ROOT, check=True
-            )
-            run.side_effect = subprocess.CalledProcessError(1, "python")
-            with self.assertRaises(subprocess.CalledProcessError):
-                gate.main()
+            run.assert_called_once_with([sys.executable, "-B", "tools/ci/test_check_docs.py"], cwd=ROOT)
+            run.return_value.returncode = 1
+            self.assertEqual(gate.main(), 1)
 
     def test_runtime_and_qualification_contracts_are_in_standalone_plan(self):
         commands = gate.python_test_commands(ROOT)
@@ -914,6 +914,131 @@ class PathGateTests(unittest.TestCase):
         self.assertNotIn(("tools/perf/test_render_runner.py",), commands)
         for command in commands:
             self.assertTrue((ROOT / command[0]).is_file(), command)
+
+class PythonTestsRunnerTests(unittest.TestCase):
+    """The python-tests lane runs a temp root with fake scripts, never the real list."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def script(self, name, body):
+        (self.root / name).write_text(body, encoding="utf-8")
+        return (name,)
+
+    def barrier_pair(self):
+        # Each script creates its own marker, then waits for the other's. Both can
+        # only finish when the two run at the same time.
+        template = (
+            "import pathlib, sys, time\n"
+            "root = pathlib.Path(__file__).parent\n"
+            "(root / '{me}.up').write_text('x')\n"
+            "deadline = time.monotonic() + 30\n"
+            "while not (root / '{other}.up').exists():\n"
+            "    if time.monotonic() > deadline:\n"
+            "        print('{me} never saw {other}'); sys.exit(1)\n"
+            "    time.sleep(0.02)\n"
+            "print('{me} saw {other}')\n"
+        )
+        return [self.script("test_a.py", template.format(me="a", other="b")),
+                self.script("test_b.py", template.format(me="b", other="a"))]
+
+    def run_lane(self, commands, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["ci_paths.py", "python-tests", "--root", str(self.root), *extra]
+        with patch.object(gate, "python_test_commands", return_value=commands), \
+                patch.object(sys, "argv", argv), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = gate.main()
+            except SystemExit as exit_error:
+                code = exit_error.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_jobs_runs_files_concurrently(self):
+        code, out, err = self.run_lane(self.barrier_pair(), "--jobs", "2")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("a saw b", out)
+        self.assertIn("b saw a", out)
+
+    def test_parallel_output_blocks_are_contiguous(self):
+        body = ("import sys, time\n"
+                "for index in range(30):\n"
+                "    print('{name} line', index)\n"
+                "    print('{name} err', index, file=sys.stderr)\n"
+                "    sys.stdout.flush(); sys.stderr.flush(); time.sleep(0.01)\n")
+        commands = [self.script(f"test_{name}.py", body.format(name=name)) for name in ("x", "y", "z")]
+        code, out, err = self.run_lane(commands, "--jobs", "3")
+        self.assertEqual(code, 0, out + err)
+        lines = out.splitlines()
+        for name in ("x", "y", "z"):
+            positions = [i for i, line in enumerate(lines) if line.startswith(f"{name} ")]
+            self.assertEqual(len(positions), 60, name)
+            self.assertEqual(positions[-1] - positions[0] + 1, 60, f"{name} block interleaved")
+
+    def test_every_failing_file_is_reported(self):
+        commands = [self.script("test_bad1.py", "import sys\nprint('bad one')\nsys.exit(3)\n"),
+                    self.script("test_ok.py", "print('fine')\n"),
+                    self.script("test_bad2.py", "import sys\nprint('bad two')\nsys.exit(4)\n")]
+        code, out, err = self.run_lane(commands, "--jobs", "2")
+        self.assertNotEqual(code, 0)
+        self.assertIn("bad one", out)
+        self.assertIn("bad two", out)
+        self.assertIn("fine", out)
+        self.assertIn("test_bad1.py", err)
+        self.assertIn("test_bad2.py", err)
+        self.assertNotIn("test_ok.py", err)
+
+    def test_duration_summary_in_serial_and_parallel(self):
+        commands = [self.script("test_fast.py", "pass\n"),
+                    self.script("test_slow.py", "import time\ntime.sleep(0.4)\n")]
+        for extra in ((), ("--jobs", "2")):
+            with self.subTest(extra=extra):
+                code, out, err = self.run_lane(commands, *extra)
+                self.assertEqual(code, 0, out + err)
+                summary = out[out.index("Slowest python test files"):]
+                self.assertLess(summary.index("test_slow.py"), summary.index("test_fast.py"))
+                self.assertIn("Total test time", summary)
+
+    def test_duration_summary_lists_at_most_ten_files(self):
+        commands = [self.script(f"test_{index:02d}.py", "pass\n") for index in range(13)]
+        code, out, err = self.run_lane(commands)
+        self.assertEqual(code, 0, out + err)
+        summary = out[out.index("Slowest python test files"):]
+        self.assertEqual(summary.count(".py"), 10)
+
+    def test_jobs_one_keeps_serial_order(self):
+        log = self.root / "order.log"
+        body = "import pathlib\npathlib.Path(r'{log}').open('a').write('{name}\\n')\n"
+        names = ["test_c.py", "test_a.py", "test_b.py"]
+        commands = [self.script(name, body.format(log=log, name=name)) for name in names]
+        for extra in ((), ("--jobs", "1")):
+            with self.subTest(extra=extra):
+                log.unlink(missing_ok=True)
+                code, out, err = self.run_lane(commands, *extra)
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual(log.read_text().split(), names)
+                running = [line for line in out.splitlines() if line.startswith("Running:")]
+                self.assertEqual(running, [f"Running: {name}" for name in names])
+
+    def test_serial_only_commands_run_after_parallel_batch(self):
+        log = self.root / "order.log"
+        body = "import pathlib, time\ntime.sleep({delay})\npathlib.Path(r'{log}').open('a').write('{name}\\n')\n"
+        commands = [self.script("test_first.py", body.format(log=log, name="first", delay=0.3)),
+                    self.script("test_solo.py", body.format(log=log, name="solo", delay=0.0)),
+                    self.script("test_last.py", body.format(log=log, name="last", delay=0.0))]
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(gate, "PYTHON_TESTS_SERIAL_ONLY", (("test_solo.py",),)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = gate.run_python_tests(self.root, commands, 3, serial_only=gate.PYTHON_TESTS_SERIAL_ONLY)
+        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+        self.assertEqual(log.read_text().split()[-1], "solo")
+
+    def test_serial_only_entries_are_real_commands(self):
+        commands = gate.python_test_commands(ROOT)
+        for command in gate.PYTHON_TESTS_SERIAL_ONLY:
+            self.assertIn(command, commands)
 
 
 if __name__ == "__main__":
