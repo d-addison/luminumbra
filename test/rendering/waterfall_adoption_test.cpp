@@ -157,7 +157,111 @@ TEST(WaterfallLatticeStep, InvalidInputsAreValidatedAndBounded) {
     EXPECT_EQ(MakeWaterfallLattice(-5, 4.0f).half, 0);
     const auto huge = MakeWaterfallLattice(std::numeric_limits<int>::max(), 0.5f);
     EXPECT_GE(huge.side, 1);
-    EXPECT_LT(huge.side, std::numeric_limits<int>::max());
+    EXPECT_LE(huge.side, Luminumbra::World::kMaxWaterfallLatticeSide);
+}
+
+// Every lattice must stay inside the sample budget, must keep covering the whole requested
+// window with its effective step, and must raise the step no more than the budget needs.
+void ExpectBoundedCoveringLattice(int half, float requested) {
+    using Luminumbra::World::kMaxWaterfallLatticeSamples;
+    using Luminumbra::World::MakeWaterfallLattice;
+    SCOPED_TRACE(testing::Message() << "half " << half << " step " << requested);
+    const auto lattice = MakeWaterfallLattice(half, requested);
+    ASSERT_GE(lattice.side, 1);
+    const std::int64_t side = lattice.side;
+    EXPECT_LE(side * side, kMaxWaterfallLatticeSamples);
+    EXPECT_EQ(lattice.half, half);
+    EXPECT_GE(lattice.step, requested);
+    const double step = static_cast<double>(lattice.step);
+    const double last = -static_cast<double>(half) + static_cast<double>(side - 1) * step;
+    // The whole window is surveyed: the last sample is inside it and no further one fits.
+    EXPECT_LE(last, static_cast<double>(half) + 1.0e-4);
+    EXPECT_GT(last + step, static_cast<double>(half));
+    if (lattice.step > requested) {
+        // The raised step is the smallest float that fits: the next smaller one needs too
+        // many samples.
+        const float smaller = std::nextafter(lattice.step, 0.0f);
+        const double smaller_count =
+            std::floor(2.0 * static_cast<double>(half) / static_cast<double>(smaller)) + 1.0;
+        EXPECT_GT(smaller_count, static_cast<double>(Luminumbra::World::kMaxWaterfallLatticeSide));
+    }
+}
+
+TEST(WaterfallLatticeStep, ExtremeExtentsFitTheSampleBudgetAndStillCoverTheWindow) {
+    using Luminumbra::World::kMaxWaterfallLatticeSamples;
+    using Luminumbra::World::kMaxWaterfallLatticeSide;
+    constexpr int kIntMax = std::numeric_limits<int>::max();
+    for (const int half : {kIntMax, 1 << 20, 1 << 16, 100000, 8192, 4096, 2049, 768}) {
+        for (const float requested : {0.5f, 0.6f, 1.0f, 3.7f, 4.0f, 1000.0f}) {
+            ExpectBoundedCoveringLattice(half, requested);
+        }
+    }
+    const auto extreme = Luminumbra::World::MakeWaterfallLattice(kIntMax, 0.5f);
+    const std::int64_t extreme_side = extreme.side;
+    EXPECT_LE(extreme_side * extreme_side, kMaxWaterfallLatticeSamples);
+    EXPECT_LE(extreme_side, kMaxWaterfallLatticeSide);
+    EXPECT_GT(extreme.step, 0.5f);
+    // A request that already fits is never changed, right up to the budget edge: 4096 samples
+    // per axis need a span below 4096 steps.
+    const auto edge = Luminumbra::World::MakeWaterfallLattice(2047, 1.0f);
+    EXPECT_EQ(edge.side, 4095);
+    EXPECT_FLOAT_EQ(edge.step, 1.0f);
+    const auto over = Luminumbra::World::MakeWaterfallLattice(2048, 1.0f);
+    EXPECT_EQ(over.side, 4096);
+    EXPECT_GT(over.step, 1.0f);
+}
+
+TEST(WaterfallLatticeStep, ShippedDefaultAndMinimumStepLatticesAreUnchanged) {
+    using Luminumbra::World::MakeWaterfallLattice;
+    using Luminumbra::World::WaterfallDetectParams;
+    const WaterfallDetectParams defaults;
+    const auto shipped = MakeWaterfallLattice(defaults.half_extent, defaults.lattice_step);
+    EXPECT_EQ(shipped.side, 385);
+    EXPECT_FLOAT_EQ(shipped.step, 4.0f);
+    EXPECT_EQ(shipped.half, 768);
+    const auto fine = MakeWaterfallLattice(defaults.half_extent, 0.5f);
+    EXPECT_EQ(fine.side, 3073);
+    EXPECT_FLOAT_EQ(fine.step, 0.5f);
+}
+
+TEST(WaterfallLatticeStep, ExtremeExtentSurveyIsBoundedByTheSampleBudget) {
+    using namespace Luminumbra::Rendering;
+    using Luminumbra::World::kMaxWaterfallLatticeSamples;
+    using Luminumbra::World::MakeWaterfallLattice;
+    using Luminumbra::World::WaterfallSurveyStats;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, ShallowRiverParams(), 777);
+
+    // A bounded survey reports exactly the lattice it visited.
+    WaterfallDetectParams small;
+    small.half_extent = 32;
+    WaterfallSurveyStats small_stats;
+    (void)DetectWaterfalls(world, small, &small_stats);
+    EXPECT_EQ(small_stats.lattice.side, 17);
+    EXPECT_FLOAT_EQ(small_stats.lattice.step, 4.0f);
+    EXPECT_EQ(small_stats.river_samples, 17 * 17);
+    EXPECT_EQ(small_stats.lake_samples, 0);
+
+    // The detector surveys the lattice from MakeWaterfallLattice, so check that first: an
+    // unbounded lattice must fail here instead of running for hours.
+    WaterfallDetectParams extreme;
+    extreme.half_extent = 1 << 20;
+    extreme.lattice_step = 0.5f;
+    // Every sample is off the river course, which keeps this survey of the full budget cheap.
+    extreme.river_threshold = std::numeric_limits<float>::max();
+    const auto lattice = MakeWaterfallLattice(extreme.half_extent, extreme.lattice_step);
+    const std::int64_t side = lattice.side;
+    ASSERT_LE(side * side, kMaxWaterfallLatticeSamples);
+
+    WaterfallSurveyStats stats;
+    const auto sites = DetectWaterfalls(world, extreme, &stats);
+    EXPECT_TRUE(sites.empty());
+    EXPECT_EQ(stats.lattice.side, lattice.side);
+    EXPECT_FLOAT_EQ(stats.lattice.step, lattice.step);
+    EXPECT_GT(stats.lattice.step, extreme.lattice_step);
+    EXPECT_EQ(stats.river_samples, side * side);
+    EXPECT_LE(stats.river_samples, kMaxWaterfallLatticeSamples);
+    EXPECT_EQ(stats.lake_samples, 0);
 }
 
 TEST(WaterfallLatticeStep, SubMetreStepsSurveyWithoutDividingByZero) {

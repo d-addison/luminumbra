@@ -78,9 +78,19 @@ struct WaterfallDetectParams {
     float min_crest_water_depth = 0.05f;
 };
 
+// Upper bound on the survey lattice. DetectWaterfalls visits side * side samples per pass,
+// so the per-axis bound is what keeps an extreme half_extent with a small step from running
+// for hours or exhausting memory. 4096 per axis (about 16.8M samples) is roughly 113 times
+// the shipped default (385 by 385) and still admits the 0.5 m minimum step at the default
+// 768 m half extent (3073 by 3073).
+inline constexpr std::int64_t kMaxWaterfallLatticeSide = 4096;
+inline constexpr std::int64_t kMaxWaterfallLatticeSamples =
+    kMaxWaterfallLatticeSide * kMaxWaterfallLatticeSide;
+
 // Square survey lattice over [-half_extent, +half_extent] on both axes. Sample i sits at
 // -half_extent + i * step for i in [0, side), so the last sample never passes +half_extent
-// and lies less than one step short of it.
+// and lies less than one step short of it. `step` is the EFFECTIVE spacing: callers must
+// use it, not the requested one, because it can be larger than requested.
 struct WaterfallLattice {
     float step = 4.0f;
     int half = 0;
@@ -89,12 +99,25 @@ struct WaterfallLattice {
 
 // Validates the spacing and counts the samples with floating-point division, so any step
 // (not just integral ones) surveys the requested window. A non-finite step falls back to
-// the default spacing, a step below 0.5 m is raised to 0.5 m, a negative half extent is 0,
-// and the per-axis count is bounded so the conversion to int cannot overflow.
+// the default spacing, a step below 0.5 m is raised to 0.5 m, and a negative half extent is
+// 0. The lattice never exceeds kMaxWaterfallLatticeSamples: when the requested step would
+// need more, the step is raised to the smallest float at least as large as the request that
+// fits, so the whole window is still surveyed (never truncated), just more coarsely.
 WaterfallLattice MakeWaterfallLattice(int half_extent, float lattice_step);
 
+// Optional observation of what DetectWaterfalls actually surveyed: the lattice it used and the
+// number of lattice samples visited by the river pass and by the lake-outlet pass (a pass
+// that is disabled for the world visits none).
+struct WaterfallSurveyStats {
+    WaterfallLattice lattice{};
+    std::int64_t river_samples = 0;
+    std::int64_t lake_samples = 0;
+};
+
 // Returns the full unfiltered site vector in quantised (x, z, y) order.
+// `stats`, when given, is overwritten with the survey the call performed.
 std::vector<WaterfallSite> DetectWaterfalls(const Systems::SHIELD_WorldSystem& world,
-                                            const WaterfallDetectParams& params = {});
+                                            const WaterfallDetectParams& params = {},
+                                            WaterfallSurveyStats* stats = nullptr);
 
 } // namespace Luminumbra::World
