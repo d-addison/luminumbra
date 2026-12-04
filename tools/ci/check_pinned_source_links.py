@@ -11,6 +11,8 @@ Fetches go into a temporary repository that probes read as an alternate object
 store and that is deleted afterwards, so the checked clone keeps its refs, history,
 object store and shallow boundary exactly as they were; a depth-limited fetch into
 the clone itself would graft the pinned commit as parentless in a full-history clone.
+Commands aimed at that repository drop the caller's repository-selection variables
+(GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, ...) and bind GIT_DIR to it explicitly.
 Object probes never fetch implicitly, including in partial clones.
 """
 
@@ -68,8 +70,50 @@ class Finding:
         return f"{prefix} commit {commit} has no path {self.link.path!r}"
 
 
-def git(root, *arguments, network=False, alternate=None, config=()):
+# Variables that Git itself lists as naming a repository's location or contents. If
+# Git cannot report them, this fixed list (the set Git documents) is used instead;
+# a failed query never means "inherit everything".
+LOCAL_ENVIRONMENT_FALLBACK = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX",
+    "GIT_SHALLOW_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_QUARANTINE_PATH",
+    "GIT_INDEX_VERSION", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+)
+_local_environment = None
+
+
+def local_environment_names(refresh=False):
+    """Names of the environment variables that select or describe a repository."""
+    global _local_environment
+    if _local_environment is None or refresh:
+        names = set(LOCAL_ENVIRONMENT_FALLBACK)
+        try:
+            reported = subprocess.run(["git", "rev-parse", "--local-env-vars"], capture_output=True,
+                                      check=False)
+            if reported.returncode == 0:
+                names.update(reported.stdout.decode(errors="replace").split())
+        except OSError:
+            pass
+        _local_environment = frozenset(names)
+    return _local_environment
+
+
+def git(root, *arguments, network=False, alternate=None, config=(), scratch=False):
+    """Run Git in root.
+
+    scratch=True is for the temporary store: every repository-selection variable
+    of the caller (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY,
+    GIT_COMMON_DIR, config injection, ...) is dropped and GIT_DIR is bound to
+    root, so nothing can redirect those commands into the checked clone.
+    """
     environment = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+    if scratch:
+        for name in local_environment_names():
+            environment.pop(name, None)
+        for name in [name for name in environment if name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
+            del environment[name]
+        environment["GIT_DIR"] = str(root)
     if not network:
         # Older Git ignores GIT_NO_LAZY_FETCH; block transports for probes too.
         environment["GIT_ALLOW_PROTOCOL"] = "none"
@@ -117,8 +161,8 @@ class ScratchStore:
         if candidate.exists():
             address = str(candidate.resolve())  # a relative path is relative to the clone
         self.path = tempfile.mkdtemp(prefix="pinned-links-")
-        if (git(self.path, "init", "-q", "--bare").returncode != 0
-                or git(self.path, "remote", "add", "origin", address).returncode != 0):
+        if (git(self.path, "init", "-q", "--bare", scratch=True).returncode != 0
+                or git(self.path, "remote", "add", "origin", address, scratch=True).returncode != 0):
             return False
         return True
 
@@ -133,7 +177,7 @@ class ScratchStore:
             if self.TRANSPORT.match(key):
                 config.append((key, value))
         fetched = git(self.path, "fetch", "--no-tags", "--depth=1", "--filter=blob:none", "origin", commit,
-                      network=True, config=config)
+                      network=True, config=config, scratch=True)
         return fetched.returncode == 0
 
     def close(self):

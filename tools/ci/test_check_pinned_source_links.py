@@ -590,6 +590,45 @@ class RepositoryTests(unittest.TestCase):
         self.assertEqual(self.repository_state(clone), before)
         self.assertEqual(self.git("rev-list", "--count", tip, root=clone), "2")
 
+    def test_repository_selection_variables_never_reach_the_scratch_store(self):
+        middle = self.long_history()
+        clone = Path(self.workspace.name) / "selected"
+        self.git("clone", "-q", "--filter=tree:0", self.root.as_uri(), str(clone))
+        (clone / "docs/links.md").write_text(url(middle, "src/deep/inner/leaf.txt"), encoding="utf-8")
+        git_dir = (clone / ".git").resolve()
+
+        def state():
+            files = sorted(str(path.relative_to(git_dir)) for path in git_dir.rglob("*") if path.is_file())
+            return (self.repository_state(clone), (git_dir / "HEAD").read_bytes(), files,
+                    self.git("config", "--get", "core.bare", root=clone))
+
+        before = state()
+        self.assertEqual(before[3], "false")
+        selection = {"GIT_DIR": str(git_dir), "GIT_WORK_TREE": str(clone), "GIT_COMMON_DIR": str(git_dir),
+                     "GIT_OBJECT_DIRECTORY": str(git_dir / "objects"), "GIT_INDEX_FILE": str(git_dir / "index")}
+        with mock.patch.dict(os.environ, selection):
+            status, output = self.run_main(clone, "--fetch-missing")
+        # The scratch fetch still resolves the link, so the store was a real repository of its own.
+        self.assertEqual((status, "1 checked, 0 broken, 0 unavailable" in output), (0, True), output)
+        self.assertEqual(state(), before)
+        self.assertEqual(self.git("rev-parse", "--is-bare-repository", root=clone), "false")
+
+    def test_scratch_commands_clear_every_repository_local_variable_and_bind_the_store(self):
+        local = self.git("rev-parse", "--local-env-vars").split()
+        self.assertIn("GIT_DIR", local)
+        scratch = Path(self.workspace.name) / "bound"
+        scratch.mkdir()
+        elsewhere = Path(self.workspace.name) / "elsewhere"
+        with mock.patch.dict(os.environ, dict.fromkeys(local, str(elsewhere))):
+            self.assertEqual(gate.git(scratch, "init", "-q", "--bare", scratch=True).returncode, 0)
+            reported = gate.git(scratch, "rev-parse", "--git-dir", scratch=True)
+        self.assertEqual(reported.stdout.decode().strip(), str(scratch))
+        self.assertFalse(elsewhere.exists())
+        # A failed query falls back to a fixed list that still covers what Git reports.
+        with mock.patch.object(subprocess, "run", side_effect=OSError("no git")):
+            self.assertTrue(set(local) <= set(gate.local_environment_names(refresh=True)))
+        self.assertTrue(set(local) <= set(gate.local_environment_names(refresh=True)))
+
     def test_clean_summary_ordering_and_cached_probes(self):
         status, output = self.run_main()
         self.assertEqual(status, 0)
