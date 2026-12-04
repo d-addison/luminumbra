@@ -11,8 +11,8 @@ namespace luminumbra::game {
 // Exact item-name bytes; zero is reserved and is refused by the catalogue.
 constexpr std::uint32_t ItemTypeId(std::string_view name) {
     std::uint32_t hash = 2166136261u;
-    for (const unsigned char byte : name)
-        hash = (hash ^ byte) * 16777619u;
+    for (const char byte : name)
+        hash = (hash ^ static_cast<unsigned char>(byte)) * 16777619u;
     return hash;
 }
 
