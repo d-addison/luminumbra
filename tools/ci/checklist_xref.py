@@ -130,15 +130,34 @@ def ends_paragraph(line, position, indent, unmatched):
 
 
 def item_continuation(lines, index, paragraph):
-    """Collect text assigned to the task's paragraph by the container walk."""
+    """Collect text assigned to the task's paragraph by the container walk.
+
+    A fenced-block marker stays in the result: it ends the inline text before it.
+    """
     parts = []
     for following in range(index, len(lines)):
         line = lines[following]
         if line.paragraph != paragraph:
             break
-        if line.text != FENCE_MARK:
-            parts.append(line.text)
+        parts.append(line.text)
     return parts
+
+
+def mask_inline(parts):
+    """Mask code spans in one paragraph's lines, once its block structure is known.
+
+    Code and comment blocks, blank lines and fences were classified per line
+    first, so an opener inside indented code starts nothing here and a span
+    cannot pair across a paragraph boundary. Inside the paragraph, an inline
+    comment and the spans around it are parsed together in source order.
+    """
+    segments = [[]]
+    for part in parts:
+        if part == FENCE_MARK:
+            segments.append([])
+        else:
+            segments[-1].append(part)
+    return " ".join(sync.visible_spans(" ".join(segment), True) for segment in segments if segment)
 
 
 def mask_indented_code(lines):
@@ -314,15 +333,16 @@ def unticked_items(body):
     """Return unticked task paragraphs outside code and HTML comment blocks.
 
     A single container walk assigns indented and lazy continuation text to its
-    paragraph, including omitted quote prefixes. Inline comments are removed
-    after joining that paragraph, before its references can be extracted.
+    paragraph, including omitted quote prefixes. Code spans are masked and inline
+    comments removed only after that, on the joined paragraph, before its
+    references can be extracted.
     """
     items = []
-    lines = mask_indented_code(sync.visible_body(body, fence_mark=FENCE_MARK, comments=True).splitlines())
+    lines = mask_indented_code(sync.mask_fences(body, FENCE_MARK).splitlines())
     for index, line in enumerate(lines):
         if line.task is not None:
             parts = [line.task] + item_continuation(lines, index + 1, line.paragraph)
-            items.append(remove_comments(" ".join(parts)))
+            items.append(remove_comments(mask_inline(parts)))
     return items
 
 
