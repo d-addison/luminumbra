@@ -909,6 +909,41 @@ struct FakeTimestamps {
     }
 };
 
+// A timestamp source that reports its counter width. Results wrap modulo 2^bits unless
+// wrap_results is false, which models a driver returning values wider than it advertised.
+struct FakeCounterTimestamps : FakeTimestamps {
+    unsigned bits = 64;
+    bool wrap_results = true;
+    unsigned counter_bits() const {
+        return bits;
+    }
+    std::uint64_t result(std::uint32_t id) const {
+        const auto value = FakeTimestamps::result(id);
+        if (!wrap_results || bits >= 64)
+            return value;
+        return value & ((std::uint64_t{1} << bits) - 1);
+    }
+};
+
+std::optional<double> run_counter_pair(unsigned bits,
+                                       std::uint64_t begin_clock,
+                                       std::uint64_t ticks,
+                                       bool wrap_results = true) {
+    auto state = std::make_shared<FakeTimestampState>();
+    FakeCounterTimestamps backend{{state}, bits, wrap_results};
+    GpuPassTimingRing<FakeCounterTimestamps> ring(backend);
+    ring.initialize(true);
+    ring.begin_frame(1);
+    state->clock = begin_clock - 1;
+    ring.begin_pass(0);
+    state->clock += ticks - 1;
+    ring.end_pass(0);
+    ring.end_frame();
+    GpuPassTimingFrame frame;
+    require(ring.pop(frame));
+    return frame.ms[0];
+}
+
 std::size_t timing_pass(std::string_view name) {
     const auto found = std::find(kPassNames.begin(), kPassNames.end(), name);
     if (found == kPassNames.end())
@@ -1369,6 +1404,81 @@ TEST(GpuPassTiming, TimestampPairClassification) {
     const auto duration = gpu_timestamp_pair_ms(7, 1500007);
     ASSERT_TRUE(duration.has_value());
     EXPECT_DOUBLE_EQ(duration.value_or(-1.0), 1.5);
+}
+
+TEST(GpuPassTiming, WidthAwarePairsSurviveCounterWrap) {
+    constexpr std::uint64_t kMask30 = (std::uint64_t{1} << 30) - 1;
+    constexpr std::uint64_t kMask32 = (std::uint64_t{1} << 32) - 1;
+    // 1.5 ms of ticks across the wrap point.
+    const auto wrapped30 = gpu_timestamp_pair_ms(kMask30 - 1000000, 499999, 30);
+    ASSERT_TRUE(wrapped30.has_value());
+    EXPECT_DOUBLE_EQ(wrapped30.value_or(-1.0), 1.5);
+    const auto wrapped32 = gpu_timestamp_pair_ms(kMask32 - 1000000, 499999, 32);
+    ASSERT_TRUE(wrapped32.has_value());
+    EXPECT_DOUBLE_EQ(wrapped32.value_or(-1.0), 1.5);
+    // A 64-bit counter never wraps in practice: a reversed pair is a driver fault, not a wrap.
+    EXPECT_FALSE(
+        gpu_timestamp_pair_ms(~std::uint64_t{0} - 1000000, std::uint64_t{499999}, 64).has_value());
+    // The narrowest pair: one tick across the wrap.
+    const auto narrow = gpu_timestamp_pair_ms(kMask30, 0, 30);
+    ASSERT_TRUE(narrow.has_value());
+    EXPECT_DOUBLE_EQ(narrow.value_or(-1.0), 1e-6);
+    const auto one_bit = gpu_timestamp_pair_ms(1, 0, 1);
+    ASSERT_TRUE(one_bit.has_value());
+    EXPECT_DOUBLE_EQ(one_bit.value_or(-1.0), 1e-6);
+}
+
+TEST(GpuPassTiming, WidthAwarePairsKeepNonWrappingBehavior) {
+    for (const unsigned bits : {30u, 32u, 48u, 64u}) {
+        const auto duration = gpu_timestamp_pair_ms(7, 1500007, bits);
+        ASSERT_TRUE(duration.has_value()) << bits;
+        EXPECT_DOUBLE_EQ(duration.value_or(-1.0), 1.5) << bits;
+        EXPECT_FALSE(gpu_timestamp_pair_ms(9, 9, bits).has_value()) << bits;
+        EXPECT_FALSE(gpu_timestamp_pair_ms(0, 0, bits).has_value()) << bits;
+    }
+    // Without a reported width, a reversed pair is still never treated as a wrap.
+    EXPECT_FALSE(gpu_timestamp_pair_ms(9, 8).has_value());
+    // A pair at the top of the representable range does not overflow.
+    const auto top = gpu_timestamp_pair_ms(0, (std::uint64_t{1} << 30) - 1, 30);
+    ASSERT_TRUE(top.has_value());
+    EXPECT_DOUBLE_EQ(top.value_or(-1.0), static_cast<double>((1u << 30) - 1) / 1e6);
+}
+
+TEST(GpuPassTiming, WidthAwarePairsRejectOutOfWidthTimestampsAndInvalidWidths) {
+    const std::uint64_t over30 = std::uint64_t{1} << 30;
+    EXPECT_FALSE(gpu_timestamp_pair_ms(over30, 5, 30).has_value());
+    EXPECT_FALSE(gpu_timestamp_pair_ms(5, over30, 30).has_value());
+    EXPECT_FALSE(gpu_timestamp_pair_ms(5, over30 + 10, 30).has_value());
+    EXPECT_FALSE(gpu_timestamp_pair_ms(0, std::uint64_t{1} << 32, 32).has_value());
+    EXPECT_FALSE(gpu_timestamp_pair_ms(2, 3, 1).has_value());
+    for (const unsigned bits : {0u, 65u, 128u, ~0u}) {
+        EXPECT_FALSE(gpu_timestamp_pair_ms(1, 1500001, bits).has_value()) << bits;
+        EXPECT_FALSE(gpu_timestamp_pair_ms(1500001, 1, bits).has_value()) << bits;
+    }
+}
+
+TEST(GpuPassTiming, RingReportsPairsAcrossCounterWrap) {
+    constexpr std::uint64_t kMask30 = (std::uint64_t{1} << 30) - 1;
+    constexpr std::uint64_t kMask32 = (std::uint64_t{1} << 32) - 1;
+    const auto wrapped30 = run_counter_pair(30, kMask30 - 1000000, 1500000);
+    ASSERT_TRUE(wrapped30.has_value());
+    EXPECT_DOUBLE_EQ(wrapped30.value_or(-1.0), 1.5);
+    const auto wrapped32 = run_counter_pair(32, kMask32 - 1000000, 1500000);
+    ASSERT_TRUE(wrapped32.has_value());
+    EXPECT_DOUBLE_EQ(wrapped32.value_or(-1.0), 1.5);
+    EXPECT_FALSE(run_counter_pair(64, ~std::uint64_t{0} - 1000000, 1500000).has_value());
+    // Without a wrap the result is the same as before.
+    const auto plain = run_counter_pair(30, 100, 1500000);
+    ASSERT_TRUE(plain.has_value());
+    EXPECT_DOUBLE_EQ(plain.value_or(-1.0), 1.5);
+}
+
+TEST(GpuPassTiming, RingRejectsOutOfWidthResultsAndInvalidWidths) {
+    constexpr std::uint64_t kMask30 = (std::uint64_t{1} << 30) - 1;
+    // A driver returning values wider than the advertised counter is not trusted.
+    EXPECT_FALSE(run_counter_pair(30, kMask30 - 1000000, 1500000, false).has_value());
+    EXPECT_FALSE(run_counter_pair(0, 100, 1500000).has_value());
+    EXPECT_FALSE(run_counter_pair(65, 100, 1500000).has_value());
 }
 
 TEST(GpuPassTiming, NonAdvancingTimestampsReportUnavailableNeverZero) {

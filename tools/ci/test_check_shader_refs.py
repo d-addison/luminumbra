@@ -499,6 +499,66 @@ class SymlinkTests(unittest.TestCase):
             read_armed(root, "docs/sub/a.md")
         self.assertTrue(state["swapped"])
 
+    def test_unavailable_handle_location_fails_closed_for_an_inside_file(self):
+        (self.root / "docs/a.md").write_text("ghost.frag\n", encoding="utf-8")
+        with mock.patch.object(MODULE, "handle_path", return_value=None):
+            with self.assertRaises(MODULE.UnverifiableLocationError) as caught:
+                MODULE.read_text(self.root, "docs/a.md")
+            errors, _ = MODULE.scan(self.root)
+        self.assertIsInstance(caught.exception, MODULE.OutsideRepositoryError)
+        self.assertEqual(errors, [MODULE.UNVERIFIABLE_MESSAGE])
+        self.assertNotIn("ghost.frag", "\n".join(errors))
+
+    def test_swap_back_and_forth_around_the_fallback_recheck_is_not_trusted(self):
+        """The window the path-based fallback left open: the parent points outside at
+        open time, is restored while the path is validated again, and points outside
+        again when the validated path is stat()ed."""
+        directory, root = repository({"docs/sub/a.md": "ghost.frag\n"})
+        self.addCleanup(directory.cleanup)
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        (Path(outside.name) / "a.md").write_text("leak.frag\n", encoding="utf-8")
+        parent, real = root / "docs/sub", root / "docs/sub.real"
+        contained_path, real_stat = MODULE.contained_path, os.stat
+        calls = {"validate": 0, "armed": False}
+
+        def link_outside():
+            try:
+                parent.symlink_to(outside.name, target_is_directory=True)
+            except OSError as error:
+                if os.name == "nt":
+                    self.skipTest(f"symlink creation unavailable: {error}")
+                raise
+
+        def validate_and_race(base, name):
+            calls["validate"] += 1
+            if calls["validate"] == 2:
+                parent.unlink()  # restored while the path is validated again
+                real.rename(parent)
+            path = contained_path(base, name)
+            if calls["validate"] == 1:
+                parent.rename(real)  # open() will now follow the outside link
+                link_outside()
+            elif calls["validate"] == 2:
+                calls["armed"] = True  # the next stat() is the fallback's
+            return path
+
+        def stat_and_race(target, *args, **kwargs):
+            if calls["armed"]:
+                calls["armed"] = False
+                parent.rename(real)  # outside again before the stat
+                link_outside()
+            return real_stat(target, *args, **kwargs)
+
+        with (mock.patch.object(MODULE, "contained_path", side_effect=validate_and_race),
+              mock.patch.object(MODULE, "handle_path", return_value=None),
+              mock.patch.object(MODULE.os, "stat", side_effect=stat_and_race)):
+            try:
+                text = MODULE.read_text(root, "docs/sub/a.md")
+            except MODULE.OutsideRepositoryError:
+                text = None
+        self.assertIsNone(text)
+
     def test_handle_location_is_judged_against_the_checkout(self):
         outside = self.outside.parent
         with open(self.root / "docs/a.md", "rb") as inside, open(self.outside, "rb") as external:
