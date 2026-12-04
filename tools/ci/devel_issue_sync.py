@@ -220,13 +220,14 @@ def fence_content(fence, line):
     return content
 
 
-def visible_body(body, *, fence_mark="\0", comments=False):
-    """Mask fenced blocks and exact-length backtick spans without joining words.
+def visible_body(body, *, fence_mark="\0"):
+    """Mask fenced blocks and exact-length backtick spans without joining words."""
+    # Fences end paragraphs; inline spans cannot cross them.
+    return fence_mark.join(visible_spans(part) for part in mask_fences(body, fence_mark).split(fence_mark))
 
-    With comments=True, HTML comments are parsed together with the spans in
-    source order: a backtick inside a comment is comment text and starts no
-    span. The comments themselves are left in place for the caller to remove.
-    """
+
+def mask_fences(body, fence_mark):
+    """Replace each fenced block line with the caller's marker, leaving inline text alone."""
     # Reserve NUL for spans and the caller's marker for fenced blocks.
     body = body.replace("\0", "\ufffd").replace(fence_mark, "\ufffd")
     lines = []
@@ -260,8 +261,7 @@ def visible_body(body, *, fence_mark="\0", comments=False):
             lines.append(fence_mark + "\n")
         else:
             lines.append(line)
-    # Fences end paragraphs; inline spans cannot cross them.
-    return fence_mark.join(visible_spans(part, comments) for part in "".join(lines).split(fence_mark))
+    return "".join(lines)
 
 
 def visible_spans(text, comments=False):

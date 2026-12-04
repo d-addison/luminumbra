@@ -83,6 +83,43 @@ class FlaggedTests(unittest.TestCase):
             with self.subTest(expression=expression):
                 self.assertEqual(lines_of(body(f"for (auto& check : {expression})")), [2])
 
+    def test_a_reference_wrapper_around_a_bare_parse_result_is_flagged(self):
+        # std::move and friends return a reference, so the range-for binds that
+        # reference and the parse temporary dies at the end of the initializer.
+        for expression in (
+            "std::move(Json::parse(text))",
+            "::std::move(Json::parse(text))",
+            "move(Json::parse(text))",
+            "std::forward<Json>(Json::parse(text))",
+            "std::forward<Json&&>(Json::parse(text))",
+            "std::forward < Json && > (Json::parse(text))",
+            "std::as_const(Json::parse(text))",
+            "static_cast<Json&>(Json::parse(text))",
+            "static_cast<Json&&>(Json::parse(text))",
+            "static_cast<const Json&>(Json::parse(text))",
+            "const_cast<Json&>(Json::parse(text))",
+            "const_cast<Json&&>(Json::parse(text))",
+            "reinterpret_cast<Json&>(Json::parse(text))",
+            "reinterpret_cast<Json&&>(Json::parse(text))",
+            "std::move((Json::parse(text)))",
+            "(std::move(Json::parse(text)))",
+            "std::move(std::as_const(Json::parse(text)))",
+            "std::move(std::move(Json::parse(text)))",
+            "std::move(Parser::Parse(text))",
+            "std::move(config.parse_report(text))",
+            "std::move(Json::parse(\n        text))",
+            "std::move ( Json::parse ( text ) )  ",
+        ):
+            with self.subTest(expression=expression):
+                self.assertEqual(lines_of(body(f"for (auto& check : {expression})")), [2])
+
+    def test_a_wrapped_bare_parse_result_reports_the_parse_callee(self):
+        findings = MODULE.scan_text(body("for (auto& check : std::move(Json::parse(text)))"))
+        self.assertEqual([(finding.line, finding.callee) for finding in findings], [(2, "parse")])
+
+    def test_the_wrapped_bare_result_is_flagged_in_a_range_for_init_statement(self):
+        self.assertEqual(lines_of(body("for (auto init = 0; auto& check : std::move(Json::parse(text)))")), [2])
+
     def test_wrapper_names_allow_only_standard_or_no_namespace_and_whitespace(self):
         for namespace in ("", "std::", "::std::", ":: std :: "):
             for wrapper in ("move", "as_const", "forward < Json & >", "ref", "cref"):
@@ -198,11 +235,30 @@ class QuietTests(unittest.TestCase):
                 expression = f'{callee}(Json::parse(text).at("a"))'
                 self.assertEqual(lines_of(body(f"for (auto& check : {expression})")), [])
 
-    def test_wrapping_a_bare_parse_result_is_quiet(self):
-        for callee in ("std::move", "std::as_const", "std::forward<Json&>", "std::ref", "std::cref",
-                       "static_cast<const Json&>", "const_cast<Json&>"):
+    def test_wrapping_a_bare_parse_result_in_a_non_reference_wrapper_is_quiet(self):
+        # std::ref and std::cref yield a reference_wrapper value, and the casts
+        # to non-reference types yield a prvalue: both stay lifetime-extended.
+        for callee in ("std::ref", "std::cref", "static_cast<Json>", "static_cast<const Json>",
+                       "static_cast<Json*>", "const_cast<Json*>", "reinterpret_cast<Json*>",
+                       "reinterpret_cast<Json>", "Json", "std::vector<Json>", "consume",
+                       "foo::move", "x.move", "x->move", "foo::std::move", "std::static_cast<Json&>",
+                       "foo::forward<Json&>", "forward"):
             with self.subTest(callee=callee):
                 expression = f"{callee}(Json::parse(t))"
+                self.assertEqual(lines_of(body(f"for (auto& check : {expression})")), [])
+
+    def test_wrapping_a_bare_parse_result_is_quiet_when_it_is_not_the_whole_range(self):
+        for expression in ("flag ? std::move(Json::parse(t)) : other",
+                           "std::move(Json::parse(t), other)",
+                           "std::move(helper(Json::parse(t)))",
+                           "std::move({Json::parse(t)})",
+                           "std::move(table[Json::parse(t)])"):
+            with self.subTest(expression=expression):
+                self.assertEqual(lines_of(body(f"for (auto& check : {expression})")), [])
+
+    def test_a_grouped_bare_parse_result_stays_quiet(self):
+        for expression in ("(Json::parse(t))", "((Json::parse(t)))", "Json::parse(t)"):
+            with self.subTest(expression=expression):
                 self.assertEqual(lines_of(body(f"for (auto& check : {expression})")), [])
 
     def test_a_parse_call_outside_the_range_expression_is_quiet(self):
@@ -232,7 +288,7 @@ class QuietTests(unittest.TestCase):
         self.assertEqual(lines_of(source), [])
 
     def test_spliced_line_comments_are_ignored(self):
-        for splice in ("\\\n", "\\\r\n", "\\   \n", "\\\t \r\n", "\\\\\n", "\\\\\r\n"):
+        for splice in ("\\\n", "\\\r\n", "\\\\\n", "\\\\\r\n"):
             with self.subTest(splice=splice):
                 source = (
                     "void f() {\n"
@@ -251,6 +307,32 @@ class QuietTests(unittest.TestCase):
             "}\n"
         )
         self.assertEqual(lines_of(source), [3])
+
+    def test_a_backslash_followed_by_blanks_before_the_newline_is_not_a_splice(self):
+        # C++20 (the project's range-for rule) needs the backslash immediately
+        # before the newline, so the comment ends at the physical line end and
+        # the loop on the next line is real code.
+        for trailing in (" ", "   ", "\t", " \t ", "\f", "\v"):
+            for newline in ("\n", "\r\n"):
+                with self.subTest(trailing=trailing, newline=newline):
+                    source = (
+                        f"void f() {{{newline}"
+                        f"    // comment \\{trailing}{newline}"
+                        f'    for (auto& check : Json::parse(text).at("a")) {{}}{newline}'
+                        f"}}{newline}"
+                    )
+                    self.assertEqual(lines_of(source), [3])
+
+    def test_a_true_splice_still_continues_the_comment_but_a_blank_one_does_not(self):
+        source = (
+            "void f() {\n"
+            "    // true splice \\\n"
+            '    for (auto& check : Json::parse(text).at("hidden")) {}\n'
+            "    // blank splice \\ \n"
+            '    for (auto& check : Json::parse(text).at("seen")) {}\n'
+            "}\n"
+        )
+        self.assertEqual(lines_of(source), [5])
 
     def test_string_character_and_raw_string_literals_are_ignored(self):
         source = (
@@ -328,7 +410,7 @@ class CommandLineTests(unittest.TestCase):
                                "test/b.cpp": body('for (const auto& check : Json::parse(text).at("checks"))')})
         status, out, err = self.run_main("--root", str(root))
         self.assertEqual(status, 1)
-        self.assertRegex(err, r"(?m)^test/b\.cpp:2: range-for applies a member access to the temporary "
+        self.assertRegex(err, r"(?m)^test/b\.cpp:2: range-for binds a reference into the temporary "
                               r"returned by parse\(\)")
         self.assertNotIn("src/a.cpp", err)
 
@@ -355,7 +437,8 @@ class CommandLineTests(unittest.TestCase):
 
 class RegistrationTests(unittest.TestCase):
     def test_the_docstring_names_the_transparent_wrappers(self):
-        for wrapper in ("move", "as_const", "forward", "ref", "cref"):
+        for wrapper in ("move", "as_const", "forward", "ref", "cref", "static_cast", "const_cast",
+                        "reinterpret_cast"):
             with self.subTest(wrapper=wrapper):
                 self.assertRegex(MODULE.__doc__, rf"\b{wrapper}\b")
 
