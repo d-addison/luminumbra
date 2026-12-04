@@ -11,6 +11,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -204,9 +205,9 @@ class GuardValueContractTests(unittest.TestCase):
     def test_all_history_paths_require_complete_fatal_sha_validation(self):
         validation = '[[ "$REQUESTED" =~ ^[0-9a-fA-F]{40}$ ]]'
         scripts = ('git merge-base --is-ancestor "$REQUESTED" origin/main',
-                   '''status=$(gh api "repos/owner/repo/compare/$REQUESTED...main" --jq '.status')
+                   '''status=$(gh api "repos/d-addison/luminumbra/compare/$REQUESTED...main" --jq '.status')
 if [[ "$status" != ahead && "$status" != identical ]]; then exit 1; fi''',
-                   '''comparison=$(curl --fail --silent --show-error "https://api.github.com/repos/owner/repo/compare/$REQUESTED...main")
+                   '''comparison=$(curl --fail --silent --show-error "https://api.github.com/repos/d-addison/luminumbra/compare/$REQUESTED...main")
 status=$(jq -er '.status' <<< "$comparison")
 if [[ "$status" != ahead && "$status" != identical ]]; then exit 1; fi''')
         for script in scripts:
@@ -648,7 +649,8 @@ class TransitiveTaintTests(unittest.TestCase):
                 """,
             )
         )
-        self.assertEqual([item.atoms for item in findings(text)], [("github.event.workflow_run.head_branch",)])
+        self.assertEqual([item.atoms for item in findings(text)],
+                         [("github.event.workflow_run.head_branch", "unresolved steps.pick.outputs.value")])
 
     def test_env_context_at_step_job_and_workflow_level(self):
         for scope in ("step", "job", "workflow"):
@@ -792,12 +794,14 @@ class StepGuardTests(unittest.TestCase):
         """
         self.assertEqual(findings(workflow(privileged_job("${{ inputs.commit }}", before=guard))), [])
 
-    def bash_findings(self, script, shell="bash", runner="ubuntu-24.04", defaults=""):
+    def bash_findings(self, script, shell="bash", runner="ubuntu-24.04", defaults="", extra_env=""):
         script = '[[ "$REQUESTED_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]\n' + script
         guard = (
             "- name: Prove trusted history\n"
             + (f"  shell: {shell}\n" if shell is not None else "")
-            + "  env:\n    REQUESTED_COMMIT: ${{ inputs.commit }}\n  run: |\n"
+            + "  env:\n    REQUESTED_COMMIT: ${{ inputs.commit }}\n"
+            + textwrap.indent(extra_env, "    ")
+            + "  run: |\n"
             + textwrap.indent(script + "\n", "    ")
         )
         job = privileged_job("${{ inputs.commit }}", before=guard).replace(SELF_HOSTED, runner)
@@ -863,8 +867,8 @@ class StepGuardTests(unittest.TestCase):
                 self.assertEqual(len(checker.analyze("wf.yml", document).findings), expected)
 
     def test_bash_api_status_must_be_from_the_compare_response_and_exit_on_rejection(self):
-        gh = '''status=$(gh api "repos/owner/repo/compare/$REQUESTED_COMMIT...main" --jq '.status')'''
-        curl = '''comparison=$(curl --fail --silent --show-error "https://api.github.com/repos/owner/repo/compare/$REQUESTED_COMMIT...main")\nstatus=$(jq -er '.status' <<< "$comparison")'''
+        gh = '''status=$(gh api "repos/d-addison/luminumbra/compare/$REQUESTED_COMMIT...main" --jq '.status')'''
+        curl = '''comparison=$(curl --fail --silent --show-error "https://api.github.com/repos/d-addison/luminumbra/compare/$REQUESTED_COMMIT...main")\nstatus=$(jq -er '.status' <<< "$comparison")'''
         reject = 'if [[ "$status" != ahead && "$status" != identical ]]; then exit 1; fi'
         for request in (gh, curl):
             script = request + "\n" + reject
@@ -1203,8 +1207,367 @@ class FixtureAndRepositoryTests(unittest.TestCase):
             self.skipTest("workflow missing from this tree")
         document = checker.load_yaml(path.read_text(encoding="utf-8"))
         taint = checker._Taint(document)
-        self.assertEqual(taint.reference_atoms("needs.changes.outputs.head_sha", "windows-msvc", None), set())
+        # The revision is read from the workspace after the label-guarded head checkout, so it
+        # carries exactly that immutable head SHA and nothing unresolved.
+        self.assertEqual(taint.reference_atoms("needs.changes.outputs.head_sha", "windows-msvc", None),
+                         {"github.event.pull_request.head.sha"})
         self.assertTrue(checker.label_guard_holds(document["jobs"]["windows-msvc"]["if"]))
+        self.assertEqual(checker.check_text(path.read_text(encoding="utf-8"), path.name).findings, [])
+
+
+def step_chain(length: int, seed: str = "1") -> str:
+    """Steps s0..s<length>; every output of a step joins BOTH outputs of its predecessor."""
+    text = f'- id: s0\n  run: |\n    echo "a={seed}" >> "$GITHUB_OUTPUT"\n    echo "b={seed}" >> "$GITHUB_OUTPUT"\n'
+    for index in range(1, length + 1):
+        joined = "${{ steps.s%d.outputs.a }}${{ steps.s%d.outputs.b }}" % (index - 1, index - 1)
+        text += (f'- id: s{index}\n  run: |\n    echo "a={joined}" >> "$GITHUB_OUTPUT"\n'
+                 f'    echo "b={joined}" >> "$GITHUB_OUTPUT"\n')
+    return text
+
+
+def job_chain(length: int, seed: str = "1") -> str:
+    """Jobs j0..j<length>; every job output joins BOTH outputs of the job it needs."""
+    text = f"j0:\n  runs-on: ubuntu-24.04\n  outputs:\n    a: {seed}\n    b: {seed}\n  steps:\n    - run: echo\n"
+    for index in range(1, length + 1):
+        joined = "${{ needs.j%d.outputs.a }}${{ needs.j%d.outputs.b }}" % (index - 1, index - 1)
+        text += (f"j{index}:\n  needs: j{index - 1}\n  runs-on: ubuntu-24.04\n  outputs:\n    a: {joined}\n"
+                 f"    b: {joined}\n  steps:\n    - run: echo\n")
+    return text
+
+
+class TaintWorkBudgetTests(unittest.TestCase):
+    """Taint tracing resolves each node once and fails closed when its work budget is spent."""
+
+    def test_step_chain_with_two_references_per_step_is_linear_and_resolves(self):
+        text = workflow(privileged_job("${{ steps.s30.outputs.a }}", before=step_chain(30)))
+        taint = checker._Taint(checker.load_yaml(text))
+        self.assertEqual(taint.reference_atoms("steps.s30.outputs.a", "build", None), set())
+        self.assertFalse(taint.exceeded)
+        # Two outputs per step plus slack; exponential traversal would need about 2**30 visits.
+        self.assertLessEqual(taint.visits, 4 * 31)
+        self.assertEqual(findings(text), [])
+
+    def test_step_chain_still_carries_an_untrusted_seed_to_the_checkout(self):
+        text = workflow(privileged_job("${{ steps.s30.outputs.b }}", before=step_chain(30, "${{ inputs.commit }}")))
+        taint = checker._Taint(checker.load_yaml(text))
+        self.assertEqual(taint.reference_atoms("steps.s30.outputs.b", "build", None), {"inputs.commit"})
+        self.assertLessEqual(taint.visits, 4 * 31)
+        self.assertEqual([item.atoms for item in findings(text)], [("inputs.commit",)])
+
+    def test_job_output_chain_is_linear_and_carries_the_seed(self):
+        for seed, expected in (("1", []), ("${{ inputs.commit }}", [("inputs.commit",)])):
+            with self.subTest(seed=seed):
+                consumer = privileged_job("${{ needs.j25.outputs.a }}").replace("build:", "build:\n    needs: j25", 1)
+                text = workflow(job_chain(25, seed)) + textwrap.indent(consumer, "  ")
+                document = checker.load_yaml(text)
+                taint = checker._Taint(document)
+                self.assertEqual(taint.reference_atoms("needs.j25.outputs.a", "build", None),
+                                 {atom for atom, in expected})
+                self.assertLessEqual(taint.visits, 4 * 26)
+                self.assertEqual([item.atoms for item in checker.analyze("wf.yml", document).findings], expected)
+
+    def test_exhausting_the_work_budget_is_a_finding_never_a_pass(self):
+        text = workflow(privileged_job("${{ steps.s30.outputs.a }}", before=step_chain(30)))
+        taint = checker._Taint(checker.load_yaml(text), budget=10)
+        atoms = taint.reference_atoms("steps.s30.outputs.a", "build", None)
+        self.assertTrue(taint.exceeded)
+        self.assertIn(checker.BUDGET_ATOM, atoms)
+        with mock.patch.object(checker, "MAX_TAINT_VISITS", 10):
+            result = findings(text)
+        self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result))
+
+    def test_memoized_results_do_not_leak_between_scopes(self):
+        text = workflow(
+            """\
+            build:
+              runs-on: [self-hosted]
+              steps:
+                - id: first
+                  env:
+                    VALUE: ${{ inputs.commit }}
+                  run: echo "v=$VALUE" >> "$GITHUB_OUTPUT"
+                - id: second
+                  env:
+                    VALUE: fixed
+                  run: echo "v=$VALUE" >> "$GITHUB_OUTPUT"
+            """
+        )
+        taint = checker._Taint(checker.load_yaml(text))
+        self.assertEqual(taint.reference_atoms("steps.first.outputs.v", "build", None), {"inputs.commit"})
+        self.assertEqual(taint.reference_atoms("steps.second.outputs.v", "build", None), set())
+
+
+class UnprovenStepOutputTests(unittest.TestCase):
+    """A step output is untrusted unless its exact value comes from recognized trusted expressions."""
+
+    def checkout_of(self, script, *, shell="bash", env=""):
+        before = (f"- id: pick\n  shell: {shell}\n" + textwrap.indent(env, "  ") + "  run: |\n"
+                  + textwrap.indent(script, "    "))
+        return findings(workflow(privileged_job("${{ steps.pick.outputs.sha }}", before=before)))
+
+    def test_scripts_that_read_the_event_payload_or_run_commands_are_unresolved(self):
+        for script in (
+            '''sha=$(jq -r '.pull_request.head.sha' "$GITHUB_EVENT_PATH")\necho "sha=$sha" >> "$GITHUB_OUTPUT"\n''',
+            '''echo "sha=$(jq -r '.pull_request.head.sha' "$GITHUB_EVENT_PATH")" >> "$GITHUB_OUTPUT"\n''',
+            '''python3 tools/pick.py --github-output "$GITHUB_OUTPUT"\n''',
+            '''cat <<EOF >> "$GITHUB_OUTPUT"\nsha=abc\nEOF\n''',
+            '''out="$GITHUB_OUTPUT"\necho "sha=abc" >> "$out"\n''',
+            '''echo hello\n''',
+            '''echo "other=1" >> "$GITHUB_OUTPUT"\n''',
+            '''echo "sha=abc" >> "$GITHUB_OUTPUT"\npython3 tools/pick.py --github-output "$GITHUB_OUTPUT"\n''',
+        ):
+            with self.subTest(script=script):
+                result = self.checkout_of(script)
+                self.assertEqual(len(result), 1)
+                self.assertEqual(result[0].atoms, ("unresolved steps.pick.outputs.sha",))
+
+    def test_powershell_event_payload_output_is_unresolved(self):
+        script = ('$sha = (Get-Content $env:GITHUB_EVENT_PATH | ConvertFrom-Json).pull_request.head.sha\n'
+                  '"sha=$sha" >> $env:GITHUB_OUTPUT\n')
+        self.assertEqual(len(self.checkout_of(script, shell="pwsh")), 1)
+
+    def test_reassigned_environment_variable_is_unresolved(self):
+        env = "env:\n  SHA: ${{ github.sha }}\n"
+        for script in ('SHA=$(jq -r .pull_request.head.sha "$GITHUB_EVENT_PATH")\necho "sha=$SHA" >> "$GITHUB_OUTPUT"\n',
+                       'eval "$PICK"\necho "sha=$SHA" >> "$GITHUB_OUTPUT"\n'):
+            with self.subTest(script=script):
+                self.assertEqual(len(self.checkout_of(script, env=env)), 1)
+
+    def test_unresolved_output_propagates_through_job_outputs(self):
+        producer = """\
+            pick:
+              runs-on: ubuntu-24.04
+              outputs:
+                sha: ${{ steps.read.outputs.sha }}
+              steps:
+                - id: read
+                  run: |
+                    sha=$(jq -r '.pull_request.head.sha' "$GITHUB_EVENT_PATH")
+                    echo "sha=$sha" >> "$GITHUB_OUTPUT"
+            """
+        consumer = privileged_job("${{ needs.pick.outputs.sha }}").replace("build:", "build:\n    needs: pick", 1)
+        result = findings(workflow(producer) + textwrap.indent(consumer, "  "))
+        self.assertEqual([item.atoms for item in result], [("unresolved steps.read.outputs.sha",)])
+
+    def test_recognized_trusted_writes_stay_quiet(self):
+        env = "env:\n  COMMIT: ${{ github.sha }}\n"
+        for script, step_env in (
+            ('echo "sha=${{ github.sha }}" >> "$GITHUB_OUTPUT"\n', ""),
+            ('echo "sha=$COMMIT" >> "$GITHUB_OUTPUT"\n', env),
+            ('echo "sha=${COMMIT}" >> "$GITHUB_OUTPUT"\n', env),
+            ("printf 'other=1\\nsha=${{ github.sha }}\\n' >> \"$GITHUB_OUTPUT\"\n", ""),
+            ('echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"\n', ""),
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(self.checkout_of(script, env=step_env), [])
+
+    def test_recognized_write_of_an_untrusted_value_is_still_traced(self):
+        env = "env:\n  COMMIT: ${{ inputs.commit }}\n"
+        for script, step_env in (('echo "sha=${{ inputs.commit }}" >> "$GITHUB_OUTPUT"\n', ""),
+                                 ('echo "sha=$COMMIT" >> "$GITHUB_OUTPUT"\n', env)):
+            with self.subTest(script=script):
+                self.assertEqual([item.atoms for item in self.checkout_of(script, env=step_env)], [("inputs.commit",)])
+
+
+PREPARE_JOB = """\
+prep:
+  runs-on: ubuntu-24.04
+{condition}  outputs:
+    sha: ${{{{ steps.rev.outputs.sha }}}}
+  steps:
+{checkout}    - id: rev
+{shell}      run: |
+{script}"""
+HEAD_CHECKOUT = "    - uses: actions/checkout@v4\n      with:\n        ref: ${{ github.event.pull_request.head.sha }}\n"
+PULL_REQUEST = "on:\n  pull_request:\n"
+DISPATCH = "on:\n  workflow_dispatch:\n"
+
+
+def prepare_job(script='echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n', *, checkout=HEAD_CHECKOUT,
+                condition="", shell="", between=""):
+    return PREPARE_JOB.format(
+        condition=f"  if: {condition}\n" if condition else "", checkout=checkout + between,
+        shell=f"      shell: {shell}\n" if shell else "", script=textwrap.indent(script, "        "))
+
+
+def consumer_of_prepared(job_if=""):
+    job = privileged_job("${{ needs.prep.outputs.sha }}", job_if=job_if)
+    return textwrap.indent(job.replace("build:", "build:\n    needs: prep", 1), "  ")
+
+
+class WorkspaceDerivedOutputTests(unittest.TestCase):
+    """An output computed from the workspace carries the refs the job checked out before reading it."""
+
+    def result(self, prepare, *, job_if="", on=PULL_REQUEST):
+        return findings(workflow(textwrap.indent(prepare, ""), on=on) + consumer_of_prepared(job_if))
+
+    def test_unprivileged_pull_request_head_checkout_cannot_feed_a_privileged_checkout(self):
+        for script, shell in (
+            ('echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n', ""),
+            ('rev=$(git rev-parse HEAD)\necho "sha=$rev" >> "$GITHUB_OUTPUT"\n', ""),
+            ('$rev = git rev-parse HEAD\n"sha=$rev" >> $env:GITHUB_OUTPUT\n', "pwsh"),
+        ):
+            with self.subTest(script=script):
+                result = self.result(prepare_job(script, shell=shell))
+                self.assertEqual(len(result), 1)
+                self.assertIn("github.event.pull_request.head.sha", result[0].atoms)
+                self.assertEqual(result[0].expression, "${{ needs.prep.outputs.sha }}")
+
+    def test_dispatch_input_checkout_in_the_producer_taints_its_revision(self):
+        checkout = "    - uses: actions/checkout@v4\n      with:\n        ref: ${{ inputs.commit }}\n"
+        result = self.result(prepare_job(checkout=checkout), on=DISPATCH)
+        self.assertEqual(len(result), 1)
+        self.assertIn("inputs.commit", result[0].atoms)
+
+    def test_revision_with_no_provable_checkout_or_with_a_moved_head_is_unresolved(self):
+        devel = "    - uses: actions/checkout@v4\n      with:\n        ref: devel\n"
+        for prepare in (prepare_job(checkout=""),
+                        prepare_job(checkout=devel, between='    - run: git checkout "$OTHER"\n'),
+                        prepare_job(checkout=devel + "        path: sub\n")):
+            with self.subTest(prepare=prepare):
+                result = self.result(prepare, on=DISPATCH)
+                self.assertEqual(len(result), 1)
+                self.assertTrue(all(atom.startswith("unresolved") for atom in result[0].atoms))
+
+    def test_revision_from_a_trusted_checkout_is_quiet(self):
+        for checkout in ("    - uses: actions/checkout@v4\n      with:\n        ref: devel\n",
+                         "    - uses: actions/checkout@v4\n"):
+            with self.subTest(checkout=checkout):
+                self.assertEqual(self.result(prepare_job(checkout=checkout), on=DISPATCH), [])
+
+    def test_trust_label_guard_credits_only_a_label_guarded_head_producer(self):
+        guarded = prepare_job(condition=WINDOWS_PROOF_IF)
+        self.assertEqual(self.result(guarded, job_if=WINDOWS_PROOF_IF), [])
+        # The consumer guard alone is not enough: the producer ran pull request code unguarded.
+        self.assertEqual(len(self.result(prepare_job(), job_if=WINDOWS_PROOF_IF)), 1)
+        # The producer guard alone is not enough: the consumer has no trust-label condition.
+        self.assertEqual(len(self.result(guarded)), 1)
+        # A label never authorizes a revision that also depends on a dispatch input.
+        mixed = prepare_job(condition=WINDOWS_PROOF_IF,
+                            checkout=HEAD_CHECKOUT + "    - uses: actions/checkout@v4\n      with:\n        ref: ${{ inputs.commit }}\n")
+        self.assertEqual(len(self.result(mixed, job_if=WINDOWS_PROOF_IF)), 1)
+
+
+class ApiGuardRepositoryBindingTests(unittest.TestCase):
+    """The compare API must be asked about this repository, not a fork the caller names."""
+
+    def pwsh(self, repository, env_repository="${{ github.repository }}"):
+        guard = PROOF_STEP.replace("repos/$env:GH_REPO/", f"repos/{repository}/")
+        if env_repository is None:
+            guard = guard.replace("    GH_REPO: ${{ github.repository }}\n", "")
+        else:
+            guard = guard.replace("GH_REPO: ${{ github.repository }}", f"GH_REPO: {env_repository}")
+        return findings(workflow(privileged_job("${{ inputs.commit }}", before=guard)))
+
+    def test_powershell_guard_repository_binding(self):
+        self.assertEqual(self.pwsh("$env:GH_REPO"), [])
+        self.assertEqual(self.pwsh("$env:GH_REPO", "d-addison/luminumbra"), [])
+        self.assertEqual(self.pwsh("d-addison/luminumbra"), [])
+        self.assertEqual(self.pwsh("${{ github.repository }}"), [])
+        for repository, env_repository in (("attacker/fork", "${{ github.repository }}"),
+                                           ("$env:GH_REPO", "attacker/fork"),
+                                           ("$env:GH_REPO", "${{ inputs.repository }}"),
+                                           ("$env:GH_REPO", "${{ github.event.pull_request.head.repo.full_name }}"),
+                                           ("$env:GH_REPO", None),
+                                           ("${{ inputs.repository }}", "${{ github.repository }}")):
+            with self.subTest(repository=repository, env=env_repository):
+                self.assertEqual(len(self.pwsh(repository, env_repository)), 1)
+
+    def test_bash_api_guard_repository_binding(self):
+        validation = 'if [[ "$status" != ahead && "$status" != identical ]]; then exit 1; fi'
+
+        def gh(repository):
+            return f'''status=$(gh api "repos/{repository}/compare/$REQUESTED_COMMIT...main" --jq '.status')\n{validation}'''
+
+        def curl(repository):
+            return ('comparison=$(curl --fail --silent --show-error '
+                    f'"https://api.github.com/repos/{repository}/compare/$REQUESTED_COMMIT...main")\n'
+                    f"status=$(jq -er '.status' <<< \"$comparison\")\n{validation}")
+
+        helper = StepGuardTests("bash_findings")
+        bound = "GH_REPO: ${{ github.repository }}\n"
+        for request in (gh, curl):
+            for repository, extra_env, expected in (
+                ("d-addison/luminumbra", "", 0),
+                ("${{ github.repository }}", "", 0),
+                ("$GH_REPO", bound, 0),
+                ("${GH_REPO}", bound, 0),
+                ("$GH_REPO", "GH_REPO: d-addison/luminumbra\n", 0),
+                ("attacker/fork", "", 1),
+                ("attacker/fork", bound, 1),
+                ("$GH_REPO", "", 1),
+                ("$GH_REPO", "GH_REPO: attacker/fork\n", 1),
+                ("$GH_REPO", "GH_REPO: ${{ inputs.repository }}\n", 1),
+                ("$GH_REPO", "GH_REPO: ${{ github.event.pull_request.head.repo.full_name }}\n", 1),
+                ("$GITHUB_REPOSITORY", "", 1),
+            ):
+                with self.subTest(request=request.__name__, repository=repository, env=extra_env):
+                    self.assertEqual(len(helper.bash_findings(request(repository), extra_env=extra_env)), expected)
+
+
+class ReleaseCutGuardShapeTests(unittest.TestCase):
+    """The privileged cut job's guard is credited in its exact shape and in no near-miss."""
+
+    GUARD_RUN = (
+        '          set -euo pipefail\n'
+        '          [[ "$DECIDED_SHA" =~ ^[0-9a-f]{40}$ ]]\n'
+        '          status=$(gh api "repos/${{ github.repository }}/compare/$DECIDED_SHA...main" --jq \'.status\')\n'
+        '          if [[ "$status" != ahead && "$status" != identical ]]; then exit 1; fi\n'
+    )
+
+    @classmethod
+    def release_cut(cls) -> str:
+        return (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+
+    def mutated(self, old: str, new: str) -> list:
+        text = self.release_cut()
+        self.assertEqual(text.count(old), 1, old)
+        return [item for item in checker.check_text(text.replace(old, new), "release-cut.yml").findings
+                if item.job == "cut"]
+
+    def test_the_real_guard_text_is_the_shape_under_test(self):
+        self.assertIn(self.GUARD_RUN, self.release_cut())
+        self.assertEqual([item for item in checker.check_text(self.release_cut(), "release-cut.yml").findings], [])
+
+    def test_removing_the_guard_step_is_a_finding(self):
+        text = self.release_cut()
+        start = text.index("      - name: Prove the decided commit is on main\n")
+        end = text.index("      - name: Check out qualified commit\n")
+        result = [item for item in checker.check_text(text[:start] + text[end:], "release-cut.yml").findings
+                  if item.job == "cut"]
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].atoms, ("unresolved steps.decide.outputs.sha",))
+
+    def test_near_misses_are_not_credited(self):
+        compare = 'gh api "repos/${{ github.repository }}/compare/$DECIDED_SHA...main"'
+        for label, old, new in (
+            ("foreign repository", "repos/${{ github.repository }}/compare", "repos/attacker/fork/compare"),
+            ("unbound repository variable", "repos/${{ github.repository }}/compare", "repos/$TARGET_REPO/compare"),
+            ("missing exit on failure", "then exit 1; fi", "then echo off; fi"),
+            ("failure swallowed", "then exit 1; fi", "then exit 0; fi"),
+            ("status check widened", '"$status" != identical ]]', '"$status" != identical && "$status" != behind ]]'),
+            ("inline expression in the compare", "compare/$DECIDED_SHA...main", "compare/${{ needs.decide.outputs.sha }}...main"),
+            ("compare against another ref", "$DECIDED_SHA...main", "$DECIDED_SHA...topic"),
+            ("guard on a different value", compare, compare.replace("$DECIDED_SHA", "$GITHUB_SHA")),
+            ("no full-sha validation", '          [[ "$DECIDED_SHA" =~ ^[0-9a-f]{40}$ ]]\n', ""),
+            ("validation not fatal", '[[ "$DECIDED_SHA" =~ ^[0-9a-f]{40}$ ]]', '[[ "$DECIDED_SHA" =~ ^[0-9a-f]{40}$ ]] || true'),
+            ("fatal option dropped", "set -euo pipefail\n          [[", "set +e\n          [["),
+            ("guard env bound to a different output", "DECIDED_SHA: ${{ needs.decide.outputs.sha }}",
+             "DECIDED_SHA: ${{ needs.decide.outputs.tag }}"),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(len(self.mutated(old, new)), 1)
+
+    def test_guard_after_the_checkout_is_not_credited(self):
+        text = self.release_cut()
+        start = text.index("      - name: Prove the decided commit is on main\n")
+        end = text.index("      - name: Check out qualified commit\n")
+        guard = text[start:end]
+        after = text[:start] + text[end:]
+        marker = "      - name: Sign tag and dispatch release\n"
+        after = after.replace(marker, guard + marker, 1)
+        self.assertEqual(len([item for item in checker.check_text(after, "release-cut.yml").findings
+                              if item.job == "cut"]), 1)
 
 
 class CommandLineTests(unittest.TestCase):

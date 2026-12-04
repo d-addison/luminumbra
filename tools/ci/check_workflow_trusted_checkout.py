@@ -33,6 +33,25 @@ A privileged job may check out such a ref only when one of these guards holds:
   as used in windows-build.yml). Only the exact immutable
   `github.event.pull_request.head.sha` expression is authorized by labels.
 
+The analysis fails closed. A value counts as trusted only when it is proven:
+
+* Taint tracing is memoized per (job, step, output) and bounded by an explicit work
+  budget (`MAX_TAINT_VISITS`); exhausting the budget is itself a finding, never a pass.
+* A step output is untrusted (`unresolved ...`) unless a recognized write (`echo`,
+  `printf` or a PowerShell string redirect to GITHUB_OUTPUT) establishes its exact value
+  from trusted expressions, step `env` or known runner references. Any other script,
+  an action step, or a reassigned variable leaves the output unresolved, and that
+  propagates through `needs.<job>.outputs.*`.
+* An output computed from the workspace (`git rev-parse HEAD`) carries the refs of the
+  checkouts that ran earlier in the producing job; an unprovable checkout, a moved HEAD
+  or a checkout into a sub-path is unresolved. The trust label credits such a value
+  only when the producer job carries the label condition and the value is exactly
+  `github.event.pull_request.head.sha`.
+* API guards are bound to the trusted repository identity: the compare API path must
+  name `${{ github.repository }}`, this repository's literal owner and name, or a
+  `GH_REPO` variable bound to one of those. A foreign, unbound or unknown repository is
+  not a guard.
+
 The workflow YAML is read by a small standard-library reader, so the checker needs no
 installed YAML package. The reader rejects constructs it does not model (anchors,
 aliases, tags, extra documents) instead of guessing.
@@ -554,36 +573,130 @@ def _lookup(mapping: Any, name: str) -> Any:
     return None
 
 
-class _Taint:
-    """Resolves which untrusted sources reach a string, within one workflow."""
+# Upper bound on distinct taint nodes resolved per workflow. Memoization keeps real
+# workflows far below it; exceeding it is reported as a finding, never ignored.
+MAX_TAINT_VISITS = 2000
+BUDGET_ATOM = "unresolved analysis work budget exceeded"
 
-    def __init__(self, document: dict[str, Any]) -> None:
+_OUTPUT_FILE = r'(?:"?\$\{?GITHUB_OUTPUT\}?"?|"?\$env:GITHUB_OUTPUT"?)'
+_OUTPUT_NAME = r"[A-Za-z_][\w-]*"
+_OUTPUT_WRITERS = (
+    # echo "name=value" >> "$GITHUB_OUTPUT"
+    re.compile(r"""echo\s+(?P<q>["'])(?P<body>.*)(?P=q)\s*>>\s*""" + _OUTPUT_FILE),
+    # printf 'a=1\nb=2\n' >> "$GITHUB_OUTPUT"
+    re.compile(r"""printf\s+(?P<q>["'])(?P<body>.*)(?P=q)\s*>>\s*""" + _OUTPUT_FILE),
+    # 'name=value' >> $env:GITHUB_OUTPUT
+    re.compile(r"""(?P<q>["'])(?P<body>.*)(?P=q)\s*>>\s*""" + _OUTPUT_FILE),
+)
+_KNOWN_RUNNER_REFERENCES = {
+    "GITHUB_SHA": "github.sha",
+    "GITHUB_REF": "github.ref",
+    "GITHUB_REF_NAME": "github.ref_name",
+    "GITHUB_HEAD_REF": "github.head_ref",
+}
+
+
+def _output_writes(script: str) -> tuple[dict[str, list[tuple[str, str]]], bool]:
+    """Recognized `name=value` writes to the step output file, and whether any other use exists.
+
+    Only whole-line `echo`, `printf` and PowerShell string redirections are modelled. A
+    line that mentions the output file in any other way (a tool, a heredoc, a grouped
+    command, a redirect split over lines) makes every output of the step unprovable.
+    """
+    writes: dict[str, list[tuple[str, str]]] = {}
+    opaque = False
+    for raw in script.splitlines():
+        line = raw.strip()
+        if "GITHUB_OUTPUT" not in line.upper():
+            continue
+        recognized = False
+        for pattern in _OUTPUT_WRITERS:
+            match = pattern.fullmatch(line)
+            if match is None:
+                continue
+            quote, body = match.group("q"), match.group("body")
+            if quote in body or "\\" in body.replace("\\n", "") or "`" in body:
+                break
+            parts = body.split("\\n") if pattern is _OUTPUT_WRITERS[1] else [body]
+            if pattern is _OUTPUT_WRITERS[1] and parts and parts[-1] == "":
+                parts.pop()
+            pairs = [re.fullmatch(r"(" + _OUTPUT_NAME + r")=(.*)", part, re.S) for part in parts]
+            if not parts or any(pair is None for pair in pairs):
+                break
+            for pair in pairs:
+                assert pair is not None
+                writes.setdefault(pair.group(1).lower(), []).append((quote, pair.group(2)))
+            recognized = True
+            break
+        if not recognized:
+            opaque = True
+    return writes, opaque
+
+
+def _reassigned(script: str, name: str) -> bool:
+    """True when the script may rebind a variable before the output line reads it."""
+    escaped = re.escape(name)
+    if re.search(r"(?<![\w$.])(?:export\s+|declare\s+(?:-\w+\s+)?|local\s+|readonly\s+)?" + escaped + r"\s*\+?=", script):
+        return True
+    if re.search(r"\$env:" + escaped + r"\s*\+?=", script, re.I):
+        return True
+    return re.search(r"(?<![\w$])(?:eval|unset|read)\b", script) is not None
+
+
+class _Taint:
+    """Resolves which untrusted sources reach a string, within one workflow.
+
+    Every (job, scope, reference) node is resolved once and counted against a work
+    budget. Anything the analysis cannot prove, including a spent budget, is reported
+    as an `unresolved` atom, so a hard-to-analyze workflow fails closed.
+    """
+
+    def __init__(self, document: dict[str, Any], budget: int | None = None) -> None:
         self.document = document
         self.jobs: dict[str, Any] = document.get("jobs") or {}
         self.default_events = pull_request_default_events(document)
+        self.budget = MAX_TAINT_VISITS if budget is None else budget
+        self.visits = 0
+        self.exceeded = False
+        self._memo: dict[tuple[str, int | None, str], frozenset[str]] = {}
 
     def _job_steps(self, job_id: str) -> list[dict[str, Any]]:
         job = _lookup(self.jobs, job_id)
         steps = job.get("steps") if isinstance(job, dict) else None
         return [step for step in steps or [] if isinstance(step, dict)]
 
-    def atoms(self, text: str, job_id: str, step: dict[str, Any] | None, seen: frozenset[str] = frozenset()) -> set[str]:
+    def atoms(self, text: str, job_id: str, step: dict[str, Any] | None, seen: frozenset[Any] = frozenset()) -> set[str]:
         found: set[str] = set()
         for reference in references(text):
             found |= self.reference_atoms(reference, job_id, step, seen)
         return found
 
     def reference_atoms(
-        self, reference: str, job_id: str, step: dict[str, Any] | None, seen: frozenset[str] = frozenset()
+        self, reference: str, job_id: str, step: dict[str, Any] | None, seen: frozenset[Any] = frozenset()
     ) -> set[str]:
         if any(pattern.fullmatch(reference) for pattern in SOURCE_PATTERNS):
             return {reference}
         if self.default_events and CONTEXT_REF_SOURCE.fullmatch(reference):
             return {reference}
-        key = f"{job_id}|{reference}"
+        # Only `env.*` resolution depends on the asking step.
+        scope = id(step) if step is not None and ENV_REFERENCE.fullmatch(reference) else None
+        key = (str(job_id).lower(), scope, reference.lower())
+        cached = self._memo.get(key)
+        if cached is not None:
+            return set(cached)
         if key in seen:
             return {f"unresolved {reference}"}
-        seen = seen | {key}
+        self.visits += 1
+        if self.visits > self.budget:
+            self.exceeded = True
+            return {BUDGET_ATOM}
+        result = self._resolve(reference, job_id, step, seen | {key})
+        self._memo[key] = frozenset(result)
+        return result
+
+    def _resolve(
+        self, reference: str, job_id: str, step: dict[str, Any] | None, seen: frozenset[Any]
+    ) -> set[str]:
         needs = NEEDS_REFERENCE.fullmatch(reference)
         if needs:
             source_job, name = needs.groups()
@@ -594,14 +707,11 @@ class _Taint:
             return self.atoms("\n".join(_strings(declared)), source_job, None, seen)
         steps = STEPS_REFERENCE.fullmatch(reference)
         if steps:
-            step_id, _name = steps.groups()
+            step_id, name = steps.groups()
             source = next((item for item in self._job_steps(job_id) if str(item.get("id")).lower() == step_id.lower()), None)
             if source is None:
                 return {f"unresolved {reference}"}
-            inputs = "\n".join(
-                _strings(source.get("env")) + _strings(source.get("with")) + _strings(source.get("run"))
-            )
-            return self.atoms(inputs, job_id, source, seen)
+            return self._step_output(reference, job_id, source, name, seen)
         env = ENV_REFERENCE.fullmatch(reference)
         if env:
             name = env.group(1)
@@ -631,6 +741,129 @@ class _Taint:
             strategy = (_lookup(self.jobs, job_id) or {}).get("strategy")
             return self.atoms("\n".join(_strings(strategy)), job_id, None, seen)
         return set()
+
+    def _step_output(
+        self, reference: str, job_id: str, source: dict[str, Any], name: str, seen: frozenset[Any]
+    ) -> set[str]:
+        """Atoms of one step output; unproven runtime values (scripts, actions, the workspace) stay tainted.
+
+        Only a recognized `name=value` write whose value is literal text, expressions and
+        step-environment variables is traced. Reading the event payload, a command
+        result such as `git rev-parse HEAD`, a shell variable or any other script
+        output is unresolved, so it cannot launder an untrusted ref into a checkout.
+        """
+        unresolved = {f"unresolved {reference}"}
+        script = source.get("run")
+        if not isinstance(script, str):
+            # An action's outputs are its own business; keep the untrusted inputs visible too.
+            inputs = "\n".join(_strings(source.get("env")) + _strings(source.get("with")))
+            return unresolved | self.atoms(inputs, job_id, source, seen)
+        body = _script_body(script)
+        writes, opaque = _output_writes(body)
+        values = writes.get(name.lower())
+        if opaque or not values:
+            return unresolved
+        found: set[str] = set()
+        for quote, value in values:
+            found |= self._written_value(reference, job_id, source, body, quote, value, seen)
+        return found
+
+    def _written_value(
+        self, reference: str, job_id: str, source: dict[str, Any], script: str, quote: str, value: str,
+        seen: frozenset[Any],
+    ) -> set[str]:
+        found: set[str] = set()
+        for match in EXPRESSION.finditer(value):
+            found |= self.atoms(match.group(0), job_id, source, seen)
+        rest = EXPRESSION.sub("", value)
+        # Shell and PowerShell expand variables only inside double quotes; a
+        # single-quoted value is literal text.
+        if quote != '"':
+            return found
+        if _WORKSPACE_REVISION_SUBSTITUTION.search(rest):
+            found |= self._workspace_atoms(reference, job_id, source)
+            rest = _WORKSPACE_REVISION_SUBSTITUTION.sub("", rest)
+        for variable in re.finditer(r"\$(?:env:)?(\{[A-Za-z_]\w*\}|[A-Za-z_]\w*)|\$[({\w@*#?!$-]", rest):
+            name = variable.group(1)
+            if name is None:
+                return found | {f"unresolved {reference}"}
+            name = name.strip("{}")
+            bindings = source.get("env")
+            if isinstance(bindings, dict) and any(str(key).lower() == name.lower() for key in bindings):
+                if _reassigned(script, name):
+                    return found | {f"unresolved {reference}"}
+                found |= self.reference_atoms(f"env.{name}", job_id, source, seen)
+            elif name in _KNOWN_RUNNER_REFERENCES and not _reassigned(script, name):
+                found |= self.reference_atoms(_KNOWN_RUNNER_REFERENCES[name], job_id, source, seen)
+            elif not variable.group(0).startswith("$env:") and _workspace_variable(script, name):
+                found |= self._workspace_atoms(reference, job_id, source)
+            else:
+                return found | {f"unresolved {reference}"}
+        return found
+
+    def _workspace_atoms(self, reference: str, job_id: str, source: dict[str, Any]) -> set[str]:
+        """Taint of `git rev-parse HEAD`: the refs the job checked out before the step ran.
+
+        Without an earlier checkout the workspace is whatever the runner kept, and a step
+        that can move HEAD makes the value unprovable. Pull request code in a job that
+        no trust label guards could have moved HEAD before it was read, so that job's
+        revision is never credited to the label guard of a consumer.
+        """
+        unresolved = {f"unresolved {reference}"}
+        job = _lookup(self.jobs, job_id) or {}
+        atoms: set[str] = set()
+        checked_out = False
+        for earlier in self._job_steps(job_id):
+            if earlier is source:
+                break
+            if _is_checkout(earlier):
+                checked_out = True
+                atoms |= self.checkout_atoms(job_id, job, earlier)
+            elif isinstance(earlier.get("run"), str) and _MOVES_HEAD.search(earlier["run"]):
+                return unresolved
+        if not checked_out:
+            return unresolved
+        if atoms and not label_guard_holds(job.get("if"), pull_request_events(self.document)):
+            atoms.add(f"unresolved {reference}")
+        return atoms
+
+    def checkout_atoms(self, job_id: str, job: dict[str, Any], step: dict[str, Any]) -> set[str]:
+        """Untrusted sources that select the commit one checkout step produces."""
+        with_block = step.get("with") if isinstance(step.get("with"), dict) else {}
+        inputs = {str(name).lower(): value for name, value in with_block.items()}
+        if "path" in inputs and str(inputs["path"]).strip():
+            return {f"unresolved checkout path of {_step_label(step, 0)}"}
+        default_events = tuple(event for event in self.default_events
+                               if _may_run_on_event(job.get("if"), event) and _may_run_on_event(step.get("if"), event))
+        atoms: set[str] = set()
+        for field in ("ref", "repository"):
+            text = "\n".join(_strings(inputs.get(field)))
+            if field == "ref" and (not text.strip() or re.fullmatch(r"\$\{\{\s*''\s*\}\}", text.strip())) and default_events:
+                atoms.add("pull request default ref")
+            found = self.atoms(text, job_id, step)
+            if not default_events:
+                found = {atom for atom in found if not CONTEXT_REF_SOURCE.fullmatch(atom)}
+            atoms |= found
+        return atoms
+
+
+_WORKSPACE_REVISION = r"git rev-parse HEAD"
+_WORKSPACE_REVISION_SUBSTITUTION = re.compile(r"\$\(\s*" + _WORKSPACE_REVISION + r"\s*\)")
+_MOVES_HEAD = re.compile(
+    r"\bgit\s+(?:-C\s+\S+\s+)?(?:checkout|switch|reset|pull|merge|rebase|cherry-pick|am|commit|update-ref|symbolic-ref|worktree)(?![\w-])"
+)
+
+
+def _workspace_variable(script: str, name: str) -> bool:
+    """True when the only assignment of a variable is `git rev-parse HEAD` (bash or PowerShell)."""
+    escaped = re.escape(name)
+    assignments = re.findall(r"(?<![\w.$])\$?" + escaped + r"\s*\+?=(?![=~])", script, re.I)
+    clean = [
+        line for line in (raw.strip() for raw in script.splitlines())
+        if re.fullmatch(escaped + r'=\$\(\s*' + _WORKSPACE_REVISION + r'\s*\)|\$' + escaped + r"\s*=\s*" + _WORKSPACE_REVISION,
+                        line, re.I)
+    ]
+    return len(assignments) == 1 and len(clean) == 1
 
 
 # --------------------------------------------------------------------------------------
@@ -695,6 +928,30 @@ def privilege_reasons(job: dict[str, Any], workflow_permissions: Any, permission
 # --------------------------------------------------------------------------------------
 
 TRUSTED_REF = r"(?:origin/|refs/heads/|refs/remotes/origin/)?(?:main|devel)"
+# The repository whose main/devel history a compare-API guard may consult. A guard that
+# compares against any other repository (a fork's main) proves nothing about this one.
+TRUSTED_REPOSITORIES = frozenset({"d-addison/luminumbra"})
+_TRUSTED_REPOSITORY_EXPRESSION = r"\$\{\{\s*github\.repository\s*\}\}"
+
+
+def _repository_pattern(env: Any, style: str) -> str:
+    """Regex of the repository spellings a guard may use, bound to the trusted repository.
+
+    Accepted: the literal trusted `owner/repo`, an inline `${{ github.repository }}`, and
+    `GH_REPO` (`$env:GH_REPO` in PowerShell, `$GH_REPO` in Bash) only when the guard step's
+    own `env` binds it to `${{ github.repository }}` or the trusted literal. Anything else,
+    including an unbound or foreign `GH_REPO`, is not a guard.
+    """
+    options = [re.escape(slug) for slug in sorted(TRUSTED_REPOSITORIES)] + [_TRUSTED_REPOSITORY_EXPRESSION]
+    if isinstance(env, dict):
+        for key, value in env.items():
+            if str(key) != "GH_REPO":
+                continue
+            bound = _simple_value(value)
+            literal = str(value).strip() if isinstance(value, str) else ""
+            if (bound is not None and bound.lower() == "github.repository") or literal in TRUSTED_REPOSITORIES:
+                options.append(r"\$env:GH_REPO" if style == "pwsh" else r"\$GH_REPO|\$\{GH_REPO\}")
+    return "(?:" + "|".join(options) + ")"
 
 
 def _script_body(script: str) -> str:
@@ -778,7 +1035,7 @@ def _pwsh_failure(command: str, response: str = "") -> bool:
     return re.fullmatch(r'throw "[^"$`\n]*"', message) is not None
 
 
-def _pwsh_proves(lines: list[str], name: str) -> bool:
+def _pwsh_proves(lines: list[str], name: str, env: Any = None) -> bool:
     if not lines or lines[0].lower() != "$erroractionpreference = 'stop'":
         return False
     index = 1
@@ -802,8 +1059,8 @@ def _pwsh_proves(lines: list[str], name: str) -> bool:
             return False
         index += 1
     variable = r"\$\(\$env:" + re.escape(name) + r"\)"
-    # Repository names may be literal or the workflow's GH_REPO environment value.
-    uri = (r'\$uri = "https://api\.github\.com/repos/(?:[\w.-]+/[\w.-]+|\$env:GH_REPO)/compare/'
+    # The repository must be the trusted one, literally or through a bound GH_REPO.
+    uri = (r'\$uri = "https://api\.github\.com/repos/' + _repository_pattern(env, "pwsh") + r'/compare/'
            + variable + r'\.\.\.(?:main|devel)(?:\?per_page=1)?"')
     # Environment variable names (on Linux) and Git ref names are case-sensitive.
     if index >= len(lines) or not re.fullmatch(uri, lines[index]):
@@ -834,9 +1091,9 @@ def _pwsh_proves(lines: list[str], name: str) -> bool:
             and lines[index + 2] == "}")
 
 
-def _bash_api_proves(lines: list[str], name: str) -> bool:
+def _bash_api_proves(lines: list[str], name: str, env: Any = None) -> bool:
     variable = r"\$(?:" + re.escape(name) + r"|\{" + re.escape(name) + r"\})"
-    endpoint = r'[\w.-]+/[\w.-]+/compare/' + variable + r'\.\.\.(?:main|devel)(?:\?per_page=1)?'
+    endpoint = _repository_pattern(env, "bash") + r'/compare/' + variable + r'\.\.\.(?:main|devel)(?:\?per_page=1)?'
     index = 0
     while index < len(lines) and _bash_prefix(lines[index]):
         index += 1
@@ -936,8 +1193,8 @@ def _guard_references(step: dict[str, Any], job: dict[str, Any], document: dict[
         if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", str(name)):
             continue
         sha_lines = _bash_sha_checked(lines, str(name)) if shell == "bash" else []
-        proved = (_pwsh_proves(lines, str(name)) if shell == "pwsh" else
-                  _bash_proves(sha_lines, str(name)) or _bash_api_proves(sha_lines, str(name)))
+        proved = (_pwsh_proves(lines, str(name), env) if shell == "pwsh" else
+                  _bash_proves(sha_lines, str(name)) or _bash_api_proves(sha_lines, str(name), env))
         expression = _simple_value(value)
         if proved and expression is not None:
             received.add(expression)
@@ -1283,13 +1540,16 @@ def analyze(path: str, document: Any) -> Analysis:
                             for earlier in producer.get("steps") or []:
                                 if isinstance(earlier, dict) and expression in (_guard_references(earlier, producer, document) or set()):
                                     step_ok = True
-                label_value_ok = field == "ref" and expression is not None and expression.lower() == PULL_REQUEST_HEAD_SHA and label_ok
                 for reference in references(text):
                     atoms = taint.reference_atoms(reference, job_id, step)
                     if not default_events:
                         atoms = {atom for atom in atoms if not CONTEXT_REF_SOURCE.fullmatch(atom)}
                     if not atoms:
                         continue
+                    # The label guard covers the immutable head SHA, named directly or reached
+                    # through outputs that provably carry nothing else (never an unresolved value).
+                    label_value_ok = (field == "ref" and expression is not None and label_ok
+                                      and all(atom.lower() == PULL_REQUEST_HEAD_SHA for atom in atoms))
                     if step_ok or label_value_ok:
                         continue
                     unguarded.update(atoms)
@@ -1298,6 +1558,12 @@ def analyze(path: str, document: Any) -> Analysis:
                         Finding(path, str(job_id), _step_label(step, index), field, text.strip(),
                                 tuple(sorted(unguarded)), tuple(reasons))
                     )
+    if taint.exceeded:
+        findings.append(
+            Finding(path, "(workflow)", "(taint analysis)", "ref", "(analysis work budget)",
+                    (BUDGET_ATOM,), ("the workflow exceeds the taint analysis work budget of "
+                                     f"{taint.budget} steps, so it cannot be proven safe",))
+        )
     return Analysis(findings, examined)
 
 

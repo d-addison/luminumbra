@@ -5140,8 +5140,13 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
                          "gates.validate_native_provenance", "GH_TOKEN: ${{ github.token }}",
                          "require_smoke=True", "proceed=false", "complete release record already exists"):
             self.assertIn(fragment, plan)
-        for output in ("version", "commit", "proceed"):
+        for output in ("version", "proceed"):
             self.assertIn(f"{output}: ${{{{ steps.plan.outputs.{output} }}}}", plan)
+        # The qualified commit is the triggering main commit itself, so the output names
+        # it directly; the trusted-checkout checker can then prove it, which it cannot
+        # for a value a script wrote.
+        self.assertIn("      commit: ${{ github.sha }}\n", plan)
+        self.assertNotIn("steps.plan.outputs.commit", plan)
 
     def test_bash_steps_parse_and_stop_on_errors(self):
         for name, job in self.jobs.items():
@@ -5443,8 +5448,22 @@ class WorkflowReleaseRecordsPolicyTests(unittest.TestCase):
 
     def test_release_cut_only_gains_the_attestation_read_permission_and_regressions_registered(self):
         # Bootstrap-sensitive: main must install these exact release-cut bytes.
-        self.assertEqual(hashlib.sha256((ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8").encode()).hexdigest(),
-                         "dce8d2b51f30a529265d511661c79163580958c6c5a846ca7da6a05a6619a314")
+        release_cut = (ROOT / ".github/workflows/release-cut.yml").read_text(encoding="utf-8")
+        self.assertEqual(hashlib.sha256(release_cut.encode()).hexdigest(),
+                         "b47f1cb873945ab6e147dd71c7f1c35ff24002d32d714b55e33ae74da6721a94")
+        # The privileged cut job proves the decided commit is on main before it checks it out:
+        # the sha arrives through env, must be exactly 40 lowercase hex, and the repository-bound
+        # compare API must report it identical to or behind main, failing the job otherwise.
+        cut = release_cut.split("\n  cut:\n", 1)[1].split("\n  promote:", 1)[0]
+        guard = cut.index("- name: Prove the decided commit is on main")
+        checkout = cut.index("- name: Check out qualified commit")
+        self.assertLess(guard, checkout)
+        proof = cut[guard:checkout]
+        self.assertIn("          DECIDED_SHA: ${{ needs.decide.outputs.sha }}\n", proof)
+        self.assertIn('          [[ "$DECIDED_SHA" =~ ^[0-9a-f]{40}$ ]]\n', proof)
+        self.assertIn('gh api "repos/${{ github.repository }}/compare/$DECIDED_SHA...main" --jq \'.status\'', proof)
+        self.assertIn('if [[ "$status" != ahead && "$status" != identical ]]; then exit 1; fi', proof)
+        self.assertNotIn("needs.decide.outputs.sha", proof.split("run: |", 1)[1])
         import ci_paths
         self.assertIn("tools/release/test_release_records.py", ci_paths.PYTHON_TESTS)
         self.assertIn("tools/release/release_records.py", ci_paths.PYTHON_MODULES)
