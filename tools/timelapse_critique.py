@@ -59,7 +59,7 @@ MANDATORY_CHECKS = {
 # tools/release/validate_release_gates.py. Timelapse mode only.
 BAND_CHECK_INPUTS = {
     "horizon_glow": ("predawn_glow",),
-    "horizon_row_step_excess": ("night_horizon_row_step",),
+    "horizon_row_step_excess": ("night_horizon_row_step", "night_horizon_bright_band"),
     "water_mesh_horizon": ("water_above_horizon", "water_near_vertical"),
 }
 HARD_FLAGS.update("NATIVE_MISSING_" + identifier.upper()
@@ -458,10 +458,17 @@ def md(report):
     return "\n".join(lines)
 
 
+# A frame the band audit cannot take (horizon_band_unsupported) still owes the glow and row
+# step checks, which are emitted and cannot pass (recompute_band_checks does the same).
+UNSUPPORTED_BAND_INPUTS = ("horizon_glow", "horizon_row_step_excess")
+
+
 def owed_band_checks(records):
     """Band checks that the frame records oblige a time-lapse verdict to carry."""
+    unsupported = any(record.get("horizon_band_unsupported") is True for record in records)
     return tuple(check for key, checks in BAND_CHECK_INPUTS.items()
-                 if any(record.get(key) is not None for record in records) for check in checks)
+                 if any(record.get(key) is not None for record in records)
+                 or (unsupported and key in UNSUPPORTED_BAND_INPUTS) for check in checks)
 
 
 def read_native_verdict(path):
