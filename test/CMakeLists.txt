@@ -401,6 +401,7 @@ add_executable(common_tests
     common/ActiveRegionScale_test.cpp
     common/ActiveRegionAcceptance_test.cpp
     common/RegionalFieldEvidence_test.cpp
+    common/ActiveRegionTour_test.cpp
     common/SimulationIdentityAllocator_test.cpp
     common/PlantCreationIdentity_test.cpp
     common/GroundObjectStore_test.cpp
@@ -509,6 +510,13 @@ target_include_directories(regional_field_evidence PRIVATE ../src)
 target_compile_definitions(regional_field_evidence PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(regional_field_evidence PRIVATE gtest luminumbra_common)
 luminumbra_configure_first_party_target(regional_field_evidence)
+
+# Explicit CPU-only tour; never registered with CTest discovery.
+add_executable(active_region_tour tools/ActiveRegionTour.cpp ../tools/active_regions_dump.cpp)
+target_include_directories(active_region_tour PRIVATE ../src)
+target_compile_definitions(active_region_tour PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(active_region_tour PRIVATE gtest luminumbra_common)
+luminumbra_configure_first_party_target(active_region_tour)
 
 # Frozen-water rendering exercises the client bridge and mesh implementation.
 add_executable(far_frozen_water_mesh_test rendering/FarFrozenWaterMesh_test.cpp)
@@ -2732,6 +2740,13 @@ add_test(NAME StationDiscoveryNumericRefusals
 set_tests_properties(StationDiscoveryNumericRefusals PROPERTIES LABELS "world;tools" TIMEOUT 120)
 set_tests_properties(StationDiscoveryContract StationDiscoveryCliSmoke
     PROPERTIES LABELS "world;tools" TIMEOUT 120)
+
+add_test(NAME ActiveRegionTourCaptureContract
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_active_region_tour.py")
+add_test(NAME ActiveRegionTourEvidenceContract
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_check_active_region_tour.py")
+set_tests_properties(ActiveRegionTourCaptureContract ActiveRegionTourEvidenceContract
+    PROPERTIES LABELS "simulation;tools" TIMEOUT 30)
 
 add_test(NAME ActiveRegionCaptureContract
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_SOURCE_DIR}/tools/perf/test_capture_active_regions.py")
