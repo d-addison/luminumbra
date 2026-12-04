@@ -1276,6 +1276,24 @@ class TaintWorkBudgetTests(unittest.TestCase):
             result = findings(text)
         self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result))
 
+    def test_identity_chain_writing_each_predecessor_twice_is_linear(self):
+        # Every step writes its predecessor's output twice; an unmemoized identity check
+        # would need 2**35 evaluations for this chain.
+        head = "${{ github.event.pull_request.head.sha }}"
+        text = f'- id: s0\n  run: echo "a={head}" >> "$GITHUB_OUTPUT"\n'
+        for index in range(1, 36):
+            previous = "${{ steps.s%d.outputs.a }}" % (index - 1)
+            text += (f'- id: s{index}\n  run: |\n    echo "a={previous}" >> "$GITHUB_OUTPUT"\n'
+                     f'    echo "a={previous}" >> "$GITHUB_OUTPUT"\n')
+        document = checker.load_yaml(workflow(privileged_job("${{ steps.s35.outputs.a }}", before=text)))
+        taint = checker._Taint(document)
+        self.assertTrue(taint.exact_head_sha("${{ steps.s35.outputs.a }}", "build", None))
+        self.assertFalse(taint.exceeded)
+        self.assertLessEqual(taint.visits, 4 * 36)
+        limited = checker._Taint(document, budget=10)
+        self.assertFalse(limited.exact_head_sha("${{ steps.s35.outputs.a }}", "build", None))
+        self.assertTrue(limited.exceeded)
+
     def test_memoized_results_do_not_leak_between_scopes(self):
         text = workflow(
             """\

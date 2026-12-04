@@ -705,6 +705,7 @@ class _Taint:
         self.visits = 0
         self.exceeded = False
         self._memo: dict[tuple[str, int | None, str], frozenset[str]] = {}
+        self._exact_memo: dict[tuple[str, int | None, str], bool] = {}
 
     def _job_steps(self, job_id: str) -> list[dict[str, Any]]:
         job = _lookup(self.jobs, job_id)
@@ -901,9 +902,23 @@ class _Taint:
         if reference.lower() == PULL_REQUEST_HEAD_SHA:
             return True
         key = (str(job_id).lower(), id(step) if step is not None else None, reference.lower())
+        cached = self._exact_memo.get(key)
+        if cached is not None:
+            return cached
         if key in seen:
             return False
-        seen = seen | {key}
+        # Identity shares the taint work budget, and every node is resolved once: a chain of
+        # outputs that each write their predecessor twice must not fan out exponentially.
+        # A cycle can never prove identity, so a result computed inside one is still exact.
+        self.visits += 1
+        if self.visits > self.budget:
+            self.exceeded = True
+            return False
+        result = self._exact_resolve(reference, job_id, step, seen | {key})
+        self._exact_memo[key] = result
+        return result
+
+    def _exact_resolve(self, reference: str, job_id: str, step: dict[str, Any] | None, seen: frozenset[Any]) -> bool:
         needs = NEEDS_REFERENCE.fullmatch(reference)
         if needs:
             source_job, name = needs.groups()
