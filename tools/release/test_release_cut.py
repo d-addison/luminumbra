@@ -1691,7 +1691,17 @@ case "$tool:$1" in
   gh:run)
     test "$2" = list || exit 2
     test "$RUN_ERROR" = false || exit 1
-    printf '%s\n' "$EXISTING" ;;
+    if test -n "$RUN_JSON"; then
+      # The real CLI output shape: gh applies the --jq expression to this JSON.
+      query=
+      while test "$#" -gt 0; do
+        if test "$1" = --jq; then query=$2; fi
+        shift
+      done
+      printf '%s\n' "$RUN_JSON" | jq -r "$query"
+    else
+      printf '%s\n' "$EXISTING"
+    fi ;;
   gh:api)
     if test "$2" = -H; then
       # The helper download: the devel branch, through the contents API, written to stdout.
@@ -1739,7 +1749,7 @@ esac
                    "RELEASE_SIGNING_KEY": "configured", "SIGNER_NAME": "Release signer",
                    "SIGNER_EMAIL": "release@example.invalid", "GH_TOKEN": "configured",
                    "REMOTE_STATUS": "0", "RELEASE_ERROR": "false", "RUN_ERROR": "false",
-                   "HELPER_FAILURE": "", "EXISTING": "101\tcompleted\tsuccess",
+                   "HELPER_FAILURE": "", "RUN_JSON": "", "EXISTING": "101\tcompleted\tsuccess",
                    "RELEASES": json.dumps([dict(tagName=ResumeBuildTests.TAG, isDraft=True)]), **changes}
             env["LISTED_RELEASES"] = env["RELEASES"]
             if job == "cut":
@@ -1888,6 +1898,40 @@ esac
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertFalse(any(call[:4] == ["gh", "api", "--method", "POST"] for call in calls), calls)
                 self.assertEqual(output, f"run_id={expected}\n" if expected else "")
+
+    @staticmethod
+    def cli_run_list(status, conclusion):
+        """The JSON gh run list prints: unfinished runs carry conclusion "" (a string), never null."""
+        return json.dumps([dict(conclusion=conclusion, databaseId=101, status=status)])
+
+    def test_resume_cut_reuses_an_active_run_with_the_cli_empty_conclusion(self):
+        for status in ("queued", "in_progress", "waiting", "pending", "requested"):
+            for conclusion in ("", None):
+                with self.subTest(status=status, conclusion=conclusion):
+                    result, calls, output, _ = self.run_resume_step(
+                        "cut", RELEASES="[]", RUN_JSON=self.cli_run_list(status, conclusion))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output, "run_id=101\n")
+                    self.assertFalse(any(call[:4] == ["gh", "api", "--method", "POST"] for call in calls), calls)
+
+    def test_resume_cut_still_refuses_a_completed_run_without_a_conclusion(self):
+        for conclusion in ("", None):
+            with self.subTest(conclusion=conclusion):
+                result, calls, output, _ = self.run_resume_step(
+                    "cut", RELEASES="[]", RUN_JSON=self.cli_run_list("completed", conclusion))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(output, "")
+                self.assertFalse(any(call[:4] == ["gh", "api", "--method", "POST"] for call in calls), calls)
+
+    def test_resume_cut_cli_shape_keeps_completed_conclusions(self):
+        for conclusion, releases, expected in (
+                ("success", [dict(tagName=ResumeBuildTests.TAG, isDraft=True)], "101"),
+                ("success", [], "303"), ("failure", [], "303"), ("cancelled", [], "303")):
+            with self.subTest(conclusion=conclusion, releases=releases):
+                result, calls, output, _ = self.run_resume_step(
+                    "cut", RELEASES=json.dumps(releases), RUN_JSON=self.cli_run_list("completed", conclusion))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output, f"run_id={expected}\n")
 
     def test_resume_cut_active_absent_and_published_states(self):
         for changes, expected in ((dict(RELEASES="[]", EXISTING="101\tin_progress\tunknown"), "101"),

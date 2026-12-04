@@ -318,7 +318,7 @@ def unticked_items(body):
     after joining that paragraph, before its references can be extracted.
     """
     items = []
-    lines = mask_indented_code(sync.visible_body(body, fence_mark=FENCE_MARK).splitlines())
+    lines = mask_indented_code(sync.visible_body(body, fence_mark=FENCE_MARK, comments=True).splitlines())
     for index, line in enumerate(lines):
         if line.task is not None:
             parts = [line.task] + item_continuation(lines, index + 1, line.paragraph)

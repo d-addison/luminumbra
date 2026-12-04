@@ -346,6 +346,14 @@ SBOM attestation, and its attested predicate must equal the downloaded SPDX side
 replaced sidecar with a rewritten checksum file fails. Pass `--verdicts DIR` with the native
 `luminumbra.verdict.v1` files written by the engine's capture runs; see below.
 
+Before a package is attested or uploaded, each binary job in `release.yml` runs
+`check_binary_identity.py` against the staged install tree. It launches the installed
+`luminumbra_client_app` and `luminumbra_server_app` with `--version-json` and `--version`
+and fails unless both report the tag's version (exactly, or with `+<commit>` appended;
+a `-dev` build never matches) and a `git_sha` that is a prefix of the tag's commit, and
+agree with each other. A missing binary, a failed launch or a mismatch stops that job,
+so `publish-binaries` never runs.
+
 Use `--source-only` only to inspect a historical source-only release or a manual tag-push
 draft that lacks binaries; no workflow passes it. This explicit mode requires exactly the
 source archive, source SPDX file and `SHA256SUMS`, with the same source checksum,

@@ -138,6 +138,7 @@ PYTHON_TESTS = (
     "tools/release/test_release_cut.py",
     "tools/release/test_release_records.py",
     "tools/release/test_native_smoke.py",
+    "tools/release/test_check_binary_identity.py",
     "tools/release/test_validate_release_gates.py",
     "tools/assets/test_acquire.py",
     "tools/audio/test_bank_validate.py",
@@ -193,6 +194,7 @@ PYTHON_MODULES = {
     "tools/release/verify_release.py", "tools/release/validate_release_gates.py",
     "tools/release/release_cut.py", "tools/release/release_records.py",
     "tools/release/native_smoke.py",
+    "tools/release/check_binary_identity.py",
     "tools/release/resolve_release_target.py",
     "tools/assets/acquire.py",
     "tools/audio/bank_validate.py", "tools/persistence/save_receipt.py",
@@ -292,6 +294,7 @@ CI_ENTRYPOINTS = (
         "tools/release/verify_release.py",
         "tools/release/release_cut.py", "tools/release/release_records.py",
         "tools/release/native_smoke.py",
+        "tools/release/check_binary_identity.py",
         "tools/release/resolve_release_target.py",
     }
     | {path for path in AUTHORING_PYTHON_FILES

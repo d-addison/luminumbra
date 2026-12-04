@@ -243,9 +243,11 @@ jobs:
           # Active runs can still create their draft. Completed successful runs are reusable
           # only while their draft exists; other completed runs retry. A published release
           # needs no run, so a failed run lookup is passed on and refused later unless the
-          # release is published.
+          # release is published. The CLI prints an unfinished run's conclusion as "" (not
+          # null), so both are normalized to "unknown" for a run that has not completed; a
+          # completed run with no conclusion stays empty and is refused later.
           run_list_failed=false
-          existing=$(gh run list --workflow release.yml --branch "$TAG" --event workflow_dispatch --limit 1 --json databaseId,status,conclusion --jq '.[0] | if . == null then empty else [.databaseId, .status, (.conclusion // (if .status == "completed" then "" else "unknown" end))] | @tsv end') || run_list_failed=true
+          existing=$(gh run list --workflow release.yml --branch "$TAG" --event workflow_dispatch --limit 1 --json databaseId,status,conclusion --jq '.[0] | if . == null then empty else [.databaseId, .status, ((.conclusion // "") as $c | if $c != "" then $c elif .status == "completed" then "" else "unknown" end)] | @tsv end') || run_list_failed=true
           if test "$run_list_failed" = true || [[ "$existing" == *$'\n'* ]]; then
             run_list_failed=true
             existing=
