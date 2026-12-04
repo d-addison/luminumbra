@@ -1449,6 +1449,8 @@ TEST(WaterDeterminism, BootSessionSmallRadiusMatchesForcedFullPreparation) {
         EXPECT_EQ(early_stats.awake, 0u);
         EXPECT_EQ(full_stats.iterations, 241); // One backlog-init pass plus the full suffix.
         EXPECT_LT(early_stats.iterations, full_stats.iterations);
+        EXPECT_GT(early_stats.legacy_water_cells_stepped, 0u);
+        EXPECT_LE(early_stats.legacy_water_cells_stepped, full_stats.legacy_water_cells_stepped);
         RecordProperty("seed_" + std::to_string(seed) + "_first_post_init_pass",
                        early_stats.iterations - 1);
         WorldStreamingState early_state, full_state;
@@ -1470,6 +1472,142 @@ TEST(WaterDeterminism, BootSessionSmallRadiusMatchesForcedFullPreparation) {
         EXPECT_EQ(early_hash.capture->chunk, full_hash.capture->chunk);
         EXPECT_EQ(BootSettleDiagnostics(*early.GetWorldSystem(), *early.GetWaterSystem()),
                   BootSettleDiagnostics(*full.GetWorldSystem(), *full.GetWaterSystem()));
+    }
+    jobs.shutdown();
+}
+
+// Emit deterministic observations for calibrating issue #1592's boot budgets and goldens.
+// Independent full preparation must produce the same water bytes and authority hashes.
+TEST(WaterDeterminism, BootRiverPresetMatchesForcedFullPreparation) {
+    using namespace Luminumbra;
+    const HeadlessRoot root;
+    std::ifstream systems_input(fs::path(LUMINUMBRA_SOURCE_ROOT) / "data/common/systems.json");
+    if (!systems_input) {
+        FAIL() << "Cannot read shipping system configuration";
+    }
+    const auto shipping_systems = nlohmann::json::parse(systems_input);
+    std::ifstream schema_input(fs::path(LUMINUMBRA_SOURCE_ROOT) /
+                               "src/luminumbra_common/core/ConfigSchema.json");
+    if (!schema_input) {
+        FAIL() << "Cannot read system configuration schema";
+    }
+    const auto schema = nlohmann::json::parse(schema_input);
+    JobSystem jobs;
+    jobs.startup(1);
+    for (const bool regional : {false, true}) {
+        SCOPED_TRACE(regional ? "regional" : "controlled_legacy");
+        auto systems = shipping_systems;
+        if (!regional) {
+            for (const auto& key : schema.at("keys")) {
+                systems[key.at("section").get<std::string>()]
+                       [key.at("json_name").get<std::string>()]["enabled"] = false;
+            }
+        }
+        GameSession early, full;
+        for (auto* session : {&early, &full}) {
+            session->ApplySystemConfig(
+                luminumbra::core::SystemConfig::FromJsonString(systems.dump()));
+            if (!regional) {
+                session->SetFiniteHydrologyEnabled(false);
+                session->SetEcologyTuning({});
+                session->SetWildlifeFoliageTuning({});
+                session->SetThirstTuning({});
+                session->SetScavengingTuning({});
+                session->SetForagingTuning({});
+                session->SetReproductionTuning({});
+                session->SetCircadianAmplitude(1.0f);
+                session->SetPlantMutationRate(0.05f);
+            }
+            session->SetJobSystem(&jobs);
+            session->SetRootPath(root.root_string());
+            if (!session->CreateWorld("BootRiverPreset", "1337", "default")) {
+                FAIL() << "Cannot create river preset world";
+            }
+            auto* world = session->GetWorldSystem();
+            world->debug_set_streaming_radius_cap(1);
+            if (!regional) {
+                world->SetWaterHydrology(false, 0, 0);
+            }
+            if (!world->EnsureSurfaceReadyNear(
+                    session->GetMetadata().spawnPoint, session->GetPhysicsSystem(), 1, 1)) {
+                FAIL() << "Cannot prepare river preset surface";
+            }
+        }
+        GameSession::BootSettleStats early_stats, full_stats;
+        {
+            const BootSettleReferenceControl control("0");
+            if (!early.SettleInitialSimulation({}, early_stats)) {
+                FAIL() << "River preset settle refused";
+            }
+        }
+        {
+            const BootSettleReferenceControl control("1");
+            if (!full.SettleInitialSimulation({}, full_stats)) {
+                FAIL() << "River preset reference settle refused";
+            }
+        }
+        EXPECT_TRUE(early_stats.contract_ok());
+        EXPECT_FALSE(early_stats.water_settle_skipped);
+        EXPECT_GT(early_stats.water_chunks, 0u);
+        EXPECT_LE(early_stats.iterations, full_stats.iterations);
+        EXPECT_LE(early_stats.legacy_water_cells_stepped, full_stats.legacy_water_cells_stepped);
+        WorldStreamingState early_state, full_state;
+        for (const auto& chunk : early.GetWorldSystem()->snapshot_streamed_chunks()) {
+            if (!early_state.insert_chunk(chunk)) {
+                FAIL() << "Cannot capture river preset chunk";
+            }
+        }
+        for (const auto& chunk : full.GetWorldSystem()->snapshot_streamed_chunks()) {
+            if (!full_state.insert_chunk(chunk)) {
+                FAIL() << "Cannot capture river preset reference chunk";
+            }
+        }
+        const auto snapshot =
+            Persistence::SerializeWorldStreamingStateSnapshotJson(early_state, true);
+        EXPECT_EQ(snapshot,
+                  Persistence::SerializeWorldStreamingStateSnapshotJson(full_state, true));
+        const auto early_hash = early.CaptureAuthorityHashes();
+        const auto full_hash = full.CaptureAuthorityHashes();
+        if (!early_hash.capture) {
+            FAIL() << "River preset authority hash capture refused";
+        }
+        if (!full_hash.capture) {
+            FAIL() << "River preset authority hash capture refused";
+        }
+        EXPECT_EQ(early_hash.capture->sub.water, full_hash.capture->sub.water);
+        EXPECT_EQ(early_hash.capture->chunk, full_hash.capture->chunk);
+        const auto diagnostics =
+            BootSettleDiagnostics(*early.GetWorldSystem(), *early.GetWaterSystem());
+        EXPECT_EQ(diagnostics,
+                  BootSettleDiagnostics(*full.GetWorldSystem(), *full.GetWaterSystem()));
+        if (!regional) {
+            EXPECT_GT(early_stats.awake, 0u);
+            EXPECT_GT(early_stats.legacy_water_cells_stepped, 0u);
+            std::size_t river_source_cells = 0;
+            for (const auto& chunk : early.GetWorldSystem()->snapshot_streamed_chunks()) {
+                river_source_cells += static_cast<std::size_t>(
+                    std::count_if(chunk->water_src_mm.begin(),
+                                  chunk->water_src_mm.end(),
+                                  [](std::int32_t source) { return source > 0; }));
+            }
+            EXPECT_GT(river_source_cells, 0u);
+        } else {
+            EXPECT_EQ(early_stats.legacy_water_cells_stepped, 0u);
+        }
+        const nlohmann::json observation{
+            {"iterations", early_stats.iterations},
+            {"water_chunks", early_stats.water_chunks},
+            {"awake", early_stats.awake},
+            {"uninited", early_stats.uninited},
+            {"water_settle_skipped", early_stats.water_settle_skipped},
+            {"legacy_water_cells_stepped", early_stats.legacy_water_cells_stepped},
+            {"snapshot_fnv1a64",
+             Core::Fnv1a64(snapshot.data(), snapshot.size(), Core::kFnv1a64StandardBasis)},
+            {"water", early_hash.capture->sub.water},
+            {"chunk", early_hash.capture->chunk},
+            {"diagnostics", diagnostics}};
+        RecordProperty(regional ? "regional_boot_observation" : "legacy_boot_observation",
+                       observation.dump());
     }
     jobs.shutdown();
 }
