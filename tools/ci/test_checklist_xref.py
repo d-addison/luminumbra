@@ -477,14 +477,109 @@ class ReviewFollowupTests(unittest.TestCase):
         self.assertEqual(report.unticked, 1)
         self.assertEqual([finding.text for finding in report.findings], ["real #201"])
 
-    def test_quote_depth_decrease_ends_item_and_same_depth_continues(self):
-        self.assertEqual(xref.unticked_items("> - [ ] quoted item \x231\nplain text #200\n"), ["quoted item \x231"])
+    def test_quote_depth_decrease_is_lazy_and_same_depth_continues(self):
+        self.assertEqual(xref.unticked_items("> - [ ] quoted item \x231\nplain text #200\n"),
+                         ["quoted item \x231 plain text #200"])
         self.assertEqual(xref.unticked_items("> - [ ] quoted item \x231\n> same depth #200\n"),
                          ["quoted item \x231 same depth #200"])
         self.assertEqual(xref.unticked_items("> - [ ] quoted item \x231\n>   ```\n>   hidden #2\n"
                                             ">   ```\n>   after fence #200\n"),
                          ["quoted item \x231 after fence #200"])
-        self.assertEqual(xref.unticked_items("> > - [ ] deeper #1\n> shallower #200\n"), ["deeper #1"])
+        self.assertEqual(xref.unticked_items("> > - [ ] deeper #1\n> shallower #200\n"),
+                         ["deeper #1 shallower #200"])
+
+    def test_quote_lazy_issue_example_and_container_depths(self):
+        self.assertEqual(xref.unticked_items("> - [ ] ship #200\nand #201"), ["ship #200 and #201"])
+        for body in ("> > - [ ] a #1\n> b #200", "> > - [ ] a #1\nb #200",
+                     "> > - [ ] a #1\n>   b #200", "> > - [ ] a #1\n  b #200",
+                     "> - parent\n>   - [ ] a #1\n  b #200",
+                     "> - [ ] a #1\n    b #200", "> - [ ] a #1\n    - [ ] b #200"):
+            with self.subTest(body=body):
+                suffix = "- [ ] b #200" if "    - [ ] b" in body else "b #200"
+                self.assertEqual(xref.unticked_items(body), ["a #1 " + suffix])
+
+    def test_quote_depth_drop_real_boundaries_end_paragraph(self):
+        self.assertEqual(xref.unticked_items("> - [ ] a #1\nlazy #200\n2. stop #201"), ["a #1 lazy #200"])
+        for boundary in ("\n", ">\n", "# h #200", "***", "- b #200", "-", "2. b #200", "2.",
+                         "> > b #200", "```\nhidden #200\n```"):
+            with self.subTest(boundary=boundary):
+                self.assertEqual(xref.unticked_items("> - [ ] a #1\n" + boundary + "\nlater #201"), ["a #1"])
+        self.assertEqual(xref.unticked_items("> - [ ] a #1\n2. [ ] separate #200"),
+                         ["a #1", "separate #200"])
+
+    def test_quote_inside_list_preserves_ancestor_offsets(self):
+        self.assertEqual(xref.unticked_items("- parent\n  > note\n\n    - [ ] task \x23200"), ["task \x23200"])
+        for parent, quote, offset in (("- parent", "  > note", 2),
+                                      ("- parent\n  - child", "    > note", 4),
+                                      ("1. parent", "   > note", 3),
+                                      ("1. parent\n   1. child", "      > note", 6),
+                                      ("- parent", "  > > note", 2)):
+            with self.subTest(parent=parent, quote=quote):
+                prefix = parent + "\n" + quote + "\n\n"
+                for extra in (2, 3):
+                    self.assertEqual(xref.unticked_items(prefix + " " * (offset + extra) + "- [ ] task \x23200"),
+                                     ["task \x23200"])
+                self.assertEqual(xref.unticked_items(prefix + " " * (offset + 4) + "- [ ] code #200"), [])
+        self.assertEqual(xref.unticked_items("- parent\n  > note\n > outside\n\n    - [ ] code #200"), [])
+
+    def test_deep_lists_survive_quotes_and_many_blank_lines(self):
+        depth = 120
+        body = "\n".join("  " * level + "- parent" for level in range(depth))
+        body += "\n  " + "> " * 80 + "note\n" + "\n" * 8000
+        body += "    - [ ] nested #200"
+        self.assertEqual(xref.unticked_items(body), ["nested #200"])
+
+    def test_html_comment_blocks_hide_retired_items(self):
+        self.assertEqual(xref.unticked_items("<!--\n- [ ] retired #200\n-->"), [])
+        for body in ("<!--\n- [ ] retired #200\n\n- [ ] swallowed #201",
+                     "> <!--\n> - [ ] retired #200\n> -->",
+                     "- parent\n  <!--\n  - [ ] retired #200\n  -->"):
+            with self.subTest(body=body):
+                self.assertEqual(xref.unticked_items(body), [])
+        self.assertEqual(xref.unticked_items("> <!--\n> - [ ] retired #200\n-->\n- [ ] real #201"), ["real #201"])
+        self.assertEqual(xref.unticked_items("- parent\n  <!--\n- [ ] real #201"), ["real #201"])
+
+    def test_one_line_comment_blocks_interrupt_lazy_items(self):
+        for comment in ("<!-- x -->", "<!-->", "<!--->"):
+            with self.subTest(comment=comment):
+                self.assertEqual(xref.unticked_items("> - [ ] a #1\n" + comment + "\nlazy #200"), ["a #1"])
+                self.assertEqual(xref.unticked_items(comment + "\n- [ ] real #201"), ["real #201"])
+
+    def test_inline_comments_hide_references_and_allow_literal_unclosed_openers(self):
+        self.assertEqual(xref.unticked_items("- [ ] ship <!-- retired #200 --> now #201"), ["ship now #201"])
+        for comment in ("<!-->", "<!--->", "<!-- #200 -- -- #201 -->"):
+            with self.subTest(comment=comment):
+                self.assertEqual(xref.unticked_items("- [ ] " + comment), [""])
+        self.assertEqual(xref.unticked_items("- [ ] a <!-- unclosed #200"), ["a <!-- unclosed #200"])
+        self.assertEqual(xref.unticked_items("- [ ] a <!-- #200 --> b <!-- unclosed #201"),
+                         ["a b <!-- unclosed #201"])
+
+    def test_inline_comment_spans_lazy_continuation(self):
+        self.assertEqual(xref.unticked_items("> - [ ] ship <!-- retired #200\nand #201 --> now #202"), ["ship now #202"])
+
+    def test_comment_blocks_end_items_and_code_delimiters_stay_literal(self):
+        self.assertEqual(xref.unticked_items("- [ ] a #1\n  <!--\n  hidden #200\n  -->\n  after #201"),
+                         ["a #1"])
+        self.assertEqual(xref.unticked_items("```\n<!--\n```\n- [ ] real #200"), ["real #200"])
+        self.assertEqual(xref.unticked_items("- [ ] `<!--` real #200"), ["\0 real #200"])
+        self.assertEqual(xref.unticked_items("> - [ ] a #1\n    <!-- #200 -->"), ["a #1"])
+        self.assertEqual(xref.unticked_items("    <!--\n\n- [ ] real #200"), ["real #200"])
+        self.assertEqual(xref.unticked_items("- [ ] a #1\n      <!-- #200 --> lazy #201"), ["a #1 lazy #201"])
+        for boundary in ("# heading #200", "---", "<!-- #200 -->"):
+            with self.subTest(boundary=boundary):
+                self.assertEqual(xref.unticked_items(
+                    "- [ ] a #1\n  ```\n  hidden #2\n  ```\n  " + boundary + "\n  after #201"), ["a #1"])
+
+    def test_quote_lazy_reference_keeps_report_incomplete_and_comments_cost_no_lookup(self):
+        api = XrefApi([tracking(1, "> - [ ] ship #200\nand #201\n\n- [ ] <!-- retired #202 -->")],
+                      {200: ("issue", "closed", None), 201: ("issue", "open", None)})
+        report = scan(api)
+        (finding,) = report.findings
+        self.assertEqual(finding.text, "ship #200 and #201")
+        self.assertFalse(finding.complete)
+        self.assertEqual(finding.pending, ((201, "open"),))
+        self.assertEqual(report.unticked, 2)
+        self.assertEqual(api.lookups(), ["/issues/200", "/issues/201"])
 
     def test_combined_budgets_fit_and_detector_rejects_excess(self):
         def assert_safe():
