@@ -325,7 +325,9 @@ class ScanTextTests(unittest.TestCase):
             ("posix", "(a --f)", [["a", "--f"]]),
             ("posix", "a --f > out b 2>&1 | c &> log; d >&2 & e", [["a", "--f", "b"], ["c"], ["d"], ["e"]]),
             ("posix", "a && b || c; d |& e", [["a"], ["b"], ["c"], ["d"], ["e"]]),
-            ("posix", "a $(b --x) `c` <Seconds> # gone; z", [["a"], ["b", "--x"], ["`c`", "<Seconds>"]]),
+            # A substitution stays one argument of its command; its body is validated as nested commands before it.
+            ("posix", "a $(b --x) `c` <Seconds> # gone; z", [["b", "--x"], ["a", "$(b --x)", "`c`", "<Seconds>"]]),
+            ("posix", "x=$(b $(c)) \"$(d 'e)')\" f", [["c"], ["b", "$(c)"], ["d", "e)"], ["x=$(b $(c))", "$(d 'e)')", "f"]]),
             ("posix", "a\nb", [["a"], ["b"]]),
             ("powershell", "x @('a','b c', \"d\" ,e) 'it''s' \"x`\"y\" \"p\"\"q\" a` b",
              [["x", "a", "b c", "d", "e", "it's", 'x"y', 'p"q', "a b"]]),
@@ -503,17 +505,29 @@ class ScanTextTests(unittest.TestCase):
 
     def test_a_wrappers_own_flag_does_not_satisfy_a_nested_launch(self):
         # 7 and 9: the flag must be an argument of the nested client command, not of the wrapper.
+        # bash -c and cmd /c do not append the wrapper's later arguments to the command string.
         bad = [f'bash -c "./{APP} --no-audio" --hidden-window',
                f"sh -c './{APP} --no-audio' x --hidden-window",
-               f'ssh host "./{APP} --no-audio" --hidden-window',
                f'ssh host --hidden-window "./{APP} --no-audio"',
                f'ssh -o Opt=--hidden-window host "./{APP} --no-audio"',
-               f'eval "./{APP} --no-audio" --hidden-window',
-               f"pwsh -Command \"& ./{APP} --no-audio\" --hidden-window",
                f'cmd /c "./{APP} --no-audio" --hidden-window']
         good = [f'bash -c "./{APP} --no-audio --hidden-window" extra',
                 f'ssh host "./{APP} --no-audio --hidden-window"',
                 f'ssh host --hidden-window-ignored "./{APP} --hidden-window"']
+        self.check(bad, good, names=("tools/x.sh", "docs/a.md"))
+
+    def test_wrappers_that_append_their_arguments_validate_the_joined_command(self):
+        # Follow-up 2: ssh, eval and powershell -Command join their arguments with spaces, so a later
+        # argument reaches the client as one of its own.
+        good = [f'ssh host "./{APP} --no-audio" --hidden-window',
+                f"ssh -p 22 host './{APP}' --hidden-window",
+                f'eval "./{APP} --no-audio" --hidden-window',
+                f'pwsh -Command "& ./{APP} --no-audio" --hidden-window']
+        bad = [f'ssh host "./{APP} --no-audio"',
+               f'ssh host "./{APP} --no-audio" extra',
+               f"ssh host ./{APP} --render-benchmark \\'out --hidden-window\\'",
+               f'eval "./{APP} --no-audio" extra',
+               f'pwsh -Command "& ./{APP} --no-audio" extra']
         self.check(bad, good, names=("tools/x.sh", "docs/a.md"))
 
     def test_segmentation_follows_the_selected_shells_escapes(self):
@@ -562,6 +576,128 @@ class ScanTextTests(unittest.TestCase):
         # Text arguments are never commands.
         self.check([], [f'echo "ssh host ./{APP} --no-audio"', f"printf '%s' bash -c './{APP} --no-audio'"],
                    names=("tools/x.sh",))
+
+    def test_command_substitution_keeps_its_enclosing_assignment_and_command(self):
+        # Follow-up 1: a substitution is part of its command, so the assignment is tracked and flags after it count.
+        self.check([f"client=$(command -v {APP}); $client --no-audio",
+                    f"./{APP} $(echo x) --no-audio",
+                    f"./{APP} --title $(echo --hidden-window)",
+                    f'./{APP} --title "$(echo --hidden-window)"',
+                    f"echo $(./{APP} --no-audio)",
+                    f'x="$(./{APP} --no-audio)"',
+                    f"./{APP} $(echo $(./{APP} --no-audio)) --hidden-window"],
+                   [f"client=$(command -v {APP}); $client --no-audio --hidden-window",
+                    f"./{APP} $(echo x) --hidden-window",
+                    f"./{APP} --hidden-window $(echo x)",
+                    f"./{APP} --title $(echo 'a)b') --hidden-window",
+                    f"echo $(./{APP} --hidden-window)",
+                    f"client=$(echo x); $client --no-audio"],
+                   names=("tools/x.sh", "docs/a.md"))
+        self.assertEqual(self.flagged("tools/x.sh", f"client=$(command -v {APP})\n$client\n"), [2])
+        self.assertEqual(self.flagged("tools/x.sh", f"client=$(command -v {APP})\n$client --hidden-window\n"), [])
+
+    def test_windows_command_line_applies_backslash_parity_before_quotes(self):
+        # Follow-up 3: an even number of backslashes before a quote leaves the quote as a delimiter.
+        target = f"./{APP}.exe"
+        dir_arg = '--runtime-artifact-dir "C:\\my dir\\\\"'
+        odd_arg = '--runtime-artifact-dir "C:\\my dir\\\\\\" --hidden-window'
+        good = [f"Start-Process {target} -ArgumentList '{dir_arg} --hidden-window'",
+                f"Start-Process {target} -ArgumentList '--out C:\\a\\b --hidden-window'",
+                f"Start-Process {target} -ArgumentList '--out \"C:\\a\\\\\\\\\" --hidden-window'"]
+        bad = [f"Start-Process {target} -ArgumentList '{odd_arg}'",
+               f"Start-Process {target} -ArgumentList '{dir_arg}'",
+               f"Start-Process {target} -ArgumentList '--out \"C:\\a\\\\\\\\\\\" --hidden-window'"]
+        self.check(bad, good, names=("tools/x.ps1",))
+        self.assertEqual(lint._split_command_line('a\\"b c\\\\"d e\\\\\\"f" g'), (['a"b', 'c\\d e\\"f', 'g'], True))
+        self.assertEqual(lint._split_command_line('x\\\\y "q\\\\" z'), (['x\\\\y', "q\\", "z"], True))
+
+    def test_wrapper_switches_without_values_do_not_hide_the_launch(self):
+        # Follow-up 4: sudo -E and env -i are switches; options that take a value still consume it.
+        bad = [f"sudo -E ./{APP} --no-audio", f"env -i ./{APP} --no-audio", f"sudo -E ./{APP}",
+               f"sudo -E -u me ./{APP} --no-audio", f"sudo -Eu me ./{APP} --no-audio",
+               f"env -i FOO=1 ./{APP} --no-audio", f"nohup -- ./{APP} --no-audio",
+               f"timeout -k 5 10 ./{APP} --no-audio", f"sudo -E env -i ./{APP}",
+               f"wsl -d Ubuntu -e ./{APP} --no-audio", f"xvfb-run -a ./{APP} --no-audio"]
+        good = [f"sudo -E ./{APP} --hidden-window", f"env -i ./{APP} --hidden-window",
+                f"sudo -E -u me ./{APP} --hidden-window", f"env -i FOO=1 ./{APP} --hidden-window",
+                f"nohup -- ./{APP} --hidden-window", f"timeout -k 5 10 ./{APP} --hidden-window",
+                f"xvfb-run -a ./{APP} --hidden-window",
+                # The binary as the value of another option of a wrapped runner is still not a launch.
+                f"sudo -E python run.py --client ./{APP} --out out", f"env -i python run.py --client ./{APP}",
+                f"sudo -u ./{APP} id", f"sudo -E command -v {APP}", f"command -v ./{APP}"]
+        self.check(bad, good, names=("tools/x.sh", "docs/a.md"))
+
+    def test_text_programs_are_exempt_before_direct_launch_recognition(self):
+        # Follow-up 5: echo, printf and the like print their arguments; an executable substitution still runs.
+        good = [f"echo ./{APP} --no-audio", f"echo ./{APP}", f"printf '%s\\n' ./{APP} --no-audio",
+                f"cat ./{APP} --no-audio", f"sudo echo ./{APP} --no-audio", f"echo $(./{APP} --hidden-window)",
+                f"echo {APP} --no-audio >> notes.txt"]
+        bad = [f"echo $(./{APP} --no-audio)", f"echo ./{APP} --no-audio; ./{APP} --no-audio",
+               f"echo hi && ./{APP}", f"echo ./{APP} | ./{APP} --no-audio"]
+        self.check(bad, good, names=("tools/x.sh", "docs/a.md"))
+        self.check([], [f"echo ./{APP}.exe --no-audio", f"Write-Host ./{APP}.exe --no-audio"], names=("tools/x.ps1",))
+
+    def test_nested_payloads_invoking_tracked_client_variables_are_validated(self):
+        # Follow-up 6: the payload names no binary text, only a variable that holds the client path.
+        bad = [f"client=./{APP}\nbash -c '\"$client\" --no-audio'",
+               f"client=./{APP}\nbash -c \"$client --no-audio\"",
+               f"client=./{APP}\nssh host '$client --no-audio'",
+               f"client=./{APP}\nsh -c '${{client}}'",
+               f"client=./{APP}\neval \"$client --no-audio\""]
+        good = [f"client=./{APP}\nbash -c '\"$client\" --no-audio --hidden-window'",
+                f"client=./{APP}\nbash -c \"$client --hidden-window\"",
+                f"client=./{APP}\nbash -c 'echo hi'",
+                f"client=other\nbash -c '\"$client\" --no-audio'"]
+        for name in ("tools/x.sh", "docs/a.md"):
+            for command in bad + good:
+                number = 3 if name.endswith(".md") and command in bad else None
+                text = fence(command) if name.endswith(".md") else command + "\n"
+                with self.subTest(name=name, command=command):
+                    found = self.flagged(name, text)
+                    self.assertEqual(bool(found), command in bad)
+        self.assertEqual(self.flagged("tools/x.sh", bad[0] + "\n"), [2])
+        self.assertEqual(self.flagged("tools/x.ps1", f"$exe = '{APP}.exe'\npwsh -Command '& $exe --no-audio'\n"), [2])
+        self.assertEqual(self.flagged("tools/x.ps1", f"$exe = '{APP}.exe'\npwsh -Command '& $exe --hidden-window'\n"), [])
+
+    def test_a_leading_redirection_is_not_a_prompt(self):
+        # Follow-up 7: only `$ ` and a PowerShell prompt are stripped; `> out.log ./client` redirects stdout.
+        bad = [f"> out.log ./{APP}", f"> out.log ./{APP} --no-audio", f">> out.log ./{APP}", f"2> err.log ./{APP}",
+               f"$ > out.log ./{APP}", f"$ ./{APP}", f"$ $ ./{APP} --no-audio"]
+        good = [f"> out.log ./{APP} --hidden-window", f"$ ./{APP} --hidden-window",
+                f"> out.log echo ./{APP}"]
+        self.check(bad, good, names=("tools/x.sh", "docs/a.md"))
+        for command in (f"PS C:\\work> .\\{APP}.exe --no-audio", f"PS> .\\{APP}.exe --no-audio"):
+            with self.subTest(command=command):
+                self.assertEqual(self.flagged("docs/a.md", fence(command)), [2])
+                self.assertEqual(self.flagged("docs/a.md", fence(command + " --hidden-window")), [])
+        self.assertEqual(lint._strip_prompt("> out.log ./x"), "> out.log ./x")
+        self.assertEqual(lint._strip_prompt("  $ ./x"), "./x")
+        self.assertEqual(lint._strip_prompt("PS C:\\w> ./x"), "./x")
+
+    def test_shell_markers_inside_quoted_or_escaped_text_do_not_select_powershell(self):
+        # Follow-up 8: a quoted `; Start-Process` or `& x` is text, so the POSIX lexer applies and the later
+        # @( ) is not an array that supplies the flag.
+        bad = [f"echo 'x; Start-Process y' && ./{APP} --a @('x','--hidden-window')",
+               f"./{APP} --title 'a; Start-Process b' @('--hidden-window')",
+               f'./{APP} --title "a | Start-Process b" @(\'--hidden-window\')',
+               f"./{APP} --title a\\;Start-Process @('--hidden-window')",
+               f"./{APP} --title 'it'\\''s; saps x' @('--hidden-window')",
+               f"./{APP} --title 'a & x' --note 'PS C:> y' @('--hidden-window')"]
+        good = [f"echo hi; Start-Process ./{APP} -ArgumentList '--a','--hidden-window'",
+                f"echo 'quoted; text'; Start-Process ./{APP} -ArgumentList '--a','--hidden-window'",
+                f"& ./{APP} @('--a','--hidden-window')"]
+        for name in ("tools/x.txt", "docs/a.md"):
+            for command in bad:
+                body = "```\n" + command + "\n```\n" if name == "docs/a.md" else command + "\n"
+                with self.subTest(expect="report", name=name, command=command):
+                    self.assertEqual(self.flagged(name, body), [2 if name == "docs/a.md" else 1])
+            for command in good:
+                body = "```\n" + command + "\n```\n" if name == "docs/a.md" else command + "\n"
+                with self.subTest(expect="pass", name=name, command=command):
+                    self.assertEqual(self.flagged(name, body), [])
+        self.assertFalse(lint._starts_in_powershell("echo 'x; Start-Process y'"))
+        self.assertTrue(lint._starts_in_powershell("echo x; Start-Process y"))
+        self.assertTrue(lint._starts_in_powershell("Start-Process y"))
 
     def test_bare_qa_launch_is_reported(self):
         self.assertEqual(self.flagged("docs/a.md", fence(f"build/debug/bin/{QA}")), [2])
