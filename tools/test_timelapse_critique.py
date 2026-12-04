@@ -287,7 +287,7 @@ class TemporalTests(unittest.TestCase):
             water = dict(above_horizon_triangles=0, tilted_above_horizon_triangles=0,
                          near_vertical_triangles=0, triangles=4, unaudited_chunks=0)
             owed = {'horizon_glow': (glow, ('predawn_glow',)),
-                    'horizon_row_step_excess': (0.0, ('night_horizon_row_step',)),
+                    'horizon_row_step_excess': (0.0, ('night_horizon_row_step', 'night_horizon_bright_band')),
                     'water_mesh_horizon': (water, ('water_above_horizon', 'water_near_vertical'))}
             for key, (value, checks) in owed.items():
                 records = [{'sun_elevation_degrees': -30.0}, {'sun_elevation_degrees': -30.0, key: value}]
@@ -331,17 +331,20 @@ class TemporalTests(unittest.TestCase):
             sys.path.pop(0)
         self.assertEqual({key: set(checks) for key, checks in tc.BAND_CHECK_INPUTS.items()},
                          {'horizon_glow': {'predawn_glow'},
-                          'horizon_row_step_excess': {'night_horizon_row_step'},
+                          'horizon_row_step_excess': {'night_horizon_row_step', 'night_horizon_bright_band'},
                           'water_mesh_horizon': {'water_above_horizon', 'water_near_vertical'}})
         glow = dict(judged=True, excess_rgb=[0, 0, 0], excess_luma=0.0, chroma_ratio=0.0,
                     peak_column_fraction=0.0)
         water = dict(above_horizon_triangles=0, tilted_above_horizon_triangles=0,
                      near_vertical_triangles=0, triangles=4, unaudited_chunks=0)
         base = {'sun_elevation_degrees': -30.0, 'horizon_glow': None, 'horizon_row_step_excess': None,
-                'horizon_bright_band_excess': None, 'water_mesh_horizon': None}
+                'horizon_bright_band_excess': None, 'water_mesh_horizon': None,
+                'horizon_band_unsupported': False}
         for inputs in ({}, {'horizon_glow': glow}, {'horizon_row_step_excess': 0.1},
                        {'water_mesh_horizon': water},
-                       {'horizon_glow': glow, 'horizon_row_step_excess': 0.1, 'water_mesh_horizon': water}):
+                       {'horizon_glow': glow, 'horizon_row_step_excess': 0.1, 'water_mesh_horizon': water},
+                       {'horizon_band_unsupported': True},
+                       {'horizon_band_unsupported': True, 'water_mesh_horizon': water}):
             with self.subTest(inputs=sorted(inputs)):
                 records = [dict(base), dict(base, **inputs)]
                 self.assertEqual(set(tc.owed_band_checks(records)),
