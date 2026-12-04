@@ -8,10 +8,12 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -920,30 +922,67 @@ class PathGateTests(unittest.TestCase):
         for command in commands:
             self.assertTrue((ROOT / command[0]).is_file(), command)
 
+def wait_until_gone(pid, seconds=5.0):
+    """Whether pid is gone within seconds; a delivered SIGKILL takes a moment to take effect."""
+    deadline = time.monotonic() + seconds
+    while pid_alive(pid):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
 class FakeProcess:
-    """A stand-in for subprocess.Popen whose exit is driven by terminate() or kill()."""
+    """A stand-in for subprocess.Popen driven by the signals the lane delivers.
+
+    A stubborn process ignores SIGINT and SIGTERM; SIGKILL always ends it. The calls list
+    records the signals in order. wait() never sleeps: an unfinished process times out at once.
+    """
 
     def __init__(self, stubborn=False):
         self.stubborn = stubborn
         self.exited = threading.Event()
         self.calls = []
 
-    def terminate(self):
-        self.calls.append("terminate")
-        if not self.stubborn:
+    def deliver(self, name):
+        self.calls.append(name)
+        if name == "SIGKILL" or not self.stubborn:
             self.exited.set()
 
-    def kill(self):
-        self.calls.append("kill")
-        self.exited.set()
+    def poll(self):
+        return -9 if self.exited.is_set() else None
 
     def wait(self, timeout=None):
         if not self.exited.is_set():
             if timeout is not None:
                 raise subprocess.TimeoutExpired("fake", timeout)
             self.exited.wait(10)
-        self.calls.append("wait")
-        return -15
+        return -9
+
+
+def fake_signals():
+    """Route the lane's signalling helpers to FakeProcess.deliver()."""
+    return (patch.object(gate, "_interrupt", lambda process: process.deliver("SIGINT")),
+            patch.object(gate, "_stop_tree",
+                         lambda process, force: process.deliver("SIGKILL" if force else "SIGTERM")))
+
+
+def pid_alive(pid):
+    """Whether pid is a live process; a zombie waiting to be reaped counts as gone."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[0]
+        return state != "Z"
+    except FileNotFoundError:
+        return False
+    except (OSError, IndexError):
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 class PythonTestsRunnerTests(unittest.TestCase):
@@ -1094,8 +1133,10 @@ class PythonTestsRunnerTests(unittest.TestCase):
 
         out, err = io.StringIO(), io.StringIO()
         threads_before = threading.active_count()
+        interrupt_patch, stop_patch = fake_signals()
         with patch.object(gate, "_run_python_test_buffered", runner), \
                 patch.object(gate, "as_completed", interrupting_as_completed), \
+                interrupt_patch, stop_patch, \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = gate.run_python_tests(self.root, [(name,) for name in names], jobs,
                                          serial_only=tuple((name,) for name in serial_only))
@@ -1111,8 +1152,10 @@ class PythonTestsRunnerTests(unittest.TestCase):
         # Only the two active tests ever started: the queued ones were cancelled and
         # the serial-only test never ran.
         self.assertEqual(started, ["a", "b"])
+        # A process that exits on the graceful interrupt is never sent SIGTERM; only the
+        # final sweep of its process group follows.
         for name in ("a", "b"):
-            self.assertEqual(processes[name].calls, ["terminate", "wait"], name)
+            self.assertEqual(processes[name].calls, ["SIGINT", "SIGKILL"], name)
         self.assertIn("interrupted", err)
         self.assertNotIn("Slowest python test files", out)
         self.assertNotIn("failed:", err)
@@ -1121,8 +1164,8 @@ class PythonTestsRunnerTests(unittest.TestCase):
         code, started, processes, out, err = self.run_interrupted_lane(["a", "b", "c"], stubborn=("a",))
         self.assertEqual(code, 130)
         self.assertEqual(started, ["a", "b"])
-        self.assertEqual(processes["a"].calls, ["terminate", "kill", "wait"])
-        self.assertEqual(processes["b"].calls, ["terminate", "wait"])
+        self.assertEqual(processes["a"].calls, ["SIGINT", "SIGTERM", "SIGKILL"])
+        self.assertEqual(processes["b"].calls, ["SIGINT", "SIGKILL"])
 
     def test_interrupt_in_serial_only_tail_exits_130(self):
         def runner(root, command, processes):
@@ -1142,17 +1185,181 @@ class PythonTestsRunnerTests(unittest.TestCase):
         processes = gate.ActiveProcesses()
         processes.stop()
         late = FakeProcess()
-        with self.assertRaises(gate.LaneInterrupted):
+        interrupt_patch, stop_patch = fake_signals()
+        with interrupt_patch, stop_patch, self.assertRaises(gate.LaneInterrupted):
             processes.register(late)
-        self.assertEqual(late.calls, ["terminate", "wait"])
+        self.assertEqual(late.exited.is_set(), True)
+        self.assertEqual(late.calls, ["SIGINT", "SIGKILL"])
 
     def test_released_process_is_not_terminated_by_stop(self):
         processes = gate.ActiveProcesses()
         finished = FakeProcess()
         processes.register(finished)
         processes.release(finished)
-        processes.stop()
+        interrupt_patch, stop_patch = fake_signals()
+        with interrupt_patch, stop_patch:
+            processes.stop()
         self.assertEqual(finished.calls, [])
+
+    # ---- Real processes: the interrupt must reach the whole tree of each test. ----
+
+    POSIX_ONLY = unittest.skipUnless(os.name == "posix", "process groups and signals are POSIX only")
+
+    def interrupt_once_started(self, markers, failsafe=30.0):
+        """An as_completed stand-in that raises KeyboardInterrupt once every marker file exists."""
+        def interrupting_as_completed(futures):
+            deadline = time.monotonic() + failsafe
+            while not all((self.root / marker).exists() for marker in markers):
+                self.assertLess(time.monotonic(), deadline, f"{markers} never appeared")
+                time.sleep(0.02)
+            raise KeyboardInterrupt
+            yield  # pragma: no cover - makes this a generator like as_completed
+        return interrupting_as_completed
+
+    def run_real_interrupted_lane(self, commands, markers, jobs=2):
+        out, err = io.StringIO(), io.StringIO()
+        begin = time.monotonic()
+        with patch.object(gate, "as_completed", self.interrupt_once_started(markers)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = gate.run_python_tests(self.root, commands, jobs)
+        return code, time.monotonic() - begin, out.getvalue(), err.getvalue()
+
+    def kill_leftovers(self, *names):
+        """Clean up after a broken run, so a red test does not leave writers behind."""
+        for name in names:
+            path = self.root / name
+            if path.exists():
+                with contextlib.suppress(ValueError, OSError):
+                    os.kill(int(path.read_text()), signal.SIGKILL)
+
+    @POSIX_ONLY
+    def test_interrupt_stops_descendants_that_hold_the_output_pipe(self):
+        # The test starts a continuous file writer in its own process group. The writer
+        # inherits the captured stdout, which on the old code kept the lane hanging after the
+        # test was terminated, and survived it.
+        script = self.script("test_tree.py", (
+            "import pathlib, subprocess, sys, time\n"
+            "root = pathlib.Path(__file__).parent\n"
+            "writer = subprocess.Popen([sys.executable, '-c',\n"
+            "    'import sys, time\\n'\n"
+            "    'out = open(sys.argv[1], \"a\")\\n'\n"
+            "    'for _ in range(400):\\n'\n"
+            "    '    out.write(\"x\"); out.flush(); time.sleep(0.05)\\n',\n"
+            "    str(root / 'writer.out')])\n"
+            "(root / 'writer.pid').write_text(str(writer.pid))\n"
+            "while not (root / 'writer.out').exists() or not (root / 'writer.out').stat().st_size:\n"
+            "    time.sleep(0.02)\n"
+            "(root / 'tree.up').write_text('x')\n"
+            "time.sleep(60)\n"))
+        self.addCleanup(self.kill_leftovers, "writer.pid")
+        code, elapsed, out, err = self.run_real_interrupted_lane([script], ["tree.up", "writer.pid"], jobs=2)
+        self.assertEqual(code, 130, out + err)
+        self.assertLess(elapsed, 15.0, "the interrupt waited on the writer holding the pipe")
+        writer = int((self.root / "writer.pid").read_text())
+        self.assertTrue(wait_until_gone(writer), "the descendant outlived the interrupt")
+        size = (self.root / "writer.out").stat().st_size
+        time.sleep(0.3)
+        self.assertEqual((self.root / "writer.out").stat().st_size, size, "the writer kept writing")
+
+    @POSIX_ONLY
+    def test_interrupt_lets_test_cleanup_run_before_any_kill(self):
+        # The test owns a detached tree (its own session, so no group signal reaches it)
+        # and stops it from a KeyboardInterrupt handler that takes a moment. The handler
+        # must run to the end: it is the only thing that can stop the detached tree.
+        script = self.script("test_cleanup.py", (
+            "import os, pathlib, signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+            "root = pathlib.Path(__file__).parent\n"
+            "detached = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+            "    start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "(root / 'detached.pid').write_text(str(detached.pid))\n"
+            "(root / 'cleanup.up').write_text('x')\n"
+            "try:\n"
+            "    time.sleep(60)\n"
+            "except KeyboardInterrupt:\n"
+            "    (root / 'cleanup.began').write_text('x')\n"
+            "    time.sleep(0.6)\n"
+            "    os.killpg(detached.pid, signal.SIGKILL)\n"
+            "    detached.wait()\n"
+            "    (root / 'cleanup.done').write_text('x')\n"))
+        self.addCleanup(self.kill_leftovers, "detached.pid")
+        code, elapsed, out, err = self.run_real_interrupted_lane([script], ["cleanup.up", "detached.pid"])
+        self.assertEqual(code, 130, out + err)
+        self.assertTrue((self.root / "cleanup.began").exists(), "the test never saw the interrupt")
+        self.assertTrue((self.root / "cleanup.done").exists(), "the test was killed during its cleanup")
+        self.assertTrue(wait_until_gone(int((self.root / "detached.pid").read_text())))
+        self.assertLess(elapsed, 20.0)  # Only bounds a hang; cleanup.done proves no early kill.
+
+    @POSIX_ONLY
+    def test_cancelling_many_stubborn_processes_waits_for_one_shared_deadline(self):
+        count, grace = 6, 2.0
+        stubborn = (
+            "import pathlib, signal, sys, time\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "pathlib.Path(sys.argv[1]).write_text('x')\n"
+            "time.sleep(60)\n")
+        processes = gate.ActiveProcesses()
+        started = []
+        for index in range(count):
+            marker = self.root / f"stubborn{index}.up"
+            process = subprocess.Popen([sys.executable, "-c", stubborn, str(marker)],
+                                       stdin=subprocess.DEVNULL, start_new_session=True)
+            self.addCleanup(process.kill)
+            processes.register(process)
+            started.append((process, marker))
+        for _, marker in started:
+            deadline = time.monotonic() + 30
+            while not marker.exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
+        begin = time.monotonic()
+        processes.stop(grace)
+        elapsed = time.monotonic() - begin
+        for process, _ in started:
+            self.assertIsNotNone(process.poll(), "a process was left running")
+        # One grace for SIGINT, one for SIGTERM, then the kill; one grace per process would
+        # take count * grace for each phase, at least 12 seconds here.
+        self.assertGreaterEqual(elapsed, grace)
+        self.assertLess(elapsed, 2 * grace + 4.0, f"{elapsed:.1f}s is not one shared deadline")
+
+    @POSIX_ONLY
+    def test_a_descendant_holding_the_pipe_does_not_hang_a_finished_test(self):
+        # The test exits at once but leaves a writer in its group that keeps the pipe open.
+        script = self.script("test_leaky.py", (
+            "import pathlib, subprocess, sys\n"
+            "root = pathlib.Path(__file__).parent\n"
+            "leaked = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "(root / 'leaked.pid').write_text(str(leaked.pid))\n"
+            "print('test body done')\n"))
+        self.addCleanup(self.kill_leftovers, "leaked.pid")
+        begin = time.monotonic()
+        with patch.object(gate, "PIPE_DRAIN_SECONDS", 0.5):
+            code, out, err = self.run_lane([script], "--jobs", "2")
+        self.assertEqual(code, 0, out + err)
+        self.assertLess(time.monotonic() - begin, 20.0)
+        self.assertIn("test body done", out)
+        self.assertTrue(wait_until_gone(int((self.root / "leaked.pid").read_text())))
+
+    @POSIX_ONLY
+    def test_a_detached_descendant_holding_the_pipe_cannot_hang_the_lane(self):
+        # A descendant that left the group (setsid) cannot be signalled by the lane. The
+        # output is then reported as read so far instead of waiting for it.
+        script = self.script("test_escapee.py", (
+            "import pathlib, subprocess, sys\n"
+            "root = pathlib.Path(__file__).parent\n"
+            "escapee = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+            "    start_new_session=True)\n"
+            "(root / 'escapee.pid').write_text(str(escapee.pid))\n"
+            "print('test body done')\n"))
+        self.addCleanup(self.kill_leftovers, "escapee.pid")
+        begin = time.monotonic()
+        with patch.object(gate, "PIPE_DRAIN_SECONDS", 0.3), patch.object(gate, "PIPE_ABANDON_SECONDS", 0.3):
+            code, out, err = self.run_lane([script], "--jobs", "2")
+        self.assertEqual(code, 0, out + err)
+        self.assertLess(time.monotonic() - begin, 20.0)
+        self.assertIn("test body done", out)
+        self.assertIn("output truncated", out)
 
     def test_serial_mode_does_not_catch_interrupts(self):
         with patch.object(gate.subprocess, "run", side_effect=KeyboardInterrupt), \
