@@ -739,11 +739,14 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
                 const auto bytes = UploadBytes(entry.completion->mesh());
                 if (!bytes || *bytes > limits.upload_bytes) {
                     invalid = &entry;
+                } else if (*bytes > limits.upload_bytes - result.upload_bytes) {
+                    // Frame bytes come first: a completion that cannot upload
+                    // this frame is never released for lack of memory either,
+                    // since worker charges may free room before the next frame.
+                    deferred = true;
                 } else if (!fits_at(pool, used, *bytes)) {
                     if (!farthest_blocked || GeometricallyBefore(*farthest_blocked, entry))
                         farthest_blocked = &entry;
-                } else if (*bytes > limits.upload_bytes - result.upload_bytes) {
-                    deferred = true;
                 } else {
                     auto& slot = fitting[grows(entry, *bytes) ? 1 : 0];
                     if (!slot || GeometricallyBefore(entry, *slot))
@@ -759,7 +762,8 @@ FarVolumeFrameResult FarVolumeResidency::AdvanceFrame(double x,
                 refused = !upload(n, *entry, *UploadBytes(entry->completion->mesh()));
                 continue;
             }
-            // A fitting upload only waits for frame bytes; no latch before it.
+            // An upload that waits for frame bytes holds every latch: no release
+            // or eviction is decided while one is deferred.
             if (deferred || !farthest_blocked)
                 break;
             // No retained completion fits. Admit the nearest one that settled

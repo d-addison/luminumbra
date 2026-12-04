@@ -427,6 +427,59 @@ TEST_P(FarVolumeResidencyMotion, TightUploadHeadroomKeepsGeometricallyNearestRea
     }
 }
 
+TEST(FarVolumeResidency, MemoryBlockedCompletionDefersWhenEarlierUploadsSpendFrameBytes) {
+    JobSystem jobs;
+    jobs.startup(2);
+    const auto parent = Wanted({5, -1, 0});
+    const auto earlier = Wanted({5, 0, 0});
+    const auto blocked = Wanted({4, -1, 0});
+    FarVolumeTierMemory memory(Budgets());
+    FarVolumeResidency owner(jobs, memory, Limits());
+    ASSERT_TRUE(owner.ReplaceWanted(std::array{parent}));
+    ASSERT_TRUE(WaitReady(owner, std::array{parent}, Producer()));
+    ASSERT_EQ(owner.AdvanceFrame(0, 0, {0, 1, 0}, {}, {}).uploaded, 1u);
+    ASSERT_TRUE(owner.ReplaceWanted(std::array{parent, earlier, blocked}));
+    ASSERT_TRUE(WaitReady(owner, std::array{earlier, blocked}, Producer(true)));
+    const auto earlier_bytes = Observation(owner, earlier.identity.key).ready_upload_bytes;
+    const auto blocked_bytes = Observation(owner, blocked.identity.key).ready_upload_bytes;
+    ASSERT_GT(earlier_bytes, 0u);
+    ASSERT_GT(blocked_bytes, 1u);
+    auto* pool = memory.Pool(4);
+    ASSERT_NE(pool, nullptr);
+    ASSERT_GE(pool->limit() - pool->used(), blocked_bytes - 1);
+    // One byte short of the blocked completion, with no settled tier-4 victim.
+    FarVolumeMemoryLease pressure(*pool);
+    const auto held = pool->limit() - pool->used() - (blocked_bytes - 1);
+    ASSERT_TRUE(pressure.TryCharge(held));
+    ASSERT_LT(pool->limit() - pool->used(), blocked_bytes);
+    // The earlier tier uploads first and leaves fewer frame bytes than the
+    // blocked completion needs, while upload attempts remain.
+    std::size_t calls = 0;
+    const auto first =
+        owner.AdvanceFrame(0, 0, {0, 3, earlier_bytes + blocked_bytes - 1}, {}, Backend(calls));
+    CheckFrameWork(first);
+    EXPECT_EQ(first.uploaded, 1u);
+    EXPECT_EQ(first.upload_attempts, 1u);
+    EXPECT_EQ(first.rejected, 0u);
+    EXPECT_EQ(first.evicted, 0u);
+    EXPECT_EQ(calls, 1u);
+    EXPECT_EQ(Observation(owner, earlier.identity.key).eligibility, FarVolumeEligibility::Settled);
+    // Deferred, not latched: the completion keeps its CPU result for a later frame.
+    const auto deferred = Observation(owner, blocked.identity.key);
+    EXPECT_EQ(deferred.eligibility, FarVolumeEligibility::Ready);
+    EXPECT_EQ(deferred.ready_upload_bytes, blocked_bytes);
+    EXPECT_EQ(owner.Resource(blocked.identity.key), nullptr);
+    // A worker scratch release frees memory before the next frame.
+    pressure.Uncharge(held);
+    const auto second = owner.AdvanceFrame(0, 0, {0, 3, 32ULL * 1024 * 1024}, {}, Backend(calls));
+    CheckFrameWork(second);
+    EXPECT_EQ(second.uploaded, 1u);
+    EXPECT_EQ(second.rejected, 0u);
+    EXPECT_EQ(calls, 2u);
+    EXPECT_EQ(Observation(owner, blocked.identity.key).eligibility, FarVolumeEligibility::Settled);
+    EXPECT_NE(owner.Resource(blocked.identity.key), nullptr);
+}
+
 namespace {
 enum class ReplacementScenario {
     BothUploads,
