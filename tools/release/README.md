@@ -354,6 +354,20 @@ a `-dev` build never matches) and a `git_sha` that is a prefix of the tag's comm
 agree with each other. A missing binary, a failed launch or a mismatch stops that job,
 so `publish-binaries` never runs.
 
+Binary packages install `bin/`, `data/`, `res/` and `worlds/` beneath the same
+package root. This lets both the client and headless server discover resources
+from ancestors of their executable directories, including when launched from
+another working directory. The committed `data/audio/*.bank.json` metadata is
+included; `res/audio` and capture directories are excluded. For issue #1550,
+`validate_package.py` checks both TGZ and ZIP archive metadata before publication:
+every packaged client and server must have all runtime sentinels as regular files
+under one ancestor inside the archive. The validator reads the sentinel paths
+from `RuntimeRoot.cpp` and refuses disagreement between automatic and explicit
+root discovery. Version identity checks alone do not resolve resources. No
+existing cheap startup mode resolves resources and exits without a window or
+simulation, so this gate uses archive inspection; extracted native startup
+qualification remains pending.
+
 Use `--source-only` only to inspect a historical source-only release or a manual tag-push
 draft that lacks binaries; no workflow passes it. This explicit mode requires exactly the
 source archive, source SPDX file and `SHA256SUMS`, with the same source checksum,
@@ -766,9 +780,8 @@ them. A different accepted producing workflow must update `RECORD_PRODUCERS` in
 
 ## Automated native Windows smoke (gate 6)
 
-`native_smoke.py` runs the build-tree client from the repository checkout. The
-package excludes audio directories needed by the runtime-root sentinel, so a
-packaged client is not suitable. Use `luminumbra_client_qa_app`: the shipping
+`native_smoke.py` runs the build-tree client from the repository checkout. Use
+`luminumbra_client_qa_app` for its persistence scenarios: the shipping
 `luminumbra_client_app` rejects `--scenario` with exit code 6, while the existing
 QA target links the persistence harness. The workflow builds that QA target and
 the record names and hashes it. The QA target is available with

@@ -395,9 +395,9 @@ if(ENABLE_BINARY_RELEASES)
   install(TARGETS luminumbra_client_app luminumbra_server_app
           RUNTIME DESTINATION bin)
   install(DIRECTORY data res worlds
-          DESTINATION share/luminumbra
-          PATTERN "audio" EXCLUDE
-          PATTERN "captures" EXCLUDE)
+          DESTINATION .
+          REGEX "/res/audio(/|$)" EXCLUDE
+          REGEX "/captures(/|$)" EXCLUDE)
   install(FILES README.md LICENSE THIRD_PARTY_LICENSES.md SECURITY.md
           DESTINATION share/doc/luminumbra)
   set(CPACK_PACKAGE_NAME "luminumbra")
