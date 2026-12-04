@@ -12,7 +12,8 @@ python3 tools/release/generate_sbom.py --archive dist/luminumbra-0.3.0-source.ta
 python3 -m pip install -r tools/release/requirements-sbom.txt
 python3 tools/release/validate_sbom.py dist/luminumbra-0.3.0-source.spdx.json \
   --archive dist/luminumbra-0.3.0-source.tar.gz \
-  --source-date-epoch "$SOURCE_DATE_EPOCH"
+  --source-date-epoch "$SOURCE_DATE_EPOCH" \
+  --package-name luminumbra-source --package-version 0.3.0
 ```
 
 The release workflow uses the exact signed tag's commit committer timestamp as
@@ -54,8 +55,13 @@ paths, complete `DESCRIBES`/`CONTAINS` relationships, package verification code,
 content-derived namespace, and exact archive members and checksums. The required
 `--source-date-epoch` supplies the tagged commit's committer timestamp. The validator
 rejects any inventory that differs from the byte-stable regeneration for that epoch
-using the package name/version recorded in the inventory and the archive, including altered creation
-metadata or extra fields. It also requires canonical JSON bytes, including key order,
+and the archive, including altered creation metadata or extra fields. The required
+`--package-name` and `--package-version` are supplied independently of the inventory:
+the release workflow and the release verifier derive them from the tag (`luminumbra-source`
+and the tag without its leading `v`). The validator regenerates from those values, never from the
+document, and fails with a message naming the field when the package name, package version or
+document name differs, so a coordinated rewrite of name, version, document name and namespace
+cannot pass. It also requires canonical JSON bytes, including key order,
 whitespace and the final newline. It is not a
 general-purpose validator for every SPDX document shape. Its pinned Python
 dependencies are release tooling only. These test commands do not download anything:

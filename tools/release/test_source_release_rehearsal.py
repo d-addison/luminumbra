@@ -48,7 +48,8 @@ class SourceReleaseRehearsalTests(unittest.TestCase):
             generate = [sys.executable, "-B", str(Path(generator.__file__)), "--archive", str(archive),
                         "--name", "luminumbra-source", "--version", "9.9.9", "--output", str(sbom)]
             validator = [sys.executable, "-B", str(Path(generator.__file__).with_name("validate_sbom.py")),
-                         str(sbom), "--archive", str(archive), "--source-date-epoch", epoch]
+                         str(sbom), "--archive", str(archive), "--package-name", "luminumbra-source",
+                         "--package-version", "9.9.9", "--source-date-epoch", epoch]
             made = subprocess.run(generate, cwd=temp, env=env, capture_output=True, text=True)
             self.assertEqual(made.returncode, 0, made.stderr)
             good = sbom.read_bytes()
@@ -87,6 +88,29 @@ class SourceReleaseRehearsalTests(unittest.TestCase):
                 with self.subTest(corruption=label):
                     self.assertEqual(failed.returncode, 1, failed.stderr)
                     self.assertIn("SBOM validation: FAIL", failed.stderr)
+
+            # A coordinated identity rewrite is a fully self-consistent regeneration (name, version,
+            # document name and namespace all agree), so only the tag-derived arguments can refute it.
+            for label, (name, version), field in (("package name", ("luminumbra-foreign", "9.9.9"), "package name"),
+                                                  ("package version", ("luminumbra-source", "9.9.8"),
+                                                   "package version"),
+                                                  ("name and version", ("luminumbra-foreign", "9.9.8"),
+                                                   "package name")):
+                forged_generate = list(generate)
+                forged_generate[forged_generate.index("--name") + 1] = name
+                forged_generate[forged_generate.index("--version") + 1] = version
+                forged = subprocess.run(forged_generate, cwd=temp, env=env, capture_output=True, text=True)
+                self.assertEqual(forged.returncode, 0, forged.stderr)
+                self.assertNotEqual(sbom.read_bytes(), good)
+                with self.subTest(corruption=f"rewritten {label}"):
+                    own = list(validator)
+                    own[own.index("--package-name") + 1] = name
+                    own[own.index("--package-version") + 1] = version
+                    consistent = subprocess.run(own, cwd=temp, env=env, capture_output=True, text=True)
+                    self.assertEqual(consistent.returncode, 0, consistent.stderr)
+                    failed = subprocess.run(validator, cwd=temp, env=env, capture_output=True, text=True)
+                    self.assertEqual(failed.returncode, 1, failed.stderr)
+                    self.assertIn(f"SBOM validation: FAIL - {field} mismatch", failed.stderr)
 
 
 if __name__ == "__main__":

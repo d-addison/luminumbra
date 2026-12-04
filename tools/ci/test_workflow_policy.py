@@ -4674,6 +4674,11 @@ class WorkflowPublishedReleasePolicyTests(unittest.TestCase):
         step = step.split("- name: Attest source artifacts", 1)[0]
         self.assertIn("tools/release/validate_sbom.py", step)
         self.assertIn('--source-date-epoch "$(git show -s --format=%ct "${GITHUB_REF_NAME}^{commit}")"', step)
+        # The package identity is derived from the tag, matching the generate step, never from the inventory.
+        self.assertIn("--package-name luminumbra-source", step)
+        self.assertIn('--package-version "${GITHUB_REF_NAME#v}"', step)
+        generate = workflow.split("tools/release/generate_sbom.py \\\n", 1)[1].split("--output", 1)[0]
+        self.assertIn('--name luminumbra-source --version "${GITHUB_REF_NAME#v}"', generate)
 
     def workflow(self):
         path = ROOT / ".github/workflows/verify-release.yml"
