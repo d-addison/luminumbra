@@ -2894,8 +2894,11 @@ void EncodeChunkRecords(std::vector<ChunkEncodeWork>& work) {
             auto& counts = SaveWork();
             for (const auto& item : items) {
                 counts.owners_serialized += item.serialized ? 1u : 0u;
-                counts.clean_siblings_serialized +=
-                    item.serialized && !item.chunk->is_voxel_data_dirty() ? 1u : 0u;
+                // A sibling is clean only when neither voxel nor water state is dirty, matching
+                // the two dirty dimensions the save selection recognises.
+                const bool dirty =
+                    item.chunk->is_voxel_data_dirty() || item.chunk->is_water_state_dirty();
+                counts.clean_siblings_serialized += item.serialized && !dirty ? 1u : 0u;
                 counts.bytes_compressed += item.bytes_compressed;
             }
         }
