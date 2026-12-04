@@ -26,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -139,6 +140,32 @@ class ScaledChildSuites(unittest.TestCase):
                 for value in ("0", "0.5", "-3", "abc", "nan", "inf"):
                     with self.assertRaisesRegex(ValueError, SCALE_VARIABLE):
                         module.child_timeout(2, {SCALE_VARIABLE: value})
+
+
+class ShaderScanCostClock(unittest.TestCase):
+    """The naming suite's linear-scan bound must count CPU time, not time spent waiting for a CPU."""
+
+    def test_time_waiting_for_a_cpu_does_not_count_against_the_bound(self):
+        naming = load_suite(ROOT / "tools/ci/test_check_naming.py")
+        case = naming.ShaderScanCostTests("test_reused_layout_close_does_not_rematch_the_same_suffix")
+        # Sleeping stands in for a starved scheduler: the scan is not running, the clock is.
+        stall = case.BOUND_SECONDS + 0.3
+        result, seconds = case.timed(lambda text: time.sleep(stall) or text, "x")
+        self.assertEqual(result, "x")
+        self.assertLess(seconds, case.BOUND_SECONDS)
+
+    def test_cpu_spent_in_the_scan_still_counts(self):
+        naming = load_suite(ROOT / "tools/ci/test_check_naming.py")
+        case = naming.ShaderScanCostTests("test_reused_layout_close_does_not_rematch_the_same_suffix")
+
+        def spin(text):
+            end = time.process_time() + 0.2
+            while time.process_time() < end:
+                pass
+            return text
+
+        _result, seconds = case.timed(spin, "x")
+        self.assertGreaterEqual(seconds, 0.2)
 
 
 if __name__ == "__main__":
