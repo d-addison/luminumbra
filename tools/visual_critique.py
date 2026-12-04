@@ -23,7 +23,7 @@ ground-truth labels + engine-side counters (foliage_draws, particle_draws,
 lightning_active, ...). The objective metrics below are computed from pixels so
 they are an INDEPENDENT check on the engine counters and on the rendered look.
 """
-import sys, os, json
+import sys, os, json, math
 import numpy as np
 from PIL import Image
 
@@ -49,14 +49,43 @@ T = {
     # terrain -> ~0 at any time of day; a detailed surface carries visible relative
     # contrast. The floor is judged only on down-pitched daytime-clear cells because
     # eye-level horizon views legitimately minify distant terrain. Its fixture is pinned
-    # by tools/test_visual_critique.py.
-    "fidelity_relative_detail_min": 0.08,  # |Laplacian|/luma floor (light-independent)
+    # by tools/test_visual_critique.py. Calibration on native 3840x1600 down35 clear
+    # sweep captures (summer, 13 sweeps, 39 cells) gave healthy ground detail ranges:
+    # dawn 0.0692-0.0790, noon 0.0598-0.0611, dusk 0.0545-0.0555 (13 cells each).
+    # The old 0.08 floor would reject every healthy cell. Floors 0.04/0.0344/0.04
+    # retain at least 1.36x healthy margin. Gaussian blur on real full-size PNGs
+    # passes at sigma 1 output pixel and flags at sigma 2 for all three times.
+    # No real blurry capture existed: this value is bracketed rather than fitted.
+    # Real-capture scores are pinned by tools/test_visual_critique_gate.py.
+    "fidelity_relative_detail_min": 0.04,  # |Laplacian|/luma floor (light-independent)
     # Per-time-of-day raking scale on the fidelity floor: overhead noon light casts less
     # micro-shadow than raking dawn/dusk light on the same texture, so noon's bar is lower
     # (sun-elevation awareness; see the LOW_TEXTURE_DETAIL gate). Missing tod -> 1.0.
-    "raking_floor_scale": {"dawn": 1.0, "noon": 0.7, "dusk": 1.0},
+    "raking_floor_scale": {"dawn": 1.0, "noon": 0.86, "dusk": 1.0},
     "fidelity_luma_floor": 8.0,            # eps for the division; below this a cell is too dark to judge
     "fidelity_detail_min": 8.0,            # RAW |Laplacian| floor — telemetry only now (light-coupled; superseded)
+    # Issue #1536: three native sweeps separate straight sky steps from trees:
+    # weakest seam supports 16.5% of rows; strongest clean candidate supports
+    # 12.9%. Require BOTH persistence and a column/median contrast ratio.
+    "seam_column_ratio": 10.0,
+    "seam_run_fraction": 0.145,
+    "seam_row_ratio": 6.0,
+    "seam_row_floor": 1.0,       # summed 8-bit RGB; quantization must not be a step
+    "seam_column_floor": 0.01,
+    "seam_edge_columns": 4,
+    # A seam column must also out-step its own neighbourhood: the mean step over
+    # columns 3..8 either side, times this ratio. The glow around a lightning bolt
+    # is a broad steep gradient (every neighbour steps alike), not a seam. On the
+    # four native sweeps: weakest seam 1.14, strongest clean cell 0.75 (storms <= 0.75).
+    "seam_local_window": 8,
+    "seam_local_gap": 2,
+    "seam_local_ratio": 3.0,
+    "sky_band_start": 0.02,
+    "sky_band_end": 0.30,
+    # Issue #1516: red-dome sweep has >=2 blue-starved thirds in all four
+    # dusk level/up clear cells; corrected sweeps have zero starved thirds.
+    "dusk_blue_red_min": 0.40,
+    "dusk_starved_thirds": 2,
 }
 
 # Flags that BLOCK the gate in --strict mode. All objective defect flags are
@@ -72,6 +101,8 @@ HARD_FLAGS = {
     "CLOUDS_FLAT_NO_STRUCTURE",
     "AURORA_AT_DUSK",
     "FOLIAGE_SPARSE",
+    "SKY_VERTICAL_SEAM",
+    "DUSK_DOME_NO_BLUE",
 }
 
 # Visual-FIDELITY-FLOOR flags (owner principle: minimum realistic fidelity at the
@@ -87,6 +118,104 @@ FIDELITY_FLAGS = {
     "LOW_TEXTURE_DETAIL",
 }
 
+# At 400px reference height, native 3840x1600 clear down35 captures score
+# dawn/noon/dusk 0.070/0.060/0.055; sigma-4 blur scores 0.014/0.011/0.021.
+# This scale separates texture from broad terrain shape. Smaller frames stay native.
+DETAIL_REFERENCE_HEIGHT = 400
+
+# SkyDeckMetrics.h issue #1519 native calibration; keep these bounds in sync.
+SKY_DECK_MAX_LOW_ANISOTROPY = 0.38
+SKY_DECK_MIN_HIGH_CONTRAST = 0.08
+SKY_DECK_MIN_CLOUD_COVERAGE = 0.75
+# SkyBandMetrics.h provisional issue #1547 audit bounds, pending native confirmation.
+SKY_BAND_CLEAR_CLOUD_COVERAGE_MAX = 0.6
+HORIZON_ROW_STEP_MAX_EXCESS = 0.75
+HORIZON_BRIGHT_BAND_MAX_EXCESS = 10.0
+AURORA_STEP_MAX_EXCESS = 1.0
+HORIZON_STEP_SLACK = 0.25  # render_smoke_test WorstSingleRowStepExcess
+AURORA_STEP_SLACK = 0.5
+SKY_BAND_MIN_DIMENSION = 8  # SkyBandMetrics.h input minimum
+SKY_BAND_DOWNSAMPLE = 4  # SkyBandMetrics.h 4x box filter
+HORIZON_BAND_TOP_FRACTION = 0.20  # SkyBandMetrics.h issue #1547 framing
+HORIZON_BRIGHT_BAND_ROWS = 8  # SkyBandMetrics.h issue #1547 framing
+AURORA_BAND_TOP_PERCENT = 2  # SkyBandMetrics.h existing seam framing
+AURORA_BAND_BOTTOM_PERCENT = 30  # SkyBandMetrics.h existing seam framing
+SKY_STEP_NEIGHBOUR_RADIUS = 2  # render_smoke_test WorstSingleRowStepExcess
+SKY_BAND_MAX_DIMENSION = 4096  # SkyBandMetrics.h bounded RGB8 contract
+HARD_FLAGS.update({"SKY_DECK_STREAKS_NATIVE", "SKY_DECK_FLAT_NATIVE", "HORIZON_ROW_STEP",
+                   "HORIZON_BRIGHT_BAND", "AURORA_PANEL_STEPS"})
+
+
+def isolated_step(values, slack):
+    steps = np.abs(np.diff(values))
+    if not len(steps):
+        return None, None
+    # At most 1023 steps, five neighbours per candidate, no quadratic scratch.
+    excess = []
+    for i, value in enumerate(steps):
+        neighbours = [steps[j] for j in range(max(0, i-SKY_STEP_NEIGHBOUR_RADIUS), min(len(steps), i+SKY_STEP_NEIGHBOUR_RADIUS+1)) if j != i]
+        excess.append(float(value) - (2*max(neighbours, default=0) + slack))
+    index = int(np.argmax(excess))
+    return excess[index], (index+1)/len(values)
+
+
+def capture_band_metrics(a, m):
+    """Native 4x box reduction, top-counted rows, plus manifest measurements."""
+    metrics, flags = {}, set()
+    h, w = a.shape[:2]
+    angle, tod = m.get("angle"), m.get("tod")
+    level = angle in ("yaw120", "yaw240")
+    coverage = m.get("cloud_coverage", 0.0)
+    coverage = coverage if isinstance(coverage, (int, float)) and math.isfinite(coverage) else 0.0
+    deck = bool(m.get("storm")) and coverage >= SKY_DECK_MIN_CLOUD_COVERAGE and angle in ("yaw120", "yaw240", "up25")
+    horizon = level and (tod == "night" or m.get("storm") or coverage >= SKY_DECK_MIN_CLOUD_COVERAGE)
+    bright = horizon and coverage >= SKY_DECK_MIN_CLOUD_COVERAGE
+    aurora = tod == "night" and not m.get("storm") and coverage < SKY_BAND_CLEAR_CLOUD_COVERAGE_MAX and angle in ("yaw120", "yaw240", "up25")
+    rules = (("deck_low_aniso", "SKY_DECK_STREAKS_NATIVE", SKY_DECK_MAX_LOW_ANISOTROPY, deck and level and m.get("deck_judged"), False),
+             ("deck_high_cv", "SKY_DECK_FLAT_NATIVE", SKY_DECK_MIN_HIGH_CONTRAST, deck and m.get("deck_judged"), True),
+             ("horizon_row_step_excess", "HORIZON_ROW_STEP", HORIZON_ROW_STEP_MAX_EXCESS, horizon, False),
+             ("horizon_bright_band_excess", "HORIZON_BRIGHT_BAND", HORIZON_BRIGHT_BAND_MAX_EXCESS, bright, False),
+             ("aurora_column_step_excess", "AURORA_PANEL_STEPS", AURORA_STEP_MAX_EXCESS, aurora, False))
+    for key, flag, bound, eligible, below in rules:
+        value = m.get(key)
+        metrics[key+"_native"] = value
+        if eligible and isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            if (value < bound if below else value > bound):
+                flags.add(flag)
+    metrics["aurora_worst_column_fraction_native"] = m.get("aurora_worst_column_fraction")
+    for key in ("horizon_row_step_excess", "horizon_bright_band_excess", "aurora_column_step_excess", "aurora_worst_column_fraction"):
+        metrics[key+"_pixel"] = None
+    if (not horizon and not aurora) or min(h, w) < SKY_BAND_MIN_DIMENSION or max(h, w) > SKY_BAND_MAX_DIMENSION:
+        return metrics, flags
+    rows, columns = h//SKY_BAND_DOWNSAMPLE, w//SKY_BAND_DOWNSAMPLE
+    # At most 4096^2 source pixels and 1024^2 reduced samples. Widen the
+    # reduction accumulator without making a full-frame float64 copy.
+    reduced = a[:rows*SKY_BAND_DOWNSAMPLE, :columns*SKY_BAND_DOWNSAMPLE].reshape(rows, SKY_BAND_DOWNSAMPLE, columns, SKY_BAND_DOWNSAMPLE, 3).mean(axis=(1, 3), dtype=np.float64)
+    plane = luma(reduced)
+    if horizon:
+        begin, end = int((0.5*h-HORIZON_BAND_TOP_FRACTION*h)/SKY_BAND_DOWNSAMPLE), int(0.5*h/SKY_BAND_DOWNSAMPLE)
+        if end-begin >= 2:
+            values = np.median(plane[begin:end], axis=1)
+            step, _ = isolated_step(values, HORIZON_STEP_SLACK)
+            band = float(values[-HORIZON_BRIGHT_BAND_ROWS:].max() - np.median(values[:len(values)//2]))
+            metrics["horizon_row_step_excess_pixel"] = step
+            if bright:
+                metrics["horizon_bright_band_excess_pixel"] = band
+            if step > HORIZON_ROW_STEP_MAX_EXCESS:
+                flags.add("HORIZON_ROW_STEP")
+            if bright and band > HORIZON_BRIGHT_BAND_MAX_EXCESS:
+                flags.add("HORIZON_BRIGHT_BAND")
+    if aurora:
+        begin, end = rows*AURORA_BAND_TOP_PERCENT//100, rows*AURORA_BAND_BOTTOM_PERCENT//100
+        if end > begin:
+            step, position = isolated_step(plane[begin:end].mean(axis=0), AURORA_STEP_SLACK)
+            metrics["aurora_column_step_excess_pixel"] = step
+            metrics["aurora_worst_column_fraction_pixel"] = position
+            if step > AURORA_STEP_MAX_EXCESS:
+                flags.add("AURORA_PANEL_STEPS")
+    return metrics, flags
+
+
 def luma(a):  # a: HxWx3 uint8
     return (0.2126*a[...,0] + 0.7152*a[...,1] + 0.0722*a[...,2])
 
@@ -99,6 +228,26 @@ def detail_energy(L):
         return 0.0
     lap = np.abs(4.0*L[1:-1, 1:-1] - L[:-2, 1:-1] - L[2:, 1:-1] - L[1:-1, :-2] - L[1:-1, 2:])
     return float(lap.mean())
+
+def reference_detail_energy(L, image_height):
+    """Ground Laplacian after integer box reduction to the reference scale.
+
+    Choose the factor from the full capture height, not the ground-third height.
+    Partial edge boxes average their actual pixels, retaining the whole region.
+    Work and temporary storage are bounded by the input ground pixels.
+    """
+    factor = max(1, (image_height + DETAIL_REFERENCE_HEIGHT//2) // DETAIL_REFERENCE_HEIGHT)
+    if factor == 1:
+        return detail_energy(L)
+    if L.shape[0] < 3 or L.shape[1] < 3:
+        return 0.0
+    rows = np.arange(0, L.shape[0], factor)
+    cols = np.arange(0, L.shape[1], factor)
+    reduced = np.add.reduceat(np.add.reduceat(L, cols, axis=1), rows, axis=0)
+    row_sizes = np.minimum(factor, L.shape[0] - rows)
+    col_sizes = np.minimum(factor, L.shape[1] - cols)
+    reduced = reduced / row_sizes[:, None] / col_sizes[None, :]
+    return detail_energy(reduced)
 
 def load(p):
     return np.asarray(Image.open(p).convert("RGB"), dtype=np.float32)
@@ -121,6 +270,45 @@ def isolated_green_mask(a):
     nb /= 4.0
     outlier = L > nb + 30
     return green & outlier
+
+def sky_step_metrics(a):
+    """Score a fixed column's row support in the 2--30% band.
+
+    Run fraction is the fraction of band rows supporting that same column,
+    allowing cloud/tree occlusion. Curved tree silhouettes spread their support
+    across columns. Work and temporary storage are bounded by the band pixels.
+    Column names identify the pixel on the right of the step.
+    """
+    h, w = a.shape[:2]
+    band = a[int(h*T["sky_band_start"]):int(h*T["sky_band_end"])]
+    edge = T["seam_edge_columns"]
+    if not len(band) or w <= 2*edge + 1:
+        return {"sky_seam_column": None, "sky_seam_run_fraction": 0.0,
+                "sky_seam_column_ratio": 0.0, "sky_seam_score": 0.0}
+    full = np.abs(np.diff(band, axis=1)).sum(axis=2)
+    steps = full[:, edge:-edge]
+    means = steps.mean(axis=0)
+    ratios = means / max(float(np.median(means)), T["seam_column_floor"])
+    row_floor = np.maximum(np.median(steps, axis=1), T["seam_row_floor"])
+    sums = np.concatenate([np.zeros((len(full), 1)), np.cumsum(full, axis=1, dtype=np.float64)], axis=1)
+    index = np.arange(full.shape[1])
+
+    def window(radius):
+        lo = np.clip(index - radius, 0, full.shape[1])
+        hi = np.clip(index + radius + 1, 0, full.shape[1])
+        return sums[:, hi] - sums[:, lo], hi - lo
+    outer, outer_n = window(T["seam_local_window"])
+    inner, inner_n = window(T["seam_local_gap"])
+    local = (outer - inner) / np.maximum(outer_n - inner_n, 1)
+    threshold = np.maximum(T["seam_row_ratio"]*row_floor[:, None],
+                           T["seam_local_ratio"]*local[:, edge:-edge])
+    runs = (steps > threshold).mean(axis=0)
+    scores = np.minimum(ratios/T["seam_column_ratio"], runs/T["seam_run_fraction"])
+    i = int(np.argmax(scores))
+    return {"sky_seam_column": i + edge + 1,
+            "sky_seam_run_fraction": float(runs[i]),
+            "sky_seam_column_ratio": float(ratios[i]),
+            "sky_seam_score": float(scores[i])}
 
 def analyze_cell(path, m):
     """Thin wrapper: load the PNG and run the pure-numpy core. Kept so callers
@@ -152,12 +340,18 @@ def analyze_array(a, m):
         "ground_luma": float(luma(region(a,"ground")).mean()),
         "ground_detail_energy": detail_energy(luma(region(a,"ground"))),
     }
+    band_metrics, band_flags = capture_band_metrics(a, m)
+    metrics.update(band_metrics)
+    flags.extend(sorted(band_flags))
     # Brightness-normalized micro-contrast: |Laplacian| / mean-luma is light-independent,
     # so the SAME texture scores identically at noon and dusk (the raw |Laplacian| above
     # scales with luma and spuriously fails dim-but-textured terrain). This is the metric
-    # the visual-fidelity  fidelity floor judges on.
+    # the visual-fidelity floor judges on. Measure its Laplacian at a fixed
+    # capture scale so enlarged pixels do not dilute detail. Raw telemetry above
+    # and the brightness denominator retain their original full-resolution values.
     metrics["ground_relative_detail"] = (
-        metrics["ground_detail_energy"] / max(metrics["ground_luma"], T["fidelity_luma_floor"]))
+        reference_detail_energy(region(L, "ground"), h)
+        / max(metrics["ground_luma"], T["fidelity_luma_floor"]))
     # --- universal flags ---
     if metrics["black_frac"] > T["black_frac_dead"]:
         flags.append("DEAD_BLACK_FRAME")
@@ -191,6 +385,25 @@ def analyze_array(a, m):
     daytime = bool(m.get("daytime"))
     tod = m.get("tod"); angle = m.get("angle")
 
+    sky_view = (not _is_down_view and not m.get("pitched_down")
+                and angle != "water" and not m.get("water_aimed")
+                and (str(angle).startswith(("yaw", "up")) or m.get("pitched_up")))
+    if sky_view:
+        metrics.update(sky_step_metrics(a))
+        if metrics["sky_seam_score"] > 1.0:
+            flags.append("SKY_VERTICAL_SEAM")
+        if tod == "dusk" and m.get("weather") == "clear" and not storm:
+            band = a[int(h*T["sky_band_start"]):int(h*T["sky_band_end"])]
+            if len(band) and w >= 3:
+                rgb = np.array([third.mean(axis=(0, 1), dtype=np.float64)
+                                for third in np.array_split(band, 3, axis=1)])
+                ratios = rgb[:, 2] / np.maximum(rgb[:, 0], 1.0)
+                starved = int(np.count_nonzero(rgb[:, 2] < T["dusk_blue_red_min"]*rgb[:, 0]))
+                metrics["dusk_blue_red_thirds"] = ratios.tolist()
+                metrics["dusk_blue_starved_thirds"] = starved
+                if starved >= T["dusk_starved_thirds"]:
+                    flags.append("DUSK_DOME_NO_BLUE")
+
     # --- VISUAL-FIDELITY FLOOR: terrain micro-contrast (visual-fidelity  realism) ---
     # Judge ONLY on DOWN-PITCHED daytime-clear cells: those frame NEAR terrain (where
     # micro-detail is the honest signal). Eye-level horizon vistas legitimately minify
@@ -199,13 +412,12 @@ def analyze_array(a, m):
     # BRIGHTNESS-NORMALIZED micro-contrast so dim dusk terrain is not penalized for being
     # dark (the raw |Laplacian| floor conflated texture with light level).
     # Sun-elevation (RAKING) awareness: flat OVERHEAD light (noon) casts far less micro-
-    # shadow than RAKING low-sun light (dawn/dusk) on the SAME textured surface, so the
-    # achievable micro-contrast is intrinsically lower at high sun. Measured on the 1024
-    # AmbientCG terrain: identical ground scores noon ~0.067 vs dawn/dusk ~0.10 — a ~1.5x
-    # lighting-geometry gap, NOT a texture deficit. Scale the floor by the expected raking
-    # so a well-textured noon cell is judged against a flat-light-appropriate bar (the same
-    # light-awareness principle as the brightness-normalized metric above). dawn/dusk =
-    # full raking (1.0); noon = overhead (0.7). Pinned by tools/test_visual_critique.py.
+    # shadow than RAKING low-sun light (dawn/dusk) on the SAME textured surface.
+    # Native 3840x1600 clear down35 captures at the 400px reference score
+    # dawn/noon/dusk 0.070/0.060/0.055: noon/dawn is ~0.86. Floors of
+    # 0.040/0.0344/0.040 leave >=25% healthy margin while rejecting sigma-4 blur
+    # (0.014/0.011/0.021) and sigma-10 blur (0.005/0.003/0.008).
+    # Pinned by tools/test_visual_critique.py.
     if daytime and not storm and bool(m.get("pitched_down")) and angle != "water":
         floor = T["fidelity_relative_detail_min"] * T["raking_floor_scale"].get(tod, 1.0)
         if metrics["ground_relative_detail"] < floor:
@@ -262,16 +474,21 @@ def analyze_array(a, m):
             "flags": flags}
 
 def analyze(sweep_dir):
-    man = json.load(open(os.path.join(sweep_dir, "world-visual-sweep-manifest.json"), encoding="utf-8"))
+    with open(os.path.join(sweep_dir, "world-visual-sweep-manifest.json"), encoding="utf-8") as source:
+        man = json.load(source)
     cells = man.get("cells") if isinstance(man, dict) else man
     png_dir = os.path.join(sweep_dir, "sweep", "png")
     out = []
+    missing = []
     for m in cells:
         f = os.path.basename(m["file"]).replace(".ppm",".png")
         p = os.path.join(png_dir, f)
-        if os.path.exists(p):
+        try:
             out.append(analyze_cell(p, m))
-    rep = {"sweep_dir": sweep_dir, "n_cells": len(out), "cells": out}
+        except FileNotFoundError:
+            missing.append(f)
+    rep = {"sweep_dir": sweep_dir, "n_expected": len(cells), "missing": missing,
+           "n_cells": len(out), "cells": out}
     rep["defects"] = [{"file": c["file"], "label": c["label"], "flags": c["flags"]}
                       for c in out if c["flags"]]
     rep["flag_counts"] = {}
@@ -283,6 +500,13 @@ def analyze(sweep_dir):
 def md(rep):
     lines = [f"# Objective visual critique — {rep['n_cells']} cells",
              "", f"**Defect cells: {len(rep['defects'])} / {rep['n_cells']}**", ""]
+    if rep["n_cells"] == 0:
+        lines += ["No capture cells were analysed.", ""]
+    missing = rep.get("missing", [])
+    if missing:
+        lines += [f"## Missing images ({len(missing)})"]
+        lines += [f"- `{name}`" for name in missing]
+        lines.append("")
     if rep["flag_counts"]:
         lines.append("## Flag tally")
         for k,v in sorted(rep["flag_counts"].items(), key=lambda x:-x[1]):
@@ -312,8 +536,13 @@ def combine(sweep_dir, ai_json):
     return {"objective": obj, "ai": ai, "high_confidence": high}
 
 def _strict_exit(rep):
-    """Exit 1 if any blocking objective flag was raised (gate mode). Blocking =
-    DEFECT flags (broken renders) + FIDELITY flags (sub-threshold visuals)."""
+    """Exit 1 for missing captures, empty sweeps or blocking objective flags.
+    Blocking = DEFECT flags (broken renders) + FIDELITY flags (sub-threshold visuals)."""
+    missing = rep.get("missing", [])
+    if missing or rep["n_cells"] == 0:
+        print(f"GATE FAIL (--strict): {len(missing)} missing image(s); "
+              f"{rep['n_cells']} capture cell(s) analysed.", file=sys.stderr)
+        sys.exit(1)
     blocking = HARD_FLAGS | FIDELITY_FLAGS
     hard = {fl: n for fl, n in rep["flag_counts"].items() if fl in blocking}
     if hard:

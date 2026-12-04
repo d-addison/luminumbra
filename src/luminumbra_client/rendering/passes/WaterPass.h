@@ -2,12 +2,33 @@
 
 #include "../RenderContext.h"
 #include "../RenderInputs.h"
+#include "../WaterVisibility.h"
+#include "PassUniformLocations.h"
 
+#include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <vector>
 
 namespace Luminumbra::Rendering {
+
+// Match the signed GLsizei draw limit before treating a mesh as a consumer.
+constexpr bool WaterPreparationDrawConsumes(std::uint32_t elements) noexcept {
+    return elements != 0 &&
+           elements <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
+}
+
+// Consumers of the caustics target generated inside the water pass. The opaque snapshot copy is
+// decided by the frame graph's pruning plan instead.
+struct WaterPreparationConsumers {
+    bool water = false;
+    bool capture = false;
+
+    constexpr bool caustics() const noexcept {
+        return water || capture;
+    }
+};
 
 class Camera;
 class Shader;
@@ -23,17 +44,15 @@ class RenderResourceRegistry;
 // the pass also owns a small offscreen caustics generation target
 // (kCausticsResolution^2 RGBA8 texture + FBO) rendered through
 // caustics_generator.frag at the start of execute, inside the Water GPU
-// timer. The caustics feed is published through black_texture: the lighting
-// pass binds that accessor as its caustics sampler, so it picks up the
-// generated texture (or the black fallback before the first generated frame /
-// when the caustics shader is unavailable) without any LightingPass changes.
+// timer, only for water draws or an explicit visibility capture. Lighting does
+// not sample caustics; water samples the current frame through black_texture.
 class WaterPass {
 public:
     // Resolution of the offscreen caustics generation target.
     static constexpr int kCausticsResolution = 256;
 
     // Approximate sky reflection color for SSR rays that leave the screen
-    // without hitting geometry. Tracks the enhanced skybox day
+    // without hitting geometry. Tracks the skybox day
     // gradient, faded toward the night sky by the sun intensity. Exposed
     // statically so the water visual analysis can use the exact same
     // reference when correlating reflected water hue against the sky.
@@ -59,8 +78,20 @@ public:
     // RenderContext seam. Draw list (WaterPassInput) is
     // built at the call site from m_water_render_data in chunk order (byte-stable);
     // returns water draw/index counts the caller folds into stats.
-    WaterDrawStats
-    execute(const RenderContext& ctx, const WaterPassInput& input, const Camera& camera);
+    WaterDrawStats execute(const RenderContext& ctx,
+                           const WaterPassInput& input,
+                           const Camera& camera,
+                           bool capture_visibility = false);
+
+    // Invalidate at frame start even when submission is omitted.
+    void invalidate_visibility() {
+        m_visibility_mask = {};
+    }
+
+    // Current frame only. Empty when disabled or capture failed; never submission evidence.
+    const WaterVisibilityMask& visibility_mask() const {
+        return m_visibility_mask;
+    }
 
     const std::unique_ptr<Shader>& shader() const {
         return m_water_shader;
@@ -90,11 +121,20 @@ public:
     u32 caustics_fbo() const {
         return m_caustics_fbo;
     }
+    // Last execute generated the current frame's pattern. Raw target accessors
+    // also serve allocation accounting; their nonzero ids do not imply validity.
+    bool caustics_valid() const {
+        return m_caustics_valid;
+    }
 
 private:
     void generate_caustics(const RenderContext& ctx);
+    void capture_visibility(const RenderContext& ctx, const WaterPassInput& input);
 
+    WaterVisibilityMask m_visibility_mask;
     std::unique_ptr<Shader> m_water_shader;
+    // u_model location for the per-chunk draw loop; diagnostic variants use call-local storage.
+    PassUniformLocations<1> m_model_location;
     std::unique_ptr<Shader> m_caustics_shader;
     u32 m_water_flat_normal_texture = 0;
     u32 m_water_neutral_flow_texture = 0;
@@ -102,6 +142,7 @@ private:
     u32 m_water_underwater_texture = 0;
     u32 m_caustics_texture = 0;
     u32 m_caustics_fbo = 0;
+    bool m_caustics_valid = false;
 };
 
 } // namespace Luminumbra::Rendering

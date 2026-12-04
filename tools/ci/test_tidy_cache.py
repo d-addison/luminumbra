@@ -172,7 +172,7 @@ def assert_tree_timeout(case, launch, error_type=subprocess.TimeoutExpired, *, d
                         ready_event.set()
                         return communicate(input, timeout=timeout)
                     # Start the actual timeout only after the descendant exists.
-                    return communicate(input, timeout=0.05)
+                    return communicate(input, timeout=0.05)  # short-wait: the short timeout is the behaviour under test and must expire once the descendant exists
                 return communicate(input)
 
             process.communicate = wait_until_ready
@@ -214,7 +214,7 @@ def assert_tree_timeout(case, launch, error_type=subprocess.TimeoutExpired, *, d
                     if future.done():
                         return future_result(future, *args, **kwargs)
                     case.assertLess(time.monotonic(), deadline, "worker did not start")
-                    started.wait(0.001)
+                    started.wait(0.001)  # short-wait: pacing interval of a polling loop, not a limit
                 raise KeyboardInterrupt()
 
             def interrupt_wait(futures, *args, **kwargs):
@@ -223,7 +223,7 @@ def assert_tree_timeout(case, launch, error_type=subprocess.TimeoutExpired, *, d
                     if all(future.done() for future in futures):
                         return futures_wait(futures, *args, **kwargs)
                     case.assertLess(time.monotonic(), deadline, "worker did not start")
-                    started.wait(0.001)
+                    started.wait(0.001)  # short-wait: pacing interval of a polling loop, not a limit
                 raise KeyboardInterrupt()
 
             with contextlib.ExitStack() as stack:
@@ -292,7 +292,7 @@ def assert_parallel_failure(case, module, failure, *, collect_errors=(), active_
                         # Rescue the real fixture on a broken implementation,
                         # only after recording the required boundary state.
                         shared[0].set()
-                    publication_joined.append(joining.wait(5))
+                    publication_joined.append(joining.wait(60))
 
                 future.add_done_callback(failure_published)
             if observer is not None and item == 3:
@@ -326,31 +326,31 @@ def assert_parallel_failure(case, module, failure, *, collect_errors=(), active_
                     tool_errors.append(type(error))
                     # Cancellation may reap the tool before the failing future
                     # publishes its callback; keep this worker off the queue.
-                    case.assertTrue(published.wait(5), "failure was not published")
+                    case.assertTrue(published.wait(60), "failure was not published")
                     if boundary and boundary[0]:
-                        case.assertTrue(joining.wait(5), "coordinator did not join")
+                        case.assertTrue(joining.wait(60), "coordinator did not join")
                     raise
-            case.assertTrue(published.wait(5), "failure was not published")
+            case.assertTrue(published.wait(60), "failure was not published")
             slow_cancelled.append(cancelled.is_set())
             if boundary[0]:
-                case.assertTrue(joining.wait(5), "coordinator did not join")
+                case.assertTrue(joining.wait(60), "coordinator did not join")
             raise concurrent.futures.CancelledError()
         if item == 1:
-            case.assertTrue(submitted.wait(5), "queue was not submitted")
+            case.assertTrue(submitted.wait(60), "queue was not submitted")
             if ready is not None:
-                case.assertTrue(ready.wait(5), "owned process did not start")
+                case.assertTrue(ready.wait(60), "owned process did not start")
             raise failure
         if item == 2:
-            case.assertTrue(published.wait(5), "failure was not published")
+            case.assertTrue(published.wait(60), "failure was not published")
             if boundary[0]:
-                case.assertTrue(joining.wait(5), "coordinator did not join")
+                case.assertTrue(joining.wait(60), "coordinator did not join")
             if active_error is not None:
                 raise active_error
             return None
         case.fail("queued function ran after failure")
 
     def observe_completion(*args, **kwargs):
-        case.assertTrue(published.wait(5), "failure was not published")
+        case.assertTrue(published.wait(60), "failure was not published")
         return futures_wait(*args, **kwargs)
 
     caught = None
@@ -426,14 +426,14 @@ class ParallelMapTests(unittest.TestCase):
         def work(item):
             visited.append(item)
             if item == 0:
-                self.assertTrue(submitted.wait(5))
+                self.assertTrue(submitted.wait(60))
                 raise failure
             return item
 
         def observe_completion(*args, **kwargs):
             # Workers must refuse queued calls even while the coordinator is
             # held away from completion observation and queue cancellation.
-            self.assertTrue(drained.wait(5))
+            self.assertTrue(drained.wait(60))
             return futures_wait(*args, **kwargs)
 
         with patch.object(MODULE.concurrent.futures, "ThreadPoolExecutor", ObservedExecutor), \
@@ -461,14 +461,14 @@ class ParallelMapTests(unittest.TestCase):
 
         def items():
             yield 0
-            self.assertTrue(started.wait(5))
+            self.assertTrue(started.wait(60))
             raise failure
 
         def work(item):
             cancelled = MODULE._PROCESS_CONTEXT.cancelled
             started.set()
             try:
-                self.assertTrue(cancelled.wait(5))
+                self.assertTrue(cancelled.wait(60))
             finally:
                 cleaned.set()
 
@@ -499,9 +499,9 @@ class ParallelMapTests(unittest.TestCase):
                 return future
 
         def work(item):
-            self.assertTrue(submitted.wait(5))
+            self.assertTrue(submitted.wait(60))
             if item < 2:
-                self.assertTrue(completed[item + 1].wait(5))
+                self.assertTrue(completed[item + 1].wait(60))
             return [None, "middle", 42][item]
 
         with patch.object(MODULE.concurrent.futures, "ThreadPoolExecutor", ObservedExecutor):
@@ -1445,7 +1445,7 @@ class ToolIdentityTests(unittest.TestCase):
 
         def hash_tool(path):
             started.set()
-            if not release.wait(5):
+            if not release.wait(60):
                 raise OSError("identity check did not finish")
             if failure is not None:
                 raise failure
@@ -1467,15 +1467,15 @@ class ToolIdentityTests(unittest.TestCase):
                 patch.object(MODULE.time, "time_ns", return_value=self.tick + 500_000_000):
             threads[0].start()
             try:
-                self.assertTrue(started.wait(5))
+                self.assertTrue(started.wait(60))
                 for thread in threads[1:]:
                     thread.start()
-                self.assertTrue(joined.wait(5))
+                self.assertTrue(joined.wait(60))
             finally:
                 release.set()
                 for thread in threads:
                     if thread.ident is not None:
-                        thread.join(5)
+                        thread.join(60)
                         self.assertFalse(thread.is_alive())
             self.assertEqual(content.call_count, 1)
             self.assertEqual(version.call_count, 0 if failure is not None else 1)

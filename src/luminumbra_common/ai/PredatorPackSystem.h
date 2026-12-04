@@ -75,9 +75,14 @@ struct PredatorPackStats {
 
 // RunPredatorPackOnTick: maintain the pack-hunting coordination field. id-ordered, two-phase
 // snapshot. Returns per-tick stats (telemetry / test hooks).
-inline PredatorPackStats RunPredatorPackOnTick(entt::registry& reg,
-                                               std::uint64_t tick,
-                                               const CreatureTickAdmission* admission = nullptr) {
+// Elapsed opt-in: coordination is an assignment from the due-time snapshot, not a
+// timer. Only positive-window hunters, allies and prey enter it; zero/frozen hunters
+// retain their steering. No work is multiplied by the elapsed window length.
+inline PredatorPackStats
+RunPredatorPackOnTick(entt::registry& reg,
+                      std::uint64_t tick,
+                      const CreatureTickAdmission* admission = nullptr,
+                      const ::Luminumbra::world::RegionConsumerGate* elapsed_gate = nullptr) {
     (void)tick; // no rng / time dependence; kept for signature parity with sibling systems.
     PredatorPackStats stats;
 
@@ -89,9 +94,10 @@ inline PredatorPackStats RunPredatorPackOnTick(entt::registry& reg,
     std::vector<entt::entity> preds(predView.begin(), predView.end());
     auto* identity_order = reg.ctx().find<SocialIdentityOrder>();
     if (identity_order) {
-        if (admission)
-            std::erase_if(preds,
-                          [admission](entt::entity entity) { return !admission->Allows(entity); });
+        if (admission || elapsed_gate)
+            std::erase_if(preds, [&](entt::entity entity) {
+                return !AllowsElapsedParticipant(reg, entity, admission, elapsed_gate);
+            });
         // Validate the union of hunters and live prey before any wishes change.
         // A prey carrying the hunter tag already appears in preds; include it once.
         // No prey scan is needed when no admitted hunter can use a target.
@@ -101,7 +107,7 @@ inline PredatorPackStats RunPredatorPackOnTick(entt::registry& reg,
                 const auto& creature = candidates.get<Comp::CreatureComponent>(entity);
                 if (!creature.is_predator && !creature.eaten &&
                     !reg.all_of<Comp::PackHunterComponent>(entity) &&
-                    (!admission || admission->Allows(entity)))
+                    AllowsElapsedParticipant(reg, entity, admission, elapsed_gate))
                     preds.push_back(entity);
             }
         }
@@ -126,7 +132,7 @@ inline PredatorPackStats RunPredatorPackOnTick(entt::registry& reg,
     for (auto e : preds) {
         if (identity_order && !reg.all_of<Comp::PackHunterComponent>(e))
             continue;
-        if (admission && !admission->Allows(e)) {
+        if (!AllowsElapsedParticipant(reg, e, admission, elapsed_gate)) {
             continue;
         }
         const auto& cr = predView.get<Comp::CreatureComponent>(e);
@@ -155,7 +161,7 @@ inline PredatorPackStats RunPredatorPackOnTick(entt::registry& reg,
             }
         } else {
             for (auto e : preyView) {
-                if (admission && !admission->Allows(e)) {
+                if (!AllowsElapsedParticipant(reg, e, admission, elapsed_gate)) {
                     continue;
                 }
                 const auto& cr = preyView.get<Comp::CreatureComponent>(e);
@@ -251,7 +257,7 @@ inline PredatorPackStats RunPredatorPackOnTick(entt::registry& reg,
             const float dz = q.z - cz;
             const float d2 = dx * dx + dz * dz;
             if (first || d2 < bestD2 ||
-                (!identity_order && admission && d2 == bestD2 &&
+                (!identity_order && (admission || elapsed_gate) && d2 == bestD2 &&
                  (q.x < preyX || (q.x == preyX && q.z < preyZ)))) {
                 bestD2 = d2;
                 preyX = q.x;

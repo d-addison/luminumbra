@@ -1,0 +1,39 @@
+name: Devel issue sync
+
+# GitHub runs schedule and workflow_dispatch only from the default branch
+# (main). An identical copy of this file is kept on main, so the hourly backstop
+# runs there and still executes the trusted devel script.
+on:
+  push:
+    branches: [devel]
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  pull-requests: read
+  contents: read
+
+concurrency:
+  group: devel-issue-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # Run the trusted devel script for every trigger. Event metadata and
+      # fetched bodies are data, never interpolated into shell code.
+      - name: Check out devel sync script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: devel
+          sparse-checkout: tools/ci/devel_issue_sync.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Close landed issues
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -I -B tools/ci/devel_issue_sync.py

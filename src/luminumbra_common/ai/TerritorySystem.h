@@ -75,9 +75,14 @@ struct TerritoryStats {
 // id-ordered, two-phase. `tick` is accepted for signature parity with the other tick systems
 // (this system is rng-free, so it does not consume the tick, but keeping it keeps the wire
 // site uniform).
-inline TerritoryStats RunTerritoryOnTick(entt::registry& reg,
-                                         std::uint64_t /*tick*/ = 0,
-                                         const CreatureTickAdmission* admission = nullptr) {
+// Elapsed opt-in: claim once at the due-time position and assign the current homing
+// field once, regardless of positive window length. Zero/frozen windows retain both
+// the claim and any existing bias; they do not create an output component.
+inline TerritoryStats
+RunTerritoryOnTick(entt::registry& reg,
+                   std::uint64_t /*tick*/ = 0,
+                   const CreatureTickAdmission* admission = nullptr,
+                   const ::Luminumbra::world::RegionConsumerGate* elapsed_gate = nullptr) {
     TerritoryStats stats;
 
     auto view = reg.view<Comp::TerritoryComponent, Comp::TransformComponent>();
@@ -86,9 +91,10 @@ inline TerritoryStats RunTerritoryOnTick(entt::registry& reg,
     std::vector<entt::entity> ents(view.begin(), view.end());
     auto* identity_order = reg.ctx().find<SocialIdentityOrder>();
     if (identity_order) {
-        if (admission)
-            std::erase_if(ents,
-                          [admission](entt::entity entity) { return !admission->Allows(entity); });
+        if (admission || elapsed_gate)
+            std::erase_if(ents, [&](entt::entity entity) {
+                return !AllowsElapsedParticipant(reg, entity, admission, elapsed_gate);
+            });
         identity_order->Sort(reg, ents);
     } else {
         std::sort(ents.begin(), ents.end(), [](entt::entity a, entt::entity b) {
@@ -108,7 +114,7 @@ inline TerritoryStats RunTerritoryOnTick(entt::registry& reg,
     std::vector<Snap> snap;
     snap.reserve(ents.size());
     for (auto e : ents) {
-        if (admission && !admission->Allows(e)) {
+        if (!AllowsElapsedParticipant(reg, e, admission, elapsed_gate)) {
             continue;
         }
         auto& terr = view.get<Comp::TerritoryComponent>(e);

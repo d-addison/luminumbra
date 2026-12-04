@@ -25,6 +25,14 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          return e;
                      }()});
 
+        v.push_back({"post", "res/shaders/ssao.vert", "res/shaders/post.frag", [] {
+                         ExpectedLayout expected;
+                         expected.pass_name = "post";
+                         expected.samplers = {{"u_scene", GL_SAMPLER_2D, -1},
+                                              {"u_lookLut", GL_SAMPLER_3D, -1}};
+                         return expected;
+                     }()});
+
         // --- GBufferPass ----------------------------------------------------
         // Constant terrain UVs eliminate the derivative normal-map branch. Validate
         // the mesh programs separately so their authored normal maps remain active.
@@ -171,6 +179,7 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                          e.pass_name = "lightning_overlay";
                          e.samplers = {
                              {"u_scene", GL_SAMPLER_2D, -1},
+                             {"u_sceneDepth", GL_SAMPLER_2D, -1},
                          };
                          return e;
                      }()});
@@ -191,7 +200,7 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                      }()});
 
         // --- SkyboxPass -----------------------------------------------------
-        v.push_back({"skybox", "res/shaders/skybox.vert", "res/shaders/enhanced_skybox.frag", [] {
+        v.push_back({"skybox", "res/shaders/skybox.vert", "res/shaders/skybox.frag", [] {
                          ExpectedLayout e;
                          e.pass_name = "skybox";
                          e.samplers = {
@@ -253,6 +262,18 @@ const std::vector<PassShaderLayout>& AllPassShaderLayouts() {
                  };
                  return e;
              }()});
+
+        v.push_back({"taau_resolve", "res/shaders/ssao.vert", "res/shaders/taau_resolve.frag", [] {
+                         ExpectedLayout expected;
+                         expected.pass_name = "taau_resolve";
+                         expected.samplers = {
+                             {"u_current", GL_SAMPLER_2D, -1},
+                             {"u_history", GL_SAMPLER_2D, -1},
+                             {"u_motion", GL_SAMPLER_2D, -1},
+                             {"u_sceneDepth", GL_SAMPLER_2D, -1},
+                         };
+                         return expected;
+                     }()});
 
         return v;
     }();

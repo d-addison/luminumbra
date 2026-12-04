@@ -24,21 +24,79 @@ namespace Luminumbra::Rendering {
 
 namespace {
 
+std::size_t add_allocation_bytes(std::size_t total, std::size_t bytes) {
+    return bytes > std::numeric_limits<std::size_t>::max() - total
+               ? std::numeric_limits<std::size_t>::max()
+               : total + bytes;
+}
+
+std::size_t format_bytes(u32 format) {
+    switch (format) {
+        case GL_R8:
+            return 1;
+        case GL_R16F:
+        case GL_RG8:
+            return 2;
+        case GL_RGB8:
+        case GL_SRGB8:
+            return 3;
+        case GL_R32F:
+        case GL_RG16F:
+        case GL_RGBA8:
+        case GL_SRGB8_ALPHA8:
+        case GL_RGB10_A2:
+        case GL_DEPTH_COMPONENT24: // Estimate the 32-bit depth storage slot.
+        case GL_DEPTH_COMPONENT32F:
+            return 4;
+        case GL_RGB16F:
+            return 6;
+        case GL_RG32F:
+        case GL_RGBA16F:
+            return 8;
+        case GL_RGB32F:
+            return 12;
+        case GL_RGBA32F:
+            return 16;
+        default:
+            return std::numeric_limits<std::size_t>::max();
+    }
+}
+
+std::size_t target_bytes(const RenderbufferDesc& desc) {
+    TextureDesc texture;
+    texture.width = desc.width;
+    texture.height = desc.height;
+    texture.internal_format = desc.internal_format;
+    return RenderResourceRegistry::texture_allocation_bytes(texture);
+}
+
+bool valid_texture_extent(const TextureDesc& desc) {
+    const auto maximum = static_cast<u32>(std::numeric_limits<GLsizei>::max());
+    return desc.width != 0 && desc.height != 0 && desc.layers != 0 && desc.width <= maximum &&
+           desc.height <= maximum && desc.layers <= maximum && desc.depth <= maximum &&
+           (desc.depth == 0 || desc.layers == 1) &&
+           RenderResourceRegistry::texture_allocation_bytes(desc) !=
+               std::numeric_limits<std::size_t>::max();
+}
+
 bool allocate_texture_storage(u32 gl_id, const TextureDesc& desc) {
+    if (!valid_texture_extent(desc))
+        return false;
     // GL error state is global and sticky: drain any pre-existing flag so the
     // post-allocation check reflects THIS allocation only (init runs right
     // after other GL setup that may have left a flag set — otherwise the first
     // create_texture would false-fail on a stale error).
     while (glGetError() != GL_NO_ERROR) {}
-    const GLenum target = desc.layers > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
+    const GLenum target =
+        desc.depth != 0 ? GL_TEXTURE_3D : (desc.layers > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D);
     glBindTexture(target, gl_id);
-    if (desc.layers > 1) {
+    if (desc.depth != 0 || desc.layers > 1) {
         glTexImage3D(target,
                      0,
                      static_cast<GLint>(desc.internal_format),
                      static_cast<GLsizei>(desc.width),
                      static_cast<GLsizei>(desc.height),
-                     static_cast<GLsizei>(desc.layers),
+                     static_cast<GLsizei>(desc.depth != 0 ? desc.depth : desc.layers),
                      0,
                      static_cast<GLenum>(desc.format),
                      static_cast<GLenum>(desc.type),
@@ -62,6 +120,8 @@ bool allocate_texture_storage(u32 gl_id, const TextureDesc& desc) {
         glTexParameteri(target, GL_TEXTURE_WRAP_S, static_cast<GLint>(desc.wrap_s));
     if (desc.wrap_t != 0)
         glTexParameteri(target, GL_TEXTURE_WRAP_T, static_cast<GLint>(desc.wrap_t));
+    if (desc.wrap_r != 0 && desc.depth != 0)
+        glTexParameteri(target, GL_TEXTURE_WRAP_R, static_cast<GLint>(desc.wrap_r));
     if (desc.depth_compare) {
         glTexParameteri(target, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
         glTexParameteri(target, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
@@ -74,6 +134,131 @@ bool allocate_texture_storage(u32 gl_id, const TextureDesc& desc) {
 }
 
 } // namespace
+
+std::size_t RenderResourceRegistry::texture_allocation_bytes(const TextureDesc& desc,
+                                                             u32 mip_levels) {
+    if (desc.width == 0 || desc.height == 0 || desc.layers == 0 || mip_levels == 0) {
+        return 0;
+    }
+    const auto maximum = std::numeric_limits<std::size_t>::max();
+    if (desc.depth != 0 && desc.layers != 1)
+        return maximum;
+    const auto texel_bytes = format_bytes(desc.internal_format);
+    if (texel_bytes == maximum) {
+        return maximum;
+    }
+    std::size_t total = 0;
+    u32 width = desc.width;
+    u32 height = desc.height;
+    u32 slices = desc.depth != 0 ? desc.depth : desc.layers;
+    // A u32 extent has at most 32 mip levels; volume depth shrinks, array layers do not.
+    for (u32 mip = 0; mip < std::min(mip_levels, 32u); ++mip) {
+        if (static_cast<std::size_t>(width) > maximum / height / slices / texel_bytes) {
+            return maximum;
+        }
+        total = add_allocation_bytes(
+            total, static_cast<std::size_t>(width) * height * slices * texel_bytes);
+        if (width == 1 && height == 1 && (desc.depth == 0 || slices == 1)) {
+            break;
+        }
+        width = std::max(1u, width / 2u);
+        height = std::max(1u, height / 2u);
+        if (desc.depth != 0)
+            slices = std::max(1u, slices / 2u);
+    }
+    return total;
+}
+
+void RenderResourceRegistry::track_texture_allocation(std::string_view name,
+                                                      const u32& gl_id,
+                                                      const TextureDesc& desc,
+                                                      u32 mip_levels) {
+    m_tracked_allocations.insert_or_assign(
+        std::string(name),
+        TrackedAllocation{
+            AllocationKind::Texture, &gl_id, nullptr, texture_allocation_bytes(desc, mip_levels)});
+}
+
+void RenderResourceRegistry::track_buffer_allocation(std::string_view name,
+                                                     const u32& gl_id,
+                                                     std::size_t bytes) {
+    m_tracked_allocations.insert_or_assign(
+        std::string(name), TrackedAllocation{AllocationKind::Buffer, &gl_id, nullptr, bytes});
+}
+
+void RenderResourceRegistry::track_backing_allocation(std::string_view name,
+                                                      const std::size_t& bytes) {
+    m_tracked_allocations.insert_or_assign(
+        std::string(name), TrackedAllocation{AllocationKind::BackingStorage, nullptr, &bytes, 0});
+}
+
+void RenderResourceRegistry::record_buffer_allocation(u32 gl_id, std::size_t bytes) {
+    if (gl_id == 0) {
+        return;
+    }
+    const auto entry = m_buffer_allocations.try_emplace(gl_id, 0).first;
+    if (m_buffer_bytes_low < entry->second) {
+        --m_buffer_bytes_high;
+    }
+    m_buffer_bytes_low -= entry->second;
+    if (bytes > std::numeric_limits<std::size_t>::max() - m_buffer_bytes_low) {
+        ++m_buffer_bytes_high;
+    }
+    m_buffer_bytes_low += bytes;
+    entry->second = bytes;
+}
+
+void RenderResourceRegistry::forget_buffer_allocation(u32 gl_id) {
+    const auto entry = m_buffer_allocations.find(gl_id);
+    if (entry != m_buffer_allocations.end()) {
+        if (m_buffer_bytes_low < entry->second) {
+            --m_buffer_bytes_high;
+        }
+        m_buffer_bytes_low -= entry->second;
+        m_buffer_allocations.erase(entry);
+    }
+}
+
+std::size_t RenderResourceRegistry::allocated_bytes() const {
+    std::size_t total = 0;
+    for (const auto& [name, texture] : m_owned_textures) {
+        total = add_allocation_bytes(total, texture.allocation_bytes);
+    }
+    for (const auto& [name, buffer] : m_owned_renderbuffers) {
+        total = add_allocation_bytes(total, target_bytes(buffer.desc));
+    }
+    for (const auto& [name, allocation] : m_tracked_allocations) {
+        total = add_allocation_bytes(total, allocation.current_bytes());
+    }
+    return add_allocation_bytes(total,
+                                m_buffer_bytes_high == 0 ? m_buffer_bytes_low
+                                                         : std::numeric_limits<std::size_t>::max());
+}
+
+std::vector<RenderResourceRegistry::AllocationRecord>
+RenderResourceRegistry::allocation_ledger() const {
+    std::vector<AllocationRecord> result;
+    for (const auto& [name, texture] : m_owned_textures) {
+        result.push_back({name, AllocationKind::Texture, texture.gl_id, texture.allocation_bytes});
+    }
+    for (const auto& [name, buffer] : m_owned_renderbuffers) {
+        result.push_back(
+            {name, AllocationKind::Renderbuffer, buffer.gl_id, target_bytes(buffer.desc)});
+    }
+    for (const auto& [name, allocation] : m_tracked_allocations) {
+        if (const auto bytes = allocation.current_bytes(); bytes != 0) {
+            result.push_back(
+                {name, allocation.kind, allocation.gl_id ? *allocation.gl_id : 0, bytes});
+        }
+    }
+    for (const auto& [id, bytes] : m_buffer_allocations) {
+        result.push_back({"buffer." + std::to_string(id), AllocationKind::Buffer, id, bytes});
+    }
+    std::sort(result.begin(), result.end(), [](const auto& left, const auto& right) {
+        return left.name < right.name;
+    });
+    return result;
+}
 
 bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> extents) {
     if (extents.empty() || extents.size() > 32)
@@ -91,7 +276,10 @@ bool RenderResourceRegistry::replace_targets(std::span<const TargetExtent> exten
         const auto buffer = m_owned_renderbuffers.find(key);
         if (texture == m_owned_textures.end() && buffer == m_owned_renderbuffers.end())
             return false;
-        const auto layers = texture == m_owned_textures.end() ? 1u : texture->second.desc.layers;
+        const auto layers = texture == m_owned_textures.end()
+                                ? 1u
+                                : (texture->second.desc.depth != 0 ? texture->second.desc.depth
+                                                                   : texture->second.desc.layers);
         if (layers == 0 || layers > static_cast<u32>(std::numeric_limits<GLsizei>::max()) ||
             static_cast<std::size_t>(e.width) >
                 std::numeric_limits<std::size_t>::max() / e.height / layers / 16u)
@@ -158,7 +346,7 @@ TextureHandle RenderResourceRegistry::create_texture(std::string_view name,
         LUMINUMBRA_CORE_ERROR("RenderResourceRegistry: owned texture '{}' already exists", key);
         return TextureHandle{};
     }
-    if (desc.width == 0 || desc.height == 0 || desc.internal_format == 0) {
+    if (!valid_texture_extent(desc) || desc.internal_format == 0) {
         LUMINUMBRA_CORE_ERROR("RenderResourceRegistry: invalid desc for owned texture '{}'", key);
         return TextureHandle{};
     }
@@ -170,9 +358,9 @@ TextureHandle RenderResourceRegistry::create_texture(std::string_view name,
         glDeleteTextures(1, &owned.gl_id);
         return TextureHandle{};
     }
-    if (desc.debug_label != nullptr) {
-        PassGl::label_gl_object(GL_TEXTURE, owned.gl_id, desc.debug_label);
-    }
+    PassGl::label_gl_object(
+        GL_TEXTURE, owned.gl_id, desc.debug_label ? desc.debug_label : ("resource." + key));
+    owned.allocation_bytes = texture_allocation_bytes(owned.desc);
     const TextureHandle handle{owned.gl_id};
     m_owned_textures.emplace(key, owned);
     return handle;
@@ -209,9 +397,8 @@ RenderbufferHandle RenderResourceRegistry::create_renderbuffer(std::string_view 
         glDeleteRenderbuffers(1, &owned.gl_id);
         return RenderbufferHandle{};
     }
-    if (desc.debug_label != nullptr) {
-        PassGl::label_gl_object(GL_RENDERBUFFER, owned.gl_id, desc.debug_label);
-    }
+    PassGl::label_gl_object(
+        GL_RENDERBUFFER, owned.gl_id, desc.debug_label ? desc.debug_label : ("resource." + key));
     const RenderbufferHandle handle{owned.gl_id};
     m_owned_renderbuffers.emplace(key, owned);
     return handle;
@@ -224,7 +411,7 @@ bool RenderResourceRegistry::attach_fbo(OwnedFbo& fbo_entry) {
         const auto tex_it = m_owned_textures.find(attachment.texture_name);
         if (tex_it != m_owned_textures.end()) {
             const OwnedTexture& tex = tex_it->second;
-            if (tex.desc.layers > 1) {
+            if (tex.desc.depth != 0 || tex.desc.layers > 1) {
                 // Layered attachment (e.g. the cascaded shadow atlas).
                 glFramebufferTexture(
                     GL_FRAMEBUFFER, static_cast<GLenum>(attachment.attachment_point), tex.gl_id, 0);
@@ -282,9 +469,8 @@ FboHandle RenderResourceRegistry::create_fbo(std::string_view name, const FboDes
         glDeleteFramebuffers(1, &owned.gl_id);
         return FboHandle{};
     }
-    if (desc.debug_label != nullptr) {
-        PassGl::label_gl_object(GL_FRAMEBUFFER, owned.gl_id, desc.debug_label);
-    }
+    PassGl::label_gl_object(
+        GL_FRAMEBUFFER, owned.gl_id, desc.debug_label ? desc.debug_label : ("resource." + key));
     const FboHandle handle{owned.gl_id, true};
     m_owned_fbos.emplace(key, std::move(owned));
     return handle;
@@ -296,15 +482,18 @@ bool RenderResourceRegistry::resize_texture(std::string_view name, u32 new_width
         return false;
     }
     OwnedTexture& owned = it->second;
-    owned.desc.width = new_width;
-    owned.desc.height = new_height;
+    auto replacement_desc = owned.desc;
+    replacement_desc.width = new_width;
+    replacement_desc.height = new_height;
     // Recreate storage in place (same GL name — attachments referencing the id
     // still need re-attachment because glTexImage respecifies the storage, and
     // completeness must be re-verified at the new size).
-    if (!allocate_texture_storage(owned.gl_id, owned.desc)) {
+    if (!allocate_texture_storage(owned.gl_id, replacement_desc)) {
         LUMINUMBRA_CORE_ERROR("RenderResourceRegistry: resize storage failed for '{}'", it->first);
         return false;
     }
+    owned.desc = replacement_desc;
+    owned.allocation_bytes = texture_allocation_bytes(owned.desc);
     bool ok = true;
     for (auto& [fbo_name, fbo_entry] : m_owned_fbos) {
         for (const FboAttachment& attachment : fbo_entry.desc.attachments) {

@@ -8,6 +8,7 @@
 // file in a reserved temporary directory and removed afterward, so the suite never
 // touches the committed gate fixtures.
 
+#include "../support/GameSessionTestWorld.h"
 #include "../support/SystemConfigVariants.h"
 #include "../support/UniqueTempPath.h"
 #include <gtest/gtest.h>
@@ -22,6 +23,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -30,14 +32,23 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "luminumbra_common/core/FilesystemPath.h"
+#include "luminumbra_common/core/WaterComponents.h"
+#include "luminumbra_common/net/LockstepSession.h"
 #include "luminumbra_common/persistence/ReplacementOutputFile.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
 #include "luminumbra_common/persistence/SavedInputFile.h"
 #include "luminumbra_common/replay/RegionScheduleTrace.h"
 #include "luminumbra_common/replay/ReplayStream.h"
+#include "luminumbra_common/systems/CropLifecycleSystem.h"
+#include "luminumbra_common/systems/PlantDiseaseSystem.h"
+#include "luminumbra_common/systems/RegionalWater.h"
+#include "luminumbra_common/systems/WaterSystem.h"
+#include "luminumbra_common/systems/WeatherSystem.h"
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 
@@ -45,6 +56,214 @@ namespace replay = Luminumbra::Replay;
 namespace fs = std::filesystem;
 
 namespace {
+
+void ExpectRefusedCropParent(const entt::registry& registry, entt::entity parent, bool perennial) {
+    namespace C = Luminumbra::Components;
+    const auto& crop = registry.get<C::CropLifecycleComponent>(parent);
+    EXPECT_EQ(crop.perennial, perennial);
+    EXPECT_EQ(crop.ripe_ticks, 4u);
+    EXPECT_EQ(crop.lifespan_ticks, 5u);
+    EXPECT_EQ(crop.generations, 2u);
+    EXPECT_EQ(crop.species_id, 7u);
+    const auto& unchanged = registry.get<C::PlantGrowthComponent>(parent);
+    EXPECT_EQ(unchanged.species_id, 7u);
+    EXPECT_EQ(unchanged.stage, static_cast<std::uint8_t>(C::PlantStage::Fruiting));
+    EXPECT_EQ(unchanged.quality, 100u);
+    EXPECT_EQ(unchanged.growth_points, 12345u);
+    EXPECT_EQ(unchanged.stress_points, 234u);
+    EXPECT_EQ(unchanged.tended, 3u);
+    EXPECT_EQ(unchanged.planted_tick, 8u);
+    EXPECT_EQ(unchanged.last_tick, 8u);
+    EXPECT_EQ(registry.get<C::GrazeableComponent>(parent).biomass, 0.5f);
+    EXPECT_EQ(registry.get<C::GrazeableComponent>(parent).last_grazed_tick, 6u);
+}
+
+void CheckRefusedCropBirth(bool elapsed, bool perennial, bool shared_identity, unsigned refusal) {
+    namespace C = Luminumbra::Components;
+    namespace F = luminumbra::foliage;
+    namespace W = Luminumbra::world;
+    entt::registry registry;
+    W::ActiveRegionLedger allocator;
+    const auto parent = shared_identity ? F::PlantSeed(registry, {24, 0, 24}, {}, 7, 8, allocator)
+                                        : F::PlantSeed(registry, {24, 0, 24}, {}, 7, 8);
+    ASSERT_TRUE(parent != entt::null);
+    registry.emplace<C::PlantRegionComponent>(parent, C::PlantRegionComponent{1, 0, 0, 8});
+    auto& growth = registry.get<C::PlantGrowthComponent>(parent);
+    growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+    growth.growth_points = 12345;
+    growth.stress_points = 234;
+    growth.tended = 3;
+    registry.emplace<C::CropLifecycleComponent>(parent,
+                                                C::CropLifecycleComponent{perennial, 4, 5, 2, 7});
+    registry.emplace<C::GrazeableComponent>(parent, C::GrazeableComponent{0.5f, 6});
+    const auto cursor = allocator.next_persistent_id();
+    unsigned allocations = 0;
+    const auto allocate = [&allocations](std::uint64_t& identity) {
+        ++allocations;
+        identity = 2;
+        return true;
+    };
+    const std::array<W::RegionKey, 1> due{{{0, 0}}};
+    const std::map<W::RegionKey, std::uint32_t> windows{{{0, 0}, 2}};
+    const std::map<W::RegionKey, std::uint64_t> deadlines{{{0, 0}, 9}};
+    std::vector<std::uint64_t> membership;
+    const auto identity_mode = shared_identity ? W::RegionConsumerGate::PlantIdentity::Simulation
+                                               : W::RegionConsumerGate::PlantIdentity::Legacy;
+    const auto gate =
+        elapsed ? W::RegionConsumerGate(
+                      registry, due, membership, identity_mode, W::RegionElapsedTicks(windows), 10)
+                : W::RegionConsumerGate(identity_mode);
+    auto& farming_gate = registry.ctx().emplace<F::FarmingReplayGate>(
+        F::FarmingReplayGate{.blocked = refusal == 0,
+                             .inputs_pending = refusal != 0,
+                             .owner_deadlines = refusal == 2 ? &deadlines : nullptr,
+                             .current_deadline = 10,
+                             .owner_ledger = nullptr});
+    const auto run = [&]() {
+        if (elapsed) {
+            return shared_identity ? F::RunCropLifecycleRegional(registry, 10, gate, 0, allocator)
+                                   : F::RunCropLifecycleRegional(registry, 10, gate, 0, allocate);
+        }
+        return shared_identity ? F::RunCropLifecycleOnTick(registry, 10, 0, gate, allocator)
+                               : F::RunCropLifecycleOnTick(registry, 10, 0, gate, allocate);
+    };
+    const auto refused = run();
+    EXPECT_EQ(refused.ripening, 0);
+    EXPECT_EQ(refused.reseeded, 0);
+    EXPECT_EQ(refused.reset, 0);
+    EXPECT_EQ(refused.died, 0);
+    EXPECT_EQ(allocations, 0u);
+    EXPECT_EQ(allocator.next_persistent_id(), cursor);
+    ASSERT_TRUE(registry.valid(parent));
+    EXPECT_EQ(registry.view<C::PlantTag>().size(), 1u);
+    ExpectRefusedCropParent(registry, parent, perennial);
+    // Removing the refusal retries the same parent and commits exactly one birth.
+    farming_gate.blocked = false;
+    farming_gate.inputs_pending = false;
+    const auto accepted = run();
+    EXPECT_EQ(accepted.reseeded, 1);
+    EXPECT_EQ(accepted.reset, perennial ? 1 : 0);
+    EXPECT_EQ(accepted.died, perennial ? 0 : 1);
+    EXPECT_EQ(registry.valid(parent), perennial);
+    EXPECT_EQ(registry.view<C::PlantTag>().size(), perennial ? 2u : 1u);
+    EXPECT_EQ(allocations, shared_identity ? 0u : 1u);
+    EXPECT_EQ(allocator.next_persistent_id(), cursor + (shared_identity ? 1u : 0u));
+    if (perennial) {
+        EXPECT_EQ(registry.get<C::CropLifecycleComponent>(parent).generations, 3u);
+        EXPECT_EQ(registry.get<C::CropLifecycleComponent>(parent).ripe_ticks, 0u);
+        EXPECT_EQ(registry.get<C::PlantGrowthComponent>(parent).stage,
+                  static_cast<std::uint8_t>(C::PlantStage::Juvenile));
+    }
+}
+
+TEST(PlantLifecycleRegression, RefusedCropBirthPreservesParentAndIdentityInBothTickPaths) {
+    for (const bool elapsed : {false, true}) {
+        for (const bool perennial : {false, true}) {
+            for (const bool shared_identity : {false, true}) {
+                for (unsigned refusal = 0; refusal < 3; ++refusal) {
+                    SCOPED_TRACE(::testing::Message() << elapsed << ',' << perennial << ','
+                                                      << shared_identity << ',' << refusal);
+                    CheckRefusedCropBirth(elapsed, perennial, shared_identity, refusal);
+                    ASSERT_FALSE(testing::Test::HasFatalFailure());
+                }
+            }
+        }
+    }
+}
+
+void CheckRecoveredReinfection(bool elapsed, std::uint16_t threshold_result) {
+    namespace C = Luminumbra::Components;
+    namespace F = luminumbra::foliage;
+    entt::registry registry;
+    const auto target = F::PlantSeed(registry, {24, 0, 24}, {}, 0, 0);
+    const auto source = F::PlantSeed(registry, {26, 0, 24}, {}, 0, 0);
+    registry.emplace<C::PlantHealthComponent>(source).state =
+        static_cast<std::uint8_t>(C::PlantDiseaseState::Infected);
+    auto& health = registry.emplace<C::PlantHealthComponent>(target);
+    health.state = static_cast<std::uint8_t>(C::PlantDiseaseState::Infected);
+    health.resistance = F::kRecoverResistance;
+    health.infected_ticks = F::kSickTicks - 1;
+    const auto run = [&]() {
+        return elapsed ? F::RunPlantDiseaseRegional(registry, 1, {})
+                       : F::RunPlantDiseaseOnTick(registry, 1);
+    };
+    ASSERT_EQ(run().recovered, 1);
+    ASSERT_EQ(health.state, static_cast<std::uint8_t>(C::PlantDiseaseState::Recovered));
+    const auto acquired =
+        static_cast<std::uint16_t>(F::kRecoverResistance + F::kRecoveryResistanceGain);
+    ASSERT_EQ(health.resistance, acquired);
+    // Distance two admits exactly 110 * (1000 - 650) / 1000 = 38 milli-units.
+    health.infection = static_cast<std::uint16_t>(threshold_result - 38u);
+    const auto result = run();
+    const bool infected = threshold_result >= F::kInfectThreshold;
+    EXPECT_EQ(health.infection, threshold_result);
+    EXPECT_EQ(result.new_infections, infected ? 1 : 0);
+    EXPECT_EQ(health.state,
+              static_cast<std::uint8_t>(infected ? C::PlantDiseaseState::Infected
+                                                 : C::PlantDiseaseState::Recovered));
+    EXPECT_EQ(health.resistance, acquired);
+    EXPECT_EQ(health.infected_ticks, 0u);
+    // Full resistance still prevents new pressure and lets infection decay.
+    health.state = static_cast<std::uint8_t>(C::PlantDiseaseState::Recovered);
+    health.resistance = C::kDiseaseUnitScale;
+    health.infection = F::kInfectThreshold - 1;
+    EXPECT_EQ(run().new_infections, 0);
+    EXPECT_EQ(health.state, static_cast<std::uint8_t>(C::PlantDiseaseState::Recovered));
+    EXPECT_EQ(health.resistance, C::kDiseaseUnitScale);
+    EXPECT_EQ(health.infection, F::kInfectThreshold - 1 - F::kInfectionDecayPerTick);
+}
+
+TEST(PlantLifecycleRegression, RecoveredPlantsReinfectAtThresholdAndRetainAcquiredResistance) {
+    for (const bool elapsed : {false, true}) {
+        for (const std::uint16_t threshold_result : std::array<std::uint16_t, 3>{499, 500, 501}) {
+            SCOPED_TRACE(::testing::Message() << elapsed << ',' << threshold_result);
+            CheckRecoveredReinfection(elapsed, threshold_result);
+            ASSERT_FALSE(testing::Test::HasFatalFailure());
+        }
+    }
+}
+
+using AuthorityBoot = Luminumbra::world::AuthorityBootDescriptor;
+static_assert(AuthorityBoot::kSystemGateCount ==
+              static_cast<std::size_t>(luminumbra::core::SysKey::Count));
+static_assert(AuthorityBoot::kSystemParamCount ==
+              static_cast<std::size_t>(luminumbra::core::SysParam::Count));
+
+AuthorityBoot PopulatedAuthorityBoot(const std::string& identity) {
+    AuthorityBoot boot;
+    boot.authority_rules_revision =
+        luminumbra::core::SimulationIdentityValues::kAuthorityRulesRevision;
+    boot.resolved_world_seed = 0xfedcba98u;
+    boot.seed_conversion_version = 0;
+    boot.system_config_identity = identity;
+    for (std::size_t index = 0; index < boot.system_gates.size(); ++index) {
+        boot.system_gates[index] = static_cast<std::uint8_t>(index % 2);
+    }
+    for (std::size_t index = 0; index < boot.scalar_bits.size(); ++index) {
+        boot.scalar_bits[index] = UINT64_C(0x3ff0000000000000) + index;
+        for (std::size_t component = 0; component < 3; ++component) {
+            boot.vector_bits[index][component] =
+                0x3f800000u + static_cast<std::uint32_t>(3 * index + component);
+        }
+    }
+    boot.finite_hydrology = false;
+    boot.weather_rain_scale_mm = -17;
+    boot.region_work_limit = UINT64_C(0x123456789abcdef0);
+    boot.region_hold_ticks = 9;
+    boot.region_reduced_shift = 4;
+    boot.day_length_ticks = 123456;
+    boot.days_per_year = 17;
+    boot.daylight_numerator = 3;
+    boot.daylight_denominator = 7;
+    boot.lunar_cycle_days = 19;
+    boot.parked_bytes_limit = UINT64_C(0x0102030405060708);
+    boot.avatar_count = 7;
+    boot.ecology_roster = true;
+    boot.planted_roster = true;
+    boot.moving_anchor = true;
+    boot.water_smoke = true;
+    return boot;
+}
 
 fs::path ReplayTempDir() {
     // CTest runs cases in separate processes. Reserve this process's namespace
@@ -334,6 +553,172 @@ TEST_P(ReplayOutputFailureTest, PairTraceRefusalPreservesBothDestinations) {
     fs::remove(m_path + ".regions.json");
 }
 
+TEST_F(ReplayStreamTest, AutomaticTraceMatchesCliBytesAndRetiresPreviousGeneration) {
+    const replay::RegionScheduleTrace trace{{1, "0123456789abcdef"}, {2, "fedcba9876543210"}};
+    replay::ReplayWriter writer;
+    ASSERT_TRUE(writer.Open(m_path, MakeHeader()));
+    writer.RecordInput(1, {7});
+    writer.RecordInput(2, {8});
+    ASSERT_TRUE(writer.Finalize(2, &trace));
+    const auto expected = ReadBytes();
+    const auto inputs = std::make_shared<const std::vector<std::uint8_t>>(1, 7);
+    for (const bool queued : {false, true}) {
+        for (const bool regions : {true, false}) {
+            SCOPED_TRACE(testing::Message() << queued << regions);
+            std::string error;
+            const replay::RegionScheduleTrace previous{{1, "0000000000000000"},
+                                                       {2, "1111111111111111"}};
+            ASSERT_TRUE(replay::WriteRegionScheduleTrace(m_path, previous, error)) << error;
+            replay::BoundedReplayRecorder bounded;
+            replay::QueuedReplayRecorder queue;
+            ASSERT_TRUE(bounded.Configure(256, 4));
+            ASSERT_TRUE(queue.Configure(256, 4));
+            ASSERT_TRUE(queued ? queue.Open(m_path, MakeHeader(), regions)
+                               : bounded.Open(m_path, MakeHeader(), regions));
+            for (std::uint64_t tick = 1; tick <= 2; ++tick) {
+                const auto digest =
+                    regions ? std::string_view(trace.at(tick - 1).second) : std::string_view{};
+                const auto data =
+                    tick == 1 ? inputs : std::make_shared<const std::vector<std::uint8_t>>(1, 8);
+                ASSERT_TRUE(queued ? queue.RecordTick(tick, data, nullptr, tick, digest)
+                                   : bounded.RecordTick(tick, *data, nullptr, tick, digest));
+            }
+            ASSERT_TRUE(queued ? queue.Finalize(m_path, 2, 2) : bounded.Finalize(m_path, 2, 2));
+            EXPECT_EQ(ReadBytes(), expected); // Private trace frames never enter LREC1.
+            if (regions) {
+                replay::RegionScheduleTrace actual;
+                ASSERT_TRUE(replay::ReadRegionScheduleTrace(m_path, 2, actual, error)) << error;
+                EXPECT_EQ(actual, trace);
+            } else {
+                EXPECT_FALSE(fs::exists(m_path + ".regions.json"));
+            }
+        }
+    }
+}
+
+TEST_P(ReplayOutputFailureTest, AutomaticPairFailurePreservesBothGenerations) {
+    const replay::RegionScheduleTrace old{{1, "0123456789abcdef"}};
+    for (const bool queued : {false, true}) {
+        for (const bool regions : {false, true}) {
+            // Test both payload publication (after companion replacement/removal)
+            // and each companion's write/flush/close/publication boundary.
+            for (const bool companion : {false, true}) {
+                if (companion && !regions && std::string_view(GetParam()) != "output-publish")
+                    continue; // Retirement has a publication boundary but no output stream.
+                replay::ReplayWriter writer;
+                ASSERT_TRUE(writer.Open(m_path, MakeHeader()));
+                writer.RecordInput(1, {7});
+                ASSERT_TRUE(writer.Finalize(1, &old));
+                const auto previous = ReadBytes();
+                replay::BoundedReplayRecorder bounded;
+                replay::QueuedReplayRecorder queue;
+                ASSERT_TRUE(bounded.Configure(256, 4));
+                ASSERT_TRUE(queue.Configure(256, 4));
+                ASSERT_TRUE(queued ? queue.Open(m_path, MakeHeader(), regions)
+                                   : bounded.Open(m_path, MakeHeader(), regions));
+                const auto inputs = std::make_shared<const std::vector<std::uint8_t>>(1, 8);
+                const auto digest = regions ? "fedcba9876543210" : "";
+                ASSERT_TRUE(queued ? queue.RecordTick(1, inputs, nullptr, 1, digest)
+                                   : bounded.RecordTick(1, *inputs, nullptr, 1, digest));
+                if (queued) {
+                    ASSERT_TRUE(queue.Flush());
+                }
+                OutputFailure failure{
+                    GetParam(), companion ? m_path + ".regions.json" : m_path, 0, 0};
+                {
+                    const ScopedOutputFailure control(failure);
+                    EXPECT_FALSE(queued ? queue.Finalize(m_path, 1, 1)
+                                        : bounded.Finalize(m_path, 1, 1));
+                }
+                EXPECT_EQ(failure.hits, 1u);
+                EXPECT_EQ(ReadBytes(), previous);
+                replay::RegionScheduleTrace actual;
+                std::string error;
+                ASSERT_TRUE(replay::ReadRegionScheduleTrace(m_path, 1, actual, error)) << error;
+                EXPECT_EQ(actual, old);
+                if (queued) {
+                    EXPECT_TRUE(fs::exists(m_path + ".incomplete"));
+                    fs::remove(m_path + ".incomplete");
+                }
+                fs::remove(m_path + ".regions.json");
+            }
+        }
+    }
+}
+
+TEST_F(ReplayStreamTest, AutomaticTraceRefusesInvalidTicksDigestsAndBudgets) {
+    for (const bool queued : {false, true}) {
+        for (const auto digest : {"", "0", "0123456789abcdeg", "0123456789abcdef0"}) {
+            replay::BoundedReplayRecorder bounded;
+            replay::QueuedReplayRecorder queue;
+            ASSERT_TRUE(bounded.Configure(256, 0));
+            ASSERT_TRUE(queue.Configure(256, 0));
+            ASSERT_TRUE(queued ? queue.Open(m_path, MakeHeader(), true)
+                               : bounded.Open(m_path, MakeHeader(), true));
+            const auto inputs = std::make_shared<const std::vector<std::uint8_t>>();
+            EXPECT_FALSE(queued ? queue.RecordTick(1, inputs, nullptr, 1, digest)
+                                : bounded.RecordTick(1, *inputs, nullptr, 1, digest));
+        }
+        for (const bool regions : {false, true}) {
+            replay::BoundedReplayRecorder bounded;
+            replay::QueuedReplayRecorder queue;
+            ASSERT_TRUE(bounded.Configure(45, 0));
+            ASSERT_TRUE(queue.Configure(45, 0));
+            ASSERT_TRUE(queued ? queue.Open(m_path, MakeHeader(), regions)
+                               : bounded.Open(m_path, MakeHeader(), regions));
+            const auto inputs = std::make_shared<const std::vector<std::uint8_t>>();
+            // 17 input bytes plus 29 trace bytes exceed the negotiated budget;
+            // disabled recording must also refuse unexpected trace metadata.
+            EXPECT_FALSE(queued ? queue.RecordTick(1, inputs, nullptr, 1, "0123456789abcdef")
+                                : bounded.RecordTick(1, *inputs, nullptr, 1, "0123456789abcdef"));
+        }
+    }
+    replay::QueuedReplayRecorder queue;
+    ASSERT_TRUE(queue.Configure(46, 0));
+    ASSERT_TRUE(queue.Open(m_path, MakeHeader(), true)) << queue.OpenRefusal();
+    const auto inputs = std::make_shared<const std::vector<std::uint8_t>>();
+    EXPECT_FALSE(queue.RecordTick(2, inputs, nullptr, 2, "0123456789abcdef"));
+    EXPECT_EQ(queue.PendingTicks(), 0u);
+    EXPECT_EQ(queue.PendingBytes(), 0u);
+    queue.Close();
+    replay::BoundedReplayRecorder bounded;
+    ASSERT_TRUE(bounded.Configure(46, 0));
+    ASSERT_TRUE(bounded.Open(m_path, MakeHeader(), true)) << bounded.OpenRefusal();
+    EXPECT_FALSE(bounded.RecordTick(2, {}, nullptr, 2, "0123456789abcdef"));
+    ASSERT_TRUE(bounded.RecordTick(1, {}, nullptr, 1, "0123456789abcdef"));
+    EXPECT_FALSE(bounded.Finalize(m_path, 2, 2)); // Missing consumed tick.
+    ASSERT_TRUE(bounded.Open(m_path, MakeHeader(), true)) << bounded.OpenRefusal();
+    EXPECT_FALSE(bounded.Finalize(m_path, 1000001, 1)); // Existing trace admission bound.
+}
+
+TEST_F(ReplayStreamTest, AutomaticEmptyAndElidedTracePublication) {
+    replay::BoundedReplayRecorder bounded;
+    ASSERT_TRUE(bounded.Configure(46, 0));
+    ASSERT_TRUE(bounded.Open(m_path, MakeHeader(), true)) << bounded.OpenRefusal();
+    ASSERT_TRUE(bounded.Finalize(m_path, 0, 1));
+    replay::RegionScheduleTrace actual;
+    std::string error;
+    ASSERT_TRUE(replay::ReadRegionScheduleTrace(m_path, 0, actual, error)) << error;
+    EXPECT_TRUE(actual.empty());
+    ASSERT_TRUE(bounded.Open(m_path, MakeHeader(), true)) << bounded.OpenRefusal();
+    for (std::uint64_t tick = 1; tick <= 2048; ++tick)
+        ASSERT_TRUE(bounded.RecordTick(tick, {}, nullptr, tick, "0123456789abcdef"));
+    ASSERT_TRUE(bounded.Finalize(m_path, 2048, 2048));
+    EXPECT_FALSE(fs::exists(m_path + ".regions.json"));
+    const auto suffix = replay::ReadReplay(m_path);
+    ASSERT_TRUE(suffix.has_value());
+    if (!suffix)
+        return;
+    EXPECT_EQ(suffix->elided_through_tick, 1024u);
+    EXPECT_EQ(suffix->inputs.size(), 1024u);
+    const auto regional_bytes = ReadBytes();
+    ASSERT_TRUE(bounded.Open(m_path, MakeHeader())) << bounded.OpenRefusal();
+    for (std::uint64_t tick = 1; tick <= 2048; ++tick)
+        ASSERT_TRUE(bounded.RecordTick(tick, {}, nullptr, tick));
+    ASSERT_TRUE(bounded.Finalize(m_path, 2048, 2048));
+    EXPECT_EQ(ReadBytes(), regional_bytes); // Elided digest folds only replay bytes.
+}
+
 TEST_F(ReplayStreamTest, PairSuccessReplacesBothAndCanRemoveStaleTrace) {
     replay::ReplayWriter writer;
     const replay::RegionScheduleTrace old_trace{{1, "0123456789abcdef"}};
@@ -365,7 +750,18 @@ TEST_F(ReplayStreamTest, PairSuccessReplacesBothAndCanRemoveStaleTrace) {
 }
 
 TEST_F(ReplayStreamTest, AllReplayWritersAcceptLongDestinationComponents) {
-    m_path = (fs::path(m_path).parent_path() / std::string(220, 'r')).string();
+    const auto directory = Luminumbra::Filesystem::AbsolutePath(fs::path(m_path).parent_path());
+    std::size_t component_length = 220;
+#if defined(_WIN32)
+    // Ordinary Win32 paths must fit MAX_PATH including the separator, companion
+    // suffix and terminating NUL. A 220-character leaf alone is only a POSIX-safe
+    // assumption under this fixture's unique temporary directory.
+    constexpr std::size_t max_path = 260;
+    constexpr std::size_t overhead = 1 + sizeof(".regions.json");
+    ASSERT_LT(directory.native().size(), max_path - overhead);
+    component_length = std::min(component_length, max_path - overhead - directory.native().size());
+#endif
+    m_path = (directory / std::string(component_length, 'r')).string();
     replay::ReplayWriter writer;
     ASSERT_TRUE(writer.Open(m_path, MakeHeader()));
     ASSERT_TRUE(writer.Finalize(0));
@@ -664,7 +1060,12 @@ TEST_F(ReplayPairRecoveryTest, StandaloneFinalizationRecoversBeforeReplacingRepl
             EXPECT_FALSE(fs::exists(m_directory / ".replay-pair.undo"));
             const Luminumbra::Persistence::ReplayPairReadGuard playback(m_path);
             ASSERT_TRUE(playback.is_open());
-            EXPECT_EQ(ReadFile(m_path + ".regions.json"), committed ? "new trace" : "old trace");
+            if (bounded) {
+                EXPECT_FALSE(fs::exists(m_path + ".regions.json"));
+            } else {
+                EXPECT_EQ(ReadFile(m_path + ".regions.json"),
+                          committed ? "new trace" : "old trace");
+            }
             const auto contents = replay::ReadReplay(m_path);
             ASSERT_TRUE(contents.has_value());
             if (!contents.has_value()) {
@@ -1194,6 +1595,132 @@ TEST_F(ReplayStreamTest, InvalidPairTraceRefusesBeforeEitherDestinationChanges) 
     fs::remove(m_path + ".regions.json");
 }
 
+TEST_P(ReplayOutputFailureTest, FailedMarkerPublicationRetiresRetainedCompleteGeneration) {
+    for (const bool retained : {false, true}) {
+        SCOPED_TRACE(retained);
+        if (retained) {
+            replay::ReplayWriter old;
+            ASSERT_TRUE(old.Open(m_path, MakeHeader()));
+            ASSERT_TRUE(old.Finalize(0));
+            ASSERT_TRUE(replay::ReadReplay(m_path).has_value());
+        }
+        replay::QueuedReplayRecorder recorder;
+        ASSERT_TRUE(recorder.Configure(17, 0));
+        ASSERT_TRUE(recorder.Open(m_path, MakeHeader())) << recorder.OpenRefusal();
+        EXPECT_FALSE(recorder.RecordTick(
+            1, std::make_shared<const std::vector<std::uint8_t>>(1, 0), nullptr, 0));
+        OutputFailure failure{GetParam(), m_path + ".incomplete", 0, 0};
+        {
+            const ScopedOutputFailure control(failure);
+            EXPECT_FALSE(recorder.Finalize(m_path, 1, 1));
+        }
+        EXPECT_EQ(failure.hits, 1u);
+        EXPECT_FALSE(fs::exists(m_path));
+        EXPECT_FALSE(fs::exists(m_path + ".incomplete"));
+        EXPECT_FALSE(replay::ReadReplay(m_path).has_value());
+        EXPECT_EQ(recorder.PendingTicks(), 0u);
+        EXPECT_EQ(recorder.SegmentCount(), 0u);
+        EXPECT_FALSE(recorder.Finalize(m_path, 1, 1));
+        ASSERT_TRUE(recorder.Open(m_path, MakeHeader())) << recorder.OpenRefusal();
+        const auto empty = std::make_shared<const std::vector<std::uint8_t>>();
+        ASSERT_TRUE(recorder.RecordTick(1, empty, nullptr, 1));
+        ASSERT_TRUE(recorder.Finalize(m_path, 1, 1));
+        ASSERT_TRUE(replay::ReadReplay(m_path).has_value());
+        fs::remove(m_path);
+    }
+}
+
+TEST_P(ReplayOutputFailureTest, FailedMarkerPublicationStillAllowsACompleteReplacement) {
+    replay::ReplayWriter old;
+    ASSERT_TRUE(old.Open(m_path, MakeHeader()));
+    ASSERT_TRUE(old.Finalize(0));
+    replay::QueuedReplayRecorder recorder;
+    ASSERT_TRUE(recorder.Configure(17, 0));
+    ASSERT_TRUE(recorder.Open(m_path, MakeHeader())) << recorder.OpenRefusal();
+    ASSERT_TRUE(
+        recorder.RecordTick(1, std::make_shared<const std::vector<std::uint8_t>>(), nullptr, 1));
+    OutputFailure failure{GetParam(), m_path + ".incomplete", 0, 0};
+    {
+        const ScopedOutputFailure control(failure);
+        ASSERT_TRUE(recorder.Finalize(m_path, 1, 1));
+    }
+    EXPECT_EQ(failure.hits, 1u);
+    EXPECT_FALSE(fs::exists(m_path + ".incomplete"));
+    const auto contents = replay::ReadReplay(m_path);
+    ASSERT_TRUE(contents.has_value());
+    if (contents) {
+        EXPECT_EQ(contents->tick_count, 1u);
+    }
+}
+
+TEST_F(ReplayStreamTest, FinalizationCompletionPreservesForeignMarkersAndAcceptsAbsence) {
+    const auto marker = fs::path(m_path + ".incomplete");
+    for (const int replacement : {0, 1, 2}) {
+        SCOPED_TRACE(replacement);
+        replay::ReplayFinalization publication(m_path, "Incomplete replay\n");
+        ASSERT_TRUE(publication.ready());
+        {
+            const Luminumbra::Persistence::ReplayPairReadGuard owner(m_path);
+            ASSERT_TRUE(owner.is_open());
+            EXPECT_FALSE(publication.Complete());
+            EXPECT_TRUE(fs::exists(marker));
+        }
+        // Keep the old inode alive so identity reuse cannot hide the substitution.
+        fs::rename(marker, m_path + ".retained-marker");
+        if (replacement == 1) {
+            std::ofstream foreign(marker);
+            foreign << "another attempt";
+            ASSERT_TRUE(foreign.good());
+        } else if (replacement == 2) {
+            fs::create_directory(marker);
+        }
+        replay::ReplayWriter writer;
+        ASSERT_TRUE(writer.Open(m_path, MakeHeader()));
+        ASSERT_TRUE(writer.Finalize(0));
+        EXPECT_EQ(publication.Complete(), replacement == 0);
+        EXPECT_EQ(fs::exists(marker), replacement != 0);
+        if (replacement == 1) {
+            std::ifstream foreign(marker);
+            EXPECT_EQ(std::string(std::istreambuf_iterator<char>(foreign), {}), "another attempt");
+        }
+        fs::remove(marker);
+        fs::remove(m_path + ".retained-marker");
+    }
+}
+
+TEST_F(ReplayStreamTest, FinalizationCompletionAcceptsRemovalBeforeAReportedFailure) {
+    replay::ReplayFinalization publication(m_path, "Incomplete replay\n");
+    ASSERT_TRUE(publication.ready());
+    replay::ReplayWriter writer;
+    ASSERT_TRUE(writer.Open(m_path, MakeHeader()));
+    ASSERT_TRUE(writer.Finalize(0));
+    OutputFailure failure{"crash-artifact-removed", m_path + ".incomplete", 0, 0};
+    {
+        const ScopedOutputFailure control(failure);
+        EXPECT_TRUE(publication.Complete());
+    }
+    EXPECT_EQ(failure.hits, 1u);
+    EXPECT_FALSE(fs::exists(m_path + ".incomplete"));
+    EXPECT_TRUE(replay::ReadReplay(m_path).has_value());
+}
+
+TEST_F(ReplayStreamTest, FinalizationPreconditionRefusesContendedAndWrongTypeDestinations) {
+    {
+        const Luminumbra::Persistence::ReplayPairReadGuard owner(m_path);
+        ASSERT_TRUE(owner.is_open());
+        replay::ReplayFinalization publication(m_path, "Incomplete replay\n");
+        EXPECT_FALSE(publication.ready());
+        EXPECT_FALSE(publication.Complete());
+        EXPECT_FALSE(fs::exists(m_path + ".incomplete"));
+    }
+    fs::create_directory(m_path);
+    replay::ReplayFinalization publication(m_path, "Incomplete replay\n");
+    EXPECT_FALSE(publication.ready());
+    EXPECT_FALSE(publication.Complete());
+    EXPECT_TRUE(fs::is_directory(m_path));
+    EXPECT_FALSE(fs::exists(m_path + ".incomplete"));
+}
+
 INSTANTIATE_TEST_SUITE_P(OutputBoundaries,
                          ReplayOutputFailureTest,
                          testing::Values("output-open",
@@ -1379,6 +1906,54 @@ TEST_P(ReplayMalformedSegmentTest, RefusedSegmentNeverTruncatesExistingReplay) {
     EXPECT_FALSE(recorder.RecordTick(1026, {}, nullptr, 0));
     EXPECT_FALSE(recorder.Finalize(m_path, 1025, 1025));
 }
+TEST_P(ReplayMalformedSegmentTest, InvalidPrivateTraceCannotPublishOrReplaceEitherCompanion) {
+    replay::ReplayWriter writer;
+    const replay::RegionScheduleTrace old{{1, "fedcba9876543210"}};
+    ASSERT_TRUE(writer.Open(m_path, MakeHeader()));
+    writer.RecordInput(1, {8});
+    ASSERT_TRUE(writer.Finalize(1, &old));
+    const auto previous = ReadBytes();
+    const auto working = fs::path(m_path + ".segments");
+    replay::BoundedReplayRecorder recorder;
+    ASSERT_TRUE(recorder.Configure(256, 2048));
+    const auto destination = (working / "recording").string();
+    ASSERT_TRUE(recorder.Open(destination, MakeHeader(), true)) << recorder.OpenRefusal();
+    // Rotate to close the first segment before touching it on Windows.
+    for (std::uint64_t tick = 1; tick <= 1025; ++tick)
+        ASSERT_TRUE(recorder.RecordTick(tick, {7}, nullptr, 0, "0123456789abcdef"));
+    fs::path segment;
+    for (const auto& entry : fs::directory_iterator(working))
+        segment = entry.path() / "1";
+    ASSERT_FALSE(segment.empty());
+    if (GetParam() == 0) {
+        fs::remove(segment);
+    } else if (GetParam() == 1) {
+        fs::resize_file(segment, 18 + 13 + 15); // Partial fixed-size digest.
+    } else {
+        std::fstream data(segment, std::ios::binary | std::ios::in | std::ios::out);
+        ASSERT_TRUE(data.is_open());
+        if (GetParam() == 2) {
+            data.seekp(18);
+            data.put(static_cast<char>(0xfe)); // Unknown private metadata.
+        } else if (GetParam() == 3) {
+            data.seekp(18 + 9);
+            data.put(15); // Invalid digest length.
+        } else {
+            data.seekp(18 + 13);
+            data.put('g'); // Non-hex digest.
+        }
+        ASSERT_TRUE(data.good());
+    }
+    EXPECT_FALSE(recorder.Finalize(m_path, 1025, 1025));
+    EXPECT_EQ(ReadBytes(), previous);
+    replay::RegionScheduleTrace actual;
+    std::string error;
+    ASSERT_TRUE(replay::ReadRegionScheduleTrace(m_path, 1, actual, error)) << error;
+    EXPECT_EQ(actual, old);
+    fs::remove(m_path + ".regions.json");
+    fs::remove_all(working);
+}
+
 INSTANTIATE_TEST_SUITE_P(MalformedSegments,
                          ReplayMalformedSegmentTest,
                          testing::Values(0, 1, 2, 3, 4));
@@ -1584,17 +2159,52 @@ void SubstituteOutput(const char* step, const fs::path& destination) {
     std::ofstream foreign(substitution->staging, std::ios::binary);
     foreign << "foreign occupant";
 }
+void SubstituteRetainedReplay(const char* step, const fs::path& destination) {
+    auto* substitution = OutputSubstitution();
+    if (!substitution || std::string_view(step) != "output-publish" ||
+        destination != fs::path(substitution->destination.string() + ".incomplete"))
+        return;
+    fs::rename(substitution->destination, substitution->retained);
+    fs::rename(substitution->staging, substitution->destination);
+    throw std::runtime_error("marker refused after destination substitution");
+}
 class ScopedOutputSubstitution {
 public:
-    explicit ScopedOutputSubstitution(SubstitutedOutput& substitution) {
+    explicit ScopedOutputSubstitution(
+        SubstitutedOutput& substitution,
+        Luminumbra::Persistence::SnapshotStepHook hook = SubstituteOutput) {
         OutputSubstitution() = &substitution;
-        Luminumbra::Persistence::set_snapshot_step_hook_for_testing(SubstituteOutput);
+        Luminumbra::Persistence::set_snapshot_step_hook_for_testing(hook);
     }
     ~ScopedOutputSubstitution() {
         Luminumbra::Persistence::set_snapshot_step_hook_for_testing(nullptr);
         OutputSubstitution() = nullptr;
     }
 };
+
+TEST_F(ReplayStreamTest, FailedMarkerRetirementNeverRemovesAChangedGeneration) {
+    replay::ReplayWriter writer;
+    ASSERT_TRUE(writer.Open(m_path, MakeHeader()));
+    ASSERT_TRUE(writer.Finalize(0));
+    const auto original = ReadBytes();
+    const auto replacement = fs::path(m_path + ".replacement");
+    {
+        std::ofstream output(replacement);
+        output << "different generation";
+        ASSERT_TRUE(output.good());
+    }
+    SubstitutedOutput substitution{false, m_path, replacement, m_path + ".retained"};
+    {
+        const ScopedOutputSubstitution control(substitution, SubstituteRetainedReplay);
+        const replay::ReplayFinalization publication(m_path, "Incomplete replay\n");
+        EXPECT_FALSE(publication.ready());
+    }
+    EXPECT_EQ(ReadBytes(), "different generation");
+    std::ifstream retained(substitution.retained, std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(retained), {}), original);
+    retained.close();
+    fs::remove(substitution.retained);
+}
 
 TEST_F(ReplayStreamTest, ChangedStagingOwnershipRefusesAndPreservesForeignOccupant) {
     {
@@ -1808,13 +2418,16 @@ public:
     bool Configure(std::size_t bytes, std::uint64_t ticks) override {
         return m_disk.Configure(bytes, ticks);
     }
-    bool Open(const std::string& destination, const replay::ReplayHeader& header) override {
-        return m_disk.Open(destination, header);
+    bool Open(const std::string& destination,
+              const replay::ReplayHeader& header,
+              bool regions) override {
+        return m_disk.Open(destination, header, regions);
     }
     bool RecordTick(std::uint64_t tick,
                     const std::vector<std::uint8_t>& inputs,
                     const std::array<std::string_view, 4>* hashes,
-                    std::uint64_t confirmed_tick) override {
+                    std::uint64_t confirmed_tick,
+                    std::string_view schedule_digest) override {
         if (std::this_thread::get_id() == m_gate->simulation_thread)
             ++m_gate->simulation_sink_calls;
         {
@@ -1826,8 +2439,8 @@ public:
         if (m_gate->ticks.empty())
             m_gate->first_input = inputs.data();
         m_gate->ticks.push_back(tick);
-        const bool ok =
-            tick != m_gate->fail_tick && m_disk.RecordTick(tick, inputs, hashes, confirmed_tick);
+        const bool ok = tick != m_gate->fail_tick &&
+                        m_disk.RecordTick(tick, inputs, hashes, confirmed_tick, schedule_digest);
         ++m_gate->written_ticks;
         m_gate->digest_bytes += inputs.size();
         return ok;
@@ -1858,6 +2471,31 @@ private:
     std::shared_ptr<RecorderGate> m_gate;
     replay::BoundedReplayRecorder m_disk;
 };
+
+TEST_F(ReplayStreamTest, QueuedRegionDigestsAreCopiedBeforeWorkerDispatch) {
+    auto gate = std::make_shared<RecorderGate>();
+    replay::QueuedReplayRecorder recorder(std::make_unique<GatedReplaySink>(gate));
+    const ReleaseRecorderGate release{gate};
+    ASSERT_TRUE(recorder.Configure(256, 0));
+    ASSERT_TRUE(recorder.Open(m_path, MakeHeader(), true)) << recorder.OpenRefusal();
+    const auto inputs = std::make_shared<const std::vector<std::uint8_t>>();
+    std::string digest = "0123456789abcdef";
+    ASSERT_TRUE(recorder.RecordTick(1, inputs, nullptr, 1, digest));
+    WaitForRecorderWorker(gate);
+    digest = "fedcba9876543210";
+    ASSERT_TRUE(recorder.RecordTick(2, inputs, nullptr, 2, digest));
+    digest.clear();
+    ReleaseRecorder(gate);
+    ASSERT_TRUE(recorder.Finalize(m_path, 2, 2));
+    EXPECT_EQ(gate->simulation_sink_calls.load(), 0u);
+    EXPECT_EQ(gate->written_ticks.load(), 2u);
+    replay::RegionScheduleTrace actual;
+    std::string error;
+    ASSERT_TRUE(replay::ReadRegionScheduleTrace(m_path, 2, actual, error)) << error;
+    const replay::RegionScheduleTrace expected{{1, "0123456789abcdef"}, {2, "fedcba9876543210"}};
+    EXPECT_EQ(actual, expected);
+    fs::remove(m_path + ".regions.json");
+}
 
 TEST_F(ReplayStreamTest, QueuedTickOnlyRetainsImmutableDataWhileSinkIsBlocked) {
     auto gate = std::make_shared<RecorderGate>();
@@ -2188,6 +2826,8 @@ TEST_F(ReplayStreamTest, OpenRefusalsNameTheFailingStepAndStayBounded) {
     auto header = MakeHeader();
     const auto oversized = replay::BoundedReplayRecorder::kSegmentBytes;
     header.preset.assign(oversized, 'p');
+    replay::ReplayWriter writer;
+    EXPECT_FALSE(writer.Open(m_path, header));
     EXPECT_FALSE(recorder.Open(m_path, header));
     EXPECT_TRUE(recorder.OpenRefusal().starts_with("header-budget: part 1 holds " +
                                                    std::to_string(oversized) + " bytes, "))
@@ -2358,6 +2998,7 @@ TEST_F(ReplayStreamTest, BoundedRecorderPrefixDigestMatchesElidedWireBytes) {
                                              contents.header.system_config_identity,
                                              contents.header.preset_content_hash));
     EXPECT_EQ(contents.elided_through_tick, 1024u);
+    EXPECT_EQ(contents.elided_prefix_digest, UINT64_C(0x876d9f1c8cebb191));
     EXPECT_EQ(contents.elided_prefix_digest, std::stoull(replay::Fnv1a64Hex(prefix), nullptr, 16));
     ASSERT_EQ(contents.inputs.size(), 1024u);
     EXPECT_EQ(contents.inputs.front().tick, 1025u);
@@ -2380,6 +3021,31 @@ TEST_F(ReplayStreamTest, BoundedRecorderPrefixDigestMatchesElidedWireBytes) {
     const auto& invalid_contents = *downgraded;
     EXPECT_TRUE(invalid_contents.truncated);
     EXPECT_EQ(invalid_contents.elided_through_tick, 0u);
+}
+
+TEST_F(ReplayStreamTest, BoundedRecorderStandardDigestResetsAcrossRecordings) {
+    replay::BoundedReplayRecorder recorder;
+    ASSERT_TRUE(recorder.Configure(18, 0));
+    for (int recording = 0; recording < 2; ++recording) {
+        ASSERT_TRUE(recorder.Open(m_path, MakeHeader())) << recorder.OpenRefusal();
+        for (std::uint64_t tick = 1; tick <= 3072; ++tick) {
+            ASSERT_TRUE(
+                recorder.RecordTick(tick, {static_cast<std::uint8_t>(tick)}, nullptr, tick));
+        }
+        ASSERT_TRUE(recorder.Finalize(m_path, 3072, 3072));
+        const auto read = replay::ReadReplay(m_path);
+        if (!read.has_value()) {
+            FAIL() << "finalized bounded recording should read back";
+        }
+        const auto& contents = *read;
+        EXPECT_FALSE(contents.truncated);
+        EXPECT_TRUE(contents.trailer_present);
+        EXPECT_EQ(contents.elided_through_tick, 2048u);
+        EXPECT_EQ(contents.elided_prefix_digest, UINT64_C(0xfc31c0fdbea9e11d));
+        ASSERT_EQ(contents.inputs.size(), 1024u);
+        EXPECT_EQ(contents.inputs.front().tick, 2049u);
+        EXPECT_EQ(contents.inputs.back().tick, 3072u);
+    }
 }
 
 TEST_F(ReplayStreamTest, VersionFourHeaderPreservesIdentityAndCompleteRecordLayout) {
@@ -2405,6 +3071,33 @@ TEST_F(ReplayStreamTest, VersionFourHeaderPreservesIdentityAndCompleteRecordLayo
     EXPECT_EQ(contents.inputs.front().inputs, (std::vector<std::uint8_t>{0xab}));
 }
 
+TEST_F(ReplayStreamTest, UnscheduledVersionsKeepThe98ByteGolden) {
+    for (const auto version : {replay::kLrec1Version, replay::kLrec1ElidedVersion}) {
+        replay::ReplayHeader header;
+        header.version = version;
+        replay::ReplayWriter writer;
+        ASSERT_TRUE(writer.Open(m_path, header));
+        ASSERT_TRUE(writer.Finalize(0));
+        std::string expected(98, '\0');
+        expected.replace(0, 5, "LREC1");
+        expected[6] = static_cast<char>(version);
+        expected[8] = 30;
+        expected[34] = 4;
+        expected[38] = 2;
+        expected.replace(66, 8, "LRECEND1");
+        EXPECT_EQ(ReadBytes(), expected);
+        const auto parsed = replay::ReadReplay(m_path);
+        ASSERT_TRUE(parsed.has_value());
+        if (!parsed.has_value()) {
+            return;
+        }
+        EXPECT_EQ(parsed->header.version, version);
+        EXPECT_TRUE(parsed->header.weather_schedule.empty());
+        EXPECT_TRUE(parsed->trailer_present);
+        EXPECT_FALSE(parsed->truncated);
+    }
+}
+
 TEST_F(ReplayStreamTest, BoundedRecorderRotatesOnByteLimitAndRetainsMaximumTick) {
     replay::BoundedReplayRecorder recorder;
     constexpr std::size_t payload_bytes = replay::BoundedReplayRecorder::kSegmentBytes;
@@ -2428,6 +3121,467 @@ TEST_F(ReplayStreamTest, BoundedRecorderRotatesOnByteLimitAndRetainsMaximumTick)
     ASSERT_EQ(contents.inputs.size(), 1u);
     EXPECT_EQ(contents.inputs.front().tick, 3u);
     EXPECT_EQ(contents.inputs.front().inputs, inputs);
+}
+
+TEST_F(ReplayStreamTest, FrozenThreeFourEmptyStreamBytes) {
+    // Literal layout pin independent of either shipping writer or reader.
+    const std::vector<std::uint8_t> frozen{
+        'L', 'R', 'E', 'C', '1', 0,   3,   0,   30, 0, 0, 0, 0, 0, 0, 0, 0, 0, // tick count
+        0,   0,   0,   0,   0,   0,   0,   0,                                  // seed
+        0,   0,   0,   0,   0,   0,   0,   0,                                  // preset hash
+        4,   0,   0,   0,   2,   0,   0,   0,                                  // radii
+        0,   0,   0,   0,   0,   0,   0,   0, // seed string, preset
+        0,   0,   0,   0,   0,   0,   0,   0, // start hash, engine
+        0,   0,   0,   0,   0,   0,   0,   0, // config identity, content hash
+        'L', 'R', 'E', 'C', 'E', 'N', 'D', '1', 0,  0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0,   0,   0,   0,   0,   0,   0,   0,   0,  0, 0, 0, 0, 0};
+    for (const std::uint16_t version : {std::uint16_t{3}, std::uint16_t{4}}) {
+        auto expected = frozen;
+        expected[6] = static_cast<std::uint8_t>(version);
+        replay::ReplayHeader header;
+        header.version = version;
+        replay::ReplayWriter writer;
+        ASSERT_TRUE(writer.Open(m_path, header));
+        ASSERT_TRUE(writer.Finalize(0));
+        const auto bytes = ReadBytes();
+        EXPECT_EQ((std::vector<std::uint8_t>{bytes.begin(), bytes.end()}), expected);
+        const auto parsed = replay::ReadReplay(m_path);
+        ASSERT_TRUE(parsed.has_value());
+        if (parsed.has_value()) {
+            EXPECT_FALSE(parsed->header.authority_boot.has_value());
+        }
+    }
+}
+
+TEST_F(ReplayStreamTest, AuthorityBootVersionsRoundtripEveryField) {
+    for (const auto version : {replay::kLrec1BootVersion, replay::kLrec1BootElidedVersion}) {
+        auto header = MakeHeader();
+        header.version = version;
+        header.authority_boot = PopulatedAuthorityBoot(header.system_config_identity);
+        replay::ReplayWriter writer;
+        ASSERT_TRUE(writer.Open(m_path, header));
+        writer.RecordInput(1, {1, 2, 3});
+        ASSERT_TRUE(writer.Finalize(1));
+        const auto parsed = replay::ReadReplay(m_path);
+        ASSERT_TRUE(parsed.has_value());
+        if (parsed.has_value()) {
+            EXPECT_EQ(parsed->header.version, version);
+            EXPECT_EQ(parsed->header.authority_boot, header.authority_boot);
+            EXPECT_FALSE(parsed->truncated);
+            ASSERT_EQ(parsed->inputs.size(), 1u);
+            EXPECT_EQ(parsed->inputs.front().inputs, (std::vector<std::uint8_t>{1, 2, 3}));
+        }
+        std::istringstream input(ReadBytes());
+        std::string error = "old error";
+        const auto streamed = replay::ReadReplay(input, {}, error);
+        ASSERT_TRUE(streamed.has_value()) << error;
+        EXPECT_TRUE(error.empty());
+        if (streamed.has_value()) {
+            EXPECT_EQ(streamed->header.authority_boot, header.authority_boot);
+        }
+    }
+}
+
+TEST_F(ReplayStreamTest, BoundedAuthorityBootPreservesFamilyAndDescriptorBytes) {
+    for (const std::uint16_t version :
+         {std::uint16_t{3}, std::uint16_t{4}, std::uint16_t{5}, std::uint16_t{6}}) {
+        for (const bool rotate : {false, true}) {
+            SCOPED_TRACE(version);
+            SCOPED_TRACE(rotate);
+            auto header = MakeHeader();
+            header.version = version;
+            const bool boot_version = version == 5 || version == 6;
+            if (boot_version) {
+                header.authority_boot = PopulatedAuthorityBoot(header.system_config_identity);
+            }
+            replay::BoundedReplayRecorder recorder;
+            ASSERT_TRUE(recorder.Configure(18, 0));
+            ASSERT_TRUE(recorder.Open(m_path, header)) << recorder.OpenRefusal();
+            const std::uint64_t ticks = rotate ? 2048 : 1;
+            for (std::uint64_t tick = 1; tick <= ticks; ++tick) {
+                ASSERT_TRUE(recorder.RecordTick(tick, {0xab}, nullptr, tick));
+            }
+            ASSERT_TRUE(recorder.Finalize(m_path, ticks, ticks));
+            const auto parsed = replay::ReadReplay(m_path);
+            ASSERT_TRUE(parsed.has_value());
+            if (!parsed.has_value()) {
+                return;
+            }
+            EXPECT_EQ(parsed->header.version, rotate ? (boot_version ? 6 : 4) : version);
+            EXPECT_EQ(parsed->elided_through_tick, rotate ? 1024u : 0u);
+            EXPECT_EQ(parsed->header.authority_boot, header.authority_boot);
+            if (boot_version && header.authority_boot.has_value() &&
+                parsed->header.authority_boot.has_value()) {
+                std::vector<std::uint8_t> before;
+                std::vector<std::uint8_t> after;
+                std::string error;
+                ASSERT_TRUE(Luminumbra::world::EncodeAuthorityBootDescriptor(
+                    *header.authority_boot, before, error));
+                ASSERT_TRUE(Luminumbra::world::EncodeAuthorityBootDescriptor(
+                    *parsed->header.authority_boot, after, error));
+                EXPECT_EQ(before, after);
+                const auto wire = ReadBytes();
+                const std::string descriptor(before.begin(), before.end());
+                EXPECT_NE(wire.find(descriptor), std::string::npos);
+                if (rotate) {
+                    // The identical descriptor cannot make an elided prefix
+                    // admissible under the complete version of its family.
+                    auto downgraded = wire;
+                    downgraded[6] = 5;
+                    std::istringstream complete(downgraded);
+                    EXPECT_FALSE(replay::ReadReplay(complete).has_value());
+                    const auto prefix = wire.size() - 32 - 1024 * 18 - 21;
+                    auto duplicate = wire;
+                    duplicate.insert(prefix, wire.substr(prefix, 21));
+                    std::istringstream repeated(duplicate);
+                    EXPECT_FALSE(replay::ReadReplay(repeated).has_value());
+                    auto zero_tick = wire;
+                    zero_tick.replace(prefix + 1, 8, 8, '\0');
+                    std::istringstream zero(zero_tick);
+                    EXPECT_FALSE(replay::ReadReplay(zero).has_value());
+                }
+            }
+        }
+    }
+}
+
+TEST(AuthorityBootDescriptor, MaximumSizeRoundtripAndLittleEndianLayout) {
+    const auto original = PopulatedAuthorityBoot(std::string(AuthorityBoot::kIdentityBytes, 'i'));
+    std::vector<std::uint8_t> bytes;
+    std::string error;
+    ASSERT_TRUE(Luminumbra::world::EncodeAuthorityBootDescriptor(original, bytes, error));
+    ASSERT_EQ(bytes.size(), AuthorityBoot::kMaxEncodedBytes);
+    const std::vector<std::uint8_t> prefix{'A',  'U',  'B',  'D', 1, 0, 12, 0, 0, 0, 0x98,
+                                           0xba, 0xdc, 0xfe, 0,   0, 0, 0,  0, 1, 0, 0};
+    EXPECT_TRUE(std::equal(prefix.begin(), prefix.end(), bytes.begin()));
+    const std::vector<std::uint8_t> suffix{8, 7, 6, 5, 4, 3, 2, 1, 7, 0, 0, 0, 1, 1, 1, 1};
+    EXPECT_TRUE(std::equal(
+        suffix.begin(), suffix.end(), bytes.end() - static_cast<std::ptrdiff_t>(suffix.size())));
+    AuthorityBoot parsed;
+    ASSERT_TRUE(Luminumbra::world::DecodeAuthorityBootDescriptor(bytes, parsed, error)) << error;
+    EXPECT_TRUE(error.empty());
+    EXPECT_EQ(parsed, original);
+}
+
+TEST(AuthorityBootDescriptor, RefusesEveryTruncationAndMalformedFieldWithoutPublishing) {
+    const auto original = PopulatedAuthorityBoot("identity");
+    std::vector<std::uint8_t> bytes;
+    std::string error;
+    ASSERT_TRUE(Luminumbra::world::EncodeAuthorityBootDescriptor(original, bytes, error));
+    auto output = PopulatedAuthorityBoot("retained");
+    const auto retained = output;
+    const auto refuse = [&](const std::vector<std::uint8_t>& malformed) {
+        EXPECT_FALSE(Luminumbra::world::DecodeAuthorityBootDescriptor(malformed, output, error));
+        EXPECT_FALSE(error.empty());
+        EXPECT_EQ(output, retained);
+    };
+    for (std::size_t length = 0; length < bytes.size(); ++length) {
+        SCOPED_TRACE(length);
+        refuse({bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(length)});
+    }
+    const std::size_t gates = 22 + original.system_config_identity.size();
+    const std::size_t params = gates + 2 + AuthorityBoot::kSystemGateCount;
+    const std::size_t scalars = params + 2;
+    const std::size_t vectors = scalars + 8 * AuthorityBoot::kSystemParamCount;
+    const std::size_t finite = vectors + 12 * AuthorityBoot::kSystemParamCount;
+    // Byte mutations isolate magic, version, lengths/counts, gate, NaN/Inf,
+    // boolean, scheduler, calendar and avatar-count validation.
+    for (const auto& [offset, value] :
+         std::vector<std::pair<std::size_t, std::uint8_t>>{{0, 'X'},
+                                                           {4, 2},
+                                                           {18, 0xff},
+                                                           {19, 0xff},
+                                                           {gates, 26},
+                                                           {params, 47},
+                                                           {gates + 2, 2},
+                                                           {scalars + 7, 0x7f},
+                                                           {vectors + 3, 0x7f},
+                                                           {finite, 2},
+                                                           {finite + 1 + 4 + 8 + 4, 17},
+                                                           {finite + 1 + 4 + 8 + 4 + 1 + 7, 0xff},
+                                                           {bytes.size() - 8 + 3, 0xff},
+                                                           {bytes.size() - 1, 2}}) {
+        auto changed = bytes;
+        changed[offset] = value;
+        if (offset == scalars + 7) {
+            changed[scalars + 6] = 0xf0;
+        }
+        if (offset == vectors + 3) {
+            changed[vectors + 2] = 0x80;
+        }
+        SCOPED_TRACE(offset);
+        refuse(changed);
+    }
+    auto trailing = bytes;
+    trailing.push_back(0);
+    refuse(trailing);
+    refuse(std::vector<std::uint8_t>(AuthorityBoot::kMaxEncodedBytes + 1, 0));
+}
+
+TEST(AuthorityBootDescriptor, AdmitsSupportedBoundaryValues) {
+    auto boot = PopulatedAuthorityBoot("i");
+    boot.authority_rules_revision = 1;
+    boot.resolved_world_seed = (std::numeric_limits<std::uint32_t>::max)();
+    boot.seed_conversion_version = 1;
+    boot.region_work_limit = 0;
+    boot.region_hold_ticks = 1;
+    boot.region_reduced_shift = 16;
+    boot.day_length_ticks = (std::uint32_t{1} << 31) - 1;
+    boot.days_per_year = 366;
+    boot.daylight_numerator = 65534;
+    boot.daylight_denominator = 65535;
+    boot.lunar_cycle_days = 366;
+    boot.parked_bytes_limit = (std::numeric_limits<std::uint64_t>::max)();
+    boot.avatar_count = AuthorityBoot::kMaxAvatars;
+    boot.scalar_bits.back() = UINT64_C(0x7fefffffffffffff);
+    boot.vector_bits.back().back() = 0x7f7fffffu;
+    for (const bool enabled : {false, true}) {
+        boot.system_gates.fill(static_cast<std::uint8_t>(enabled));
+        boot.finite_hydrology = enabled;
+        boot.ecology_roster = enabled;
+        boot.planted_roster = enabled;
+        boot.moving_anchor = enabled;
+        boot.water_smoke = enabled;
+        std::vector<std::uint8_t> encoded;
+        AuthorityBoot parsed;
+        std::string error;
+        ASSERT_TRUE(Luminumbra::world::EncodeAuthorityBootDescriptor(boot, encoded, error));
+        ASSERT_TRUE(Luminumbra::world::DecodeAuthorityBootDescriptor(encoded, parsed, error));
+        EXPECT_EQ(parsed, boot);
+    }
+}
+
+TEST_F(ReplayStreamTest, AuthorityBootWritersRefuseMissingInvalidAndLegacyDescriptors) {
+    auto valid = MakeHeader();
+    valid.version = replay::kLrec1BootVersion;
+    valid.authority_boot = PopulatedAuthorityBoot(valid.system_config_identity);
+    for (int mutation = 0; mutation < 26; ++mutation) {
+        SCOPED_TRACE(mutation);
+        auto header = valid;
+        ASSERT_TRUE(header.authority_boot.has_value());
+        if (!header.authority_boot.has_value()) {
+            return;
+        }
+        auto& boot = *header.authority_boot;
+        switch (mutation) {
+            case 0:
+                header.authority_boot.reset();
+                break;
+            case 1:
+                header.version = 3;
+                break;
+            case 2:
+                boot.system_config_identity = "different";
+                break;
+            case 3:
+                boot.system_config_identity.assign(AuthorityBoot::kIdentityBytes + 1, 'x');
+                break;
+            case 4:
+                boot.authority_rules_revision = 0;
+                break;
+            case 5:
+                boot.seed_conversion_version = 2;
+                break;
+            case 6:
+                boot.region_hold_ticks = 0;
+                break;
+            case 7:
+                boot.daylight_denominator = 0;
+                break;
+            case 8:
+                boot.system_gates[0] = 2;
+                break;
+            case 9:
+                boot.scalar_bits[0] = UINT64_C(0x7ff0000000000000);
+                break;
+            case 10:
+                boot.vector_bits[0][0] = 0x7f800000u;
+                break;
+            case 11:
+                boot.system_config_identity.clear();
+                break;
+            case 12:
+                boot.region_reduced_shift = 0;
+                break;
+            case 13:
+                boot.region_reduced_shift = 17;
+                break;
+            case 14:
+                boot.avatar_count = AuthorityBoot::kMaxAvatars + 1;
+                break;
+            case 15:
+                boot.day_length_ticks = 0;
+                break;
+            case 16:
+                boot.day_length_ticks = std::uint32_t{1} << 31;
+                break;
+            case 17:
+                boot.days_per_year = 0;
+                break;
+            case 18:
+                boot.days_per_year = 367;
+                break;
+            case 19:
+                boot.daylight_numerator = 0;
+                break;
+            case 20:
+                boot.daylight_numerator = boot.daylight_denominator;
+                break;
+            case 21:
+                boot.daylight_denominator = 65536;
+                break;
+            case 22:
+                boot.daylight_numerator = 2;
+                boot.daylight_denominator = 4;
+                break;
+            case 23:
+                boot.lunar_cycle_days = 0;
+                break;
+            case 24:
+                boot.lunar_cycle_days = 367;
+                break;
+            case 25:
+                header.version = 4;
+                break;
+            default:
+                FAIL() << "unhandled mutation";
+        }
+        replay::ReplayWriter writer;
+        EXPECT_FALSE(writer.Open(m_path, header));
+        EXPECT_FALSE(writer.Finalize(0));
+        replay::BoundedReplayRecorder bounded;
+        ASSERT_TRUE(bounded.Configure(18, 0));
+        EXPECT_FALSE(bounded.Open(m_path, header));
+        EXPECT_NE(bounded.OpenRefusal().find("authority-boot"), std::string_view::npos);
+        EXPECT_FALSE(fs::exists(m_path));
+        if (header.authority_boot.has_value()) {
+            std::vector<std::uint8_t> output{0xab};
+            std::string error;
+            if (mutation >= 3 && mutation != 25) {
+                EXPECT_FALSE(Luminumbra::world::EncodeAuthorityBootDescriptor(
+                    *header.authority_boot, output, error));
+                EXPECT_EQ(output, (std::vector<std::uint8_t>{0xab}));
+                EXPECT_FALSE(error.empty());
+            }
+        }
+    }
+}
+
+TEST_F(ReplayStreamTest, AuthorityBootReplayRefusesEveryTruncationAndMalformedEnvelope) {
+    for (const auto version : {replay::kLrec1BootVersion, replay::kLrec1BootElidedVersion}) {
+        auto header = MakeHeader();
+        header.version = version;
+        header.authority_boot = PopulatedAuthorityBoot(header.system_config_identity);
+        replay::ReplayWriter writer;
+        ASSERT_TRUE(writer.Open(m_path, header));
+        writer.RecordInput(1, {0xab});
+        ASSERT_TRUE(writer.Finalize(1));
+        const auto bytes = ReadBytes();
+        const auto boot = bytes.find("AUBD");
+        ASSERT_NE(boot, std::string::npos);
+        const auto refuse = [](const std::string& malformed) {
+            std::istringstream input(malformed);
+            std::string error;
+            EXPECT_FALSE(replay::ReadReplay(input, {}, error).has_value());
+            EXPECT_FALSE(error.empty());
+        };
+        for (std::size_t length = 0; length < bytes.size(); ++length) {
+            SCOPED_TRACE(length);
+            refuse(bytes.substr(0, length));
+        }
+        refuse(bytes + '\0');
+        for (const auto& [offset, value] :
+             std::vector<std::pair<std::size_t, char>>{{0, 'X'},
+                                                       {5, 1},
+                                                       {6, 127},
+                                                       {10, 2},
+                                                       {boot - 1, 127},
+                                                       {boot, 'X'},
+                                                       {boot + 4, 127},
+                                                       {boot + 22, 'X'},
+                                                       {bytes.size() - 32 - 18, 127},
+                                                       {bytes.size() - 16, 2}}) {
+            auto changed = bytes;
+            changed[offset] = value;
+            SCOPED_TRACE(offset);
+            refuse(changed);
+        }
+        auto oversized_record = bytes;
+        oversized_record[oversized_record.size() - 32 - 5] = 127;
+        refuse(oversized_record);
+        // A framed record extension is forbidden in the new family.
+        auto extension = bytes;
+        extension[extension.size() - 32 - 9] = 6; // frame payload length, formerly 5
+        extension.insert(extension.size() - 32, 1, '\0');
+        refuse(extension);
+        // A descriptor extension inside its envelope is forbidden too.
+        std::vector<std::uint8_t> descriptor;
+        std::string error;
+        ASSERT_TRUE(header.authority_boot.has_value());
+        if (!header.authority_boot.has_value()) {
+            return;
+        }
+        ASSERT_TRUE(Luminumbra::world::EncodeAuthorityBootDescriptor(
+            *header.authority_boot, descriptor, error));
+        auto extra_descriptor = bytes;
+        const auto length = static_cast<std::uint32_t>(descriptor.size() + 1);
+        for (std::size_t index = 0; index < 4; ++index) {
+            extra_descriptor[boot - 4 + index] = static_cast<char>((length >> (8 * index)) & 0xffu);
+        }
+        extra_descriptor.insert(boot + descriptor.size(), 1, '\0');
+        refuse(extra_descriptor);
+        std::istringstream limited(bytes);
+        EXPECT_FALSE(replay::ReadReplay(limited, {.field_bytes = 1, .records = 1}).has_value());
+        std::istringstream no_records(bytes);
+        EXPECT_FALSE(
+            replay::ReadReplay(no_records, {.field_bytes = 4096, .records = 0}).has_value());
+    }
+}
+
+TEST_F(ReplayStreamTest, AuthorityBootReadDiagnosticsCoverProviderAndPathFailures) {
+    auto header = MakeHeader();
+    header.version = replay::kLrec1BootVersion;
+    header.authority_boot = PopulatedAuthorityBoot(header.system_config_identity);
+    replay::ReplayWriter writer;
+    ASSERT_TRUE(writer.Open(m_path, header));
+    writer.RecordInput(1, {});
+    ASSERT_TRUE(writer.Finalize(1));
+    const auto bytes = ReadBytes();
+    for (const auto failure : {ReplayProvider::SeekFailure::End,
+                               ReplayProvider::SeekFailure::Tell,
+                               ReplayProvider::SeekFailure::Rewind}) {
+        for (const bool exceptions : {false, true}) {
+            ReplayProvider provider(bytes, bytes.size());
+            provider.seek_failure = failure;
+            std::istream input(&provider);
+            if (exceptions) {
+                input.exceptions(std::ios::failbit | std::ios::badbit);
+            }
+            std::string error;
+            EXPECT_FALSE(replay::ReadReplay(input, {}, error).has_value());
+            EXPECT_FALSE(error.empty());
+        }
+    }
+    for (const auto length : {std::size_t{0}, bytes.find("AUBD"), bytes.size() - 8}) {
+        for (const bool allocation_failure : {false, true}) {
+            ReplayProvider provider(bytes, bytes.size());
+            if (allocation_failure) {
+                provider.allocation_after = length;
+            } else {
+                provider.read_limit = length;
+            }
+            std::istream input(&provider);
+            input.exceptions(std::ios::failbit | std::ios::badbit);
+            std::string error;
+            EXPECT_FALSE(replay::ReadReplay(input, {}, error).has_value());
+            EXPECT_FALSE(error.empty());
+        }
+    }
+    for (const auto& path : {m_path + ".missing", ReplayTempDir().string()}) {
+        std::string error;
+        EXPECT_FALSE(replay::ReadReplay(path, {}, error).has_value());
+        EXPECT_FALSE(error.empty());
+    }
 }
 
 // Header fields survive a write/read round-trip exactly.
@@ -2521,6 +3675,198 @@ TEST_F(ReplayStreamTest, EffectiveConfigIdentityRefusesDifferentRulesBeforePlayb
         unbound, MakeHeader().system_config_identity, MakeHeader().preset_content_hash));
 }
 
+TEST_F(ReplayStreamTest, PlantRulesRefusePreviousReplayBeforePlayback) {
+    for (const bool regions : {false, true}) {
+        for (const auto version :
+             {replay::kLrec1Version, replay::kLrec1BootVersion, replay::kLrec1WeatherVersion}) {
+            SCOPED_TRACE(::testing::Message() << "regions=" << regions << " version=" << version);
+            Luminumbra::world::GameSession session;
+            session.SetActiveRegionsEnabled(regions);
+            std::string previous = regions ? "45664f7615d96904" : "bafe22eabc5fc385";
+            auto header = MakeHeader();
+            header.version = version;
+            if (version == replay::kLrec1WeatherVersion) {
+                const Luminumbra::Systems::WeatherSchedule schedule{
+                    .phases = {{0, Luminumbra::Systems::WeatherCategory::Clear, 0, 0}},
+                    .strike_tick = std::nullopt};
+                ASSERT_TRUE(session.SetWeatherSchedule(schedule));
+                header.weather_schedule = schedule.canonical_bytes();
+                previous = std::string(Luminumbra::Systems::WeatherSchedule::kIdentityPrefix) +
+                           replay::Fnv1a64Hex(previous + header.weather_schedule);
+            }
+            header.system_config_identity = previous;
+            if (version == replay::kLrec1BootVersion) {
+                header.authority_boot =
+                    replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
+                EXPECT_EQ(header.authority_boot->authority_rules_revision, 12u);
+                // Retain a valid historical descriptor: parsing is independent of admission.
+                header.authority_boot->authority_rules_revision = 8;
+                header.authority_boot->system_config_identity = previous;
+            }
+            replay::ReplayWriter writer;
+            ASSERT_TRUE(writer.Open(m_path, header));
+            writer.RecordInput(1, {9});
+            ASSERT_TRUE(writer.Finalize(1));
+            const auto contents = replay::ReadReplay(m_path);
+            ASSERT_TRUE(contents.has_value());
+            if (!contents)
+                return;
+            EXPECT_FALSE(contents->truncated);
+            EXPECT_TRUE(contents->trailer_present);
+            EXPECT_EQ(contents->header.system_config_identity, previous);
+            EXPECT_EQ(replay::ConfigurationMatches(contents->header,
+                                                   session.SystemConfigIdentity(),
+                                                   header.preset_content_hash),
+                      false);
+            // The refused input remains unconsumed; no simulation has advanced.
+            ASSERT_EQ(contents->inputs.size(), 1u);
+            EXPECT_EQ(contents->inputs.front().tick, 1u);
+            EXPECT_EQ(session.GetSimulationTickCount(), 0u);
+            auto matching = contents->header;
+            matching.system_config_identity = session.SystemConfigIdentity();
+            if (matching.authority_boot) {
+                matching.authority_boot =
+                    replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
+            }
+            EXPECT_TRUE(replay::ConfigurationMatches(
+                matching, session.SystemConfigIdentity(), header.preset_content_hash));
+        }
+    }
+}
+
+TEST_F(ReplayStreamTest, PlantRulesRevisionAdmission) {
+    // Parsing remains historical inspection; both region modes reject older
+    // rules before consuming input, including both enabled revision-9 profiles.
+    for (const bool regions : {false, true}) {
+        for (const unsigned profile : {0u, 1u, 2u}) {
+            const std::uint32_t revision = profile == 0 ? 8u : 9u;
+            for (const auto version :
+                 {replay::kLrec1Version, replay::kLrec1BootVersion, replay::kLrec1WeatherVersion}) {
+                SCOPED_TRACE(::testing::Message() << regions << ',' << profile << ',' << version);
+                Luminumbra::world::GameSession session;
+                session.SetActiveRegionsEnabled(regions);
+                std::string previous = !regions       ? "bafe22eabc5fc385"
+                                       : profile == 0 ? "45664f7615d96904"
+                                       : profile == 1 ? "bf48b15682a969bd"
+                                                      : "c1cfd4e42aa58f8d";
+                auto header = MakeHeader();
+                header.version = version;
+                if (version == replay::kLrec1WeatherVersion) {
+                    const Luminumbra::Systems::WeatherSchedule schedule{
+                        .phases = {{0, Luminumbra::Systems::WeatherCategory::Clear, 0, 0}},
+                        .strike_tick = std::nullopt};
+                    ASSERT_TRUE(session.SetWeatherSchedule(schedule));
+                    header.weather_schedule = schedule.canonical_bytes();
+                    previous = std::string(Luminumbra::Systems::WeatherSchedule::kIdentityPrefix) +
+                               replay::Fnv1a64Hex(previous + header.weather_schedule);
+                }
+                header.system_config_identity = previous;
+                if (version == replay::kLrec1BootVersion) {
+                    header.authority_boot =
+                        replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
+                    header.authority_boot->authority_rules_revision = regions ? revision : 8u;
+                    header.authority_boot->system_config_identity = previous;
+                }
+                replay::ReplayWriter writer;
+                ASSERT_TRUE(writer.Open(m_path, header));
+                writer.RecordInput(1, {9});
+                ASSERT_TRUE(writer.Finalize(1));
+                const auto contents = replay::ReadReplay(m_path);
+                ASSERT_TRUE(contents.has_value());
+                if (!contents)
+                    return;
+                EXPECT_FALSE(contents->truncated);
+                EXPECT_TRUE(contents->trailer_present);
+                // Full streams and their suffix variants share admission rules.
+                for (const auto admission_version :
+                     {version, static_cast<std::uint16_t>(version + 1)}) {
+                    auto candidate = contents->header;
+                    candidate.version = admission_version;
+                    EXPECT_EQ(replay::ConfigurationMatches(candidate,
+                                                           session.SystemConfigIdentity(),
+                                                           header.preset_content_hash),
+                              false);
+                }
+                ASSERT_EQ(contents->inputs.size(), 1u);
+                EXPECT_EQ(contents->inputs.front().tick, 1u);
+                EXPECT_EQ(session.GetSimulationTickCount(), 0u);
+                auto matching = contents->header;
+                matching.system_config_identity = session.SystemConfigIdentity();
+                if (matching.authority_boot) {
+                    matching.authority_boot =
+                        replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
+                    EXPECT_EQ(matching.authority_boot->authority_rules_revision, 12u);
+                }
+                EXPECT_TRUE(replay::ConfigurationMatches(
+                    matching, session.SystemConfigIdentity(), header.preset_content_hash));
+            }
+        }
+    }
+}
+
+TEST_F(ReplayStreamTest, RegionalWaterRunsOncePerSimulationTick) {
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    std::unordered_map<Luminumbra::ChunkID, std::shared_ptr<Luminumbra::Chunk>> presentation_chunks;
+    Luminumbra::world::GameSession batched, single;
+    for (auto* session : {&batched, &single}) {
+        session->SetJobSystem(&jobs);
+        session->SetRootPath(root.root_string());
+        session->SetWeatherRainEnabled(false);
+        ASSERT_TRUE(session->SimulationHostIntegrationEnabled());
+        ASSERT_TRUE(session->CreateTransientWorld("Fixed water", "777", "default"));
+        session->GetWorldSystem()->debug_set_waterfall_crest_columns({});
+        session->GetWorldSystem()->SetWaterSimResolution(8);
+        session->SetReplicatedSimulationAnchors({Luminumbra::Vec3(40, 0, 40)});
+        ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_FALSE(session->GetRegionSchedulerFault());
+        ASSERT_EQ(session->GetWaterSystem()->regional_work().visits.size(),
+                  Luminumbra::Systems::RegionalWater::kSimulationRingColumns);
+        const auto source = session->GetRegistry().create();
+        session->GetRegistry()
+            .emplace<Luminumbra::Components::TransformComponent>(source)
+            .position = Luminumbra::Vec3(40, -100, 40);
+        session->GetRegistry()
+            .emplace<Luminumbra::Components::FlowingWaterSourceComponent>(source)
+            .flow_rate = 1.0f;
+    }
+    // One 5x5 ring of columns and four ticks; no camera or frame update may add a water step.
+    const auto before = batched.ComputeChunkStateHash();
+    const auto work = batched.GetWaterSystem()->regional_work();
+    for (const auto id : work.visits) {
+        auto chunk =
+            batched.GetWorldSystem()->inspect_water_column(Luminumbra::Chunk::decode_id(id));
+        ASSERT_TRUE(chunk);
+        presentation_chunks.emplace(id, std::move(chunk));
+    }
+    ASSERT_EQ(presentation_chunks.size(),
+              Luminumbra::Systems::RegionalWater::kSimulationRingColumns);
+    for (int frame = 0; frame < 3; ++frame) {
+        ASSERT_EQ(batched.TickSimulation(0), 0u);
+        batched.GetWaterSystem()->update(batched.GetRegistry(), presentation_chunks, true);
+    }
+    EXPECT_EQ(batched.ComputeChunkStateHash(), before);
+    EXPECT_EQ(batched.GetWaterSystem()->regional_work(), work);
+    const double dt = batched.GetSimulationClock().fixed_dt();
+    // Session catch-up is capped at two ticks per frame. Exercise batching
+    // within that production cap so this oracle never asks the clock to drop time.
+    ASSERT_EQ(batched.TickSimulation(2 * dt), 2u);
+    ASSERT_EQ(batched.TickSimulation(dt), 1u);
+    ASSERT_FALSE(batched.GetRegionSchedulerFault());
+    for (int tick = 0; tick < 3; ++tick) {
+        ASSERT_EQ(single.TickSimulation(dt), 1u);
+        ASSERT_FALSE(single.GetRegionSchedulerFault());
+        EXPECT_GT(single.GetWaterSystem()->regional_work().source_mm, 0);
+        EXPECT_LE(single.GetWaterSystem()->regional_work().total_cells, 4096u);
+    }
+    EXPECT_EQ(batched.GetSimulationTickCount(), 4u);
+    EXPECT_EQ(batched.GetWaterSystem()->regional_work(), single.GetWaterSystem()->regional_work());
+    EXPECT_EQ(batched.ComputeChunkStateHash(), single.ComputeChunkStateHash());
+    EXPECT_EQ(batched.GetActiveRegionLedger().canonical_bytes(),
+              single.GetActiveRegionLedger().canonical_bytes());
+}
+
 TEST_F(ReplayStreamTest, LegacyHeaderWithoutConfigIdentityIsRejected) {
     auto header = MakeHeader();
     header.version = 1;
@@ -2529,6 +3875,231 @@ TEST_F(ReplayStreamTest, LegacyHeaderWithoutConfigIdentityIsRejected) {
     ASSERT_TRUE(writer.Open(m_path, header));
     ASSERT_TRUE(writer.Finalize(0));
     EXPECT_FALSE(replay::ReadReplay(m_path).has_value());
+}
+
+TEST_F(ReplayStreamTest, ScheduledLockstepRefusesEvenMatchingPeers) {
+    namespace net = Luminumbra::Net;
+    using Schedule = Luminumbra::Systems::WeatherSchedule;
+    const Schedule schedule{.phases = {{0, Luminumbra::Systems::WeatherCategory::Clear, 0, 0}},
+                            .strike_tick = std::nullopt};
+    Luminumbra::world::GameSession identity;
+    ASSERT_TRUE(identity.SetWeatherSchedule(schedule));
+    net::LockstepConfig config;
+    config.system_config_identity = identity.SystemConfigIdentity();
+    config.preset_content_hash = MakeHeader().preset_content_hash;
+    auto peer_config = config;
+    peer_config.local_client_id = config.peer_client_id;
+    peer_config.peer_client_id = config.local_client_id;
+    auto [local, peer] = net::MakeLoopbackPair();
+    ASSERT_TRUE(peer->SendFrame(net::EncodeHello(net::MakeLockstepHello(peer_config))));
+    net::LockstepSession session(config, local.get(), {});
+    session.SetDumpPath(m_path);
+    EXPECT_FALSE(session.Handshake());
+    EXPECT_FALSE(session.Status().handshaken);
+    EXPECT_EQ(session.Status().handshake_error, "scheduled weather is unsupported by lockstep");
+    EXPECT_FALSE(fs::exists(m_path));
+}
+
+TEST_F(ReplayStreamTest, ScheduledHeadersRoundtripAcrossAllRecordersAndVersions) {
+    using Schedule = Luminumbra::Systems::WeatherSchedule;
+    Schedule schedule;
+    for (std::uint64_t tick = 0; tick < Schedule::kMaxPhases; ++tick) {
+        schedule.phases.push_back({tick, Luminumbra::Systems::WeatherCategory::Rain, 65535, 65535});
+    }
+    schedule.strike_tick = 1;
+    auto header = MakeHeader();
+    header.weather_schedule = schedule.canonical_bytes();
+    ASSERT_EQ(header.weather_schedule.size(), Schedule::kMaxEncodedBytes);
+    Luminumbra::world::GameSession identity;
+    ASSERT_TRUE(identity.SetWeatherSchedule(schedule));
+    header.system_config_identity = identity.SystemConfigIdentity();
+    for (const auto version : {replay::kLrec1WeatherVersion, replay::kLrec1WeatherElidedVersion}) {
+        header.version = version;
+        replay::ReplayWriter writer;
+        ASSERT_TRUE(writer.Open(m_path, header));
+        writer.RecordInput(1, {9});
+        ASSERT_TRUE(writer.Finalize(1));
+        const auto expected = ReadBytes();
+        replay::BoundedReplayRecorder bounded;
+        ASSERT_TRUE(bounded.Configure(18, 0));
+        ASSERT_TRUE(bounded.Open(m_path, header)) << bounded.OpenRefusal();
+        ASSERT_TRUE(bounded.RecordTick(1, {9}, nullptr, 1));
+        ASSERT_TRUE(bounded.Finalize(m_path, 1, 1));
+        EXPECT_EQ(ReadBytes(), expected);
+        replay::QueuedReplayRecorder queued;
+        ASSERT_TRUE(queued.Configure(18, 0));
+        ASSERT_TRUE(queued.Open(m_path, header)) << queued.OpenRefusal();
+        ASSERT_TRUE(queued.RecordTick(1,
+                                      std::make_shared<const std::vector<std::uint8_t>>(
+                                          std::initializer_list<std::uint8_t>{9}),
+                                      nullptr,
+                                      1));
+        ASSERT_TRUE(queued.Finalize(m_path, 1, 1));
+        EXPECT_EQ(ReadBytes(), expected);
+        const auto parsed = replay::ReadReplay(m_path);
+        ASSERT_TRUE(parsed.has_value());
+        if (!parsed.has_value()) {
+            return;
+        }
+        EXPECT_EQ(parsed->header.weather_schedule, header.weather_schedule);
+        EXPECT_EQ(parsed->header.version, version);
+        EXPECT_TRUE(replay::ConfigurationMatches(
+            parsed->header, header.system_config_identity, header.preset_content_hash));
+    }
+    header.version = replay::kLrec1WeatherVersion;
+    replay::BoundedReplayRecorder suffix;
+    ASSERT_TRUE(suffix.Configure(18, 0));
+    ASSERT_TRUE(suffix.Open(m_path, header)) << suffix.OpenRefusal();
+    for (std::uint64_t tick = 1; tick <= 2048; ++tick) {
+        ASSERT_TRUE(suffix.RecordTick(tick, {9}, nullptr, tick));
+    }
+    ASSERT_TRUE(suffix.Finalize(m_path, 2048, 2048));
+    const auto parsed = replay::ReadReplay(m_path);
+    ASSERT_TRUE(parsed.has_value());
+    if (!parsed.has_value()) {
+        return;
+    }
+    EXPECT_FALSE(parsed->truncated);
+    EXPECT_TRUE(parsed->trailer_present);
+    EXPECT_EQ(parsed->header.version, replay::kLrec1WeatherElidedVersion);
+    EXPECT_EQ(parsed->header.weather_schedule, header.weather_schedule);
+    EXPECT_EQ(parsed->elided_through_tick, 1024u);
+    ASSERT_EQ(parsed->inputs.size(), 1024u);
+    EXPECT_EQ(parsed->inputs.front().tick, 1025u);
+    auto downgraded = ReadBytes();
+    downgraded[6] = static_cast<char>(replay::kLrec1WeatherVersion);
+    std::istringstream input(downgraded);
+    const auto refused_suffix = replay::ReadReplay(input);
+    ASSERT_TRUE(refused_suffix.has_value());
+    if (!refused_suffix.has_value()) {
+        return;
+    }
+    EXPECT_TRUE(refused_suffix->truncated);
+    EXPECT_EQ(refused_suffix->elided_through_tick, 0u);
+    EXPECT_EQ(refused_suffix->header.weather_schedule, header.weather_schedule);
+}
+
+TEST_F(ReplayStreamTest, ScheduledHeaderFailuresRefuseBeforePublishingOrReplacingState) {
+    for (const auto version : {replay::kLrec1WeatherVersion, replay::kLrec1WeatherElidedVersion}) {
+        SCOPED_TRACE(version);
+        using Schedule = Luminumbra::Systems::WeatherSchedule;
+        const Schedule schedule{.phases = {{0, Luminumbra::Systems::WeatherCategory::Clear, 0, 0}},
+                                .strike_tick = std::nullopt};
+        auto header = MakeHeader();
+        header.version = version;
+        header.weather_schedule = schedule.canonical_bytes();
+        Luminumbra::world::GameSession identity;
+        ASSERT_TRUE(identity.SetWeatherSchedule(schedule));
+        header.system_config_identity = identity.SystemConfigIdentity();
+        replay::ReplayWriter writer;
+        ASSERT_TRUE(writer.Open(m_path, header));
+        ASSERT_TRUE(writer.Finalize(0));
+        const auto original = ReadBytes();
+        const auto schedule_offset = original.size() - 32 - header.weather_schedule.size();
+        for (std::size_t length = 0; length < schedule_offset + header.weather_schedule.size();
+             ++length) {
+            std::istringstream input(original.substr(0, length));
+            EXPECT_FALSE(replay::ReadReplay(input).has_value()) << length;
+        }
+        std::vector<std::string> malformed;
+        auto bytes = original;
+        bytes[5] = 1;
+        malformed.push_back(bytes);
+        bytes = original;
+        bytes[schedule_offset + 3] = '2';
+        malformed.push_back(bytes);
+        for (const std::uint32_t size : {0u,
+                                         static_cast<std::uint32_t>(Schedule::kMaxEncodedBytes + 1),
+                                         (std::numeric_limits<std::uint32_t>::max)()}) {
+            bytes = original;
+            for (std::size_t index = 0; index < 4; ++index) {
+                bytes[schedule_offset - 4 + index] = static_cast<char>((size >> (8 * index)) & 255);
+            }
+            malformed.push_back(bytes);
+        }
+        for (const unsigned invalid_version : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 9u, 255u}) {
+            bytes = original;
+            bytes[6] = static_cast<char>(invalid_version);
+            malformed.push_back(bytes);
+        }
+        for (const auto& invalid : malformed) {
+            std::istringstream input(invalid);
+            EXPECT_FALSE(replay::ReadReplay(input).has_value());
+        }
+        // The oversized field fits this sparse provider and its owned-byte budget.
+        // Refuse at the length, before allocating or reading any schedule payload.
+        bytes = original;
+        PatchU32(
+            bytes, schedule_offset - 4, static_cast<std::uint32_t>(Schedule::kMaxEncodedBytes + 1));
+        ReplayProvider oversized(bytes, std::uint64_t{1} << 40);
+        std::istream oversized_input(&oversized);
+        EXPECT_FALSE(replay::ReadReplay(oversized_input).has_value());
+        EXPECT_EQ(oversized.bytes_read, schedule_offset);
+        std::istringstream budgeted(original);
+        EXPECT_FALSE(replay::ReadReplay(budgeted, {.field_bytes = 1, .records = 1}).has_value());
+        std::vector<replay::ReplayHeader> refused;
+        for (const auto& encoding : {std::string{},
+                                     std::string{"WSC2"},
+                                     std::string(Schedule::kMaxEncodedBytes + 1, '0')}) {
+            auto invalid = header;
+            invalid.weather_schedule = encoding;
+            refused.push_back(invalid);
+        }
+        auto invalid = header;
+        invalid.system_config_identity = MakeHeader().system_config_identity;
+        refused.push_back(invalid);
+        for (const std::uint16_t invalid_version : {std::uint16_t{3},
+                                                    std::uint16_t{4},
+                                                    std::uint16_t{5},
+                                                    std::uint16_t{6},
+                                                    std::uint16_t{9}}) {
+            invalid = header;
+            invalid.version = invalid_version;
+            refused.push_back(invalid);
+            if (invalid_version == replay::kLrec1BootVersion ||
+                invalid_version == replay::kLrec1BootElidedVersion) {
+                invalid.authority_boot = PopulatedAuthorityBoot(header.system_config_identity);
+                refused.push_back(invalid);
+            }
+            if (invalid_version <= replay::kLrec1BootElidedVersion) {
+                invalid.system_config_identity = MakeHeader().system_config_identity;
+                if (invalid.authority_boot.has_value()) {
+                    invalid.authority_boot = PopulatedAuthorityBoot(invalid.system_config_identity);
+                }
+                refused.push_back(invalid);
+            }
+        }
+        invalid = header;
+        invalid.version = replay::kLrec1Version;
+        invalid.weather_schedule.clear();
+        refused.push_back(invalid);
+        invalid = header;
+        invalid.authority_boot = PopulatedAuthorityBoot(header.system_config_identity);
+        refused.push_back(invalid);
+        ASSERT_TRUE(writer.Open(m_path, header));
+        writer.RecordInput(1, {});
+        for (const auto& rejected : refused) {
+            EXPECT_FALSE(writer.Open(m_path, rejected));
+            EXPECT_EQ(writer.InputRecordCount(), 1u);
+            replay::BoundedReplayRecorder bounded;
+            ASSERT_TRUE(bounded.Configure(18, 0));
+            EXPECT_FALSE(bounded.Open(m_path, rejected));
+            EXPECT_FALSE(bounded.OpenRefusal().empty());
+            EXPECT_EQ(bounded.SegmentCount(), 0u);
+            replay::QueuedReplayRecorder queued;
+            ASSERT_TRUE(queued.Configure(18, 0));
+            EXPECT_FALSE(queued.Open(m_path, rejected));
+            EXPECT_EQ(ReadBytes(), original);
+        }
+        ASSERT_TRUE(writer.Finalize(1));
+        const auto retained = replay::ReadReplay(m_path);
+        ASSERT_TRUE(retained.has_value());
+        if (!retained.has_value()) {
+            return;
+        }
+        ASSERT_EQ(retained->inputs.size(), 1u);
+        EXPECT_EQ(retained->header.weather_schedule, header.weather_schedule);
+    }
 }
 
 // Input records (including an EMPTY input set) and checkpoints round-trip with
@@ -3013,6 +4584,15 @@ TEST_F(ReplayStreamTest, CheckpointEncodeDecodeMultiple) {
     EXPECT_EQ(contents->checkpoints[2].world_hash, "wh90");
 }
 
+TEST_F(ReplayStreamTest, Fnv1a64HexStandardKnownAnswers) {
+    EXPECT_EQ(replay::Fnv1a64Hex(""), "cbf29ce484222325");
+    EXPECT_EQ(replay::Fnv1a64Hex("a"), "af63dc4c8601ec8c");
+    EXPECT_EQ(replay::Fnv1a64Hex("foobar"), "85944171f73967e8");
+    EXPECT_EQ(replay::Fnv1a64Hex("default"), "ebada5168620c5fe");
+    EXPECT_EQ(replay::Fnv1a64Hex(std::string("a\0b", 3)), "e5d29919042666b2");
+    EXPECT_EQ(replay::Fnv1a64Hex(std::string("\x80\xff", 2)), "09e5c907b65d72e0");
+}
+
 // Fnv1a64Hex is stable and 16 lowercase hex chars (the shared hash algorithm).
 TEST_F(ReplayStreamTest, Fnv1a64HexStable) {
     const std::string a = replay::Fnv1a64Hex("default");
@@ -3026,3 +4606,86 @@ TEST_F(ReplayStreamTest, Fnv1a64HexStable) {
 }
 
 } // namespace
+
+#include "../support/WaterSchedulerFixture.h"
+
+TEST_F(ReplayStreamTest, CurrentAndLegacyProfilesParseFrozenLayoutsAndRefusePlaybackBothWays) {
+    const Luminumbra::world::GameSession defaults;
+    for (const auto version : {replay::kLrec1Version, replay::kLrec1ElidedVersion}) {
+        for (const bool legacy : {false, true}) {
+            auto header = MakeHeader();
+            header.version = version;
+            header.system_config_identity = legacy ? defaults.LegacyRevision3SystemConfigIdentity()
+                                                   : defaults.SystemConfigIdentity();
+            if (version == replay::kLrec1Version) {
+                replay::ReplayWriter writer;
+                ASSERT_TRUE(writer.Open(m_path, header));
+                ASSERT_TRUE(writer.Finalize(0));
+            } else {
+                replay::BoundedReplayRecorder recorder;
+                ASSERT_TRUE(recorder.Configure(18, 0));
+                ASSERT_TRUE(recorder.Open(m_path, header)) << recorder.OpenRefusal();
+                // Two bounded segments rotate the first 1024 ticks into the
+                // version-4 prefix record, exercising the actual suffix parser.
+                for (std::uint64_t tick = 1; tick <= 2048; ++tick)
+                    ASSERT_TRUE(recorder.RecordTick(tick, {1}, nullptr, tick));
+                ASSERT_TRUE(recorder.Finalize(m_path, 2048, 2048));
+            }
+            const auto contents = replay::ReadReplay(m_path);
+            ASSERT_TRUE(contents.has_value());
+            if (!contents)
+                return;
+            EXPECT_EQ(contents->header.version, version);
+            EXPECT_EQ(contents->elided_through_tick, version == replay::kLrec1Version ? 0u : 1024u);
+            EXPECT_EQ(contents->header.system_config_identity, header.system_config_identity);
+            EXPECT_TRUE(replay::ConfigurationMatches(
+                contents->header, header.system_config_identity, header.preset_content_hash));
+            const auto other = legacy ? defaults.SystemConfigIdentity()
+                                      : defaults.LegacyRevision3SystemConfigIdentity();
+            EXPECT_FALSE(
+                replay::ConfigurationMatches(contents->header, other, header.preset_content_hash));
+        }
+    }
+}
+
+TEST_F(ReplayStreamTest, RealCursorOnlyCheckpointPreservesWaterLocalizationThroughReplay) {
+    for (const bool regions : {false, true}) {
+        for (const auto& [resolution, count] :
+             {std::pair{8, std::size_t{65}}, std::pair{16, std::size_t{17}}}) {
+            Luminumbra::TestSupport::SchedulerWorld first(regions, resolution, count);
+            Luminumbra::TestSupport::SchedulerWorld second(regions, resolution, count);
+            second.water.SetSimWindowCursor(count - 1);
+            const auto expected = first.Capture();
+            const auto live = second.Capture();
+            replay::ReplayWriter writer;
+            ASSERT_TRUE(writer.Open(m_path, MakeHeader()));
+            replay::CheckpointRecord checkpoint;
+            checkpoint.tick = 30;
+            checkpoint.world_hash = expected.world;
+            checkpoint.terrain = expected.sub.terrain;
+            checkpoint.water = expected.sub.water;
+            checkpoint.entities =
+                Luminumbra::Persistence::StableChecksum("empty scheduler fixture entities");
+            writer.RecordCheckpoint(checkpoint);
+            ASSERT_TRUE(writer.Finalize(30));
+            const auto contents = replay::ReadReplay(m_path);
+            ASSERT_TRUE(contents.has_value());
+            if (!contents)
+                return;
+            const auto* recorded = replay::FindCheckpoint(*contents, 30);
+            ASSERT_NE(recorded, nullptr);
+            EXPECT_EQ(recorded->water, expected.sub.water);
+            EXPECT_NE(recorded->world_hash, live.world);
+            EXPECT_EQ(recorded->terrain, live.sub.terrain);
+            EXPECT_NE(recorded->water, live.sub.water);
+            Luminumbra::HashCheckpoint live_checkpoint;
+            live_checkpoint.world_hash = live.world;
+            live_checkpoint.terrain = live.sub.terrain;
+            live_checkpoint.water = live.sub.water;
+            live_checkpoint.entities = checkpoint.entities;
+            EXPECT_EQ(
+                Luminumbra::WaterHashDifferenceSection(live_checkpoint.water, recorded->water),
+                "water/cursor");
+        }
+    }
+}

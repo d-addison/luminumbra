@@ -1,5 +1,7 @@
 #pragma once
 
+#include "world/StreamingBounds.h"
+
 #include "../../../include/luminumbra/core/Types.h"
 #include "../core/JobSystem.h"
 #include "../world/ActivationResidencyIndex.h"
@@ -19,6 +21,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -29,11 +32,16 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace Luminumbra::Persistence {
 struct RegionDigestInputs;
+}
+
+namespace Luminumbra::world {
+class GameSession;
 }
 
 namespace Luminumbra::Systems {
@@ -157,8 +165,8 @@ struct TerrainGenParams {
     // the +10 noise selects the rivers where it falls in the VALLEYS band
     // [river_pv_min, river_pv_max] = [-1.0, -0.85] (research Area 1); the same
     // +10 noise modulates width/wobble. Carving lowers the terrain floor below
-    // SEA_LEVEL so the EXISTING global water plane fills the channel (no
-    // WaterSystem changes; regression review). Bank material is the biome filler.
+    // SEA_LEVEL where the carve cap permits; perched courses start with finite
+    // generated water bounded by the carved bank. Bank material is the biome filler.
     // Applied inside ComputeShapedHeight so near chunks AND far tiles agree at
     // the seam. With rivers_enabled false the height path is bit-identical to
     // pre-river generation (byte-zero drift).
@@ -166,15 +174,15 @@ struct TerrainGenParams {
     float river_frequency = 0.0016f;
     float river_pv_min = -1.0f;    // valleys band lower edge (folded PV)
     float river_pv_max = -0.85f;   // valleys band upper edge (folded PV)
-    float river_depth = 8.0f;      // metres the channel floor sits below SEA_LEVEL
+    float river_depth = 8.0f;      // metres of generated depth at full river influence
     float river_max_carve = 60.0f; // clamp on terrain lowered into the channel
     // Lakes (elevation lakes): where the lake field (smooth FBM, seed +11) exceeds
     // lake_threshold, the terrain is carved into a basin BELOW the LOCAL surface
     // level (ContinentalBaseHeight - lake_bank_offset), not below SEA_LEVEL — so a
     // basin on a mountain or in a valley gets a lake at THAT elevation (alpine
     // tarns, valley pools), held by its higher rim. WaterLevelAt returns that local
-    // surface for the water mesh + the WaterSystem rest level (which pins the lake
-    // so the flow sim can't drain it). Sea-level oceans still form wherever the
+    // surface for the water mesh + the WaterSystem initial rest level. Finite
+    // hydrology can drain it. Sea-level oceans still form wherever the
     // continental base dips below SEA_LEVEL. Disabled -> byte-zero drift.
     bool lakes_enabled = true;
     float lake_frequency = 0.0009f; // ~1100 m feature scale
@@ -431,6 +439,17 @@ public:
                        const TerrainGenParams& params,
                        int seed);
     ~SHIELD_WorldSystem();
+    // Only the session owner can authorize final service detachment.
+    class SessionServicesKey {
+        friend class Luminumbra::world::GameSession;
+        SessionServicesKey() = default;
+    };
+    // Final owner-thread teardown after capture retirement and registry cleanup.
+    // Drain without publication, then detach borrowed services so retained const
+    // capture owners may be destroyed after the session and its job system.
+    void release_session_services(SessionServicesKey);
+    // Const teardown diagnostic: no borrowed services or session callbacks remain.
+    bool session_services_released() const;
 
     // Generates voxel data for a chunk. target_step is the meshing step this
     // generation must support: step <= 1 (default) generates the full 17^3
@@ -532,10 +551,9 @@ public:
     SurfaceBreakInfo SurfaceBreakInCell(int cell_x, int cell_z) const;
     float SurfaceBreakCellSize() const;
     float SurfaceBreakMaxRadius() const;
-    // Elevation-aware water surface level at a column: the local lake surface
-    // inside a lake basin (held above the carved floor by its rim), or SEA_LEVEL
-    // elsewhere. The WaterSystem seeds + pins its per-cell rest level from this so
-    // lakes sit at their basin elevation (mountain/valley) and never drain. Pure.
+    // Generated initial surface: sea, lake, or river bed plus generated river
+    // depth, bounded by its carved bank. Pure; finite hydrology seeds this once
+    // and subsequently evolves saved integer volumes without restoring the surface.
     float WaterLevelAt(float world_x, float world_z) const;
     // Owner-thread, read-only volume query for presentation. Uses resident water
     // beds/depths (including edits and rainfall), with worldgen fallback before
@@ -669,6 +687,19 @@ public:
 
     static IVec3 world_to_chunk_coords(const Vec3& position);
 
+    // Generated crest columns, sorted and unique by packed Y=0 id. First use
+    // synchronously surveys the default fixed lattice, once per generated identity.
+    // Concurrent readers are safe; as with get_params(), returned references must
+    // not outlive an owner-thread seed/parameter reset. Chunk clearing and water
+    // edits preserve this cache because neither changes generated-world queries.
+    [[nodiscard]] const std::vector<ChunkID>& waterfall_crest_columns() const;
+    // Const diagnostic: completed default scans in the current generated identity.
+    [[nodiscard]] std::uint64_t waterfall_crest_scan_count() const;
+    // Test seam: installs a sorted, unique crest list in place of the detected one
+    // until the next generated-identity reset. Call it on the owner thread before
+    // simulation reads the list, and do not hold references from the accessor across it.
+    void debug_set_waterfall_crest_columns(std::vector<ChunkID> columns);
+
     // --- API for WorldGenViewer ---
     const TerrainGenParams& get_params() const {
         return m_params;
@@ -713,6 +744,14 @@ public:
                                 int surface_radius,
                                 int collision_radius,
                                 int render_lod0_radius = -1);
+    // Entry/capture only, after terrain publication: mesh water in the existing surface band.
+    // Fresh grids are temporary presentation inputs; authority, inventory and tick stay intact.
+    // Refuses missing/unfinished terrain or partial saved grids. Bounded as surface admission.
+    // Offline time-lapse modes may also seed live grids for their rain/drain setup;
+    // this opt-in never steps water and must not be used for lockstep presentation.
+    bool PrepareInitialWaterPresentationNear(const Vec3& world_pos,
+                                             int surface_radius,
+                                             bool initialize_capture_water = false);
     const StreamingBudgetFrameStats& get_last_streaming_budget_stats() const {
         return m_last_streaming_budget_stats;
     }
@@ -822,6 +861,37 @@ public:
         m_streaming_radius_cap = cap_chunks;
     }
 
+    // Owner-thread rendering only. All residents prefer the complete Y=0
+    // grid, then the lowest complete resident grid. Worker scratch captures it
+    // before dispatch.
+    // Unindexed chunks retain their own inputs. No simulation authority is changed.
+    const Chunk& column_water_mesh_source(const Chunk& chunk) const;
+    // Owner-thread rendering only. Fills the ring of water cells (see
+    // MarchingCubes::WaterRingIndex) around the owner column's grid, copied from the eight
+    // XZ-adjacent columns' water sources, so neighbouring chunks derive
+    // bit-identical corner heights along their shared edge. Cells whose column
+    // is absent, incomplete or of a different resolution stay NaN and are
+    // ignored by the mesher, which then keeps the owner-only corner.
+    void capture_water_mesh_ring(const Chunk& owner,
+                                 int resolution,
+                                 std::vector<float>& ring_level,
+                                 std::vector<std::int32_t>& ring_depth_mm) const;
+    void invalidate_column_water_mesh(const Chunk& chunk);
+
+private:
+    // Refresh the shared perimeter and wake adjacent owners only, on the owner thread.
+    void refresh_column_water_mesh_border(const Chunk& chunk);
+
+public:
+    struct WaterColumnMeshWork {
+        std::uint64_t pending_visits = 0;
+        std::uint64_t owner_visits = 0;
+    };
+    // Const owner-thread diagnostic for pending-ID and affected-stack bounds.
+    const WaterColumnMeshWork& water_column_mesh_work() const {
+        return m_water_column_mesh_work;
+    }
+
     // Owner-thread cumulative diagnostics; derived indexes never enter world_hash.
     const World::ActivationResidencyIndex::Counters& activation_index_counters() const {
         return m_activation_index.counters();
@@ -847,6 +917,28 @@ public:
     // drain the flood transient. Boot-only; live play is untouched. See
     // WaterSystem::SetBootSettleMode for the full rationale.
     void SetWaterBootSettleMode(bool on);
+
+    // Owner-thread boot only, immediately after update + wait_for_streaming_jobs.
+    // The caller keeps registry, anchors and configuration fixed across omitted passes.
+    // Refusal changes nothing; successful continuation preserves all non-timing observations.
+    bool TryCompleteBootWaterSettle(entt::registry& registry,
+                                    const std::vector<Vec3>& anchors,
+                                    PhysicsSystem* physics_system,
+                                    std::uint64_t skipped);
+    // Const owner-thread diagnostic: queue-history slots, cursor, count, activation phase.
+    [[nodiscard]] std::array<std::size_t, 11> boot_settle_bookkeeping() const {
+        return {m_recent_queue_depths[0],
+                m_recent_queue_depths[1],
+                m_recent_queue_depths[2],
+                m_recent_queue_depths[3],
+                m_recent_queue_depths[4],
+                m_recent_queue_depths[5],
+                m_recent_queue_depths[6],
+                m_recent_queue_depths[7],
+                m_recent_queue_depth_cursor,
+                m_recent_queue_depth_count,
+                static_cast<std::size_t>(m_update_tick_counter)};
+    }
 
     // loaded-boot water pause: a session booted from a save must not advance
     // water during Boot (the restored mid-flow state is authoritative). See
@@ -963,8 +1055,14 @@ public:
     // (due = dispatch + kActivationPipelineLatencyTicks) and drives
     // activate_due after the swap. The client never calls it (tick stays -1:
     // batches carry due_tick -1 = publish-when-drained, today's semantics).
-    void begin_tick(std::int64_t sim_tick) {
+    void begin_tick(std::int64_t sim_tick, bool continuation = false) {
         m_current_sim_tick = sim_tick;
+        if (continuation) {
+            // Continuations count one anchored update per positive simulation tick.
+            // Rebase the existing four-update activation cadence, excluding boot
+            // updates and process-local update history. No scheduler state is saved.
+            m_update_tick_counter = static_cast<int>((sim_tick % 4 + 3) % 4);
+        }
     }
     std::int64_t current_sim_tick() const {
         return m_current_sim_tick;
@@ -993,19 +1091,37 @@ public:
     ActivationShadowReport activation_shadow_report() const;
     // Shared-ownership snapshot of every streamed chunk (save path).
     std::vector<std::shared_ptr<::Luminumbra::Chunk>> snapshot_streamed_chunks() const;
+    // Quiesced owner-thread save only. Refuses before allocating if over the bound.
+    bool capture_resident_chunk_ids(std::vector<ChunkID>& ids, std::size_t maximum) const;
     // Lifetime pointer entries written by snapshots and renderable-view rebuilds.
     // Const diagnostic only; relaxed atomic supports concurrent diagnostic reads.
     [[nodiscard]] std::uint64_t snapshot_copies() const {
         return m_snapshot_copies.load(std::memory_order_relaxed);
     }
+    // Calling-thread lifetime resident-map visits for complete authority snapshots,
+    // including rejected entries across worlds. Tick preparation must use footprints/queues.
+    [[nodiscard]] u64 authority_snapshot_resident_visits() const;
     // Owner-thread capture for a 32x32 chunk far region plus a one-chunk X/Z
     // halo. Only exact full SDF lattices enter the shared immutable result.
     std::shared_ptr<const FarLodSdfSnapshot> capture_far_lod_sdf_snapshot(i32 rx, i32 rz) const;
+    // Owner-thread diagnostic: candidate chunks visited by captures, including rejected payloads.
+    u64 far_lod_capture_input_items() const {
+        return m_far_lod_capture_input_items;
+    }
     // Eviction does not stale a copied snapshot; changed SDF authority or
     // worldgen parameters do.
-    bool is_far_lod_sdf_snapshot_current(const FarLodSdfSnapshot& snapshot) const;
+    // Render integration may validate only the captured region and its halo;
+    // unrelated authority changes must not starve its immutable tile builds.
+    // Persistence retains the default whole-world revision check.
+    bool is_far_lod_sdf_snapshot_current(const FarLodSdfSnapshot& snapshot,
+                                         bool region_scoped = false) const;
     u64 far_lod_authority_revision() const {
         return m_far_lod_authority_revision.load(std::memory_order_acquire);
+    }
+    // Terrain authority changes only; ordinary water simulation does not invalidate terrain
+    // samples.
+    [[nodiscard]] u64 terrain_edit_revision() const {
+        return m_terrain_edit_revision.load(std::memory_order_acquire);
     }
     u64 far_lod_region_authority_revision(i32 rx, i32 rz) const;
     // External owner-thread edits hold SaveOwnership before changing any bytes
@@ -1021,20 +1137,48 @@ public:
     // (without clobbering the streamed chunk) when a chunk with the same id
     // is already active.
     bool adopt_streamed_chunk(const std::shared_ptr<::Luminumbra::Chunk>& chunk);
+    // Continuation adoption supplies the exact saved residents, including an empty set.
+    // Cold authority must wait for the normal activation cadence instead of a fresh-open pass.
+    void finish_continuation_adoption() {
+        m_first_update = false;
+    }
 
     // --- Durable residency (S3). All of it is inert unless set_durable_residency(true). ---
     struct ParkingStatus {
         std::size_t parked_count = 0;
         std::size_t parked_bytes = 0;
         std::int64_t oldest_parked_tick = -1; // m_current_sim_tick at parking time; -1 when empty
-        std::size_t blocked_dirty = 0; // dirty authoritative chunks kept resident by the byte limit
+        std::size_t blocked_dirty = 0; // dirty chunks kept resident by the byte or count limit
         bool save_requested = false;
     };
     void set_durable_residency(bool on);
+    // Canonical collision lattice, independent of render LOD/residency. Uses committed or
+    // edited authority when present, refuses incomplete authority instead of regenerating it.
+    // Exactly (CHUNK_SIZE_X+1)*(CHUNK_SIZE_Z+1) samples; no world mutation.
+    // Legacy callers supply their original heightmap as baseline; regional callers
+    // retain the analytic/committed baseline independent of renderer residency.
+    bool sample_simulation_collision(i32 chunk_x,
+                                     i32 chunk_z,
+                                     std::span<float> heights,
+                                     std::span<const float> baseline = {}) const;
+    // Owner-thread diagnostic: scalar terrain evaluations performed by collision sampling.
+    u64 simulation_collision_terrain_evaluations() const {
+        return m_collision_terrain_evaluations;
+    }
+    // Owner-thread edit stamp, including edits within an already prepared tick.
+    u64 collision_edit_revision() const {
+        return m_collision_edit_revision;
+    }
+    // Const owner-thread diagnostic: SDF inputs visited by collision projection.
+    u64 simulation_collision_sdf_samples() const {
+        return m_collision_sdf_samples;
+    }
+    // Const owner-thread diagnostic; cold inventory owns no projection sample arrays.
+    std::size_t simulation_collision_projection_bytes() const;
     bool durable_residency() const {
         return m_durable_residency;
     }
-    // 0 = unlimited. Default 256 MiB.
+    // Byte limit: 0 = unlimited, default 256 MiB. The parked count cap still applies.
     void set_parked_bytes_limit(std::size_t bytes) {
         if (bytes != m_parked_bytes_limit) {
             ++m_dirty_generation; // re-run activation so a changed limit takes effect
@@ -1055,6 +1199,43 @@ public:
     }
     // Resident chunk, else parked chunk, else nullptr.
     std::shared_ptr<::Luminumbra::Chunk> find_authoritative_chunk(const IVec3& coords) const;
+    // Owner-thread admission of one canonical Y=0 column. Generated renderer caches
+    // cannot seed authority; incomplete or legacy saved water requires migration.
+    // Returns nullptr on reservation or parking pressure, without replacing owners.
+    // Admitted or authority-bearing Loading owners refuse until publication; a bare
+    // Loading placeholder is superseded. Admitted handles remain canonical
+    // until cleanup or residency retirement, independently of save reservations.
+    std::shared_ptr<Chunk> resolve_water_column(const IVec3& coords);
+    // Canonical authority only: never generates or reads Loading worker storage.
+    std::shared_ptr<Chunk> inspect_water_column(const IVec3& coords) const;
+    // Reserve equally for resident and absent participants before terrain generation.
+    // False requests saving and leaves reservations unchanged (bounded backpressure).
+    bool reserve_water_columns(std::span<const ChunkID> ids);
+    // Maximum simultaneous unsaved columns, independent of resident storage.
+    [[nodiscard]] std::size_t water_column_capacity() const;
+    // Owner-thread, non-loading reservation queries. Headroom accounts for existing
+    // reservations plus every required id, including columns not funded this tick.
+    // Required ids must be sorted and unique, bounded by kMaxSimulationColumns.
+    [[nodiscard]] std::size_t
+    water_column_reservation_headroom(std::span<const ChunkID> required) const;
+    [[nodiscard]] bool has_water_column_reservation(ChunkID id) const;
+    // A fixed 128 KiB charge covers full terrain plus a 32x32 water grid;
+    // using a fixed charge keeps admission identical across supported ABIs.
+    static constexpr std::size_t kWaterColumnReservationBytes = 128 * 1024;
+    static_assert(sizeof(Chunk) + std::size_t{17} * 17 * 17 * (sizeof(float) + sizeof(u8)) +
+                      std::size_t{17} * 17 * sizeof(float) +
+                      std::size_t{32} * 32 *
+                          (5 * sizeof(std::int32_t) + 3 * sizeof(float) + sizeof(Vec2)) <=
+                  kWaterColumnReservationBytes);
+    // Retire matching unclaimed parked admissions; each span is bounded by
+    // RegionalWater::kMaxSimulationColumns. Live caches keep their reservations
+    // until a clean committed save or retirement.
+    void discard_unclaimed_water_columns(std::span<const std::shared_ptr<Chunk>> candidates,
+                                         std::span<const ChunkID> reservations = {});
+    // Const work diagnostic: full terrain generations performed by column admission.
+    std::uint64_t water_columns_generated() const {
+        return m_water_columns_generated;
+    }
     // Resident chunks plus parked chunks (parked ones sorted by id). No duplicates.
     std::vector<std::shared_ptr<::Luminumbra::Chunk>> snapshot_authoritative_chunks() const;
     std::vector<std::shared_ptr<::Luminumbra::Chunk>> snapshot_parked_chunks() const;
@@ -1081,6 +1262,8 @@ public:
     void set_durable_chunk_loader(std::function<std::shared_ptr<Chunk>(const IVec3&)> loader,
                                   std::function<void(std::string)> fault);
     void remember_durable_chunks(const std::vector<IVec3>& coords);
+    // Commit-only retirement of records that no longer contain owned state.
+    void forget_durable_chunks(const std::vector<IVec3>& coords);
     // Adopting another snapshot replaces the committed inventory instead of extending it.
     void replace_durable_chunks(const std::vector<IVec3>& coords);
     std::vector<IVec3> durable_chunk_inventory() const;
@@ -1102,12 +1285,7 @@ public:
 
     bool restore_authoritative_chunk(const IVec3& coords);
     void release_clean_parked_chunks();
-    void note_persistence_outcome(bool ok) {
-        if (m_evictions_suspended != !ok) {
-            m_evictions_suspended = !ok;
-            ++m_dirty_generation;
-        }
-    }
+    void note_persistence_outcome(bool ok);
 
 private:
     struct StreamingState {
@@ -1173,15 +1351,18 @@ private:
 
     StreamingState m_streaming_state;
     // the worldgen-epoch gate (see acquire_worldgen_sample_scope).
+    struct WaterfallCrestCache;
+    std::unique_ptr<WaterfallCrestCache> m_waterfall_crest_cache;
     mutable std::shared_mutex m_worldgen_epoch_mutex;
     mutable std::atomic<bool> m_worldgen_writer_pending{false};
     std::atomic<std::uint64_t> m_water_seed_terrain_generation{0};
     std::shared_ptr<HighWaterSeedInputs> request_water_seed_inputs(Chunk& chunk) const;
     mutable std::atomic<u64> m_far_lod_capture_epoch{0};
     std::atomic<u64> m_far_lod_authority_revision{0};
+    std::atomic<u64> m_terrain_edit_revision{0};
     mutable std::mutex m_far_lod_region_revision_mutex;
     std::map<std::pair<i32, i32>, u64> m_far_lod_region_revisions;
-    void bump_far_lod_authority_revision(const IVec3& chunk_coords);
+    void bump_far_lod_authority_revision(const IVec3& chunk_coords, bool terrain_changed = true);
     //  telemetry (main-thread, never hashed).
     std::uint64_t m_promotion_batches_dispatched = 0;
     std::uint64_t m_promotion_chunks_dispatched = 0;
@@ -1211,6 +1392,11 @@ private:
     RenderableViewWork m_renderable_view_work;
     void invalidate_renderable_chunks();
     void set_renderable_chunk_state(Chunk& chunk, ChunkState state);
+    const World::ActivationResidencyIndex::LifecycleCounts& streaming_lifecycle_counts();
+    // Debug-only oracle cadence for streaming_lifecycle_counts(). The member is
+    // unconditional so the class layout never depends on NDEBUG.
+    static constexpr std::uint64_t kLifecycleOracleCadence = 64;
+    std::uint64_t m_lifecycle_oracle_calls = 0;
     // debug_set_streaming_radius_cap: 0 = uncapped (production behaviour).
     int m_streaming_radius_cap = 0;
     DbgStreamTimings m_dbg_stream; // runtime telemetry
@@ -1242,6 +1428,9 @@ private:
         std::int64_t tick = -1;
     };
     std::unordered_map<ChunkID, ParkedChunk> m_parked;
+    // Parked membership survives durable-residency mode changes, just like m_parked.
+    std::unordered_map<u64, std::unordered_map<ChunkID, std::shared_ptr<Chunk>>> m_parked_columns;
+    mutable u64 m_far_lod_capture_input_items = 0;
     struct DigestMembership {
         std::unordered_map<ChunkID, std::shared_ptr<Chunk>> live;
         std::unordered_map<ChunkID, std::shared_ptr<Chunk>> parked;
@@ -1256,15 +1445,86 @@ private:
     std::function<std::shared_ptr<Chunk>(const IVec3&)> m_durable_chunk_loader;
     std::function<void(std::string)> m_durable_chunk_fault;
     mutable bool m_durable_read_failed = false;
+    // Derived column membership; never serialized or hashed.
+    static constexpr std::size_t kCollisionSamples = (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1);
+    struct CollisionSlab {
+        std::array<float, kCollisionSamples> surfaces{};
+        u64 revision = 0;
+        bool prepared = false;
+        bool valid = true;
+        bool active = false;
+    };
+    struct CollisionColumnSamples {
+        std::array<float, kCollisionSamples> highest{};
+        std::array<i32, kCollisionSamples> owners{};
+        CollisionColumnSamples() {
+            highest.fill(-std::numeric_limits<float>::infinity());
+            owners.fill(std::numeric_limits<i32>::min());
+        }
+    };
+    struct CollisionColumn {
+        // Generated inputs are not staged before their first edit, unless
+        // retiring an existing authority slab. No SDF copies.
+        std::map<i32, CollisionSlab> slabs;
+        std::set<i32> pending;
+        // Disjoint inclusive runs of active slabs, for clearing baseline heights.
+        std::map<i32, i32> runs;
+        // Fixed 289-sample arrays are allocated only when SDF is first projected;
+        // cold durable membership keeps only its pending slab coordinates.
+        std::unique_ptr<CollisionColumnSamples> samples;
+        u64 revision = 0;
+        std::size_t invalid = 0;
+    };
+    mutable std::unordered_map<u64, CollisionColumn> m_collision_columns;
+    void update_collision_slab(const IVec3& coords,
+                               const std::shared_ptr<Chunk>& source,
+                               std::span<const bool> changed = {}) const;
+    void invalidate_collision_samples(const IVec3& coords, std::span<const bool> changed = {});
+    struct CollisionSamples {
+        i32 x = 0;
+        i32 z = 0;
+        u64 generation = 0;
+        u64 column_revision = 0;
+        u64 last_use = 0;
+        float centre = 0;
+        bool saved = false;
+        bool sdf = false;
+        bool projected = false;
+        bool initialized = false;
+        bool valid = false;
+        bool complete = false;
+        std::array<float, (CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Z + 1)> heights{};
+    };
+    // At most 128 columns, with bounded keyed probing and least-recently-used
+    // replacement. Resident authority is checked on every call. Saved samples
+    // are invalidated at committed inventory/loader changes and terrain revisions.
+    mutable std::array<CollisionSamples, 128> m_collision_samples{};
+    mutable u64 m_collision_terrain_evaluations = 0;
+    mutable u64 m_collision_sdf_samples = 0;
+    u64 m_collision_edit_revision = 0;
+    mutable u64 m_collision_sample_clock = 0;
     bool m_evictions_suspended = false;
-    std::shared_ptr<Chunk> read_committed_chunk(const IVec3& coords) const;
+    // Only restoration prepares derived seeds; read-only hash/collision probes do no extra work.
+    std::shared_ptr<Chunk> read_committed_chunk(const IVec3& coords,
+                                                bool prepare_water = false) const;
+    void migrate_restored_water_column(const std::shared_ptr<Chunk>& chunk);
+    // Capacity is reserved before resolution, so reserved renderer caches are
+    // not necessarily admitted. Unsaved reservations survive admission cleanup
+    // until a clean committed save; at most 4096 fixed charges, also byte-limited.
+    static constexpr std::size_t kMaxWaterReservations = 4096;
+    std::set<ChunkID> m_water_column_reservations;
+    // Canonical handles after successful resolution; at most
+    // RegionalWater::kMaxSimulationColumns candidates.
+    // Cleanup and residency retirement release these independently of saving.
+    std::unordered_set<ChunkID> m_admitted_water_columns;
+    std::uint64_t m_water_columns_generated = 0;
     std::size_t m_parked_bytes = 0;
     bool m_durable_residency = false;
     std::shared_ptr<World::FarWorldAuthorityChanges> m_far_world_changes;
     std::shared_ptr<ChunkWaterChanges> m_water_changes = std::make_shared<ChunkWaterChanges>();
     std::vector<ChunkID> m_pending_water_changes;
     u64 m_water_authority_input_items = 0;
-    std::size_t m_parked_bytes_limit = static_cast<std::size_t>(256) * 1024u * 1024u;
+    std::size_t m_parked_bytes_limit = World::kDefaultParkedBytesLimit;
     bool m_persistence_save_requested = false;
     std::int64_t m_persistence_tick = -1;
     std::size_t m_parking_blocked_dirty = 0;
@@ -1287,6 +1547,9 @@ private:
     // Outstanding candidates survive frames between activation passes; the
     // per-frame generation counters reset even when activation does not run.
     std::size_t m_deferred_generation_candidates = 0;
+    // Candidates outside the retained scheduler prefix, recomputed by update.
+    // Publication barriers consume the prefix but cannot satisfy this backlog.
+    std::size_t m_unadmitted_meshing_candidates = 0;
     std::size_t m_last_chunk_count = 0;
     bool m_last_pass_drained = false; // sticky: false forces the next tick's candidate pass to run
 
@@ -1335,6 +1598,20 @@ private:
                                                        const std::array<float, 5>& heights) const;
     ColumnSurfaceSpan column_surface_span(int chunk_x, int chunk_z);
     void publish_generated_column_span(const ::Luminumbra::Chunk& chunk);
+    void propagate_column_water_mesh_invalidations();
+    WaterColumnMeshWork m_water_column_mesh_work;
+    struct WaterMeshBorder {
+        // Zero records capture of a usable source before its first invalidation.
+        int resolution = 0;
+        // Exact level/depth bits for at most 4*32-4 perimeter cells. Render-only;
+        // retaining the last usable border also detects loss to a dry stack.
+        std::array<u64, 124> cells{};
+        bool operator==(const WaterMeshBorder&) const = default;
+    };
+    static WaterMeshBorder capture_water_mesh_border(const Chunk& source);
+    // Owner-thread cache, including const presentation capture. One entry per
+    // resident column observed with a usable source; erased on loss or reset.
+    mutable std::unordered_map<u64, WaterMeshBorder> m_water_mesh_borders;
     World::ActivationResidencyIndex m_activation_index;
     bool m_activation_plan_valid = false;
     int m_activation_plan_radius = -1;
@@ -1345,7 +1622,9 @@ private:
     // --- Helper Functions ---
     // Returns true if it actually ran the activation pass (false if it was elided because the
     // wanted residency set is provably unchanged).  implementation note (streaming-residual).
-    bool update_chunk_activation(const std::vector<Vec3>& anchors, PhysicsSystem* physics_system);
+    bool update_chunk_activation(const std::vector<Vec3>& anchors,
+                                 PhysicsSystem* physics_system,
+                                 bool restorations_only);
     // Signature updated to use shared_ptr
     struct MeshingWorkItem {
         std::shared_ptr<::Luminumbra::Chunk> chunk;
@@ -1556,6 +1835,7 @@ private:
                                        float fallback);
 
     int m_update_tick_counter = 0;
+    bool m_first_update = true;
 
     // --- Dependencies ---
     struct WaterSeedSamplerTag {};
