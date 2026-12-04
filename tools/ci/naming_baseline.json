@@ -1,0 +1,407 @@
+{
+  "schema": 1,
+  "entries": [
+    {
+      "rule": "file-casing",
+      "path": "include/luminumbra/abi/luminumbra_abi.h",
+      "name": "luminumbra_abi",
+      "count": 1
+    },
+    {
+      "rule": "file-casing",
+      "path": "src/luminumbra_client/ui/Rml_Interfaces.cpp",
+      "name": "Rml_Interfaces",
+      "count": 1
+    },
+    {
+      "rule": "file-casing",
+      "path": "src/luminumbra_client/ui/Rml_Interfaces.h",
+      "name": "Rml_Interfaces",
+      "count": 1
+    },
+    {
+      "rule": "file-casing",
+      "path": "src/luminumbra_client/ui/Rml_UIManager.cpp",
+      "name": "Rml_UIManager",
+      "count": 1
+    },
+    {
+      "rule": "file-casing",
+      "path": "src/luminumbra_client/ui/Rml_UIManager.h",
+      "name": "Rml_UIManager",
+      "count": 1
+    },
+    {
+      "rule": "file-casing",
+      "path": "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp",
+      "name": "SHIELD_WorldSystem",
+      "count": 1
+    },
+    {
+      "rule": "file-casing",
+      "path": "src/luminumbra_common/systems/SHIELD_WorldSystem.h",
+      "name": "SHIELD_WorldSystem",
+      "count": 1
+    },
+    {
+      "rule": "file-casing",
+      "path": "tools/gates/build-visual-sweep-montages.py",
+      "name": "build-visual-sweep-montages",
+      "count": 1
+    },
+    {
+      "rule": "file-casing",
+      "path": "tools/gates/check-diagnostic-capture.py",
+      "name": "check-diagnostic-capture",
+      "count": 1
+    },
+    {
+      "rule": "file-casing",
+      "path": "tools/gates/check-isolation-backdrop.py",
+      "name": "check-isolation-backdrop",
+      "count": 1
+    },
+    {
+      "rule": "file-casing",
+      "path": "tools/gates/check-temporal-capture.py",
+      "name": "check-temporal-capture",
+      "count": 1
+    },
+    {
+      "rule": "file-casing",
+      "path": "tools/gates/shader-scenes.py",
+      "name": "shader-scenes",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/basic.frag",
+      "name": "lightColor",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/basic.frag",
+      "name": "lightPos",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/basic.frag",
+      "name": "objectColor",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/basic.frag",
+      "name": "viewPos",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/basic.vert",
+      "name": "model",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/basic.vert",
+      "name": "normalMatrix",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/basic.vert",
+      "name": "projection",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/basic.vert",
+      "name": "view",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/debug_view.frag",
+      "name": "gAlbedo",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/debug_view.frag",
+      "name": "gContribution",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/debug_view.frag",
+      "name": "gDepth",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/debug_view.frag",
+      "name": "gDrawMetadata",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/debug_view.frag",
+      "name": "gIdentity",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/debug_view.frag",
+      "name": "gNormalMaterial",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/debug_view.frag",
+      "name": "gPosition",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/debug_view.frag",
+      "name": "gRawAuthored",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/debug_view.frag",
+      "name": "gRawMaterial",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/debug_view.frag",
+      "name": "gRawMotion",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/g_buffer.frag",
+      "name": "projection",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/g_buffer.vert",
+      "name": "model",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/g_buffer.vert",
+      "name": "normalMatrix",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/g_buffer.vert",
+      "name": "projection",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/g_buffer.vert",
+      "name": "view",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/instanced_mesh.vert",
+      "name": "projection",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/instanced_mesh.vert",
+      "name": "view",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/lighting_pass.frag",
+      "name": "gAlbedoRoughness",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/lighting_pass.frag",
+      "name": "gMetallicAO",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/lighting_pass.frag",
+      "name": "gNormalMaterial",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/lighting_pass.frag",
+      "name": "gPosition",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/loading_hologram.vert",
+      "name": "projection",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/loading_hologram.vert",
+      "name": "view",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/plant_procgen.vert",
+      "name": "projection",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/plant_procgen.vert",
+      "name": "view",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/rml.frag",
+      "name": "uTexture",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/rml.frag",
+      "name": "uUseTexture",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/rml.vert",
+      "name": "model",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/rml.vert",
+      "name": "projection",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/scent_decal.frag",
+      "name": "gDepth",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/scent_decal.frag",
+      "name": "gPosition",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/skinned_mesh.vert",
+      "name": "model",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/skinned_mesh.vert",
+      "name": "projection",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/skinned_mesh.vert",
+      "name": "view",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/skybox.vert",
+      "name": "projection",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/skybox.vert",
+      "name": "view",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/ssao.frag",
+      "name": "gDepth",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/ssao.frag",
+      "name": "gNormalMaterial",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/ssao.frag",
+      "name": "gPosition",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/ssao_bilateral_upsample.frag",
+      "name": "gDepth",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/ssao_bilateral_upsample.frag",
+      "name": "gPosition",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/ssao_gtao.frag",
+      "name": "gDepth",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/ssao_gtao.frag",
+      "name": "gNormalMaterial",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/ssao_gtao.frag",
+      "name": "gPosition",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/volumetric_lighting.frag",
+      "name": "gDepth",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/weather_system.frag",
+      "name": "gNormal",
+      "count": 1
+    },
+    {
+      "rule": "uniform-prefix",
+      "path": "res/shaders/weather_system.frag",
+      "name": "gPosition",
+      "count": 1
+    }
+  ]
+}

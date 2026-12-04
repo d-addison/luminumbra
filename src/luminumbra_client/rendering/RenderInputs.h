@@ -14,6 +14,7 @@
 #include "TerrainSubmit.h"  // SubmitTerrainChunksFn + TerrainSubmitStats
 
 #include <cstddef>     // std::size_t
+#include <cstdint>     // std::uint64_t
 #include <filesystem>  // std::filesystem::path (LOD mesh root)
 #include <functional>  // std::function (static_model_tex lookup)
 #include <glm/glm.hpp> // glm::mat4 (WaterDrawItem model)
@@ -26,6 +27,8 @@ namespace Luminumbra::Rendering {
 struct StaticDrawSnapshot;
 class RenderView;
 class FarLodSystem; // far-LOD region meshes drawn with the GBuffer pass's own shader
+class SubmittedLiveTerrain;
+class FarWorldTerrainCoverage;
 
 // ----------------------------------------------------------------------------
 // GBuffer (T11) — non-ctx inputs for the deferred geometry pass.
@@ -42,12 +45,18 @@ struct GBufferPassInput {
     // ctx.frustum_planes into a local glm::vec4 fp[6] before calling this
     // (ctx.frustum_planes is a pointer; the callback takes an array reference).
     SubmitTerrainChunksFn submit_terrain_chunks;
+    // Filled by this frame's live submit; null means no submitted live support.
+    const SubmittedLiveTerrain* submitted_live_terrain = nullptr;
+    // Resident nonempty live GPU chunks, including chunks outside the frustum.
+    const SubmittedLiveTerrain* resident_live_terrain = nullptr;
 
     // Exclusive selected far submission. Legacy uses the pass-owned shader;
     // ladder consumes value commands synchronously through its owned backend.
     FarWorldSelection far_selection;
     FarLodSystem* legacy_far = nullptr; // effective Legacy compatibility only
     FarWorldSubmitFn submit_ladder;
+    // Render-thread owner storage, refreshed by submit_ladder before trees collect.
+    const FarWorldTerrainCoverage* ladder_terrain_coverage = nullptr;
 
     // Root path for resolving on-disk LOD mesh variants (procgen tree palette).
     std::filesystem::path root_path;
@@ -147,6 +156,14 @@ struct ShadowPassInput {
     // opaque depth sub-pass (empty -> the tint stays init-cleared white = identity).
     const std::vector<GlassPaneItem>* glass_items = nullptr;
     unsigned int glass_vao = 0; // the pipeline's shared unit-quad VAO
+    // Inputs of the amortised cascade schedule (ShadowCascadeSchedule.h). With every
+    // cascade interval at one they are ignored and all cascades render every frame.
+    std::uint64_t frame_index = 0;
+    glm::vec3 camera_position{0.0f};
+    glm::vec3 camera_forward{0.0f, 0.0f, -1.0f};
+    glm::vec3 light_direction{0.0f, -1.0f, 0.0f};
+    std::uint64_t resize_generation = 0;
+    bool force_full_refresh = false;
 };
 
 } // namespace Luminumbra::Rendering

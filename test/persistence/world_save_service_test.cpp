@@ -4,6 +4,7 @@
 #include "../support/CalendarMetadataCases.h"
 #include "../support/PersistenceFileOps.h"
 #include "../support/UniqueTempPath.h"
+#include "../support/WorldSaveTestAccess.h"
 #include "../support/WorldgenTestData.h"
 
 #include "core/FilesystemPath.h"
@@ -14,6 +15,7 @@
 #include "luminumbra/core/Types.h"
 #include "persistence/CreatedWorldArtifacts.h"
 #include "persistence/PlantPersistence.h"
+#include "persistence/RecoveryDurability.h"
 #include "persistence/SaveTransaction.h"
 #include "persistence/SavedInputFile.h"
 #include "persistence/WorldPersistenceRoundtrip.h"
@@ -454,11 +456,12 @@ TEST(WorldSaveService, RacingStagingAliasNeverTransfersPublicationOwnership) {
         const auto destination = save_dir.path() / "destination";
         ASSERT_TRUE(WorldSaveService::create_file_durably(source, "original bytes"));
         const RacingStagingAlias race(destination);
-        if (rename_source)
+        if (rename_source) {
             EXPECT_FALSE(WorldSaveService::rename_file_durably(
                 source, destination, "original bytes", "racing bytes"));
-        else
+        } else {
             EXPECT_FALSE(WorldSaveService::create_file_durably(destination, "racing bytes"));
+        }
         RacingStagingAlias::Reset();
         ASSERT_TRUE(RacingStagingAlias::Injected());
         EXPECT_EQ(ReadFileBytes(source), "original bytes");
@@ -534,6 +537,40 @@ TEST(WorldSaveService, SaveThenLoadRoundTripPreservesWorldHash) {
 
     EXPECT_EQ(restored.size(), original.size());
     EXPECT_EQ(service.world_hash(restored), original_hash);
+}
+
+TEST(WorldSaveService, DecodeInspectionCountsWorkerLoadAttempts) {
+    namespace detail = Luminumbra::Persistence::detail;
+    const TempSaveDir save_dir("worker_decode_inspection");
+    const WorldSaveService service;
+    WorldStreamingState original;
+    AddFixtureChunk(original, IVec3(0, 0, 0), ChunkState::Ready, 1u);
+    ASSERT_TRUE(service.save_world(original, save_dir.path()));
+
+    WorldStreamingState restored;
+    std::vector<std::string> errors;
+    bool loaded = false;
+    const auto before = detail::decode_count_for_testing();
+    std::jthread successful_worker(
+        [&] { loaded = service.load_world(restored, save_dir.path(), errors); });
+    successful_worker.join();
+    ASSERT_TRUE(loaded);
+    EXPECT_TRUE(errors.empty());
+    EXPECT_EQ(restored.size(), 1u);
+    EXPECT_EQ(service.world_hash(restored), service.world_hash(original));
+    EXPECT_EQ(detail::decode_count_for_testing(), before + 1u);
+
+    // Malformed metadata refuses before reading chunk payloads, but still counts
+    // as one load attempt. The main thread must observe both worker attempts.
+    ASSERT_TRUE(WorldSaveService::write_file_durably(save_dir.path() / "world_info.json", "{"));
+    std::jthread refused_worker(
+        [&] { loaded = service.load_world(restored, save_dir.path(), errors); });
+    refused_worker.join();
+    EXPECT_FALSE(loaded);
+    ASSERT_EQ(errors.size(), 1u);
+    EXPECT_EQ(errors.front(), "corrupt world metadata: invalid JSON");
+    EXPECT_TRUE(restored.empty());
+    EXPECT_EQ(detail::decode_count_for_testing(), before + 2u);
 }
 
 TEST(WorldSaveService, AbandonedRegionAndManifestStagingAllowsLoadAndIsReclaimedOnRetry) {
@@ -1384,12 +1421,13 @@ TEST(WorldSaveService, LedgerStagingIncompleteClaimsPreserveNonregularLeavesUnti
         const auto target = save_dir.path() / "foreign-target";
         ASSERT_NO_FATAL_FAILURE(WriteStagingFixture(target, "foreign bytes"));
         std::filesystem::rename(leaf, held);
-        if (replacement < 2)
+        if (replacement < 2) {
             std::filesystem::create_symlink(target.filename(), leaf);
-        else if (replacement < 4)
+        } else if (replacement < 4) {
             ASSERT_EQ(::mkfifo(leaf.c_str(), 0600), 0);
-        else
+        } else {
             ASSERT_TRUE(std::filesystem::create_directory(leaf));
+        }
         const auto kind = std::filesystem::symlink_status(leaf).type();
         ASSERT_NO_FATAL_FAILURE(SaveLedgerAfterStaging(save_dir.path()));
         EXPECT_EQ(std::filesystem::symlink_status(leaf).type(), kind);
@@ -2901,6 +2939,141 @@ void SubstituteBeforeRemoval(const char* step, const std::filesystem::path& path
 }
 } // namespace
 
+namespace {
+struct RemovalCompletionFailure {
+    unsigned remaining = 0;
+    unsigned observed = 0;
+};
+RemovalCompletionFailure& RemovalCompletionSchedule() {
+    static RemovalCompletionFailure schedule;
+    return schedule;
+}
+void InterruptRemovalCompletion(const char* step, const std::filesystem::path&) {
+    auto& schedule = RemovalCompletionSchedule();
+    if (std::string_view(step) == "crash-before-namespace-completion" && schedule.remaining != 0) {
+        --schedule.remaining;
+        ++schedule.observed;
+        throw std::runtime_error("interrupted removal completion");
+    }
+}
+struct RemovalHookReset {
+    ~RemovalHookReset() {
+        Luminumbra::Persistence::set_snapshot_step_hook_for_testing(nullptr);
+    }
+};
+} // namespace
+
+TEST(WorldSaveService, RemovalCompletionFailureRemainsRetryable) {
+    using namespace Luminumbra::Persistence;
+    const TempSaveDir save("removal_completion_retry");
+    const auto member = save.path() / "world_info.json";
+    ASSERT_TRUE(WorldSaveService::create_file_durably(member, "original"));
+    SaveTransaction transaction(
+        save.path(),
+        1,
+        {},
+        +[](const std::filesystem::path& root,
+            std::string_view relative,
+            MemberDigest& digest,
+            std::string&) {
+            return hash_file(
+                root / std::string(relative), digest.bytes, digest.fnv64, digest.present, nullptr);
+        });
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    const TempSaveDir outside("removal_completion_outside");
+    const auto foreign = outside.path() / "world_info.json.tmp.1.2";
+    ASSERT_TRUE(WorldSaveService::create_file_durably(foreign, "foreign"));
+    const auto refused = SaveTransaction::complete_owned_removal(foreign, nullptr, false);
+    ASSERT_TRUE(refused.has_value());
+    if (refused.has_value()) {
+        EXPECT_FALSE(*refused);
+    }
+    EXPECT_EQ(ReadFileBytes(foreign), "foreign");
+    const auto unrecorded = save.path() / "world_info.json.tmp.1.2";
+    ASSERT_TRUE(WorldSaveService::create_file_durably(unrecorded, "unrecorded"));
+    WorldSaveService::reclaim_file_staging(member);
+    EXPECT_EQ(ReadFileBytes(unrecorded), "unrecorded");
+    ASSERT_TRUE(std::filesystem::remove(unrecorded));
+    const RemovalHookReset reset;
+    RemovalCompletionSchedule() = {.remaining = 2, .observed = 0};
+    set_snapshot_step_hook_for_testing(&InterruptRemovalCompletion);
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        SCOPED_TRACE(attempt);
+        EXPECT_THROW(WorldSaveService::durable_remove(member), std::runtime_error);
+        EXPECT_FALSE(std::filesystem::exists(member));
+        EXPECT_TRUE(journal_pending(save.path()));
+    }
+    EXPECT_EQ(RemovalCompletionSchedule().observed, 2u);
+    set_snapshot_step_hook_for_testing(nullptr);
+    // The shared helper must join the explicitly registered world member too.
+    EXPECT_TRUE(WorldSaveService::remove_file_and_staging(member));
+    EXPECT_FALSE(std::filesystem::exists(member));
+    transaction.abort(nullptr);
+    EXPECT_EQ(ReadFileBytes(member), "original");
+    EXPECT_FALSE(journal_pending(save.path()));
+}
+
+TEST(WorldSaveService, FreshPlantSaveCompletesAbsentRegionMembers) {
+    using namespace Luminumbra::Persistence;
+    for (const unsigned directory_depth : {0u, 1u, 2u}) {
+        SCOPED_TRACE(directory_depth);
+        const TempSaveDir save("absent_region_members");
+        const auto chunks = save.path() / "chunks";
+        const auto region = chunks / "region";
+        if (directory_depth != 0) {
+            ASSERT_TRUE(std::filesystem::create_directory(chunks));
+        }
+        if (directory_depth == 2) {
+            ASSERT_TRUE(std::filesystem::create_directory(region));
+        }
+        SaveTransaction transaction(save.path(), 1, {}, &WorldSaveService::member_digest);
+        std::vector<std::string> errors;
+        ASSERT_TRUE(transaction.begin(&errors)) << ::testing::PrintToString(errors);
+        const Luminumbra::Ecs::EntityRegistrySnapshot empty_plants;
+        // No plant file has been installed. Saving and retrying its absence
+        // must complete without requiring payload directories to be created.
+        for (unsigned attempt = 0; attempt < 2; ++attempt) {
+            ASSERT_TRUE(WorldSaveService::save_plant_entities(empty_plants, save.path(), &errors))
+                << ::testing::PrintToString(errors);
+            EXPECT_EQ(std::filesystem::exists(chunks), directory_depth != 0);
+            EXPECT_EQ(std::filesystem::exists(region), directory_depth == 2);
+        }
+        transaction.abort(&errors);
+        EXPECT_TRUE(errors.empty()) << ::testing::PrintToString(errors);
+        EXPECT_FALSE(journal_pending(save.path()));
+        EXPECT_EQ(std::filesystem::exists(chunks), directory_depth != 0);
+        EXPECT_EQ(std::filesystem::exists(region), directory_depth == 2);
+    }
+}
+
+TEST(WorldSaveService, AbsentRegionRemovalRefusesNonDirectoryAncestors) {
+    using namespace Luminumbra::Persistence;
+    for (const bool chunks_directory : {false, true}) {
+        SCOPED_TRACE(chunks_directory);
+        const TempSaveDir save("invalid_region_parent");
+        const auto chunks = save.path() / "chunks";
+        if (chunks_directory) {
+            ASSERT_TRUE(std::filesystem::create_directory(chunks));
+        }
+        SaveTransaction transaction(save.path(), 1, {}, &WorldSaveService::member_digest);
+        std::vector<std::string> errors;
+        ASSERT_TRUE(transaction.begin(&errors)) << ::testing::PrintToString(errors);
+        // The strict inventory refuses a foreign file at begin, so the obstruction
+        // appears only after the transaction has started, as a concurrent writer would.
+        const auto obstruction = chunks_directory ? chunks / "region" : chunks;
+        ASSERT_TRUE(WorldSaveService::create_file_durably(obstruction, "foreign"));
+        errors.clear();
+        EXPECT_FALSE(WorldSaveService::remove_member(
+            save.path(), "chunks/region/plant-identities.json", &errors));
+        EXPECT_FALSE(errors.empty());
+        EXPECT_EQ(ReadFileBytes(obstruction), "foreign");
+        transaction.abort(nullptr);
+        EXPECT_EQ(ReadFileBytes(obstruction), "foreign");
+        EXPECT_FALSE(journal_pending(save.path()));
+    }
+}
+
 TEST(WorldSaveService, DurableRemovalRefusesSubstitutedOccupant) {
     const TempSaveDir save("remove_substitution");
     const auto path = save.path() / "world_info.json";
@@ -2926,6 +3099,107 @@ TEST(WorldSaveService, DurableRemovalRefusesSubstitutedOccupant) {
     std::ifstream retained(save.path() / "retained-original", std::ios::binary);
     retained >> bytes;
     EXPECT_EQ(bytes, "original");
+}
+
+TEST(WorldSaveService, JournalFlushObservationRequiresAnAppendedCommit) {
+    using Luminumbra::Persistence::detail::NamespaceFlushObservation;
+    const TempSaveDir save("journal_flush_observation");
+    const auto journal = save.path() / "journal";
+    ASSERT_TRUE(std::filesystem::create_directory(journal));
+    const auto control = journal / "txn.json";
+    WorldSaveService::ArtifactIdentity identity{};
+    NamespaceFlushObservation observation{.succeeded = true,
+                                          .volume_known = true,
+                                          .ntfs = true,
+                                          .volume = 101,
+                                          .stable_volume = {.words = {101, 1}}};
+    ASSERT_TRUE(WorldSaveService::append_journal_record(
+        control, "{}\n", identity, nullptr, 0, &observation));
+    // Initial publication flushes bytes before retiring its source name. It supplies
+    // no observation that could authorize a later namespace operation's receipt.
+    EXPECT_FALSE(observation.succeeded);
+    EXPECT_FALSE(observation.volume_known);
+    EXPECT_FALSE(observation.stable_volume.known());
+    ASSERT_TRUE(WorldSaveService::append_journal_record(
+        control, "{}\n", identity, nullptr, 0, &observation));
+    EXPECT_TRUE(observation.succeeded);
+    if (observation.volume_known) {
+        EXPECT_EQ(observation.volume, identity.front());
+        WorldSaveService::ArtifactIdentity actual{};
+        bool missing = false;
+        Luminumbra::Persistence::detail::StableVolumeIdentity stable_volume{};
+        ASSERT_TRUE(WorldSaveService::artifact_identity(
+            control, actual, missing, false, 1, &stable_volume));
+        EXPECT_FALSE(missing);
+        EXPECT_EQ(actual, identity);
+        EXPECT_TRUE(stable_volume.known());
+        EXPECT_EQ(observation.stable_volume, stable_volume);
+    }
+#if !defined(_WIN32)
+    EXPECT_TRUE(observation.volume_known);
+    EXPECT_FALSE(observation.ntfs);
+#endif
+}
+
+TEST(WorldSaveService, OwnedRemovalRefusesDifferentStableVolumeBeforeMutation) {
+    using Luminumbra::Persistence::detail::StableVolumeIdentity;
+    const TempSaveDir save("stable_volume_removal");
+    const auto path = save.path() / "owned";
+    {
+        std::ofstream output(path, std::ios::binary);
+        output << "owned bytes";
+    }
+    WorldSaveService::ArtifactIdentity identity{};
+    StableVolumeIdentity volume{};
+    bool missing = false;
+    ASSERT_TRUE(WorldSaveService::artifact_identity(path, identity, missing, false, 1, &volume));
+    ASSERT_FALSE(missing);
+    ASSERT_TRUE(volume.known());
+    auto foreign_volume = volume;
+    foreign_volume.words[0] ^= 1;
+    EXPECT_FALSE(WorldSaveService::remove_owned_entry(
+        path, identity, nullptr, false, nullptr, &foreign_volume));
+    EXPECT_TRUE(std::filesystem::exists(path));
+    EXPECT_TRUE(
+        WorldSaveService::remove_owned_entry(path, identity, nullptr, false, nullptr, &volume));
+    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_TRUE(WorldSaveService::artifact_identity(path, identity, missing, false, 1, &volume));
+    EXPECT_TRUE(missing);
+    EXPECT_FALSE(volume.known());
+    EXPECT_EQ(identity, WorldSaveService::ArtifactIdentity{});
+}
+
+TEST(WorldSaveService, FailedJournalAppendClearsFlushObservation) {
+    using Luminumbra::Persistence::kMaxSnapshotIndexBytes;
+    using Luminumbra::Persistence::detail::NamespaceFlushObservation;
+    const TempSaveDir save("journal_flush_refusal");
+    const auto journal = save.path() / "journal";
+    ASSERT_TRUE(std::filesystem::create_directory(journal));
+    const auto control = journal / "txn.json";
+    WorldSaveService::ArtifactIdentity identity{};
+    ASSERT_TRUE(WorldSaveService::append_journal_record(control, "{}\n", identity, nullptr));
+    for (const auto invalid : {0, 1, 2}) {
+        SCOPED_TRACE(invalid);
+        NamespaceFlushObservation observation{.succeeded = true,
+                                              .volume_known = true,
+                                              .ntfs = true,
+                                              .volume = 101,
+                                              .stable_volume = {.words = {101, 1}}};
+        auto expected = identity;
+        if (invalid == 0)
+            expected[1] ^= 1;
+        const auto reserve = invalid == 1 ? kMaxSnapshotIndexBytes : std::size_t{0};
+        const std::string record = invalid == 2 ? "unterminated" : "{}\n";
+        EXPECT_FALSE(WorldSaveService::append_journal_record(
+            control, record, expected, nullptr, reserve, &observation));
+        EXPECT_FALSE(observation.succeeded);
+        EXPECT_FALSE(observation.volume_known);
+        EXPECT_FALSE(observation.ntfs);
+        EXPECT_EQ(observation.volume, 0u);
+        EXPECT_FALSE(observation.stable_volume.known());
+        std::ifstream input(control, std::ios::binary);
+        EXPECT_EQ(std::string(std::istreambuf_iterator<char>(input), {}), "{}\n");
+    }
 }
 
 TEST(WorldSaveService, IndexOnlySnapshotRefusesUnlistedInvalidSingleton) {
@@ -6394,9 +6668,9 @@ TEST(WorldSaveService, AuthorityWindowUsesLockedAdmittedHandleAndClosesBeforeRep
 
 TEST(WorldSaveService, AuthorityWindowRejectsInvalidBoundsAndIgnoresDerivedAuthority) {
     const TempSaveDir save("authority_window_derived");
-    const WorldSaveService::ContainerRecord far{42, 1, 1, "derived cache"};
+    const WorldSaveService::ContainerRecord derived{42, 1, 1, "derived cache"};
     ASSERT_TRUE(WorldSaveService::upsert_container_records(
-        WorldSaveService::region_file_path(save.path(), 0, 0), {far}));
+        WorldSaveService::region_file_path(save.path(), 0, 0), {derived}));
     AuthorityReader reader;
     std::string error;
     ASSERT_TRUE(reader.admit(save.path(), WindowLimits(), error)) << error;
@@ -6606,4 +6880,248 @@ TEST(WorldSaveService, AuthorityWindowPreservesUnflaggedLegacyWaterWithoutTerrai
     EXPECT_FALSE(result.chunks.front()->has_terrain_authority());
     EXPECT_EQ(result.chunks.front()->water_bed_mm, chunk->water_bed_mm);
     EXPECT_EQ(result.chunks.front()->water_depth_mm, chunk->water_depth_mm);
+}
+
+TEST(WorldSaveService, LedgerClockMismatchRefusesEmptyAndPopulatedSavesBeforeWriting) {
+    using Luminumbra::world::ActiveRegionLedger;
+    using Luminumbra::world::WorldClock;
+    for (const bool populated : {false, true}) {
+        SCOPED_TRACE(populated);
+        TempSaveDir destination("ledger_clock");
+        const auto read = [](const std::filesystem::path& path) {
+            std::ifstream file(path, std::ios::binary);
+            std::ostringstream bytes;
+            bytes << file.rdbuf();
+            return bytes.str();
+        };
+        ActiveRegionLedger ledger({}, WorldClock(1));
+        if (populated)
+            ledger.mark_edited({0, 0}, WorldClock(1));
+        nlohmann::json metadata = {{"container_version", 2}};
+        WorldClock(1).write_metadata(metadata);
+        const auto original_ledger = ledger.encode();
+        // Exercise refusal before the no-file/empty-ledger shortcut as well.
+        for (const std::uint64_t tick : {0u, 2u}) {
+            WorldClock(tick).write_metadata(metadata);
+            EXPECT_FALSE(WorldSaveService::save_active_regions(
+                ledger, WorldClock(tick), destination.path()));
+            EXPECT_FALSE(WorldSaveService::save_metadata_and_active_regions(
+                metadata.dump(), ledger, destination.path()));
+            EXPECT_FALSE(WorldSaveService::save_metadata_active_regions_and_ground_objects(
+                metadata.dump(), ledger, {}, {}, destination.path()));
+            EXPECT_EQ(ledger.encode(), original_ledger);
+            EXPECT_FALSE(std::filesystem::exists(destination.path() / "world_info.json"));
+            EXPECT_FALSE(
+                std::filesystem::exists(WorldSaveService::active_regions_path(destination.path())));
+        }
+        if (!populated) {
+            EXPECT_TRUE(
+                WorldSaveService::save_active_regions(ledger, WorldClock(1), destination.path()));
+            EXPECT_FALSE(
+                std::filesystem::exists(WorldSaveService::active_regions_path(destination.path())));
+        }
+        // An anchor-only ledger must be installed even without region records.
+        ledger.set_local_anchor({8, 0, 8});
+        WorldClock(1).write_metadata(metadata);
+        ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
+            metadata.dump(), ledger, destination.path()));
+        const auto saved_metadata = read(destination.path() / "world_info.json");
+        const auto saved_ledger = read(WorldSaveService::active_regions_path(destination.path()));
+        for (const std::uint64_t tick : {0u, 2u}) {
+            WorldClock(tick).write_metadata(metadata);
+            EXPECT_FALSE(WorldSaveService::save_metadata_and_active_regions(
+                metadata.dump(), ledger, destination.path()));
+            EXPECT_FALSE(WorldSaveService::save_active_regions(
+                ledger, WorldClock(tick), destination.path()));
+            EXPECT_FALSE(WorldSaveService::save_metadata_active_regions_and_ground_objects(
+                metadata.dump(), ledger, {}, {}, destination.path()));
+            EXPECT_EQ(read(destination.path() / "world_info.json"), saved_metadata);
+            EXPECT_EQ(read(WorldSaveService::active_regions_path(destination.path())),
+                      saved_ledger);
+            EXPECT_EQ(ledger.encode(), saved_ledger);
+        }
+        // Recovery may acknowledge a newer clock without changing the canonical tick.
+        ledger.restore_clock(WorldClock(2));
+        WorldClock(2).write_metadata(metadata);
+        ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
+            metadata.dump(), ledger, destination.path()));
+        EXPECT_EQ(ledger.tick(), 1u);
+        EXPECT_EQ(ledger.header_tick(), 2u);
+    }
+}
+
+TEST(WorldSaveService, WaterCursorValidationPrecedesMetadataAndLedgerReplacement) {
+    using Luminumbra::world::ActiveRegionLedger;
+    using Luminumbra::world::WorldClock;
+    TempSaveDir destination("water_cursor_metadata");
+    nlohmann::json metadata = {{"container_version", 2}, {"waterSimCursor", 7u}};
+    WorldClock(2).write_metadata(metadata);
+    ActiveRegionLedger ledger({}, WorldClock(2));
+    ledger.set_local_anchor({8, 0, 8});
+    ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
+        metadata.dump(), ledger, destination.path()));
+    const auto read = [](const std::filesystem::path& path) {
+        std::ifstream file(path, std::ios::binary);
+        std::ostringstream bytes;
+        bytes << file.rdbuf();
+        return bytes.str();
+    };
+    const auto metadata_path = destination.path() / "world_info.json";
+    const auto ledger_path = WorldSaveService::active_regions_path(destination.path());
+    const auto metadata_bytes = read(metadata_path);
+    const auto ledger_bytes = read(ledger_path);
+    WorldClock saved_clock;
+    bool saved_required = false;
+    std::size_t saved_cursor = 0;
+    ASSERT_TRUE(WorldSaveService::read_clock_metadata(
+        destination.path(), saved_clock, saved_required, nullptr, nullptr, nullptr, &saved_cursor));
+    EXPECT_EQ(saved_cursor, 7u);
+    ActiveRegionLedger rewound({}, WorldClock(1));
+    rewound.set_local_anchor({8, 0, 8});
+    const auto rewound_bytes = rewound.encode();
+    WorldClock(1).write_metadata(metadata);
+    for (const auto& invalid : {nlohmann::json(nullptr),
+                                nlohmann::json(-1),
+                                nlohmann::json(1.5),
+                                nlohmann::json(true),
+                                nlohmann::json("unknown"),
+                                nlohmann::json::parse("18446744073709551616"),
+                                nlohmann::json::object(),
+                                nlohmann::json::array()}) {
+        SCOPED_TRACE(invalid.dump());
+        metadata["waterSimCursor"] = invalid;
+        EXPECT_FALSE(WorldSaveService::save_metadata(metadata.dump(), destination.path()));
+        EXPECT_EQ(read(metadata_path), metadata_bytes);
+        ASSERT_TRUE(WorldSaveService::write_file_durably(metadata_path, metadata_bytes));
+        // A rewind writes the ledger first, so validation must precede both writers.
+        auto candidate = rewound;
+        EXPECT_FALSE(WorldSaveService::save_metadata_and_active_regions(
+            metadata.dump(), candidate, destination.path()));
+        EXPECT_FALSE(WorldSaveService::save_metadata_active_regions_and_ground_objects(
+            metadata.dump(), candidate, {}, {}, destination.path()));
+        EXPECT_EQ(read(metadata_path), metadata_bytes);
+        EXPECT_EQ(read(ledger_path), ledger_bytes);
+        EXPECT_EQ(candidate.encode(), rewound_bytes);
+        ASSERT_TRUE(WorldSaveService::write_file_durably(ledger_path, ledger_bytes));
+        auto damaged = metadata;
+        WorldClock(2).write_metadata(damaged);
+        ASSERT_TRUE(WorldSaveService::write_file_durably(metadata_path, damaged.dump()));
+        WorldClock clock;
+        bool required = false;
+        EXPECT_FALSE(WorldSaveService::read_clock_metadata(destination.path(), clock, required));
+        EXPECT_FALSE(WorldSaveService::validate_save(destination.path()));
+        ASSERT_TRUE(WorldSaveService::write_file_durably(metadata_path, metadata_bytes));
+    }
+    for (const std::string& partial : {std::string("{"), std::string("[]")}) {
+        EXPECT_FALSE(WorldSaveService::save_metadata_and_active_regions(
+            partial, rewound, destination.path()));
+        EXPECT_EQ(read(metadata_path), metadata_bytes);
+        EXPECT_EQ(read(ledger_path), ledger_bytes);
+    }
+    for (const auto valid : {std::size_t{0}, std::numeric_limits<std::size_t>::max()}) {
+        metadata["waterSimCursor"] = valid;
+        metadata["unknownSchedulerNote"] = "preserved";
+        ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
+            metadata.dump(), rewound, destination.path()));
+        std::size_t accepted = 9;
+        WorldClock accepted_clock;
+        bool accepted_required = false;
+        ASSERT_TRUE(WorldSaveService::read_clock_metadata(destination.path(),
+                                                          accepted_clock,
+                                                          accepted_required,
+                                                          nullptr,
+                                                          nullptr,
+                                                          nullptr,
+                                                          &accepted));
+        EXPECT_EQ(accepted, valid);
+        EXPECT_EQ(nlohmann::json::parse(read(metadata_path)).at("unknownSchedulerNote"),
+                  "preserved");
+    }
+    metadata.erase("waterSimCursor");
+    ASSERT_TRUE(WorldSaveService::save_metadata_and_active_regions(
+        metadata.dump(), rewound, destination.path()));
+    WorldClock clock;
+    bool required = false;
+    std::size_t cursor = 9;
+    ASSERT_TRUE(WorldSaveService::read_clock_metadata(
+        destination.path(), clock, required, nullptr, nullptr, nullptr, &cursor));
+    EXPECT_EQ(cursor, 0u);
+}
+
+TEST(WorldSaveService, InterruptedInitialPayloadLeavesNoDirectoriesAndRetrySucceeds) {
+    // All callers share the actual durable producer, including flush/close,
+    // and refuse only after it finishes. No destination directories may leak.
+    for (const int kind : {0, 1, 2, 3, 4, 5}) {
+        SCOPED_TRACE(kind);
+        const TempSaveDir root("initial-payload-refusal");
+        const TempSaveDir source_root("initial-payload-source");
+        const auto source = source_root.path() / "source";
+        if (kind == 5)
+            std::ofstream(source, std::ios::binary) << "original";
+        auto chunk = std::make_shared<Chunk>(IVec3(0, 0, 0));
+        chunk->heightmap_data = {42.0f};
+        chunk->mark_voxel_data_dirty();
+        WorldStreamingState state;
+        if (kind == 1 || kind == 2) {
+            state.insert_chunk(chunk);
+        }
+        const auto destination =
+            kind == 0 || kind == 4 || kind == 5 ? root.path() / "nested" / "deeper" / "payload.bin"
+            : kind == 3                         ? WorldSaveService::world_manifest_path(root.path())
+                        : WorldSaveService::region_file_path(root.path(), 0, 0);
+        const auto write = [&] {
+            if (kind == 0)
+                return WorldSaveService::write_file_durably(destination, "payload");
+            if (kind == 1)
+                return WorldSaveService{}.save_dirty_chunks(state, root.path()).saved;
+            if (kind == 4)
+                return WorldSaveService::create_file_durably(destination, "payload");
+            if (kind == 5)
+                return WorldSaveService::rename_file_durably(
+                    source, destination, "original", "payload");
+            return WorldSaveService{}.save_world(state, root.path());
+        };
+        WorldSaveService::set_interrupt_before_region_replace_for_testing(true);
+        const bool saved = write();
+        WorldSaveService::set_interrupt_before_region_replace_for_testing(false);
+        EXPECT_FALSE(saved);
+        EXPECT_TRUE(std::filesystem::is_empty(root.path()));
+        EXPECT_TRUE(chunk->is_voxel_data_dirty());
+        if (kind == 5) {
+            EXPECT_EQ(ReadFileBytes(source), "original");
+        }
+        ASSERT_TRUE(write());
+        EXPECT_TRUE(std::filesystem::is_regular_file(destination));
+        if (kind == 1) {
+            EXPECT_FALSE(chunk->is_voxel_data_dirty());
+        }
+        if (kind == 5) {
+            EXPECT_FALSE(std::filesystem::exists(source));
+        }
+    }
+}
+
+TEST(WorldSaveService, DurablePayloadRefusesNondirectoryParentsAndPreservesEmptyFiles) {
+    const TempSaveDir root("payload-path-refusal");
+    const auto blocker = root.path() / "blocker";
+    std::ofstream(blocker, std::ios::binary) << "keep";
+    std::vector<std::string> errors;
+    EXPECT_FALSE(
+        WorldSaveService::write_file_durably(blocker / "child" / "file", "payload", &errors));
+    EXPECT_FALSE(errors.empty());
+    std::ifstream input(blocker, std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>{}),
+              "keep");
+    input.close();
+    const auto destination = root.path() / "nested" / "empty.bin";
+    ASSERT_TRUE(WorldSaveService::write_file_durably(destination, ""));
+    ASSERT_EQ(std::filesystem::file_size(destination), 0u);
+    WorldSaveService::set_interrupt_before_region_replace_for_testing(true);
+    const bool saved = WorldSaveService::write_file_durably(destination, "replacement");
+    WorldSaveService::set_interrupt_before_region_replace_for_testing(false);
+    EXPECT_FALSE(saved);
+    EXPECT_EQ(std::filesystem::file_size(destination), 0u);
+    EXPECT_EQ(std::distance(std::filesystem::directory_iterator(destination.parent_path()),
+                            std::filesystem::directory_iterator{}),
+              1);
 }

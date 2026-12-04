@@ -13,24 +13,61 @@
 // HeadlessServerTick gate asserts that equality.
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <system_error>
 
 #include <vector>
 
+#include "RegionalCadenceWorkload.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
+#include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/world/ActiveRegionLedger.h"
+#include "luminumbra_common/world/AuthorityBootDescriptor.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/PlayerAvatar.h"
+
+namespace Luminumbra::Replay {
+struct ReplayHeader;
+}
 
 namespace Luminumbra::Server {
 
 inline constexpr std::uint64_t kDefaultActiveRegionsAutosaveTicks = 9000;
 // A failed scheduled autosave is retried after this many ticks, not at the next interval.
 inline constexpr std::uint64_t kAutosaveRetryTicks = 30;
+
+// Only arm with a throwaway world's own save directory after successful Boot().
+// Declare before every runner sharing that directory: Shutdown() can recreate it.
+class ThrowawaySaveDirGuard {
+public:
+    ThrowawaySaveDirGuard() = default;
+    ThrowawaySaveDirGuard(const ThrowawaySaveDirGuard&) = delete;
+    ThrowawaySaveDirGuard& operator=(const ThrowawaySaveDirGuard&) = delete;
+
+    void Arm(const std::filesystem::path& save_dir) {
+        m_save_dir = save_dir;
+    }
+
+    ~ThrowawaySaveDirGuard() noexcept {
+        if (!m_save_dir.empty()) {
+            try {
+                std::error_code error;
+                std::filesystem::remove_all(m_save_dir, error);
+            } catch (...) {
+                // Even allocation failure during best-effort removal must not escape unwinding.
+            }
+        }
+    }
+
+private:
+    std::filesystem::path m_save_dir;
+};
 
 struct ServerWorldRunnerConfig {
     // Runtime root with trailing separator (GameSession concatenates paths).
@@ -41,6 +78,8 @@ struct ServerWorldRunnerConfig {
     world::TerrainPresetUse preset_use = world::TerrainPresetUse::NewWorld;
     // Playback rechecks dependencies before creating any save directory.
     std::string required_preset_content_hash;
+    // Immutable schedule applied before fresh-world creation and boot hashing.
+    std::shared_ptr<const Systems::WeatherSchedule> weather_schedule;
     std::string world_name = "Headless Server World";
     std::string seed = "424242";
     // World preset name (worlds/atlas/presets/<preset>.json).
@@ -117,6 +156,10 @@ struct ServerWorldRunnerConfig {
     // in the other smoke lanes. DEFAULT false -> byte-identical to the existing lanes
     // (no new reads, no anchor change).
     bool water_smoke = false;
+    // Workload input only; dormant unless the session host authority profile is enabled.
+    bool simulation_smoke = false;
+    RegionalCadenceSelection regional_cadence_workload{}; // Explicit distributed smoke inputs.
+    bool regional_diagnostics = false; // Independent observation toggle for parity checks.
     bool sim_budget = false; // Opt-in simulation stage observation; default artifact unchanged.
     // Applied via GameSession::SetRegionSchedulerConfig right after the root path is set, so it
     // takes effect for the fresh world Boot() creates. A loaded ledger must match an explicit
@@ -125,6 +168,7 @@ struct ServerWorldRunnerConfig {
 };
 
 struct ServerTickReport {
+    std::optional<RegionalCadenceDiagnostics> regional_cadence;
     std::uint64_t ticks_executed = 0;
     std::uint64_t frames_executed = 0;
     bool region_fault = false;
@@ -171,6 +215,8 @@ struct ServerTickReport {
 class ServerWorldRunner {
 public:
     explicit ServerWorldRunner(ServerWorldRunnerConfig config);
+    ServerWorldRunner(ServerWorldRunnerConfig config,
+                      const world::OwnerContinuationOptions& options);
     ~ServerWorldRunner();
 
     ServerWorldRunner(const ServerWorldRunner&) = delete;
@@ -182,15 +228,23 @@ public:
     // authoritative; generation only fills gaps), then synchronous
     // spawn-anchor streaming with collision ready around the spawn point.
     bool Boot();
+    // Fresh-boot recordings only. Requires tick zero and owner continuations for
+    // unscheduled worlds; throws invalid_argument on a precondition violation.
+    [[nodiscard]] Replay::ReplayHeader CaptureReplayHeader() const;
+    // Resolves a fresh boot without creating a world or writing output.
+    // Requires a nonempty seed and a roster within the descriptor bound.
+    [[nodiscard]] static world::AuthorityBootDescriptor
+    DescribeReplayBoot(const ServerWorldRunnerConfig& config);
     const std::string& GetBootError() const {
         return m_bootError;
     }
 
-    // boot water-settle exit stats + the settle CONTRACT. A global all-asleep
-    // fixed point does not exist for this solver (wet/dry boundary cells limit-cycle and
+    // Boot water-settle exit stats and contract. Flowing worlds need not reach an all-asleep
+    // fixed point (wet/dry boundary cells limit-cycle and
     // wake propagation re-wakes neighbours), so the contract that makes save/load water
     // round-trip is: FRESH boots leave zero uninitialized chunks (contract_ok) and run a
-    // fixed deterministic transient budget; LOADED boots skip the water settle entirely
+    // bounded deterministic transient budget, with exact continuation once asleep and drained;
+    // LOADED boots skip the water settle entirely
     // (water paused through Boot — water_settle_skipped — the restored mid-flow state is
     // authoritative) and resume from the persisted sim-window cursor. awake > 0 at exit
     // is expected and fine. Populated by Boot; asserted by the heavy oracle.
@@ -198,7 +252,7 @@ public:
         std::size_t water_chunks = 0;      // chunks with has_water_sim at exit
         std::size_t awake = 0;             // water chunks not asleep at exit (informational)
         std::size_t uninited = 0;          // streamed chunks never water-initialized
-        int iterations = 0;                // physics-creature settle iterations consumed
+        int iterations = 0;                // Water settle passes actually executed.
         bool water_settle_skipped = false; // true = loaded boot (water paused, no settle)
         bool contract_ok() const {
             return uninited == 0;
@@ -215,6 +269,8 @@ public:
 
     // Deterministic hash over the in-memory streamed-chunk snapshot and water cursor
     // (WorldSaveService::world_hash; format-independent persistence hash).
+    // All three hash entry points throw AuthorityCaptureRefused with the capture status
+    // on refusal; combined capture leaves both outputs unchanged on refusal.
     std::string ComputeWorldHash();
 
     // per-system sub-hashes over the SAME streamed-chunk snapshot, for
@@ -255,6 +311,11 @@ public:
     // entities (for the gate's non-vacuity check: start != end => births/culls).
     [[nodiscard]] std::size_t CreatureCount() const;
 
+    // The boot-selected smoke input, absent for ordinary server workloads.
+    [[nodiscard]] const std::optional<Vec3>& SimulationSmokeAnchor() const {
+        return m_simulationSmokeAnchor;
+    }
+
     world::GameSession* Session() {
         return m_session.get();
     }
@@ -263,6 +324,43 @@ public:
     // avatar_count == 0). Read-only view for tests/telemetry.
     const std::vector<World::PlayerAvatar>& Avatars() const {
         return m_avatars;
+    }
+
+    // Boot diagnostic: restored owners never increment the spawn-path counter.
+    std::size_t SpawnedAvatarCount() const {
+        return m_spawnedAvatarCount;
+    }
+    // Number of owner anchors gathered at the last fixed tick; excludes world residency.
+    std::size_t OwnerAnchorVisitCount() const {
+        return m_ownerAnchorVisits;
+    }
+    // Internal continuation entry points for a caller that restores owners in
+    // player-ID order instead of using the existing Boot spawn path. Supply the
+    // remaining frozen captures and finish the roster before stepping or spawning.
+    bool CaptureAvatarOwner(std::size_t index, World::PlayerAvatarOwnerState& output) const {
+        return m_session && index < m_avatars.size() &&
+               m_session->CaptureAvatarOwner(m_avatars[index], index, output);
+    }
+
+    bool RestoreAvatarOwner(const World::PlayerAvatarOwnerState& state,
+                            std::span<const World::PhysicsOwnerState> remaining_frozen = {}) {
+        if (!m_session || m_session->GetSimulationTickCount() != 0 ||
+            state.avatar.player_id != m_avatars.size()) {
+            return false;
+        }
+        auto* physics = m_session->GetPhysicsSystem();
+        if (!physics || physics->avatar_character_slot_count() != m_avatars.size() ||
+            m_avatars.size() >= Systems::PhysicsSystem::kMaxRestoredAvatars) {
+            return false;
+        }
+        m_avatars.reserve(m_avatars.size() + 1);
+        World::PlayerAvatar avatar;
+        std::size_t index = 0;
+        if (!m_session->RestoreAvatarOwner(state, avatar, index, remaining_frozen)) {
+            return false;
+        }
+        m_avatars.push_back(avatar);
+        return true;
     }
 
     //  gate: the per-tick availability-set trace captured during the last
@@ -292,8 +390,18 @@ public:
 private:
     std::string m_bootError;
     ServerWorldRunnerConfig m_config;
+    std::optional<RegionalCadenceWorkload> m_regionalWorkload;
+    world::OwnerContinuationOptions m_continuationOptions;
+    std::uint64_t m_ownerStreamTick = 0;
+    std::size_t m_spawnedAvatarCount = 0;
+    std::size_t m_ownerAnchorVisits = 0;
+    Vec3 m_ownerOrigin{};
+    Vec3 m_ownerAnchor{};
+    std::vector<Vec3> m_ownerStreamingAnchors;
     Luminumbra::JobSystem m_jobSystem;
     std::unique_ptr<world::GameSession> m_session;
+    // Selected once at boot from fixed seam candidates; never follows presentation.
+    std::optional<Vec3> m_simulationSmokeAnchor;
     std::vector<World::PlayerAvatar> m_avatars; // Deterministic player avatars.
     //  gate: per-tick (tick_index, availability digest), filled by RunFixedTicks
     // only when m_config.availability_trace is set. See AvailabilityTrace.

@@ -17,10 +17,13 @@ out VS_OUT {
     vec3 WorldNormal;  // WORLD SPACE
     vec2 UV;           // mesh UV (unused for instanced terrain props; )
     flat uint MaterialID;
+    vec4 GroundWeights; // interpolated Stone, Soil, Grass, Sand coverage
+    float DeepslateWeight;
     vec3 Tint;         // per-instance albedo tint (1,1,1 = no-op)
     vec3 PrevWorldPos; //  TAAU: world pos with PREVIOUS-frame wind sway
     vec3 FarRelativeWorldPos; // interface match; unused outside ladder terrain
     vec3 FarTileLocalPos; // unbiased stored vertex position, before camera subtraction
+    flat uint FarRecord;
 } vs_out;
 
 uniform mat4 projection;
@@ -64,20 +67,24 @@ void main()
     vs_out.PrevWorldPos = windSway(undisplaced, u_prevTime);
 
     vs_out.WorldPos = vec3(worldPos);
-    vs_out.WorldNormal = normalize(mat3(aInstanceMatrix) * aNormal);
+    mat3 normalMatrix = transpose(inverse(mat3(aInstanceMatrix)));
+    vs_out.WorldNormal = normalize(normalMatrix * aNormal);
 
     // View-space position from the (wind-displaced) world position.
     vec4 viewPos = view * worldPos;
     vs_out.FragPos = vec3(viewPos);
 
-    mat3 normalMatrix = mat3(transpose(inverse(view * aInstanceMatrix)));
-    vs_out.Normal = normalize(normalMatrix * aNormal); // Also includes the fix from last time
+    // Camera views are rigid: rotate the same inverse-transposed world normal.
+    vs_out.Normal = normalize(mat3(view) * vs_out.WorldNormal);
     vs_out.UV = aUV; // Pass UVs to the static-model texture lane.
 
     vs_out.MaterialID = uint(u_materialId);
+    vs_out.GroundWeights = vec4(0.0);
+    vs_out.DeepslateWeight = 0.0;
     vs_out.Tint = aTint;
     vs_out.FarRelativeWorldPos = vec3(0.0);
     vs_out.FarTileLocalPos = vec3(0.0);
+    vs_out.FarRecord = 0u;
 
     gl_Position = projection * viewPos;
 }

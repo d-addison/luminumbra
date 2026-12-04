@@ -11,15 +11,23 @@
 #include "core/ScenarioRunnerImpl.h"
 
 #include "core/Log.h"
+#include "core/PresentationClock.h"
 #include "core/Profiler.h"
+#include "core/scenarios/ScenarioCommon.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/network/NetworkLoopbackAuthority.h"
+#include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "nlohmann/json.hpp"
 #include "rendering/Camera.h"
+#include "rendering/DiagnosticReadback.h"
 #include "rendering/FarLodSystem.h"
+#include "rendering/PixelIo.h"
 #include "rendering/UploadBudget.h"
+#include "rendering/WaterVisibility.h"
+#include "rendering/WeatherRenderBridge.h"
+#include "rendering/passes/ParticlePass.h"
 #include "rendering/passes/WaterPass.h"
 
 #include <algorithm>
@@ -44,6 +52,48 @@ using namespace Luminumbra::Client::ScenarioHarness;
 using namespace Luminumbra::Client::App;
 
 namespace {
+
+// Completed-frame capture only. Reuse the diagnostic depth transport, including
+// its pack-state restoration. Never resample a different internal resolution into
+// colour coordinates: the pinned scenario capture must use matching extents.
+SkyPixelMask ReadScenarioSkyMask(const Luminumbra::Rendering::RenderPipeline& pipeline,
+                                 int width,
+                                 int height,
+                                 bool include_water = true) {
+    using namespace Luminumbra::Rendering;
+    if (width <= 0 || height <= 0 || width > 4096 || height > 4096 ||
+        pipeline.internal_width() != static_cast<unsigned int>(width) ||
+        pipeline.internal_height() != static_cast<unsigned int>(height)) {
+        return {};
+    }
+    const DiagnosticExtent extent{static_cast<unsigned int>(width),
+                                  static_cast<unsigned int>(height)};
+    std::size_t retained_bytes = 0;
+    if (!DiagnosticReadbackBudget(extent, retained_bytes)) {
+        return {};
+    }
+    const DiagnosticTargets unused_ids;
+    DiagnosticGlSource source(pipeline.gbuffer(), unused_ids, extent);
+    // At most 16M float depth samples (64 MiB), admitted before allocation.
+    std::vector<float> depth(static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
+    if (!source.read_aov(DiagnosticAov::Depth, depth)) {
+        return {};
+    }
+    // No forward submissions means no water coverage to merge. In particular,
+    // legacy captures need not have requested a visibility replay for a dry frame.
+    // Submitted water still requires its complete, matching visibility evidence.
+    if (include_water && pipeline.isolation_config().renders(IsolationLayer::Water) &&
+        pipeline.get_last_render_pass_stats().water_draws != 0) {
+        const auto& water = pipeline.water_visibility_mask();
+        if (!water.valid() || water.width != width || water.height != height) {
+            return {};
+        }
+        return BuildSkyPixelMask(depth, width, height, water.pixels);
+    }
+    // The frozen far-OFF replay exposes opaque depth, but deliberately does not
+    // regenerate water diagnostics. Sliver analysis only scans above the horizon.
+    return BuildSkyPixelMask(depth, width, height);
+}
 
 // Projects a world point into capture pixel coordinates using the same
 // projection the render pipeline builds. Returns false when the point is
@@ -103,6 +153,314 @@ constexpr double kAtmosMotionFrameIntervalS = 1.0 / 60.0;
 
 namespace Luminumbra::Client::ScenarioHarness {
 
+struct ScenarioRunnerImpl::RuntimeWorldSweepBackend {
+    ScenarioRunnerImpl& runner;
+    RuntimeTemporalAudit& audit = *runner.scenario_config.temporal_audit;
+    Luminumbra::world::GameSession& session = *runner.gameSession;
+    Luminumbra::Rendering::RenderPipeline& pipeline = runner.renderPipeline;
+    Luminumbra::Rendering::Camera& camera = *runner.g_camera;
+    const std::filesystem::path& root = runner.root_dir;
+    const std::filesystem::path& output = audit.directory;
+
+    std::uint64_t actual_tick() const {
+        return session.GetSimulationTickCount();
+    }
+    bool begin(const Luminumbra::Rendering::TemporalAuditPlan& plan,
+               const Luminumbra::Rendering::TemporalSequenceBudget& budget) {
+        using namespace Luminumbra::Rendering;
+        if (!session.GetWorldSystem() || !session.GetPhysicsSystem() ||
+            session.GetRegionSchedulerFault() || !pipeline.capture_diagnostics_enabled() ||
+            !session.IsSimulationTickBoundary() ||
+            session.GetRenderCalendar() != Luminumbra::world::WorldCalendar{} ||
+            !TemporalSweepClockMatches(plan.request,
+                                       actual_tick(),
+                                       session.GetSimulationClock().tick_rate_hz(),
+                                       session.GetRenderCalendar()) ||
+            budget.frame_bytes != audit.budget.frame_bytes ||
+            budget.manifest_bytes != audit.budget.manifest_bytes ||
+            budget.output_bytes != audit.budget.output_bytes || !weather_ready(actual_tick())) {
+            return false;
+        }
+        int width = 0;
+        int height = 0;
+        glfwGetFramebufferSize(runner.window, &width, &height);
+        if (width != kCapturePinnedWidth || height != kCapturePinnedHeight) {
+            return false;
+        }
+        const auto* schedule = session.GetWeatherSchedule();
+        if (plan.request.span == TemporalAuditSpan::WeatherCycle &&
+            (schedule == nullptr || *schedule != BuildTemporalAuditWeatherSchedule(audit))) {
+            return false;
+        }
+        audit.directory = runner.scenario_config.artifact_dir / "temporal";
+        std::error_code error;
+        if (!std::filesystem::create_directory(output, error) || error) {
+            return false;
+        }
+        const auto spawn = session.GetMetadata().spawnPoint;
+        camera.Position = glm::vec3(spawn.x, spawn.y + 1.8f, spawn.z);
+        camera.Yaw = -90.0f;
+        camera.Pitch = -10.0f;
+        camera.updateCameraVectors();
+        return true;
+    }
+    bool advance_simulation(const Luminumbra::Rendering::TemporalSequenceStep& step) {
+        const auto before = actual_tick();
+        if (before >= Luminumbra::world::WorldClock::kTickLimit - 1 ||
+            step.simulation_tick != before + 1 || session.GetRegionSchedulerFault()) {
+            return false;
+        }
+        if (!session.GetPhysicsSystem()->prepare_simulation_collisions({}, step.simulation_tick)) {
+            LUMINUMBRA_CORE_ERROR("Temporal sweep collision preparation failed at tick {}",
+                                  step.simulation_tick);
+            return false;
+        }
+        const auto delta = session.GetSimulationClock().fixed_dt();
+        session.SetLocalPlayerSimulationPosition(camera.Position, false);
+        session.GetPhysicsSystem()->update(static_cast<float>(delta));
+        if (session.TickSimulation(delta, true) != 1 || session.GetRegionSchedulerFault() ||
+            actual_tick() != step.simulation_tick) {
+            return false;
+        }
+        // The normal host ordering: physics, sim (including weather/creatures),
+        // streaming/water, then promotion of water authority. Exactly once/tick.
+        session.GetWorldSystem()->update(
+            session.GetRegistry(), camera.Position, session.GetPhysicsSystem());
+        session.GetWorldSystem()->sync_water_authority();
+        return true;
+    }
+    bool weather_ready(std::uint64_t tick) const {
+        const auto* weather = session.GetWeatherSystem();
+        return weather != nullptr && weather->last_tick() == tick;
+    }
+    bool apply_weather(const Luminumbra::Rendering::TemporalSequenceStep& step) {
+        using namespace Luminumbra::Rendering;
+        const auto* weather = session.GetWeatherSystem();
+        if (weather == nullptr) {
+            return false;
+        }
+        const auto sample = weather->SampleAt(camera.Position);
+        if (!std::isfinite(sample.precip_intensity) || !std::isfinite(sample.storm_intensity) ||
+            !std::isfinite(sample.wind.x) || !std::isfinite(sample.wind.y)) {
+            return false;
+        }
+        const auto state = WeatherBridge::BuildWeatherRenderState(sample);
+        pipeline.set_weather_state(state);
+        pipeline.set_cloud_state(
+            WeatherBridge::BuildCloudRenderState(sample, step.simulation_tick));
+        if (auto* particles = pipeline.particles()) {
+            particles->set_precipitation(root / "data/common/particles",
+                                         camera.Position,
+                                         state.rain_intensity,
+                                         state.snow_intensity);
+            particles->set_wind(state.wind_direction * state.wind_strength * 8.0f);
+        }
+        return true;
+    }
+    // The app renders between prepare_render and complete_render. This backend
+    // validates that completed backbuffer before any capture or acknowledgement.
+    bool render_completed(const Luminumbra::Rendering::TemporalSequenceStep& step,
+                          const Luminumbra::Rendering::CaptureFeaturePolicy& /*policy*/,
+                          const Luminumbra::Rendering::WorldSweepAngle& /*angle*/,
+                          bool& ready) {
+        audit.completed.reset();
+        int width = 0;
+        int height = 0;
+        glfwGetFramebufferSize(runner.window, &width, &height);
+        if (glfwWindowShouldClose(runner.window) || width != kCapturePinnedWidth ||
+            height != kCapturePinnedHeight || actual_tick() != step.simulation_tick ||
+            glGetError() != GL_NO_ERROR) {
+            return false;
+        }
+        ready = pipeline.diagnostic_capture_refusal().empty() &&
+                pipeline.render_uploads_settled() &&
+                runner.scenario_config.temporal_presentation_ready;
+        if (ready) {
+            audit.completed = step;
+        }
+        if (auto* heartbeat = runner.scenario_config.capture_heartbeat) {
+            heartbeat->fetch_add(1, std::memory_order_relaxed);
+        }
+        return true;
+    }
+    Luminumbra::Rendering::TemporalSweepOutput
+    capture(const Luminumbra::Rendering::TemporalSequenceStep& step) {
+        if (!audit.sequence || !audit.completed ||
+            audit.completed->simulation_tick != step.simulation_tick ||
+            audit.completed->sub_tick_60 != step.sub_tick_60 ||
+            audit.completed->frame_index != step.frame_index ||
+            audit.completed->control != step.control) {
+            return {};
+        }
+        const auto name = "frame-" + std::to_string(step.frame_index) + ".ppm";
+        const auto path = output / name;
+        if (!runner.writeScenarioBackbuffer(path, kCapturePinnedWidth, kCapturePinnedHeight) ||
+            glGetError() != GL_NO_ERROR) {
+            return {};
+        }
+        // Exactly the completed-frame A4 bundle, including its own capture
+        // manifest. No directory scan, and no unacknowledged sibling output.
+        std::vector<std::string> names{
+            name, Luminumbra::Rendering::CaptureManifestPath(path).filename().string()};
+        for (const auto* suffix : {".albedo.pfm",
+                                   ".normal.pfm",
+                                   ".depth.pfm",
+                                   ".material.pfm",
+                                   ".ids.bin",
+                                   ".draws.json",
+                                   ".diagnostics.json"}) {
+            names.push_back(name + suffix);
+        }
+        // Probe output is optional and was range-checked before startup writes.
+        const auto& probe = audit.diagnostics.probe;
+        if (probe) {
+            names.push_back(name + ".probe-" + std::to_string((*probe)[0]) + "-" +
+                            std::to_string((*probe)[1]) + ".json");
+        }
+        const bool acknowledged =
+            audit.sequence->acknowledgeCaptureFiles(actual_tick(), output, names);
+        audit.completed.reset();
+        return {acknowledged, step.byte_limit};
+    }
+    Luminumbra::Rendering::TemporalSweepOutput
+    publish(const Luminumbra::Rendering::TemporalSequenceStep& step) {
+        if (!audit.sequence) {
+            return {};
+        }
+        const bool published = audit.sequence->publishCompletionManifest(output / "sequence.json");
+        return {published, published ? step.byte_limit : 0};
+    }
+};
+
+bool ScenarioRunnerImpl::driveTemporalAudit() {
+    if (!scenario_config.temporal_audit) {
+        return false;
+    }
+    auto& temporal_sequence = scenario_config.temporal_audit->sequence;
+    auto& temporal_step = scenario_config.temporal_audit->step;
+    scenario_config.temporal_presentation_delta = 0;
+    if (!scenario_ready || scenario_failed) {
+        return true;
+    }
+    if (!g_camera) {
+        (void)refuseScenarioCapture("temporal_camera_unavailable");
+        return true;
+    }
+    if (!temporal_sequence) {
+        const auto& audit = *scenario_config.temporal_audit;
+        temporal_sequence.emplace(audit.plan, audit.budget);
+        RuntimeWorldSweepBackend backend{*this};
+        if (!temporal_sequence->refusal().empty() || !backend.begin(audit.plan, audit.budget)) {
+            temporal_sequence->refuse();
+            (void)refuseScenarioCapture("temporal_initialization_failed");
+            return true;
+        }
+    }
+    RuntimeWorldSweepBackend backend{*this};
+    WorldVisualTemporalTransport transport(backend);
+    const auto spawn = gameSession->GetMetadata().spawnPoint;
+    g_camera->Position = glm::vec3(spawn.x, spawn.y + 1.8f, spawn.z);
+    g_camera->Yaw = -90.0f;
+    g_camera->Pitch = -10.0f;
+    g_camera->updateCameraVectors();
+    gameSession->SetLocalPlayerSimulationPosition(g_camera->Position, false);
+    temporal_step = DriveTemporalAuditTicks(
+        *temporal_sequence,
+        [&] { return gameSession->GetSimulationTickCount(); },
+        [&] {
+            const Rendering::TemporalSequenceStep step{
+                .action = Rendering::TemporalSequenceAction::AdvanceTick,
+                .simulation_tick = gameSession->GetSimulationTickCount() + 1};
+            return transport.advance_tick(step);
+        });
+    if (temporal_step->action == Rendering::TemporalSequenceAction::Refused) {
+        (void)refuseScenarioCapture(temporal_sequence->refusal());
+        return true;
+    }
+    scenario_config.temporal_presentation_delta = temporal_step->presentation_delta_seconds;
+    // Canonical 30 Hz plans present in exact 1/60-second steps. Repeated
+    // readiness/settling/capture renders keep the same shader clock.
+    auto& presentation_frames = scenario_config.temporal_audit->presentation_frames;
+    if (scenario_config.temporal_presentation_delta > 0) {
+        ++presentation_frames;
+    }
+    presentation_clock().set_capture_tick(presentation_frames, 60);
+    return true;
+}
+
+Rendering::CaptureManifestInput ScenarioRunnerImpl::scenarioCaptureManifest() const {
+    auto input = renderPipeline.diagnostic_capture_manifest();
+    input.simulation_tick = gameSession->GetSimulationTickCount();
+    input.world_seed = gameSession->GetMetadata().seed;
+    input.asset_hash = {gameSession->PresetContentHash(),
+                        "session_preset_content_identity_unavailable"};
+    input.asset_hash_scope = "terrain_preset_and_resolved_dependency_content_identity";
+    input.render_settings["scenario"] = scenario_config.scenario;
+    if (scenario_config.temporal_audit) {
+        input.render_settings["temporal_site"] = std::string("spawn");
+        input.render_settings["temporal_roi"] = std::string("full-frame");
+    }
+    return input;
+}
+
+bool ScenarioRunnerImpl::refuseScenarioCapture(std::string_view reason) {
+    if (!scenario_failed) {
+        scenario_failed = true;
+        scenario_failure_reason = "capture_diagnostics_" + std::string(reason);
+        LUMINUMBRA_CORE_ERROR("Scenario capture refused: {}", scenario_failure_reason);
+    }
+    glfwSetWindowShouldClose(window, true);
+    return false;
+}
+
+bool ScenarioRunnerImpl::scenarioCaptureReady(int width, int height) {
+    if (!renderPipeline.capture_diagnostics_enabled()) {
+        return true;
+    }
+    if (scenario_failed) {
+        return false;
+    }
+    if (!renderPipeline.diagnostic_capture_ready()) {
+        return refuseScenarioCapture(renderPipeline.diagnostic_capture_refusal());
+    }
+    if (width <= 0 || height <= 0 ||
+        static_cast<unsigned int>(width) != renderPipeline.screen_width() ||
+        static_cast<unsigned int>(height) != renderPipeline.screen_height()) {
+        return refuseScenarioCapture("capture_extent_mismatch");
+    }
+    return true;
+}
+
+bool ScenarioRunnerImpl::writeScenarioPixels(const std::filesystem::path& path,
+                                             int width,
+                                             int height,
+                                             const std::vector<unsigned char>& pixels) {
+    std::size_t bytes = 0;
+    if (renderPipeline.capture_diagnostics_enabled() &&
+        (!Rendering::CapturePixelBytes(width, height, 3, bytes) || pixels.size() != bytes)) {
+        return refuseScenarioCapture("capture_pixel_size_mismatch");
+    }
+    return writeScenarioCapture(
+        path, width, height, [&] { return WritePixelBufferPpm(path, width, height, pixels); });
+}
+
+bool ScenarioRunnerImpl::writeScenarioBackbuffer(const std::filesystem::path& path,
+                                                 int width,
+                                                 int height,
+                                                 ScreenshotPixelStats* out_stats,
+                                                 LodHolePixelStats* out_lod_hole_stats) {
+    SkyPixelMask sky_mask;
+    if (out_stats || out_lod_hole_stats) {
+        sky_mask = ReadScenarioSkyMask(renderPipeline, width, height);
+        if (!sky_mask.valid_for(width, height)) {
+            return refuseScenarioCapture("scenario_geometry_readback_unavailable");
+        }
+    }
+    return writeScenarioCapture(path, width, height, [&] {
+        return WriteBackbufferPpm(path, width, height, out_stats, out_lod_hole_stats, &sky_mask);
+    });
+}
+
 void ScenarioRunnerImpl::onPreRenderWorldSweep() {
     //  run the entire deterministic capture matrix
     // (times-of-day x angles x weather x season) in ONE synchronous pass
@@ -112,6 +470,7 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
     // never writes world_hash.
     if (scenario_config.world_visual_sweep() && scenario_ready && !world_visual_sweep_done &&
         gameSession->GetWorldSystem() && g_camera) {
+        Luminumbra::Rendering::RenderPipeline::CaptureCleanup diagnostic_cleanup(renderPipeline);
         int sweep_fb_w = 0, sweep_fb_h = 0;
         glfwGetFramebufferSize(window, &sweep_fb_w, &sweep_fb_h);
         Luminumbra::Client::ScenarioHarness::WorldVisualSweepDeps deps;
@@ -120,6 +479,7 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
         deps.camera = g_camera.get();
         deps.root_dir = root_dir;
         deps.artifact_dir = scenario_config.artifact_dir;
+        deps.readiness_timeout_seconds = scenario_config.readiness_timeout_seconds;
         // Winter is the second season pass; gate it behind the env flag
         // so the standing gate (summer-only, 48 cells) stays fast while a
         // manual LUMINUMBRA_VISUAL_SWEEP_WINTER=1 run captures both seasons.
@@ -129,22 +489,24 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
         }
         // The anchor position is FIXED across the whole matrix (only the
         // camera orientation changes per cell), so the world only needs to
-        // stream ONCE. We stream for a bounded warmup, then skip the
+        // stream ONCE. We stream until warmup confirms residency, then skip the
         // expensive per-frame world update and just re-render — the same
         // settled geometry is reused for every subsequent cell.
-        int sweep_stream_frames = 0;
-        deps.render_and_read = [&, sweep_stream_frames](std::vector<unsigned char>& out_pixels,
-                                                        int& w,
-                                                        int& h) mutable -> bool {
+        deps.render_and_read = [&](std::vector<unsigned char>& out_pixels,
+                                   int& w,
+                                   int& h,
+                                   bool stream_world,
+                                   const std::filesystem::path& attribution_dir) -> bool {
+            Luminumbra::Rendering::RenderPipeline::CaptureCleanup frame_cleanup(renderPipeline);
             LUMIN_PROFILE_FRAME_N("Client capture");
             LUMIN_PROFILE_ZONE_N("Client capture frame");
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-            if (sweep_stream_frames < 24) {
+            if (stream_world) {
                 gameSession->GetWorldSystem()->update(gameSession->GetRegistry(),
                                                       Luminumbra::Vec3(g_camera->Position),
                                                       gameSession->GetPhysicsSystem());
-                ++sweep_stream_frames;
             }
+            renderPipeline.begin_gpu_pass_timing_presentation();
             renderPipeline.render_frame(gameSession->GetRegistry(),
                                         *gameSession->GetWorldSystem(),
                                         *g_camera,
@@ -154,8 +516,10 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
                     [&] {
                         const auto& pending = renderPipeline.get_last_mesh_upload_stats();
                         return std::pair{
-                            pending.terrain_uploads_deferred + pending.water_uploads_deferred,
-                            pending.terrain_budget.adopted + pending.water_budget.adopted};
+                            pending.terrain_uploads_deferred + pending.water_uploads_deferred +
+                                pending.asset_uploads_deferred,
+                            pending.terrain_budget.adopted + pending.water_budget.adopted +
+                                pending.asset_budget.adopted};
                     },
                     [&] {
                         // Adoption retries preserve the selected sun and cloud phase.
@@ -166,10 +530,17 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
                             0.0f,
                             g_app.overlay.wireframe_mode,
                             Luminumbra::Rendering::UploadPresentation::Settled);
-                    }))
+                    })) {
+                renderPipeline.discard_gpu_pass_timing_presentation();
+                renderPipeline.end_diagnostic_capture();
                 return false;
+            }
             glfwGetFramebufferSize(window, &w, &h);
-            if (w <= 0 || h <= 0) {
+            if (w <= 0 || h <= 0 ||
+                static_cast<std::size_t>(w) >
+                    out_pixels.max_size() / static_cast<std::size_t>(h) / 3u) {
+                renderPipeline.discard_gpu_pass_timing_presentation();
+                renderPipeline.end_diagnostic_capture();
                 return false;
             }
             out_pixels.assign(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3u, 0u);
@@ -177,8 +548,16 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
             // glReadPixels itself synchronizes; no explicit glFinish needed.
             glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, out_pixels.data());
+            // Deferred attachments still belong to the backbuffer just read.
+            if (!attribution_dir.empty() &&
+                !renderPipeline.capture_terrain_coverage(attribution_dir)) {
+                renderPipeline.discard_gpu_pass_timing_presentation();
+                return false;
+            }
+            renderPipeline.end_gpu_pass_timing_presentation();
             LUMIN_PROFILE_WAIT("Client present wait", glfwSwapBuffers(window));
             glfwPollEvents();
+            frame_cleanup.retain();
             return true;
         };
         const bool sweep_passed = Luminumbra::Client::ScenarioHarness::RunWorldVisualSweep(deps);
@@ -193,6 +572,44 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
 }
 
 void ScenarioRunnerImpl::onPreRenderCapturePins() {
+    if (scenario_config.player_view_smoke() || scenario_config.farlod_horizon_smoke() ||
+        scenario_config.creature_slice_smoke() || scenario_config.lod_ground_smoke() ||
+        scenario_config.lod_seam_arrival_smoke() || scenario_config.water_visual_smoke() ||
+        scenario_config.material_visual_smoke() || scenario_config.window_mode_stress_smoke()) {
+        renderPipeline.set_water_visibility_capture_enabled(true);
+    }
+
+    if (scenario_config.temporal_audit && scenario_config.temporal_audit->step) {
+        const auto& command = *scenario_config.temporal_audit->step;
+        RuntimeWorldSweepBackend backend{*this};
+        WorldVisualTemporalTransport transport(backend);
+        if (!transport.prepare_render(command)) {
+            (void)refuseScenarioCapture("temporal_weather_unavailable");
+            return;
+        }
+        const Luminumbra::world::WorldClock clock(0, gameSession->GetRenderCalendar());
+        const double solar = clock.solar_phase_from_day_phase(command.day_phase);
+        const float tod = command.control == Rendering::TemporalAuditControl::Noon ? 0.0f
+                          : command.control == Rendering::TemporalAuditControl::Night
+                              ? 0.5f
+                              : static_cast<float>(solar >= 0.5 ? solar - 0.5 : solar + 0.5);
+        renderPipeline.set_time_of_day(tod);
+        renderPipeline.set_time_of_day_hold(true);
+        renderPipeline.set_moon_illumination(
+            command.control == Rendering::TemporalAuditControl::Night
+                ? static_cast<float>(
+                      scenario_config.temporal_audit->plan.request.night_moon_phase_milli) /
+                      1000.0f
+                : -1.0f);
+        return;
+    }
+    // Live weather and clouds have supplied defaults. Apply each atmosphere
+    // scenario's final weather, cloud, lightning and particle wind pins once here.
+    if (g_app.capture.feature_policy.UseLegacyAtmospherePins()) {
+        (void)driveWeatherVisual();
+        (void)driveCloudShadow();
+        (void)drivePrecipitation();
+    }
     if (scenario_config.lod_ground_smoke() || scenario_config.water_visual_smoke() ||
         scenario_config.material_visual_smoke() || scenario_config.skybox_visual_smoke() ||
         scenario_config.weather_visual_smoke() || scenario_config.cloud_shadow_smoke() ||
@@ -202,7 +619,11 @@ void ScenarioRunnerImpl::onPreRenderCapturePins() {
         // time_of_day 0 is noon (sun elevation = cos(2*pi*t));
         // 0.04 keeps the sun near its zenith for stable captures.
         renderPipeline.set_time_of_day(0.04f);
-    } else if (scenario_config.timeofday_sweep_smoke() && scenario_ready) {
+    } else if (scenario_config.timeofday_sweep_smoke() && scenario_ready && g_camera) {
+        if (g_app.capture.feature_policy.UseLegacyAtmospherePins()) {
+            PinComparisonAtmosphere(
+                renderPipeline, root_dir / "data/common/particles", g_camera->Position, false);
+        }
         // SEASON SWEEP. The run is split into two
         // season halves (summer then winter); each half replays
         // the noon/dusk/night phase windows. Both the time-of-day
@@ -266,6 +687,36 @@ void ScenarioRunnerImpl::onPostRenderCapture(float deltaTime) {
     // active scenario runs and main() calls this hook inside the IN_GAME
     // render branch, so the guard is met by construction. The capture blocks
     // run in their exact original order.
+    Rendering::RenderPipeline::CaptureCleanup diagnostic_cleanup(renderPipeline);
+    if (scenario_config.temporal_audit) {
+        auto& temporal_sequence = scenario_config.temporal_audit->sequence;
+        auto& temporal_step = scenario_config.temporal_audit->step;
+        if (!temporal_sequence || !temporal_step || scenario_failed) {
+            return;
+        }
+        RuntimeWorldSweepBackend backend{*this};
+        const auto refusal = RunWorldVisualTemporalSweep(
+            *scenario_config.temporal_audit, backend, g_app.capture.feature_policy);
+        if (!refusal.empty()) {
+            LUMINUMBRA_CORE_ERROR("Temporal sweep refused: {}", refusal);
+        } else if (temporal_sequence->complete()) {
+            scenario_timed_run_complete = true;
+            glfwSetWindowShouldClose(window, true);
+        }
+        temporal_step.reset();
+        if (!temporal_sequence->refusal().empty()) {
+            (void)refuseScenarioCapture(temporal_sequence->refusal());
+        }
+        return;
+    }
+    if (renderPipeline.capture_diagnostics_enabled()) {
+        int width = 0;
+        int height = 0;
+        glfwGetFramebufferSize(window, &width, &height);
+        if (!scenarioCaptureReady(width, height)) {
+            return;
+        }
+    }
     ++scenario_frame_count;
     const auto now = std::chrono::steady_clock::now();
     captureWindowModeStress();
@@ -295,6 +746,9 @@ void ScenarioRunnerImpl::onPostRenderCapture(float deltaTime) {
     captureRemoteAvatarArtifact();
     captureShowcaseVideo(now);
     captureCreatureSlice(now);
+    if (renderPipeline.capture_diagnostics_enabled() && scenario_failed) {
+        return;
+    }
     if (now - last_runtime_state_write >= std::chrono::seconds(1)) {
         last_readiness_report = EvaluateReadiness(scenario_config, gameSession.get());
         runtime_state_recorder.capture("running",
@@ -375,10 +829,11 @@ void ScenarioRunnerImpl::captureWindowModeStress() {
             window_mode_stress_capture.height = static_cast<int>(renderPipeline.screen_height());
             window_mode_stress_capture.file = "window-mode-stress-final.ppm";
             ScreenshotPixelStats final_stats;
-            if (WriteBackbufferPpm(scenario_config.artifact_dir / window_mode_stress_capture.file,
-                                   window_mode_stress_capture.width,
-                                   window_mode_stress_capture.height,
-                                   &final_stats)) {
+            if (writeScenarioBackbuffer(scenario_config.artifact_dir /
+                                            window_mode_stress_capture.file,
+                                        window_mode_stress_capture.width,
+                                        window_mode_stress_capture.height,
+                                        &final_stats)) {
                 window_mode_stress_capture.pixels = final_stats;
             }
             window_mode_stress_complete = true;
@@ -406,11 +861,11 @@ void ScenarioRunnerImpl::captureLodSeamArrival(std::chrono::steady_clock::time_p
             const std::string relative_path =
                 std::string("screenshots/lod-seam-") + names[i] + ".ppm";
             LodHolePixelStats hole_stats;
-            if (WriteBackbufferPpm(scenario_config.artifact_dir / relative_path,
-                                   screenshot_width,
-                                   screenshot_height,
-                                   nullptr,
-                                   &hole_stats)) {
+            if (writeScenarioBackbuffer(scenario_config.artifact_dir / relative_path,
+                                        screenshot_width,
+                                        screenshot_height,
+                                        nullptr,
+                                        &hole_stats)) {
                 lod_seam_visual_captures.push_back({names[i], relative_path, hole_stats});
                 WriteLodSeamArrivalAnalysis(scenario_config.artifact_dir,
                                             elapsed_play_seconds,
@@ -440,11 +895,11 @@ void ScenarioRunnerImpl::captureLodGround(std::chrono::steady_clock::time_point 
             const std::string relative_path =
                 std::string("screenshots/lod-ground-") + names[i] + ".ppm";
             LodHolePixelStats hole_stats;
-            if (WriteBackbufferPpm(scenario_config.artifact_dir / relative_path,
-                                   screenshot_width,
-                                   screenshot_height,
-                                   nullptr,
-                                   &hole_stats)) {
+            if (writeScenarioBackbuffer(scenario_config.artifact_dir / relative_path,
+                                        screenshot_width,
+                                        screenshot_height,
+                                        nullptr,
+                                        &hole_stats)) {
                 lod_ground_screenshot_files.push_back(relative_path);
                 lod_ground_visual_captures.push_back({names[i], relative_path, hole_stats});
                 WriteLodGroundScreenshotIndex(scenario_config.artifact_dir,
@@ -474,8 +929,13 @@ void ScenarioRunnerImpl::captureWaterVisual(std::chrono::steady_clock::time_poin
             int sample_width = 0;
             int sample_height = 0;
             glfwGetFramebufferSize(window, &sample_width, &sample_height);
-            WaterCausticsSample caustics_sample =
-                SampleBackbufferWaterLuminance(sample_width, sample_height, elapsed_play_seconds);
+            const auto sky_mask = ReadScenarioSkyMask(renderPipeline, sample_width, sample_height);
+            if (!sky_mask.valid_for(sample_width, sample_height)) {
+                (void)refuseScenarioCapture("scenario_geometry_readback_unavailable");
+                return;
+            }
+            WaterCausticsSample caustics_sample = SampleBackbufferWaterLuminance(
+                sky_mask, sample_width, sample_height, elapsed_play_seconds);
             caustics_sample.texture_mean_abs_delta = SampleCausticsTextureDelta(
                 renderPipeline.water_caustics_texture(), water_caustics_previous_texels);
             water_caustics_samples.push_back(caustics_sample);
@@ -489,6 +949,13 @@ void ScenarioRunnerImpl::captureWaterVisual(std::chrono::steady_clock::time_poin
             int screenshot_height = 0;
             glfwGetFramebufferSize(window, &screenshot_width, &screenshot_height);
             if (screenshot_width > 0 && screenshot_height > 0) {
+                auto sky_mask =
+                    ReadScenarioSkyMask(renderPipeline, screenshot_width, screenshot_height);
+                if (!sky_mask.valid_for(screenshot_width, screenshot_height)) {
+                    (void)refuseScenarioCapture("scenario_geometry_readback_unavailable");
+                    return;
+                }
+
                 std::vector<unsigned char> frame_pixels(
                     static_cast<std::size_t>(screenshot_width) *
                     static_cast<std::size_t>(screenshot_height) * 3u);
@@ -502,14 +969,14 @@ void ScenarioRunnerImpl::captureWaterVisual(std::chrono::steady_clock::time_poin
                              GL_UNSIGNED_BYTE,
                              frame_pixels.data());
 
-                if (WritePixelBufferPpm(scenario_config.artifact_dir /
+                if (writeScenarioPixels(scenario_config.artifact_dir /
                                             "screenshots/water-visual.ppm",
                                         screenshot_width,
                                         screenshot_height,
                                         frame_pixels)) {
                     water_visual_capture_written = true;
-                    water_visual_pixel_stats =
-                        AnalyzeScreenshotPixels(frame_pixels, screenshot_width, screenshot_height);
+                    water_visual_pixel_stats = AnalyzeScreenshotPixels(
+                        frame_pixels, sky_mask, screenshot_width, screenshot_height);
 
                     // depth tint gradient + shoreline foam
                     // probes around the projected shallow/deep points.
@@ -576,6 +1043,13 @@ void ScenarioRunnerImpl::captureWaterVisual(std::chrono::steady_clock::time_poin
             int screenshot_height = 0;
             glfwGetFramebufferSize(window, &screenshot_width, &screenshot_height);
             if (screenshot_width > 0 && screenshot_height > 0) {
+                auto sky_mask =
+                    ReadScenarioSkyMask(renderPipeline, screenshot_width, screenshot_height);
+                if (!sky_mask.valid_for(screenshot_width, screenshot_height)) {
+                    (void)refuseScenarioCapture("scenario_geometry_readback_unavailable");
+                    return;
+                }
+
                 std::vector<unsigned char> frame_pixels(
                     static_cast<std::size_t>(screenshot_width) *
                     static_cast<std::size_t>(screenshot_height) * 3u);
@@ -595,11 +1069,12 @@ void ScenarioRunnerImpl::captureWaterVisual(std::chrono::steady_clock::time_poin
                 // near zenith), so the sun intensity is 1.0.
                 const WaterReflectionStats reflection_stats = AnalyzeWaterReflection(
                     frame_pixels,
+                    sky_mask,
                     screenshot_width,
                     screenshot_height,
                     Luminumbra::Rendering::WaterPass::approximate_sky_reflection_color(1.0f));
                 const std::string reflection_path = "screenshots/water-reflection.ppm";
-                if (WritePixelBufferPpm(scenario_config.artifact_dir / reflection_path,
+                if (writeScenarioPixels(scenario_config.artifact_dir / reflection_path,
                                         screenshot_width,
                                         screenshot_height,
                                         frame_pixels)) {
@@ -636,6 +1111,13 @@ void ScenarioRunnerImpl::captureMaterialVisual(std::chrono::steady_clock::time_p
             int screenshot_height = 0;
             glfwGetFramebufferSize(window, &screenshot_width, &screenshot_height);
             if (screenshot_width > 0 && screenshot_height > 0) {
+                auto sky_mask =
+                    ReadScenarioSkyMask(renderPipeline, screenshot_width, screenshot_height);
+                if (!sky_mask.valid_for(screenshot_width, screenshot_height)) {
+                    (void)refuseScenarioCapture("scenario_geometry_readback_unavailable");
+                    return;
+                }
+
                 std::vector<unsigned char> frame_pixels(
                     static_cast<std::size_t>(screenshot_width) *
                     static_cast<std::size_t>(screenshot_height) * 3u);
@@ -651,17 +1133,17 @@ void ScenarioRunnerImpl::captureMaterialVisual(std::chrono::steady_clock::time_p
 
                 const std::string screenshot_path = "screenshots/material-visual.ppm";
                 const std::string heatmap_path = "screenshots/material-id-heatmap.ppm";
-                const MaterialPixelStats material_stats =
-                    AnalyzeMaterialPixels(frame_pixels, screenshot_width, screenshot_height);
-                const std::vector<unsigned char> heatmap_pixels =
-                    BuildMaterialHeatmap(frame_pixels, screenshot_width, screenshot_height);
+                const MaterialPixelStats material_stats = AnalyzeMaterialPixels(
+                    frame_pixels, sky_mask, screenshot_width, screenshot_height);
+                const std::vector<unsigned char> heatmap_pixels = BuildMaterialHeatmap(
+                    frame_pixels, sky_mask, screenshot_width, screenshot_height);
                 const bool wrote_screenshot =
-                    WritePixelBufferPpm(scenario_config.artifact_dir / screenshot_path,
+                    writeScenarioPixels(scenario_config.artifact_dir / screenshot_path,
                                         screenshot_width,
                                         screenshot_height,
                                         frame_pixels);
                 const bool wrote_heatmap =
-                    WritePixelBufferPpm(scenario_config.artifact_dir / heatmap_path,
+                    writeScenarioPixels(scenario_config.artifact_dir / heatmap_path,
                                         screenshot_width,
                                         screenshot_height,
                                         heatmap_pixels);
@@ -709,7 +1191,7 @@ void ScenarioRunnerImpl::captureSkyboxVisual(std::chrono::steady_clock::time_poi
                 const bool sun_on_screen = ProjectDirectionToScreen(*g_camera,
                                                                     screenshot_width,
                                                                     screenshot_height,
-                                                                    TowardSunDirection(0.04f),
+                                                                    -renderPipeline.sun_direction(),
                                                                     sun_screen_x,
                                                                     sun_screen_y);
                 const SkyboxPixelStats skybox_stats = AnalyzeSkyboxPixels(frame_pixels,
@@ -719,7 +1201,7 @@ void ScenarioRunnerImpl::captureSkyboxVisual(std::chrono::steady_clock::time_poi
                                                                           sun_screen_y,
                                                                           sun_on_screen);
                 const std::string screenshot_path = "screenshots/skybox-visual.ppm";
-                if (WritePixelBufferPpm(scenario_config.artifact_dir / screenshot_path,
+                if (writeScenarioPixels(scenario_config.artifact_dir / screenshot_path,
                                         screenshot_width,
                                         screenshot_height,
                                         frame_pixels)) {
@@ -765,11 +1247,12 @@ void ScenarioRunnerImpl::captureWeatherVisual(std::chrono::steady_clock::time_po
                              GL_RGB,
                              GL_UNSIGNED_BYTE,
                              frame_pixels.data());
-                const WeatherPixelStats stats =
+                WeatherPixelStats stats =
                     AnalyzeWeatherPixels(frame_pixels, screenshot_width, screenshot_height);
+                stats.atmosphere = ResolvedAtmosphereToJson(renderPipeline);
                 if (capture_baseline) {
                     const std::string baseline_path = "screenshots/weather-baseline.ppm";
-                    if (WritePixelBufferPpm(scenario_config.artifact_dir / baseline_path,
+                    if (writeScenarioPixels(scenario_config.artifact_dir / baseline_path,
                                             screenshot_width,
                                             screenshot_height,
                                             frame_pixels)) {
@@ -778,7 +1261,7 @@ void ScenarioRunnerImpl::captureWeatherVisual(std::chrono::steady_clock::time_po
                     }
                 } else {
                     const std::string weather_path = "screenshots/weather-visual.ppm";
-                    if (WritePixelBufferPpm(scenario_config.artifact_dir / weather_path,
+                    if (writeScenarioPixels(scenario_config.artifact_dir / weather_path,
                                             screenshot_width,
                                             screenshot_height,
                                             frame_pixels)) {
@@ -831,14 +1314,14 @@ void ScenarioRunnerImpl::captureLightningStrike(std::chrono::steady_clock::time_
                     Luminumbra::Client::ScenarioHarness::AnalyzeStrikePixels(frame_pixels, sw, sh);
                 if (capture_neighbor) {
                     const std::string neighbor_path = "screenshots/lightning-neighbor.ppm";
-                    if (WritePixelBufferPpm(
+                    if (writeScenarioPixels(
                             scenario_config.artifact_dir / neighbor_path, sw, sh, frame_pixels)) {
                         lightning_neighbor_captured = true;
                         lightning_neighbor_stats = stats;
                     }
                 } else {
                     const std::string strike_path = "screenshots/lightning-strike.ppm";
-                    if (WritePixelBufferPpm(
+                    if (writeScenarioPixels(
                             scenario_config.artifact_dir / strike_path, sw, sh, frame_pixels)) {
                         lightning_strike_capture_written = true;
                         Luminumbra::Client::ScenarioHarness::WriteStrikeVisualAnalysis(
@@ -900,7 +1383,7 @@ void ScenarioRunnerImpl::captureCloudShadow(std::chrono::steady_clock::time_poin
                         frame_pixels, screenshot_width, screenshot_height);
                 if (capture_t0) {
                     const std::string t0_path = "screenshots/cloud-shadow-t0.ppm";
-                    if (WritePixelBufferPpm(scenario_config.artifact_dir / t0_path,
+                    if (writeScenarioPixels(scenario_config.artifact_dir / t0_path,
                                             screenshot_width,
                                             screenshot_height,
                                             frame_pixels)) {
@@ -910,7 +1393,7 @@ void ScenarioRunnerImpl::captureCloudShadow(std::chrono::steady_clock::time_poin
                     }
                 } else {
                     const std::string t1_path = "screenshots/cloud-shadow-t1.ppm";
-                    if (WritePixelBufferPpm(scenario_config.artifact_dir / t1_path,
+                    if (writeScenarioPixels(scenario_config.artifact_dir / t1_path,
                                             screenshot_width,
                                             screenshot_height,
                                             frame_pixels)) {
@@ -1019,7 +1502,7 @@ void ScenarioRunnerImpl::captureParticleDeterminism(std::chrono::steady_clock::t
                                  GL_UNSIGNED_BYTE,
                                  frame_pixels.data());
                     const std::string screenshot_path = "screenshots/particle-determinism.ppm";
-                    if (WritePixelBufferPpm(scenario_config.artifact_dir / screenshot_path,
+                    if (writeScenarioPixels(scenario_config.artifact_dir / screenshot_path,
                                             screenshot_width,
                                             screenshot_height,
                                             frame_pixels)) {
@@ -1061,7 +1544,7 @@ void ScenarioRunnerImpl::captureAtmosMotion(std::chrono::steady_clock::time_poin
                 char name[32];
                 std::snprintf(
                     name, sizeof(name), "motion/frame_%03d.ppm", atmos_motion_frame_index);
-                if (WritePixelBufferPpm(scenario_config.artifact_dir / name, mw, mh, mpx)) {
+                if (writeScenarioPixels(scenario_config.artifact_dir / name, mw, mh, mpx)) {
                     ++atmos_motion_frame_index;
                     atmos_motion_last_capture_s = motion_now_s;
                 }
@@ -1139,7 +1622,7 @@ void ScenarioRunnerImpl::captureFoliageVisual(std::chrono::steady_clock::time_po
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
             glReadPixels(
                 0, 0, sample.width, sample.height, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
-            sample.sampled = WritePixelBufferPpm(scenario_config.artifact_dir / sample.screenshot,
+            sample.sampled = writeScenarioPixels(scenario_config.artifact_dir / sample.screenshot,
                                                  sample.width,
                                                  sample.height,
                                                  pixels);
@@ -1270,7 +1753,7 @@ void ScenarioRunnerImpl::capturePrecipitation(std::chrono::steady_clock::time_po
                     AnalyzePrecipPixels(frame_pixels, screenshot_width, screenshot_height);
                 if (capture_calm) {
                     const std::string calm_path = "screenshots/precip-calm.ppm";
-                    if (WritePixelBufferPpm(scenario_config.artifact_dir / calm_path,
+                    if (writeScenarioPixels(scenario_config.artifact_dir / calm_path,
                                             screenshot_width,
                                             screenshot_height,
                                             frame_pixels)) {
@@ -1280,7 +1763,7 @@ void ScenarioRunnerImpl::capturePrecipitation(std::chrono::steady_clock::time_po
                     }
                 } else {
                     const std::string windy_path = "screenshots/precip-windy.ppm";
-                    if (WritePixelBufferPpm(scenario_config.artifact_dir / windy_path,
+                    if (writeScenarioPixels(scenario_config.artifact_dir / windy_path,
                                             screenshot_width,
                                             screenshot_height,
                                             frame_pixels)) {
@@ -1362,11 +1845,12 @@ void ScenarioRunnerImpl::captureTimeOfDaySweep(std::chrono::steady_clock::time_p
                              GL_RGB,
                              GL_UNSIGNED_BYTE,
                              frame_pixels.data());
-                const TimeOfDayPixelStats stats =
+                TimeOfDayPixelStats stats =
                     AnalyzeTimeOfDayPixels(frame_pixels, screenshot_width, screenshot_height);
+                stats.atmosphere = ResolvedAtmosphereToJson(renderPipeline);
                 if (phase_capture_ready) {
                     const SeasonCapturePlan& plan = TimeOfDaySweepCapturePlanAt(capture_index);
-                    if (WritePixelBufferPpm(scenario_config.artifact_dir / plan.file,
+                    if (writeScenarioPixels(scenario_config.artifact_dir / plan.file,
                                             screenshot_width,
                                             screenshot_height,
                                             frame_pixels)) {
@@ -1388,7 +1872,7 @@ void ScenarioRunnerImpl::captureTimeOfDaySweep(std::chrono::steady_clock::time_p
                     }
                 } else {
                     const std::string emissive_path = "screenshots/timeofday-night-emissive.ppm";
-                    if (WritePixelBufferPpm(scenario_config.artifact_dir / emissive_path,
+                    if (writeScenarioPixels(scenario_config.artifact_dir / emissive_path,
                                             screenshot_width,
                                             screenshot_height,
                                             frame_pixels)) {
@@ -1456,6 +1940,13 @@ void ScenarioRunnerImpl::capturePlayerView(std::chrono::steady_clock::time_point
             int screenshot_height = 0;
             glfwGetFramebufferSize(window, &screenshot_width, &screenshot_height);
             if (screenshot_width > 0 && screenshot_height > 0) {
+                const auto sky_mask =
+                    ReadScenarioSkyMask(renderPipeline, screenshot_width, screenshot_height);
+                if (!sky_mask.valid_for(screenshot_width, screenshot_height)) {
+                    (void)refuseScenarioCapture("scenario_geometry_readback_unavailable");
+                    return;
+                }
+
                 std::vector<unsigned char> frame_pixels(
                     static_cast<std::size_t>(screenshot_width) *
                     static_cast<std::size_t>(screenshot_height) * 3u);
@@ -1498,10 +1989,17 @@ void ScenarioRunnerImpl::capturePlayerView(std::chrono::steady_clock::time_point
                 capture.station = player_view_stations[station_index];
                 capture.station.yaw_degrees = g_camera->Yaw;
                 capture.station.pitch_degrees = g_camera->Pitch;
-                capture.sky = AnalyzePlayerViewPixels(
-                    frame_pixels, screenshot_width, screenshot_height, horizon_row_from_top);
-                capture.holes =
-                    AnalyzeLodHolePixels(frame_pixels, screenshot_width, screenshot_height);
+                if (capture.station.name == "peak") {
+                    capture.terrain_peak =
+                        renderPipeline.terrain_peak_diagnostics(capture.station.target);
+                }
+                capture.sky = AnalyzePlayerViewPixels(frame_pixels,
+                                                      sky_mask,
+                                                      screenshot_width,
+                                                      screenshot_height,
+                                                      horizon_row_from_top);
+                capture.holes = AnalyzeLodHolePixels(
+                    frame_pixels, sky_mask, screenshot_width, screenshot_height);
                 capture.coverage =
                     gameSession->GetWorldSystem()->get_frustum_surface_coverage_stats(
                         g_camera->Position,
@@ -1510,7 +2008,7 @@ void ScenarioRunnerImpl::capturePlayerView(std::chrono::steady_clock::time_point
 
                 const std::string relative_path =
                     "screenshots/player-view-" + player_view_stations[station_index].name + ".ppm";
-                if (WritePixelBufferPpm(scenario_config.artifact_dir / relative_path,
+                if (writeScenarioPixels(scenario_config.artifact_dir / relative_path,
                                         screenshot_width,
                                         screenshot_height,
                                         frame_pixels)) {
@@ -1524,7 +2022,7 @@ void ScenarioRunnerImpl::capturePlayerView(std::chrono::steady_clock::time_point
                         player_view_station_captures,
                         station_count,
                         gameSession->GetWorldSystem()->get_runtime_chunk_stats(),
-                        player_view_sky_enforced);
+                        true);
                 }
             }
         }
@@ -1581,6 +2079,13 @@ void ScenarioRunnerImpl::captureFarLodHorizon(std::chrono::steady_clock::time_po
                 int screenshot_height = 0;
                 glfwGetFramebufferSize(window, &screenshot_width, &screenshot_height);
                 if (screenshot_width > 0 && screenshot_height > 0) {
+                    const auto sky_mask =
+                        ReadScenarioSkyMask(renderPipeline, screenshot_width, screenshot_height);
+                    if (!sky_mask.valid_for(screenshot_width, screenshot_height)) {
+                        (void)refuseScenarioCapture("scenario_geometry_readback_unavailable");
+                        return;
+                    }
+
                     std::vector<unsigned char> frame_pixels(
                         static_cast<std::size_t>(screenshot_width) *
                         static_cast<std::size_t>(screenshot_height) * 3u);
@@ -1635,8 +2140,11 @@ void ScenarioRunnerImpl::captureFarLodHorizon(std::chrono::steady_clock::time_po
                         glm::degrees(std::atan2(rendered_direction.z, rendered_direction.x));
                     capture.camera_pitch_degrees =
                         glm::degrees(std::asin(std::clamp(rendered_direction.y, -1.0f, 1.0f)));
-                    capture.sky = AnalyzePlayerViewPixels(
-                        frame_pixels, screenshot_width, screenshot_height, horizon_row_from_top);
+                    capture.sky = AnalyzePlayerViewPixels(frame_pixels,
+                                                          sky_mask,
+                                                          screenshot_width,
+                                                          screenshot_height,
+                                                          horizon_row_from_top);
                     int band_top = 0;
                     int band_bottom = 0;
                     if (ComputeFarLodBoundaryBandRows(gameSession.get(),
@@ -1649,6 +2157,7 @@ void ScenarioRunnerImpl::captureFarLodHorizon(std::chrono::steady_clock::time_po
                                                       band_top,
                                                       band_bottom)) {
                         capture.boundary = AnalyzeFarLodBoundaryBand(frame_pixels,
+                                                                     sky_mask,
                                                                      screenshot_width,
                                                                      screenshot_height,
                                                                      band_top,
@@ -1659,6 +2168,7 @@ void ScenarioRunnerImpl::captureFarLodHorizon(std::chrono::steady_clock::time_po
                         std::uint64_t band_total_px = 0;
                         std::uint64_t band_sand_flat_px = 0;
                         AnalyzeFarLodBoundaryBandWater(frame_pixels,
+                                                       sky_mask,
                                                        screenshot_width,
                                                        screenshot_height,
                                                        band_top,
@@ -1679,7 +2189,7 @@ void ScenarioRunnerImpl::captureFarLodHorizon(std::chrono::steady_clock::time_po
                     }
                     // above-horizon thin-sliver scan (far ON).
                     capture.sky_sliver = AnalyzeFarLodHorizonSkySliver(
-                        frame_pixels, screenshot_width, screenshot_height, horizon_row_from_top);
+                        sky_mask, screenshot_width, screenshot_height, horizon_row_from_top);
                     // Retained v1 counters belong only to effective Legacy.
                     // Ladder evidence uses the immutable ON value snapshot;
                     // the paired replay mutates neither scheduler nor snapshot.
@@ -1723,31 +2233,25 @@ void ScenarioRunnerImpl::captureFarLodHorizon(std::chrono::steady_clock::time_po
                     int far_off_sliver_px = -1;
                     if (renderPipeline.render_far_world_off_pair(*g_camera)) {
                         capture.paired_capture_preserved = true;
-                        std::vector<unsigned char> off_pixels(
-                            static_cast<std::size_t>(screenshot_width) *
-                            static_cast<std::size_t>(screenshot_height) * 3u);
-                        glReadBuffer(GL_BACK);
-                        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                        glReadPixels(0,
-                                     0,
-                                     screenshot_width,
-                                     screenshot_height,
-                                     GL_RGB,
-                                     GL_UNSIGNED_BYTE,
-                                     off_pixels.data());
+                        const auto off_mask = ReadScenarioSkyMask(
+                            renderPipeline, screenshot_width, screenshot_height, false);
+                        if (!off_mask.valid_for(screenshot_width, screenshot_height)) {
+                            (void)refuseScenarioCapture("scenario_geometry_readback_unavailable");
+                            return;
+                        }
                         const auto off_sliver = AnalyzeFarLodHorizonSkySliver(
-                            off_pixels, screenshot_width, screenshot_height, horizon_row_from_top);
+                            off_mask, screenshot_width, screenshot_height, horizon_row_from_top);
                         far_off_sliver_px = off_sliver.tallest_sliver_px;
                         // The retained ON diagnostic and scheduler were never mutated.
                         // Masked far-attributable analysis of the ON
                         // frame, cancelling the paired far-OFF intrusion
                         // pixels in a 3x3 neighborhood.
                         const auto attributable_sliver =
-                            AnalyzeFarLodHorizonSkySliver(frame_pixels,
+                            AnalyzeFarLodHorizonSkySliver(sky_mask,
                                                           screenshot_width,
                                                           screenshot_height,
                                                           horizon_row_from_top,
-                                                          &off_pixels);
+                                                          &off_mask);
                         capture.far_attributable_sliver_px = attributable_sliver.tallest_sliver_px;
                     } else {
                         // No far-OFF sample available: fall back to the
@@ -1763,7 +2267,7 @@ void ScenarioRunnerImpl::captureFarLodHorizon(std::chrono::steady_clock::time_po
                     const std::string relative_path = "screenshots/farlod-horizon-" +
                                                       farlod_horizon_stations[station_index].name +
                                                       ".ppm";
-                    if (WritePixelBufferPpm(scenario_config.artifact_dir / relative_path,
+                    if (writeScenarioPixels(scenario_config.artifact_dir / relative_path,
                                             screenshot_width,
                                             screenshot_height,
                                             frame_pixels)) {
@@ -1778,7 +2282,7 @@ void ScenarioRunnerImpl::captureFarLodHorizon(std::chrono::steady_clock::time_po
                                                    median_of(farlod_baseline_gbuffer_samples),
                                                    median_of(farlod_far_gbuffer_samples),
                                                    render_pass_stats.gpu_timers_supported,
-                                                   farlod_horizon_sky_enforced);
+                                                   true);
                     }
                 }
             }
@@ -1825,7 +2329,7 @@ void ScenarioRunnerImpl::captureSkinnedMeshVisual(std::chrono::steady_clock::tim
                 capture.skinned_indices_drawn = render_pass_stats.skinned_indices_drawn;
                 const std::string relative_path = want_capture_a ? "screenshots/skinned-mesh-a.ppm"
                                                                  : "screenshots/skinned-mesh-b.ppm";
-                if (WritePixelBufferPpm(scenario_config.artifact_dir / relative_path,
+                if (writeScenarioPixels(scenario_config.artifact_dir / relative_path,
                                         screenshot_width,
                                         screenshot_height,
                                         frame_pixels)) {
@@ -1955,6 +2459,7 @@ void ScenarioRunnerImpl::captureShowcaseVideo(std::chrono::steady_clock::time_po
                     const glm::vec3 d(dir.x, 0.0f, dir.z);
                     if (glm::length(d) > 0.01f)
                         tf.rotation = glm::angleAxis(std::atan2(d.x, d.z), glm::vec3(0, 1, 0));
+                    reg.patch<Luminumbra::Components::TransformComponent>(e);
                 };
                 glm::vec3 to_water = wildlife_water - wildlife_animal;
                 to_water.y = 0.0f;
@@ -2034,7 +2539,7 @@ void ScenarioRunnerImpl::captureShowcaseVideo(std::chrono::steady_clock::time_po
                 glReadPixels(0, 0, vw, vh, GL_RGB, GL_UNSIGNED_BYTE, vpx.data());
                 char vname[40];
                 std::snprintf(vname, sizeof(vname), "motion/frame_%03d.ppm", showcase_video_frame);
-                if (WritePixelBufferPpm(scenario_config.artifact_dir / vname, vw, vh, vpx)) {
+                if (writeScenarioPixels(scenario_config.artifact_dir / vname, vw, vh, vpx)) {
                     ++showcase_video_frame;
                     showcase_video_last_s = vnow;
                 }
@@ -2062,6 +2567,13 @@ void ScenarioRunnerImpl::captureCreatureSlice(std::chrono::steady_clock::time_po
             int screenshot_height = 0;
             glfwGetFramebufferSize(window, &screenshot_width, &screenshot_height);
             if (screenshot_width > 0 && screenshot_height > 0) {
+                const auto sky_mask =
+                    ReadScenarioSkyMask(renderPipeline, screenshot_width, screenshot_height);
+                if (!sky_mask.valid_for(screenshot_width, screenshot_height)) {
+                    (void)refuseScenarioCapture("scenario_geometry_readback_unavailable");
+                    return;
+                }
+
                 CreatureSliceCapture capture;
                 capture.elapsed_seconds = elapsed_play_seconds;
                 capture.plan = ProbeCreatureSlicePlan(gameSession.get(), creature_slice_scene);
@@ -2127,15 +2639,21 @@ void ScenarioRunnerImpl::captureCreatureSlice(std::chrono::steady_clock::time_po
                                                       static_cast<float>(screenshot_height));
                         }
                     }
-                    capture.composition = AnalyzeCreatureSliceComposition(
-                        comp_pixels, screenshot_width, screenshot_height, sx, sy, stim_x, stim_y);
+                    capture.composition = AnalyzeCreatureSliceComposition(comp_pixels,
+                                                                          sky_mask,
+                                                                          screenshot_width,
+                                                                          screenshot_height,
+                                                                          sx,
+                                                                          sy,
+                                                                          stim_x,
+                                                                          stim_y);
                 }
                 const std::string relative_path = want_before
                                                       ? "screenshots/creature-slice-before.ppm"
                                                       : "screenshots/creature-slice-after.ppm";
-                if (WriteBackbufferPpm(scenario_config.artifact_dir / relative_path,
-                                       screenshot_width,
-                                       screenshot_height)) {
+                if (writeScenarioBackbuffer(scenario_config.artifact_dir / relative_path,
+                                            screenshot_width,
+                                            screenshot_height)) {
                     capture.file = relative_path;
                     if (want_before) {
                         creature_slice_before = capture;
@@ -2154,6 +2672,18 @@ void ScenarioRunnerImpl::captureCreatureSlice(std::chrono::steady_clock::time_po
 }
 
 void ScenarioRunnerImpl::onShutdown() {
+    if (scenario_config.temporal_audit) {
+        auto& temporal_sequence = scenario_config.temporal_audit->sequence;
+        if (!temporal_sequence || !temporal_sequence->complete()) {
+            if (temporal_sequence) {
+                temporal_sequence->refuse();
+            }
+            if (!scenario_failed) {
+                scenario_failed = true;
+                scenario_failure_reason = "temporal_sequence_incomplete";
+            }
+        }
+    }
     if (scenario_config.active() && scenario_config.timed_run_seconds > 0 && scenario_ready &&
         !scenario_timed_run_complete && !scenario_failed) {
         const auto elapsed_play_seconds =

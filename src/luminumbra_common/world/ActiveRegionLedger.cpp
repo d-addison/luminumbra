@@ -161,8 +161,23 @@ void ActiveRegionLedger::activate_owned(RegionKey key, const WorldClock& clock) 
 void ActiveRegionLedger::mark_edited(RegionKey key, const WorldClock& clock) {
     auto& record = activate(key, clock);
     record.edited = true;
-    record.last_edit = clock.tick();
+    // While a resume is pending, matching stamps identify completed field
+    // materialization. An ordinary edit must not erase that persisted evidence.
+    if (record.frozen_at == 0 || record.last_edit == 0 || record.last_edit != record.last_ticked) {
+        record.last_edit = clock.tick();
+    }
     record.wake_pending = true;
+}
+void ActiveRegionLedger::mark_materialized_edit(RegionKey key, const WorldClock& clock) {
+    mark_edited(key, clock);
+    auto& record = m_records.at(key);
+    record.last_edit = clock.tick();
+    record.last_ticked = clock.tick();
+    if (record.state == RegionState::Frozen) {
+        record.state = RegionState::Active;
+        record.cadence_shift = 0;
+        record.cadence_phase = 0;
+    }
 }
 void ActiveRegionLedger::wake_frozen(RegionKey key) noexcept {
     const auto record = m_records.find(key);
@@ -219,6 +234,7 @@ void ActiveRegionLedger::mark_saved(const WorldClock& clock) {
 struct ActiveRegionLedger::EnergyPublication {
     using Registers = std::map<RegionKey, std::uint64_t>;
     Registers completed, new_ages;
+    std::map<RegionKey, ActiveRegionRecord> adopted_owners;
     std::vector<Registers::node_type> spare;
     std::vector<std::pair<RegionKey, std::uint64_t>> ages;
     std::size_t growths = 0;
@@ -245,6 +261,45 @@ struct ActiveRegionLedger::EnergyPublication {
         return completed.insert(std::move(node)).position->second;
     }
 };
+
+bool ActiveRegionLedger::prepare_owner_adoption(std::span<const RegionKey> owners) {
+    if (owners.size() > kMaxRegions)
+        return false;
+    std::size_t additions = 0;
+    for (std::size_t index = 0; index < owners.size(); ++index) {
+        const auto key = owners[index];
+        if (!ValidKey(key) || (index != 0 && owners[index - 1] >= key))
+            return false;
+        additions += m_records.contains(key) ? 0u : 1u;
+    }
+    if (additions > kMaxRegions - m_records.size() ||
+        !encodable_with_counts(m_energyAges.size(),
+                               m_waterDebts.size(),
+                               std::nullopt,
+                               false,
+                               m_records.size() + additions))
+        return false;
+    // At most kMaxRegions nodes, checked against the combined envelope before allocation.
+    std::map<RegionKey, ActiveRegionRecord> staged;
+    for (const auto key : owners) {
+        if (!m_records.contains(key)) {
+            auto& record = staged[key];
+            record.first_active = m_tick;
+            record.last_ticked = m_tick;
+        }
+    }
+    if (!m_energyPublication)
+        m_energyPublication = std::make_shared<EnergyPublication>();
+    m_energyPublication->adopted_owners.swap(staged);
+    return true;
+}
+
+void ActiveRegionLedger::commit_owner_adoption() noexcept {
+    if (m_energyPublication) {
+        m_records.merge(m_energyPublication->adopted_owners);
+        m_energyPublication->adopted_owners.clear();
+    }
+}
 
 bool ActiveRegionLedger::prepare_energy_work(
     std::span<const std::pair<RegionKey, std::uint64_t>> ages,
@@ -287,10 +342,18 @@ bool ActiveRegionLedger::prepare_energy_work(
             count = Sum(count, total);
         }
     }
-    return encodable_with_counts(m_energyAges.size() + prepared.new_ages.size(),
+    // Callbacks can admit an owner between preparation and final publication.
+    std::size_t additions = 0;
+    for (const auto& [key, record] : prepared.adopted_owners) {
+        (void)record;
+        additions += m_records.contains(key) ? 0u : 1u;
+    }
+    return additions <= kMaxRegions - m_records.size() &&
+           encodable_with_counts(m_energyAges.size() + prepared.new_ages.size(),
                                  m_waterDebts.size(),
                                  prepared.completed.size(),
-                                 candidate_id != 1);
+                                 candidate_id != 1,
+                                 m_records.size() + additions);
 }
 void ActiveRegionLedger::commit_energy_work() noexcept {
     auto& prepared = *m_energyPublication;
@@ -420,39 +483,58 @@ void ActiveRegionLedger::visit(const Vec3& anchor,
         record.last_proximity = clock.tick();
     }
 }
-void ActiveRegionLedger::evict_idle(const WorldClock& clock, const OwnershipProbe& owned) {
-    if (!owned)
-        return;
-    for (auto it = m_records.begin(); it != m_records.end();) {
-        const auto& r = it->second;
-        // Cheap record conditions first so the probe runs only for evictable records.
-        const bool idle = clock.tick() >= r.last_proximity &&
-                          clock.tick() - r.last_proximity >= kIdleEvictionTicks;
-        if (!r.pinned && !r.edited && !r.populated && r.water_cursor == 0 && idle &&
-            !energy_ages().contains(it->first) && !m_waterDebts.contains(it->first) &&
-            !completed_work().contains(it->first) && !owned(it->first)) {
-            m_legacyFrozenDigests.erase(it->first);
-            if (inspect_frozen_history(r))
-                --m_frozenHistoryCount;
-            it = m_records.erase(it);
-        } else
-            ++it;
-    }
-}
 struct ActiveRegionLedger::ScheduleScratch {
     struct Row {
         RegionKey key;
         ActiveRegionRecord* record;
-        std::uint64_t proximity;
+        // Current effective stamp is observational within the index: only the
+        // separate ordering stamp and rank participate in comparisons.
+        mutable std::uint64_t proximity;
+        int rank;
+        std::uint64_t order_proximity;
     };
-    // Rows and new nodes are bounded by kMaxRegions; input scratch follows the supplied spans.
-    std::vector<Row> rows;
+    struct PriorityLess {
+        std::uint64_t* comparisons;
+        bool operator()(const Row& a, const Row& b) const noexcept {
+            ++*comparisons;
+            // Subtracting both proximities from the same tick preserves this order.
+            return std::tuple(a.rank, ~a.order_proximity, a.key) <
+                   std::tuple(b.rank, ~b.order_proximity, b.key);
+        }
+    };
+    std::uint64_t priorityComparisons = 0;
+    using Rows = std::set<Row, PriorityLess>;
+    // Both indexes and new nodes are bounded by kMaxRegions. Priority snapshots
+    // keep comparisons independent of record writes and failed preparations.
+    Rows rows{PriorityLess{&priorityComparisons}};
+    std::map<RegionKey, Rows::iterator> by_key;
+    void erase(RegionKey key) {
+        const auto entry = by_key.find(key);
+        if (entry != by_key.end()) {
+            if (entry->second != rows.end()) {
+                rows.erase(entry->second);
+            }
+            by_key.erase(entry);
+        }
+    }
+    // An unchanged visited cohort remains ahead of every unvisited stamp.
+    // Its ordering epoch stays fixed while effective proximity advances.
+    std::vector<RegionKey> previous_visits;
+    std::uint64_t visit_epoch = 0;
     std::vector<RegionKey> visits, evictions;
     std::vector<RegionWork> work;
     std::map<RegionKey, ActiveRegionRecord> added;
     RegionSchedule result;
     std::string trace;
 };
+
+std::uint64_t ActiveRegionLedger::priority_comparisons() const noexcept {
+    return m_scheduleScratch ? m_scheduleScratch->priorityComparisons : 0;
+}
+
+const RegionSchedule* ActiveRegionLedger::last_schedule() const noexcept {
+    return m_scheduleScratch ? &m_scheduleScratch->result : nullptr;
+}
 
 const RegionSchedule&
 ActiveRegionLedger::schedule(const WorldClock& clock,
@@ -473,7 +555,15 @@ ActiveRegionLedger::schedule(const WorldClock& clock,
     result.work = 0;
     result.rejected = {};
     result.due.clear();
+    result.prior_ticks.clear();
     result.transitions.clear();
+    result.evicted.clear();
+    // A failed preparation can leave unpublished nodes indexed. Remove their
+    // rows before releasing storage; committed record nodes keep stable addresses.
+    for (const auto& [key, record] : scratch.added) {
+        (void)record;
+        scratch.erase(key);
+    }
     scratch.added.clear();
     auto& visits = scratch.visits;
     visits.clear();
@@ -504,6 +594,10 @@ ActiveRegionLedger::schedule(const WorldClock& clock,
         visit_anchor(anchor);
     std::sort(visits.begin(), visits.end());
     visits.erase(std::unique(visits.begin(), visits.end()), visits.end());
+    const bool same_visits = visits == scratch.previous_visits;
+    const auto visit_epoch = same_visits ? scratch.visit_epoch : clock.tick();
+    // Both visit sets contain at most kMaxRegions unique admitted keys.
+    scratch.previous_visits.reserve(visits.size());
     auto& accepted_work = scratch.work;
     accepted_work.clear();
     // Size for every candidate report, so a warm tick that accepts more of the
@@ -526,12 +620,15 @@ ActiveRegionLedger::schedule(const WorldClock& clock,
             accept_work(RegionWork{key, total, 0, 0, 0});
 
     auto& rows = scratch.rows;
-    rows.clear();
-    rows.reserve(m_records.size() + scratch.added.size());
-    scratch.evictions.reserve(rows.capacity());
+    const auto record_count = m_records.size() + scratch.added.size();
+    // Publication swaps these buffers; retain both capacities for warm calls.
+    scratch.evictions.reserve(record_count);
+    result.evicted.reserve(record_count);
+    auto cached = scratch.by_key.begin();
     auto existing = m_records.begin();
     auto added = scratch.added.begin();
     auto next_visit = visits.begin();
+    std::size_t rollback_capacity = 0;
     while (existing != m_records.end() || added != scratch.added.end()) {
         const auto current = added == scratch.added.end() ||
                                      (existing != m_records.end() && existing->first < added->first)
@@ -542,6 +639,13 @@ ActiveRegionLedger::schedule(const WorldClock& clock,
         const bool nearby = next_visit != visits.end() && *next_visit == key;
         if (nearby)
             ++next_visit;
+        // Forced wakes run Active. The later budget decision can admit at
+        // most one additional due owner; frozen residents need no stamp space.
+        if (nearby || r.wake_pending ||
+            (r.state != RegionState::Frozen &&
+             (clock.tick() & ((std::uint64_t{1} << r.cadence_shift) - 1)) == r.cadence_phase)) {
+            ++rollback_capacity;
+        }
         const auto proximity = nearby ? clock.tick() : r.last_proximity;
         const bool idle =
             clock.tick() >= proximity && clock.tick() - proximity >= kIdleEvictionTicks;
@@ -550,14 +654,25 @@ ActiveRegionLedger::schedule(const WorldClock& clock,
                            !m_completedWork.contains(key);
         if (evict)
             scratch.evictions.push_back(key);
-        rows.push_back({key, &r, proximity});
+        // Walk the key index alongside the existing admission pass: unchanged
+        // records need neither tree searches nor priority comparisons.
+        if (cached == scratch.by_key.end() || cached->first != key) {
+            cached = scratch.by_key.emplace_hint(cached, key, rows.end());
+        }
+        const auto rank = Rank(r);
+        const auto order_proximity = nearby ? visit_epoch : r.last_proximity;
+        if (cached->second == rows.end()) {
+            cached->second = rows.insert({key, &r, proximity, rank, order_proximity}).first;
+        } else if (cached->second->rank != rank ||
+                   cached->second->order_proximity != order_proximity) {
+            auto node = rows.extract(cached->second);
+            node.value().rank = rank;
+            node.value().order_proximity = order_proximity;
+            cached->second = rows.insert(std::move(node)).position;
+        }
+        cached->second->proximity = proximity;
+        ++cached;
     }
-    std::sort(rows.begin(), rows.end(), [&](const auto& a, const auto& b) {
-        const auto& ra = *a.record;
-        const auto& rb = *b.record;
-        return std::tuple(Rank(ra), clock.tick() - a.proximity, a.key) <
-               std::tuple(Rank(rb), clock.tick() - b.proximity, b.key);
-    });
     const bool over = result.work > m_config.work_limit;
     // Select at most one budget transition from the complete tick's totals.
     // Degrade the lowest priority eligible region; recover the highest. Then
@@ -592,6 +707,7 @@ ActiveRegionLedger::schedule(const WorldClock& clock,
     std::erase_if(scratch.evictions, [&](const RegionKey& key) { return !owned || owned(key); });
     // Complete every throwing operation before publishing any record changes.
     result.due.reserve(rows.size());
+    result.prior_ticks.reserve(std::min(rows.size(), rollback_capacity + (selected ? 1u : 0u)));
     result.transitions.reserve(rows.size());
     result.digest.resize(16);
     auto& trace = scratch.trace;
@@ -651,7 +767,11 @@ ActiveRegionLedger::schedule(const WorldClock& clock,
             if (r.state == RegionState::Frozen) {
                 r.frozen_digest = frozen_digest;
                 m_legacyFrozenDigests.erase(key);
-                r.frozen_at = clock.tick();
+                // An unpublished resume still owns its original history. A new
+                // freeze must not discard it before foliage commits its stamp.
+                if (r.frozen_at == 0 || r.last_ticked >= r.frozen_at) {
+                    r.frozen_at = clock.tick();
+                }
             }
             r.over_hold = r.under_hold = 0;
             r.cadence_shift = r.state == RegionState::Active ? 0 : m_config.reduced_shift;
@@ -662,6 +782,7 @@ ActiveRegionLedger::schedule(const WorldClock& clock,
         r.last_decision = clock.tick();
         if (r.state != RegionState::Frozen &&
             (clock.tick() & ((std::uint64_t{1} << r.cadence_shift) - 1)) == r.cadence_phase) {
+            result.prior_ticks.push_back(r.last_ticked);
             r.last_ticked = clock.tick();
             result.due.push_back(key);
         }
@@ -702,10 +823,27 @@ ActiveRegionLedger::schedule(const WorldClock& clock,
         const auto record = m_records.find(key);
         if (inspect_frozen_history(record->second))
             --m_frozenHistoryCount;
+        scratch.erase(key);
         m_records.erase(record);
     }
-    std::erase_if(result.due, [this](const RegionKey& key) { return !m_records.contains(key); });
+    // Compact the parallel rollback stamps together with the surviving due
+    // keys. This replaces the existing retention pass without another scan.
+    std::size_t retained = 0;
+    for (std::size_t index = 0; index < result.due.size(); ++index) {
+        if (m_records.contains(result.due[index])) {
+            result.due[retained] = result.due[index];
+            result.prior_ticks[retained] = result.prior_ticks[index];
+            ++retained;
+        }
+    }
+    result.due.resize(retained);
+    result.prior_ticks.resize(retained);
+    result.evicted.swap(scratch.evictions);
     result.ledger_records = m_records.size();
+    if (!same_visits) {
+        scratch.previous_visits.assign(visits.begin(), visits.end());
+        scratch.visit_epoch = visit_epoch;
+    }
     return result;
 }
 

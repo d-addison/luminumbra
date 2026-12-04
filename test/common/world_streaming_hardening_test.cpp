@@ -43,11 +43,16 @@
 #include "world/StructurePlacement.h"
 #include "world/WorldStreamingState.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <future>
+#include <latch>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
@@ -778,10 +783,8 @@ TEST(StreamingHardening, DurableLoaderRunsOffOwnerForEveryRestorationEntry) {
                     SCOPED_TRACE(step);
                     world.update(registry, Vec3(8.0f), nullptr);
                     EXPECT_EQ(world.get_last_streaming_budget_stats().update_interval_frames, 4);
-                    EXPECT_EQ(reads, step == 4 ? 1 : 0);
-                    if (step < 4) {
-                        EXPECT_FALSE(world.find_streamed_chunk(coords));
-                    }
+                    EXPECT_EQ(reads, 1);
+                    EXPECT_TRUE(world.find_streamed_chunk(coords));
                 }
             }
             EXPECT_EQ(reads, 1);
@@ -851,10 +854,8 @@ TEST(StreamingHardening, DurableWorkerRefusalsPublishFailStopOnOwner) {
                     SCOPED_TRACE(step);
                     world.update(registry, Vec3(8.0f), nullptr);
                     EXPECT_EQ(world.get_last_streaming_budget_stats().update_interval_frames, 4);
-                    if (step < 4) {
-                        EXPECT_EQ(reads, 0);
-                        EXPECT_EQ(faults, 0);
-                    }
+                    EXPECT_EQ(reads, failure >= 4 ? 0 : 1);
+                    EXPECT_EQ(faults, 1);
                 }
                 EXPECT_EQ(reads, failure >= 4 ? 0 : 1);
                 EXPECT_EQ(faults, 1);
@@ -901,8 +902,10 @@ TEST(StreamingHardening, DurableActivationRetainsFourUpdateCadenceFromStartup) {
         SCOPED_TRACE(step);
         world.update(registry, Vec3(8.0f), nullptr);
         EXPECT_EQ(world.get_last_streaming_budget_stats().update_interval_frames, 4);
-        EXPECT_EQ(reads, step == 4 ? 1 : 0);
-        EXPECT_EQ(static_cast<bool>(world.find_streamed_chunk({0, 0, 0})), step == 4);
+        // The empty first update keeps the first-update restoration pending for the first
+        // anchored update; the interval cadence still lands on update 4.
+        EXPECT_EQ(reads, 1);
+        EXPECT_TRUE(world.find_streamed_chunk({0, 0, 0}));
     }
     for (int step = 1; step <= 4; ++step) {
         SCOPED_TRACE(step);
@@ -910,6 +913,175 @@ TEST(StreamingHardening, DurableActivationRetainsFourUpdateCadenceFromStartup) {
         EXPECT_EQ(reads, step == 4 ? 2 : 1);
         EXPECT_EQ(static_cast<bool>(world.find_streamed_chunk({10, 0, 10})), step == 4);
     }
+}
+
+TEST(StreamingHardening, WorkerBoundaryCompletesWithEveryCpuWorkerBlocked) {
+    Luminumbra::JobSystem jobs;
+    jobs.startup(2);
+    std::latch started(2);
+    std::latch release(1);
+    std::atomic<int> cpu_completed{0};
+    const auto block_cpu = [&] {
+        started.count_down();
+        release.wait();
+        ++cpu_completed;
+    };
+    jobs.dispatch(block_cpu, Luminumbra::JobPriority::High);
+    jobs.dispatch(block_cpu, Luminumbra::JobPriority::Normal);
+    started.wait();
+    bool ran = false;
+    Luminumbra::RunWorkerBoundary(&jobs, "saturated-cpu-read", [&] {
+        EXPECT_TRUE(jobs.io_executor().is_current_worker());
+        EXPECT_FALSE(jobs.is_current_worker());
+        EXPECT_EQ(cpu_completed.load(), 0);
+        ran = true;
+    });
+    EXPECT_TRUE(ran);
+    EXPECT_EQ(cpu_completed.load(), 0);
+    release.count_down();
+    jobs.shutdown();
+    EXPECT_EQ(cpu_completed.load(), 2);
+}
+
+TEST(StreamingHardening, IoExecutorBoundsAdmissionDrainsAndRestarts) {
+    for (const std::uint64_t seed : {0u, 17u}) {
+        SCOPED_TRACE(seed);
+        Luminumbra::IoExecutor executor;
+        const auto increment = +[](void* payload) {
+            ++*static_cast<std::atomic<int>*>(payload);
+        };
+        auto count = std::make_shared<std::atomic<int>>(0);
+        EXPECT_FALSE(executor.dispatch(increment, count, "stopped"));
+        EXPECT_FALSE(executor.try_dispatch(increment, count, "stopped"));
+        executor.shutdown();
+        executor.startup(seed);
+        executor.startup(seed);
+        EXPECT_FALSE(executor.is_current_worker());
+        EXPECT_FALSE(executor.dispatch(nullptr, {}, "invalid"));
+        EXPECT_FALSE(executor.try_dispatch(nullptr, {}, "invalid"));
+        struct Blockers {
+            std::latch started{Luminumbra::IoExecutor::kWorkerCount};
+            std::latch release{1};
+        };
+        const auto blockers = std::make_shared<Blockers>();
+        for (std::size_t index = 0; index < Luminumbra::IoExecutor::kWorkerCount; ++index) {
+            ASSERT_TRUE(executor.try_dispatch(
+                +[](void* payload) {
+                    auto& state = *static_cast<Blockers*>(payload);
+                    state.started.count_down();
+                    state.release.wait();
+                },
+                blockers,
+                "block-io"));
+        }
+        blockers->started.wait();
+        for (std::size_t index = 0; index < Luminumbra::IoExecutor::kQueueCapacity; ++index) {
+            EXPECT_TRUE(executor.try_dispatch(increment, count, "queued"));
+        }
+        EXPECT_FALSE(executor.try_dispatch(increment, count, "full"));
+        EXPECT_EQ(count->load(), 0);
+        std::promise<void> submitting;
+        auto submitted = submitting.get_future();
+        std::thread sender([&] {
+            submitting.set_value();
+            EXPECT_TRUE(executor.dispatch(increment, count, "backpressure"));
+        });
+        submitted.get();
+        blockers->release.count_down();
+        sender.join();
+        executor.shutdown();
+        EXPECT_EQ(count->load(), static_cast<int>(Luminumbra::IoExecutor::kQueueCapacity + 1));
+        EXPECT_FALSE(executor.dispatch(increment, count, "closed"));
+        EXPECT_FALSE(executor.try_dispatch(increment, count, "closed"));
+        const std::weak_ptr<std::atomic<int>> released = count;
+        count.reset();
+        EXPECT_TRUE(released.expired());
+        executor.startup(seed);
+        auto restarted = std::make_shared<std::atomic<int>>(0);
+        EXPECT_TRUE(
+            executor.dispatch(+[](void*) { throw std::runtime_error("storage"); }, {}, "throwing"));
+        EXPECT_TRUE(executor.dispatch(+[](void*) { throw 1; }, {}, "unknown-exception"));
+        EXPECT_TRUE(executor.dispatch(increment, restarted, "restarted"));
+        executor.shutdown();
+        EXPECT_EQ(restarted->load(), 1);
+    }
+}
+
+TEST(StreamingHardening, IoExecutorShutdownRefusesBlockedSubmittersAndDrainsAcceptedWork) {
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    auto& executor = jobs.io_executor();
+    struct Blockers {
+        explicit Blockers(Luminumbra::JobSystem& pool)
+            : jobs(pool) {}
+        Luminumbra::JobSystem& jobs;
+        std::latch started{Luminumbra::IoExecutor::kWorkerCount};
+        std::latch release{1};
+        std::atomic<int> nested_completed{0};
+    };
+    const auto blockers = std::make_shared<Blockers>(jobs);
+    for (std::size_t index = 0; index < Luminumbra::IoExecutor::kWorkerCount; ++index) {
+        ASSERT_TRUE(executor.try_dispatch(
+            +[](void* payload) {
+                auto& state = *static_cast<Blockers*>(payload);
+                state.started.count_down();
+                state.release.wait();
+                const auto worker = std::this_thread::get_id();
+                Luminumbra::RunWorkerBoundary(&state.jobs, "draining-inline", [&] {
+                    EXPECT_EQ(std::this_thread::get_id(), worker);
+                    ++state.nested_completed;
+                });
+            },
+            blockers,
+            "drain-blocker"));
+    }
+    blockers->started.wait();
+    auto count = std::make_shared<std::atomic<int>>(0);
+    const auto increment = +[](void* payload) {
+        ++*static_cast<std::atomic<int>*>(payload);
+    };
+    for (std::size_t index = 0; index < Luminumbra::IoExecutor::kQueueCapacity; ++index) {
+        EXPECT_TRUE(executor.try_dispatch(increment, count, "accepted"));
+    }
+    std::promise<bool> admission;
+    auto admitted = admission.get_future();
+    std::thread sender(
+        [&] { admission.set_value(executor.dispatch(increment, count, "closed-backpressure")); });
+    std::thread closer([&] { jobs.shutdown(); });
+    // With both workers held and the queue full, only closure can wake admission.
+    EXPECT_FALSE(admitted.get());
+    EXPECT_EQ(count->load(), 0);
+    blockers->release.count_down();
+    sender.join();
+    closer.join();
+    EXPECT_EQ(count->load(), static_cast<int>(Luminumbra::IoExecutor::kQueueCapacity));
+    EXPECT_EQ(blockers->nested_completed.load(),
+              static_cast<int>(Luminumbra::IoExecutor::kWorkerCount));
+}
+
+TEST(StreamingHardening, WorkerBoundaryRunsInlineInsideIoExecutorAndRefusesStoppedLane) {
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::RunWorkerBoundary(&jobs, "io-outer", [&] {
+        const auto worker = std::this_thread::get_id();
+        EXPECT_TRUE(jobs.io_executor().is_current_worker());
+        Luminumbra::RunWorkerBoundary(
+            &jobs, "io-inner", [&] { EXPECT_EQ(std::this_thread::get_id(), worker); });
+        EXPECT_THROW(Luminumbra::RunWorkerBoundary(
+                         &jobs, "io-throw", [] { throw std::runtime_error("read"); }),
+                     std::runtime_error);
+    });
+    jobs.io_executor().shutdown();
+    bool ran = false;
+    EXPECT_THROW(Luminumbra::RunWorkerBoundary(&jobs, "io-stopped", [&] { ran = true; }),
+                 Luminumbra::WorkerBoundaryUnavailable);
+    EXPECT_FALSE(ran);
+    const auto batch = jobs.dispatch_batch({[&] {
+        Luminumbra::RunWorkerBoundary(&jobs, "cpu-inline-with-io-stopped", [&] { ran = true; });
+    }});
+    jobs.wait(batch);
+    EXPECT_TRUE(ran);
+    jobs.shutdown();
 }
 
 TEST(StreamingHardening, WorkerBoundaryRunsInlineInsideSingleWorkerBatch) {
@@ -924,21 +1096,25 @@ TEST(StreamingHardening, WorkerBoundaryRunsInlineInsideSingleWorkerBatch) {
         EXPECT_TRUE(jobs.is_current_worker());
         EXPECT_FALSE(other.is_current_worker());
         std::thread::id nested;
-        Luminumbra::RunWorkerBoundary(&jobs, [&] {
+        Luminumbra::RunWorkerBoundary(&jobs, "test-persistence", [&] {
             EXPECT_EQ(std::this_thread::get_id(), worker);
-            Luminumbra::RunWorkerBoundary(&jobs, [&] { nested = std::this_thread::get_id(); });
+            Luminumbra::RunWorkerBoundary(
+                &jobs, "test-persistence", [&] { nested = std::this_thread::get_id(); });
         });
         EXPECT_EQ(nested, worker);
-        EXPECT_THROW(Luminumbra::RunWorkerBoundary(&jobs, [] { throw std::runtime_error("read"); }),
+        EXPECT_THROW(Luminumbra::RunWorkerBoundary(
+                         &jobs, "test-persistence", [] { throw std::runtime_error("read"); }),
                      std::runtime_error);
-        Luminumbra::RunWorkerBoundary(&other, [&] {
-            EXPECT_TRUE(other.is_current_worker());
+        Luminumbra::RunWorkerBoundary(&other, "test-persistence", [&] {
+            EXPECT_TRUE(other.io_executor().is_current_worker());
+            EXPECT_FALSE(other.is_current_worker());
             EXPECT_FALSE(jobs.is_current_worker());
             EXPECT_NE(std::this_thread::get_id(), worker);
         });
         bool ran = false;
-        EXPECT_THROW(Luminumbra::RunWorkerBoundary(&stopped, [&] { ran = true; }),
-                     Luminumbra::WorkerBoundaryUnavailable);
+        EXPECT_THROW(
+            Luminumbra::RunWorkerBoundary(&stopped, "test-persistence", [&] { ran = true; }),
+            Luminumbra::WorkerBoundaryUnavailable);
         EXPECT_FALSE(ran);
         return worker;
     });
@@ -957,16 +1133,20 @@ TEST(StreamingHardening, WorkerBoundaryPreservesCompletionExceptionsAndStandalon
     Luminumbra::JobSystem jobs;
     jobs.startup(1);
     std::thread::id completed;
-    Luminumbra::RunWorkerBoundary(&jobs, [&] { completed = std::this_thread::get_id(); });
+    Luminumbra::RunWorkerBoundary(
+        &jobs, "test-persistence", [&] { completed = std::this_thread::get_id(); });
     EXPECT_NE(completed, owner);
-    EXPECT_THROW(Luminumbra::RunWorkerBoundary(&jobs, [] { throw std::runtime_error("read"); }),
+    EXPECT_THROW(Luminumbra::RunWorkerBoundary(
+                     &jobs, "test-persistence", [] { throw std::runtime_error("read"); }),
                  std::runtime_error);
-    Luminumbra::RunWorkerBoundary(nullptr, [&] { completed = std::this_thread::get_id(); });
+    Luminumbra::RunWorkerBoundary(
+        nullptr, "test-persistence", [&] { completed = std::this_thread::get_id(); });
     EXPECT_EQ(completed, owner);
     jobs.shutdown();
     completed = {};
-    EXPECT_THROW(Luminumbra::RunWorkerBoundary(&jobs, [&] { completed = owner; }),
-                 std::runtime_error);
+    EXPECT_THROW(
+        Luminumbra::RunWorkerBoundary(&jobs, "test-persistence", [&] { completed = owner; }),
+        std::runtime_error);
     EXPECT_EQ(completed, std::thread::id{});
 }
 
@@ -982,20 +1162,22 @@ TEST(StreamingHardening, ExplicitMaintenanceTransactionsRetainTheirWorkerBoundar
         std::vector<std::string> errors;
         ASSERT_TRUE(transaction.begin(&errors));
         EXPECT_EQ(Persistence::SaveTransaction::active_for(storage.path / "other"), nullptr);
-        Luminumbra::RunWorkerBoundary(&jobs, [&] {
+        Luminumbra::RunWorkerBoundary(&jobs, "test-persistence", [&] {
             completed = std::this_thread::get_id();
             EXPECT_EQ(Persistence::SaveTransaction::active_for(storage.path), &transaction);
         });
         EXPECT_EQ(completed, owner);
         jobs.shutdown();
-        EXPECT_THROW(Luminumbra::RunWorkerBoundary(&jobs, [] { throw std::runtime_error("read"); }),
+        EXPECT_THROW(Luminumbra::RunWorkerBoundary(
+                         &jobs, "test-persistence", [] { throw std::runtime_error("read"); }),
                      std::runtime_error);
         transaction.abort(&errors);
         EXPECT_TRUE(errors.empty());
     }
     completed = {};
-    EXPECT_THROW(Luminumbra::RunWorkerBoundary(&jobs, [&] { completed = owner; }),
-                 Luminumbra::WorkerBoundaryUnavailable);
+    EXPECT_THROW(
+        Luminumbra::RunWorkerBoundary(&jobs, "test-persistence", [&] { completed = owner; }),
+        Luminumbra::WorkerBoundaryUnavailable);
     EXPECT_EQ(completed, std::thread::id{});
 }
 
@@ -1022,10 +1204,13 @@ TEST(StreamingHardening, SessionSaveDigestFreezeAndFarCaptureNeverOpenFilesOnOwn
     EXPECT_GT(probe.reads(), 0);
     EXPECT_EQ(probe.owner_reads(), 0);
 
+    // Source capture requires caller-owned storage and an explicit clock in
+    // addition to frame/read bounds. A fixed clock isolates the frame deadline.
     World::FarWorldAuthorityConfig config{
-        {512, 1048576, 64}, {{64, 128, 256, 256, 4194304, 16777216, 4194304, 16777216, 131072}, 4}};
-    // Source capture admits its storage through a caller-owned memory domain.
-    config.source.memory = std::make_shared<World::FarVolumeMemoryPool>(64u * 1024u * 1024u);
+        {512, 1048576, 64, std::make_shared<World::FarVolumeMemoryPool>(64u * 1024u * 1024u)},
+        {{64, 128, 256, 256, 4194304, 16777216, 4194304, 16777216, 131072},
+         4,
+         {[](const void*) noexcept -> std::uint64_t { return 0; }, nullptr, 1}}};
     std::string error;
     probe.reset();
     ASSERT_TRUE(session.EnableFarWorldAuthorityProducer(config, error)) << error;
@@ -1360,6 +1545,193 @@ TEST(StreamingHardening, FarLodSnapshotFiltersAndOrdersNegativeRegionWithHalo) {
     EXPECT_EQ(snapshot->entries[3].coords, IVec3(0, 0, 0));
     EXPECT_TRUE(snapshot->entries[2].payload->material_data.empty());
     EXPECT_EQ(snapshot->entries[1].payload->material_data.size(), full_lattice);
+}
+
+// Independent full-map oracle, retaining the old eligibility and z/x/y ordering.
+void ExpectFarCaptureMatchesFullScan(SHIELD_WorldSystem& world, int rx, int rz) {
+    const auto copies = world.snapshot_copies();
+    const auto visits = world.far_lod_capture_input_items();
+    const auto captured = world.capture_far_lod_sdf_snapshot(rx, rz);
+    ASSERT_TRUE(captured);
+    EXPECT_EQ(world.snapshot_copies(), copies);
+    constexpr std::size_t samples = 17u * 17u * 17u;
+    std::vector<std::shared_ptr<Chunk>> expected;
+    std::size_t participants = 0;
+    for (const auto& chunk : world.snapshot_authoritative_chunks()) {
+        const auto coords = chunk->get_coords();
+        const bool in_footprint = coords.x >= rx * 32 - 1 && coords.x <= rx * 32 + 32 &&
+                                  coords.z >= rz * 32 - 1 && coords.z <= rz * 32 + 32;
+        participants += in_footprint ? 1u : 0u;
+        if (chunk->get_state() != ChunkState::Loading && chunk->sdf_data.size() == samples &&
+            (chunk->material_data.empty() || chunk->material_data.size() == samples) &&
+            in_footprint) {
+            expected.push_back(chunk);
+        }
+    }
+    EXPECT_EQ(world.far_lod_capture_input_items() - visits, participants);
+    std::sort(expected.begin(), expected.end(), [](const auto& lhs, const auto& rhs) {
+        const auto a = lhs->get_coords();
+        const auto b = rhs->get_coords();
+        return std::tuple(a.z, a.x, a.y) < std::tuple(b.z, b.x, b.y);
+    });
+    ASSERT_EQ(captured->entries.size(), expected.size());
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        const auto& entry = captured->entries[index];
+        const auto& chunk = expected[index];
+        ASSERT_TRUE(entry.payload);
+        EXPECT_EQ(entry.coords, chunk->get_coords());
+        EXPECT_EQ(entry.provenance, chunk->sdf_provenance());
+        EXPECT_EQ(entry.voxel_revision, chunk->voxel_revision());
+        EXPECT_EQ(entry.authority_durable, !chunk->is_voxel_data_dirty());
+        EXPECT_EQ(entry.payload->coords, chunk->get_coords());
+        EXPECT_EQ(entry.payload->revision, chunk->voxel_revision());
+        EXPECT_EQ(entry.payload->source_kind,
+                  chunk->has_terrain_authority() ? World::FarLodBrickSourceKind::Authoritative
+                                                 : World::FarLodBrickSourceKind::RegenerableCache);
+        ASSERT_EQ(entry.payload->sdf_data.size(), chunk->sdf_data.size());
+        EXPECT_EQ(std::memcmp(entry.payload->sdf_data.data(),
+                              chunk->sdf_data.data(),
+                              chunk->sdf_data.size() * sizeof(float)),
+                  0);
+        EXPECT_EQ(entry.payload->material_data, chunk->material_data);
+    }
+}
+
+TEST(StreamingHardening, FarAuthorityCaptureMatchesFullScanAcrossSeededResidencyChanges) {
+    auto params = FixtureParams();
+    params.base_amplitude = 0.0f;
+    params.height_offset = 8.0f;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, kSeed);
+    world.set_durable_residency(true);
+    world.debug_set_streaming_radius_cap(1);
+    entt::registry registry;
+    u32 random = 0x610u;
+    const auto next = [&random] {
+        random = random * 1664525u + 1013904223u;
+        return random;
+    };
+    constexpr std::array coordinates{-33, -32, -1, 0, 1, 31, 32, 33, 64};
+    std::vector<std::shared_ptr<Chunk>> roster;
+    for (int round = 0; round < 4; ++round) {
+        SCOPED_TRACE(round);
+        for (int item = 0; item < 12; ++item) {
+            const int x = coordinates[next() % coordinates.size()];
+            const int z = coordinates[next() % coordinates.size()];
+            const int y = round * 12 + item;
+            auto chunk = std::make_shared<Chunk>(IVec3(x, y - 24, z));
+            chunk->sdf_data.assign(item == 0 ? 3u : 17u * 17u * 17u,
+                                   static_cast<float>(item - round));
+            chunk->sdf_data[0] = std::bit_cast<float>(0x80000000u); // negative zero
+            if (item % 3 == 0) {
+                chunk->material_data.assign(item == 3 ? 3u : 17u * 17u * 17u,
+                                            static_cast<u8>(item));
+            }
+            chunk->mark_voxel_data_dirty();
+            ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+            if (item == 1) {
+                chunk->set_state(ChunkState::Loading);
+            }
+            roster.push_back(chunk);
+        }
+        for (int rz = -1; rz <= 1; ++rz) {
+            for (int rx = -1; rx <= 1; ++rx) {
+                ExpectFarCaptureMatchesFullScan(world, rx, rz);
+            }
+        }
+        for (const auto& chunk : roster) {
+            chunk->set_state(ChunkState::Loading);
+        }
+        // Four updates reach the ordinary eviction cadence, with a minimal wanted disc.
+        // Keep synthetic partial lattices out of meshing until eviction runs before dispatch.
+        for (int frame = 0; frame < 4; ++frame) {
+            if (frame == 3) {
+                for (const auto& chunk : roster) {
+                    chunk->set_state(ChunkState::Idle);
+                }
+            }
+            world.update(registry, Vec3(32008.0f, 8.0f, 32008.0f), nullptr);
+            world.wait_for_streaming_jobs();
+        }
+        ASSERT_GT(world.parking_status().parked_count, 0u);
+        for (int rx = -1; rx <= 1; ++rx) {
+            ExpectFarCaptureMatchesFullScan(world, rx, rx);
+        }
+        const auto parked = world.snapshot_parked_chunks();
+        ASSERT_GT(parked.size(), 1u);
+        const auto chosen_index = next() % parked.size();
+        const auto chosen = parked[chosen_index];
+        ASSERT_TRUE(world.unpark_chunk(chosen->get_id()));
+        ExpectFarCaptureMatchesFullScan(world, 0, 0);
+        // Replace a parked identity through the public adoption path.
+        const auto replaced = parked[(chosen_index + 1) % parked.size()];
+        ASSERT_FALSE(world.find_streamed_chunk(replaced->get_coords()));
+        auto replacement = std::make_shared<Chunk>(replaced->get_coords());
+        replacement->sdf_data.assign(17u * 17u * 17u, 9.0f);
+        replacement->mark_voxel_data_dirty();
+        ASSERT_TRUE(world.adopt_streamed_chunk(replacement));
+        world.set_durable_residency(false);
+        ExpectFarCaptureMatchesFullScan(world, -1, -1);
+        world.set_durable_residency(true);
+    }
+    world.set_durable_chunk_loader([](const IVec3&) { return std::shared_ptr<Chunk>{}; }, {});
+    std::vector<IVec3> durable;
+    const auto parked = world.snapshot_parked_chunks();
+    ASSERT_GT(parked.size(), 1u);
+    for (std::size_t index = 0; index < parked.size(); ++index) {
+        const auto& chunk = parked[index];
+        // Retain one dirty parked chunk to exercise clear with both indexes populated.
+        if (index != 0) {
+            chunk->clear_voxel_data_dirty();
+            chunk->clear_water_state_dirty();
+        }
+        durable.push_back(chunk->get_coords());
+    }
+    world.remember_durable_chunks(durable);
+    world.release_clean_parked_chunks();
+    EXPECT_EQ(world.parking_status().parked_count, 1u);
+    for (int rz = -1; rz <= 1; ++rz) {
+        for (int rx = -1; rx <= 1; ++rx) {
+            ExpectFarCaptureMatchesFullScan(world, rx, rz);
+        }
+    }
+    world.clear_world(nullptr);
+    for (int rz = -1; rz <= 1; ++rz) {
+        for (int rx = -1; rx <= 1; ++rx) {
+            ExpectFarCaptureMatchesFullScan(world, rx, rz);
+        }
+    }
+}
+
+TEST(StreamingHardening, FarAuthorityCaptureTickVisitsOnlyFootprintParticipants) {
+    SHIELD_WorldSystem world(nullptr, nullptr, FixtureParams(), kSeed);
+    // A 5,614-resident world: unrelated and malformed chunks must not be staged.
+    for (int item = 0; item < 5611; ++item) {
+        ASSERT_TRUE(world.adopt_streamed_chunk(std::make_shared<Chunk>(IVec3(1000 + item, 0, 0))));
+    }
+    constexpr std::array levels{Chunk::kPackedMinY, Chunk::kPackedMaxY, 0};
+    for (std::size_t item = 0; item < levels.size(); ++item) {
+        auto chunk = std::make_shared<Chunk>(IVec3(0, levels[item], 0));
+        if (item != 2) {
+            chunk->sdf_data.assign(17u * 17u * 17u, -1.0f);
+        }
+        ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+    }
+    for (int tick = 0; tick < 3; ++tick) {
+        world.begin_tick(tick);
+        const auto visits = world.far_lod_capture_input_items();
+        const auto copies = world.snapshot_copies();
+        for (int preparation = 0; preparation < 3; ++preparation) {
+            const auto capture = world.capture_far_lod_sdf_snapshot(0, 0);
+            ASSERT_TRUE(capture);
+            EXPECT_EQ(capture->entries.size(), 2u);
+        }
+        EXPECT_EQ(world.far_lod_capture_input_items() - visits, 9u);
+        EXPECT_EQ(world.snapshot_copies(), copies);
+    }
+    const auto visits = world.far_lod_capture_input_items();
+    EXPECT_FALSE(world.capture_far_lod_sdf_snapshot(std::numeric_limits<int>::max(), 0));
+    EXPECT_FALSE(world.capture_far_lod_sdf_snapshot(0, std::numeric_limits<int>::min()));
+    EXPECT_EQ(world.far_lod_capture_input_items(), visits);
 }
 
 TEST(StreamingHardening, PristineTileBuildIsDeterministic) {

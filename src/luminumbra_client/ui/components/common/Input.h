@@ -7,7 +7,7 @@
 namespace Luminumbra::Client::UI {
 
 /**
- * Enhanced Input component with validation and different types
+ * Input component with validation and different types
  */
 class Input : public UIComponent {
 public:

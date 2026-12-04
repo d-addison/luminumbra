@@ -1,5 +1,7 @@
 #pragma once
 
+#include "AmbientContinuation.h"
+
 // Deterministic coarse 2.5D wind grid (simulation-authoritative).
 //
 // Shape: 24 m cells, three layers
@@ -21,8 +23,11 @@
 // perturbations; save/load/resimulation reaches the same field at the same tick
 // when those inputs match.
 
+#include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -32,6 +37,10 @@
 
 #include "../../../include/luminumbra/core/Types.h"
 #include "../fields/FieldGrid.h"
+
+namespace Luminumbra::world {
+class GameSession;
+}
 
 namespace Luminumbra::Systems {
 
@@ -67,11 +76,22 @@ public:
     // seed is the world seed; wind base-direction noise uses the dedicated
     // append-only seed offset +11.
     explicit WindFieldSystem(int world_seed);
+    WindFieldSystem(const WindFieldSystem&) = default;
+    WindFieldSystem(WindFieldSystem&&) noexcept = default;
+    WindFieldSystem& operator=(const WindFieldSystem&) = default;
+    WindFieldSystem& operator=(WindFieldSystem&& other) noexcept;
 
+    // Borrow the session until clear/rebind or destruction. The session must outlive this
+    // binding. Copies and moves to a distinct object drop the borrowed binding;
+    // self-assignment preserves it.
+    // Callback compatibility bindings retain their existing copy semantics.
+    void BindRegionalSession(const world::GameSession& session);
+    // Compatibility/reference path. Empty callbacks clear either kind of binding.
     void BindRegionalBackend(std::function<Vec2(const Vec3&, WindLayer)> sample,
                              std::function<std::string()> hash) {
         if (static_cast<bool>(sample) != static_cast<bool>(hash))
             throw std::invalid_argument("regional backend needs both a sampler and a hash");
+        m_sessionBinding.session = nullptr;
         m_regional_sample = std::move(sample);
         m_regional_hash = std::move(hash);
     }
@@ -99,12 +119,20 @@ public:
 
     // Queue localized storm gusts for the next Update. The queue is sorted by
     // value so caller iteration order cannot change the resulting field.
-    struct StormPerturbation {
-        Vec2 center_world = Vec2(0.0f);
-        float radius_m = 0.0f;
-        Vec2 velocity = Vec2(0.0f);
-        float intensity = 0.0f;
-    };
+    using StormPerturbation = AmbientWindPerturbation;
+    // Const explicit-save diagnostics of the last Update, independent of later queue edits.
+    [[nodiscard]] std::optional<std::span<const StormPerturbation>>
+    continuation_perturbations() const {
+        if (m_appliedStormCount > m_appliedStorms.size()) {
+            return std::nullopt;
+        }
+        return std::span(m_appliedStorms).first(m_appliedStormCount);
+    }
+    [[nodiscard]] const Vec3& field_anchor() const {
+        return m_fieldAnchor;
+    }
+    // Explicit-save adoption preserves the applied order, including equal-valued inputs.
+    void RestoreContinuation(const AmbientContinuation& state);
     void InjectStormPerturbation(const StormPerturbation& perturbation);
     void ClearStormPerturbations();
 
@@ -129,6 +157,22 @@ public:
     }
 
 private:
+    struct SessionBinding {
+        const world::GameSession* session = nullptr;
+        SessionBinding() = default;
+        SessionBinding(const SessionBinding&) noexcept {}
+        SessionBinding& operator=(const SessionBinding& other) noexcept {
+            if (this != &other) {
+                session = nullptr;
+            }
+            return *this;
+        }
+    };
+    SessionBinding m_sessionBinding;
+    [[nodiscard]] bool HasRegionalBackend() const {
+        return m_sessionBinding.session || static_cast<bool>(m_regional_sample);
+    }
+    [[nodiscard]] Vec2 SampleRegional(const Vec3& position, WindLayer layer) const;
     std::function<Vec2(const Vec3&, WindLayer)> m_regional_sample;
     std::function<std::string()> m_regional_hash;
     // Resolve world_pos.y to a layer band.
@@ -151,6 +195,10 @@ private:
     std::vector<float> m_scratch_pz;
     std::vector<float> m_scratch_cell_noise;
     std::vector<StormPerturbation> m_storm_perturbations;
+    // Save bookkeeping only, never hashed. No heap allocation on the tick path.
+    std::array<StormPerturbation, kMaxStormCells> m_appliedStorms{};
+    std::size_t m_appliedStormCount = 0;
+    Vec3 m_fieldAnchor{};
 };
 
 } // namespace Luminumbra::Systems

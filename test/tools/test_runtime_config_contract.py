@@ -32,11 +32,389 @@ def cpp_block(source, anchor):
 
 
 class RuntimeConfigSourceContract(unittest.TestCase):
+    def test_clock_authority_uses_registered_legacy_adapter(self):
+        service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
+                              .read_text(encoding="utf-8"))
+        session = compact_cpp((ROOT / "src/luminumbra_common/world/GameSession.cpp")
+                              .read_text(encoding="utf-8"))
+        self.assertNotIn("world::WorldClock::from_metadata(", service)
+        self.assertNotIn("clock.write_metadata(metadata)", service)
+        self.assertIn("Game::WorldClockAuthorityAdapter::ReadMetadata(metadata,clock,error)", service)
+        self.assertIn("Game::WorldClockAuthorityAdapter::WriteMetadata(clock,metadata)", service)
+        fold = cpp_block(session, "GameSession::FoldClockIntoEcologyHash(")
+        self.assertIn("Game::WorldClockAuthorityAdapter::CanonicalBytes(m_worldClock)", fold)
+        self.assertIn("Game::WorldClockAuthorityAdapter::WriteMetadata(m_worldClock,metadata_json)", session)
+        adapter = compact_cpp((ROOT / "src/luminumbra_common/game/WorldClockAuthorityAdapter.h")
+                              .read_text(encoding="utf-8"))
+        self.assertIn("contributors.RegisterMetadata(adapter,kModuleId)", adapter)
+        self.assertIn("modules.register_module(", adapter)
+        self.assertIn("contributors.RestoreMetadata(modules,kRequiredModules,metadata,error)", adapter)
+        self.assertIn("contributors.WriteMetadata(modules,kRequiredModules,metadata)", adapter)
+        self.assertIn("contributors.LegacyCanonicalState(modules,kRequiredModules,kContributorId)", adapter)
+
+    def test_strict_numeric_input_sites_share_the_checked_parser(self):
+        sites = {
+            "core/RuntimeScenarioConfig.cpp": (
+                "Core::ParseNumber(value,parsed)",
+                "Core::ParseNumber(dimensions.substr(0,x_pos),width)",
+                "Core::ParseNumber(dimensions.substr(x_pos+1),height)",
+                "Core::ParseNumber(s,v)",
+                'Core::ParseNumber(GetCommandLineOption(argc,argv,"--hang-watchdog-seconds","0"),watchdog_seconds)',
+            ),
+            "core/TimelapseVista.h": ("Core::ParseNumber(text,parsed)",),
+            "ui/components/common/Input.cpp": ("Core::ParseNumber(value,parsed)",),
+            "ui/Rml_UIManager.cpp": ("Core::ParseNumber(v,st.tod)",
+                                     "Core::ParseNumber(value,parsed)"),
+            "rendering/RenderPipeline.cpp": ("Core::ParseNumber(*value,scale)",
+                                              "Core::ParseNumber(*value,illumination)"),
+            "rendering/passes/LightingPass.cpp": ("Core::ParseNumber(*value,wrap_floor)",),
+            "debug/WorldGenViewer.cpp": ("Core::ParseNumber(m_seed_buf,m_seed)",),
+            "main_client.cpp": (
+                "Luminumbra::Core::ParseNumber(volumetric_option,quality)",
+                "Luminumbra::Core::ParseNumber(cy,g_app.capture.fixed_cam_yaw)",
+                "Luminumbra::Core::ParseNumber(cpi,g_app.capture.fixed_cam_pitch)",
+                "Luminumbra::Core::ParseNumber(*settle_env,v)",
+                "Luminumbra::Core::ParseNumber(ds,g_app.capture.timelapse_daystep)",
+                "Luminumbra::Core::ParseNumber(t0,g_app.capture.timelapse_tod)",
+                "Luminumbra::Core::ParseNumber(*value,scale)",
+                "Luminumbra::Core::ParseNumber(*cq,cloud_quality)",
+                "Luminumbra::Core::ParseNumber(*sq,ssao_quality)",
+            ),
+        }
+        for relative, calls in sites.items():
+            source = compact_cpp((ROOT / "src/luminumbra_client" / relative)
+                                 .read_text(encoding="utf-8"))
+            with self.subTest(source=relative):
+                self.assertNotRegex(source, r"\b(?:std::)?(?:sto[ifd]|stoull|atoi|atof|strtof)\(")
+                for call in calls:
+                    self.assertIn(call, source)
+
+    def test_strict_numeric_policies_and_volumetric_error_boundary(self):
+        source = compact_cpp((ROOT / "src/luminumbra_client/main_client.cpp")
+                             .read_text(encoding="utf-8"))
+        boundary = cpp_block(source, "try{if(!volumetric_option.empty())")
+        self.assertIn("if(!Luminumbra::Core::ParseNumber(volumetric_option,quality))"
+                      'throwstd::invalid_argument("Invalidintegervaluefor--volumetric-quality:"+'
+                      "volumetric_option);", boundary)
+        self.assertIn(boundary + 'catch(conststd::invalid_argument&error){'
+                      'LUMINUMBRA_CORE_ERROR("{}",error.what());return2;}', source)
+        for policy in ("intv=0;Luminumbra::Core::ParseNumber(*settle_env,v);if(v>0)",
+                       "floatscale=0.0f;Luminumbra::Core::ParseNumber(*value,scale);",
+                       "cloud_quality=0;Luminumbra::Core::ParseNumber(*cq,cloud_quality);",
+                       "ssao_quality=0;Luminumbra::Core::ParseNumber(*sq,ssao_quality);"):
+            self.assertIn(policy, source)
+        ui = compact_cpp((ROOT / "src/luminumbra_client/ui/Rml_UIManager.cpp")
+                         .read_text(encoding="utf-8"))
+        self.assertIn("st.tod=0.24f;Core::ParseNumber(v,st.tod);", ui)
+        self.assertIn("floatparsed=fallback;Core::ParseNumber(value,parsed);returnparsed;", ui)
+
+    def test_fixed_email_regex_has_one_immutable_cached_construction(self):
+        source = compact_cpp((ROOT / "src/luminumbra_client/ui/components/common/Input.cpp")
+                             .read_text(encoding="utf-8"))
+        email = cpp_block(source, "caseType::Email:")
+        self.assertEqual(email, '{staticconststd::regexemailPattern('
+                         'R"([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,})");'
+                         'returnstd::regex_match(value,emailPattern);}')
+        self.assertEqual(source.count("std::regexemailPattern("), 1)
+        # Optional fields retain their existing empty-value exemption.
+        self.assertIn("if(!m_required&&value.empty()){returntrue;}", source)
+
     @classmethod
     def setUpClass(cls):
         cls.client = compact_cpp((ROOT / "src/luminumbra_client/main_client.cpp").read_text(encoding="utf-8"))
         cls.runner = compact_cpp((ROOT / "src/luminumbra_server/ServerWorldRunner.cpp").read_text(encoding="utf-8"))
         cls.admission = compact_cpp((ROOT / "src/luminumbra_server/modes/ModeHelpers.cpp").read_text(encoding="utf-8"))
+
+    def test_capture_float_parse_failures_refuse_before_continuing(self):
+        # main() has no isolated invocation seam: pin the refusal at each parser.
+        for variable, target, flag in (
+                ("cy", "fixed_cam_yaw", "--cam-yaw"),
+                ("cpi", "fixed_cam_pitch", "--cam-pitch"),
+                ("ds", "timelapse_daystep", "--timelapse-daystep"),
+                ("t0", "timelapse_tod", "--timelapse-tod")):
+            with self.subTest(flag=flag):
+                body = cpp_block(self.client, f"if(!{variable}.empty())")
+                # Strict parsing rejects trailing junk and non-finite values.
+                parse = f"if(!Luminumbra::Core::ParseNumber({variable},g_app.capture.{target}))"
+                self.assertIn(parse, body)
+                self.assertNotIn("std::stof(", body)
+                failure = cpp_block(body, parse)
+                self.assertIn("return2;", failure)
+                self.assertIn("LUMINUMBRA_CORE_ERROR(", failure)
+                self.assertIn(flag, failure)
+
+    def test_weather_pin_is_recorded_only_after_capture_run_acceptance(self):
+        source = self.client  # compact_cpp removes comments while preserving literal anchors.
+        # Mask literals before counting calls, so diagnostics cannot impersonate code.
+        code = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+                      lambda match: ' '*len(match[0]), source)
+        calls = list(re.finditer(r'\bset_weather_pin\(', code))
+        self.assertEqual(len(calls), 1)
+        pin_position = calls[0].start()
+        for message in (
+                'invalid --timelapse-daystep value', 'invalid --timelapse-tod value',
+                '--verdict-out requires exactly one of timelapse or survey',
+                '--timelapse-weather accepts only clear in a timelapse run',
+                'frame limit exceeded (10000)'):
+            with self.subTest(refusal=message):
+                refusal = compact_cpp(f'return refuse_verdict_run("{message}");')
+                self.assertEqual(source.count(refusal), 1)
+                self.assertGreater(pin_position, source.index(refusal),
+                                   'weather pin must follow every run-mode refusal')
+        self.assertGreater(pin_position, code.rindex('refuse_verdict_run('))
+        guard = 'if(capture_verdict&&pin_clear_weather)'
+        self.assertEqual(cpp_block(source, guard), '{capture_verdict->set_weather_pin(true);}')
+        # The last refusal returns before the guarded setter; accepted time-lapses
+        # then reach directory creation, and later incomplete runs retain the pin.
+        accepted = compact_cpp('''
+            return refuse_verdict_run("frame limit exceeded (10000)");
+            }
+            if (capture_verdict && pin_clear_weather) {
+                capture_verdict->set_weather_pin(true);
+            }
+            if (g_app.capture.timelapse_frames > 0) {
+        ''')
+        self.assertIn(accepted, source)
+        refusal_body = cpp_block(source, 'constautorefuse_verdict_run=')
+        self.assertNotIn('set_weather_pin(', refusal_body)
+        self.assertIn('g_app.capture.verdict=capture_verdict.get();', source)
+
+    def test_preset_list_failures_have_process_bounded_diagnostics(self):
+        body = cpp_block(self.client, "g_uiManager->SetWorldPresetList(")
+        name_failure = cpp_block(body, "constautoreport_name_failure=")
+        enumeration_failure = body[body.rindex("catch(...)"):]
+        for failure in (name_failure, enumeration_failure):
+            self.assertIn("staticstd::atomic_flagreported{};", failure)
+            self.assertIn("if(!reported.test_and_set(std::memory_order_relaxed))"
+                          "LUMINUMBRA_CORE_WARN(", failure)
+        self.assertIn("catch(...){report_name_failure();}", body)
+        read = body[body.index("if(Luminumbra::Persistence::ReadSavedJson("):]
+        self.assertIn("else{report_name_failure();}", read)
+        self.assertIn("out.emplace_back(name,stem);", body)
+        self.assertTrue(body.endswith("returnout;}"))
+
+    def test_archetype_parse_diagnostic_is_process_bounded(self):
+        config = compact_cpp((ROOT / "src/luminumbra_client/core/RuntimeScenarioConfig.cpp")
+                             .read_text(encoding="utf-8"))
+        body = cpp_block(config, "if(config.skinned_albedo_texture.empty()&&"
+                         "!config.creature_archetype.empty())")
+        failure = cpp_block(body, "catch(...)")
+        self.assertIn("staticstd::atomic_flagreported{};", failure)
+        self.assertIn("if(!reported.test_and_set(std::memory_order_relaxed))"
+                      "LUMINUMBRA_CORE_WARN(", failure)
+
+    def test_moon_override_diagnostics_stay_in_one_time_initializers(self):
+        for filename, initializer, variable, fallback in (
+                ("rendering/passes/LightingPass.cpp", "staticconstfloats_moon_wrap_floor=",
+                 "wrap_floor", "0.25f"),
+                ("rendering/RenderPipeline.cpp", "staticconstfloats_moon_env=",
+                 "illumination", "-1.0f")):
+            with self.subTest(filename=filename):
+                source = compact_cpp((ROOT / "src/luminumbra_client" / filename)
+                                     .read_text(encoding="utf-8"))
+                body = cpp_block(source, initializer)
+                self.assertIn(f"float{variable}={fallback};", body)
+                checked_return = f"if(Core::ParseNumber(*value,{variable}))return{variable};"
+                self.assertIn(checked_return, body)
+                self.assertLess(body.index(checked_return), body.index("LUMINUMBRA_CORE_WARN("))
+                self.assertTrue(body.endswith(f"return{fallback};}}"))
+
+    def test_render_scale_startup_requires_a_complete_positive_override(self):
+        source = compact_cpp((ROOT / "src/luminumbra_client/rendering/RenderPipeline.cpp")
+                             .read_text(encoding="utf-8"))
+        startup = cpp_block(source, "boolRenderPipeline::startup(")
+        override = cpp_block(startup, 'if(constautovalue=Core::ReadEnvironment("LUMIN_RENDER_SCALE"))')
+        self.assertEqual(override, "{floatscale=0.0f;"
+                         "if(Core::ParseNumber(*value,scale)&&scale>0.0f)"
+                         "m_render_scale=std::clamp(scale,0.5f,1.0f);}")
+
+    def test_worldgen_seed_input_marks_preview_dirty_only_after_checked_assignment(self):
+        source = compact_cpp((ROOT / "src/luminumbra_client/debug/WorldGenViewer.cpp")
+                             .read_text(encoding="utf-8"))
+        checked_input = ('if(ImGui::InputText("Seed",m_seed_buf,sizeof(m_seed_buf),'
+                         'ImGuiInputTextFlags_CharsDecimal)&&Core::ParseNumber(m_seed_buf,m_seed))')
+        self.assertEqual(cpp_block(source, checked_input), "{m_paramsChanged=true;}")
+
+    def authority_capture_blocks(self):
+        service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
+                              .read_text(encoding="utf-8"))
+        prefix = ("AuthorityCaptureResultCaptureAuthorityHashes(constWorldStreamingState&state,"
+                  "std::optional<std::uint64_t>water_sim_cursor,")
+        return (service,
+                cpp_block(service, prefix + "conststd::optional<std::string>&regional_projection"),
+                cpp_block(service, prefix + "constAuthorityRegionalInputs&regional"))
+
+    def test_authority_capture_slots_keep_legacy_domains(self):
+        service, capture, _ = self.authority_capture_blocks()
+        regional = cpp_block(service, "boolNeedsRegionalAuthority(")
+        self.assertEqual(regional, "{returnparts==AuthorityCaptureParts::All||"
+                         "parts==AuthorityCaptureParts::Composite||"
+                         "parts==AuthorityCaptureParts::Chunk;}")
+        for expression in (
+                "want_streamed?ComputeWorldStreamingStateHash(state,cursor,work):std::string()",
+                "want_chunk?(regional_projection?StableChecksum(*regional_projection):streamed):std::string()",
+                "sub=ComputeWorldStreamingStateSubHashes(state,cursor,requested,work);",
+                "sub.entities=StableChecksum(entity_snapshot_json);",
+                "ComposeWorldHash(chunk,runtime.wind,runtime.weather,runtime.aether,"
+                "runtime.scent,runtime.ecology,runtime.plant)"):
+            self.assertIn(expression, capture)
+        self.assertIn("parts==AuthorityCaptureParts::StreamedAndSubHashes", capture)
+        for field in ("wind", "weather", "aether", "aether_state"):
+            self.assertIn("sub." + field + "=runtime." + field + ";", capture)
+        header = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.h")
+                             .read_text(encoding="utf-8"))
+        self.assertEqual(cpp_block(header, "structAuthorityHashCapture"),
+                         "{conststd::stringstreamed;conststd::stringchunk;"
+                         "conststd::stringcomposite;constWorldStreamingStateSubHashessub;}")
+
+    def test_authority_capture_refuses_before_publishing(self):
+        service, capture, regional = self.authority_capture_blocks()
+        for body in (capture, regional):
+            self.assertIn("if(!water_sim_cursor.has_value()){return{"
+                          "AuthorityCaptureStatus::MissingCursor,std::nullopt};}", body)
+            self.assertIn("if(HasIncompleteAuthority(state.snapshot_chunks())){return{"
+                          "AuthorityCaptureStatus::IncompleteOwner,std::nullopt};}", body)
+            self.assertLess(body.index("AuthorityCaptureStatus::MissingCursor"),
+                            body.index("HasIncompleteAuthority("))
+        self.assertIn("if(!want_streamed&&!want_sub){return{"
+                      "AuthorityCaptureStatus::PreparationRefused,std::nullopt};}", capture)
+        self.assertIn("HasIncompleteAuthority(region.inputs.live)||"
+                      "HasIncompleteAuthority(region.inputs.parked)", regional)
+        self.assertLess(regional.index("HasIncompleteAuthority(region.inputs.parked)"),
+                        regional.index("RegionDigestOperationoperation("))
+        self.assertEqual(service.count("catch(conststd::exception&){return{"
+                                       "AuthorityCaptureStatus::PreparationRefused,std::nullopt};}"), 2)
+        incomplete = cpp_block(service, "boolHasIncompleteAuthority(")
+        self.assertIn("chunk&&chunk->has_simulation_authority()&&"
+                      "chunk->get_state()==ChunkState::Loading", incomplete)
+
+    def test_authority_capture_skips_regional_preparation(self):
+        _, _, regional = self.authority_capture_blocks()
+        skip = cpp_block(regional, "if(!NeedsRegionalAuthority(parts))")
+        self.assertEqual(skip, "{returnCaptureAuthorityHashes(state,water_sim_cursor,std::nullopt,"
+                         "entity_snapshot_json,runtime,parts,requested,work);}")
+        self.assertLess(regional.index(skip), regional.index("regional.regions"))
+        self.assertLess(regional.index(skip), regional.index("RegionDigestOperationoperation("))
+
+    def test_authority_capture_prepared_region_is_checked_and_released_in_loop(self):
+        service, _, regional = self.authority_capture_blocks()
+        loop = cpp_block(regional, "for(constauto&region:regional.regions){std::uint64_tdigest=0;")
+        local = cpp_block(loop, "else")
+        ordered = ("if(region.inputs.require_index!=regional.require_index){adjusted=region.inputs;"
+                   "adjusted->require_index=regional.require_index;}",
+                   "conststd::optional<PreparedRegionDigest>prepared="
+                   "operation.prepare(region.key,adjusted?*adjusted:region.inputs);",
+                   "if(!prepared.has_value()){return{AuthorityCaptureStatus::PreparationRefused,std::nullopt};}",
+                   "digest=HashPreparedRegionDigest(*prepared);")
+        positions = [local.index(expression) for expression in ordered]
+        self.assertEqual(positions, sorted(positions))
+        # One read-ownership scope spans index admission and the whole regional loop.
+        guard = "constdetail::SnapshotReadOwnershipcapture_ownership;"
+        self.assertEqual(regional.count(guard), 1)
+        self.assertLess(regional.index(guard), regional.index("RegionDigestOperationoperation("))
+        self.assertLess(regional.index(guard), regional.index(loop))
+        self.assertNotIn("prepared", loop.replace(local, ""))
+        self.assertNotIn("PreparedRegionDigest", regional.replace(local, ""))
+        self.assertLess(loop.index(local), loop.index("projection+="))
+        for container in ("vector<PreparedRegionDigest", "vector<std::optional<PreparedRegionDigest"):
+            self.assertNotIn(container, service)
+        prepare = cpp_block(service, "PreparedRegionDigestRegionDigestOperation::prepare(")
+        for field in ("ground_object_bytes", "field_page_bytes"):
+            self.assertIn("prepared." + field + "=inputs." + field + ";", prepare)
+        self.assertIn("returnPrepareRegionDigest(m_save_dir,key,inputs,&m_index);",
+                      cpp_block(service, "PreparedRegionDigestRegionDigestOperation::PrepareChunks("))
+
+    def test_authority_capture_regressions_are_registered(self):
+        native = (ROOT / "test/persistence/world_open_refusal_test.cpp").read_text(encoding="utf-8")
+        for name in ("PreparationKeepsLegacyPrecedenceAndRegionalFolds",
+                     "PinsEveryLegacyOutputSlotAtZeroAndNonzeroCursor",
+                     "RuntimeEntityCursorAndRegionalInputsSelectTheirLegacySlots",
+                     "ChunkInputsKeepStreamedRegionalAndDiagnosticDomains",
+                     "ChunkIdentityFeedsEveryLegacySlot",
+                     "IncompleteLiveAndParkedOwnersRefuseBeforePublication",
+                     "InvalidRegionalOrderKeysAndPartsRefuseWithoutCapture"):
+            self.assertIn("TEST(AuthorityHashCapture, " + name + ")", native)
+        self.assertIn("TEST_F(WorldOpenRefusal, "
+                      "AuthorityCaptureSkipsRegionalReadsAndNeverPublishesRefusals)", native)
+        for golden in ("da9fb1d4a463ef7d", "29b901a491f1be19"):
+            self.assertIn('"' + golden + '"', native)
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("persistence/world_open_refusal_test.cpp", cmake)
+        self.assertIn("gtest_discover_tests(${_lum_gtest_target}", cmake)
+
+    def test_session_checked_capture_routes_legacy_slot_and_skips_unrequested_owners(self):
+        session = compact_cpp((ROOT / "src/luminumbra_common/world/GameSession.cpp")
+                              .read_text(encoding="utf-8"))
+        chunk = cpp_block(session, "GameSession::ComputeChunkStateHash(")
+        self.assertIn("CaptureAuthorityHashes({},Persistence::AuthorityCaptureParts::Chunk)", chunk)
+        self.assertIn("returnresult.capture?result.capture->chunk:std::string();", chunk)
+        capture = cpp_block(session, "GameSession::CaptureAuthorityHashes(")
+        self.assertIn("constboolwant_chunk=parts==AuthorityCaptureParts::All||"
+                      "parts==AuthorityCaptureParts::Composite||parts==AuthorityCaptureParts::Chunk;",
+                      capture)
+        regional = cpp_block(capture, "if(m_activeRegionsEnabled&&want_chunk)")
+        for work in ("authority_region_keys()", "operation.emplace(", "region_digest_inputs(",
+                     "operation->prepare("):
+            self.assertIn(work, regional)
+            self.assertNotIn(work, capture.replace(regional, ""))
+        self.assertNotIn("m_regionFault", capture)
+        self.assertIn("if(!m_worldUsable||!IsSimulationTickBoundary())", capture)
+        self.assertIn("returnPersistence::CaptureAuthorityHashes("
+                      "state,cursor,projection,entity_snapshot_json,runtime,parts,requested,work);", capture)
+        self.assertIn("LatchRegionFault(m_worldClock.tick(),error.what());"
+                      "return{AuthorityCaptureStatus::PreparationRefused,std::nullopt};", capture)
+
+    def test_network_checkpoint_uses_checked_streamed_capture_before_publication(self):
+        driver = compact_cpp((ROOT / "src/luminumbra_client/core/scenarios/NetworkedSessionDriver.cpp")
+                             .read_text(encoding="utf-8"))
+        capture = cpp_block(driver, "voidNetSessionCaptureHashes(")
+        request = ("ctx->session->CaptureAuthorityHashes(empty_entities,"
+                  "Luminumbra::Persistence::AuthorityCaptureParts::StreamedAndSubHashes,"
+                  "Luminumbra::Persistence::AuthoritySubHashMask::Terrain|"
+                  "Luminumbra::Persistence::AuthoritySubHashMask::Water|"
+                  "Luminumbra::Persistence::AuthoritySubHashMask::Entities)")
+        self.assertIn(request, capture)
+        refusal = cpp_block(capture, "if(!result.capture)")
+        self.assertIn("throwLuminumbra::Persistence::AuthorityCaptureRefused();", refusal)
+        self.assertLess(capture.index("if(!result.capture)"), capture.index("out."))
+        for output, slot in (("world_hash", "streamed"), ("terrain", "sub.terrain"),
+                             ("water", "sub.water"), ("entities", "sub.entities")):
+            self.assertIn("out." + output + "=result.capture->" + slot + ";", capture)
+        self.assertNotIn("snapshot_streamed_chunks", capture)
+        artifact = cpp_block(driver, "NetworkedSessionDriver::WriteArtifact(")
+        self.assertEqual(artifact.count("catch(constLuminumbra::Persistence::AuthorityCaptureRefused&)"), 2)
+
+    def test_lockstep_refusal_records_merged_input_before_halting_without_hash_publication(self):
+        lockstep = compact_cpp((ROOT / "src/luminumbra_common/net/LockstepSession.cpp")
+                               .read_text(encoding="utf-8"))
+        handshake = cpp_block(lockstep, "LockstepSession::Handshake(")
+        self.assertIn("OpenReplayRecorder();if(m_status.desynced){returnfalse;}", handshake)
+        boot = cpp_block(lockstep, "LockstepSession::OpenReplayRecorder(")
+        self.assertLess(boot.index("m_hooks.capture_hashes(0,boot,m_hooks.user)"),
+                        boot.index("m_replay->Open("))
+        boot_refusal = cpp_block(boot, "catch(constPersistence::AuthorityCaptureRefused&)")
+        self.assertIn("m_status.desynced=true;", boot_refusal)
+        self.assertIn("returnfalse;", boot_refusal)
+        tick = cpp_block(lockstep, "LockstepSession::PumpTick(")
+        refused = cpp_block(tick, "catch(constPersistence::AuthorityCaptureRefused&)")
+        order = ("RecordReplayTick(want,recorded_inputs,nullptr);",
+                 "m_hooks.record_replay_tick(want,merged,nullptr,m_hooks.user);",
+                 'EmitDesyncDump(want,"authority_capture");', "returnresult;")
+        positions = [refused.index(value) for value in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertLess(tick.index(refused), tick.index("m_local_hashes[want]="))
+
+    def test_session_and_lockstep_capture_regressions_are_registered(self):
+        native = (ROOT / "test/persistence/world_open_refusal_test.cpp").read_text(encoding="utf-8")
+        for name in ("SessionCaptureAndLockstepCheckpointKeepLegacyBytes",
+                     "SessionCheckpointSkipsFailedRegionalReadsAndLatchedFaultIsHashable",
+                     "SessionCaptureRefusesIncompleteParkedOwnerAtEveryActivationPhase",
+                     "SessionCaptureRefusesMissingIncompleteAndInvalidInputs",
+                     "LockstepRefusesBootAndTickCapturesBeforePublishingHashes"):
+            self.assertIn("TEST_F(WorldOpenRefusal, " + name + ")", native)
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("persistence/world_open_refusal_test.cpp", cmake)
+        self.assertIn("gtest_discover_tests(${_lum_gtest_target}", cmake)
 
     # Real UI/GL3 destruction needs a graphics context unavailable to the Python
     # CI job. Pin the production ownership and refusal order here instead.
@@ -798,7 +1176,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         metadata = service[start:service.index("boolWorldSaveService::save_metadata_and_active_regions(", start)]
         reclaim = metadata.index("ReclaimAbandonedStaging(destination);")
         for validation in ("validate_save(save_dir,errors)",
-                           "world::WorldClock::from_metadata(metadata,clock,clock_error)",
+                           "Game::WorldClockAuthorityAdapter::ReadMetadata(metadata,clock,clock_error)",
                            "ReadAmbientAnchor(metadata,ambient_anchor,clock_error)",
                            "read_clock_metadata(save_dir,previous_clock,requires_active_regions,errors)",
                            "if(requires_active_regions&&!has_clock)"):
@@ -908,31 +1286,40 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         world = compact_cpp((ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
                             .read_text(encoding="utf-8"))
         read = cpp_block(world, "SHIELD_WorldSystem::read_committed_chunk(")
-        self.assertIn("RunWorkerBoundary(m_job_system,[&]{"
-                      "chunk=m_durable_chunk_loader(coords);});", read)
+        self.assertEqual(read.count("RunWorkerBoundary("), 1)
+        worker = cpp_block(read, "RunWorkerBoundary(m_job_system,\"committed-chunk-read\",[&]")
+        self.assertIn("chunk=m_durable_chunk_loader(coords);", worker)
+        self.assertLess(worker.index("chunk->get_coords()!=coords"),
+                        worker.index("if(prepare_water)"))
+        self.assertIn("ComputeHighWaterSeedInputs(*inputs,coords,*this);", worker)
         self.assertLess(read.index("RunWorkerBoundary("),
                         read.index("m_durable_chunk_fault(error.what())"))
         helper = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorkerBoundary.h")
                              .read_text(encoding="utf-8"))
-        self.assertIn("jobs->try_dispatch(&Task::Execute,task,", helper)
+        self.assertIn("jobs->io_executor().dispatch(&Task::Execute,task,operation)", helper)
         self.assertIn("completed.get();", helper)
         self.assertIn("if(!jobs||Persistence::detail::CurrentThreadOwnsSaveTransaction())", helper)
-        inline = cpp_block(helper, "if(jobs->is_current_worker())")
+        inline = cpp_block(helper, "if(jobs->is_current_worker()||jobs->io_executor().is_current_worker())")
         self.assertIn("work();return;", inline)
-        self.assertLess(helper.index("if(jobs->is_current_worker())"),
+        self.assertLess(helper.index("if(jobs->is_current_worker()||jobs->io_executor().is_current_worker())"),
                         helper.index("std::make_shared<Task>"))
-        refusal = cpp_block(helper, "if(!jobs->try_dispatch(")
+        refusal = cpp_block(helper, "if(!jobs->io_executor().dispatch(")
         # The compacted form has no whitespace, including after throw.
         self.assertIn("throwWorkerBoundaryUnavailable();", refusal)
         self.assertNotIn("work();", refusal)
         update = cpp_block(world, "SHIELD_WorldSystem::update(entt::registry&registry,"
                            "conststd::vector<Vec3>&anchor_positions,")
-        self.assertIn("m_update_tick_counter++;if("
-                      "m_update_tick_counter>=STREAMING_ACTIVATION_INTERVAL_FRAMES)", update)
-        activation = cpp_block(update,
-                               "if(m_update_tick_counter>=STREAMING_ACTIVATION_INTERVAL_FRAMES)")
+        # An update without anchors keeps the first-update restoration pending.
+        self.assertIn("initial_durable_activation=m_first_update&&m_durable_residency&&"
+                      "!m_durable_chunks.empty()&&!anchor_positions.empty();"
+                      "if(!anchor_positions.empty()){m_first_update=false;}", update)
+        self.assertIn("m_update_tick_counter++;constboolinterval_activation="
+                      "m_update_tick_counter>=STREAMING_ACTIVATION_INTERVAL_FRAMES;", update)
+        activation = cpp_block(update, "if(initial_durable_activation||interval_activation)")
         self.assertIn("activation_ran_this_tick=update_chunk_activation("
-                      "anchor_positions,physics_system);m_update_tick_counter=0;", activation)
+                      "anchor_positions,physics_system,!interval_activation);", activation)
+        self.assertEqual(cpp_block(update, "if(interval_activation)"),
+                         "{m_update_tick_counter=0;}")
 
     def test_session_digests_and_active_source_reads_use_worker_boundaries(self):
         session = compact_cpp((ROOT / "src/luminumbra_common/world/GameSession.cpp")
@@ -941,11 +1328,11 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         digest = cpp_block(schedule, "RunWorkerBoundary(m_jobSystem,")
         self.assertIn("digest_operation.emplace(directory,m_regionRequiresIndex)", digest)
         self.assertIn("digest_operation->digest(key,inputs)", digest)
-        state_hash = cpp_block(session, "GameSession::ComputeChunkStateHash(")
-        self.assertIn("RunWorkerBoundary(m_jobSystem,[&]{"
+        state_hash = cpp_block(session, "GameSession::CaptureAuthorityHashes(")
+        self.assertIn("RunWorkerBoundary(m_jobSystem,\"authority-digest-open\",[&]{"
                       "operation.emplace(directory,m_regionRequiresIndex);});", state_hash)
-        self.assertIn("digest=operation->digest(key,inputs)",
-                      cpp_block(state_hash, "RunWorkerBoundary(m_jobSystem,[&]{if(operation)"))
+        self.assertIn("prepared=operation->prepare(key,inputs)",
+                      cpp_block(state_hash, "RunWorkerBoundary(m_jobSystem,\"authority-digest-prepare\",[&]{if(operation)"))
         attach = cpp_block(session, "GameSession::EnableFarWorldAuthorityProducer(")
         self.assertIn("candidate->admit_saved_source(",
                       cpp_block(attach, "RunWorkerBoundary(m_jobSystem,"))
@@ -953,7 +1340,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("refresh_saved_source(",
                       cpp_block(pump, "RunWorkerBoundary(m_jobSystem,"))
         active = cpp_block(pump, "if(m_farWorldAuthorityProducer->capture_status().active)")
-        self.assertIn("RunWorkerBoundary(m_jobSystem,[&]{"
+        self.assertIn("RunWorkerBoundary(m_jobSystem,\"far-source-capture\",[&]{"
                       "pump_started=true;m_farWorldAuthorityProducer->pump_capture();});", active)
         refused = cpp_block(active, "if(!pump_started)")
         self.assertIn("FenceFarWorldAuthorityReads(true);", refused)
@@ -970,7 +1357,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("ClockConfigurationCompatible(save_dir)", cpp_block(save, "constautosave="))
         self.assertIn("return save();".replace(" ", ""),
                       cpp_block(save, "if(Persistence::SaveTransaction::active_for(save_dir))"))
-        self.assertIn("RunWorkerBoundary(m_jobSystem,[&]{saved=save();});", save)
+        self.assertIn("RunWorkerBoundary(m_jobSystem,\"world-save\",[&]{saved=save();});", save)
 
     def test_session_save_owns_validation_payloads_metadata_and_acknowledgement(self):
         session = compact_cpp((ROOT / "src/luminumbra_common/world/GameSession.cpp")
@@ -1086,6 +1473,100 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("if(!AllowPublication(path,true,errors)){", empty_roster)
         self.assertIn("returnfalse;", empty_roster)
         self.assertIn("returnFlushRemovalDirectory(path,errors)&&scope.commit(errors);", service[end:])
+
+
+class CaptureFailureSourceContract(unittest.TestCase):
+    def test_showcase_parse_failure_refuses_even_after_paths_were_assigned(self):
+        source = compact_cpp((ROOT / "src/luminumbra_client/core/scenarios/SkinnedMeshVisualSmoke.cpp")
+                             .read_text(encoding="utf-8"))
+        spawn = cpp_block(source, "SkinnedMeshVisualTargetSpawnSkinnedMeshVisualEntity(")
+        parse = cpp_block(spawn, "try")
+        # Syntax errors and wrong types in any field share the same refusal, including
+        # a bad label encountered after both paths have already been assigned.
+        for field, destination in (("mesh", "mesh_rel"), ("clip", "clip_rel"),
+                                   ("label", "showcase_label")):
+            self.assertIn(destination + '=j.value("' + field + '",', parse)
+        refused = cpp_block(spawn, "catch(...)")
+        self.assertIn("LUMINUMBRA_CORE_ERROR(", refused)
+        self.assertIn("refusingcapture", refused)
+        self.assertIn('target.failure_reason="showcase_model_config_invalid";', refused)
+        self.assertTrue(refused.endswith("returntarget;}"))
+        self.assertLess(spawn.index(refused), spawn.index("conststd::filesystem::pathgmesh="))
+        self.assertLess(spawn.index(refused), spawn.index("registry.create()"))
+
+    def test_skinned_spawn_failure_propagates_to_nonzero_process_status(self):
+        source = compact_cpp((ROOT / "src/luminumbra_client/core/ScenarioRunnerDrive.cpp")
+                             .read_text(encoding="utf-8"))
+        drive = cpp_block(source, "boolScenarioRunnerImpl::driveSkinnedMeshVisual(")
+        attempt = cpp_block(drive, "if(!skinned_mesh_spawn_attempted)")
+        refused = cpp_block(attempt, "if(!skinned_mesh_visual_target.spawned)")
+        for statement in ("LUMINUMBRA_CORE_ERROR(", "scenario_failed=true;",
+                          "scenario_failure_reason=skinned_mesh_visual_target.failure_reason;",
+                          "exit_code=2;", "glfwSetWindowShouldClose(window,true);"):
+            self.assertIn(statement, refused)
+        self.assertTrue(refused.endswith("returntrue;}"))
+        self.assertLess(attempt.index("SpawnSkinnedMeshVisualEntity("), attempt.index(refused))
+        self.assertLess(drive.index(refused), drive.index("if(scenario_config.wildlife"))
+        self.assertLess(drive.index(refused), drive.index("ApplySkinnedMeshVisualCamera("))
+        dispatch = cpp_block(source, "ScenarioRunnerImpl::onGameStateInGame(")
+        self.assertIn("driveSkinnedMeshVisual(deltaTime)", dispatch)
+        self.assertIn("returnscenario_failed?InGameDrive::kBreakCase:InGameDrive::kHandled;", dispatch)
+        client = compact_cpp((ROOT / "src/luminumbra_client/main_client.cpp")
+                             .read_text(encoding="utf-8"))
+        self.assertIn("returnexit_code;", client)
+
+    def test_preview_deadline_report_failure_preserves_terminal_diagnostic_and_status(self):
+        for name, diagnostic in (("main.cpp", "static-preview"), ("ViewportServe.cpp", "viewport")):
+            with self.subTest(source=name):
+                source = (ROOT / "tools/static_preview" / name).read_text(encoding="utf-8")
+                report = source.index('WriteJson(')
+                catch = source.index("catch (...)", report)
+                reason = cpp_block(source[catch:], "catch (...)")
+                self.assertIn("report is best-effort", reason)
+                self.assertIn("must not prevent the deadline", reason)
+                self.assertIn("exit status 124", reason)
+                terminal = source[source.index(reason, catch) + len(reason):]
+                self.assertRegex(terminal, r'^\s*std::cerr << "' + diagnostic +
+                                 r' watchdog deadline exceeded\\n" << std::flush;\s*std::_Exit\(124\);')
+
+    def test_preview_refusal_report_failure_preserves_primary_error_and_status(self):
+        for name, diagnostic in (("main.cpp", "static-preview"), ("ViewportServe.cpp", "viewport")):
+            with self.subTest(source=name):
+                source = (ROOT / "tools/static_preview" / name).read_text(encoding="utf-8")
+                start = source.index('std::cerr << "' + diagnostic + ' refused: "')
+                refused = source[start:]
+                catch = refused.index("catch (...)")
+                reason = cpp_block(refused[catch:], "catch (...)")
+                self.assertIn("refusal is already on stderr", reason)
+                self.assertIn("must not", reason)
+                self.assertIn("prevent returning status 1", reason)
+                self.assertLess(refused.index('"failure.json"'), catch)
+                self.assertRegex(refused[refused.index(reason, catch) + len(reason):],
+                                 r'^\s*\}?\s*return 1;')
+
+    def test_publication_rollback_exception_has_a_nothrow_cleanup_reason(self):
+        source = (ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp").read_text(
+            encoding="utf-8")
+        destructor = cpp_block(source, "~NewFilePublication()")
+        reason = cpp_block(destructor, "catch (const std::exception&)")
+        self.assertIn("must not throw during stack unwinding", reason)
+        self.assertIn("artifact that cannot be removed", reason)
+        self.assertIn("descriptor and temporary cleanup continue", reason)
+        self.assertLess(destructor.index(reason), destructor.index("::close(m_descriptor)"))
+        self.assertLess(destructor.index("::close(m_descriptor)"),
+                        destructor.index("RemoveTemporaryFile(m_temp)"))
+
+    def test_viewport_instance_builder_borrows_the_prefab_and_retains_each_instance(self):
+        source = compact_cpp((ROOT / "tools/static_preview/ViewportServe.cpp")
+                             .read_text(encoding="utf-8"))
+        # Borrowing removes one shared ownership increment/decrement per rebuild;
+        # every output instance must still retain its own shared ownership.
+        signature = ("std::vector<StaticInstanceDescription>Instances(constJson&state,"
+                     "conststd::shared_ptr<constStaticPrefab>&prefab)")
+        instances = cpp_block(source, signature)
+        self.assertIn("instance.prefab=prefab;", instances)
+        self.assertLess(source.index("Instances(state,candidate)"),
+                        source.index("prefab=std::move(candidate);"))
 
 
 class RegionalEnergySourceContract(unittest.TestCase):
@@ -1220,6 +1701,106 @@ class RegionalEnergySourceContract(unittest.TestCase):
         self.assertIn("if(!can_exchange(lhs,rhs)||!admitted(lhs,rhs))", header)
         self.assertIn("admits(lhs%width_,lhs/width_,rhs%width_,rhs/width_)", header)
         self.assertIn("returndiffuse<EdgeGate>(iterations,diffusion_rate,gate);", source)
+
+
+class StreamingLifecycleSourceContract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.world = compact_cpp((ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+                                .read_text(encoding="utf-8"))
+        cls.index = compact_cpp((ROOT / "src/luminumbra_common/world/ActivationResidencyIndex.h")
+                                .read_text(encoding="utf-8"))
+        cls.native = (ROOT / "test/common/ActivationResidencyIndex_test.cpp").read_text(encoding="utf-8")
+
+    def test_both_census_boundaries_read_exact_transition_counts(self):
+        update = cpp_block(self.world, "voidSHIELD_WorldSystem::update(entt::registry&registry,"
+                           "conststd::vector<Vec3>&anchor_positions,")
+        before = update[update.index("m_last_streaming_budget_stats.active_chunks_before="):]
+        before = before[:before.index("_dbg_split(")]
+        after = update[update.index("m_last_streaming_budget_stats.active_chunks_after="):]
+        after = after[:after.index("m_streaming_telemetry_stats.generation_batches=")]
+        for boundary in (before, after):
+            self.assertEqual(boundary.count("streaming_lifecycle_counts()"), 1)
+            self.assertNotIn("for(", boundary)
+        read = cpp_block(self.world, "SHIELD_WorldSystem::streaming_lifecycle_counts()")
+        self.assertIn("#ifndefNDEBUG", read)
+        self.assertIn("assert(counts==expected)", read)
+        self.assertIn("pending_lod.load(std::memory_order_acquire)>=0", read)
+        # The debug oracle samples one call per window, alternating boundaries,
+        # and always checks the first call.
+        self.assertIn("constexprstd::uint64_tkLifecycleOracleCadence=64;",
+                      compact_cpp((ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.h")
+                                  .read_text(encoding="utf-8")))
+        self.assertIn("call%kLifecycleOracleCadence!=(call/kLifecycleOracleCadence)%2u", read)
+        self.assertLess(read.index("#ifndefNDEBUG"), read.index("m_lifecycle_oracle_calls++"))
+        for match in re.finditer(r"(chunk|item\.chunk)->pending_lod\.store\([^;]+;", self.world):
+            self.assertTrue(self.world[match.end():].startswith(
+                "m_activation_index.observe_lifecycle(*" + match[1] + ");"))
+        state = cpp_block(self.world, "voidSHIELD_WorldSystem::set_renderable_chunk_state(")
+        self.assertIn("chunk.set_state(state)", state)
+        self.assertNotIn("m_activation_index", state)
+        self.assertIn("observe_lifecycle(*chunk)", cpp_block(self.index, "voidinsert("))
+        self.assertIn("adjust_lifecycle(previous->second.mask,false)",
+                      cpp_block(self.index, "voiderase("))
+        self.assertIn("m_lifecycle_counts={}", cpp_block(self.index, "voidclear()"))
+        self.assertIn("++m_counters.lifecycle_chunk_visits", self.index)
+        read_index = cpp_block(self.index, "constLifecycleCounts&lifecycle_counts()")
+        self.assertIn("for(constautoid:m_pending_lifecycle)", read_index)
+        self.assertNotIn("resident_columns()", read_index)
+        self.assertNotIn(":m_columns)", read_index)
+        self.assertIn("TEST(ActivationResidencyIndex, SettledLifecycleReadsVisitOnlyChangedResidents)",
+                      self.native)
+
+    def test_equivalence_and_worker_handoff_use_registered_production_paths(self):
+        # The native old/new oracle must exercise the production census reads,
+        # not only a standalone model that would leave the old full walks live.
+        self.assertEqual(self.world.count("streaming_lifecycle_counts()"), 3)
+        case = cpp_block(compact_cpp(self.native),
+                         "TEST(ActivationResidencyIndex,LifecycleCensusPreservesScriptedSelectionAndOrder)")
+        for expression in ("FullScan(world,anchors,2)", "ExpectLifecycleStats(world)",
+                           "world.generation_queue_prefix(1024)",
+                           "expected[index].coords", "lifecycle_snapshots"):
+            self.assertIn(expression, case)
+        self.assertIn("LifecycleTransitionsMatchCensusIncludingReplacementAndStaleWork", self.native)
+        self.assertIn("DirectStateWritersCoalesceAndRefusalsLeaveCensusUnchanged", self.native)
+        chunk = compact_cpp((ROOT / "src/luminumbra_common/world/Chunk.h").read_text(encoding="utf-8"))
+        chunk_source = compact_cpp((ROOT / "src/luminumbra_common/world/Chunk.cpp")
+                                   .read_text(encoding="utf-8"))
+        setter = cpp_block(chunk, "voidset_state(")
+        self.assertIn("m_state.store(new_state,std::memory_order_release);"
+                      "notify_lifecycle_change();", setter)
+        transition = cpp_block(chunk_source, "boolChunk::try_set_state(")
+        self.assertIn("std::memory_order_acq_rel,std::memory_order_acquire));"
+                      "notify_lifecycle_change();returntrue;", transition)
+        self.assertIn("m_lifecycle_changes->take(m_pending_lifecycle)", self.index)
+        ready = cpp_block(self.world, "boolSHIELD_WorldSystem::EnsureSurfaceReadyNear(")
+        self.assertIn("set_renderable_chunk_state(*chunk,ChunkState::Meshing)", ready)
+        self.assertIn("set_renderable_chunk_state(*chunk,ChunkState::Ready)", ready)
+        self.assertNotIn("observe_lifecycle", ready)
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("common/ActivationResidencyIndex_test.cpp", cmake)
+
+
+class ChunkStateSourceContract(unittest.TestCase):
+    def test_state_access_has_no_mutex_acquisitions(self):
+        header = compact_cpp((ROOT / "src/luminumbra_common/world/Chunk.h")
+                             .read_text(encoding="utf-8"))
+        source = compact_cpp((ROOT / "src/luminumbra_common/world/Chunk.cpp")
+                             .read_text(encoding="utf-8"))
+        self.assertIn("std::atomic<ChunkState>m_state;", header)
+        self.assertNotIn("m_state_mutex", header + source)
+        getter = cpp_block(header, "ChunkStateget_state()const")
+        self.assertIn("m_state.load(std::memory_order_acquire)", getter)
+        transition = cpp_block(source, "boolChunk::try_set_state(")
+        self.assertIn("m_state.load(std::memory_order_acquire)", transition)
+        self.assertIn("m_state.compare_exchange_weak(", transition)
+        for body in (getter, cpp_block(header, "voidset_state("), transition):
+            self.assertNotIn("LUMIN_PROFILE_LOCK", body)
+            self.assertNotIn("lock_guard", body)
+
+    def test_chunk_header_does_not_include_logging(self):
+        header = (ROOT / "src/luminumbra_common/world/Chunk.h").read_text(encoding="utf-8")
+        self.assertNotRegex(header, r'#\s*include\s*[<"](?:[^">]*/)?Log\.h[">]')
 
 
 if __name__ == "__main__":

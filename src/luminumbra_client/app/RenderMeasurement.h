@@ -44,18 +44,19 @@ inline int benchmark_frame_count(int argc, char* argv[]) {
     return count;
 }
 
-inline constexpr std::size_t kPassCount = 11;
-inline constexpr std::array<const char*, kPassCount> kPassNames = {"shadow",
-                                                                   "gbuffer",
-                                                                   "ssao",
-                                                                   "ssao_blur",
-                                                                   "lighting",
-                                                                   "water",
-                                                                   "skybox",
-                                                                   "particle",
-                                                                   "foliage",
-                                                                   "aerial",
-                                                                   "final_blit"};
+inline constexpr std::size_t kLegacyPassCount = 11;
+// Skybox includes both cloud sub-stages; only the first 19 intervals are disjoint.
+inline constexpr std::size_t kSummedPassCount = 19;
+inline constexpr std::size_t kPassCount = 21;
+inline constexpr std::array<const char*, kPassCount> kPassNames = {
+    "shadow",          "gbuffer",       "ssao",
+    "ssao_blur",       "lighting",      "water",
+    "skybox",          "particle",      "foliage",
+    "aerial",          "final_blit",    "depth_blit_to_lighting",
+    "opaque_snapshot", "froxel_inject", "froxel_integrate",
+    "taau_resolve",    "foliage_count", "foliage_prefix",
+    "foliage_emit",    "cloud_dome",    "cloud_composite",
+};
 
 // Mirror tools/perf/perf.py: linear interpolation at (n - 1) * fraction.
 inline double percentile(std::vector<double> values, double fraction) {
@@ -99,6 +100,18 @@ struct FarFrameSample {
     int water_cells_per_side = 0;
     std::optional<float> grass_density_scale;
     std::uint64_t content_identity = 0;
+    const char* authority_kind = "fixture";
+    std::uint64_t world_epoch = 0, committed_generation = 0, serving_committed_generation = 0;
+    std::uint64_t serving_serial = 0, target_serial = 0, manifest_fingerprint = 0;
+    bool latest_target_ready = false;
+    int source_error = 0, capture_error = 0;
+    // Keep measurement storage independent of renderer headers and resources.
+    struct RefreshWork {
+        std::uint64_t source_read_bytes = 0, source_copied_bytes = 0, source_decode_work = 0;
+        std::uint64_t capture_work = 0, admission_work = 0, admission_height_observations = 0;
+        double source_ms = 0;
+    };
+    std::optional<RefreshWork> refresh_work;
     std::size_t generation_pending = 0, meshing_pending = 0, terrain_uploads_pending = 0;
     bool generation_outstanding = false, meshing_outstanding = false;
 };
@@ -172,6 +185,56 @@ private:
     std::size_t count_ = 0;
 };
 
+// Pair for a counter of unknown width: no wrap is assumed, so a non-advancing pair is invalid.
+inline std::optional<double> gpu_timestamp_pair_ms(std::uint64_t begin, std::uint64_t end) {
+    if (end <= begin)
+        return std::nullopt;
+    return static_cast<double>(end - begin) / 1e6;
+}
+
+// Pair for a counter that reports `counter_bits` (1..64) significant bits. Elapsed ticks are
+// taken modulo 2^counter_bits so a pair that crosses a wrap stays valid. Timestamps outside the
+// counter width, an unusable width and a zero elapsed span are unavailable. A full 64-bit
+// nanosecond counter cannot wrap in practice, so a reversed 64-bit pair stays unavailable.
+inline std::optional<double>
+gpu_timestamp_pair_ms(std::uint64_t begin, std::uint64_t end, unsigned counter_bits) {
+    if (counter_bits == 0 || counter_bits > 64)
+        return std::nullopt;
+    const std::uint64_t mask =
+        counter_bits == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << counter_bits) - 1;
+    if ((begin & ~mask) != 0 || (end & ~mask) != 0 || (counter_bits == 64 && end < begin))
+        return std::nullopt;
+    const std::uint64_t elapsed = (end - begin) & mask;
+    if (elapsed == 0)
+        return std::nullopt;
+    return static_cast<double>(elapsed) / 1e6;
+}
+
+// Backends that report their timestamp counter width get wrap-aware pairs; others keep the
+// non-wrapping rule.
+template<class Backend>
+inline constexpr bool kGpuBackendReportsCounterBits =
+    requires(Backend& backend) { backend.counter_bits(); };
+
+// Width to cache once at initialization: the backend's own width, or zero when it reports none.
+template<class Backend>
+inline unsigned gpu_timestamp_backend_counter_bits(Backend& backend) {
+    if constexpr (kGpuBackendReportsCounterBits<Backend>)
+        return static_cast<unsigned>(backend.counter_bits());
+    else
+        return 0;
+}
+
+// The pair rule every backend-driven timer uses, so no site subtracts raw timestamps itself.
+template<class Backend>
+inline std::optional<double>
+gpu_timestamp_backend_pair_ms(std::uint64_t begin, std::uint64_t end, unsigned counter_bits) {
+    if constexpr (kGpuBackendReportsCounterBits<Backend>)
+        return gpu_timestamp_pair_ms(begin, end, counter_bits);
+    else
+        return gpu_timestamp_pair_ms(begin, end);
+}
+
 // Separate opt-in queries leave the legacy timer ring and v2 reporting untouched.
 // A full ring drains its oldest frame before reuse; it never replaces a pending id.
 template<class Backend>
@@ -182,9 +245,12 @@ public:
         , backend_(std::move(backend)) {}
     void initialize() {
         supported_ = backend_.supported();
-        if (supported_)
+        counter_bits_ = 0;
+        if (supported_) {
+            counter_bits_ = gpu_timestamp_backend_counter_bits(backend_);
             for (auto& slot : slots_)
                 backend_.create(slot.queries.data(), slot.queries.size());
+        }
     }
     void begin_frame(std::uint64_t frame) {
         for (auto& slot : slots_)
@@ -239,6 +305,7 @@ public:
             for (auto& slot : slots_)
                 backend_.destroy(slot.queries.data(), slot.queries.size());
         supported_ = false;
+        counter_bits_ = 0;
     }
 
 private:
@@ -269,9 +336,10 @@ private:
                 continue;
             if (!slot.invalid[pass])
                 sample.passes[pass] = slot.accumulated[pass];
-            complete = complete && sample.passes[pass].has_value();
-            if (sample.passes[pass])
-                sum += *sample.passes[pass];
+            const auto& pass_sample = sample.passes[pass];
+            complete = complete && pass_sample.has_value();
+            if (pass < kSummedPassCount && pass_sample)
+                sum += *pass_sample;
         }
         if (complete)
             sample.passSum = sum;
@@ -280,9 +348,7 @@ private:
     std::optional<double> read_interval(const Slot& slot, std::size_t offset) {
         const auto begin = backend_.result(slot.queries[offset]);
         const auto end = backend_.result(slot.queries[offset + 1]);
-        if (end < begin)
-            return std::nullopt;
-        return static_cast<double>(end - begin) / 1.0e6;
+        return gpu_timestamp_backend_pair_ms<Backend>(begin, end, counter_bits_);
     }
     void accumulate_passes(Slot& slot) {
         for (std::size_t pass = 0; pass < slot.begun.size(); ++pass) {
@@ -306,6 +372,7 @@ private:
     }
     SampleRing& samples_;
     Backend backend_;
+    unsigned counter_bits_ = 0;
     std::array<Slot, 8> slots_{};
     Slot* active_ = nullptr;
     bool supported_ = false;

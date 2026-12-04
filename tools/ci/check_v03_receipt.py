@@ -12,9 +12,18 @@ The root must also resolve within the receipt directory and contain no ".."
 components using either separator. Traversal and symlink escapes are rejected.
 Passing net_soak sections require nonempty required_tests
 and discovered_tests lists; skipped_tests must be a nonnegative integer.
+Passing audio_off sections require runtime_snapshots with ordinary, no_audio and
+no_audio_reversed runs, each {exit_code, timed_out, state}. The state must contain
+the producer's luminumbra.audio_acceptance.v1 observations; see audio-release-policy.md.
 Each required section yields one
 check whose id is the section name. Sections not in REQUIRED_SECTIONS yield an "unknown_section:<name>"
 check that is always unevaluated, so they never make the overall verdict pass.
+
+Schema "luminumbra.v03_acceptance.v2" requires release "v0.3.2", a full candidate
+revision and a far_budget section. Evaluation also requires an independently
+supplied owner budget approval and expected revision. Use --require-version
+v0.3.2 to refuse a legacy receipt at a v0.3.2 gate. The native v1 driver remains
+available for historical receipts; it does not qualify v0.3.2.
 
 Exit codes: 0 pass, 1 fail, 2 invalid input, 3 unevaluated.
 """
@@ -27,6 +36,7 @@ import sys
 from pathlib import Path, PureWindowsPath
 
 INPUT_SCHEMA = "luminumbra.v03_acceptance.v1"
+INPUT_SCHEMA_V032 = "luminumbra.v03_acceptance.v2"
 VERDICT_SCHEMA = "luminumbra.v03_acceptance_verdict.v1"
 REQUIRED_SECTIONS = (
     "render_qualification",
@@ -51,6 +61,141 @@ EXIT_CODES = {PASS: EXIT_PASS, FAIL: EXIT_FAIL, UNEVALUATED: EXIT_UNEVALUATED}
 
 class InputError(Exception):
     """Invalid input: unreadable file, not JSON, wrong schema or sections shape."""
+
+
+class AudioEvidenceError(Exception):
+    """A runtime observation cannot qualify amended audio acceptance."""
+
+
+def _audio_match(actual, expected, path: str) -> None:
+    # Only traverse the fixed v1 contract, never arbitrary receipt subtrees.
+    if isinstance(expected, dict):
+        if not isinstance(actual, dict):
+            raise AudioEvidenceError(f"{path}: expected object")
+        for key, value in expected.items():
+            if key not in actual:
+                raise AudioEvidenceError(f"{path}.{key}: missing key")
+            _audio_match(actual[key], value, f"{path}.{key}")
+    elif type(actual) is not type(expected) or actual != expected:
+        raise AudioEvidenceError(f"{path}: expected {expected!r} ({type(expected).__name__})")
+
+
+_AUDIO_VOLUME_KEYS = frozenset(("master", "music", "sfx"))
+# Exact key sets of the luminumbra.audio_acceptance.v1 objects (AudioAcceptance.h).
+# Unknown or extra observations refuse rather than being ignored.
+_AUDIO_OBJECT_KEYS = {
+    "": frozenset(("schema", "resolution", "backend", "saved_volumes", "controls", "telemetry",
+                   "no_audio_precedence", "controls_disabled")),
+    "resolution": frozenset(("no_audio_requested", "enable_audio_requested", "requested_mode",
+                             "resolved_mode", "reason")),
+    "backend": frozenset(("playback_enabled", "engine_initialized", "device_started", "routing")),
+    "backend.routing": frozenset(("sfx", "ambient", "events", "ui")),
+    "saved_volumes": frozenset(("loaded", "in_effect", "unchanged", "playback_gains")),
+    "controls": frozenset(("observed", "present", "disabled_count", "match_playback")),
+    "telemetry": frozenset(("opt_in_requested", "enabled", "retained_requests", "opt_in_only")),
+}
+
+
+def _audio_exact_keys(value, allowed: frozenset, path: str) -> None:
+    if not isinstance(value, dict):
+        raise AudioEvidenceError(f"{path}: expected object")
+    unknown = sorted(key for key in value if key not in allowed)
+    if unknown:
+        raise AudioEvidenceError(f"{path}.{unknown[0]}: unknown key")
+
+
+def _audio_schema_keys(audio: dict, path: str) -> None:
+    for subpath, allowed in _AUDIO_OBJECT_KEYS.items():
+        value = audio
+        for part in subpath.split(".") if subpath else ():
+            value = value[part]
+        _audio_exact_keys(value, allowed, f"{path}.{subpath}" if subpath else path)
+
+
+def _audio_volumes(value, path: str) -> dict:
+    if not isinstance(value, dict):
+        raise AudioEvidenceError(f"{path}: expected observed volumes object")
+    _audio_exact_keys(value, _AUDIO_VOLUME_KEYS, path)
+    for channel in ("master", "music", "sfx"):
+        if channel not in value:
+            raise AudioEvidenceError(f"{path}.{channel}: missing key")
+        level = value[channel]
+        # The chained range comparison also rejects NaN, infinities and huge JSON integers,
+        # without converting an integer to float (math.isfinite would overflow on 10**400).
+        if type(level) not in (int, float) or not 0 < level <= 1:
+            raise AudioEvidenceError(f"{path}.{channel}: expected finite nonzero level in (0, 1]")
+    return {channel: value[channel] for channel in ("master", "music", "sfx")}
+
+
+def _audio_telemetry(value, path: str, ordinary: bool) -> None:
+    _audio_match(value, {"opt_in_only": True}, path)
+    for key in ("opt_in_requested", "enabled", "retained_requests"):
+        if key not in value:
+            raise AudioEvidenceError(f"{path}.{key}: missing key")
+    for key in ("opt_in_requested", "enabled"):
+        if type(value[key]) is not bool:
+            raise AudioEvidenceError(f"{path}.{key}: expected boolean")
+    retained = value["retained_requests"]
+    if not _is_int(retained) or retained < 0:
+        raise AudioEvidenceError(f"{path}.retained_requests: expected nonnegative integer")
+    opted_in = value["opt_in_requested"]
+    if ordinary and opted_in:
+        raise AudioEvidenceError(f"{path}.opt_in_requested: ordinary startup must not opt in")
+    if not opted_in and (value["enabled"] or retained != 0):
+        raise AudioEvidenceError(f"{path}: telemetry or retained requests without opt-in")
+
+
+def _check_audio(section: dict) -> None:
+    snapshots = section.get("runtime_snapshots")
+    if not isinstance(snapshots, dict):
+        raise AudioEvidenceError(
+            "missing or malformed runtime_snapshots; stale default-off-only evidence cannot qualify")
+    saved = None
+    # Three sessions: ordinary startup and explicit suppression in both flag orders.
+    for role in ("ordinary", "no_audio", "no_audio_reversed"):
+        if role not in snapshots:
+            raise AudioEvidenceError(f"runtime_snapshots.{role}: missing key")
+        run = snapshots[role]
+        path = f"runtime_snapshots.{role}"
+        _audio_match(run, {"exit_code": 0, "timed_out": False, "state": {
+            "schema": "luminumbra.runtime_state.v1", "audio_acceptance": {}}}, path)
+        audio = run["state"]["audio_acceptance"]
+        path += ".state.audio_acceptance"
+        playback = role == "ordinary"
+        _audio_match(audio, {
+            "schema": "luminumbra.audio_acceptance.v1",
+            "resolution": {"no_audio_requested": not playback,
+                           "enable_audio_requested": not playback,
+                           "requested_mode": "device" if playback else "null",
+                           "resolved_mode": "device" if playback else "null",
+                           "reason": "default" if playback else "flag"},
+            "backend": {"playback_enabled": playback, "engine_initialized": playback,
+                        "device_started": playback,
+                        "routing": {key: playback for key in ("sfx", "ambient", "events", "ui")}},
+            "saved_volumes": {"unchanged": True},
+            "controls": {"observed": True, "present": 3,
+                         "disabled_count": 0 if playback else 3, "match_playback": True},
+            "telemetry": {},
+            "no_audio_precedence": None if playback else True,
+            "controls_disabled": not playback,
+        }, path)
+        _audio_schema_keys(audio, path)
+        volumes = audio["saved_volumes"]
+        for key in ("loaded", "in_effect", "playback_gains"):
+            if key not in volumes:
+                raise AudioEvidenceError(f"{path}.saved_volumes.{key}: missing key")
+        loaded = _audio_volumes(volumes["loaded"], f"{path}.saved_volumes.loaded")
+        current = _audio_volumes(volumes["in_effect"], f"{path}.saved_volumes.in_effect")
+        if loaded != current or (saved is not None and loaded != saved):
+            raise AudioEvidenceError(f"{path}.saved_volumes: saved volumes changed")
+        saved = loaded
+        if playback:
+            gains = _audio_volumes(volumes["playback_gains"], f"{path}.saved_volumes.playback_gains")
+            if gains != loaded:
+                raise AudioEvidenceError(f"{path}.saved_volumes.playback_gains: differs from saved volumes")
+        elif volumes["playback_gains"] is not None:
+            raise AudioEvidenceError(f"{path}.saved_volumes.playback_gains: expected explicit null")
+        _audio_telemetry(audio["telemetry"], f"{path}.telemetry", playback)
 
 
 def _result(check_id: str, verdict: str, detail: str) -> dict:
@@ -129,7 +274,13 @@ def _check_section(name: str, section, evidence_root: Path) -> dict:
             return _result(name, FAIL, "malformed evidence")
         if not evidence:
             return _result(name, UNEVALUATED, "pass without evidence")
-        return _check_evidence(name, evidence, evidence_root)
+        result = _check_evidence(name, evidence, evidence_root)
+        if result["verdict"] == PASS and name == "audio_off":
+            try:
+                _check_audio(section)
+            except AudioEvidenceError as error:
+                return _result(name, FAIL, str(error))
+        return result
     return _result(name, FAIL, f"unknown status: {status!r}")
 
 
@@ -142,7 +293,34 @@ def _overall(checks: list) -> str:
     return PASS
 
 
-def evaluate(receipt, receipt_dir=None) -> dict:
+def _budget_tools():
+    # Resolve sibling modules explicitly for python -I, including callers whose
+    # working directory is outside the checkout.
+    directory = str(Path(__file__).resolve().parents[1] / "perf")
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
+    import far_budget
+    return far_budget
+
+
+def _check_budget(receipt, evidence_root, approval, expected_revision):
+    section = receipt["sections"].get("far_budget")
+    if section is None:
+        return _result("far_budget", FAIL, "required budget evidence absent")
+    result = _check_section("far_budget", section, evidence_root)
+    if result["verdict"] != PASS:
+        return result
+    try:
+        if receipt.get("release") != "v0.3.2" or receipt.get("revision") != expected_revision:
+            raise ValueError("v0.3.2 release or expected candidate revision mismatch")
+        _budget_tools().qualify_receipt(section, evidence_root, approval, expected_revision)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RuntimeError) as error:
+        return _result("far_budget", FAIL, "budget evidence refused: " + str(error))
+    return _result("far_budget", PASS, "complete budget evidence matches independently approved candidate")
+
+
+def evaluate(receipt, receipt_dir=None, *, budget_approval=None, expected_revision=None,
+             require_version=None) -> dict:
     """Return the verdict dict for a parsed receipt.
 
     Raises InputError when the receipt is not an object with the right schema
@@ -152,8 +330,14 @@ def evaluate(receipt, receipt_dir=None) -> dict:
     """
     if not isinstance(receipt, dict):
         raise InputError("malformed receipt: top level is not a JSON object")
-    if receipt.get("schema") != INPUT_SCHEMA:
+    schema = receipt.get("schema")
+    if schema not in (INPUT_SCHEMA, INPUT_SCHEMA_V032):
         raise InputError(f"unsupported receipt schema: {receipt.get('schema')!r}")
+    versioned_gate = (require_version is not None or expected_revision is not None or
+                      budget_approval is not None or receipt.get("release") == "v0.3.2")
+    if ((require_version is not None and require_version != "v0.3.2") or
+            (versioned_gate and schema != INPUT_SCHEMA_V032)):
+        raise InputError("v0.3.2 requires a version 2 receipt; v1 cannot qualify this release")
     if "revision" in receipt and not isinstance(receipt["revision"], str):
         raise InputError("malformed receipt: revision must be a string")
     sections = receipt.get("sections")
@@ -186,8 +370,12 @@ def evaluate(receipt, receipt_dir=None) -> dict:
             checks.append(_result(name, UNEVALUATED, "section absent"))
         else:
             checks.append(_check_section(name, sections[name], evidence_root))
+    required = REQUIRED_SECTIONS
+    if schema == INPUT_SCHEMA_V032:
+        checks.append(_check_budget(receipt, evidence_root, budget_approval, expected_revision))
+        required = (*required, "far_budget")
     for name in sorted(sections):
-        if name not in REQUIRED_SECTIONS:
+        if name not in required:
             checks.append(
                 _result(
                     f"unknown_section:{name}",
@@ -201,8 +389,10 @@ def evaluate(receipt, receipt_dir=None) -> dict:
 def load_receipt(path) -> object:
     """Read and parse the receipt file; structural checks happen in evaluate."""
     try:
-        with open(path, "r", encoding="utf-8") as handle:
-            return json.load(handle)
+        budget = _budget_tools()
+        selected = Path(path).absolute()
+        return budget.decode(budget.fixture_paths.read_bytes(
+            selected.parent, selected, limit=budget.MAX_INDEX_BYTES))
     except OSError as error:
         raise InputError(f"cannot read receipt {path}: {error}") from error
     except ValueError as error:
@@ -219,13 +409,24 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Check a v0.3 acceptance receipt.")
     parser.add_argument("receipt")
     parser.add_argument("--verdict-out")
+    parser.add_argument("--require-version", choices=("v0.3.2",))
+    parser.add_argument("--expected-revision", help="Full candidate commit, supplied independently of the receipt")
+    parser.add_argument("--budget-approval", type=Path, help="Independently owner-reviewed budget approval JSON")
     try:
         args = parser.parse_args(argv)
     except SystemExit as error:
         return error.code if isinstance(error.code, int) else EXIT_INVALID
     try:
-        verdict = evaluate(load_receipt(args.receipt), Path(args.receipt).absolute().parent)
-    except InputError as error:
+        approval = None
+        if args.budget_approval is not None:
+            budget = _budget_tools()
+            selected = args.budget_approval.absolute()
+            approval = budget.decode(budget.fixture_paths.read_bytes(
+                selected.parent, selected, limit=budget.MAX_MATRIX_BYTES))
+        verdict = evaluate(load_receipt(args.receipt), Path(args.receipt).absolute().parent,
+                           budget_approval=approval, expected_revision=args.expected_revision,
+                           require_version=args.require_version)
+    except (InputError, OSError, ValueError, RuntimeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return EXIT_INVALID
     if args.verdict_out is not None:

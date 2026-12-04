@@ -254,7 +254,9 @@ TEST(TraversalIdentity, EveryConsumerRefusesInvalidIdentityBeforeStateOrPublicat
             // Keep earlier publications and make new writes observable if validation is late.
             for (const auto entity : entities) {
                 registry.get<Comp::MortalComponent>(entity).dead = 0;
-                registry.get<Comp::DecayComponent>(entity) = Comp::DecayComponent{};
+                // replace() notifies the live decomposition roster; a raw assignment would
+                // leave finished entities off it and skip the invalid participant.
+                registry.replace<Comp::DecayComponent>(entity, Comp::DecayComponent{});
             }
             auto& identity = registry.get<Comp::SimulationIdentityComponent>(entities[1]);
             switch (invalid) {

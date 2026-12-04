@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
+#include "luminumbra_common/core/DeterministicRng.h"
 #include "luminumbra_common/fields/FieldPageState.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -9,6 +11,8 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -58,6 +62,208 @@ void WriteU(std::string& bytes, std::size_t offset, std::uint64_t value, std::si
 void Reseal(std::string& bytes) {
     const std::size_t footer = bytes.size() - 8;
     WriteU(bytes, footer, Fnv(std::string_view(bytes).substr(0, footer)), 8);
+}
+
+// Independent transliteration of the scheduled two-pass algorithm before issue #1441.
+// It deliberately retains the per-cell lookups and computes into its own page copy.
+struct ReferenceCellSlot {
+    FieldPageKey key;
+    std::size_t index = 0;
+};
+
+ReferenceCellSlot ReferenceSlotOf(std::int32_t cell_x, std::int32_t cell_z) {
+    constexpr auto span = FieldPageState::kPageCells;
+    auto page_x = cell_x / span;
+    auto page_z = cell_z / span;
+    if (cell_x % span < 0) {
+        --page_x;
+    }
+    if (cell_z % span < 0) {
+        --page_z;
+    }
+    return {{page_x, page_z},
+            static_cast<std::size_t>((cell_z - page_z * span) * span + cell_x - page_x * span)};
+}
+
+bool ReferenceCellBit(const FieldPage& page, std::size_t index) {
+    return ((page.mask[index / 64] >> (index % 64)) & 1U) != 0;
+}
+
+const FieldPage* ReferenceInitializedPage(const std::map<FieldPageKey, FieldPage>& pages,
+                                          const ReferenceCellSlot& slot) {
+    const auto found = pages.find(slot.key);
+    if (found == pages.end() || !ReferenceCellBit(found->second, slot.index)) {
+        return nullptr;
+    }
+    return &found->second;
+}
+
+// The original activation algorithm, with pages copied from public accessors.
+// Keeping its per-cell set/map operations makes this independent of page traversal.
+struct ReferenceActivation {
+    std::map<FieldPageKey, FieldPage> pages;
+    const std::map<FieldPageKey, FieldPage>* base = nullptr;
+    std::size_t new_pages = 0;
+
+    bool activate(RegionKey key, std::uint64_t world_seed, std::uint64_t tick) {
+        const auto cells = FieldPageState::cells_of_region(key);
+        const auto& source = base ? *base : pages;
+        std::set<FieldPageKey> missing;
+        for (const auto& [x, z] : cells) {
+            const auto slot = ReferenceSlotOf(x, z);
+            if (!pages.contains(slot.key) && !source.contains(slot.key)) {
+                missing.insert(slot.key);
+            }
+        }
+        constexpr auto cap = FieldPageState::kMaxPages;
+        if (source.size() > cap || new_pages > cap - source.size() ||
+            missing.size() > cap - source.size() - new_pages) {
+            return false;
+        }
+        std::map<FieldPageKey, FieldPage> admitted;
+        for (const auto& [x, z] : cells) {
+            const auto slot = ReferenceSlotOf(x, z);
+            if (pages.contains(slot.key) || admitted.contains(slot.key)) {
+                continue;
+            }
+            const auto found = source.find(slot.key);
+            admitted.emplace(slot.key, found == source.end() ? FieldPage{} : found->second);
+        }
+        pages.merge(admitted);
+        if (base) {
+            new_pages += missing.size();
+        }
+        for (const auto& [x, z] : cells) {
+            const auto slot = ReferenceSlotOf(x, z);
+            if (ReferenceInitializedPage(pages, slot)) {
+                continue;
+            }
+            auto& page = pages.at(slot.key);
+            page.mask[slot.index / 64] |= std::uint64_t{1} << (slot.index % 64);
+            for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
+                page.cells[static_cast<std::size_t>(channel)][slot.index] =
+                    FieldPageState::seed_value(
+                        world_seed, channel, x, z, tick / FieldPageState::kCadenceTicks);
+            }
+        }
+        return true;
+    }
+
+    std::size_t initialized_count(RegionKey owner) const {
+        std::size_t count = 0;
+        for (const auto& [x, z] : FieldPageState::cells_of_region(owner)) {
+            count += static_cast<std::size_t>(
+                ReferenceInitializedPage(pages, ReferenceSlotOf(x, z)) != nullptr);
+        }
+        return count;
+    }
+};
+
+std::int32_t ReferenceChannelValue(int channel, std::uint16_t word) {
+    return channel < 2 ? static_cast<std::int32_t>(std::bit_cast<std::int16_t>(word))
+                       : static_cast<std::int32_t>(word);
+}
+
+struct ReferenceScheduledResult {
+    std::map<FieldPageKey, FieldPage> pages;
+    std::map<RegionKey, std::uint64_t> work;
+};
+
+ReferenceScheduledResult
+ReferenceScheduledStep(const FieldPageState& candidate,
+                       const std::map<RegionKey, ActiveRegionRecord>& records,
+                       std::span<const RegionKey> due,
+                       std::uint64_t world_seed,
+                       std::uint64_t tick,
+                       const FieldPageState& previous_tick) {
+    constexpr auto kPageCells = FieldPageState::kPageCells;
+    constexpr auto kChannels = FieldPageState::kChannels;
+    constexpr auto kCadenceTicks = FieldPageState::kCadenceTicks;
+    constexpr auto kRelaxShift = FieldPageState::kRelaxShift;
+    const auto region_of_cell = FieldPageState::region_of_cell;
+    const auto seed_value = FieldPageState::seed_value;
+    ReferenceScheduledResult result{.pages = candidate.pages(), .work = {}};
+    const auto& previous = previous_tick.pages();
+    const std::set<RegionKey> due_keys(due.begin(), due.end());
+    auto& work = result.work;
+    const auto eligible = [&records](RegionKey owner) {
+        const auto found = records.find(owner);
+        return found != records.end() && found->second.state != RegionState::Frozen;
+    };
+    // Seed relaxation uses only the sealed old values, even when an adjacent region's
+    // interior phase differs. No consumer observes a partially updated neighbour.
+    for (const auto& [page_key, old_page] : previous) {
+        for (std::size_t i = 0; i < FieldPage::kCells; ++i) {
+            if (!ReferenceCellBit(old_page, i))
+                continue;
+            const auto x = page_key.x * kPageCells + static_cast<std::int32_t>(i % kPageCells);
+            const auto z = page_key.z * kPageCells + static_cast<std::int32_t>(i / kPageCells);
+            const RegionKey owner = region_of_cell(x, z);
+            if (!eligible(owner) || !due_keys.contains(owner))
+                continue;
+            FieldPage& page = result.pages.at(page_key);
+            for (int channel = 0; channel < kChannels; ++channel)
+                page.cells[static_cast<std::size_t>(channel)][i] = static_cast<std::uint16_t>(
+                    ReferenceChannelValue(channel,
+                                          old_page.cells[static_cast<std::size_t>(channel)][i]) +
+                    ((ReferenceChannelValue(
+                          channel, seed_value(world_seed, channel, x, z, tick / kCadenceTicks)) -
+                      ReferenceChannelValue(
+                          channel, old_page.cells[static_cast<std::size_t>(channel)][i])) >>
+                     kRelaxShift));
+            ++work[owner];
+        }
+    }
+    // Visit every undirected edge once, in page/cell order, and transfer equal/opposite
+    // integer fluxes. The 1/32 edge coefficient plus 1/16 relaxation is a bounded convex
+    // update, so all intermediate and final concentrations remain representable as u16.
+    for (const auto& [page_key, old_page] : previous) {
+        for (std::size_t i = 0; i < FieldPage::kCells; ++i) {
+            if (!ReferenceCellBit(old_page, i))
+                continue;
+            const auto x = page_key.x * kPageCells + static_cast<std::int32_t>(i % kPageCells);
+            const auto z = page_key.z * kPageCells + static_cast<std::int32_t>(i / kPageCells);
+            const RegionKey owner = region_of_cell(x, z);
+            if (!eligible(owner))
+                continue;
+            for (const auto& [dx, dz] : {std::pair{1, 0}, std::pair{0, 1}}) {
+                const ReferenceCellSlot neighbour = ReferenceSlotOf(x + dx, z + dz);
+                const auto* old_neighbour = ReferenceInitializedPage(previous, neighbour);
+                const RegionKey other = region_of_cell(x + dx, z + dz);
+                if (!old_neighbour || !eligible(other))
+                    continue;
+                if (owner == other) {
+                    if (!due_keys.contains(owner))
+                        continue;
+                } else {
+                    const auto shift =
+                        std::max(records.at(owner).cadence_shift, records.at(other).cadence_shift);
+                    if (shift >= 63 || (tick & ((std::uint64_t{1} << shift) - 1)) != 0)
+                        continue;
+                }
+                auto& here = result.pages.at(page_key);
+                auto& there = result.pages.at(neighbour.key);
+                for (int channel = 0; channel < kChannels; ++channel) {
+                    const auto difference =
+                        ReferenceChannelValue(
+                            channel,
+                            old_neighbour
+                                ->cells[static_cast<std::size_t>(channel)][neighbour.index]) -
+                        ReferenceChannelValue(channel,
+                                              old_page.cells[static_cast<std::size_t>(channel)][i]);
+                    const auto flux = difference / 32;
+                    here.cells[static_cast<std::size_t>(channel)][i] = static_cast<std::uint16_t>(
+                        here.cells[static_cast<std::size_t>(channel)][i] + flux);
+                    there.cells[static_cast<std::size_t>(channel)][neighbour.index] =
+                        static_cast<std::uint16_t>(
+                            there.cells[static_cast<std::size_t>(channel)][neighbour.index] - flux);
+                }
+                ++work[owner];
+                ++work[other];
+            }
+        }
+    }
+    return result;
 }
 
 // Region {0,0} at tick 0: 441 cells on four pages (0,0), (0,1), (1,0), (1,1).
@@ -345,9 +551,250 @@ TEST(FieldPageStateTest, NeighbouringRegionsPartitionTheCellRectangle) {
 }
 
 TEST(FieldPageStateTest, SeedValueGoldensAreStable) {
-    EXPECT_EQ(FieldPageState::seed_value(1337, 0, 0, 0, 0), 7333);
+    EXPECT_EQ(FieldPageState::seed_value(1337, 0, 0, 0, 0), 1630);
     EXPECT_EQ(FieldPageState::seed_value(1337, 4, -1, 5, 3), 39276);
-    EXPECT_EQ(FieldPageState::seed_value(4294967295ULL, 2, 699050, -699051, 123456789ULL), 29741);
+    EXPECT_EQ(FieldPageState::seed_value(4294967295ULL, 2, 699050, -699051, 123456789ULL), 65535);
+}
+
+TEST(FieldPageStateTest, SeedValueMatchesAllChannelLatticeReference) {
+    const auto fin = [](std::uint64_t value) {
+        std::uint64_t z = value + 0x9E3779B97F4A7C15ULL;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+    const auto smooth = [](std::int64_t fraction) {
+        return (((fraction * fraction) >> 16) * ((3LL << 16) - 2 * fraction)) >> 16;
+    };
+    const auto lerp = [](std::int64_t a, std::int64_t b, std::int64_t weight) {
+        return a + (((b - a) * weight) >> 16);
+    };
+    const auto word = [](int channel, std::int64_t value) {
+        const auto stretched =
+            std::clamp(32768 + (value - 32768) * 2, std::int64_t{0}, std::int64_t{65535});
+        if (channel < 2) {
+            const auto wind = std::clamp(
+                ((stretched - 32768) * 53) >> 8, std::int64_t{-32768}, std::int64_t{32767});
+            return static_cast<std::uint16_t>(static_cast<std::int16_t>(wind));
+        }
+        return static_cast<std::uint16_t>(stretched);
+    };
+    const auto floor_div = [](std::int64_t value, std::int64_t divisor) {
+        std::int64_t quotient = value / divisor;
+        if (value % divisor != 0 && value < 0) {
+            --quotient;
+        }
+        return quotient;
+    };
+    // Retain the original four-channel prefixes, corners and interpolated rows.
+    const auto reference = [&](std::uint64_t world_seed,
+                               std::int32_t cell_x,
+                               std::int32_t cell_z,
+                               std::uint64_t epoch) {
+        const auto first = fin(world_seed + FieldPageState::kSeedOffset);
+        const auto charge = fin(first ^ 4);
+        const auto domain = fin(first ^ FieldPageState::kWeatherDomain);
+        std::array<std::uint64_t, 4> weather{};
+        for (std::size_t channel = 0; channel < weather.size(); ++channel) {
+            weather[channel] = fin(domain ^ channel);
+        }
+        const auto x = floor_div(cell_x, FieldPageState::kWeatherLatticeCells);
+        const auto z = floor_div(cell_z, FieldPageState::kWeatherLatticeCells);
+        const auto time_node = epoch / FieldPageState::kWeatherEpochSpan;
+        const auto weight =
+            smooth(static_cast<std::int64_t>(((epoch % FieldPageState::kWeatherEpochSpan) << 16) /
+                                             FieldPageState::kWeatherEpochSpan));
+        std::array<std::array<std::int64_t, 4>, 4> corners{};
+        for (std::size_t channel = 0; channel < weather.size(); ++channel) {
+            for (int dz = 0; dz < 2; ++dz) {
+                for (int dx = 0; dx < 2; ++dx) {
+                    const auto x_bits =
+                        static_cast<std::uint64_t>(static_cast<std::uint32_t>(x + dx));
+                    const auto z_bits =
+                        static_cast<std::uint64_t>(static_cast<std::uint32_t>(z + dz));
+                    const auto spatial = fin(fin(weather[channel] ^ x_bits) ^ z_bits);
+                    const auto a = static_cast<std::int64_t>(fin(spatial ^ time_node) >> 48);
+                    const auto b = static_cast<std::int64_t>(fin(spatial ^ (time_node + 1)) >> 48);
+                    corners[channel][static_cast<std::size_t>(dz * 2 + dx)] = lerp(a, b, weight);
+                }
+            }
+        }
+        const auto x_weight = smooth((cell_x - x * FieldPageState::kWeatherLatticeCells) << 10);
+        std::array<std::array<std::int64_t, 2>, 4> rows{};
+        for (std::size_t channel = 0; channel < weather.size(); ++channel) {
+            rows[channel] = {lerp(corners[channel][0], corners[channel][1], x_weight),
+                             lerp(corners[channel][2], corners[channel][3], x_weight)};
+        }
+        const auto z_weight = smooth((cell_z - z * FieldPageState::kWeatherLatticeCells) << 10);
+        std::array<std::uint16_t, 5> result{};
+        for (std::size_t channel = 0; channel < weather.size(); ++channel) {
+            result[channel] =
+                word(static_cast<int>(channel), lerp(rows[channel][0], rows[channel][1], z_weight));
+        }
+        const auto x_bits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(cell_x));
+        const auto z_bits = static_cast<std::uint64_t>(static_cast<std::uint32_t>(cell_z));
+        result[4] =
+            static_cast<std::uint16_t>(fin(fin(fin(charge ^ x_bits) ^ z_bits) ^ epoch) >> 48);
+        return result;
+    };
+
+    constexpr auto span = static_cast<std::int32_t>(FieldPageState::kWeatherLatticeCells);
+    constexpr std::array<std::int32_t, 24> coordinates{std::numeric_limits<std::int32_t>::min(),
+                                                       std::numeric_limits<std::int32_t>::min() + 1,
+                                                       kMin,
+                                                       kMin + 1,
+                                                       -2 * span - 1,
+                                                       -2 * span,
+                                                       -2 * span + 1,
+                                                       -span - 1,
+                                                       -span,
+                                                       -span + 1,
+                                                       -1,
+                                                       0,
+                                                       1,
+                                                       span - 1,
+                                                       span,
+                                                       span + 1,
+                                                       2 * span - 1,
+                                                       2 * span,
+                                                       2 * span + 1,
+                                                       kMax - 1,
+                                                       kMax,
+                                                       std::numeric_limits<std::int32_t>::max() - 1,
+                                                       std::numeric_limits<std::int32_t>::max(),
+                                                       kMin - 1};
+    // 576 boundary pairs plus 512 deterministic generated pairs.
+    std::array<Cell, coordinates.size() * coordinates.size() + 512> cells{};
+    std::size_t count = 0;
+    for (const auto x : coordinates) {
+        for (const auto z : coordinates) {
+            cells[count++] = {x, z};
+        }
+    }
+    std::uint64_t state = 0;
+    const auto coordinate = [&] {
+        state += 0x9E3779B97F4A7C15ULL;
+        constexpr auto range =
+            static_cast<std::uint64_t>(static_cast<std::int64_t>(kMax) - kMin + 1);
+        return static_cast<std::int32_t>(static_cast<std::int64_t>(fin(state) % range) + kMin);
+    };
+    while (count < cells.size()) {
+        const auto x = coordinate();
+        const auto z = coordinate();
+        cells[count++] = {x, z};
+    }
+    constexpr std::array<std::uint64_t, 4> seeds{
+        0, 1337, 4294967295ULL, std::numeric_limits<std::uint64_t>::max()};
+    constexpr auto time_span = FieldPageState::kWeatherEpochSpan;
+    constexpr std::array<std::uint64_t, 12> epochs{0,
+                                                   1,
+                                                   time_span - 1,
+                                                   time_span,
+                                                   time_span + 1,
+                                                   2 * time_span - 1,
+                                                   2 * time_span,
+                                                   3 * time_span + 17,
+                                                   123456789,
+                                                   std::uint64_t{1} << 32,
+                                                   std::numeric_limits<std::uint64_t>::max() - 1,
+                                                   std::numeric_limits<std::uint64_t>::max()};
+    for (const auto seed : seeds) {
+        for (const auto epoch : epochs) {
+            SCOPED_TRACE(::testing::Message() << seed << ':' << epoch);
+            for (const auto& [x, z] : cells) {
+                const auto expected = reference(seed, x, z, epoch);
+                for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
+                    EXPECT_EQ(FieldPageState::seed_value(seed, channel, x, z, epoch),
+                              expected[static_cast<std::size_t>(channel)])
+                        << "channel=" << channel << " x=" << x << " z=" << z;
+                }
+            }
+        }
+    }
+}
+
+TEST(FieldPageStateTest, WeatherLatticeGoldensPinInterpolationAndSignedWind) {
+    struct Golden {
+        std::int32_t x, z;
+        std::uint64_t epoch;
+        std::array<std::uint16_t, 5> words;
+    };
+    // Independent integer reference, including negative floor division, both time
+    // nodes, spatial boundaries, stretching/clamping and signed wind conversion.
+    constexpr std::array<Golden, 6> goldens{{{-65, 63, 6749, {58752, 3717, 52652, 0, 41548}},
+                                             {-64, 64, 6750, {58752, 3729, 52712, 0, 9588}},
+                                             {-1, -65, 6751, {6783, 4093, 0, 64580, 18586}},
+                                             {0, -64, 1234, {2549, 58752, 53880, 19294, 874}},
+                                             {63, -1, 9876, {65292, 6783, 39592, 65535, 57257}},
+                                             {64, 0, 20250, {58752, 59808, 0, 5960, 48621}}}};
+    for (const auto& golden : goldens) {
+        for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
+            EXPECT_EQ(FieldPageState::seed_value(kSeed, channel, golden.x, golden.z, golden.epoch),
+                      golden.words[static_cast<std::size_t>(channel)]);
+        }
+    }
+}
+
+TEST(FieldPageStateTest, RegionalSeedStreamsKeepOffsetsAndChargeValues) {
+    EXPECT_EQ(FieldPageState::kSeedOffset, 39u);
+    EXPECT_EQ(FieldPageState::kWeatherSeedOffset, 40u);
+    // Weather uses its lattice domain; charge retains the original ambient hash.
+    EXPECT_EQ(FieldPageState::seed_value(1337, 0, 0, 0, 0), 1630);
+    EXPECT_EQ(FieldPageState::seed_value(1337, 4, -1, 5, 3), 39276);
+    EXPECT_EQ(FieldPageState::seed_value(4294967295ULL, 2, 699050, -699051, 123456789ULL), 65535);
+}
+
+TEST(FieldPageStateTest, RegionalGroundWindSpeedDistributionMatchesTunedRange) {
+    constexpr std::int32_t side = 64;
+    constexpr std::uint64_t time_samples = 16;
+    constexpr std::size_t sample_count = side * side * time_samples;
+    constexpr std::int64_t words_per_mps = 1024;
+    for (const auto seed : {std::uint64_t{0}, kSeed}) {
+        SCOPED_TRACE(seed);
+        // Bounded to 65,536 magnitudes per seed, over the full regional domain
+        // and one lattice time period. Compare squared speeds without rounding.
+        std::vector<std::int64_t> speeds_squared;
+        speeds_squared.reserve(sample_count);
+        for (std::uint64_t time = 0; time < time_samples; ++time) {
+            const auto epoch = time * FieldPageState::kWeatherEpochSpan / time_samples;
+            for (std::int32_t z = 0; z < side; ++z) {
+                for (std::int32_t x = 0; x < side; ++x) {
+                    const auto coordinate = [](std::int32_t index) {
+                        return static_cast<std::int32_t>(
+                            kMin + (static_cast<std::int64_t>(kMax) - kMin) * index / (side - 1));
+                    };
+                    const auto wind_x = static_cast<std::int64_t>(std::bit_cast<std::int16_t>(
+                        FieldPageState::seed_value(seed, 0, coordinate(x), coordinate(z), epoch)));
+                    const auto wind_z = static_cast<std::int64_t>(std::bit_cast<std::int16_t>(
+                        FieldPageState::seed_value(seed, 1, coordinate(x), coordinate(z), epoch)));
+                    speeds_squared.push_back(wind_x * wind_x + wind_z * wind_z);
+                }
+            }
+        }
+        ASSERT_EQ(speeds_squared.size(), sample_count);
+        std::sort(speeds_squared.begin(), speeds_squared.end());
+        const auto median = speeds_squared[sample_count / 2];
+        // Nearest-rank 99th percentile, evaluated separately for each seed.
+        const auto p99 = speeds_squared[(99 * sample_count + 99) / 100 - 1];
+        EXPECT_GE(median, 25 * words_per_mps * words_per_mps);
+        EXPECT_LE(median, 49 * words_per_mps * words_per_mps);
+        EXPECT_LE(p99, 256 * words_per_mps * words_per_mps);
+    }
+}
+
+TEST(FieldPageStateTest, WeatherSeedDomainsRemainDistinct) {
+    EXPECT_EQ(FieldPageState::kWeatherSpawnDomain, 0x535041574e000000ull);
+    EXPECT_EQ(FieldPageState::kWeatherStrikeDomain, 0x535452494b455300ull);
+    EXPECT_NE(FieldPageState::kWeatherSpawnDomain, FieldPageState::kWeatherStrikeDomain);
+    // Domain separation also holds at unsigned seed-addition wraparound.
+    for (const std::uint64_t world_seed :
+         {std::uint64_t{0}, kSeed, std::numeric_limits<std::uint64_t>::max()}) {
+        const auto weather_seed = world_seed + FieldPageState::kWeatherSeedOffset;
+        EXPECT_NE(luminumbra::core::DeterministicRng::mix(weather_seed ^
+                                                          FieldPageState::kWeatherSpawnDomain),
+                  luminumbra::core::DeterministicRng::mix(weather_seed ^
+                                                          FieldPageState::kWeatherStrikeDomain));
+    }
 }
 
 TEST(FieldPageStateTest, SeedValueIsDeterministicAndSensitiveToEachInput) {
@@ -364,7 +811,8 @@ TEST(FieldPageStateTest, SeedValueIsDeterministicAndSensitiveToEachInput) {
         by_cell_x.insert(FieldPageState::seed_value(kSeed, 1, i, 4, 5));
         by_cell_z.insert(FieldPageState::seed_value(kSeed, 1, 3, i, 5));
         const auto epoch = static_cast<std::uint64_t>(i);
-        by_epoch.insert(FieldPageState::seed_value(kSeed, 1, 3, 4, epoch));
+        by_epoch.insert(
+            FieldPageState::seed_value(kSeed, 1, 3, 4, epoch * FieldPageState::kWeatherEpochSpan));
         by_seed.insert(FieldPageState::seed_value(kSeed + epoch, 1, 3, 4, 5));
     }
     EXPECT_GT(by_channel.size(), 1u);
@@ -372,6 +820,181 @@ TEST(FieldPageStateTest, SeedValueIsDeterministicAndSensitiveToEachInput) {
     EXPECT_GT(by_cell_z.size(), 1u);
     EXPECT_GT(by_epoch.size(), 1u);
     EXPECT_GT(by_seed.size(), 1u);
+}
+
+TEST(FieldPageStateTest, WeatherSeedAndStepPathsAgreeAcrossLatticeBoundaries) {
+    constexpr std::array<std::int32_t, 6> coordinates{-1, 0, 63, 64, -64, -65};
+    for (const auto seed : {std::uint64_t{0}, kSeed, std::numeric_limits<std::uint64_t>::max()}) {
+        for (const auto epoch : {0ULL, 6749ULL, 6750ULL, 6751ULL, 20250ULL}) {
+            SCOPED_TRACE(seed);
+            SCOPED_TRACE(epoch);
+            FieldPageState store;
+            std::set<RegionKey> owners;
+            for (const auto x : coordinates) {
+                for (const auto z : coordinates) {
+                    const auto owner = FieldPageState::region_of_cell(x, z);
+                    owners.insert(owner);
+                    ASSERT_TRUE(
+                        store.activate_region(owner, seed, epoch * FieldPageState::kCadenceTicks));
+                    for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
+                        std::uint16_t word = 0;
+                        ASSERT_TRUE(store.sample(channel, x, z, word));
+                        EXPECT_EQ(word, FieldPageState::seed_value(seed, channel, x, z, epoch));
+                    }
+                }
+            }
+            const auto before = store;
+            constexpr std::uint64_t epoch_jump = 1234;
+            for (const auto owner : owners) {
+                EXPECT_GT(store.step_region(
+                              owner, seed, (epoch + epoch_jump) * FieldPageState::kCadenceTicks),
+                          0u);
+            }
+            for (const auto x : coordinates) {
+                for (const auto z : coordinates) {
+                    for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
+                        std::uint16_t old_word = 0, word = 0;
+                        ASSERT_TRUE(before.sample(channel, x, z, old_word));
+                        ASSERT_TRUE(store.sample(channel, x, z, word));
+                        const auto current = ReferenceChannelValue(channel, old_word);
+                        const auto goal = ReferenceChannelValue(
+                            channel,
+                            FieldPageState::seed_value(seed, channel, x, z, epoch + epoch_jump));
+                        EXPECT_EQ(word,
+                                  static_cast<std::uint16_t>(
+                                      current + ((goal - current) >> FieldPageState::kRelaxShift)));
+                    }
+                }
+            }
+            std::map<RegionKey, ActiveRegionRecord> records;
+            const std::vector<RegionKey> due(owners.begin(), owners.end());
+            for (const auto owner : owners) {
+                records[owner].state = RegionState::Active;
+            }
+            auto scheduled = before;
+            const auto tick = (epoch + epoch_jump) * FieldPageState::kCadenceTicks;
+            const auto reference =
+                ReferenceScheduledStep(scheduled, records, due, seed, tick, before);
+            EXPECT_EQ(scheduled.step_scheduled(records, due, seed, tick, &before), reference.work);
+            EXPECT_EQ(scheduled.pages(), reference.pages);
+        }
+    }
+}
+
+TEST(FieldPageStateTest, RegionalWeatherStepsClipWorldEdgesAndPreserveEmptyRegions) {
+    FieldPageState store;
+    for (const auto owner : {RegionKey{-32768, -32768}, RegionKey{32767, 32767}}) {
+        ASSERT_TRUE(store.activate_region(owner, kSeed, 0));
+        const auto cells = FieldPageState::cells_of_region(owner);
+        const auto before = Values(store, cells);
+        EXPECT_EQ(store.step_region(owner, kSeed, 54000), cells.size());
+        const auto after = Values(store, cells);
+        for (std::size_t i = 0; i < cells.size(); ++i) {
+            for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
+                const auto index = i * kChannelCount + static_cast<std::size_t>(channel);
+                const auto current = ReferenceChannelValue(channel, before[index]);
+                const auto goal = ReferenceChannelValue(
+                    channel,
+                    FieldPageState::seed_value(
+                        kSeed, channel, cells[i].first, cells[i].second, 6750));
+                EXPECT_EQ(after[index],
+                          static_cast<std::uint16_t>(
+                              current + ((goal - current) >> FieldPageState::kRelaxShift)));
+            }
+        }
+    }
+    const auto bytes = store.serialize();
+    for (const auto owner : {RegionKey{-32769, 0},
+                             RegionKey{32768, 0},
+                             RegionKey{0, -32769},
+                             RegionKey{0, 32768},
+                             RegionKey{0, 0}}) {
+        EXPECT_EQ(store.step_region(owner, kSeed, 54000), 0u);
+        EXPECT_EQ(store.serialize(), bytes);
+    }
+}
+
+TEST(FieldPageStateTest, EvolvedWeatherAndWindRemainContinuousForOneDay) {
+    struct Point {
+        std::uint64_t seed;
+        std::int32_t x, z;
+    };
+    constexpr std::array<Point, 8> points{{{1337, 0, 0},
+                                           {0, -1, 63},
+                                           {1, 63, -1},
+                                           {42, 64, -64},
+                                           {99, -64, 64},
+                                           {123, -65, -65},
+                                           {424242, 299, -300},
+                                           {std::numeric_limits<std::uint64_t>::max(), -300, 299}}};
+    const auto category = [](std::int32_t front) {
+        return front < 13107 ? 0 : front < 26214 ? 1 : front < 39321 ? 2 : front < 52428 ? 3 : 4;
+    };
+    bool visits_multiple_categories = false;
+    for (const auto& point : points) {
+        SCOPED_TRACE(point.seed);
+        SCOPED_TRACE(point.x);
+        SCOPED_TRACE(point.z);
+        FieldPageState store;
+        const auto slot = ReferenceSlotOf(point.x, point.z);
+        // One real initialized cell keeps the cadence regression bounded to eight points.
+        auto& pages = const_cast<std::map<FieldPageKey, FieldPage>&>(store.pages());
+        auto& page = pages[slot.key];
+        page.mask[slot.index / 64] |= std::uint64_t{1} << (slot.index % 64);
+        for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
+            page.cells[static_cast<std::size_t>(channel)][slot.index] =
+                FieldPageState::seed_value(point.seed, channel, point.x, point.z, 0);
+        }
+        const auto read = [&page, &slot] {
+            return std::array<std::int64_t, 3>{ReferenceChannelValue(0, page.cells[0][slot.index]),
+                                               ReferenceChannelValue(1, page.cells[1][slot.index]),
+                                               page.cells[3][slot.index]};
+        };
+        auto previous = read();
+        auto wind_previous = previous;
+        unsigned category_changes = 0, sign_changes = 0, direction_flips = 0;
+        std::int64_t max_delta = 0;
+        bool work_matches = true;
+        const auto owner = FieldPageState::region_of_cell(point.x, point.z);
+        // One full default day, stepping at the eight-tick field seed cadence.
+        for (std::uint64_t tick = 1; tick <= 162000; ++tick) {
+            if (tick % FieldPageState::kCadenceTicks == 0) {
+                work_matches &= store.step_region(owner, point.seed, tick) == 1;
+                const auto current = read();
+                category_changes += category(static_cast<std::int32_t>(current[2])) !=
+                                    category(static_cast<std::int32_t>(previous[2]));
+                sign_changes += (current[0] < 0) != (previous[0] < 0);
+                const auto difference = current[2] - previous[2];
+                max_delta = std::max(max_delta, difference < 0 ? -difference : difference);
+                previous = current;
+            }
+            if (tick % 31 == 0) {
+                const auto magnitude = [](const auto& wind) {
+                    return wind[0] * wind[0] + wind[1] * wind[1];
+                };
+                // Keep the original raw-word direction threshold at exactly 53/96
+                // of its previous value, comparing squared magnitudes as integers.
+                constexpr std::int64_t threshold_squared = 512LL * 512 * 53 * 53;
+                if (magnitude(previous) * 96 * 96 > threshold_squared &&
+                    magnitude(wind_previous) * 96 * 96 > threshold_squared) {
+                    direction_flips +=
+                        previous[0] * wind_previous[0] + previous[1] * wind_previous[1] < 0;
+                }
+                wind_previous = previous;
+            }
+        }
+        EXPECT_TRUE(work_matches);
+        EXPECT_LE(category_changes, 24u);
+        EXPECT_LE(sign_changes, 24u);
+        EXPECT_EQ(direction_flips, 0u);
+        EXPECT_LE(max_delta, 600);
+        visits_multiple_categories |= category_changes != 0;
+        RecordProperty("category_changes_" + std::to_string(point.seed),
+                       static_cast<int>(category_changes));
+        RecordProperty("wind_sign_changes_" + std::to_string(point.seed),
+                       static_cast<int>(sign_changes));
+    }
+    EXPECT_TRUE(visits_multiple_categories);
 }
 
 TEST(FieldPageStateTest, ActivateSeedsOwnedCellsOnceAndNeverTouchesThemAgain) {
@@ -398,6 +1021,355 @@ TEST(FieldPageStateTest, ActivatingANeighbourAddsOnlyItsMissingPages) {
     // Region {1,0} spans page columns 1 and 2, rows 0 and 1; columns 1 already exist.
     EXPECT_EQ(store.page_count(), 6u);
     EXPECT_EQ(store.owned_initialized_cells(RegionKey{1, 0}), 22u * 21u);
+}
+
+TEST(FieldPageStateTest, ActivationCandidatePublishesNewPagesAtomically) {
+    FieldPageState fresh;
+    fresh.adopt_scheduled_pages(FieldPageState{});
+    EXPECT_TRUE(fresh.empty());
+    auto initial = fresh.scheduled_snapshot(std::span<const RegionKey>{});
+    ASSERT_TRUE(initial.activate_region({0, 0}, kSeed, 0));
+    EXPECT_TRUE(fresh.empty());
+    fresh.adopt_scheduled_pages(std::move(initial));
+    EXPECT_EQ(fresh.serialize(), FourPageFile());
+
+    FieldPageState live = ActivatedStore();
+    // Unrelated resident pages must not enlarge the activation working set.
+    for (std::int32_t x = 20; x < 36; ++x) {
+        ASSERT_TRUE(live.activate_region({x, 20}, kSeed, 0));
+    }
+    ASSERT_TRUE(live.set_weather_age({0, 0}, 19));
+    ASSERT_TRUE(live.set_scent({0, 0}, {std::bit_cast<std::uint64_t>(1.0), 0, 0, 0}));
+    const RegionKey existing{0, 0}, entering{1, 0};
+    const std::array participants{existing, entering};
+    const std::map<RegionKey, ActiveRegionRecord> records{{existing, {}}, {entering, {}}};
+    constexpr std::uint64_t tick = 24;
+    const auto before = live.serialize();
+    const auto previous = live.scheduled_snapshot(participants);
+    const auto sealed = previous.serialize();
+    ASSERT_EQ(previous.page_count(), 4u);
+    {
+        auto discarded = previous;
+        ASSERT_TRUE(discarded.activate_region(entering, kSeed, tick));
+        EXPECT_EQ(discarded.page_count(), 6u);
+    }
+    EXPECT_EQ(live.serialize(), before);
+
+    auto candidate = previous;
+    ASSERT_TRUE(candidate.activate_region(entering, kSeed, tick));
+    ASSERT_EQ(candidate.page_count(), 6u); // Four shared/existing nodes and two new nodes.
+    EXPECT_LT(candidate.page_count(), live.page_count());
+    const auto seeded = candidate.region_bytes(entering);
+    const auto work = candidate.step_scheduled(records, participants, kSeed, tick, &previous);
+    ASSERT_TRUE(work.contains(existing));
+    EXPECT_FALSE(work.contains(entering));
+    EXPECT_EQ(candidate.region_bytes(entering), seeded);
+    EXPECT_EQ(previous.serialize(), sealed);
+    EXPECT_EQ(live.serialize(), before);
+
+    auto reference = live;
+    ASSERT_TRUE(reference.activate_region(entering, kSeed, tick));
+    ASSERT_EQ(reference.step_scheduled(records, participants, kSeed, tick, &previous), work);
+    // New nodes retain their addresses, proving publication transfers prepared storage.
+    std::map<FieldPageKey, const FieldPage*> nodes;
+    for (const auto& [key, page] : candidate.pages()) {
+        if (!live.pages().contains(key)) {
+            nodes.emplace(key, &page);
+        }
+    }
+    ASSERT_EQ(nodes.size(), 2u);
+    static_assert(noexcept(live.adopt_scheduled_pages(std::move(candidate))));
+    live.adopt_scheduled_pages(std::move(candidate));
+    EXPECT_EQ(live.serialize(), reference.serialize());
+    for (const auto& [key, address] : nodes) {
+        EXPECT_EQ(&live.pages().at(key), address);
+    }
+}
+
+TEST(FieldPageStateTest, ActivationPreservesSharedFrozenMasks) {
+    for (const RegionKey frozen : {RegionKey{0, 0}, RegionKey{-2, -2}}) {
+        SCOPED_TRACE(::testing::Message() << frozen.x << ',' << frozen.z);
+        const RegionKey entering{frozen.x + 1, frozen.z};
+        FieldPageState live;
+        ASSERT_TRUE(live.activate_region(frozen, kSeed, 0));
+        const auto frozen_bytes = live.region_bytes(frozen);
+        const auto before = live.serialize();
+        const std::array participants{entering};
+        // Empty capture exercises loading shared source pages omitted by the snapshot.
+        const auto previous = live.scheduled_snapshot(std::span<const RegionKey>{});
+        auto candidate = previous;
+        ASSERT_TRUE(candidate.activate_region(entering, kSeed, 32));
+        const auto seeded = candidate.region_bytes(entering);
+        const std::map<RegionKey, ActiveRegionRecord> records{
+            {frozen, {.state = RegionState::Frozen}}, {entering, {}}};
+        EXPECT_TRUE(candidate.step_scheduled(records, participants, kSeed, 32, &previous).empty());
+        EXPECT_EQ(candidate.region_bytes(entering), seeded);
+        EXPECT_TRUE(previous.empty());
+        EXPECT_EQ(live.serialize(), before);
+        auto reference = live;
+        ASSERT_TRUE(reference.activate_region(entering, kSeed, 32));
+        live.adopt_scheduled_pages(std::move(candidate));
+        EXPECT_EQ(live.pages(), reference.pages());
+        EXPECT_EQ(live.region_bytes(frozen), frozen_bytes);
+        EXPECT_EQ(live.region_bytes(entering), seeded);
+        auto thaw = live.scheduled_snapshot(std::span<const RegionKey>{});
+        ASSERT_TRUE(thaw.activate_region(entering, kSeed + 1, 48));
+        EXPECT_EQ(thaw.region_bytes(entering), seeded); // Omitted live cells keep their epoch.
+
+        // Sparse prepared masks must also preserve live bits absent from the candidate.
+        FieldPageState sparse;
+        ASSERT_TRUE(sparse.activate_region(entering, kSeed, 40));
+        const auto replacement = sparse.region_bytes(entering);
+        live.adopt_scheduled_pages(std::move(sparse));
+        EXPECT_EQ(live.region_bytes(frozen), frozen_bytes);
+        EXPECT_EQ(live.region_bytes(entering), replacement);
+    }
+}
+
+TEST(FieldPageStateTest, SeedPrefixesMatchPublicSeedAcrossCoordinatesAndEpochs) {
+    constexpr std::array<std::uint64_t, 5> seeds{0, 1, 1337, 424242, 0xFFFFFFFFFFFFFFFFULL};
+    constexpr std::array<std::int32_t, 8> coordinates{-70000, -1, 0, 1, 15, 16, 31, 70000};
+    constexpr std::array<std::uint64_t, 4> epochs{0, 1, 19, 123456789};
+    std::set<RegionKey> owners;
+    for (const auto x : coordinates) {
+        for (const auto z : coordinates) {
+            owners.insert(FieldPageState::region_of_cell(x, z));
+        }
+    }
+    for (const auto seed : seeds) {
+        for (const auto epoch : epochs) {
+            SCOPED_TRACE(::testing::Message() << seed << ':' << epoch);
+            FieldPageState state;
+            for (const auto owner : owners) {
+                ASSERT_TRUE(
+                    state.activate_region(owner, seed, epoch * FieldPageState::kCadenceTicks));
+            }
+            for (const auto x : coordinates) {
+                for (const auto z : coordinates) {
+                    for (int channel = 0; channel < FieldPageState::kChannels; ++channel) {
+                        std::uint16_t actual = 0;
+                        ASSERT_TRUE(state.sample(channel, x, z, actual));
+                        // Activation exercises the internal prefix/column helper directly
+                        // through stored u16 values, without a production test seam.
+                        EXPECT_EQ(actual, FieldPageState::seed_value(seed, channel, x, z, epoch));
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(FieldPageStateTest, ActivationMatchesCellReferenceForPlainAndSnapshotCandidates) {
+    std::vector<RegionKey> owners;
+    for (int z = -2; z < 2; ++z) {
+        for (int x = -3; x < 3; ++x) {
+            owners.push_back({x, z});
+        }
+    }
+    owners.insert(owners.end(),
+                  {{-100, 70},
+                   {90, -80},
+                   {-32768, 32767},
+                   {32767, -32768},
+                   {std::numeric_limits<std::int32_t>::min(), 0},
+                   {0, std::numeric_limits<std::int32_t>::max()}});
+    for (const bool snapshot : {false, true}) {
+        FieldPageState live;
+        // Adjacent initialized cells must be preserved when missing snapshot pages
+        // are copied back from the live base during activation.
+        ASSERT_TRUE(live.activate_region({-4, -2}, kSeed, 0));
+        ASSERT_TRUE(live.activate_region(owners.front(), kSeed, 0));
+        for (std::uint64_t tick = 1; tick <= 64; ++tick) {
+            SCOPED_TRACE(::testing::Message() << snapshot << ':' << tick);
+            // Intentionally omit other participants: their live pages are restored
+            // by the slow path, then every repeat activation exercises the fast path.
+            const std::array participants{owners.front()};
+            auto candidate = snapshot ? live.scheduled_snapshot(participants) : live;
+            ReferenceActivation reference{.pages = candidate.pages(),
+                                          .base = snapshot ? &live.pages() : nullptr,
+                                          .new_pages = 0};
+            for (const auto owner : owners) {
+                SCOPED_TRACE(::testing::Message() << owner.x << ',' << owner.z);
+                for (int repeat = 0; repeat < 2; ++repeat) {
+                    EXPECT_EQ(candidate.activate_region(owner, kSeed + tick, tick),
+                              reference.activate(owner, kSeed + tick, tick));
+                    EXPECT_EQ(candidate.owned_initialized_cells(owner),
+                              reference.initialized_count(owner));
+                    ASSERT_TRUE(candidate.pages() == reference.pages);
+                }
+            }
+            if (snapshot) {
+                live.adopt_scheduled_pages(std::move(candidate));
+            } else {
+                live = std::move(candidate);
+            }
+        }
+    }
+}
+
+TEST(FieldPageStateTest, FullyInitializedAndEmptyActivationStillRefuseOverbookedBase) {
+    FieldPageState live;
+    {
+        // Bounded by kMaxPages; one initialized zero cell per page avoids seed work.
+        constexpr auto count = FieldPageState::kMaxPages - 10;
+        std::string bytes(kPage0 + count * kPageBytes + 8, '\0');
+        bytes.replace(0, kPage0, FourPageFile(), 0, kPage0);
+        WriteU(bytes, 14, 4 + count * kPageBytes, 4);
+        WriteU(bytes, 18, count, 4);
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto offset = kPage0 + index * kPageBytes;
+            WriteU(bytes, offset, 100 + index, 4);
+            WriteU(bytes, offset + 4, 100, 4);
+            WriteU(bytes, offset + kMaskOffset, 1, 8);
+        }
+        Reseal(bytes);
+        std::string error;
+        ASSERT_TRUE(FieldPageState::parse(bytes, live, error)) << error;
+    }
+    const RegionKey retained{30, 30}, first{0, 0}, second{1, 0};
+    ASSERT_TRUE(live.activate_region(retained, kSeed, 0));
+    const std::array participants{retained};
+    auto candidate = live.scheduled_snapshot(participants);
+    ReferenceActivation reference{
+        .pages = candidate.pages(), .base = &live.pages(), .new_pages = 0};
+    for (const auto owner : {first, second}) {
+        ASSERT_EQ(candidate.activate_region(owner, kSeed, 24),
+                  reference.activate(owner, kSeed, 24));
+    }
+    ASSERT_EQ(reference.new_pages, 6u);
+    // At the combined cap, both zero-missing cases still succeed.
+    const RegionKey empty{std::numeric_limits<std::int32_t>::max(), 0};
+    for (const auto owner : {retained, first, empty}) {
+        EXPECT_EQ(candidate.activate_region(owner, kSeed, 32),
+                  reference.activate(owner, kSeed, 32));
+        ASSERT_TRUE(candidate.pages() == reference.pages);
+    }
+    // Public APIs can grow the borrowed base after staging: zero missing must
+    // still refuse when base.size() + staged-new exceeds the cap.
+    ASSERT_TRUE(live.activate_region(first, kSeed, 24));
+    const auto before = candidate.pages();
+    for (const auto owner : {retained, first, empty}) {
+        EXPECT_FALSE(reference.activate(owner, kSeed, 40));
+        EXPECT_FALSE(candidate.activate_region(owner, kSeed, 40));
+        EXPECT_TRUE(candidate.pages() == before);
+    }
+}
+
+TEST(FieldPageStateTest, ScheduledIterationPreservesLazyMissingPageException) {
+    FieldPageState previous;
+    ASSERT_TRUE(previous.activate_region({0, 0}, kSeed, 0));
+    FieldPageState candidate;
+    std::map<RegionKey, ActiveRegionRecord> records;
+    const std::array<RegionKey, 1> due{RegionKey{0, 0}};
+    EXPECT_TRUE(candidate.step_scheduled(records, due, kSeed, 1, &previous).empty());
+    records[{0, 0}].state = RegionState::Active;
+    EXPECT_THROW((void)candidate.step_scheduled(records, due, kSeed, 1, &previous),
+                 std::out_of_range);
+    EXPECT_TRUE(candidate.pages().empty());
+    // A greater current key is a missing page too, rather than cursor exhaustion.
+    ASSERT_TRUE(candidate.activate_region({90, 90}, kSeed, 0));
+    const auto before = candidate.pages();
+    EXPECT_THROW((void)candidate.step_scheduled(records, due, kSeed, 1, &previous),
+                 std::out_of_range);
+    EXPECT_TRUE(candidate.pages() == before);
+}
+
+TEST(FieldPageStateTest, ScheduledIterationMatchesReferenceAcrossUnrelatedPages) {
+    FieldPageState live;
+    const std::array<RegionKey, 2> due{RegionKey{-30, -30}, RegionKey{30, 30}};
+    std::map<RegionKey, ActiveRegionRecord> records;
+    for (const auto owner : due) {
+        ASSERT_TRUE(live.activate_region(owner, kSeed, 0));
+        records[owner].state = RegionState::Active;
+    }
+    // These keys lie between the participants in map order and exceed the
+    // cursor's bounded walk, exercising its tree-seek fallback in both passes.
+    for (int x = -20; x < 20; ++x) {
+        ASSERT_TRUE(live.activate_region({x, 10}, kSeed, 0));
+    }
+    const auto previous = live.scheduled_snapshot(due);
+    ASSERT_GT(live.page_count(), previous.page_count() + FieldPageState::kPageCells);
+    const auto expected = ReferenceScheduledStep(live, records, due, kSeed, 8, previous);
+    EXPECT_EQ(live.step_scheduled(records, due, kSeed, 8, &previous), expected.work);
+    EXPECT_TRUE(live.pages() == expected.pages);
+}
+
+TEST(FieldPageStateTest, SnapshotVectorKeepsSortedUniqueKeysForRepeatedAndEmptyOwners) {
+    FieldPageState live;
+    const std::array<RegionKey, 6> participants{RegionKey{1, 0},
+                                                {-2, -1},
+                                                {1, 0},
+                                                {std::numeric_limits<std::int32_t>::max(), 0},
+                                                {-2, -1},
+                                                {0, 0}};
+    std::set<FieldPageKey> keys;
+    for (const auto owner : participants) {
+        ASSERT_TRUE(live.activate_region(owner, kSeed, 0));
+        for (const auto& [x, z] : FieldPageState::cells_of_region(owner)) {
+            keys.insert(ReferenceSlotOf(x, z).key);
+        }
+    }
+    ASSERT_TRUE(live.activate_region({90, 90}, kSeed, 0));
+    std::map<FieldPageKey, FieldPage> expected;
+    for (const auto key : keys) {
+        expected.emplace(key, live.pages().at(key));
+    }
+    const auto snapshot = live.scheduled_snapshot(participants);
+    EXPECT_TRUE(snapshot.pages() == expected);
+    EXPECT_TRUE(live.scheduled_snapshot(std::span<const RegionKey>{}).pages().empty());
+}
+
+TEST(FieldPageStateTest, ActivationCapacityCountsLiveAndStagedPages) {
+    FieldPageState live;
+    {
+        // One initialized zero cell per page builds a fast, bounded capacity fixture.
+        constexpr auto count = FieldPageState::kMaxPages - 10;
+        std::string bytes(kPage0 + count * kPageBytes + 8, '\0');
+        bytes.replace(0, kPage0, FourPageFile(), 0, kPage0);
+        WriteU(bytes, 14, 4 + count * kPageBytes, 4);
+        WriteU(bytes, 18, count, 4);
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto offset = kPage0 + index * kPageBytes;
+            WriteU(bytes, offset, 100 + index, 4);
+            WriteU(bytes, offset + 4, 100, 4);
+            WriteU(bytes, offset + kMaskOffset, 1, 8);
+        }
+        Reseal(bytes);
+        std::string error;
+        ASSERT_TRUE(FieldPageState::parse(bytes, live, error)) << error;
+    }
+    const RegionKey retained{30, 30}, first{0, 0}, second{1, 0}, refused{2, 0};
+    ASSERT_TRUE(live.activate_region(retained, kSeed, 0));
+    ASSERT_EQ(live.page_count(), FieldPageState::kMaxPages - 6);
+    const auto retained_bytes = live.region_bytes(retained);
+    const std::array participants{retained};
+    auto candidate = live.scheduled_snapshot(participants);
+    ASSERT_EQ(candidate.page_count(), 4u);
+    ASSERT_TRUE(candidate.activate_region(first, kSeed, 24));  // Four new pages.
+    ASSERT_TRUE(candidate.activate_region(second, kSeed, 24)); // Two more; two overlap.
+    EXPECT_EQ(candidate.page_count(), 10u);
+    ASSERT_TRUE(candidate.activate_region(retained, kSeed + 1, 32)); // Live pages count once.
+    ASSERT_TRUE(candidate.activate_region(first, kSeed + 1, 32));    // Staged pages count once.
+    const auto before_refusal = candidate.serialize();
+    EXPECT_FALSE(candidate.activate_region(refused, kSeed, 32));
+    EXPECT_EQ(candidate.serialize(), before_refusal);
+    EXPECT_EQ(candidate.owned_initialized_cells(refused), 0u);
+    EXPECT_EQ(live.page_count(), FieldPageState::kMaxPages - 6);
+    EXPECT_EQ(live.owned_initialized_cells(first), 0u);
+    EXPECT_EQ(live.region_bytes(retained), retained_bytes);
+    // Empty/out-of-domain owners remain harmless even at the combined cap.
+    EXPECT_TRUE(
+        candidate.activate_region({std::numeric_limits<std::int32_t>::max(), 0}, kSeed, 32));
+    EXPECT_EQ(candidate.serialize(), before_refusal);
+    live.adopt_scheduled_pages(std::move(candidate));
+    EXPECT_EQ(live.page_count(), FieldPageState::kMaxPages);
+    EXPECT_EQ(live.region_bytes(retained), retained_bytes);
+    EXPECT_EQ(live.owned_initialized_cells(first), 441u);
+    EXPECT_EQ(live.owned_initialized_cells(second), 22u * 21u);
+    EXPECT_EQ(live.owned_initialized_cells(refused), 0u);
+    candidate = FieldPageState{};
+    ASSERT_TRUE(candidate.activate_region(refused, kSeed, 32));
+    EXPECT_EQ(candidate.page_count(), 4u); // A fresh staging store keeps no activation bookkeeping.
 }
 
 TEST(FieldPageStateTest, OwnershipCountsOnlyRegionalMaskIntersectionsWithoutChangingBytes) {
@@ -659,7 +1631,7 @@ TEST(FieldPageStateTest, ParseRefusesAnEmptyMask) {
 
 TEST(FieldPageStateTest, ParseRefusesAValueOnAnUninitializedCell) {
     std::string bytes = FourPageFile();
-    // Clear the mask bit of cell 0 on page 0; its channel 0 value (7333) stays behind.
+    // Clear the mask bit of cell 0 on page 0; its nonzero channel 0 value stays behind.
     WriteU(bytes, kPage0 + kMaskOffset, ReadU(bytes, kPage0 + kMaskOffset, 8) & ~1ULL, 8);
     Reseal(bytes);
     EXPECT_TRUE(RefusedUntouched(bytes));
@@ -880,6 +1852,67 @@ TEST(FieldPageStateTest, ScheduledSnapshotMatchesFullSealedInputAndWork) {
         EXPECT_EQ(aliased.step_scheduled(records, due, kSeed, tick, &aliased), work);
         EXPECT_EQ(standalone.serialize(), reference.serialize());
         EXPECT_EQ(aliased.serialize(), reference.serialize());
+    }
+}
+
+TEST(FieldPageStateTest, ScheduledStepMatchesReferenceAcrossManyOwners) {
+    FieldPageState live;
+    std::map<RegionKey, ActiveRegionRecord> records;
+    // 48 adjacent owners straddle both axes and share many physical pages.
+    for (int z = -3; z < 3; ++z) {
+        for (int x = -4; x < 4; ++x) {
+            const RegionKey key{x, z};
+            const int kind = (x + 4 + 8 * (z + 3)) % 5;
+            auto& record = records[key];
+            record.state = kind == 4 ? RegionState::Frozen
+                                     : (kind == 0 ? RegionState::Active : RegionState::Reduced);
+            record.cadence_shift = static_cast<std::uint8_t>(kind == 4 ? 3 : kind);
+            record.cadence_phase = ActiveRegionLedger::phase(key, record.cadence_shift);
+            // Leave one owner uninitialized until its first due tick.
+            if (key != RegionKey{3, 2}) {
+                ASSERT_TRUE(live.activate_region(key, kSeed, 0));
+            }
+        }
+    }
+    for (const RegionKey key : {RegionKey{20, 20}, {-20, -20}, {0, 20}}) {
+        auto& record = records[key];
+        record.state = RegionState::Reduced;
+        record.cadence_shift = 2;
+        record.cadence_phase = ActiveRegionLedger::phase(key, record.cadence_shift);
+        ASSERT_TRUE(live.activate_region(key, kSeed, 0));
+    }
+    // Initialized cells without records border present owners; other outer neighbours
+    // have no initialized cells at all. Neither kind may supply flux.
+    ASSERT_TRUE(live.activate_region({4, -1}, kSeed, 0));
+    ASSERT_TRUE(live.activate_region({0, 3}, kSeed, 0));
+    for (std::uint64_t tick = 1; tick <= 64; ++tick) {
+        SCOPED_TRACE(tick);
+        std::vector<RegionKey> due;
+        for (const auto& [key, record] : records) {
+            if (record.state != RegionState::Frozen &&
+                (tick & ((std::uint64_t{1} << record.cadence_shift) - 1)) == record.cadence_phase) {
+                due.push_back(key);
+            }
+        }
+        const auto previous = live.scheduled_snapshot(records, due, tick);
+        auto candidate = previous;
+        for (const auto owner : due) {
+            if (records.at(owner).state != RegionState::Frozen) {
+                ASSERT_TRUE(candidate.activate_region(owner, kSeed, tick));
+            }
+        }
+        const auto reference =
+            ReferenceScheduledStep(candidate, records, due, kSeed, tick, previous);
+        EXPECT_EQ(candidate.step_scheduled(records, due, kSeed, tick, &previous), reference.work);
+        ASSERT_EQ(candidate.pages().size(), reference.pages.size());
+        for (const auto& [key, expected] : reference.pages) {
+            SCOPED_TRACE(::testing::Message() << "page " << key.x << "," << key.z);
+            const auto found = candidate.pages().find(key);
+            ASSERT_NE(found, candidate.pages().end());
+            EXPECT_EQ(found->second.mask, expected.mask);
+            EXPECT_EQ(found->second.cells, expected.cells);
+        }
+        live.adopt_scheduled_pages(std::move(candidate));
     }
 }
 
@@ -1950,3 +2983,110 @@ TEST(FieldPageStateTest, ScentCapacityRetiresThawedOwnerHistoryAcrossReload) {
         }
     }
 }
+
+namespace {
+TEST(FieldPageStateTest, DenseScentBatchPreservesBytesAcrossEraseInsertAndMovingDomains) {
+    FieldPageState store, reference;
+    for (int tick = 0; tick < 6; ++tick) {
+        std::vector<std::pair<ScentCellKey, ScentCell>> updates;
+        for (int z = -8 + tick; z < 8 + tick; ++z)
+            for (int x = -8 - tick; x < 8 - tick; ++x) {
+                ScentCell value{};
+                if ((x + z + tick) % 3 != 0)
+                    value[static_cast<std::size_t>(tick % 4)] =
+                        std::bit_cast<std::uint64_t>(1.0 + tick);
+                updates.emplace_back(ScentCellKey{x, z}, value);
+                ASSERT_TRUE(reference.set_scent({x, z}, value));
+            }
+        ASSERT_TRUE(store.update_scent(updates));
+        EXPECT_EQ(store.serialize(), reference.serialize());
+        EXPECT_EQ(store.canonical_bytes(), reference.canonical_bytes());
+    }
+}
+
+TEST(FieldPageStateTest, InitializationCountsFollowMasksAcrossPartialSnapshotsLoadAndClear) {
+    FieldPageState store;
+    const std::vector<RegionKey> keys{{-32768, 0}, {-2, -1}, {-1, 0}, {0, 0}, {1, 0}, {32767, 0}};
+    const auto check = [&keys](const FieldPageState& state) {
+        for (const auto key : keys) {
+            std::size_t count = 0;
+            for (const auto& [x, z] : FieldPageState::cells_of_region(key))
+                count += state.initialized(x, z);
+            EXPECT_EQ(state.owned_initialized_cells(key), count);
+            EXPECT_EQ(state.owns_region(key), count != 0);
+        }
+    };
+    for (const auto key : keys) {
+        ASSERT_TRUE(store.activate_region(key, kSeed, 0));
+        check(store);
+        const auto before = store.serialize();
+        ASSERT_TRUE(store.activate_region(key, 9999, 800));
+        EXPECT_EQ(store.serialize(), before); // Fully initialized admission must not reseed.
+    }
+    std::map<RegionKey, ActiveRegionRecord> records;
+    records[{0, 0}] = {};
+    const std::vector<RegionKey> due{{0, 0}};
+    auto subset = store.scheduled_snapshot(records, due, 1);
+    check(subset); // Shared pages can contain only part of another owner's cells.
+    const auto partial = subset.owned_initialized_cells({1, 0});
+    EXPECT_GT(partial, 0u);
+    EXPECT_LT(partial, FieldPageState::cells_of_region({1, 0}).size());
+    ASSERT_TRUE(subset.activate_region({1, 0}, kSeed, 2));
+    check(subset);
+    EXPECT_EQ(subset.owned_initialized_cells({1, 0}),
+              FieldPageState::cells_of_region({1, 0}).size());
+    const auto bytes = store.serialize();
+    std::string error;
+    FieldPageState restored;
+    ASSERT_TRUE(FieldPageState::parse(bytes, restored, error)) << error;
+    check(restored);
+    FieldPageState assigned;
+    ASSERT_TRUE(assigned.activate_region({7, 7}, kSeed, 0));
+    assigned = restored;
+    check(assigned);
+    EXPECT_EQ(assigned.owned_initialized_cells({7, 7}), 0u);
+    EXPECT_EQ(assigned.serialize(), bytes);
+    const auto& self = assigned;
+    assigned = self;
+    check(assigned);
+    auto copied = assigned;
+    check(copied);
+    assigned = std::move(copied);
+    check(assigned);
+    auto corrupt = bytes;
+    corrupt.back() ^= 1;
+    EXPECT_FALSE(FieldPageState::parse(corrupt, restored, error));
+    check(restored);
+    EXPECT_EQ(restored.serialize(), bytes);
+    restored.clear();
+    check(restored);
+    ASSERT_TRUE(restored.activate_region({0, 0}, kSeed, 9));
+    check(restored);
+}
+
+TEST(FieldPageStateTest, ScentColumnWalkHandlesEmptyColumnsErasureEditsLoadAndWideFallback) {
+    FieldPageState store, reference;
+    const ScentCell one{std::bit_cast<std::uint64_t>(1.0), 0, 0, 0};
+    // Empty columns' lower_bound would alias the node erased in the adjacent column.
+    ASSERT_TRUE(store.set_scent({1, 0}, one));
+    ASSERT_TRUE(reference.set_scent({1, 0}, one));
+    const auto apply = [&store, &reference](const auto& updates) {
+        for (const auto& [key, value] : updates)
+            ASSERT_TRUE(reference.set_scent(key, value));
+        ASSERT_TRUE(store.update_scent(updates));
+        EXPECT_EQ(store.serialize(), reference.serialize());
+    };
+    apply(std::vector<std::pair<ScentCellKey, ScentCell>>{
+        {{0, 0}, {}}, {{1, 0}, {}}, {{0, 1}, one}, {{1, 1}, one}});
+    ASSERT_TRUE(store.set_scent({0, 1}, {}));
+    ASSERT_TRUE(reference.set_scent({0, 1}, {}));
+    FieldPageState restored;
+    std::string error;
+    ASSERT_TRUE(FieldPageState::parse(store.serialize(), restored, error)) << error;
+    store = std::move(restored);
+    apply(std::vector<std::pair<ScentCellKey, ScentCell>>{
+        {{-2, -1}, one}, {{1, 1}, {}}, {{-2, 4}, one}, {{1, 4}, {}}});
+    apply(std::vector<std::pair<ScentCellKey, ScentCell>>{
+        {{-200, -2}, one}, {{200, -2}, one}, {{-200, 9}, {}}, {{200, 9}, one}});
+}
+} // namespace
