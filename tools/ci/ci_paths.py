@@ -133,6 +133,7 @@ PYTHON_TESTS = (
     "tools/perf/test_terrain_aovs.py",
     "tools/release/test_sbom.py",
     "tools/release/test_sbom_schema.py",
+    "tools/release/test_source_release_rehearsal.py",
     "tools/release/test_sbom_requirements.py",
     "tools/release/test_validate_package.py",
     "tools/release/test_verify_release.py",

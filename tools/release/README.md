@@ -11,7 +11,8 @@ python3 tools/release/generate_sbom.py --archive dist/luminumbra-0.3.0-source.ta
   --name luminumbra-source --version 0.3.0 --output dist/luminumbra-0.3.0-source.spdx.json
 python3 -m pip install -r tools/release/requirements-sbom.txt
 python3 tools/release/validate_sbom.py dist/luminumbra-0.3.0-source.spdx.json \
-  --archive dist/luminumbra-0.3.0-source.tar.gz
+  --archive dist/luminumbra-0.3.0-source.tar.gz \
+  --source-date-epoch "$SOURCE_DATE_EPOCH"
 ```
 
 The release workflow uses the exact signed tag's commit committer timestamp as
@@ -50,17 +51,27 @@ the source validation gate. Binary release activation remains a separate gate.
 The validator combines the [pinned official schema](spdx/README.md) with checks
 for this tool's single-package profile: timestamps, SHA-1/SHA-256, unique IDs and
 paths, complete `DESCRIBES`/`CONTAINS` relationships, package verification code,
-content-derived namespace, and exact archive members and checksums. It is not a
+content-derived namespace, and exact archive members and checksums. The required
+`--source-date-epoch` supplies the tagged commit's committer timestamp. The validator
+rejects any inventory that differs from the byte-stable regeneration for that epoch
+using the package name/version recorded in the inventory and the archive, including altered creation
+metadata or extra fields. It also requires canonical JSON bytes, including key order,
+whitespace and the final newline. It is not a
 general-purpose validator for every SPDX document shape. Its pinned Python
-dependencies are release tooling only. Neither test command downloads anything:
+dependencies are release tooling only. These test commands do not download anything:
 
 ```sh
 python3 tools/release/test_sbom.py         # Python standard library and Git
 python3 tools/release/test_sbom_schema.py  # requires requirements-sbom.txt
+python3 tools/release/test_source_release_rehearsal.py  # requires requirements-sbom.txt
+python3 tools/release/test_validate_package.py  # archive publication policy
 ```
 
 The tooling requires Python 3.10 or newer. Git fixture tests create temporary
 repositories and remove inherited Git location overrides before running them.
+The source release rehearsal archives the real repository HEAD with the verifier's
+pinned Git arguments, checks package policy, generates twice and compares bytes,
+then checks rejection of corrupted inventories. It uses temporary files and no network.
 
 The exact Python package pins are in `requirements-sbom.txt`. Their published
 distribution metadata identifies these upstream projects and MIT licenses:
@@ -377,7 +388,10 @@ then re-lists the supplied directory and refuses a changed set of `.json` names 
 added, removed or renamed while it was being read).
 
 The `--python` interpreter must have the pinned schema dependencies from
-`requirements-sbom.txt` installed. The script exits 0 only when every check passes and
+`requirements-sbom.txt` installed. Before validating the source inventory, the verifier
+looks up the expected commit's committer epoch in `--source-root` with replacement
+objects disabled and supplies it to the validator's reproduction check. A failed lookup
+or invalid epoch fails `sbom-validation`. The script exits 0 only when every check passes and
 writes `verify-report.json` with the SHA-256 of each asset. The script refuses, before any
 network work, an `--out` directory where `verify-report.json` already exists, including as
 a symlink; use a fresh or empty directory.
