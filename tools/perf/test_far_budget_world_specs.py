@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Deterministic matrix bindings and readiness without engine execution."""
+import contextlib
+import copy
+import io
+import json
+import math
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import far_budget as budget
+import render_contract
+import run_far_budget as runner
+
+
+class WorldSpecs(unittest.TestCase):
+    def test_edited_camera_observes_recipe_site_throughout_orbit(self):
+        world = budget.load_matrix()['worlds'][3]
+        manifest = render_contract.traversal_manifest((budget.ROOT / world['script']).read_text())
+        pose = world['pose']
+        cameras = [[pose[k] for k in ('x', 'y', 'z', 'yaw', 'pitch')]]
+        cameras += [render_contract.camera_sample(manifest, tick)['position'] +
+                    [render_contract.camera_sample(manifest, tick)[k] for k in ('yaw', 'pitch')]
+                    for tick in range(manifest['expected_ticks'] + 1)]
+        for camera in cameras:
+            delta = [target - value for target, value in zip((40, 40, 8), camera[:3])]
+            yaw, pitch = map(math.radians, camera[3:])
+            forward = (math.cos(yaw) * math.cos(pitch), math.sin(pitch), math.sin(yaw) * math.cos(pitch))
+            alignment = sum(a * b for a, b in zip(delta, forward)) / math.sqrt(sum(a * a for a in delta))
+            self.assertGreater(alignment, math.cos(math.radians(15)), camera)
+
+    def test_recipes_refuse_invalid_shapes_and_values(self):
+        matrix = budget.load_matrix()
+        mutations = [lambda w: w.update(recipe=None), lambda w: w.update(recipe={}),
+                     lambda w: w.update(recipe={'edits': []}),
+                     lambda w: w['recipe']['edits'].append({'op': 'dig'}),
+                     lambda w: w['recipe'].update(extra=1),
+                     lambda w: w['recipe'].update(edits=w['recipe']['edits'] * 3)]
+        for key, value in [('op', 'erase'), ('op', []), ('radius', 17), ('radius', 0),
+                           ('radius', True), ('radius', float('nan')), ('x', 32001),
+                           ('y', -32001), ('z', float('inf')), ('extra', 0)]:
+            mutations.append(lambda w, k=key, v=value: w['recipe']['edits'][0].update({k: v}))
+        for mutate in mutations:
+            broken = copy.deepcopy(matrix)
+            mutate(broken['worlds'][3])
+            with self.subTest(mutation=mutations.index(mutate)), self.assertRaises(ValueError):
+                budget.validate_matrix(broken)
+        for index in range(3):
+            broken = copy.deepcopy(matrix)
+            broken['worlds'][index]['recipe'] = matrix['worlds'][3]['recipe']
+            with self.assertRaises(ValueError):
+                budget.validate_matrix(broken)
+
+    def test_pose_bounds_and_keys(self):
+        for pose in ({}, [], {'x': 1}, dict(x=0, y=0, z=0, yaw=0, pitch=90),
+                     dict(x=True, y=0, z=0, yaw=0, pitch=0),
+                     dict(x=32001, y=0, z=0, yaw=0, pitch=0),
+                     dict(x=0, y=float('nan'), z=0, yaw=0, pitch=0),
+                     dict(x=0, y=0, z=0, yaw=0, pitch=0, extra=1)):
+            matrix = budget.load_matrix()
+            matrix['worlds'][0]['pose'] = pose
+            with self.subTest(pose=pose), self.assertRaises(ValueError):
+                budget.validate_matrix(matrix)
+
+    def test_headers_oracle_and_ordered_recipe(self):
+        matrix = budget.load_matrix()
+        for world in matrix['worlds']:
+            text = budget.fixture_paths.decode_text(budget.read(budget.ROOT, world['script'], budget.MAX_SCRIPT_BYTES))
+            manifest = render_contract.traversal_manifest(text)
+            for key in ('seed', 'preset', 'preset_revision', 'preset_identity', 'content_identity'):
+                self.assertEqual(manifest[key], world[key])
+            preset = json.loads((budget.ROOT / ('worlds/atlas/presets/' + world['preset'] + '.json')).read_text())
+            identity = 14695981039346656037
+            for byte in json.dumps(preset, sort_keys=True, separators=(',', ':')).encode('utf-8'):
+                identity = ((identity ^ byte) * 1099511628211) & (2**64 - 1)
+            self.assertEqual(world['preset_identity'], f'{identity:016x}')
+            self.assertEqual(budget.digest(text.encode('utf-8')), world['script_sha256'])
+            self.assertIsNotNone(world['pose'])
+            if world['id'] == 'edited':
+                actions = [dict(op=a['name'], x=a['position'][0], y=a['position'][1],
+                                z=a['position'][2], radius=a['radius']) for a in manifest['actions']]
+                self.assertEqual(actions, world['recipe']['edits'])
+                self.assertTrue(all(a['tick'] > 0 for a in manifest['actions']))
+                for edits in (actions[::-1], actions[:-1], [dict(actions[0], radius=4)] + actions[1:]):
+                    changed = copy.deepcopy(world)
+                    changed['recipe']['edits'] = edits
+                    for cell in (c for c in budget.cells(matrix) if c['world'] == 'edited'):
+                        with self.assertRaisesRegex(ValueError, 'ordered recipe'):
+                            budget.dependencies(changed, cell)
+            for key in ('seed', 'preset_revision', 'preset_identity', 'content_identity'):
+                changed = dict(world)
+                changed[key] = 7 if key in ('seed', 'preset_revision') else '2' * (16 if key == 'preset_identity' else 1)
+                cell = next(c for c in budget.cells(matrix) if c['world'] == world['id'] and c['workload'] == 'traversal')
+                with self.assertRaisesRegex(ValueError, 'traversal fixture'):
+                    budget.dependencies(changed, cell)
+
+    def test_plan_readiness_split_and_edited_refusal(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            out = Path(directory) / 'plan'
+            self.assertEqual(runner.main(['--out-dir', str(out)]), 3)
+            index = json.loads((out / 'index.json').read_bytes())
+            ready, blocked = [], []
+            for cell in index['cells']:
+                world = next(w for w in index['matrix']['worlds'] if w['id'] == cell['world'])
+                reasons = budget.dependencies(world, cell)
+                (blocked if reasons else ready).append(cell)
+                self.assertEqual(cell['state'], 'incomplete')
+                self.assertNotIn('metrics', cell)
+                if reasons:
+                    self.assertEqual(world['id'], 'edited')
+                    self.assertTrue(all('issue #132' in reason for reason in reasons))
+                    with self.assertRaisesRegex(ValueError, 'issue #132'):
+                        budget.evaluate({}, index['matrix'], cell, world)
+            self.assertEqual(len(ready), 24)
+            self.assertEqual(len(blocked), 8)
+            self.assertEqual({c['world'] for c in ready}, {'default', 'mountains', 'cave-dense'})
+
+    def test_edit_grammar_accepts_sequences_and_refuses_invalid_actions(self):
+        world = budget.load_matrix()['worlds'][3]
+        text = (budget.ROOT / world['script']).read_text()
+        self.assertEqual(len(render_contract.traversal_manifest(text)['actions']), len(world['recipe']['edits']))
+        for candidate in (text.replace('action 40 dig', 'action 0 dig'),
+                          text.replace('action 40 dig', 'action 40 save'),
+                          text.replace('actions 34', 'actions 0'),
+                          text.replace('action 80 dig', 'action 40 dig'),
+                          text.replace('8 64 8 5', '8 64 8 17')):
+            with self.subTest(candidate=candidate[-80:]), self.assertRaises(ValueError):
+                render_contract.traversal_manifest(candidate)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -103,7 +103,8 @@ def admit_cell(cell, matrix):
 def command(cell, world, matrix, client, capture, script):
     admit_cell(cell, matrix)
     argv = [str(client), '--no-audio', '--no-menu-backdrop', matrix_lib.HIDDEN_WINDOW_FLAG,
-            '--render-benchmark', str(capture), '--render-benchmark-schema', 'v3',
+            '--render-benchmark', str(capture), '--render-benchmark-schema',
+            'v4' if cell['workload'] == 'traversal' and world['id'] in ('cave-dense', 'edited') else 'v3',
             '--capture-size', cell['display'],
             '--perf-profile', cell['profile'], '--render-benchmark-warmup', str(matrix['warmup_frames']),
             '--world-preset', world['preset']]
