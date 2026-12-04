@@ -629,7 +629,7 @@ class RepositoryTests(unittest.TestCase):
             self.assertTrue(set(local) <= set(gate.local_environment_names(refresh=True)))
         self.assertTrue(set(local) <= set(gate.local_environment_names(refresh=True)))
 
-    def scratch_view(self, clone, **queries):
+    def scratch_view(self, clone, remote="origin", **queries):
         """Fetch through the checker and report what Git sees in its scratch repository.
 
         Each query is a git config argument tuple, run with the exact environment,
@@ -646,7 +646,7 @@ class RepositoryTests(unittest.TestCase):
             return real(root, *arguments, **options)
 
         with mock.patch.object(gate, "git", side_effect=spy):
-            self.assertEqual(gate.check(clone, fetch_missing=True), [])
+            self.assertEqual(gate.check(clone, fetch_missing=True, remote=remote), [])
         self.assertEqual(sorted(seen), sorted(queries))
         return seen
 
@@ -683,6 +683,101 @@ class RepositoryTests(unittest.TestCase):
         with mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(global_config)):
             seen = self.scratch_view(clone, headers=("config", "--get-all", "http.extraheader"))
         self.assertEqual(seen["headers"], (0, ["X-Fixture: global", "X-Fixture: local"]))
+
+    def global_config(self, text):
+        """Install text as the global configuration that the clone and scratch repository both read."""
+        path = Path(self.workspace.name) / "global.config"
+        path.write_text(text, encoding="utf-8")
+        return mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(path))
+
+    def included(self, name, text):
+        path = Path(self.workspace.name) / name
+        path.write_text(text, encoding="utf-8")
+        return path.as_posix()
+
+    def test_gitdir_conditional_include_settings_reach_the_scratch_fetch(self):
+        clone = self.shallow_clone()
+        extra = self.included("gitdir.config", "[http]\n\tproxy = http://gitdir.invalid:3128\n")
+        condition = f"gitdir:{(clone / '.git').resolve().as_posix()}"
+        with self.global_config(f'[includeIf "{condition}"]\n\tpath = {extra}\n'):
+            self.assertEqual(self.git("config", "--get", "http.proxy", root=clone), "http://gitdir.invalid:3128")
+            seen = self.scratch_view(clone, proxy=("config", "--get-all", "http.proxy"))
+        self.assertEqual(seen["proxy"], (0, ["http://gitdir.invalid:3128"]))
+
+    def test_onbranch_conditional_include_settings_reach_the_scratch_fetch(self):
+        clone = self.shallow_clone()
+        self.git("checkout", "-q", "-b", "fixture-topic", root=clone)
+        extra = self.included("branch.config", "[http]\n\tproxy = http://branch.invalid:3128\n")
+        with self.global_config(f'[includeIf "onbranch:fixture-topic"]\n\tpath = {extra}\n'):
+            self.assertEqual(self.git("config", "--get", "http.proxy", root=clone), "http://branch.invalid:3128")
+            seen = self.scratch_view(clone, proxy=("config", "--get-all", "http.proxy"))
+        self.assertEqual(seen["proxy"], (0, ["http://branch.invalid:3128"]))
+
+    def test_hasconfig_conditional_include_settings_reach_the_scratch_fetch(self):
+        version = self.git("--version").split()[2].split(".")
+        if tuple(int(part) for part in version[:2]) < (2, 36):
+            self.skipTest("includeIf hasconfig needs Git 2.36")
+        clone = self.shallow_clone()
+        self.git("remote", "add", "mirror", "https://mirror.invalid/fixture.git", root=clone)
+        extra = self.included("has.config", "[http]\n\tproxy = http://has.invalid:3128\n")
+        with self.global_config(f'[includeIf "hasconfig:remote.*.url:https://mirror.invalid/*"]\n\tpath = {extra}\n'):
+            self.assertEqual(self.git("config", "--get", "http.proxy", root=clone), "http://has.invalid:3128")
+            seen = self.scratch_view(clone, proxy=("config", "--get-all", "http.proxy"))
+        self.assertEqual(seen["proxy"], (0, ["http://has.invalid:3128"]))
+
+    def test_settings_the_scratch_repository_inherits_are_never_applied_twice(self):
+        clone = self.shallow_clone()
+        direct = self.included("direct.config", "[http]\n\textraHeader = X-Fixture: included\n")
+        only_clone = self.included("clone.config", "[http]\n\textraHeader = X-Fixture: conditional\n")
+        condition = f"gitdir:{(clone / '.git').resolve().as_posix()}"
+        self.git("config", "--add", "http.extraHeader", "X-Fixture: local", root=clone)
+        text = (f"[http]\n\textraHeader = X-Fixture: global\n[include]\n\tpath = {direct}\n"
+                f'[includeIf "{condition}"]\n\tpath = {only_clone}\n[credential]\n\thelper = fixture-helper\n')
+        with self.global_config(text):
+            seen = self.scratch_view(clone, headers=("config", "--get-all", "http.extraheader"),
+                                     helpers=("config", "--get-all", "credential.helper"))
+        # Global and unconditional-include values come from inheritance; the rest is replayed once.
+        self.assertEqual(seen["headers"], (0, ["X-Fixture: global", "X-Fixture: included",
+                                                "X-Fixture: conditional", "X-Fixture: local"]))
+        self.assertEqual(seen["helpers"], (0, ["fixture-helper"]))
+
+    def test_worktree_configuration_is_replayed_when_git_cannot_name_scopes(self):
+        clone = self.shallow_clone()
+        self.git("config", "extensions.worktreeConfig", "true", root=clone)
+        self.git("config", "--worktree", "http.proxy", "http://worktree.invalid:3128", root=clone)
+        self.git("config", "--worktree", "remote.origin.proxy", "http://remote-worktree.invalid:3128", root=clone)
+        real = gate.git
+
+        def old_git(root, *arguments, **options):
+            if any(argument.startswith(("--show-scope", "--show-origin")) for argument in arguments):
+                return subprocess.CompletedProcess(["git", *arguments], 129, b"", b"unknown option")
+            return real(root, *arguments, **options)
+
+        with mock.patch.object(gate, "git", side_effect=old_git):
+            seen = self.scratch_view(clone, proxy=("config", "--get-all", "http.proxy"),
+                                     via_remote=("config", "--get-all", "remote.origin.proxy"))
+        self.assertEqual(seen["proxy"], (0, ["http://worktree.invalid:3128"]))
+        self.assertEqual(seen["via_remote"], (0, ["http://remote-worktree.invalid:3128"]))
+
+    def test_selected_remotes_inherited_transport_settings_reach_the_scratch_origin(self):
+        clone = self.shallow_clone()
+        self.git("remote", "rename", "origin", "upstream", root=clone)
+        text = ('[remote "upstream"]\n\tproxy = http://global.invalid:3128\n\tuploadpack = git upload-pack\n'
+                '[remote "elsewhere"]\n\tproxyAuthMethod = digest\n')
+        with self.global_config(text):
+            seen = self.scratch_view(clone, remote="upstream",
+                                     proxy=("config", "--get-all", "remote.origin.proxy"),
+                                     upload=("config", "--get-all", "remote.origin.uploadpack"),
+                                     method=("config", "--get-all", "remote.origin.proxyauthmethod"))
+        self.assertEqual(seen["proxy"], (0, ["http://global.invalid:3128"]))
+        self.assertEqual(seen["upload"], (0, ["git upload-pack"]))
+        self.assertEqual(seen["method"][0], 1)  # another remote's inherited settings stay behind
+
+    def test_origin_settings_inherited_from_global_scope_are_applied_once(self):
+        clone = self.shallow_clone()
+        with self.global_config('[remote "origin"]\n\tproxy = http://global.invalid:3128\n'):
+            seen = self.scratch_view(clone, proxy=("config", "--get-all", "remote.origin.proxy"))
+        self.assertEqual(seen["proxy"], (0, ["http://global.invalid:3128"]))
 
     def test_scratch_commands_run_from_the_clone_so_relative_transport_paths_resolve(self):
         clone = self.shallow_clone()
