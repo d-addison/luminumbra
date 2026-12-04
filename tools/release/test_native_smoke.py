@@ -133,7 +133,8 @@ class FrameWriterContractTests(unittest.TestCase):
         self.assertEqual(set(re.findall(r'check\["([^"\n]+)"\]', moon)), gates.MOON_NIGHT_EXTRA_KEYS)
         bands = source.split("void AppendBandChecks(", 1)[1].split("Json Churn(", 1)[0]
         for name, begin, end in (("predawn_glow", "if (glow_input)", "if (step_input)"),
-                                  ("night_horizon_row_step", "if (step_input)", "if (water_input)"),
+                                  ("night_horizon_row_step", "if (step_input)", "if (bright_input)"),
+                                  ("night_horizon_bright_band", "if (bright_input)", "if (water_input)"),
                                   ("water_above_horizon", 'auto check = water_check("water_above_horizon"',
                                    'checks.push_back(water_check("water_near_vertical"'),
                                   ("water_near_vertical", 'checks.push_back(water_check("water_near_vertical"', None)):
