@@ -1,0 +1,180 @@
+name: Native Windows smoke
+
+on:
+  workflow_call:
+    inputs:
+      commit:
+        description: 'Full qualified commit SHA'
+        required: true
+        type: string
+      version:
+        description: 'Expected VERSION; defaults to the checked out VERSION'
+        required: false
+        type: string
+        default: ''
+    outputs:
+      result:
+        description: 'Result from smoke.json'
+        value: ${{ jobs.smoke.outputs.result }}
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: 'Full qualified commit SHA'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-smoke-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    if: ${{ github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' }}
+    runs-on: [self-hosted, windows, x64, lum-windows]
+    timeout-minutes: 90
+    outputs:
+      result: ${{ steps.result.outputs.result }}
+    env:
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 4G
+      CMAKE_C_COMPILER_LAUNCHER: ''
+      CMAKE_CXX_COMPILER_LAUNCHER: ''
+    steps:
+      - name: Validate requested commit
+        shell: pwsh
+        env:
+          REQUESTED_COMMIT: ${{ inputs.commit }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:REQUESTED_COMMIT -cnotmatch '^[0-9a-fA-F]{40}$') {
+            throw 'commit must be a full 40-hex SHA'
+          }
+          # The privileged runner builds only trusted main history: the requested commit must be
+          # main's head or one of its ancestors. Checked by the API before any checkout runs code.
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+          }
+          $uri = "https://api.github.com/repos/$env:GH_REPO/compare/$($env:REQUESTED_COMMIT)...main?per_page=1"
+          $comparison = Invoke-RestMethod -Uri $uri -Headers $headers -Method Get
+          if ($comparison.status -notin @('ahead', 'identical') -or $comparison.behind_by -ne 0) {
+            throw "commit $env:REQUESTED_COMMIT is not on trusted main history (status $($comparison.status))"
+          }
+      - name: Check out qualified commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - name: Refresh frozen preset bytes
+        shell: bash
+        run: |
+          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | xargs -0 rm -f --
+          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | git checkout-index --force -z --stdin
+      - name: Select Python runtime
+        id: python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.8'
+          architecture: x64
+          check-latest: false
+          allow-prereleases: false
+          freethreaded: false
+          update-environment: true
+      - name: Resolve build identity
+        id: identity
+        shell: pwsh
+        env:
+          REQUESTED_COMMIT: ${{ inputs.commit }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $sha -ine $env:REQUESTED_COMMIT) { throw 'checkout commit mismatch' }
+          # engine_version.cmake reads this same file, retaining prerelease identifiers.
+          $version = (Get-Content -Raw VERSION).TrimEnd("`r", "`n")
+          if ($env:REQUESTED_VERSION -and $env:REQUESTED_VERSION -cne $version) { throw 'VERSION mismatch' }
+          "commit=$sha" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Build Windows client
+        id: build
+        shell: pwsh
+        env:
+          CI_PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
+        run: |
+          $pythonExecutable = $env:CI_PYTHON_EXECUTABLE
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $installPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
+            -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          Import-Module "$installPath\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $installPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          Set-Alias -Name python -Value $pythonExecutable
+          python -I -B tools/ci/windows_runner_preflight.py --lane native
+          $env:CCACHE_DIR = Join-Path $env:LOCALAPPDATA 'Luminumbra/ccache-msvc'
+          $compilerLaunchers = @()
+          if ($env:CCACHE_DISABLE -ne '1') {
+            $compilerLaunchers = @('-DCMAKE_C_COMPILER_LAUNCHER=ccache', '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache')
+          }
+          python -I -B tools/ci/rmlui_source.py init --root build/release
+          if ($LASTEXITCODE -ne 0) { throw 'RmlUi workspace initialization failed' }
+          cmake --preset release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl "-DPython3_EXECUTABLE=$env:CI_PYTHON_EXECUTABLE" `
+            -DCMAKE_C_FLAGS=/Z7 '-DCMAKE_CXX_FLAGS=/Z7 /EHsc' `
+            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DGENERATE_DEBUG_SYMBOLS=OFF -DBUILD_TESTING=OFF `
+            '-DCMAKE_EXE_LINKER_FLAGS=/DEBUG /OPT:REF /OPT:ICF' @compilerLaunchers
+          # Persistence scenarios are linked only into the existing QA executable.
+          cmake --build --preset release --target luminumbra_client_qa_app --parallel 4
+      - name: Run native smoke
+        id: run
+        if: ${{ !cancelled() && steps.identity.outcome == 'success' && steps.build.outcome == 'success' }}
+        shell: pwsh
+        env:
+          SMOKE_VERSION: ${{ steps.identity.outputs.version }}
+          SMOKE_COMMIT: ${{ steps.identity.outputs.commit }}
+        run: |
+          & "${{ steps.python.outputs.python-path }}" -I -B tools/release/native_smoke.py run `
+            --client build/release/bin/luminumbra_client_qa_app.exe --version "$env:SMOKE_VERSION" `
+            --commit "$env:SMOKE_COMMIT" --out smoke-out
+          exit $LASTEXITCODE
+      - name: Validate native smoke
+        if: ${{ always() && steps.run.outcome != 'skipped' }}
+        shell: pwsh
+        env:
+          SMOKE_VERSION: ${{ steps.identity.outputs.version }}
+          SMOKE_COMMIT: ${{ steps.identity.outputs.commit }}
+        run: |
+          & "${{ steps.python.outputs.python-path }}" -I -B tools/release/native_smoke.py validate `
+            smoke-out/smoke.json --version "$env:SMOKE_VERSION" --commit "$env:SMOKE_COMMIT"
+          exit $LASTEXITCODE
+      - name: Export record result
+        id: result
+        if: ${{ always() && steps.run.outcome != 'skipped' }}
+        shell: pwsh
+        run: |
+          $record = Get-Content -Raw smoke-out/smoke.json | ConvertFrom-Json
+          "result=$($record.result)" >> $env:GITHUB_OUTPUT
+      - name: Attest native smoke record
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: smoke-out/smoke.json
+      - name: Upload smoke record and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-smoke-record
+          if-no-files-found: error
+          overwrite: true
+          path: |
+            smoke-out/smoke.json
+            smoke-out/**/*.log

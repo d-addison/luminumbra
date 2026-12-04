@@ -1,6 +1,7 @@
 #pragma once
 
 #include "luminumbra_common/world/FarHorizon.h"
+#include "luminumbra_common/world/FarWantedSet.h"
 
 #include <array>
 #include <cstddef>
@@ -8,6 +9,9 @@
 #include <functional>
 
 namespace Luminumbra::Rendering {
+
+// Shared with the far renderer's bounded wanted/draw scratch (512 slots).
+inline constexpr std::size_t kFarDrawRecordCapacity = 512;
 
 enum class FarWorldMode {
     Legacy,
@@ -33,7 +37,8 @@ enum class FarWorldRefusal {
     InvalidCavePolicy,
     CavePolicyMismatch,
     WaterUnavailable,
-    WaterSpanRefused
+    WaterSpanRefused,
+    HostAttachFailed
 };
 
 constexpr FarWorldMode RequestedFarWorldMode(bool enabled) noexcept {
@@ -71,24 +76,31 @@ FarWorldSelection SelectFarWorld(FarWorldMode requested,
                                  FarWorldRefusal prerequisite,
                                  bool enabled = true) noexcept;
 
-// Exactly one scheduler at the owner frame-preparation point. Passing callbacks
-// directly keeps this seam independent of GL and avoids owned callback storage.
+// The Ladder callback republishes selection after preparation. A refusal must
+// advance effective Legacy in this frame, while a successful Ladder frame never
+// advances Legacy. Callbacks run at most once each, without owned storage or GL.
 template<class LegacyAdvance, class LadderAdvance>
 void AdvanceSelectedFarWorld(const FarWorldSelection& selection,
                              LegacyAdvance&& legacy,
                              LadderAdvance&& ladder) {
     if (!selection.advance)
         return;
-    if (selection.effective == FarWorldMode::Legacy)
+    if (selection.effective == FarWorldMode::Legacy) {
         legacy();
-    else
-        ladder();
+        return;
+    }
+    ladder();
+    if (selection.advance && selection.effective == FarWorldMode::Legacy)
+        legacy();
 }
 
 // Values only. The backend consumes the allocation synchronously; a pass never
 // receives or retains a borrowed resource pointer. Origin subtraction happens
 // in double before narrowing. No CPU frustum or estimated-height culling.
 struct FarWorldDrawCommand {
+    World::FarBuildIdentity diagnostic_identity{};
+    std::array<std::int64_t, 2> diagnostic_span{};
+    std::uint64_t diagnostic_water_indices = 0;
     std::array<float, 3> relative_origin{}, world_origin{};
     double horizontal_outer_clip_meters = 0, view_ray_bias_meters = 0;
     std::int32_t index_count = 0;
@@ -99,7 +111,39 @@ struct FarWorldDrawCommand {
     std::array<std::int32_t, 3> origin_chunk{};
     std::array<float, 3> origin_remainder{};
     std::int32_t live_cell_count = 0;
+    bool use_draw_record = false;
 };
+// Both uniform and record routes derive the finer clip radius from the tier,
+// including ineligible tiles whose command arrival radius may be zero.
+inline float FarWorldFinerOuterRadius(float tile_edge_meters) noexcept {
+    for (std::size_t tier = 2; tier <= World::kFarTierCount; ++tier) {
+        if (tile_edge_meters ==
+            static_cast<float>(World::kFarTierTable[tier - 1].tile_edge_meters)) {
+            return static_cast<float>(World::FarWantedRadiusMeters(tier - 1));
+        }
+    }
+    return 0;
+}
+// Producer metadata lives only for this synchronous submission scope. The GL
+// backend consumes each prepared command once; scope exit removes stale metadata.
+// The capture, when present, outlives this scope.
+class GBufferDiagnosticCapture;
+class FarWorldDiagnosticDraw {
+public:
+    explicit FarWorldDiagnosticDraw(GBufferDiagnosticCapture* capture) noexcept;
+    ~FarWorldDiagnosticDraw();
+    FarWorldDiagnosticDraw(const FarWorldDiagnosticDraw&) = delete;
+    FarWorldDiagnosticDraw& operator=(const FarWorldDiagnosticDraw&) = delete;
+    void prepare(const FarWorldDrawCommand& command) noexcept;
+    static bool Write(std::int32_t index_count) noexcept;
+
+private:
+    GBufferDiagnosticCapture* capture_;
+    FarWorldDiagnosticDraw* previous_;
+    FarWorldDrawCommand command_{};
+    bool prepared_ = false;
+};
+
 using FarWorldPrepareDraw = std::function<bool(const FarWorldDrawCommand&)>;
 struct FarWorldSubmitStats {
     std::size_t draws = 0, indices = 0, refused = 0;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "world/StreamingBounds.h"
+
 #include "../../../include/luminumbra/core/Types.h"
 #include "../ai/CreatureBrainSystem.h"        // ai::EcologyTuning (data-driven brain tuning, )
 #include "../ai/CreatureReproductionSystem.h" // ai::ReproductionTuning
@@ -11,6 +13,7 @@
 #include "../core/SimulationClock.h"
 #include "../core/SystemConfig.h"
 #include "../fields/FieldPageState.h"
+#include "../persistence/SaveWorkCounts.h"
 #include "../simulation/SimBudgetTelemetry.h"
 #include "../simulation/SimulationEventBus.h"
 #include "../systems/PollinationSystem.h"
@@ -28,18 +31,27 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <vector>
 
 namespace Luminumbra::World {
 class FarWorldAuthorityProducer;
+struct PlayerAvatar;
+struct PlayerAvatarOwnerState;
+struct PhysicsOwnerState;
 struct FarWorldAuthorityConfig;
 } // namespace Luminumbra::World
 
 namespace Luminumbra::Persistence {
 class CreatedWorldArtifacts;
-}
+struct AuthorityCaptureResult;
+struct OwnerContinuation;
+enum class AuthorityCaptureParts;
+enum class AuthoritySubHashMask : std::uint16_t;
+struct AuthorityHashWork;
+} // namespace Luminumbra::Persistence
 
 namespace luminumbra::fields {
 class EnergyFieldState; //  (): the stateful energy layer
@@ -54,6 +66,7 @@ class CreatureSpeciesRegistry; // per-world species definition table
 } // namespace luminumbra::ai
 
 namespace luminumbra::foliage {
+class PlantTerrainCache;
 class SoilGrid;       // soil nutrient field (systems/SoilNutrientSystem.h)
 class IrrigationGrid; // soil-moisture field (systems/IrrigationSystem.h)
 } // namespace luminumbra::foliage
@@ -65,8 +78,11 @@ namespace Systems {
 class SHIELD_WorldSystem;
 class PhysicsSystem;
 class WaterSystem;
+enum class WindLayer : int;
+struct WeatherSample;
 class WindFieldSystem;
 class WeatherSystem;
+struct WeatherSchedule;
 class AetherFieldSystem;
 } // namespace Systems
 } // namespace Luminumbra
@@ -77,20 +93,25 @@ struct WeatherEventState; //  (): the epoch-schedule POD (WeatherEventSystem.h)
 
 namespace Luminumbra::world {
 
+struct OwnerContinuationOptions {
+    bool owner_continuation = false;
+};
+
 struct WorldConfigValidationResult {
     bool ok = false;
     std::filesystem::path preset_path;
     std::vector<std::string> errors;
 };
 
-// Counters for one runtime world-state save pass. The on-disk layout
-// is a whole-world snapshot, so chunks_saved is the full streamed chunk count
-// whenever a write happened and zero otherwise.
+// Selection counters for one runtime save pass. chunks_saved retains the selected
+// chunk count when writing is requested; work measures actual chunk serialization,
+// region rewrites (including siblings), compression and validation, even on refusal.
 struct WorldStateSaveReport {
     std::size_t chunks_total = 0;
     std::size_t chunks_dirty = 0;
     std::size_t chunks_saved = 0;
     bool saved = false;
+    Persistence::SaveWorkCounts work{};
 };
 
 struct PersistenceStatus {
@@ -105,7 +126,47 @@ struct PersistenceStatus {
 
 class GameSession {
 public:
+    // Test overrides for individual authority consumers. Production selects the
+    // negotiated regional profile; these overrides are never shipping settings.
+    struct AuthorityProfileOptions {
+        // Residency eviction remains separate from regional cadence activation.
+        bool residency_free_eviction = false;
+        bool regional_water = false;
+        bool simulation_host_integration = false;
+        bool elapsed_consumers = false;
+    };
+
+    // Selects the test-only opt-in constructor below.
+    struct AuthorityProfileTestOnly {
+        explicit AuthorityProfileTestOnly() = default;
+    };
+
     GameSession();
+    // Link boundary: this constructor is DEFINED only in
+    // test/common/GameSessionAuthorityProfileTestSeam.cpp, which is compiled into test
+    // executables and never into a src/ library. A runtime, client, server or replay
+    // binary that names it fails to link. Only the default production profile is
+    // negotiated; partial profiles remain confined to regression tests.
+    GameSession(const AuthorityProfileOptions& authority_profile, AuthorityProfileTestOnly);
+    explicit GameSession(const OwnerContinuationOptions& options);
+    // Internal owner-thread binding. The roster outlives the session; capture occurs
+    // between ticks, before dispatching persistence work. IDs are ascending and contiguous.
+    void ConfigureOwnerContinuation(const std::vector<World::PlayerAvatar>& avatars,
+                                    std::uint32_t expected_count,
+                                    bool moving_anchor,
+                                    bool water_smoke);
+    void SetOwnerContinuationAnchor(const Vec3& origin, const Vec3& anchor, std::uint64_t tick);
+    // Const owner-thread diagnostic using the same bounded capture as explicit saves.
+    // Refusal leaves bytes unchanged; call only between completed simulation ticks.
+    bool CaptureOwnerContinuation(std::string& bytes) const;
+    const Persistence::OwnerContinuation* RestoredOwnerContinuation() const;
+    // Runner boot reserves this storage through SetReplicatedSimulationAnchors.
+    void SetOwnerContinuationSimulationAnchors(std::span<const Vec3> anchors);
+    // World reloads clear the reserved storage; the runner reserves it again before reuse.
+    bool ReplicatedSimulationAnchorsReserved(std::size_t count) const {
+        return m_replicatedSimulationAnchors && m_replicatedSimulationAnchors->capacity() >= count;
+    }
+
     ~GameSession();
 
     // Initialize a new world with the given parameters. Refusal before adoption
@@ -166,13 +227,21 @@ public:
         std::vector<IVec3> wanted_chunks;
         RegionSchedulerConfig ledger_config;
         std::optional<RegionSchedulerConfig> scheduler_override;
+        std::shared_ptr<const Systems::WeatherSchedule> weather_schedule;
         Vec3 energy_anchor{};
         std::uint64_t simulation_tick = 0;
         std::uint64_t world_revision = 0;
         bool active_regions = true;
+        bool regional_water = false;
         bool aether_state = false;
         bool job_system_available = false;
         bool transient_creation = false;
+        bool owner_continuation = false;
+        std::uint32_t owner_world_seed = 0;
+        std::string owner_preset_identity;
+        std::optional<std::uint32_t> owner_roster_count;
+        bool owner_moving_anchor = false;
+        bool owner_water_smoke = false;
     };
     struct WorldPreparation;
     WorldPreparationOptions CaptureWorldPreparationOptions() const;
@@ -207,11 +276,26 @@ public:
 
     // Explicit owner-thread opt-in for bounded source capture. No play path
     // enables this service. Attachment refuses unpublished streaming work;
-    // successful world replacement releases the binding.
+    // successful world replacement retires the binding.
     bool EnableFarWorldAuthorityProducer(const World::FarWorldAuthorityConfig& config,
                                          std::string& error);
     World::FarWorldAuthorityProducer* GetFarWorldAuthorityProducer();
-    void PumpFarWorldAuthorityCapture();
+    struct FarCaptureBinding {
+        std::shared_ptr<World::FarWorldAuthorityProducer> producer;
+        std::shared_ptr<const Systems::SHIELD_WorldSystem> world;
+        std::uint64_t world_revision = 0;
+        std::uint64_t epoch = 0;
+        // Owner-thread lifetime diagnostic; readiness remains capture_status().
+        // Retirement is permanent even if owners survive.
+        bool current() const;
+    };
+    // Owner-thread acquisition at a simulation boundary. Both pointers own their
+    // objects; pass them together with epoch to retained session capture.
+    FarCaptureBinding AcquireFarWorldCaptureBinding() const;
+    // Boundary-only mode refreshes saved authority and fences worker publication;
+    // an attached render controller then exclusively owns incremental capture.
+    // False means reads remain fenced by an enclosing save or paused owner.
+    bool PumpFarWorldAuthorityCapture(bool prepare_only = false);
     void FenceFarWorldAuthorityReads(bool paused);
 
     // Save current persistent state and metadata, including captured spawn changes.
@@ -270,6 +354,11 @@ public:
     std::size_t GetLastLoadedChunkCount() const {
         return m_lastLoadedChunkCount;
     }
+    // Nonempty admitted snapshot state, including durable records outside initial
+    // resident retention. Empty initial snapshots leave fresh-world boot enabled.
+    bool RestoredWorldSnapshot() const {
+        return m_restoredWorldSnapshot;
+    }
     std::filesystem::path GetWorldSaveDir() const;
     std::vector<IVec3> TakeInitialChunkLoadList();
 
@@ -295,6 +384,31 @@ public:
         return m_requiredClientAssets;
     }
 
+    struct BootSettleStats {
+        std::size_t water_chunks = 0;
+        std::size_t awake = 0;
+        std::size_t uninited = 0;
+        int iterations = 0;
+        bool water_settle_skipped = false; // Loaded water was preserved throughout boot.
+        bool contract_ok() const {
+            return uninited == 0;
+        }
+    };
+
+    // Owner-thread entry only, after world/state adoption and before ticks or capture.
+    // Prepares the surface, bounded residency and fresh water, then publishes authority.
+    // Every fresh entry settles streaming and water, including radius-zero entry.
+    // Loaded water is paused throughout; cancellation refuses entry without saving.
+    bool PrepareInitialSimulation(int surface_radius,
+                                  int collision_radius,
+                                  const std::stop_token& stop = {});
+    // Runner variant: surface/rosters are already ready, loaded water already paused.
+    // Empty anchors select spawn. Continuations skip streaming; callers resume loaded
+    // water and publish authority after success. Never call from a live tick/frame.
+    bool SettleInitialSimulation(const std::vector<Vec3>& anchors,
+                                 BootSettleStats& stats,
+                                 const std::stop_token& stop = {});
+
     // Get world metadata
     const WorldMetadata& GetMetadata() const {
         return m_metadata;
@@ -313,6 +427,22 @@ public:
     Systems::PhysicsSystem* GetPhysicsSystem() {
         return m_physicsSystem.get();
     }
+
+    // Internal owner continuation; no save/hash/boot adoption until explicitly called.
+    // Supply not-yet-restored frozen captures to reserve their body slots. Finish
+    // the roster before stepping or allocating other bodies (owner-thread exclusion).
+    // The singleton player carries no body allocation; restore referenced bodies
+    // and their allocator first, as for avatar continuation. Refusal changes nothing.
+    bool CapturePlayerOwner(World::PhysicsOwnerState& output) const;
+    bool RestorePlayerOwner(const World::PhysicsOwnerState& state);
+    // Restore requires the player ID to equal the next physics roster slot.
+    bool CaptureAvatarOwner(const World::PlayerAvatar& avatar,
+                            std::size_t physics_index,
+                            World::PlayerAvatarOwnerState& output) const;
+    bool RestoreAvatarOwner(const World::PlayerAvatarOwnerState& state,
+                            World::PlayerAvatar& avatar,
+                            std::size_t& physics_index,
+                            std::span<const World::PhysicsOwnerState> remaining_frozen = {});
 
     // the deterministic wind field. Sim-authoritative; its cell
     // values feed the world_hash `wind` sub-hash. Constructed on world
@@ -335,6 +465,11 @@ public:
     }
     const Systems::WeatherSystem* GetWeatherSystem() const {
         return m_weatherSystem.get();
+    }
+    // Pre-world setup: copies validated input, so callers cannot mutate session identity.
+    bool SetWeatherSchedule(const Systems::WeatherSchedule& schedule);
+    [[nodiscard]] const Systems::WeatherSchedule* GetWeatherSchedule() const {
+        return m_weatherSchedule.get();
     }
 
     // the deterministic Aether scalar field. Sim-authoritative; its
@@ -359,6 +494,8 @@ public:
     const luminumbra::ai::ScentField* GetScentField() const {
         return m_scentField.get();
     }
+    // Live regional cell eligibility shared with the session-owned scent field.
+    [[nodiscard]] bool ScentCellDue(int x, int z) const;
     // Observational eligibility work; never persisted or included in a hash.
     [[nodiscard]] std::size_t GetScentEligibilityVisits() const {
         return m_scentDueCache.query_visits();
@@ -399,6 +536,8 @@ public:
     [[nodiscard]] const std::string& PresetContentHash() const {
         return m_presetContentHash;
     }
+    // Const snapshot of the effective values used by identity and replay admission.
+    [[nodiscard]] luminumbra::core::SimulationIdentityValues EffectiveIdentityValues() const;
     [[nodiscard]] std::map<std::string, bool> EffectiveSimulationGates() const;
 
     void SetEcologyTuning(const luminumbra::ai::EcologyTuning& t) {
@@ -421,9 +560,9 @@ public:
     void SetForagingTuning(const luminumbra::ai::ForagingParams& t) {
         m_foragingTuning = t;
     }
-    void SetReproductionTuning(const luminumbra::ai::ReproductionTuning& t) {
-        m_reproductionTuning = t;
-    }
+    // Capacity/lifespan use fixed session rules until a versioned config identity admits
+    // overrides. Low-level tick callers can still use fast synthetic lifecycle tuning.
+    void SetReproductionTuning(const luminumbra::ai::ReproductionTuning& t);
     void SetCircadianAmplitude(float a) {
         m_circadianAmplitude = a;
     }
@@ -502,6 +641,15 @@ public:
     // named diagnostic for the heavy oracle's authoritative compare.
     [[nodiscard]] std::string ComputeAetherStateSubHash() const;
 
+    // Pure regional projections shared by concrete systems and reference samplers.
+    [[nodiscard]] Vec2 SampleRegionalWind(const Vec3& position, Systems::WindLayer layer) const;
+    [[nodiscard]] Systems::WeatherSample SampleRegionalWeather(const Vec3& position) const;
+    [[nodiscard]] float SampleRegionalAether(const Vec3& position) const;
+    // Fixed per-system diagnostics use the same canonical bytes as the bound samplers.
+    [[nodiscard]] std::string ComputeRegionalWindSubHash() const;
+    [[nodiscard]] std::string ComputeRegionalWeatherSubHash() const;
+    [[nodiscard]] std::string ComputeRegionalAetherSubHash() const;
+
     // Returns the per-world species-definition table, loaded at world
     // create/load from <root>/data/common/creatures/species/*.json (filename-sorted — a pure
     // function of file content, never filesystem iteration order). Each entry's behaviour
@@ -540,9 +688,21 @@ public:
     [[nodiscard]] const FieldPageState& GetFieldPages() const {
         return m_fieldPages;
     }
+    // Session-lifetime executed ecology schedule trace; excluded from identity and saves.
+    [[nodiscard]] std::uint64_t GetEcologyScheduleTraceHash() const;
     // Observational foliage preparation/publication counts; excluded from identity and saves.
+    [[nodiscard]] std::uint64_t GetFoliageSelectionVisits() const;
     [[nodiscard]] std::uint64_t GetFoliageRegistryStageVisits() const;
     [[nodiscard]] std::uint64_t GetFoliageRegistryPublications() const;
+    // Plant-owner visits while preparing persistence deadlines, including rejected owners.
+    [[nodiscard]] std::uint64_t GetFoliagePersistenceOwnerVisits() const;
+    // Runtime-only diagnostics; neither encoded nor hashed.
+    [[nodiscard]] std::size_t GetFoliageHistorySize() const;
+    [[nodiscard]] std::uint32_t GetFoliageReplayRemainingSteps() const;
+    [[nodiscard]] std::uint64_t GetFoliageReplayCellVisits() const;
+    [[nodiscard]] std::uint64_t GetFoliageReplayPreparationPages() const;
+    // Lifetime terrain height/material query pairs; derived cache work, never hashed or saved.
+    [[nodiscard]] std::uint64_t GetPlantTerrainQueryMisses() const;
     // Read-only diagnostics of the live legacy foliage grids.
     [[nodiscard]] const luminumbra::foliage::SoilGrid* GetFoliageSoilGrid() const;
     [[nodiscard]] const luminumbra::foliage::IrrigationGrid* GetFoliageIrrigationGrid() const;
@@ -550,6 +710,10 @@ public:
     // Observational candidate size during a tick; never persisted or hashed.
     [[nodiscard]] std::size_t GetRegionalFieldCandidatePageCount() const {
         return m_regionalFieldView ? m_regionalFieldView->page_count() : 0;
+    }
+    // Due owners inspected for activation this tick; never persisted or hashed.
+    [[nodiscard]] std::size_t GetRegionalFieldActivationVisits() const {
+        return m_regionalFieldActivationVisits;
     }
     // Records copied from live owners during staging; never persisted or hashed.
     [[nodiscard]] std::size_t GetRegionalWeatherCandidateRecordCount() const {
@@ -595,8 +759,24 @@ public:
     // ledger must match an explicit override or loading refuses. Without an override,
     // loaded settings become the effective configuration, also retained by world resets.
     void SetRegionSchedulerConfig(RegionSchedulerConfig config);
+    // Enabled host profiles stage walking input for preflight and publish it on a counted tick.
+    // Noclip and invalid inputs preserve the last valid input and committed anchor.
     void SetLocalPlayerSimulationPosition(const Vec3& feet, bool walking);
     void SetReplicatedSimulationAnchors(std::vector<Vec3> anchors);
+    // Dormant host wiring shares the ownership profile until negotiated activation.
+    [[nodiscard]] bool SimulationHostIntegrationEnabled() const {
+        return m_activeRegionsEnabled && m_authorityProfile.simulation_host_integration;
+    }
+    // Bounded host input publication. Refusal leaves the previous inputs intact.
+    bool SetHostSimulationAnchors(std::span<const Vec3> anchors);
+    // Called before host physics and again before session consumers; R2 reuses a
+    // successful publication for the same tick. Never accepts render anchors.
+    bool PrepareSimulationCollisions(std::uint64_t tick);
+    // Select once at host boot from fixed world-space seam candidates.
+    // Pure preset samplers only; absence refuses a dry workload.
+    [[nodiscard]] std::optional<Vec3> DefaultSimulationSmokeAnchor() const;
+    // Const diagnostic: count wet cell pairs at the selected X region seam.
+    [[nodiscard]] int SimulationSmokeWetRegionSeamPairs(const Vec3& anchor) const;
     void NotifyGroundObjectEdit(const Vec3& position);
     void PinActiveRegion(RegionKey key, bool pinned);
     void RecordActiveRegionWork(RegionWork work);
@@ -618,6 +798,18 @@ public:
     // Enabled chunk slot hashes authoritative truth across residency/save history. The default
     // path retains the existing streamed-state projection and wire/checkpoint slots.
     [[nodiscard]] std::string ComputeChunkStateHash();
+    // Owner-thread checked observation. Failure publishes no legacy output slots.
+    // The one-argument form captures every slot.
+    [[nodiscard]] Persistence::AuthorityCaptureResult
+    CaptureAuthorityHashes(const std::string& entity_snapshot_json = {});
+    [[nodiscard]] Persistence::AuthorityCaptureResult
+    CaptureAuthorityHashes(const std::string& entity_snapshot_json,
+                           Persistence::AuthorityCaptureParts parts);
+    [[nodiscard]] Persistence::AuthorityCaptureResult
+    CaptureAuthorityHashes(const std::string& entity_snapshot_json,
+                           Persistence::AuthorityCaptureParts parts,
+                           Persistence::AuthoritySubHashMask requested,
+                           Persistence::AuthorityHashWork* work = nullptr);
     [[nodiscard]] bool IsSimulationTickBoundary() const {
         return !m_activeRegionsEnabled || (!m_simulationBatchInProgress && m_regionWork.empty());
     }
@@ -667,13 +859,36 @@ public:
     std::filesystem::path GetSaveRootPath() const;
 
 private:
+    // Advances regional water for one fixed tick; a no-op with active regions off.
+    void UpdateRegionalWaterFromSimulation();
+    struct AuthorityProfileTag {};
+    // The single real constructor; the default and the test-only constructors delegate here.
+    GameSession(const AuthorityProfileOptions& authority_profile, AuthorityProfileTag);
+
+    struct EcologySchedule;
+    const AuthorityProfileOptions m_authorityProfile;
+    std::unique_ptr<EcologySchedule> m_ecologySchedule;
+    OwnerContinuationOptions m_continuationOptions;
+    const std::vector<World::PlayerAvatar>* m_ownerAvatarSources = nullptr;
+    std::optional<std::uint32_t> m_ownerRosterCount;
+    bool m_ownerMovingAnchor = false;
+    bool m_ownerWaterSmoke = false;
+    Vec3 m_ownerOrigin{};
+    Vec3 m_ownerAnchor{};
+    std::uint64_t m_ownerStreamTick = 0;
+    bool m_ownerAnchorSet = false;
+    std::shared_ptr<Persistence::OwnerContinuation> m_restoredOwnerContinuation;
+    [[nodiscard]] std::span<const Vec3> SimulationAnchors() const;
+    void StepHostPhysics();
     void DisableFarWorldAuthorityProducer();
-    std::unique_ptr<World::FarWorldAuthorityProducer> m_farWorldAuthorityProducer;
+    std::shared_ptr<World::FarWorldAuthorityProducer> m_farWorldAuthorityProducer;
+    std::uint64_t m_farWorldBindingEpoch = 0;
     bool m_farWorldSourceNeedsRefresh = false;
     luminumbra::simulation::SimBudgetTelemetry m_simBudgetTelemetry;
     entt::registry m_registry;
     struct FoliageStep;
     std::unique_ptr<FoliageStep> m_foliageStep;
+    std::unique_ptr<luminumbra::foliage::PlantTerrainCache> m_plantTerrainCache;
     luminumbra::ai::EcologyTuning m_ecologyTuning{}; // Defaults match compiled constants.
     luminumbra::ai::WildlifeFoliageTuning
         m_wildlifeFoliageTuning{}; // full-control: defaults preserved
@@ -688,20 +903,22 @@ private:
     std::uint64_t m_worldRevision = 0;
     bool m_transientWorld = false;
     void ResetWorldSystems();
-    [[nodiscard]] luminumbra::core::SimulationIdentityValues EffectiveIdentityValues() const;
     void RestoreWorldClock(const WorldClock& clock);
     void RestoreAmbientFieldsAtTick(std::uint64_t tick);
     bool SaveWorldMetadataTo(const std::filesystem::path& save_dir,
-                             Persistence::CreatedWorldArtifacts* artifacts = nullptr) const;
+                             Persistence::CreatedWorldArtifacts* artifacts = nullptr,
+                             const std::string* owner_bytes = nullptr) const;
     bool SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                               WorldStateSaveReport* report,
                               bool full_snapshot,
                               bool write_metadata);
     bool PrepareWorldMetadataTo(const std::filesystem::path& save_dir,
                                 bool full_metadata,
-                                std::string& bytes) const;
+                                std::string& bytes,
+                                const std::string* owner_bytes = nullptr) const;
     friend class GameSessionGroundMetadataTest;
-    bool ReconcileWorldStateMetadataTo(const std::filesystem::path& save_dir);
+    bool ReconcileWorldStateMetadataTo(const std::filesystem::path& save_dir,
+                                       const std::string* owner_bytes = nullptr);
     struct LoadedWorldState;
     bool ReadWorldStateFrom(const std::filesystem::path& save_dir,
                             LoadedWorldState& state,
@@ -724,7 +941,7 @@ private:
     std::optional<WorldCalendar> m_renderCalendar;
     void AttachRegionEditObserver();
     void RecordPersistenceSaveOutcome(bool ok, double elapsed_ms);
-    std::size_t m_parkedBytesLimit = static_cast<std::size_t>(256) * 1024u * 1024u;
+    std::size_t m_parkedBytesLimit = World::kDefaultParkedBytesLimit;
     std::int64_t m_lastSaveTick = -1;
     double m_lastSaveMs = 0.0;
     std::uint32_t m_saveFailures = 0;
@@ -737,6 +954,8 @@ private:
     // Reused by the per-tick consumer gate so steady-state ticks allocate nothing.
     std::vector<std::uint64_t> m_consumerGateScratch;
     std::optional<std::vector<Vec3>> m_replicatedSimulationAnchors;
+    // Walking input for collision preflight; only a counted tick publishes it to the ledger.
+    std::optional<Vec3> m_pendingLocalSimulationAnchor;
     std::vector<RegionWork> m_regionWork;          // External inputs for the next schedule call.
     std::vector<RegionWork> m_regionCompletedWork; // Successful consumer work this tick.
     GroundObjectStore m_groundObjects;
@@ -755,21 +974,24 @@ private:
     struct RegionalEnergyStep;
     std::unique_ptr<RegionalEnergyStep> m_regionalEnergyStep;
     [[nodiscard]] RegionalEnergyStep* AdvanceEnergy(std::uint64_t tick);
-    void PublishRegionCompletedWork(FieldPageState* fields,
-                                    RegionalEnergyStep* energy,
-                                    bool defer_water_authority);
+    void PublishRegionConsumers(FieldPageState* fields,
+                                RegionalEnergyStep* energy,
+                                bool defer_water_authority);
+    void PublishRegionCompletedWork(RegionalEnergyStep* energy, bool defer_water_authority);
     void BindRegionalFieldQueries();
     [[nodiscard]] FieldPageView RegionalFields() const;
-    [[nodiscard]] std::uint16_t SampleRegionalChannel(int channel, const Vec3& position) const;
     [[nodiscard]] std::string RegionalAmbientHash(std::uint8_t channels, bool weather) const;
+    [[nodiscard]] std::uint16_t SampleRegionalChannel(int channel, const Vec3& position) const;
     void ProjectRegionalWeather(std::uint64_t tick,
                                 bool restoring = false,
                                 const std::map<RegionKey, std::uint64_t>* work = nullptr);
     [[nodiscard]] std::map<RegionKey, std::uint64_t> AdvanceRegionalWeather(FieldPageState& fields,
                                                                             std::uint64_t tick);
     void StepRegionalWeather(FieldPageState* fields, std::uint64_t tick);
-    // Query-only view of this tick's candidate, cleared before publication or fault recovery.
+    void StageProceduralStorms(FieldPageState& fields, std::uint64_t tick);
+    // Query-only view of this tick's candidate, cleared after publication or on fault recovery.
     const FieldPageState* m_regionalFieldView = nullptr;
+    std::size_t m_regionalFieldActivationVisits = 0;
     bool m_regionalFieldsBound = false;
     void UpdateRegionalWeatherBoundaryOwner(RegionKey owner, const FieldPageState& fields);
     std::map<std::uint8_t, std::set<RegionKey>> m_regionalWeatherBoundaryOwners;
@@ -807,10 +1029,11 @@ private:
     luminumbra::core::SimulationClock m_simulationClock{
         luminumbra::core::SimulationClock::kCanonicalTickRateHz, 2u};
     luminumbra::simulation::OrderedEventBus m_simulationEventBus;
-    std::unique_ptr<Systems::SHIELD_WorldSystem> m_worldSystem;
+    std::shared_ptr<Systems::SHIELD_WorldSystem> m_worldSystem;
     std::unique_ptr<Systems::WaterSystem> m_waterSystem;
     std::unique_ptr<Systems::WindFieldSystem> m_windFieldSystem;
     std::unique_ptr<Systems::WeatherSystem> m_weatherSystem;
+    std::shared_ptr<const Systems::WeatherSchedule> m_weatherSchedule;
     std::unique_ptr<Systems::AetherFieldSystem> m_aetherFieldSystem;
     // The stateful energy layer. Null unless
     // sim.aether_state was enabled BEFORE CreateWorld/LoadWorld (explicit OFF —
@@ -844,6 +1067,7 @@ private:
     // diagnostics alone never change this; only coherent adoption enables it.
     bool m_worldUsable = false;
     std::size_t m_lastLoadedChunkCount = 0;
+    bool m_restoredWorldSnapshot = false;
     std::optional<std::vector<IVec3>> m_preparedInitialChunks;
     std::vector<std::filesystem::path> m_requiredClientAssets;
 
@@ -866,7 +1090,6 @@ private:
     [[nodiscard]] float ScentDomainOrigin(bool x_axis) const;
     [[nodiscard]] RegionKey ScentCellOwner(int x, int z) const;
     [[nodiscard]] bool ScentOwnerDue(RegionKey owner) const;
-    [[nodiscard]] bool ScentCellDue(int x, int z) const;
     [[nodiscard]] bool ScentEdgeOpen(int x, int z, int nx, int nz) const;
     void RefreshScentDueCache() const;
     void RebaseForagingCells(int dx, int dz);

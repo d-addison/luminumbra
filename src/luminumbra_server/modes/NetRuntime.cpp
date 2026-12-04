@@ -1,3 +1,4 @@
+#include "JsonArtifact.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
 
@@ -69,6 +70,9 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
     server.SetAoiChunkRadius(/*chunk_radius=*/3, /*chunk_size_mm=*/Luminumbra::CHUNK_SIZE_X * 1000);
 
     std::uint64_t executed = 0;
+    // Refusals share the requested tick budget; permanent pressure reaches the stall path.
+    const std::uint64_t max_preparation_retries = options.ticks;
+    std::uint64_t preparation_retries = 0;
     std::uint32_t accepted_count = 0;
     std::uint32_t left_count = 0;
     auto next_tick_time = std::chrono::steady_clock::now();
@@ -114,7 +118,15 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
 
         const auto step = runner.RunFixedTicks(1);
         executed += step.ticks_executed;
-        if (step.ticks_executed == 0) {
+        if (step.ticks_executed == 0 && !step.region_fault &&
+            preparation_retries < max_preparation_retries) {
+            ++preparation_retries;
+            // Temporary collider pressure leaves connections and inputs intact.
+            next_tick_time = std::chrono::steady_clock::now() + std::chrono::milliseconds(33);
+            std::this_thread::sleep_until(next_tick_time);
+            continue;
+        }
+        if (step.region_fault || step.ticks_executed == 0) {
             LUMINUMBRA_CORE_ERROR("net-host server-mode: tick {} did not advance", executed + 1);
             for (RuntimeTcpClientSlot& slot : slots) {
                 CloseRuntimeTcpSlot(slot);
@@ -185,11 +197,10 @@ int RunNetHostServerMode(const ServerCliOptions& options) {
             fs::create_directories(artifact_path.parent_path(), ec);
         }
         std::ofstream out(artifact_path);
-        if (out.is_open()) {
-            out << artifact.dump(2) << "\n";
-            LUMINUMBRA_CORE_INFO("net-host server-mode artifact written: {}",
-                                 options.artifact_path);
+        if (!Luminumbra::Server::WriteJsonArtifact(out, artifact, options.artifact_path)) {
+            return 1;
         }
+        LUMINUMBRA_CORE_INFO("net-host server-mode artifact written: {}", options.artifact_path);
     }
 
     LUMINUMBRA_CORE_INFO(

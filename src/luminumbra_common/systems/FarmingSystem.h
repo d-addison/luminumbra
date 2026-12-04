@@ -13,21 +13,89 @@
 #include "../components/SoilComponents.h" // SoilFeederComponent — soil-nutrient draw opt-in
 #include "../core/DeterministicRng.h"
 #include "../foliage/SpeciesRegistry.h" // SpeciesTemplate, SampleGenome, SpeciesId16
-#include "PlantGrowthSystem.h"          // ExpressGenome, BreedPlants, Comp alias, namespace
+#include "../simulation/SimulationIdentity.h"
+#include "PlantGrowthSystem.h" // ExpressGenome, BreedPlants, Comp alias, namespace
 
 #include <cstdint>
+#include <map>
+#include <stdexcept>
 
 namespace luminumbra::foliage {
 // `Comp` (=::Luminumbra::Components) is already aliased in PlantGrowthSystem.h.
 
-// Plant a seed: spawn a PlantTag plant at the Seed stage with the given genome.
-// The growth system (once ticking) advances it from here.
-inline entt::entity PlantSeed(entt::registry& reg,
-                              const ::Luminumbra::Vec3& pos,
-                              const Comp::PlantGenomeComponent& genome,
-                              std::uint16_t species_id,
-                              std::uint64_t tick) {
+// Runtime-only session gate: historical candidates seal their sources until
+// publication. Standalone registries remain editable without this context.
+struct FarmingReplayGate {
+    bool blocked = false;
+    bool inputs_pending = false;
+    // Borrowed runtime indices, bounded by kMaxRegions. The session clears this
+    // context before releasing them; actions never copy or scan either one.
+    const std::map<::Luminumbra::world::RegionKey, std::uint64_t>* owner_deadlines = nullptr;
+    std::uint64_t current_deadline = 0;
+    const ::Luminumbra::world::ActiveRegionLedger* owner_ledger = nullptr;
+};
+// Session-wide refusals. Targeted actions also seal their owner's short window.
+inline bool FarmingActionsAllowed(const entt::registry& registry) {
+    const auto* gate = registry.ctx().find<FarmingReplayGate>();
+    return !gate || !gate->blocked;
+}
+inline bool FarmingActionsAllowed(const entt::registry& registry,
+                                  ::Luminumbra::world::RegionKey owner) {
+    const auto* gate = registry.ctx().find<FarmingReplayGate>();
+    if (!gate)
+        return true;
+    if (gate->blocked)
+        return false;
+    if (gate->owner_ledger) {
+        const auto& records = gate->owner_ledger->records();
+        const auto record = records.find(owner);
+        // Frozen sources belong to the eventual resume. Activate and replay
+        // their owner before accepting a mutation or introducing a new source.
+        if (record != records.end() &&
+            record->second.state == ::Luminumbra::world::RegionState::Frozen)
+            return false;
+    }
+    if (!gate->inputs_pending)
+        return true;
+    if (!gate->owner_deadlines)
+        return false;
+    const auto found = gate->owner_deadlines->find(owner);
+    return found == gate->owner_deadlines->end() || found->second >= gate->current_deadline;
+}
+inline bool FarmingActionsAllowed(const entt::registry& registry, const ::Luminumbra::Vec3& pos) {
+    const auto* gate = registry.ctx().find<FarmingReplayGate>();
+    if (!gate)
+        return true;
+    if (gate->blocked)
+        return false;
+    return ::Luminumbra::world::ActiveRegionLedger::valid_anchor(pos) &&
+           FarmingActionsAllowed(registry, ::Luminumbra::world::ActiveRegionLedger::region_at(pos));
+}
+inline bool FarmingActionsAllowed(const entt::registry& registry, entt::entity entity) {
+    const auto* gate = registry.ctx().find<FarmingReplayGate>();
+    if (!gate)
+        return true;
+    if (gate->blocked)
+        return false;
+    if (!registry.valid(entity))
+        return false;
+    if (const auto* owner = registry.try_get<const Comp::PlantRegionComponent>(entity))
+        return FarmingActionsAllowed(
+            registry, ::Luminumbra::world::RegionKey{owner->owner_x, owner->owner_z});
+    const auto* transform = registry.try_get<const Comp::TransformComponent>(entity);
+    return transform && FarmingActionsAllowed(registry, transform->position);
+}
+
+namespace farming_detail {
+inline entt::entity CreateSeed(entt::registry& reg,
+                               const ::Luminumbra::Vec3& pos,
+                               const Comp::PlantGenomeComponent& genome,
+                               std::uint16_t species_id,
+                               std::uint64_t tick,
+                               const Comp::SimulationIdentityComponent* identity) {
     const auto e = reg.create();
+    if (identity)
+        reg.emplace<Comp::SimulationIdentityComponent>(e, *identity);
     auto& tf = reg.emplace<Comp::TransformComponent>(e);
     tf.position = pos;
     reg.emplace<Comp::PlantTag>(e);
@@ -38,6 +106,36 @@ inline entt::entity PlantSeed(entt::registry& reg,
     g.last_tick = tick;
     return e;
 }
+} // namespace farming_detail
+
+// Creation helpers refuse with entt::null on a blocked live registry before
+// consuming RNG, allocating identity or changing entities. Replay candidates have no live gate.
+// Legacy factory remains selected by shipping callers until identity activation.
+inline entt::entity PlantSeed(entt::registry& reg,
+                              const ::Luminumbra::Vec3& pos,
+                              const Comp::PlantGenomeComponent& genome,
+                              std::uint16_t species_id,
+                              std::uint64_t tick) {
+    if (!FarmingActionsAllowed(reg, pos))
+        return entt::null;
+    return farming_detail::CreateSeed(reg, pos, genome, species_id, tick, nullptr);
+}
+
+// Authoritative candidate factory, also used for births. Allocate before creating any
+// plant state. Exhaustion returns null; capacity refusal propagates without plant mutation.
+inline entt::entity PlantSeed(entt::registry& reg,
+                              const ::Luminumbra::Vec3& pos,
+                              const Comp::PlantGenomeComponent& genome,
+                              std::uint16_t species_id,
+                              std::uint64_t tick,
+                              ::Luminumbra::world::ActiveRegionLedger& allocator) {
+    if (!FarmingActionsAllowed(reg, pos))
+        return entt::null;
+    const auto identity = ::Luminumbra::simulation::AllocateSimulationIdentity(allocator);
+    if (!identity.has_value())
+        return entt::null;
+    return farming_detail::CreateSeed(reg, pos, genome, species_id, tick, &identity.value());
+}
 
 // Spawn a plant FROM A SPECIES TEMPLATE: sample an in-bounds, heritable genome from the species'
 // per-gene ranges (seeded), plant the seed, and stamp the crop lifecycle (annual/perennial +
@@ -46,14 +144,27 @@ inline entt::entity PlantSeed(entt::registry& reg,
 // species_id is the stable hash of the template id (round-trips through persistence + the plant
 // sub-hash). Geometry stays visual-only; world_hash is unaffected until this is actually called
 // (plants are opt-in via PlantTag).
-inline entt::entity MakePlantFromSpecies(entt::registry& reg,
-                                         const ::Luminumbra::Vec3& pos,
-                                         const SpeciesTemplate& tmpl,
-                                         luminumbra::core::DeterministicRng& rng,
-                                         std::uint64_t tick) {
+inline entt::entity
+MakePlantFromSpecies(entt::registry& reg,
+                     const ::Luminumbra::Vec3& pos,
+                     const SpeciesTemplate& tmpl,
+                     luminumbra::core::DeterministicRng& rng,
+                     std::uint64_t tick,
+                     ::Luminumbra::world::ActiveRegionLedger* allocator = nullptr) {
+    if (!FarmingActionsAllowed(reg, pos))
+        return entt::null;
+    // Reserve before sampling: allocator refusal preserves the caller's RNG as well.
+    Comp::SimulationIdentityComponent identity;
+    if (allocator) {
+        const auto allocated = ::Luminumbra::simulation::AllocateSimulationIdentity(*allocator);
+        if (!allocated.has_value())
+            return entt::null;
+        identity = allocated.value();
+    }
     const std::uint16_t sid = SpeciesId16(tmpl.id);
     const Comp::PlantGenomeComponent genome = SpeciesRegistry::SampleGenome(tmpl, rng);
-    const entt::entity e = PlantSeed(reg, pos, genome, sid, tick);
+    const entt::entity e =
+        farming_detail::CreateSeed(reg, pos, genome, sid, tick, allocator ? &identity : nullptr);
     auto& cl = reg.emplace<Comp::CropLifecycleComponent>(e);
     cl.perennial = tmpl.perennial;
     cl.lifespan_ticks = tmpl.lifespan_ticks;
@@ -165,20 +276,37 @@ struct FarmingController {
                       const SpeciesTemplate& tmpl,
                       luminumbra::core::DeterministicRng& rng,
                       std::uint64_t tick) {
-        if (seeds <= 0)
+        if (!FarmingActionsAllowed(reg, pos) || seeds <= 0)
             return entt::null;
         --seeds;
         return MakePlantFromSpecies(reg, pos, tmpl, rng, tick);
     }
 
+    // Dormant authoritative lane: seed inventory changes only after successful creation.
+    entt::entity Seed(entt::registry& reg,
+                      const ::Luminumbra::Vec3& pos,
+                      const SpeciesTemplate& tmpl,
+                      luminumbra::core::DeterministicRng& rng,
+                      std::uint64_t tick,
+                      ::Luminumbra::world::ActiveRegionLedger& allocator) {
+        if (seeds <= 0)
+            return entt::null;
+        const auto entity = MakePlantFromSpecies(reg, pos, tmpl, rng, tick, &allocator);
+        if (entity != entt::null)
+            --seeds;
+        return entity;
+    }
+
     bool Water(entt::registry& reg, entt::entity e) {
-        if (!reg.valid(e) || !reg.all_of<Comp::PlantGrowthComponent>(e))
+        if (!FarmingActionsAllowed(reg, e) || !reg.valid(e) ||
+            !reg.all_of<Comp::PlantGrowthComponent>(e))
             return false;
         luminumbra::foliage::Water(reg.get<Comp::PlantGrowthComponent>(e));
         return true;
     }
     bool Fertilize(entt::registry& reg, entt::entity e) {
-        if (!reg.valid(e) || !reg.all_of<Comp::PlantGrowthComponent>(e))
+        if (!FarmingActionsAllowed(reg, e) || !reg.valid(e) ||
+            !reg.all_of<Comp::PlantGrowthComponent>(e))
             return false;
         luminumbra::foliage::Fertilize(reg.get<Comp::PlantGrowthComponent>(e));
         return true;
@@ -188,7 +316,8 @@ struct FarmingController {
     // the HarvestResult (harvestable=false if the target is not ready / invalid).
     HarvestResult Harvest(entt::registry& reg, entt::entity e) {
         HarvestResult r;
-        if (!reg.valid(e) || !reg.all_of<Comp::PlantGrowthComponent, Comp::PlantGenomeComponent>(e))
+        if (!FarmingActionsAllowed(reg, e) || !reg.valid(e) ||
+            !reg.all_of<Comp::PlantGrowthComponent, Comp::PlantGenomeComponent>(e))
             return r;
         r = luminumbra::foliage::Harvest(reg.get<Comp::PlantGrowthComponent>(e),
                                          reg.get<Comp::PlantGenomeComponent>(e));

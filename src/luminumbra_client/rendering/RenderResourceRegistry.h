@@ -3,6 +3,7 @@
 #include "RenderResourceHandles.h"
 #include "rhi/RhiResource.h"
 
+#include <cstddef>
 #include <span>
 #include <string>
 #include <string_view>
@@ -46,6 +47,7 @@ enum class ResourceLifetime : u8 {
 struct TextureDesc {
     u32 width = 0;
     u32 height = 0;
+    u32 depth = 0;           // Nonzero selects GL_TEXTURE_3D; layers must then be 1.
     u32 layers = 1;          // > 1 => GL_TEXTURE_2D_ARRAY (e.g. the shadow atlas)
     u32 internal_format = 0; // raw GL internal format (e.g. GL_RGBA16F)
     u32 format = 0;          // raw GL pixel format for the (null) upload
@@ -54,6 +56,7 @@ struct TextureDesc {
     u32 mag_filter = 0;
     u32 wrap_s = 0;
     u32 wrap_t = 0;
+    u32 wrap_r = 0;
     bool depth_compare = false; // GL_COMPARE_REF_TO_TEXTURE (shadow atlas)
     bool has_border_color = false;
     float border_color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -92,7 +95,45 @@ struct FboDesc {
 };
 
 class RenderResourceRegistry {
+    struct ResourceNameHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view name) const noexcept {
+            return std::hash<std::string_view>{}(name);
+        }
+    };
+    template<typename T>
+    using ResourceMap = std::unordered_map<std::string, T, ResourceNameHash, std::equal_to<>>;
+
 public:
+    enum class AllocationKind : u8 {
+        Texture,
+        Renderbuffer,
+        Buffer,
+        BackingStorage
+    };
+    struct AllocationRecord {
+        std::string name;
+        AllocationKind kind;
+        u32 gl_id;
+        std::size_t bytes;
+    };
+    // Logical storage estimates exclude driver overhead. Unknown formats and
+    // arithmetic overflow saturate to SIZE_MAX instead of undercounting.
+    static std::size_t texture_allocation_bytes(const TextureDesc& desc, u32 mip_levels = 1);
+    // External owners retain GL lifetime. Tracked handles/counters must remain
+    // alive at stable addresses during ledger queries. Zero means released.
+    void track_texture_allocation(std::string_view name,
+                                  const u32& gl_id,
+                                  const TextureDesc& desc,
+                                  u32 mip_levels = 1);
+    void track_buffer_allocation(std::string_view name, const u32& gl_id, std::size_t bytes);
+    void track_backing_allocation(std::string_view name, const std::size_t& bytes);
+    void record_buffer_allocation(u32 gl_id, std::size_t bytes);
+    void forget_buffer_allocation(u32 gl_id);
+    std::size_t allocated_bytes() const;
+    // Render-thread diagnostic snapshot; adopted aliases never add storage.
+    // Owned targets follow successful storage allocation, including History and replay.
+    std::vector<AllocationRecord> allocation_ledger() const;
     struct TargetExtent {
         std::string_view name;
         u32 width;
@@ -119,22 +160,22 @@ public:
     void destroy_owned(std::string_view name);
     void destroy_all_owned();
     bool owns_texture(std::string_view name) const {
-        return m_owned_textures.count(std::string(name)) != 0;
+        return m_owned_textures.count(name) != 0;
     }
     bool owns_fbo(std::string_view name) const {
-        return m_owned_fbos.count(std::string(name)) != 0;
+        return m_owned_fbos.count(name) != 0;
     }
     bool owns_renderbuffer(std::string_view name) const {
-        return m_owned_renderbuffers.count(std::string(name)) != 0;
+        return m_owned_renderbuffers.count(name) != 0;
     }
     const TextureDesc* owned_texture_desc(std::string_view name) const {
-        auto it = m_owned_textures.find(std::string(name));
+        auto it = m_owned_textures.find(name);
         return it == m_owned_textures.end() ? nullptr : &it->second.desc;
     }
     // Replay restores adoption metadata without duplicating or owning GL resources.
     struct AdoptedState {
-        std::unordered_map<std::string, FboHandle> fbos;
-        std::unordered_map<std::string, TextureHandle> textures;
+        ResourceMap<FboHandle> fbos;
+        ResourceMap<TextureHandle> textures;
     };
     AdoptedState adopted_state() const {
         return {m_fbos, m_textures};
@@ -148,41 +189,49 @@ public:
     // the same name updates the wrapped id (the pilot re-adopts per frame).
     FboHandle adopt_fbo(std::string_view name, u32 gl_id) {
         FboHandle h = adopt_fbo_handle(gl_id);
-        m_fbos[std::string(name)] = h;
+        if (auto it = m_fbos.find(name); it != m_fbos.end()) {
+            it->second = h;
+        } else {
+            m_fbos.emplace(std::string(name), h);
+        }
         return h;
     }
 
     TextureHandle adopt_texture(std::string_view name, u32 gl_id) {
         TextureHandle h = adopt_texture_handle(gl_id);
-        m_textures[std::string(name)] = h;
+        if (auto it = m_textures.find(name); it != m_textures.end()) {
+            it->second = h;
+        } else {
+            m_textures.emplace(std::string(name), h);
+        }
         return h;
     }
 
     // Lookup; OWNED entries win, then adopted; invalid handle if unknown.
     FboHandle fbo(std::string_view name) const {
-        auto owned = m_owned_fbos.find(std::string(name));
+        auto owned = m_owned_fbos.find(name);
         if (owned != m_owned_fbos.end()) {
             return FboHandle{owned->second.gl_id, true};
         }
-        auto it = m_fbos.find(std::string(name));
+        auto it = m_fbos.find(name);
         return it == m_fbos.end() ? FboHandle{} : it->second;
     }
     TextureHandle texture(std::string_view name) const {
-        auto owned = m_owned_textures.find(std::string(name));
+        auto owned = m_owned_textures.find(name);
         if (owned != m_owned_textures.end()) {
             return TextureHandle{owned->second.gl_id};
         }
-        auto it = m_textures.find(std::string(name));
+        auto it = m_textures.find(name);
         return it == m_textures.end() ? TextureHandle{} : it->second;
     }
     RenderbufferHandle renderbuffer(std::string_view name) const {
-        const auto owned = m_owned_renderbuffers.find(std::string(name));
+        const auto owned = m_owned_renderbuffers.find(name);
         return owned == m_owned_renderbuffers.end() ? RenderbufferHandle{}
                                                     : RenderbufferHandle{owned->second.gl_id};
     }
 
     bool has_fbo(std::string_view name) const {
-        return m_owned_fbos.count(std::string(name)) != 0 || m_fbos.count(std::string(name)) != 0;
+        return m_owned_fbos.count(name) != 0 || m_fbos.count(name) != 0;
     }
 
     // Drop per-frame ADOPTED entries only — owned entries persist across frame
@@ -200,6 +249,7 @@ private:
     struct OwnedTexture {
         u32 gl_id = 0;
         TextureDesc desc;
+        std::size_t allocation_bytes = 0;
         Rhi::RhiTexture rhi_backing{};
     };
     struct OwnedFbo {
@@ -222,11 +272,26 @@ private:
 
     bool attach_fbo(OwnedFbo& fbo_entry); // (re)binds attachments per desc
 
-    std::unordered_map<std::string, FboHandle> m_fbos;
-    std::unordered_map<std::string, TextureHandle> m_textures;
-    std::unordered_map<std::string, OwnedTexture> m_owned_textures;
-    std::unordered_map<std::string, OwnedFbo> m_owned_fbos;
-    std::unordered_map<std::string, OwnedRenderbuffer> m_owned_renderbuffers;
+    struct TrackedAllocation {
+        AllocationKind kind;
+        const u32* gl_id;
+        const std::size_t* backing_bytes;
+        std::size_t bytes;
+        std::size_t current_bytes() const {
+            return backing_bytes ? *backing_bytes : (gl_id && *gl_id ? bytes : 0);
+        }
+    };
+    std::unordered_map<std::string, TrackedAllocation> m_tracked_allocations;
+    std::unordered_map<u32, std::size_t> m_buffer_allocations;
+    // Exact two-word sum, bounded by the u32 object-name space. Removal can
+    // recover from saturation without scanning buffers during frame diagnostics.
+    std::size_t m_buffer_bytes_low = 0;
+    std::size_t m_buffer_bytes_high = 0;
+    ResourceMap<FboHandle> m_fbos;
+    ResourceMap<TextureHandle> m_textures;
+    ResourceMap<OwnedTexture> m_owned_textures;
+    ResourceMap<OwnedFbo> m_owned_fbos;
+    ResourceMap<OwnedRenderbuffer> m_owned_renderbuffers;
 };
 
 } // namespace Luminumbra::Rendering

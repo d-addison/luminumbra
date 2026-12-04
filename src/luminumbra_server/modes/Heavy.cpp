@@ -1,13 +1,18 @@
 #include "../HeavyComparison.h"
+#include "JsonArtifact.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
 #include "luminumbra_common/HashCheckpoint.h"
+#include "luminumbra_common/persistence/WorldSaveService.h"
 
 using Luminumbra::Server::AuthoritativeStateEqual;
 using Luminumbra::Server::CaptureGroundObjects;
 using Luminumbra::Server::CaptureScentBits;
+using Luminumbra::Server::FieldPageDifference;
 using Luminumbra::Server::GroundObjectDifference;
 using Luminumbra::Server::HeavyHashes;
+using Luminumbra::Server::HeavyOwnerCapture;
+using Luminumbra::Server::HeavyOwnerDifference;
 using Luminumbra::Server::MeshEqual;
 using Luminumbra::Server::ScentDifference;
 
@@ -30,6 +35,9 @@ HeavyHashes CaptureHashes(Luminumbra::Server::ServerWorldRunner& runner) {
     if (h.active_regions) {
         h.clock_bytes = runner.Session()->GetWorldClock().canonical_bytes();
         h.ledger_bytes = runner.Session()->GetActiveRegionLedger().canonical_bytes();
+        // Diagnostic checkpoint only: bounded by the existing field-store admission caps.
+        // Capture full canonical authority independently of the consumers' ambient hashes.
+        h.field_page_bytes = runner.Session()->GetFieldPages().canonical_bytes();
     }
     if (runner.Session()) {
         h.ground_objects = CaptureGroundObjects(runner.Session()->GetGroundObjects());
@@ -41,6 +49,27 @@ HeavyHashes CaptureHashes(Luminumbra::Server::ServerWorldRunner& runner) {
     runner.ComputeWorldHashAndSubHashes(h.world_hash, h.sub);
     h.scent_hash = runner.Session() ? runner.Session()->ComputeScentSubHash() : std::string();
     return h;
+}
+
+HeavyOwnerCapture CaptureOwners(Luminumbra::Server::ServerWorldRunner& runner, bool enabled) {
+    HeavyOwnerCapture capture;
+    if (!enabled) {
+        return capture;
+    }
+    auto* session = runner.Session();
+    std::string bytes;
+    if (!session || !session->IsSimulationTickBoundary() || !session->GetWorldSystem() ||
+        !session->CaptureOwnerContinuation(bytes) ||
+        !Luminumbra::Persistence::DecodeOwnerContinuation(bytes, capture.owners)) {
+        return capture;
+    }
+    capture.scheduler = Luminumbra::Server::CaptureHeavyOwnerScheduler(
+        session->ActiveRegionsEnabled(),
+        session->GetWorldClock(),
+        session->GetActiveRegionLedger(),
+        session->GetWorldSystem()->GetWaterSimWindowCursor());
+    capture.captured = true;
+    return capture;
 }
 
 // Equality (AuthoritativeStateEqual / MeshEqual) and the subsystem table, with the
@@ -61,7 +90,7 @@ nlohmann::json HeavyHashJson(const HeavyHashes& h) {
                                   {"payload", object.payload},
                                   {"flags", object.flags}});
     }
-    return nlohmann::json{
+    nlohmann::json result{
         {"world_hash", h.world_hash},
         {"ground_objects", std::move(ground_objects)},
         {"ground_notifications", h.ground_notifications},
@@ -79,11 +108,19 @@ nlohmann::json HeavyHashJson(const HeavyHashes& h) {
              {"scents", h.scent_hash},
          }},
     };
+    if (h.active_regions) {
+        result["field_pages"] = {
+            {"present", !h.field_page_bytes.empty()},
+            {"canonical_byte_count", h.field_page_bytes.size()},
+            {"fingerprint", Luminumbra::Persistence::StableChecksum(h.field_page_bytes)}};
+    }
+    return result;
 }
 
 } // namespace
 
-int RunHeavy(const ServerCliOptions& options) {
+int RunHeavy(const ServerCliOptions& options,
+             const Luminumbra::world::OwnerContinuationOptions& profile) try {
     LUMINUMBRA_CORE_INFO(
         "Headless server HEAVY oracle: preset={} seed={} ticks={} resim={} radius={}/{}",
         options.preset,
@@ -99,12 +136,20 @@ int RunHeavy(const ServerCliOptions& options) {
     cfgOrig.world_name = "Heavy Original";
     cfgOrig.autosave_interval_ticks = 0; // explicit save below; no autosave noise
 
-    Luminumbra::Server::ServerWorldRunner original(std::move(cfgOrig));
+    // Both runners and the full snapshot share this fresh world's save directory.
+    Luminumbra::Server::ThrowawaySaveDirGuard save_cleanup;
+    Luminumbra::Server::ServerWorldRunner original(std::move(cfgOrig), profile);
     if (!original.Boot()) {
         LUMINUMBRA_CORE_ERROR("heavy: original session failed to boot");
         return 1;
     }
+    save_cleanup.Arm(original.Session()->GetWorldSaveDir());
     const auto pre_save_ticks = original.RunFixedTicks(options.ticks);
+    if (pre_save_ticks.region_fault || pre_save_ticks.ticks_executed != options.ticks) {
+        LUMINUMBRA_CORE_ERROR("heavy: incomplete run before snapshot at tick {}",
+                              pre_save_ticks.ticks_executed);
+        return 1; // save_cleanup removes the throwaway world after runner shutdown.
+    }
 
     // Persist the COMPLETE streamed-chunk set (a never-edited world has no dirty
     // chunks, so the dirty-gated GameSession::SaveWorldState would write
@@ -121,6 +166,8 @@ int RunHeavy(const ServerCliOptions& options) {
         return 1;
     }
     const HeavyHashes orig_at_save = CaptureHashes(original);
+    const HeavyOwnerCapture orig_at_save_owners =
+        CaptureOwners(original, profile.owner_continuation);
 
     // --- : LOAD a FRESH session from the saved world_id. ---
     Luminumbra::Server::ServerWorldRunnerConfig cfgLoad = RunnerConfigFrom(options);
@@ -128,20 +175,52 @@ int RunHeavy(const ServerCliOptions& options) {
     cfgLoad.world_name = "Heavy Loaded";
     cfgLoad.autosave_interval_ticks = 0;
 
-    Luminumbra::Server::ServerWorldRunner loaded(std::move(cfgLoad));
+    Luminumbra::Server::ServerWorldRunner loaded(std::move(cfgLoad), profile);
     if (!loaded.Boot()) {
         LUMINUMBRA_CORE_ERROR("heavy: loaded session failed to boot from world_id '{}'", world_id);
         return 1;
     }
     const HeavyHashes loaded_at_load = CaptureHashes(loaded);
+    const HeavyOwnerCapture loaded_at_load_owners =
+        CaptureOwners(loaded, profile.owner_continuation);
     const std::size_t cursor_at_load =
         loaded.Session()->GetWorldSystem()->GetWaterSimWindowCursor();
+
+    // --- : resimulate M further ticks on BOTH sessions. ---
+    const auto orig_resim = original.RunFixedTicks(options.heavy_resim);
+    if (orig_resim.region_fault || orig_resim.ticks_executed != options.heavy_resim) {
+        LUMINUMBRA_CORE_ERROR("heavy: incomplete original resimulation at tick {}",
+                              orig_resim.ticks_executed);
+        return 1;
+    }
+    const auto loaded_resim = loaded.RunFixedTicks(options.heavy_resim);
+    if (loaded_resim.region_fault || loaded_resim.ticks_executed != options.heavy_resim) {
+        LUMINUMBRA_CORE_ERROR("heavy: incomplete loaded resimulation at tick {}",
+                              loaded_resim.ticks_executed);
+        return 1;
+    }
+    const HeavyHashes orig_final = CaptureHashes(original);
+    const HeavyOwnerCapture orig_final_owners = CaptureOwners(original, profile.owner_continuation);
+    const HeavyHashes loaded_final = CaptureHashes(loaded);
+    const HeavyOwnerCapture loaded_final_owners = CaptureOwners(loaded, profile.owner_continuation);
 
     // The loaded session, immediately after load, must match the original at
     // save on AUTHORITATIVE sim state (terrain/water/entities/ground objects). Mesh is tracked
     // informationally (see AuthoritativeStateEqual rationale).
-    const bool roundtrip_ok = AuthoritativeStateEqual(orig_at_save, loaded_at_load);
+    const std::string roundtrip_owner_difference = HeavyOwnerDifference(
+        profile.owner_continuation, orig_at_save_owners, loaded_at_load_owners);
+    const bool roundtrip_ok =
+        AuthoritativeStateEqual(orig_at_save, loaded_at_load) && roundtrip_owner_difference.empty();
+    if (!roundtrip_owner_difference.empty()) {
+        LUMINUMBRA_CORE_ERROR("heavy: roundtrip differs in {}", roundtrip_owner_difference);
+    }
     const std::string roundtrip_scent_difference = ScentDifference(orig_at_save, loaded_at_load);
+    const std::string roundtrip_field_page_difference =
+        FieldPageDifference(orig_at_save, loaded_at_load);
+    if (!roundtrip_field_page_difference.empty()) {
+        LUMINUMBRA_CORE_ERROR("heavy: saved field authority differs in {}",
+                              roundtrip_field_page_difference);
+    }
     if (!roundtrip_scent_difference.empty()) {
         LUMINUMBRA_CORE_ERROR("heavy: saved scent differs in {}", roundtrip_scent_difference);
     }
@@ -152,14 +231,19 @@ int RunHeavy(const ServerCliOptions& options) {
         LUMINUMBRA_CORE_ERROR("heavy: round-trip differs in {}", roundtrip_ground_difference);
     }
 
-    // --- : resimulate M further ticks on BOTH sessions. ---
-    const auto orig_resim = original.RunFixedTicks(options.heavy_resim);
-    const auto loaded_resim = loaded.RunFixedTicks(options.heavy_resim);
-    const HeavyHashes orig_final = CaptureHashes(original);
-    const HeavyHashes loaded_final = CaptureHashes(loaded);
-
-    const bool resim_ok = AuthoritativeStateEqual(orig_final, loaded_final);
+    const std::string resim_owner_difference =
+        HeavyOwnerDifference(profile.owner_continuation, orig_final_owners, loaded_final_owners);
+    const bool resim_ok =
+        AuthoritativeStateEqual(orig_final, loaded_final) && resim_owner_difference.empty();
+    if (!resim_owner_difference.empty()) {
+        LUMINUMBRA_CORE_ERROR("heavy: resim differs in {}", resim_owner_difference);
+    }
     const std::string resim_scent_difference = ScentDifference(orig_final, loaded_final);
+    const std::string resim_field_page_difference = FieldPageDifference(orig_final, loaded_final);
+    if (!resim_field_page_difference.empty()) {
+        LUMINUMBRA_CORE_ERROR("heavy: resim field authority differs in {}",
+                              resim_field_page_difference);
+    }
     if (!resim_scent_difference.empty()) {
         LUMINUMBRA_CORE_ERROR("heavy: resim scent differs in {}", resim_scent_difference);
     }
@@ -244,21 +328,33 @@ int RunHeavy(const ServerCliOptions& options) {
     // propagation), so awake > 0 is expected and NOT asserted.
     const auto& settle_orig = original.GetBootSettleStats();
     const auto& settle_loaded = loaded.GetBootSettleStats();
-    const bool settle_ok = settle_orig.contract_ok() && settle_loaded.contract_ok() &&
-                           settle_loaded.water_settle_skipped;
+    const bool settle_orig_ok = Luminumbra::Server::HeavyBootSettleContract(
+        settle_orig.water_chunks,
+        settle_orig.uninited,
+        settle_orig.water_settle_skipped,
+        orig_at_save.active_regions &&
+            original.Session()->CaptureWorldPreparationOptions().regional_water);
+    const bool settle_loaded_ok = Luminumbra::Server::HeavyBootSettleContract(
+        settle_loaded.water_chunks,
+        settle_loaded.uninited,
+        settle_loaded.water_settle_skipped,
+        loaded_at_load.active_regions &&
+            loaded.Session()->CaptureWorldPreparationOptions().regional_water);
+    const bool settle_ok = settle_orig_ok && settle_loaded_ok && settle_loaded.water_settle_skipped;
     const bool passed = roundtrip_ok && resim_ok && settle_ok &&
                         pre_save_ticks.ticks_executed == options.ticks &&
                         orig_resim.ticks_executed == options.heavy_resim &&
                         loaded_resim.ticks_executed == options.heavy_resim;
 
-    auto SettleJson = [](const Luminumbra::Server::ServerWorldRunner::BootSettleStats& s) {
+    auto SettleJson = [](const Luminumbra::Server::ServerWorldRunner::BootSettleStats& s,
+                         bool contract_ok) {
         return nlohmann::json{
             {"water_chunks", s.water_chunks},
             {"awake", s.awake},
             {"uninited", s.uninited},
             {"iterations", s.iterations},
             {"water_settle_skipped", s.water_settle_skipped},
-            {"contract_ok", s.contract_ok()},
+            {"contract_ok", contract_ok},
         };
     };
 
@@ -293,8 +389,8 @@ int RunHeavy(const ServerCliOptions& options) {
              ? ""
              : Luminumbra::WaterHashDifferenceSection(orig_final.sub.water,
                                                       loaded_final.sub.water)},
-        {"boot_settle_original", SettleJson(settle_orig)},
-        {"boot_settle_loaded", SettleJson(settle_loaded)},
+        {"boot_settle_original", SettleJson(settle_orig, settle_orig_ok)},
+        {"boot_settle_loaded", SettleJson(settle_loaded, settle_loaded_ok)},
         {"settle_contract_ok", settle_ok},
         {"water_sim_cursor_at_save", cursor_at_save},
         {"water_sim_cursor_at_load", cursor_at_load},
@@ -309,6 +405,17 @@ int RunHeavy(const ServerCliOptions& options) {
          "round-trips exactly."},
         {"passed", passed},
     };
+
+    if (profile.owner_continuation) {
+        artifact["roundtrip_owner_difference"] = roundtrip_owner_difference;
+        artifact["resim_owner_difference"] = resim_owner_difference;
+    }
+    if (orig_at_save.active_regions || loaded_at_load.active_regions || orig_final.active_regions ||
+        loaded_final.active_regions) {
+        artifact["roundtrip_field_page_difference"] = roundtrip_field_page_difference;
+        artifact["resim_field_page_difference"] = resim_field_page_difference;
+        artifact["authoritative_sections"].push_back("field_pages");
+    }
 
     // Tear down both and clean up the throwaway save directory.
     original.Shutdown();
@@ -325,13 +432,10 @@ int RunHeavy(const ServerCliOptions& options) {
             fs::create_directories(artifact_path.parent_path(), ec);
         }
         std::ofstream out(artifact_path);
-        if (out.is_open()) {
-            out << artifact.dump(2) << "\n";
-            LUMINUMBRA_CORE_INFO("Heavy artifact written: {}", options.artifact_path);
-        } else {
-            LUMINUMBRA_CORE_ERROR("Failed to write heavy artifact: {}", options.artifact_path);
+        if (!Luminumbra::Server::WriteJsonArtifact(out, artifact, options.artifact_path)) {
             return 1;
         }
+        LUMINUMBRA_CORE_INFO("Heavy artifact written: {}", options.artifact_path);
     }
 
     if (!passed) {
@@ -359,4 +463,18 @@ int RunHeavy(const ServerCliOptions& options) {
                          options.heavy_resim,
                          orig_final.world_hash);
     return 0;
+} catch (const Luminumbra::Persistence::AuthorityCaptureRefused& error) {
+    LUMINUMBRA_CORE_ERROR("heavy: authority hash capture refused (status={}); oracle aborted",
+                          static_cast<int>(error.status()));
+    return 1;
+}
+
+int RunHeavy(const ServerCliOptions& options) {
+    // Heavy creates its own fresh snapshot, so both boots use the record profile.
+    // Scheduled weather does not support owner continuation in the runner.
+    if (options.weather_schedule) {
+        LUMINUMBRA_CORE_INFO("heavy: owner comparison skipped: weather schedule does not support "
+                             "owner continuation");
+    }
+    return RunHeavy(options, {.owner_continuation = !options.weather_schedule});
 }

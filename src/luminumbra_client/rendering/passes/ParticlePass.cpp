@@ -1,7 +1,10 @@
 #include "ParticlePass.h"
+#include "../DiagnosticDrawTable.h"
 #include "../FarWorldReplay.h"
+#include "../GBufferTargets.h"
 #include "core/Profiler.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
+#include "luminumbra_common/core/IntegerPrimitives.h"
 #include "rendering/AttributedGl.h"
 
 #include "../PassShaderLayouts.h" // enumerable ExpectedLayout registry
@@ -15,9 +18,12 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <optional>
 
 namespace Luminumbra::Rendering {
 
@@ -33,17 +39,6 @@ uint64_t splitmix64(uint64_t x) {
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
     x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
     return x ^ (x >> 31);
-}
-
-// FNV-1a over a byte range.
-uint64_t fnv1a(const void* data, std::size_t len, uint64_t seed = 1469598103934665603ull) {
-    const auto* bytes = static_cast<const uint8_t*>(data);
-    uint64_t hash = seed;
-    for (std::size_t i = 0; i < len; ++i) {
-        hash ^= bytes[i];
-        hash *= 1099511628211ull;
-    }
-    return hash;
 }
 
 // Render-only xorshift64 (particle spawn jitter). Reproducible per emitter seed
@@ -89,8 +84,97 @@ float ParticlePass::Curve::sample(float t) const {
     return glm::mix(points[i0], points[i1], frac);
 }
 
+// Three fixed levels cover exactly kMaxInstances slots, with no empty-word scan.
+// Storage is bounded to 1024 slot words, 16 summaries and one root word.
+struct ParticlePass::ActiveSlots {
+    static constexpr std::size_t kWordBits = 64;
+    static constexpr std::size_t kSlotWords = kMaxInstances / kWordBits;
+    static constexpr std::size_t kGroups = kSlotWords / kWordBits;
+    static_assert(kMaxInstances == kWordBits * kWordBits * kGroups && kGroups <= kWordBits);
+    std::array<uint64_t, kSlotWords> slots{};
+    std::array<uint64_t, kGroups> groups{};
+    uint64_t root = 0;
+    // Render-thread scratch: at most one impact for each of kMaxInstances slots.
+    std::vector<glm::vec3> impacts;
+
+    void insert(std::size_t slot) {
+        const auto word = slot / kWordBits;
+        const auto group = word / kWordBits;
+        slots[word] |= uint64_t{1} << (slot % kWordBits);
+        groups[group] |= uint64_t{1} << (word % kWordBits);
+        root |= uint64_t{1} << group;
+    }
+
+    void erase(std::size_t slot) {
+        const auto word = slot / kWordBits;
+        const auto group = word / kWordBits;
+        slots[word] &= ~(uint64_t{1} << (slot % kWordBits));
+        if (slots[word] == 0) {
+            groups[group] &= ~(uint64_t{1} << (word % kWordBits));
+            if (groups[group] == 0) {
+                root &= ~(uint64_t{1} << group);
+            }
+        }
+    }
+
+    // Returns the first active slot at or after start, or the capacity sentinel.
+    // At most five word lookups skip arbitrarily long gaps in constant time.
+    std::size_t next(std::size_t start) const {
+        if (start >= kMaxInstances) {
+            return kMaxInstances;
+        }
+        auto word = start / kWordBits;
+        const auto remaining_slots = slots[word] & (~uint64_t{0} << (start % kWordBits));
+        if (remaining_slots != 0) {
+            return word * kWordBits + static_cast<std::size_t>(std::countr_zero(remaining_slots));
+        }
+        ++word;
+        if (word >= kSlotWords) {
+            return kMaxInstances;
+        }
+        auto group = word / kWordBits;
+        auto remaining_words = groups[group] & (~uint64_t{0} << (word % kWordBits));
+        if (remaining_words == 0) {
+            const auto remaining_groups = root & (~uint64_t{0} << (group + 1));
+            if (remaining_groups == 0) {
+                return kMaxInstances;
+            }
+            group = static_cast<std::size_t>(std::countr_zero(remaining_groups));
+            remaining_words = groups[group];
+        }
+        word = group * kWordBits + static_cast<std::size_t>(std::countr_zero(remaining_words));
+        return word * kWordBits + static_cast<std::size_t>(std::countr_zero(slots[word]));
+    }
+};
+
 ParticlePass::ParticlePass() = default;
 ParticlePass::~ParticlePass() = default;
+
+std::size_t ParticlePass::live_precipitation_particle_count() const {
+    if (m_live_count == 0) {
+        return 0;
+    }
+    std::array<std::size_t, 3> indices{kMaxEmitters, kMaxEmitters, m_splash_emitter_index};
+    // Ownership lookup is bounded by kMaxEmitters and the two precipitation ids.
+    for (std::size_t index = 0; index < m_active_emitters.size(); ++index) {
+        for (std::size_t kind = 0; kind < m_precip_emitters.size(); ++kind) {
+            if (m_precip_emitters[kind] != kInvalidEmitter &&
+                m_active_emitters[index].id == m_precip_emitters[kind]) {
+                indices[kind] = index;
+            }
+        }
+    }
+    std::size_t count = 0;
+    // Visit only live slots, bounded by kMaxInstances, without copying particle state.
+    for (auto slot = m_active_slots->next(0); slot < kMaxInstances;
+         slot = m_active_slots->next(slot + 1)) {
+        const auto owner = m_particles[slot].emitter_index;
+        if (owner == indices[0] || owner == indices[1] || owner == indices[2]) {
+            ++count;
+        }
+    }
+    return count;
+}
 
 std::vector<ParticlePass::LiveParticleState> ParticlePass::live_particle_states() const {
     std::vector<LiveParticleState> states;
@@ -114,22 +198,26 @@ void ParticlePass::init_shader(const std::filesystem::path& root_path) {
     m_shader = std::make_unique<Shader>(
         (root_path / "res/shaders/magical_particles.vert").string().c_str(),
         (root_path / "res/shaders/magical_particles.frag").string().c_str());
-    PassGl::label_gl_object(GL_PROGRAM, m_shader ? m_shader->Id() : 0u, "shader.particles");
     // validate the soft-particle depth sampler against the registry.
     if (m_shader && m_shader->IsValid()) {
-        if (const ExpectedLayout* layout = FindPassExpectedLayout("magical_particles"))
-            m_shader->ValidateLayout(*layout);
+        if (const ExpectedLayout* layout = FindPassExpectedLayout("magical_particles");
+            layout && !m_shader->ValidateLayout(*layout)) {
+            m_shader.reset();
+        }
     }
 }
 
 void ParticlePass::init_buffers() {
     m_particles.assign(kMaxInstances, Particle{});
+    m_active_slots = std::make_unique<ActiveSlots>();
+    m_update_slot_visits = 0;
     m_ring_head = 0;
     m_live_count = 0;
 
     glGenVertexArrays(1, &m_vao);
-    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_vao, "particles.vao");
+
     glBindVertexArray(m_vao);
+    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_vao, "particles.vao");
 
     const GLbitfield storage_flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
     const GLsizeiptr bytes = static_cast<GLsizeiptr>(kMaxInstances * sizeof(InstanceRecord));
@@ -174,6 +262,11 @@ void ParticlePass::init_buffers() {
     glVertexAttribFormat(5, 1, GL_UNSIGNED_BYTE, GL_TRUE, offsetof(InstanceRecord, streak));
     glVertexAttribBinding(5, 0);
 
+    // The unused snorm8 code -128 tags radial ambient dust. Ordinary rotation
+    // uses [-127, 127], so every non-dust record keeps its original bytes.
+    glEnableVertexAttribArray(6);
+    glVertexAttribIFormat(6, 1, GL_BYTE, offsetof(InstanceRecord, rotation));
+    glVertexAttribBinding(6, 0);
     glBindVertexBuffer(0, m_instance_vbo[0], 0, sizeof(InstanceRecord));
 
     glBindVertexArray(0);
@@ -195,6 +288,8 @@ void ParticlePass::destroy_buffers() {
         glDeleteVertexArrays(1, &m_vao);
         m_vao = 0;
     }
+    m_active_slots.reset();
+    m_update_slot_visits = 0;
     m_particles.clear();
     m_particles.shrink_to_fit();
     m_ring_head = 0;
@@ -298,6 +393,9 @@ void ParticlePass::clear_emitters() {
     // empty (no-op) particle pass.
     for (auto& p : m_particles)
         p.alive = false;
+    if (m_active_slots) {
+        *m_active_slots = ActiveSlots{};
+    }
     m_ring_head = 0;
     m_live_count = 0;
 }
@@ -313,12 +411,14 @@ void ParticlePass::clear_waterfall_spray() {
     if (retained == m_active_emitters.size())
         return;
     m_live_count = 0;
-    for (auto& particle : m_particles) {
+    for (std::size_t slot = 0; slot < m_particles.size(); ++slot) {
+        auto& particle = m_particles[slot];
         if (!particle.alive)
             continue;
         const auto replacement = remap[particle.emitter_index];
         if (replacement == kInvalidEmitter) {
             particle.alive = false;
+            m_active_slots->erase(slot);
         } else {
             particle.emitter_index = replacement;
             ++m_live_count;
@@ -367,11 +467,13 @@ void ParticlePass::set_precipitation(const std::filesystem::path& particle_data_
                                      const glm::vec3& camera_position,
                                      float rain_intensity,
                                      float snow_intensity) {
-    const std::array<float, 2> intensities{rain_intensity, snow_intensity};
+    std::array<float, 2> intensities{rain_intensity, snow_intensity};
+    for (float& intensity : intensities) {
+        intensity = std::isfinite(intensity) ? std::clamp(intensity, 0.0f, 1.0f) : 0.0f;
+    }
     constexpr std::array<const char*, 2> files{"precip_rain.json", "precip_snow.json"};
     for (std::size_t i = 0; i < files.size(); ++i) {
-        const float intensity =
-            std::isfinite(intensities[i]) ? std::clamp(intensities[i], 0.0f, 1.0f) : 0.0f;
+        const float intensity = intensities[i];
         if (intensity > 0.0f && !m_precip_load_attempted[i]) {
             m_precip_load_attempted[i] = true;
             m_precip_emitters[i] = add_emitter(particle_data_root / files[i], camera_position);
@@ -386,6 +488,55 @@ void ParticlePass::set_precipitation(const std::filesystem::path& particle_data_
             }
         }
     }
+    // Retirement is decided in update() from the final per-frame state, so a layered
+    // override that calls this setter again in the same frame cannot churn particles.
+}
+
+void ParticlePass::retire_switched_precipitation() {
+    std::array<float, 2> scales{0.0f, 0.0f};
+    std::array<ActiveEmitter*, 2> emitters{nullptr, nullptr};
+    for (std::size_t i = 0; i < m_precip_emitters.size(); ++i) {
+        if (m_precip_emitters[i] == kInvalidEmitter) {
+            continue;
+        }
+        for (ActiveEmitter& emitter : m_active_emitters) {
+            if (emitter.id == m_precip_emitters[i]) {
+                emitters[i] = &emitter;
+                scales[i] = emitter.spawn_scale;
+                break;
+            }
+        }
+    }
+    for (std::size_t i = 0; i < emitters.size(); ++i) {
+        if (emitters[i] == nullptr) {
+            continue;
+        }
+        // A disabled type with live drops is retired only when the other type took over.
+        // Disabling both lets drops age out naturally.
+        if (scales[i] == 0.0f && scales[1 - i] > 0.0f && emitters[i]->precip_may_have_particles) {
+            retire_emitter_particles(static_cast<uint32_t>(emitters[i] - m_active_emitters.data()));
+            emitters[i]->precip_may_have_particles = false;
+        }
+    }
+    for (std::size_t i = 0; i < emitters.size(); ++i) {
+        if (emitters[i] != nullptr && scales[i] > 0.0f) {
+            emitters[i]->precip_may_have_particles = true;
+        }
+    }
+}
+
+void ParticlePass::retire_emitter_particles(uint32_t emitter_index) {
+    // The ring is bounded by kMaxInstances; scan only once per type switch.
+    for (std::size_t slot = 0; slot < m_particles.size(); ++slot) {
+        auto& particle = m_particles[slot];
+        if (particle.alive && particle.emitter_index == emitter_index) {
+            particle.alive = false;
+            m_active_slots->erase(slot);
+            --m_live_count;
+        }
+    }
+    // Prepared instance records may still contain the retired precipitation.
+    m_frame_instance_count = 0;
 }
 
 uint32_t ParticlePass::add_splash_emitter(const std::filesystem::path& json_path) {
@@ -407,7 +558,8 @@ uint32_t ParticlePass::add_splash_emitter(const std::filesystem::path& json_path
 uint32_t ParticlePass::add_waterfall_spray(const std::filesystem::path& json_path,
                                            const glm::vec3& plunge_pos,
                                            float drop_height,
-                                           float channel_width) {
+                                           float channel_width,
+                                           std::size_t sheet_site) {
     // a waterfall spray emitter is a normal emitter anchored at the
     // plunge foot. After loading we re-shape its spawn box + emission rate to the
     // detected fall's geometry so a tall/wide fall throws a proportionally larger
@@ -419,6 +571,8 @@ uint32_t ParticlePass::add_waterfall_spray(const std::filesystem::path& json_pat
     }
     ActiveEmitter& spray = m_active_emitters.back();
     spray.waterfall_spray = true;
+    spray.waterfall_site = sheet_site;
+    spray.spawn_scale = sheet_site == kInvalidEmitter ? 1.0f : 0.0f;
     // Spawn box spans the channel width horizontally and a shallow band at the
     // plunge pool surface; clamp so the mist stays a plume, not a fog bank.
     const float half_w = std::clamp(channel_width * 0.6f, 1.5f, 8.0f);
@@ -431,6 +585,19 @@ uint32_t ParticlePass::add_waterfall_spray(const std::filesystem::path& json_pat
     spray.data.base_velocity.y = std::max(spray.data.base_velocity.y, 1.5f * intensity);
     spray.data.wind_response = std::max(spray.data.wind_response, 0.4f); // mist drifts on wind
     return id;
+}
+
+void ParticlePass::set_waterfall_live_factors(std::span<const float> live_factors) {
+    // At most kMaxEmitters, with one constant-time site lookup per bound spray.
+    for (auto& emitter : m_active_emitters) {
+        if (!emitter.waterfall_spray || emitter.waterfall_site == kInvalidEmitter) {
+            continue;
+        }
+        const float live = emitter.waterfall_site < live_factors.size()
+                               ? live_factors[emitter.waterfall_site]
+                               : 0.0f;
+        emitter.spawn_scale = std::isfinite(live) ? std::clamp(live, 0.0f, 1.0f) : 0.0f;
+    }
 }
 
 uint64_t
@@ -470,9 +637,11 @@ void ParticlePass::rebuild_emitter_descriptors(uint64_t world_seed, uint64_t wor
 
 uint64_t ParticlePass::emitter_descriptor_hash() const {
     if (m_descriptors.empty()) {
-        return fnv1a(nullptr, 0);
+        return Core::Fnv1a64(nullptr, 0, Core::kFnv1a64HistoricalBasis);
     }
-    return fnv1a(m_descriptors.data(), m_descriptors.size() * sizeof(EmitterDescriptor));
+    return Core::Fnv1a64(m_descriptors.data(),
+                         m_descriptors.size() * sizeof(EmitterDescriptor),
+                         Core::kFnv1a64HistoricalBasis);
 }
 
 void ParticlePass::spawn_from_emitter(ActiveEmitter& emitter, float dt) {
@@ -497,6 +666,7 @@ void ParticlePass::spawn_from_emitter(ActiveEmitter& emitter, float dt) {
         }
         // else: oldest slot reused -> ring eviction (live count unchanged).
         p.alive = true;
+        m_active_slots->insert(m_ring_head);
         p.age = 0.0f;
         p.lifetime = emitter.data.lifetime;
         p.emitter_index = emitter_index;
@@ -524,6 +694,7 @@ void ParticlePass::spawn_splash_burst(const glm::vec3& world_pos,
             ++m_live_count;
         }
         p.alive = true;
+        m_active_slots->insert(m_ring_head);
         p.age = 0.0f;
         p.lifetime = splash_template.data.lifetime;
         p.emitter_index = splash_index;
@@ -542,12 +713,15 @@ void ParticlePass::spawn_splash_burst(const glm::vec3& world_pos,
 
 void ParticlePass::update(float dt) {
     m_frame_instance_count = 0;
+    m_update_slot_visits = 0;
     if (m_active_emitters.empty() || m_particles.empty()) {
         m_live_count = 0;
         return;
     }
 
-    // 1. Spawn (render-only).
+    // 1. Spawn (render-only). Retire switched-off precipitation first, from the state
+    // left by every set_precipitation call this frame.
+    retire_switched_precipitation();
     for (auto& emitter : m_active_emitters) {
         spawn_from_emitter(emitter, dt);
     }
@@ -561,20 +735,19 @@ void ParticlePass::update(float dt) {
 
     // collect impact-splash spawn points this frame, then emit them
     // after the integration loop (so we never mutate the ring while iterating it).
-    struct ImpactEvent {
-        glm::vec3 pos;
-    };
-    std::vector<ImpactEvent> impacts;
+    auto& impacts = m_active_slots->impacts;
+    impacts.clear();
 
     std::size_t live = 0;
     std::size_t written = 0;
-    for (auto& p : m_particles) {
-        if (!p.alive) {
-            continue;
-        }
+    for (auto slot = m_active_slots->next(0); slot < kMaxInstances;
+         slot = m_active_slots->next(slot + 1)) {
+        ++m_update_slot_visits;
+        auto& p = m_particles[slot];
         p.age += dt;
         if (p.age >= p.lifetime) {
             p.alive = false;
+            m_active_slots->erase(slot);
             continue;
         }
 
@@ -592,9 +765,9 @@ void ParticlePass::update(float dt) {
         // G-buffer surface intersection visually; this is the spray response).
         if (emitter.data.impact_splash && advected_vel.y < 0.0f &&
             p.pos.y <= emitter.data.impact_plane_y && m_splash_emitter_index != kNoSplashEmitter) {
-            impacts.push_back(
-                ImpactEvent{glm::vec3(p.pos.x, emitter.data.impact_plane_y, p.pos.z)});
+            impacts.emplace_back(p.pos.x, emitter.data.impact_plane_y, p.pos.z);
             p.alive = false;
+            m_active_slots->erase(slot);
             continue;
         }
         ++live;
@@ -660,7 +833,10 @@ void ParticlePass::update(float dt) {
         // stage elongates the velocity-aligned quad into a streak.
         const float angle_norm =
             std::clamp(rotation * (1.0f / 3.14159265358979323846f), -1.0f, 1.0f);
-        rec.rotation = static_cast<int8_t>(std::lround(angle_norm * 127.0f));
+        // Dust has a radial mask, so its orientation does not affect scattering.
+        rec.rotation = p.emitter_index == m_ambient_emitter_index
+                           ? std::numeric_limits<int8_t>::min()
+                           : static_cast<int8_t>(std::lround(angle_norm * 127.0f));
         // The authored shutter-length aspect follows projected fall velocity.
         // Horizontal wind tilts the streak; it does not invent vertical stretch.
         float effective_aspect = emitter.data.streak_aspect;
@@ -680,21 +856,32 @@ void ParticlePass::update(float dt) {
         }
     }
 
+    // Splash spawning updates this count, including ring-slot eviction.
+    m_live_count = live;
     // Emit splash bursts for this frame's impacts (bounded; a few particles each).
     if (!impacts.empty() && m_splash_emitter_index != kNoSplashEmitter) {
         ActiveEmitter& splash = m_active_emitters[m_splash_emitter_index];
         // Sub-sample impacts so a dense storm does not flood the ring with splash
         // particles (every 4th impact yields a small crown).
         for (std::size_t i = 0; i < impacts.size(); i += 4) {
-            spawn_splash_burst(impacts[i].pos, 3, splash);
+            spawn_splash_burst(impacts[i], 3, splash);
         }
     }
 
-    m_live_count = live;
     m_frame_instance_count = written;
 }
 
-std::size_t ParticlePass::execute(const RenderContext& ctx, const Camera& camera) {
+ParticlePass::CallerState ParticlePass::CallerState::QueryExternal() {
+    return {.cull_enabled = glIsEnabled(GL_CULL_FACE)};
+}
+
+std::size_t ParticlePass::execute_external(const RenderContext& ctx, const Camera& camera) {
+    LUMIN_PROFILE_ZONE_N("GL ParticlePass.execute_external");
+    return execute(ctx, camera, CallerState::QueryExternal());
+}
+
+std::size_t
+ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const CallerState& caller) {
     LUMIN_PROFILE_ZONE_N("GL ParticlePass.execute");
     // No-op (zero draw work) when nothing to render: keeps existing visual gates
     // byte-stable.
@@ -707,7 +894,10 @@ std::size_t ParticlePass::execute(const RenderContext& ctx, const Camera& camera
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, ctx.lit_scene.id);
-    glViewport(0, 0, ctx.internal_w(), ctx.internal_h()); // particles into the internal scene
+    glViewport(0,
+               0,
+               static_cast<GLsizei>(ctx.internal_w()),
+               static_cast<GLsizei>(ctx.internal_h())); // particles into the internal scene
 
     // Transparent particles: test against scene depth but do not write depth,
     // and blend additively into the HDR lighting target.
@@ -736,12 +926,33 @@ std::size_t ParticlePass::execute(const RenderContext& ctx, const Camera& camera
     } else {
         glBlendFunc(GL_SRC_ALPHA, GL_ONE);
     }
-    const GLboolean cull_was_enabled = glIsEnabled(GL_CULL_FACE);
+    const GLboolean cull_was_enabled = caller.cull_enabled;
     if (cull_was_enabled) {
         glDisable(GL_CULL_FACE);
     }
 
-    m_shader->use();
+    Shader* draw_shader = m_shader.get();
+    std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;
+    if (auto* capture = GBufferDiagnosticCapture::Current()) {
+        GLint color_texture = 0;
+        GLint attachment_type = 0;
+        glGetNamedFramebufferAttachmentParameteriv(ctx.lit_scene.id,
+                                                   GL_COLOR_ATTACHMENT0,
+                                                   GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
+                                                   &attachment_type);
+        if (attachment_type == GL_TEXTURE) {
+            glGetNamedFramebufferAttachmentParameteriv(ctx.lit_scene.id,
+                                                       GL_COLOR_ATTACHMENT0,
+                                                       GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
+                                                       &color_texture);
+        }
+        diagnostic_attachment.emplace(ctx.lit_scene.id,
+                                      static_cast<GLuint>(color_texture),
+                                      DiagnosticExtent{ctx.internal_w(), ctx.internal_h()});
+        draw_shader = capture->variant(draw_shader, false);
+    }
+
+    draw_shader->use();
     const glm::mat4 projection = ReversedZPerspective(glm::radians(camera.Zoom),
                                                       static_cast<float>(ctx.screen_width) /
                                                           static_cast<float>(ctx.screen_height),
@@ -756,50 +967,88 @@ std::size_t ParticlePass::execute(const RenderContext& ctx, const Camera& camera
     m_view_up = camera.Up;
     m_view_forward = camera.Front;
     m_have_view_basis = true;
-    m_shader->setMat4("u_view", view);
-    m_shader->setMat4("u_projection", projection);
-    m_shader->setVec3("u_cameraRight", camera.Right);
-    m_shader->setVec3("u_cameraUp", camera.Up);
-    m_shader->setVec3("u_cameraPos", camera.Position);
+    draw_shader->setMat4("u_view", view);
+    draw_shader->setMat4("u_projection", projection);
+    draw_shader->setVec3("u_cameraRight", camera.Right);
+    draw_shader->setVec3("u_cameraUp", camera.Up);
+    draw_shader->setVec3("u_cameraPos", camera.Position);
     // the per-frame wall-clock SNAPSHOT (Group K ctx.time_seconds), not a
     // live glfwGetTime read — dispatch must be bit-idempotent per prepared frame.
-    m_shader->setFloat("u_time", ctx.time_seconds);
-    m_shader->setVec2("u_screenSize",
-                      glm::vec2(static_cast<float>(ctx.internal_w()),
-                                static_cast<float>(ctx.internal_h()))); // internal scene extent
-    m_shader->setFloat("u_nearPlane", camera.GetNearPlane());
-    m_shader->setFloat("u_farPlane", camera.GetFarPlane());
+    draw_shader->setFloat("u_time", ctx.time_seconds);
+    draw_shader->setVec2("u_screenSize",
+                         glm::vec2(static_cast<float>(ctx.internal_w()),
+                                   static_cast<float>(ctx.internal_h()))); // internal scene extent
+    draw_shader->setFloat("u_nearPlane", camera.GetNearPlane());
+    draw_shader->setFloat("u_farPlane", camera.GetFarPlane());
 
     // Forward lighting: sun + ambient + the nearest few point lights.
-    m_shader->setVec3("u_sunDirection", ctx.sun.direction);
-    m_shader->setVec3("u_sunColor", ctx.sun.color);
-    m_shader->setFloat("u_sunIntensity", ctx.sun.intensity);
-    m_shader->setVec3("u_ambientColor", ctx.sky_ambient_color);
+    draw_shader->setVec3("u_sunDirection", ctx.sun.direction);
+    draw_shader->setVec3("u_sunColor", ctx.sun.color);
+    draw_shader->setFloat("u_sunIntensity", ctx.sun.intensity);
+    draw_shader->setVec3("u_ambientColor", ctx.sky_ambient_color);
 
-    const int max_lights = 4;
+    // Fixed names use Shader's per-program cache, including capture variants.
+    // Shader::Reload clears it only after a successful link; replacement owns a new cache.
+    struct PointLightNames {
+        const char* position;
+        const char* color;
+        const char* radius;
+        const char* intensity;
+    };
+    static constexpr std::array<PointLightNames, 4> light_names{{
+        {"u_pointLights[0].position",
+         "u_pointLights[0].color",
+         "u_pointLights[0].radius",
+         "u_pointLights[0].intensity"},
+        {"u_pointLights[1].position",
+         "u_pointLights[1].color",
+         "u_pointLights[1].radius",
+         "u_pointLights[1].intensity"},
+        {"u_pointLights[2].position",
+         "u_pointLights[2].color",
+         "u_pointLights[2].radius",
+         "u_pointLights[2].intensity"},
+        {"u_pointLights[3].position",
+         "u_pointLights[3].color",
+         "u_pointLights[3].radius",
+         "u_pointLights[3].intensity"},
+    }};
+    const int max_lights = static_cast<int>(light_names.size());
     int light_count = std::min(static_cast<int>(ctx.point_lights->size()), max_lights);
-    m_shader->setInt("u_pointLightCount", light_count);
+    draw_shader->setInt("u_pointLightCount", light_count);
     for (int i = 0; i < light_count; ++i) {
         const PointLight& l = (*ctx.point_lights)[static_cast<std::size_t>(i)];
-        const std::string base = "u_pointLights[" + std::to_string(i) + "].";
-        m_shader->setVec3(base + "position", l.position);
-        m_shader->setVec3(base + "color", l.color);
-        m_shader->setFloat(base + "radius", l.radius);
-        m_shader->setFloat(base + "intensity", l.intensity);
+        const auto& names = light_names[static_cast<std::size_t>(i)];
+        draw_shader->setVec3(names.position, l.position);
+        draw_shader->setVec3(names.color, l.color);
+        draw_shader->setFloat(names.radius, l.radius);
+        draw_shader->setFloat(names.intensity, l.intensity);
     }
 
     // Soft-particle depth read from the G-buffer depth attachment.
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, ctx.gbuffer_depth.id);
-    m_shader->setInt("u_sceneDepth", 0);
+    draw_shader->setInt("u_sceneDepth", 0);
 
     // Point the VAO's binding 0 at this frame's ring slot, then instanced-draw
     // 4 verts (a quad) per particle.
     glBindVertexArray(m_vao);
     PreserveReplayObject(ReplayObjectKind::VertexArray, m_vao);
     glBindVertexBuffer(0, m_instance_vbo[m_ring_cursor], 0, sizeof(InstanceRecord));
+    if (auto* capture = GBufferDiagnosticCapture::Current()) {
+        // All emitter kinds share this original batch, not separate emitter draws.
+        // The generated quad has four vertices; instance data remains in the live ring.
+        capture->write_current({.mesh_path = {},
+                                .shader_variant = "magical_particles",
+                                .chunk = {},
+                                .lod = 0,
+                                .ownership = DiagnosticOwnership::Live,
+                                .pass = DiagnosticPass::Forward,
+                                .provenance = DiagnosticProvenance::Mesh,
+                                .generated_mesh = "particles/instanced-billboards"});
+    }
     Luminumbra::Rendering::AttributedGl::Submit(glDrawArraysInstanced,
-                                                GL_TRIANGLE_STRIP,
+                                                GLenum{GL_TRIANGLE_STRIP},
                                                 0,
                                                 4,
                                                 static_cast<GLsizei>(m_frame_instance_count));

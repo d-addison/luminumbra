@@ -262,7 +262,7 @@ def main():
                 read_fd, write_fd = os.pipe()
                 try:
                     display = subprocess.Popen([str(args.xvfb), '-displayfd', str(write_fd),
-                        '-screen', '0', '1280x720x24', '-nolisten', 'tcp', '-nolisten', 'unix', '-listen', 'local'],
+                        '-screen', '0', '1280x720x24', '-noreset', '-nolisten', 'tcp', '-nolisten', 'unix', '-listen', 'local'],
                         pass_fds=(write_fd,), stdout=display_log, stderr=display_log, env=env, start_new_session=True)
                     os.close(write_fd)
                     write_fd = -1

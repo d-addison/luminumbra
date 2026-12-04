@@ -1,5 +1,8 @@
 """Check that presentation integration uses the tested clock-free policy."""
 from pathlib import Path
+import hashlib
+import json
+import math
 import re
 import unittest
 
@@ -34,12 +37,1654 @@ def brace_depth(text, position):
     return masked[:position].count("{") - masked[:position].count("}")
 
 
+def assert_each_mode_guard(test, expression, guards):
+    # Evaluate the shipping expression with no flags, each flag independently,
+    # and overlapping flags. Presence alone would miss accidental AND gates.
+    predicate = compact(expression)
+    replacements = {guard: "flag_%d" % index for index, guard in enumerate(guards)}
+    for guard in sorted(guards, key=len, reverse=True):
+        test.assertIn(guard, predicate)
+        predicate = predicate.replace(guard, replacements[guard])
+    predicate = predicate.replace("||", " or ").replace("&&", " and ")
+    for active in (set(), *({index} for index in range(len(guards))), set(range(len(guards)))):
+        values = {replacements[guard]: index in active for index, guard in enumerate(guards)}
+        test.assertEqual(eval(predicate, {"__builtins__": {}}, values), bool(active), active)
+
+
 class UploadBudgetWiring(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.pipeline = read(RENDERING / "RenderPipeline.cpp")
         cls.header = read(RENDERING / "RenderPipeline.h")
         cls.main = read(ROOT / "src/luminumbra_client/main_client.cpp")
+
+    def test_waterfall_survey_observes_baked_sites_and_actual_submissions(self):
+        survey = read(RENDERING / "SceneSurvey.cpp")
+        self.assertEqual(survey.count("DetectWaterfalls("), 0)
+        self.assertIn("const auto& sites = pipeline.waterfall_sites();", survey)
+        self.assertIn("t.waterfall_site = site_index;", survey)
+        self.assertIn("pipeline.waterfall_sheet_diagnostic(site_index)", survey)
+        for field in ("crest", "foot", "sheet_draws", "frame_sheet_draws", "live_factor",
+                      "session_ticked", "finite_hydrology", "crest_grid", "generated_depth_m"):
+            self.assertIn('"' + field + '"', survey)
+        self.assertIn('{"session_ticked", false}', survey)
+        self.assertIn("session was not ticked", survey)
+        self.assertIn("SceneSurveyWaterfall {}", survey)
+        self.assertLess(survey.index("if (!settle_uploads("),
+                        survey.index("pipeline.waterfall_sheet_diagnostic(site_index)"))
+        self.assertIn("cam = t.poi + t.downstream * t.back", survey)
+        source = read(RENDERING / "passes/WaterfallPass.cpp")
+        draw = compact(body(source, "void WaterfallPass::execute("))
+        update = compact(body(source, "void WaterfallPass::update_liveness("))
+        for stage in (draw, update):
+            self.assertIn("reset_draw_diagnostics();", stage)
+        # Both shipping and diagnostic submissions record one sheet (pool is excluded).
+        self.assertEqual(draw.count("m_sheet_draws[i] = 1;"), 2)
+        self.assertEqual(draw.count("++m_frame_sheet_draws;"), 2)
+        self.assertLess(draw.index("if (live < 0.02f)"), draw.index("m_sheet_draws[i] = 1;"))
+        header = read(RENDERING / "passes/WaterfallPass.h")
+        self.assertIn("return m_sheet_sites;", header)
+        self.assertIn("return m_waterfall_pass->waterfall_sites();", self.header)
+        self.assertIn("return m_waterfall_pass->sheet_diagnostic(site_index);", self.header)
+
+    def test_waterfall_survey_frames_from_the_downstream_side(self):
+        survey = read(RENDERING / "SceneSurvey.cpp")
+        self.assertEqual(survey.count("cam = t.poi + t.downstream * t.back"), 1)
+        self.assertIn("t.downstream = SurveyWaterfallDownstream(site);", survey)
+        self.assertIn("SelectSurveyWaterfalls(", survey)
+        self.assertIn("return WaterfallCrestDepth(*w, site);", survey)
+
+    def test_waterfall_survey_depth_probe_labels_the_unticked_session(self):
+        survey = read(RENDERING / "SceneSurvey.cpp")
+        self.assertEqual(survey.count("session was not ticked"), 1)
+        self.assertIn('{"session_ticked", false}', survey)
+
+    def test_waterfall_submission_counters_cover_shipping_and_capture(self):
+        source = read(RENDERING / "passes/WaterfallPass.cpp")
+        draw = compact(body(source, "void WaterfallPass::execute("))
+        self.assertEqual(draw.count("m_sheet_draws[i] = 1;"), 2)
+        self.assertEqual(draw.count("++m_frame_sheet_draws;"), 2)
+
+    def test_waterfall_crest_foam_uses_defined_smoothstep_edges(self):
+        shader = compact(read(ROOT / "res/shaders/waterfall.frag"))
+        self.assertEqual(shader.count("smoothstep(0.18, 0.0, fall_t)"), 0)
+        self.assertIn("1.0 - smoothstep(0.0, 0.18, fall_t)", shader)
+        manifest = json.loads(read(ROOT / "test/rendering/shader_scenes/scenes.json"))
+        self.assertEqual(manifest["diagnostic_shader_sha256"]["res/shaders/waterfall.frag"],
+                         hashlib.sha256(read(ROOT / "res/shaders/waterfall.frag").encode()).hexdigest())
+
+    def test_loading_allowance_is_explicit_and_shared_by_all_upload_lanes(self):
+        preload = body(self.main, "auto wait_for_world_presentation =")
+        self.assertIn("UploadPresentation::Loading", preload)
+        # All entry implementations share this call; time-lapse and gameplay keep
+        # the existing Streaming/Settled selection and its default arguments.
+        self.assertEqual(self.main.count("UploadPresentation::Loading"), 1)
+        prepare = compact(body(self.pipeline, "void RenderPipeline::prepare_frame("))
+        self.assertIn("manage_chunk_gpu_resources(renderable_chunk_snapshots, camera, "
+                      "snapshot_ms, presentation)", prepare)
+        self.assertIn("manage_water_gpu_resources(renderable_chunk_snapshots, camera, presentation)",
+                      prepare)
+        manage = compact(body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources("))
+        self.assertIn("const auto limits = upload_limits(presentation, Water)", manage)
+        self.assertIn("drain_uploads(queue, limits, cost, adopt, elapsed)", manage)
+        self.assertIn("cost, adopt, elapsed, presentation)", manage)
+        self.assertRegex(manage, r"m_near_terrain_refinement.prepare\(.*?elapsed\(\), presentation\)")
+        policy = read(RENDERING / "NearTerrainRefinement.h")
+        scheduler = compact(body(policy, "drain_terrain_uploads("))
+        self.assertIn("upload_limits(presentation, false)", scheduler)
+        self.assertIn("UploadBudget budget(limits)", scheduler)
+        self.assertLess(scheduler.index("drain(baseline, false)"),
+                        scheduler.index("drain(refinement, true)"))
+        native = read(ROOT / "test/rendering/NearTerrainRefinement_test.cpp")
+        for name in ("LoadingAllowanceDrainsBothLanesAndRefinementInBoundedIterations",
+                     "LoadingAllowanceBoundsFailureRetriesAndHandlesEmptyQueues",
+                     "LoadingAllowanceLeavesGameplayAndCaptureBudgetsUnchanged",
+                     "LoadingRefinementPreservesPayloadAndRejectsInvalidElapsedTime"):
+            self.assertIn("TEST(NearTerrainUpload, " + name + ")", native)
+        self.assertIn("rendering/NearTerrainRefinement_test.cpp", read(ROOT / "test/CMakeLists.txt"))
+
+    def test_loading_time_joins_frame_buckets_and_names_each_entry_stage(self):
+        preload = body(self.main, "auto wait_for_world_presentation =")
+        for field in ("total", "water", "render", "observe"):
+            self.assertIn("entry_presentation_work." + field + ", true)", preload)
+        self.assertIn("entry_presentation_work.scatter += scatter_ms", preload)
+        self.assertIn("entry_presentation_work.foliage += foliage_ms", preload)
+        self.assertIn("Attribution::phase_total_ms() - phases_before", preload)
+        self.assertIn("Attribution::foliage_total_ms() - foliage_before", preload)
+        loop = self.main.split("while (!glfwWindowShouldClose(window))", 1)[1]
+        self.assertLess(loop.index("entry_presentation_work = {};"),
+                        loop.index("const Attribution::FoliageFrameScope foliage_scope"))
+        accounting = compact(loop).split("const double entry_stream_ms =", 1)[1].split(
+            "const auto& foliage_frame =", 1)[0]
+        self.assertIn("entry_presentation_work.water + entry_presentation_work.observe", accounting)
+        self.assertIn("rb_stream_ms += entry_stream_ms", accounting)
+        self.assertIn("rb_render_call_ms += entry_presentation_work.total - entry_stream_ms", accounting)
+        self.assertIn("rb_render_bucket_ms += entry_presentation_work.total - entry_stream_ms - "
+                      "entry_presentation_work.scatter - entry_presentation_work.nested_foliage - "
+                      "entry_presentation_work.phases", accounting)
+        self.assertIn("rb_scatter_ms += entry_presentation_work.scatter", accounting)
+        self.assertIn("entry-split: total=", loop)
+        self.assertIn("Entry readiness: stream_observations=", preload)
+        self.assertIn("streaming.frames_observed", preload)
+        self.assertIn("legacy_wanted=", preload)
+        native = read(ROOT / "test/rendering/frame_attribution_test.cpp")
+        self.assertIn("TEST(FrameAttribution, LoadingWorkSubtractsNestedCollectorsExactlyOnce)", native)
+
+    def test_terrain_stream_reuse_requires_completion_or_fresh_storage(self):
+        draw = body(self.pipeline, "void RenderPipeline::draw_chunks_mdi(")
+        self.assertIn("TerrainStreamRing::kSlotCount> m_mdi_frames", self.header)
+        ring = read(RENDERING / "TerrainStreamRing.h")
+        self.assertIn("kSubmissionsPerFrame = 5", ring)
+        self.assertIn("kFramesInFlight = 3", ring)
+        self.assertIn("m_live[m_cursor] && !completion_signalled", ring)
+        self.assertIn("m_mdi_stream.begin_frame();", body(self.pipeline, "void RenderPipeline::prepare_frame("))
+        for empty in ("if (visible_chunks.empty() || block_count == 0)", "if (running == 0)"):
+            self.assertIn("return;", body(draw, empty))
+            self.assertLess(draw.index(empty), draw.index("m_mdi_stream.acquire("))
+        # Only init/shutdown may clear lifetime state; replay restores a cursor.
+        self.assertEqual(self.pipeline.count("m_mdi_stream = {};"), 2)
+        self.assertEqual(draw.count("glClientWaitSync("), 1)
+        self.assertIn("glClientWaitSync(frame.completion, 0, 0)", draw)
+        self.assertIn("status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED", compact(draw))
+        self.assertIn("bool completed = false;", draw)
+        self.assertIn("m_mdi_stream.acquire( completed, diagnostic_replay || m_gpu_timers_suppressed || m_far_world_paired)", compact(draw))
+        self.assertLess(draw.index("m_mdi_stream.acquire("), draw.index("ensure_mdi_capacity("))
+        self.assertLess(draw.index("ensure_mdi_capacity(frame, running, allocation.orphan)"),
+                        draw.index("glBufferSubData("))
+        self.assertLess(draw.index("ReplayRollback retire_stream"), draw.index("const auto& blocks ="))
+        retire = body(draw, "ReplayRollback retire_stream")
+        self.assertIn("frame.completion = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)", retire)
+        capacity = compact(body(self.pipeline, "void RenderPipeline::ensure_mdi_capacity("))
+        pair_missing = "frame.indirect_buffer == 0 || frame.origin_buffer == 0"
+        self.assertIn(pair_missing, capacity)
+        self.assertIn("if (m_far_world_paired && (frame.command_capacity < running || " +
+                      pair_missing + ")) throw", compact(draw))
+        self.assertIn("if (!grow && !orphan) return;", capacity)
+        self.assertEqual(capacity.count("glBufferData("), 2)
+        self.assertNotIn("glDeleteBuffers", capacity)  # replay/VAO names remain valid
+        self.assertLess(capacity.index("TerrainStreamRing::storage_bytes("), capacity.index("glGenBuffers("))
+        destroy = body(self.pipeline, "void RenderPipeline::destroy_mdi_buffers()")
+        self.assertIn("glDeleteSync(frame.completion)", destroy)
+        for forbidden in ("glWaitSync(", "glFinish(", "GL_SYNC_FLUSH_COMMANDS_BIT"):
+            self.assertNotIn(forbidden, draw + capacity)
+        self.assertIn('"Terrain upload"', draw)
+        self.assertIn("terrain_stream_diagnostics() const", self.header)
+        regression = read(ROOT / "test/rendering/terrain_stream_ring_test.cpp")
+        self.assertIn("FiveSubmissionsAcrossDelayedFramesNeverOverlapLiveStorage", regression)
+        self.assertIn("ReplayRestoresSchedulingButNeverRollsBackLiveOwnership", regression)
+        self.assertIn("rendering/terrain_stream_ring_test.cpp", read(ROOT / "test/CMakeLists.txt"))
+
+    def test_terrain_stream_preserves_command_bytes_and_offset_zero_bindings(self):
+        draw = body(self.pipeline, "void RenderPipeline::draw_chunks_mdi(")
+        start = draw.index("for (const ChunkCullEntry* chunk : visible_chunks)",
+                           draw.index("auto write_cursor = block_offset;"))
+        end = draw.index("out_draws = running;", start) + len("out_draws = running;")
+        # Pin the original command/origin producer, independent of storage ownership.
+        self.assertEqual(hashlib.sha256(compact(draw[start:end]).encode()).hexdigest(),
+                         "943d23c9344e6f6acb907bb60d1414c775c1fabe3d6f6469bc4c06d155faa474")
+        for target, stride, data in (("GL_DRAW_INDIRECT_BUFFER", "DrawElementsIndirectCommand", "command"),
+                                     ("GL_ARRAY_BUFFER", "glm::vec4", "origin")):
+            self.assertIn(f"glBufferSubData({target}, 0, static_cast<GLsizeiptr>(running * sizeof({stride})), "
+                          f"m_mdi_{data}_scratch.data())", compact(draw))
+        self.assertIn("glBindVertexBuffer(1, frame.origin_buffer, 0, sizeof(glm::vec4))", compact(draw))
+
+    def test_waterfall_sheets_retire_excavated_crest_and_landing_before_unknown_water(self):
+        source = read(RENDERING / "WaterfallDetect.cpp")
+        live = compact(body(source, "float LiveWaterFactorAt("))
+        guard = "if (TerrainRemovesAnchor(world, anchor)) { return 0.0f; }"
+        self.assertIn("if (site.terrain_anchors_known == 1)", live)
+        self.assertIn("for (const auto& anchor : site.terrain_anchors)", live)
+        self.assertIn(guard, live)
+        self.assertLess(live.index(guard), live.index("debug_water_grid_at("))
+        self.assertNotIn("GetTerrainHeightAt(", live[:live.index("debug_water_grid_at(")])
+        detect_source = read(ROOT / "src/luminumbra_common/world/WaterfallSites.cpp")
+        detect = compact(body(detect_source, "std::vector<WaterfallSite> DetectWaterfalls("))
+        self.assertIn("site.terrain_anchors = std::array{", detect)
+        self.assertIn("site.terrain_anchors_known = 1;", detect)
+        for endpoint in ("crest", "foot"):
+            self.assertIn("world.GetTerrainHeightAt(lip.%s.x, lip.%s.z) - 0.5f" % (endpoint, endpoint), detect)
+        draw = compact(body(read(RENDERING / "passes/WaterfallPass.cpp"),
+                            "void WaterfallPass::execute("))
+        self.assertIn("const auto uniforms = sheet_uniforms(i);", draw)
+        self.assertIn("glUniform1f(sheet_loc[kSheetCrestY], uniforms.crest_y);", draw)
+        self.assertNotIn("glUniform1f(sheet_loc[kSheetCrestY], s.crest.y);", draw)
+        self.assertLess(draw.index("const float live = uniforms.live_factor;"),
+                        draw.index("if (live < 0.02f)"))
+        update = compact(body(read(RENDERING / "passes/WaterfallPass.cpp"),
+                              "void WaterfallPass::update_liveness("))
+        self.assertIn("Rendering::LiveWaterFactorAt(world, m_sheet_sites[i])", update)
+        self.assertLess(draw.index("continue;"), draw.index("glDrawArrays"))
+
+    def test_waterfall_spray_reuses_prepared_site_liveness_before_particle_motion(self):
+        source = read(RENDERING / "passes/WaterfallPass.cpp")
+        update = compact(body(source, "void WaterfallPass::update_liveness("))
+        self.assertEqual(source.count("Rendering::LiveWaterFactorAt("), 1)
+        self.assertIn("for (std::size_t i = 0; i < m_sheet_sites.size(); ++i)", update)
+        self.assertIn("m_live_factors[i] = std::isfinite(live) ? std::clamp(live, 0.0f, 1.0f) : 0.0f;", update)
+        self.assertIn("particle_pass->set_waterfall_live_factors(m_live_factors);", update)
+        for allocation in ("push_back", "resize", "reserve", "assign", "new "):
+            self.assertNotIn(allocation, update)
+        prepare = body(self.pipeline, "void RenderPipeline::prepare_frame(")
+        self.assertLess(prepare.index("m_waterfall_pass->update_liveness(world_system, m_particle_pass.get());"),
+                        prepare.index("m_particle_pass->update(deltaTime);"))
+        adopt = compact(body(source, "bool WaterfallPass::adopt_next("))
+        self.assertIn("const auto site_index = m_adopted_spray++;", adopt)
+        self.assertIn("site.width, site_index);", adopt)
+        particles = read(RENDERING / "passes/ParticlePass.cpp")
+        add = compact(body(particles, "uint32_t ParticlePass::add_waterfall_spray("))
+        self.assertIn("spray.waterfall_site = sheet_site;", add)
+        self.assertIn("spray.spawn_scale = sheet_site == kInvalidEmitter ? 1.0f : 0.0f;", add)
+        scale = compact(body(particles, "void ParticlePass::set_waterfall_live_factors("))
+        self.assertIn("for (auto& emitter : m_active_emitters)", scale)
+        self.assertIn("!emitter.waterfall_spray || emitter.waterfall_site == kInvalidEmitter", scale)
+        self.assertIn("emitter.waterfall_site < live_factors.size() ? live_factors[emitter.waterfall_site] : 0.0f", scale)
+        self.assertIn("emitter.spawn_scale = std::isfinite(live) ? std::clamp(live, 0.0f, 1.0f) : 0.0f;", scale)
+        self.assertNotIn("spawn_rate =", scale)
+        self.assertNotIn("m_particles", scale)
+        spawn = compact(body(particles, "void ParticlePass::spawn_from_emitter("))
+        self.assertIn("emitter.data.spawn_rate * emitter.spawn_scale", spawn)
+
+    def test_waterfall_roar_consumes_live_selection_gain_and_repositions_on_handoff(self):
+        audio = read(ROOT / "src/luminumbra_client/app/FrameAudio.cpp")
+        living = compact(body(audio, "void UpdateLivingWorldAudio("))
+        self.assertIn("const auto source = renderPipeline.waterfall_roar_source(pc);", living)
+        self.assertIn("const auto* best = source.site;", living)
+        self.assertIn('SetAmbientVolume("waterfall_roar", source.gain(roar.volume));', living)
+        self.assertIn("if (!roarOn || roarPosition != best->crest)", living)
+        handoff = compact(body(living, "if (!roarOn || roarPosition != best->crest)"))
+        self.assertIn('PlayAmbientLoop( "waterfall_roar", best->crest, 400.0f);', handoff)
+        self.assertIn("roarPosition = best->crest;", handoff)
+        self.assertIn('else if (roarOn) { audioManager->StopAmbientLoop("waterfall_roar"); roarOn = false; }', living)
+        self.assertNotIn("waterfall_sites(", living)
+        self.assertNotIn("LiveWaterFactorAt(", audio)
+        forward = compact(body(self.header, "WaterfallPass::RoarSource waterfall_roar_source("))
+        self.assertEqual(forward, "return m_waterfall_pass->roar_source(listener);")
+        header = read(RENDERING / "passes/WaterfallPass.h")
+        self.assertIn("return SelectRoarSource(m_sheet_sites, m_live_factors, listener);", header)
+        self.assertIn("return base_gain * live_factor;", header)
+        select = compact(body(read(RENDERING / "passes/WaterfallPass.cpp"),
+                              "WaterfallPass::RoarSource WaterfallPass::SelectRoarSource("))
+        self.assertIn("if (!std::isfinite(live) || live <= 0.0f) { continue; }", select)
+        self.assertIn("std::min(sites.size(), live_factors.size())", select)
+        self.assertIn(".live_factor = std::min(live, 1.0f)", select)
+        self.assertNotIn("world", select.replace("no world queries", ""))
+
+    def test_static_prop_spatial_query_precedes_instance_work_and_retains_streams(self):
+        source = read(RENDERING / "passes/GBufferPass.cpp")
+        draw = body(source, "void GBufferPass::geometry_pass_static_meshes(")
+        collect = body(draw, "for (const std::size_t propIndex : candidates)")
+        self.assertLess(draw.index("static_prop_candidates("), draw.index("glm::length("))
+        query = body(source, "GBufferPass::static_prop_candidates(")
+        self.assertIn("m_staticPropIndex.Query(", query)
+        self.assertIn("BuildStaticPropSpatialIndex(", query)
+        self.assertIn("const CachedStaticProp& cp = m_staticPropCache[propIndex];", collect)
+        self.assertIn("const bool authoredTree = cp.authoredTree;", collect)
+        self.assertNotIn("starts_with", collect)
+        self.assertNotIn("kv.second.mats.clear()", draw)
+        self.assertNotIn("kv.second.tints.clear()", draw)
+        mesh_append = body(collect, "if (batch.selection.Select(propIndex))")
+        self.assertIn("batch.mats.push_back(cp.model);", mesh_append)
+        self.assertIn("batch.tints.push_back(cp.tint);", mesh_append)
+        atlas_append = body(collect, "if (m_impostorSelection.Select(propIndex))")
+        self.assertIn("impostorInstances.push_back({cp.model, glm::vec4(cp.tint, 1.0f)});", atlas_append)
+        self.assertIn("kv.second.selection.Begin();", draw)
+        self.assertIn("kv.second.selection.Finish()", draw)
+        self.assertIn("m_impostorSelection.Begin();", draw)
+        self.assertIn("m_impostorSelection.Finish()", draw)
+        cache = body(source, "void GBufferPass::build_static_prop_cache(")
+        self.assertIn('cp.authoredTree = bp.starts_with("game-assets/tree-small-02/");', cache)
+        self.assertIn("m_staticPropIndexValid = false;", cache)
+        bounds = body(source, "StaticPropSpatialIndex BuildStaticPropSpatialIndex(")
+        self.assertIn("item.lodBounds[3].Include(item.lodBounds[2]);", bounds)
+        self.assertIn("impostorRadius * cp.maxScale", bounds)
+        replay = body(source, "if (replay)")
+        self.assertIn("std::swap(m_impostorSelection, impostor_selection);", replay)
+        header = read(RENDERING / "passes/GBufferPass.h")
+        self.assertIn("return m_staticPropIndex.work();", header)
+        cmake = read(ROOT / "test/CMakeLists.txt")
+        self.assertIn("rendering/StaticPropSpatialIndex_test.cpp", cmake)
+
+    def test_visible_rocks_and_shrubs_check_resident_support_before_batching(self):
+        source = read(RENDERING / "passes/GBufferPass.cpp")
+        cache = compact(body(source, "void GBufferPass::build_static_prop_cache("))
+        self.assertIn('cp.terrainAnchored = bp.starts_with("procgen://rock_") || '
+                      'bp.starts_with("procgen://bush_");', cache)
+        draw = compact(body(source, "void GBufferPass::geometry_pass_static_meshes("))
+        self.assertIn("cp.anchorSlot = slot->second;", cache)
+        # Camera and bounded caster preparation share the same support query.
+        query = compact(body(source, "bool GBufferPass::static_prop_supported("))
+        prepare = compact(body(source, "void GBufferPass::prepare_shadow_casters("))
+        lookup = "if (cp.anchorSlot < m_anchorChunks.size() && ctx.world_system) {"
+        resolve = "auto chunk = ctx.world_system->find_streamed_chunk(slot.coords); if (chunk && chunk->has_terrain_authority()) {"
+        guard = "if (cp.supportRemoved) { return false; }"
+        changed = "if (!same_owner || slot.supportRevision != revision || slot.supportSdf != sdf) {"
+        reeval = ("if (cp.supportGeneration != slot.supportGeneration) { cp.supportRemoved = "
+                  "EditedTerrainRemovesAnchor(slot.chunk.get(), cp.position); "
+                  "cp.supportGeneration = slot.supportGeneration; }")
+        for needle in (lookup, "if (!slot.resolved) { slot.resolved = true;", resolve, guard,
+                       "const auto revision = slot.chunk->voxel_revision();",
+                       "const float* const sdf = slot.chunk->sdf_data.data();",
+                       "!slot.supportOwner.owner_before(slot.chunk) && !slot.chunk.owner_before(slot.supportOwner);",
+                       changed, reeval):
+            self.assertIn(needle, query)
+        self.assertLess(query.index(resolve), query.index(changed))
+        self.assertLess(query.index(changed), query.index(reeval))
+        self.assertLess(query.index(reeval), query.index(guard))
+        self.assertEqual(query.count("EditedTerrainRemovesAnchor("), 1)
+        header = compact(read(RENDERING / "passes/GBufferPass.h"))
+        for field in ("mutable std::uint32_t supportGeneration = 0; mutable bool supportRemoved = false;",
+                      "std::weak_ptr<const ::Luminumbra::Chunk> supportOwner;",
+                      "std::uint32_t supportGeneration = 1;"):
+            self.assertIn(field, header)
+        for caller in (draw, prepare):
+            self.assertIn("if (!static_prop_supported(ctx, cp))", caller)
+            self.assertIn("release_anchor_chunks();", caller)
+        self.assertLess(draw.index("if (culled)"), draw.index("if (!static_prop_supported(ctx, cp))"))
+        self.assertLess(draw.index("if (!static_prop_supported(ctx, cp))"),
+                        draw.index("batch.mats.push_back(cp.model)"))
+        support = compact(read(RENDERING / "TerrainAnchor.h"))
+        for check in ("!chunk->has_terrain_authority()", "chunk->sdf_data.size() != volume",
+                      "!std::isfinite(sample)", "density > 0.5f",
+                      "std::floor(static_cast<double>(position[axis]) / CHUNK_SIZE_X)"):
+            self.assertIn(check, support)
+        self.assertNotIn("get_renderable_chunks", support)
+        self.assertNotIn("get_density_at(", support)
+
+    def test_renderable_owner_accepts_independent_complete_water_geometry(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        selection = body(world, "SHIELD_WorldSystem::renderable_chunks_view()")
+        selection = body(selection, "for (const auto& [id, chunk] : m_streaming_state.chunks)")
+        predicate = re.search(r"if \((.*?)\) \{\s*m_renderable_chunks.push_back", selection,
+                              re.S).group(1)
+        geometry = body(world, "bool HasRenderableGeometry(")
+        geometry = re.search(r"return (.*?);", geometry, re.S).group(1)
+        predicate = predicate.replace("HasRenderableGeometry(*chunk)", "(" + geometry + ")")
+        predicate = predicate.replace("chunk->get_state() == ChunkState::Ready", "ready")
+        for field in ("mesh_vertices", "mesh_indices", "water_mesh_vertices", "water_mesh_indices"):
+            predicate = re.sub(r"chunk(?:->|\.)" + field + r"\.empty\(\)", field, predicate)
+        predicate = compact(predicate).replace("&&", " and ").replace("||", " or ")
+        predicate = re.sub(r"!(?!=)", " not ", predicate).strip()
+        # Check water-only first, then all ready/empty/partial/complete combinations.
+        for bits in (25, *range(32)):
+            ready, terrain_vertices, terrain_indices, water_vertices, water_indices = (
+                bool(bits & (1 << bit)) for bit in range(5))
+            actual = eval(predicate, {"__builtins__": {}}, dict(
+                ready=ready, mesh_vertices=not terrain_vertices, mesh_indices=not terrain_indices,
+                water_mesh_vertices=not water_vertices, water_mesh_indices=not water_indices))
+            expected = ready and ((terrain_vertices and terrain_indices) or
+                                  (water_vertices and water_indices))
+            self.assertEqual(actual, expected, bits)
+
+    def test_water_geometry_changes_invalidate_selection_at_every_publication(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        publication = body(world, "bool SHIELD_WorldSystem::publish_front_meshing_batch(")
+        water = body(publication, "if (replaces_water && water_current &&")
+        transition = body(water, "if (chunk->water_mesh_vertices.empty() !=")
+        self.assertEqual(compact(transition), "notify_renderable_chunks_changed();")
+        self.assertIn("chunk->pending_water_mesh_vertices.empty() || "
+                      "chunk->water_mesh_indices.empty() != "
+                      "chunk->pending_water_mesh_indices.empty()", compact(water))
+        self.assertLess(water.index("notify_renderable_chunks_changed();"),
+                        water.index("chunk->water_mesh_vertices ="))
+        scheduler = body(world, "const auto collect_candidate =")
+        departure = body(scheduler, "if (!water_lod_requested && required_lod >= 0 &&")
+        self.assertIn("ClearPublishedWaterMesh(*this, *chunk_ptr);", departure)
+        removal = body(world, "void ClearPublishedWaterMesh(")
+        self.assertLess(removal.index("notify_renderable_chunks_changed();"),
+                        removal.index("chunk.water_mesh_vertices.clear();"))
+        self.assertIn("ClearPublishedWaterMesh(*this, *chunk);", world)
+        mesher = read(ROOT / "src/luminumbra_common/world/MarchingCubes.cpp")
+        direct = body(mesher, "void GenerateWaterMesh(")
+        ready = body(direct,
+                     "if (chunk.get_state() == ChunkState::Ready && has_water() != had_water)")
+        self.assertIn("world_system.notify_renderable_chunks_changed();", ready)
+        self.assertEqual(direct.count("notify_if_presence_changed();"), 2)
+        self.assertLess(direct.index("const bool had_water = has_water();"),
+                        direct.index("chunk.water_mesh_vertices.clear();"))
+        self.assertLess(direct.index("notify_renderable_chunks_changed();"),
+                        direct.index("const int resolution"))
+
+    def test_terrain_hierarchy_and_cache_exclude_water_only_owners(self):
+        hierarchy = read(RENDERING / "passes/HierarchicalCuller.cpp")
+        build = body(hierarchy, "void RenderPipeline::HierarchicalCuller::BuildHierarchy(")
+        loop = body(build, "for (const auto& chunk : chunks)")
+        self.assertEqual(compact(body(loop, "if (!chunk.has_terrain_mesh())")), "continue;")
+        self.assertLess(loop.index("if (!chunk.has_terrain_mesh())"),
+                        loop.index("chunk_refs.push_back("))
+        self.assertEqual(compact(body(build, "if (chunk_refs.empty())")),
+                         "m_root.reset(); return;")
+        cache = body(self.pipeline, "void RenderPipeline::ensure_terrain_culling_hierarchy(")
+        snapshots = body(self.pipeline, "void RenderPipeline::build_chunk_snapshots(")
+        self.assertEqual(compact(body(snapshots, "if (snapshot.has_terrain_mesh())")),
+                         "m_terrain_residency.mark(snapshot.id);")
+        self.assertIn("m_terrain_residency.begin_frame();", snapshots)
+        self.assertIn("m_terrain_residency.end_frame();", snapshots)
+        self.assertIn("m_terrainCullingCache.residency_revision != m_terrain_residency.revision()", cache)
+        self.assertIn("m_terrainCullingCache.chunk_count = m_terrain_residency.size();", cache)
+        prepare = body(self.pipeline, "void RenderPipeline::prepare_frame(")
+        self.assertIn("if (chunk.has_terrain_mesh() && found != m_chunk_render_data.end())", prepare)
+        water = body(self.pipeline, "void RenderPipeline::execute_stage_opaque_snapshot(")
+        self.assertIn("for (const auto& chunk : renderable_chunk_snapshots)", water)
+        self.assertIn("m_frame_water_input.draw_items.push_back(", water)
+
+    def test_water_only_dispatch_preserves_ready_without_terrain_work(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        dispatch = body(world, "SHIELD_WorldSystem::dispatch_meshing_jobs(")
+        condition = re.search(r"if \(([^\n]+)\) \{\s*"
+                              r"set_renderable_chunk_state\(\*chunk, "
+                              r"Luminumbra::ChunkState::Meshing\);", dispatch).group(1)
+        condition = condition.replace("&&", " and ").replace("!", " not ").strip()
+        for required in (False, True):
+            for active in (False, True):
+                actual = eval(condition, {"__builtins__": {}},
+                              dict(terrain_mesh_required=required, has_active_mesh=active))
+                self.assertEqual(actual, required and not active)
+
+    def test_water_only_activity_retires_terrain_allocation_and_ground_support(self):
+        manage = body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources(")
+        activity = compact(body(manage, "for (const auto& chunk : chunks)"))
+        self.assertEqual(activity.count("found->second.last_seen_frame = resource_frame;"), 1)
+        # Evaluate the actual admission condition for both template instantiations.
+        # The old unconditional insert must fail on a water-only terrain record.
+        match = re.search(r"if \((.*?)\) \{ const auto found = records.find\(chunk.id\);", activity)
+        condition = match.group(1) if match else "True"
+        condition = condition.replace("chunk.has_terrain_mesh()", "terrain")
+        condition = condition.replace("||", " or ").replace("&&", " and ")
+        for water in (False, True):
+            for terrain in (False, True):
+                actual = eval(condition, {"__builtins__": {}}, dict(Water=water, terrain=terrain))
+                self.assertEqual(actual, water or terrain, (water, terrain))
+        # Retain the existing grace periods and shared resource teardown.
+        self.assertIn("constexpr u32 inactive_ttl = Water ? 30 : 15;", manage)
+        inactive = body(manage, "for (auto& [id, data] : records)")
+        self.assertIn("if (data.last_seen_frame == resource_frame)", inactive)
+        self.assertIn("if (++data.frames_since_inactive > inactive_ttl)", inactive)
+        self.assertIn("expired.push_back(id);", inactive)
+        teardown = body(manage, "for (const auto id : expired)")
+        self.assertIn("unload_chunk_resources(id);", teardown)
+        self.assertIn("unload_water_resources(id);", teardown)
+        unload = body(self.pipeline, "void RenderPipeline::unload_chunk_resources(")
+        for statement in ("m_foliage_pass->remove_ground_mesh(chunk_id);",
+                          "m_chunk_geometry_pool.free(data.pool_handle);",
+                          "m_chunk_render_data.erase(it);"):
+            self.assertIn(statement, unload)
+
+    def test_column_water_inputs_are_shared_before_owner_filtering(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        source = compact(body(world, "SHIELD_WorldSystem::column_water_mesh_source("))
+        self.assertIn("resident->second.get() != &chunk", source)
+        self.assertIn("SelectColumnWaterSource(column->second)", source)
+        selection = compact(body(world, "const Chunk* SelectColumnWaterSource("))
+        self.assertIn("column.water_layers", selection)
+        self.assertIn("resolution > 1 && resolution <= 32", selection)
+        self.assertIn("return layer.get();", selection)
+        self.assertIn("water_layers.find(0)", selection)
+        self.assertIn("complete(*zero->second)", selection)
+        dispatch = compact(body(world, "SHIELD_WorldSystem::dispatch_meshing_jobs("))
+        self.assertIn("const auto& water_source = column_water_mesh_source(*chunk);", dispatch)
+        self.assertIn("snapshot.water_mesh_inputs_captured = true;", dispatch)
+        for channel in ("water_level_data", "water_flow_data", "water_sim_terrain_height"):
+            self.assertIn("copy_mirror(water_source." + channel + ", snapshot." + channel + ");",
+                          dispatch)
+        self.assertIn("snapshot.water_depth_mm = water_source.water_depth_mm;", dispatch)
+        self.assertIn("MeshingSnapshotBytes(*chunk, terrain_mesh_required, water_source)", dispatch)
+        mesher = compact(body(read(ROOT / "src/luminumbra_common/world/MarchingCubes.cpp"),
+                              "void GenerateWaterMesh("))
+        self.assertIn("chunk.water_mesh_inputs_captured ? chunk : "
+                      "world_system.column_water_mesh_source(chunk)", mesher)
+        self.assertIn("const float surface = water_source.water_level_data[cell_index];", mesher)
+        self.assertIn("HasCompleteWaterGrid(water_source, resolution)", mesher)
+        self.assertEqual(mesher.count("SampleChunkWaterLevel(water_source,"), 4)
+        self.assertIn("water_source.water_depth_mm[", mesher)
+        self.assertNotIn("SampleChunkWaterLevel(chunk,", mesher)
+
+    def test_column_owner_filter_partitions_boundaries_and_rejects_nonfinite_samples(self):
+        mesher = body(read(ROOT / "src/luminumbra_common/world/MarchingCubes.cpp"),
+                      "void GenerateWaterMesh(")
+        predicate = re.search(r"if \((!std::isfinite\(surface\).*?)\) \{", mesher,
+                              re.S).group(1)
+        predicate = compact(predicate).replace("std::isfinite", "math.isfinite")
+        predicate = predicate.replace("chunk.water_mesh_min_y", "lower")
+        predicate = predicate.replace("chunk.water_mesh_max_y", "upper")
+        predicate = predicate.replace("!", " not ").replace("||", " or ").strip()
+        bounds = (-math.inf, -48.0, 16.0, math.inf)
+        for surface in (-1000.0, -48.001, -48.0, 0.0, 15.999, 16.0, 17.0, 1000.0,
+                        math.nan, math.inf, -math.inf):
+            owners = sum(not eval(predicate, {"__builtins__": {}, "math": math},
+                                  dict(surface=surface, lower=lower, upper=upper))
+                         for lower, upper in zip(bounds, bounds[1:]))
+            self.assertEqual(owners, int(math.isfinite(surface)), surface)
+        for corner in ("water_h00", "water_h10", "water_h01", "water_h11"):
+            self.assertIn("!std::isfinite(" + corner + ")", mesher)
+
+    def test_column_residency_and_simulation_wakes_reach_all_owners(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        for mutation in re.finditer(r"m_activation_index\.(insert|erase)\([^;]+;", world):
+            self.assertRegex(world[mutation.end():], r"^\s*invalidate_column_water_mesh\(")
+        wake = compact(body(world, "SHIELD_WorldSystem::invalidate_column_water_mesh("))
+        self.assertIn("refresh_column_water_mesh_border(chunk);", wake)
+        self.assertLess(wake.index("refresh_column_water_mesh_border(chunk);"),
+                        wake.index("for (const auto& [y, layer]"))
+        self.assertIn("column->second.water_layers", wake)
+        self.assertIn("layer->water_mesh_generated.store(false, std::memory_order_release);", wake)
+        self.assertIn("m_water_system->retain_mesh_invalidation(layer->get_id());", wake)
+        self.assertIn("++m_water_column_mesh_work.owner_visits;", wake)
+        water = read(ROOT / "src/luminumbra_common/systems/WaterSystem.cpp")
+        invalidate = body(water, "void InvalidateWaterMesh(")
+        self.assertIn("++chunk.water_mesh_invalidation_version;", invalidate)
+        self.assertIn("InvalidateWaterMesh(*to_init[i], m_mesh_invalidations);", water)
+        cadence = body(water, "bool WaterKernels::AdvanceWaterMeshCadence(")
+        self.assertIn("++chunk.water_mesh_invalidation_version;", cadence)
+        propagation = compact(body(world, "SHIELD_WorldSystem::propagate_column_water_mesh_invalidations("))
+        self.assertIn("m_water_system->mesh_invalidations()", propagation)
+        retirement = body(world, "if (resident == m_streaming_state.chunks.end() ||")
+        self.assertIn("ClearUnavailableWaterMesh(*this,", retirement)
+        self.assertIn("ClearUnavailableWaterMesh(*this, resident, m_streaming_state.chunks.end());",
+                      compact(retirement))
+        clear = body(world, "void ClearUnavailableWaterMesh(")
+        self.assertIn("if (resident == end)", clear)
+        self.assertIn("Chunk& owner = *resident->second;", clear)
+        self.assertIn("ClearPublishedWaterMesh(world_system, owner);", clear)
+        # Clearing published geometry publishes the empty replacement's version.
+        self.assertLess(clear.index("const bool had_geometry"),
+                        clear.index("ClearPublishedWaterMesh(world_system, owner);"))
+        self.assertIn("if (had_geometry) {", compact(clear))
+        self.assertIn("owner.water_mesh_version.fetch_add(1);", clear)
+        self.assertIn("++owner.water_mesh_owner_version;", clear)
+        self.assertIn("for (const auto id : invalidations)", propagation)
+        self.assertIn("++m_water_column_mesh_work.pending_visits;", propagation)
+        self.assertIn("columns.insert(key).second", propagation)
+        self.assertLess(propagation.index("columns.insert(key).second"),
+                        propagation.index("column_water_mesh_source("))
+        self.assertIn("column->second.water_mesh_invalidation_version == "
+                      "selected.water_mesh_invalidation_version", propagation)
+        self.assertIn("column->second.water_mesh_source_id == selected.get_id()", propagation)
+        self.assertLess(propagation.index("for (auto* source : sources)"),
+                        propagation.index("invalidate_column_water_mesh(*source);"))
+        self.assertLess(wake.index("m_water_system->retain_mesh_invalidation(layer->get_id());"),
+                        wake.index("m_activation_index.acknowledge_water_mesh_invalidation(source);"))
+        self.assertIn("propagate_column_water_mesh_invalidations();", body(compact(world), "void SHIELD_WorldSystem::update(entt::registry& registry, const std::vector<Vec3>&"))
+        regional = read(ROOT / "src/luminumbra_common/systems/RegionalWater.cpp")
+        self.assertIn("copy.water_mesh_invalidation_version = original.water_mesh_invalidation_version;",
+                      body(regional, "void CaptureWater("))
+        publish = body(regional, "void PublishWater(")
+        self.assertIn("destination.water_mesh_invalidation_version = staged.water_mesh_invalidation_version;", publish)
+        self.assertIn("++grid.water_mesh_invalidation_version;", body(regional, "void Transaction::PrepareGrid("))
+        index = read(ROOT / "src/luminumbra_common/world/ActivationResidencyIndex.h")
+        self.assertIn("update_water_owners(column);", body(index, "void insert("))
+        self.assertIn("update_water_owners(it->second);", body(index, "void erase("))
+        update = compact(body(index, "void update_water_owners("))
+        self.assertIn("++m_counters.water_owner_visits;", update)
+        self.assertIn("++chunk.water_mesh_owner_version;", update)
+        self.assertNotIn("m_columns", update)
+
+    def test_initial_water_presentation_initializes_the_band_before_ring_capture(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        prepare = compact(body(world, "bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear("))
+        self.assertIn("if (initialize_capture_water)", prepare)
+        initialize = body(prepare, "if (initialize_capture_water)")
+        self.assertIn("for (std::size_t index = 0; index < count; ++index)", initialize)
+        self.assertIn("if (!chunk->has_water_sim.load())", initialize)
+        self.assertIn("InitializeGeneratedWater(*chunk);", initialize)
+        self.assertIn("chunk->mark_water_state_dirty();", initialize)
+        self.assertIn("initialized_columns[initialized_column_count++] = chunk;", initialize)
+        self.assertNotIn("GenerateWaterMesh(", initialize)
+        refresh = prepare.index("refresh_column_water_mesh_border(*initialized_columns[index]);")
+        mesh_loop = prepare.index("for (std::size_t index = 0; index < count; ++index)", refresh)
+        self.assertLess(prepare.index("InitializeGeneratedWater(*chunk);"), refresh)
+        self.assertLess(refresh, mesh_loop)
+        self.assertLess(mesh_loop, prepare.index("GenerateWaterMesh("))
+        inputs = body(prepare, "if (water_source.has_water_sim.load())")
+        generated = body(prepare, "else")
+        self.assertIn("InitializeGeneratedWater(presentation);", generated)
+        self.assertNotIn("water_mesh_inputs_captured = true;", inputs)
+        self.assertNotIn("water_mesh_inputs_captured = true;", generated)
+        capture = prepare.index("capture_water_mesh_ring(*chunk,")
+        flag = prepare.index("presentation.water_mesh_inputs_captured = true;")
+        self.assertEqual(prepare.count("presentation.water_mesh_inputs_captured = true;"), 1)
+        self.assertLess(prepare.index("InitializeGeneratedWater(presentation);"), capture)
+        self.assertLess(capture, flag)
+        self.assertLess(flag, prepare.index("GenerateWaterMesh("))
+        refresh_body = body(world, "SHIELD_WorldSystem::refresh_column_water_mesh_border(")
+        self.assertNotIn("acknowledge_water_mesh_invalidation", refresh_body)
+        self.assertNotIn("column->second.water_layers)", refresh_body)
+        # Published presentation meshes are neighbours too, but only simulated
+        # owners are retained: the scheduler would clear a source-less mesh.
+        refresh_compact = compact(refresh_body)
+        self.assertIn("has_presented_water(neighbour->second.water_layers)", refresh_compact)
+        self.assertIn("if (simulated && m_water_system)", refresh_compact)
+        # Initialization re-captures every in-band owner of a column it changed.
+        self.assertIn("initialized_chunks[index] = true;", initialize)
+        self.assertLess(refresh, prepare.index("initialized = initialized || initialized_chunks[last];"))
+        self.assertLess(prepare.index("initialized = initialized || initialized_chunks[last];"),
+                        mesh_loop)
+
+    def test_meshing_snapshot_budget_includes_every_allocated_ring(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        accounting = compact(body(world, "std::size_t MeshingSnapshotBytes("))
+        supported = body(accounting, "if (resolution > 1 && resolution <= 32)")
+        self.assertIn("WaterRingCellCount(resolution) * (sizeof(float) + sizeof(std::int32_t))", supported)
+        maximum = compact(world[world.index("constexpr std::size_t kMaxMeshingSnapshotBytes ="):
+                                world.index("static_assert(kMaxMeshingSnapshotBytes <=")])
+        self.assertIn("WaterRingCellCount(32) * (sizeof(float) + sizeof(std::int32_t))", maximum)
+        self.assertIn("static_assert(kMaxMeshingSnapshotBytes <=", world)
+        dispatch = compact(body(world, "SHIELD_WorldSystem::dispatch_meshing_jobs("))
+        self.assertEqual(dispatch.count("MeshingSnapshotBytes("), 2)
+        self.assertIn("snapshot_bytes > kMeshingSnapshotByteBudget - reserved_bytes", dispatch)
+
+    def test_column_regressions_are_registered(self):
+        native = read(ROOT / "test/shield/async_water_meshing_test.cpp")
+        for name in ("DeepSeabedResidentLayersKeepSeaLevelSurface",
+                     "ResidentOwnershipCoversBelowAboveAndGaps",
+                     "SurfaceOwnerArrivalSupersedesPendingWaterAndRemeshesColumn",
+                     "StackedWaterOnlyChunksEmitOnlyContainingSurface",
+                     "StackedWaterSurfaceBoundaryHasExactlyOneOwner",
+                     "StackedSlopingWaterAssignsEachCellIndependently",
+                     "OwnerIntervalsInvalidateOnlyTheAffectedResidentStack",
+                     "DivergedLayersUseOneColumnSampleAcrossTheBoundary",
+                     "ColumnSourceRejectsUnsupportedPartialAndUninitializedGrids",
+                     "NonFiniteColumnSamplesNeverPublishNonFiniteVertices",
+                     "PendingColumnSnapshotRejectsAChangedSourceWithUnchangedBounds",
+                     "ColumnSourcePrefersTheSimulationSourceLayerOverLowerResidents",
+                     "LegacyAndRegionalCadenceWakeRemoteOwnersOnceAndRefusalDoesNot",
+                     "DisabledColumnSourceClearsRemoteOwnerAndRejectsPendingWater",
+                     "InitialWaterPresentationBandHasMatchingBorderCornersOnFirstPresentation",
+                     "LateNeighbourInitializationRewakesAndRepresentsTheAdjacentOwner",
+                     "InitialWaterPresentationCapturesTheRingForGeneratedWater",
+                     "NeighbourSourceChangeRewakesPresentationOnlyOwners",
+                     "PresentationRebuildsOwnersWhoseColumnSourceChangesOnInitialization",
+                     "SnapshotByteAccountingIncludesTheNeighbourRing"):
+            self.assertIn("TEST(AsyncWaterMeshing, " + name + ")", native)
+        self.assertIn("shield/async_water_meshing_test.cpp", read(ROOT / "test/CMakeLists.txt"))
+        self.assertIn("test/rendering/test_upload_budget_wiring.py",
+                      read(ROOT / "tools/ci/ci_paths.py"))
+
+    def test_stale_column_snapshots_cannot_publish_water(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        publication = compact(body(world, "bool SHIELD_WorldSystem::publish_front_meshing_batch("))
+        for field in ("water_mesh_min_y", "water_mesh_max_y", "water_mesh_owner_version"):
+            self.assertIn("chunk->" + field + " == job_chunk.scratch->" + field, publication)
+        self.assertIn("column_water_mesh_source(*chunk).get_id() == "
+                      "job_chunk.scratch->water_mesh_source_id", publication)
+        self.assertIn("const bool replaces_water = water_owner_current &&", publication)
+        self.assertIn("const auto& water_source = column_water_mesh_source(*chunk);", publication)
+        self.assertIn("water_source.water_level_data.begin()", publication)
+
+    def test_neighbour_wakes_keep_pending_publication_dirty(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        wake = compact(body(world, "SHIELD_WorldSystem::refresh_column_water_mesh_border("))
+        # Adjacent-stack wakes stamp the ring version, which publication compares
+        # before setting the generated flag. Own-source wakes rely on the content
+        # compare, so they must not stamp the owner version and drop the result.
+        stores = "++layer->water_mesh_ring_version; layer->water_mesh_generated.store(false, "
+        self.assertEqual(wake.count(stores), 1)
+        self.assertNotIn("++layer->water_mesh_owner_version;", wake)
+        own_wake = compact(body(world, "SHIELD_WorldSystem::invalidate_column_water_mesh("))
+        self.assertNotIn("++layer->water_mesh_owner_version;", own_wake)
+        self.assertNotIn("++layer->water_mesh_ring_version;", own_wake)
+        publication = compact(body(world, "bool SHIELD_WorldSystem::publish_front_meshing_batch("))
+        self.assertIn("chunk->water_mesh_ring_version == snapshot.water_mesh_ring_version", publication)
+        self.assertIn("water_unchanged && ring_unchanged &&", publication)
+        self.assertIn("snapshot.water_mesh_ring_version = chunk->water_mesh_ring_version;", compact(world))
+
+    def test_column_border_loss_is_remembered_after_source_disappears(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        wake = compact(body(world, "SHIELD_WorldSystem::refresh_column_water_mesh_border("))
+        self.assertIn("SelectColumnWaterSource(column->second)", wake)
+        loss = body(wake, "else if (previous != m_water_mesh_borders.end())")
+        self.assertIn("border_changed = true;", loss)
+        self.assertIn("m_water_mesh_borders.erase(previous);", loss)
+        self.assertIn("m_water_mesh_borders.clear();", body(world, "void SHIELD_WorldSystem::clear_world("))
+        capture = compact(body(world, "SHIELD_WorldSystem::capture_water_mesh_ring("))
+        self.assertIn("m_water_mesh_borders.try_emplace(key);", capture)
+
+    def test_only_changed_perimeters_fan_out_to_adjacent_stacks(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        wake = compact(body(world, "SHIELD_WorldSystem::refresh_column_water_mesh_border("))
+        self.assertIn("previous->second != border", wake)
+        fanout = body(wake, "if (border_changed)")
+        # The first branch updates the cache; the second branch does the fan-out.
+        self.assertIn("m_water_mesh_borders.insert_or_assign(key, border);", fanout)
+        self.assertRegex(wake, r"if \(border_changed\) \{ for \(int dz = -1; dz <= 1;")
+        perimeter = compact(body(world, "SHIELD_WorldSystem::capture_water_mesh_border("))
+        for capture in ("capture_cell(x, 0);", "capture_cell(x, border.resolution - 1);",
+                        "capture_cell(0, z);", "capture_cell(border.resolution - 1, z);"):
+            self.assertIn(capture, perimeter)
+        self.assertNotIn("for (int z = 0; z < border.resolution", perimeter)
+
+    def test_water_only_regressions_use_registered_targets(self):
+        cmake = read(ROOT / "test/CMakeLists.txt")
+        for source in ("rendering/render_smoke_test.cpp", "shield/async_water_meshing_test.cpp",
+                       "common/DeterministicWorkBudget_test.cpp"):
+            self.assertIn(source, cmake)
+        self.assertIn('add_test(NAME UploadBudgetWiringPython', cmake)
+        self.assertIn('"test/rendering/test_upload_budget_wiring.py"',
+                      read(ROOT / "tools/ci/ci_paths.py"))
+        smoke = body(read(ROOT / "test/rendering/render_smoke_test.cpp"),
+                     "TEST(RenderSmokeTest, WaterOnlyOwnerSubmitsWaterAndTracksTerrainPresence)")
+        for assertion in ("terrain_gpu_chunks, 0u", "terrain_vertex_capacity, 0u",
+                          "terrain_index_capacity, 0u", "water_gpu_chunks, 1u",
+                          "EXPECT_TRUE(foliage.instances().empty())"):
+            self.assertIn(assertion, smoke)
+        async_tests = read(ROOT / "test/shield/async_water_meshing_test.cpp")
+        for name in ("WaterOnlySelectionTracksPublicationInBothDirections",
+                     "DryWaterOnlyDispatchPreservesReadyUntilDuePublication",
+                     "HeightmapWaterDepartureInvalidatesReadyWaterOnlySelection",
+                     "DirectWaterSelectionInvalidatesForDryAndInvalidGrids"):
+            self.assertIn("TEST(AsyncWaterMeshing, " + name + ")", async_tests)
+
+    def test_world_presentation_blocks_both_entry_paths_and_timelapse(self):
+        preload = body(self.main, "auto wait_for_world_presentation =")
+        self.assertNotIn("world->update(", preload)
+        self.assertIn("PrepareInitialWaterPresentationNear(", preload)
+        self.assertNotIn("TickSimulation(", preload)
+        self.assertIn("ObserveWorldPresentation(", preload)
+        self.assertIn("return entry_presentation_gate.waiting();", preload)
+        staged = body(self.main, "auto run_entry_stage =")
+        activation = staged.split("case WorldEntryStage::Activate:", 1)[1].split(
+            "case WorldEntryStage::Count:", 1)[0]
+        self.assertRegex(compact(activation), r"if \(wait_for_world_presentation\(\)\) \{ "
+                         r"return WorldEntryResult::Pending; \} activate_loaded_world\(\);")
+        loading = self.main.split("case GameState::WORLD_LOADING:", 1)[1].split(
+            "case GameState::IN_GAME:", 1)[0]
+        self.assertIn("const bool waiting = wait_for_world_presentation();", loading)
+        self.assertRegex(compact(loading), r"if \(waiting\) \{ .*?DrawLoadingOverlay\(.*?"
+                         r"\} else \{ activate_loaded_world\(\);")
+        bypass = body(self.main, "if (bypass_loading_ui)")
+        self.assertNotIn("GameState::IN_GAME", bypass)
+        self.assertNotIn("kTimelapseSettleFrames", self.main)
+        self.assertIn("const bool simulate_frame = !timelapse_waiting &&", compact(self.main))
+        self.assertIn("scenario_drive = scenario_runner && !timelapse_waiting ?", compact(self.main))
+        for hook in ("onPreRenderWorldSweep();", "onPostRenderCapture(deltaTime);"):
+            self.assertRegex(compact(self.main), r"if \(scenario_runner && !timelapse_waiting\) \{ "
+                             + re.escape("scenario_runner->" + hook))
+        capture = body(self.main, "static bool CaptureTimelapseFrame(")
+        self.assertIn("if (!presentation_ready)", capture)
+        observation = body(self.main, "ObserveWorldPresentation(")
+        self.assertNotIn("coverage.near_field_renderable", observation)
+        for signal in ("NearTerrainPrepared(coverage.expected_surface_chunks", "coverage.ready_surface_chunks",
+                       "coverage.pending_lod_chunks", "diagnostic.missing == 0",
+                       "diagnostic.stale == 0", "diagnostic.pending == 0",
+                       "far_world.coverage_settled", "InitialWaterPrepared(water_prepared,",
+                       "uploads.water_uploads_deferred",
+                       "foliage->build_pending()", "pipeline.render_uploads_settled()",
+                       "streaming.quiescent()"):
+            self.assertIn(signal, observation)
+
+    def test_initial_water_requires_preparation_and_automated_readiness_survives_timeout(self):
+        policy = read(ROOT / "src/luminumbra_client/world/WorldPresentation.h")
+        water = body(policy, "constexpr bool InitialWaterPrepared(")
+        self.assertEqual(compact(water), "return prepared && deferred_uploads == 0;")
+        decision = body(policy, "constexpr bool permits_entry(")
+        self.assertEqual(compact(decision),
+                         "return !waiting() && (!automated || (!timed_out() && runtime_ready));")
+        activation = body(self.main, "auto activate_loaded_world =")
+        self.assertIn("EvaluateReadiness(scenario_config, gameSession.get())", activation)
+        self.assertIn("if (!entry_presentation_gate.permits_entry(true, last_readiness_report.ready))",
+                      activation)
+        self.assertNotIn("entry_presentation_gate.timed_out()", activation)
+        self.assertIn("scenario_ready = false;", activation)
+        self.assertIn("scenario_ready = false;", body(self.main, "auto finish_world_entry ="))
+        preload = body(self.main, "auto wait_for_world_presentation =")
+        self.assertLess(preload.index("PrepareInitialWaterPresentationNear("),
+                        preload.index("renderPipeline.render_frame("))
+        common = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        prepare = body(common, "bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(")
+        self.assertNotIn("update_chunk_activation(", prepare)
+        self.assertNotIn("TickSimulation(", prepare)
+        self.assertIn("InitializeGeneratedWater(presentation)", prepare)
+        self.assertIn("GenerateWaterMesh(*m_water_system, *this, presentation)", prepare)
+        self.assertIn("chunk->water_mesh_generated.store(true", prepare)
+
+    def test_preview_restore_keeps_guard_and_precedes_every_foliage_consumer(self):
+        restore = body(self.main, "auto restore_worldgen_preview =")
+        self.assertIn("currentState != GameState::MAIN_MENU || !g_uiManager ||", restore)
+        self.assertIn("!g_uiManager->GetWorldCreationPreviewState().active", restore)
+        self.assertIn("renderPipeline.apply_graphics(resolved_graphics)", restore)
+        self.assertIn("worldgenPreview->set_active(false)", restore)
+        self.assertLess(self.main.index("if (worldgenPreview->active() &&"),
+                        self.main.index("UpdateFoliageScatter(g_app,"))
+        preload = body(self.main, "auto wait_for_world_presentation =")
+        self.assertLess(preload.index("restore_worldgen_preview()"),
+                        preload.index("UpdateFoliageScatter(g_app,"))
+        self.assertLess(self.main.index("restore_worldgen_preview();",
+                                       self.main.index("while (!glfwWindowShouldClose")),
+                        self.main.index("RenderMenuScreens(g_app,"))
+
+    def test_workload_load_finishes_presentation_before_residency_requires_in_game(self):
+        load = body(self.main, "[&](bool reload)")
+        self.assertLess(load.index("start_world_load(id)"),
+                        load.index("wait_for_world_presentation()"))
+        self.assertLess(load.index("wait_for_world_presentation()"),
+                        load.index("activate_loaded_world()"))
+        self.assertLess(load.index("activate_loaded_world()"),
+                        load.index("reload_settling_pending ="))
+        self.assertIn("pass < Luminumbra::Client::kWorldPresentationFrameDeadline", load)
+        self.assertIn("gameStateManager.GetCurrentState() == GameState::WORLD_LOADING", load)
+        self.assertIn("gameStateManager.GetCurrentState() != GameState::IN_GAME", load)
+        self.assertIn("!scenario_ready", load)
+        self.assertIn("scenario_failed = true;", load)
+        self.assertIn("!glfwWindowShouldClose(window)", load)
+        self.assertIn("benchmark_queries->checkpoint_passes()", load)
+        self.assertLess(load.index("benchmark_queries->checkpoint_passes()"),
+                        load.index("activate_loaded_world()"))
+        self.assertLess(load.index("if (glfwWindowShouldClose(window))"),
+                        load.index("activate_loaded_world()"))
+        self.assertIn("glfwPollEvents()", load)
+        self.assertIn("MainLoopHeartbeat().fetch_add", load)
+
+    def test_timelapse_mode_and_final_camera_settle_before_first_capture(self):
+        setup = self.main.index("const bool mode_ready =")
+        self.assertLess(self.main.index("ws->debug_find_shoreline("), setup)
+        self.assertLess(self.main.index("ws->debug_lowest_land_pos("), setup)
+        reset = self.main.index("timelapse_presentation_gate.restart_for_view();", setup)
+        self.assertLess(setup, reset)
+        self.assertNotIn("timelapse_presentation_started_at = {};", self.main[setup:reset + 100])
+        water = self.main.index("const bool water_prepared =", reset)
+        render = self.main.index("renderPipeline.render_frame(", water)
+        observe = self.main.index("timelapse_presentation_gate.observe(", render)
+        allow = self.main.index("timelapse_presentation_ready =", observe)
+        self.assertLess(reset, render)
+        self.assertLess(render, observe)
+        self.assertLess(observe, allow)
+        self.assertIn("timelapse_mode_prepared &&", self.main[allow:allow + 250])
+        self.assertIn("timelapse_mode_preparation_failed", self.main)
+        self.assertIn("timelapse_presentation_timeout", self.main)
+        self.assertLess(self.main.index("PrepareInitialWaterPresentationNear(", reset), render)
+        water_start = self.main.index("PrepareInitialWaterPresentationNear(", reset)
+        water_call = self.main[water_start:self.main.index(";", water_start)]
+        self.assertIn("gameSession->GetMetadata().spawnPoint", water_call)
+        self.assertNotIn("g_camera->Position", water_call)
+        self.assertIn("timelapse_mode_prepared || !timelapse_presentation_gate.waiting()",
+                      compact(self.main))
+
+    def test_near_refinement_runs_only_in_admitted_terrain_uploads(self):
+        manage = body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources(")
+        drain = manage[manage.index("const auto adopt ="):]
+        self.assertIn("copy_terrain_mesh_payload(candidate.chunk, payload)", compact(drain))
+        self.assertLess(drain.index("if (!copied)"),
+                        drain.index("m_near_terrain_refinement.prepare("))
+        self.assertLess(drain.index("m_near_terrain_refinement.prepare("),
+                        drain.index("upload_chunk_mesh(candidate.chunk, payload)"))
+        water = body(drain, "if constexpr (Water)")
+        self.assertNotIn("m_near_terrain_refinement", water)
+        self.assertIn("payload.vertices, payload.indices, elapsed()", compact(drain))
+        self.assertIn("NearTerrainUploadResult::Deferred", drain)
+        self.assertIn("payload.refinement.set(result == NearTerrainUploadResult::Deferred ? nullptr", compact(drain))
+
+    def test_live_refinement_copies_exact_owner_lattice_after_admission_and_validation(self):
+        policy = read(RENDERING / "NearTerrainRefinement.h")
+        prepare = body(policy, "prepare(")
+        self.assertIn("chunk.sdf_data.size() == World::kNearTerrainDensityCount", prepare)
+        self.assertIn("const std::vector<float> density_copy", prepare)
+        self.assertIn("? chunk.sdf_data", prepare)
+        self.assertNotIn("std::move(chunk.sdf_data)", prepare)
+        self.assertIn("std::span<const float>(density_copy)", prepare)
+        self.assertLess(prepare.index("observe(chunk, version, evidence, distance_squared)"),
+                        prepare.index("const std::vector<float> density_copy"))
+        self.assertLess(prepare.index("elapsed_ms >= kTerrainUploadLimits.milliseconds"),
+                        prepare.index("const std::vector<float> density_copy"))
+        self.assertLess(prepare.index("const std::vector<float> density_copy"),
+                        prepare.index("RefineNearTerrain("))
+        native = read(ROOT / "test/rendering/NearTerrainRefinement_test.cpp")
+        for regression in ("LiveEligibilityCopiesItsLatticeWithoutMovingAuthority",
+                           "LiveLatticeRefusesMissingPartialOversizedAndInvalidSamples"):
+            self.assertIn("TEST(NearTerrainUpload, " + regression + ")", native)
+
+    def test_saturated_deadline_preserves_baselines_and_separately_schedules_refinement(self):
+        manage = body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources(")
+        self.assertIn("const auto adopt =", manage)
+        adopt = body(manage, "const auto adopt =")
+        deferred = body(adopt, "if (candidate.refinement_only && result == NearTerrainUploadResult::Deferred)")
+        self.assertEqual(compact(deferred), "return false;")
+        self.assertIn("payload.refinement.set(result == NearTerrainUploadResult::Deferred ? nullptr",
+                      compact(adopt))
+        self.assertLess(adopt.index("payload.refinement.set("),
+                        adopt.index("upload_chunk_mesh(candidate.chunk, payload)"))
+        self.assertIn("auto& destination = refinement_only ? refinement_candidates : candidates", manage)
+        self.assertIn("drain_terrain_uploads( queue, m_near_terrain_upload_queue, cost, adopt, elapsed, presentation)",
+                      compact(manage))
+        policy = read(RENDERING / "NearTerrainRefinement.h")
+        scheduler = body(policy, "drain_terrain_uploads(")
+        self.assertEqual(scheduler.count("UploadBudget budget("), 1)
+        self.assertLess(scheduler.index("drain(baseline, false)"),
+                        scheduler.index("drain(refinement, true)"))
+        for guard in ("!std::isfinite(elapsed_ms)", "elapsed_ms < 0",
+                      "elapsed_ms >= kTerrainUploadLimits.milliseconds",
+                      "bytes > kTerrainUploadLimits.bytes - used.bytes"):
+            self.assertIn(guard, scheduler)
+        prepare = body(policy, "prepare(")
+        self.assertLess(prepare.index("!m_entries[found->second].refined"),
+                        prepare.index("elapsed_ms >= kTerrainUploadLimits.milliseconds"))
+        for signature in ("void RenderPipeline::clear_all_chunk_data()",
+                          "void RenderPipeline::cleanup_gpu_resources()"):
+            self.assertIn("m_near_terrain_upload_queue.clear()", body(self.pipeline, signature))
+        native = read(ROOT / "test/rendering/NearTerrainRefinement_test.cpp")
+        for regression in ("SaturatedDeadlineStillUploadsBaselineMeshes",
+                           "CachedRefusalsRemainImmediateAfterTheDeadline",
+                           "OptionalReplacementsShareLimitsAndNeverClaimProgressAllowance",
+                           "OptionalFailureRotatesWithoutRepeatingAndCanResume",
+                           "DeadlineAfterOptionalCopyPreservesResidentAndRetries"):
+            self.assertIn("TEST(NearTerrainUpload, " + regression + ")", native)
+
+    def test_near_refinement_cost_reserves_expansion_before_payload_copy(self):
+        manage = body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources(")
+        self.assertLess(manage.index("NearTerrainRefinementCache::upload_cost("),
+                        manage.index("const auto adopt ="))
+        policy = read(RENDERING / "NearTerrainRefinement.h")
+        cost = body(policy, "static std::size_t upload_cost(")
+        self.assertIn("vertices > kNearTerrainMaxInputVertices", cost)
+        self.assertIn("indices / 3 > kNearTerrainMaxInputTriangles", cost)
+        self.assertIn("indices % 3 != 0", cost)
+        self.assertIn("mesh_upload_bytes(", cost)
+        self.assertIn("original_bytes + refined_bytes", cost)
+        prepare = body(policy, "prepare(")
+        self.assertLess(prepare.index("elapsed_ms >= kTerrainUploadLimits.milliseconds"),
+                        prepare.index("RefineNearTerrain("))
+        self.assertIn("NearTerrainUploadResult::Deferred", prepare)
+
+    def test_near_refinement_cache_keys_bounds_and_lifecycle(self):
+        policy = read(RENDERING / "NearTerrainRefinement.h")
+        self.assertIn("kCapacity = 64", policy)
+        self.assertIn("std::array<Entry, kCapacity>", policy)
+        observe = body(policy, "observe(")
+        self.assertIn("evidence->eligible(chunk, version, distance_squared)", compact(observe))
+        self.assertIn("entry.version != version || entry.evidence != current", observe)
+        prepare = body(policy, "prepare(")
+        self.assertLess(prepare.index("m_index.find(chunk.get_id())"),
+                        prepare.index("RefineNearTerrain("))
+        self.assertIn("const auto& previous_id = m_entries[m_next].id;", prepare)
+        self.assertIn("forget(*previous_id)", body(prepare, "if (previous_id)"))
+        self.assertLess(prepare.index("m_index.emplace("),
+                        prepare.index("forget(*previous_id)"))
+        for signature in ("void RenderPipeline::clear_all_chunk_data()",
+                          "void RenderPipeline::cleanup_gpu_resources()"):
+            self.assertIn("m_near_terrain_refinement.clear()", body(self.pipeline, signature))
+        self.assertIn("m_near_terrain_refinement.forget(chunk_id)",
+                      body(self.pipeline, "void RenderPipeline::unload_chunk_resources("))
+
+    def test_near_refinement_resident_stamp_detects_evidence_and_range_changes(self):
+        manage = body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources(")
+        self.assertLess(manage.index("m_near_terrain_refinement.observe("),
+                        manage.index("if (!is_new && !is_stale)"))
+        self.assertIn("!resident->second.refinement.matches(evidence)", manage)
+        self.assertIn("is_stale = is_stale || refinement_changed", manage)
+        upload = body(self.pipeline, "void RenderPipeline::upload_chunk_mesh(")
+        self.assertLess(upload.index("if (new_handle == ChunkRenderData::kInvalidPoolHandle)"),
+                        upload.index("render_data.refinement = payload.refinement"))
+        self.assertIn("payload.vertices, payload.indices", upload)
+
+    def test_same_version_republished_refinement_uses_required_queue(self):
+        manage = body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources(")
+        # A resident request includes both refined output and cached refusals.
+        # Changed eligible evidence must retire either through required work;
+        # the first upgrade from an unrefined baseline remains optional.
+        self.assertIn("retire_refined = found != records.end() && found->second.refinement.requested",
+                      compact(manage))
+        classification = re.search(r"const bool refinement_only\s*=\s*(.*?);", manage, re.S)
+        self.assertIsNotNone(classification)
+        self.assertEqual(compact(classification.group(1)),
+                         "!Water && !is_new && !is_stale && refinement_requested && !retire_refined")
+        self.assertLess(manage.index("is_stale = is_stale || refinement_changed"),
+                        manage.index("if (!is_new && !is_stale)"))
+        self.assertIn("auto& destination = refinement_only ? refinement_candidates : candidates",
+                      manage)
+        self.assertIn("refresh_uploads( queue, candidates,", compact(manage))
+        self.assertIn("drain_terrain_uploads( queue, m_near_terrain_upload_queue, cost, adopt, elapsed, presentation)",
+                      compact(manage))
+
+    def test_last_deferred_baseline_enqueues_refinement_before_settled_accounting(self):
+        manage = body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources(")
+        adopt = body(manage, "const auto adopt =")
+        terrain = body(adopt, "else {")
+        guard = ("if (result == NearTerrainUploadResult::Deferred && "
+                 "failures == stats.terrain_upload_failures)")
+        self.assertIn(guard, compact(terrain))
+        enqueue = body(terrain, "if (result == NearTerrainUploadResult::Deferred &&")
+        for statement in ("auto refinement = candidate;", "refinement.is_new = false;",
+                          "refinement.is_stale = true;", "refinement.refinement_only = true;",
+                          "m_near_terrain_upload_queue.refresh(candidate.chunk.id, refinement);"):
+            self.assertIn(statement, enqueue)
+        # Failed copies/uploads retain required work; optional deferrals retain
+        # their queue entry; completed/refused requests never enqueue a retry.
+        self.assertLess(adopt.index("if (!copied)"), adopt.index(guard.split(" &&")[0]))
+        self.assertLess(terrain.index("if (candidate.refinement_only &&"), terrain.index("auto refinement ="))
+        self.assertLess(terrain.index("upload_chunk_mesh(candidate.chunk, payload)"),
+                        terrain.index("auto refinement ="))
+        accounting = "queue.size() + (Water ? 0 : m_near_terrain_upload_queue.size()) + invalid_payloads"
+        self.assertIn(accounting, compact(manage))
+        self.assertLess(manage.index("m_near_terrain_upload_queue.refresh(candidate.chunk.id, refinement)"),
+                        manage.index(accounting))
+        settled = body(self.header, "bool render_uploads_settled() const")
+        self.assertIn("m_last_mesh_upload_stats.terrain_uploads_deferred == 0", settled)
+
+    def test_near_refinement_retired_or_emptied_mesh_releases_displaced_surface(self):
+        manage = body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources(")
+        residents = body(manage, "for (auto& [id, data] : records)")
+        self.assertIn("m_near_terrain_refinement.forget(id)", residents)
+        self.assertIn("found->second.refinement.requested", manage)
+        self.assertIn("(!Water && !retire_refined)", manage)
+        drain = manage[manage.index("const auto adopt ="):]
+        self.assertIn("unload_chunk_resources(candidate.chunk.id)", drain)
+        copy = body(self.pipeline, "bool RenderPipeline::copy_terrain_mesh_payload(")
+        self.assertIn("(chunk.terrain_vertex_count == 0) != (chunk.terrain_index_count == 0)", copy)
+        self.assertIn("payload.vertices.empty() != payload.indices.empty()", copy)
+        self.assertNotIn("!chunk.has_terrain_mesh()", copy)
+
+    def test_near_refinement_setting_is_off_persistent_and_applied_transactionally(self):
+        presets = ROOT / "src/luminumbra_common/core"
+        self.assertIn("bool terrain_near_refinement = false;", read(presets / "GraphicsPresets.h"))
+        source = read(presets / "GraphicsPresets.cpp")
+        self.assertIn(".terrain_near_refinement = false,", source)
+        self.assertIn('key == "terrain_near_refinement"', source)
+        self.assertIn("values.terrain_near_refinement = *enabled", source)
+        self.assertIn("values.terrain_near_refinement);", source)
+        apply = body(self.pipeline, "bool RenderPipeline::apply_graphics(")
+        self.assertLess(apply.index("if (!resize_graphics_targets("),
+                        apply.index("m_near_terrain_refinement.set_enabled("))
+        self.assertIn("resolved.values.terrain_near_refinement", apply)
+        native = read(ROOT / "test/rendering/NearTerrainRefinement_test.cpp")
+        self.assertIn("SettingDefaultsAndPersistenceRoundTrip", native)
+        self.assertIn("config.SaveUserOverlay(file.Path().string())", native)
+        self.assertIn('SystemConfig::LoadLayered("", file.Path().string())', native)
+
+    def test_near_refinement_ui_toggle_uses_boolean_graphics_listing(self):
+        import xml.etree.ElementTree as ET
+        markup = ET.parse(ROOT / "data/ui/settings.rml").getroot()
+        controls = {item.get("id"): item for item in markup.iter() if item.get("id")}
+        control = controls["graphics_terrain_near_refinement"]
+        self.assertEqual(control.get("data-key"), "terrain_near_refinement")
+        self.assertIn("graphics-control", control.get("class"))
+        self.assertEqual([option.get("value") for option in control], ["on", "off"])
+        self.assertIn("graphics_terrain_near_refinement_session", controls)
+        ui = read(ROOT / "src/luminumbra_client/ui/Rml_UIManager.cpp")
+        self.assertIn('edit.key == "grass_enabled" || edit.key == "terrain_near_refinement"', ui)
+        self.assertIn('document->GetElementById("graphics_terrain_near_refinement")', ui)
+        self.assertIn('values.terrain_near_refinement ? "on" : "off"', ui)
+
+    def test_far_render_integration_uses_region_freshness_and_keeps_strict_default(self):
+        legacy = read(RENDERING / "FarLodSystem.cpp")
+        current = body(legacy, "bool FarLodSystem::build_result_current(")
+        self.assertIn("is_far_lod_sdf_snapshot_current(*result.sdf_snapshot, true)", current)
+        self.assertIn("far_lod_region_authority_revision(result.rx, result.rz)", current)
+        world_header = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.h")
+        self.assertIn("bool region_scoped = false", world_header)
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        validation = body(world, "bool SHIELD_WorldSystem::is_far_lod_sdf_snapshot_current(")
+        regional = body(validation, "if (region_scoped)")
+        self.assertIn("snapshot.region_authority_revision", regional)
+        self.assertIn("far_lod_region_authority_revision(", regional)
+        self.assertNotIn("m_far_lod_authority_revision.load", regional)
+        self.assertIn("} else if (snapshot.authority_revision !=", validation)
+        for retained in ("m_durable_read_failed", "snapshot.params_hash",
+                         "HasPublishedFarLodSdf", "published_sdfs == captured_resident_sdfs"):
+            self.assertIn(retained, validation)
+
+    def test_ladder_preparation_refusal_advances_legacy_in_the_same_frame(self):
+        selection = read(RENDERING / "FarWorldSelection.h")
+        dispatch = body(selection, "void AdvanceSelectedFarWorld(")
+        fallback = dispatch[dispatch.index("ladder();") + len("ladder();"):]
+        self.assertIn("selection.advance", fallback)
+        self.assertIn("selection.effective == FarWorldMode::Legacy", fallback)
+        self.assertIn("legacy();", fallback)
+        frame = body(self.pipeline, "void RenderPipeline::prepare_frame(")
+        advance = frame[frame.index("AdvanceSelectedFarWorld("):]
+        self.assertLess(advance.index("m_far_world->PrepareFrame("),
+                        advance.index("select_frame_far_world("))
+        tests = read(ROOT / "test/rendering/FarWorldLegacyIsolation_test.cpp")
+        for case in ("PreparationRefusalAdvancesAndSubmitsLegacyInTheSameFrame",
+                     "PreparationRefusalHonorsSuppressionAndDoesNotRetry",
+                     "SuccessfulPreparationDoesNotAdvanceLegacy"):
+            self.assertIn(case, tests)
+
+    def test_impostor_collection_requires_submitted_resident_terrain_at_each_tree(self):
+        gbuffer = read(RENDERING / "passes/GBufferPass.cpp")
+        collect = body(gbuffer, "for (const std::size_t propIndex : candidates)")
+        self.assertIn("if (impostorsOn && authoredTree && lod == 3 && cp.impostorTree) {", collect)
+        self.assertIn("impostor_candidate = true;", collect)
+        self.assertIn("input.submitted_live_terrain->covers(cp.position)", collect)
+        self.assertNotIn("kFarClipInnerRadiusMeters", collect)
+        self.assertNotIn("live_terrain_owns_at", collect)
+        self.assertIn("impostor_candidate && !live_terrain_owned &&", collect)
+        self.assertIn("input.legacy_far->terrain_resident_at(cp.position)", collect)
+        decision = ("SelectStaticPropSubmission( input.far_selection, impostor_candidate, "
+                    "live_terrain_owned, far_terrain_resident)")
+        self.assertIn(decision, compact(collect))
+        guard = "if (submission == StaticPropSubmission::Refused)"
+        fallback = body(collect, guard)
+        self.assertIn("lod = 2;", fallback)
+        self.assertNotIn("continue;", fallback)
+        self.assertNotIn("return", fallback)
+        tree = body(collect, "if (submission == StaticPropSubmission::Impostor)")
+        self.assertIn("impostorInstances.push_back", tree)
+        self.assertTrue(compact(tree).endswith("continue; // all LOD3 tree parts are folded into the billboard"))
+        self.assertLess(collect.index(decision.split("(")[0]), collect.index(guard))
+        self.assertLess(collect.index(guard), collect.index("impostorInstances.push_back"))
+        self.assertLess(collect.index("impostorInstances.push_back"), collect.index("const auto rit = resolve_static_prop_lod(ctx, input, cp, lod)"))
+        legacy = read(RENDERING / "FarLodSystem.cpp")
+        policy = compact(body(legacy, "StaticPropSubmission SelectStaticPropSubmission("))
+        self.assertLess(policy.index("if (!impostor_candidate)"), policy.index("if (live_terrain_owned)"))
+        self.assertLess(policy.index("if (live_terrain_owned)"), policy.index("if (!selection.submit"))
+        self.assertEqual(compact(body(policy, "if (live_terrain_owned)")),
+                         "return StaticPropSubmission::Impostor;")
+        self.assertTrue(policy.endswith("return StaticPropSubmission::Impostor;"))
+        self.assertIn("if (!selection.submit || !far_terrain_resident)", policy)
+        query = body(legacy, "bool FarLodSystem::terrain_resident_at(")
+        self.assertEqual(query.count("m_residents.find("), 1)
+        self.assertNotIn("for (", query)
+        for retained in ("!m_enabled", "std::isfinite", "m_outer_clip_m",
+                         "inner_clipped", "m_preview_mode", "m_preview_inner_radius",
+                         "found->second.element_count != 0"):
+            self.assertIn(retained, query)
+
+    def test_refused_impostors_resolve_farthest_available_mesh_through_ordinary_batch(self):
+        collect = body(read(RENDERING / "passes/GBufferPass.cpp"),
+                       "for (const std::size_t propIndex : candidates)")
+        resolver = body(read(RENDERING / "passes/GBufferPass.cpp"), "GBufferPass::resolve_static_prop_lod(")
+        memo = body(resolver, "if (rit == m_resolveMemo.end())")
+        self.assertIn("resolve_mesh(candidatePath, candidatePath)", memo)
+        self.assertIn("for (int mesh_lod = lod - 1; !resolved.first && mesh_lod >= 0; --mesh_lod)", memo)
+        self.assertIn("resolve_mesh(fallbackPath, fallbackPath)", memo)
+        self.assertIn("LodMeshPath(basePath, mesh_lod)", memo)
+        self.assertIn("if (cp.authoredTree)", memo)
+        self.assertIn("m_resolveMemo", memo)
+        for retained in ("cp.model * glm::vec4(glm::vec3(mesh->boundingSphere), 1.0f)",
+                         "batch.materialId = cp.materialId", "batch.mats.push_back(cp.model)",
+                         "batch.tints.push_back(cp.tint)"):
+            self.assertIn(retained, collect)
+        tests = read(ROOT / "test/rendering/render_smoke_test.cpp")
+        regression = body(tests, "TEST(RenderSmokeTest, RefusedTreeImpostorsSubmitAvailableMeshLods)")
+        for required in ("FarWorldMode::Legacy", "FarWorldMode::Ladder", "highest_lod",
+                         "capture.mesh_draws", "capture.impostor_draws",
+                         "TreeTerrainSupport terrain_support(support_state)",
+                         "terrain_support.Bind(input, support)",
+                         "fs::create_directories", 'partial << "LM"', "ctx.frozen_replay = replay"):
+            self.assertIn(required, regression)
+        support = body(tests, "class TreeTerrainSupport")
+        for required in ("support.clear()", "input.resident_live_terrain = &support",
+                         "input.submitted_live_terrain = &support",
+                         "coverage_.RecordSubmitted(record_)", "coverage_.Clear()"):
+            self.assertIn(required, support)
+
+    def test_cold_far_supported_frame_prepares_frozen_mesh_fallback(self):
+        source = read(RENDERING / "passes/GBufferPass.cpp")
+        collect = body(source, "for (const std::size_t propIndex : candidates)")
+        self.assertIn("if (impostor_candidate && !ctx.frozen_replay)", collect)
+        warm = body(collect, "if (impostor_candidate && !ctx.frozen_replay)")
+        self.assertIn("resolve_static_prop_lod(ctx, input, cp, 2)", warm)
+        self.assertLess(collect.index("if (impostor_candidate && !ctx.frozen_replay)"),
+                        collect.index("if (submission == StaticPropSubmission::Impostor)"))
+        resolver = body(source, "GBufferPass::resolve_static_prop_lod(")
+        self.assertIn("m_resolveMemo.find(rkey)", resolver)
+        self.assertIn("m_resolveMemo", body(resolver, "if (rit == m_resolveMemo.end())"))
+        self.assertIn("const auto rit = resolve_static_prop_lod(ctx, input, cp, lod);", collect)
+        regression = body(read(ROOT / "test/rendering/render_smoke_test.cpp"),
+                          "TEST(RenderSmokeTest, RefusedTreeImpostorsSubmitAvailableMeshLods)")
+        cold = regression[regression.index("input.legacy_far = &far;"):
+                          regression.index("input.legacy_far = nullptr;")]
+        self.assertIn("ASSERT_TRUE(far.terrain_resident_at(root))", regression)
+        self.assertEqual(cold.count("pass.execute(ctx, entities, input)"), 2)
+        self.assertLess(cold.index("ctx.frozen_replay = false"), cold.index("pass.execute"))
+        self.assertLess(cold.index("pass.execute"), cold.index("input.far_selection.submit = false"))
+        self.assertLess(cold.index("input.far_selection.submit = false"), cold.index("ctx.frozen_replay = true"))
+        for assertion in ("EXPECT_EQ(capture.impostor_draws, 1u)",
+                          "EXPECT_EQ(capture.impostor_draws, 0u)",
+                          "EXPECT_EQ(capture.mesh_draws, highest_lod >= 0 ? 3u : 0u)",
+                          "EXPECT_EQ(capture.mesh_indices, 3 * (highest_lod + 1))"):
+            self.assertIn(assertion, cold)
+
+    def test_preview_support_and_draw_skip_camera_outer_clip_together(self):
+        source = read(RENDERING / "FarLodSystem.cpp")
+        query = compact(body(source, "bool FarLodSystem::terrain_resident_at("))
+        self.assertIn("!m_preview_mode && (!std::isfinite(distance) || distance > m_outer_clip_m)", query)
+        draw = body(source, "void FarLodSystem::draw_gbuffer(")
+        preview = body(draw, "if (m_preview_mode)")
+        for uniform in ("u_farClipFarRadius", "u_farClipNearRadius", "u_farClipInnerRadius"):
+            self.assertIn('geometry_shader.setFloat("' + uniform + '", 0.0f)', preview)
+        regression = body(read(ROOT / "test/rendering/far_lod_worker_test.cpp"),
+                          "TEST(FarLodWorker, ElevatedCameraSeesTerrainInsideItsOwnRegion)")
+        for assertion in ("ASSERT_GT(glm::length(preview_tree - camera), far.outer_clip_m())",
+                          "EXPECT_FALSE(far.terrain_resident_at(preview_tree))",
+                          "far.set_preview_anchor(preview_tree, 0.0f)",
+                          "EXPECT_TRUE(far.terrain_resident_at(preview_tree))",
+                          "far.set_preview_anchor(preview_tree, 1.0f)",
+                          "far.set_enabled(false)", "far.clear_preview_anchor()"):
+            self.assertIn(assertion, regression)
+
+    def test_bulk_submitted_coverage_reuses_storage_and_binary_searches(self):
+        source = read(RENDERING / "FarLodSystem.cpp")
+        bulk = body(source, "void SubmittedLiveTerrain::assign_origins(")
+        self.assertIn("m_submitted_chunks.reserve(origins.size())", bulk)
+        self.assertIn("live_chunk_key(glm::vec3(origin), key)", bulk)
+        self.assertIn("m_submitted_chunks.emplace_back(key, true)", bulk)
+        self.assertIn("std::sort(m_submitted_chunks.begin(), m_submitted_chunks.end())", bulk)
+        self.assertIn("std::unique(m_submitted_chunks.begin(), m_submitted_chunks.end())", bulk)
+        self.assertNotIn("m_chunks.insert", bulk)
+        clear = body(source, "void SubmittedLiveTerrain::clear(")
+        self.assertIn("m_submitted_chunks.clear()", clear)
+        for forbidden in ("shrink_to_fit", "swap", "reserve", "resize"):
+            self.assertNotIn(forbidden, clear)
+        query = body(source, "bool SubmittedLiveTerrain::covers(")
+        self.assertIn("index < m_submitted_chunks.size() && m_submitted_chunks[index].second", compact(query))
+        search = body(source, "std::size_t SubmittedLiveTerrain::submitted_index(")
+        self.assertIn("std::lower_bound", search)
+        self.assertIn("found->first == chunk_id", search)
+        frame = body(self.pipeline, "void RenderPipeline::execute_stage_gbuffer(")
+        self.assertNotIn("live.add_origin", frame)
+        self.assertIn("live.assign_origins(std::span<const glm::vec4>(m_mdi_origin_scratch.data(), draws))", compact(frame))
+        regression = body(read(ROOT / "test/rendering/render_smoke_test.cpp"),
+                          "TEST(RenderSmokeTest, SubmittedLiveTerrainBulkFramesRetainCapacityAndReplaceCoverage)")
+        for assertion in ("live.assign_origins({})", "std::reverse", "subspan(4)",
+                          "EXPECT_EQ(live.submission_capacity(), capacity)",
+                          "live.remove_chunk", "EXPECT_FALSE(live.covers({32, 1, 0}))"):
+            self.assertIn(assertion, regression)
+
+    def assert_live_submission_wiring(self):
+        source = read(RENDERING / "FarLodSystem.cpp")
+        self.assertTrue("bool SubmittedLiveTerrain::covers(" in source,
+                        "live support must be derived from this frame's submitted chunks")
+        query = body(source, "bool SubmittedLiveTerrain::covers(")
+        self.assertIn("if (live_chunk_key(position, key) && contains(key))", query)
+        self.assertIn("std::nextafter", query)
+        self.assertIn("live_chunk_key(below, key) && contains(key)", query)
+        self.assertNotIn("for (", query)
+        self.assertNotIn("while (", query)
+        key = body(source, "bool live_chunk_key(")
+        for axis in ("x", "y", "z"):
+            self.assertIn("std::isfinite(position." + axis + ")", key)
+        self.assertIn("Chunk::calculate_id", key)
+        for bound in ("kPackedMinXz", "kPackedMaxXz", "kPackedMinY", "kPackedMaxY"):
+            self.assertIn(bound, key)
+        add = body(source, "void SubmittedLiveTerrain::add_origin(")
+        self.assertIn("if (live_chunk_key(origin, key))", add)
+        self.assertIn("m_chunks.insert(key)", add)
+        self.assertEqual(compact(body(source, "void SubmittedLiveTerrain::clear(")),
+                         "m_chunks.clear(); m_submitted_chunks.clear();")
+        submit = body(self.pipeline, "SubmitTerrainChunksFn RenderPipeline::make_terrain_submitter(")
+        self.assertNotIn("m_farlod", submit)
+        frame = body(self.pipeline, "void RenderPipeline::execute_stage_gbuffer(")
+        for branch in (submit, frame):
+            self.assertIn("m_hierarchicalCuller.CullHierarchical(", branch)
+            self.assertIn("draw_chunks_mdi(visible_chunks, draws, indices)", branch)
+            self.assertIn("m_terrain_coverage_visible.insert(chunk->id)", branch)
+            self.assertIn("TerrainSubmitStats{visible_chunks.size(), draws, indices}", branch)
+        self.assertLess(frame.index("draw_chunks_mdi(visible_chunks, draws, indices)"), frame.index("live.assign_origins("))
+        self.assertIn("live.assign_origins(std::span<const glm::vec4>(m_mdi_origin_scratch.data(), draws))", compact(frame))
+        self.assertLess(frame.index("live.clear();"), frame.index("live.assign_origins("))
+        self.assertLess(frame.index("live.clear();"), frame.index("m_gbuffer_pass->execute("))
+        self.assertIn("gbuffer_input.submitted_live_terrain = &live", frame)
+        collect = body(read(RENDERING / "passes/GBufferPass.cpp"),
+                       "for (const std::size_t propIndex : candidates)")
+        self.assertIn("input.submitted_live_terrain && input.submitted_live_terrain->covers(cp.position)", compact(collect))
+        self.assertNotIn("kFarClipInnerRadiusMeters", collect)
+        return source
+
+    def test_live_submitted_tree_at_200_metres_survives_cold_far_streaming(self):
+        self.assert_live_submission_wiring()
+        tests = read(ROOT / "test/rendering/render_smoke_test.cpp")
+        self.assertIn("200.0f", body(tests, "TEST(RenderSmokeTest, StaticPropCollectionPreservesSubmittedLiveTerrainAtEveryLod)"))
+
+    def test_tree_without_live_or_far_support_is_refused_even_inside_old_ring(self):
+        source = self.assert_live_submission_wiring()
+        policy = body(source, "StaticPropSubmission SelectStaticPropSubmission(")
+        self.assertIn("!far_terrain_resident", policy)
+        self.assertIn("return StaticPropSubmission::Refused;", policy)
+
+    def test_far_only_support_survives_live_submission_loss(self):
+        self.assert_live_submission_wiring()
+        tests = read(ROOT / "test/rendering/render_smoke_test.cpp")
+        transition = body(tests, "TEST(RenderSmokeTest, StaticPropCollectionKeepsFarSupportAfterLiveSubmissionDisappears)")
+        for retained in ("live.clear()", "live.covers(position), true", "StaticPropSubmission::Impostor",
+                         "live.covers(position), false", "StaticPropSubmission::Refused"):
+            self.assertIn(retained, transition)
+
+    def test_submitted_live_coverage_includes_192_384_640_lod_bands(self):
+        self.assert_live_submission_wiring()
+        tests = read(ROOT / "test/rendering/render_smoke_test.cpp")
+        bands = body(tests, "TEST(RenderSmokeTest, StaticPropCollectionPreservesSubmittedLiveTerrainAtEveryLod)")
+        for boundary in ("191.99f", "192.0f", "192.01f", "383.99f", "384.0f", "384.01f", "639.99f", "640.0f"):
+            self.assertIn(boundary, bands)
+
+    def assert_resident_live_support_wiring(self):
+        frame = body(self.pipeline, "void RenderPipeline::execute_stage_gbuffer(")
+        self.assertIn("gbuffer_input.resident_live_terrain = &m_farlod->resident_live_terrain();", frame)
+        self.assertNotIn("resident_live_terrain().clear()", frame)
+        self.assertNotIn("resident_live_terrain().add_origin(", frame)
+        collect = body(read(RENDERING / "passes/GBufferPass.cpp"),
+                       "for (const std::size_t propIndex : candidates)")
+        ownership = compact(collect[collect.index("const bool live_terrain_owned"):
+                                    collect.index("const bool far_terrain_resident")])
+        self.assertIn("impostor_candidate &&", ownership)
+        self.assertIn("|| (input.resident_live_terrain && input.resident_live_terrain->covers(cp.position))", ownership)
+        for forbidden in ("selection", "distance", "dist <", "legacy_far", "for (", "while ("):
+            self.assertNotIn(forbidden, ownership)
+        inputs = read(RENDERING / "RenderInputs.h")
+        self.assertIn("const SubmittedLiveTerrain* resident_live_terrain = nullptr;", inputs)
+
+    def test_culled_ground_keeps_visible_canopy_support(self):
+        self.assert_resident_live_support_wiring()
+        tests = read(ROOT / "test/rendering/render_smoke_test.cpp")
+        regression = body(tests, "TEST(RenderSmokeTest, VisibleCanopyKeepsResidentSupportWhenGroundIsFrustumCulled)")
+        for required in ("TerrainCullingTestPeer::Cull({ground, canopy}, planes)",
+                         "ASSERT_FALSE(visible.contains(Chunk::calculate_id(ground)))",
+                         "ASSERT_TRUE(visible.contains(Chunk::calculate_id(canopy)))",
+                         "submitted.clear()", "ASSERT_FALSE(submitted.covers(root))",
+                         "ASSERT_TRUE(resident.covers(root))", "StaticPropSubmission::Impostor"):
+            self.assertIn(required, regression)
+
+    def test_authored_tree_band_keeps_resident_live_support_when_far_refuses(self):
+        self.assert_resident_live_support_wiring()
+        tests = read(ROOT / "test/rendering/render_smoke_test.cpp")
+        regression = body(tests, "TEST(RenderSmokeTest, AuthoredTreeBandUsesResidentLiveTerrainWithoutFarSupport)")
+        for required in ("65.0f", "100.0f", "175.99f", "176.0f", "640.0f",
+                         "AuthoredTreeLodConfig(true)", "ASSERT_FALSE(far.terrain_resident_at(root))",
+                         "ASSERT_TRUE(resident.covers(root))", "StaticPropSubmission::Impostor",
+                         "StaticPropSubmission::Refused", "FarWorldRefusal::BackendUnavailable"):
+            self.assertIn(required, regression)
+
+    def test_live_residency_follows_successful_uploads_and_all_retirement_paths(self):
+        upload = body(self.pipeline, "void RenderPipeline::upload_chunk_mesh(")
+        publish = "m_farlod->resident_live_terrain().add_origin("
+        self.assertEqual(upload.count(publish), 1)
+        self.assertLess(upload.index("if (!payload.has_mesh())"), upload.index(publish))
+        failure = body(upload, "if (new_handle == ChunkRenderData::kInvalidPoolHandle)")
+        self.assertNotIn("resident_live_terrain", failure)
+        self.assertIn("return;", failure)
+        self.assertLess(upload.index("render_data.element_count = index_count;"), upload.index(publish))
+        self.assertLess(upload.index("render_data.pool_handle = new_handle;"), upload.index(publish))
+        self.assertNotIn("resident_live_terrain", body(self.pipeline, "void RenderPipeline::upload_water_mesh("))
+        unload = body(self.pipeline, "void RenderPipeline::unload_chunk_resources(")
+        self.assertIn("resident_live_terrain().remove_chunk(chunk_id)", unload)
+        self.assertIn("submitted_live_terrain().remove_chunk(chunk_id)", unload)
+        clear = body(self.pipeline, "void RenderPipeline::clear_all_chunk_data(")
+        self.assertIn("resident_live_terrain().clear()", clear)
+        self.assertIn("submitted_live_terrain().clear()", clear)
+        far = read(RENDERING / "FarLodSystem.cpp")
+        swap = body(far, "void FarLodSystem::prepare_world_swap(")
+        self.assertNotIn("m_resident_live_terrain.clear()", swap)
+        shutdown = body(far, "void FarLodSystem::shutdown(")
+        self.assertIn("prepare_world_swap();", shutdown)
+        self.assertIn("m_resident_live_terrain.clear()", shutdown)
+        self.assertIn("m_farlod->shutdown();", body(self.pipeline, "void RenderPipeline::cleanup_gpu_resources("))
+        removal = body(far, "void SubmittedLiveTerrain::remove_chunk(")
+        self.assertIn("m_chunks.erase(chunk_id);", removal)
+        self.assertIn("submitted_index(chunk_id)", removal)
+        self.assertIn("m_submitted_chunks[index].second = false", removal)
+        self.assertNotIn("m_submitted_chunks.erase", removal)
+
+    def test_missing_live_and_far_terrain_still_refuses_tree(self):
+        self.assert_resident_live_support_wiring()
+        tests = read(ROOT / "test/rendering/render_smoke_test.cpp")
+        regression = body(tests, "TEST(RenderSmokeTest, VisibleCanopyKeepsResidentSupportWhenGroundIsFrustumCulled)")
+        self.assertLess(regression.index("resident.remove_chunk("),
+                        regression.index("StaticPropSubmission::Refused"))
+        self.assertIn("EXPECT_FALSE(resident.covers(root))", regression)
+        policy = body(read(RENDERING / "FarLodSystem.cpp"), "StaticPropSubmission SelectStaticPropSubmission(")
+        self.assertIn("if (!selection.submit || !far_terrain_resident)", policy)
+        self.assertIn("return StaticPropSubmission::Refused;", policy)
+
+    def test_ladder_impostors_refuse_missing_or_unknown_terrain_coverage(self):
+        source = read(RENDERING / "FarLodSystem.cpp")
+        self.assertIn("StaticPropSubmission SelectStaticPropSubmission(", source)
+        policy = compact(body(source,
+                              "StaticPropSubmission SelectStaticPropSubmission("))
+        self.assertIn("if (!selection.submit || !far_terrain_resident)", policy)
+        self.assertNotIn("selection.effective", policy)
+        self.assertLess(policy.index("if (live_terrain_owned)"),
+                        policy.index("if (!selection.submit || !far_terrain_resident)"))
+        collect = body(read(RENDERING / "passes/GBufferPass.cpp"),
+                       "for (const std::size_t propIndex : candidates)")
+        far_support = compact(collect[collect.index("const bool far_terrain_resident"):
+                                      collect.index("const auto submission")])
+        self.assertIn("input.far_selection.effective == FarWorldMode::Legacy ?", far_support)
+        self.assertIn("input.legacy_far &&", far_support)
+        self.assertIn("input.legacy_far->terrain_resident_at(cp.position)", far_support)
+        self.assertIn(": input.ladder_terrain_coverage &&", far_support)
+        self.assertIn("input.ladder_terrain_coverage->Covers(", far_support)
+        self.assertIn("{cp.position.x, cp.position.y, cp.position.z}", far_support)
+        pipeline = read(RENDERING / "RenderPipeline.cpp")
+        self.assertIn("gbuffer_input.legacy_far = legacy_far_compatibility();", pipeline)
+        self.assertIn("gbuffer_input.ladder_terrain_coverage = &m_far_world->TerrainCoverage();",
+                      pipeline)
+        for filename, signature in (
+                ("FarWorldRenderer.cpp", "FarWorldSubmitStats FarWorldRenderer::Submit("),
+                ("FarWorldHandoffRenderer.cpp", "FarWorldSubmitStats FarWorldHandoffRenderer::Submit(")):
+            submit = body(read(RENDERING / filename), signature)
+            self.assertIn("terrain_coverage_.Begin(camera)", submit)
+            self.assertLess(submit.index("DrawFarVolumeGpu("),
+                            submit.index("terrain_coverage_.RecordSubmitted(record)"))
+        tests = read(ROOT / "test/rendering/render_smoke_test.cpp")
+        regression = body(tests, "TEST(RenderSmokeTest, LadderImpostorsRequireConfirmedTerrainCoverage)")
+        for required in ("ASSERT_EQ(ladder.effective, FarWorldMode::Ladder)",
+                         "ladder, true, false, false", "ladder, true, false, true",
+                         "far.resident_live_terrain().covers(root), false",
+                         "StaticPropSubmission::Impostor", "StaticPropSubmission::Refused",
+                         "resident_live_terrain().remove_chunk("):
+            self.assertIn(required, regression)
+
+    def test_near_terrain_eligibility_publishes_with_matching_mesh_version(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        self.assertIn("CaptureNearTerrainMeshEvidence(", world)
+        capture = body(world, "CaptureNearTerrainMeshEvidence(")
+        self.assertIn("evidence->mesh_version = mesh_version;", capture)
+        for axis in ("x", "y", "z"):
+            self.assertIn(f"for (int {axis} = -1; {axis} <= 1; ++{axis}", capture)
+        for refusal in ("!neighbour", "ChunkState::Loading", "ChunkState::Unloaded",
+                        "ChunkState::Unloading", "kPackedMinXz", "kPackedMaxXz",
+                        "kPackedMinY", "kPackedMaxY", "neighbour->has_terrain_authority()",
+                        "neighbour->voxel_revision() != 0", "kFullSdfLattice", "kHeightmapCells"):
+            self.assertIn(refusal, capture)
+        boot = body(world, "bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(")
+        self.assertLess(boot.index("chunk->near_terrain_snapshot.store({}"),
+                        boot.index("chunk->mesh_version++"))
+        boot_publish = body(boot, "for (const auto& built : chunks_to_build) {\n        const auto& chunk")
+        self.assertIn("chunk->mesh_version.load(std::memory_order_acquire)", boot_publish)
+        self.assertIn("World::CompleteNearTerrainMeshSnapshot(*evidence, densities)", boot_publish)
+        self.assertIn("auto& densities = built.step == 1 ? chunk->sdf_data : empty_densities;",
+                      boot_publish)
+        self.assertNotIn("densities = chunk->sdf_data", boot_publish)
+        self.assertGreater(boot.index(boot_publish), boot.index("AddBoundaryTransitionSkirts("))
+        dispatch = body(world, "SHIELD_WorldSystem::dispatch_meshing_jobs(")
+        self.assertLess(dispatch.index("CaptureNearTerrainMeshEvidence("),
+                        dispatch.index("lane_jobs.emplace_back("))
+        worker = body(dispatch, "lane_jobs.emplace_back(")
+        self.assertLess(worker.index("GenerateWaterMesh("),
+                        worker.index("World::CompleteNearTerrainMeshSnapshot(*evidence, scratch.sdf_data)"))
+        self.assertLess(worker.index("World::CompleteNearTerrainMeshSnapshot("),
+                        worker.index("pending_mesh_ready.store(true"))
+        publish = body(world, "bool SHIELD_WorldSystem::publish_front_meshing_batch(")
+        terrain = body(publish, "if (job_chunk.terrain_mesh_required && terrain_current)")
+        self.assertLess(terrain.index("chunk->mesh_version++"),
+                        terrain.index("chunk->near_terrain_snapshot.store("))
+        self.assertIn("job_chunk.scratch->near_terrain_snapshot.load(", terrain)
+        snapshots = body(self.pipeline, "RenderPipeline::build_chunk_snapshots(")
+        self.assertIn("chunk->near_terrain_snapshot.load(std::memory_order_acquire)", snapshots)
+        self.assertIn("snapshot.near_terrain_snapshot.reset();",
+                      body(snapshots, "if (version_after_metadata != snapshot.mesh_version)"))
+        self.assertEqual(self.header.count("std::shared_ptr<const World::NearTerrainMeshSnapshot>"), 2)
+
+    def test_near_terrain_frame_capture_defers_dependency_validation(self):
+        snapshots = body(self.pipeline, "RenderPipeline::build_chunk_snapshots(")
+        self.assertIn("chunk->near_terrain_snapshot.load(std::memory_order_acquire)", snapshots)
+        for validation in ("CurrentNearTerrainMeshSnapshot(", "dependencies_current(",
+                           "->matches(", "->eligible(", ".halo", "->halo"):
+            self.assertNotIn(validation, snapshots)
+
+    def test_near_terrain_edits_invalidate_self_and_every_halo_neighbour(self):
+        chunk = read(ROOT / "src/luminumbra_common/world/Chunk.h")
+        for marker in ("mark_voxel_data_dirty", "mark_sdf_loaded_or_edited",
+                       "mark_sdf_generated_current_params", "normalize_for_park", "reset_pending_jobs"):
+            self.assertIn("invalidate_near_terrain_snapshot();", body(chunk, f"void {marker}()"))
+        invalidation = body(chunk, "void invalidate_near_terrain_snapshot()")
+        self.assertIn("near_terrain_snapshot.store({},", invalidation)
+        self.assertIn("near_terrain_epoch.compare_exchange_weak(", invalidation)
+        self.assertIn("epoch != std::numeric_limits<u64>::max()", invalidation)
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        external = body(world, "void SHIELD_WorldSystem::notify_far_lod_authority_changed(")
+        self.assertIn("chunk->invalidate_near_terrain_snapshot();", external)
+        for setter in ("set_seed", "set_params", "clear_world"):
+            self.assertIn("chunk->invalidate_near_terrain_snapshot();",
+                          body(world, f"void SHIELD_WorldSystem::{setter}("))
+        adoption = body(world, "bool SHIELD_WorldSystem::adopt_streamed_chunk(")
+        self.assertIn("chunk->invalidate_near_terrain_snapshot();", body(adoption, "if (adopted)"))
+        edit = body(world, "int SHIELD_WorldSystem::EditTerrainVoxel(")
+        self.assertIn("chunk->mark_voxel_data_dirty();", body(edit, "if (changed)"))
+        carve = read(ROOT / "src/luminumbra_client/core/scenarios/PersistenceRoundtrip.cpp")
+        self.assertIn("chunk->mark_voxel_data_dirty();", carve)
+        self.assertIn("world_system->notify_far_lod_authority_changed(chunk->get_coords());", carve)
+
+    def test_near_terrain_water_promotion_invalidates_before_changing_provenance(self):
+        chunk = read(ROOT / "src/luminumbra_common/world/Chunk.h")
+        promotion = body(chunk, "void set_water_authority()")
+        self.assertIn("sdf_provenance() != ChunkSdfProvenance::LoadedOrEdited", promotion)
+        self.assertIn("voxel_revision() == 0", promotion)
+        self.assertLess(promotion.index("invalidate_near_terrain_snapshot();"),
+                        promotion.index("m_sdf_provenance.store("))
+        self.assertIn("set_water_authority();", body(chunk, "void publish_water_state()"))
+
+    def test_near_terrain_retirement_precedes_every_resident_removal(self):
+        world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        activation = body(world, "bool SHIELD_WorldSystem::update_chunk_activation(")
+        removals = activation.split("m_streaming_state.chunks.erase(it)")
+        self.assertEqual(len(removals), 4)
+        for prefix in removals[:-1]:
+            self.assertTrue("invalidate_near_terrain_snapshot();" in prefix or
+                            "normalize_for_park();" in prefix)
+        restore = body(world, "bool SHIELD_WorldSystem::restore_authoritative_chunk(")
+        discard = body(restore, "const auto discard_placeholder =")
+        self.assertLess(discard.index("resident->second->invalidate_near_terrain_snapshot();"),
+                        discard.index("m_streaming_state.chunks.erase(resident)"))
+        for marker in ("void SHIELD_WorldSystem::clear_world(",
+                       "SHIELD_WorldSystem::~SHIELD_WorldSystem()"):
+            self.assertIn("chunk->invalidate_near_terrain_snapshot();", body(world, marker))
+        streaming = read(ROOT / "src/luminumbra_common/world/WorldStreamingState.cpp")
+        erase = body(streaming, "bool WorldStreamingState::erase_chunk(ChunkID id)")
+        self.assertIn("it->second->invalidate_near_terrain_snapshot();", erase)
+        self.assertLess(erase.index("it->second->invalidate_near_terrain_snapshot();"),
+                        erase.index("m_chunks.erase(it)"))
+        clear = body(streaming, "void WorldStreamingState::clear()")
+        self.assertIn("chunk->invalidate_near_terrain_snapshot();", clear)
+        self.assertLess(clear.index("chunk->invalidate_near_terrain_snapshot();"),
+                        clear.index("m_chunks.clear()"))
+        self.assertNotIn("WorldStreamingState::~WorldStreamingState()", streaming)
+
+    def test_near_terrain_lattice_retention_requires_explicit_refinement_request(self):
+        contract = read(ROOT / "src/luminumbra_common/world/NearTerrainMeshSnapshot.h")
+        self.assertIn("bool retain_densities = false", contract)
+        complete = body(contract, "CompleteNearTerrainMeshSnapshot(")
+        retention = body(complete, "if (retain_densities &&")
+        self.assertIn("snapshot->densities = std::move(densities);", retention)
+        self.assertEqual(complete.count("snapshot->densities ="), 1)
+        self.assertNotIn("densities.size()", body(contract, "bool\n    eligible("))
+
+    def test_near_terrain_stale_records_are_rejected_through_upload_queue(self):
+        contract_path = ROOT / "src/luminumbra_common/world/NearTerrainMeshSnapshot.h"
+        try:
+            contract = read(contract_path)
+        except FileNotFoundError:
+            self.fail("near-terrain snapshot contract is missing")
+        dependencies = body(contract, "bool dependencies_current() const")
+        self.assertIn("for (const auto& dependency : halo)", dependencies)
+        self.assertIn("!chunk", dependencies)
+        self.assertIn("chunk->near_terrain_epoch.load(std::memory_order_acquire) != dependency.epoch",
+                      compact(dependencies))
+        matching = body(contract, "bool matches(")
+        for guard in ("version != 0", "mesh_version == version", "dependencies_current()",
+                      "chunk.near_terrain_snapshot.load(std::memory_order_acquire).get() == this",
+                      "chunk.mesh_version.load(std::memory_order_acquire) == version"):
+            self.assertIn(guard, matching)
+        payload = body(self.pipeline, "bool RenderPipeline::copy_terrain_mesh_payload(")
+        self.assertIn("payload.near_terrain_snapshot = chunk.near_terrain_snapshot;", payload)
+        self.assertIn("!payload.near_terrain_snapshot->matches(*chunk.source_chunk, version_before)",
+                      payload)
+        self.assertEqual(payload.count("payload.near_terrain_snapshot.reset();"), 2)
+        for upload in ("upload_chunk_mesh", "upload_water_mesh"):
+            self.assertNotIn("RefineNearTerrain(",
+                             body(self.pipeline, f"void RenderPipeline::{upload}("))
+        native = read(ROOT / "test/rendering/NearTerrainRefinement_test.cpp")
+        for regression in ("PublishesMatchingMeshVersionAndOwnsItsLattice",
+                           "EveryEditInvalidatesSelfAndAllHaloNeighbours",
+                           "WaterPromotionInvalidatesSourceAndEveryHaloNeighbour",
+                           "ResidentRemovalRefusesRetainedOwnersAfterReplacement",
+                           "LiveWorldEvictionRefusesRetainedOwnersAfterReplacement",
+                           "EvidenceWithoutRefinementRetainsNoLattice",
+                           "TemporaryViewsPreserveResidentEvidence",
+                           "RejectsStaleQueuedRecordsAndRetiredOwners",
+                           "RefusesMissingPartialEditedCoarseAndCaveEvidence"):
+            self.assertIn("TEST(NearTerrainEligibility, " + regression + ")", native)
+        self.assertIn("rendering/NearTerrainRefinement_test.cpp", read(ROOT / "test/CMakeLists.txt"))
+
+    def test_peak_station_records_rendered_centre_and_target_mesh_diagnostics(self):
+        capture = read(ROOT / "src/luminumbra_client/core/ScenarioRunnerCapture.cpp")
+        player = body(capture, "void ScenarioRunnerImpl::capturePlayerView(")
+        self.assertIn('if (capture.station.name == "peak")', player)
+        peak = compact(body(player, 'if (capture.station.name == "peak")'))
+        self.assertEqual(peak, "capture.terrain_peak = "
+                         "renderPipeline.terrain_peak_diagnostics(capture.station.target);")
+        self.assertLess(player.index("terrain_peak_diagnostics("),
+                        player.index("writeScenarioPixels("))
+        writer = read(ROOT / "src/luminumbra_client/core/scenarios/PlayerViewSmoke.cpp")
+        self.assertIn('{"terrain_peak", capture.terrain_peak}', writer)
+        source = read(RENDERING / "TerrainCoverageCapture.cpp")
+        diagnostic = body(source, "nlohmann::json RenderPipeline::terrain_peak_diagnostics(")
+        self.assertIn('out["target"] = describe({target.x, target.y, target.z});', diagnostic)
+        self.assertIn('out["centre"] = describe({position.x, position.y, position.z});', diagnostic)
+        for key in ("lod", "sample_step_m", "mesh_path", "terrain_owner",
+                    "mesh_metadata_status", "far_mode", "far_draws"):
+            self.assertIn('"' + key + '"', diagnostic)
+        self.assertIn("const ReadbackState restore(gbuffer().fbo_id);", diagnostic)
+        self.assertNotIn("glGetError(", diagnostic)
+        self.assertIn("static_cast<double>(pixel_x) + 0.5", diagnostic)
+        self.assertIn("projection[2][0] += m_taau_jitter_ndc.x;", diagnostic)
+        self.assertIn("projection[2][1] += m_taau_jitter_ndc.y;", diagnostic)
+        self.assertNotIn("get_renderable_chunks(", diagnostic)
+        self.assertIn("std::min(snapshots.size(), kFarWorldLiveCellLimit)", diagnostic)
+        native = read(ROOT / "test/rendering/FarWorldWaterGl_test.cpp")
+        for regression in ("PeakDiagnosticsObserveCentreDepthAndStableMeshInputs",
+                           "PeakDiagnosticsDoNotGuessPendingUnknownOrInvalidMeshPaths"):
+            self.assertIn("TEST_F(FarWorldWaterGl, " + regression + ")", native)
+
+    def test_peak_ownership_preserves_legacy_overlap_and_incomplete_evidence(self):
+        source = read(RENDERING / "TerrainCoverageCapture.cpp")
+        self.assertIn("nlohmann::json RenderPipeline::terrain_peak_diagnostics(", source)
+        diagnostic = compact(body(source, "nlohmann::json RenderPipeline::terrain_peak_diagnostics("))
+        live = re.search(r"const bool exclusive_live = (.*?);", diagnostic).group(1)
+        far = re.search(r'else if \((!presented.*?)\) \{ '
+                        r'point\["terrain_owner"\] = "far";', diagnostic).group(1)
+
+        def expression(text):
+            for before, after in (
+                ("m_frame_far_selection.effective == FarWorldMode::Ladder", "ladder"),
+                ("m_frame_far_selection.effective != FarWorldMode::Ladder", "(not ladder)"),
+                ("m_last_render_pass_stats.far_region_draws", "draws"),
+                ("snapshots.size() == count", "complete_search"),
+                ("ownership.complete()", "complete_mask"),
+                ("&&", " and "), ("||", " or "),
+            ):
+                text = text.replace(before, after)
+            return re.sub(r"!(?!=)", " not ", text).strip()
+
+        live, far = expression(live), expression(far)
+        # All 128 boolean combinations, including absent/stale uploads,
+        # incomplete masks/searches and Legacy overlap, use the shipping predicates.
+        for bits in range(128):
+            presented, inner, ladder, ladder_owned, complete_mask, complete_search, drawn = (
+                bool(bits & (1 << bit)) for bit in range(7))
+            state = dict(presented=presented, inner=inner, ladder=ladder,
+                         ladder_owned=ladder_owned, complete_mask=complete_mask,
+                         complete_search=complete_search, draws=int(drawn))
+            actual = "unresolved"
+            if presented and eval(live, {"__builtins__": {}}, state):
+                actual = "live"
+            elif eval(far, {"__builtins__": {}}, state):
+                actual = "far"
+            expected = "unresolved"
+            if presented and (inner or not drawn or (ladder and ladder_owned)):
+                expected = "live"
+            elif (not presented and complete_search and not inner and drawn and
+                  (not ladder or (complete_mask and not ladder_owned))):
+                expected = "far"
+            self.assertEqual(actual, expected, state)
 
     def test_wiring_regression_runs_in_ctest_and_python_ci(self):
         registration = read(ROOT / "test/CMakeLists.txt")
@@ -50,6 +1695,152 @@ class UploadBudgetWiring(unittest.TestCase):
         ci_paths = read(ROOT / "tools/ci/ci_paths.py")
         python_tests = ci_paths.split("PYTHON_TESTS = (", 1)[1].split(")", 1)[0]
         self.assertIn('"test/rendering/test_upload_budget_wiring.py"', python_tests)
+
+    def test_normal_play_attaches_and_pumps_session_authority(self):
+        enabled = "renderPipeline.enable_far_ladder_diagnostics(jobSystem, far_session_host);"
+        self.assertEqual(self.main.count(enabled), 1)
+        opt_in = body(self.main, 'if (HasCommandLineFlag(argc, argv, "--far-ladder-diagnostics") &&')
+        self.assertIn(enabled, opt_in)
+        self.assertIn("EnableFarWorldAuthorityProducer(config, error)", opt_in)
+        self.assertLess(opt_in.index("EnableFarWorldAuthorityProducer(config, error)"),
+                        opt_in.index("AcquireFarWorldCaptureBinding()"))
+        self.assertIn("session->IsSimulationTickBoundary()", opt_in)
+        self.assertIn("session->GetWorldSystem() == &world", opt_in)
+        self.assertIn("/*prepare_only=*/true", opt_in)
+        prepare = body(self.pipeline, "void RenderPipeline::prepare_far_session_diagnostics(")
+        for suppression in ("!m_far_session_diagnostics", "m_far_world_preview",
+                            "m_offscreen_target_active", "m_far_world_paired",
+                            "!m_far_world_submission", "state.paused"):
+            self.assertIn(suppression, prepare)
+        self.assertLess(prepare.index("get_streaming_telemetry_stats().quiescent()"),
+                        prepare.index("controller->Configure("))
+        self.assertLess(prepare.index("state.host.ready("), prepare.index("controller->Configure("))
+        self.assertLess(prepare.index("state.host.attach("), prepare.index("controller->Attach("))
+        self.assertIn("controller->Attach(producer, world)", prepare)
+        self.assertIn("FarWorldDiagnosticsSessionLimits(", prepare)
+        self.assertIn("FarLadderBindingRefusal(configured,", prepare)
+        self.assertIn("m_far_ladder_binding.Refuse(refusal, error)", prepare)
+        self.assertNotIn("Refuse(configured, error)", prepare)
+        self.assertNotIn("configured != FarWorldRefusal::None ||", prepare)
+        self.assertIn("m_far_ladder_binding.Refuse(attached,", prepare)
+        self.assertIn("m_far_ladder_binding.Refuse(FarWorldRefusal::InvalidCavePolicy,", prepare)
+        self.assertIn("m_far_ladder_binding.epoch = m_far_world_epoch", prepare)
+        self.assertIn("m_far_ladder_binding.attached = true", prepare)
+        self.assertIn("Measurement::add_far_ladder_binding(j, binding_report);", self.main)
+        self.assertIn("systems.json render.far_world_ladder.enabled is false.", self.main)
+        self.assertLess(self.main.index("Measurement::add_far_world_reporting(j,"),
+                        self.main.index("Measurement::add_far_ladder_binding(j,"))
+        self.assertIn("state.host.prepare(state.host.context)", prepare)
+        self.assertIn("state.controller->Request(state.wanted)", prepare)
+        self.assertIn("state.controller->Pump(m_far_world_frame + 1)", prepare)
+        frame = body(self.pipeline, "void RenderPipeline::render_frame(")
+        self.assertLess(frame.index("prepare_far_session_diagnostics(world_system, camera)"),
+                        frame.index("select_frame_far_world("))
+        self.assertLess(frame.index("select_frame_far_world("), frame.index("prepare_frame("))
+        self.assertIn("purpose == FarWorldPurpose::World", frame)
+        replay = body(self.pipeline, "bool RenderPipeline::render_far_world_off_pair(")
+        for forbidden in ("prepare_far_session_diagnostics", "PumpFarWorldAuthorityCapture",
+                          "->Pump(", "BindFixture("):
+            self.assertNotIn(forbidden, replay)
+        self.assertNotIn("BindFixture(", self.pipeline)
+        self.assertNotIn("BindFixture(", self.main)
+
+    def test_diagnostics_host_refuses_incomplete_callbacks_before_allocation(self):
+        enable = body(self.pipeline, "void RenderPipeline::enable_far_ladder_diagnostics(")
+        self.assertRegex(compact(enable),
+                         r"if \(!m_far_session_diagnostics && host.context && host.ready && "
+                         r"host.attach && host.prepare && host.fence\) \{ "
+                         r"m_far_session_diagnostics = std::make_unique<FarSessionDiagnostics>\(jobs, host\); "
+                         r"m_far_ladder_binding.enabled = true; \}")
+        self.assertNotIn('world/GameSession.h', self.pipeline)
+
+    def test_default_path_has_no_session_authority_attachment(self):
+        constructor = body(self.pipeline, "RenderPipeline::RenderPipeline()")
+        self.assertNotIn("enable_far_ladder_diagnostics", constructor)
+        self.assertNotIn("FarSessionDiagnostics", constructor)
+        self.assertNotIn("FarWorldSessionController", constructor)
+        frame = body(self.pipeline, "void RenderPipeline::render_frame(")
+        self.assertRegex(frame, r"if \(m_far_session_diagnostics && purpose == FarWorldPurpose::World\)\s*"
+                         r"prepare_far_session_diagnostics\(world_system, camera\);")
+        header = read(RENDERING / "RenderPipeline.h")
+        self.assertIn("std::unique_ptr<FarSessionDiagnostics> m_far_session_diagnostics;", header)
+        # Evaluate every combination: diagnostics is explicitly OFF without the
+        # flag, including systems.json's existing requested-Ladder default.
+        guard = re.search(r'if \((HasCommandLineFlag\(argc, argv, "--far-ladder-diagnostics"\) &&\s*'
+                          r'g_systemConfig.enabled\(luminumbra::core::SysKey::RenderFarWorldLadder\))\)',
+                          self.main).group(1)
+        predicate = guard.replace('HasCommandLineFlag(argc, argv, "--far-ladder-diagnostics")',
+                                  'diagnostics').replace(
+            'g_systemConfig.enabled(luminumbra::core::SysKey::RenderFarWorldLadder)', 'ladder')
+        predicate = compact(predicate).replace('&&', 'and')
+        for diagnostics in (False, True):
+            for ladder in (False, True):
+                self.assertEqual(eval(predicate, {"__builtins__": {}},
+                                      dict(diagnostics=diagnostics, ladder=ladder)),
+                                 diagnostics and ladder)
+
+    def test_diagnostics_refresh_receipts_are_terminal_and_bounded(self):
+        controller = read(RENDERING / "FarWorldSessionController.cpp")
+        record = body(controller, "void Record(")
+        self.assertIn("if (!receipt_pending)", record)
+        self.assertIn("receipt_pending = false;", record)
+        for field in ("reads", "columns", "members", "compressed_bytes", "decoded_bytes",
+                      "source_ops", "planning_ops", "admission_ops", "height_samples",
+                      "density_samples", "water_samples", "source_frames",
+                      "preparation_frames", "elapsed_ticks", "refusal", "source_error",
+                      "capture_error"):
+            self.assertIn(field + "={}", record)
+        refused = body(controller, "void FarWorldSessionController::Refuse(")
+        self.assertLess(refused.index("impl_->Record("), refused.index("impl_->plan.Cancel()"))
+        cancel = body(controller, "void FarWorldSessionController::Cancel(")
+        self.assertLess(cancel.index("impl_->Record("), cancel.index("impl_->plan.Cancel()"))
+        pump = body(controller, "FarWorldSessionController::Phase FarWorldSessionController::Pump(")
+        self.assertRegex(pump, r"if \(phase_ == Phase::Complete\)\s*state.Record\(")
+        session = read(ROOT / "src/luminumbra_common/world/GameSession.cpp")
+        boundary = body(session, "bool GameSession::PumpFarWorldAuthorityCapture(")
+        self.assertLess(boundary.index("if (prepare_only)"),
+                        boundary.index("if (m_farWorldAuthorityProducer->capture_status().active)"))
+        self.assertIn("if (!prepare_only)", boundary)
+        self.assertIn("return false;", body(boundary, "if (Persistence::SaveTransaction::active_for("))
+        prepare = body(self.pipeline, "void RenderPipeline::prepare_far_session_diagnostics(")
+        self.assertRegex(prepare, r"if \(!state.host.prepare\(state.host.context\)\)\s*return;")
+
+    def test_far_binding_preserves_world_entry_commit_order(self):
+        source = (ROOT / "src/luminumbra_client/main_client.cpp").read_text(encoding="utf-8")
+        pipeline = (ROOT / "src/luminumbra_client/rendering/RenderPipeline.cpp").read_text(
+            encoding="utf-8")
+        for marker, opening in (("auto start_world_creation =", "gameSession->CreateWorld("),
+                                ("auto start_world_load =", "gameSession->LoadWorldFrom(")):
+            entry = body(source, marker)
+            self.assertLess(entry.index("wait_for_world_entry_readers();"), entry.index(opening))
+            self.assertLess(entry.index(opening), entry.index("finish_world_replacement();"))
+        stages = body(source, "auto run_entry_stage =")
+        self.assertLess(stages.index("case WorldEntryStage::DrainReaders:"),
+                        stages.index("gameSession->AdoptPreparedWorld("))
+        self.assertLess(stages.index("gameSession->AdoptPreparedWorld("),
+                        stages.index("finish_world_replacement();"))
+        finish = body(source, "auto finish_world_replacement =")
+        self.assertLess(finish.index("renderPipeline.resume_far_world_readers();"),
+                        finish.index("if (gameSession->WorldRevision() != entry_world_revision)"))
+        self.assertIn("prepare_world_entry();", finish)
+        refused = body(source, "auto refuse_world_entry =")
+        self.assertIn("renderPipeline.resume_far_world_readers();", refused)
+        wait = body(pipeline, "void RenderPipeline::wait_for_world_readers()")
+        self.assertIn("host.fence(host.context, true)", wait)
+        self.assertIn("paused = true", wait)
+        self.assertNotIn("controller.reset()", wait)
+        resume = body(pipeline, "void RenderPipeline::resume_far_world_readers()")
+        self.assertIn("host.fence(host.context, false)", resume)
+        self.assertIn("paused = false", resume)
+        swap = body(pipeline, "void RenderPipeline::prepare_world_swap()")
+        self.assertLess(swap.index("controller.reset()"), swap.index("m_far_world->PrepareWorldSwap()"))
+        shutdown = body(pipeline, "void RenderPipeline::cleanup_gpu_resources()")
+        self.assertLess(shutdown.index("m_far_session_diagnostics.reset()"),
+                        shutdown.index("m_far_world->Shutdown()"))
+        preview = (ROOT / "src/luminumbra_client/world/WorldgenPreview.cpp").read_text(
+            encoding="utf-8")
+        self.assertNotIn("enable_far_ladder_diagnostics", preview)
+        self.assertNotIn("BindFixture(", preview)
 
     def test_save_fence_preserves_current_world_until_quit_save_succeeds(self):
         quit_action = body(self.main, '} else if (act == "quit")')
@@ -89,7 +1880,8 @@ class UploadBudgetWiring(unittest.TestCase):
         cleanup = body(self.main, "auto finish_world_replacement =")
         guard = "if (gameSession->WorldRevision() != entry_world_revision)"
         self.assertIn(guard, cleanup)
-        self.assertEqual(compact(cleanup.split(guard, 1)[1]), "prepare_world_entry();")
+        self.assertEqual(compact(cleanup.split(guard, 1)[1]),
+                         "{ release_player_controller(); prepare_world_entry(); }")
         # Both outcomes use the same revision predicate: refusal before adoption
         # preserves state; success and a failure after adoption both retire it.
         expression = re.search(r"if \((.*)\)", cleanup).group(1)
@@ -264,7 +2056,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("manage_mesh_gpu_resources<false>", self.pipeline)
         self.assertIn("manage_mesh_gpu_resources<true>", self.pipeline)
         integrate = body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources(")
-        self.assertLess(integrate.index("steady_clock::now()"), integrate.index("active.reserve"))
+        self.assertLess(integrate.index("steady_clock::now()"), integrate.index("NextRenderFrameStamp("))
         self.assertLess(integrate.index("steady_clock::now()"), integrate.index("refresh_uploads("))
         self.assertIn("preparation_ms +", integrate)
         self.assertRegex(integrate, r"drain_uploads\(\s*queue,")
@@ -276,7 +2068,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertNotIn("kMinTerrainUploadsPerFrame", self.pipeline)
         upload = body(self.pipeline, "void RenderPipeline::upload_chunk_mesh(")
         self.assertIn("m_foliage_pass->update_ground_mesh(", upload)
-        self.assertIn("manage_chunk_gpu_resources(renderable_chunk_snapshots, camera, snapshot_ms)",
+        self.assertIn("manage_chunk_gpu_resources(renderable_chunk_snapshots, camera, snapshot_ms, presentation)",
                       self.pipeline)
         self.assertLess(self.pipeline.index("const auto snapshot_start"),
                         self.pipeline.index("build_chunk_snapshots(renderable_chunks)"))
@@ -287,7 +2079,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertNotIn("order_uploads(candidates", integrate)
         scheduler = read(RENDERING / "UploadBudget.h")
         refresh = compact(body(scheduler, "void refresh_uploads("))
-        self.assertIn("const std::vector<Item>& candidates", scheduler)
+        self.assertIn("const std::vector<Item, Allocator>& candidates", scheduler)
         self.assertIn("std::vector<const Item*> arrivals;", refresh)
         self.assertIn("if (queue.contains(id(candidate))) queue.refresh(id(candidate), candidate); "
                       "else arrivals.push_back(&candidate);", refresh)
@@ -297,7 +2089,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("return priority(*item);", refresh)
         self.assertLess(refresh.index("queue.begin_refresh()"), refresh.index("queue.contains("))
         self.assertLess(refresh.index("queue.refresh(id(*arrival), *arrival)"),
-                        refresh.index("queue.end_refresh()"))
+                        refresh.rindex("queue.end_refresh()"))
         native = read(ROOT / "test/rendering/upload_budget_test.cpp")
         for name in ("RetainedBacklogIsRefreshedWithoutRepeatedPriorityWork",
                      "OnlyArrivalsAreSortedAndTheyFollowRetainedWork"):
@@ -320,7 +2112,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("return;", body(prepare, guard))
         render = body(self.pipeline, "void RenderPipeline::render_frame(")
         self.assertLess(render.index("if (!m_frame_prepared.valid)"),
-                        render.index("dispatch_stages(camera)"))
+                        render.index("dispatch_stages(camera, deferred_only_capture)"))
         self.assertIn("UploadPresentation presentation = UploadPresentation::Streaming",
                       compact(self.header))
         # Evaluate the shipping selector for all phase boundaries. A measured
@@ -352,7 +2144,9 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertRegex(call, r"renderPipeline.render_frame\(.*?settling_benchmark_uploads "
                          r"\|\| settling_capture_uploads "
                          r"\? Luminumbra::Rendering::UploadPresentation::Settled "
-                         r": Luminumbra::Rendering::UploadPresentation::Streaming\)")
+                         r": Luminumbra::Rendering::UploadPresentation::Streaming, "
+                         r"Luminumbra::Rendering::RenderPipeline::DiagnosticCapturePolicy::Complete, "
+                         r"sky_publication\)")
         native = read(ROOT / "test/rendering/upload_budget_test.cpp")
         for name in ("SlowPreparationDrainsWithoutDrawingEveryIntermediateImage",
                      "FailedQualificationNeverDrawsAnUnsettledImage"):
@@ -447,7 +2241,9 @@ class UploadBudgetWiring(unittest.TestCase):
         wait = source[source.index("const bool settling_benchmark_uploads"):]
         call = re.search(r"\.render_frame\((.*?)\);", wait).group(1)
         arguments = [argument.strip() for argument in call.split(",")]
-        self.assertEqual(len(arguments), 6)
+        self.assertEqual(len(arguments), 8)
+        self.assertTrue(arguments[6].endswith("DiagnosticCapturePolicy::Complete"))
+        self.assertEqual(arguments[7], "sky_publication")
         self.assertEqual(arguments[3], "settling_benchmark_uploads || "
                          "settling_capture_uploads ? 0.0f : deltaTime")
         self.assertEqual(arguments[5], "settling_benchmark_uploads || "
@@ -463,10 +2259,10 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("capacity_refused ? reuse_completed(", compact(update))
         water = body(self.pipeline, "void RenderPipeline::upload_water_mesh(")
         self.assertIn("WaterRenderData data;", water)
-        self.assertLess(water.index("if (!vertex_uploaded"), water.index("it->second = data;"))
+        self.assertLess(water.index("if (!vertex_uploaded"), water.index("it->second = std::move(data);"))
         self.assertIn("!vertex_uploaded || !index_uploaded || !attributes_valid", water)
-        self.assertIn("delete_water_slot(data);", water)
-        draw = body(self.pipeline, "void RenderPipeline::execute_stage_water(")
+        self.assertIn("delete_water_slot(data, m_render_registry);", water)
+        draw = body(self.pipeline, "void RenderPipeline::execute_stage_opaque_snapshot(")
         self.assertIn("PresentedLadderWaterEligible(", draw)
         self.assertIn("water_data.SetPresentedLadderWaterUpload(", self.pipeline)
         presentation = body(self.header, "void SetPresentedLadderWaterUpload(")
@@ -610,7 +2406,9 @@ class UploadBudgetWiring(unittest.TestCase):
 
     def test_empty_water_replacements_are_adopted_through_the_budget(self):
         integrate = body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources(")
-        self.assertIn("!Water || found == records.end() || found->second.element_count == 0", integrate)
+        self.assertIn("(!Water && !retire_refined) || found == records.end() ||", compact(integrate))
+        self.assertIn("found->second.element_count == 0", integrate)
+        self.assertIn("bool retire_refined = false", integrate)
         self.assertIn("!chunk.water_metadata_valid", integrate)
         self.assertIn("if (payload.has_mesh())", integrate)
         self.assertIn("unload_water_resources(candidate.chunk.id)", integrate)
@@ -648,6 +2446,80 @@ class UploadBudgetWiring(unittest.TestCase):
         allocation = body(pool, "u32 ChunkGeometryPool::allocate_with_reclaim(")
         self.assertLess(allocation.index("block_index == kInvalid)\n            return kInvalid"),
                         allocation.index("std::memcpy("))
+
+    def test_terrain_diagnostic_refusal_clears_before_batched_fallback(self):
+        attributed = body(self.pipeline, "void SubmitDiagnosticTerrainBucket(")
+        refusal = compact(body(attributed, "if (resident.lod < 0 || resident.lod > 255)"))
+        self.assertLess(refusal.index('unsupported("terrain_resident_lod_unavailable")'),
+                        refusal.index("capture->clear_current_identity();"))
+        self.assertLess(refusal.index("capture->clear_current_identity();"),
+                        refusal.index("capture = nullptr;"))
+        # A table-full refusal clears, drops the capture and leaves the loop the same way.
+        table_full = compact(body(attributed, "if (capture->refused())"))
+        self.assertTrue(table_full.endswith(
+            "capture->clear_current_identity(); capture = nullptr; break;"), table_full)
+        self.assertEqual(attributed.count("break;"), 2)
+        draw = body(self.pipeline, "void RenderPipeline::draw_chunks_mdi(")
+        excess = compact(body(draw, "if (diagnostic_capture && running > 65536)"))
+        self.assertLess(excess.index("clear_current_identity();"),
+                        excess.index("diagnostic_capture = nullptr;"))
+        staged = body(draw, "if (diagnostic_chunks)")
+        self.assertIn("SubmitDiagnosticTerrainBucket(", staged)
+        self.assertIn("continue;", staged)
+
+    def test_terrain_diagnostic_identity_precedes_each_indirect_command(self):
+        attributed = body(self.pipeline, "void SubmitDiagnosticTerrainBucket(")
+        loop = compact(body(attributed, "for (std::size_t draw = first;"))
+        self.assertLess(loop.index("capture->write_current("),
+                        loop.index("AttributedGl::Submit( glDrawElementsIndirect,"))
+        self.assertIn(".lod = static_cast<std::uint32_t>(resident.lod)", loop)
+        self.assertIn("const auto& resident = draws[draw - first]", loop)
+
+    def test_terrain_generated_mesh_key_includes_resident_geometry_generation(self):
+        draw = body(self.pipeline, "void RenderPipeline::draw_chunks_mdi(")
+        self.assertIn(".geometry_generation = a.geometry_generation", draw)
+        attributed = body(self.pipeline, "void SubmitDiagnosticTerrainBucket(")
+        key = compact(attributed[attributed.index("std::string mesh_key;"):
+                                 attributed.index("capture->write_current(")])
+        self.assertEqual(key,
+                         'std::string mesh_key; mesh_key.reserve(94); mesh_key += "terrain/"; '
+                         "mesh_key += std::to_string(resident.chunk[0]); mesh_key += '/'; "
+                         "mesh_key += std::to_string(resident.chunk[1]); mesh_key += '/'; "
+                         'mesh_key += std::to_string(resident.chunk[2]); mesh_key += "/version/"; '
+                         'mesh_key += std::to_string(resident.mesh_version); '
+                         'mesh_key += "/generation/"; '
+                         'std::array<char, 20> generation{}; // uint64 has at most 20 decimal digits. '
+                         'const auto* generation_end = std::to_chars(generation.data(), '
+                         'generation.data() + generation.size(), resident.geometry_generation) .ptr; '
+                         'mesh_key.append(generation.data(), '
+                         'static_cast<std::size_t>(generation_end - generation.data()));')
+        regression = read(ROOT / "test/rendering/diagnostic_attribution_test.cpp")
+        self.assertIn("TerrainGeometryIdentityTracksUploadsAcrossEvictionAndRedraw", regression)
+
+    def test_terrain_geometry_generation_covers_both_upload_paths_and_never_resets(self):
+        pool = read(RENDERING / "passes/ChunkGeometryPool.cpp")
+        self.assertIn("u64 next_geometry_generation()", pool)
+        sequence = compact(body(pool, "u64 next_geometry_generation()"))
+        self.assertIn("static u64 generation = 0;", sequence)
+        self.assertIn("if (generation == std::numeric_limits<u64>::max()) { return 0; }",
+                      sequence)
+        self.assertTrue(sequence.endswith("return ++generation;"), sequence)
+        self.assertEqual(pool.count("next_geometry_generation();"), 2)
+        for signature in ("u32 ChunkGeometryPool::allocate_with_reclaim(",
+                          "u32 ChunkGeometryPool::reuse_completed("):
+            upload = compact(body(pool, signature))
+            self.assertIn("const u64 geometry_generation = next_geometry_generation();", upload)
+            self.assertIn("if (geometry_generation == 0) { return kInvalid; }", upload)
+            self.assertLess(upload.index("if (geometry_generation == 0)"),
+                            upload.index("std::memcpy("))
+            self.assertIn("alloc.geometry_generation = geometry_generation;", upload)
+            self.assertLess(upload.rindex("std::memcpy("),
+                            upload.index("alloc.geometry_generation = geometry_generation;"))
+        for signature in ("void ChunkGeometryPool::free(", "void ChunkGeometryPool::clear()",
+                          "void ChunkGeometryPool::destroy()"):
+            self.assertNotIn("generation", body(pool, signature))
+        header = read(RENDERING / "passes/ChunkGeometryPool.h")
+        self.assertIn("u64 geometry_generation = 0;", header)
 
     def test_terrain_retirement_covers_every_submission_and_never_overwrites(self):
         pool = read(RENDERING / "passes/ChunkGeometryPool.cpp")
@@ -693,10 +2565,27 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("glDeleteSync(retired.completion)", destroy)
         self.assertIn("m_storage_bytes = 0", destroy)
         draw = body(self.pipeline, "void RenderPipeline::draw_chunks_mdi(")
-        self.assertIn("m_chunk_geometry_pool.mark_submitted(", draw)
-        self.assertLess(compact(draw).index("AttributedGl::Submit( glMultiDrawElementsIndirect,"),
-                        draw.index("m_chunk_geometry_pool.mark_submitted("))
-        self.assertEqual(compact(self.pipeline).count("AttributedGl::Submit( glMultiDrawElementsIndirect,"), 1)
+        attributed = body(self.pipeline, "void SubmitDiagnosticTerrainBucket(")
+        diagnostic = compact(body(attributed, "for (std::size_t draw = first;"))
+        self.assertLess(diagnostic.index("AttributedGl::Submit( glDrawElementsIndirect,"),
+                        diagnostic.index("retirement.submitted = true;"))
+        # A table-full refusal leaves the loop before its command is drawn individually.
+        self.assertLess(diagnostic.index("capture->refused()"),
+                        diagnostic.index("AttributedGl::Submit( glDrawElementsIndirect,"))
+        # Undiagnosed draws, and the rest of a bucket after a diagnostic refusal, share one multi-draw.
+        batched = compact(body(attributed, "if (mdi_first < first + count)"))
+        self.assertLess(batched.index("AttributedGl::Submit( glMultiDrawElementsIndirect,"),
+                        batched.index("retirement.submitted = true;"))
+        self.assertNotIn("pool.mark_submitted(", diagnostic)
+        self.assertNotIn("pool.mark_submitted(", batched)
+        # One fence-tracked retirement per bucket, also on an exception after a draw.
+        retire = compact(body(attributed, "~BucketRetirement()"))
+        self.assertIn("if (submitted) { pool.mark_submitted(bucket); }", retire)
+        self.assertEqual(compact(attributed).count("pool.mark_submitted("), 1)
+        self.assertEqual(compact(self.pipeline).count("AttributedGl::Submit( glMultiDrawElementsIndirect,"), 2)
+        shipping = compact(body(draw, "if (mdi_first < first + count)"))
+        self.assertLess(shipping.index("glMultiDrawElementsIndirect,"),
+                        shipping.index("m_chunk_geometry_pool.mark_submitted("))
         probe = read(ROOT / "test/rendering/render_smoke_test.cpp")
         self.assertIn("glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT, nullptr, 1, 0);\n"
                       "        pool_.mark_submitted(allocation.block_index);", probe)
@@ -963,7 +2852,19 @@ class UploadBudgetWiring(unittest.TestCase):
         resize = compact(body(source, "bool WaterSystem::ResizeSimulationGrid("))
         self.assertIn("old_bed_mm = std::move(chunk.water_bed_mm)", resize)
         self.assertIn("sample_mm(old_bed_mm, x, z)", resize)
-        self.assertIn("sample_mm(old_depth_mm, x, z)", resize)
+        self.assertIn("ResampleWaterDepths(old_depth_mm, current_resolution, "
+                      "chunk.water_depth_mm, new_resolution)", resize)
+        depth_sampler = re.sub(r"//[^\n]*", "", body(
+            read(ROOT / "src/luminumbra_common/core/WaterSeedInputs.h"),
+            "inline bool ResampleWaterDepths("))
+        for forbidden in ("float", "floor", "lround"):
+            self.assertNotIn(forbidden, depth_sampler)
+        self.assertIn("sum / divisor", depth_sampler)
+        self.assertIn("remainder = sum % divisor", depth_sampler)
+        regional = compact(body(read(ROOT / "src/luminumbra_common/systems/RegionalWater.cpp"),
+                                "void Transaction::PrepareGrid("))
+        self.assertIn("ResampleWaterDepths(old_depth, old_resolution, "
+                      "grid.water_depth_mm, resolution)", regional)
         sampler = re.sub(r"//[^\n]*", "", body(body(source, "bool WaterSystem::ResizeSimulationGrid("), "const auto sample_mm ="))
         for forbidden in ("float", "floor", "lround"):
             self.assertNotIn(forbidden, sampler)
@@ -984,6 +2885,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("EditedChannelAndDamSurviveMigrationAndSavedContinuation", native)
         self.assertIn("IntegerMigrationDoesNotRequireRenderMirrorsAndRefusesInvalidSourceResolution", native)
         self.assertIn("MigratedWaterOracle(beds, old_res, new_res)", native)
+        self.assertIn("MigratedDepthOracle(depths, old_res, new_res)", native)
         self.assertIn("-4000, 8", native)
         self.assertIn("4000, 8", native)
         self.assertIn("step < 4", native)
@@ -1160,6 +3062,7 @@ class UploadBudgetWiring(unittest.TestCase):
             'src/luminumbra_client/core/HardwareInfo.cpp': 1,
             'src/luminumbra_client/rendering/RenderResourceRegistry.cpp': 2,
             'src/luminumbra_client/rendering/passes/ChunkGeometryPool.cpp': 2,
+            'src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp': 1,
         }
         found = {}
         for path in sorted((ROOT / 'src').rglob('*')):
@@ -1171,6 +3074,9 @@ class UploadBudgetWiring(unittest.TestCase):
         for path, count in infrastructure.items():
             self.assertEqual(found.pop(path, None), count)
         self.assertEqual(found, {'src/luminumbra_client/app/WindowModeControls.cpp': 1})
+        texture = body(read(ROOT / 'src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp'),
+                       'static GLuint CreateTexture(')
+        self.assertIn('attempt < 16 && glGetError() != GL_NO_ERROR', texture)
         readback = body(read(ROOT / 'src/luminumbra_client/app/WindowModeControls.cpp'),
                         'bool ReadPhotoCapturePixels(')
         self.assertEqual(readback.count('query < 8'), 2)
@@ -1220,6 +3126,22 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn('EXPECT_FALSE(pipeline.capture_terrain_coverage(', regression)
         for name in ('capture_frame_parity', 'capture_upscale_seam_parity', 'capture_ssao_parity'):
             self.assertRegex(compact(regression), r'EXPECT_FALSE\(\s*pipeline\.' + name + r'\(')
+
+    def test_parity_captures_refuse_frame_errors_before_allocations_can_consume_them(self):
+        for name in ("frame", "upscale_seam", "ssao"):
+            capture = body(self.pipeline, "bool RenderPipeline::capture_" + name + "_parity(")
+            check = capture.index("if (glGetError() != GL_NO_ERROR)")
+            refusal = body(capture, "if (glGetError() != GL_NO_ERROR)")
+            self.assertEqual(compact(refusal), "return false;")
+            self.assertLess(capture.index("CapturePixelBytes("), check)
+            first_work = "RenderContext ctx" if name == "ssao" else "auto make_target"
+            self.assertLess(check, capture.index(first_work))
+            self.assertLess(check, capture.index("std::filesystem::create_directories("))
+        resize = body(self.pipeline, "bool RenderPipeline::resize_graphics_targets(")
+        self.assertIn("m_render_registry.replace_targets(", resize)
+        registry = read(RENDERING / "RenderResourceRegistry.cpp")
+        allocation = body(registry, "bool allocate_texture_storage(")
+        self.assertIn("while (glGetError() != GL_NO_ERROR)", allocation)
 
     def test_survey_and_all_parity_siblings_propagate_required_artifact_failure(self):
         survey = compact(body(read(RENDERING / "SceneSurvey.cpp"), "bool RunSceneSurvey("))
@@ -1278,8 +3200,8 @@ class UploadBudgetWiring(unittest.TestCase):
             self.assertLess(source.index("WithCaptureManifest("), source.index("glReadPixels("))
         self.assertLess(survey.index("WithCaptureManifest("), survey.index("ScanFrame("))
         self.assertLess(scan.index("WithCaptureManifest("), scan.index("ScanFrame("))
-        self.assertLess(scan.index("ObserveCaptureManifest("), scan.index("set_time_of_day("))
-        self.assertLess(scan.index("ObserveCaptureManifest("), scan.index("g_camera->Position ="))
+        self.assertNotIn("set_time_of_day(", scan)
+        self.assertNotIn("g_camera->Position =", scan)
         self.assertIn("frame_scan_manifest,", scan)
         self.assertIn("if (!captured) return false;", compact(survey))
         self.assertIn("if (!captured) return false;", compact(timelapse))
@@ -1327,6 +3249,866 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("std::filesystem::rename(temporary, path, error)", builder)
         self.assertIn('std::fopen(temporary.c_str(), "wbx")', builder)
         self.assertIn('_wfopen_s(&output, temporary.c_str(), L"wbx")', builder)
+
+
+class SkyLutContinuity(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.source = read(RENDERING / "SkyAtmosphereLut.ipp")
+
+    def test_deferred_readback_has_one_zero_timeout_check_and_no_early_publication(self):
+        submit = body(self.source, "bool SkyAtmosphereLut::submit_deferred_sky_view(")
+        adopt = body(self.source, "SkyAtmosphereLut::DeferredResult SkyAtmosphereLut::adopt_deferred_sky_view(")
+        dispatch = body(self.source, "bool SkyAtmosphereLut::dispatch_sky_view_gpu(")
+        refresh = body(self.source, "bool SkyAtmosphereLut::refresh_sky_view(")
+        self.assertIn("glCopyBufferSubData(", submit)
+        self.assertIn("glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)", submit)
+        self.assertNotIn("glClientWaitSync", submit)
+        self.assertEqual(adopt.count("glClientWaitSync("), 1)
+        self.assertIn("glClientWaitSync(m_deferred_fence, 0, 0)", adopt)
+        for entry in (submit, adopt, dispatch):
+            self.assertNotRegex(entry, r"\b(?:while|for)\s*\(")
+            self.assertNotIn("std::this_thread", entry)
+        for entry in (submit, dispatch):
+            for publication in ("glTexSubImage2D", "update_texture(",
+                                "reduce_sky_view_ambient(", "m_sky_ambient =",
+                                "m_skyview_sun_dir ="):
+                self.assertNotIn(publication, entry)
+        timeout = adopt.index("if (status == GL_TIMEOUT_EXPIRED)")
+        failure = adopt.index("if (status != GL_ALREADY_SIGNALED")
+        copy = adopt.index("std::memcpy(")
+        upload = adopt.index("update_texture(")
+        reduce = adopt.index("reduce_sky_view_ambient(m_deferred_sun)")
+        self.assertLess(timeout, failure)
+        self.assertLess(failure, copy)
+        self.assertLess(copy, upload)
+        self.assertLess(upload, reduce)
+        self.assertIn("return DeferredResult::Pending;", adopt[timeout:failure])
+        self.assertIn("return false;", body(refresh, "if (result == DeferredResult::Pending)"))
+        self.assertIn("sun = m_deferred_sun;", refresh)
+        self.assertIn("if (m_use_gpu_skyview && !deferred_failed)", refresh)
+
+    def test_publication_policy_exhausts_deterministic_flags_and_unknown_callers(self):
+        header = read(RENDERING / "SkyAtmosphereLut.h")
+        fields = re.findall(r"bool (\w+) = (\w+);", body(header, "struct RefreshPolicy"))
+        self.assertEqual(fields, [(name, "false") for name in
+                                 ("interactive", "replay", "capture", "benchmark",
+                                  "headless", "test_harness")])
+        selection = compact(body(header, "static constexpr Publication select_publication("))
+        predicate = re.fullmatch(r"return (.*?) \? Publication::Deferred : Publication::SameFrame;",
+                                 selection).group(1)
+        predicate = predicate.replace("policy.", "").replace("&&", " and ")
+        predicate = predicate.replace("!", " not ").strip()
+        for mask in range(64):
+            values = {name: bool(mask & (1 << bit)) for bit, (name, _) in enumerate(fields)}
+            self.assertEqual(eval(predicate, {"__builtins__": {}}, values), mask == 1, values)
+
+    def test_only_interactive_main_call_can_request_deferred_publication(self):
+        main = read(ROOT / "src/luminumbra_client/main_client.cpp")
+        policy_start = main.index("const auto sky_publication = SkyLut::select_publication(")
+        policy_end = main.index("renderPipeline.render_frame(", policy_start)
+        policy = compact(main[policy_start:policy_end])
+        # The request path gates every schema, including legacy benchmark v2.
+        self.assertIn(".benchmark = !g_app.capture.render_benchmark_path.empty()", policy)
+        self.assertNotIn("benchmark_v", policy)
+        self.assertIn(".interactive = currentState == GameState::IN_GAME", policy)
+        replay = policy.split(".replay = ", 1)[1].split(", .capture", 1)[0]
+        assert_each_mode_guard(self, replay,
+                              ("Luminumbra::Rendering::DebugViewPass::controls().frozen",
+                               "Luminumbra::Rendering::DebugViewPass::replay_mode( "
+                               "Luminumbra::Rendering::DebugViewPass::geometry_view())"))
+        self.assertIn(".headless = hidden_window || g_windowState.mode == WindowMode::Headless", policy)
+        self.assertIn(".test_harness = sky_test_harness", policy)
+        # The client main compiles once; the QA link is the one with a runner factory.
+        self.assertIn("const bool sky_test_harness = scenario_runner_factory != nullptr;", main)
+        self.assertIn("const ScenarioRunnerFactory scenario_runner_factory = GetScenarioRunnerFactory();",
+                      main)
+        capture = policy.split(".capture = ", 1)[1].split(", .benchmark", 1)[0]
+        capture_guards = ("photo_capture_pinned", "capture_pinned", "scenario_config.active()",
+                      "g_app.capture.scene_active", "!g_app.capture.frame_scan_path.empty()",
+                      "!g_app.capture.survey_dir.empty()", "!g_app.capture.ui_screens.empty()",
+                      "g_app.capture.ui_preview_live", "g_app.capture.ui_fixtures",
+                      "g_app.capture.fixed_cam", "g_app.capture.play_paths",
+                      "g_app.capture.profile_fly_seconds != 0.0", "!g_app.capture.debug_goto.empty()",
+                      "!g_app.capture.render_benchmark_screenshot.empty()",
+                      "path_options.diagnostics.enabled", "g_app.hud.photoMode.active",
+                      "g_playerController && g_playerController->photo_mode_active()")
+        assert_each_mode_guard(self, capture, capture_guards)
+        photo_guard = main.split("const bool photo_capture_pinned =", 1)[1].split(";", 1)[0]
+        assert_each_mode_guard(self, photo_guard,
+                                  ("scenario_config.active()", "g_rb_active",
+                                   "g_app.capture.timelapse_frames != 0",
+                                   "g_app.capture.scene_active", "g_app.capture.frame_scan_active",
+                                   "g_app.capture.render_parity_active", "g_app.capture.survey_active",
+                                   "!g_app.capture.bake_impostor_path.empty()",
+                                   "!g_app.capture.ui_screenshot_screen.empty()",
+                                   "g_app.capture.ui_thumbs != 0"))
+        call = main[policy_end:main.index(");", policy_end) + 2]
+        self.assertTrue(compact(call).endswith(", sky_publication);"))
+        self.assertEqual(main.count("SkyLut::select_publication("), 1)
+        header = read(RENDERING / "RenderPipeline.h")
+        declaration = header.split("void render_frame(", 1)[1].split(";", 1)[0]
+        self.assertIn("SkyAtmosphereLut::Publication::SameFrame", declaration)
+        # All sibling callers (menus, startup, scenarios, preview, survey, tests)
+        # omit the opt-in; newly added bypasses must be reviewed explicitly.
+        calls = []
+        for directory in ("src", "test"):
+            for path in (ROOT / directory).rglob("*.cpp"):
+                source = read(path)
+                for arguments in re.findall(r"\.render_frame\((.*?)\);", source, re.S):
+                    if "sky_publication" in arguments:
+                        calls.append(path.relative_to(ROOT).as_posix())
+                    else:
+                        # The seventh slot is the diagnostic capture policy.
+                        self.assertLessEqual(len(arguments.split(",")), 7, str(path))
+                    self.assertNotIn("Publication::Deferred", arguments)
+        self.assertEqual(calls, ["src/luminumbra_client/main_client.cpp"])
+        pipeline = read(RENDERING / "RenderPipeline.cpp")
+        render = compact(body(pipeline, "void RenderPipeline::render_frame("))
+        self.assertIn("presentation, sky_publication);", render)
+        prepare = compact(body(pipeline, "void RenderPipeline::prepare_frame("))
+        self.assertIn("update_time_of_day(deltaTime, sky_publication);", prepare)
+        update = compact(body(pipeline, "void RenderPipeline::update_time_of_day("))
+        replay = update.split(".replay = ", 1)[1].split(", .capture", 1)[0]
+        assert_each_mode_guard(self, replay,
+                              ("m_far_world_paired", "DebugViewPass::controls().frozen",
+                               "DebugViewPass::replay_mode(DebugViewPass::geometry_view())"))
+        capture = update.split(".capture = ", 1)[1].split(", .benchmark", 1)[0]
+        assert_each_mode_guard(self, capture,
+                              ("m_capture_diagnostics.enabled", "m_offscreen_target_active",
+                               "Client::presentation_clock().capture_seconds().has_value()"))
+        self.assertIn(".benchmark = m_benchmark_gpu_queries != nullptr", update)
+        self.assertIn("m_sky_lut.refresh_sky_view(toward_sun, &refresh_ms, publication)", update)
+        held_sun = body(update, "if (publication == SkyAtmosphereLut::Publication::Deferred &&")
+        self.assertIn("m_sky_lut.ready() && m_sky_lut.gpu_skyview_enabled()", update)
+        self.assertIn("(refreshed || m_sky_lut.readback_pending())", update)
+        self.assertIn("m_sun.direction = -m_sky_lut.sky_view_sun_dir();", held_sun)
+        self.assertLess(update.index("m_sky_lut.refresh_sky_view("), update.index(held_sun))
+        replay = body(pipeline, "bool RenderPipeline::render_far_world_off_pair(")
+        self.assertNotIn("prepare_frame(", replay)
+        self.assertNotIn("update_time_of_day(", replay)
+
+    def test_existing_consumers_default_to_same_frame_and_register_deferred_cases(self):
+        header = read(RENDERING / "SkyAtmosphereLut.h")
+        self.assertIn("Publication publication = Publication::SameFrame", header)
+        native = read(ROOT / "test/rendering/SkyAtmosphereLutGl_test.cpp")
+        for case in ("DeferredReadbackPublishesIdenticalBytesOnlyOnSignal",
+                     "DeferredWaitFailureFallsBackForSubmittedInput",
+                     "DeferredResourceFailuresMatchCpu", "DeferredModeChangesDiscardPendingInput"):
+            self.assertIn("TEST_F(SkyAtmosphereLutGl, " + case + ")", native)
+        self.assertIn("EXPECT_EQ(Driver().checks, 0u);", native)
+        self.assertIn("EXPECT_EQ(Driver().checks, 5u);", native)
+        self.assertIn("EXPECT_EQ(Driver().copies, 1u);", native)
+        self.assertIn("EXPECT_EQ(Pixels(lut), Pixels(reference));", native)
+
+    def test_cancellation_covers_settings_cpu_switch_and_reinitialization(self):
+        header = read(RENDERING / "SkyAtmosphereLut.h")
+        self.assertIn("release_deferred_readback();", body(header, "void discard_pending_readback("))
+        setter = body(header, "void set_gpu_skyview_enabled(")
+        self.assertIn("discard_pending_readback();", body(setter, "if (!e)"))
+        initialize = compact(body(self.source, "bool SkyAtmosphereLut::initialize("))
+        self.assertTrue(initialize.startswith("// Direct reinitialization"))
+        self.assertIn("if (m_base_built) destroy();", initialize)
+        pipeline = read(RENDERING / "RenderPipeline.cpp")
+        settings = body(pipeline, "bool RenderPipeline::apply_graphics(")
+        self.assertLess(settings.index("return false;"),
+                        settings.index("m_sky_lut.discard_pending_readback();"))
+        release = body(self.source, "void SkyAtmosphereLut::release_deferred_readback(")
+        self.assertNotIn("glClientWaitSync", release)
+        self.assertNotIn("glFinish", release)
+        self.assertIn("release_deferred_readback();", body(self.source, "void SkyAtmosphereLut::destroy("))
+        native = read(ROOT / "test/rendering/SkyAtmosphereLutGl_test.cpp")
+        self.assertIn("TEST_F(SkyAtmosphereLutGl, "
+                      "DeferredCancellationAndReinitializationDiscardPendingInput)", native)
+        self.assertIn("TEST(SkyLutPublicationPolicy, OnlyKnownInteractivePlayDefers)", native)
+
+    def test_cpu_fallback_repairs_empty_partial_and_oversized_base_luts_before_sampling(self):
+        sky = body(self.source, "void SkyAtmosphereLut::build_sky_view_cpu(")
+        prefix = sky.split("const glm::vec3 beta_r =", 1)[0]
+        header = read(RENDERING / "SkyAtmosphereLut.h")
+        constants = {name: int(value) for name, value in re.findall(
+            r"static constexpr int (k\w+) = (\d+);", header)}
+        sizes = {"m_transmittance_cpu": 256 * 64, "m_multiscatter_cpu": 32 * 32}
+        guards = re.findall(r"if\s*\((.*?)\)\s*\{\s*(build_\w+_cpu)\(\);\s*\}",
+                            prefix, re.S)
+        self.assertEqual([builder for _, builder in guards],
+                         ["build_transmittance_cpu", "build_multiscatter_cpu"])
+        # Execute the production size predicates for all 25 shape pairs. Empty
+        # covers GPU-only startup; short/long covers incomplete or stale buffers;
+        # exact sizes must reuse the existing CPU output without another build.
+        for trans in (0, 1, 256 * 64 - 1, 256 * 64, 256 * 64 + 1):
+            for multi in (0, 1, 32 * 32 - 1, 32 * 32, 32 * 32 + 1):
+                state = dict(m_transmittance_cpu=trans, m_multiscatter_cpu=multi)
+                rebuilt = []
+                for predicate, builder in guards:
+                    expression = compact(predicate).replace("static_cast<std::size_t>", "int")
+                    expression = expression.replace(".size()", "")
+                    if eval(expression, {"__builtins__": {}}, dict(constants, int=int, **state)):
+                        if builder == "build_multiscatter_cpu":
+                            self.assertEqual(state["m_transmittance_cpu"], sizes["m_transmittance_cpu"])
+                        buffer = "m_" + builder.removeprefix("build_")
+                        state[buffer] = sizes[buffer]
+                        rebuilt.append(buffer)
+                with self.subTest(trans=trans, multi=multi):
+                    self.assertEqual(state, sizes)
+                    self.assertEqual(rebuilt, [name for name, count in
+                                              (("m_transmittance_cpu", trans),
+                                               ("m_multiscatter_cpu", multi))
+                                              if count != sizes[name]])
+
+    def test_every_cpu_entry_and_gpu_failure_converges_on_guarded_builder(self):
+        # There are only two CPU entry sites, shared by all platforms/backends.
+        self.assertEqual(self.source.count("build_sky_view_cpu("), 3)
+        for method, branch in (("initialize", "if (!gpu_init_done)"),
+                               ("refresh_sky_view", "if (!gpu_done)")):
+            entry = body(self.source, "bool SkyAtmosphereLut::" + method + "(")
+            self.assertIn("build_sky_view_cpu(", body(entry, branch))
+        gpu = body(self.source, "bool SkyAtmosphereLut::build_sky_view_gpu(")
+        failure = body(gpu, "if (!readback_ok)")
+        self.assertIn("return false;", failure)
+        self.assertIn("mapped_bytes >= skyview_bytes", gpu)
+        self.assertIn("std::chrono::steady_clock::now() >= readback_deadline", gpu)
+        # A timed-out request leaves its slot in flight: only this request's tagged result counts.
+        self.assertIn("m_skyview_readback.submit(request_tag);", gpu)
+        self.assertIn("m_skyview_readback.consume(&mapped, &mapped_bytes, &result_tag)", gpu)
+        self.assertIn("result_tag == request_tag", gpu)
+        # The CPU fallback reuses textures GPU initialization already allocated.
+        self.assertIn("if (tex == 0)\n        glGenTextures(1, &tex);",
+                      body(self.source, "void SkyAtmosphereLut::upload_texture("))
+        # Resize/quality never changes the fixed LUT geometry or clears its CPU
+        # storage; a subsequent refresh still enters the same guarded builder.
+        pipeline = read(RENDERING / "RenderPipeline.cpp")
+        for method in ("void RenderPipeline::on_resize(",
+                       "bool RenderPipeline::resize_graphics_targets(",
+                       "bool RenderPipeline::apply_graphics(",
+                       "void RenderPipeline::set_cloud_quality("):
+            entry = body(pipeline, method)
+            if method == "bool RenderPipeline::apply_graphics(":
+                self.assertEqual(entry.count("m_sky_lut"), 1)
+                entry = entry.replace("m_sky_lut.discard_pending_readback();", "")
+            self.assertNotIn("m_sky_lut", entry)
+
+    def test_gpu_success_then_fallback_regressions_are_registered_without_skips(self):
+        registration = read(ROOT / "test/CMakeLists.txt")
+        target = registration.split("add_executable(render_smoke_test", 1)[1].split(")", 1)[0]
+        self.assertIn("rendering/SkyAtmosphereLutGl_test.cpp", target)
+        native = read(ROOT / "test/rendering/SkyAtmosphereLutGl_test.cpp")
+        for name in ("GpuInitializationThenReadbackDeadlineMatchesCpu",
+                     "GpuInitializationThenCpuModeMatchesCpu",
+                     "InitializationShaderFailureMatchesCpu",
+                     "InitializationReadbackDeadlineMatchesCpu"):
+            self.assertIn("TEST_F(SkyAtmosphereLutGl, " + name + ")", native)
+        self.assertNotIn("GTEST_SKIP", native)
+        self.assertIn("EXPECT_EQ(Pixels(actual), Pixels(reference));", native)
+        self.assertIn("EXPECT_EQ(lut.sun_transmittance(0.0f), glm::vec3(1.0f));", native)
+
+    def cpu_sampler(self, width, height, values):
+        if "sample_lut_linear(" not in self.source:
+            # Model the old production lookup too, so the numeric regressions
+            # fail on its radiance step rather than on a missing helper name.
+            trans = compact(body(self.source, "glm::vec3 SkyAtmosphereLut::sample_transmittance("))
+            self.assertIn("static_cast<int>(u * kTransmittanceWidth)", trans)
+            self.assertIn("static_cast<int>(v * kTransmittanceHeight)", trans)
+
+            def nearest(u, v):
+                x = min(width - 1, int(min(1.0, max(0.0, u)) * width))
+                y = min(height - 1, int(min(1.0, max(0.0, v)) * height))
+                return values[y * width + x]
+
+            return nearest
+        helper = compact(body(self.source, "sample_lut_linear("))
+        self.assertIn("const int x0 = static_cast<int>(x);", helper)
+        self.assertIn("const int y0 = static_cast<int>(y);", helper)
+        self.assertIn("const int x1 = std::min(x0 + 1, width - 1);", helper)
+        self.assertIn("const int y1 = std::min(y0 + 1, height - 1);", helper)
+        self.assertIn("lut[static_cast<std::size_t>(row) * static_cast<std::size_t>(width) + "
+                      "static_cast<std::size_t>(column)]", helper)
+
+        def expression(text):
+            text = text.replace("glm::clamp", "clamp").replace("glm::mix", "mix")
+            text = text.replace("static_cast<float>", "float")
+            return re.sub(r"(?<=\d)f\b", "", text)
+
+        axes = [expression(re.search(r"const float " + axis + r" = (.*?);", helper).group(1))
+                for axis in ("x", "y")]
+        blend = expression(re.search(r"return (glm::mix\(.*);$", helper).group(1))
+        functions = {"float": float, "clamp": lambda x, lo, hi: min(hi, max(lo, x)),
+                     "mix": lambda a, b, t: a * (1.0 - t) + b * t}
+
+        def sample(u, v):
+            scope = dict(functions, width=width, height=height, u=u, v=v)
+            x, y = [eval(axis, {"__builtins__": {}}, scope) for axis in axes]
+            x0, y0 = int(x), int(y)
+            scope.update(x=x, y=y, x0=x0, y0=y0,
+                         x1=min(x0 + 1, width - 1), y1=min(y0 + 1, height - 1),
+                         at=lambda column, row: values[row * width + column])
+            return eval(blend, {"__builtins__": {}}, scope)
+
+        return sample
+
+    def test_cpu_and_both_compute_builders_use_continuous_nonperiodic_sampling(self):
+        trans = compact(body(self.source, "glm::vec3 SkyAtmosphereLut::sample_transmittance("))
+        self.assertIn("return sample_lut_linear(m_transmittance_cpu, kTransmittanceWidth, "
+                      "kTransmittanceHeight, u, v);", trans)
+        sky = compact(body(self.source, "void SkyAtmosphereLut::build_sky_view_cpu("))
+        self.assertIn("sample_lut_linear(m_multiscatter_cpu, kMultiScatterWidth, "
+                      "kMultiScatterHeight, ms_u, ms_v)", sky)
+        self.assertNotIn("static_cast<int>", sky)
+        for builder in ("build_multiscatter_cpu", "build_sky_view_cpu"):
+            self.assertIn("sample_transmittance(", body(self.source, "void SkyAtmosphereLut::" + builder))
+        for name in ("kSkyViewComputeSrc", "kMultiscatterComputeSrc"):
+            shader = self.source.split('const char* ' + name + ' = R"GLSL(', 1)[1].split(')GLSL"', 1)[0]
+            with self.subTest(builder=name):
+                helper = compact(body(shader, "vec3 sampleLutLinear("))
+                self.assertEqual(helper, "vec2 halfTexel = 0.5 / vec2(textureSize(lut, 0)); "
+                                 "return textureLod(lut, clamp(uv, halfTexel, "
+                                 "vec2(1.0) - halfTexel), 0.0).rgb;")
+                self.assertIn("return sampleLutLinear(u_transmittance, vec2(u, v));",
+                              body(shader, "vec3 sampleTransmittance("))
+                self.assertNotIn("texelFetch(", shader)
+                if name == "kSkyViewComputeSrc":
+                    self.assertIn("sampleLutLinear(u_multiscatter, vec2(msU, msV))", shader)
+        # Linear filtering is required in both CPU-upload and GPU-allocation paths.
+        for signature in ("void SkyAtmosphereLut::upload_texture(", "void allocate_empty_lut_texture("):
+            self.assertIn("GL_TEXTURE_MIN_FILTER, GL_LINEAR", body(self.source, signature))
+            self.assertIn("GL_TEXTURE_MAG_FILTER, GL_LINEAR", body(self.source, signature))
+
+    def test_production_bilinear_mapping_centres_edges_and_every_old_cell_boundary(self):
+        # These are the two bounded LUT dimensions, not a per-frame allocation.
+        for width, height in ((256, 64), (32, 32)):
+            values = [float((x * 17 + y * 7) % 31) for y in range(height) for x in range(width)]
+            sample = self.cpu_sampler(width, height, values)
+            for x, y in ((0, 0), (width // 2, height // 2), (width - 1, height - 1)):
+                self.assertEqual(sample((x + 0.5) / width, (y + 0.5) / height), values[y * width + x])
+            for u, v, index in ((-1.0, -1.0, 0), (0.0, 0.0, 0),
+                                (1.0, 1.0, -1), (2.0, 2.0, -1)):
+                self.assertEqual(sample(u, v), values[index])
+            # GPU normalized coordinates clamp before filtering, while the CPU
+            # clamps in texel space. Check agreement when just one axis clamps.
+            for u in (-1.0, 0.0, 0.5 / width, 0.37, 1.0 - 0.5 / width, 1.0, 2.0):
+                for v in (-1.0, 0.0, 0.5 / height, 0.63, 1.0 - 0.5 / height, 1.0, 2.0):
+                    gu = min(1.0 - 0.5 / width, max(0.5 / width, u)) * width - 0.5
+                    gv = min(1.0 - 0.5 / height, max(0.5 / height, v)) * height - 0.5
+                    expected = sum(values[y * width + x] * wx * wy
+                                   for x, wx in ((int(gu), 1.0 - gu % 1.0),
+                                                 (min(int(gu) + 1, width - 1), gu % 1.0))
+                                   for y, wy in ((int(gv), 1.0 - gv % 1.0),
+                                                 (min(int(gv) + 1, height - 1), gv % 1.0)))
+                    self.assertAlmostEqual(sample(u, v), expected)
+            u, v = (3.5 + 0.25) / width, (4.5 + 0.75) / height
+            expected = sum(values[y * width + x] * wx * wy
+                           for x, wx in ((3, 0.75), (4, 0.25))
+                           for y, wy in ((4, 0.25), (5, 0.75)))
+            self.assertAlmostEqual(sample(u, v), expected)
+            epsilon = 1e-10
+            for axis, count in ((0, width), (1, height)):
+                for cell in range(1, count):
+                    before, after = [0.5, 0.5], [0.5, 0.5]
+                    before[axis], after[axis] = cell / count - epsilon, cell / count + epsilon
+                    self.assertLess(abs(sample(*before) - sample(*after)), 1e-5)
+
+    def test_dusk_zero_cosine_meridian_is_continuous_and_matches_sweep_seam(self):
+        # Summer, dusk and camera values are pinned to the shipping sweep inputs.
+        sweep = read(ROOT / "src/luminumbra_client/core/scenarios/WorldVisualSweep.cpp")
+        self.assertIn('{"dusk", 0.25f}', sweep)
+        self.assertIn('{"yaw120", 120.0f, 0.0f, false', sweep)
+        self.assertIn('camera->Zoom = 75.0f;', sweep)
+        tilt = float(re.search(r"kSeasonalTiltAmplitude = ([0-9.]+)f",
+                              read(RENDERING / "TimeOfDayModel.h")).group(1))
+        sun_z = 0.2 - math.sin(tilt)
+        bearing = math.degrees(math.atan2(sun_z, -1.0)) % 360.0
+        meridian = bearing - 90.0
+        focal = 800.0 / math.tan(math.radians(75.0 / 2.0))
+        x = 1920.0 + focal * math.tan(math.radians(meridian - 120.0))
+        self.assertAlmostEqual(x, 1566.0, delta=2.0)
+        for width, height in ((256, 64), (32, 32)):
+            # A nonconstant fixture isolates the bin-crossing discontinuity from
+            # the integration. All march samples cross this boundary together.
+            values = [float(x >= width // 2) for _ in range(height) for x in range(width)]
+            sample = self.cpu_sampler(width, height, values)
+            for zenith in (0.1, 0.5, 1.0, math.radians(89.0)):
+                def mu(azimuth):
+                    return 0.01 * math.sin(zenith) * math.cos(math.radians(azimuth - bearing))
+
+                left = (mu(meridian - 1e-5) + 1.0) * 0.5
+                right = (mu(meridian + 1e-5) + 1.0) * 0.5
+                self.assertLess(abs(sample(left, 0.2) - sample(right, 0.2)), 1e-6)
+                # Negative control: devel's nearest lookup has a full step here.
+                old_left = values[int(left * width)]
+                old_right = values[int(right * width)]
+                self.assertEqual(abs(old_left - old_right), 1.0)
+
+
+class DuskAttributionWiring(unittest.TestCase):
+    def test_audit_pose_and_only_last_settled_frame_request_attribution(self):
+        sweep = read(ROOT / "src/luminumbra_client/core/scenarios/WorldVisualSweep.cpp")
+        self.assertIn("anchor(168.0f, 10.0505952835083f, -40.0f)", sweep)
+        for token in ('{"dusk", 0.25f}', '{"yaw000", 0.0f, 0.0f, false',
+                      '{"yaw240", 240.0f, 0.0f, false', 'camera->Zoom = 75.0f;',
+                      'const int settle = WorldSweepStillSettleFrames(storm);', 'apply_weather(storm, phase_clock,'):
+            self.assertIn(token, sweep)
+        settled = compact(body(sweep, "const auto render_settled ="))
+        self.assertIn("i + 1 == settle_frames ? attribution_dir : std::filesystem::path{}", settled)
+        self.assertIn("if (!ok)", settled)
+        selection = re.search(r"const bool dusk_attribution = (.*?);", compact(sweep)).group(1)
+        self.assertEqual(selection, "tod.time_of_day == 0.25f && "
+                         "(a.yaw_degrees == 0.0f || a.yaw_degrees == 240.0f) && !a.aim_at_water")
+        self.assertIn('failures.push_back("missing_attribution:" + c.file)', sweep)
+        self.assertIn('cell.attribution_complete = dusk_attribution && ok;', sweep)
+        self.assertIn('pipeline->set_terrain_coverage_diagnostics_enabled(enabled, bypass)', sweep)
+        self.assertIn('pipeline->set_terrain_coverage_diagnostics_enabled(true)', sweep)
+        for key in ("attribution_directory", "attribution_complete", "cloud_phase",
+                    "horizon_fov_degrees", "horizon_pitch_degrees"):
+            self.assertIn('"' + key + '"', sweep)
+
+    def test_matching_capture_precedes_present_and_propagates_failure(self):
+        source = read(ROOT / "src/luminumbra_client/core/ScenarioRunnerCapture.cpp")
+        hook = body(source, "void ScenarioRunnerImpl::onPreRenderWorldSweep()")
+        readback = hook.index("glReadPixels(")
+        self.assertIn("!renderPipeline.capture_terrain_coverage(attribution_dir)", hook)
+        attribution = hook.index("!renderPipeline.capture_terrain_coverage(attribution_dir)")
+        present = hook.index("glfwSwapBuffers(window)")
+        self.assertLess(readback, attribution)
+        self.assertLess(attribution, present)
+        refusal = body(hook, "if (!attribution_dir.empty() &&")
+        self.assertIn("return false;", refusal)
+        self.assertIn("settle_uploads(", hook[:readback])
+
+    def test_sources_are_bounded_and_completion_follows_every_readback(self):
+        source = read(RENDERING / "TerrainCoverageCapture.cpp")
+        capture = body(source, "bool RenderPipeline::capture_terrain_coverage(")
+        for name in ("lit-scene", "opaque-scene", "sky-view", "transmittance", "ambient-ssao",
+                     "shadow-depth", "shadow-tint", "fog-inscatter", "fog-transmittance"):
+            self.assertIn('"' + name + '"', capture)
+        for key in ("lighting_uniforms", "fog_uniforms", "ambient_color", "clouds", "weather",
+                    "volumetric_quality", "unavailable_terms", "lighting_source_scope"):
+            self.assertIn('"' + key + '"', capture)
+        self.assertLess(capture.index("CaptureFog("), capture.index('receipt["complete"] = true'))
+        self.assertLess(capture.index('receipt["complete"] = true'), capture.index("receipt.dump(2)"))
+        self.assertLess(capture.index("max_pixels / m_internal_height"), capture.index("create_directory("))
+        texture = compact(body(source, "bool CaptureTexture("))
+        for guard in ("texture == 0", "width <= 0", "height <= 0", "layers < 1", "layers > 64",
+                      "max_pixels / static_cast<std::size_t>(height)", "channels != 1",
+                      "glGetError() != GL_NO_ERROR", "!WriteFloatPlane("):
+            self.assertIn(guard, texture)
+        self.assertLess(texture.index("max_pixels /"), texture.index("std::vector<float> values(count)"))
+        for field in ("GL_PACK_IMAGE_HEIGHT", "GL_PACK_SKIP_IMAGES", "GL_PIXEL_PACK_BUFFER_BINDING",
+                      "GL_PACK_SWAP_BYTES"):
+            self.assertIn(field, source)
+        replay = body(source, "bool CaptureFog(")
+        self.assertIn('"aerial-inscatter"', replay)
+        self.assertIn('"aerial-opacity"', replay)
+        self.assertIn("glCheckNamedFramebufferStatus(", replay)
+        self.assertNotIn("setFloat(", replay)
+        self.assertNotIn("render_frame(", replay)
+        for state in ("GL_DRAW_FRAMEBUFFER_BINDING", "GL_CURRENT_PROGRAM", "GL_VERTEX_ARRAY_BINDING",
+                      "GL_VIEWPORT", "GL_COLOR_WRITEMASK", "GL_POLYGON_MODE", "GL_ACTIVE_TEXTURE"):
+            self.assertIn(state, body(source, "struct FogReadback"))
+        native = read(ROOT / "test/rendering/FarWorldFogGl_test.cpp")
+        fixture = body(native, "TEST_F(FarWorldFogGl, DuskAuditFogIsContinuousAcrossDistanceAndHeightBoundaries)")
+        for pin in ("ComputeSunGeometry(.25f, kSeasonalTiltAmplitude)", "{0.0f, 240.0f}",
+                    "{false, true}", "Near(samples[0], samples[1], .002f)",
+                    "EXPECT_GT(samples[0].a, .01f)"):
+            self.assertIn(pin, fixture)
+        self.assertIn("rendering/FarWorldFogGl_test.cpp", read(ROOT / "test/CMakeLists.txt"))
+
+
+class SkyAppearanceWiring(unittest.TestCase):
+    def test_ambient_tag_is_confined_to_render_instances(self):
+        particles = read(RENDERING / "passes/ParticlePass.cpp")
+        update = compact(body(particles, "void ParticlePass::update("))
+        self.assertIn("rec.atlas_layer = emitter.data.atlas_layer;", update)
+        self.assertIn("rec.rotation = p.emitter_index == m_ambient_emitter_index ? "
+                      "std::numeric_limits<int8_t>::min() : "
+                      "static_cast<int8_t>(std::lround(angle_norm * 127.0f));", update)
+        setup = compact(body(particles, "void ParticlePass::init_buffers("))
+        self.assertIn("kMaxInstances * sizeof(InstanceRecord)", setup)
+        self.assertIn("glVertexAttribIFormat(6, 1, GL_BYTE, "
+                      "offsetof(InstanceRecord, rotation))", setup)
+        self.assertIn("glVertexAttribBinding(6, 0)", setup)
+        # The magical fixture and the authored ambient descriptor keep layer 0.
+        for filename in ("ambient_motes.json", "fixture_sparkle.json"):
+            self.assertRegex(read(ROOT / "data/common/particles" / filename),
+                             r'"atlas_layer"\s*:\s*0\b')
+        for stage in ("vert", "geom", "frag"):
+            source = read(ROOT / ("res/shaders/magical_particles." + stage))
+            self.assertIn("flat float atlasLayer;", source)
+            self.assertIn("flat uint ambientMote;", source)
+        vertex = read(ROOT / "res/shaders/magical_particles.vert")
+        self.assertIn("layout (location = 6) in int aAmbientMote;", vertex)
+        self.assertIn("vs_out.ambientMote = aAmbientMote == -128 ? 1u : 0u;", vertex)
+        geometry = read(ROOT / "res/shaders/magical_particles.geom")
+        self.assertIn("gs_out.ambientMote = gs_in[0].ambientMote;", geometry)
+        native = read(ROOT / "test/rendering/particle_determinism_test.cpp")
+        self.assertIn("TEST_F(ParticleLiveTest, AmbientFlagPreservesEveryAuthoredLayer)", native)
+        self.assertIn("layers{0, 1, 2, 3, 4, 65535}", native)
+
+    def test_ambient_dust_scattering_rejects_sky_and_fades_with_distance(self):
+        shader = read(ROOT / "res/shaders/magical_particles.frag")
+        self.assertIn("bool isAmbientMote = fs_in.ambientMote != 0u;", shader)
+        dust = compact(body(shader, "if (isAmbientMote)"))
+        self.assertIn("sceneDepthRaw > 0.0 ? 1.0 : 0.0", dust)
+        self.assertIn("1.0 - smoothstep(4.0, 24.0, fs_in.distanceToCamera)", dust)
+        self.assertIn("finalColor.rgb *= clamp(lit, vec3(0.0), vec3(1.0));", dust)
+        self.assertIn("finalColor.a *= shape * softFade * skyFade * distanceFade;", dust)
+        self.assertNotIn("+=", dust)
+        self.assertIn("else if (isRain || isSnow)", shader)
+        native = body(read(ROOT / "test/rendering/render_smoke_test.cpp"),
+                      "TEST(RenderSmokeTest, ReversedDepthSoftParticlesFadeAgainstGeometry)")
+        for assertion in ("EXPECT_FLOAT_EQ(alpha(0), 0.0f)",
+                          "EXPECT_FLOAT_EQ(alpha(32), 0.0f)",
+                          "EXPECT_NEAR(alpha(3000), 1.0f", "EXPECT_NEAR(alpha(32), 0.5f",
+                          "EXPECT_NEAR(probe.draw()[16].r, 0.25f",
+                          "for (GLuint layer : {0u, 1u, 2u, 3u, 4u, 65535u})"):
+            self.assertIn(assertion, native)
+
+    def test_star_cell_hash_mixes_all_coordinates_without_lattice_repetition(self):
+        shader = read(ROOT / "res/shaders/skybox.frag")
+        # Pin the complete integer algorithm so this mirror cannot silently drift.
+        self.assertEqual(compact(body(shader, "uint starCellSeed(")), compact("""
+            uvec3 p = uvec3(cell);
+            uint seed = (p.x * 0x8da6b343u) ^ (p.y * 0xd8163841u) ^ (p.z * 0xcb1ab31fu);
+            seed ^= seed >> 16u;
+            seed *= 0x7feb352du;
+            seed ^= seed >> 15u;
+            seed *= 0x846ca68bu;
+            return seed ^ (seed >> 16u);
+        """))
+        self.assertEqual(compact(body(shader, "float starRandom(")), compact("""
+            seed ^= seed >> 16u;
+            seed *= 0x7feb352du;
+            seed ^= seed >> 15u;
+            seed *= 0x846ca68bu;
+            seed ^= seed >> 16u;
+            return float(seed >> 8u) * (1.0 / 16777216.0);
+        """))
+        stars = compact(body(shader, "vec3 renderStars("))
+        self.assertIn("vec3 p = viewDir * 320.0;", stars)
+        self.assertIn("uint seed = starCellSeed(ivec3(floor(p)));", stars)
+        self.assertIn("float brightness = starRandom(seed);", stars)
+        for salt in ("0x9e3779b9u", "0x85ebca6bu", "0xc2b2ae35u"):
+            self.assertIn("starRandom(seed ^ " + salt + ")", stars)
+
+        def mix(seed):
+            seed ^= seed >> 16
+            seed = (seed * 0x7feb352d) & 0xffffffff
+            seed ^= seed >> 15
+            seed = (seed * 0x846ca68b) & 0xffffffff
+            return seed ^ (seed >> 16)
+
+        def cell_seed(cell):
+            seed = 0
+            for coordinate, multiplier in zip(cell, (0x8da6b343, 0xd8163841, 0xcb1ab31f)):
+                seed ^= (coordinate * multiplier) & 0xffffffff
+            return mix(seed)
+
+        # Negative coordinates, zero and extrema around the old lattice
+        # collision. All grid samples and their partners fit the live range.
+        for x in range(-283, 321, 19):
+            for y in range(-249, 321, 19):
+                for z in range(-320, 320, 19):
+                    first = cell_seed((x, y, z))
+                    second = cell_seed((x - 37, y - 71, z + 1))
+                    self.assertNotEqual(first, second, (x, y, z))
+                    outputs = lambda seed: tuple(mix(seed ^ salt) >> 8 for salt in
+                                                 (0, 0x9e3779b9, 0x85ebca6b, 0xc2b2ae35))
+                    self.assertNotEqual(outputs(first), outputs(second), (x, y, z))
+        for offset in ((-37, -71, 1), (37, 71, 1)):
+            self.assertNotEqual(cell_seed((0, 0, 0)), cell_seed(offset), offset)
+        for axis in range(3):
+            for coordinate in range(-320, 321):
+                cell = [0, 0, 0]
+                cell[axis] = coordinate
+                self.assertNotEqual(cell_seed(cell), cell_seed(
+                    tuple(value - delta for value, delta in zip(cell, (37, 71, -1)))))
+
+    def test_stars_have_a_horizon_cutoff_in_both_sky_palette_paths(self):
+        shader = read(ROOT / "res/shaders/skybox.frag")
+        stars = compact(body(shader, "vec3 renderStars("))
+        self.assertIn("nightIntensity < 0.1 || viewDir.y <= 0.0", stars)
+        self.assertIn("float horizonFade = smoothstep(0.0, 0.1, viewDir.y);", stars)
+        self.assertIn("* nightIntensity * horizonFade;", stars)
+        # Stars use one path after LUT/fallback selection, rather than a capture override.
+        main = body(shader, "void main()")
+        self.assertGreater(main.index("skyColor += renderStars("),
+                           main.index("daylightSky = legacyGradient(viewDir);"))
+
+    def test_stars_use_compact_radial_profiles_without_grid_noise_thresholds(self):
+        shader = read(ROOT / "res/shaders/skybox.frag")
+        stars = compact(body(shader, "vec3 renderStars("))
+        self.assertIn("starProfile(length(fract(p) - centre))", stars)
+        self.assertIn("* 0.5 + 0.25;", stars)
+        self.assertNotIn("noise(", stars)
+        profile = compact(body(shader, "float starProfile("))
+        # Evaluate the production scalar profile, including its support boundary.
+        expression = re.fullmatch(r"return (.*);", profile).group(1)
+
+        def smoothstep(low, high, value):
+            t = min(1.0, max(0.0, (value - low) / (high - low)))
+            return t * t * (3.0 - 2.0 * t)
+
+        def sample(radius):
+            return eval(expression, {"__builtins__": {}},
+                        {"radius": radius, "smoothstep": smoothstep})
+
+        self.assertEqual(sample(0.0), 1.0)
+        previous = 1.0
+        for index in range(1, 101):
+            value = sample(index * 0.003)
+            self.assertGreaterEqual(value, 0.0)
+            self.assertLessEqual(value, previous)
+            previous = value
+        for radius in (0.18, 0.25, 0.5, 1.0):
+            self.assertEqual(sample(radius), 0.0)
+        self.assertGreater(sample(0.09), 0.0)
+
+    def test_aurora_and_stars_share_cloud_transmittance(self):
+        shader = read(ROOT / "res/shaders/skybox.frag")
+        main = body(shader, "void main()")
+        cloud = main.index("skyColor = renderClouds(viewDir, skyColor, dayFactor);")
+        for layer in ("renderAurora(viewDir, dayFactor)", "renderStars(viewDir, nightFactor)"):
+            self.assertEqual(main.count(layer), 1)
+            self.assertLess(main.index("skyColor += " + layer), cloud)
+        clouds = body(shader, "vec3 renderClouds(")
+        self.assertIn("return mix(baseColor, cloudColor, alpha);", clouds)
+        self.assertIn("return baseColor;", clouds)
+
+    def test_cloud_opacity_attenuates_each_celestial_contribution(self):
+        shader = read(ROOT / "res/shaders/skybox.frag")
+        main = body(shader, "void main()")
+        # Consume the production order and composite expression. Moving aurora
+        # after clouds must change these numeric results, even for partial cover.
+        layers = re.findall(r"skyColor\s*(\+=|=)\s*(renderStars|renderAurora|renderClouds)\([^;]*;",
+                            main)
+        self.assertEqual(sorted(layers),
+                         sorted((("+=", "renderStars"), ("+=", "renderAurora"),
+                                 ("=", "renderClouds"))))
+        clouds = compact(body(shader, "vec3 renderClouds("))
+        composite = re.search(r"return ([^;]+);$", clouds).group(1)
+
+        def render(stars, aurora, opacity):
+            color = .02
+            for _, layer in layers:
+                if layer == "renderClouds":
+                    color = eval(composite, {"__builtins__": {}},
+                                 dict(baseColor=color, cloudColor=.04, alpha=opacity,
+                                      mix=lambda a, b, t: a * (1 - t) + b * t))
+                else:
+                    color += stars if layer == "renderStars" else aurora
+            return color
+
+        # Five opacities * four layer combinations: clear, partial and opaque
+        # cover, both zero and independent nonzero layer controls, all bounded.
+        for opacity in (0, .25, .5, .9, 1):
+            baseline = render(0, 0, opacity)
+            for stars, aurora in ((0, 0), (.3, 0), (0, .7), (.3, .7)):
+                with self.subTest(opacity=opacity, stars=stars, aurora=aurora):
+                    self.assertAlmostEqual(render(stars, aurora, opacity) - baseline,
+                                           (stars + aurora) * (1 - opacity))
+
+    def test_stellar_neighbourhood_sharpening_cannot_dig_a_dark_ring(self):
+        shader = read(ROOT / "res/shaders/taau_resolve.frag")
+        helper = compact(body(shader, "vec3 sharpenLuma("))
+        self.assertIn("const vec3 weights = vec3(0.2126, 0.7152, 0.0722);", helper)
+        self.assertIn("float luminance = dot(color, weights);", helper)
+        self.assertIn("float detail = luminance - dot(mean, weights);", helper)
+        gain = re.search(r"float gain = ([^;]+);", helper).group(1)
+        result = re.search(r"return ([^;]+);$", helper).group(1)
+        self.assertIn("vec3 delta = color * (gain - 1.0);", helper)
+        self.assertIn("fraction = min(fraction, (upper[channel] - color[channel]) / delta[channel]);", helper)
+        self.assertIn("fraction = min(fraction, (lower[channel] - color[channel]) / delta[channel]);", helper)
+        main = compact(body(shader, "void main()"))
+        self.assertIn("resolved = sharpenLuma(resolved, mean, nmin, nmax);", main)
+        # Grey stellar neighbourhoods make dot(color, weights) equal color.
+        # The dark neighbour's mean includes one bright star among nine taps.
+        # Test both that neighbour and the peak, including zero background/HDR.
+        for background, peak in ((0, 1), (.02, 1), (.1, 4)):
+            mean = (8 * background + peak) / 9
+            for color in (background, peak):
+                for sharpness in (0, .25, 1):
+                    scope = dict(color=color, luminance=color, detail=color - mean,
+                                 u_sharpness=sharpness, lower=background, upper=peak,
+                                 max=max, clamp=lambda x, lo, hi: min(hi, max(lo, x)))
+                    scope["gain"] = eval(gain, {"__builtins__": {}}, scope)
+                    # Grey taps share one channel value; mirror the shader's
+                    # per-channel bound on the shared adjustment.
+                    delta = color * (scope["gain"] - 1.0)
+                    fraction = 1.0
+                    if delta > 0.0:
+                        fraction = min(fraction, (peak - color) / delta)
+                    elif delta < 0.0:
+                        fraction = min(fraction, (background - color) / delta)
+                    scope["fraction"] = fraction
+                    actual = eval(result, {"__builtins__": {}}, scope)
+                    with self.subTest(background=background, color=color, sharpness=sharpness):
+                        self.assertGreaterEqual(actual, background)
+                        self.assertLessEqual(actual, peak)
+
+class NightLightingSourceTests(unittest.TestCase):
+    def test_frame_scan_pins_override_live_clock_before_the_rendered_capture(self):
+        source = read(ROOT / 'src/luminumbra_client/main_client.cpp')
+        signature = 'if (g_app.capture.frame_scan_active && g_camera)'
+        pin = body(source, signature)
+        self.assertIn('renderPipeline.set_time_of_day(0.04f);', pin)
+        self.assertIn('g_camera->Position = glm::vec3(8.0f, 24.0f, 8.0f);', pin)
+        self.assertIn('g_camera->updateCameraVectors();', pin)
+        self.assertNotIn('frame_scan_settle', pin)
+        self.assertNotIn('render_uploads_settled', pin)
+        position = source.index(signature)
+        rendered = source.index('renderPipeline.render_frame(', position)
+        captured = source.index('frame_scan_manifest =', rendered)
+        self.assertLess(source.index('renderPipeline.set_world_clock(gameSession->GetWorldClock())'), position)
+        self.assertLess(source.index('renderPipeline.set_time_of_day_tick(sim_tick)'), position)
+        pin_end = source.index('{', position) + len(pin) + 2
+        self.assertNotIn('set_time_of_day(', source[pin_end:rendered])
+        self.assertLess(rendered, captured)
+
+    def test_shipping_terrain_and_foliage_share_lunar_inputs_and_exposure_cap(self):
+        source = (ROOT / 'src/luminumbra_client/rendering/RenderPipeline.cpp').read_text(encoding='utf-8')
+        for name, following in (('make_foliage_context', 'make_lighting_context'),
+                                ('make_lighting_context', 'make_skybox_context')):
+            body = source.split('RenderContext RenderPipeline::' + name + '(', 1)[1].split(
+                'RenderContext RenderPipeline::' + following + '(', 1)[0]
+            self.assertIn('ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor)', body)
+            self.assertIn('ctx.moon_illumination = m_moonIllumination', body)
+            self.assertIn('m_auto_exposure_metered && m_metered_valid', body)
+            self.assertIn('ctx.exposure = SelectRenderExposure(', body)
+            self.assertIn('MoonScaledAutoExposure(', body)
+            self.assertIn('-m_sun.direction.y, m_moonIllumination, m_moonUpFactor)', body)
+        self.assertIn('NightAmbientColor(m_moonIllumination, m_moonUpFactor)', source)
+        self.assertNotIn('kStarlightFrac', source)
+
+    def test_twilight_floor_follows_ambient_tints_and_precedes_exposure(self):
+        source = read(RENDERING / 'RenderPipeline.cpp')
+        update = body(source, 'void RenderPipeline::update_time_of_day(')
+        floor = ('m_skyAmbientColor = glm::max(m_skyAmbientColor, '
+                 'Rendering::TwilightAmbientFloor(sun_up_factor));')
+        self.assertIn(floor, compact(update))
+        floor_position = compact(update).index(floor)
+        self.assertLess(compact(update).index('m_skyAmbientColor *= (amb_lum / new_lum);'),
+                        floor_position)
+        self.assertLess(floor_position, compact(update).index('m_scene_exposure ='))
+        # No later tint or assignment may undo the floor before exposure is chosen.
+        suffix = compact(update)[floor_position + len(floor):]
+        self.assertNotIn('m_skyAmbientColor', suffix.split('m_scene_exposure =', 1)[0])
+
+    def test_forward_and_deferred_keys_use_the_scaled_radiance(self):
+        for filename in ('lighting_pass.frag', 'foliage.frag'):
+            source = (ROOT / 'res/shaders' / filename).read_text(encoding='utf-8')
+            self.assertIn('const float kMoonKeyScale = 0.16;', source)
+            self.assertIn('u_moonRadiance *', source)
+            self.assertIn('kMoonKeyScale * u_moonIllum * SUN_IRRADIANCE_SCALE', source)
+            self.assertNotIn('const vec3 kMoonColor', source)
+        foliage = (ROOT / 'res/shaders/foliage.frag').read_text(encoding='utf-8')
+        self.assertIn('color *= mix(1.0, u_exposure, nightFactor);', foliage)
+        source = (ROOT / 'src/luminumbra_client/rendering/passes/FoliagePass.cpp').read_text(encoding='utf-8')
+        for field, uniform in (('moon_radiance', 'u_moonRadiance'),
+                               ('moon_illumination', 'u_moonIllum'), ('exposure', 'u_exposure')):
+            self.assertIn(f'.{field} = glGetUniformLocation(program, "{uniform}")', source)
+            self.assertIn(f'm_draw_uniforms.{field}', source)
+            self.assertIn(f'ctx.{field}', source)
+
+    def test_foliage_retains_shared_twilight_and_starlight_ambient(self):
+        foliage = (ROOT / 'res/shaders/foliage.frag').read_text(encoding='utf-8')
+        deferred = (ROOT / 'res/shaders/lighting_pass.frag').read_text(encoding='utf-8')
+        self.assertIn('float ambientLum = max(dot(u_ambientColor, LUMA), 0.0);', foliage)
+        self.assertNotIn('ambient *= (1.0 - nightFactor);', foliage)
+        self.assertNotIn('ambient *= (1.0 - nightFactor);', deferred)
+        self.assertIn('ambient *= (1.0 - 0.9 * lightLoss);', foliage)
+        # Both paths consume the bounded CPU ambient; weather may attenuate it,
+        # but the disappearance of the solar key must never erase it entirely.
+        self.assertIn('vec3 ambient = (ambientDiffuse + ambientSpecular) * ao * skyVis;', deferred)
+
+
+
+class UniformCacheWiring(unittest.TestCase):
+    def test_location_hit_has_one_container_lookup_and_misses_remain_cached(self):
+        source = read(RENDERING / "Shader.cpp")
+        lookup = body(source, "GLint Shader::getUniformLocation(")
+        # Container access is the work oracle; glGetUniformLocation alone cannot
+        # distinguish the old double-probe hit from the retained-iterator hit.
+        self.assertEqual(lookup.count("m_uniformLocationCache.find("), 1)
+        self.assertNotRegex(lookup, r"m_uniformLocationCache\s*(?:\[|\.at\s*\()")
+        self.assertRegex(lookup, r"return\s+\w+->second\s*;")
+        self.assertEqual(lookup.count("glGetUniformLocation("), 1)
+        self.assertRegex(lookup, r"m_uniformLocationCache\.(?:try_)?emplace\(std::move\(owned_name\), location\)")
+        self.assertIn("m_uniformLocationCache.clear();", body(source, "bool Shader::Reload("))
+        gbuffer = read(RENDERING / "passes/GBufferPass.cpp")
+        for key in ("candidatePath", "basePath", "mesh_info.meshPath"):
+            self.assertNotRegex(gbuffer, r"m_(?:skinnedMeshCache|meshCache)\s*\[\s*"
+                                + re.escape(key) + r"\s*\]")
+
+    def test_indexed_names_are_built_inside_generation_cache_factories(self):
+        for filename in ("LightingPass.cpp",):
+            source = read(RENDERING / "passes" / filename)
+            # All decimal conversions in these passes must live in a cache
+            # factory. This also catches prefixes/suffixes built before setters.
+            factories = re.findall(r"\.Get\([^;]*?\[\]\(std::size_t index\)\s*\{(.*?)\}\);",
+                                   source, flags=re.S)
+            self.assertTrue(factories, filename)
+            self.assertEqual(source.count("std::to_string("),
+                             sum(factory.count("std::to_string(") for factory in factories), filename)
+        lighting = read(RENDERING / "passes/LightingPass.cpp")
+        self.assertIn("lighting_shader->ProgramGeneration()", lighting)
+        self.assertIn("m_lightning_overlay_shader->ProgramGeneration()", lighting)
+        self.assertIn("m_uniform_names->contribution = {};", lighting)
+        self.assertIn("m_uniform_names->normal = {};", lighting)
+        self.assertIn("m_uniform_names->flashes.Reset();", lighting)
+        self.assertIn("m_uniform_names->bolts.Reset();", lighting)
+        ssao = read(RENDERING / "passes/SsaoPass.cpp")
+        # The legacy kernel is one array upload by a location resolved once per program
+        # generation: no per-element names, no per-frame name strings.
+        self.assertNotIn("std::to_string(", ssao)
+        self.assertNotIn("m_sample_names", ssao)
+        self.assertIn("ResolvePassUniformLocations( m_sample_location, *m_ssao.ssaoShader,", compact(ssao))
+        self.assertIn("m_sample_location.Reset();", body(ssao, "void SsaoPass::init_shaders("))
+        self.assertIn("m_sample_location.Reset();", body(ssao, "void SsaoPass::reset_shaders("))
+        self.assertEqual(ssao.count("glUniform3fv("), 1)
+
+
+class AerialIlluminationTests(unittest.TestCase):
+    """Pin the CPU mirror to the shipping mist and extinction expressions."""
+
+    def test_mist_density_and_colour_each_have_one_day_envelope(self):
+        shader = read(ROOT / 'res/shaders/volumetric_lighting.frag')
+        mirror = read(ROOT / 'src/luminumbra_client/rendering/FarWorldFog.h')
+        self.assertIn('vec3 litValleyMist(', shader)
+        mist = compact(body(shader, 'vec3 litValleyMist('))
+        self.assertEqual(mist, 'const vec3 weights = vec3(0.2126, 0.7152, 0.0722); '
+                         'vec3 pale = mix(vec3(0.82, 0.84, 0.90), hue, 0.35); '
+                         'float illumination = max(dot(inscatter, weights), 0.0); '
+                         'return pale * min(1.0, illumination / max(dot(pale, weights), 1e-4));')
+        self.assertEqual(compact(body(shader, 'float aerialLitOpacity(')),
+                         'return smoothstep(0.01, 0.08, skyLuminance);')
+        self.assertIn('illumination / std::max(glm::dot(pale, weights), 1e-4f)', mirror)
+        self.assertIn('(sky_luminance - 0.01f) / (0.08f - 0.01f)', mirror)
+        main = compact(body(shader, 'void main()'))
+        self.assertEqual(main.count('groundFog *= clamp(u_skyDayFactor, 0.0, 1.0);'), 1)
+        self.assertIn('std::clamp(sky_day_factor, 0.0f, 1.0f)', mirror)
+        self.assertEqual(main.count('inscatter *= clamp(u_skyDayFactor, 0.0, 1.0);'), 1)
+        self.assertIn('float skyLuminance = dot(inscatter, vec3(0.2126, 0.7152, 0.0722));', main)
+        self.assertIn('vec3 mistColor = litValleyMist(inscatter, aHue);', main)
+        self.assertEqual(main.count('fog *= aerialLitOpacity(skyLuminance);'), 1)
+        composition = main.index('FragColor = composeFinalFog(')
+        self.assertLess(main.index('fog *= aerialLitOpacity(skyLuminance);'), composition)
+        self.assertNotRegex(main[composition:], r'FragColor\s*(?:\.a)?\s*\*=')
+        self.assertNotIn('mediaLuminance', main)
+        compose = compact(body(mirror, 'inline glm::vec4 ComposeFinalFog('))
+        self.assertLess(compose.index('analytic_fog *= AerialLitOpacity(sky_luminance);'),
+                        compose.index('float fog = std::min(analytic_fog, cap);'))
+        self.assertLess(compose.index('fog = out_fog;'),
+                        compose.index('fog = 1.0f - (1.0f - fog) * AerialOuterFade(raw_ray_distance);'))
+        # Ensure the registered native tests consume the mirror and production
+        # shader, including both composition modes and depth conventions.
+        native = read(ROOT / 'test/rendering/render_capture_test.cpp')
+        gpu = read(ROOT / 'test/rendering/FarWorldFogGl_test.cpp')
+        self.assertIn('TEST(AerialIllumination, MistCannotAddLightAndUnlitCompositeIsNeutral)', native)
+        self.assertIn('R::LitValleyMist(', native)
+        self.assertIn('R::AerialLitOpacity(', native)
+        self.assertIn('ProductionMistUsesSkyLightAndNightExtinctionIsNeutral', gpu)
+        self.assertIn('AnalyticGatePrecedesFroxelCompositionAndOuterFade', native)
+        self.assertIn('ProductionNightRetainsOuterFadeAndFroxelOpacity', gpu)
+        self.assertIn('EXPECT_GE(twilight / sunset, .40f);', gpu)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,7 @@
 name: Performance observations
+# Bind qualification dispatch inputs before jobs exist, for idempotent release evidence requests.
+# Other events keep their default titles: pull request title, push commit message, workflow name.
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture && format('Qualification capture {0}', inputs.expected_sha) || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
 
 on:
   pull_request:
@@ -157,7 +160,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2025, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -177,6 +180,7 @@ jobs:
           python tools/perf/test_render_runner_evidence.py
           python tools/perf/test_render_budget.py
           python tools/perf/test_check_gl_debug_log.py
+          python tools/perf/test_check_shader_cache_evidence.py
           python tools/perf/test_summarize_process_receipts.py
           python tools/ci/test_validate_performance_measurement.py
           python tools/ci/test_qualification_capture.py
@@ -235,13 +239,13 @@ jobs:
         # and generated synthetic assets; the contract job needs neither.
         run: |
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
-            xvfb-run -a ctest --preset perf --no-tests=error \
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --preset perf --no-tests=error \
               -R '^(RenderTraversalIntegrated|RenderWorkloadSaveLoadIntegrated|RenderWorkloadNoAudioIntegrated|RenderBenchmarkStreamRadiusRefusal|RenderEscapingAudioRefusal|RenderAbsoluteTextureRefusal|RenderParentRelativeTextureRefusal|RenderSceneConfigSeparateRefusal|RenderSceneConfigAssignmentRefusal|RenderExistingWorldOptionFormsRefusal|RenderTraversalDurationOptionFormsRefusal|RenderCaptureOptionMissingValuesRefusal|RenderTraversalOwnerOptionFormsRefusal|RenderBenchmarkImplicitCreationFailure|RenderBenchmarkMeasuredFrameBounds|RenderBenchmarkIsolationSubmission|RenderBenchmarkOverrideCollection|RenderTraversalEmbeddedPresetRefusal)$' \
               --output-on-failure
       - name: Measure preview frame
         run: |
           env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 LIBGL_ALWAYS_SOFTWARE=1 \
-            xvfb-run -a ctest --preset perf --no-tests=error \
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" ctest --preset perf --no-tests=error \
               -R '^WorldgenPreviewTest\.(PerFrameRenderProducesComparableObservation|ResolvedShippingHillsRendersWithDefaultTemporalPresentation)$' \
               --output-on-failure --output-junit performance.junit.xml
       - name: Validate measurement evidence
@@ -301,10 +305,37 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: head
+          # The merge base below needs the history connecting the candidate to
+          # the target branch; a depth-1 checkout cannot compute it.
+          fetch-depth: 0
+      # A pull request is compared against the commit its branch left the
+      # target branch from, so only the PR's own changes separate the two
+      # builds. The target-branch tip would also charge the PR with every
+      # later target-branch speedup or slowdown. Push events keep the pushed
+      # range's before commit.
+      - name: Resolve comparison base
+        id: comparison-base
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TIP_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          sha="$TIP_SHA"
+          if [ "$EVENT_NAME" = pull_request ]; then
+            git -C head fetch --no-tags origin "$TIP_SHA"
+            sha=$(git -C head merge-base "$TIP_SHA" "$HEAD_SHA")
+          fi
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "comparison base is not a commit id: $sha" >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "server-smoke: comparing candidate $HEAD_SHA against base $sha (target tip $TIP_SHA)." >> "$GITHUB_STEP_SUMMARY"
       - name: Check out base
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
+          ref: ${{ steps.comparison-base.outputs.sha }}
           path: base
       - name: Install build dependencies
         timeout-minutes: 25
@@ -319,7 +350,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ccache
-          key: perf-paired-linux-x64-gcc-${{ github.event.pull_request.base.sha || github.event.before }}-${{ github.event.pull_request.head.sha || github.sha }}
+          key: perf-paired-linux-x64-gcc-${{ steps.comparison-base.outputs.sha }}-${{ github.event.pull_request.head.sha || github.sha }}
           restore-keys: perf-paired-linux-x64-gcc-
       - name: Prepare explicit common comparison workload
         run: |
@@ -366,7 +397,7 @@ jobs:
           python3 head/tools/perf/perf.py run \
             --workload server-smoke --workload-version 1 --layer end-to-end \
             --preset perf --build-manifest build/base/performance-build.json \
-            --commit "${{ github.event.pull_request.base.sha || github.event.before }}" \
+            --commit "${{ steps.comparison-base.outputs.sha }}" \
             --mode observation --warmup 1 --samples 10 --timeout 180 \
             --parameter ticks=30 --parameter surface_radius=1 \
             --parameter collision_radius=1 --parameter seed=1337 \
@@ -420,7 +451,7 @@ jobs:
           python3 head/tools/perf/perf.py run \
             --workload server-smoke --workload-version 1 --layer end-to-end \
             --preset perf --build-manifest build/base/performance-build.json \
-            --commit "${{ github.event.pull_request.base.sha || github.event.before }}" \
+            --commit "${{ steps.comparison-base.outputs.sha }}" \
             --mode observation --warmup 1 --samples 10 --timeout 180 \
             --parameter ticks=30 --parameter surface_radius=1 \
             --parameter collision_radius=1 --parameter seed=1337 \
@@ -488,7 +519,7 @@ jobs:
           python3 head/tools/perf/perf.py run \
             --workload water-smoke --workload-version 1 --layer simulation \
             --preset perf --build-manifest build/base/performance-build.json \
-            --commit "${{ github.event.pull_request.base.sha || github.event.before }}" \
+            --commit "${{ steps.comparison-base.outputs.sha }}" \
             --mode observation --warmup 1 --samples 10 --timeout 300 \
             --parameter ticks=300 --parameter surface_radius=2 \
             --parameter collision_radius=1 --parameter seed=1337 \
@@ -546,7 +577,7 @@ jobs:
           python3 head/tools/perf/perf.py run \
             --workload water-smoke --workload-version 1 --layer simulation \
             --preset perf --build-manifest build/base/performance-build.json \
-            --commit "${{ github.event.pull_request.base.sha || github.event.before }}" \
+            --commit "${{ steps.comparison-base.outputs.sha }}" \
             --mode observation --warmup 1 --samples 10 --timeout 300 \
             --parameter ticks=300 --parameter surface_radius=2 \
             --parameter collision_radius=1 --parameter seed=1337 \
@@ -675,7 +706,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ccache
-          key: perf-paired-linux-x64-gcc-${{ github.event.pull_request.base.sha || github.event.before }}-${{ github.event.pull_request.head.sha || github.sha }}
+          key: perf-paired-linux-x64-gcc-${{ steps.comparison-base.outputs.sha }}-${{ github.event.pull_request.head.sha || github.sha }}
 
   qualification-capture:
     name: Simulation budget qualification / candidate

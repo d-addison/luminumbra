@@ -1,6 +1,9 @@
 #include "luminumbra_client/rendering/Camera.h"
+#include "luminumbra_client/rendering/ExposureModel.h"
 #include "luminumbra_client/rendering/FarWorldDepthPosition.h"
 #include "luminumbra_client/rendering/FarWorldFog.h"
+#include "luminumbra_client/rendering/SunLightModel.h"
+#include "luminumbra_client/rendering/TimeOfDayModel.h"
 #include "luminumbra_client/rendering/passes/PlantProcgenPass.h"
 #include "rendering/Shader.h"
 
@@ -122,6 +125,14 @@ protected:
         }
         shader->setMat4("u_inverseView", glm::mat4(1));
         shader->setVec3("u_viewPos", glm::vec3(0));
+        if (std::string(fragment) == "volumetric_lighting.frag") {
+            // Composition fixtures use fully lit analytic media by default.
+            Input(*shader,
+                  "u_skyViewLut",
+                  GL_RGBA32F,
+                  GL_RGBA,
+                  std::vector<glm::vec4>(extent * extent, glm::vec4(.1f, .1f, .1f, 1)));
+        }
         return shader;
     }
 
@@ -188,6 +199,278 @@ protected:
     std::map<std::string, int> units;
 };
 
+TEST_F(FarWorldFogGl, ProductionMistUsesSkyLightAndNightExtinctionIsNeutral) {
+    auto program = Production("volumetric_lighting.frag");
+    ASSERT_TRUE(program->IsValid());
+    auto& shader = *program;
+    Input(shader,
+          "u_transmittanceLut",
+          GL_RGBA32F,
+          GL_RGBA,
+          std::vector<glm::vec4>(extent * extent, glm::vec4(1)));
+    const auto projection = ReversedZPerspective(glm::radians(45.0f), 1, .1f, 2000);
+    shader.setMat4("u_inverseProjection", glm::inverse(projection));
+    Depth(shader, "gDepth", std::vector<float>(extent * extent, DepthAt(500, 2000)));
+    shader.setFloat("u_aerialDensity", .00045f);
+    shader.setFloat("u_inscatterStrength", 60);
+    shader.setVec3("u_sunDirection", 0, 1, 0);
+    float sunset = 0;
+    float twilight = 0;
+    // Eight fixed solar states, two mist densities, both depth/composition paths.
+    for (const float degrees : {24.4f, 20.0f, 8.0f, 2.0f, -2.0f, -5.0f, -16.3f, -30.9f}) {
+        const float elevation = std::sin(glm::radians(degrees));
+        const float day = glm::smoothstep(-.22f, .34f, elevation);
+        shader.setFloat("u_sunCosZenith", elevation);
+        shader.setFloat("u_skyDayFactor", day);
+        const float sky = degrees == -5.0f ? .001f : .004f;
+        Input(shader,
+              "u_skyViewLut",
+              GL_RGBA32F,
+              GL_RGBA,
+              std::vector<glm::vec4>(extent * extent, glm::vec4(sky, sky, sky, 1)));
+        const float radiance = sky * 60 * day;
+        const float mapped = std::pow(radiance * (2.51f * radiance + .03f) /
+                                          (radiance * (2.43f * radiance + .59f) + .14f),
+                                      1.0f / 2.2f);
+        for (const float density : {0.0f, .022f}) {
+            shader.setFloat("u_groundFogDensity", density);
+            for (const bool ladder : {false, true}) {
+                shader.setInt("u_farWorldLadder", ladder ? 1 : 0);
+                for (const bool froxel_on : {false, true}) {
+                    shader.setInt("u_volumetricMode", froxel_on ? 1 : 0);
+                    const auto actual = Draw();
+                    const float luma =
+                        glm::dot(glm::vec3(actual), glm::vec3(.2126f, .7152f, .0722f));
+                    EXPECT_LE(luma, mapped + 2e-5f);
+                    const float ground_fog = ValleyMistDensity(500, density, 1, elevation, day);
+                    const float expected_alpha =
+                        std::max(1 - std::exp(-500 * .00045f), std::min(ground_fog, .9f)) *
+                        AerialLitOpacity(radiance);
+                    EXPECT_NEAR(actual.a, expected_alpha, 2e-5f);
+                    // Independent devel envelope: colour bounds alone cannot
+                    // prevent a bright, opaque twilight veil. Red without the gate.
+                    if (degrees >= -5 && degrees <= 8) {
+                        const float devel_mist = (1 - std::exp(-500 * density)) *
+                                                 (1 - glm::smoothstep(.08f, .42f, elevation)) * day;
+                        const float devel_alpha =
+                            std::max(1 - std::exp(-500 * .00045f), std::min(devel_mist, .9f));
+                        EXPECT_LE(actual.a, devel_alpha + 2e-5f);
+                    }
+                    const auto mist = LitValleyMist(glm::vec3(mapped), glm::vec3(1));
+                    const auto expected_color = glm::mix(
+                        glm::vec3(mapped), mist, std::clamp(ground_fog / .9f, 0.0f, 1.0f) * .7f);
+                    for (int channel = 0; channel < 3; ++channel) {
+                        EXPECT_NEAR(actual[channel], expected_color[channel], 2e-5f);
+                    }
+                    if (degrees >= 20) {
+                        const auto legacy_color =
+                            glm::mix(glm::vec3(mapped),
+                                     glm::mix(glm::vec3(.82f, .84f, .90f), glm::vec3(1), .35f),
+                                     std::clamp(ground_fog / .9f, 0.0f, 1.0f) * .7f);
+                        const float change = glm::dot(glm::abs(glm::vec3(actual) - legacy_color),
+                                                      glm::vec3(.2126f, .7152f, .0722f)) *
+                                             actual.a;
+                        EXPECT_LE(change, 3.0f / 255.0f);
+                    }
+                    const float ground = degrees == -5.0f ? 48.9f / 255.0f : 100.0f / 255.0f;
+                    const float composed = ground * (1 - actual.a) + luma * actual.a;
+                    if (day == 0) {
+                        EXPECT_EQ(actual.a, 0);
+                        EXPECT_EQ(composed, ground);
+                    }
+                    if (density > 0 && !ladder && !froxel_on && degrees == 2) {
+                        sunset = composed;
+                    }
+                    if (density > 0 && !ladder && !froxel_on && degrees == -5) {
+                        twilight = composed;
+                    }
+                }
+            }
+        }
+    }
+    ASSERT_GT(sunset, 0);
+    EXPECT_GE(twilight / sunset, .40f);
+    // Emitting media retain their own opacity even with very weak night light.
+    shader.setFloat("u_skyDayFactor", 0);
+    shader.setInt("u_farWorldLadder", 1);
+    shader.setInt("u_volumetricMode", 1);
+    Bind(shader,
+         "u_froxelIntegrated",
+         Texture(GL_TEXTURE_3D,
+                 GL_RGBA32F,
+                 GL_RGBA,
+                 std::vector<glm::vec4>(extent * extent * 4, glm::vec4(.001f, .001f, .001f, .5f))
+                     .data()),
+         GL_TEXTURE_3D);
+    const auto emitting = Draw();
+    EXPECT_NEAR(emitting.a, .5f, 2e-5f);
+    EXPECT_GT(emitting.r, 0);
+}
+
+TEST_F(FarWorldFogGl, ProductionNightRetainsOuterFadeAndFroxelOpacity) {
+    auto program = Production("volumetric_lighting.frag");
+    ASSERT_TRUE(program->IsValid());
+    auto& shader = *program;
+    shader.setFloat("u_skyDayFactor", 0);
+    shader.setFloat("u_aerialDensity", .002f);
+    shader.setMat4("u_inverseProjection",
+                   glm::inverse(ReversedZPerspective(glm::radians(45.0f), 1, .1f, 32768)));
+    // Bounded product: two volumes, both composition/depth paths, four ranges.
+    for (const float transmittance : {1.0f, .5f}) {
+        const glm::vec4 volume(.001f, .001f, .001f, transmittance);
+        Bind(shader,
+             "u_froxelIntegrated",
+             Texture(GL_TEXTURE_3D,
+                     GL_RGBA32F,
+                     GL_RGBA,
+                     std::vector<glm::vec4>(extent * extent * 4, volume).data()),
+             GL_TEXTURE_3D);
+        for (const bool froxel_on : {false, true}) {
+            shader.setInt("u_volumetricMode", froxel_on ? 1 : 0);
+            for (const bool ladder : {false, true}) {
+                shader.setInt("u_farWorldLadder", ladder ? 1 : 0);
+                for (const float distance : {500.0f, .95f * 16384, 16384.0f, 17000.0f}) {
+                    SCOPED_TRACE(::testing::Message() << transmittance << ' ' << froxel_on << ' '
+                                                      << ladder << ' ' << distance);
+                    Depth(shader,
+                          "gDepth",
+                          std::vector<float>(extent * extent, DepthAt(distance, 32768)));
+                    const auto actual = Draw();
+                    const auto expected = ComposeFinalFog(
+                        1, glm::vec3(0), froxel_on, volume, distance, ladder, .94f, 0);
+                    Near(actual, expected, 2e-4f);
+                    if (ladder && distance >= 16384) {
+                        EXPECT_GE(actual.a, .95f);
+                    }
+                    if (distance == 500 && !froxel_on) {
+                        EXPECT_EQ(actual.a, 0);
+                    }
+                    if (distance == 500 && froxel_on) {
+                        EXPECT_NEAR(actual.a, 1 - transmittance, 2e-5f);
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_F(FarWorldFogGl, ProductionMoonlitGroundIsDimAndKeepsMaterialChroma) {
+    auto program = Production("lighting_pass.frag");
+    ASSERT_TRUE(program->IsValid());
+    auto& shader = *program;
+    const std::array<glm::vec3, 2> albedos{{{.18f, .10f, .025f}, {.025f, .18f, .015f}}};
+    const glm::vec3 weights(.2126f, .7152f, .0722f);
+    Input(shader,
+          "gPosition",
+          GL_RGB32F,
+          GL_RGB,
+          std::vector<glm::vec3>(extent * extent, {0, 0, -10}));
+    Input(shader,
+          "gNormalMaterial",
+          GL_RGBA32F,
+          GL_RGBA,
+          std::vector<glm::vec4>(extent * extent, {.5f, 1, 0, 0}));
+    Input(shader, "u_ssao", GL_R32F, GL_RED, std::vector<float>(extent * extent, 1));
+    shader.setFloat("u_saturation", 1.30f);
+    shader.setFloat("u_contrast", 1.42f);
+    shader.setVec3("u_lightWarmth", 1.06f, 1, .92f);
+    shader.setVec3("u_shadowTint", .88f, .96f, 1.14f);
+    shader.setVec3("u_highlightTint", 1.14f, 1.04f, .84f);
+    shader.setFloat("u_splitToneStrength", .55f);
+    shader.setVec3("u_sun.direction", 0, -1, 0);
+    shader.setVec3("u_sun.color", glm::vec3(0));
+    for (int index = 0; index < 4; ++index) {
+        shader.setMat4("u_lightSpaceMatrices[" + std::to_string(index) + "]", glm::mat4(1));
+    }
+    const auto projection = ReversedZPerspective(glm::radians(45.0f), 1, .1f, 2000);
+    shader.setMat4("u_gbufferInverseProjection", glm::inverse(projection));
+    Depth(shader, "u_sceneDepth", std::vector<float>(extent * extent, DepthAt(10, 2000)));
+    // Bounded product: two saturated materials, both position backends,
+    // live/tagged distant receivers, three lunar elevations and three phases.
+    // Draw the actual shipped grade/BRDF for all 72 night stimuli.
+    for (const auto& albedo : albedos) {
+        Input(shader,
+              "gAlbedoRoughness",
+              GL_RGBA32F,
+              GL_RGBA,
+              std::vector<glm::vec4>(extent * extent, glm::vec4(albedo, 1)));
+        for (const bool ladder : {false, true}) {
+            shader.setInt("u_farWorldLadder", ladder ? 1 : 0);
+            for (const bool distant : {false, true}) {
+                Input(shader,
+                      "gMetallicAO",
+                      GL_RG32F,
+                      GL_RG,
+                      std::vector<glm::vec2>(extent * extent, {0, distant ? -2.0f : 1.0f}));
+                // Compare the same material, receiver and grade at +24 degrees,
+                // using the production daylight hue, ambient and automatic exposure.
+                const float day_up = std::sin(glm::radians(24.0f));
+                shader.setVec3("u_sun.direction", std::sqrt(1 - day_up * day_up), -day_up, 0);
+                shader.setVec3("u_sun.color",
+                               SunBaseHue() * SunIrradiance(glm::vec3(1), glm::vec3(1), day_up));
+                shader.setVec3("u_skyAmbientColor", glm::vec3(.1f, .15f, .2f) * glm::pi<float>());
+                shader.setFloat("u_exposure", AutoExposureForElevation(day_up));
+                const float day_luma = 255 * glm::dot(glm::vec3(Draw()), weights);
+                ASSERT_GT(day_luma, 0);
+                shader.setVec3("u_sun.direction", 0, -1, 0);
+                shader.setVec3("u_sun.color", glm::vec3(0));
+                glm::vec4 moonless(0);
+                for (const float phase : {0.0f, .5f, 1.0f}) {
+                    for (const float moon_up : {-1.0f, .35f, 1.0f}) {
+                        SCOPED_TRACE(::testing::Message()
+                                     << albedo.r << ' ' << albedo.g << ' ' << ladder << ' '
+                                     << distant << ' ' << phase << ' ' << moon_up);
+                        shader.setVec3("u_moonDir", std::sqrt(1 - moon_up * moon_up), -moon_up, 0);
+                        shader.setVec3("u_moonRadiance",
+                                       MoonKeyRadiance({.40f, .52f, .92f}, moon_up));
+                        shader.setFloat("u_moonIllum", phase);
+                        shader.setVec3("u_skyAmbientColor", NightAmbientColor(phase, moon_up));
+                        shader.setFloat("u_exposure",
+                                        MoonScaledAutoExposure(1.75f, -1, phase, moon_up));
+                        const auto actual = Draw();
+                        const float luma = 255 * glm::dot(glm::vec3(actual), weights);
+                        if (phase == 0 && moon_up == -1) {
+                            moonless = actual;
+                        }
+                        if (phase == 0 || moon_up < 0) {
+                            Near(actual, moonless, 1e-6f);
+                            // Independent pre-change floor, from the same production
+                            // draw with the lunar radiance explicitly absent.
+                            shader.setVec3("u_moonRadiance", glm::vec3(0));
+                            Near(actual, Draw(), 1e-6f);
+                            EXPECT_GE(luma, 4);
+                            EXPECT_LT(luma, 20);
+                        }
+                        if (phase == 1 && moon_up > 0) {
+                            // Even fully lit lunar ground stays below 40% of this
+                            // material's daylight value; a bright key fails this.
+                            EXPECT_LE(luma, .40f * day_luma);
+                            if (moon_up == 1) {
+                                EXPECT_GE(luma, 28);
+                                if (albedo.g > albedo.r) {
+                                    // At least six display bytes of green chroma:
+                                    // a grey/blue grass response fails this spread.
+                                    EXPECT_GE(255 * (actual.g - std::max(actual.r, actual.b)), 6);
+                                }
+                            }
+                            // Key direction must still affect the result: face the
+                            // same surface away from an equally elevated moon.
+                            shader.setVec3("u_moonDir", 0, 1, 0);
+                            EXPECT_GT(luma, 255 * glm::dot(glm::vec3(Draw()), weights));
+                        }
+                        // Daylight removes every new lunar adjustment exactly.
+                        shader.setVec3("u_sun.color", glm::vec3(1));
+                        const auto daylight = Draw();
+                        shader.setVec3("u_moonRadiance", glm::vec3(0));
+                        Near(Draw(), daylight, 1e-6f);
+                        shader.setVec3("u_sun.color", glm::vec3(0));
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST_F(FarWorldFogGl, ProductionAerialMatchesCompleteCppCompositionAndRawRadialFade) {
     auto program = Production("volumetric_lighting.frag");
     ASSERT_TRUE(program->IsValid());
@@ -248,7 +531,9 @@ TEST_F(FarWorldFogGl, ProductionAerialMatchesCompleteCppCompositionAndRawRadialF
                                                         froxel_on,
                                                         froxel,
                                                         raw,
-                                                        ladder);
+                                                        ladder,
+                                                        .94f,
+                                                        6.0f);
                                     const auto actual = Draw();
                                     Near(actual, expected, 2e-4f);
                                     if (ladder && raw >= 16384) {
@@ -276,6 +561,98 @@ TEST_F(FarWorldFogGl, ProductionAerialMatchesCompleteCppCompositionAndRawRadialF
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+// Isolates analytic aerial perspective from geometry coverage and cast shadows.
+// Native fixed-pose capture must attribute those separate producers if this stays smooth.
+TEST_F(FarWorldFogGl, DuskAuditFogIsContinuousAcrossDistanceAndHeightBoundaries) {
+    auto program = Production("volumetric_lighting.frag");
+    ASSERT_TRUE(program->IsValid());
+    auto& shader = *program;
+    const auto sun = ComputeSunGeometry(.25f, kSeasonalTiltAmplitude);
+    shader.setVec3("u_sunDirection", -sun.direction);
+    shader.setFloat("u_sunCosZenith", sun.upFactor);
+    shader.setFloat("u_skyDayFactor", sun.skyDomeDayFactor);
+    std::vector<glm::vec3> sky(extent * extent);
+    for (int y = 0; y < extent; ++y) {
+        for (int x = 0; x < extent; ++x) {
+            sky[static_cast<std::size_t>(y * extent + x)] =
+                glm::vec3(.003f, .002f, .001f) * (1.0f + static_cast<float>(x + y) / extent);
+        }
+    }
+    const auto lut = Input(shader, "u_skyViewLut", GL_RGB32F, GL_RGB, sky);
+    glTextureParameteri(lut, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTextureParameteri(lut, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    Input(shader,
+          "u_transmittanceLut",
+          GL_RGB32F,
+          GL_RGB,
+          std::vector<glm::vec3>(extent * extent, {.8f, .3f, .1f}));
+    shader.setInt("u_volumetricMode", 0);
+    for (const float yaw : {0.0f, 240.0f}) {
+        SCOPED_TRACE(yaw);
+        Camera camera;
+        camera.Position = {168.0f, 10.0505952835083f, -40.0f};
+        camera.Yaw = yaw;
+        camera.Pitch = 0;
+        camera.Zoom = 75;
+        camera.updateCameraVectors();
+        shader.setVec3("u_viewPos", camera.Position);
+        const auto inverse_view = glm::inverse(camera.GetViewMatrix());
+        for (const bool ladder : {false, true}) {
+            SCOPED_TRACE(ladder);
+            const float plane = ladder ? kFarPlaneMeters : kLegacyFarPlaneMeters;
+            shader.setInt("u_farWorldLadder", ladder ? 1 : 0);
+            shader.setMat4(
+                "u_inverseProjection",
+                glm::inverse(ReversedZPerspective(glm::radians(camera.Zoom), 2.4f, .1f, plane)));
+            shader.setFloat("u_aerialMaxDistance", ladder ? kFarPlaneMeters : 1600.0f);
+            for (const float density : {.00045f, .002f}) {
+                SCOPED_TRACE(density); // Clear and denser weather aerosol.
+                shader.setFloat("u_aerialDensity", density);
+                for (const float boundary : {176.0f, 1600.0f, 2000.0f, 14745.6f, 16384.0f}) {
+                    if (boundary + .02f >= plane) {
+                        continue;
+                    }
+                    SCOPED_TRACE(boundary);
+                    std::array<glm::vec4, 2> samples{};
+                    for (std::size_t side = 0; side < samples.size(); ++side) {
+                        const float distance = boundary + (side == 0 ? -.02f : .02f);
+                        Depth(shader,
+                              "gDepth",
+                              std::vector<float>(extent * extent, DepthAt(distance, plane)));
+                        shader.setMat4("u_inverseView", inverse_view);
+                        samples[side] = Draw();
+                    }
+                    Near(samples[0], samples[1], .002f);
+                    EXPECT_GT(samples[0].a, .01f); // A disabled/empty fog cannot pass.
+                }
+                // Smooth aerosol integration switches formula at |dh|=.001;
+                // valley mist clamps at its top (70 m) and bottom (18 m).
+                for (const float height : {10.300595f, 18.0f, 70.0f}) {
+                    SCOPED_TRACE(height);
+                    std::array<glm::vec4, 2> samples{};
+                    for (std::size_t side = 0; side < samples.size(); ++side) {
+                        auto inverse = inverse_view;
+                        const float target_height = height + (side == 0 ? -.002f : .002f);
+                        // Centre ray at 1600 m: a small slope places terrain at
+                        // either side of the height boundary without moving the eye.
+                        inverse[2] = glm::vec4(
+                            glm::vec3(inverse_view[2]) -
+                                glm::vec3(0, (target_height - camera.Position.y) / 1600.0f, 0),
+                            0);
+                        shader.setMat4("u_inverseView", inverse);
+                        Depth(shader,
+                              "gDepth",
+                              std::vector<float>(extent * extent, DepthAt(1600, plane)));
+                        samples[side] = Draw();
+                    }
+                    Near(samples[0], samples[1], .002f);
+                    EXPECT_GT(samples[0].a, .01f);
                 }
             }
         }
@@ -449,8 +826,11 @@ TEST_F(FarWorldFogGl, ProductionConsumersUseDepthForFarCentersAndAllNeighbors) {
             shader.setVec3("u_pointLights[0].color", glm::vec3(1));
             shader.setFloat("u_pointLights[0].intensity", 1);
             shader.setFloat("u_pointLights[0].radius", 50);
-            shader.setFloat("u_caveSkyMaxDist", 1);
-            shader.setInt("u_caveSkySteps", 4);
+            // Keep poisoned neighbors inside both the thickness band and the
+            // distance falloff; a rejected occluder cannot validate depth reads.
+            shader.setFloat("u_caveSkyMaxDist", 2);
+            shader.setFloat("u_caveThickness", 1.5f);
+            shader.setInt("u_caveSkySteps", 8);
             shader.setFloat("u_caveAmbientFloor", .1f);
         }
         if (ssao) {

@@ -60,7 +60,8 @@
 
 namespace Luminumbra::Replay {
 class QueuedReplayRecorder;
-}
+struct ReplayHeader;
+} // namespace Luminumbra::Replay
 
 namespace Luminumbra::Net {
 
@@ -503,6 +504,9 @@ struct LockstepConfig {
     // Handshake fails. One remote means per-peer and aggregate bounds are identical.
     std::size_t peer_retained_byte_limit = 0;
     std::size_t peer_retained_message_limit = 0;
+    // Immutable fresh boot captured by the authority owner before tick one.
+    // Omission retains legacy diagnostics for engine-generic callers.
+    std::shared_ptr<const Replay::ReplayHeader> replay_header = nullptr;
 };
 
 // Construct the same negotiated Hello for sessions and single-process drivers.
@@ -597,11 +601,15 @@ struct LockstepHooks {
     // Optional additional replay sink, called once per executed tick. The hash
     // pointer is nonnull at checkpoints. Append synchronously to a caller-owned,
     // bounded streaming sink; do not accumulate records in memory. Never changes
-    // simulation state. Automatic bounded desync recording needs no hook installation.
+    // simulation state. Automatic bounded desync recording does not use this sink.
     void (*record_replay_tick)(std::uint64_t tick,
                                const std::vector<std::uint8_t>& merged,
                                const HashMsg* hash,
                                void* user) = nullptr;
+
+    // Borrow the consumed tick's schedule digest; null means regions disabled.
+    // The automatic recorder copies the fixed 16 bytes before returning.
+    const std::string* (*region_schedule_digest)(void* user) = nullptr;
 };
 
 // --- LockstepSession ---------------------------------------------------------------
@@ -623,6 +631,7 @@ public:
 
     // Exchanges Hello and validates protocol/version/seed/preset/tick-rate/config identity.
     // Returns false on a mismatch (rejected loudly) or a peer that never said Hello.
+    // Connected pending/send refusals may retry; identity/protocol refusal is terminal.
     // For LoopbackTransport both ends must have sent their Hello before either completes;
     // the host typically Handshakes both sides in the gate's single-process driver.
     bool Handshake();
@@ -781,6 +790,7 @@ private:
     std::optional<std::uint64_t> m_received_bye_tick;
     std::optional<std::uint64_t> m_transport_close_admission_tick;
     std::uint64_t m_bye_admission_tick = 0;
+    bool m_hello_sent = false;
     bool m_handshaken = false;
     bool m_disconnected = false; // local end issued/observed a disconnect
 };
