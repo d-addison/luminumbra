@@ -23,6 +23,10 @@
 #include <utility>
 #include <vector>
 
+#ifndef LUMINUMBRA_SOURCE_ROOT
+#define LUMINUMBRA_SOURCE_ROOT "."
+#endif
+
 namespace Luminumbra::Rendering {
 namespace {
 using Json = nlohmann::json;
