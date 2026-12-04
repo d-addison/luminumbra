@@ -904,17 +904,7 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                                 Luminumbra::Rendering::MeasureHorizonGlow(px, vw, vh, horizon_row);
                             const auto row_step = Luminumbra::Rendering::MeasureHorizonRowStep(
                                 px, vw, vh, horizon_row);
-                            // A size the helpers cannot take must stay visible: the verdict
-                            // reports the band checks unmeasured instead of omitting them.
-                            metrics.horizon_band_unsupported =
-                                !Luminumbra::Rendering::SkyBandDimensionsSupported(vw, vh);
-                            if (glow.judged) {
-                                metrics.horizon_glow = glow;
-                            }
-                            if (row_step.judged) {
-                                metrics.horizon_row_step_excess = row_step.worst_step_excess;
-                                metrics.horizon_bright_band_excess = row_step.bright_band_excess;
-                            }
+                            metrics.set_horizon_band(vw, vh, glow, row_step);
                             const glm::vec3 eye(capture_observation.position[0],
                                                 capture_observation.position[1],
                                                 capture_observation.position[2]);
