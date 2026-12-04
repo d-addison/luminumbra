@@ -2795,6 +2795,7 @@ void RenderPipeline::init_gpu_pass_timers() {
                      slot.end_queries.data());
     }
     m_gpu_timers.supported = true;
+    m_gpu_timers.counter_bits = GlBenchmarkTimestamps::counter_bits();
 }
 
 void RenderPipeline::destroy_gpu_pass_timers() {
@@ -2999,7 +3000,8 @@ void RenderPipeline::collect_gpu_pass_timers() {
             glGetQueryObjectui64v(read_slot.begin_queries[pass], GL_QUERY_RESULT, &begin_ns);
             glGetQueryObjectui64v(read_slot.end_queries[pass], GL_QUERY_RESULT, &end_ns);
             read_slot.issued[pass] = false;
-            const auto duration = Client::Measurement::gpu_timestamp_pair_ms(begin_ns, end_ns);
+            const auto duration = Client::Measurement::gpu_timestamp_pair_ms(
+                begin_ns, end_ns, m_gpu_timers.counter_bits);
             if (!duration) {
                 m_gpu_timers.last_gpu_ms[pass] = 0.0;
                 if (m_gpu_timers.non_advancing_pairs == 0) {
