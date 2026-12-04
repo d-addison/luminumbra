@@ -116,6 +116,9 @@ void graphics_capture_configuration() {
         const auto captured = graphics_configuration(settings, resolved);
         require(captured.at("base_preset").get<std::string>() ==
                 luminumbra::core::GraphicsPresetName(preset));
+        require(captured.at("preset_revision") == luminumbra::core::kGraphicsPresetRevision);
+        require(captured.at("saved_overrides").empty());
+        require(captured.at("session_overrides").empty());
         require(render_identity(captured) != original);
     }
     settings.overrides = {

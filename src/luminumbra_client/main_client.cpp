@@ -8422,6 +8422,12 @@ int main(int argc, char* argv[]) {
                         {"window_mode", WindowModeName(g_windowState.mode)},
                         {"window_visible",
                          !hidden_window && glfwGetWindowAttrib(window, GLFW_VISIBLE) == GLFW_TRUE}};
+                    j["settings"]["graphics_preset"] =
+                        luminumbra::core::GraphicsPresetName(resolved_graphics.base_preset);
+                    j["settings"]["graphics_preset_status"] = "named";
+                    j["settings"]["effective_render"]["graphics"] =
+                        Measurement::graphics_configuration(graphics_state.Settings(),
+                                                            resolved_graphics);
                     Measurement::add_distributions(j, *measured_samples);
                     const auto gl_string = [](GLenum name) -> nlohmann::json {
                         const auto* value = glGetString(name);
@@ -8512,9 +8518,6 @@ int main(int argc, char* argv[]) {
                         {"effective", last_observation["far_effective"]},
                         {"cave_requested", last_observation["cave_requested"]},
                         {"cave_effective", last_observation["cave_effective"]}};
-                    j["settings"]["graphics_preset"] =
-                        luminumbra::core::GraphicsPresetName(resolved_graphics.base_preset);
-                    j["settings"]["graphics_preset_status"] = "named";
                     j["settings"]["effective_render"].update(
                         {{"render_scale", renderPipeline.render_scale()},
                          {"vsync", false},
@@ -8527,9 +8530,6 @@ int main(int argc, char* argv[]) {
                          {"width", renderPipeline.screen_width()},
                          {"height", renderPipeline.screen_height()},
                          {"systems", Measurement::render_systems(g_systemConfig)}});
-                    j["settings"]["effective_render"]["graphics"] =
-                        Measurement::graphics_configuration(graphics_state.Settings(),
-                                                            resolved_graphics);
                     j["settings"]["render_overrides"] = active_overrides;
                     j["render_identity"] = Measurement::render_identity(j["settings"]);
                     const auto warm_stats = Measurement::summarize(workload_warmup_wall);

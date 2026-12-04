@@ -291,6 +291,26 @@ def require_matching_render_identity(first, second):
         raise ValueError('capture warmup/presentation offset differs')
 
 
+def validate_recorded_preset(data, expected=None, revision=None):
+    settings = data.get('settings', {})
+    preset = settings.get('graphics_preset') if isinstance(settings, dict) else None
+    render = settings.get('effective_render', {}) if isinstance(settings, dict) else {}
+    if expected is None and revision is None and (not isinstance(settings, dict)
+                                                  or 'graphics_preset' not in settings):
+        return
+    graphics = render.get('graphics', {}) if isinstance(render, dict) else {}
+    if not isinstance(graphics, dict):
+        raise ValueError('graphics_preset: missing effective graphics')
+    if expected is not None or (isinstance(settings, dict) and 'graphics_preset' in settings):
+        if (not isinstance(preset, str) or not preset.strip()
+                or settings.get('graphics_preset_status') != 'named'
+                or graphics.get('base_preset') != preset
+                or (expected is not None and preset != expected)):
+            raise ValueError('graphics_preset: missing or mismatched named base preset')
+    if revision is not None and graphics.get('preset_revision') != revision:
+        raise ValueError('graphics_preset: preset_revision mismatch')
+
+
 def validate_window_visibility(data):
     settings = data.get('settings')
     render = settings.get('effective_render') if isinstance(settings, dict) else None
@@ -486,6 +506,8 @@ def validate(data, qualified_renderer=None, qualified_vendor=None, traversal=Non
              ladder_baseline=False, far_budget=False):
     if data.get('schema') not in SCHEMAS:
         raise ValueError('unsupported render measurement schema')
+    if data['schema'] == SCHEMA:
+        validate_recorded_preset(data)
     validate_far_budget(data, required=far_budget)
     validate_window_visibility(data)
     if data['schema'] == WORKLOAD_SCHEMA:
