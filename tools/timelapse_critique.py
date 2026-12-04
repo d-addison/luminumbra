@@ -60,6 +60,7 @@ MANDATORY_CHECKS = {
 BAND_CHECK_INPUTS = {
     "horizon_glow": ("predawn_glow",),
     "horizon_row_step_excess": ("night_horizon_row_step", "night_horizon_bright_band"),
+    "horizon_bright_band_excess": ("night_horizon_row_step", "night_horizon_bright_band"),
     "water_mesh_horizon": ("water_above_horizon", "water_near_vertical"),
 }
 HARD_FLAGS.update("NATIVE_MISSING_" + identifier.upper()
@@ -121,6 +122,7 @@ VERDICT_FRAME_BYTES = _object_bytes({
     "horizon_row_step_excess": VERDICT_DOUBLE_BYTES,
     "horizon_bright_band_excess": VERDICT_DOUBLE_BYTES,
     "horizon_band_unsupported": len("false"),
+    "horizon_band_unjudged": len("false"),
     "horizon_glow": _object_bytes(dict(judged=5, excess_rgb=2+3*VERDICT_DOUBLE_BYTES+2,
         excess_luma=VERDICT_DOUBLE_BYTES, chroma_ratio=VERDICT_DOUBLE_BYTES,
         peak_column_fraction=VERDICT_DOUBLE_BYTES)),
@@ -458,17 +460,18 @@ def md(report):
     return "\n".join(lines)
 
 
-# A frame the band audit cannot take (horizon_band_unsupported) still owes the glow and row
-# step checks, which are emitted and cannot pass (recompute_band_checks does the same).
-UNSUPPORTED_BAND_INPUTS = ("horizon_glow", "horizon_row_step_excess")
+# Either coverage flag owes all three horizon checks, including when no helper judged.
+UNSUPPORTED_BAND_INPUTS = frozenset(("horizon_glow", "horizon_row_step_excess",
+                                    "horizon_bright_band_excess"))
 
 
 def owed_band_checks(records):
     """Band checks that the frame records oblige a time-lapse verdict to carry."""
-    unsupported = any(record.get("horizon_band_unsupported") is True for record in records)
-    return tuple(check for key, checks in BAND_CHECK_INPUTS.items()
-                 if any(record.get(key) is not None for record in records)
-                 or (unsupported and key in UNSUPPORTED_BAND_INPUTS) for check in checks)
+    coverage_input = any(record.get("horizon_band_unsupported") is True
+                         or record.get("horizon_band_unjudged") is True for record in records)
+    return tuple(dict.fromkeys(check for key, checks in BAND_CHECK_INPUTS.items()
+                               if any(record.get(key) is not None for record in records)
+                               or (coverage_input and key in UNSUPPORTED_BAND_INPUTS) for check in checks))
 
 
 def read_native_verdict(path):

@@ -127,6 +127,7 @@ bool Valid(const CaptureVerdictFrame& frame) {
            OptionalFinite(frame.horizon_row_step_excess) &&
            OptionalFinite(frame.horizon_bright_band_excess) &&
            // A frame the band audit could not take cannot also carry band measurements.
+           !(frame.horizon_band_unsupported && frame.horizon_band_unjudged) &&
            (!frame.horizon_band_unsupported ||
             (!frame.horizon_glow.has_value() && !frame.horizon_row_step_excess.has_value() &&
              !frame.horizon_bright_band_excess.has_value())) &&
@@ -409,9 +410,9 @@ std::string IncompleteCoverage(std::size_t missing, std::size_t applicable, std:
 // A check is emitted as soon as any frame supplies its input, but it only passes when every
 // applicable frame was sampled: missing or unjudged samples make it unmeasured, never a pass.
 // A measured excess still fails, because the defect is real whatever else went unsampled.
-// A night frame whose dimensions the band audit cannot take (horizon_band_unsupported) carries
-// no band sample, so it counts as an unsampled night frame for all three band checks. An
-// unsupported daylight frame is not an applicable frame: it only supplies the input.
+// Both coverage flags supply all three horizon inputs. Missing measurements on night frames
+// count as unsampled; daylight frames only supply inputs. Row step and bright band share an
+// input family, but each measurement contributes independently to its own check.
 void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& frames) {
     bool glow_input = false;
     bool step_input = false;
@@ -434,11 +435,10 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
     WaterMeshHorizonFrame maxima;
     for (std::size_t index = 0; index < frames.size(); ++index) {
         const auto& frame = frames[index];
-        // A capture whose dimensions the band audit cannot take still owes the checks:
-        // they are emitted and cannot pass, rather than silently vanishing.
-        glow_input = glow_input || frame.horizon_glow.has_value() || frame.horizon_band_unsupported;
+        const bool coverage_input = frame.horizon_band_unsupported || frame.horizon_band_unjudged;
+        glow_input = glow_input || frame.horizon_glow.has_value() || coverage_input;
         step_input = step_input || frame.horizon_row_step_excess.has_value() ||
-                     frame.horizon_band_unsupported;
+                     frame.horizon_bright_band_excess.has_value() || coverage_input;
         if (frame.sun_elevation_degrees < kSkyBandNightSunElevationDegrees) {
             ++night_frames;
             if (!frame.horizon_glow.has_value() || !frame.horizon_glow->judged) {
@@ -447,8 +447,7 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
             if (!frame.horizon_row_step_excess.has_value()) {
                 ++step_missing;
             }
-            if (!frame.horizon_row_step_excess.has_value() ||
-                !frame.horizon_bright_band_excess.has_value()) {
+            if (!frame.horizon_bright_band_excess.has_value()) {
                 ++bright_missing;
             }
             if (frame.horizon_glow.has_value() && frame.horizon_glow->judged) {
@@ -466,10 +465,10 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
             if (frame.horizon_row_step_excess.has_value()) {
                 step_measured = true;
                 step_max = std::max(step_max, *frame.horizon_row_step_excess);
-                if (frame.horizon_bright_band_excess.has_value()) {
-                    bright_measured = true;
-                    bright_max = std::max(bright_max, *frame.horizon_bright_band_excess);
-                }
+            }
+            if (frame.horizon_bright_band_excess.has_value()) {
+                bright_measured = true;
+                bright_max = std::max(bright_max, *frame.horizon_bright_band_excess);
             }
         }
         if (!frame.water_mesh_horizon.has_value()) {
@@ -684,6 +683,21 @@ bool CaptureVerdictFrame::likely_bright_specks() const {
            defects.bright_speck_per_megapixel >= FrameHealthThresholds::speck_flag_per_megapixel;
 }
 
+void CaptureVerdictFrame::set_horizon_band(int width,
+                                           int height,
+                                           const HorizonGlowFrame& glow,
+                                           const HorizonRowStepMetrics& row_step) {
+    horizon_band_unsupported = !SkyBandDimensionsSupported(width, height);
+    horizon_band_unjudged = !horizon_band_unsupported &&
+                            sun_elevation_degrees < kSkyBandNightSunElevationDegrees &&
+                            (!glow.judged || !row_step.judged);
+    horizon_glow = glow.judged ? std::optional<HorizonGlowFrame>(glow) : std::nullopt;
+    horizon_row_step_excess =
+        row_step.judged ? std::optional<double>(row_step.worst_step_excess) : std::nullopt;
+    horizon_bright_band_excess =
+        row_step.judged ? std::optional<double>(row_step.bright_band_excess) : std::nullopt;
+}
+
 void CaptureVerdictFrame::set_rendered_weather(const WeatherRenderState& state,
                                                WeatherType type,
                                                float intensity,
@@ -795,6 +809,7 @@ CaptureVerdictResult CaptureVerdict::evaluate() const {
                                                    ? Json(*frame.horizon_bright_band_excess)
                                                    : Json(nullptr);
         record["horizon_band_unsupported"] = frame.horizon_band_unsupported;
+        record["horizon_band_unjudged"] = frame.horizon_band_unjudged;
         record["horizon_glow"] = nullptr;
         if (frame.horizon_glow.has_value()) {
             const auto& glow = *frame.horizon_glow;

@@ -129,7 +129,8 @@ WATER_MESH_KEYS = frozenset({"above_horizon_triangles", "tilted_above_horizon_tr
 FRAME_KEYS = frozenset(FRAME_NUMBER_BOUNDS) | {
     "simulation_tick", "frame_health", "frame_health_flags", "ground_band_luma",
     "sky_band_luma", "horizon_row_step_excess", "horizon_bright_band_excess",
-    "horizon_band_unsupported", "horizon_glow", "water_mesh_horizon", "analysis_width", "analysis_height",
+    "horizon_band_unsupported", "horizon_band_unjudged", "horizon_glow", "water_mesh_horizon",
+    "analysis_width", "analysis_height",
     "edge_black", "bright_specks"}
 RESULT_URL = re.compile(
     r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/"
@@ -534,8 +535,8 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
     water_unaudited = False
     # A sample missing from an applicable frame (night frames for glow, row step and bright
     # band, every frame for water) leaves the check unmeasured unless a measured excess already
-    # fails it. A night frame the band audit cannot take (horizon_band_unsupported) carries no
-    # band sample, so it counts as missing; an unsupported daylight frame is not applicable.
+    # fails it. Both coverage flags owe all three horizon checks; measurements independently
+    # determine coverage. Daylight frames supply inputs but are not applicable samples.
     glow_missing = step_missing = bright_missing = water_missing = False
     glow_measured = step_measured = bright_measured = False
     glow_max = step_max = bright_max = -math.inf
@@ -547,15 +548,13 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
         glow = frame["horizon_glow"]
         step = frame["horizon_row_step_excess"]
         bright = frame["horizon_bright_band_excess"]
-        # A capture the band audit cannot take still owes the checks: they are emitted and
-        # cannot pass, exactly as in the engine.
-        unsupported = frame["horizon_band_unsupported"]
-        glow_input = glow_input or glow is not None or unsupported
-        step_input = step_input or step is not None or unsupported
+        coverage_input = frame["horizon_band_unsupported"] or frame["horizon_band_unjudged"]
+        glow_input = glow_input or glow is not None or coverage_input
+        step_input = step_input or step is not None or bright is not None or coverage_input
         if frame["sun_elevation_degrees"] < NIGHT_SUN_ELEVATION:
             glow_missing = glow_missing or glow is None or not glow["judged"]
             step_missing = step_missing or step is None
-            bright_missing = bright_missing or step is None or bright is None
+            bright_missing = bright_missing or bright is None
             if glow is not None and glow["judged"]:
                 glow_measured = True
                 glow_max = max(glow_max, float(glow["excess_luma"]))
@@ -568,9 +567,9 @@ def recompute_band_checks(records: list) -> dict[str, dict]:
             if step is not None:
                 step_measured = True
                 step_max = max(step_max, float(step))
-                if bright is not None:
-                    bright_measured = True
-                    bright_max = max(bright_max, float(bright))
+            if bright is not None:
+                bright_measured = True
+                bright_max = max(bright_max, float(bright))
         water = frame["water_mesh_horizon"]
         water_missing = water_missing or water is None
         if water is not None:
@@ -626,15 +625,16 @@ def validate_frame_records(records: list, mode: str, name: str) -> int:
     previous_tick = -1
     for index, frame in enumerate(records):
         context = f"native verdict {name} frame_records[{index}]"
-        # A v1 record without horizon_band_unsupported comes from an engine that omitted the
-        # band checks for sizes the audit cannot take. Treating the flag as false would accept
-        # exactly that gap, and the flag cannot be rebuilt from the downsampled analysis size.
-        # Such an engine predates every release this gate admits, since verdicts bind to the
-        # release commit and engine version, so it is refused with a recapture instruction.
-        require(type(frame) is not dict or set(frame) != FRAME_KEYS - {"horizon_band_unsupported"},
-                f"{context} predates horizon_band_unsupported; this verdict comes from an engine "
-                "without horizon band coverage reporting and cannot qualify a release; recapture "
-                "it with the release engine")
+        # Coverage flags cannot be inferred from the downsampled analysis image. Old v1
+        # records must be recaptured with the release build, whose version and commit bind
+        # every qualifying verdict. Other key mismatches keep the exact-field refusal.
+        coverage_flags = ("horizon_band_unsupported", "horizon_band_unjudged")
+        if type(frame) is dict:
+            missing = [flag for flag in coverage_flags if flag not in frame]
+            require(not missing or set(frame) != FRAME_KEYS - set(missing),
+                    f"{context} predates {', '.join(missing)}; this verdict comes from an engine "
+                    "without horizon band coverage reporting and cannot qualify a release; recapture "
+                    "it with the release engine")
         require(type(frame) is dict and set(frame) == FRAME_KEYS,
                 f"{context} must contain exactly the engine frame fields")
         tick = frame["simulation_tick"]
@@ -654,8 +654,10 @@ def validate_frame_records(records: list, mode: str, name: str) -> int:
         for field in ("horizon_row_step_excess", "horizon_bright_band_excess"):
             require(frame[field] is None or finite_number(frame[field]),
                     f"{context} {field} must be null or a finite number")
-        require(type(frame["horizon_band_unsupported"]) is bool,
-                f"{context} horizon_band_unsupported must be a boolean")
+        for flag in coverage_flags:
+            require(type(frame[flag]) is bool, f"{context} {flag} must be a boolean")
+        require(not (frame["horizon_band_unsupported"] and frame["horizon_band_unjudged"]),
+                f"{context} horizon_band_unsupported and horizon_band_unjudged are mutually exclusive")
         require(not frame["horizon_band_unsupported"]
                 or (frame["horizon_glow"] is None and frame["horizon_row_step_excess"] is None
                     and frame["horizon_bright_band_excess"] is None),

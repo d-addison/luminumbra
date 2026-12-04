@@ -48,6 +48,8 @@ struct CaptureVerdictFrame {
     // band checks cannot pass for this frame. Serialized in the frame records so the release
     // validator recomputes the same checks; such a frame carries no band measurements.
     bool horizon_band_unsupported = false;
+    // Supported night frame for which at least one horizon helper could not judge.
+    bool horizon_band_unjudged = false;
     std::optional<WaterMeshHorizonFrame> water_mesh_horizon = std::nullopt;
     FrameDefectMetrics defects{};
     std::uint64_t precipitation_particles = 0; // Live rain, snow and splash particles.
@@ -55,6 +57,11 @@ struct CaptureVerdictFrame {
     // precipitation has drained.
     bool bright_specks_evaluated() const;
     bool likely_bright_specks() const;
+    // Set sun_elevation_degrees before recording the horizon helper results.
+    void set_horizon_band(int width,
+                          int height,
+                          const HorizonGlowFrame& glow,
+                          const HorizonRowStepMetrics& row_step);
     // Match overlay weather resolution and retain live rain, snow and impact splash counts.
     void set_rendered_weather(const WeatherRenderState& state,
                               WeatherType type,

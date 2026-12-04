@@ -57,7 +57,8 @@ def worst_case_native_verdict():
             moon_illumination=value, cloud_coverage=value, storm_intensity=value,
             rain_intensity=value, wind_strength=value, wind_direction_degrees=value,
             weather_intensity=value, mean_display_luma=value, ground_band_luma=value,
-            sky_band_luma=value, horizon_row_step_excess=value, horizon_bright_band_excess=value, horizon_band_unsupported=False,
+            sky_band_luma=value, horizon_row_step_excess=value, horizon_bright_band_excess=value,
+            horizon_band_unsupported=False, horizon_band_unjudged=False,
             horizon_glow=dict(judged=False, excess_rgb=[value]*3, excess_luma=value,
                               chroma_ratio=value, peak_column_fraction=value),
             water_mesh_horizon=dict.fromkeys(('above_horizon_triangles', 'tilted_above_horizon_triangles',
@@ -110,6 +111,21 @@ def worst_case_native_verdict():
     return dict(schema='luminumbra.verdict.v1' , engine_version='0.3.2-dev', git_sha='0'*12,
                 rules_revision=2**32-1, mode='timelapse', weather_pin='clear', frames=10000,
                 frame_records=records, checks=checks, verdict='fail')
+
+
+def band_parity_mismatches(fixture, owed_fn):
+    """Names whose owed check set differs from the shared producer expectations."""
+    defaults = dict(horizon_glow=None, horizon_row_step_excess=None,
+                    horizon_bright_band_excess=None, horizon_band_unsupported=False,
+                    horizon_band_unjudged=False, water_mesh_horizon=None)
+    return [case['name'] for case in fixture['cases']
+            if set(owed_fn([dict(defaults, **frame) for frame in case['frames']]))
+            != set(case['expected_checks'])]
+
+
+def horizon_band_parity_fixture():
+    return json.loads((Path(__file__).resolve().parents[1] /
+                       'test/rendering/fixtures/horizon_band_parity.json').read_text(encoding='utf-8'))
 
 
 class TemporalTests(unittest.TestCase):
@@ -288,6 +304,7 @@ class TemporalTests(unittest.TestCase):
                          near_vertical_triangles=0, triangles=4, unaudited_chunks=0)
             owed = {'horizon_glow': (glow, ('predawn_glow',)),
                     'horizon_row_step_excess': (0.0, ('night_horizon_row_step', 'night_horizon_bright_band')),
+                    'horizon_bright_band_excess': (0.0, ('night_horizon_row_step', 'night_horizon_bright_band')),
                     'water_mesh_horizon': (water, ('water_above_horizon', 'water_near_vertical'))}
             for key, (value, checks) in owed.items():
                 records = [{'sun_elevation_degrees': -30.0}, {'sun_elevation_degrees': -30.0, key: value}]
@@ -332,6 +349,7 @@ class TemporalTests(unittest.TestCase):
         self.assertEqual({key: set(checks) for key, checks in tc.BAND_CHECK_INPUTS.items()},
                          {'horizon_glow': {'predawn_glow'},
                           'horizon_row_step_excess': {'night_horizon_row_step', 'night_horizon_bright_band'},
+                          'horizon_bright_band_excess': {'night_horizon_row_step', 'night_horizon_bright_band'},
                           'water_mesh_horizon': {'water_above_horizon', 'water_near_vertical'}})
         glow = dict(judged=True, excess_rgb=[0, 0, 0], excess_luma=0.0, chroma_ratio=0.0,
                     peak_column_fraction=0.0)
@@ -339,8 +357,11 @@ class TemporalTests(unittest.TestCase):
                      near_vertical_triangles=0, triangles=4, unaudited_chunks=0)
         base = {'sun_elevation_degrees': -30.0, 'horizon_glow': None, 'horizon_row_step_excess': None,
                 'horizon_bright_band_excess': None, 'water_mesh_horizon': None,
-                'horizon_band_unsupported': False}
+                'horizon_band_unsupported': False, 'horizon_band_unjudged': False}
         for inputs in ({}, {'horizon_glow': glow}, {'horizon_row_step_excess': 0.1},
+                       {'horizon_bright_band_excess': 0.1},
+                       {'horizon_band_unjudged': True},
+                       {'horizon_band_unjudged': True, 'water_mesh_horizon': water},
                        {'water_mesh_horizon': water},
                        {'horizon_glow': glow, 'horizon_row_step_excess': 0.1, 'water_mesh_horizon': water},
                        {'horizon_band_unsupported': True},
@@ -349,6 +370,39 @@ class TemporalTests(unittest.TestCase):
                 records = [dict(base), dict(base, **inputs)]
                 self.assertEqual(set(tc.owed_band_checks(records)),
                                  set(gates.recompute_band_checks(records)))
+
+    def test_shared_input_family_owes_each_check_once_in_stable_order(self):
+        for coverage in ('horizon_band_unsupported', 'horizon_band_unjudged'):
+            records = [{'horizon_row_step_excess': 0.5, 'horizon_bright_band_excess': 1.0},
+                       {coverage: True}]
+            self.assertEqual(tc.owed_band_checks(records),
+                             ('predawn_glow', 'night_horizon_row_step', 'night_horizon_bright_band'))
+
+    def test_owed_band_checks_match_the_shared_engine_parity_fixture(self):
+        fixture = horizon_band_parity_fixture()
+        self.assertGreaterEqual(len(fixture['cases']), 16)
+        for case in fixture['cases']:
+            with self.subTest(case=case['name']):
+                self.assertEqual(set(tc.owed_band_checks(case['frames'])), set(case['expected_checks']))
+
+    def test_shared_parity_helper_detects_the_old_input_contract(self):
+        old_mapping = {
+            'horizon_glow': ('predawn_glow',),
+            'horizon_row_step_excess': ('night_horizon_row_step', 'night_horizon_bright_band'),
+            'water_mesh_horizon': ('water_above_horizon', 'water_near_vertical'),
+        }
+        # Reproduce the old reader's absence of unjudged handling as well as its old mapping.
+        def old_owed(records):
+            return tc.owed_band_checks([dict(record, horizon_band_unjudged=False) for record in records])
+
+        with patch.object(tc, 'BAND_CHECK_INPUTS', old_mapping), patch.object(
+                tc, 'UNSUPPORTED_BAND_INPUTS', ('horizon_glow', 'horizon_row_step_excess')):
+            mismatches = band_parity_mismatches(horizon_band_parity_fixture(), old_owed)
+        self.assertTrue({'lone_bright_without_row_step', 'unjudged_night',
+                         'bright_only_at_night_boundary'} <= set(mismatches))
+
+    def test_shared_parity_helper_accepts_the_current_input_contract(self):
+        self.assertEqual(band_parity_mismatches(horizon_band_parity_fixture(), tc.owed_band_checks), [])
 
     def test_edge_black_wedge_failure_blocks_strict(self):
         self.assert_native_failure_blocks_strict("edge_black_wedge")
@@ -446,7 +500,7 @@ class TemporalTests(unittest.TestCase):
                   'src/luminumbra_client/rendering/CaptureVerdict.cpp').read_text(encoding='utf-8')
         record_source = source.split('records.push_back(', 1)[1].split('Json checks', 1)[0]
         keys = set(re.findall(r'\{"(\w+)",', record_source))
-        keys.update(re.findall(r'\["(ground_band_luma)"\]', record_source))
+        keys.update(re.findall(r'\brecord\["(\w+)"\]\s*=', record_source))
 
         def flattened_keys(value):
             if isinstance(value, dict):

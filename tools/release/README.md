@@ -426,9 +426,10 @@ entries. Each record has exactly `simulation_tick` (uint64 integer),
 `ground_band_luma` and `sky_band_luma` (null or a finite number in [0, 255]),
 `horizon_row_step_excess` and `horizon_bright_band_excess` (null or finite numbers),
 `horizon_band_unsupported` (boolean; true when the capture dimensions are outside what the
-horizon band audit can measure, and then the three band measurements above and `horizon_glow`
-must be null; a record without this key comes from an engine that predates band coverage
-reporting and is refused with a recapture instruction), `horizon_glow`, `water_mesh_horizon`, `frame_health` (string of at most 512 characters),
+horizon band audit can measure, in which case `horizon_glow`, `horizon_row_step_excess`
+and `horizon_bright_band_excess` must be null), `horizon_band_unjudged` (boolean; true for
+supported night captures where at least one horizon helper could not judge),
+`horizon_glow`, `water_mesh_horizon`, `frame_health` (string of at most 512 characters),
 `frame_health_flags`, `analysis_width`, `analysis_height`, `edge_black` and `bright_specks`.
 The flags object has exactly the boolean fields `anomalous`, `likely_black_frame`,
 `likely_unlit`, `likely_blown`, `likely_edge_black_wedge` and `likely_bright_specks`.
@@ -466,19 +467,40 @@ it must match the twilight check's pin. Timelapse requires `twilight_cliff`,
 `clear_moon_night_underexposed`, `weather_churn`, `frame_health`, `edge_black_wedge`
 and `bright_specks`; survey requires the last three. The five band/water checks
 are emitted only in timelapse mode when their inputs occur in a frame record:
-`horizon_glow` or `horizon_band_unsupported` requires `predawn_glow`,
-`horizon_row_step_excess` or `horizon_band_unsupported` requires `night_horizon_row_step`
-and `night_horizon_bright_band`, and `water_mesh_horizon` requires both `water_above_horizon`
+a non-null `horizon_glow` requires `predawn_glow`; a non-null
+`horizon_row_step_excess` OR `horizon_bright_band_excess` supplies the shared input
+family and requires BOTH `night_horizon_row_step` and `night_horizon_bright_band`.
+Either coverage flag (`horizon_band_unsupported` or `horizon_band_unjudged`) also
+requires all three horizon checks. `water_mesh_horizon` requires both `water_above_horizon`
 and `water_near_vertical`. Missing conditional checks and checks without inputs
 are refused. Survey does not emit these five checks even when records carry inputs.
-A night frame without a sample counts as unsampled for each horizon band check (glow:
-no judged glow; row step: no row step excess; bright band: no row step or bright band
-excess) and leaves that check `unmeasured` unless a measured excess in another frame
-fails it. A night frame with `horizon_band_unsupported` true carries no band sample, so
-it is such an unsampled frame and a verdict containing one cannot pass. An unsupported
-daylight frame is not an applicable frame: it only owes the three checks, so a capture
-whose night frames were all sampled still passes. Reports from before this field existed lack the key
-and are refused as not containing exactly the engine frame fields; they must be regenerated.
+Each horizon measurement drives its own check independently, including the bright-band
+maximum reported as the row-step check's `bright_band_max_excess` diagnostic.
+A night frame without a sample counts as unsampled for that check (glow: no judged
+glow; row step: no row-step excess; bright band: no bright-band excess). A check
+with an unsampled night frame is `unmeasured` unless a measured excess already fails
+it. A frame carrying just one of the row-step/bright-band pair therefore leaves the
+other check unmeasured, unless that other check has a measured failure.
+
+The two coverage flags are mutually exclusive. `horizon_band_unjudged` is set only
+when dimensions are supported, sun elevation is below -18 degrees, and at least
+one helper did not judge; any judged helper's measurements are retained. An
+unjudged daylight capture is never flagged by the producer. An unsupported night
+capture has no measurements and cannot pass any horizon check. Daylight frames
+supply inputs without contributing night samples: an unsupported daylight frame
+still owes the checks, and fully sampled clean night frames can pass them.
+
+**Schema compatibility.** The schema remains `luminumbra.verdict.v1`.
+`CaptureVerdict.cpp` first appeared after tag v0.3.0; no release tag contains this
+schema, and v0.3.2 is its first intended release (in preparation). Its only readers
+are the in-repository release validator and time-lapse critique tools, updated
+together with the producer. Release qualification binds every verdict to the
+release `engine_version` and `git_sha`, so another build's verdict cannot qualify.
+Strict exact frame keys signal stale files: records missing either coverage flag
+or both are refused with `predates` followed by the missing names in the order
+`horizon_band_unsupported`, `horizon_band_unjudged`, and the instruction
+“cannot qualify a release; recapture it with the release engine”. Other key
+mismatches retain the exact-key-set refusal.
 
 Each status must be `pass` and its measured values must pass the engine's fixed
 limits: twilight ratio >= 0.40; moon luma in [0, 255] and >= 35.0; frame health
