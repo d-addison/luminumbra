@@ -39,6 +39,36 @@ class PackageTests(unittest.TestCase):
                 with self.subTest(name=spelling):
                     self.assertFalse(validator.is_forbidden(spelling))
 
+    def test_references_ban_applies_at_any_depth(self):
+        for name in ("pkg/subdir/references/x", "pkg/a/b/references/", "pkg/a/b/references",
+                     "a/b/c/references/x.ppm", "pkg/docs/references/x",
+                     "references/test/rendering/shader_scenes/references/x.ppm",
+                     "x/y/test/rendering/shader_scenes/references/x.ppm",
+                     "pkg/x/test/rendering/shader_scenes/references/x.ppm",
+                     "pkg/test/rendering/other/references/x.ppm",
+                     "pkg/test/rendering/shader_scenes/references/references/x.ppm",
+                     "pkg/test/rendering/shader_scenes/references/sub/references/x.ppm",
+                     "pkg/test/rendering/references/x.ppm",
+                     "pkg/test/shader_scenes/references/x.ppm"):
+            for spelling in (name, name.upper(), name.replace("/", "\\")):
+                with self.subTest(name=spelling):
+                    self.assertTrue(validator.is_forbidden(spelling))
+
+    def test_shader_fixture_allowance_stays_scoped_to_one_tree(self):
+        for name in ("test/rendering/shader_scenes/references",
+                     "test/rendering/shader_scenes/references/",
+                     "pkg/test/rendering/shader_scenes/references/",
+                     "pkg/test/rendering/shader_scenes/references/sub/material.ppm",
+                     "pkg/test/rendering/shader_scenes/references_old/x.ppm",
+                     "pkg/test/rendering/shader_scenes/referencesX/x.ppm"):
+            for spelling in (name, name.upper(), name.replace("/", "\\")):
+                with self.subTest(name=spelling):
+                    self.assertFalse(validator.is_forbidden(spelling))
+        for name in ("pkg/test/rendering/shader_scenes/references/sound.wav",
+                     "pkg/test/rendering/shader_scenes/references/.banso/state"):
+            with self.subTest(name=name):
+                self.assertTrue(validator.is_forbidden(name))
+
     def make_archive(self, path, entries):
         if path.suffix == ".zip":
             with zipfile.ZipFile(path, "w") as archive:
