@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -1647,6 +1648,20 @@ class WorkspaceProducerStepTests(unittest.TestCase):
             with self.subTest(script=script):
                 self.assertEqual(self.producer(script), {"unresolved steps.rev.outputs.sha"})
 
+    def test_global_options_with_separate_values_still_move_head(self):
+        for command in (
+            'git -c core.quotePath=false checkout "$REQUESTED"',
+            'git --work-tree "$GITHUB_WORKSPACE" checkout "$REQUESTED"',
+            'git -C "/path with spaces" reset --hard "$REQUESTED"',
+            'git --git-dir=.git --no-pager switch --detach "$REQUESTED"',
+            'git --bogus-option checkout "$REQUESTED"',
+        ):
+            with self.subTest(command=command):
+                script = command + '\necho "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n'
+                self.assertEqual(self.producer(script), {"unresolved steps.rev.outputs.sha"})
+        quiet = 'git -C "/path with spaces" log -1\necho "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n'
+        self.assertEqual(self.producer(quiet), set())
+
     def test_a_revision_read_without_moving_head_keeps_the_checkout_taint(self):
         self.assertEqual(self.producer('echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n'), set())
 
@@ -1725,6 +1740,76 @@ class HeadShaIdentityTests(unittest.TestCase):
         result = findings(workflow(prepare_job(condition=WINDOWS_PROOF_IF, checkout=skipped), on=PULL_REQUEST)
                           + consumer_of_prepared(WINDOWS_PROOF_IF))
         self.assertEqual(len(result), 1)
+
+
+class InterveningActionHeadShaTests(unittest.TestCase):
+    """#1856: an action between the head checkout and `git rev-parse HEAD` can move HEAD."""
+
+    def result(self, between):
+        guarded = prepare_job(condition=WINDOWS_PROOF_IF, between=between)
+        return findings(workflow(guarded, on=PULL_REQUEST) + consumer_of_prepared(WINDOWS_PROOF_IF))
+
+    def test_the_label_credit_survives_without_an_intervening_action(self):
+        self.assertEqual(self.result(""), [])
+        self.assertEqual(self.result("    - run: echo between\n"), [])
+
+    def test_any_intervening_action_invalidates_the_identity_proof(self):
+        for between in (
+            "    - uses: actions/github-script@v7\n      with:\n        script: core.info('x')\n",
+            "    - uses: ./.github/actions/prepare\n",
+            "    - uses: actions/setup-python@v5\n",
+            "    - uses: docker://alpine:3\n",
+            "    - run: echo before\n    - uses: some-owner/some-action@v1\n",
+        ):
+            with self.subTest(between=between):
+                result = self.result(between)
+                self.assertEqual(len(result), 1)
+                self.assertEqual(result[0].expression, "${{ needs.prep.outputs.sha }}")
+
+    def test_an_action_that_cannot_run_on_the_pull_request_event_is_ignored(self):
+        skipped = "    - if: github.event_name == 'push'\n      uses: some-owner/some-action@v1\n"
+        self.assertEqual(self.result(skipped), [])
+
+    def test_an_action_before_the_last_checkout_does_not_matter(self):
+        checkout = "    - uses: some-owner/some-action@v1\n" + HEAD_CHECKOUT
+        guarded = prepare_job(condition=WINDOWS_PROOF_IF, checkout=checkout)
+        self.assertEqual(findings(workflow(guarded, on=PULL_REQUEST) + consumer_of_prepared(WINDOWS_PROOF_IF)), [])
+
+
+class InterveningActionWorkspaceAtomsTests(unittest.TestCase):
+    """#1856: an action between the last checkout and `git rev-parse HEAD` leaves the revision unresolved."""
+
+    DEVEL = "    - uses: actions/checkout@v4\n      with:\n        ref: devel\n"
+
+    def result(self, between="", checkout=DEVEL):
+        return findings(workflow(prepare_job(checkout=checkout, between=between), on=DISPATCH) + consumer_of_prepared())
+
+    def test_a_trusted_checkout_with_no_action_after_it_stays_trusted(self):
+        self.assertEqual(self.result(), [])
+        self.assertEqual(self.result("    - run: echo between\n"), [])
+
+    def test_an_intervening_action_makes_the_revision_unresolved(self):
+        for between in (
+            "    - uses: actions/github-script@v7\n      with:\n        script: core.info('x')\n",
+            "    - uses: ./.github/actions/prepare\n",
+            "    - uses: actions/setup-python@v5\n",
+            "    - run: echo before\n    - uses: some-owner/some-action@v1\n",
+        ):
+            with self.subTest(between=between):
+                result = self.result(between)
+                self.assertEqual(len(result), 1)
+                self.assertEqual(result[0].atoms, ("unresolved steps.rev.outputs.sha",))
+
+    def test_an_action_that_cannot_run_on_a_pull_request_event_or_precedes_the_checkout_is_ignored(self):
+        skipped = "    - if: github.event_name == 'push'\n      uses: some-owner/some-action@v1\n"
+        self.assertEqual(self.result(skipped), [])
+        self.assertEqual(self.result(checkout="    - uses: some-owner/some-action@v1\n" + self.DEVEL), [])
+
+    def test_the_workspace_atoms_of_the_producer_are_unresolved_directly(self):
+        document = checker.load_yaml(workflow(prepare_job(between="    - uses: some-owner/some-action@v1\n"), on=DISPATCH))
+        source = next(step for step in document["jobs"]["prep"]["steps"] if step.get("id") == "rev")
+        self.assertEqual(checker._Taint(document)._workspace_atoms("steps.rev.outputs.sha", "prep", source),
+                         {"unresolved steps.rev.outputs.sha"})
 
 
 class RunnerLabelPrivilegeTests(unittest.TestCase):
@@ -1834,6 +1919,134 @@ class GitRunStepCheckoutTests(unittest.TestCase):
         self.assertEqual(len(self.run_step('git checkout "$PR_HEAD"\n', branch, job_if=WINDOWS_PROOF_IF, on=on)), 1)
         rewritten = "env:\n  PR_HEAD: ${{ github.event.pull_request.head.sha && 'other' }}\n"
         self.assertEqual(len(self.run_step('git checkout "$PR_HEAD"\n', rewritten, job_if=WINDOWS_PROOF_IF, on=on)), 1)
+
+
+class GitGlobalOptionTests(unittest.TestCase):
+    """#1856: git global options that take a separate (possibly quoted) value must not hide a subcommand."""
+
+    ENV = GitRunStepCheckoutTests.ENV
+    run_step = GitRunStepCheckoutTests.run_step
+
+    def flagged(self, script, env=None, **kwargs):
+        return self.run_step(script, self.ENV if env is None else env, on="on:\n  pull_request:\n", **kwargs)
+
+    def test_global_options_with_values_do_not_hide_an_untrusted_checkout(self):
+        for script in (
+            'git -c core.quotePath=false checkout "$REQUESTED"\n',
+            'git -c core.quotePath=false -c advice.detachedHead=false switch --detach "$REQUESTED"\n',
+            'git --work-tree "$GITHUB_WORKSPACE" checkout "$REQUESTED"\n',
+            'git --work-tree="$GITHUB_WORKSPACE" checkout "$REQUESTED"\n',
+            'git -C "/path with spaces" checkout "$REQUESTED"\n',
+            "git -C '/path with spaces' reset --hard \"$REQUESTED\"\n",
+            'git -C /path\\ with\\ spaces checkout "$REQUESTED"\n',
+            'git --git-dir .git --namespace ns checkout "$REQUESTED"\n',
+            'git --git-dir=/x/.git --super-prefix=sub/ checkout "$REQUESTED"\n',
+            'git --config-env core.editor=EDITOR checkout "$REQUESTED"\n',
+            'git --no-pager -C "a b" -c "user.name=A B" cherry-pick "$REQUESTED"\n',
+            'git -c "core.sshCommand=ssh -i key" merge "$REQUESTED"\n',
+            'git -C "a b" checkout ${{ inputs.commit }}\n',
+            'git -c core.quotePath=false \\\n  checkout "$REQUESTED"\n',
+        ):
+            with self.subTest(script=script):
+                result = self.flagged(script, env=self.ENV)
+                self.assertGreaterEqual(len(result), 1)
+                self.assertIn("inputs.commit", result[0].atoms)
+
+    def test_global_options_with_values_in_powershell_are_parsed_too(self):
+        result = self.flagged("git -C 'a b' -c core.quotePath=false checkout $env:REQUESTED\n", shell="pwsh")
+        self.assertEqual([item.atoms for item in result], [("inputs.commit",)])
+
+    def test_global_options_do_not_flag_trusted_or_read_only_commands(self):
+        for script in (
+            'git -C "/path with spaces" checkout main\n',
+            'git -c core.quotePath=false status --short\n',
+            'git --no-pager -C "a b" log --oneline -n 1 "$REQUESTED"\n',
+            'git --version\n',
+            'git --work-tree "$GITHUB_WORKSPACE" diff --stat\n',
+            'echo "see git for details"\n',
+        ):
+            with self.subTest(script=script):
+                self.assertEqual(self.flagged(script), [])
+
+    def test_an_invocation_that_cannot_be_parsed_fails_closed(self):
+        for script in (
+            'git --not-a-real-option checkout main\n',
+            'git -Cpath checkout main\n',
+            'git -c alias.go=checkout go "$REQUESTED"\n',
+            'git --config-env=alias.go=ALIAS go main\n',
+            'git -C "unterminated checkout main\n',
+            'git "$GIT_SUBCOMMAND" main\n',
+            'git -C\n',
+        ):
+            with self.subTest(script=script):
+                result = self.flagged(script, env="")
+                self.assertEqual(len(result), 1)
+                self.assertIn("unparsable git command", result[0].atoms)
+
+    def test_a_fetched_untrusted_ref_still_reaches_a_checkout_behind_global_options(self):
+        script = 'git -c protocol.version=2 fetch origin "$REQUESTED"\ngit -C "a b" checkout FETCH_HEAD\n'
+        result = self.flagged(script)
+        self.assertEqual([item.atoms for item in result], [("inputs.commit",)])
+
+
+def alias_chain_script(repeats: int) -> str:
+    """`a -> b -> c -> d` assignments repeated `repeats` times; `d` carries a dispatch input."""
+    lines = []
+    for target, source in (("a", "$b"), ("b", "$c"), ("c", "$d"), ("d", "${{ inputs.commit }}")):
+        lines += [f"{target}={source}"] * repeats
+    return "\n".join(lines) + '\ngit checkout "$a"\n'
+
+
+class ShellAliasWorkBudgetTests(unittest.TestCase):
+    """#1856: shell-alias expansion is memoized, deduplicated and charged to the shared work budget."""
+
+    def document(self, repeats):
+        step = "- name: Move\n  shell: bash\n  run: |\n" + textwrap.indent(alias_chain_script(repeats), "    ")
+        return checker.load_yaml(workflow(privileged_job("devel", extra_steps=step)))
+
+    def argument_items(self, document, taint):
+        job = document["jobs"]["build"]
+        step = job["steps"][-1]
+        _, _, _, args = next(command for command in checker._git_commands(step["run"]) if command[2] == "checkout")
+        return checker._argument_items(taint, args, step["run"], "build", step)
+
+    def test_repeated_assignments_resolve_to_one_item_within_the_budget(self):
+        document = self.document(20)
+        taint = checker._Taint(document)
+        items, hard = self.argument_items(document, taint)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(hard, set())
+        self.assertFalse(taint.exceeded)
+        self.assertLessEqual(taint.visits, 6 * 20)
+        result = checker.analyze("wf.yml", document).findings
+        self.assertEqual([item.atoms for item in result], [("inputs.commit",)])
+
+    def test_expansion_work_is_charged_to_the_shared_budget(self):
+        document = self.document(20)
+        with mock.patch.object(checker, "MAX_TAINT_VISITS", 50):
+            result = checker.analyze("wf.yml", document).findings
+        self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result), result)
+        taint = checker._Taint(document, budget=50)
+        _, hard = self.argument_items(document, taint)
+        self.assertTrue(taint.exceeded)
+        self.assertIn(checker.BUDGET_ATOM, hard)
+
+    def test_an_oversized_alias_chain_is_refused_quickly_and_without_a_result_blowup(self):
+        document = self.document(800)
+        started = time.monotonic()
+        taint = checker._Taint(document)
+        items, hard = self.argument_items(document, taint)
+        result = checker.analyze("wf.yml", document).findings
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertLessEqual(len(items), 4)
+        self.assertTrue(taint.exceeded)
+        self.assertIn(checker.BUDGET_ATOM, hard)
+        self.assertTrue(any(checker.BUDGET_ATOM in item.atoms for item in result), result)
+
+    def test_a_trusted_alias_chain_is_quiet(self):
+        text = alias_chain_script(10).replace("${{ inputs.commit }}", "devel")
+        step = "- name: Move\n  shell: bash\n  run: |\n" + textwrap.indent(text, "    ")
+        self.assertEqual(findings(workflow(privileged_job("devel", extra_steps=step))), [])
 
 
 class CommandLineTests(unittest.TestCase):

@@ -46,13 +46,20 @@ The analysis fails closed. A value counts as trusted only when it is proven:
 * An output computed from the workspace (`git rev-parse HEAD`) carries the refs of the
   checkouts that ran earlier in the producing job; an unprovable checkout, a moved HEAD
   (including a checkout, switch, reset, read-tree or `gh pr checkout` inside the
-  producing step itself) or a checkout into a sub-path is unresolved. The trust label
+  producing step itself), an action that may run between the last checkout and the read,
+  or a checkout into a sub-path is unresolved. The trust label
   credits a value only when the producer job carries the label condition and the value
   is proven to be exactly the unchanged `github.event.pull_request.head.sha`; taint
   tracing alone is not enough.
 * Git checkouts in `run` steps (`git checkout`, `switch`, `reset`, `read-tree`,
   `worktree add`, `gh pr checkout`, and any of them after a `git fetch` of an untrusted
-  ref) are held to the same rules as `actions/checkout`.
+  ref) are held to the same rules as `actions/checkout`. Git global options are parsed
+  with shell-aware quoting (value-taking options as `--opt value` and `--opt=value`); an
+  invocation that cannot be parsed fails closed. Shell-variable expansion of command
+  arguments is memoized and charged to the same work budget.
+* An action step between the head checkout and the `git rev-parse HEAD` read invalidates
+  the head-SHA identity proof, because it can move HEAD; the allowlist of actions that
+  provably cannot is explicit and empty.
 * A runner label counts as hosted only when it is a GitHub-hosted image label; unknown
   labels, a missing `runs-on` and non-hosted matrix values are privileged.
 * API guards are bound to the trusted repository identity: the compare API path must
@@ -70,6 +77,7 @@ Usage: check_workflow_trusted_checkout.py [--root DIR] [WORKFLOW.yml ...]
 from __future__ import annotations
 
 import argparse
+import functools
 import itertools
 import re
 import sys
@@ -706,6 +714,16 @@ class _Taint:
         self.exceeded = False
         self._memo: dict[tuple[str, int | None, str], frozenset[str]] = {}
         self._exact_memo: dict[tuple[str, int | None, str], bool] = {}
+        # Shell-variable expansions of git commands, resolved once per (job, step, name, depth).
+        self.shell_memo: dict[tuple[str, int, str, int], tuple[tuple[Any, ...], frozenset[str]]] = {}
+
+    def charge(self, amount: int = 1) -> bool:
+        """Spend shared work budget; False once it is exhausted (the workflow then fails closed)."""
+        self.visits += amount
+        if self.visits > self.budget:
+            self.exceeded = True
+            return False
+        return True
 
     def _job_steps(self, job_id: str) -> list[dict[str, Any]]:
         job = _lookup(self.jobs, job_id)
@@ -862,7 +880,7 @@ class _Taint:
         checked_out = False
         # The producing step itself can move HEAD before it reads the revision, so it is
         # examined like every earlier step.
-        if isinstance(source.get("run"), str) and _MOVES_HEAD.search(_script_body(source["run"])):
+        if isinstance(source.get("run"), str) and _moves_head(source["run"]):
             return unresolved
         for earlier in self._job_steps(job_id):
             if earlier is source:
@@ -870,10 +888,17 @@ class _Taint:
             if _is_checkout(earlier):
                 checked_out = True
                 atoms |= self.checkout_atoms(job_id, job, earlier)
-            elif isinstance(earlier.get("run"), str) and _MOVES_HEAD.search(earlier["run"]):
+            elif isinstance(earlier.get("run"), str) and _moves_head(earlier["run"]):
                 return unresolved
         if not checked_out:
             return unresolved
+        before = self._steps_before(job_id, source)
+        for event in pull_request_events(self.document):
+            if not _may_run_on_event(job.get("if"), event):
+                continue
+            candidates = [item for item in before if _is_checkout(item) and _may_run_on_event(item.get("if"), event)]
+            if candidates and _action_after_checkout(before, candidates[-1], event):
+                return unresolved
         if atoms and not label_guard_holds(job.get("if"), pull_request_events(self.document)):
             atoms.add(f"unresolved {reference}")
         return atoms
@@ -999,10 +1024,10 @@ class _Taint:
             return False
         if _can_ignore_failure(job):
             return False
-        if isinstance(source.get("run"), str) and _MOVES_HEAD.search(_script_body(source["run"])):
+        if isinstance(source.get("run"), str) and _moves_head(source["run"]):
             return False
         before = self._steps_before(job_id, source)
-        if any(isinstance(item.get("run"), str) and _MOVES_HEAD.search(item["run"]) for item in before):
+        if any(isinstance(item.get("run"), str) and _moves_head(item["run"]) for item in before):
             return False
         for event in pull_request_events(self.document):
             if not _may_run_on_event(job.get("if"), event):
@@ -1012,6 +1037,8 @@ class _Taint:
                 return False
             last = candidates[-1]
             if not _must_run_on_event(last.get("if"), event) or _can_ignore_failure(last):
+                return False
+            if _action_after_checkout(before, last, event):
                 return False
             with_block = last.get("with") if isinstance(last.get("with"), dict) else {}
             inputs = {str(key).lower(): item for key, item in with_block.items()}
@@ -1042,12 +1069,38 @@ class _Taint:
 
 _WORKSPACE_REVISION = r"git rev-parse HEAD"
 _WORKSPACE_REVISION_SUBSTITUTION = re.compile(r"\$\(\s*" + _WORKSPACE_REVISION + r"\s*\)")
-_GIT_OPTIONS = r"(?:\s+(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?|-[\w]+))*"
-_MOVES_HEAD = re.compile(
-    r"\bgit\b" + _GIT_OPTIONS
-    + r"\s+(?:checkout|switch|reset|pull|merge|rebase|cherry-pick|am|commit|update-ref|symbolic-ref|worktree|read-tree)(?![\w-])"
-    r"|\bgh\s+pr\s+checkout(?![\w-])"
+_MOVES_HEAD_COMMANDS = re.compile(
+    r"checkout|switch|reset|pull|merge|rebase|cherry-pick|am|commit|update-ref|symbolic-ref|worktree|read-tree"
 )
+# `uses` steps that provably cannot move the workspace HEAD. Deliberately empty: an action is
+# arbitrary code, so every intervening action invalidates a head-SHA identity proof until it is
+# named here with a reason.
+_HEAD_PRESERVING_ACTIONS: frozenset[str] = frozenset()
+
+
+def _moves_head(script: str) -> bool:
+    """True when a script may move HEAD; an invocation that cannot be parsed counts as moving it."""
+    for _, tool, sub, _args in _git_commands(script):
+        if tool == "gh" and sub == "pr checkout":
+            return True
+        if tool == "git" and (sub == UNPARSED_GIT or _MOVES_HEAD_COMMANDS.fullmatch(sub)):
+            return True
+    return False
+
+
+def _action_name(step: dict[str, Any]) -> str:
+    return str(step.get("uses", "")).split("@", 1)[0].strip().lower()
+
+
+def _action_after_checkout(before: list[dict[str, Any]], last: dict[str, Any], event: str) -> bool:
+    """True when an action that may run on `event` sits between checkout `last` and the end of `before`.
+
+    An action can move HEAD like a script can, so it ends any claim about the workspace revision
+    unless it is named in _HEAD_PRESERVING_ACTIONS.
+    """
+    after = before[next(position for position, item in enumerate(before) if item is last) + 1:]
+    return any(isinstance(item.get("uses"), str) and _action_name(item) not in _HEAD_PRESERVING_ACTIONS
+               and _may_run_on_event(item.get("if"), event) for item in after)
 
 
 def _workspace_variable(script: str, name: str) -> bool:
@@ -1711,7 +1764,6 @@ def pull_request_events(document: dict[str, Any]) -> tuple[str, ...]:
 _GIT_WORKTREE_COMMANDS = (
     "checkout|switch|reset|merge|pull|rebase|cherry-pick|clone|worktree|am|read-tree|restore"
 )
-_GIT_COMMAND = re.compile(r"\bgit\b" + _GIT_OPTIONS + r"\s+(?P<sub>[a-z][\w-]*)(?![\w-])(?P<args>[^\n]*)")
 _GH_COMMAND = re.compile(r"\bgh\s+(?P<sub>pr\s+checkout|repo\s+clone)(?![\w-])(?P<args>[^\n]*)")
 _SHELL_VARIABLE = re.compile(r"\$env:(?P<ps>\w+)|\$\{(?P<brace>\w+)[^}]*\}|\$(?P<plain>\w+|[@*#?!$-])", re.I)
 _MAX_SHELL_DEPTH = 4
@@ -1725,15 +1777,133 @@ class _RefItem(NamedTuple):
     head_sha_text: str | None
 
 
-def _git_commands(script: str) -> list[tuple[int, str, str, str]]:
+# Subcommand reported for a `git` invocation whose global options cannot be parsed; callers must
+# treat it as a command that moves HEAD and selects an unproven commit.
+UNPARSED_GIT = "(unparsable)"
+# Global options that take a value, as `--opt value` or `--opt=value` (`-C` and `-c` only as `-C value`).
+_GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
+                                "--config-env", "--attr-source"})
+_GIT_OPTIONAL_VALUE_OPTIONS = frozenset({"--exec-path", "--list-cmds"})
+_GIT_FLAG_OPTIONS = frozenset({
+    "-p", "-P", "--paginate", "--no-pager", "--no-replace-objects", "--bare", "--literal-pathspecs",
+    "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs", "--no-optional-locks", "--no-advice",
+    "--no-lazy-fetch", "--html-path", "--man-path", "--info-path", "-v", "--version", "-h", "--help",
+})
+_SHELL_WORD_END = " \t\n;&|<>()"
+
+
+class _Unparsable(ValueError):
+    """A shell word the git option parser cannot delimit."""
+
+
+def _shell_word(text: str, pos: int) -> tuple[str, int] | None:
+    """The shell word at or after `pos` as (unquoted text, end), or None at the end of a command."""
+    size = len(text)
+    while pos < size and text[pos] in " \t":
+        pos += 1
+    if pos >= size or text[pos] in "\n;&|<>()":
+        return None
+    out: list[str] = []
+    while pos < size and text[pos] not in _SHELL_WORD_END:
+        char = text[pos]
+        if char == "'":
+            close = text.find("'", pos + 1)
+            if close < 0:
+                raise _Unparsable
+            out.append(text[pos + 1:close])
+            pos = close + 1
+        elif char == '"':
+            cursor = pos + 1
+            while cursor < size and text[cursor] != '"':
+                if text.startswith("${{", cursor):
+                    close = text.find("}}", cursor)
+                    if close < 0:
+                        raise _Unparsable
+                    cursor = close + 2
+                else:
+                    cursor += 2 if text[cursor] in "\\`" else 1
+            if cursor >= size:
+                raise _Unparsable
+            out.append(text[pos + 1:cursor])
+            pos = cursor + 1
+        elif text.startswith("${{", pos):
+            close = text.find("}}", pos)
+            if close < 0:
+                raise _Unparsable
+            out.append(text[pos:close + 2])
+            pos = close + 2
+        elif text.startswith("$(", pos):
+            depth, cursor = 0, pos + 1
+            while cursor < size:
+                depth += (text[cursor] == "(") - (text[cursor] == ")")
+                cursor += 1
+                if depth == 0:
+                    break
+            if depth != 0:
+                raise _Unparsable
+            out.append(text[pos:cursor])
+            pos = cursor
+        elif char == "\\" and pos + 1 < size and text[pos + 1] in " \t":
+            out.append(text[pos + 1])
+            pos += 2
+        else:
+            out.append(char)
+            pos += 1
+    return "".join(out), pos
+
+
+def _git_invocation(text: str, pos: int) -> tuple[str | None, int]:
+    """Parse the global options after `git` at `pos`: (subcommand, end of the subcommand word).
+
+    The subcommand is None when this is not a command (no word follows) and UNPARSED_GIT when an
+    option, an option value or the subcommand cannot be understood. Parsing fails closed.
+    """
+    try:
+        while True:
+            word = _shell_word(text, pos)
+            if word is None:
+                return None, pos
+            token, end = word
+            if token.startswith("-") and len(token) > 1:
+                name, equals, attached = token.partition("=")
+                if token in _GIT_VALUE_OPTIONS:
+                    value = _shell_word(text, end)
+                    if value is None:
+                        return UNPARSED_GIT, end
+                    attached, end = value
+                elif token in _GIT_FLAG_OPTIONS or token in _GIT_OPTIONAL_VALUE_OPTIONS:
+                    pos = end
+                    continue
+                elif not (equals and name in (_GIT_VALUE_OPTIONS - {"-C", "-c"}) | _GIT_OPTIONAL_VALUE_OPTIONS):
+                    return UNPARSED_GIT, end
+                # `git -c alias.x=checkout x REF` hides the subcommand behind a user alias.
+                if name in ("-c", "--config-env") and re.match(r"\s*alias\.", attached, re.I):
+                    return UNPARSED_GIT, end
+                pos = end
+                continue
+            if re.fullmatch(r"[a-z][\w-]*", token):
+                return token, end
+            if re.search(r"[$`]", token):
+                return UNPARSED_GIT, end
+            return None, end
+    except _Unparsable:
+        return UNPARSED_GIT, len(text)
+
+
+@functools.lru_cache(maxsize=256)
+def _git_commands(script: str) -> tuple[tuple[int, str, str, str], ...]:
     """(position, tool, subcommand, argument text) of each `git`/`gh` command of a script, in order."""
     joined = re.sub(r"(?:\\|`)[ \t]*\n", " ", _script_body(script))
     found: list[tuple[int, str, str, str]] = []
-    for match in _GIT_COMMAND.finditer(joined):
-        found.append((match.start(), "git", match.group("sub"), match.group("args")))
+    for match in re.finditer(r"\bgit\b(?=[ \t])", joined):
+        sub, end = _git_invocation(joined, match.end())
+        if sub is None:
+            continue
+        line_end = joined.find("\n", end)
+        found.append((match.start(), "git", sub, joined[end:line_end if line_end >= 0 else len(joined)]))
     for match in _GH_COMMAND.finditer(joined):
         found.append((match.start(), "gh", re.sub(r"\s+", " ", match.group("sub")), match.group("args")))
-    return sorted(found)
+    return tuple(sorted(found))
 
 
 def _shell_assignments(script: str, name: str) -> list[str] | None:
@@ -1747,14 +1917,46 @@ def _shell_assignments(script: str, name: str) -> list[str] | None:
     return values or None
 
 
+def _shell_variable_items(taint: _Taint, name: str, script: str, job_id: str, step: dict[str, Any],
+                          depth: int) -> tuple[tuple[_RefItem, ...], frozenset[str]]:
+    """Items and unprovable atoms of one shell variable, resolved once per (step, name, depth).
+
+    Every expansion is charged to the taint work budget and equal items are merged, so a chain of
+    repeated assignments cannot fan out; a spent budget is an unprovable atom, not a silent stop.
+    """
+    key = (str(job_id).lower(), id(step), name, depth)
+    cached = taint.shell_memo.get(key)
+    if cached is not None:
+        return cached
+    items: dict[_RefItem, None] = {}
+    hard: set[str] = set()
+    simple = re.fullmatch(r"[A-Za-z_]\w*", name) is not None
+    assigned = _shell_assignments(script, name) if simple and depth < _MAX_SHELL_DEPTH else None
+    if not assigned:
+        hard.add(f"unresolved shell variable {name}")
+    elif not taint.charge(1 + len(assigned)):
+        hard.add(BUDGET_ATOM)
+    else:
+        for value in assigned:
+            nested, nested_hard = _argument_items(taint, value, script, job_id, step, depth + 1)
+            items.update(dict.fromkeys(nested))
+            hard |= nested_hard
+            if taint.exceeded:
+                hard.add(BUDGET_ATOM)
+                break
+    result = (tuple(items), frozenset(hard))
+    taint.shell_memo[key] = result
+    return result
+
+
 def _argument_items(taint: _Taint, text: str, script: str, job_id: str, step: dict[str, Any],
                     depth: int = 0) -> tuple[list[_RefItem], set[str]]:
     """Values flowing into a command's arguments, and atoms that no guard can ever credit."""
-    items: list[_RefItem] = []
+    items: dict[_RefItem, None] = {}
     hard: set[str] = set()
     for match in EXPRESSION.finditer(text):
-        items.append(_RefItem(_simple_value(match.group(0)), frozenset(taint.atoms(match.group(0), job_id, step)),
-                              match.group(0)))
+        items[_RefItem(_simple_value(match.group(0)), frozenset(taint.atoms(match.group(0), job_id, step)),
+                       match.group(0))] = None
     rest = EXPRESSION.sub("", text)
     if "$(" in rest or "`" in rest:
         hard.add("unresolved command substitution in a git command")
@@ -1763,31 +1965,26 @@ def _argument_items(taint: _Taint, text: str, script: str, job_id: str, step: di
         name = variable.group("ps") or variable.group("brace") or variable.group("plain")
         upper = name.upper()
         if upper in _KNOWN_RUNNER_REFERENCES:
-            items.append(_RefItem(None, frozenset(taint.reference_atoms(_KNOWN_RUNNER_REFERENCES[upper], job_id, step)), None))
+            items[_RefItem(None, frozenset(taint.reference_atoms(_KNOWN_RUNNER_REFERENCES[upper], job_id, step)),
+                           None)] = None
             continue
         bound = any(str(key).lower() == name.lower()
                     for scope in (step_env, (_lookup(taint.jobs, job_id) or {}).get("env"), taint.document.get("env"))
                     if isinstance(scope, dict) for key in scope)
         if bound:
             expression = _simple_value(_lookup(step_env, name)) if isinstance(_lookup(step_env, name), str) else None
-            items.append(_RefItem(expression, frozenset(taint.reference_atoms(f"env.{name}", job_id, step)),
-                                  "${{ env." + name + " }}"))
+            items[_RefItem(expression, frozenset(taint.reference_atoms(f"env.{name}", job_id, step)),
+                           "${{ env." + name + " }}")] = None
             continue
         if upper.startswith(("GITHUB_", "RUNNER_")):
             continue
         if variable.group("ps"):
             hard.add(f"unresolved environment variable {name}")
             continue
-        simple = re.fullmatch(r"[A-Za-z_]\w*", name) is not None
-        assigned = _shell_assignments(script, name) if simple and depth < _MAX_SHELL_DEPTH else None
-        if not assigned:
-            hard.add(f"unresolved shell variable {name}")
-            continue
-        for value in assigned:
-            nested, nested_hard = _argument_items(taint, value, script, job_id, step, depth + 1)
-            items.extend(nested)
-            hard |= nested_hard
-    return items, hard
+        nested, nested_hard = _shell_variable_items(taint, name, script, job_id, step, depth)
+        items.update(dict.fromkeys(nested))
+        hard |= nested_hard
+    return list(items), hard
 
 
 def _git_run_findings(path: str, job_id: str, job: dict[str, Any], step: dict[str, Any], index: int,
@@ -1802,11 +1999,14 @@ def _git_run_findings(path: str, job_id: str, job: dict[str, Any], step: dict[st
                            if _may_run_on_event(job.get("if"), event) and _may_run_on_event(step.get("if"), event))
     results: list[Finding] = []
     for _, tool, sub, args in _git_commands(script):
-        moves = re.fullmatch(_GIT_WORKTREE_COMMANDS, sub) if tool == "git" else True
+        unparsed = tool == "git" and sub == UNPARSED_GIT
+        moves = unparsed or (re.fullmatch(_GIT_WORKTREE_COMMANDS, sub) if tool == "git" else True)
         if tool == "git" and sub != "fetch" and not moves:
             continue
         items, hard = _argument_items(taint, args, script, job_id, step)
         atoms: set[str] = set(hard)
+        if unparsed:
+            atoms.add("unparsable git command")
         for item in items:
             found = set(item.atoms)
             if not default_events:
