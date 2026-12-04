@@ -266,7 +266,7 @@ class EngineVersionContract(unittest.TestCase):
                                  + r'"\) \{[^}]*std::printf\([\s\S]*?return true;\s+\}')
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("add_test(NAME ServerVersionJson", cmake)
-        self.assertIn('("--root", "--version-json")', cmake)
+        self.assertIn('("--smoke", "--version-json"), ("--root", "data", "--version-json")', cmake)
 
 
 def consume():

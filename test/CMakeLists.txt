@@ -2069,6 +2069,18 @@ target_link_libraries(audio_prune_guard_test PRIVATE
     glm
 )
 
+# The early --version scan skips option values; it is header-only (no GL/device).
+add_executable(engine_version_scan_test
+    core/engine_version_scan_test.cpp
+)
+target_include_directories(engine_version_scan_test PRIVATE
+    ../src
+)
+target_link_libraries(engine_version_scan_test PRIVATE
+    gtest_main
+    luminumbra_common
+)
+
 # Saved spawn anchors are stance-independent; tree impostor policy uses the
 # shared LUMIN_TREE_IMPOSTORS predicate (header-only; no GL/device).
 add_executable(client_policy_test
@@ -2531,6 +2543,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     audio_propagation_metrics_test
     audio_prune_guard_test
     client_policy_test
+    engine_version_scan_test
     audio_physics_binding_test
     hang_watchdog_test
     crash_report_test
