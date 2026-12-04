@@ -311,6 +311,9 @@ pinned SBOM validator dependencies and passes `--source-only` exactly when
 The workflow file must also exist on `main` before `workflow_run` and manual
 dispatch can fire. Its `verify-release-<tag>` artifact retains `verify-report.json`
 for 90 days, including failed checks; the run summary records the overall result.
+A tag with no committed native verdicts (for example one cut before native records
+existed) does not abort extraction: the verifier records a failed `native-verdicts`
+check and still completes the remaining checks and the report.
 Issue #119 remains open until the **v0.3.2 published download** passes verification;
 merging the automation alone does not satisfy that acceptance requirement.
 
@@ -338,7 +341,9 @@ release candidate), `luminumbra-linux.spdx.json` or `luminumbra-windows.spdx.jso
 or SPDX sidecar that is not listed exactly once in its platform checksum file,
 a checksum mismatch, an entry that is not a
 release asset, a package that `validate_package.py` refuses, or a missing or foreign
-provenance attestation is a FAIL, never a skip. Pass `--verdicts DIR` with the native
+provenance attestation is a FAIL, never a skip. Each package also needs a verified SPDX
+SBOM attestation, and its attested predicate must equal the downloaded SPDX sidecar, so a
+replaced sidecar with a rewritten checksum file fails. Pass `--verdicts DIR` with the native
 `luminumbra.verdict.v1` files written by the engine's capture runs; see below.
 
 Use `--source-only` only to verify the source-only output produced when
