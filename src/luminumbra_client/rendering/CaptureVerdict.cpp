@@ -126,6 +126,10 @@ bool Valid(const CaptureVerdictFrame& frame) {
            OptionalLuma(frame.sky_band_luma) && ValidGlow(frame.horizon_glow) &&
            OptionalFinite(frame.horizon_row_step_excess) &&
            OptionalFinite(frame.horizon_bright_band_excess) &&
+           // A frame the band audit could not take cannot also carry band measurements.
+           (!frame.horizon_band_unsupported ||
+            (!frame.horizon_glow.has_value() && !frame.horizon_row_step_excess.has_value() &&
+             !frame.horizon_bright_band_excess.has_value())) &&
            ValidWater(frame.water_mesh_horizon) && frame.frame_health.reason.size() <= 512 &&
            ValidDefects(frame.defects);
 }
@@ -401,10 +405,13 @@ std::string IncompleteCoverage(std::size_t missing, std::size_t applicable, std:
            " " + std::string(noun) + " unsampled";
 }
 
-// Four capture-only checks, emitted only when a producer supplies their input.
+// Five capture-only checks, emitted only when a producer supplies their input.
 // A check is emitted as soon as any frame supplies its input, but it only passes when every
 // applicable frame was sampled: missing or unjudged samples make it unmeasured, never a pass.
 // A measured excess still fails, because the defect is real whatever else went unsampled.
+// A night frame whose dimensions the band audit cannot take (horizon_band_unsupported) carries
+// no band sample, so it counts as an unsampled night frame for all three band checks. An
+// unsupported daylight frame is not an applicable frame: it only supplies the input.
 void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& frames) {
     bool glow_input = false;
     bool step_input = false;
@@ -412,9 +419,11 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
     bool water_unaudited = false;
     bool glow_measured = false;
     bool step_measured = false;
+    bool bright_measured = false;
     std::size_t night_frames = 0;
     std::size_t glow_missing = 0;
     std::size_t step_missing = 0;
+    std::size_t bright_missing = 0;
     std::size_t water_missing = 0;
     double glow_max = -std::numeric_limits<double>::infinity();
     double step_max = -std::numeric_limits<double>::infinity();
@@ -425,8 +434,11 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
     WaterMeshHorizonFrame maxima;
     for (std::size_t index = 0; index < frames.size(); ++index) {
         const auto& frame = frames[index];
-        glow_input = glow_input || frame.horizon_glow.has_value();
-        step_input = step_input || frame.horizon_row_step_excess.has_value();
+        // A capture whose dimensions the band audit cannot take still owes the checks:
+        // they are emitted and cannot pass, rather than silently vanishing.
+        glow_input = glow_input || frame.horizon_glow.has_value() || frame.horizon_band_unsupported;
+        step_input = step_input || frame.horizon_row_step_excess.has_value() ||
+                     frame.horizon_band_unsupported;
         if (frame.sun_elevation_degrees < kSkyBandNightSunElevationDegrees) {
             ++night_frames;
             if (!frame.horizon_glow.has_value() || !frame.horizon_glow->judged) {
@@ -434,6 +446,10 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
             }
             if (!frame.horizon_row_step_excess.has_value()) {
                 ++step_missing;
+            }
+            if (!frame.horizon_row_step_excess.has_value() ||
+                !frame.horizon_bright_band_excess.has_value()) {
+                ++bright_missing;
             }
             if (frame.horizon_glow.has_value() && frame.horizon_glow->judged) {
                 const auto& glow = *frame.horizon_glow;
@@ -451,6 +467,7 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
                 step_measured = true;
                 step_max = std::max(step_max, *frame.horizon_row_step_excess);
                 if (frame.horizon_bright_band_excess.has_value()) {
+                    bright_measured = true;
                     bright_max = std::max(bright_max, *frame.horizon_bright_band_excess);
                 }
             }
@@ -469,6 +486,7 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
                 std::max(maxima.near_vertical_triangles, water.near_vertical_triangles);
         }
     }
+    const bool bright_input = step_input;
     if (glow_input) {
         const bool failed = glow_measured && glow_max > kHorizonGlowMaxExcessLuma;
         const bool unmeasured = !failed && (!glow_measured || glow_missing > 0);
@@ -497,6 +515,18 @@ void AppendBandChecks(Json& checks, const std::vector<CaptureVerdictFrame>& fram
         check["bright_band_max_excess"] =
             std::isfinite(bright_max) ? Json(bright_max) : Json(nullptr);
         checks.push_back(std::move(check));
+    }
+    if (bright_input) {
+        const bool failed = bright_measured && bright_max > kHorizonBrightBandMaxExcess;
+        const bool unmeasured = !failed && (!bright_measured || bright_missing > 0);
+        checks.push_back(
+            Check("night_horizon_bright_band",
+                  unmeasured ? Json(nullptr) : Json(bright_max),
+                  kHorizonBrightBandMaxExcess,
+                  failed ? "fail" : (unmeasured ? "unmeasured" : "pass"),
+                  unmeasured && bright_measured
+                      ? IncompleteCoverage(bright_missing, night_frames, "night frames")
+                      : "maximum judged horizon bright band excess: sun < -18"));
     }
     if (water_input) {
         // A chunk the audit could not read, or a frame with no water sample, may hide the
@@ -764,6 +794,7 @@ CaptureVerdictResult CaptureVerdict::evaluate() const {
         record["horizon_bright_band_excess"] = frame.horizon_bright_band_excess.has_value()
                                                    ? Json(*frame.horizon_bright_band_excess)
                                                    : Json(nullptr);
+        record["horizon_band_unsupported"] = frame.horizon_band_unsupported;
         record["horizon_glow"] = nullptr;
         if (frame.horizon_glow.has_value()) {
             const auto& glow = *frame.horizon_glow;
