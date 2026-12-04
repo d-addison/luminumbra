@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -37,10 +38,25 @@ STARVE_VARIABLE = "LUMINUMBRA_TEST_CHILD_STARVE"
 STARVE_SECONDS = 14
 # Hang guard for the two case runs; ordinary runs finish in well under a minute.
 HANG_GUARD = 300
+# Suites whose child processes missed a fixed deadline on a loaded host after #1902 (a 2 s
+# YAML parser child, a 10 s CMake configure). Every child wait in them goes through
+# child_timeout() so LUMINUMBRA_TEST_TIMEOUT_SCALE reaches it.
+SCALED_CHILD_SUITES = (
+    ROOT / "tools/ci/test_check_workflow_trusted_checkout.py",
+    ROOT / "tools/ci/test_first_party_exceptions.py",
+)
+LITERAL_TIMEOUT = re.compile(r"\btimeout\s*=\s*[0-9]")
 
 
 def load_acceptance():
     spec = importlib.util.spec_from_file_location("acceptance_load_check", ACCEPTANCE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_suite(path):
+    spec = importlib.util.spec_from_file_location("load_sensitive_" + path.stem, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -100,6 +116,29 @@ class ChildDeadlineKnob(unittest.TestCase):
         for value in ("0", "0.5", "-3", "abc", "nan", "inf", "-inf"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, SCALE_VARIABLE):
                 self.deadline(value)
+
+
+class ScaledChildSuites(unittest.TestCase):
+    def test_no_child_wait_uses_a_fixed_deadline(self):
+        for path in SCALED_CHILD_SUITES:
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(suite=path.name):
+                fixed = [number for number, line in enumerate(text.splitlines(), 1)
+                         if LITERAL_TIMEOUT.search(line)]
+                self.assertEqual(fixed, [], f"{path.name}: fixed child deadline; use child_timeout()")
+                self.assertIn("timeout=child_timeout(", text)
+
+    def test_each_suite_scales_and_caps_like_the_acceptance_knob(self):
+        for path in SCALED_CHILD_SUITES:
+            module = load_suite(path)
+            with self.subTest(suite=path.name):
+                self.assertEqual(module.child_timeout(2, {}), 2)
+                self.assertEqual(module.child_timeout(2, {SCALE_VARIABLE: ""}), 2)
+                self.assertEqual(module.child_timeout(2, {SCALE_VARIABLE: "10"}), 20)
+                self.assertEqual(module.child_timeout(10, {SCALE_VARIABLE: "1000000"}), 600)
+                for value in ("0", "0.5", "-3", "abc", "nan", "inf"):
+                    with self.assertRaisesRegex(ValueError, SCALE_VARIABLE):
+                        module.child_timeout(2, {SCALE_VARIABLE: value})
 
 
 if __name__ == "__main__":

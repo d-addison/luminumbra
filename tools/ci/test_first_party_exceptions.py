@@ -2,6 +2,7 @@
 """Generate target compile commands without compiling, linking or fetching."""
 
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,26 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = Path('cmake/first_party_exceptions.cmake')
+
+
+# Child deadlines below are nominal; a loaded host can starve a correct child past them
+# (#1902). LUMINUMBRA_TEST_TIMEOUT_SCALE multiplies them (tools/ci/ci_paths.py python-tests
+# sets 10). The result never exceeds _CHILD_TIMEOUT_CAP seconds, so a genuine hang still fails.
+_TIMEOUT_SCALE_VARIABLE = "LUMINUMBRA_TEST_TIMEOUT_SCALE"
+_CHILD_TIMEOUT_CAP = 600
+
+
+def child_timeout(nominal: float, environ=os.environ) -> float:
+    raw = str(environ.get(_TIMEOUT_SCALE_VARIABLE, "")).strip()
+    if not raw:
+        return nominal
+    try:
+        scale = float(raw)
+    except ValueError:
+        scale = math.nan
+    if not math.isfinite(scale) or scale < 1:
+        raise ValueError(_TIMEOUT_SCALE_VARIABLE + " must be a finite number of at least 1")
+    return min(nominal * scale, _CHILD_TIMEOUT_CAP)
 
 
 def compiler_path(language):
@@ -192,7 +213,7 @@ luminumbra_configure_first_party_target(warning_checked_test)
 ''')
             result = subprocess.run([cmake, '-G', 'Ninja', '-DCMAKE_MAKE_PROGRAM=' + ninja.as_posix(),
                                      '-S', str(root), '-B', str(root / 'build')],
-                                    capture_output=True, text=True, check=False, timeout=10)
+                                    capture_output=True, text=True, check=False, timeout=child_timeout(10))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             commands = json.loads((root / 'build/compile_commands.json').read_text(encoding='utf-8'))
         return commands
