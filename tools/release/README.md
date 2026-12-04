@@ -11,7 +11,8 @@ python3 tools/release/generate_sbom.py --archive dist/luminumbra-0.3.0-source.ta
   --name luminumbra-source --version 0.3.0 --output dist/luminumbra-0.3.0-source.spdx.json
 python3 -m pip install -r tools/release/requirements-sbom.txt
 python3 tools/release/validate_sbom.py dist/luminumbra-0.3.0-source.spdx.json \
-  --archive dist/luminumbra-0.3.0-source.tar.gz
+  --archive dist/luminumbra-0.3.0-source.tar.gz \
+  --source-date-epoch "$SOURCE_DATE_EPOCH"
 ```
 
 The release workflow uses the exact signed tag's commit committer timestamp as
