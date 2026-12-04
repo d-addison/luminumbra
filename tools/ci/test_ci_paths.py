@@ -330,6 +330,7 @@ class PathGateTests(unittest.TestCase):
             "tools/gates/test_visual_lint.py",
             "test/tools/test_runtime_config_contract.py",
             "tools/perf/test_check_gl_debug_log.py",
+            "tools/perf/test_check_gpu_pass_timing.py",
             "tools/perf/test_plan_qualification.py",
             "tools/perf/test_run_qualification.py",
             "tools/perf/test_summarize_process_receipts.py",
@@ -344,6 +345,7 @@ class PathGateTests(unittest.TestCase):
         for path in (
             "docs/development.md", "docs/assets/example.png", "README.md", "Doxyfile",
             "tools/perf/check_residency.py", "tools/persistence/save_receipt.py",
+            "tools/perf/check_gpu_pass_timing.py",
             "tools/gates/visual_lint.py",
             "tools/rendering/acceptance/scene_matrix.py", "tools/audio/bank_validate.py",
             "tools/blender/authoring/extension/recipes.py",
@@ -885,6 +887,7 @@ class PathGateTests(unittest.TestCase):
     def test_standalone_plan_covers_ctest_python_contracts_without_native_runner(self):
         commands = gate.python_test_commands(ROOT)
         for test in (
+            "tools/ci/test_check_pinned_source_links.py",
             "test/rendering/test_upload_budget_wiring.py",
             "test/rendering/test_gl_name_scan_wiring.py",
             "test/tools/test_runtime_config_contract.py", "test/tools/check_profiler_contract.py",
@@ -898,11 +901,13 @@ class PathGateTests(unittest.TestCase):
             "tools/perf/test_capture_sim_budget.py", "tools/perf/test_foliage_evidence.py",
             "tools/perf/test_terrain_aovs.py", "tools/perf/test_render_runner_evidence.py",
             "tools/perf/test_check_gl_debug_log.py", "tools/perf/test_summarize_process_receipts.py",
+            "tools/perf/test_check_gpu_pass_timing.py",
             "tools/release/test_sbom.py", "tools/persistence/test_save_receipt.py",
             "tools/rendering/acceptance/test_scene_matrix.py",
             "tools/ci/test_check_acceptance_matrix.py",
             "tools/gates/test_station_discovery.py",
             "tools/perf/test_check_gl_debug_log.py",
+            "tools/perf/test_check_gpu_pass_timing.py",
             "tools/perf/test_plan_qualification.py",
             "tools/perf/test_run_qualification.py",
             "tools/perf/test_summarize_process_receipts.py",

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -12,6 +13,7 @@
 #include <system_error>
 
 #include "../fixtures/AvatarContinuationWorld.h"
+#include "../support/IndexedAuthoritySnapshot.h"
 #include "../support/UniqueTempPath.h"
 #include "../support/WorldgenTestData.h"
 #include "luminumbra_common/components/CoreComponents.h"
@@ -454,11 +456,8 @@ HeavyHashes CaptureSessionState(GameSession& session) {
     h.scent_hash = session.ComputeScentSubHash();
     h.scent_bits = CaptureScentBits(*session.GetScentField());
     auto* world = session.GetWorldSystem();
-    world->wait_for_streaming_jobs();
     Luminumbra::WorldStreamingState state;
-    for (const auto& chunk : world->snapshot_streamed_chunks()) {
-        state.insert_chunk(chunk);
-    }
+    Luminumbra::TestSupport::CaptureIndexedAuthority(session, state);
     h.sub = Luminumbra::Persistence::ComputeWorldStreamingStateSubHashes(
         state, world->GetWaterSimWindowCursor());
     h.sub.wind = session.GetWindFieldSystem()->ComputeWindSubHash();
@@ -489,6 +488,11 @@ bool AdvanceScentSession(GameSession& session) {
 }
 
 void ExpectSessionStateEqual(const HeavyHashes& a, const HeavyHashes& b) {
+    EXPECT_EQ(a.sub.terrain, b.sub.terrain);
+    EXPECT_EQ(a.sub.water, b.sub.water);
+    EXPECT_EQ(a.sub.entities, b.sub.entities);
+    EXPECT_EQ(a.clock_bytes, b.clock_bytes);
+    EXPECT_EQ(a.ledger_bytes, b.ledger_bytes);
     EXPECT_EQ(a.field_page_bytes, b.field_page_bytes);
     EXPECT_TRUE(FieldPageDifference(a, b).empty());
     EXPECT_EQ(a.scent_bits, b.scent_bits);
@@ -515,10 +519,24 @@ TEST_F(HeavyScentSessionTest, SavedScentMatchesReopenedSessionAndContinuedSimula
     original.GetRegistry().destroy(emitter);
     ASSERT_TRUE(AdvanceScentSession(original));
     ASSERT_FALSE(original.GetFieldPages().scent_cells().empty());
+    // No streaming update has run: generated crests participate through parked water owners.
+    ASSERT_TRUE(original.GetWorldSystem()->snapshot_streamed_chunks().empty());
+    Luminumbra::WorldStreamingState before_save_authority;
+    for (const auto& chunk : original.GetWorldSystem()->snapshot_parked_chunks()) {
+        before_save_authority.insert_chunk(chunk);
+    }
+    ASSERT_FALSE(before_save_authority.empty());
+    const auto expected_contents =
+        Luminumbra::Persistence::ComputeRegionContentHash(before_save_authority);
     ASSERT_TRUE(original.SaveWorld());
     ASSERT_TRUE(
         Luminumbra::Persistence::WorldSaveService::validate_save(original.GetWorldSaveDir()));
     const auto saved = CaptureSessionState(original);
+    Luminumbra::WorldStreamingState saved_authority;
+    Luminumbra::TestSupport::CaptureIndexedAuthority(original, saved_authority);
+    ASSERT_FALSE(saved_authority.empty());
+    EXPECT_EQ(Luminumbra::Persistence::ComputeRegionContentHash(saved_authority),
+              expected_contents);
     ASSERT_FALSE(saved.field_page_bytes.empty());
     ASSERT_FALSE(saved.scent_hash.empty());
     ASSERT_EQ(saved.scent_bits.size(), 65536u);
@@ -537,6 +555,43 @@ TEST_F(HeavyScentSessionTest, SavedScentMatchesReopenedSessionAndContinuedSimula
         ExpectSessionStateEqual(CaptureSessionState(original), CaptureSessionState(reopened));
     }
     ExpectScentChanged(saved, CaptureSessionState(original));
+}
+
+TEST_F(HeavyScentSessionTest, IndexedCaptureTracksWaterAcrossDurableParkedAndStreamedResidency) {
+    GameSession session;
+    Configure(session);
+    ASSERT_TRUE(session.CreateWorld("Water capture", "1337", "default"));
+    session.SetReplicatedSimulationAnchors({});
+    session.PinActiveRegion(
+        Luminumbra::world::ActiveRegionLedger::region_at(session.GetMetadata().spawnPoint), true);
+    ASSERT_TRUE(AdvanceScentSession(session));
+    ASSERT_TRUE(AdvanceScentSession(session));
+    ASSERT_TRUE(session.SaveWorld());
+    auto* system = session.GetWorldSystem();
+    ASSERT_TRUE(system->snapshot_streamed_chunks().empty());
+    ASSERT_TRUE(system->snapshot_parked_chunks().empty());
+    Luminumbra::WorldStreamingState authority;
+    Luminumbra::TestSupport::CaptureIndexedAuthority(session, authority);
+    const auto chunks = authority.snapshot_chunks();
+    const auto owner = std::find_if(chunks.begin(), chunks.end(), [](const auto& chunk) {
+        return chunk->has_water_authority() && !chunk->water_depth_mm.empty();
+    });
+    ASSERT_NE(owner, chunks.end());
+    const auto durable = CaptureSessionState(session);
+    const auto parked = system->resolve_water_column((*owner)->get_coords());
+    ASSERT_TRUE(parked);
+    ASSERT_FALSE(system->snapshot_parked_chunks().empty());
+    ExpectSessionStateEqual(durable, CaptureSessionState(session));
+
+    // A single integer millimetre bit must override the older durable payload.
+    parked->water_depth_mm.front() ^= 1;
+    parked->mark_water_state_dirty();
+    const auto changed = CaptureSessionState(session);
+    EXPECT_NE(changed.sub.water, durable.sub.water);
+    EXPECT_FALSE(AuthoritativeStateEqual(changed, durable));
+    EXPECT_FALSE(AuthoritativeStateEqual(durable, changed));
+    ASSERT_TRUE(system->unpark_chunk(parked->get_id()));
+    ExpectSessionStateEqual(changed, CaptureSessionState(session));
 }
 
 GroundObject MakeGroundObject() {

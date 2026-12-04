@@ -26,10 +26,14 @@ struct FarWorldAuthorityState {
     };
     explicit FarWorldAuthorityState(const Producer::Limits& source_limits)
         : limits(source_limits)
-        , index(FarVolumePoolAllocator<IndexEntry>(source_limits.memory)) {
+        , index(FarVolumePoolAllocator<IndexEntry>(source_limits.memory))
+        , spare_nodes(FarVolumePoolAllocator<decltype(index)::node_type>(source_limits.memory)) {
         // Attachment replaces the world's old change sink. Admit every index
         // node before that boundary so membership cannot allocate afterwards.
-        if (limits.index_records <= Producer::kSlots) {
+        if (limits.index_records <= Producer::kMaxIndexRecords) {
+            // Reserve only this source's finite capacity, including node handles.
+            spare_nodes.reserve(limits.index_records);
+            spare_nodes.resize(limits.index_records);
             for (std::size_t i = 0; i < limits.index_records; ++i) {
                 const auto entry = index.emplace(std::tuple{0, 0, 0}, Members{}).first;
                 spare_nodes[spare_count++] = index.extract(entry);
@@ -38,14 +42,15 @@ struct FarWorldAuthorityState {
     }
     Producer::Limits limits;
     mutable std::mutex mutex;
-    // At most limits.index_records nodes, capped at the fixed 512-slot envelope.
+    // At most limits.index_records nodes, capped at the streaming residency envelope.
     // Column lookup probes bounded coordinates and visits only participating Y layers.
     using IndexEntry = std::pair<const std::tuple<int, int, int>, Members>;
     std::map<std::tuple<int, int, int>, Members, std::less<>, FarVolumePoolAllocator<IndexEntry>>
         index;
     // At most index_records nodes, including unused capacity. Extraction and
     // reinsertion preserve their allocator and require no further allocation.
-    std::array<decltype(index)::node_type, Producer::kSlots> spare_nodes{};
+    std::vector<decltype(index)::node_type, FarVolumePoolAllocator<decltype(index)::node_type>>
+        spare_nodes;
     std::size_t spare_count = 0;
     std::array<Save::AuthorityWindow, Producer::kSlots> wanted{};
     std::array<Change, Producer::kSlots> pending{};
@@ -65,7 +70,7 @@ FarVolumeMemoryLease AdmitProducerControl(const Producer::Limits& limits) {
     return control;
 }
 bool ValidLimits(const Producer::Limits& limits) {
-    return limits.index_records > 0 && limits.index_records <= Producer::kSlots &&
+    return limits.index_records > 0 && limits.index_records <= Producer::kMaxIndexRecords &&
            limits.copy_bytes > 0 && limits.query_columns > 0 && limits.memory;
 }
 bool ValidWindow(const Save::AuthorityWindow& window, std::uint64_t columns) {
@@ -528,7 +533,7 @@ FarWorldAuthorityProducer::copy_published(std::span<const Save::AuthorityWindow>
     std::array<Selected, 2u * kSlots> selected{};
     std::size_t count = 0;
     std::uint64_t bytes = 0;
-    // Scan only the admitted index (at most 512 entries), testing the union of
+    // Scan only the admitted index (at most kMaxIndexRecords), testing the union of
     // at most 512 descriptors. Never probe unrequested columns between tiles.
     std::optional<std::pair<int, int>> previous_column;
     bool water_seen = false;
@@ -560,6 +565,9 @@ FarWorldAuthorityProducer::copy_published(std::span<const Save::AuthorityWindow>
         for (const auto& chunk : {terrain, water == terrain ? nullptr : water}) {
             if (!chunk) {
                 continue;
+            }
+            if (count == selected.size()) {
+                return Error::IndexCapacity;
             }
             const bool owns_terrain = chunk == terrain, owns_water = chunk == water;
             if (!Charge(1, sizeof(Image), state.limits.copy_bytes, bytes)) {

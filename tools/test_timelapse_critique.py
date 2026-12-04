@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic array/manifest regressions for the time-lapse capture gates."""
+import ast
 import contextlib
 import io
 import json
@@ -56,6 +57,11 @@ def worst_case_native_verdict():
             moon_illumination=value, cloud_coverage=value, storm_intensity=value,
             rain_intensity=value, wind_strength=value, wind_direction_degrees=value,
             weather_intensity=value, mean_display_luma=value, ground_band_luma=value,
+            sky_band_luma=value, horizon_row_step_excess=value, horizon_bright_band_excess=value,
+            horizon_glow=dict(judged=False, excess_rgb=[value]*3, excess_luma=value,
+                              chroma_ratio=value, peak_column_fraction=value),
+            water_mesh_horizon=dict.fromkeys(('above_horizon_triangles', 'tilted_above_horizon_triangles',
+                'near_vertical_triangles', 'triangles', 'unaudited_chunks'), 2**64-1),
             frame_health=reason, frame_health_flags=dict.fromkeys(
                 ('anomalous', 'likely_black_frame', 'likely_unlit', 'likely_blown',
                  'likely_edge_black_wedge', 'likely_bright_specks'), False),
@@ -69,16 +75,18 @@ def worst_case_native_verdict():
             passages.append(dict(
                 direction='rising' if index % 2 else 'setting',
                 first_frame=index-1, last_frame=index, whole_frame_ratio=value,
-                ground_band_ratio=value, weather_eligible=False,
+                ground_band_ratio=value, sky_band_ratio=value, weather_eligible=False,
                 weather_ineligible_reason='cloud coverage >= 0.6 or storm/rain > 0',
                 weather_plus2=weather, weather_minus5=weather))
     checks = [
         dict(id='twilight_cliff', measured=value, limit=.4, status='unmeasured',
              detail='weather eligibility: one or more passages are ineligible',
              weather_pin='clear', weather_eligible=False, ground_band_ratio=value,
-             ground_band_below_limit=False, passages=passages),
+             ground_band_below_limit=False, sky_band_ratio=value, sky_band_below_limit=False,
+             failed_layers=["whole_frame", "ground_band", "sky_band"], passages=passages),
         dict(id='clear_moon_night_underexposed', measured=value, limit=35., status='unmeasured',
-             detail='minimum display luma: sun < -18, moon >= 0.9, clouds < 0.6, storm/rain == 0'),
+             detail='minimum display luma: sun < -18, moon >= 0.9, clouds < 0.6, storm/rain == 0',
+             sky_band_min_luma=value, ground_band_min_luma=value),
         dict(id='weather_churn', measured={key: dict(p90=value, exceedances=9999) for key in (
             'wind_strength', 'wind_direction_degrees', 'cloud_coverage', 'weather_intensity')},
              limit=dict(wind_strength=1., wind_direction_degrees=90., cloud_coverage=.5,
@@ -93,12 +101,73 @@ def worst_case_native_verdict():
              detail='first flagged frame index 9999: count=18446744073709551615, '
                     'per_megapixel=1000000.000000'),
         dict(id='run_complete', measured=None, limit=None, status='unmeasured', detail=reason)]
-    return dict(schema='luminumbra.verdict.v1', engine_version='0.3.2-dev', git_sha='0'*12,
+    checks += [dict(id=identifier, measured=value, limit=2., status='fail', detail='audit')
+               for identifier in ('predawn_glow', 'night_horizon_row_step', 'water_above_horizon', 'water_near_vertical')]
+    checks[-4].update(achromatic_frames=10000, max_chroma_ratio=value, first_flagged_frame=9999)
+    checks[-3]['bright_band_max_excess'] = value
+    checks[-2]['max_above_horizon_triangles'] = 2**64-1
+    return dict(schema='luminumbra.verdict.v1' , engine_version='0.3.2-dev', git_sha='0'*12,
                 rules_revision=2**32-1, mode='timelapse', weather_pin='clear', frames=10000,
                 frame_records=records, checks=checks, verdict='fail')
 
 
 class TemporalTests(unittest.TestCase):
+    def test_layer_cliffs_and_night_minima(self):
+        for ground, sky, layer in ((34.3, 71.3, 'ground_band'), (71.3, 34.3, 'sky_band')):
+            upper, lower = image(100).astype(np.float64), image(70).astype(np.float64)
+            lower[:3] = sky
+            lower[-4:] = ground
+            report = tc.analyze_frames([(upper, manifest(2)), (lower, manifest(-5, 1800))])
+            self.assertEqual(report['twilight_failed_layers'], [layer])
+            crossing = report['twilight_crossings'][0]
+            self.assertAlmostEqual(crossing['sky_ratio'], sky/100, places=6)
+            self.assertAlmostEqual(crossing['ground_ratio'], ground/100, places=6)
+            self.assertNotIn('TWILIGHT_CLIFF', report['flags'])
+            night = tc.analyze_frames([(lower, manifest(-22))])['night_luma_min']
+            self.assertAlmostEqual(night['ground_band'], ground, places=5)
+            self.assertAlmostEqual(night['sky_band'], sky, places=5)
+
+    def test_every_native_failure_is_hard_and_legacy_stays_quiet(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            Image.fromarray(image(80).astype(np.uint8)).save(root/'frame_0.ppm')
+            (root/'frame_0.manifest.json').write_text(json.dumps(manifest(0)), encoding='utf-8')
+            verdict, output = root/'native.json', root/'report.json'
+            for identifier in tc.NATIVE_CHECKS:
+                check = dict(id=identifier, status='fail', failed_layers=['ground_band'])
+                verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', checks=[check])), encoding='utf-8')
+                with contextlib.redirect_stdout(io.StringIO()):
+                    result = tc.main(['analyze', str(root), '--verdict', str(verdict), '--json', str(output), '--strict'])
+                self.assertEqual(result, 1, identifier)
+                report = json.loads(output.read_text())
+                flag = 'NATIVE_' + identifier.upper()
+                self.assertIn(flag, report['flags'])
+                self.assertIn(flag, tc.HARD_FLAGS)
+                if identifier == 'twilight_cliff':
+                    self.assertEqual(report['native_verdict']['failed_layers'], ['ground_band'])
+            verdict.write_text(json.dumps(dict(schema='luminumbra.verdict.v1', checks=[])), encoding='utf-8')
+            self.assertIsNone(tc.read_native_verdict(verdict)['flags'])
+
+    def test_edge_black_wedge_failure_blocks_strict(self):
+        self.assert_native_failure_blocks_strict("edge_black_wedge")
+
+    def test_bright_specks_failure_blocks_strict(self):
+        self.assert_native_failure_blocks_strict("bright_specks")
+
+    def assert_native_failure_blocks_strict(self, identifier):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            Image.fromarray(image(80).astype(np.uint8)).save(root / "frame_0.ppm")
+            (root / "frame_0.manifest.json").write_text(json.dumps(manifest(0)), encoding="utf-8")
+            verdict, output = root / "native.json", root / "report.json"
+            verdict.write_text(json.dumps(dict(schema="luminumbra.verdict.v1", checks=[
+                dict(id=identifier, status="fail")])), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = tc.main(["analyze", str(root), "--verdict", str(verdict),
+                                  "--json", str(output), "--strict"])
+            self.assertEqual(result, 1, identifier)
+            self.assertIn("NATIVE_" + identifier.upper(), json.loads(output.read_text())["flags"])
+
     def test_repeated_elevations_match_native_first_segment(self):
         # Mirrors CaptureVerdict.RepeatedElevationsUseFirstContainingSegment.
         self.assertEqual(tc.twilight_crossings([]), [])
@@ -109,7 +178,7 @@ class TemporalTests(unittest.TestCase):
                 frames = []
                 for index, (elevation, luma) in enumerate(zip(elevations, lumas)):
                     frames.append(dict(sun_elevation=elevation, mean_luma=luma,
-                                       ground_luma=luma*.5, cloud_coverage=(index+1)*.1,
+                                       ground_luma=luma*.5, sky_luma=luma*.7, cloud_coverage=(index+1)*.1,
                                        weather_intensity=(index+1)*.05,
                                        storm_intensity=0., rain_intensity=0.))
                 crossing, = tc.twilight_crossings(frames)
@@ -136,6 +205,10 @@ class TemporalTests(unittest.TestCase):
         match = re.search(r'constexpr\s+std::size_t\s+kPythonVerdictByteLimit\s*=\s*([0-9\']+)\s*;', source)
         self.assertIsNotNone(match)
         self.assertEqual(int(match[1].replace("'", '')), tc.MAX_VERDICT_BYTES)
+        validator = (Path(__file__).resolve().parent / "release/validate_release_gates.py").read_text(encoding="utf-8")
+        limit = next(node.value for node in ast.parse(validator).body if isinstance(node, ast.Assign)
+                     and any(isinstance(target, ast.Name) and target.id == "VERDICT_LIMIT" for target in node.targets))
+        self.assertEqual(ast.literal_eval(limit), tc.MAX_VERDICT_BYTES)
 
     def test_maximum_native_verdict_is_read_and_analyzed(self):
         payload = json.dumps(worst_case_native_verdict(), separators=(',', ':')).encode('utf-8')
@@ -300,7 +373,9 @@ class TemporalTests(unittest.TestCase):
                 self.assertEqual(run(), 0)
                 report = json.loads(output.read_text())
                 self.assertEqual(report['native_verdict'],
-                                 dict(verdict=status, weather_pin='clear', twilight_status=status,
+                                 dict(checks={'twilight_cliff': native['checks'][0]},
+                                      flags=['NATIVE_TWILIGHT_CLIFF'] if status == 'fail' else None,
+                                      failed_layers=None, verdict=status, weather_pin='clear', twilight_status=status,
                                       twilight_measured=.5, ground_band_ratio=.2, weather_eligible=True))
                 self.assertEqual('NATIVE_TWILIGHT_CLIFF' in report['flags'], status == 'fail')
             # A native pass preserves the independent pixel gate; weather softness stays non-hard.
@@ -317,11 +392,14 @@ class TemporalTests(unittest.TestCase):
                            dict(schema='luminumbra.verdict.v1', checks=[dict(id='weather_churn')])):
                 verdict.write_text(json.dumps(native), encoding='utf-8')
                 self.assertEqual(run('--strict'), 0)
-                self.assertTrue(all(value is None for value in json.loads(output.read_text())['native_verdict'].values()))
+                summary = json.loads(output.read_text())['native_verdict']
+                self.assertEqual(summary['checks'], {check['id']: check for check in native.get('checks', [])} or None)
+                self.assertTrue(all(value is None for key, value in summary.items() if key != 'checks'))
             saved = output.read_bytes()
             for payload in ('{"schema":"wrong"}', '{', '[]', '['*2000 + ']'*2000,
                             '{"schema":"luminumbra.verdict.v1","checks":null}',
-                            '{"schema":"luminumbra.verdict.v1","checks":[null]}'):
+                            '{"schema":"luminumbra.verdict.v1","checks":[null]}',
+                            '{"schema":"luminumbra.verdict.v1","checks":[{"id":"weather_churn","status":"fail"},{"id":"weather_churn","status":"pass"}]}'):
                 verdict.write_text(payload, encoding='utf-8')
                 self.assertEqual(run('--strict'), 2)
                 self.assertEqual(output.read_bytes(), saved)

@@ -5,11 +5,13 @@ from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -129,6 +131,14 @@ class AllowlistTests(unittest.TestCase):
         allowed = self.load([entry("a.py", "a.frag", "b.vert")])
         self.assertEqual(set(allowed["a.py"]), {"a.frag", "b.vert"})
 
+    def test_wildcard_is_restricted_to_the_self_test(self):
+        with self.assertRaises(ValueError) as caught:
+            self.load([entry("docs/a.md", "*")])
+        self.assertIn("docs/a.md", str(caught.exception))
+        self.assertIn("tools/ci/test_check_shader_refs.py", str(caught.exception))
+        allowed = self.load([entry("tools/ci/test_check_shader_refs.py", "*")])
+        self.assertEqual(set(allowed["tools/ci/test_check_shader_refs.py"]), {"*"})
+
     def test_malformed_entries_are_refused(self):
         bad = [
             {"file": "a.py", "names": ["a.frag"]},
@@ -139,6 +149,7 @@ class AllowlistTests(unittest.TestCase):
             {"file": "", "names": ["a.frag"], "reason": "x"},
             {"file": "a.py", "names": [3], "reason": "x"},
             {"file": "a.py", "names": ["*", "a.frag"], "reason": "x"},
+            entry("docs/a.md", "*"),
         ]
         for item in bad:
             with self.subTest(item=item), self.assertRaises(ValueError):
@@ -192,6 +203,75 @@ class ScanTests(unittest.TestCase):
                             for error in errors))
         self.assertIn(ALLOWLIST, errors[0])
 
+    def test_unstaged_shader_deletion_or_rename_does_not_supply_the_old_name(self):
+        for rename in (False, True):
+            with self.subTest(rename=rename):
+                directory, root = repository({
+                    "res/shaders/old.frag": "void main() {}\n",
+                    "docs/a.md": "see old.frag\n",
+                })
+                self.addCleanup(directory.cleanup)
+                shader = root / "res/shaders/old.frag"
+                if rename:
+                    shader.rename(root / "res/shaders/new.frag")
+                else:
+                    shader.unlink()
+                errors, stats = MODULE.scan(root)
+                self.assertEqual(len(errors), 1)
+                self.assertTrue(errors[0].startswith("docs/a.md:1: names shader 'old.frag'"))
+                self.assertEqual(stats["shaders"], int(rename))
+
+    def test_unstaged_deleted_allowlisted_file_is_gone(self):
+        directory, root = repository({"docs/a.md": "ghost.frag\n"}, [entry("docs/a.md", "ghost.frag")])
+        self.addCleanup(directory.cleanup)
+        (root / "docs/a.md").unlink()
+        errors, _ = MODULE.scan(root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("for docs/a.md (file is gone)", errors[0])
+
+    def test_a_staged_shader_rename_resolves_the_new_name(self):
+        directory, root = repository({"res/shaders/old.frag": "", "docs/a.md": "new.frag\n"})
+        self.addCleanup(directory.cleanup)
+        (root / "res/shaders/old.frag").rename(root / "res/shaders/new.frag")
+        subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+        errors, stats = MODULE.scan(root)
+        self.assertEqual(errors, [])
+        self.assertEqual(stats["shaders"], 1)
+
+    def test_root_files_are_scanned_but_other_top_level_directories_are_not(self):
+        errors, _ = self.scan({
+            "README.md": "ghost.frag\n",
+            "CMakeLists.txt": "set(SHADER ghost.frag)\n",
+            "build/x.md": "ghost.frag\n",
+            "vendor/x.md": "ghost.frag\n",
+            "third_party/x.md": "ghost.frag\n",
+        })
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(errors[0].startswith("CMakeLists.txt:1:"))
+        self.assertTrue(errors[1].startswith("README.md:1:"))
+
+    def test_tracked_and_untracked_root_files_resolve_valid_shader_names(self):
+        directory, root = repository({
+            "res/shaders/real.frag": "",
+            "README.md": "real.frag\n",
+            "CMakeLists.txt": "set(SHADER res/shaders/real.frag)\n",
+            ".gitignore": "ignored.md\n",
+        })
+        self.addCleanup(directory.cleanup)
+        (root / "new.md").write_text("real.frag\n", encoding="utf-8")
+        (root / "ignored.md").write_text("ghost.frag\n", encoding="utf-8")
+        errors, stats = MODULE.scan(root)
+        self.assertEqual(errors, [])
+        self.assertEqual(stats["references"], 3)
+
+    def test_untracked_root_file_with_a_stale_name_is_reported(self):
+        directory, root = repository({})
+        self.addCleanup(directory.cleanup)
+        (root / "new.md").write_text("ghost.frag\n", encoding="utf-8")
+        errors, _ = MODULE.scan(root)
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0].startswith("new.md:1:"))
+
     def test_untracked_and_ignored_files_follow_git(self):
         directory, root = repository({"res/shaders/a.frag": "x\n", ".gitignore": "build/\n"})
         self.addCleanup(directory.cleanup)
@@ -224,11 +304,18 @@ class ScanTests(unittest.TestCase):
         self.assertIn("'other.vert'", errors[0])
 
     def test_the_wildcard_exempts_one_whole_file_and_goes_stale_with_it(self):
-        files = {"docs/a.md": "ghost.frag and other.vert\n", "docs/b.md": "ghost.frag\n", "docs/c.md": "fine\n"}
-        errors, _ = self.scan(files, [entry("docs/a.md", "*"), entry("docs/c.md", "*")])
-        self.assertEqual(len(errors), 2)
+        wildcard_file = "tools/ci/test_check_shader_refs.py"
+        files = {wildcard_file: '# ghost.frag and other.vert\n', "docs/b.md": "ghost.frag\n"}
+        errors, _ = self.scan(files, [entry(wildcard_file, "*")])
+        self.assertEqual(len(errors), 1)
         self.assertTrue(errors[0].startswith("docs/b.md:1:"))
-        self.assertTrue(errors[1].startswith(ALLOWLIST + ": stale entry '*' for docs/c.md"))
+        for present in (True, False):
+            with self.subTest(present=present):
+                errors, _ = self.scan({wildcard_file: "# fine\n"} if present else {},
+                                      [entry(wildcard_file, "*")])
+                self.assertEqual(len(errors), 1)
+                self.assertTrue(errors[0].startswith(ALLOWLIST + ": stale entry '*' for " + wildcard_file))
+                self.assertIn("no longer a missing-shader mention" if present else "file is gone", errors[0])
 
     def test_stale_allowlist_entries_fail(self):
         files = {"res/shaders/real.frag": "x\n", "docs/a.md": "see real.frag\n"}
@@ -265,6 +352,216 @@ class ScanTests(unittest.TestCase):
         with redirect_stderr(err):
             self.assertEqual(MODULE.main(["--root", str(root)]), 1)
         self.assertIn("cannot read " + ALLOWLIST, err.getvalue())
+
+
+class ReadTextTests(unittest.TestCase):
+    def setUp(self):
+        directory, self.root = repository({"docs/a.md": ""})
+        self.addCleanup(directory.cleanup)
+
+    def test_missing_directory_empty_binary_and_invalid_utf8_inputs(self):
+        self.assertIsNone(MODULE.read_text(self.root, "docs/missing.md"))
+        self.assertIsNone(MODULE.read_text(self.root, "docs"))
+        self.assertEqual(MODULE.read_text(self.root, "docs/a.md"), "")
+        for data in (b"ghost.frag\0", b"ghost.frag\xff"):
+            with self.subTest(data=data):
+                (self.root / "docs/a.md").write_bytes(data)
+                self.assertIsNone(MODULE.read_text(self.root, "docs/a.md"))
+
+    def test_size_limit_and_growth_after_the_size_check(self):
+        path = self.root / "docs/a.md"
+        with mock.patch.object(MODULE, "MAX_INPUT", 16):
+            path.write_bytes(b"x" * 16)
+            self.assertEqual(MODULE.read_text(self.root, "docs/a.md"), "x" * 16)
+            original_info = path.stat()
+            path.write_bytes(b"x" * 17)
+            self.assertIsNone(MODULE.read_text(self.root, "docs/a.md"))
+            with mock.patch.object(MODULE.os, "fstat", return_value=original_info):
+                self.assertIsNone(MODULE.read_text(self.root, "docs/a.md"))
+
+    def test_unreadable_file_is_ignored(self):
+        with (mock.patch.object(MODULE.os, "open", side_effect=PermissionError),
+              mock.patch.object(Path, "open", side_effect=PermissionError)):
+            self.assertIsNone(MODULE.read_text(self.root, "docs/a.md"))
+
+    def test_directory_replacing_a_shader_is_not_in_the_inventory(self):
+        directory, root = repository({"res/shaders/old.frag": "", "docs/a.md": "old.frag\n"})
+        self.addCleanup(directory.cleanup)
+        (root / "res/shaders/old.frag").unlink()
+        (root / "res/shaders/old.frag").mkdir()
+        errors, stats = MODULE.scan(root)
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0].startswith("docs/a.md:1:"))
+        self.assertEqual(stats["shaders"], 0)
+
+
+@unittest.skipUnless(hasattr(os, "symlink"), "symlinks are unavailable")
+class SymlinkTests(unittest.TestCase):
+    def setUp(self):
+        directory, self.root = repository({"res/shaders/real.frag": "", "docs/a.md": ""})
+        self.addCleanup(directory.cleanup)
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        self.outside = Path(outside.name) / "target.md"
+        self.outside.write_text("leak.frag\n", encoding="utf-8")
+
+    def symlink(self, relative, target, *, directory=False):
+        link = self.root / relative
+        try:
+            link.symlink_to(target, target_is_directory=directory)
+        except OSError as error:
+            if os.name == "nt":
+                self.skipTest(f"symlink creation unavailable: {error}")
+            raise
+
+    def test_external_symlink_is_refused_without_disclosing_target_or_content(self):
+        self.symlink("docs/link.md", self.outside)
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                if staged:
+                    subprocess.run(["git", "add", "docs/link.md"], cwd=self.root, check=True)
+                errors, _ = MODULE.scan(self.root)
+                self.assertEqual(errors, ["docs/link.md: symlink resolves outside the repository; not read"])
+                self.assertNotIn("leak.frag", "\n".join(errors))
+                self.assertNotIn(str(self.outside), "\n".join(errors))
+        with self.assertRaises(ValueError) as caught:
+            MODULE.read_text(self.root, "docs/link.md")
+        self.assertEqual(str(caught.exception), errors[0])
+
+    def test_link_retargeted_after_listing_is_checked_again_before_reading(self):
+        load_allowlist = MODULE.load_allowlist
+
+        def retarget(root):
+            allowed = load_allowlist(root)
+            (root / "docs/a.md").unlink()
+            self.symlink("docs/a.md", self.outside)
+            return allowed
+
+        with mock.patch.object(MODULE, "load_allowlist", side_effect=retarget):
+            errors, _ = MODULE.scan(self.root)
+        self.assertEqual(errors, ["docs/a.md: symlink resolves outside the repository; not read"])
+
+    def swap_parent_after_validation(self, relative, parent):
+        """Replace `parent` with a symlink to an outside copy of `relative`, once, right
+        after contained_path() has accepted `relative` and before it is opened."""
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        target = Path(outside.name) / PurePosixPath(relative).relative_to(parent)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("leak.frag\n", encoding="utf-8")
+        contained_path = MODULE.contained_path
+        state = {"armed": False, "swapped": False}
+
+        def validate_then_swap(root, name):
+            path = contained_path(root, name)
+            if state["armed"] and name == relative and not state["swapped"]:
+                state["swapped"] = True
+                (root / parent).rename(root / (parent + ".real"))
+                try:
+                    (root / parent).symlink_to(outside.name, target_is_directory=True)
+                except OSError as error:
+                    if os.name == "nt":
+                        self.skipTest(f"symlink creation unavailable: {error}")
+                    raise
+            return path
+
+        read_text = MODULE.read_text
+
+        def read_armed(root, name):
+            state["armed"] = True
+            try:
+                return read_text(root, name)
+            finally:
+                state["armed"] = False
+
+        return state, validate_then_swap, read_armed
+
+    def test_parent_swapped_for_an_external_link_after_validation_is_not_read(self):
+        directory, root = repository({"res/shaders/real.frag": "", "docs/sub/a.md": "ghost.frag\n"})
+        self.addCleanup(directory.cleanup)
+        state, validate_then_swap, read_armed = self.swap_parent_after_validation(
+            "docs/sub/a.md", "docs/sub")
+        with (mock.patch.object(MODULE, "contained_path", side_effect=validate_then_swap),
+              mock.patch.object(MODULE, "read_text", side_effect=read_armed)):
+            errors, _ = MODULE.scan(root)
+        self.assertTrue(state["swapped"])
+        self.assertEqual(errors, ["docs/sub/a.md: symlink resolves outside the repository; not read"])
+        self.assertNotIn("leak.frag", "\n".join(errors))
+
+    def test_swapped_parent_is_refused_without_a_kernel_handle_path_too(self):
+        directory, root = repository({"docs/sub/a.md": "ghost.frag\n"})
+        self.addCleanup(directory.cleanup)
+        state, validate_then_swap, read_armed = self.swap_parent_after_validation(
+            "docs/sub/a.md", "docs/sub")
+        with (mock.patch.object(MODULE, "contained_path", side_effect=validate_then_swap),
+              mock.patch.object(MODULE, "handle_path", return_value=None),
+              self.assertRaises(MODULE.OutsideRepositoryError)):
+            read_armed(root, "docs/sub/a.md")
+        self.assertTrue(state["swapped"])
+
+    def test_handle_location_is_judged_against_the_checkout(self):
+        outside = self.outside.parent
+        with open(self.root / "docs/a.md", "rb") as inside, open(self.outside, "rb") as external:
+            if MODULE.handle_path(inside.fileno()) is None:
+                self.skipTest("the platform cannot name an open handle's location")
+            self.assertEqual(MODULE.handle_path(inside.fileno()), (self.root / "docs/a.md").resolve())
+            self.assertTrue(MODULE.handle_path(external.fileno()).is_relative_to(outside.resolve()))
+
+    def test_internal_symlinks_are_read_and_supply_shader_names(self):
+        (self.root / "docs/a.md").write_text("ghost.frag\n", encoding="utf-8")
+        self.symlink("docs/link.md", Path("a.md"))
+        self.symlink("res/shaders/alias.frag", Path("real.frag"))
+        (self.root / "docs/valid.md").write_text("alias.frag\n", encoding="utf-8")
+        errors, stats = MODULE.scan(self.root)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(errors[0].startswith("docs/a.md:1:"))
+        self.assertTrue(errors[1].startswith("docs/link.md:1:"))
+        self.assertEqual(stats["shaders"], 2)
+        with mock.patch.object(MODULE, "MAX_INPUT", 3):
+            self.assertIsNone(MODULE.read_text(self.root, "docs/link.md"))
+
+    def test_external_shader_symlink_does_not_supply_a_shader(self):
+        self.symlink("res/shaders/alias.frag", self.outside)
+        (self.root / "docs/a.md").write_text("alias.frag\n", encoding="utf-8")
+        errors, stats = MODULE.scan(self.root)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(errors[0].startswith("docs/a.md:1: names shader 'alias.frag'"))
+        self.assertEqual(errors[1], "res/shaders/alias.frag: symlink resolves outside the repository; not read")
+        self.assertEqual(stats["shaders"], 1)
+
+    def test_dangling_internal_shader_link_is_absent(self):
+        self.symlink("res/shaders/alias.frag", Path("missing.frag"))
+        (self.root / "docs/a.md").write_text("alias.frag\n", encoding="utf-8")
+        errors, stats = MODULE.scan(self.root)
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0].startswith("docs/a.md:1: names shader 'alias.frag'"))
+        self.assertEqual(stats["shaders"], 1)
+
+    def test_dangling_external_link_is_still_refused(self):
+        self.outside.unlink()
+        self.symlink("docs/link.md", self.outside)
+        errors, _ = MODULE.scan(self.root)
+        self.assertEqual(errors, ["docs/link.md: symlink resolves outside the repository; not read"])
+
+    def test_symlinked_parent_directory_is_checked(self):
+        self.symlink("docs/linked", self.outside.parent, directory=True)
+        with self.assertRaises(ValueError) as caught:
+            MODULE.read_text(self.root, "docs/linked/target.md")
+        self.assertEqual(str(caught.exception),
+                         "docs/linked/target.md: symlink resolves outside the repository; not read")
+
+    def test_symlink_loop_is_ignored(self):
+        self.symlink("res/shaders/loop.frag", Path("loop.frag"))
+        errors, stats = MODULE.scan(self.root)
+        self.assertEqual(errors, [])
+        self.assertEqual(stats["shaders"], 1)
+        self.assertIsNone(MODULE.read_text(self.root, "res/shaders/loop.frag"))
+
+    def test_external_allowlist_symlink_is_refused_without_reading_it(self):
+        (self.root / ALLOWLIST).unlink()
+        self.symlink(ALLOWLIST, self.outside)
+        errors, _ = MODULE.scan(self.root)
+        self.assertEqual(errors, [f"{ALLOWLIST}: symlink resolves outside the repository; not read"])
 
 
 class RegistrationTests(unittest.TestCase):

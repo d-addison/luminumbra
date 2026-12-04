@@ -1813,7 +1813,6 @@ void RenderPipeline::set_far_world_mode(FarWorldMode requested) {
     m_far_world->SetRequested(requested);
     m_taau_pass->invalidate_history();
     m_prev_view_proj = glm::mat4(1.0f);
-    m_frustumCache.valid = false;
 }
 
 FarWorldCavePolicy
@@ -1857,7 +1856,6 @@ void RenderPipeline::prepare_world_swap() {
     m_frame_prepared.valid = false;
     m_taau_pass->invalidate_history();
     m_prev_view_proj = glm::mat4(1.0f);
-    m_frustumCache.valid = false;
     if (m_farlod) {
         m_farlod->prepare_world_swap();
     }
@@ -2761,13 +2759,13 @@ void RenderPipeline::init_gpu_pass_timers() {
     m_gpu_stage_queries_created = false;
 
     // Capability gate: GL_TIMESTAMP queries require GL 3.3+ or
-    // GL_ARB_timer_query, and the glad-resolved entry points must be non-null.
+    // GL_ARB_timer_query, non-null entry points and a positive timestamp counter width.
     const bool loader_ok = glGenQueries != nullptr && glDeleteQueries != nullptr &&
                            glQueryCounter != nullptr && glGetQueryObjectiv != nullptr &&
                            glGetQueryObjectui64v != nullptr;
     const bool capability_ok =
         GLAD_GL_VERSION_3_3 != 0 || gl_extension_present("GL_ARB_timer_query");
-    if (!capability_ok || !loader_ok) {
+    if (!capability_ok || !loader_ok || !GlBenchmarkTimestamps::supported()) {
         LUMINUMBRA_CORE_WARN(
             "Per-pass GPU timers disabled: GL_TIMESTAMP queries are unsupported on this context.");
         return;
@@ -2985,8 +2983,17 @@ void RenderPipeline::collect_gpu_pass_timers() {
             glGetQueryObjectui64v(read_slot.begin_queries[pass], GL_QUERY_RESULT, &begin_ns);
             glGetQueryObjectui64v(read_slot.end_queries[pass], GL_QUERY_RESULT, &end_ns);
             read_slot.issued[pass] = false;
-            m_gpu_timers.last_gpu_ms[pass] =
-                end_ns >= begin_ns ? static_cast<double>(end_ns - begin_ns) / 1.0e6 : 0.0;
+            const auto duration = Client::Measurement::gpu_timestamp_pair_ms(begin_ns, end_ns);
+            if (!duration) {
+                m_gpu_timers.last_gpu_ms[pass] = 0.0;
+                if (m_gpu_timers.non_advancing_pairs == 0) {
+                    LUMINUMBRA_CORE_WARN("Per-pass GPU timers report non-advancing timestamps; "
+                                         "timestamp pairs are treated as unavailable.");
+                }
+                ++m_gpu_timers.non_advancing_pairs;
+                continue;
+            }
+            m_gpu_timers.last_gpu_ms[pass] = *duration;
             resolved_sample_this_frame = true;
         }
     }
@@ -3448,7 +3455,6 @@ void RenderPipeline::select_frame_far_world(FarWorldSelection selection, const C
     if (camera.GetFarPlane() != plane) {
         m_taau_pass->invalidate_history();
         m_prev_view_proj = glm::mat4(1.0f);
-        m_frustumCache.valid = false;
     }
     camera.SelectFarWorldPlane(m_frame_far_selection.effective);
 }
@@ -3652,30 +3658,12 @@ void RenderPipeline::prepare_camera_projection(const Camera& camera) {
     m_frame_prepared.projection = projection;
     m_frame_prepared.view = view;
     m_frame_prepared.replay_camera = replay_camera(camera);
-    // Cache frustum planes to avoid recalculation when camera hasn't changed significantly
-    const float POSITION_THRESHOLD = 0.5f;  // Less sensitive to prevent cache thrashing
-    const float ROTATION_THRESHOLD = 0.05f; // Reduced sensitivity for smooth movement
-
-    bool needsUpdate =
-        !m_frustumCache.valid ||
-        glm::distance(camera.Position, m_frustumCache.lastCameraPos) > POSITION_THRESHOLD ||
-        glm::distance(camera.Front, m_frustumCache.lastCameraFront) > ROTATION_THRESHOLD ||
-        std::abs(camera.Zoom - m_frustumCache.lastZoom) > 0.1f ||
-        camera.GetFarPlane() != m_frustumCache.lastFarPlane;
-
-    if (needsUpdate) {
-        PassGl::ExtractFrustumPlanes(projection * view, m_frustumCache.planes);
-        m_frustumCache.lastCameraPos = camera.Position;
-        m_frustumCache.lastCameraFront = camera.Front;
-        m_frustumCache.lastZoom = camera.Zoom;
-        m_frustumCache.lastFarPlane = camera.GetFarPlane();
-        m_frustumCache.valid = true;
-    }
-
-    // Use cached planes
-    std::memcpy(m_frame_prepared.frustum_planes,
-                m_frustumCache.planes,
-                sizeof(m_frame_prepared.frustum_planes));
+    // Culling planes come from this frame's camera, never from an earlier pose. A cached
+    // plane set that tolerated minor rotations left the terrain at the leading screen edge
+    // culled against the previous pose, so a slow turn dropped chunks that had just entered
+    // view and the empty sub-horizon dome showed through as a black wedge. Extracting six
+    // planes costs a few dozen multiplies, so there is nothing worth caching.
+    PassGl::ExtractFrustumPlanes(projection * view, m_frame_prepared.frustum_planes);
 }
 
 void RenderPipeline::dispatch_stages(const Camera& camera, bool deferred_only_capture) {
@@ -4812,7 +4800,6 @@ void RenderPipeline::on_resize(u32 new_width, u32 new_height) {
                       new_width,
                       new_height); // OUTPUT res: TAAU history invalidated on resize, stays output
     init_halfres_cloud();          // re-size the reduced-res sky-dome target (no-op at quality 0)
-    m_frustumCache.valid = false;
     ++m_resize_generation;
     LUMINUMBRA_CORE_INFO("RenderPipeline resized targets to {}x{} (resize generation {})",
                          new_width,
@@ -4935,7 +4922,6 @@ bool RenderPipeline::resize_graphics_targets(float scale, u32 shadow_resolution)
                 m_debug_view_pass->invalidate();
             }
             m_taau_pass->invalidate_history();
-            m_frustumCache.valid = false;
             ++m_resize_generation;
             LUMINUMBRA_CORE_INFO("RenderPipeline render_scale -> {} (internal {}x{})",
                                  m_render_scale,
@@ -4961,13 +4947,11 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     m_ui_blur = config.ui_blur;
     if (m_near_terrain_refinement.set_enabled(resolved.values.terrain_near_refinement)) {
         m_taau_pass->invalidate_history();
-        m_frustumCache.valid = false;
     }
     // Scale changes already reset history during target publication. Other presentation
     // changes also invalidate the accumulated image, even with unchanged target extents.
     if (config != previous && config.render_scale == previous.render_scale) {
         m_taau_pass->invalidate_history();
-        m_frustumCache.valid = false;
     }
     return true;
 }
@@ -5920,6 +5904,26 @@ bool RenderPipeline::copy_water_mesh_payload(const ChunkMeshSnapshot& chunk,
     return true;
 }
 
+WaterMeshHorizonFrame RenderPipeline::measure_water_horizon(const glm::vec3& eye) const {
+    WaterMeshHorizonFrame result;
+    // Capture-only scan of resident chunk water. FarWorldWaterMesh is out of scope.
+    // Each chunk uses two binary searches over upload-time sorted summaries.
+    for (const auto& [id, data] : m_water_render_data) {
+        (void)id;
+        if (!data.water_mesh_summary.has_value()) {
+            ++result.unaudited_chunks;
+            continue;
+        }
+        const auto counts = CountAboveEye(std::span(&*data.water_mesh_summary, 1), eye.y);
+        result.above_horizon_triangles += counts.above_horizon_triangles;
+        result.tilted_above_horizon_triangles += counts.tilted_above_horizon_triangles;
+        result.near_vertical_triangles += counts.near_vertical_triangles;
+        result.triangles += counts.triangles;
+        result.unaudited_chunks += counts.unaudited_chunks;
+    }
+    return result;
+}
+
 void RenderPipeline::upload_water_mesh(const ChunkMeshSnapshot& chunk,
                                        const ChunkMeshPayload& payload) {
     if (!payload.has_mesh())
@@ -6047,20 +6051,27 @@ void RenderPipeline::upload_water_mesh(const ChunkMeshSnapshot& chunk,
     }
     data.ladder_upload_version = ladder ? std::optional<u32>(payload.mesh_version) : std::nullopt;
     data.water_surface_cells = std::move(water_surface_cells);
+    data.water_mesh_summary.reset();
+    if (m_water_mesh_audit) {
+        const glm::vec3 origin =
+            glm::vec3(chunk.coords) * glm::vec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z);
+        data.water_mesh_summary = SummarizeWaterMesh(payload.vertices, payload.indices, origin);
+    }
     data.element_count = index_count;
     data.mesh_version = payload.mesh_version;
     data.frames_since_inactive = 0;
     if (it == m_water_render_data.end()) {
-        m_water_render_data.emplace(chunk.id, data);
+        m_water_render_data.emplace(chunk.id, std::move(data));
     } else {
-        auto previous = it->second;
-        it->second = data;
+        auto previous = std::move(it->second);
+        it->second = std::move(data);
         previous.mesh_version = previous.element_count = previous.frames_since_inactive = 0;
         previous.ladder_upload_version.reset();
         previous.water_surface_cells.clear();
+        previous.water_mesh_summary.reset();
         // At most kMaxFreeWaterRenderSlots spare GPU slots are retained.
         if (m_free_water_render_slots.size() < kMaxFreeWaterRenderSlots)
-            m_free_water_render_slots.push_back(previous);
+            m_free_water_render_slots.push_back(std::move(previous));
         else
             delete_water_slot(previous, m_render_registry);
     }
@@ -6171,14 +6182,15 @@ void RenderPipeline::upload_chunk_mesh(const ChunkMeshSnapshot& chunk,
 void RenderPipeline::unload_water_resources(ChunkID chunk_id) {
     auto it = m_water_render_data.find(chunk_id);
     if (it != m_water_render_data.end()) {
-        WaterRenderData data = it->second;
+        WaterRenderData data = std::move(it->second);
         data.element_count = 0;
         data.mesh_version = 0;
         data.ladder_upload_version.reset();
         data.water_surface_cells.clear();
+        data.water_mesh_summary.reset();
         data.frames_since_inactive = 0;
         if (m_free_water_render_slots.size() < kMaxFreeWaterRenderSlots) {
-            m_free_water_render_slots.push_back(data);
+            m_free_water_render_slots.push_back(std::move(data));
         } else {
             delete_water_slot(data, m_render_registry);
         }

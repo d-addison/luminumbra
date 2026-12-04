@@ -1,5 +1,6 @@
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
+#include "AsyncReadbackRingTestPeer.h"
 #include "TerrainCullingTestPeer.h"
 #include "core/JobSystem.h"
 #include "luminumbra_client/app/ClientAppContext.h"
@@ -7899,6 +7900,7 @@ public:
                              GL_DYNAMIC_STORAGE_BIT);
         glCreateVertexArrays(1, &sentinel_vao_);
         glBindVertexArray(sentinel_vao_);
+        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, sentinel_);
         glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 5, sentinel_, alignment_, 256);
         glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 6, sentinel_, 2 * alignment_, 128);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, sentinel_);
@@ -7908,7 +7910,9 @@ public:
         return static_cast<std::uint64_t>(alignment_);
     }
     void ExpectRestored() const {
-        GLint vao = 0, generic = 0;
+        GLint vao = 0, generic = 0, indirect = 0;
+        glGetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &indirect);
+        EXPECT_EQ(static_cast<GLuint>(indirect), sentinel_);
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
         glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &generic);
         EXPECT_EQ(static_cast<GLuint>(vao), sentinel_vao_);
@@ -7952,6 +7956,25 @@ public:
         glReadBuffer(GL_COLOR_ATTACHMENT0);
         glReadPixels(0, 0, kEdge, kEdge, GL_RGBA, GL_FLOAT, result.data());
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return result;
+    }
+    void UseFarDrawRecords(bool enabled) const {
+        glUniform1i(Location("u_farUseRecords"), enabled ? 1 : 0);
+    }
+    void PrepareRecordDraw(bool owned) const {
+        UseFarDrawRecords(true);
+        glUniform1i(Location("u_farLiveCellCount"), owned ? 4 : 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+        const GLfloat clear[4] = {0, 0, 0, 0};
+        glClearBufferfv(GL_COLOR, 0, clear);
+    }
+    std::vector<float> ReadRecordPixels() const {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+        // The fixed target bounds every readback to 96 * 96 RGBA floats.
+        std::vector<float> result(static_cast<std::size_t>(kEdge * kEdge * 4));
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glReadPixels(0, 0, kEdge, kEdge, GL_RGBA, GL_FLOAT, result.data());
+        // Leave pending errors for the driver's end-of-pass drain.
         return result;
     }
 
@@ -7998,11 +8021,19 @@ void ExpectIdenticalTilePixels(const std::vector<float>& actual,
 }
 void ExpectFarDrawRecordStorage(GLint record_buffer, GLint instance_buffer) {
     GLint64 record_bytes = 0, instance_bytes = 0;
+    GLint command_buffer = 0;
+    glGetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &command_buffer);
+    ASSERT_GT(command_buffer, 0);
+    GLint64 command_bytes = 0;
+    glGetNamedBufferParameteri64v(
+        static_cast<GLuint>(command_buffer), GL_BUFFER_SIZE, &command_bytes);
+    EXPECT_EQ(command_bytes, 512 * 20);
     glGetNamedBufferParameteri64v(
         static_cast<GLuint>(record_buffer), GL_BUFFER_SIZE, &record_bytes);
     glGetNamedBufferParameteri64v(
         static_cast<GLuint>(instance_buffer), GL_BUFFER_SIZE, &instance_bytes);
     EXPECT_EQ(record_bytes, kFarDrawRecordCapacity * sizeof(FarDrawRecord));
+    EXPECT_EQ(record_bytes, 57344);
     EXPECT_EQ(instance_bytes, kFarDrawRecordCapacity * sizeof(std::uint32_t));
     std::array<std::uint32_t, kFarDrawRecordCapacity> instance_indices{};
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(instance_buffer));
@@ -8010,6 +8041,161 @@ void ExpectFarDrawRecordStorage(GLint record_buffer, GLint instance_buffer) {
         GL_SHADER_STORAGE_BUFFER, 0, sizeof(instance_indices), instance_indices.data());
     for (std::size_t i = 0; i < instance_indices.size(); ++i) {
         EXPECT_EQ(instance_indices[i], i);
+    }
+}
+void ExpectFarDrawRecord(const FarDrawRecord& actual,
+                         const FarDrawRecordValues& values,
+                         const FarVolumePoolSlot& slot,
+                         std::int32_t arrival_eligible) {
+    const FarDrawRecord expected{
+        .relative_origin = values.relative_origin,
+        .arrival_eligible = arrival_eligible,
+        .world_origin = values.world_origin,
+        .vertex_word_base = static_cast<std::uint32_t>(slot.vertex_offset / sizeof(std::uint32_t)),
+        .origin_chunk = values.origin_chunk,
+        .index_base = static_cast<std::uint32_t>(slot.index_offset / sizeof(std::uint32_t)),
+        .origin_remainder = values.origin_remainder,
+        .reserved = 0,
+        .child_local_y_spans = values.child_local_y_spans,
+        .tier_values = values.tier_values};
+    EXPECT_EQ(std::memcmp(&actual, &expected, sizeof(expected)), 0);
+}
+void FillFarDrawRecordStore(FarVolumeGlDriver& driver,
+                            const FarVolumePoolSlot& first_slot,
+                            const FarDrawRecordValues& values,
+                            std::int32_t index_count,
+                            std::uint32_t& record_index) {
+    EXPECT_FALSE(driver.UploadFarDrawRecords());
+    EXPECT_FALSE(driver.AppendFarDrawRecord(first_slot, values, index_count, record_index));
+    EXPECT_EQ(record_index, 1234u);
+    ASSERT_TRUE(driver.BeginFarDrawRecords());
+    EXPECT_FALSE(driver.AppendFarDrawRecord({}, values, 3, record_index));
+    EXPECT_EQ(record_index, 1234u);
+    for (std::size_t i = 0; i < kFarDrawRecordCapacity; ++i) {
+        ASSERT_TRUE(driver.AppendFarDrawRecord(first_slot, values, index_count, record_index));
+        EXPECT_EQ(record_index, i);
+        auto invalid_index = record_index;
+        EXPECT_FALSE(driver.AppendFarDrawRecord(first_slot, values, 0, invalid_index));
+        EXPECT_EQ(invalid_index, record_index);
+        EXPECT_FALSE(
+            driver.AppendFarDrawRecord(first_slot, values, index_count + 1, invalid_index));
+        EXPECT_EQ(invalid_index, record_index);
+    }
+    EXPECT_FALSE(driver.AppendFarDrawRecord(first_slot, values, index_count, record_index));
+    EXPECT_EQ(record_index, kFarDrawRecordCapacity - 1);
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+}
+
+// Extra sentinels for state outside TilePoolPixelProbe's existing contract.
+class FarDrawRecordStateProbe {
+public:
+    ~FarDrawRecordStateProbe() {
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, kFarDrawRecordBinding, 0);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, 0);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+        glDeleteBuffers(1, &sentinel_);
+    }
+    void Initialize(const TilePoolPixelProbe& probe) {
+        alignment_ = static_cast<GLintptr>(probe.alignment());
+        GLint generic = 0;
+        glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &generic);
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program_);
+        glCreateBuffers(1, &sentinel_);
+        // Probe initialization bounds alignment to 256, so storage is at most 768 bytes.
+        glNamedBufferStorage(sentinel_, 2 * alignment_ + 256, nullptr, 0);
+        glBindBuffer(GL_ARRAY_BUFFER, sentinel_);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sentinel_);
+        glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &element_);
+        glBindBufferRange(
+            GL_SHADER_STORAGE_BUFFER, kFarDrawRecordBinding, sentinel_, alignment_, 128);
+        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 7, sentinel_, 2 * alignment_, 256);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(generic));
+        ASSERT_NE(sentinel_, 0u);
+        ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    }
+    void ExpectRestored() const {
+        GLint array_buffer = 0, element = 0, program = 0;
+        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &array_buffer);
+        glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &element);
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        EXPECT_EQ(static_cast<GLuint>(array_buffer), sentinel_);
+        EXPECT_EQ(element, element_);
+        EXPECT_EQ(program, program_);
+        for (const GLuint binding : {kFarDrawRecordBinding, 7u}) {
+            GLint buffer = 0;
+            GLint64 start = 0, size = 0;
+            glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, binding, &buffer);
+            glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, binding, &start);
+            glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, binding, &size);
+            EXPECT_EQ(static_cast<GLuint>(buffer), sentinel_);
+            EXPECT_EQ(start, binding == kFarDrawRecordBinding ? alignment_ : 2 * alignment_);
+            EXPECT_EQ(size, binding == kFarDrawRecordBinding ? 128 : 256);
+        }
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+
+private:
+    GLuint sentinel_ = 0;
+    GLintptr alignment_ = 0;
+    GLint program_ = 0, element_ = 0;
+};
+
+void StageTilePoolDrawRecords(
+    FarVolumeGlDriver& driver,
+    std::span<const std::unique_ptr<FarVolumeGpuAllocation>> allocations) {
+    ASSERT_EQ(allocations.size(), 3u);
+    ASSERT_TRUE(driver.BeginFarDrawRecords());
+    FarVolumePoolSlot previous{};
+    for (std::size_t i = 0; i < allocations.size(); ++i) {
+        const auto* tile = dynamic_cast<const FarVolumeGlAllocation*>(allocations[i].get());
+        ASSERT_NE(tile, nullptr);
+        ASSERT_TRUE(tile->pooled());
+        const auto slot = tile->pool_slot();
+        if (i > 0) {
+            ASSERT_GT(slot.vertex_offset, previous.vertex_offset);
+            ASSERT_GT(slot.index_offset, previous.index_offset);
+            ASSERT_GT(slot.vertex_offset, 0u);
+            ASSERT_GT(slot.index_offset, 0u);
+            ASSERT_GT(slot.base_vertex, 0);
+        }
+        previous = slot;
+        const auto shift = (static_cast<float>(i) - 1.0f) * 60.0f;
+        const FarDrawRecordValues values{.relative_origin = {shift, 0, -216},
+                                         .world_origin = {shift, 0, -216},
+                                         .origin_chunk = {},
+                                         .origin_remainder = {},
+                                         .child_local_y_spans = {},
+                                         .arrival_eligible = 0,
+                                         .tier_values = {0, 16384, 0, 0}};
+        std::uint32_t record_index = 1234;
+        ASSERT_TRUE(driver.AppendFarDrawRecord(slot, values, tile->index_count(), record_index));
+        EXPECT_EQ(record_index, i);
+    }
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+}
+
+void ExpectTilePoolPlanes(const std::vector<float>& pixels) {
+    ASSERT_EQ(pixels.size(), 96u * 96u * 4u);
+    const std::array<float, 3> planes{-216, -200, -184};
+    std::array<std::size_t, 3> covered{};
+    for (std::size_t i = 2; i < pixels.size(); i += 4) {
+        const auto depth = pixels[i];
+        if (depth == 0) {
+            continue;
+        }
+        std::size_t matches = 0;
+        for (std::size_t tile_index = 0; tile_index < planes.size(); ++tile_index) {
+            if (std::abs(depth - planes[tile_index]) <= .001f) {
+                ++covered[tile_index];
+                ++matches;
+            }
+        }
+        EXPECT_EQ(matches, 1u) << "Unexpected view-space Z at texel " << i / 4 << ": " << depth;
+    }
+    for (const auto count : covered) {
+        EXPECT_GT(count, 0u);
     }
 }
 } // namespace
@@ -8047,19 +8233,8 @@ TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
         .arrival_eligible = 1,
         .tier_values = {512, 1040, 0, 2}};
     std::uint32_t record_index = 1234;
-    EXPECT_FALSE(driver.UploadFarDrawRecords());
-    EXPECT_FALSE(driver.AppendFarDrawRecord(first_slot, values, record_index));
-    EXPECT_EQ(record_index, 1234u);
-    ASSERT_TRUE(driver.BeginFarDrawRecords());
-    EXPECT_FALSE(driver.AppendFarDrawRecord({}, values, record_index));
-    EXPECT_EQ(record_index, 1234u);
-    for (std::size_t i = 0; i < kFarDrawRecordCapacity; ++i) {
-        ASSERT_TRUE(driver.AppendFarDrawRecord(first_slot, values, record_index));
-        EXPECT_EQ(record_index, i);
-    }
-    EXPECT_FALSE(driver.AppendFarDrawRecord(first_slot, values, record_index));
-    EXPECT_EQ(record_index, kFarDrawRecordCapacity - 1);
-    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    ASSERT_NO_FATAL_FAILURE(FillFarDrawRecordStore(
+        driver, first_slot, values, first_tile->index_count(), record_index));
     ASSERT_TRUE(driver.BindLiveOwnership({}));
     driver.BindFarDrawRecordPass();
     GLint record_buffer = 0, instance_buffer = 0, integer_attribute = 0, divisor = 0;
@@ -8075,11 +8250,18 @@ TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
     EXPECT_EQ(divisor, 1);
     ExpectFarDrawRecordStorage(record_buffer, instance_buffer);
     std::array<FarDrawRecord, kFarDrawRecordCapacity> before{}, after{};
+    std::array<std::array<std::uint32_t, 5>, kFarDrawRecordCapacity> commands_before{},
+        commands_after{};
+    GLint command_buffer = 0;
+    glGetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &command_buffer);
+    glGetNamedBufferSubData(
+        static_cast<GLuint>(command_buffer), 0, sizeof(commands_before), commands_before.data());
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(record_buffer));
     glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(before), before.data());
     EXPECT_FALSE(driver.BeginFarDrawRecords());
     EXPECT_FALSE(driver.UploadFarDrawRecords());
-    EXPECT_FALSE(driver.AppendFarDrawRecord(first_slot, values, record_index));
+    EXPECT_FALSE(
+        driver.AppendFarDrawRecord(first_slot, values, first_tile->index_count(), record_index));
     driver.UnbindLiveOwnership();
     probe.ExpectRestored();
     GLint restored_record_buffer = -1;
@@ -8089,17 +8271,37 @@ TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
 
     ASSERT_TRUE(driver.BeginFarDrawRecords());
     values.relative_origin = {21, 22, 23};
-    ASSERT_TRUE(driver.AppendFarDrawRecord(first_slot, values, record_index));
+    ASSERT_TRUE(
+        driver.AppendFarDrawRecord(first_slot, values, first_tile->index_count(), record_index));
     EXPECT_EQ(record_index, 0u);
+    const auto first_values = values;
     values.arrival_eligible = 0;
-    const auto first_tier_values = values.tier_values;
     values.tier_values = {1024, 2080, 1040, 4};
-    ASSERT_TRUE(driver.AppendFarDrawRecord(second_slot, values, record_index));
+    ASSERT_TRUE(
+        driver.AppendFarDrawRecord(second_slot, values, second_tile->index_count(), record_index));
     EXPECT_EQ(record_index, 1u);
     EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(second_slot, second_tile->index_count(), 1));
+    EXPECT_FALSE(driver.DrawOwnedFarDrawRecords());
     ASSERT_TRUE(driver.UploadFarDrawRecords());
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(record_buffer));
     glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(after), after.data());
+    glGetNamedBufferSubData(
+        static_cast<GLuint>(command_buffer), 0, sizeof(commands_after), commands_after.data());
+    EXPECT_EQ(std::memcmp(commands_after.data() + 2,
+                          commands_before.data() + 2,
+                          (kFarDrawRecordCapacity - 2) * sizeof(commands_after[0])),
+              0);
+    for (std::size_t i = 0; i < 2; ++i) {
+        const auto& slot = i == 0 ? first_slot : second_slot;
+        const auto count = i == 0 ? first_tile->index_count() : second_tile->index_count();
+        const std::array<std::uint32_t, 5> expected{
+            static_cast<std::uint32_t>(count),
+            1,
+            static_cast<std::uint32_t>(slot.index_offset / sizeof(std::uint32_t)),
+            static_cast<std::uint32_t>(slot.base_vertex),
+            static_cast<std::uint32_t>(i)};
+        EXPECT_EQ(commands_after[i], expected);
+    }
     // The remaining records were initialized by the full upload above. A short
     // upload must preserve every byte after the two newly staged records.
     EXPECT_EQ(std::memcmp(after.data() + 2,
@@ -8107,20 +8309,10 @@ TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
                           (kFarDrawRecordCapacity - 2) * sizeof(FarDrawRecord)),
               0);
     for (std::size_t i = 0; i < 2; ++i) {
-        const auto& slot = i == 0 ? first_slot : second_slot;
-        const FarDrawRecord expected{
-            .relative_origin = values.relative_origin,
-            .arrival_eligible = i == 0 ? 1 : 0,
-            .world_origin = values.world_origin,
-            .vertex_word_base =
-                static_cast<std::uint32_t>(slot.vertex_offset / sizeof(std::uint32_t)),
-            .origin_chunk = values.origin_chunk,
-            .index_base = static_cast<std::uint32_t>(slot.index_offset / sizeof(std::uint32_t)),
-            .origin_remainder = values.origin_remainder,
-            .reserved = 0,
-            .child_local_y_spans = values.child_local_y_spans,
-            .tier_values = i == 0 ? first_tier_values : values.tier_values};
-        EXPECT_EQ(std::memcmp(&after[i], &expected, sizeof(expected)), 0);
+        ExpectFarDrawRecord(after[i],
+                            i == 0 ? first_values : values,
+                            i == 0 ? first_slot : second_slot,
+                            i == 0 ? 1 : 0);
     }
     // Also preserve a pre-existing indexed range, independently of the generic
     // target. The first pass above covered the initially unbound case.
@@ -8135,7 +8327,9 @@ TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
     {
         DiagnosticDrawTable table;
         GBufferDiagnosticCapture capture(table);
-        driver.BindFarDrawRecordPass();
+        EXPECT_FALSE(driver.BeginFarDrawRecords());
+        EXPECT_FALSE(driver.BindFarDrawRecordPass());
+        EXPECT_FALSE(driver.DrawOwnedFarDrawRecords());
         EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(second_slot, second_tile->index_count(), 1));
     }
     driver.BindFarDrawRecordPass();
@@ -8168,7 +8362,8 @@ TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     ASSERT_TRUE(driver.BeginFarDrawRecords());
     ASSERT_TRUE(driver.UploadFarDrawRecords());
-    driver.BindFarDrawRecordPass();
+    EXPECT_FALSE(driver.BindFarDrawRecordPass());
+    EXPECT_FALSE(driver.DrawOwnedFarDrawRecords());
     EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(first_slot, first_tile->index_count(), 0));
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
@@ -8193,7 +8388,8 @@ TEST(RenderSmokeTest, FarDrawRecordMissingBaseInstanceLeavesPooledFallbackUsable
     EXPECT_FALSE(driver.FarDrawRecordsAvailable());
     EXPECT_FALSE(driver.BeginFarDrawRecords());
     std::uint32_t record_index = 1234;
-    EXPECT_FALSE(driver.AppendFarDrawRecord(tile->pool_slot(), {}, record_index));
+    EXPECT_FALSE(
+        driver.AppendFarDrawRecord(tile->pool_slot(), {}, tile->index_count(), record_index));
     EXPECT_EQ(record_index, 1234u);
     EXPECT_FALSE(driver.UploadFarDrawRecords());
     driver.BindFarDrawRecordPass();
@@ -8203,6 +8399,134 @@ TEST(RenderSmokeTest, FarDrawRecordMissingBaseInstanceLeavesPooledFallbackUsable
     driver.UnbindLiveOwnership();
     EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
     probe.ExpectRestored();
+}
+
+TEST(RenderSmokeTest, FarDrawRecordsMultiDrawSubmitsPooledTilesAtOwnOffsets) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    FarDrawRecordStateProbe state;
+    ASSERT_NO_FATAL_FAILURE(state.Initialize(probe));
+    FarVolumeGlDriver pooled({64 * 1024, 32 * 1024, 8});
+    FarVolumeGlDriver legacy(FarVolumeGlPoolConfig{0, 0, 0});
+    const auto meshes = TilePoolMeshes();
+    std::array<std::unique_ptr<FarVolumeGpuAllocation>, 3> allocations, references;
+    for (std::size_t i = 0; i < meshes.size(); ++i) {
+        allocations[i] = UploadFarVolumeGpu(meshes[i], pooled);
+        references[i] = UploadFarVolumeGpu(meshes[i], legacy);
+        ASSERT_NE(allocations[i], nullptr);
+        ASSERT_NE(references[i], nullptr);
+        const auto* reference = dynamic_cast<const FarVolumeGlAllocation*>(references[i].get());
+        ASSERT_NE(reference, nullptr);
+        ASSERT_FALSE(reference->pooled());
+    }
+    ASSERT_NO_FATAL_FAILURE(StageTilePoolDrawRecords(pooled, allocations));
+    probe.ExpectRestored();
+    state.ExpectRestored();
+    const std::array<FarWorldLiveCell, 4> cells{
+        {{-1, -1, 0, 1}, {-1, 0, 0, 1}, {0, -1, 0, 1}, {0, 0, 0, 1}}};
+    for (const bool owned : {false, true}) {
+        SCOPED_TRACE(owned);
+        probe.PrepareRecordDraw(owned);
+        ASSERT_TRUE(pooled.BindLiveOwnership(owned ? std::span<const FarWorldLiveCell>(cells)
+                                                   : std::span<const FarWorldLiveCell>{}));
+        ASSERT_TRUE(pooled.BindFarDrawRecordPass());
+        EXPECT_TRUE(pooled.DrawOwnedFarDrawRecords());
+        const auto before_refusal = probe.ReadRecordPixels();
+        EXPECT_FALSE(pooled.DrawOwnedFarDrawRecords());
+        pooled.UnbindLiveOwnership();
+        EXPECT_EQ(pooled.TakeDrainedErrorCount(), 0u);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        probe.ExpectRestored();
+        state.ExpectRestored();
+        const auto actual = probe.ReadRecordPixels();
+        ExpectIdenticalTilePixels(actual, before_refusal);
+        if (!owned) {
+            // Count all three distinct planes without relying on projected column boundaries.
+            ExpectTilePoolPlanes(actual);
+        }
+        probe.UseFarDrawRecords(false);
+        const auto expected = probe.Draw(legacy, references, owned);
+        ExpectIdenticalTilePixels(actual, expected);
+        state.ExpectRestored();
+    }
+    // Allocations also unwind before their drivers on every assertion failure.
+    for (auto& allocation : allocations) {
+        allocation.reset();
+    }
+    for (auto& reference : references) {
+        reference.reset();
+    }
+}
+
+TEST(RenderSmokeTest, FarDrawRecordsMultiDrawErrorIsCountedAndStateRestored) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    FarDrawRecordStateProbe state;
+    ASSERT_NO_FATAL_FAILURE(state.Initialize(probe));
+    FarVolumeGlDriver driver({64 * 1024, 32 * 1024, 8});
+    const auto meshes = TilePoolMeshes();
+    std::array<std::unique_ptr<FarVolumeGpuAllocation>, 3> allocations;
+    for (std::size_t i = 0; i < meshes.size(); ++i) {
+        allocations[i] = UploadFarVolumeGpu(meshes[i], driver);
+        ASSERT_NE(allocations[i], nullptr);
+    }
+    ASSERT_NO_FATAL_FAILURE(StageTilePoolDrawRecords(driver, allocations));
+    probe.ExpectRestored();
+    state.ExpectRestored();
+    probe.PrepareRecordDraw(false);
+    const auto cleared = probe.ReadRecordPixels();
+    ASSERT_TRUE(
+        std::all_of(cleared.begin(), cleared.end(), [](float value) { return value == 0; }));
+    ASSERT_TRUE(driver.BindLiveOwnership({}));
+    ASSERT_TRUE(driver.BindFarDrawRecordPass());
+    GLuint incomplete_fbo = 0;
+    glGenFramebuffers(1, &incomplete_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, incomplete_fbo);
+    ASSERT_NE(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    glDisable(GL_DEBUG_OUTPUT);
+    const bool submitted = driver.DrawOwnedFarDrawRecords();
+    glEnable(GL_DEBUG_OUTPUT);
+    EXPECT_TRUE(submitted);
+    driver.UnbindLiveOwnership();
+    // A single INVALID_FRAMEBUFFER_OPERATION flag is drained for this submission.
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 1u);
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    probe.ExpectRestored();
+    state.ExpectRestored();
+    EXPECT_EQ(probe.ReadRecordPixels(), cleared);
+    glDeleteFramebuffers(1, &incomplete_fbo);
+
+    probe.PrepareRecordDraw(false);
+    ASSERT_TRUE(driver.BindLiveOwnership({}));
+    ASSERT_TRUE(driver.BindFarDrawRecordPass());
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    glDisable(GL_DEBUG_OUTPUT);
+    glEnable(0); // One stale INVALID_ENUM flag must cause refusal before submission.
+    const bool refused_draw = driver.DrawOwnedFarDrawRecords();
+    glEnable(GL_DEBUG_OUTPUT);
+    EXPECT_FALSE(refused_draw);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    driver.UnbindLiveOwnership();
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    probe.ExpectRestored();
+    state.ExpectRestored();
+    EXPECT_EQ(probe.ReadRecordPixels(), cleared);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    probe.UseFarDrawRecords(false);
+    for (auto& allocation : allocations) {
+        allocation.reset();
+    }
 }
 
 TEST(RenderSmokeTest, FarWorldPooledTilesDrawIdenticallyToPerTileBuffers) {
@@ -9195,7 +9519,8 @@ TEST(RenderSmokeTest, FarDrawRecordErrorsAfterSubmissionInvalidateThePass) {
     ASSERT_TRUE(tile->pooled());
     ASSERT_TRUE(driver.BeginFarDrawRecords());
     std::uint32_t record_index = 0;
-    ASSERT_TRUE(driver.AppendFarDrawRecord(tile->pool_slot(), {}, record_index));
+    ASSERT_TRUE(
+        driver.AppendFarDrawRecord(tile->pool_slot(), {}, tile->index_count(), record_index));
     ASSERT_TRUE(driver.UploadFarDrawRecords());
     const auto discard_enabled = glIsEnabled(GL_RASTERIZER_DISCARD);
     for (const bool prior_draw : {true, false}) {
@@ -13798,8 +14123,8 @@ TEST(RenderSmokeTest, FarWorldPlaneCoherenceThroughProductionConsumers) {
     ctx.gbuffer_normal.id = passes.gbuffer.gbuffer().normal_texture;
     ctx.gbuffer_albedo.id = passes.gbuffer.gbuffer().albedo_texture;
     ctx.sky_lut_ready = true;
-    // Change modes on this same camera/pipeline so the real frustum cache must
-    // also invalidate on a plane-only change. Preview/refusal policy is covered
+    // Change modes on this same camera/pipeline so the published planes must
+    // follow a plane-only change. Preview/refusal policy is covered
     // below as well as the normal Ladder -> Legacy transition.
     const std::array selections{
         SelectFarWorld(FarWorldMode::Ladder, FarWorldPurpose::World, FarWorldRefusal::None),
@@ -16879,9 +17204,10 @@ TEST(RenderSmokeTest, AsyncReadbackRingBuffersCarryLabels) {
     if (!ring.ensure(4096, kSlotCount)) {
         GTEST_SKIP() << "readback ring could not allocate persistent mapped slots";
     }
-    // Query the ring's own slot buffers: GL does not promise that names increase in
-    // allocation order, so a numeric scan bounded by a later name can miss slots.
-    const std::vector<unsigned int> slot_names = ring.slot_buffer_names_for_testing();
+    // Query the ring's own slot buffers through its test peer: GL does not promise that names
+    // increase in allocation order, so a numeric scan bounded by a later name can miss slots.
+    const std::vector<unsigned int> slot_names =
+        Luminumbra::Rendering::AsyncReadbackRingTestPeer::SlotBufferNames(ring);
     ASSERT_EQ(slot_names.size(), static_cast<std::size_t>(kSlotCount));
     int labelled_slots = 0;
     for (const unsigned int name : slot_names) {

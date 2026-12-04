@@ -1275,7 +1275,8 @@ The process writes two files to `logs/` in its working directory:
   row counts values beyond the reservoir capacity, including values that replace stored samples.
 
 A pass cell is a number only when its measurement is complete. `unavailable` means the
-timestamps were unsupported, not ready, incomplete or repeated within the presentation
+timestamps were unsupported, not ready, incomplete, repeated within the presentation,
+or did not advance (the end timestamp was less than or equal to the begin timestamp)
 (it is never written as 0). `not_run` means no instrumented submission of that pass occurred
 between the previous present and this present. Cached menu presentations and upload-settling
 or hidden-entry drain presentations still produce a row: every covered pass is `not_run`
@@ -1289,6 +1290,12 @@ discarded without a row; its passes cannot enter the next presentation. A render
 abandoned before presentation on exit also produces no row.
 The timing is a diagnostic: it adds a second set of timestamp queries, so
 compare frame times with and without the flag before reading absolute numbers.
+
+Validate a capture with `python3 tools/perf/check_gpu_pass_timing.py
+logs/gpu-pass-timing-summary.csv --timing-csv logs/gpu-pass-timing.csv`.
+The checker rejects all-zero measured passes, reports invalid input separately, and
+returns unevaluated when no pass has measured values. Exit codes are 0 for pass,
+1 for failed evidence, 2 for invalid input, and 3 for unevaluated evidence.
 
 For Windows OpenGL frame captures, named groups and resource labels, use the
 [GPU capture recipe](gpu-capture-recipe.md). It covers RenderDoc, Nsight Graphics,

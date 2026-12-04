@@ -158,6 +158,9 @@ std::uint64_t ReadInteger(std::span<const std::uint8_t> bytes, std::size_t offse
 
 struct CounterStorage {
     std::atomic<std::uint64_t> hits{0}, misses{0}, rejects{0}, stores{0};
+    std::array<std::atomic<std::uint64_t>, kStoreSkipReasonCount> store_skips{};
+    std::mutex session_mutex;
+    SessionAvailabilitySnapshot session;
 };
 CounterStorage& Storage() {
     static CounterStorage storage;
@@ -658,12 +661,22 @@ void RecordReject() {
 void RecordStore() {
     Storage().stores.fetch_add(1, std::memory_order_relaxed);
 }
+void RecordStoreSkip(StoreSkipReason reason) {
+    Storage()
+        .store_skips.at(static_cast<std::size_t>(reason))
+        .fetch_add(1, std::memory_order_relaxed);
+}
 CounterSnapshot Counters() {
     auto& storage = Storage();
-    return {storage.hits.load(std::memory_order_relaxed),
-            storage.misses.load(std::memory_order_relaxed),
-            storage.rejects.load(std::memory_order_relaxed),
-            storage.stores.load(std::memory_order_relaxed)};
+    CounterSnapshot result{.hits = storage.hits.load(std::memory_order_relaxed),
+                           .misses = storage.misses.load(std::memory_order_relaxed),
+                           .rejects = storage.rejects.load(std::memory_order_relaxed),
+                           .stores = storage.stores.load(std::memory_order_relaxed),
+                           .store_skips = {}};
+    for (std::size_t index = 0; index < result.store_skips.size(); ++index) {
+        result.store_skips[index] = storage.store_skips[index].load(std::memory_order_relaxed);
+    }
+    return result;
 }
 void ResetCountersForTest() {
     auto& storage = Storage();
@@ -671,6 +684,118 @@ void ResetCountersForTest() {
     storage.misses.store(0, std::memory_order_relaxed);
     storage.rejects.store(0, std::memory_order_relaxed);
     storage.stores.store(0, std::memory_order_relaxed);
+    for (auto& count : storage.store_skips) {
+        count.store(0, std::memory_order_relaxed);
+    }
+    const std::lock_guard lock(storage.session_mutex);
+    storage.session = {};
+}
+
+std::optional<UnavailableReason> ClassifyUnavailable(bool entry_points_present,
+                                                     bool switch_enabled,
+                                                     bool strings_present,
+                                                     int format_count,
+                                                     bool directory_resolved) {
+    if (!entry_points_present) {
+        return UnavailableReason::MissingEntryPoints;
+    }
+    if (!switch_enabled) {
+        return UnavailableReason::SwitchOff;
+    }
+    if (!strings_present) {
+        return UnavailableReason::NoGlStrings;
+    }
+    if (format_count < 1 || format_count > 64) {
+        return UnavailableReason::FormatCountOutOfRange;
+    }
+    if (!directory_resolved) {
+        return UnavailableReason::NoCacheDirectory;
+    }
+    return std::nullopt;
+}
+
+std::string_view ReasonToken(UnavailableReason reason) {
+    switch (reason) {
+        case UnavailableReason::MissingEntryPoints:
+            return "missing_entry_points";
+        case UnavailableReason::SwitchOff:
+            return "switch_off";
+        case UnavailableReason::NoGlStrings:
+            return "no_gl_strings";
+        case UnavailableReason::FormatCountOutOfRange:
+            return "format_count_out_of_range";
+        case UnavailableReason::NoCacheDirectory:
+            return "no_cache_directory";
+        case UnavailableReason::Exception:
+            return "exception";
+    }
+    return "exception";
+}
+
+std::string_view ReasonToken(StoreSkipReason reason) {
+    switch (reason) {
+        case StoreSkipReason::ZeroLength:
+            return "zero_length";
+        case StoreSkipReason::TooLarge:
+            return "too_large";
+        case StoreSkipReason::ShortWrite:
+            return "short_write";
+        case StoreSkipReason::UnlistedFormat:
+            return "unlisted_format";
+        case StoreSkipReason::WriteFailed:
+            return "write_failed";
+        case StoreSkipReason::Exception:
+            return "exception";
+    }
+    return "exception";
+}
+
+bool NoteSessionUnavailable(UnavailableReason reason, int format_count) {
+    auto& storage = Storage();
+    const std::lock_guard lock(storage.session_mutex);
+    storage.session.format_count = format_count;
+    if (storage.session.state != AvailabilityState::Unprobed) {
+        return false;
+    }
+    storage.session.state = AvailabilityState::Disabled;
+    storage.session.reason = reason;
+    return true;
+}
+
+void NoteSessionAvailable(int format_count) {
+    auto& storage = Storage();
+    const std::lock_guard lock(storage.session_mutex);
+    storage.session.state = AvailabilityState::Enabled;
+    storage.session.reason.reset();
+    storage.session.format_count = format_count;
+}
+
+SessionAvailabilitySnapshot SessionAvailability() {
+    auto& storage = Storage();
+    const std::lock_guard lock(storage.session_mutex);
+    return storage.session;
+}
+
+std::string FormatSummaryLine(const CounterSnapshot& counters,
+                              const SessionAvailabilitySnapshot& availability) {
+    const auto state = availability.state == AvailabilityState::Enabled    ? "enabled"
+                       : availability.state == AvailabilityState::Disabled ? "disabled"
+                                                                           : "unprobed";
+    const auto reason = availability.state == AvailabilityState::Disabled && availability.reason
+                            ? ReasonToken(*availability.reason)
+                            : "none";
+    std::string line =
+        "[shader-cache] summary state=" + std::string(state) + " reason=" + std::string(reason) +
+        " formats=" + std::to_string(std::max(availability.format_count, 0)) +
+        " hits=" + std::to_string(counters.hits) + " misses=" + std::to_string(counters.misses) +
+        " rejects=" + std::to_string(counters.rejects) +
+        " stores=" + std::to_string(counters.stores);
+    for (std::size_t index = 0; index < counters.store_skips.size(); ++index) {
+        line += " skip_";
+        line += ReasonToken(static_cast<StoreSkipReason>(index));
+        line += "=" + std::to_string(counters.store_skips[index]);
+    }
+    return line;
 }
 
 } // namespace Luminumbra::Rendering::ProgramBinaryCache

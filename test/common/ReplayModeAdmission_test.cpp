@@ -807,12 +807,12 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
         return;
     EXPECT_EQ(replay::kLrec1BootVersion, 5u);
     EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
-    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 11u);
+    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 12u);
     EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
     ASSERT_EQ(RunReplay(options), 0) << logs.str();
     // All historical enabled identities are readable, but cannot select the
     // current authority. A mismatched descriptor alone must also refuse.
-    for (unsigned mutation = 0; mutation < 6; ++mutation) {
+    for (unsigned mutation = 0; mutation < 7; ++mutation) {
         SCOPED_TRACE(mutation);
         auto changed = *recorded;
         if (!changed.header.authority_boot) {
@@ -830,12 +830,18 @@ TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
             boot.authority_rules_revision = 9;
         } else if (mutation == 4) {
             boot.system_config_identity = "bf48b15682a969bd";
-        } else {
+        } else if (mutation == 5) {
             // Revision 10 produced independent, incoherent regional weather; its recordings
             // must not replay under the current producer.
             changed.header.system_config_identity = "a281d995a5f63702";
             boot.system_config_identity = changed.header.system_config_identity;
             boot.authority_rules_revision = 10;
+        } else {
+            // Revision 11 predates the wider regional water window and crest-column admission;
+            // its recordings must not replay under the current water authority.
+            changed.header.system_config_identity = "b371f110a92c82ef";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 11;
         }
         EXPECT_FALSE(ReplayRunnerConfigFrom(options, changed.header).has_value());
         if (mutation == 4) {

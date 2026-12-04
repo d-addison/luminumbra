@@ -237,7 +237,8 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn(guard, live)
         self.assertLess(live.index(guard), live.index("debug_water_grid_at("))
         self.assertNotIn("GetTerrainHeightAt(", live[:live.index("debug_water_grid_at(")])
-        detect = compact(body(source, "std::vector<WaterfallSite> DetectWaterfalls("))
+        detect_source = read(ROOT / "src/luminumbra_common/world/WaterfallSites.cpp")
+        detect = compact(body(detect_source, "std::vector<WaterfallSite> DetectWaterfalls("))
         self.assertIn("site.terrain_anchors = std::array{", detect)
         self.assertIn("site.terrain_anchors_known = 1;", detect)
         for endpoint in ("crest", "foot"):
@@ -2245,7 +2246,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("capacity_refused ? reuse_completed(", compact(update))
         water = body(self.pipeline, "void RenderPipeline::upload_water_mesh(")
         self.assertIn("WaterRenderData data;", water)
-        self.assertLess(water.index("if (!vertex_uploaded"), water.index("it->second = data;"))
+        self.assertLess(water.index("if (!vertex_uploaded"), water.index("it->second = std::move(data);"))
         self.assertIn("!vertex_uploaded || !index_uploaded || !attributes_valid", water)
         self.assertIn("delete_water_slot(data, m_render_registry);", water)
         draw = body(self.pipeline, "void RenderPipeline::execute_stage_opaque_snapshot(")
@@ -3048,6 +3049,7 @@ class UploadBudgetWiring(unittest.TestCase):
             'src/luminumbra_client/core/HardwareInfo.cpp': 1,
             'src/luminumbra_client/rendering/RenderResourceRegistry.cpp': 2,
             'src/luminumbra_client/rendering/passes/ChunkGeometryPool.cpp': 2,
+            'src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp': 1,
         }
         found = {}
         for path in sorted((ROOT / 'src').rglob('*')):
@@ -3059,6 +3061,9 @@ class UploadBudgetWiring(unittest.TestCase):
         for path, count in infrastructure.items():
             self.assertEqual(found.pop(path, None), count)
         self.assertEqual(found, {'src/luminumbra_client/app/WindowModeControls.cpp': 1})
+        texture = body(read(ROOT / 'src/luminumbra_client/ui/gl3/RmlUi_Renderer_GL3.cpp'),
+                       'static GLuint CreateTexture(')
+        self.assertIn('attempt < 16 && glGetError() != GL_NO_ERROR', texture)
         readback = body(read(ROOT / 'src/luminumbra_client/app/WindowModeControls.cpp'),
                         'bool ReadPhotoCapturePixels(')
         self.assertEqual(readback.count('query < 8'), 2)
@@ -3450,6 +3455,13 @@ class SkyLutContinuity(unittest.TestCase):
         self.assertIn("return false;", failure)
         self.assertIn("mapped_bytes >= skyview_bytes", gpu)
         self.assertIn("std::chrono::steady_clock::now() >= readback_deadline", gpu)
+        # A timed-out request leaves its slot in flight: only this request's tagged result counts.
+        self.assertIn("m_skyview_readback.submit(request_tag);", gpu)
+        self.assertIn("m_skyview_readback.consume(&mapped, &mapped_bytes, &result_tag)", gpu)
+        self.assertIn("result_tag == request_tag", gpu)
+        # The CPU fallback reuses textures GPU initialization already allocated.
+        self.assertIn("if (tex == 0)\n        glGenTextures(1, &tex);",
+                      body(self.source, "void SkyAtmosphereLut::upload_texture("))
         # Resize/quality never changes the fixed LUT geometry or clears its CPU
         # storage; a subsequent refresh still enters the same guarded builder.
         pipeline = read(RENDERING / "RenderPipeline.cpp")

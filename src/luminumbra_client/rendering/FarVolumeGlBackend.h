@@ -55,9 +55,11 @@ public:
     bool BeginFarDrawRecords() noexcept override;
     bool AppendFarDrawRecord(const FarVolumePoolSlot& slot,
                              const FarDrawRecordValues& values,
+                             std::int32_t index_count,
                              std::uint32_t& record_index) noexcept override;
     bool UploadFarDrawRecords() noexcept override;
-    void BindFarDrawRecordPass() noexcept override;
+    bool BindFarDrawRecordPass() noexcept override;
+    bool DrawOwnedFarDrawRecords() noexcept override;
     bool DrawOwnedPooledTileRecord(const FarVolumePoolSlot& slot,
                                    std::int32_t index_count,
                                    std::uint32_t record_index) noexcept override;
@@ -105,7 +107,7 @@ private:
     TileBinding saved_tile_bindings_[2]{};
     TileBinding saved_record_binding_{};
     bool record_pass_bound_ = false;
-    std::int32_t saved_vao_ = 0;
+    std::int32_t saved_vao_ = 0, saved_indirect_buffer_ = 0;
     std::uint32_t ownership_buffer_ = 0;
     std::uint32_t drained_errors_ = 0;
     // Set when an owned draw is issued; cleared by each pre-draw error read.

@@ -130,6 +130,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "rendering/LiveStrikeComposer.h"
 #include "rendering/LiveStrikeVisibility.h"
 #include "rendering/PixelIo.h" // Rendering::WritePixelBufferPpm (capture artifact writer)
+#include "rendering/ProgramBinaryCache.h"
 #include "rendering/RenderPipeline.h"
 #include "rendering/SceneSurvey.h" // survey: autonomous tour+screenshot of world POIs (render-only)
 #include "rendering/ScentFieldRenderMirror.h" // one-way scent snapshot for the ground decal
@@ -856,16 +857,16 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
             if (Luminumbra::Rendering::CapturePixelBytes(vw, vh, 3, pixel_bytes)) {
                 char nm[32];
                 std::snprintf(nm, sizeof(nm), "frame_%04d.ppm", g_app.capture.timelapse_captured);
-                const bool captured = Luminumbra::Rendering::WithCaptureManifest(
-                    g_app.capture.timelapse_dir / nm,
+                const auto capture_observation =
                     Luminumbra::Rendering::ObserveCaptureManifest(*gameSession,
                                                                   renderPipeline,
                                                                   vw,
                                                                   vh,
                                                                   graphics,
                                                                   g_app.overlay.wireframe_mode,
-                                                                  g_app.overlay.imgui_enabled),
-                    [&] {
+                                                                  g_app.overlay.imgui_enabled);
+                const bool captured = Luminumbra::Rendering::WithCaptureManifest(
+                    g_app.capture.timelapse_dir / nm, capture_observation, [&] {
                         std::vector<unsigned char> px(pixel_bytes);
                         glReadBuffer(GL_BACK);
                         glPixelStorei(GL_PACK_ALIGNMENT, 1);
@@ -891,12 +892,40 @@ static bool CaptureTimelapseFrame(ClientAppContext& g_app,
                                 .ground_band_luma = health.ground_band_mean_luminance * 255.0,
                                 .frame_health = health.verdict,
                                 .defects = health.defects};
+                            metrics.sky_band_luma = health.sky_band_mean_luminance * 255.0;
+                            const double pitch = std::asin(std::clamp(
+                                static_cast<double>(capture_observation.forward[1]), -1.0, 1.0));
+                            const double horizon_row = Luminumbra::Rendering::HorizonRowFromTop(
+                                vh,
+                                glm::radians(
+                                    static_cast<double>(capture_observation.vertical_fov_degrees)),
+                                pitch);
+                            const auto glow =
+                                Luminumbra::Rendering::MeasureHorizonGlow(px, vw, vh, horizon_row);
+                            const auto row_step = Luminumbra::Rendering::MeasureHorizonRowStep(
+                                px, vw, vh, horizon_row);
+                            if (glow.judged) {
+                                metrics.horizon_glow = glow;
+                            }
+                            if (row_step.judged) {
+                                metrics.horizon_row_step_excess = row_step.worst_step_excess;
+                                metrics.horizon_bright_band_excess = row_step.bright_band_excess;
+                            }
+                            const glm::vec3 eye(capture_observation.position[0],
+                                                capture_observation.position[1],
+                                                capture_observation.position[2]);
+                            const auto water = renderPipeline.measure_water_horizon(eye);
+                            metrics.water_mesh_horizon = water;
                             metrics.set_rendered_weather(
                                 renderPipeline.get_weather_state(),
                                 renderPipeline.get_weather_type(),
                                 renderPipeline.get_weather_intensity(),
                                 renderPipeline.live_precipitation_particle_count());
                             if (!capture_verdict->append(metrics)) {
+                                return false;
+                            }
+                            if (water.unaudited_chunks != 0) {
+                                capture_verdict->mark_unmeasured("water mesh audit incomplete");
                                 return false;
                             }
                         }
@@ -2310,6 +2339,7 @@ int main(int argc, char* argv[]) {
             render_pipeline_owner.reset();
             record_shutdown("renderer_shutdown");
         }
+        Luminumbra::Rendering::LogShaderCacheSummary();
         developerLogAttachment.Detach();
         developerConsole.Shutdown();
         worldGenViewer.reset();
@@ -2613,6 +2643,7 @@ int main(int argc, char* argv[]) {
 
     render_pipeline_owner = std::make_unique<Luminumbra::Rendering::RenderPipeline>();
     auto& renderPipeline = *render_pipeline_owner;
+    renderPipeline.set_water_mesh_audit(capture_verdict != nullptr);
     // Arm before any world render can advance the far renderer, including loading.
     std::unique_ptr<Measurement::FarBudgetMeasurement> budget_measurement;
     if (!g_app.capture.render_benchmark_path.empty())
@@ -5763,8 +5794,11 @@ int main(int argc, char* argv[]) {
                     if (!g_app.profileFly.initialized) {
                         g_app.profileFly.start = glfwGetTime();
                         g_app.profileFly.initialized = true;
+                        LUMINUMBRA_CORE_INFO("PROFILEFLY start seconds={:.3f}",
+                                             g_app.capture.profile_fly_seconds);
                     }
                     const double elapsed = glfwGetTime() - g_app.profileFly.start;
+                    g_app.profileFly.elapsed = elapsed;
                     g_camera->Yaw =
                         static_cast<float>(std::fmod(elapsed * 6.0, 360.0)); // ~1 rev / 60s
                     g_camera->Pitch = 0.0f;
@@ -5773,8 +5807,10 @@ int main(int argc, char* argv[]) {
                     if (glm::length(fwd) > 1e-4f)
                         fwd = glm::normalize(fwd);
                     g_playerController->ProfileDriveNoclip(deltaTime, fwd);
-                    if (elapsed > g_app.capture.profile_fly_seconds)
+                    if (elapsed > g_app.capture.profile_fly_seconds) {
+                        g_app.profileFly.completed = true;
                         glfwSetWindowShouldClose(window, true);
+                    }
                 } else if (scenario_drive == ScenarioRunner::InGameDrive::kFallThrough &&
                            g_playerController && !benchmark_v4 && advance_frame_simulation) {
                     g_playerController->SetLiveInputGate(
@@ -7626,7 +7662,12 @@ int main(int argc, char* argv[]) {
                                            water_scope.snapshot()))
                     LUMINUMBRA_CORE_ERROR("Frame attribution CSV write failed");
             }
-            if (_wallMs > 12.0 && g_app.telemetry.slowFrameCount++ < 400) {
+            // The profile-fly window logs every slow frame, so loading cannot
+            // exhaust the general cap before the measured interval.
+            const bool profile_fly_frame = g_app.profileFly.initialized;
+            if (profile_fly_frame)
+                ++g_app.profileFly.frames;
+            if (_wallMs > 12.0 && (profile_fly_frame || g_app.telemetry.slowFrameCount++ < 400)) {
                 const auto slow_far = renderPipeline.far_world_reporting_state();
                 const double _other =
                     frame_attribution_enabled
@@ -7785,6 +7826,12 @@ int main(int argc, char* argv[]) {
                         st.water,
                         st.meshing_pass,
                         st.collision);
+                }
+                if (profile_fly_frame) {
+                    ++g_app.profileFly.slow_frames;
+                    LUMINUMBRA_CORE_WARN("  profile-fly: t={:.3f} frame={}",
+                                         g_app.profileFly.elapsed,
+                                         g_app.profileFly.frames);
                 }
             }
         }
@@ -8582,6 +8629,14 @@ int main(int argc, char* argv[]) {
                         "timelapse_capture_incomplete");
     if (menuPreviewState.capture_failed && exit_code == 0)
         exit_code = 1;
+    // Completion record for validate-moving-hitch.ps1: slow_frames counts the
+    // profile-fly lines above, so a parser can prove it saw the whole window.
+    if (g_app.profileFly.initialized)
+        LUMINUMBRA_CORE_INFO("PROFILEFLY end frames={} slow_frames={} elapsed={:.3f} completed={}",
+                             g_app.profileFly.frames,
+                             g_app.profileFly.slow_frames,
+                             g_app.profileFly.elapsed,
+                             g_app.profileFly.completed ? 1 : 0);
     if (!frame_recorder.finish()) {
         LUMINUMBRA_CORE_ERROR("Frame attribution CSV finalization failed");
         if (exit_code == 0)
@@ -8715,5 +8770,9 @@ int main(int argc, char* argv[]) {
             exit_code = 2;
         }
     }
+    // Completion marker for tools/perf/check_shader_cache_evidence.py. It follows the
+    // teardown summary and is written only when the whole run succeeded.
+    if (exit_code == 0)
+        LUMINUMBRA_CORE_INFO("[shader-cache] run complete exit_code=0");
     return exit_code;
 }

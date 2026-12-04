@@ -4256,7 +4256,30 @@ TEST(DiagnosticAttribution, RecordDrawUsesAttributionAndOneErrorReadWithoutQueri
         Contains(create, entry);
     }
     const auto upload = Body(source, "bool FarVolumeGlDriver::UploadFarDrawRecords(");
-    EXPECT_EQ(Count(upload, "glBufferSubData("), 1u);
+    EXPECT_EQ(Count(upload, "glNamedBufferSubData("), 2u);
+    EXPECT_EQ(upload.find("glGet"), std::string::npos);
+    EXPECT_EQ(upload.find("glBind"), std::string::npos);
     Contains(upload, "pool_->staged_count * sizeof(FarDrawRecord)");
     EXPECT_EQ(upload.find("glBufferData("), std::string::npos);
+}
+
+TEST(DiagnosticAttribution, FarMultiDrawUsesOneAttributedSubmissionAndOneErrorRead) {
+    const auto source = Read("src/luminumbra_client/rendering/FarVolumeGlBackend.cpp");
+    const auto draw = Body(source, "bool FarVolumeGlDriver::DrawOwnedFarDrawRecords(");
+    Contains(draw, "!ownership_bound_ || !record_pass_bound_");
+    Contains(draw, "draw_since_error_read_");
+    Contains(draw, "pool_->uploaded_commands == 0");
+    Before(draw, "GBufferDiagnosticCapture::Current()", "AttributedGl::Submit(");
+    Before(draw, "if (HasError())", "AttributedGl::Submit(");
+    Contains(draw, "AttributedGl::Submit(glMultiDrawElementsIndirect,");
+    Contains(draw, "draw_since_error_read_ = true;");
+    EXPECT_EQ(Count(draw, "glMultiDrawElementsIndirect,"), 1u);
+    EXPECT_EQ(Count(draw, "HasError()"), 1u);
+    for (const auto* forbidden : {"glGet", "glBind", "glIsEnabled"}) {
+        EXPECT_EQ(draw.find(forbidden), std::string::npos);
+    }
+    const auto begin = Body(source, "bool FarVolumeGlDriver::BeginFarDrawRecords(");
+    Contains(begin, "GBufferDiagnosticCapture::Current()");
+    const auto bind = Body(source, "bool FarVolumeGlDriver::BindFarDrawRecordPass(");
+    Contains(bind, "GL_DRAW_INDIRECT_BUFFER_BINDING");
 }
