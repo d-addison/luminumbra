@@ -240,11 +240,14 @@ def mask_indented_code(lines):
             marker = LIST_MARKER.match(line, position + indent)
             if not marker or (position >= thematic_start and THEMATIC_BREAK.match(line, position)):
                 break
-            match = ITEM.match(line, position + indent)
-            task = match[1] if match else None
             width = len(marker[1])
             spaces = marker.end() - (position + indent) - width - bool(marker[3])
             padding = spaces if marker[3] and spaces <= 4 else 1
+            # Five or more spaces after the marker leave indented code as the
+            # item content: the checkbox text is code, never a task.
+            indented_code = bool(marker[3]) and spaces > 4
+            match = None if indented_code else ITEM.match(line, position + indent)
+            task = match[1] if match else None
             containers.append(indent + width + padding)
             position = min(len(line), position + indent + width + padding)
             resume = False
@@ -270,24 +273,41 @@ def mask_indented_code(lines):
     return masked
 
 
+def escaped_opener(text, position):
+    """Whether an odd run of backslashes escapes the character at position."""
+    start = position
+    while start > 0 and text[start - 1] == "\\":
+        start -= 1
+    return (position - start) % 2 == 1
+
+
 def remove_comments(text):
-    """Remove complete inline comments, retaining an unclosed opener literally."""
+    """Remove complete inline comments, retaining an unclosed opener literally.
+
+    An opener escaped by an odd number of backslashes renders literally, so it
+    starts no comment and its references stay visible. A removed comment leaves a
+    separator: the text on either side stays separate reference tokens.
+    """
     parts = []
     position = 0
+    search = 0
     while True:
-        opening = text.find("<!--", position)
+        opening = text.find("<!--", search)
         if opening < 0:
             break
+        if escaped_opener(text, opening):
+            search = opening + 1
+            continue
         # The short forms <!--> and <!---> overlap the opening delimiter.
         closing = text.find("-->", opening + 2)
         if closing < 0:
             break
         parts.append(text[position:opening])
-        position = closing + 3
+        position = search = closing + 3
     if position == 0:
         return text
     parts.append(text[position:])
-    return " ".join("".join(parts).split())
+    return " ".join(" ".join(parts).split())
 
 
 def unticked_items(body):
@@ -298,7 +318,7 @@ def unticked_items(body):
     after joining that paragraph, before its references can be extracted.
     """
     items = []
-    lines = mask_indented_code(sync.visible_body(body, fence_mark=FENCE_MARK).splitlines())
+    lines = mask_indented_code(sync.visible_body(body, fence_mark=FENCE_MARK, comments=True).splitlines())
     for index, line in enumerate(lines):
         if line.task is not None:
             parts = [line.task] + item_continuation(lines, index + 1, line.paragraph)

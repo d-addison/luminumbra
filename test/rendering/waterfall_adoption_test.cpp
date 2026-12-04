@@ -117,6 +117,61 @@ TEST(WaterfallDetection, DefaultAdmitsTenthMetreCrestsAndStrictThresholdRejectsT
     EXPECT_TRUE(DetectWaterfalls(world, strict).empty());
 }
 
+TEST(WaterfallDetection, CacheHonoursSubMillimetreThresholdDifferences) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, ShallowRiverParams(), 777);
+    WaterfallDetectParams lower;
+    lower.half_extent = 64; // A bounded 33 by 33 lattice, as in the shallow-crest test.
+    const auto baseline = DetectWaterfalls(world, lower);
+    ASSERT_FALSE(baseline.empty());
+    float minimum_depth = std::numeric_limits<float>::infinity();
+    for (const auto& site : baseline) {
+        // Match the detection subtraction, including float rounding at the crest.
+        const float crest_water = world.WaterLevelAt(site.crest.x, site.crest.z);
+        const float crest_bed = world.GetTerrainHeightAt(site.crest.x, site.crest.z);
+        minimum_depth = std::min(minimum_depth, crest_water - crest_bed);
+    }
+    lower.min_crest_water_depth = minimum_depth;
+    auto upper = lower;
+    upper.min_crest_water_depth =
+        std::nextafter(minimum_depth, std::numeric_limits<float>::infinity());
+    ASSERT_LT(lower.min_crest_water_depth, upper.min_crest_water_depth);
+    ASSERT_EQ(std::lround(static_cast<double>(lower.min_crest_water_depth) * 1000.0),
+              std::lround(static_cast<double>(upper.min_crest_water_depth) * 1000.0));
+    const std::array parameters{lower, upper};
+    const std::array uncached{DetectWaterfalls(world, lower), DetectWaterfalls(world, upper)};
+    ASSERT_FALSE(uncached[0].empty());
+    // The measured minimum crest must disappear above its exact depth. Assert
+    // differing uncached output so cache checks cannot pass vacuously.
+    ASSERT_NE(HashWaterfallSites(uncached[0]), HashWaterfallSites(uncached[1]));
+    EXPECT_FALSE(MakeWaterfallDetectKey(world, lower) == MakeWaterfallDetectKey(world, upper));
+    for (const std::size_t first : {0u, 1u}) {
+        SCOPED_TRACE(first);
+        const std::size_t second = 1u - first;
+        WaterfallSiteCache cache; // Two entries, below the eight-entry eviction cap.
+        const auto& first_sites = cache.sites_for(world, parameters[first]);
+        EXPECT_EQ(first_sites.size(), uncached[first].size());
+        EXPECT_EQ(HashWaterfallSites(first_sites), HashWaterfallSites(uncached[first]));
+        const auto& second_sites = cache.sites_for(world, parameters[second]);
+        EXPECT_EQ(second_sites.size(), uncached[second].size());
+        EXPECT_EQ(HashWaterfallSites(second_sites), HashWaterfallSites(uncached[second]));
+        EXPECT_NE(&first_sites, &second_sites);
+        EXPECT_EQ(cache.cached_world_count(), 2u);
+    }
+}
+
+TEST(WaterfallDetection, SignedZeroParametersShareCacheKey) {
+    using namespace Luminumbra::Rendering;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 777);
+    WaterfallDetectParams positive;
+    positive.min_crest_water_depth = 0.0f;
+    auto negative = positive;
+    negative.min_crest_water_depth = -0.0f;
+    EXPECT_TRUE(MakeWaterfallDetectKey(world, positive) == MakeWaterfallDetectKey(world, negative));
+}
+
 TEST(WaterfallLatticeStep, CountUsesFloatDivisionAndCoversTheWindowForAnyStep) {
     using Luminumbra::World::MakeWaterfallLattice;
     // The shipped defaults keep their historical 385 by 385 lattice.
@@ -157,7 +212,111 @@ TEST(WaterfallLatticeStep, InvalidInputsAreValidatedAndBounded) {
     EXPECT_EQ(MakeWaterfallLattice(-5, 4.0f).half, 0);
     const auto huge = MakeWaterfallLattice(std::numeric_limits<int>::max(), 0.5f);
     EXPECT_GE(huge.side, 1);
-    EXPECT_LT(huge.side, std::numeric_limits<int>::max());
+    EXPECT_LE(huge.side, Luminumbra::World::kMaxWaterfallLatticeSide);
+}
+
+// Every lattice must stay inside the sample budget, must keep covering the whole requested
+// window with its effective step, and must raise the step no more than the budget needs.
+void ExpectBoundedCoveringLattice(int half, float requested) {
+    using Luminumbra::World::kMaxWaterfallLatticeSamples;
+    using Luminumbra::World::MakeWaterfallLattice;
+    SCOPED_TRACE(testing::Message() << "half " << half << " step " << requested);
+    const auto lattice = MakeWaterfallLattice(half, requested);
+    ASSERT_GE(lattice.side, 1);
+    const std::int64_t side = lattice.side;
+    EXPECT_LE(side * side, kMaxWaterfallLatticeSamples);
+    EXPECT_EQ(lattice.half, half);
+    EXPECT_GE(lattice.step, requested);
+    const double step = static_cast<double>(lattice.step);
+    const double last = -static_cast<double>(half) + static_cast<double>(side - 1) * step;
+    // The whole window is surveyed: the last sample is inside it and no further one fits.
+    EXPECT_LE(last, static_cast<double>(half) + 1.0e-4);
+    EXPECT_GT(last + step, static_cast<double>(half));
+    if (lattice.step > requested) {
+        // The raised step is the smallest float that fits: the next smaller one needs too
+        // many samples.
+        const float smaller = std::nextafter(lattice.step, 0.0f);
+        const double smaller_count =
+            std::floor(2.0 * static_cast<double>(half) / static_cast<double>(smaller)) + 1.0;
+        EXPECT_GT(smaller_count, static_cast<double>(Luminumbra::World::kMaxWaterfallLatticeSide));
+    }
+}
+
+TEST(WaterfallLatticeStep, ExtremeExtentsFitTheSampleBudgetAndStillCoverTheWindow) {
+    using Luminumbra::World::kMaxWaterfallLatticeSamples;
+    using Luminumbra::World::kMaxWaterfallLatticeSide;
+    constexpr int kIntMax = std::numeric_limits<int>::max();
+    for (const int half : {kIntMax, 1 << 20, 1 << 16, 100000, 8192, 4096, 2049, 768}) {
+        for (const float requested : {0.5f, 0.6f, 1.0f, 3.7f, 4.0f, 1000.0f}) {
+            ExpectBoundedCoveringLattice(half, requested);
+        }
+    }
+    const auto extreme = Luminumbra::World::MakeWaterfallLattice(kIntMax, 0.5f);
+    const std::int64_t extreme_side = extreme.side;
+    EXPECT_LE(extreme_side * extreme_side, kMaxWaterfallLatticeSamples);
+    EXPECT_LE(extreme_side, kMaxWaterfallLatticeSide);
+    EXPECT_GT(extreme.step, 0.5f);
+    // A request that already fits is never changed, right up to the budget edge: 4096 samples
+    // per axis need a span below 4096 steps.
+    const auto edge = Luminumbra::World::MakeWaterfallLattice(2047, 1.0f);
+    EXPECT_EQ(edge.side, 4095);
+    EXPECT_FLOAT_EQ(edge.step, 1.0f);
+    const auto over = Luminumbra::World::MakeWaterfallLattice(2048, 1.0f);
+    EXPECT_EQ(over.side, 4096);
+    EXPECT_GT(over.step, 1.0f);
+}
+
+TEST(WaterfallLatticeStep, ShippedDefaultAndMinimumStepLatticesAreUnchanged) {
+    using Luminumbra::World::MakeWaterfallLattice;
+    using Luminumbra::World::WaterfallDetectParams;
+    const WaterfallDetectParams defaults;
+    const auto shipped = MakeWaterfallLattice(defaults.half_extent, defaults.lattice_step);
+    EXPECT_EQ(shipped.side, 385);
+    EXPECT_FLOAT_EQ(shipped.step, 4.0f);
+    EXPECT_EQ(shipped.half, 768);
+    const auto fine = MakeWaterfallLattice(defaults.half_extent, 0.5f);
+    EXPECT_EQ(fine.side, 3073);
+    EXPECT_FLOAT_EQ(fine.step, 0.5f);
+}
+
+TEST(WaterfallLatticeStep, ExtremeExtentSurveyIsBoundedByTheSampleBudget) {
+    using namespace Luminumbra::Rendering;
+    using Luminumbra::World::kMaxWaterfallLatticeSamples;
+    using Luminumbra::World::MakeWaterfallLattice;
+    using Luminumbra::World::WaterfallSurveyStats;
+    const Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, ShallowRiverParams(), 777);
+
+    // A bounded survey reports exactly the lattice it visited.
+    WaterfallDetectParams compact_params;
+    compact_params.half_extent = 32;
+    WaterfallSurveyStats small_stats;
+    (void)DetectWaterfalls(world, compact_params, &small_stats);
+    EXPECT_EQ(small_stats.lattice.side, 17);
+    EXPECT_FLOAT_EQ(small_stats.lattice.step, 4.0f);
+    EXPECT_EQ(small_stats.river_samples, 17 * 17);
+    EXPECT_EQ(small_stats.lake_samples, 0);
+
+    // The detector surveys the lattice from MakeWaterfallLattice, so check that first: an
+    // unbounded lattice must fail here instead of running for hours.
+    WaterfallDetectParams extreme;
+    extreme.half_extent = 1 << 20;
+    extreme.lattice_step = 0.5f;
+    // Every sample is off the river course, which keeps this survey of the full budget cheap.
+    extreme.river_threshold = std::numeric_limits<float>::max();
+    const auto lattice = MakeWaterfallLattice(extreme.half_extent, extreme.lattice_step);
+    const std::int64_t side = lattice.side;
+    ASSERT_LE(side * side, kMaxWaterfallLatticeSamples);
+
+    WaterfallSurveyStats stats;
+    const auto sites = DetectWaterfalls(world, extreme, &stats);
+    EXPECT_TRUE(sites.empty());
+    EXPECT_EQ(stats.lattice.side, lattice.side);
+    EXPECT_FLOAT_EQ(stats.lattice.step, lattice.step);
+    EXPECT_GT(stats.lattice.step, extreme.lattice_step);
+    EXPECT_EQ(stats.river_samples, side * side);
+    EXPECT_LE(stats.river_samples, kMaxWaterfallLatticeSamples);
+    EXPECT_EQ(stats.lake_samples, 0);
 }
 
 TEST(WaterfallLatticeStep, SubMetreStepsSurveyWithoutDividingByZero) {
@@ -252,7 +411,7 @@ TEST(WaterfallCrestColumns, BedEditAdvancesEpochButDetectorAndCrestCacheStayInAg
     EXPECT_EQ(cache.sites_for(world, WaterfallDetectParams{}).size(), sites_before.size());
 }
 
-TEST(WaterfallDetection, EveryFloatParameterRekeysCacheAtMillimetreResolution) {
+TEST(WaterfallDetection, EveryFloatParameterRekeysCacheOnExactBits) {
     using namespace Luminumbra::Rendering;
     const auto terrain = Luminumbra::Test::SyntheticTerrainParams();
     const Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, terrain, 777);
@@ -279,21 +438,39 @@ TEST(WaterfallDetection, EveryFloatParameterRekeysCacheAtMillimetreResolution) {
         SCOPED_TRACE(parameter.name);
         WaterfallDetectParams initial;
         initial.half_extent = 8;
-        auto equivalent = initial;
-        equivalent.*parameter.member += 0.0001f;
+        const auto equivalent = initial;
+        auto adjacent = initial;
+        adjacent.*parameter.member =
+            std::nextafter(initial.*parameter.member, std::numeric_limits<float>::infinity());
         auto changed = initial;
         changed.*parameter.member += 1.0f;
         const auto initial_key = MakeWaterfallDetectKey(world, initial);
         EXPECT_TRUE(initial_key == MakeWaterfallDetectKey(world, equivalent));
+        EXPECT_FALSE(initial_key == MakeWaterfallDetectKey(world, adjacent));
         EXPECT_FALSE(initial_key == MakeWaterfallDetectKey(world, changed));
-        WaterfallSiteCache cache; // Two entries per row, below the eight-entry eviction cap.
+        WaterfallSiteCache cache; // Three entries per row, below the eight-entry eviction cap.
         const auto* original = &cache.sites_for(world, initial);
         EXPECT_EQ(cache.cached_world_count(), 1u);
         EXPECT_EQ(&cache.sites_for(world, equivalent), original);
         EXPECT_EQ(cache.cached_world_count(), 1u);
-        EXPECT_NE(&cache.sites_for(world, changed), original);
+        const auto* adjacent_entry = &cache.sites_for(world, adjacent);
+        EXPECT_NE(adjacent_entry, original);
         EXPECT_EQ(cache.cached_world_count(), 2u);
+        const auto* changed_entry = &cache.sites_for(world, changed);
+        EXPECT_NE(changed_entry, original);
+        EXPECT_NE(changed_entry, adjacent_entry);
+        EXPECT_EQ(cache.cached_world_count(), 3u);
         EXPECT_EQ(&cache.sites_for(world, initial), original);
+
+        // Key construction preserves NaN payloads without running detection on them.
+        auto first_nan = initial;
+        first_nan.*parameter.member = std::bit_cast<float>(std::uint32_t{0x7fc00001});
+        const auto identical_nan = first_nan;
+        auto second_nan = first_nan;
+        second_nan.*parameter.member = std::bit_cast<float>(std::uint32_t{0x7fc00002});
+        const auto nan_key = MakeWaterfallDetectKey(world, first_nan);
+        EXPECT_TRUE(nan_key == MakeWaterfallDetectKey(world, identical_nan));
+        EXPECT_FALSE(nan_key == MakeWaterfallDetectKey(world, second_nan));
     }
 }
 
@@ -943,11 +1120,11 @@ TEST(WaterfallAdoption, SameSeedAndEpochWithDifferentPresetResurveysSites) {
     WaterfallDetectParams defaults;
     auto strict = defaults;
     strict.min_crest_water_depth = 0.25f; // Explicit full-depth probe; admission defaults to 5 cm.
-    auto same_quantized = defaults;
-    same_quantized.min_crest_water_depth += 0.0001f;
+    auto submillimetre_change = defaults;
+    submillimetre_change.min_crest_water_depth += 0.0001f;
     const auto default_key = MakeWaterfallDetectKey(wet_world, defaults);
-    EXPECT_EQ(default_key.min_crest_water_depth_milli, 50);
-    EXPECT_TRUE(default_key == MakeWaterfallDetectKey(wet_world, same_quantized));
+    EXPECT_EQ(default_key.min_crest_water_depth_bits, std::bit_cast<std::uint32_t>(0.05f));
+    EXPECT_FALSE(default_key == MakeWaterfallDetectKey(wet_world, submillimetre_change));
     EXPECT_FALSE(default_key == MakeWaterfallDetectKey(wet_world, strict));
     WaterfallSiteCache cache;
     const auto default_hash = HashWaterfallSites(cache.sites_for(wet_world, defaults));

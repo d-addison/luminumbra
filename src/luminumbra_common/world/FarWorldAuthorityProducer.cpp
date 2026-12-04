@@ -43,7 +43,7 @@ struct FarWorldAuthorityState {
     Producer::Limits limits;
     mutable std::mutex mutex;
     // At most limits.index_records nodes, capped at the streaming residency envelope.
-    // Column lookup probes bounded coordinates and visits only participating Y layers.
+    // Window traversal seeks participating columns and skips gaps without allocation.
     using IndexEntry = std::pair<const std::tuple<int, int, int>, Members>;
     std::map<std::tuple<int, int, int>, Members, std::less<>, FarVolumePoolAllocator<IndexEntry>>
         index;
@@ -88,6 +88,28 @@ bool ValidWindow(const Save::AuthorityWindow& window, std::uint64_t columns) {
 bool Contains(const Save::AuthorityWindow& window, const IVec3& coords) {
     return coords.x >= window.min_chunk_x && coords.x <= window.max_chunk_x &&
            coords.z >= window.min_chunk_z && coords.z <= window.max_chunk_z;
+}
+// Lexicographically first requested column at or after the supplied column.
+// At most kSlots windows; ValidWindow bounds coordinates before this is called.
+std::optional<std::pair<int, int>>
+NextRequestedColumn(std::span<const Save::AuthorityWindow> windows, int x, int z) {
+    std::optional<std::pair<int, int>> next;
+    for (const auto& window : windows) {
+        std::pair<int, int> candidate;
+        if (x < window.min_chunk_x) {
+            candidate = {window.min_chunk_x, window.min_chunk_z};
+        } else if (x <= window.max_chunk_x && z <= window.max_chunk_z) {
+            candidate = {x, std::max(z, window.min_chunk_z)};
+        } else if (x < window.max_chunk_x) {
+            candidate = {x + 1, window.min_chunk_z};
+        } else {
+            continue;
+        }
+        if (!next || candidate < *next) {
+            next = candidate;
+        }
+    }
+    return next;
 }
 void NotifyLocked(FarWorldAuthorityState& state,
                   const IVec3& coords,
@@ -533,19 +555,30 @@ FarWorldAuthorityProducer::copy_published(std::span<const Save::AuthorityWindow>
     std::array<Selected, 2u * kSlots> selected{};
     std::size_t count = 0;
     std::uint64_t bytes = 0;
-    // Scan only the admitted index (at most kMaxIndexRecords), testing the union of
-    // at most 512 descriptors. Never probe unrequested columns between tiles.
+    // Seek the window union in index order, visiting participating records plus
+    // at most one skip landing per requested X coordinate per window.
     std::optional<std::pair<int, int>> previous_column;
     bool water_seen = false;
-    for (const auto& [key, members] : state.index) {
+    const auto first = NextRequestedColumn(windows, Chunk::kPackedMinXz, Chunk::kPackedMinXz);
+    if (!first) {
+        return Error::InvalidWindow;
+    }
+    auto it = state.index.lower_bound(
+        std::tuple{first->first, first->second, std::numeric_limits<int>::min()});
+    while (it != state.index.end()) {
+        const auto& [key, members] = *it;
         const auto [x, z, y] = key;
-        if (!std::any_of(
-                windows.begin(), windows.end(), [coords = IVec3{x, y, z}](const auto& window) {
-                    return Contains(window, coords);
-                })) {
+        ++state.counters.index_visited;
+        const auto column = std::pair{x, z};
+        const auto next = NextRequestedColumn(windows, x, z);
+        if (!next) {
+            break;
+        }
+        if (*next != column) {
+            it = state.index.lower_bound(
+                std::tuple{next->first, next->second, std::numeric_limits<int>::min()});
             continue;
         }
-        const auto column = std::pair{x, z};
         if (!previous_column || *previous_column != column) {
             water_seen = false;
             previous_column = column;
@@ -583,6 +616,7 @@ FarWorldAuthorityProducer::copy_published(std::span<const Save::AuthorityWindow>
                                  .terrain = owns_terrain,
                                  .water = owns_water};
         }
+        ++it;
     }
     try {
         Images images{FarVolumePoolAllocator<Image>(state.limits.memory)};

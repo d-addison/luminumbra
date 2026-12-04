@@ -18,6 +18,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_pinned_source_links as gate
 
 
+FETCH = ("fetch", "--no-tags", "--depth=1", "--filter=blob:none", "origin")
+
+
 def url(commit, path="", kind="blob"):
     return "https://github.com/d-addison/luminumbra/" + kind + "/" + commit + ("/" + path if path else "")
 
@@ -63,6 +66,10 @@ class RepositoryTests(unittest.TestCase):
     def track_doc(self, content, name="docs/links.md"):
         self.write(name, content)
         self.git("add", "--", name)
+
+    @staticmethod
+    def fetch_calls(calls):
+        return [call for call in calls.call_args_list if "fetch" in call.args[1:4]]
 
     def run_main(self, root=None, *arguments):
         output = io.StringIO()
@@ -218,7 +225,6 @@ class RepositoryTests(unittest.TestCase):
         self.assertLess(peak, 3 * file_size)
 
     def shallow_clone(self):
-        self.git("config", "uploadpack.allowAnySHA1InWant", "true")
         self.git("config", "uploadpack.allowFilter", "true")
         self.git("mv", "src/old_name.txt", "src/new_name.txt")
         self.write("src/new_name.txt", "changed source\n")
@@ -240,7 +246,7 @@ class RepositoryTests(unittest.TestCase):
         with mock.patch.object(gate, "git", wraps=gate.git) as calls:
             self.assertEqual(gate.check(clone, fetch_missing=True), [])
         fetches = [call.args[1:] for call in calls.call_args_list if call.args[1] == "fetch"]
-        self.assertEqual(fetches, [("fetch", "--no-tags", "--depth=1", "--filter=blob:none", "origin", self.first)])
+        self.assertEqual(fetches, [FETCH + (self.first,)])
         self.assertNotEqual(gate.git(clone, "cat-file", "-e", self.first + ":src/old_name.txt").returncode, 0)
         (clone / "docs/links.md").write_text(url(self.first, "src/new_name.txt"), encoding="utf-8")
         self.assertEqual([f.condition for f in gate.check(clone, fetch_missing=True)], ["BROKEN-PIN"])
@@ -284,8 +290,6 @@ class RepositoryTests(unittest.TestCase):
     def test_treeless_clone_reports_unavailable_and_fetches_only_trees(self):
         clone = self.treeless_clone()
         historical_path = self.first + ":src/old_name.txt"
-        tree = self.git("rev-parse", self.first + "^{tree}")
-        blob = self.git("rev-parse", historical_path)
         self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                  "notes", "add", "-m", "Commit metadata", self.first, root=clone)
         self.git("config", "log.showNotes", "true", root=clone)
@@ -311,14 +315,13 @@ class RepositoryTests(unittest.TestCase):
                                                           url(self.first, "src/old_name.txt"))), encoding="utf-8")
             with mock.patch.object(gate, "git", wraps=gate.git) as calls:
                 self.assertEqual(gate.check(clone, fetch_missing=True), [])
-            fetches = [call for call in calls.call_args_list if call.args[1] == "fetch"]
-            self.assertEqual([call.args[1:] for call in fetches],
-                             [("fetch", "--no-tags", "--filter=blob:none", "origin", tree)])
+            fetches = self.fetch_calls(calls)
+            self.assertEqual([call.args[1:] for call in fetches], [FETCH + (self.first,)])
             self.assertTrue(fetches[0].kwargs["network"])
-            self.assertEqual(sum(call.args[1] == "ls-tree" for call in calls.call_args_list), 2)
+            self.assertEqual(sum(call.args[1] == "ls-tree" for call in calls.call_args_list), 1)
             self.assertEqual(self.run_main(clone, "--fetch-missing")[0], 0)
             self.assertNotEqual(gate.git(clone, "cat-file", "-e", historical_path).returncode, 0)
-            self.assertIn("?" + blob, self.git("rev-list", "--objects", "--all", "--missing=print", root=clone))
+            self.assertEqual([f.condition for f in gate.check(clone)], ["UNAVAILABLE-TREE"] * 3)
             (clone / "docs/links.md").write_text(url(self.first, "missing"), encoding="utf-8")
             self.assertEqual([f.condition for f in gate.check(clone, fetch_missing=True)], ["BROKEN-PIN"])
 
@@ -330,24 +333,99 @@ class RepositoryTests(unittest.TestCase):
         with mock.patch.object(gate, "git", wraps=gate.git) as calls:
             findings = gate.check(clone, fetch_missing=True, remote="nonexistent")
         self.assertEqual([f.condition for f in findings], ["UNAVAILABLE-TREE"] * 3)
-        self.assertEqual(sum(call.args[1] == "fetch" for call in calls.call_args_list), 1)
+        self.assertEqual(len(self.fetch_calls(calls)), 1)
         self.assertEqual(sum(call.args[1] == "ls-tree" for call in calls.call_args_list), 2)
         self.assertEqual(self.run_main(clone, "--fetch-missing", "--remote", "nonexistent")[0], 2)
 
-    def test_treeless_unreadable_tree_identity_never_fetches(self):
-        clone = self.treeless_clone()
-        original_git = gate.git
-        for returncode, output in ((1, b""), (0, b""), (0, b"invalid\n")):
-            with self.subTest(returncode=returncode, output=output):
-                def unreadable_tree(root, *arguments, **kwargs):
-                    if arguments[0] == "log":
-                        return subprocess.CompletedProcess(arguments, returncode, output, b"")
-                    return original_git(root, *arguments, **kwargs)
+    def nested_partial_clone(self):
+        """Return a treeless clone of an ordinary bare remote, and the pinned nested commit.
 
-                with mock.patch.object(gate, "git", side_effect=unreadable_tree) as calls:
-                    findings = gate.check(clone, fetch_missing=True)
-                self.assertEqual([f.condition for f in findings], ["UNAVAILABLE-TREE"])
-                self.assertFalse(any(call.args[1] == "fetch" for call in calls.call_args_list))
+        The remote sets neither uploadpack.allowAnySHA1InWant nor allowReachableSHA1InWant,
+        so a protocol-0 client may fetch only advertised tips: the pinned commit is a
+        branch tip, while its trees are only reachable through that commit.
+        """
+        self.write("src/deep/inner/leaf.txt", "leaf\n")
+        nested = self.commit()
+        self.git("branch", "pinned")
+        self.write("src/deep/inner/leaf.txt", "later\n")
+        self.track_doc("placeholder\n")
+        self.commit()
+        remote = Path(self.workspace.name) / "remote.git"
+        self.git("clone", "-q", "--bare", self.root.as_uri(), str(remote))
+        self.git("config", "uploadpack.allowFilter", "true", root=remote)
+        for setting in ("allowAnySHA1InWant", "allowReachableSHA1InWant"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.git("config", "--get", "uploadpack." + setting, root=remote)
+        clone = Path(self.workspace.name) / "nested"
+        self.git("clone", "-q", "--filter=tree:0", remote.as_uri(), str(clone))
+        return clone, nested
+
+    def test_partial_clone_missing_descendant_trees_are_unavailable_not_broken(self):
+        clone, nested = self.nested_partial_clone()
+        # Keep the root tree but not the trees below it, as a root-only lazy fetch would.
+        root_tree = self.git("rev-parse", nested + "^{tree}")
+        directory = self.git("rev-parse", nested + ":src")
+        self.git("fetch", "-q", "--no-tags", "--filter=tree:0", "origin", root_tree, root=clone)
+        self.assertEqual(gate.git(clone, "cat-file", "-e", root_tree).returncode, 0)
+        self.assertNotEqual(gate.git(clone, "cat-file", "-e", directory).returncode, 0)
+        links = [url(nested, "src/deep/inner/leaf.txt"), url(nested, "src/deep", kind="tree"),
+                 url(nested, "src/deep/inner/missing.txt"), url(nested, "src/deep/absent/x.txt"),
+                 url(nested, "src/old_name.txt/x"), url(nested, "nothing/x")]
+        (clone / "docs/links.md").write_text("\n".join(links), encoding="utf-8")
+        conditions = [f.condition for f in gate.check(clone)]
+        self.assertEqual(conditions, ["UNAVAILABLE-TREE", "UNAVAILABLE-TREE", "UNAVAILABLE-TREE",
+                                      "UNAVAILABLE-TREE", "UNAVAILABLE-TREE", "BROKEN-PIN"])
+        with mock.patch.object(gate, "git", wraps=gate.git) as calls:
+            findings = gate.check(clone, fetch_missing=True, remote="nonexistent")
+        self.assertEqual([f.condition for f in findings], conditions)
+        self.assertEqual(len(self.fetch_calls(calls)), 1)
+        with mock.patch.object(gate, "git", wraps=gate.git) as calls:
+            findings = gate.check(clone, fetch_missing=True)
+        self.assertEqual([f.condition for f in findings], ["BROKEN-PIN"] * 4)
+        self.assertEqual([f.link.path for f in findings], ["src/deep/inner/missing.txt", "src/deep/absent/x.txt",
+                                                           "src/old_name.txt/x", "nothing/x"])
+        self.assertEqual([call.args[1:] for call in self.fetch_calls(calls)], [FETCH + (nested,)])
+        self.assertEqual(self.run_main(clone, "--fetch-missing")[0], 1)
+        self.assertEqual([f.condition for f in gate.check(clone)], conditions)
+
+    def test_commit_based_fetch_serves_a_remote_that_refuses_tree_ids(self):
+        clone, nested = self.nested_partial_clone()
+        self.git("config", "protocol.version", "0", root=clone)
+        root_tree = self.git("rev-parse", nested + "^{tree}")
+        # The premise: this remote refuses a bare tree ID but serves the pinned commit.
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git("fetch", "--no-tags", "--filter=blob:none", "origin", root_tree, root=clone)
+        self.assertNotEqual(gate.git(clone, "cat-file", "-e", root_tree).returncode, 0)
+        (clone / "docs/links.md").write_text(url(nested, "src/deep/inner/leaf.txt"), encoding="utf-8")
+        self.assertEqual([f.condition for f in gate.check(clone)], ["UNAVAILABLE-TREE"])
+        self.assertEqual(self.run_main(clone)[0], 2)
+        self.assertEqual(gate.check(clone, fetch_missing=True), [])
+        self.assertNotEqual(gate.git(clone, "cat-file", "-e", root_tree).returncode, 0)
+        self.assertEqual(self.run_main(clone, "--fetch-missing")[0], 0)
+        (clone / "docs/links.md").write_text(url(nested, "src/deep/inner/missing.txt"), encoding="utf-8")
+        self.assertEqual([f.condition for f in gate.check(clone, fetch_missing=True)], ["BROKEN-PIN"])
+
+    def test_pathless_tree_link_requires_the_commit_root_tree(self):
+        clone, nested = self.nested_partial_clone()
+        root_tree = self.git("rev-parse", nested + "^{tree}")
+        self.assertNotEqual(gate.git(clone, "cat-file", "-e", root_tree).returncode, 0)
+        link = url(nested, kind="tree")
+        (clone / "docs/links.md").write_text(link + "\n" + url(nested, kind="tree") + "/", encoding="utf-8")
+        findings = gate.check(clone)
+        self.assertEqual([f.condition for f in findings], ["UNAVAILABLE-TREE"] * 2)
+        status, output = self.run_main(clone)
+        self.assertEqual((status, "2 checked, 0 broken, 2 unavailable" in output), (2, True))
+        self.assertIn("trees are unavailable", output)
+        with mock.patch.object(gate, "git", wraps=gate.git) as calls:
+            self.assertEqual(gate.check(clone, fetch_missing=True, remote="nonexistent"),
+                             findings)
+        self.assertEqual(len(self.fetch_calls(calls)), 1)
+        self.assertNotEqual(gate.git(clone, "cat-file", "-e", root_tree).returncode, 0)
+        with mock.patch.object(gate, "git", wraps=gate.git) as calls:
+            self.assertEqual(gate.check(clone, fetch_missing=True), [])
+        self.assertEqual([call.args[1:] for call in self.fetch_calls(calls)], [FETCH + (nested,)])
+        self.assertNotEqual(gate.git(clone, "cat-file", "-e", root_tree).returncode, 0)
+        self.assertEqual(self.run_main(clone, "--fetch-missing")[0], 0)
 
     def test_treeless_main_fetches_and_mixed_findings_exit_broken(self):
         clone = self.treeless_clone()
@@ -366,7 +444,7 @@ class RepositoryTests(unittest.TestCase):
 
         def fail_after_fetch(root, *arguments, **kwargs):
             result = original_git(root, *arguments, **kwargs)
-            if arguments[0] == "fetch":
+            if "fetch" in arguments[:3]:
                 self.assertEqual(result.returncode, 0)
                 return subprocess.CompletedProcess(result.args, 1, result.stdout, result.stderr)
             return result
@@ -374,21 +452,21 @@ class RepositoryTests(unittest.TestCase):
         with mock.patch.object(gate, "git", side_effect=fail_after_fetch):
             findings = gate.check(clone, fetch_missing=True)
         self.assertEqual([f.condition for f in findings], ["UNAVAILABLE-TREE"])
-        self.assertEqual(gate.check(clone), [])
+        self.assertEqual([f.condition for f in gate.check(clone)], ["UNAVAILABLE-TREE"])
 
     def test_treeless_successful_fetch_without_trees_stays_unavailable(self):
         clone = self.treeless_clone()
         original_git = gate.git
 
         def fetch_without_trees(root, *arguments, **kwargs):
-            if arguments[0] == "fetch":
+            if "fetch" in arguments[:3]:
                 return subprocess.CompletedProcess(arguments, 0, b"", b"")
             return original_git(root, *arguments, **kwargs)
 
         with mock.patch.object(gate, "git", side_effect=fetch_without_trees) as calls:
             findings = gate.check(clone, fetch_missing=True)
         self.assertEqual([f.condition for f in findings], ["UNAVAILABLE-TREE"])
-        self.assertEqual(sum(call.args[1] == "fetch" for call in calls.call_args_list), 1)
+        self.assertEqual(len(self.fetch_calls(calls)), 1)
         self.assertEqual(sum(call.args[1] == "ls-tree" for call in calls.call_args_list), 2)
 
     def test_fetch_failure_stays_unavailable_and_remote_option(self):
@@ -408,7 +486,7 @@ class RepositoryTests(unittest.TestCase):
 
         def fail_after_fetch(root, *arguments, **kwargs):
             result = original_git(root, *arguments, **kwargs)
-            if arguments[0] == "fetch":
+            if "fetch" in arguments[:3]:
                 self.assertEqual(result.returncode, 0)
                 return subprocess.CompletedProcess(result.args, 1, result.stdout, result.stderr)
             return result
@@ -416,7 +494,227 @@ class RepositoryTests(unittest.TestCase):
         with mock.patch.object(gate, "git", side_effect=fail_after_fetch):
             findings = gate.check(clone, fetch_missing=True)
         self.assertEqual([f.condition for f in findings], ["UNAVAILABLE-COMMIT"])
-        self.assertEqual(gate.check(clone), [])
+        self.assertEqual([f.condition for f in gate.check(clone)], ["UNAVAILABLE-COMMIT"])
+
+    def long_history(self):
+        """Give the source several commits; return the middle one that holds a nested file."""
+        self.git("config", "uploadpack.allowFilter", "true")
+        self.track_doc("placeholder\n")
+        self.write("src/deep/inner/leaf.txt", "one\n")
+        middle = self.commit()
+        for number in range(3):
+            self.write("src/deep/inner/leaf.txt", "later %d\n" % number)
+            self.commit()
+        return middle
+
+    def repository_state(self, clone):
+        shallow = clone / ".git" / "shallow"
+        return {"is_shallow": self.git("rev-parse", "--is-shallow-repository", root=clone),
+                "shallow_file": shallow.read_bytes() if shallow.exists() else None,
+                "refs": self.git("for-each-ref", "--format=%(refname) %(objectname)", root=clone),
+                "head_log": self.git("rev-list", "--count", "--all", root=clone),
+                "config": (clone / ".git" / "config").read_bytes()}
+
+    def test_fetch_missing_never_changes_a_full_history_partial_clone(self):
+        middle = self.long_history()
+        for kind in ("tree:0", "blob:none"):
+            with self.subTest(filter=kind):
+                clone = Path(self.workspace.name) / ("full-" + kind.replace(":", "-"))
+                self.git("clone", "-q", "--filter=" + kind, self.root.as_uri(), str(clone))
+                (clone / "docs/links.md").write_text(url(middle, "src/deep/inner/leaf.txt") + "\n"
+                                                     + url(middle, "src/deep", kind="tree") + "\n"
+                                                     + url(middle, kind="tree"), encoding="utf-8")
+                tip = self.git("rev-parse", "HEAD", root=clone)
+                before = self.repository_state(clone)
+                ancestry = self.git("rev-list", "--count", middle, root=clone)
+                self.assertEqual(before["is_shallow"], "false")
+                self.assertIsNone(before["shallow_file"])
+                self.assertEqual(ancestry, "2")
+                self.assertEqual((gate.git(clone, "cat-file", "-e", middle + "^{tree}").returncode == 0),
+                                 kind == "blob:none")
+                scratch = []
+                real_mkdtemp = tempfile.mkdtemp
+
+                def record(*args, **kwargs):
+                    scratch.append(real_mkdtemp(*args, **kwargs))
+                    return scratch[-1]
+
+                with mock.patch.object(tempfile, "mkdtemp", side_effect=record):
+                    status, output = self.run_main(clone, "--fetch-missing")
+                self.assertEqual((status, "0 broken, 0 unavailable" in output), (0, True), output)
+                self.assertEqual(self.git("rev-parse", "--is-shallow-repository", root=clone), "false")
+                self.assertFalse((clone / ".git" / "shallow").exists())
+                self.assertEqual(self.git("rev-list", "--count", tip, root=clone), self.git("rev-list", "--count", "HEAD", root=clone))
+                self.assertEqual(self.git("rev-list", "--count", middle, root=clone), ancestry)
+                self.assertEqual(self.repository_state(clone), before)
+                # The fetch used one throwaway repository, deleted before the run returned.
+                self.assertEqual(len(scratch), 1 if kind == "tree:0" else 0)
+                self.assertFalse(any(os.path.exists(path) for path in scratch))
+
+    def test_absent_commit_fetch_leaves_a_full_history_clone_complete(self):
+        self.long_history()
+        self.git("checkout", "-q", "-b", "side")
+        self.write("src/side.txt", "side\n")
+        side = self.commit()
+        self.git("checkout", "-q", "-")
+        clone = Path(self.workspace.name) / "single-branch"
+        self.git("clone", "-q", "--single-branch", "--filter=blob:none", self.root.as_uri(), str(clone))
+        (clone / "docs/links.md").write_text(url(side, "src/side.txt"), encoding="utf-8")
+        self.assertEqual([f.condition for f in gate.check(clone)], ["UNAVAILABLE-COMMIT"])
+        before = self.repository_state(clone)
+        tip = self.git("rev-parse", "HEAD", root=clone)
+        count = self.git("rev-list", "--count", tip, root=clone)
+        self.assertEqual(self.run_main(clone, "--fetch-missing")[0], 0)
+        self.assertFalse((clone / ".git" / "shallow").exists())
+        self.assertEqual(self.git("rev-parse", "--is-shallow-repository", root=clone), "false")
+        self.assertEqual(self.git("rev-list", "--count", tip, root=clone), count)
+        self.assertEqual(self.repository_state(clone), before)
+
+    def test_fetch_missing_leaves_an_already_shallow_clone_byte_identical(self):
+        middle = self.long_history()
+        clone = Path(self.workspace.name) / "shallow-partial"
+        self.git("clone", "-q", "--depth=2", "--filter=tree:0", self.root.as_uri(), str(clone))
+        tip = self.git("rev-parse", "HEAD", root=clone)
+        # The checkout holds the tip's trees; the shallow boundary commit's trees are absent.
+        parent = self.git("rev-parse", "HEAD~1", root=clone)
+        (clone / "docs/links.md").write_text(url(parent, "src/deep/inner/leaf.txt") + "\n"
+                                             + url(middle, "src/deep/inner/leaf.txt"), encoding="utf-8")
+        shallow = clone / ".git" / "shallow"
+        before_bytes = shallow.read_bytes()
+        before = self.repository_state(clone)
+        self.assertEqual(before["is_shallow"], "true")
+        self.assertEqual([f.condition for f in gate.check(clone)], ["UNAVAILABLE-TREE", "UNAVAILABLE-COMMIT"])
+        status, output = self.run_main(clone, "--fetch-missing")
+        self.assertEqual((status, "0 broken, 0 unavailable" in output), (0, True), output)
+        self.assertEqual(shallow.read_bytes(), before_bytes)
+        self.assertEqual(self.repository_state(clone), before)
+        self.assertEqual(self.git("rev-list", "--count", tip, root=clone), "2")
+
+    def test_repository_selection_variables_never_reach_the_scratch_store(self):
+        middle = self.long_history()
+        clone = Path(self.workspace.name) / "selected"
+        self.git("clone", "-q", "--filter=tree:0", self.root.as_uri(), str(clone))
+        (clone / "docs/links.md").write_text(url(middle, "src/deep/inner/leaf.txt"), encoding="utf-8")
+        git_dir = (clone / ".git").resolve()
+
+        def state():
+            files = sorted(str(path.relative_to(git_dir)) for path in git_dir.rglob("*") if path.is_file())
+            return (self.repository_state(clone), (git_dir / "HEAD").read_bytes(), files,
+                    self.git("config", "--get", "core.bare", root=clone))
+
+        before = state()
+        self.assertEqual(before[3], "false")
+        selection = {"GIT_DIR": str(git_dir), "GIT_WORK_TREE": str(clone), "GIT_COMMON_DIR": str(git_dir),
+                     "GIT_OBJECT_DIRECTORY": str(git_dir / "objects"), "GIT_INDEX_FILE": str(git_dir / "index")}
+        with mock.patch.dict(os.environ, selection):
+            status, output = self.run_main(clone, "--fetch-missing")
+        # The scratch fetch still resolves the link, so the store was a real repository of its own.
+        self.assertEqual((status, "1 checked, 0 broken, 0 unavailable" in output), (0, True), output)
+        self.assertEqual(state(), before)
+        self.assertEqual(self.git("rev-parse", "--is-bare-repository", root=clone), "false")
+
+    def test_scratch_commands_clear_every_repository_local_variable_and_bind_the_store(self):
+        local = self.git("rev-parse", "--local-env-vars").split()
+        self.assertIn("GIT_DIR", local)
+        scratch = Path(self.workspace.name) / "bound"
+        scratch.mkdir()
+        elsewhere = Path(self.workspace.name) / "elsewhere"
+        with mock.patch.dict(os.environ, dict.fromkeys(local, str(elsewhere))):
+            self.assertEqual(gate.git(scratch, "init", "-q", "--bare", scratch=True).returncode, 0)
+            reported = gate.git(scratch, "rev-parse", "--git-dir", scratch=True)
+        self.assertEqual(reported.stdout.decode().strip(), str(scratch))
+        self.assertFalse(elsewhere.exists())
+        # A failed query falls back to a fixed list that still covers what Git reports.
+        with mock.patch.object(subprocess, "run", side_effect=OSError("no git")):
+            self.assertTrue(set(local) <= set(gate.local_environment_names(refresh=True)))
+        self.assertTrue(set(local) <= set(gate.local_environment_names(refresh=True)))
+
+    def scratch_view(self, clone, **queries):
+        """Fetch through the checker and report what Git sees in its scratch repository.
+
+        Each query is a git config argument tuple, run with the exact environment,
+        injected configuration and working directory of the scratch fetch.
+        """
+        seen = {}
+        real = gate.git
+
+        def spy(root, *arguments, **options):
+            if arguments and arguments[0] == "fetch":
+                for name, query in queries.items():
+                    reply = real(root, *query, **options)
+                    seen[name] = (reply.returncode, reply.stdout.decode().splitlines())
+            return real(root, *arguments, **options)
+
+        with mock.patch.object(gate, "git", side_effect=spy):
+            self.assertEqual(gate.check(clone, fetch_missing=True), [])
+        self.assertEqual(sorted(seen), sorted(queries))
+        return seen
+
+    def test_valueless_boolean_settings_are_forwarded_as_true(self):
+        clone = self.shallow_clone()
+        with (clone / ".git" / "config").open("a", encoding="utf-8") as config:
+            config.write("[http]\n\tsslVerify\n\tproxy =\n")
+        seen = self.scratch_view(clone, verify=("config", "--type=bool", "--get", "http.sslverify"),
+                                 proxy=("config", "--get", "http.proxy"))
+        self.assertEqual(seen["verify"], (0, ["true"]))
+        # An explicitly empty value is a different setting and stays empty.
+        self.assertEqual(seen["proxy"], (0, [""]))
+
+    def test_selected_remotes_transport_settings_reach_the_scratch_origin(self):
+        clone = self.shallow_clone()
+        self.git("config", "remote.origin.proxy", "http://proxy.invalid:3128", root=clone)
+        self.git("config", "remote.origin.proxyAuthMethod", "basic", root=clone)
+        self.git("config", "remote.origin.uploadpack", "git upload-pack", root=clone)
+        self.git("config", "remote.other.proxy", "http://other.invalid:3128", root=clone)
+        seen = self.scratch_view(clone, proxy=("config", "--get-all", "remote.origin.proxy"),
+                                 method=("config", "--get-all", "remote.origin.proxyauthmethod"),
+                                 upload=("config", "--get-all", "remote.origin.uploadpack"),
+                                 other=("config", "--get-all", "remote.other.proxy"))
+        self.assertEqual(seen["proxy"], (0, ["http://proxy.invalid:3128"]))
+        self.assertEqual(seen["method"], (0, ["basic"]))
+        self.assertEqual(seen["upload"], (0, ["git upload-pack"]))
+        self.assertEqual(seen["other"][0], 1)  # another remote's settings stay behind
+
+    def test_each_configuration_source_is_applied_once(self):
+        clone = self.shallow_clone()
+        global_config = Path(self.workspace.name) / "global.config"
+        global_config.write_text("[http]\n\textraHeader = X-Fixture: global\n", encoding="utf-8")
+        self.git("config", "--add", "http.extraHeader", "X-Fixture: local", root=clone)
+        with mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(global_config)):
+            seen = self.scratch_view(clone, headers=("config", "--get-all", "http.extraheader"))
+        self.assertEqual(seen["headers"], (0, ["X-Fixture: global", "X-Fixture: local"]))
+
+    def test_scratch_commands_run_from_the_clone_so_relative_transport_paths_resolve(self):
+        clone = self.shallow_clone()
+        with mock.patch.object(gate.subprocess, "run", wraps=subprocess.run) as calls:
+            self.assertEqual(gate.check(clone, fetch_missing=True), [])
+        scratch_calls = [call for call in calls.call_args_list if "GIT_DIR" in call.kwargs["env"]]
+        self.assertTrue(any(call.args[0][1] == "fetch" for call in scratch_calls))
+        for call in scratch_calls:
+            self.assertEqual(Path(call.kwargs["cwd"]), clone)
+            self.assertNotEqual(Path(call.kwargs["env"]["GIT_DIR"]), clone)
+            self.assertTrue(Path(call.kwargs["env"]["GIT_DIR"]).name.startswith("pinned-links-"))
+
+    @unittest.skipIf(os.name == "nt", "the transport command is a POSIX shell script")
+    def test_relative_transport_command_runs_during_the_scratch_fetch(self):
+        clone = self.shallow_clone()
+        (clone / ".git" / "upload.sh").write_text('echo used >> .git/upload.log\nexec git upload-pack "$@"\n',
+                                                  encoding="utf-8")
+        self.git("config", "remote.origin.uploadpack", "sh .git/upload.sh", root=clone)
+        self.assertEqual(gate.check(clone, fetch_missing=True), [])
+        self.assertEqual((clone / ".git" / "upload.log").read_text(encoding="utf-8"), "used\n")
+
+    def test_directory_walk_treats_path_components_as_literal_names(self):
+        clone, nested = self.nested_partial_clone()
+        root_tree = self.git("rev-parse", nested + "^{tree}")
+        directory = self.git("rev-parse", nested + ":src")
+        self.git("fetch", "-q", "--no-tags", "--filter=tree:0", "origin", root_tree, root=clone)
+        self.assertNotEqual(gate.git(clone, "cat-file", "-e", directory).returncode, 0)
+        # Read as pathspec magic ("top"), this component would name the absent src tree.
+        (clone / "docs/links.md").write_text(url(nested, "%3A%28top%29src/deep/inner/leaf.txt"),
+                                             encoding="utf-8")
+        self.assertEqual([f.condition for f in gate.check(clone)], ["BROKEN-PIN"])
+        self.assertEqual([f.condition for f in gate.check(clone, fetch_missing=True)], ["BROKEN-PIN"])
 
     def test_clean_summary_ordering_and_cached_probes(self):
         status, output = self.run_main()

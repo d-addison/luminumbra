@@ -193,8 +193,147 @@ jobs:
             fi
           done
 
-  cut:
+  # RESUME-CUT repairs a cut that failed after the tag push. Deciding whether to reuse
+  # or rebuild runs release_cut.py, read from the mutable devel branch, and that code
+  # runs as its job's user. So the resume decision is split over two jobs on separate
+  # runners, and neither job that holds a credential runs repository code:
+  #   resume-state reads the release and run state with the write-capable token that
+  #     draft releases need. It runs only workflow shell, gh and jq.
+  #   resume downloads the helper and runs it. The job has a read-only token, no
+  #     environment and no secret, and the token is absent from the step that runs the
+  #     helper, which also runs under an empty environment.
+  #   cut holds the signing key and the write token. It runs no repository code beside
+  #     git, and receives three values from resume, which it validates.
+  # For CUT-RC and CUT-FINAL both resume jobs start and skip their steps, so that cut,
+  # which needs them, still runs.
+  resume-state:
     needs: decide
+    if: contains(fromJSON('["CUT-RC","CUT-FINAL","RESUME-CUT"]'), needs.decide.outputs.action) && (github.event_name == 'schedule' || inputs.dry_run == false)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      releases: ${{ steps.state.outputs.releases }}
+      existing: ${{ steps.state.outputs.existing }}
+      run_list_failed: ${{ steps.state.outputs.run_list_failed }}
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Read the release and run state
+        id: state
+        if: needs.decide.outputs.action == 'RESUME-CUT'
+        shell: bash
+        env:
+          TAG: ${{ needs.decide.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Draft releases are returned only by the list endpoint (not by the releases/tags
+          # lookup), and only to callers with push access, which this job's contents: write
+          # token has. The list is paginated to the end, with no cap, so an older draft or
+          # published release for the tag cannot be missed; a failed page fails the
+          # pipeline (pipefail), which refuses to dispatch. Only the entries for the tag
+          # are passed on: they are all the helper reads.
+          if ! releases=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+                 --jq '.[] | {tagName: .tag_name, isDraft: .draft}' | jq -sc --arg tag "$TAG" 'map(select(.tagName == $tag))'); then
+            echo "Could not read release resumption inputs; refusing to dispatch." >&2
+            exit 1
+          fi
+          # Active runs can still create their draft. Completed successful runs are reusable
+          # only while their draft exists; other completed runs retry. A published release
+          # needs no run, so a failed run lookup is passed on and refused later unless the
+          # release is published.
+          run_list_failed=false
+          existing=$(gh run list --workflow release.yml --branch "$TAG" --event workflow_dispatch --limit 1 --json databaseId,status,conclusion --jq '.[0] | if . == null then empty else [.databaseId, .status, (.conclusion // (if .status == "completed" then "" else "unknown" end))] | @tsv end') || run_list_failed=true
+          if test "$run_list_failed" = true || [[ "$existing" == *$'\n'* ]]; then
+            run_list_failed=true
+            existing=
+          fi
+          {
+            echo "releases=$releases"
+            echo "existing=$existing"
+            echo "run_list_failed=$run_list_failed"
+          } >> "$GITHUB_OUTPUT"
+
+  resume:
+    needs: [decide, resume-state]
+    if: contains(fromJSON('["CUT-RC","CUT-FINAL","RESUME-CUT"]'), needs.decide.outputs.action) && (github.event_name == 'schedule' || inputs.dry_run == false)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      build_action: ${{ steps.build.outputs.build_action }}
+      run_id: ${{ steps.build.outputs.run_id }}
+      missing_draft: ${{ steps.build.outputs.missing_draft }}
+    permissions:
+      contents: read
+    steps:
+      - name: Download the trusted helper from devel
+        if: needs.decide.outputs.action == 'RESUME-CUT'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The qualified commit is on main; the trusted helper comes from devel. Nothing
+          # runs in this step: it holds the read-only token and only writes the file.
+          helper="${RUNNER_TEMP}/release-cut-resume.py"
+          if ! gh api -H "Accept: application/vnd.github.raw+json" "repos/${GITHUB_REPOSITORY}/contents/tools/release/release_cut.py?ref=refs/heads/devel" > "$helper"; then
+            echo "Could not read release resumption inputs; refusing to dispatch." >&2
+            exit 1
+          fi
+      - name: Decide the release build
+        id: build
+        if: needs.decide.outputs.action == 'RESUME-CUT'
+        shell: bash
+        env:
+          TAG: ${{ needs.decide.outputs.tag }}
+          RELEASES: ${{ needs.resume-state.outputs.releases }}
+          EXISTING_RUN: ${{ needs.resume-state.outputs.existing }}
+          RUN_LIST_FAILED: ${{ needs.resume-state.outputs.run_list_failed }}
+        run: |
+          set -euo pipefail
+          # This step holds no token and no secret. The helper comes from a mutable branch,
+          # so it runs under an empty environment and only reads the JSON file written here.
+          helper="${RUNNER_TEMP}/release-cut-resume.py"
+          releases="${RUNNER_TEMP}/release-cut-releases.json"
+          printf '%s\n' "$RELEASES" > "$releases"
+          build_action=$(env -i PATH="$PATH" python3 -I -B "$helper" resume-build --tag "$TAG" --releases "$releases") || exit 1
+          if test "$build_action" = published; then
+            echo "build_action=published" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if test "$RUN_LIST_FAILED" != false; then
+            echo "Could not read the release runs; refusing to dispatch." >&2
+            exit 1
+          fi
+          run_id=
+          missing_draft=false
+          if test -n "$EXISTING_RUN"; then
+            read -r run_id run_status run_conclusion extra <<< "$EXISTING_RUN"
+            if ! [[ "$run_id" =~ ^[1-9][0-9]*$ ]] || test -z "$run_conclusion" || test -n "$extra"; then
+              echo "Invalid existing release run metadata; refusing to publish." >&2
+              exit 1
+            fi
+            build_action=$(env -i PATH="$PATH" python3 -I -B "$helper" resume-build --tag "$TAG" --releases "$releases" \
+              --run-status "$run_status" --run-conclusion "$run_conclusion") || exit 1
+            if test "$build_action" = dispatch && test "$run_status" = completed && test "$run_conclusion" = success; then
+              missing_draft=true
+            fi
+          fi
+          case "$build_action" in
+            reuse) ;;
+            dispatch) run_id= ;;
+            *) echo "Invalid release build decision; refusing to dispatch." >&2; exit 1 ;;
+          esac
+          {
+            echo "build_action=$build_action"
+            echo "run_id=$run_id"
+            echo "missing_draft=$missing_draft"
+          } >> "$GITHUB_OUTPUT"
+
+  cut:
+    needs: [decide, resume]
     if: contains(fromJSON('["CUT-RC","CUT-FINAL","RESUME-CUT"]'), needs.decide.outputs.action) && (github.event_name == 'schedule' || inputs.dry_run == false)
     runs-on: ubuntu-24.04
     environment: release-cut
@@ -205,6 +344,16 @@ jobs:
       contents: write
       actions: write
     steps:
+      - name: Prove the decided commit is on main
+        shell: bash
+        env:
+          DECIDED_SHA: ${{ needs.decide.outputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$DECIDED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          status=$(gh api "repos/${{ github.repository }}/compare/$DECIDED_SHA...main" --jq '.status')
+          if [[ "$status" != ahead && "$status" != identical ]]; then exit 1; fi
       - name: Check out qualified commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -222,6 +371,9 @@ jobs:
           SIGNER_NAME: ${{ vars.RELEASE_SIGNER_NAME }}
           SIGNER_EMAIL: ${{ vars.RELEASE_SIGNER_EMAIL }}
           GH_TOKEN: ${{ github.token }}
+          BUILD_ACTION: ${{ needs.resume.outputs.build_action }}
+          RESUME_RUN_ID: ${{ needs.resume.outputs.run_id }}
+          MISSING_DRAFT: ${{ needs.resume.outputs.missing_draft }}
         run: |
           set -euo pipefail
           if test -z "$RELEASE_SIGNING_KEY" || test -z "$SIGNER_NAME" || test -z "$SIGNER_EMAIL"; then
@@ -280,36 +432,19 @@ jobs:
           run_id=
           missing_draft=false
           if test "$resume" = true; then
-            # The qualified commit is on main; load the trusted helper from devel.
-            helper="${RUNNER_TEMP}/release-cut-resume.py"
-            releases="${RUNNER_TEMP}/release-cut-releases.json"
-            if ! git fetch --no-tags origin +refs/heads/devel:refs/remotes/origin/devel ||
-               ! git show refs/remotes/origin/devel:tools/release/release_cut.py > "$helper" ||
-               ! gh release list --limit 200 --json tagName,isDraft > "$releases"; then
-              echo "Could not read release resumption inputs; refusing to dispatch." >&2
-              exit 1
-            fi
-            build_action=$(python3 -I -B "$helper" resume-build --tag "$TAG" --releases "$releases") || exit 1
-            if test "$build_action" = published; then
-              echo "$TAG is already published." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            existing=$(gh run list --workflow release.yml --branch "$TAG" --event workflow_dispatch --limit 1 --json databaseId,status,conclusion --jq '.[0] | if . == null then empty else [.databaseId, .status, (.conclusion // (if .status == "completed" then "" else "unknown" end))] | @tsv end')
-            if test -n "$existing"; then
-              read -r run_id run_status run_conclusion extra <<< "$existing"
-              if ! [[ "$run_id" =~ ^[1-9][0-9]*$ ]] || test -z "$run_conclusion" || test -n "$extra"; then
-                echo "Invalid existing release run metadata; refusing to publish." >&2
-                exit 1
-              fi
-              build_action=$(python3 -I -B "$helper" resume-build --tag "$TAG" --releases "$releases" \
-                --run-status "$run_status" --run-conclusion "$run_conclusion") || exit 1
-              if test "$build_action" = dispatch && test "$run_status" = completed && test "$run_conclusion" = success; then
-                missing_draft=true
-              fi
-            fi
-            case "$build_action" in
-              reuse) dispatch=false ;;
+            # The decision was made by the resume job, which runs the helper from devel with
+            # no secret in reach; this step only accepts its closed set of answers. An
+            # unknown value, or a reuse without a run ID, refuses.
+            case "$BUILD_ACTION" in
+              published)
+                echo "$TAG is already published." >> "$GITHUB_STEP_SUMMARY"
+                exit 0 ;;
+              reuse) dispatch=false; run_id=$RESUME_RUN_ID ;;
               dispatch) dispatch=true; run_id= ;;
+              *) echo "Invalid release build decision; refusing to dispatch." >&2; exit 1 ;;
+            esac
+            case "$MISSING_DRAFT" in
+              true|false) missing_draft=$MISSING_DRAFT ;;
               *) echo "Invalid release build decision; refusing to dispatch." >&2; exit 1 ;;
             esac
           fi

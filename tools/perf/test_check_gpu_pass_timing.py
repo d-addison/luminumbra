@@ -161,13 +161,57 @@ class GpuPassTimingCheckerTest(unittest.TestCase):
                                         (['0.0000', '1.0000'], 'ok', 0),
                                         (['unavailable'], 'ok', 0),
                                         (['not_run'], 'ok', 0),
-                                        (['0'], 'dropped', 0),
-                                        (['0'], 'unsupported', 0)):
+                                        (['unavailable'], 'dropped', 0),
+                                        (['unavailable'], 'unsupported', 0)):
             with self.subTest(cells=cells, status=status):
                 code, document = self.verdict(raw=raw_text(cells, status))
                 self.assertEqual(code, expected)
                 self.assertEqual(document['findings'], [
                     {'code': 'pass_zero_in_every_frame', 'pass': 'shadow'}] if expected else [])
+
+    def engine_raw_row(self, status, frame=1, **overrides):
+        # Mirrors write_gpu_pass_timing_csv_row: uncovered passes are not_instrumented and
+        # every covered pass of a non-ok row is unavailable.
+        cells = {name: 'not_instrumented' if name in checker.UNCOVERED else 'unavailable'
+                 for name in checker.PASS_NAMES}
+        cells.update(overrides)
+        return [str(frame), str(frame - 1), status, *(cells[name] for name in checker.PASS_NAMES)]
+
+    def invalid_raw(self, rows):
+        code, document = self.verdict(raw=csv_text([checker.RAW_HEADER, *rows]))
+        self.assertEqual(code, 2)
+        self.assertEqual(document['verdict'], 'invalid')
+        return document['error']
+
+    def test_raw_numeric_cells_in_dropped_and_unsupported_rows_are_invalid(self):
+        valid = self.engine_raw_row('ok', 1, shadow='1.0000')
+        for status in ('dropped', 'unsupported'):
+            for cell in ('0', '0.0000', '1.0000'):
+                with self.subTest(status=status, cell=cell):
+                    bad = self.engine_raw_row(status, 2, shadow=cell, gbuffer=cell)
+                    self.assertEqual(self.invalid_raw([valid, bad]),
+                                     'numeric timing in a ' + status + ' row')
+                    self.assertEqual(self.invalid_raw([bad, valid]),
+                                     'numeric timing in a ' + status + ' row')
+
+    def test_raw_numeric_cell_in_uncovered_column_is_invalid(self):
+        valid = self.engine_raw_row('ok', 1, shadow='1.0000')
+        for name in sorted(checker.UNCOVERED):
+            for cell in ('0', '0.0000', '1.0000'):
+                with self.subTest(name=name, cell=cell):
+                    bad = self.engine_raw_row('ok', 2, shadow='1.0000', **{name: cell})
+                    self.assertEqual(self.invalid_raw([valid, bad]),
+                                     'numeric timing in uninstrumented pass ' + name)
+
+    def test_raw_engine_shaped_non_ok_rows_are_accepted(self):
+        rows = [self.engine_raw_row('ok', 1, shadow='1.0000', gbuffer='0.5000', ssao='not_run'),
+                self.engine_raw_row('dropped', 2),
+                self.engine_raw_row('unsupported', 3),
+                self.engine_raw_row('ok', 4, shadow='2.0000', gbuffer='0.2500')]
+        code, document = self.verdict(raw=csv_text([checker.RAW_HEADER, *rows]))
+        self.assertEqual((code, document['verdict'], document['findings']), (0, 'pass', []))
+        only_non_ok = [self.engine_raw_row('dropped', 1), self.engine_raw_row('unsupported', 2)]
+        self.assertEqual(self.verdict(raw=csv_text([checker.RAW_HEADER, *only_non_ok]))[0], 0)
 
     def test_raw_failure_takes_precedence_over_no_summary_values(self):
         self.assertEqual(self.verdict(summary_rows('unavailable'), raw_text(['0']))[0], 1)
