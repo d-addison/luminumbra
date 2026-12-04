@@ -6483,6 +6483,63 @@ class WorkflowReleaseBinaryIdentityPolicyTests(unittest.TestCase):
             self.assertTrue((ROOT / path).is_file())
 
 
+PACKAGE_LAYOUT_COMMANDS = {
+    "binary-linux": "python3 -I -B tools/release/check_package_layout.py --root build/stage",
+    "binary-windows": "python -I -B tools/release/check_package_layout.py --root build/stage",
+}
+
+
+def package_layout_violations(workflow):
+    """Each binary job must check the staged runtime layout directly after the install."""
+    found = []
+    blocks = jobs(workflow)
+    for job_id, command in PACKAGE_LAYOUT_COMMANDS.items():
+        job = blocks.get(job_id)
+        if job is None:
+            found.append(f"{job_id}: job is missing")
+            continue
+        lines = [line.strip() for line in job.splitlines()]
+        installs = [i for i, line in enumerate(lines) if line == "cmake --install build/package --prefix build/stage"]
+        if len(installs) != 1:
+            found.append(f"{job_id}: expected exactly one staged install")
+            continue
+        following = lines[installs[0] + 1:installs[0] + 3]
+        if following[:1] != [command]:
+            found.append(f"{job_id}: the layout check must directly follow the staged install")
+            continue
+        if job_id == "binary-windows" and "$LASTEXITCODE -ne 0" not in following[1]:
+            found.append(f"{job_id}: the layout check must fail the step on a nonzero exit")
+    return found
+
+
+class WorkflowReleasePackageLayoutPolicyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+
+    def test_release_workflow_checks_the_layout_of_both_staged_packages(self):
+        self.assertEqual(package_layout_violations(self.workflow), [])
+
+    def test_a_missing_moved_or_ignored_layout_check_is_found(self):
+        linux = PACKAGE_LAYOUT_COMMANDS["binary-linux"]
+        without = self.workflow.replace(f"          {linux}\n", "", 1)
+        self.assertTrue(any(line.startswith("binary-linux") for line in package_layout_violations(without)))
+        moved = without.replace("          python3 tools/release/validate_package.py",
+                                f"          python3 tools/release/validate_package.py\n          {linux}", 1)
+        self.assertTrue(any("directly follow" in line for line in package_layout_violations(moved)))
+        windows = "          if ($LASTEXITCODE -ne 0) { throw 'Staged runtime layout check failed' }\n"
+        ignored = self.workflow.replace(windows, "", 1)
+        self.assertTrue(any(line.startswith("binary-windows") for line in package_layout_violations(ignored)))
+
+    def test_package_layout_script_is_registered_and_built_into_the_tool_tests(self):
+        roster = (ROOT / "tools/ci/ci_paths.py").read_text(encoding="utf-8")
+        cmake = (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8")
+        for path in ("tools/release/check_package_layout.py", "tools/release/test_check_package_layout.py"):
+            self.assertIn(f'"{path}"', roster)
+            self.assertTrue((ROOT / path).is_file())
+        self.assertIn("release/test_check_package_layout.py", cmake)
+
+
 # Keep launch-heavy cases separate without changing any case or subtest.
 # Selection scans the finite unittest roster once; no subprocess is started here.
 POLICY_ROUTE_CASE = "WorkflowDraftPolicyTests.test_native_aggregates_preserve_route_checks"
@@ -6509,6 +6566,7 @@ POLICY_CLASS_PARTITIONS = {
     "WorkflowAttributionPolicyTests": "0",
     "WorkflowReleaseRecordsPolicyTests": "0",
     "WorkflowReleaseBinaryIdentityPolicyTests": "0",
+    "WorkflowReleasePackageLayoutPolicyTests": "0",
     "WorkflowNativeRecordAttestationPolicyTests": "0",
     "ReleaseCutRecoveryTests": "0",
     "MutableHelperIsolationTests": "0",

@@ -1,7 +1,10 @@
 #include "app/RuntimeRoot.h"
 #include "luminumbra_common/core/FilesystemPath.h"
 
+#include <cstddef>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -11,29 +14,12 @@ namespace {
 
 bool HasRuntimeAssets(const std::filesystem::path& path) {
     std::error_code ec;
-    return std::filesystem::exists(path / "res/shaders/g_buffer.vert", ec) &&
-           std::filesystem::exists(path / "data/audio/music.bank.json", ec) &&
-           std::filesystem::exists(path / "worlds/atlas/presets/default.json", ec);
-}
-
-void AddAncestorCandidates(std::vector<std::filesystem::path>& candidates,
-                           std::filesystem::path path) {
-    std::error_code ec;
-    path = Filesystem::AbsolutePath(path, ec);
-    if (path.empty()) {
-        return;
-    }
-
-    while (!path.empty()) {
-        candidates.push_back(path);
-        const std::filesystem::path parent = Filesystem::IsWindowsUncPath(path)
-                                                 ? Filesystem::LexicallyNormalPath(path / "..")
-                                                 : path.parent_path();
-        if (parent == path) {
-            break;
+    for (const std::string_view sentinel : kRuntimeRootSentinels) {
+        if (!std::filesystem::exists(path / sentinel, ec)) {
+            return false;
         }
-        path = parent;
     }
+    return true;
 }
 
 } // namespace
@@ -43,9 +29,7 @@ std::filesystem::path ResolveRuntimeRoot(const char* argv0,
     if (!explicit_root.empty()) {
         std::error_code error;
         bool has_files = true;
-        for (const char* sentinel : {"res/shaders/g_buffer.vert",
-                                     "data/audio/music.bank.json",
-                                     "worlds/atlas/presets/default.json"}) {
+        for (const std::string_view sentinel : kRuntimeRootSentinels) {
             if (!std::filesystem::is_regular_file(explicit_root / sentinel, error) || error) {
                 has_files = false;
                 break;
@@ -53,20 +37,23 @@ std::filesystem::path ResolveRuntimeRoot(const char* argv0,
         }
         if (!Filesystem::IsAbsolutePath(explicit_root) ||
             !std::filesystem::is_directory(explicit_root, error) || error || !has_files) {
-            throw std::invalid_argument(
-                "--runtime-root must be an existing absolute directory containing "
-                "res/shaders/g_buffer.vert, data/audio/music.bank.json and "
-                "worlds/atlas/presets/default.json: " +
-                explicit_root.string());
+            std::string message =
+                "--runtime-root must be an existing absolute directory containing ";
+            for (std::size_t i = 0; i < kRuntimeRootSentinels.size(); ++i) {
+                message += i == 0 ? "" : i + 1 == kRuntimeRootSentinels.size() ? " and " : ", ";
+                message += kRuntimeRootSentinels[i];
+            }
+            throw std::invalid_argument(message + ": " + explicit_root.string());
         }
         return explicit_root;
     }
     std::vector<std::filesystem::path> candidates;
 
     std::error_code ec;
-    AddAncestorCandidates(candidates, std::filesystem::current_path(ec));
+    Filesystem::AppendRuntimeRootCandidates(candidates, std::filesystem::current_path(ec));
     if (argv0 && argv0[0] != '\0') {
-        AddAncestorCandidates(candidates, std::filesystem::path(argv0).parent_path());
+        Filesystem::AppendRuntimeRootCandidates(candidates,
+                                                std::filesystem::path(argv0).parent_path());
     }
 
     for (const std::filesystem::path& candidate : candidates) {

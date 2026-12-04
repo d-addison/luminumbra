@@ -394,9 +394,13 @@ include(cmake/first_party_exceptions.cmake)
 if(ENABLE_BINARY_RELEASES)
   install(TARGETS luminumbra_client_app luminumbra_server_app
           RUNTIME DESTINATION bin)
+  # The runtime root sentinels live under data/, res/ and worlds/ and must all
+  # ship (tools/release/check_package_layout.py enforces this). Only the audio
+  # sample library under res/ stays out of the package; the bank definitions in
+  # data/audio are tracked files that the client loads at startup.
   install(DIRECTORY data res worlds
           DESTINATION share/luminumbra
-          PATTERN "audio" EXCLUDE
+          PATTERN "res/audio" EXCLUDE
           PATTERN "captures" EXCLUDE)
   install(FILES README.md LICENSE THIRD_PARTY_LICENSES.md SECURITY.md
           DESTINATION share/doc/luminumbra)

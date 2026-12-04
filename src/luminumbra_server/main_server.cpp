@@ -41,6 +41,7 @@
 #include "luminumbra_common/components/InstinctComponents.h"
 #include "luminumbra_common/core/CrashReport.h"
 #include "luminumbra_common/core/Environment.h"
+#include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/net/GnsTransport.h" // body #ifdef LUMINUMBRA_ENABLE_GNS
@@ -75,26 +76,20 @@ bool HasWorldPresets(const fs::path& candidate) {
 }
 
 // Mirrors the client's runtime-root discovery: walk the ancestors of the
-// working directory and the executable directory until a directory carrying
-// the world presets is found.
+// working directory and the executable directory, each also tried with the
+// installed-layout suffix, until a directory carrying the world presets is found.
 fs::path ResolveServerRoot(const char* argv0) {
     std::error_code ec;
-    const fs::path starts[] = {
-        fs::current_path(ec),
-        (argv0 && argv0[0] != '\0') ? fs::absolute(fs::path(argv0).parent_path(), ec) : fs::path(),
-    };
-    for (const fs::path& start : starts) {
-        fs::path probe = start;
-        while (!probe.empty()) {
-            if (HasWorldPresets(probe)) {
-                const fs::path canonical = fs::weakly_canonical(probe, ec);
-                return ec ? probe : canonical;
-            }
-            const fs::path parent = probe.parent_path();
-            if (parent == probe) {
-                break;
-            }
-            probe = parent;
+    std::vector<fs::path> candidates;
+    Luminumbra::Filesystem::AppendRuntimeRootCandidates(candidates, fs::current_path(ec));
+    if (argv0 && argv0[0] != '\0') {
+        Luminumbra::Filesystem::AppendRuntimeRootCandidates(candidates,
+                                                            fs::path(argv0).parent_path());
+    }
+    for (const fs::path& candidate : candidates) {
+        if (HasWorldPresets(candidate)) {
+            const fs::path canonical = fs::weakly_canonical(candidate, ec);
+            return ec ? candidate : canonical;
         }
     }
     return fs::current_path(ec);

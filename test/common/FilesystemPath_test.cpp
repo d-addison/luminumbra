@@ -12,8 +12,10 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #if !defined(_WIN32) || defined(__CYGWIN__)
 #include <sys/stat.h>
@@ -241,6 +243,148 @@ TEST(FilesystemPath, ExplicitRuntimeRootBypassesDiscoveryAndRefusesIncompleteLay
         std::ofstream(path) << "fixture";
     }
     EXPECT_THROW(resolve(directory / "res/shaders/g_buffer.vert"), std::invalid_argument);
+}
+
+namespace {
+// Owns a unique directory tree and removes it on destruction.
+struct RuntimeRootFixture {
+    fs::path path = Luminumbra::TestSupport::CreateUniqueTempDirectory("runtime-root-layout-");
+    RuntimeRootFixture() = default;
+    RuntimeRootFixture(const RuntimeRootFixture&) = delete;
+    RuntimeRootFixture& operator=(const RuntimeRootFixture&) = delete;
+    ~RuntimeRootFixture() {
+        std::error_code error;
+        fs::remove_all(path, error);
+    }
+
+    // Creates every runtime-root sentinel under `root`, relative to the fixture.
+    fs::path MakeRuntimeRoot(const fs::path& root) const {
+        const fs::path directory = path / root;
+        for (const std::string_view sentinel : Luminumbra::Client::App::kRuntimeRootSentinels) {
+            const fs::path file = directory / sentinel;
+            fs::create_directories(file.parent_path());
+            std::ofstream(file) << "fixture";
+        }
+        return directory;
+    }
+};
+
+// Discovery also walks the working directory, so each test pins it explicitly.
+class ScopedCurrentPath {
+public:
+    explicit ScopedCurrentPath(const fs::path& directory)
+        : m_previous(fs::current_path()) {
+        fs::current_path(directory);
+    }
+    ScopedCurrentPath(const ScopedCurrentPath&) = delete;
+    ScopedCurrentPath& operator=(const ScopedCurrentPath&) = delete;
+    ~ScopedCurrentPath() {
+        std::error_code error;
+        fs::current_path(m_previous, error);
+    }
+
+private:
+    fs::path m_previous;
+};
+
+fs::path Canonical(const fs::path& path) {
+    return fs::weakly_canonical(path);
+}
+} // namespace
+
+TEST(FilesystemPath, RuntimeRootCandidatesTryTheInstalledRootBesideEachAncestor) {
+    const RuntimeRootFixture fixture;
+    std::vector<fs::path> candidates;
+    const fs::path start = fixture.path / "pkg" / "bin";
+    paths::AppendRuntimeRootCandidates(candidates, start);
+    ASSERT_GE(candidates.size(), 4U);
+    EXPECT_EQ(candidates[0], start);
+    EXPECT_EQ(candidates[1], start / paths::kInstalledRuntimeRoot);
+    EXPECT_EQ(candidates[2], fixture.path / "pkg");
+    EXPECT_EQ(candidates[3], fixture.path / "pkg" / paths::kInstalledRuntimeRoot);
+}
+
+TEST(FilesystemPath, InstalledPackageResolvesFromTheExecutableDirectory) {
+    const RuntimeRootFixture fixture;
+    const fs::path installed =
+        fixture.MakeRuntimeRoot(fs::path("pkg") / paths::kInstalledRuntimeRoot);
+    fs::create_directories(fixture.path / "pkg" / "bin");
+    fs::create_directories(fixture.path / "elsewhere");
+    const ScopedCurrentPath cwd(fixture.path / "elsewhere");
+    const std::string argv0 = (fixture.path / "pkg" / "bin" / "luminumbra_client_app").string();
+    EXPECT_EQ(Luminumbra::Client::App::ResolveRuntimeRoot(argv0.c_str()), Canonical(installed));
+}
+
+TEST(FilesystemPath, InstalledPackageResolvesFromThePackageRootOrBinWorkingDirectory) {
+    const RuntimeRootFixture fixture;
+    const fs::path installed =
+        fixture.MakeRuntimeRoot(fs::path("pkg") / paths::kInstalledRuntimeRoot);
+    fs::create_directories(fixture.path / "pkg" / "bin");
+    for (const fs::path& directory : {fixture.path / "pkg", fixture.path / "pkg" / "bin"}) {
+        const ScopedCurrentPath cwd(directory);
+        EXPECT_EQ(Luminumbra::Client::App::ResolveRuntimeRoot("luminumbra_client_app"),
+                  Canonical(installed))
+            << directory.string();
+    }
+}
+
+TEST(FilesystemPath, ExplicitRuntimeRootAcceptsTheInstalledRootOnly) {
+    const RuntimeRootFixture fixture;
+    const fs::path installed =
+        fixture.MakeRuntimeRoot(fs::path("pkg") / paths::kInstalledRuntimeRoot);
+    fs::create_directories(fixture.path / "pkg" / "bin");
+    EXPECT_EQ(Luminumbra::Client::App::ResolveRuntimeRoot("client", installed), installed);
+    // The package prefix and bin/ are not runtime roots themselves.
+    EXPECT_THROW(Luminumbra::Client::App::ResolveRuntimeRoot("client", fixture.path / "pkg"),
+                 std::invalid_argument);
+    EXPECT_THROW(
+        Luminumbra::Client::App::ResolveRuntimeRoot("client", fixture.path / "pkg" / "bin"),
+        std::invalid_argument);
+}
+
+TEST(FilesystemPath, CheckoutLayoutStillWinsOverAnInstalledRootBesideIt) {
+    const RuntimeRootFixture fixture;
+    const fs::path checkout = fixture.MakeRuntimeRoot("checkout");
+    fixture.MakeRuntimeRoot(fs::path("checkout") / paths::kInstalledRuntimeRoot);
+    fs::create_directories(checkout / "build" / "bin");
+    {
+        const ScopedCurrentPath cwd(checkout / "build");
+        EXPECT_EQ(Luminumbra::Client::App::ResolveRuntimeRoot("luminumbra_client_app"),
+                  Canonical(checkout));
+    }
+    fs::create_directories(fixture.path / "elsewhere");
+    const ScopedCurrentPath cwd(fixture.path / "elsewhere");
+    const std::string argv0 = (checkout / "build" / "bin" / "luminumbra_client_app").string();
+    EXPECT_EQ(Luminumbra::Client::App::ResolveRuntimeRoot(argv0.c_str()), Canonical(checkout));
+}
+
+TEST(FilesystemPath, NearestRuntimeRootWinsWhenAPackageIsStagedInsideACheckout) {
+    const RuntimeRootFixture fixture;
+    fixture.MakeRuntimeRoot("checkout");
+    const fs::path installed =
+        fixture.MakeRuntimeRoot(fs::path("checkout") / "stage" / paths::kInstalledRuntimeRoot);
+    fs::create_directories(fixture.path / "checkout" / "stage" / "bin");
+    fs::create_directories(fixture.path / "elsewhere");
+    const ScopedCurrentPath cwd(fixture.path / "elsewhere");
+    const std::string argv0 =
+        (fixture.path / "checkout" / "stage" / "bin" / "luminumbra_client_app").string();
+    EXPECT_EQ(Luminumbra::Client::App::ResolveRuntimeRoot(argv0.c_str()), Canonical(installed));
+}
+
+TEST(FilesystemPath, IncompleteInstalledPackageIsNotARuntimeRoot) {
+    const RuntimeRootFixture fixture;
+    const fs::path installed =
+        fixture.MakeRuntimeRoot(fs::path("pkg") / paths::kInstalledRuntimeRoot);
+    fs::create_directories(fixture.path / "pkg" / "bin");
+    fs::create_directories(fixture.path / "elsewhere");
+    const ScopedCurrentPath cwd(fixture.path / "elsewhere");
+    const std::string argv0 = (fixture.path / "pkg" / "bin" / "luminumbra_client_app").string();
+    for (const std::string_view sentinel : Luminumbra::Client::App::kRuntimeRootSentinels) {
+        fs::remove(installed / sentinel);
+        EXPECT_EQ(Luminumbra::Client::App::ResolveRuntimeRoot(argv0.c_str()), fs::current_path())
+            << sentinel;
+        std::ofstream(installed / sentinel) << "fixture";
+    }
 }
 
 #if defined(_WIN32) && !defined(__CYGWIN__)

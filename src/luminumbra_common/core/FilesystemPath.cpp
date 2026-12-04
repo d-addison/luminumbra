@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #if defined(_WIN32) && !defined(__CYGWIN__)
 #include <algorithm>
@@ -425,6 +426,25 @@ std::filesystem::path LexicallyNormalPath(const std::filesystem::path& path) {
     }
 #endif
     return path.lexically_normal();
+}
+
+void AppendRuntimeRootCandidates(std::vector<std::filesystem::path>& candidates,
+                                 std::filesystem::path start) {
+    std::error_code error;
+    start = AbsolutePath(start, error);
+    if (start.empty()) {
+        return;
+    }
+    for (std::filesystem::path path = start; !path.empty();) {
+        candidates.push_back(path);
+        candidates.push_back(path / kInstalledRuntimeRoot);
+        const std::filesystem::path parent =
+            IsWindowsUncPath(path) ? LexicallyNormalPath(path / "..") : path.parent_path();
+        if (parent == path) {
+            break;
+        }
+        path = parent;
+    }
 }
 
 std::string GenericPathString(const std::filesystem::path& path) {

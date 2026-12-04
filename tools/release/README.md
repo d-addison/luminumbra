@@ -356,6 +356,16 @@ timeout as a deadline; a binary that prints more, or hangs, is killed and reaped
 A missing binary, a failed launch or a mismatch stops that job,
 so `publish-binaries` never runs.
 
+Directly after each `cmake --install ... --prefix build/stage`, `release.yml` also runs
+`check_package_layout.py`. It needs no GPU and launches nothing. It parses the runtime-root
+sentinel list from `src/luminumbra_client/app/RuntimeRoot.h`, the installed runtime root from
+`src/luminumbra_common/core/FilesystemPath.h` and the `install(DIRECTORY ...)` rule from
+`CMakeLists.txt`, and fails unless the install rules copy every sentinel without excluding it
+and the staged `share/luminumbra` holds every sentinel as a regular file. Binaries install to
+`bin/`, and the client and server find `<exe dir>/../share/luminumbra` (and a working
+directory of the package root) without a `--runtime-root` flag. Only the `res/audio` sample
+library stays out of the package; the `data/audio` bank definitions ship.
+
 Use `--source-only` only to verify the source-only output produced when
 `ENABLE_BINARY_RELEASES` is not `'true'`. This explicit mode requires exactly the
 source archive, source SPDX file and `SHA256SUMS`, with the same source checksum,
