@@ -898,21 +898,15 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
     const auto report = Json::parse(complete.json);
     EXPECT_EQ(report.at("frame_records").size(), CaptureVerdict::kMaxFrames);
     EXPECT_EQ(report.at("frames"), report.at("frame_records").size());
-    // Keep the existing 4 MB budget for legacy scalar records and a separate 4 MB budget for
-    // the additive edge/speck detector records. The horizon and water fields are required
-    // nulls on legacy frames and fall under the Python verdict byte limit.
-    EXPECT_LE(complete.json.size(), kPythonVerdictByteLimit);
+    // The 10,000-frame fixture keeps the compact scalar records below 4 MB, the additive
+    // edge-black and speck detector records below a separate 4 MB, and the five always-present
+    // band fields (null here) below a third 1.5 MB, so the whole document stays below 9.5 MB.
+    // The total also stays within the critique reader and release validator byte limit.
+    EXPECT_LT(complete.json.size(), 9'500'000U);
     auto legacy = report;
     Json detectors = Json::array();
+    Json bands = Json::array();
     for (auto& record : legacy.at("frame_records")) {
-        for (const auto* key : {"sky_band_luma",
-                                "horizon_glow",
-                                "horizon_row_step_excess",
-                                "horizon_bright_band_excess",
-                                "water_mesh_horizon"}) {
-            EXPECT_TRUE(record.at(key).is_null());
-            EXPECT_EQ(record.erase(key), 1);
-        }
         Json detector = Json::object();
         for (const auto* key :
              {"analysis_width", "analysis_height", "edge_black", "bright_specks"}) {
@@ -924,10 +918,25 @@ TEST(CaptureVerdict, FrameLimitAndIncompleteRunAreUnmeasured) {
             detector[key] = flags.at(key);
             flags.erase(key);
         }
+        // Keep the existing 4 MB budget for legacy scalar records; the band fields are
+        // five required null fields per legacy frame with their own budget.
+        Json band = Json::object();
+        for (const auto* key : {"sky_band_luma",
+                                "horizon_glow",
+                                "horizon_row_step_excess",
+                                "horizon_bright_band_excess",
+                                "water_mesh_horizon"}) {
+            EXPECT_TRUE(record.at(key).is_null());
+            band[key] = record.at(key);
+            EXPECT_EQ(record.erase(key), 1);
+        }
         detectors.push_back(std::move(detector));
+        bands.push_back(std::move(band));
     }
     EXPECT_LT(legacy.dump().size(), 4'000'000U);
     EXPECT_LT(detectors.dump().size(), 4'000'000U);
+    EXPECT_LT(bands.dump().size(), 1'500'000U);
+    EXPECT_LE(complete.json.size(), kPythonVerdictByteLimit);
     EXPECT_FALSE(verdict.append(Frame(0, 0, 80)));
     EXPECT_EQ(Json::parse(verdict.evaluate().json).at("frames"), 10000);
     EXPECT_EQ(verdict.evaluate().status, CaptureVerdictStatus::Unmeasured);

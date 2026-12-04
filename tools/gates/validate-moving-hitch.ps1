@@ -92,20 +92,25 @@ $flyFrames = [uint64]$flyEnd.Groups[1].Value
 $flySlow = [uint64]$flyEnd.Groups[2].Value
 
 # One record per SLOWFRAME line, in log order. Its stream-split line and, inside the fly window, its
-# profile-fly line (always the record's last line) follow it.
+# profile-fly line (always the record's last line) follow it. Only a stream-split line with a parseable
+# water measurement counts as the record's split.
 $records = New-Object System.Collections.Generic.List[object]
 $current = $null
 foreach ($line in ($clean -split "`r?`n")) {
     if ($line -cmatch 'SLOWFRAME [0-9.]+ms') {
-        $current = [pscustomobject]@{ Line = $line; Split = $null; T = $null }
+        $current = [pscustomobject]@{ Line = $line; Split = $null; T = $null; Frame = $null }
         $records.Add($current)
         continue
     }
     if ($null -eq $current) { continue }
-    if ($line -cmatch 'stream-split:') { $current.Split = $line; continue }
-    $fly = [regex]::Match($line, 'profile-fly: t=([0-9.]+) frame=[0-9]+')
+    if ($line -cmatch 'stream-split:') {
+        if ($line -cmatch 'water=[0-9.]+') { $current.Split = $line }
+        continue
+    }
+    $fly = [regex]::Match($line, 'profile-fly: t=([0-9.]+) frame=([0-9]+)')
     if ($fly.Success) {
         $current.T = [double]$fly.Groups[1].Value
+        $current.Frame = $fly.Groups[2].Value
         $current = $null
     }
 }
@@ -115,10 +120,20 @@ if ([uint64]$flyRecords.Count -ne $flySlow) {
     exit 1
 }
 
+# The bounded console sink can drop a single message, so a retained SLOWFRAME and profile-fly pair does not
+# prove its water cost was logged. A record without a parseable stream-split water value would otherwise be
+# left out of the steady-state split and read as zero water cost: reject the run instead.
+$unsplit = @($flyRecords | Where-Object { $null -eq $_.Split })
+if ($unsplit.Count -gt 0) {
+    $named = ($unsplit | Select-Object -First 10 | ForEach-Object { "t=$($_.T) frame=$($_.Frame)" }) -join '; '
+    Write-Host "[moving-hitch] FAIL: incomplete profiling stream: $($unsplit.Count) of $($flyRecords.Count) profile-fly slow-frame records in $log have no parseable stream-split water measurement ($named), so their water cost is unmeasured" -ForegroundColor Red
+    exit 1
+}
+
 # Skip the world-entry settling by fly time, then take the worst of each phase across the steady state.
 $steadyRecords = @($flyRecords | Where-Object { $_.T -ge $WarmupSeconds })
 $steady = @($steadyRecords | ForEach-Object { $_.Line })
-$steadySplit = @($steadyRecords | Where-Object { $null -ne $_.Split } | ForEach-Object { $_.Split })
+$steadySplit = @($steadyRecords | ForEach-Object { $_.Split })
 Write-Host "[moving-hitch] profile fly: $flyFrames frames, $flySlow slow; $($steady.Count) slow after the ${WarmupSeconds}s warmup"
 if (@($steady).Count -eq 0) {
     Write-Host "[moving-hitch] no slow frames after the ${WarmupSeconds}s warmup ($flySlow profile-fly slow-frame records); steady-state worst values are 0"
