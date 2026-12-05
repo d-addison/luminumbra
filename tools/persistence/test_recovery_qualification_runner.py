@@ -192,7 +192,7 @@ class RunnerTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             code = runner.main(["--out-dir", str(output), "--worker", command or fake_command(),
                                 "--candidate", "1" * 40, "--sandbox", "process", *arguments])
-        return code, json.loads((output / "verdict.json").read_text()) if (output / "verdict.json").exists() else None
+        return code, json.loads((output / "verdict.json").read_text(encoding="utf-8")) if (output / "verdict.json").exists() else None
 
     def test_correct_all_cells(self):
         with tempfile.TemporaryDirectory() as first:
@@ -219,7 +219,7 @@ class RunnerTests(unittest.TestCase):
             self.assertTrue((cell / "cell.json").is_file())
             for case in runner.CASES:
                 evidence = Path(first) / f"output/cells/posix/{case}.injected_fault/cell.json"
-                phases = json.loads(evidence.read_text())["phases"]
+                phases = json.loads(evidence.read_text(encoding="utf-8"))["phases"]
                 fault = next(phase for phase in phases if phase["name"] == "fault")
                 expected_step = ("before-rollback" if case in ("abort_previous_commit", "abort_initial_creation")
                                  else runner.DEFINITIONS[case]["step"])
@@ -238,11 +238,11 @@ class RunnerTests(unittest.TestCase):
         import shlex
         with tempfile.TemporaryDirectory() as temporary:
             script = Path(temporary) / "worker script.py"
-            script.write_text("pass\n")
+            script.write_text("pass\n", encoding="utf-8")
             command = shlex.join([sys.executable, str(script)])
             _, error, before = runner.worker_command(command)
             self.assertFalse(error)
-            script.write_text("print('changed')\n")
+            script.write_text("print('changed')\n", encoding="utf-8")
             _, _, after = runner.worker_command(command)
             self.assertEqual(before["executable_sha256"], after["executable_sha256"])
             self.assertNotEqual(before["command_sha256"], after["command_sha256"])
@@ -298,10 +298,10 @@ class RunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             (base / "output").mkdir()
-            (base / "output/keep").write_text("keep")
+            (base / "output/keep").write_text("keep", encoding="utf-8")
             code, _ = self.invoke(base)
             self.assertEqual(code, 2)
-            self.assertEqual((base / "output/keep").read_text(), "keep")
+            self.assertEqual((base / "output/keep").read_text(encoding="utf-8"), "keep")
             with self.assertRaises(ValueError):
                 runner.prepare_output(Path(__file__).parent / "uncreated-output")
             try:
