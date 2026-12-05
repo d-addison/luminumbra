@@ -2815,6 +2815,21 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
                     for name in ASAN_REQUIRED_TESTS:
                         self.assertIn(name, arguments)
 
+    def test_asan_aggregate_reports_timings_drift_warn_only_after_the_merged_upload(self):
+        aggregate = jobs(self.workflows["asan.yml"])["asan"]
+        named = {step.splitlines()[0].removeprefix("      - name: "): step for step in steps(aggregate)}
+        drift = named["Report ASan timings drift (warn-only)"]
+        self.assertEqual(value(drift, "if", 8), "needs.asan-shard.result == 'success'")
+        self.assertEqual(value(drift, "continue-on-error", 8), "true")
+        self.assertEqual(
+            value(drift, "run", 8),
+            "python3 tools/ci/ctest_shards.py drift --junit build/debug-asan/ctest.junit.xml "
+            '--timings tools/ci/asan_timings.json --needs-heavy "$CI_NEEDS_HEAVY"')
+        self.assertLess(aggregate.index("name: Merge shard JUnit and check inventory\n"),
+                        aggregate.index("name: Report ASan timings drift (warn-only)\n"))
+        self.assertLess(aggregate.index("name: Upload merged JUnit\n"),
+                        aggregate.index("name: Report ASan timings drift (warn-only)\n"))
+
     def test_asan_aggregate_rejects_changed_selection_or_floor_setup(self):
         workflow = self.workflows["asan.yml"]
         setup = "          minimum_tests=2320\n"
