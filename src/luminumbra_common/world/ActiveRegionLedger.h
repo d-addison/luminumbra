@@ -327,6 +327,18 @@ public:
     // Thaw immediately so this stamp remains encodable; retain frozen_at until
     // the remaining resume consumers acknowledge their historical window.
     void mark_materialized_edit(RegionKey key, const WorldClock& clock);
+    // Stage completion stamps for the foliage windows that publish at clock.tick(), without
+    // touching any live register. Owners must be known, thawed records. Throws
+    // std::invalid_argument for an unknown/frozen owner or an unrepresentable tick and
+    // std::length_error when the stamps cannot be encoded. An empty span discards any
+    // earlier preparation. Refusal leaves every live register unchanged.
+    void prepare_foliage_completions(std::span<const RegionKey> owners, const WorldClock& clock);
+    // Publish the prepared stamps by transferring preallocated nodes. Retains the stamps
+    // after the resume acknowledgement; eviction drops them with their record.
+    void commit_foliage_completions() noexcept;
+    // Exclusive foliage completion evidence: only the persisted register. Matching
+    // last_edit/last_ticked stamps are ordinary edits and never count, including in ledgers
+    // written before the register existed (no earlier writer ever materialized a window).
     [[nodiscard]] std::optional<std::uint64_t> foliage_completion(RegionKey key) const noexcept {
         const auto found = m_foliageCompletions.find(key);
         if (found == m_foliageCompletions.end())

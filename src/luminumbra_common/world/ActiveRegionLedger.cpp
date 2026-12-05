@@ -278,6 +278,10 @@ struct ActiveRegionLedger::EnergyPublication {
     std::map<RegionKey, ActiveRegionRecord> adopted_owners;
     std::vector<Registers::node_type> spare;
     std::vector<std::pair<RegionKey, std::uint64_t>> ages;
+    // Prepared foliage completion nodes, with the stamp tick and the count of new owners.
+    Registers foliage;
+    std::uint64_t foliage_tick = 0;
+    std::size_t foliage_new = 0;
     std::size_t growths = 0;
     std::uint64_t next_id = 1;
     void recycle(Registers& registers) {
@@ -340,6 +344,58 @@ void ActiveRegionLedger::commit_owner_adoption() noexcept {
         m_records.merge(m_energyPublication->adopted_owners);
         m_energyPublication->adopted_owners.clear();
     }
+}
+
+void ActiveRegionLedger::prepare_foliage_completions(std::span<const RegionKey> owners,
+                                                     const WorldClock& clock) {
+    if (!m_energyPublication)
+        m_energyPublication = std::make_shared<EnergyPublication>();
+    auto& prepared = *m_energyPublication;
+    prepared.foliage.clear();
+    prepared.foliage_new = 0;
+    prepared.foliage_tick = 0;
+    if (owners.empty())
+        return;
+    if (clock.tick() >= WorldClock::kTickLimit)
+        throw std::invalid_argument("Invalid foliage completion tick");
+    std::size_t added = 0;
+    for (const auto key : owners) {
+        const auto record = m_records.find(key);
+        if (record == m_records.end() || record->second.state == RegionState::Frozen)
+            throw std::invalid_argument("Foliage completion requires a thawed ledger record");
+        added += m_foliageCompletions.contains(key) ? 0u : 1u;
+    }
+    // Owners are known records, so every count is <= 2^20 before any node is allocated.
+    if (!encodable_with_counts(m_energyAges.size(),
+                               m_waterDebts.size(),
+                               std::nullopt,
+                               false,
+                               std::nullopt,
+                               m_foliageCompletions.size() + added))
+        throw std::length_error("Active-region ledger file capacity reached");
+    for (const auto key : owners)
+        prepared.foliage.emplace(key, clock.tick());
+    prepared.foliage_tick = clock.tick();
+    for (const auto& staged : prepared.foliage)
+        prepared.foliage_new += m_foliageCompletions.contains(staged.first) ? 0u : 1u;
+}
+void ActiveRegionLedger::commit_foliage_completions() noexcept {
+    if (!m_energyPublication)
+        return;
+    auto& prepared = *m_energyPublication;
+    while (!prepared.foliage.empty()) {
+        auto node = prepared.foliage.extract(prepared.foliage.begin());
+        const auto key = node.key();
+        const auto found = m_foliageCompletions.find(key);
+        if (found != m_foliageCompletions.end())
+            found->second = prepared.foliage_tick;
+        else
+            m_foliageCompletions.insert(std::move(node));
+    }
+    prepared.foliage_new = 0;
+    // The stamp is the published tick, so the validation ceiling must cover it.
+    m_headerTick = (std::max)(m_headerTick, prepared.foliage_tick);
+    prepared.foliage_tick = 0;
 }
 
 bool ActiveRegionLedger::prepare_energy_work(
@@ -690,9 +746,12 @@ ActiveRegionLedger::schedule(const WorldClock& clock,
         const auto proximity = nearby ? clock.tick() : r.last_proximity;
         const bool idle =
             clock.tick() >= proximity && clock.tick() - proximity >= kIdleEvictionTicks;
-        const bool evict = !r.pinned && !r.edited && !r.populated && r.water_cursor == 0 && idle &&
-                           !m_energyAges.contains(key) && !m_waterDebts.contains(key) &&
-                           !m_completedWork.contains(key) && !m_foliageCompletions.contains(key);
+        const bool evict =
+            !r.pinned && !r.edited && !r.populated && r.water_cursor == 0 && idle &&
+            !m_energyAges.contains(key) && !m_waterDebts.contains(key) &&
+            !m_completedWork.contains(key) &&
+            // A stamp only guards a pending resume; afterwards it leaves with the record.
+            !(r.frozen_at != 0 && m_foliageCompletions.contains(key));
         if (evict)
             scratch.evictions.push_back(key);
         // Walk the key index alongside the existing admission pass: unchanged
@@ -861,6 +920,7 @@ ActiveRegionLedger::schedule(const WorldClock& clock,
     // Retention runs after the digest so the trace describes the pre-eviction state.
     for (const auto& key : scratch.evictions) {
         m_legacyFrozenDigests.erase(key);
+        m_foliageCompletions.erase(key);
         const auto record = m_records.find(key);
         if (inspect_frozen_history(record->second))
             --m_frozenHistoryCount;
@@ -1005,7 +1065,10 @@ bool ActiveRegionLedger::encodable_with_counts(std::size_t owners,
     // Owner/record counts are bounded by 2^20, so the full sum fits 32-bit size_t.
     // Cached history keeps even the exact near-capacity fallback O(1).
     const std::size_t completed_count = completed_owners.value_or(completed_work().size());
-    const auto foliage_count = foliage_owners.value_or(m_foliageCompletions.size());
+    // Prepared stamps count until they publish, so every other register's admission sees them.
+    const auto foliage_count =
+        foliage_owners.value_or(m_foliageCompletions.size() +
+                                (m_energyPublication ? m_energyPublication->foliage_new : 0u));
     const auto records = record_count.value_or(m_records.size());
     if (records > kMaxRegions || owners > records || debts > records || completed_count > records ||
         foliage_count > records)
@@ -1358,6 +1421,9 @@ bool ActiveRegionLedger::decode(std::string_view bytes,
         }
         if (canonical != bytes)
             return false;
+        // A ledger without the completion register has no completion evidence. Its matching
+        // last_edit/last_ticked stamps can only come from ordinary edits (no earlier writer
+        // materialized a window), so they are never read as a completed window.
         out = std::move(result);
         error.clear();
         return true;

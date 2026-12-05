@@ -1756,6 +1756,8 @@ struct GameSession::FoliageStep {
     void Commit(GameSession& session) noexcept {
         registry.Commit(session.m_registry);
         session.m_fieldPages.adopt_foliage(std::move(pages));
+        // Publish completion before the acknowledgement so the stamp covers the window.
+        session.m_activeRegionLedger.commit_foliage_completions();
         for (const auto& [key, token] : windows.resumes) {
             session.m_activeRegionLedger.acknowledge_resume(key, token);
             pending.erase(key);
@@ -4228,12 +4230,9 @@ void GameSession::PublishRegionConsumers(FieldPageState* fields,
                              : std::span<const std::pair<RegionKey, std::uint64_t>>{};
     const auto next_id =
         foliage ? foliage->registry.next_id() : m_activeRegionLedger.next_persistent_id();
-    // Validate all known work before publishing foliage or energy. A consumer may have
-    // invalidated an owner; final admission also rechecks callbacks and regional water.
-    if (!m_activeRegionLedger.prepare_energy_work(ages, m_regionCompletedWork, next_id)) {
-        throw std::runtime_error("Regional registers refused");
-    }
     if (foliage) {
+        std::vector<RegionKey> resumed;
+        resumed.reserve(foliage->windows.resumes.size());
         for (const auto& [key, token] : foliage->windows.resumes) {
             const auto found = m_activeRegionLedger.records().find(key);
             if (found == m_activeRegionLedger.records().end() ||
@@ -4241,7 +4240,18 @@ void GameSession::PublishRegionConsumers(FieldPageState* fields,
                 found->second.frozen_at != token) {
                 throw std::runtime_error("Stale foliage resume token");
             }
+            resumed.push_back(key);
         }
+        // Stage the exclusive completion stamps of the windows this commit materializes.
+        // Capacity failure throws here, before any publication, into the region fault path.
+        m_activeRegionLedger.prepare_foliage_completions(resumed, m_worldClock);
+    }
+    // Validate all known work before publishing foliage or energy. A consumer may have
+    // invalidated an owner; final admission also rechecks callbacks and regional water.
+    if (!m_activeRegionLedger.prepare_energy_work(ages, m_regionCompletedWork, next_id)) {
+        throw std::runtime_error("Regional registers refused");
+    }
+    if (foliage) {
         foliage->PreparePublication(*this);
     }
     // Backend bindings and weather projections can allocate. Prepare them against

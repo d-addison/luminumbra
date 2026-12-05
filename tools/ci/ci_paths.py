@@ -67,6 +67,7 @@ PYTHON_TESTS = (
     "tools/ci/test_replay_source_contract.py",
     "tools/ci/test_engine_game_boundary.py",
     "test/tools/test_region_fixture_capture_contract.py",
+    "test/tools/test_foliage_completion_publication.py",
 
     "tools/ci/test_terrain_shader_contract.py",
     "tools/ci/test_terrain_winding_contract.py",
