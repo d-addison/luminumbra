@@ -6,7 +6,11 @@ import hashlib
 import itertools
 import json
 import math
+import os
 import re
+import subprocess
+import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -7679,7 +7683,8 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         self.assertIn("pipeline.internal_width()", reader)
         self.assertIn("pipeline.internal_height()", reader)
         self.assertIn("water.valid()", reader)
-        for method in ("capturePlayerView", "captureFarLodHorizon", "captureCreatureSlice"):
+        for method in ("capturePlayerView", "captureFarLodHorizon", "captureCreatureSlice",
+                       "captureSkinnedMeshVisual"):
             body = block(capture, "void ScenarioRunnerImpl::" + method + "(")
             self.assertLess(body.index("ReadScenarioSkyMask("), body.index("glReadPixels("))
             self.assertIn('refuseScenarioCapture("scenario_geometry_readback_unavailable")', body)
@@ -7708,7 +7713,7 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         pins = block(capture, "void ScenarioRunnerImpl::onPreRenderCapturePins(")
         water_capture = pins[:pins.index("set_water_visibility_capture_enabled(true)")]
         for scenario in ("lod_ground", "lod_seam_arrival", "water_visual", "material_visual",
-                         "window_mode_stress"):
+                         "window_mode_stress", "skinned_mesh_visual"):
             self.assertIn("scenario_config." + scenario + "_smoke()", water_capture)
 
     def test_remaining_classifiers_validate_and_use_depth_eligibility(self):
@@ -7741,6 +7746,161 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         self.assertLess(writer.index("!sky_mask->valid_for(width, height)"), writer.index("glReadPixels("))
         self.assertLess(writer.index("if (!WritePixelBufferPpm("), writer.index("*out_stats = stats"))
         self.assertLess(writer.index("if (!WritePixelBufferPpm("), writer.index("*out_lod_hole_stats = hole_stats"))
+
+
+class IsolationBackdropCoverageTests(unittest.TestCase):
+    """Exercise the shipping CLI with bounded, synthetic same-frame artifacts."""
+
+    def fixture(self, directory, colour=(25, 70, 150), covered=8):
+        path = Path(directory) / "frame.ppm"
+        # 10 x 10: sky ROI has 30 pixels, geometry ROI has 40 (not 30).
+        path.write_bytes(b"P6\n10 10\n255\n" + bytes((0, 255, 0)) * 60 + bytes(colour) * 40)
+        evidence = {
+            "schema": "luminumbra.capture_coverage.v1", "file": path.name,
+            "width": 10, "height": 10, "classifier": "reversed_z_depth_water",
+            "geometry_roi": {"x0": 0, "y0_from_top": 6, "x1": 10, "y1_from_top": 10,
+                             "pixels": 40, "covered_pixels": covered},
+            "future_field": {"accepted": True},
+        }
+        self.write_evidence(path, evidence)
+        return path, evidence
+
+    def write_evidence(self, path, evidence):
+        Path(str(path) + ".coverage.json").write_text(json.dumps(evidence), encoding="utf-8")
+
+    def run_gate(self, path, expect_geometry=True):
+        output = path.parent / "decision.json"
+        process = subprocess.run(
+            [sys.executable, "-I", "-B", str(ROOT / "tools/gates/check-isolation-backdrop.py"),
+             "greenscreen", str(output), str(expect_geometry).lower(), str(path)],
+            capture_output=True, text=True, check=False, timeout=5)
+        result = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(process.returncode, 0 if result["passed"] else 1, process.stderr)
+        return result
+
+    def test_coverage_controls_geometry_independently_of_colour(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for colour in ((25, 70, 150), (0, 255, 0), (0, 0, 0), (10, 13, 10)):
+                with self.subTest(colour=colour):
+                    path, _ = self.fixture(directory, colour)
+                    result = self.run_gate(path)
+                    self.assertTrue(result["passed"], result)
+                    self.assertEqual(result["frames"][0]["geometry_frac"], 0.2)
+            path, _ = self.fixture(directory, covered=0)
+            result = self.run_gate(path)
+            self.assertFalse(result["passed"])
+            self.assertIn("isolated geometry layer absent", result["failures"][0])
+            # A sky-only isolation still checks backdrop colour and requires evidence.
+            self.assertTrue(self.run_gate(path, expect_geometry=False)["passed"])
+
+    def test_colour_only_fixture_refuses_for_both_geometry_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path, _ = self.fixture(directory)
+            Path(str(path) + ".coverage.json").unlink()
+            for expect_geometry in (True, False):
+                result = self.run_gate(path, expect_geometry)
+                self.assertFalse(result["passed"])
+                self.assertIn("geometry evidence refused", result["failures"][0])
+
+    def test_coverage_does_not_replace_injected_backdrop_assertion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path, _ = self.fixture(directory)
+            path.write_bytes(b"P6\n10 10\n255\n" + bytes((25, 70, 150)) * 100)
+            result = self.run_gate(path)
+            self.assertFalse(result["passed"])
+            self.assertIn("backdrop override not applied", result["failures"][0])
+
+    def test_exact_geometry_and_fill_thresholds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path, _ = self.fixture(directory, covered=2)
+            pixels = bytearray(path.read_bytes())
+            pixels[-300:-297] = bytes((25, 70, 150))
+            path.write_bytes(pixels)  # 29/30 backdrop pixels still exceeds 95%.
+            self.assertTrue(self.run_gate(path)["passed"])
+            pixels[-297:-294] = bytes((25, 70, 150))
+            path.write_bytes(pixels)  # 28/30 is below 95%.
+            self.assertFalse(self.run_gate(path)["passed"])
+            path, _ = self.fixture(directory, covered=1)
+            self.assertFalse(self.run_gate(path)["passed"])
+
+    def test_incompatible_partial_and_invalid_evidence_refuses(self):
+        mutations = (("schema", "unknown"), ("classifier", "colour"), ("file", "other.ppm"),
+                     ("width", 11), ("height", 9), ("width", True), ("geometry_roi", None),
+                     ("x0", 1), ("x1", 9), ("y0_from_top", 7), ("y1_from_top", 9),
+                     ("pixels", 30), ("covered_pixels", -1), ("covered_pixels", 41),
+                     ("covered_pixels", True), ("covered_pixels", 1e38),
+                     ("covered_pixels", None))
+        with tempfile.TemporaryDirectory() as directory:
+            for field, value in mutations:
+                with self.subTest(field=field, value=value):
+                    path, evidence = self.fixture(directory)
+                    target = evidence if field in evidence else evidence["geometry_roi"]
+                    target[field] = value
+                    self.write_evidence(path, evidence)
+                    self.assertFalse(self.run_gate(path)["passed"])
+            for raw in (b"{", b"[]", b" " * 4097, b"[" * 1500 + b"]" * 1500):
+                path, _ = self.fixture(directory)
+                Path(str(path) + ".coverage.json").write_bytes(raw)
+                self.assertFalse(self.run_gate(path)["passed"])
+            path, _ = self.fixture(directory)
+            sidecar = Path(str(path) + ".coverage.json")
+            sidecar.unlink()
+            sidecar.mkdir()
+            self.assertFalse(self.run_gate(path)["passed"])
+
+    def test_crlf_and_nonregular_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path, _ = self.fixture(directory)
+            path.write_bytes(path.read_bytes().replace(b"P6\n10 10\n255\n",
+                                                      b"P6\r\n10 10\r\n255\r\n"))
+            self.assertTrue(self.run_gate(path)["passed"])
+            path.unlink()
+            self.assertFalse(self.run_gate(path)["passed"])
+            path, _ = self.fixture(directory)
+            if hasattr(os, "mkfifo"):
+                sidecar = Path(str(path) + ".coverage.json")
+                sidecar.unlink()
+                os.mkfifo(sidecar)
+                self.assertFalse(self.run_gate(path)["passed"])
+                sidecar.unlink()
+                path.unlink()
+                os.mkfifo(path)
+                self.assertFalse(self.run_gate(path)["passed"])
+
+    def test_partial_invalid_and_mismatched_ppm_refuses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for payload in (b"", b"P3\n10 10\n255\n", b"P6\n10\n255\n",
+                            b"P6\n0 10\n255\n", b"P6\n4097 10\n255\n",
+                            b"P6\n10 1\n255\n", b"P6\n10 10\n256\n",
+                            b"P6\n10 10\n255\n" + bytes(299),
+                            b"P6\n10 10\n255\n" + bytes(301)):
+                with self.subTest(payload_size=len(payload)):
+                    path, _ = self.fixture(directory)
+                    path.write_bytes(payload)
+                    self.assertFalse(self.run_gate(path)["passed"])
+
+    def test_producer_uses_retained_mask_and_exact_bottom_up_roi(self):
+        capture = read(CLIENT / "core/ScenarioRunnerCapture.cpp")
+        writer = block(capture, "bool WriteIsolationCoverage(")
+        self.assertIn("mask.valid_for(mask.width, mask.height)", writer)
+        self.assertIn("2 * mask.height / 3", writer)
+        self.assertIn("mask.height - y0_from_top", writer)
+        self.assertIn("covered_pixels += mask.pixels[index] == 0", writer)
+        self.assertIn('"reversed_z_depth_water"', writer)
+        self.assertIn("output.flush()", writer)
+        self.assertIn("output.close()", writer)
+        paired = block(capture, "void ScenarioRunnerImpl::captureFarLodHorizon(")
+        self.assertIn("WriteIsolationCoverage(scenario_config.artifact_dir / relative_path,", paired)
+        self.assertIn("sky_mask)", paired)
+        skinned = block(capture, "void ScenarioRunnerImpl::captureSkinnedMeshVisual(")
+        self.assertIn("skinned_mesh_mask_a = std::move(sky_mask)", skinned)
+        self.assertIn("!skinned_mesh_mask_a.valid_for(screenshot_width, screenshot_height)", skinned)
+        self.assertLess(skinned.index("AnalyzeSkinnedMeshCaptures("),
+                        skinned.index("writeScenarioPixels("))
+        source = read(CLIENT / "core/scenarios/SkinnedMeshVisualSmoke.cpp")
+        self.assertNotIn("IsSkinnedSkyPixel", source)
+        self.assertIn("ValidateScenarioPixelBuffers(pixels_a, mask_a, width, height)", source)
+        self.assertIn("ValidateScenarioPixelBuffers(pixels_b, mask_b, width, height)", source)
 
 
 if __name__ == "__main__":
