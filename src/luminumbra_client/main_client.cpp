@@ -2766,8 +2766,11 @@ int main(int argc, char* argv[]) {
         Luminumbra::Core::ParseNumber(*value, scale);
         environment_render_scale = scale;
     }
+    // Scenario captures read their sky mask from the internal depth, which only aligns with the
+    // output pixels at native scale. The pin wins over saved settings, profile and environment.
+    const bool pin_native_render_scale = scenario_config.requires_pinned_capture();
     const auto graphics_session_overrides = Luminumbra::Client::GraphicsSessionOverrides(
-        perf_profile, environment_render_scale, volumetric_override);
+        perf_profile, environment_render_scale, volumetric_override, pin_native_render_scale);
     Luminumbra::Client::GraphicsSettingsState graphics_state(
         g_systemConfig.user().graphics,
         graphics_session_overrides,
@@ -2900,6 +2903,11 @@ int main(int argc, char* argv[]) {
                    : -1;
     }
     renderPipeline.set_gpu_pass_timing(HasCommandLineFlag(argc, argv, "--gpu-pass-timing"));
+    // Startup re-reads LUMIN_RENDER_SCALE after the pinned override above, so restore native scale
+    // before any capture frame renders.
+    if (pin_native_render_scale && renderPipeline.render_scale() != 1.0f) {
+        renderPipeline.set_render_scale(1.0f);
+    }
     // Render-optimization (cloud-raymarch-optimization): apply the reduced-res
     // sky-dome quality once the GL targets exist. No-op at 0 (full).
     renderPipeline.set_cloud_quality(cloud_quality); // default 1 (half); env can set 0
