@@ -110,7 +110,7 @@ HizPyramidPass::Status HizPyramidPass::execute(const Input& input,
         const Hiz::Extent source =
             copy ? Hiz::Extent{m_width, m_height} : Hiz::LevelExtent(m_width, m_height, level - 1);
         // Sampler: the scene depth for level 0, otherwise the previous pyramid level.
-        // DSA binding keeps this pass free of glActiveTexture.
+        // DSA binding keeps this pass off the active texture unit selector.
         glBindTextureUnit(0, copy ? input.depth_texture : m_pyramid);
         glBindImageTexture(
             0, m_pyramid, static_cast<GLint>(level), GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
