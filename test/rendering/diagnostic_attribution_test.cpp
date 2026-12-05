@@ -11,6 +11,8 @@
 #include "rendering/RenderResourceRegistry.h"
 #include "rendering/Shader.h"
 #include "rendering/passes/GBufferPass.h"
+#include "rendering/passes/GlassOitPass.h"
+#include "rendering/passes/WaterPass.h"
 #include "rendering/passes/WaterfallPass.h"
 #include "world/TerrainPresetLoader.h"
 
@@ -31,6 +33,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -219,6 +222,24 @@ std::string WithoutForwardSubmissionDiagnostics(std::string source, std::string_
         source.replace(position, selected.size(), original);
     }
     return WithoutWhitespace(source);
+}
+
+// Refusal-only additions sit outside the diagnostic branches that the pin helper erases.
+// Remove them here so the hash still pins the uninstrumented pass body.
+std::string WithoutRefusalOnlyCode(std::string source) {
+    constexpr std::string_view guard = "PaneCoverageRefusal pane_coverage;";
+    for (auto position = source.find(guard); position != std::string::npos;
+         position = source.find(guard)) {
+        source.erase(position, guard.size());
+    }
+    constexpr std::string_view fallback =
+        "else if (auto* capture = GBufferDiagnosticCapture::Current();";
+    if (const auto position = source.find(fallback); position != std::string::npos) {
+        const auto body = Body(source.substr(position), "{");
+        EXPECT_FALSE(body.empty());
+        source.erase(position, source.find(body, position) + body.size() - position);
+    }
+    return source;
 }
 
 void ForwardSubmissionContract(const std::string& draw, const std::string& fragment) {
@@ -2683,7 +2704,7 @@ TEST(DiagnosticAttribution, CurrentWriterAndFeedbackVariantsAreGuardedAndBounded
     Before(write, "DiagnosticId id{}", "glProgramUniform4uiv(");
     EXPECT_EQ(write.find("throw"), std::string::npos);
     const auto variant = Body(source, "Shader* GBufferDiagnosticCapture::variant(");
-    Contains(variant, "state_->variants.size() == 6");
+    Contains(variant, "state_->variants.size() >= kMaxVariants");
     Contains(variant, "feedback_varyings.size() > 3");
     Contains(variant, "name.size() > 64");
     Contains(variant, "entry.feedback_varyings == feedback_varyings");
@@ -3605,10 +3626,14 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     Contains(draw, "item.model != translated || item.model[3].w != 1.0f");
     Contains(draw, "water_shader_unavailable");
     Contains(draw, "if (!draw_shader || !draw_shader->IsValid())");
-    Contains(Body(draw, "if (!draw_shader || !draw_shader->IsValid())"),
-             "throw std::runtime_error(\"Water diagnostic shader is unavailable\")");
+    const auto unavailable = Body(draw, "if (!draw_shader || !draw_shader->IsValid())");
+    Contains(unavailable, "capture->unsupported(");
+    Contains(unavailable, "glDepthMask(GL_TRUE);");
+    Contains(unavailable, "glDisable(GL_BLEND);");
+    Contains(unavailable, "glEnable(GL_CULL_FACE);");
+    Contains(unavailable, "return stats;");
     Contains(draw, "water_submission_transform_unavailable");
-    Contains(draw, "for (int axis = 0; axis < 3; ++axis)");
+    Contains(draw, "for (int axis = 0; axis < 3 && refusal.empty(); ++axis)");
     Contains(draw, "!std::isfinite(coordinate) || std::trunc(coordinate) != coordinate");
     Contains(draw, "coordinate <= -16777216.0 || coordinate >= 16777216.0");
     Contains(draw, "coordinate < std::numeric_limits<std::int32_t>::min()");
@@ -3616,7 +3641,9 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     Contains(draw, "water_submission_chunk_unavailable");
     EXPECT_LT(draw.find("water_submission_chunk_unavailable"),
               draw.find("static_cast<std::int32_t>(coordinate)"));
-    EXPECT_EQ(Count(draw, "throw std::runtime_error("), 3u);
+    // Refusals are recorded and the original draw continues; nothing throws past the restore.
+    EXPECT_EQ(Count(draw, "throw "), 0u);
+    Contains(draw, "capture->clear_current_identity();");
     Contains(draw, "\"water/chunk/\" + std::to_string(chunk[0])");
     Contains(draw, "std::to_string(chunk[1])");
     Contains(draw, "std::to_string(chunk[2])");
@@ -3668,7 +3695,12 @@ TEST(DiagnosticAttribution, GlassAttributesEachPaneBeforeOitResolveWithoutReplac
     EXPECT_EQ(Count(draw, "Submit(glDrawArrays,"), 1u);
     Contains(shader, "float alpha = 0.85;"); // Every depth-passing pane contributes.
     EXPECT_LT(shader.find("outReveal ="), shader.find("gDiagnosticIds ="));
-    EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_accum_shader")),
+    Contains(draw, "PaneCoverageRefusal pane_coverage;");
+    Contains(Body(draw, "if (auto* capture = GBufferDiagnosticCapture::Current())"),
+             "pane_coverage.disarm();");
+    Contains(Body(source, "class PaneCoverageRefusal"), "\"glass_accumulation_unavailable\"");
+    EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(WithoutRefusalOnlyCode(draw),
+                                                             "m_accum_shader")),
               0xb5e17fc4f5186149ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader)), 0x65ad88713c0671a3ull);
     const auto resolve = Body(source, "void GlassOitPass::execute_resolve(");
@@ -3953,8 +3985,10 @@ TEST(DiagnosticAttribution, WaterfallAttributesOnlySubmittedSheetPoolSlotsAndNon
     Contains(shader, "#ifdef LUMIN_DIAG_IDS\n    if (alpha <= 0.0) { discard; }");
     EXPECT_LT(shader.find("alpha *= clamp(u_live_factor"), shader.find("discard;"));
     EXPECT_LT(shader.find("discard;"), shader.find("gDiagnosticIds ="));
-    EXPECT_EQ(SourceHash(WithoutForwardSubmissionDiagnostics(draw, "m_shader")),
-              0x86bf0adb30875df8ull);
+    Contains(draw, "waterfall_shader_unavailable");
+    EXPECT_EQ(
+        SourceHash(WithoutForwardSubmissionDiagnostics(WithoutRefusalOnlyCode(draw), "m_shader")),
+        0x86bf0adb30875df8ull);
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x147d36562739dde9ull);
 }
 
@@ -4282,4 +4316,302 @@ TEST(DiagnosticAttribution, FarMultiDrawUsesOneAttributedSubmissionAndOneErrorRe
     Contains(begin, "GBufferDiagnosticCapture::Current()");
     const auto bind = Body(source, "bool FarVolumeGlDriver::BindFarDrawRecordPass(");
     Contains(bind, "GL_DRAW_INDIRECT_BUFFER_BINDING");
+}
+
+namespace {
+// Forward producers draw into the deferred attachment's framebuffer in these tests: the
+// capture needs a prior deferred plane, then leases the same color texture for contributors.
+class ForwardRefusalGl : public DiagnosticAttributionGl {
+protected:
+    void SetUp() override {
+        DiagnosticAttributionGl::SetUp();
+        glGenRenderbuffers(1, &depth_);
+        glBindRenderbuffer(GL_RENDERBUFFER, depth_);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, 32, 32);
+        glGenVertexArrays(1, &pane_vao_);
+        glGenVertexArrays(1, &quad_vao_);
+        ctx_.lit_scene = FboHandle{pass_.gbuffer().fbo_id, true};
+        ctx_.lit_scene_depth = RenderbufferHandle{depth_};
+        ctx_.screen_quad_vao = quad_vao_;
+        ctx_.sun.direction = glm::normalize(glm::vec3(0, -1, -1));
+        ctx_.sun.color = glm::vec3(1);
+        ctx_.sun.intensity = 1;
+    }
+    void TearDown() override {
+        glDeleteVertexArrays(1, &pane_vao_);
+        glDeleteVertexArrays(1, &quad_vao_);
+        glDeleteRenderbuffers(1, &depth_);
+        DiagnosticAttributionGl::TearDown();
+    }
+    std::unique_ptr<GBufferDiagnosticCapture> BeginCapture() {
+        table_.clear();
+        auto capture = std::make_unique<GBufferDiagnosticCapture>(targets_, table_, &forward_);
+        EXPECT_TRUE(capture->attach(pass_.gbuffer(), {32, 32}));
+        capture->detach();
+        return capture;
+    }
+    // A unit-area water quad: positions at attribute 0, constant up normal.
+    GLuint MakeWaterVao() {
+        constexpr std::array<float, 12> vertices{-1, 0, -1, 1, 0, -1, 1, 0, 1, -1, 0, 1};
+        constexpr std::array<unsigned int, 6> indices{0, 1, 2, 0, 2, 3};
+        GLuint vao = 0;
+        glGenVertexArrays(1, &vao);
+        glGenBuffers(2, buffers_.data());
+        glBindVertexArray(vao);
+        glBindBuffer(GL_ARRAY_BUFFER, buffers_[0]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices.data(), GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
+        glVertexAttrib3f(1, 0, 1, 0);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers_[1]);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices.data(), GL_STATIC_DRAW);
+        glBindVertexArray(0);
+        return vao;
+    }
+    void ReleaseWaterVao(GLuint vao) {
+        glDeleteVertexArrays(1, &vao);
+        glDeleteBuffers(2, buffers_.data());
+    }
+    void BindTarget() const {
+        glBindFramebuffer(GL_FRAMEBUFFER, pass_.gbuffer().fbo_id);
+        glViewport(0, 0, 32, 32);
+    }
+    DiagnosticTargets forward_;
+    GLuint depth_ = 0;
+    GLuint pane_vao_ = 0;
+    GLuint quad_vao_ = 0;
+    std::array<GLuint, 2> buffers_{};
+};
+
+// The diagnostic program the water draw left bound; its identity uniform is the last write.
+DiagnosticId BoundIdentity() {
+    GLint program = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+    DiagnosticId identity{9, 9, 9, 9};
+    const auto location = glGetUniformLocation(static_cast<GLuint>(program), "u_diagnosticIds");
+    EXPECT_GE(location, 0);
+    if (location >= 0) {
+        glGetUniformuiv(static_cast<GLuint>(program), location, identity.data());
+    }
+    return identity;
+}
+} // namespace
+
+TEST_F(ForwardRefusalGl, WaterRefusedSubmissionsRecordUnsupportedAndKeepTheOriginalDraw) {
+    WaterPass water;
+    water.init_shader(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT));
+    ASSERT_TRUE(water.shader()->IsValid());
+    const GLuint vao = MakeWaterVao();
+    const glm::mat4 exact(1.0f);
+    struct Refusal {
+        const char* reason;
+        glm::mat4 model;
+    };
+    glm::mat4 scaled = exact;
+    scaled[0][0] = 2.0f;
+    glm::mat4 fractional = exact;
+    fractional[3][0] = 1.5f;
+    glm::mat4 distant = exact;
+    distant[3][1] = 3.0e9f;
+    const std::array<Refusal, 3> refusals{{{"water_submission_transform_unavailable", scaled},
+                                           {"water_submission_chunk_unavailable", fractional},
+                                           {"water_submission_chunk_unavailable", distant}}};
+    for (const auto& refusal : refusals) {
+        SCOPED_TRACE(refusal.reason);
+        auto capture = BeginCapture();
+        WaterPassInput input;
+        // The accepted item leaves a nonzero identity behind for the refused one to inherit.
+        input.draw_items.push_back({exact, vao, 6});
+        input.draw_items.push_back({refusal.model, vao, 6});
+        SetEntryState(true);
+        BindTarget();
+        WaterDrawStats stats;
+        EXPECT_NO_THROW(stats = water.execute(ctx_, input, camera_));
+        // The refusal never skips the original draw nor the restore at the end of the pass.
+        EXPECT_EQ(stats.water_draws, 2u);
+        EXPECT_EQ(stats.water_indices, 12u);
+        EXPECT_EQ(BoundIdentity(), DiagnosticId{});
+        EXPECT_EQ(glIsEnabled(GL_CULL_FACE), GL_TRUE);
+        EXPECT_EQ(glIsEnabled(GL_BLEND), GL_FALSE);
+        GLboolean depth_mask = GL_FALSE;
+        glGetBooleanv(GL_DEPTH_WRITEMASK, &depth_mask);
+        EXPECT_EQ(depth_mask, GL_TRUE);
+        EXPECT_FALSE(capture->complete());
+        EXPECT_FALSE(table_.complete_coverage());
+        Contains(table_.json(), refusal.reason);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        capture.reset();
+        EXPECT_TRUE(targets_.reset());
+    }
+    // An exact chunk translation is not refused and leaves a real identity for its draw.
+    auto capture = BeginCapture();
+    WaterPassInput input;
+    input.draw_items.push_back({exact, vao, 6});
+    BindTarget();
+    EXPECT_EQ(water.execute(ctx_, input, camera_).water_draws, 1u);
+    EXPECT_NE(BoundIdentity(), DiagnosticId{});
+    EXPECT_TRUE(capture->complete());
+    EXPECT_TRUE(table_.complete_coverage());
+    capture.reset();
+    ReleaseWaterVao(vao);
+}
+
+TEST_F(ForwardRefusalGl, WaterMissingProgramRefusesWithoutThrowingOrLeavingBlendState) {
+    WaterPass water;
+    water.init_shader(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT));
+    water.reset_shader();
+    ASSERT_FALSE(water.shader());
+    const GLuint vao = MakeWaterVao();
+    WaterPassInput input;
+    input.draw_items.push_back({glm::mat4(1.0f), vao, 6});
+    auto capture = BeginCapture();
+    SetEntryState(true);
+    BindTarget();
+    WaterDrawStats stats;
+    EXPECT_NO_THROW(stats = water.execute(ctx_, input, camera_));
+    EXPECT_EQ(stats.water_draws, 0u);
+    EXPECT_FALSE(capture->complete());
+    Contains(table_.json(), "water_shader_unavailable");
+    // The pass restores the state it changed before refusing, as every other exit does.
+    EXPECT_EQ(glIsEnabled(GL_CULL_FACE), GL_TRUE);
+    EXPECT_EQ(glIsEnabled(GL_BLEND), GL_FALSE);
+    GLboolean depth_mask = GL_FALSE;
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &depth_mask);
+    EXPECT_EQ(depth_mask, GL_TRUE);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    capture.reset();
+    ReleaseWaterVao(vao);
+}
+
+TEST_F(ForwardRefusalGl, GlassUnavailableAccumulationRefusesSubmittedPanes) {
+    const std::filesystem::path root(LUMINUMBRA_SOURCE_ROOT);
+    const std::vector<GlassPaneItem> panes(1);
+    const std::vector<GlassPaneItem> none;
+    GLuint depth_reveal = 0;
+    glGenTextures(1, &depth_reveal);
+    glBindTexture(GL_TEXTURE_2D, depth_reveal);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT32F, 32, 32);
+    enum class Case {
+        MissingProgram,
+        IncompleteTarget,
+        Control,
+        NoPanes
+    };
+    for (const auto which :
+         {Case::MissingProgram, Case::IncompleteTarget, Case::Control, Case::NoPanes}) {
+        SCOPED_TRACE(static_cast<int>(which));
+        GlassOitPass glass;
+        GlassOitPassInput input{
+            .glass_items = which == Case::NoPanes ? &none : &panes,
+            .glass_vao = pane_vao_,
+            .root_path = which == Case::MissingProgram ? root / "missing-glass-root" : root};
+        if (which == Case::IncompleteTarget) {
+            // A depth-format texture is not color-renderable, so the OIT framebuffer is incomplete.
+            glass.set_borrowed_reveal_target(depth_reveal);
+        }
+        auto capture = BeginCapture();
+        SetEntryState(true);
+        EXPECT_NO_THROW(glass.execute_accum(ctx_, input));
+        const bool refused = which == Case::MissingProgram || which == Case::IncompleteTarget;
+        EXPECT_EQ(glass.has_targets(), which == Case::Control);
+        EXPECT_EQ(capture->complete(), !refused);
+        EXPECT_EQ(table_.complete_coverage(), !refused);
+        EXPECT_EQ(table_.json().find("glass_accumulation_unavailable") != std::string::npos,
+                  refused);
+        if (which == Case::Control) {
+            EXPECT_EQ(table_.json().find("glass_resolve_unavailable"), std::string::npos);
+            const auto document = nlohmann::json::parse(table_.json());
+            EXPECT_EQ(document.at("draws").size(), 1u);
+        }
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        capture.reset();
+        EXPECT_TRUE(targets_.reset());
+        glass.destroy();
+    }
+    // Without a capture the same refusal paths stay silent.
+    GlassOitPass glass;
+    const GlassOitPassInput input{
+        .glass_items = &panes, .glass_vao = pane_vao_, .root_path = root / "missing-glass-root"};
+    EXPECT_NO_THROW(glass.execute_accum(ctx_, input));
+    EXPECT_EQ(table_.json().find("glass_accumulation_unavailable"), std::string::npos);
+    glDeleteTextures(1, &depth_reveal);
+}
+
+TEST_F(DiagnosticAttributionGl, CombinedProducerSetFitsTheVariantBudgetWithoutFallback) {
+    const std::filesystem::path root(LUMINUMBRA_SOURCE_ROOT);
+    struct Producer {
+        const char* vertex;
+        const char* fragment;
+        bool geometry; // the deferred programs that also split on the distance ladder
+        bool zero_ids;
+    };
+    // One entry per capture->variant call site, with the arguments that site passes.
+    const std::array<Producer, 12> producers{{
+        {"g_buffer.vert", "g_buffer.frag", true, false},
+        {"instanced_mesh.vert", "g_buffer.frag", true, false},
+        {"skinned_mesh.vert", "g_buffer.frag", true, false},
+        {"tree_impostor.vert", "tree_impostor.frag", false, true},
+        {"static_asset.vert", "static_asset.frag", false, false},
+        {"plant_procgen.vert", "plant_procgen.frag", false, false},
+        {"fullscreen_tri.vert", "scent_decal.frag", false, false},
+        {"ssao.vert", "weather_system.frag", false, false},
+        {"magical_particles.vert", "magical_particles.frag", false, false},
+        {"glass_oit.vert", "glass_oit.frag", false, false},
+        {"basic.vert", "waterfall.frag", false, false},
+        {"water.vert", "water.frag", false, false},
+    }};
+    // A thirteenth producer must grow this table and, if needed, the bounded budget.
+    std::size_t call_sites = 0;
+    for (const auto* file : {"GBufferPass",
+                             "StaticDrawPass",
+                             "PlantProcgenPass",
+                             "GroundDecalPass",
+                             "SkyboxPass",
+                             "ParticlePass",
+                             "GlassOitPass",
+                             "WaterfallPass",
+                             "WaterPass"}) {
+        call_sites +=
+            Count(Read("src/luminumbra_client/rendering/passes/" + std::string(file) + ".cpp"),
+                  "capture->variant(");
+    }
+    EXPECT_EQ(call_sites, producers.size());
+    EXPECT_LE(producers.size(), GBufferDiagnosticCapture::kMaxVariants);
+    for (const bool ladder : {false, true}) {
+        SCOPED_TRACE(ladder);
+        table_.clear();
+        DiagnosticTargets forward;
+        GBufferDiagnosticCapture capture(targets_, table_, &forward);
+        ASSERT_TRUE(capture.attach(pass_.gbuffer(), {32, 32}));
+        std::vector<std::unique_ptr<Shader>> bases;
+        std::vector<Shader*> programs;
+        for (const auto& producer : producers) {
+            bases.push_back(std::make_unique<Shader>(
+                (root / "res/shaders" / producer.vertex).string().c_str(),
+                (root / "res/shaders" / producer.fragment).string().c_str()));
+            ASSERT_TRUE(bases.back()->IsValid()) << producer.vertex;
+            auto* program = capture.variant(
+                bases.back().get(), ladder && producer.geometry, {}, producer.zero_ids);
+            ASSERT_NE(program, bases.back().get()) << producer.vertex;
+            ASSERT_TRUE(program->IsValid()) << producer.vertex;
+            programs.push_back(program);
+        }
+        EXPECT_FALSE(capture.refused());
+        std::sort(programs.begin(), programs.end());
+        EXPECT_EQ(std::unique(programs.begin(), programs.end()), programs.end());
+        // Repeated requests are cache hits, and the program count stays within the bound.
+        for (std::size_t index = 0; index < producers.size(); ++index) {
+            const auto& producer = producers[index];
+            auto* again = capture.variant(
+                bases[index].get(), ladder && producer.geometry, {}, producer.zero_ids);
+            EXPECT_NE(again, bases[index].get()) << producer.vertex;
+            EXPECT_TRUE(std::binary_search(programs.begin(), programs.end(), again));
+        }
+        EXPECT_FALSE(capture.refused());
+        capture.detach();
+        EXPECT_TRUE(capture.complete());
+        EXPECT_TRUE(table_.complete_coverage());
+        EXPECT_EQ(table_.json().find("diagnostic_shader_variant_limit"), std::string::npos);
+        EXPECT_TRUE(targets_.reset());
+    }
 }

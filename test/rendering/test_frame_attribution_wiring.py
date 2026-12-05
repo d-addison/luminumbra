@@ -5715,7 +5715,7 @@ class DeferredDiagnosticLeaseWiring(unittest.TestCase):
         variant = block(self.targets, "Shader* GBufferDiagnosticCapture::variant(")
         for marker in ("if (!shader || !shader->IsValid())",
                        "})) {",
-                       "if (state_->variants.size() == 6)",
+                       "if (state_->variants.size() >= kMaxVariants)",
                        "if (!diagnostic->IsValid() || (!zero_ids && identity < 0))"):
             failure = block(variant, marker)
             self.assertLess(failure.index("abort();"), failure.index("return shader;"))
@@ -7021,7 +7021,7 @@ class DiagnosticContributorWiring(unittest.TestCase):
             self.assertEqual(cpp_expression(name, **{"name.size()": size}), size > 64)
         cache = variant.index("for (const auto& entry")
         self.assertLess(variant.index(count), cache)
-        self.assertLess(cache, variant.index("if (state_->variants.size() == 6)"))
+        self.assertLess(cache, variant.index("if (state_->variants.size() >= kMaxVariants)"))
         self.assertLess(variant.index(count), variant.index("std::make_unique<Shader>"))
         self.assertIn("entry.feedback_varyings == feedback_varyings", variant)
         self.assertIn("shader->FragmentPath().c_str(), feedback_varyings, defines", variant)
@@ -7029,7 +7029,7 @@ class DiagnosticContributorWiring(unittest.TestCase):
     def test_variant_and_detachment_failures_record_the_active_pass(self):
         variant = block(self.source, "Shader* GBufferDiagnosticCapture::variant(")
         for marker in ("if (!shader || !shader->IsValid())",
-                       "if (state_->variants.size() == 6)",
+                       "if (state_->variants.size() >= kMaxVariants)",
                        "if (!diagnostic->IsValid() || (!zero_ids && identity < 0))"):
             self.assertIn("state_->forward ? DiagnosticPass::Forward : DiagnosticPass::GBuffer",
                           block(variant, marker))
@@ -7351,11 +7351,14 @@ class PassCallerStateContract(unittest.TestCase):
         for name, entry in (("Water", "WaterDrawStats WaterPass::execute("),
                             ("GlassOit", "void GlassOitPass::execute_accum(")):
             execute = block(read(CLIENT / f"rendering/passes/{name}Pass.cpp"), entry)
+            if name == "Water":
+                # The first capture branch refuses an unavailable shader and restores its own
+                # state before returning; it is pinned separately below.
+                execute = execute.replace(
+                    block(execute, "if (auto* capture = GBufferDiagnosticCapture::Current())"), "", 1)
             disabled = execute.index("glDisable(GL_CULL_FACE)")
             restored = execute.index("glEnable(GL_CULL_FACE)", disabled)
             active = execute[disabled:restored]
-            if name == "Water":
-                active = active.replace(block(active, "if (auto* capture = GBufferDiagnosticCapture::Current())"), "", 1)
             self.assertNotRegex(active, r"\breturn\b")
         for stage in stages[stages.index("lighting"):stages.index("particles")]:
             execute = block(pipeline, f"void RenderPipeline::execute_stage_{stage}(")
@@ -7698,6 +7701,44 @@ class ScenarioGeometryMaskWiringTests(unittest.TestCase):
         self.assertIn('glGetUniformLocation(static_cast<GLuint>(visibility_program), "u_model")', replay)
         self.assertIn("glUniformMatrix4fv(model_location", replay)
         self.assertNotIn('m_water_shader->setMat4("u_model"', replay)
+
+    def test_refusals_never_throw_and_every_producer_reports_missing_coverage(self):
+        water = read(CLIENT / "rendering/passes/WaterPass.cpp")
+        execute = block(water, "WaterDrawStats WaterPass::execute(")
+        self.assertNotIn("std::runtime_error", execute)
+        self.assertNotIn("throw ", execute)
+        refusal_branch = block(execute, "if (!draw_shader || !draw_shader->IsValid())")
+        self.assertLess(refusal_branch.index("glDepthMask(GL_TRUE);"), refusal_branch.index("return stats;"))
+        self.assertLess(refusal_branch.index("glDisable(GL_BLEND);"), refusal_branch.index("return stats;"))
+        self.assertLess(refusal_branch.index("glEnable(GL_CULL_FACE);"), refusal_branch.index("return stats;"))
+        for reason in ("water_shader_unavailable", "water_submission_transform_unavailable",
+                       "water_submission_chunk_unavailable"):
+            self.assertIn(reason, execute)
+        refused = execute[execute.index("if (!refusal.empty())"):]
+        self.assertLess(refused.index("capture->unsupported("),
+                        refused.index("capture->clear_current_identity()"))
+        self.assertLess(refused.index("capture->clear_current_identity()"),
+                        refused.index("capture->write_current("))
+        waterfall = read(CLIENT / "rendering/passes/WaterfallPass.cpp")
+        self.assertIn('"waterfall_shader_unavailable"', waterfall)
+        self.assertIn("AnyLiveSheet(m_live_factors)", waterfall)
+        glass = read(CLIENT / "rendering/passes/GlassOitPass.cpp")
+        self.assertIn("class PaneCoverageRefusal", glass)
+        self.assertIn('"glass_accumulation_unavailable"', glass)
+        accum = block(glass, "execute_accum(")
+        self.assertLess(accum.index("PaneCoverageRefusal pane_coverage;"),
+                        accum.index("pane_coverage.disarm();"))
+
+    def test_variant_budget_covers_every_producer_variant_call_site(self):
+        header = read(CLIENT / "rendering/GBufferTargets.h")
+        self.assertIn("static constexpr std::size_t kMaxVariants = 16;", header)
+        sites = 0
+        for path in sorted((CLIENT / "rendering/passes").glob("*.cpp")):
+            sites += read(path).count("capture->variant(")
+        # Each call site is one distinct producer variant at most, so the combined producer set
+        # always fits under the bounded budget.
+        self.assertEqual(sites, 12)
+        self.assertLessEqual(sites, 16)
 
     def test_remaining_capture_consumers_require_matching_masks(self):
         capture = read(CLIENT / "core/ScenarioRunnerCapture.cpp")

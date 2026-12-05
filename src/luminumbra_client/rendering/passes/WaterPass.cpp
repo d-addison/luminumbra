@@ -20,7 +20,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
-#include <stdexcept>
+#include <string_view>
 
 namespace Luminumbra::Rendering {
 
@@ -232,9 +232,14 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
     std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;
     if (auto* capture = GBufferDiagnosticCapture::Current()) {
         if (!draw_shader || !draw_shader->IsValid()) {
+            // Refuse coverage and leave the pass the way a normal exit does. Throwing here would
+            // skip the state restore below and abort the whole water pass.
             capture->unsupported(
                 "water_shader_unavailable", 0, DiagnosticOwnership::Live, DiagnosticPass::Forward);
-            throw std::runtime_error("Water diagnostic shader is unavailable");
+            glDepthMask(GL_TRUE);
+            glDisable(GL_BLEND);
+            glEnable(GL_CULL_FACE);
+            return stats;
         }
         // Only submitted water needs a contributor plane. Scan at most the prepared draw list,
         // only while capturing, using the same count conversion as the draw loop.
@@ -345,14 +350,14 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
             constexpr std::array<int, 3> sizes{CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
             glm::mat4 translated(1.0f);
             translated[3] = item.model[3];
+            // A refused submission records unsupported coverage and still draws. It writes no
+            // identity (the draw must not inherit the previous one) and never throws, so the
+            // original draw and the state restore below are unaffected.
+            std::string_view refusal;
             if (item.model != translated || item.model[3].w != 1.0f) {
-                capture->unsupported("water_submission_transform_unavailable",
-                                     0,
-                                     DiagnosticOwnership::Live,
-                                     DiagnosticPass::Forward);
-                throw std::runtime_error("Water diagnostic input is not a chunk translation");
+                refusal = "water_submission_transform_unavailable";
             }
-            for (int axis = 0; axis < 3; ++axis) {
+            for (int axis = 0; axis < 3 && refusal.empty(); ++axis) {
                 const auto index = static_cast<std::size_t>(axis);
                 const double coordinate = static_cast<double>(item.model[3][axis]) / sizes[index];
                 if (!std::isfinite(coordinate) || std::trunc(coordinate) != coordinate ||
@@ -360,26 +365,30 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
                     coordinate <= -16777216.0 || coordinate >= 16777216.0 ||
                     coordinate < std::numeric_limits<std::int32_t>::min() ||
                     coordinate > std::numeric_limits<std::int32_t>::max()) {
-                    capture->unsupported("water_submission_chunk_unavailable",
-                                         0,
-                                         DiagnosticOwnership::Live,
-                                         DiagnosticPass::Forward);
-                    throw std::runtime_error("Water diagnostic chunk is not exactly representable");
+                    refusal = "water_submission_chunk_unavailable";
+                    break;
                 }
                 chunk[index] = static_cast<std::int32_t>(coordinate);
             }
-            // At most three int32 coordinates and one uint32 count: under 96 bytes.
-            const std::string mesh_key = "water/chunk/" + std::to_string(chunk[0]) + "/" +
-                                         std::to_string(chunk[1]) + "/" + std::to_string(chunk[2]) +
-                                         "/indices/" + std::to_string(item.element_count);
-            capture->write_current({.mesh_path = {},
-                                    .shader_variant = "water",
-                                    .chunk = chunk,
-                                    .lod = 0,
-                                    .ownership = DiagnosticOwnership::Live,
-                                    .pass = DiagnosticPass::Forward,
-                                    .provenance = DiagnosticProvenance::Mesh,
-                                    .generated_mesh = mesh_key});
+            if (!refusal.empty()) {
+                capture->unsupported(
+                    refusal, 0, DiagnosticOwnership::Live, DiagnosticPass::Forward);
+                capture->clear_current_identity();
+            } else {
+                // At most three int32 coordinates and one uint32 count: under 96 bytes.
+                const std::string mesh_key = "water/chunk/" + std::to_string(chunk[0]) + "/" +
+                                             std::to_string(chunk[1]) + "/" +
+                                             std::to_string(chunk[2]) + "/indices/" +
+                                             std::to_string(item.element_count);
+                capture->write_current({.mesh_path = {},
+                                        .shader_variant = "water",
+                                        .chunk = chunk,
+                                        .lod = 0,
+                                        .ownership = DiagnosticOwnership::Live,
+                                        .pass = DiagnosticPass::Forward,
+                                        .provenance = DiagnosticProvenance::Mesh,
+                                        .generated_mesh = mesh_key});
+            }
         }
         glBindVertexArray(item.vao_id);
         Luminumbra::Rendering::AttributedGl::Submit(glDrawElements,
