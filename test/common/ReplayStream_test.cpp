@@ -2920,7 +2920,8 @@ TEST_F(ReplayStreamTest, FixtureRootIsExclusivelyReservedAndOutlivesItsRecorders
     const auto working_directories = [&root] {
         std::size_t count = 0;
         for (const auto& entry : fs::directory_iterator(root))
-            count += entry.path().filename().string().starts_with("lockstep-recording-") ? 1 : 0;
+            if (entry.path().filename().string().starts_with("lockstep-recording-"))
+                ++count;
         return count;
     };
     const auto before = working_directories();

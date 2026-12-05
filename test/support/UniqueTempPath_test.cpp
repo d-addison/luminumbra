@@ -158,16 +158,16 @@ TEST(UniqueTempPath, NonDirectoryParentRefusesWithoutRemovingTheOccupant) {
 // reserve their fixture roots, never share a directory. Failures are collected
 // on the worker threads and asserted on the test thread.
 TEST(UniqueTempPath, ConcurrentSamePrefixReservationsAreDisjoint) {
-    constexpr int kThreads = 8;
-    constexpr int kPerThread = 8;
+    constexpr std::size_t kThreads = 8;
+    constexpr std::size_t kPerThread = 8;
     std::vector<std::vector<fs::path>> roots(kThreads);
     std::vector<std::string> failures(kThreads);
     {
         std::vector<std::thread> threads;
-        for (int index = 0; index < kThreads; ++index) {
+        for (std::size_t index = 0; index < kThreads; ++index) {
             threads.emplace_back([&, index] {
                 try {
-                    for (int count = 0; count < kPerThread; ++count) {
+                    for (std::size_t count = 0; count < kPerThread; ++count) {
                         roots[index].push_back(Luminumbra::TestSupport::CreateUniqueTempDirectory(
                             "luminumbra-temp-concurrent-"));
                     }
@@ -180,15 +180,15 @@ TEST(UniqueTempPath, ConcurrentSamePrefixReservationsAreDisjoint) {
             thread.join();
     }
     std::set<fs::path> distinct;
-    for (int index = 0; index < kThreads; ++index) {
+    for (std::size_t index = 0; index < kThreads; ++index) {
         EXPECT_TRUE(failures[index].empty()) << failures[index];
-        EXPECT_EQ(roots[index].size(), static_cast<std::size_t>(kPerThread));
+        EXPECT_EQ(roots[index].size(), kPerThread);
         for (const auto& root : roots[index]) {
             EXPECT_TRUE(fs::is_directory(root)) << root;
             distinct.insert(root);
         }
     }
-    EXPECT_EQ(distinct.size(), static_cast<std::size_t>(kThreads * kPerThread));
+    EXPECT_EQ(distinct.size(), kThreads * kPerThread);
     for (const auto& root : distinct) {
         std::error_code cleanup;
         fs::remove_all(root, cleanup);
