@@ -487,8 +487,10 @@ bool RunWorldVisualSweep(const WorldVisualSweepDeps& deps) {
             const glm::mat4 viewproj =
                 camera->GetProjectionMatrix(proj_w, proj_h) * camera->GetViewMatrix();
             const auto projected = ProjectLightningBolt(bolt, viewproj, lstate.pulse_intensity);
-            const auto margin = LiveBoltViewMargin(
-                lstate.bolt_width_ndc, lstate.bolt_glow_ndc, static_cast<float>(proj_w) / proj_h);
+            const auto margin =
+                LiveBoltViewMargin(lstate.bolt_width_ndc,
+                                   lstate.bolt_glow_ndc,
+                                   static_cast<float>(proj_w) / static_cast<float>(proj_h));
             auto composed =
                 ComposeLiveStrikes(std::span(&projected, 1), kMaxBoltSegmentPoints, margin);
             lstate.bolt_points_ndc = std::move(composed.points);

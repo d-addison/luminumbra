@@ -549,7 +549,7 @@ bool derive_assembly_water(World::FarLodTile& tile,
                                 b = World::DequantizeFarLodSdf(next->second);
                     if (a <= 0.0f && b > 0.0f) {
                         top = static_cast<float>(it->first) +
-                              (-a / (b - a)) * (next->first - it->first);
+                              (-a / (b - a)) * static_cast<float>(next->first - it->first);
                         crossing = true;
                     }
                 }

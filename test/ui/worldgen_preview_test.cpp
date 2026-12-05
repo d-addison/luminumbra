@@ -130,7 +130,7 @@ Luminumbra::Systems::TerrainGenParams FixedCandidate() {
 std::vector<unsigned char> ReadTarget(const Luminumbra::Client::WorldgenPreview& preview) {
     const int w = preview.target_width();
     const int h = preview.target_height();
-    std::vector<unsigned char> px(static_cast<std::size_t>(w) * h * 4u);
+    std::vector<unsigned char> px(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
     glBindTexture(GL_TEXTURE_2D, preview.color_texture());
     glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
     glBindTexture(GL_TEXTURE_2D, 0);
