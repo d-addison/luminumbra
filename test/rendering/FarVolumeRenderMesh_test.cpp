@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <glm/geometric.hpp>
+#include <glm/trigonometric.hpp>
 #include <limits>
 
 namespace {
@@ -30,9 +32,7 @@ void ExpectSameOutput(const FarVolumeRenderMesh& actual, const FarVolumeRenderMe
     EXPECT_EQ(actual.content, expected.content);
     ASSERT_EQ(actual.vertices.size(), expected.vertices.size());
     for (std::size_t i = 0; i < actual.vertices.size(); ++i) {
-        EXPECT_EQ(actual.vertices[i].position, expected.vertices[i].position);
-        EXPECT_EQ(actual.vertices[i].normal, expected.vertices[i].normal);
-        EXPECT_EQ(actual.vertices[i].material_id, expected.vertices[i].material_id);
+        EXPECT_EQ(actual.vertices[i], expected.vertices[i]);
     }
     EXPECT_EQ(actual.indices, expected.indices);
     ASSERT_EQ(actual.bounds.has_value(), expected.bounds.has_value());
@@ -60,12 +60,25 @@ TEST(FarVolumeRenderMesh, PreservesRelativeSharedGeometryNormalsAndMaterial) {
     EXPECT_EQ(output.origin_meters, source.origin_meters);
     EXPECT_EQ(output.sampled_max_meters, source.sampled_max_meters);
     ASSERT_EQ(output.vertices.size(), 4u);
-    EXPECT_EQ(output.indices, source.indices);
-    EXPECT_EQ(output.vertices[0].position, Vec3(0, 0, 0));
-    EXPECT_EQ(output.vertices[2].position, Vec3(4, 4, 0));
-    EXPECT_EQ(output.vertices[1].normal, Vec3(.6f, .8f, 0));
-    EXPECT_EQ(output.vertices[2].normal, Vec3(0, .8f, .6f));
-    EXPECT_EQ(output.vertices[2].material_id, 6u);
+    ASSERT_EQ(output.indices.size(), source.indices.size());
+    for (std::size_t i = 0; i < source.indices.size(); ++i) {
+        const auto& original = source.vertices[source.indices[i]];
+        const auto& encoded = output.vertices[output.indices[i]];
+        EXPECT_EQ(DecodeFarTilePosition(encoded, 512),
+                  Vec3(original.position[0], original.position[1], original.position[2]));
+        const auto decoded = DecodeFarTileNormal(encoded);
+        EXPECT_GT(
+            glm::dot(decoded, Vec3(original.normal[0], original.normal[1], original.normal[2])),
+            std::cos(glm::radians(1.0f)));
+        EXPECT_EQ(encoded.material, original.material);
+    }
+    EXPECT_EQ(DecodeFarTilePosition(output.vertices[output.indices[0]], 512), Vec3(0, 0, 0));
+    EXPECT_EQ(DecodeFarTilePosition(output.vertices[output.indices[2]], 512), Vec3(4, 4, 0));
+    EXPECT_GT(glm::dot(DecodeFarTileNormal(output.vertices[output.indices[1]]), Vec3(.6f, .8f, 0)),
+              std::cos(glm::radians(1.0f)));
+    EXPECT_GT(glm::dot(DecodeFarTileNormal(output.vertices[output.indices[2]]), Vec3(0, .8f, .6f)),
+              std::cos(glm::radians(1.0f)));
+    EXPECT_EQ(output.vertices[output.indices[2]].material, 6u);
     ASSERT_TRUE(output.bounds);
     if (output.bounds) {
         EXPECT_EQ(output.bounds->min, Vec3(0, 0, 0));
@@ -97,9 +110,9 @@ TEST(FarVolumeRenderMesh, RefusalAtEveryAdmissionPreservesPriorOutputAndLease) {
 
 TEST(FarVolumeRenderMesh, ReplacementPeakIncludesPriorAndNewBuffers) {
     const auto source = RenderSource();
-    const auto bytes = source.vertices.size() * sizeof(VoxelVertex) +
+    const auto bytes = source.vertices.size() * sizeof(FarTileVertex) +
                        source.indices.size() * sizeof(std::uint32_t);
-    FarVolumeMemoryPool pool(bytes);
+    FarVolumeMemoryPool pool(bytes + 4 * 12 + 6 * 8 + 2 * 5);
     FarVolumeMemoryLease retained(pool);
     FarVolumeRenderMesh output;
     ASSERT_TRUE(AdaptFarVolumeRenderMesh(source, bytes, {&pool, &retained, nullptr}, output));

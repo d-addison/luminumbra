@@ -423,7 +423,8 @@ TEST_F(FarWorldShadowGl, ProductionGBufferPreservesMaterialBytesAndTagsWaterAndA
     std::array<float, 256 * 4 * 4> lut{};
     const GLuint material_lut = Texture(GL_TEXTURE_2D, GL_RGBA32F, GL_RGBA, lut.data(), 256, 4);
     const GLuint arrays = Texture(GL_TEXTURE_2D_ARRAY, GL_RGBA8, GL_RGBA, nullptr);
-    // Match the production VBO's seven-word VoxelVertex stride: the fragment
+    // The ordinary inputs retain their float layout; compact ladder inputs
+    // use the production three-word stride. The fragment
     // shader reads positions from this same store through SSBO binding 5.
     const std::array<Luminumbra::VoxelVertex, 3> triangle{{
         {{-200, -200, -200}, {0, 0, 1}, 0},
@@ -464,7 +465,7 @@ TEST_F(FarWorldShadowGl, ProductionGBufferPreservesMaterialBytesAndTagsWaterAndA
     camera.SelectFarWorldPlane(FarWorldMode::Ladder);
     const auto projection = camera.GetProjectionMatrix(1, 1);
     FarVolumeGlDriver driver;
-    const auto render = [&](Shader& shader, bool far, std::uint32_t id) {
+    const auto render = [&](Shader& shader, bool ladder_input, std::uint32_t id) {
         shader.use();
         Bind(shader, "u_materialLUT", 0, material_lut);
         const char* samplers[]{"u_terrainTextures",
@@ -480,11 +481,34 @@ TEST_F(FarWorldShadowGl, ProductionGBufferPreservesMaterialBytesAndTagsWaterAndA
         shader.setMat4("model", glm::mat4(1));
         shader.setMat3("normalMatrix", glm::mat3(1));
         shader.setMat3("u_normalViewMatrix", glm::mat3(1));
-        shader.setInt("u_farWorldLadder", far ? 1 : 0);
-        if (far)
+        shader.setInt("u_farWorldLadder", ladder_input ? 1 : 0);
+        if (ladder_input)
             shader.setFloat("u_farRayBiasMeters", 2);
         shader.setFloat("u_farOuterRadius", 1040);
         shader.setInt("u_forceFlat", 1);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        if (ladder_input) {
+            std::array<FarTileVertex, 3> compact{};
+            for (std::size_t index = 0; index < triangle.size(); ++index) {
+                const auto position = triangle[index].position + glm::vec3(256);
+                EXPECT_TRUE(EncodeFarTileVertex(
+                    {position.x, position.y, position.z}, {0, 0, 1}, 0, 1024, compact[index]));
+            }
+            glBufferData(GL_ARRAY_BUFFER, sizeof(compact), compact.data(), GL_STATIC_DRAW);
+            glVertexAttribPointer(
+                0, 3, GL_UNSIGNED_SHORT, GL_FALSE, sizeof(FarTileVertex), nullptr);
+            glVertexAttrib3f(1, 0, 1, 0);
+            shader.setFloat("u_farTileEdge", 1024);
+            shader.setVec3("u_farRelativeOrigin", glm::vec3(-256));
+            shader.setVec3("u_farWorldOrigin", glm::vec3(-256));
+            glUniform3i(glGetUniformLocation(shader.Id(), "u_farOriginChunk"), -16, -16, -16);
+        } else {
+            glBufferData(GL_ARRAY_BUFFER, sizeof(triangle), triangle.data(), GL_STATIC_DRAW);
+            glVertexAttribPointer(
+                0, 3, GL_FLOAT, GL_FALSE, sizeof(Luminumbra::VoxelVertex), nullptr);
+            glVertexAttrib3f(1, 0, 0, 1);
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(saved_array_buffer));
         glVertexAttribI1ui(2, id);
         glClearColor(0, 0, 0, 0);
         glClear(GL_COLOR_BUFFER_BIT);

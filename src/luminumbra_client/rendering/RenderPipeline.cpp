@@ -5956,7 +5956,8 @@ void RenderPipeline::upload_water_mesh(const ChunkMeshSnapshot& chunk,
     }
 
     FarVolumeGpuSizes checked_sizes;
-    if (!CheckFarVolumeGpuSizes(payload.vertices.size(), payload.indices.size(), checked_sizes) ||
+    if (!CheckFarVolumeGpuSizes(
+            payload.vertices.size(), payload.indices.size(), checked_sizes, sizeof(VoxelVertex)) ||
         glGetError() != GL_NO_ERROR) {
         m_last_mesh_upload_stats.water_upload_failures++;
         return;

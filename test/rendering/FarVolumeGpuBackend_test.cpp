@@ -221,7 +221,12 @@ struct FakeDriver : FarVolumeGpuDriver {
             bad_call = true;
         const bool integer = attribute == FarVolumeVertexAttribute::Material;
         vaos[vao].attributes[std::size_t(attribute)] = {
-            vbo, stride, offset, integer ? 1 : 3, integer, false};
+            vbo,
+            stride,
+            offset,
+            integer ? 1 : (attribute == FarVolumeVertexAttribute::Normal ? 2 : 3),
+            integer,
+            false};
     }
     bool DrawIndexed(std::int32_t count) noexcept override {
         Step(Call::Draw);
@@ -285,7 +290,7 @@ struct PooledDriver : FakeDriver {
                 vertex_bytes,
                 index_range.offset,
                 index_bytes,
-                static_cast<std::int32_t>(vertex_range.offset / sizeof(VoxelVertex))};
+                static_cast<std::int32_t>(vertex_range.offset / sizeof(FarTileVertex))};
         ++acquired;
         return true;
     }
@@ -319,10 +324,10 @@ struct PooledDriver : FakeDriver {
 FarVolumeRenderMesh Mesh() {
     FarVolumeRenderMesh mesh;
     mesh.content = World::FarVolumeContent::Mixed;
-    mesh.vertices = {{{0, 0, 0}, {0, 1, 0}, 7},
-                     {{1, 0, 0}, {0, 1, 0}, 11},
-                     {{1, 0, 1}, {0, 1, 0}, 13},
-                     {{0, 0, 1}, {0, 1, 0}, 17}};
+    mesh.vertices = {{{0, 0, 0}, {0, 0}, 7},
+                     {{1, 0, 0}, {0, 0}, 11},
+                     {{1, 0, 1}, {0, 0}, 13},
+                     {{0, 0, 1}, {0, 0}, 17}};
     mesh.indices = {0, 1, 2, 0, 2, 3};
     // Spare CPU capacity must not be counted or uploaded.
     mesh.vertices.reserve(32);
@@ -335,9 +340,7 @@ void ExpectSameInput(const FarVolumeRenderMesh& mesh, const FarVolumeRenderMesh&
     EXPECT_EQ(mesh.indices, before.indices);
     ASSERT_EQ(mesh.vertices.size(), before.vertices.size());
     for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
-        EXPECT_EQ(mesh.vertices[i].position, before.vertices[i].position);
-        EXPECT_EQ(mesh.vertices[i].normal, before.vertices[i].normal);
-        EXPECT_EQ(mesh.vertices[i].material_id, before.vertices[i].material_id);
+        EXPECT_EQ(mesh.vertices[i], before.vertices[i]);
     }
 }
 
@@ -358,7 +361,7 @@ TEST(FarVolumeGpuBackend, ExactStoresLayoutIndicesAndUniqueOwnership) {
     ASSERT_TRUE(resource);
     const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(resource.get());
     ASSERT_NE(allocation, nullptr);
-    EXPECT_EQ(resource->bytes(), 4 * sizeof(VoxelVertex) + 6 * sizeof(std::uint32_t));
+    EXPECT_EQ(resource->bytes(), 4 * sizeof(FarTileVertex) + 6 * sizeof(std::uint32_t));
     EXPECT_EQ(allocation->index_count(), 6);
     const auto vao = allocation->native_vao();
     const auto& state = driver.vaos[vao];
@@ -368,25 +371,25 @@ TEST(FarVolumeGpuBackend, ExactStoresLayoutIndicesAndUniqueOwnership) {
     ASSERT_NE(vbo, 0u);
     ASSERT_NE(ebo, 0u);
     EXPECT_NE(vbo, ebo);
-    EXPECT_EQ(driver.buffers[vbo].bytes, 4 * sizeof(VoxelVertex));
+    EXPECT_EQ(driver.buffers[vbo].bytes, 4 * sizeof(FarTileVertex));
     EXPECT_EQ(driver.buffers[ebo].bytes, 6 * sizeof(std::uint32_t));
     EXPECT_EQ(std::memcmp(driver.buffers[vbo].data.data(),
                           mesh.vertices.data(),
-                          mesh.vertices.size() * sizeof(VoxelVertex)),
+                          mesh.vertices.size() * sizeof(FarTileVertex)),
               0);
     EXPECT_EQ(std::memcmp(driver.buffers[ebo].data.data(),
                           mesh.indices.data(),
                           mesh.indices.size() * sizeof(std::uint32_t)),
               0);
-    const std::array<std::size_t, 3> offsets = {offsetof(VoxelVertex, position),
-                                                offsetof(VoxelVertex, normal),
-                                                offsetof(VoxelVertex, material_id)};
+    const std::array<std::size_t, 3> offsets = {offsetof(FarTileVertex, position),
+                                                offsetof(FarTileVertex, normal),
+                                                offsetof(FarTileVertex, material)};
     for (std::size_t i = 0; i < 3; ++i) {
         const auto& attribute = state.attributes[i];
         EXPECT_EQ(attribute.vbo, vbo);
-        EXPECT_EQ(attribute.stride, sizeof(VoxelVertex));
+        EXPECT_EQ(attribute.stride, sizeof(FarTileVertex));
         EXPECT_EQ(attribute.offset, offsets[i]);
-        EXPECT_EQ(attribute.components, i == 2 ? 1 : 3);
+        EXPECT_EQ(attribute.components, i == 2 ? 1 : (i == 1 ? 2 : 3));
         EXPECT_EQ(attribute.integer, i == 2);
         EXPECT_TRUE(attribute.enabled);
     }
@@ -540,10 +543,25 @@ TEST(FarVolumeGpuBackend, InvalidGeometryDoesNotEvenQueryDriver) {
     }
 }
 
+TEST(FarVolumeGpuBackend, ChunkWaterKeepsFloatStrideAndInvalidStridePreservesOutput) {
+    FarVolumeGpuSizes sizes;
+    ASSERT_TRUE(CheckFarVolumeGpuSizes(4, 6, sizes, sizeof(VoxelVertex)));
+    EXPECT_EQ(sizes.vertex_bytes, 112u);
+    EXPECT_EQ(sizes.total_bytes, 136u);
+    EXPECT_FALSE(CheckFarVolumeGpuSizes(4, 6, sizes, 0));
+    EXPECT_EQ(sizes.vertex_bytes, 112u);
+    EXPECT_EQ(sizes.total_bytes, 136u);
+    EXPECT_FALSE(CheckFarVolumeGpuSizes(4, 6, sizes, std::numeric_limits<std::uint64_t>::max()));
+    EXPECT_EQ(sizes.total_bytes, 136u);
+    ASSERT_TRUE(CheckFarVolumeGpuSizes(4, 6, sizes));
+    EXPECT_EQ(sizes.vertex_bytes, 48u);
+    EXPECT_EQ(sizes.total_bytes, 72u);
+}
+
 TEST(FarVolumeGpuBackend, PureCountChecksCoverOverflowSignedLimitsAndTriangles) {
     FarVolumeGpuSizes sizes;
     ASSERT_TRUE(CheckFarVolumeGpuSizes(4, 6, sizes));
-    EXPECT_EQ(sizes.vertex_bytes, 4 * sizeof(VoxelVertex));
+    EXPECT_EQ(sizes.vertex_bytes, 4 * sizeof(FarTileVertex));
     EXPECT_EQ(sizes.index_bytes, 6 * sizeof(std::uint32_t));
     EXPECT_EQ(sizes.total_bytes, sizes.vertex_bytes + sizes.index_bytes);
     const auto maximum = std::numeric_limits<std::uint64_t>::max();
@@ -552,18 +570,18 @@ TEST(FarVolumeGpuBackend, PureCountChecksCoverOverflowSignedLimitsAndTriangles) 
     EXPECT_FALSE(CheckFarVolumeGpuSizes(0, 3, sizes));
     EXPECT_FALSE(CheckFarVolumeGpuSizes(3, 0, sizes));
     EXPECT_FALSE(CheckFarVolumeGpuSizes(3, 4, sizes));
-    EXPECT_FALSE(CheckFarVolumeGpuSizes(maximum / sizeof(VoxelVertex) + 1, 3, sizes));
+    EXPECT_FALSE(CheckFarVolumeGpuSizes(maximum / sizeof(FarTileVertex) + 1, 3, sizes));
     EXPECT_FALSE(CheckFarVolumeGpuSizes(3, maximum, sizes));
     const auto largest_indices = maximum / sizeof(std::uint32_t);
     EXPECT_FALSE(CheckFarVolumeGpuSizes(
-        maximum / sizeof(VoxelVertex), largest_indices - largest_indices % 3, sizes));
-    EXPECT_FALSE(CheckFarVolumeGpuSizes(store_max / sizeof(VoxelVertex) + 1, 3, sizes));
+        maximum / sizeof(FarTileVertex), largest_indices - largest_indices % 3, sizes));
+    EXPECT_FALSE(CheckFarVolumeGpuSizes(store_max / sizeof(FarTileVertex) + 1, 3, sizes));
     const auto oversized_indices = store_max / sizeof(std::uint32_t) + 1;
     EXPECT_FALSE(
         CheckFarVolumeGpuSizes(3, oversized_indices + (3 - oversized_indices % 3) % 3, sizes));
     FarVolumeGpuSizes large_vertices;
     EXPECT_EQ(CheckFarVolumeGpuSizes(count_max + 1, 3, large_vertices),
-              count_max + 1 <= store_max / sizeof(VoxelVertex));
+              count_max + 1 <= store_max / sizeof(FarTileVertex));
     EXPECT_FALSE(CheckFarVolumeGpuSizes(3, count_max + 2, sizes));
     // Refusal leaves the previous checked result unchanged.
     EXPECT_EQ(sizes.index_count, 6);
@@ -726,25 +744,25 @@ TEST(FarVolumeGpuBackend, OwnedSubmissionCannotAcquireZeroCountAllocation) {
 }
 
 TEST(FarTileRangeAllocator, GranulesCapacityRoundingAndRefusals) {
-    EXPECT_EQ(FarTilePoolGranule(28, 256), 1792u);
+    EXPECT_EQ(FarTilePoolGranule(sizeof(FarTileVertex), 256), 768u);
     EXPECT_EQ(FarTilePoolGranule(4, 256), 256u);
     EXPECT_EQ(FarTilePoolGranule(0, 256), 0u);
-    EXPECT_EQ(FarTilePoolGranule(28, 0), 0u);
+    EXPECT_EQ(FarTilePoolGranule(sizeof(FarTileVertex), 0), 0u);
     const auto maximum = std::numeric_limits<std::uint64_t>::max();
     EXPECT_EQ(FarTilePoolGranule(maximum, 2), 0u);
-    FarTileRangeAllocator allocator(1792 * 3 + 1, 1792, 8);
-    EXPECT_EQ(allocator.capacity_bytes(), 1792u * 3);
+    FarTileRangeAllocator allocator(768 * 3 + 1, 768, 8);
+    EXPECT_EQ(allocator.capacity_bytes(), 768u * 3);
     FarTileRange unchanged{99, 77};
     EXPECT_FALSE(allocator.Allocate(0, unchanged));
-    EXPECT_FALSE(allocator.Allocate(1792 * 3 + 1, unchanged));
+    EXPECT_FALSE(allocator.Allocate(768 * 3 + 1, unchanged));
     EXPECT_FALSE(allocator.Allocate(maximum, unchanged));
     EXPECT_EQ(unchanged.offset, 99u);
     EXPECT_EQ(unchanged.bytes, 77u);
     std::array<FarTileRange, 3> ranges{};
     for (auto& range : ranges) {
-        ASSERT_TRUE(allocator.Allocate(28, range));
-        EXPECT_EQ(range.offset % 1792, 0u);
-        EXPECT_EQ(range.bytes, 28u);
+        ASSERT_TRUE(allocator.Allocate(sizeof(FarTileVertex), range));
+        EXPECT_EQ(range.offset % 768, 0u);
+        EXPECT_EQ(range.bytes, sizeof(FarTileVertex));
     }
     EXPECT_EQ(allocator.used_bytes(), allocator.capacity_bytes());
     EXPECT_EQ(allocator.largest_free_bytes(), 0u);
@@ -883,7 +901,7 @@ TEST(FarVolumeGpuBackend, PooledUploadChargeParityHasNoObjectsAndReusesReleasedS
         ASSERT_TRUE(allocation->pooled());
         EXPECT_EQ(resource->bytes(), reference->bytes());
         EXPECT_EQ(resource->bytes(),
-                  mesh.vertices.size() * sizeof(VoxelVertex) +
+                  mesh.vertices.size() * sizeof(FarTileVertex) +
                       mesh.indices.size() * sizeof(std::uint32_t));
         EXPECT_EQ(allocation->native_vao(), 0u);
         EXPECT_EQ(allocation->native_vbo(), 0u);
@@ -1015,7 +1033,7 @@ TEST(FarVolumeGpuBackend, AdmissionChargesUnalignedLogicalBytesAndReturnsThemOnR
         return;
     }
     ASSERT_EQ(completion->status(), FarVolumeBuildStatus::Ready);
-    const auto logical_bytes = completion->mesh().vertices.size() * sizeof(VoxelVertex) +
+    const auto logical_bytes = completion->mesh().vertices.size() * sizeof(FarTileVertex) +
                                completion->mesh().indices.size() * sizeof(std::uint32_t);
     std::array<std::uint64_t, 2> charges{};
     for (std::size_t mode = 0; mode < charges.size(); ++mode) {

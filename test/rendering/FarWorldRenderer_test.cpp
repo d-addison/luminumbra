@@ -1571,8 +1571,7 @@ TEST(FarWorldRenderer, CheckedDrawRejectsForeignBackendAndRestoresBindingsOnFail
     Driver driver(state), other(other_state);
     FarVolumeRenderMesh mesh;
     mesh.content = FarVolumeContent::Mixed;
-    mesh.vertices = {
-        {{0, 0, 0}, {0, 1, 0}, 7}, {{1, 0, 0}, {0, 1, 0}, 7}, {{0, 0, 1}, {0, 1, 0}, 7}};
+    mesh.vertices = {{{0, 0, 0}, {0, 0}, 7}, {{1, 0, 0}, {0, 0}, 7}, {{0, 0, 1}, {0, 0}, 7}};
     mesh.indices = {0, 1, 2};
     auto allocation = UploadFarVolumeGpu(mesh, driver);
     ASSERT_NE(allocation, nullptr);
