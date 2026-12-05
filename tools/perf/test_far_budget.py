@@ -429,6 +429,7 @@ class FarBudgetTests(unittest.TestCase):
             # Only the default world has a verified identity and no open dependency.
             ready = cell['world'] == 'default'
             self.assertEqual(not reasons, ready, (cell['id'], reasons))
+            self.assertEqual(len(budget.fixture_identity(world)), 64)
 
     def test_placeholder_identities_are_blocked_and_never_ready(self):
         matrix = budget.load_matrix()
@@ -460,7 +461,6 @@ class FarBudgetTests(unittest.TestCase):
             world['blocked_by'] = None
             with self.subTest(world=world_id, real=True):
                 budget.validate_matrix(broken)
-            self.assertEqual(len(budget.fixture_identity(world)), 64)
 
     def test_fixture_hash_covers_dependencies_and_metadata(self):
         world = budget.load_matrix()['worlds'][0]
