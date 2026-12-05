@@ -463,6 +463,10 @@ def md(report):
 UNSUPPORTED_BAND_INPUTS = ("horizon_glow", "horizon_row_step_excess")
 
 
+# Boolean frame-record flags that owe band checks; the producer always writes true or false.
+BAND_COVERAGE_FLAGS = ("horizon_band_unsupported", "horizon_band_unjudged")
+
+
 def owed_band_checks(records):
     """Band checks that the frame records oblige a time-lapse verdict to carry."""
     unsupported = any(record.get("horizon_band_unsupported") is True for record in records)
@@ -486,6 +490,11 @@ def read_native_verdict(path):
     if records is not None and (not isinstance(records, list)
                                 or any(not isinstance(record, dict) for record in records)):
         raise ValueError("native verdict frame_records must be objects in an array")
+    # Coverage flags gate which band checks are owed, so only real booleans are accepted: a
+    # truthy non-boolean such as 1 would otherwise be ignored and let strict omit the checks.
+    if any(key in record and not isinstance(record[key], bool)
+           for record in records or () for key in BAND_COVERAGE_FLAGS):
+        raise ValueError("native verdict horizon band coverage flags must be booleans")
     twilight = next((check for check in checks if check.get("id") == "twilight_cliff"), {})
     known = {}
     for check in checks:
