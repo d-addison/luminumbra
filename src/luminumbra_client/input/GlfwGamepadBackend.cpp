@@ -9,18 +9,26 @@ namespace {
 // Bumped on every connect or disconnect of a GLFW joystick slot. GLFW reuses the lowest free
 // slot, so a pad unplugged and another plugged in between two polls still looks "present" in
 // the same slot; the generation is what tells the two connections apart.
-std::array<std::atomic<std::uint32_t>, GLFW_JOYSTICK_LAST + 1> g_slotGeneration{};
-
-std::uint32_t SlotGeneration(int jid) {
-    return g_slotGeneration[static_cast<std::size_t>(jid)].load(std::memory_order_relaxed);
+// Function-local statics, not namespace-scope mutable globals (clang-tidy
+// cppcoreguidelines-avoid-non-const-global-variables); GLFW's C callback still needs shared state.
+std::array<std::atomic<std::uint32_t>, GLFW_JOYSTICK_LAST + 1>& SlotGenerations() {
+    static std::array<std::atomic<std::uint32_t>, GLFW_JOYSTICK_LAST + 1> generations{};
+    return generations;
 }
 
-GLFWjoystickfun g_previousJoystickCallback = nullptr;
+std::uint32_t SlotGeneration(int jid) {
+    return SlotGenerations()[static_cast<std::size_t>(jid)].load(std::memory_order_relaxed);
+}
+
+GLFWjoystickfun& PreviousJoystickCallback() {
+    static GLFWjoystickfun previous = nullptr;
+    return previous;
+}
 
 void OnGlfwJoystick(int jid, int event) {
     NoteGlfwJoystickEvent(jid, event);
-    if (g_previousJoystickCallback)
-        g_previousJoystickCallback(jid, event);
+    if (const GLFWjoystickfun previous = PreviousJoystickCallback())
+        previous(jid, event);
 }
 
 constexpr std::array<int, kGamepadPhysicalButtonCount> kGlfwButtons = {
@@ -75,7 +83,7 @@ void NoteGlfwJoystickEvent(int jid, int event) {
     if (jid < GLFW_JOYSTICK_1 || jid > GLFW_JOYSTICK_LAST)
         return;
     if (event == GLFW_CONNECTED || event == GLFW_DISCONNECTED)
-        g_slotGeneration[static_cast<std::size_t>(jid)].fetch_add(1, std::memory_order_relaxed);
+        SlotGenerations()[static_cast<std::size_t>(jid)].fetch_add(1, std::memory_order_relaxed);
 }
 
 GlfwGamepadBackend::GlfwGamepadBackend(GlfwGamepadReader reader)
@@ -91,7 +99,7 @@ GamepadRawState GlfwGamepadBackend::Poll() {
         // A second backend instance must not chain the hook to itself (endless recursion).
         const GLFWjoystickfun previous = glfwSetJoystickCallback(OnGlfwJoystick);
         if (previous != OnGlfwJoystick)
-            g_previousJoystickCallback = previous;
+            PreviousJoystickCallback() = previous;
         m_callbackInstalled = true;
     }
     const auto read = [&](int jid, GLFWgamepadstate& out) {
