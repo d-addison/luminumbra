@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate target compile commands without compiling, linking or fetching."""
 
+import ast
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,9 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
+# A real configure runs compiler detection; under parallel host load it exceeded 10 s (#1936).
+CONFIGURE_TIMEOUT_S = 300
+MIN_CONFIGURE_TIMEOUT_S = 120
 POLICY = Path('cmake/first_party_exceptions.cmake')
 
 
@@ -192,7 +196,8 @@ luminumbra_configure_first_party_target(warning_checked_test)
 ''')
             result = subprocess.run([cmake, '-G', 'Ninja', '-DCMAKE_MAKE_PROGRAM=' + ninja.as_posix(),
                                      '-S', str(root), '-B', str(root / 'build')],
-                                    capture_output=True, text=True, check=False, timeout=10)
+                                    capture_output=True, text=True, check=False,
+                                    timeout=CONFIGURE_TIMEOUT_S)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             commands = json.loads((root / 'build/compile_commands.json').read_text(encoding='utf-8'))
         return commands
@@ -263,6 +268,55 @@ luminumbra_configure_first_party_target(warning_checked_test)
             self.assertEqual(compiler_path('C'), compiler)
             self.assertEqual(compiler_path('CXX'), compiler)
             self.assertEqual(ninja_path(), ninja)
+
+
+def short_configure_timeouts(source, name='<source>'):
+    """Name each subprocess CMake configure call whose literal timeout is under the floor."""
+    tree = ast.parse(source, name)
+    constants = {target.id: node.value.value for node in ast.walk(tree)
+                 if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+                 for target in node.targets if isinstance(target, ast.Name)}
+    found = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == 'subprocess'
+                and node.args and isinstance(node.args[0], ast.List) and node.args[0].elts):
+            continue
+        argv = node.args[0].elts
+        head = argv[0]
+        label = head.id if isinstance(head, ast.Name) else getattr(head, 'value', '')
+        if not isinstance(label, str) or 'cmake' not in label.lower():
+            continue
+        if any(isinstance(arg, ast.Constant) and arg.value in ('--build', '--install', '-E', '-P')
+               for arg in argv[1:]):
+            continue
+        for keyword in node.keywords:
+            if keyword.arg != 'timeout':
+                continue
+            value = keyword.value
+            seconds = (value.value if isinstance(value, ast.Constant)
+                       else constants.get(value.id) if isinstance(value, ast.Name) else None)
+            if isinstance(seconds, (int, float)) and seconds < MIN_CONFIGURE_TIMEOUT_S:
+                found.append(f'{name}:{node.lineno}: CMake configure timeout {seconds}s')
+    return found
+
+
+class ConfigureTimeoutFloorTests(unittest.TestCase):
+    def test_detector_flags_short_literal_and_named_timeouts(self):
+        literal = "import subprocess\nsubprocess.run([cmake, '-S', 'a', '-B', 'b'], timeout=10)\n"
+        named = "import subprocess\nT = 30\nsubprocess.run(['cmake', '-S', 'a'], timeout=T)\n"
+        build = "import subprocess\nsubprocess.run([cmake, '--build', 'b'], timeout=10)\n"
+        self.assertEqual(len(short_configure_timeouts(literal)), 1)
+        self.assertEqual(len(short_configure_timeouts(named)), 1)
+        self.assertEqual(short_configure_timeouts(build), [])
+
+    def test_python_tests_give_cmake_configure_a_load_tolerant_timeout(self):
+        found = []
+        for base in (ROOT / 'tools', ROOT / 'test'):
+            for path in sorted(base.rglob('test_*.py')):
+                found += short_configure_timeouts(path.read_text(encoding='utf-8'),
+                                                  path.relative_to(ROOT).as_posix())
+        self.assertEqual(found, [])
 
 
 if __name__ == '__main__':

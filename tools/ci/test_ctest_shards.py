@@ -580,7 +580,7 @@ class CTestShardTests(unittest.TestCase):
         configured = subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-G", "Ninja",
                         "--trace-expand", "--trace-format=json-v1",
                         f"-DPython3_EXECUTABLE={sys.executable}"],
-                       check=True, capture_output=True, text=True, encoding="utf-8", timeout=10)
+                       check=True, capture_output=True, text=True, encoding="utf-8", timeout=300)
         cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
         self.assertNotRegex(cache, r"(?m)^CMAKE_(?:C|CXX)_COMPILER:")
         result = subprocess.run(["ctest", "--test-dir", str(build), "--show-only=json-v1"],
