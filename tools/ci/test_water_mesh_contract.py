@@ -34,6 +34,14 @@ class WaterSpecularContract(unittest.TestCase):
         self.assertIsNotNone(function)
         body = function[1]
         self.assertIn("vec3 half_sum = to_light + to_eye;", body)
+        # Evaluate the shipping guard threshold and exponent, not copies of them.
+        guard = re.search(r"if \(dot\(half_sum, half_sum\) < ([0-9.e+-]+)\)", body)
+        self.assertIsNotNone(guard)
+        self.guard_squared_length = float(guard[1])
+        exponent = re.search(r"pow\(max\(0\.0, dot\(surface_normal, half_vector\)\), ([0-9.]+)\)",
+                             body)
+        self.assertIsNotNone(exponent)
+        self.shininess = float(exponent[1])
         # The zero-length guard must return before normalize() sees the sum.
         self.assertIn("if (dot(half_sum, half_sum) < 1e-6) { return 0.0; }", body)
         self.assertLess(body.index("return 0.0;"), body.index("normalize(half_sum)"))
@@ -82,6 +90,53 @@ class WaterSpecularContract(unittest.TestCase):
                                                    0, places=12)
                         else:
                             self.assertLessEqual(self.dot(old, old), 1e-24)
+
+    def specular_power(self, normal, travel, view):
+        # Mirrors water_specular_power(): the shipping signs, then the shipping guard.
+        half_sum = tuple(self.light_sign * light + self.view_sign * eye
+                         for light, eye in zip(travel, view))
+        if self.dot(half_sum, half_sum) < self.guard_squared_length:
+            return 0.0
+        half = self.normalized(half_sum)
+        return max(0.0, self.dot(normal, half)) ** self.shininess
+
+    def test_degenerate_half_vector_has_no_highlight(self):
+        normal = (0, 1, 0)
+        travel = (0, -1, 0)
+        # Camera under the surface looking at the sun: surface-to-eye is exactly
+        # opposite surface-to-light, so the half vector sum vanishes.
+        opposed_view = tuple(-self.light_sign * self.view_sign * axis for axis in travel)
+        self.assertEqual(self.specular_power(normal, travel, opposed_view), 0.0)
+        # A residual inside the guard is still treated as degenerate.
+        root = math.sqrt(self.guard_squared_length)
+        inside = (0, opposed_view[1] + 0.5 * root * self.view_sign, 0)
+        self.assertEqual(self.specular_power(normal, travel, inside), 0.0)
+        # Just outside the guard the lobe is defined, finite and bounded.
+        outside = (0, opposed_view[1] + 2.0 * root * self.view_sign, 0)
+        value = self.specular_power(normal, travel, outside)
+        self.assertTrue(math.isfinite(value))
+        self.assertTrue(0.0 <= value <= 1.0)
+
+    def test_mirror_direction_peaks_and_back_facing_normal_is_dark(self):
+        travel = (-math.sqrt(.5), -math.sqrt(.5), 0)
+        # The surface-to-camera ray is the mirror of the light travel about the
+        # flat normal; the camera looks along its negation.
+        view = (-travel[0], travel[1], -travel[2])
+        self.assertAlmostEqual(self.specular_power((0, 1, 0), travel, view), 1.0, places=12)
+        self.assertEqual(self.specular_power((0, -1, 0), travel, view), 0.0)
+        # The half vector here is straight up, so a normal whose cosine to it is
+        # 0.99 reads exactly 0.99 ** 64 of the peak.
+        self.assertEqual(self.shininess, 64.0)
+        tilted_cosine = self.normalized((math.sqrt(1 - .99 ** 2), .99, 0))
+        self.assertAlmostEqual(self.specular_power(tilted_cosine, travel, view), .99 ** 64,
+                               places=12)
+        # Tilting the normal away from the half vector lowers the lobe monotonically.
+        previous = 1.0
+        for tilt in (.02, .05, .1, .2):
+            tilted = self.normalized((tilt, 1, 0))
+            current = self.specular_power(tilted, travel, view)
+            self.assertLess(current, previous)
+            previous = current
 
     def test_camera_away_from_the_sun_road_has_no_peak(self):
         travel = (-math.sqrt(.75), -.5, 0)
