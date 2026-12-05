@@ -528,14 +528,80 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                         replay.index("identity_session.ApplySystemConfig(systems_config);"))
         self.assertNotIn("SystemConfig::LoadFromFile(", replay)
 
-    def test_scenario_host_uses_runtime_defaults_unless_explicitly_overridden(self):
-        host = compact_cpp((ROOT / "src/luminumbra_client/core/scenarios/NetworkedSessionDriver.cpp")
-                           .read_text(encoding="utf-8"))
-        self.assertIn("m_impl->host_session->ApplySystemConfig("
-                      "config.systems_config_override?*config.systems_config_override:"
-                      "luminumbra::core::SystemConfig::LoadFromRuntimeRoot(config.root_path));", host)
-        self.assertNotIn('"data/common/systems.json"', host)
-        self.assertNotIn("SystemConfig::LoadFromFile(", host)
+    FORWARDING = ("m_impl->host_session->ApplySystemConfig("
+                  "client_session->AppliedSystemConfig());")
+
+    def assert_host_receives_client_configuration(self, driver):
+        begin = cpp_block(driver, "boolNetworkedSessionDriver::Begin(")
+        self.assertEqual(begin.count(self.FORWARDING), 1)
+        # The host world is created from the forwarded configuration, never before it, and the
+        # runtime defaults are not a substitute for the client's effective settings.
+        self.assertLess(begin.index(self.FORWARDING),
+                        begin.index("m_impl->host_session->CreateWorld("))
+        self.assertNotIn("LoadFromRuntimeRoot", begin)
+        self.assertNotIn("systems_config_override", begin)
+        self.assertNotIn('"data/common/systems.json"', begin)
+        self.assertNotIn("SystemConfig::LoadFromFile(", begin)
+
+    def test_scenario_host_receives_the_clients_effective_configuration(self):
+        driver = compact_cpp((ROOT / "src/luminumbra_client/core/scenarios/NetworkedSessionDriver.cpp")
+                             .read_text(encoding="utf-8"))
+        driver = driver.replace("bool NetworkedSessionDriver::Begin(",
+                                "boolNetworkedSessionDriver::Begin(")
+        self.assert_host_receives_client_configuration(driver)
+        mutations = (
+            driver.replace(self.FORWARDING, ""),
+            driver.replace(self.FORWARDING,
+                           "m_impl->host_session->ApplySystemConfig("
+                           "luminumbra::core::SystemConfig::LoadFromRuntimeRoot("
+                           "config.root_path));"),
+            driver.replace(self.FORWARDING, "m_impl->host_session->ApplySystemConfig("
+                                            "luminumbra::core::SystemConfig::Defaults());"),
+            # Forwarding after the host world exists is too late to select its recipe.
+            driver.replace(self.FORWARDING, "").replace(
+                "m_impl->host_session->LoadWorldState()",
+                self.FORWARDING + "m_impl->host_session->LoadWorldState()", 1),
+        )
+        for mutated in mutations:
+            with self.assertRaises(AssertionError):
+                self.assert_host_receives_client_configuration(mutated)
+        harness = compact_cpp((ROOT / "src/luminumbra_client/core/RuntimeScenarioHarness.h")
+                              .read_text(encoding="utf-8"))
+        drive = compact_cpp((ROOT / "src/luminumbra_client/core/ScenarioRunnerDrive.cpp")
+                            .read_text(encoding="utf-8"))
+        self.assertNotIn("systems_config_override",
+                         cpp_block(harness, "classNetworkedSessionDriver{"))
+        self.assertNotIn("net_cfg.systems_config_override", drive)
+
+    def test_forwarding_regression_drives_production_setup_with_params_overrides(self):
+        source = (ROOT / "test/performance/runtime_world_visual_validation_test.cpp").read_text(
+            encoding="utf-8")
+        anchor = ("TEST(NetworkedSessionDriverTest, "
+                  "ForwardsEffectiveConfigurationToHostThroughProductionSetup)")
+        body = cpp_block(source, anchor)
+        fixture = body[body.index('R"({'):body.index(')");')]
+        self.assertRegex(fixture, r'"active_regions"\s*:\s*\{\s*"enabled"\s*:\s*true')
+        sim = __import__("json").loads(fixture[len('R"('):])["sim"]
+        tuned = 0
+        for name, block in sim.items():
+            # SystemConfig reads tuning only inside params; a sibling of enabled is ignored.
+            self.assertEqual(set(block) - {"enabled", "params"}, set(), name)
+            tuned += bool(block.get("params"))
+        self.assertGreaterEqual(tuned, 2)
+        # The production setup path, with no replacement hooks and no direct config seam.
+        self.assertIn("driver.Begin(&client, config)", body)
+        self.assertIn("driver.StepAgreedTick()", body)
+        self.assertIn("config.hash_cadence_ticks = 1;", body)
+        self.assertIn("client.ApplySystemConfig(effective);", body)
+        self.assertNotIn("systems_config_override", body)
+        for hook in ("capture_hashes", "LockstepHooks", "apply_and_step", "hooks_template"):
+            self.assertNotIn(hook, body)
+        self.assertIn("ASSERT_NE(client.SystemConfigIdentity(), baseline.SystemConfigIdentity());",
+                      body)
+        self.assertIn('EXPECT_TRUE(artifact.at("in_sync_every_cadence").get<bool>());', body)
+        self.assertIn('artifact.at("host").at("world_hash"), artifact.at("client").at("world_hash")',
+                      body)
+        self.assertNotIn("config.systems_config_override", source)
 
     def test_ui_watchers_use_runtime_root(self):
         for extension in ("rml", "rcss"):
