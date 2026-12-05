@@ -4,6 +4,7 @@
 #include "../RenderingDefaults.h"
 #include "DebugViewPass.h"
 #include "core/Profiler.h"
+#include "core/StrictNumeric.h"
 #include "rendering/AttributedGl.h"
 
 #include "../EnvironmentBrdfLut.gen.h"
@@ -214,6 +215,8 @@ bool LightingPass::prepare_contributions(const RenderContext& ctx) {
         return false;
     }
     glBindTexture(GL_TEXTURE_2D, m_contribution_texture);
+    Luminumbra::Rendering::PassGl::label_gl_object(
+        GL_TEXTURE, m_contribution_texture, "lighting_pass.contribution_texture");
     glTexStorage2D(GL_TEXTURE_2D,
                    1,
                    GL_RGBA16F,
@@ -244,8 +247,6 @@ void LightingPass::init_shader(const std::filesystem::path& root_path) {
     m_lighting_shader =
         std::make_unique<Shader>((root_path / "res/shaders/lighting_pass.vert").string().c_str(),
                                  (root_path / "res/shaders/lighting_pass.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_lighting_shader ? m_lighting_shader->Id() : 0u, "shader.lighting");
 
     // validate the sampler bindings THIS pass
     // adopts in execute (the glActiveTexture+glBindTexture set above) against the
@@ -367,6 +368,10 @@ void LightingPass::reset_shader() {
     m_contribution_source_program = 0;
     reset_contributions();
     m_lighting_shader.reset();
+    // The overlay is in the shader roster, so shutdown must drop it for the roster to
+    // be empty afterwards. The next prewarm or strike builds it again.
+    m_lightning_overlay_shader.reset();
+    m_lightning_overlay_rejection.clear();
 }
 
 void LightingPass::copy_lighting_color_to_opaque_texture(const RenderContext& ctx) {
@@ -584,12 +589,11 @@ void LightingPass::execute(const RenderContext& ctx,
         // wrap floor. It is parsed once; 0.25 is the shipped navigable-night default.
         static const float s_moon_wrap_floor = [] {
             if (const auto value = Core::ReadEnvironment("LUMIN_MOON_WRAP_FLOOR")) {
-                try {
-                    return std::stof(*value);
-                } catch (...) {
-                    // The static initializer bounds this diagnostic to once per process.
-                    LUMINUMBRA_CORE_WARN("Invalid LUMIN_MOON_WRAP_FLOOR; using 0.25");
-                }
+                float wrap_floor = 0.25f;
+                if (Core::ParseNumber(*value, wrap_floor))
+                    return wrap_floor;
+                // The static initializer bounds this diagnostic to once per process.
+                LUMINUMBRA_CORE_WARN("Invalid LUMIN_MOON_WRAP_FLOOR; using 0.25");
             }
             return 0.25f;
         }();
@@ -734,6 +738,59 @@ void LightingPass::execute(const RenderContext& ctx,
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
+void LightingPass::build_lightning_overlay_shader() {
+    m_uniform_names->flashes.Reset();
+    m_uniform_names->bolts.Reset();
+    m_lightning_overlay_rejection.clear();
+    m_lightning_overlay_shader = std::make_unique<Shader>(
+        (m_root_path / "res/shaders/lightning_overlay.vert").string().c_str(),
+        (m_root_path / "res/shaders/lightning_overlay.frag").string().c_str());
+    // Validate the overlay color and reversed-Z depth samplers. The expectation is
+    // registered even when the program failed to build (it then stays in the shader
+    // roster as an invalid program), so a Shader::Reload after the source is corrected
+    // re-validates against it instead of adopting an unchecked layout.
+    if (const ExpectedLayout* layout = FindPassExpectedLayout("lightning_overlay");
+        layout && !m_lightning_overlay_shader->ValidateLayout(*layout) &&
+        m_lightning_overlay_shader->IsValid()) {
+        // Latch the rejection: the program is deleted and the overlay stays off, so
+        // active strike frames do not rebuild and reject it again. Only an explicit
+        // reload (reload_rejected_lightning_overlay) or reset_shader clears the latch.
+        const std::string detail =
+            ValidateReflectedLayout(m_lightning_overlay_shader->Reflected(), *layout).diagnostic;
+        m_lightning_overlay_rejection =
+            detail.empty() ? std::string("layout rejected") : "layout rejected: " + detail;
+        m_lightning_overlay_shader.reset();
+    }
+}
+
+bool LightingPass::reload_rejected_lightning_overlay(const RenderContext& ctx) {
+    LUMIN_PROFILE_ZONE_N("GL LightingPass.reload_rejected_lightning_overlay");
+    // A layout-rejected program is deleted, so the roster reload cannot restore it. An
+    // explicit reload clears the latch and builds once more; an overlay that was never
+    // rejected stays as it is (lazy, or already in the roster), and frozen replay never
+    // initializes.
+    if (ctx.frozen_replay || m_root_path.empty() || m_lightning_overlay_rejection.empty()) {
+        return m_lightning_overlay_rejection.empty();
+    }
+    build_lightning_overlay_shader();
+    return m_lightning_overlay_rejection.empty();
+}
+
+bool LightingPass::prewarm_lightning_overlay(const RenderContext& ctx) {
+    LUMIN_PROFILE_ZONE_N("GL LightingPass.prewarm_lightning_overlay");
+    // Same gates as the first strike: frozen replay never initializes, and an existing
+    // program (valid or not) is kept and a layout-rejected one stays latched, so a failed
+    // build is not retried here. Without a
+    // recorded shader root (init_shader not run) the lazy path stays the fallback.
+    if (ctx.frozen_replay || m_root_path.empty()) {
+        return false;
+    }
+    if (!m_lightning_overlay_shader && m_lightning_overlay_rejection.empty()) {
+        build_lightning_overlay_shader();
+    }
+    return m_lightning_overlay_shader && m_lightning_overlay_shader->IsValid();
+}
+
 void LightingPass::execute_lightning_overlay(const RenderContext& ctx) {
     LUMIN_PROFILE_ZONE_N("GL LightingPass.execute_lightning_overlay");
     const LightningRenderState& lit = *ctx.lightning_state;
@@ -746,25 +803,13 @@ void LightingPass::execute_lightning_overlay(const RenderContext& ctx) {
         return;
     }
 
-    // Lazily build the overlay program on first strike.
+    // Lazy fallback: build the overlay program on first strike if prewarm did not.
     if (!m_lightning_overlay_shader) {
+        if (!m_lightning_overlay_rejection.empty())
+            return; // layout-rejected: latched until an explicit reload
         if (ctx.frozen_replay)
             return;
-        m_uniform_names->flashes.Reset();
-        m_uniform_names->bolts.Reset();
-        m_lightning_overlay_shader = std::make_unique<Shader>(
-            (m_root_path / "res/shaders/lightning_overlay.vert").string().c_str(),
-            (m_root_path / "res/shaders/lightning_overlay.frag").string().c_str());
-        PassGl::label_gl_object(GL_PROGRAM,
-                                m_lightning_overlay_shader ? m_lightning_overlay_shader->Id() : 0u,
-                                "shader.lightning_overlay");
-        // Validate the overlay color and reversed-Z depth samplers.
-        if (m_lightning_overlay_shader && m_lightning_overlay_shader->IsValid()) {
-            if (const ExpectedLayout* layout = FindPassExpectedLayout("lightning_overlay");
-                layout && !m_lightning_overlay_shader->ValidateLayout(*layout)) {
-                m_lightning_overlay_shader.reset();
-            }
-        }
+        build_lightning_overlay_shader();
     }
     if (!m_lightning_overlay_shader || !m_lightning_overlay_shader->IsValid()) {
         return;
@@ -779,9 +824,10 @@ void LightingPass::execute_lightning_overlay(const RenderContext& ctx) {
             m_lightning_scene_copy = 0;
         }
         glGenTextures(1, &m_lightning_scene_copy);
+
+        glBindTexture(GL_TEXTURE_2D, m_lightning_scene_copy);
         PassGl::label_gl_object(
             GL_TEXTURE, m_lightning_scene_copy, "lighting.lightning_scene_copy");
-        glBindTexture(GL_TEXTURE_2D, m_lightning_scene_copy);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -841,6 +887,7 @@ void LightingPass::execute_lightning_overlay(const RenderContext& ctx) {
     m_lightning_overlay_shader->setFloat("u_boltGlow", lit.bolt_glow_ndc);
     m_lightning_overlay_shader->setVec2("u_groundNdc", lit.ground_ndc);
     m_lightning_overlay_shader->setFloat("u_groundFlash", lit.ground_flash);
+    m_lightning_overlay_shader->setFloat("u_groundInverseDepth", lit.ground_inverse_depth);
     m_lightning_overlay_shader->setFloat(
         "u_aspect", static_cast<float>(w) / std::max(1.0f, static_cast<float>(h)));
     const int point_count = static_cast<int>(

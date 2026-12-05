@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <string>
 
 namespace Luminumbra::Rendering {
 
@@ -37,8 +38,8 @@ public:
     u32 environment_brdf_texture() const {
         return m_environment_brdf;
     }
-    // Root path retained so the lightning overlay program can be lazily built on
-    // first strike.
+    // Root path retained so the lightning overlay program can be built by prewarm or,
+    // failing that, lazily on first strike.
     std::filesystem::path m_root_path;
     // the lighting FBO (HDR color attachment + depth
     // renderbuffer) and the standalone opaque-color copy are REGISTRY-OWNED. The
@@ -71,6 +72,22 @@ public:
     // pixels). A no-op (zero added cost) when no strike is active. Owned by the
     // LightingPass so the lightning injection stays part of the lighting subsystem.
     void execute_lightning_overlay(const RenderContext& ctx);
+    // Builds the lightning overlay program ahead of the first strike (world-entry
+    // prewarm). Needs init_shader to have recorded the shader root; frozen replay never
+    // initializes. A program that already exists is kept, so this is idempotent, and
+    // execute_lightning_overlay stays the lazy fallback. Returns true when the program is
+    // present and valid.
+    bool prewarm_lightning_overlay(const RenderContext& ctx);
+    // Explicit reload for a layout-rejected overlay (it is deleted, so the roster cannot
+    // reload it): clears the rejection latch and builds once. Does nothing when the
+    // overlay was not rejected, when frozen replay is active, or before init_shader.
+    // Returns true when no rejection remains.
+    bool reload_rejected_lightning_overlay(const RenderContext& ctx);
+    // Why the overlay was rejected by layout validation; empty when it is not latched.
+    // Cleared by a successful reload and by reset_shader.
+    const std::string& lightning_overlay_rejection() const {
+        return m_lightning_overlay_rejection;
+    }
 
     FrameBufferObject& lighting_fbo() {
         return m_lighting_fbo;
@@ -80,6 +97,11 @@ public:
     }
     const std::unique_ptr<Shader>& shader() const {
         return m_lighting_shader;
+    }
+    // The lightning overlay program: null until prewarm or the first strike builds it, and
+    // non-null but invalid after a failed build so the shader roster can reload it.
+    const std::unique_ptr<Shader>& lightning_overlay_shader() const {
+        return m_lightning_overlay_shader;
     }
 
 private:
@@ -96,9 +118,14 @@ private:
     unsigned int m_contribution_height = 0;
     void reset_contributions();
     bool prepare_contributions(const RenderContext& ctx);
-    // the lightning overlay program (full-screen additive). Lazily
-    // built on first use so non-lightning frames pay nothing.
+    // the lightning overlay program (full-screen additive). Built by prewarm during
+    // world entry, or lazily on first use when prewarm did not run.
     std::unique_ptr<Shader> m_lightning_overlay_shader;
+    // Non-empty after layout validation deleted the overlay program: the latch that keeps
+    // strike frames from rebuilding it.
+    std::string m_lightning_overlay_rejection;
+    // Single build path shared by prewarm and the lazy first-strike fallback.
+    void build_lightning_overlay_shader();
     // Scratch texture holding a copy of the composited scene the overlay reads
     // (additive over the current lighting FBO color). Sized to the framebuffer.
     unsigned int m_lightning_scene_copy = 0;

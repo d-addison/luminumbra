@@ -177,6 +177,8 @@ public:
     std::size_t live_particle_count() const {
         return m_live_count;
     }
+    // Render-only rain, snow and impact splashes; excludes ambient and waterfall particles.
+    std::size_t live_precipitation_particle_count() const;
     // Slots examined by the most recent update, including particles that die.
     // Constant-time, render-only work diagnostic; no particle storage is exposed.
     std::size_t update_slot_visits() const {
@@ -228,7 +230,11 @@ public:
 
     // Live weather owns at most one rain and one snow emitter. Changing intensity
     // stops/starts emission without clearing unrelated particles; in-flight drops
-    // keep their world positions when the camera moves. Reset by clear_emitters.
+    // keep their world positions when the camera moves. Switching precipitation
+    // type retires the disabled type at the next update(), from the final intensities
+    // of the frame, so layered overrides that call this again do not churn particles;
+    // disabling both lets drops age out naturally.
+    // Reset by clear_emitters.
     void set_precipitation(const std::filesystem::path& particle_data_root,
                            const glm::vec3& camera_position,
                            float rain_intensity,
@@ -316,6 +322,7 @@ private:
         double spawn_accumulator = 0.0; // fractional particles carried frame to frame
         uint64_t rng_state = 0;         // xorshift state, render-only
         float spawn_scale = 1.0f;       // live presentation intensity, not authored data
+        bool precip_may_have_particles = false;
         bool waterfall_spray = false;
         std::size_t waterfall_site = kInvalidEmitter;
     };
@@ -331,6 +338,8 @@ private:
     };
 
     void spawn_from_emitter(ActiveEmitter& emitter, float dt);
+    void retire_emitter_particles(uint32_t emitter_index);
+    void retire_switched_precipitation();
     void map_instances_for_frame();
     //  spawn a small splash burst at world_pos using the registered
     // splash template emitter (no-op when none registered). Render-only.

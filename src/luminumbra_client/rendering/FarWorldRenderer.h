@@ -8,6 +8,35 @@
 #include "FarWorldSelection.h"
 
 namespace Luminumbra::Rendering {
+
+// Render-thread-only coverage of successful terrain submissions. No GPU pointers
+// escape submission. The clipped window is at most eight cells per axis per tier;
+// off-window draws cannot overwrite its direct-mapped cells, even with explicit
+// manifests. Full key checks prevent absent cells from aliasing resident ones.
+// Storage is fixed at five tiers * 64 cells and charged with the renderer owner.
+class FarWorldTerrainCoverage {
+public:
+    void Clear() noexcept;
+    void Begin(const std::array<double, 3>& camera) noexcept;
+    // Call only after the current, spanning allocation was successfully drawn.
+    void RecordSubmitted(const FarVolumeDrawRecord& record) noexcept;
+    // Five direct cell probes, independent of tree count, resident count and
+    // world size. The clip/span/arrival tests mirror terrain fragment ownership.
+    bool Covers(const std::array<double, 3>& position) const noexcept;
+
+private:
+    struct Entry {
+        World::FarTileKey key;
+        World::FarVolumeSpan span;
+        FarWorldArrival arrival;
+        double outer_radius = 0;
+        bool present = false;
+    };
+    static std::size_t Slot(std::int64_t tile_x, std::int64_t tile_z) noexcept;
+    std::array<std::array<Entry, 64>, World::kFarTierCount> entries_{};
+    std::array<double, 3> camera_{};
+};
+
 class FarWorldHandoffRenderer;
 struct FarSessionHandoffTile;
 struct FarWorldHandoffDiagnosticSnapshot;
@@ -94,6 +123,14 @@ public:
                        const World::FarWorldAuthorityProducer::FrozenPolicy&,
                        const World::FarFrozenCaptureLimits&,
                        const World::FarFrozenCaptureWork::Counts&);
+    // Owning session aliases; null when unbound or for an invalid tier.
+    std::shared_ptr<World::FarVolumeMemoryPool> SessionMemoryPool(std::size_t tier) const;
+    World::FarWorldAuthorityProducer::FrozenResult SessionCaptureFailure() const;
+    FarWorldRefusal SessionAdmissionRefusal() const;
+    // Refresh refusal is independent of handoff admission and survives its pumps.
+    void SetSessionRefresh(FarWorldRefusal refusal,
+                           const World::FarWorldAuthorityProducer::FrozenResult& failure,
+                           const FarWorldRefreshWork& work);
     FarHandoffAdmissionPump PumpAdmission(std::uint64_t budget);
     FarHandoffAdmissionStatus CancelAdmission();
     FarHandoffAdmissionStatus AdmissionStatus() const;
@@ -119,6 +156,7 @@ public:
     FarWorldCavePolicy CavePolicy(FarWorldPurpose purpose, bool enabled = true) const noexcept {
         return CavePolicy(Selection(purpose, enabled));
     }
+    void SetCameraHeading(double view_x, double view_z, double delta_seconds);
     // Normal scheduling: checked XZ wanted set + monotone per-key span ledgers.
     // Leaving the wanted set retains charged history until the binding drains;
     // exhaustion reports SpanHistoryExhausted without replacing wanted requests.
@@ -135,6 +173,8 @@ public:
                       std::span<const FarVolumeWantedRequest> requests);
     FarWorldSubmitStats Submit(const std::array<double, 3>& camera,
                                const FarWorldPrepareDraw& prepare);
+    // Borrowed render-thread view; submission refreshes it before prop collection.
+    const FarWorldTerrainCoverage& TerrainCoverage() const;
     // Called after the selected G-buffer submission; never for a paired replay.
     void CaptureDiagnostic(FarWorldSelection selection,
                            std::uint64_t frame,
@@ -169,7 +209,7 @@ public:
     }
 
 private:
-    static constexpr std::size_t kScratchSlots = 512;
+    static constexpr std::size_t kScratchSlots = kFarDrawRecordCapacity;
     struct Ledger {
         std::optional<FarVolumeWantedRequest> accepted;
         World::FarVolumeSpanLedger span;
@@ -195,6 +235,9 @@ private:
     std::optional<std::uint64_t> advanced_frame_;
     std::uint64_t world_epoch_ = 0, bake_generation_ = 0;
     FarWorldExperimentalLimits limits_;
+    World::FarCameraMotionSmoother motion_smoother_;
+    World::FarCameraMotion frame_motion_{};
+    double camera_view_x_ = 0.0, camera_view_z_ = 0.0, pending_seconds_ = 0.0;
     FarVolumeFrameResult last_frame_;
     FarWorldDiagnosticSnapshot diagnostic_;
     FarWorldSubmissionRefusal submission_refusal_ = FarWorldSubmissionRefusal::None;
@@ -204,6 +247,9 @@ private:
         diagnostic_budget_before_{};
     // Explicit destruction in Drain, then Shutdown: residency -> authority and
     // integration charges -> memory -> driver. Driver lives through GPU release.
+    FarWorldRefusal refresh_refusal_ = FarWorldRefusal::None;
+    World::FarWorldAuthorityProducer::FrozenResult refresh_failure_;
+    std::optional<FarWorldRefreshWork> refresh_work_;
     std::unique_ptr<FarWorldHandoffRenderer> session_;
     std::optional<World::FarCaveMode> session_caves_;
     World::FarVolumeNumericProfile session_numeric_ = World::FarVolumeNumericProfile::RawFloat;
@@ -212,6 +258,7 @@ private:
     std::optional<World::FarVolumeMemoryLease> integration_charge_;
     std::optional<World::FarVolumeGpuLease> ownership_gpu_charge_;
     FarWorldOwnership ownership_;
+    FarWorldTerrainCoverage terrain_coverage_;
     std::shared_ptr<const FarWorldPristineFixture> fixture_;
     std::unique_ptr<FarVolumeResidency> residency_;
     // Fixed history and its transactional copy are included in sizeof(*this)'s

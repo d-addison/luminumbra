@@ -21,8 +21,6 @@ void AerialPass::init_shader(const std::filesystem::path& root_path) {
     m_shader = std::make_unique<Shader>(
         (root_path / "res/shaders/ssao.vert").string().c_str(),
         (root_path / "res/shaders/volumetric_lighting.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_shader ? m_shader->Id() : 0u, "shader.aerial_perspective");
     if (m_shader && m_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("aerial_perspective");
             layout && !m_shader->ValidateLayout(*layout)) {

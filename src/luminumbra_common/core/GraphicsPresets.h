@@ -51,6 +51,12 @@ struct GraphicsValues {
     int grass_candidates_per_column = 8192;
     int grass_instance_cap = 262144;
     int shadow_cascades = 4;
+    // Frames between re-renders of each shadow cascade (index 0 is the nearest). One means
+    // the cascade renders every frame. The renderer applies a fixed round-robin schedule
+    // and forces a full refresh on resize, preset change, shader reload, camera jumps and
+    // sun movement. Every tier currently renders all cascades every frame; the length
+    // matches the renderer's cascade count.
+    std::array<int, 4> shadow_cascade_update_interval_frames = {1, 1, 1, 1};
     // Half-resolution GTAO; zero means legacy SSAO, not off.
     int ao_quality = 3;
     // Quarter-resolution per axis.
@@ -70,6 +76,8 @@ struct GraphicsValues {
     bool taau = true;
     bool gpu_sky_lut = true;
     bool exposure_meter = false;
+    // Saved preference for the main-menu preview; no render path consumes it yet.
+    // Capture manifests report this as a preference, not as live state.
     bool live_menu_preview = true;
     bool terrain_near_refinement = false;
 };

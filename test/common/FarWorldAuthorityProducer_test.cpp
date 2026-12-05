@@ -1,7 +1,9 @@
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_common/core/WaterSeedInputs.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
+#include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/world/FarLodStore.h"
 #include "luminumbra_common/world/FarWorldAuthorityProducer.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
@@ -9,10 +11,15 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <span>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -46,6 +53,415 @@ Producer::Images Copy(Producer& producer) {
     Producer::Images images;
     EXPECT_EQ(producer.copy_published({0, 0, 0, 0}, images), Producer::Error::None);
     return images;
+}
+
+std::shared_ptr<Chunk> WaterOwner(const IVec3& coords) {
+    auto chunk = std::make_shared<Chunk>(coords);
+    chunk->set_state(ChunkState::Idle);
+    chunk->set_water_authority();
+    chunk->current_water_resolution.store(4);
+    chunk->water_bed_mm.assign(16, 0);
+    chunk->water_depth_mm.assign(16, 0);
+    return chunk;
+}
+
+struct QueryOwner {
+    std::shared_ptr<Chunk> chunk;
+    bool parked = false;
+};
+struct QueryReference {
+    Producer::Error error = Producer::Error::None;
+    std::vector<QueryOwner> owners;
+};
+QueryReference ReferenceQuery(const std::vector<QueryOwner>& owners,
+                              std::span<const Save::AuthorityWindow> windows) {
+    QueryReference result;
+    // Independent full scan and sort, bounded by the fixture's owner count.
+    for (const auto& owner : owners) {
+        const auto& chunk = *owner.chunk;
+        const auto state = chunk.get_state();
+        const auto coords = chunk.get_coords();
+        if (!chunk.has_simulation_authority() ||
+            (state != ChunkState::Idle && state != ChunkState::Ready &&
+             state != ChunkState::Meshing)) {
+            continue;
+        }
+        if (std::any_of(windows.begin(), windows.end(), [&](const auto& window) {
+                return coords.x >= window.min_chunk_x && coords.x <= window.max_chunk_x &&
+                       coords.z >= window.min_chunk_z && coords.z <= window.max_chunk_z;
+            })) {
+            result.owners.push_back(owner);
+        }
+    }
+    std::sort(result.owners.begin(), result.owners.end(), [](const auto& lhs, const auto& rhs) {
+        const auto a = lhs.chunk->get_coords(), b = rhs.chunk->get_coords();
+        return std::tuple{a.x, a.z, a.y} < std::tuple{b.x, b.z, b.y};
+    });
+    std::pair<int, int> water_column{};
+    bool has_water_column = false;
+    for (std::size_t item = 0; item < result.owners.size(); ++item) {
+        const auto& chunk = *result.owners[item].chunk;
+        const auto coords = chunk.get_coords();
+        if (chunk.has_water_authority()) {
+            const auto column = std::pair{coords.x, coords.z};
+            if (has_water_column && water_column == column) {
+                result.error = Producer::Error::WaterUnavailable;
+                break;
+            }
+            water_column = column;
+            has_water_column = true;
+        }
+        if (item == 2 * Producer::kSlots) {
+            result.error = Producer::Error::IndexCapacity;
+            break;
+        }
+    }
+    return result;
+}
+void ExpectQueryImages(const Producer::Images& images, const QueryReference& reference) {
+    ASSERT_EQ(reference.error, Producer::Error::None);
+    ASSERT_EQ(images.size(), reference.owners.size());
+    for (std::size_t item = 0; item < images.size(); ++item) {
+        const auto& image = images[item];
+        const auto& owner = reference.owners[item];
+        const auto& chunk = *owner.chunk;
+        EXPECT_EQ(image.coords, chunk.get_coords());
+        EXPECT_EQ(image.parked, owner.parked);
+        EXPECT_EQ(image.terrain_authority, chunk.has_terrain_authority());
+        EXPECT_EQ(image.water_authority, chunk.has_water_authority());
+        EXPECT_EQ(image.sdf.size(), image.terrain_authority ? chunk.sdf_data.size() : 0u);
+        EXPECT_EQ(image.material.size(), image.terrain_authority ? chunk.material_data.size() : 0u);
+        EXPECT_EQ(image.bed.size(), image.water_authority ? chunk.water_bed_mm.size() : 0u);
+        EXPECT_EQ(image.depth.size(), image.water_authority ? chunk.water_depth_mm.size() : 0u);
+        if (image.terrain_authority) {
+            EXPECT_TRUE(std::equal(
+                image.sdf.begin(), image.sdf.end(), chunk.sdf_data.begin(), chunk.sdf_data.end()));
+            EXPECT_TRUE(std::equal(image.material.begin(),
+                                   image.material.end(),
+                                   chunk.material_data.begin(),
+                                   chunk.material_data.end()));
+        }
+        if (image.water_authority) {
+            EXPECT_EQ(image.water_resolution, 4);
+            EXPECT_TRUE(std::equal(image.bed.begin(),
+                                   image.bed.end(),
+                                   chunk.water_bed_mm.begin(),
+                                   chunk.water_bed_mm.end()));
+            EXPECT_TRUE(std::equal(image.depth.begin(),
+                                   image.depth.end(),
+                                   chunk.water_depth_mm.begin(),
+                                   chunk.water_depth_mm.end()));
+        }
+    }
+}
+
+// Exercise window unions through the public capture API, with an empty saved source.
+struct QueryCapture {
+    std::filesystem::path root = TestSupport::CreateUniqueTempDirectory("index_query_");
+    ~QueryCapture() {
+        std::error_code error;
+        std::filesystem::remove_all(root, error);
+    }
+    void Initialize(Producer& producer) const {
+        WorldStreamingState empty;
+        ASSERT_TRUE(Save{}.save_world(empty, root));
+        const Save::AuthorityReadLimits reads{
+            8192, 8192, 8192, 300000, 4194304, 16777216, 4194304, 16777216, 16777216};
+        std::string error;
+        ASSERT_TRUE(producer.admit_saved_source(root, reads, error)) << error;
+        ASSERT_TRUE(producer.configure_capture({reads, 4, SourceCaptureClock()}));
+    }
+    void Check(Producer& producer,
+               const std::vector<QueryOwner>& owners,
+               std::span<const Save::AuthorityWindow> windows) const {
+        const auto reference = ReferenceQuery(owners, windows);
+        const auto* previous = producer.capture();
+        const auto previous_serial = previous ? previous->serial : 0;
+        ASSERT_TRUE(producer.request_capture(windows));
+        EXPECT_EQ(producer.pump_capture(1), 1u);
+        ASSERT_EQ(producer.capture_status().error, reference.error);
+        if (reference.error != Producer::Error::None) {
+            EXPECT_EQ(producer.capture(), previous);
+            return;
+        }
+        producer.pump_capture(std::numeric_limits<std::uint64_t>::max());
+        ASSERT_EQ(producer.capture_status().error, Producer::Error::None);
+        ASSERT_TRUE(producer.capture_status().latest_ready);
+        ASSERT_NE(producer.capture(), nullptr);
+        EXPECT_GT(producer.capture()->serial, previous_serial);
+        ExpectQueryImages(producer.capture()->published, reference);
+    }
+};
+
+void RunParkedCeiling(std::size_t parked_bytes_limit) {
+    Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    world.set_durable_residency(true);
+    world.set_parked_bytes_limit(parked_bytes_limit);
+    world.debug_set_streaming_radius_cap(1);
+    Producer producer(
+        {.index_records = Producer::kMaxIndexRecords,
+         .copy_bytes = 4u * 1024u * 1024u,
+         .query_columns = 300000,
+         .memory = std::make_shared<World::FarVolumeMemoryPool>(512u * 1024u * 1024u)});
+    ASSERT_TRUE(world.set_far_world_authority_changes(producer.changes()));
+    const std::array<Save::AuthorityWindow, 5> windows{{{-500, -499, -500, -497},
+                                                        {-500, -498, -499, -496},
+                                                        {-500, -499, -500, -497},
+                                                        {-500, -20, -500, -500},
+                                                        {600, 603, 600, 603}}};
+    ASSERT_TRUE(producer.set_wanted(windows));
+    entt::registry registry;
+    constexpr auto attempts_limit = Producer::kMaxIndexRecords + 4096;
+    std::size_t attempts = 0;
+    while (attempts < attempts_limit) {
+        const auto resident = world.snapshot_streamed_chunks().size();
+        ASSERT_LE(resident, World::kStreamingMaxActiveChunks);
+        const auto room = World::kStreamingMaxActiveChunks - resident;
+        const auto batch = std::min({std::size_t{4096}, room, attempts_limit - attempts});
+        if (batch == 0) {
+            break;
+        }
+        for (std::size_t item = 0; item < batch; ++item) {
+            const auto sequence = attempts++;
+            const IVec3 coords{
+                static_cast<int>(sequence / 512) - 500, 0, static_cast<int>(sequence % 512) - 500};
+            auto chunk = WaterOwner(coords);
+            chunk->mark_water_state_dirty();
+            ASSERT_EQ(chunk->estimated_sim_bytes(), 128u);
+            chunk->set_state(ChunkState::Loading);
+            ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+        }
+        // Keep water-only fixtures out of terrain meshing before the eviction pass.
+        const auto pending = world.snapshot_streamed_chunks();
+        for (const auto& chunk : pending) {
+            if (chunk->has_water_authority()) {
+                chunk->set_state(ChunkState::Loading);
+            }
+        }
+        // Four updates reach the ordinary eviction cadence; no wall clock oracle.
+        for (int frame = 0; frame < 4; ++frame) {
+            if (frame == 3) {
+                for (const auto& chunk : pending) {
+                    if (chunk->has_water_authority()) {
+                        chunk->set_state(ChunkState::Idle);
+                    }
+                }
+            }
+            world.update(registry, Vec3(32008.0f, 8.0f, 32008.0f), nullptr);
+            world.wait_for_streaming_jobs();
+        }
+    }
+    ASSERT_GT(attempts, World::kMaxParkedChunks);
+    const auto status = world.parking_status();
+    EXPECT_LE(status.parked_count, World::kMaxParkedChunks);
+    EXPECT_EQ(status.parked_count, World::kMaxParkedChunks);
+    const auto parked = world.snapshot_parked_chunks();
+    const auto resident = world.snapshot_streamed_chunks();
+    EXPECT_LE(parked.size() + resident.size(), Producer::kMaxIndexRecords);
+    EXPECT_TRUE(world.persistence_save_requested() || status.blocked_dirty > 0);
+    EXPECT_GT(status.blocked_dirty, 0u);
+    ASSERT_TRUE(producer.set_wanted(windows));
+    producer.changes()->notify({-500, 0, -500}, World::FarWorldAuthorityChange::Water);
+    EXPECT_TRUE(producer.tick().tiles.test(0));
+    std::vector<QueryOwner> owners;
+    owners.reserve(parked.size() + resident.size());
+    for (const auto& chunk : parked) {
+        owners.push_back({chunk, true});
+    }
+    for (const auto& chunk : resident) {
+        owners.push_back({chunk, false});
+    }
+    // The thin window spans the initial parked batches and the refused resident batches.
+    const auto mixed = ReferenceQuery(owners, {&windows[3], 1});
+    EXPECT_TRUE(std::any_of(
+        mixed.owners.begin(), mixed.owners.end(), [](const auto& owner) { return owner.parked; }));
+    EXPECT_TRUE(std::any_of(
+        mixed.owners.begin(), mixed.owners.end(), [](const auto& owner) { return !owner.parked; }));
+    for (const auto& window : windows) {
+        Producer::Images images;
+        ASSERT_EQ(producer.copy_published(window, images), Producer::Error::None);
+        ExpectQueryImages(images, ReferenceQuery(owners, {&window, 1}));
+    }
+    QueryCapture capture;
+    capture.Initialize(producer);
+    capture.Check(producer, owners, windows);
+    if (parked_bytes_limit == World::kDefaultParkedBytesLimit) {
+        Systems::WaterSystem water(nullptr, &world);
+        world.SetWaterSystem(&water);
+        world.clear_persistence_save_request();
+        const auto generated = world.water_columns_generated();
+        EXPECT_EQ(world.resolve_water_column({700, 0, 700}), nullptr);
+        EXPECT_EQ(world.parking_status().parked_count, status.parked_count);
+        EXPECT_EQ(world.water_columns_generated(), generated);
+        EXPECT_TRUE(world.persistence_save_requested());
+        EXPECT_FALSE(world.has_water_column_reservation(Chunk::calculate_id({700, 0, 700})));
+        world.SetWaterSystem(nullptr);
+    }
+}
+
+TEST(FarWorldAuthorityProducer, ParkedCeilingDefaultByteLimit) {
+    RunParkedCeiling(World::kDefaultParkedBytesLimit);
+}
+TEST(FarWorldAuthorityProducer, ParkedCeilingUnlimitedBytes) {
+    RunParkedCeiling(0);
+}
+TEST(FarWorldAuthorityProducer, ParkedCeilingAboveDefaultBytes) {
+    RunParkedCeiling(4 * World::kDefaultParkedBytesLimit);
+}
+
+TEST(FarWorldAuthorityProducer, IndexQueryMatchesFullScanAcrossWindowUnionsAndErrors) {
+    Producer producer(
+        {.index_records = 8192,
+         .copy_bytes = 64u * 1024u * 1024u,
+         .query_columns = 300000,
+         .memory = std::make_shared<World::FarVolumeMemoryPool>(128u * 1024u * 1024u)});
+    std::vector<QueryOwner> owners;
+    const auto add = [&](const std::shared_ptr<Chunk>& chunk, bool parked) {
+        producer.changes()->membership(chunk, parked, true);
+        owners.push_back({chunk, parked});
+    };
+    for (int x = 0; x < 80; ++x) {
+        for (int z = 0; z < 50; ++z) {
+            add(WaterOwner({3 * x - 120, 0, 5 * z - 125}), (x + z) % 2 == 0);
+        }
+        if (x % 10 == 0) {
+            add(Edited({3 * x - 120, -2, 0}), false);
+            add(Edited({3 * x - 120, 2, 0}), true);
+        }
+    }
+    for (const int x : {Chunk::kPackedMinXz, Chunk::kPackedMaxXz}) {
+        for (const int z : {Chunk::kPackedMinXz, Chunk::kPackedMaxXz}) {
+            add(WaterOwner({x, 0, z}), true);
+        }
+    }
+    add(WaterOwner({300, -1, 300}), false);
+    add(WaterOwner({300, 1, 300}), true);
+    QueryCapture capture;
+    capture.Initialize(producer);
+    std::vector<std::vector<Save::AuthorityWindow>> requests{
+        {{-120, -120, -125, -125}},
+        {{-120, -114, -125, -115}, {-117, -111, -120, -110}, {-120, -114, -125, -115}},
+        {{-30, 30, -30, 30}, {-3, 3, -5, 5}},
+        {{-120, -117, -125, -120}, {-117, -114, -120, -115}},
+        {{200, 210, 200, 210}},
+        {{-1000, 1000, 0, 0}},
+        {{0, 0, -1000, 1000}},
+        {{-120, 117, -125, 120}},
+        {{300, 300, 300, 300}},
+        {{-120, 117, -125, 120}, {300, 300, 300, 300}},
+        {{300, 300, 300, 300}, {-120, 117, -125, 120}},
+        {{Chunk::kPackedMinXz, Chunk::kPackedMinXz, Chunk::kPackedMinXz, Chunk::kPackedMinXz}},
+        {{Chunk::kPackedMaxXz, Chunk::kPackedMaxXz, Chunk::kPackedMaxXz, Chunk::kPackedMaxXz}},
+        {{Chunk::kPackedMinXz, Chunk::kPackedMinXz, Chunk::kPackedMaxXz, Chunk::kPackedMaxXz}},
+        {{Chunk::kPackedMaxXz, Chunk::kPackedMaxXz, Chunk::kPackedMinXz, Chunk::kPackedMinXz}}};
+    std::uint32_t random = 0x1821u;
+    const auto next = [&random] {
+        random = random * 1664525u + 1013904223u;
+        return random;
+    };
+    // Fixed seed, at most 512 windows in each of 32 generated requests.
+    for (std::size_t request = 0; request < 32; ++request) {
+        std::vector<Save::AuthorityWindow> windows;
+        const auto count = request == 31 ? Producer::kSlots : 1 + request % 8;
+        for (std::size_t slot = 0; slot < count; ++slot) {
+            const int x = static_cast<int>(next() % 260) - 130;
+            const int z = static_cast<int>(next() % 260) - 130;
+            windows.push_back(
+                {x, x + static_cast<int>(next() % 12), z, z + static_cast<int>(next() % 12)});
+        }
+        requests.push_back(std::move(windows));
+    }
+    for (const auto& windows : requests) {
+        SCOPED_TRACE(&windows - requests.data());
+        capture.Check(producer, owners, windows);
+        for (const auto& window : windows) {
+            const auto reference = ReferenceQuery(owners, {&window, 1});
+            Producer::Images images;
+            EXPECT_EQ(producer.copy_published(window, images), reference.error);
+            if (reference.error == Producer::Error::None) {
+                ExpectQueryImages(images, reference);
+            }
+        }
+    }
+}
+
+TEST(FarWorldAuthorityProducer, IndexWorkVisitsOnlyWindowRecordsAndBoundedLandings) {
+    Producer producer(
+        {.index_records = 50000,
+         .copy_bytes = 4u * 1024u * 1024u,
+         .query_columns = 300000,
+         .memory = std::make_shared<World::FarVolumeMemoryPool>(128u * 1024u * 1024u)});
+    std::vector<QueryOwner> owners;
+    owners.reserve(50000);
+    for (int x = 0; x < 250; ++x) {
+        for (int z = 0; z < 200; ++z) {
+            auto chunk = WaterOwner({x, 0, z});
+            producer.changes()->membership(chunk, false, true);
+            owners.push_back({chunk, false});
+        }
+    }
+    QueryCapture capture;
+    capture.Initialize(producer);
+    const std::array<Save::AuthorityWindow, 8> disjoint{{{1, 4, 1, 4},
+                                                         {10, 13, 10, 13},
+                                                         {30, 33, 30, 33},
+                                                         {50, 53, 50, 53},
+                                                         {70, 73, 70, 73},
+                                                         {90, 93, 90, 93},
+                                                         {110, 113, 110, 113},
+                                                         {130, 133, 130, 133}}};
+    const std::array<Save::AuthorityWindow, 3> singles{
+        {{10, 13, 20, 23}, {10, 13, 300, 303}, {-20, 270, 100, 100}}};
+    for (const auto& window : singles) {
+        const auto before = producer.counters();
+        Producer::Images images;
+        ASSERT_EQ(producer.copy_published(window, images), Producer::Error::None);
+        const auto reference = ReferenceQuery(owners, {&window, 1});
+        ExpectQueryImages(images, reference);
+        const auto after = producer.counters();
+        const auto matched = reference.owners.size();
+        const auto width = static_cast<std::uint64_t>(window.max_chunk_x - window.min_chunk_x + 1);
+        EXPECT_LE(after.index_visited - before.index_visited, matched + width);
+        EXPECT_GE(after.index_visited - before.index_visited, matched);
+        EXPECT_EQ(after.query_items - before.query_items, matched);
+        EXPECT_EQ(after.copied_records - before.copied_records, images.size());
+        if (window.min_chunk_z == 20) {
+            EXPECT_EQ(images.size(), 16u);
+        }
+        if (window.min_chunk_z == 300) {
+            EXPECT_TRUE(images.empty());
+        }
+    }
+    const auto before = producer.counters();
+    capture.Check(producer, owners, disjoint);
+    const auto after = producer.counters();
+    constexpr std::uint64_t matched = 8 * 16;
+    EXPECT_LE(after.index_visited - before.index_visited, matched + 8 * 4);
+    EXPECT_GE(after.index_visited - before.index_visited, matched);
+    EXPECT_EQ(after.query_items - before.query_items, matched);
+    EXPECT_EQ(after.copied_records - before.copied_records, matched);
+}
+
+TEST(FarWorldAuthorityProducer, SourceWindowsRefuseInvalidCoordinatesWithoutReplacingOutput) {
+    Save::AuthorityWindow window{7, 8, 9, 10};
+    for (const World::FarVolumeTileKey key :
+         {World::FarVolumeTileKey{0, 0, 0},
+          World::FarVolumeTileKey{6, 0, 0},
+          World::FarVolumeTileKey{1, std::numeric_limits<std::int64_t>::max(), 0},
+          World::FarVolumeTileKey{1, 0, std::numeric_limits<std::int64_t>::min()},
+          World::FarVolumeTileKey{5, 1023, 0}}) {
+        EXPECT_FALSE(Producer::source_window(key, window));
+        EXPECT_EQ(window.min_chunk_x, 7);
+        EXPECT_EQ(window.max_chunk_x, 8);
+        EXPECT_EQ(window.min_chunk_z, 9);
+        EXPECT_EQ(window.max_chunk_z, 10);
+    }
+    ASSERT_TRUE(Producer::source_window({1, -1, -1}, window));
+    EXPECT_EQ(window.min_chunk_x, -33);
+    EXPECT_EQ(window.max_chunk_x, 0);
+    EXPECT_EQ(window.min_chunk_z, -33);
+    EXPECT_EQ(window.max_chunk_z, 0);
 }
 
 TEST(FarWorldAuthorityProducer, ControlsRequireAdmissionAndReleaseOnConstructionFailure) {
@@ -341,6 +757,47 @@ TEST(FarWorldAuthorityProducer, TickVisitsOnlyChangesAndCopyVisitsOnlyRequestedC
     EXPECT_EQ(producer.tick().visited, 0u);
 }
 
+TEST(FarWorldAuthorityProducer, IndexCeilingIsIndependentOfWindowSlots) {
+    for (const auto records :
+         {Producer::kSlots + 1, Producer::kMaxIndexRecords, Producer::kMaxIndexRecords + 1}) {
+        auto limits = Limits();
+        limits.index_records = records;
+        Producer producer(limits);
+        Producer::Images images;
+        const auto expected = records <= Producer::kMaxIndexRecords
+                                  ? Producer::Error::None
+                                  : Producer::Error::InvalidLimits;
+        EXPECT_EQ(producer.copy_published({0, 0, 0, 0}, images), expected);
+        std::array<Save::AuthorityWindow, Producer::kSlots + 1> windows{};
+        EXPECT_FALSE(producer.set_wanted(windows));
+    }
+}
+
+TEST(FarWorldAuthorityProducer, EnlargedIndexStillBoundsPublishedImageSelection) {
+    auto limits = Limits();
+    limits.index_records = 2 * Producer::kSlots + 1;
+    limits.query_columns = limits.index_records;
+    Producer producer(limits);
+    for (std::size_t x = 0; x < limits.index_records; ++x) {
+        auto chunk = std::make_shared<Chunk>(IVec3{static_cast<int>(x), 0, 0});
+        chunk->set_state(ChunkState::Idle);
+        chunk->set_water_authority();
+        chunk->current_water_resolution.store(4);
+        chunk->water_bed_mm.assign(16, 0);
+        chunk->water_depth_mm.assign(16, 0);
+        producer.changes()->membership(chunk, false, true);
+    }
+    Producer::Images images;
+    ASSERT_EQ(producer.copy_published({0, 0, 0, 0}, images), Producer::Error::None);
+    ASSERT_EQ(images.size(), 1u);
+    const auto last = static_cast<int>(2 * Producer::kSlots);
+    EXPECT_EQ(producer.copy_published({0, last, 0, 0}, images), Producer::Error::IndexCapacity);
+    EXPECT_EQ(images.size(), 1u);
+    // Exact selection capacity still succeeds.
+    EXPECT_EQ(producer.copy_published({0, last - 1, 0, 0}, images), Producer::Error::None);
+    EXPECT_EQ(images.size(), 2 * Producer::kSlots);
+}
+
 TEST(FarWorldAuthorityProducer, IndexAndCopyRefusalsPreserveOutput) {
     auto limits = Limits();
     limits.index_records = 1;
@@ -544,6 +1001,279 @@ protected:
         ASSERT_TRUE(producer.request_capture(windows));
     }
 };
+
+TEST_F(FarWorldSourceCaptureTest, MultiTileCaptureReadsEachTileWithinPerReadBounds) {
+    WorldStreamingState disk;
+    ASSERT_TRUE(disk.insert_chunk(Edited({1, 0, 1}, 2)));
+    ASSERT_TRUE(disk.insert_chunk(Edited({65, 0, 1}, 3)));
+    ASSERT_TRUE(Save{}.save_world(disk, root));
+    std::string error;
+    ASSERT_TRUE(producer.admit_saved_source(root, reads, error)) << error;
+    auto bounded = reads;
+    bounded.members = 1;
+    ASSERT_TRUE(producer.configure_capture({bounded, 512, SourceCaptureClock()}));
+    const std::array<Save::AuthorityWindow, 2> windows{{{1, 1, 1, 1}, {65, 65, 1, 1}}};
+    // The old rectangle needs 65 columns and three evidence entries. Each
+    // actual requested window needs just one of each; the middle is unrequested.
+    ASSERT_GT(65u, source_limits.query_columns);
+    ASSERT_GT(3u, bounded.members);
+    ASSERT_TRUE(producer.request_capture(windows));
+    std::uint64_t observed = 0;
+    for (unsigned pump = 0; pump < 512; ++pump) {
+        EXPECT_LE(producer.pump_capture(1), 1u);
+        const auto progress = producer.capture_progress();
+        if (progress.reads != observed) {
+            EXPECT_EQ(progress.reads, observed + 1);
+            EXPECT_LE(progress.last_columns, source_limits.query_columns);
+            EXPECT_LE(progress.last_members, bounded.members);
+            EXPECT_EQ(progress.last_window.min_chunk_x, windows[observed].min_chunk_x);
+            observed = progress.reads;
+        }
+        ASSERT_EQ(producer.capture_status().error, Producer::Error::None);
+        if (!producer.capture_status().active) {
+            break;
+        }
+        EXPECT_EQ(producer.capture(), nullptr);
+    }
+    ASSERT_TRUE(producer.capture_status().latest_ready);
+    EXPECT_EQ(observed, 2u);
+    EXPECT_EQ(producer.capture_progress().columns, 2u);
+    EXPECT_EQ(producer.capture_progress().members, 2u);
+    ASSERT_NE(producer.capture(), nullptr);
+    EXPECT_EQ(producer.capture()->committed.chunks.size(), 2u);
+    EXPECT_EQ(producer.capture()->committed.members.size(), 2u);
+}
+
+TEST_F(FarWorldSourceCaptureTest, SingleRectangleEquivalenceForFittingCaptures) {
+    WorldStreamingState disk;
+    ASSERT_TRUE(disk.insert_chunk(Edited({1, 0, 1}, 2)));
+    ASSERT_TRUE(disk.insert_chunk(Edited({34, 0, 1}, 3)));
+    ASSERT_TRUE(Save{}.save_world(disk, root));
+    Producer fitting({512, 4u * 1024u * 1024u, 8192, source_limits.memory});
+    std::string error;
+    ASSERT_TRUE(fitting.admit_saved_source(root, reads, error)) << error;
+    ASSERT_TRUE(fitting.configure_capture({reads, 4, SourceCaptureClock()}));
+    fitting.changes()->membership(Edited({2, 0, 2}, 4), false, true);
+    fitting.changes()->membership(Edited({35, 0, 2}, 5), true, true);
+    std::array<Save::AuthorityWindow, 2> windows{};
+    ASSERT_TRUE(Producer::source_window({1, 0, 0}, windows[0]));
+    ASSERT_TRUE(Producer::source_window({1, 1, 0}, windows[1]));
+    for (std::size_t count = 1; count <= windows.size(); ++count) {
+        SCOPED_TRACE(count);
+        auto rectangle = windows[0];
+        rectangle.max_chunk_x = windows[count - 1].max_chunk_x;
+        // This is the pre-change single-rectangle authority oracle, using the
+        // same admitted reader and the same owned volatile publication boundary.
+        const auto before = fitting.read_committed(rectangle, reads);
+        ASSERT_NE(before.membership, Save::AuthorityMembership::Unavailable) << before.error;
+        Producer::Images published;
+        ASSERT_EQ(fitting.copy_published(rectangle, published), Producer::Error::None);
+        ASSERT_TRUE(fitting.request_capture({windows.data(), count}));
+        fitting.pump_capture();
+        fitting.pump_capture();
+        ASSERT_TRUE(fitting.capture_status().latest_ready);
+        const auto* after = fitting.capture();
+        ASSERT_NE(after, nullptr);
+        EXPECT_EQ(after->committed.generation, before.generation);
+        EXPECT_EQ(after->committed.source_identity, before.source_identity);
+        EXPECT_EQ(after->committed.membership, before.membership);
+        ASSERT_EQ(after->committed.members.size(), before.members.size());
+        for (std::size_t index = 0; index < before.members.size(); ++index) {
+            const auto& expected = before.members[index];
+            const auto& actual = after->committed.members[index];
+            EXPECT_EQ(actual.region_x, expected.region_x);
+            EXPECT_EQ(actual.region_z, expected.region_z);
+            EXPECT_EQ(actual.generation, expected.generation);
+            EXPECT_EQ(actual.membership, expected.membership);
+        }
+        ASSERT_EQ(after->committed.chunks.size(), before.chunks.size());
+        for (std::size_t index = 0; index < before.chunks.size(); ++index) {
+            EXPECT_EQ(Persistence::SerializeChunkRecordPayloadJson(*after->committed.chunks[index]),
+                      Persistence::SerializeChunkRecordPayloadJson(*before.chunks[index]));
+        }
+        ASSERT_EQ(after->published.size(), published.size());
+        for (std::size_t index = 0; index < published.size(); ++index) {
+            const auto& expected = published[index];
+            const auto& actual = after->published[index];
+            EXPECT_EQ(actual.coords, expected.coords);
+            EXPECT_EQ(actual.parked, expected.parked);
+            EXPECT_EQ(actual.terrain_authority, expected.terrain_authority);
+            EXPECT_EQ(actual.water_authority, expected.water_authority);
+            EXPECT_EQ(actual.water_resolution, expected.water_resolution);
+            EXPECT_EQ(actual.sdf, expected.sdf);
+            EXPECT_EQ(actual.material, expected.material);
+            EXPECT_EQ(actual.bed, expected.bed);
+            EXPECT_EQ(actual.depth, expected.depth);
+        }
+        EXPECT_EQ(fitting.capture_progress().reads, count);
+    }
+}
+
+TEST_F(FarWorldSourceCaptureTest, SourceChangeBetweenTileReadsRefusesAndKeepsTarget) {
+    Request();
+    producer.pump_capture();
+    producer.pump_capture();
+    const auto* accepted = producer.capture();
+    ASSERT_NE(accepted, nullptr);
+    const std::array<Save::AuthorityWindow, 2> windows{{{1, 1, 1, 1}, {65, 65, 1, 1}}};
+    for (const bool readmit : {false, true}) {
+        SCOPED_TRACE(readmit);
+        std::string error;
+        ASSERT_TRUE(producer.admit_saved_source(root, reads, error)) << error;
+        ASSERT_TRUE(producer.configure_capture({reads, 512, SourceCaptureClock()}));
+        ASSERT_TRUE(producer.request_capture(windows));
+        ASSERT_EQ(producer.pump_capture(2), 2u); // snapshot, then the first tile read
+        ASSERT_EQ(producer.capture_progress().reads, 1u);
+        ASSERT_TRUE(producer.capture_status().active);
+        if (readmit) {
+            ASSERT_TRUE(producer.refresh_saved_source(root, error)) << error;
+        } else {
+            WorldStreamingState replacement;
+            ASSERT_TRUE(replacement.insert_chunk(Edited({65, 0, 1}, 9)));
+            ASSERT_TRUE(Save{}.save_world(replacement, root));
+            producer.pump_capture(512);
+        }
+        EXPECT_EQ(producer.capture_status().error, Producer::Error::CommittedReadRefused);
+        EXPECT_FALSE(producer.capture_read_error().empty());
+        EXPECT_FALSE(producer.capture_status().active);
+        EXPECT_FALSE(producer.capture_status().latest_ready);
+        EXPECT_EQ(producer.capture(), accepted);
+    }
+}
+
+TEST_F(FarWorldSourceCaptureTest, CancelMidCaptureUnwindsPartialTiles) {
+    WorldStreamingState disk;
+    ASSERT_TRUE(disk.insert_chunk(Edited({1, 0, 1}, 2)));
+    ASSERT_TRUE(Save{}.save_world(disk, root));
+    std::string error;
+    ASSERT_TRUE(producer.admit_saved_source(root, reads, error)) << error;
+    Request();
+    producer.pump_capture();
+    producer.pump_capture();
+    const auto* accepted = producer.capture();
+    ASSERT_NE(accepted, nullptr);
+    const auto baseline = source_limits.memory->used();
+    const std::array<Save::AuthorityWindow, 2> windows{{{1, 1, 1, 1}, {65, 65, 1, 1}}};
+    for (const std::uint64_t units : {2u, 5u, 10u}) {
+        SCOPED_TRACE(units);
+        ASSERT_TRUE(producer.configure_capture({reads, 512, SourceCaptureClock()}));
+        ASSERT_TRUE(producer.request_capture(windows));
+        ASSERT_EQ(producer.pump_capture(units), units);
+        ASSERT_TRUE(producer.capture_status().active);
+        ASSERT_GE(producer.capture_progress().reads, 1u);
+        EXPECT_GT(source_limits.memory->used(), baseline);
+        producer.cancel_capture();
+        producer.cancel_capture();
+        EXPECT_FALSE(producer.capture_status().active);
+        EXPECT_FALSE(producer.capture_status().latest_ready);
+        EXPECT_EQ(producer.capture(), accepted);
+        EXPECT_EQ(source_limits.memory->used(), baseline);
+    }
+}
+
+TEST_F(FarWorldSourceCaptureTest, AggregateBytesAndDeadlineSpanAllReads) {
+    Request();
+    producer.pump_capture();
+    producer.pump_capture();
+    const auto* accepted = producer.capture();
+    ASSERT_NE(accepted, nullptr);
+    const std::array<Save::AuthorityWindow, 2> windows{{{1, 1, 1, 1}, {2, 2, 1, 1}}};
+    const auto single = producer.read_committed(windows[0], reads);
+    ASSERT_NE(single.membership, Save::AuthorityMembership::Unavailable);
+    ASSERT_GT(single.compressed_bytes, 0u);
+    ASSERT_GT(single.decoded_bytes, 0u);
+    const auto baseline = source_limits.memory->used();
+    for (const bool compressed : {false, true}) {
+        auto aggregate = reads;
+        if (compressed) {
+            aggregate.compressed_member_bytes = single.compressed_bytes;
+            aggregate.compressed_total_bytes = single.compressed_bytes;
+        } else {
+            aggregate.decoded_member_bytes = single.decoded_bytes;
+            aggregate.decoded_total_bytes = single.decoded_bytes;
+        }
+        ASSERT_TRUE(producer.configure_capture({aggregate, 4, SourceCaptureClock()}));
+        // Each tile alone fits the complete aggregate allowance.
+        for (const auto& window : windows) {
+            EXPECT_NE(producer.read_committed(window, aggregate).membership,
+                      Save::AuthorityMembership::Unavailable);
+        }
+        ASSERT_TRUE(producer.request_capture(windows));
+        producer.pump_capture();
+        producer.pump_capture();
+        EXPECT_EQ(producer.capture_progress().reads, 1u);
+        EXPECT_EQ(producer.capture_status().error, Producer::Error::CommittedReadRefused);
+        EXPECT_EQ(producer.capture(), accepted);
+        EXPECT_EQ(source_limits.memory->used(), baseline);
+    }
+    std::uint64_t ticks = 0;
+    const auto now = [](const void* context) noexcept {
+        return *static_cast<const std::uint64_t*>(context);
+    };
+    ASSERT_TRUE(producer.configure_capture({reads, 4, {now, &ticks, 10}}));
+    ASSERT_TRUE(producer.request_capture(windows));
+    ASSERT_EQ(producer.pump_capture(2), 2u);
+    ASSERT_EQ(producer.capture_progress().reads, 1u);
+    ticks = 10;
+    producer.pump_capture(512);
+    EXPECT_EQ(producer.capture_status().error, Producer::Error::SourceReadExpired);
+    EXPECT_EQ(producer.capture(), accepted);
+    ASSERT_TRUE(producer.configure_capture({reads, 1, SourceCaptureClock()}));
+    ASSERT_TRUE(producer.request_capture(windows));
+    EXPECT_EQ(producer.pump_capture(0), 0u);
+    ASSERT_EQ(producer.pump_capture(2), 2u);
+    ASSERT_EQ(producer.capture_progress().reads, 1u);
+    producer.pump_capture(512);
+    EXPECT_EQ(producer.capture_status().error, Producer::Error::DeadlineExceeded);
+    EXPECT_EQ(producer.capture(), accepted);
+    EXPECT_EQ(source_limits.memory->used(), baseline);
+    ASSERT_TRUE(producer.configure_capture({reads, 4, SourceCaptureClock()}));
+}
+
+TEST_F(FarWorldSourceCaptureTest, PartialAssemblyAllocationFailureUnwindsEveryMap) {
+    Request();
+    producer.pump_capture();
+    producer.pump_capture();
+    const auto* accepted = producer.capture();
+    ASSERT_NE(accepted, nullptr);
+    const auto baseline = source_limits.memory->used();
+    const std::array<Save::AuthorityWindow, 2> windows{{{1, 1, 1, 1}, {65, 65, 1, 1}}};
+    ASSERT_TRUE(producer.request_capture(windows));
+    ASSERT_EQ(producer.pump_capture(2), 2u);
+    ASSERT_EQ(producer.capture_progress().reads, 1u);
+    source_limits.memory->RefuseAttemptsFrom(source_limits.memory->attempts());
+    producer.pump_capture(1); // evidence-map admission after a successful read
+    EXPECT_EQ(producer.capture_status().error, Producer::Error::AllocationFailure);
+    EXPECT_FALSE(producer.capture_status().active);
+    EXPECT_EQ(producer.capture(), accepted);
+    EXPECT_EQ(source_limits.memory->used(), baseline);
+    source_limits.memory->RefuseAttemptsFrom(std::numeric_limits<std::uint64_t>::max());
+}
+
+TEST_F(FarWorldSourceCaptureTest, PartialSecondMemberRefusesAndUnwindsFirstTile) {
+    WorldStreamingState disk;
+    ASSERT_TRUE(disk.insert_chunk(Edited({65, 0, 1}, 2)));
+    ASSERT_TRUE(Save{}.save_world(disk, root));
+    std::string error;
+    ASSERT_TRUE(producer.admit_saved_source(root, reads, error)) << error;
+    Request();
+    producer.pump_capture();
+    producer.pump_capture();
+    const auto* accepted = producer.capture();
+    ASSERT_NE(accepted, nullptr);
+    const auto baseline = source_limits.memory->used();
+    const std::array<Save::AuthorityWindow, 2> windows{{{1, 1, 1, 1}, {65, 65, 1, 1}}};
+    ASSERT_TRUE(producer.request_capture(windows));
+    ASSERT_EQ(producer.pump_capture(2), 2u);
+    ASSERT_EQ(producer.capture_progress().reads, 1u);
+    // No reader retains an open file between pumps, including on Windows.
+    std::filesystem::resize_file(Save::region_file_path(root, 2, 0), 1);
+    producer.pump_capture(512);
+    EXPECT_EQ(producer.capture_status().error, Producer::Error::CommittedReadRefused);
+    EXPECT_FALSE(producer.capture_status().active);
+    EXPECT_EQ(producer.capture(), accepted);
+    EXPECT_EQ(source_limits.memory->used(), baseline);
+}
 
 TEST_F(FarWorldSourceCaptureTest, CandidateAndReadRefusalsReleaseChargesAndPreserveServing) {
     Request();
@@ -1220,7 +1950,9 @@ TEST_F(FarWorldSourceCaptureTest, InvalidRequestsAndMissingSourcesNeverReplaceAc
     EXPECT_FALSE(cold.request_capture(single));
     ASSERT_TRUE(cold.configure_capture({reads, 3, SourceCaptureClock()}));
     EXPECT_FALSE(cold.request_capture(single));
-    const std::array<Save::AuthorityWindow, 2> wide{{{0, 0, 0, 0}, {100, 100, 0, 0}}};
+    // Disjoint windows are read separately, so only a single window that alone
+    // exceeds the per-read column bound is an invalid request.
+    const std::array<Save::AuthorityWindow, 1> wide{{{0, 100, 0, 0}}};
     EXPECT_FALSE(producer.request_capture(wide));
     auto invalid = reads;
     invalid.decoded_total_bytes = 0;
@@ -1252,6 +1984,110 @@ TEST_F(FarWorldSourceCaptureTest, MalformedVolatileCaptureRefusesBeforeReadingAn
     producer.pump_capture();
     producer.pump_capture();
     ASSERT_NE(producer.capture(), nullptr);
+}
+
+void ExpectRetiredCoverageRefusal(Producer& producer,
+                                  const std::shared_ptr<Systems::SHIELD_WorldSystem>& world,
+                                  const World::FarVolumeRequest& request,
+                                  const Producer::FrozenPolicy& policy,
+                                  const World::FarFrozenCaptureLimits& limits) {
+    EXPECT_EQ(producer.start_coverage(world, {request.key, {}}, policy, limits).source,
+              Producer::Error::AuthorityUnavailable);
+    auto coverage = request;
+    const auto refused = producer.pump_coverage(1, coverage);
+    EXPECT_EQ(refused.result.source, Producer::Error::AuthorityUnavailable);
+    EXPECT_EQ(refused.work, 0u);
+    EXPECT_EQ(coverage, request);
+}
+
+TEST(FarWorldAuthorityProducer, RetiredBindingRefusesBeforeSampling) {
+    const auto root = TestSupport::CreateUniqueTempDirectory("retired_capture_");
+    struct Cleanup {
+        const std::filesystem::path& path;
+        ~Cleanup() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    } cleanup{root};
+    ASSERT_TRUE(Save{}.save_world(WorldStreamingState{}, root));
+    const Save::AuthorityReadLimits reads{
+        64, 512, 1024, 8192, 4194304, 16777216, 4194304, 16777216, 131072};
+    const Producer::CaptureLimits capture_limits{reads, 4, SourceCaptureClock()};
+    const std::array<Save::AuthorityWindow, 1> windows{{{-34, 34, -34, 34}}};
+    const Producer::FrozenPolicy policy{
+        1, World::FarCaveMode::BandLimited, World::FarVolumeNumericProfile::RawFloat, 4};
+    const World::FarVolumeRequest request{{1, 0, 0}, {-16, 16}, 1};
+    const auto pool = SourceMemory();
+    // Retire during committed-source assembly, while ready, and during sampling.
+    for (const unsigned phase : {0u, 1u, 2u}) {
+        SCOPED_TRACE(phase);
+        Producer producer({512, 4u * 1024u * 1024u, 8192, SourceMemory()});
+        std::string error;
+        ASSERT_TRUE(producer.configure_capture(capture_limits));
+        ASSERT_TRUE(producer.admit_saved_source(root, reads, error)) << error;
+        ASSERT_TRUE(producer.request_capture(windows));
+        producer.pump_capture();
+        ASSERT_TRUE(producer.capture_status().active);
+        if (phase != 0) {
+            producer.pump_capture();
+            ASSERT_TRUE(producer.capture_status().latest_ready);
+        }
+        auto world = std::make_shared<Systems::SHIELD_WorldSystem>(
+            nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+        const std::weak_ptr<const Systems::SHIELD_WorldSystem> lifetime = world;
+        World::FarFrozenCaptureWork work({100'000, 2'000'000, 200'000});
+        World::FarFrozenCaptureLimits limits{1, 100'000, 2'000'000, 200'000, 32u * 1024u * 1024u};
+        limits.work = &work;
+        if (phase == 2) {
+            ASSERT_TRUE(producer.start_frozen(world, request, policy, limits, pool).ok());
+            EXPECT_TRUE(producer.frozen_active());
+        }
+        producer.retire();
+        EXPECT_TRUE(producer.retired());
+        EXPECT_FALSE(producer.frozen_active());
+        EXPECT_EQ(producer.capture(), nullptr);
+        const auto attempts = pool->attempts();
+        std::shared_ptr<const World::FarFrozenObservation> output;
+        for (const std::uint64_t budget : {0u, 1u}) {
+            const auto refused = producer.pump_frozen(budget, output);
+            EXPECT_EQ(refused.result.source, Producer::Error::AuthorityUnavailable);
+            EXPECT_EQ(refused.work, 0u);
+            EXPECT_FALSE(output);
+        }
+        EXPECT_EQ(producer.start_frozen(world, request, policy, limits, pool).source,
+                  Producer::Error::AuthorityUnavailable);
+        ExpectRetiredCoverageRefusal(producer, world, request, policy, limits);
+        EXPECT_EQ(producer.compose_frozen(*world, request, policy, limits, pool, output).source,
+                  Producer::Error::AuthorityUnavailable);
+        EXPECT_EQ(work.counts().height, 0u);
+        EXPECT_EQ(work.counts().density, 0u);
+        EXPECT_EQ(work.counts().water, 0u);
+        EXPECT_EQ(pool->attempts(), attempts);
+        producer.fence_source_reads(false);
+        producer.invalidate_source();
+        EXPECT_FALSE(producer.configure_capture(capture_limits));
+        EXPECT_FALSE(producer.admit_saved_source(root, reads, error));
+        EXPECT_FALSE(producer.refresh_saved_source(root, error));
+        EXPECT_FALSE(producer.request_capture(windows));
+        EXPECT_FALSE(producer.set_wanted(windows));
+        EXPECT_EQ(producer.read_committed(windows[0], reads).membership,
+                  Save::AuthorityMembership::Unavailable);
+        Producer::Images images;
+        EXPECT_EQ(producer.copy_published(windows[0], images),
+                  Producer::Error::AuthorityUnavailable);
+        EXPECT_TRUE(images.empty());
+        EXPECT_EQ(producer.tick().visited, 0u);
+        producer.pump_capture();
+        EXPECT_EQ(producer.capture_status().error, Producer::Error::AuthorityUnavailable);
+        EXPECT_FALSE(producer.capture_status().active);
+        EXPECT_FALSE(producer.capture_status().queued);
+        EXPECT_TRUE(producer.capture_status().paused);
+        EXPECT_FALSE(producer.capture_status().latest_ready);
+        producer.retire();
+        world.reset();
+        EXPECT_TRUE(lifetime.expired());
+        EXPECT_EQ(pool->used(), 0u);
+    }
 }
 
 class FarWorldFrozenComposeTest : public testing::Test {
@@ -1303,6 +2139,152 @@ protected:
         return producer.compose_frozen(*world, Request(x), policy, limits, pool, output);
     }
 };
+
+TEST_F(FarWorldFrozenComposeTest,
+       GeneratedRiverFallbackAndSeededVolumeMatchTheirSamplingFootprints) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = false;
+    params.height_offset = 200.0f;
+    params.base_amplitude = params.peaks_amplitude = 0.0f;
+    params.continental_spline = {{-1, 0}, {1, 0}};
+    params.rivers_enabled = true;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    world->set_params(params);
+    for (const int resolution : {4, 8, 16, 32}) {
+        policy.water_resolution = resolution;
+        policy.pristine_identity =
+            World::WorldFarVolumeIdentity(*world, policy.caves, policy.numeric, resolution);
+        ASSERT_NO_FATAL_FAILURE(Capture(WorldStreamingState{}));
+        std::shared_ptr<const World::FarFrozenObservation> image;
+        ASSERT_TRUE(Compose(image).ok());
+        ASSERT_NE(image, nullptr);
+        const auto sample = image->WaterSample(0, 0, 0);
+        if (!sample) {
+            FAIL() << "Generated river water sample is absent";
+            return;
+        }
+        const float center = 8.0f / static_cast<float>(resolution);
+        const float bed = world->GetTerrainHeightAt(center, center);
+        const float generated = params.river_depth * world->RiverInfluenceAt(center, center);
+        ASSERT_GT(bed, SEA_LEVEL);
+        ASSERT_GT(generated, 0.02f);
+        EXPECT_TRUE(sample->wet);
+        EXPECT_NEAR(sample->surface_height - bed, generated, 0.001f);
+        const auto bed_mm = static_cast<std::int32_t>(std::round(bed * 1000.0f));
+        const auto depth_mm = static_cast<std::int32_t>(
+            std::round(static_cast<double>(world->WaterLevelAt(center, center) - bed) * 1000.0));
+        const float surface = static_cast<float>(std::int64_t(bed_mm) + depth_mm) / 1000.0f;
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(sample->surface_height),
+                  std::bit_cast<std::uint32_t>(surface));
+        if (resolution <= 16) {
+            Systems::WaterSystem water(nullptr, world.get());
+            water.SetSimResolution(resolution);
+            Chunk seeded({0, 0, 0});
+            water.InitializeGeneratedWater(seeded);
+            EXPECT_EQ(seeded.water_bed_mm[0], bed_mm);
+            // The unowned render fallback is a point surface. Simulation seeds
+            // area-integrated depth, so coarse cells need a volume oracle.
+            water.SetSimResolution(16);
+            Chunk canonical({0, 0, 0});
+            water.InitializeGeneratedWater(canonical);
+            std::vector<std::int32_t> expected(seeded.water_depth_mm.size());
+            ASSERT_TRUE(ResampleWaterDepths(canonical.water_depth_mm, 16, expected, resolution));
+            EXPECT_EQ(seeded.water_depth_mm, expected);
+            if (resolution == 16) {
+                EXPECT_EQ(seeded.water_depth_mm[0], depth_mm);
+            }
+        }
+    }
+}
+
+TEST_F(FarWorldFrozenComposeTest, UncapturedGapRefusesBeforeComposition) {
+    ASSERT_NO_FATAL_FAILURE(Capture(WorldStreamingState{}));
+    std::shared_ptr<const World::FarFrozenObservation> image;
+    ASSERT_TRUE(Compose(image).ok());
+    const auto accepted = image;
+    std::array<Save::AuthorityWindow, 2> windows{};
+    ASSERT_TRUE(Producer::source_window({1, 0, 0}, windows[0]));
+    ASSERT_TRUE(Producer::source_window({1, 2, 0}, windows[1]));
+    ASSERT_TRUE(producer.request_capture(windows));
+    producer.pump_capture();
+    producer.pump_capture();
+    ASSERT_TRUE(producer.capture_status().latest_ready);
+    const auto baseline = pool->used();
+    EXPECT_EQ(Compose(image, 1).source, Producer::Error::InvalidWindow);
+    EXPECT_EQ(image, accepted);
+    EXPECT_EQ(pool->used(), baseline);
+}
+
+TEST_F(FarWorldFrozenComposeTest, FittingTileReadsPreserveFrozenAuthorityBytes) {
+    WorldStreamingState disk;
+    ASSERT_TRUE(disk.insert_chunk(Edited({1, 0, 1}, 2)));
+    ASSERT_TRUE(disk.insert_chunk(Edited({34, 0, 1}, 3)));
+    std::array<Save::AuthorityWindow, 2> windows{};
+    ASSERT_TRUE(Producer::source_window({1, 0, 0}, windows[0]));
+    ASSERT_TRUE(Producer::source_window({1, 1, 0}, windows[1]));
+    for (std::size_t count = 1; count <= windows.size(); ++count) {
+        SCOPED_TRACE(count);
+        ASSERT_NO_FATAL_FAILURE(Capture(disk));
+        auto rectangle = windows[0];
+        rectangle.max_chunk_x = windows[count - 1].max_chunk_x;
+        ASSERT_TRUE(producer.request_capture({&rectangle, 1}));
+        producer.pump_capture();
+        producer.pump_capture();
+        std::array<std::shared_ptr<const World::FarFrozenObservation>, 2> before{};
+        for (std::size_t tile = 0; tile < count; ++tile) {
+            ASSERT_TRUE(Compose(before[tile], static_cast<std::int64_t>(tile)).ok());
+        }
+        ASSERT_TRUE(producer.request_capture({windows.data(), count}));
+        producer.pump_capture();
+        producer.pump_capture();
+        for (std::size_t tile = 0; tile < count; ++tile) {
+            std::shared_ptr<const World::FarFrozenObservation> after;
+            ASSERT_TRUE(Compose(after, static_cast<std::int64_t>(tile)).ok());
+            ASSERT_NE(after, nullptr);
+            ASSERT_NE(before[tile], nullptr);
+            EXPECT_EQ(after->content_identity(), before[tile]->content_identity());
+            EXPECT_EQ(after->payload_bytes(), before[tile]->payload_bytes());
+            // Compare every captured scalar bit, including both density layers
+            // and the rectangular normal halo, through immutable public access.
+            const auto origin = static_cast<std::int64_t>(tile) * 512;
+            for (std::int64_t z = -4; z <= 516; z += 4) {
+                for (std::int64_t x = origin - 4; x <= origin + 516; x += 4) {
+                    const auto old_height = before[tile]->Height(1, x, z);
+                    const auto new_height = after->Height(1, x, z);
+                    if (old_height && new_height) {
+                        EXPECT_EQ(std::bit_cast<std::uint32_t>(*old_height),
+                                  std::bit_cast<std::uint32_t>(*new_height));
+                    } else {
+                        FAIL() << "missing captured height";
+                    }
+                    const auto old_water = before[tile]->WaterSample(0, x, z);
+                    const auto new_water = after->WaterSample(0, x, z);
+                    if (old_water && new_water) {
+                        EXPECT_EQ(old_water->wet, new_water->wet);
+                        EXPECT_EQ(std::bit_cast<std::uint32_t>(old_water->surface_height),
+                                  std::bit_cast<std::uint32_t>(new_water->surface_height));
+                    } else {
+                        FAIL() << "missing captured water";
+                    }
+                    for (std::int64_t y = -20; y <= 20; y += 4) {
+                        for (const bool pristine : {false, true}) {
+                            const auto old_sample = before[tile]->Sample(1, {x, y, z}, pristine);
+                            const auto new_sample = after->Sample(1, {x, y, z}, pristine);
+                            if (old_sample && new_sample) {
+                                EXPECT_EQ(std::bit_cast<std::uint32_t>(old_sample->density),
+                                          std::bit_cast<std::uint32_t>(new_sample->density));
+                                EXPECT_EQ(old_sample->material, new_sample->material);
+                            } else {
+                                FAIL() << "missing captured density";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 TEST_F(FarWorldFrozenComposeTest, CompositionScratchAdmissionPreservesAcceptedImage) {
     WorldStreamingState disk;

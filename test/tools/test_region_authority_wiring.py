@@ -28,6 +28,135 @@ def function(source, name):
 
 
 class RegionAuthorityWiring(unittest.TestCase):
+    def test_water_admission_uses_one_derived_five_by_five_cap(self):
+        header = (ROOT / "src/luminumbra_common/systems/RegionalWater.h").read_text(
+            encoding="utf-8")
+        normalized = re.sub(r"\s+", " ", header)
+        for token in ("kSimulationRingRadius = 2;",
+                      "kSimulationRingColumns = (2 * kSimulationRingRadius + 1) * "
+                      "(2 * kSimulationRingRadius + 1);",
+                      "kMaxSimulationColumns = kSimulationRingColumns * "
+                      "kMaxSimulationAnchors + kMaxSimulationSources;",
+                      "std::array<ChunkID, kMaxSimulationColumns> ids{};"):
+            self.assertIn(token, normalized)
+        source = (ROOT / "src/luminumbra_common/systems/RegionalWater.cpp").read_text(
+            encoding="utf-8")
+        select = function(source, "Columns SelectColumns(")
+        row = function(select, "for (int dz = -kSimulationRingRadius;")
+        column = function(row, "for (int dx = -kSimulationRingRadius;")
+        self.assertIn("dz <= kSimulationRingRadius", select)
+        self.assertIn("dx <= kSimulationRingRadius", row)
+        self.assertEqual(column, "append(centre.x + dx, centre.z + dz);")
+        self.assertLess(select.index("for (const auto& anchor : anchors)"),
+                        select.index("for (const auto& source : sources)"))
+        self.assertIn("std::sort(columns.ids.begin(), end);", select)
+        shield = SOURCE.read_text(encoding="utf-8")
+        reserve = function(shield, "bool SHIELD_WorldSystem::reserve_water_columns(")
+        self.assertIn("static_assert(kMaxWaterReservations >= "
+                      "RegionalWater::kMaxSimulationColumns);", reserve)
+        self.assertIn("ids.size() > RegionalWater::kMaxSimulationColumns", reserve)
+        resolve = function(shield, "SHIELD_WorldSystem::resolve_water_column(")
+        self.assertIn("m_admitted_water_columns.size() >= "
+                      "RegionalWater::kMaxSimulationColumns", resolve)
+        discard = function(shield, "void SHIELD_WorldSystem::discard_unclaimed_water_columns(")
+        self.assertIn("candidates.size() > RegionalWater::kMaxSimulationColumns", discard)
+        self.assertIn("reservations.size() > RegionalWater::kMaxSimulationColumns", discard)
+
+    def test_crests_share_source_capacity_and_the_owner_gate(self):
+        header = (ROOT / "src/luminumbra_common/systems/RegionalWater.h").read_text(
+            encoding="utf-8")
+        self.assertIn("std::span<const ChunkID> crest_columns = {}", header)
+        source = (ROOT / "src/luminumbra_common/systems/RegionalWater.cpp").read_text(
+            encoding="utf-8")
+        select = function(source, "Columns SelectColumns(")
+        append = function(select, "const auto append =")
+        self.assertLess(append.index("found != ledger.records().end()"),
+                        append.index("columns.ids[columns.size++]"))
+        self.assertLess(append.index("found->second.state != world::RegionState::Frozen"),
+                        append.index("columns.ids[columns.size++]"))
+        self.assertIn("return true;", append)
+        self.assertIn("return false;", append)
+        self.assertIn("crest_cap = kMaxSimulationSources - sources.size();", select)
+        crests = function(select, "for (const auto id : crest_columns)")
+        self.assertIn("if (admitted_crests == crest_cap) { break; }", crests)
+        self.assertIn("if (coords.y != 0) { continue; }", crests)
+        self.assertIn("if (append(coords.x, coords.z)) { ++admitted_crests; }", crests)
+        self.assertNotIn("inputs_visited", crests)
+        self.assertNotIn("sort(crest", select)
+        self.assertLess(select.index("for (const auto& source : sources)"),
+                        select.index("for (const auto id : crest_columns)"))
+        update = function(source, "void WaterSystem::UpdateRegionalFromSimulation(")
+        self.assertIn("ledger, m_shield_system->waterfall_crest_columns()", update)
+        session = (ROOT / "src/luminumbra_common/world/GameSession.cpp").read_text(
+            encoding="utf-8")
+        boot = function(session, "bool GameSession::SettleInitialSimulation(")
+        # One lambda selects with the crest list, so the boot set equals the per-tick set,
+        # and a crest-free selection marks the columns that readiness requires.
+        self.assertIn("SelectColumns( boot_anchors, {}, ledger, ws->waterfall_crest_columns())",
+                      boot)
+        self.assertIn("SelectColumns(boot_anchors, {}, ledger)", boot)
+        for anchors in ("projected_anchors", "settle_anchors"):
+            self.assertIn("select_boot_columns(" + anchors + ", boot_ledger)", boot)
+        self.assertIn("count_uninited(water_snapshot(), crest_pending)", boot)
+        self.assertIn("crest-only columns not yet inited", boot)
+
+    def test_crest_regressions_are_registered_in_existing_common_sources(self):
+        native = (ROOT / "test/common/WaterSeedInputs_test.cpp").read_text(encoding="utf-8")
+        for case in ("WaterCrestChunkTwoChunksFromAnchorGetsLiveGrid",
+                     "WaterCrestChunkDistantFromEveryAnchorGetsLiveGrid"):
+            regression = function(native, "TEST(WaterSeedInputs, " + case + ")")
+            self.assertLess(regression.index("jobs.startup(2);"),
+                            regression.index("world::GameSession "))
+            self.assertIn("TickUntilCrestHasLiveWater(session, anchor, crest)", regression)
+            self.assertIn("debug_water_grid_at(crest.x, crest.z)", regression)
+        ticker = function(native, "void TickUntilCrestHasLiveWater(")
+        for token in ("kMaxTicks = 400", "TickSimulation(1.0 / 30.0)",
+                      "debug_water_grid_at(crest.x, crest.z)"):
+            self.assertIn(token, ticker)
+        cache = function(native, "TEST(WaterSeedInputs, "
+                         "GeneratedCrestColumnsMatchUnfilteredSitesAndCacheAcrossReaders)")
+        for token in ("{424242, 777}", "World::DetectWaterfalls(world)",
+                      "waterfall_crest_scan_count()", "first.join()", "second.join()",
+                      "world.clear_world(nullptr)", "world.set_params(params)",
+                      "world.set_seed(seed + 1)", "water.EditTerrainBed("):
+            self.assertIn(token, cache)
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("common/WaterSeedInputs_test.cpp", cmake)
+        self.assertIn("common/RegionalWater_test.cpp", cmake)
+        self.assertIn("gtest_discover_tests(${_lum_gtest_target}", cmake)
+
+    def test_generated_crest_cache_uses_the_world_identity_epoch(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        cache = function(source, "SHIELD_WorldSystem::waterfall_crest_columns() const")
+        for token in ("acquire_worldgen_sample_scope()", "std::call_once(cache.once",
+                      "World::DetectWaterfalls(*this)", "world_to_chunk_coords(",
+                      "Chunk::kPackedMinXz", "Chunk::kPackedMaxXz",
+                      "std::sort(columns.begin(), columns.end())",
+                      "std::unique(columns.begin(), columns.end())"):
+            self.assertIn(token, cache)
+        self.assertNotIn("water_epoch", cache)
+        reset = function(source, "void SHIELD_WorldSystem::reinitialize_noise(")
+        self.assertLess(reset.index("m_worldgen_epoch_mutex"),
+                        reset.index("m_waterfall_crest_cache ="))
+        self.assertNotIn("m_waterfall_crest_cache", function(
+            source, "void SHIELD_WorldSystem::clear_world("))
+        client = (ROOT / "src/luminumbra_client/rendering/WaterfallDetect.h").read_text(
+            encoding="utf-8")
+        for name in ("DetectWaterfalls", "WaterfallSite", "WaterfallDetectParams"):
+            self.assertIn("using World::" + name + ";", client)
+
+    def test_server_regional_diagnostics_follow_completed_water_authority(self):
+        source = (ROOT / "src/luminumbra_server/ServerWorldRunner.cpp").read_text(
+            encoding="utf-8")
+        run = function(source, "ServerTickReport ServerWorldRunner::RunFixedTicks(")
+        observe = run.index("->Observe<")
+        self.assertEqual(run.count("->Observe<"), 1)
+        self.assertLess(run.index("TickSimulation("), observe)
+        self.assertLess(run.rindex("world_system->update("), observe)
+        self.assertLess(run.index("world_system->activate_due("), observe)
+        self.assertLess(run.index("world_system->sync_water_authority();"), observe)
+        self.assertLess(observe, run.index("if (budget.Enabled())", observe))
+
     def test_off_columns_are_excluded_by_shared_admission_before_preparation(self):
         source = (ROOT / "src/luminumbra_common/systems/RegionalWater.cpp").read_text(
             encoding="utf-8")
@@ -209,7 +338,7 @@ class RegionAuthorityWiring(unittest.TestCase):
         native = (ROOT / "test/common/RegionalWater_test.cpp").read_text(encoding="utf-8")
         regression = function(native, "TEST(RegionalWaterAdmission, "
                               "LargeLedgerSchedulesFundOnlySelectedDueOwnersInCanonicalOrder)")
-        for token in ("{false, true}", "{0u, 1u, 2u, 3u}", "x < 1024",
+        for token in ("{false, true}", "{0u, 1u, 2u, 3u}", "x < 2048",
                       "ledger.schedule(WorldClock(1))", "std::erase(schedule.due, RegionKey{2, 0});",
                       "ASSERT_GT(schedule.due.size(), Planning::kMaxSimulationColumns);",
                       "ASSERT_NO_THROW(water.UpdateRegionalFromSimulation(",
@@ -258,11 +387,9 @@ class RegionAuthorityWiring(unittest.TestCase):
         self.assertIn("common/GameSessionHeadlessWorld_test.cpp", cmake)
         self.assertIn("gtest_discover_tests(${_lum_gtest_target}", cmake)
 
-    def test_profile_opt_in_is_reachable_only_from_tests(self):
-        # Until slice I binds the option to negotiated identity, no production
-        # binary may construct a non-default profile. The opt-in constructor is
-        # declared in the header but defined only in a test-only source, so a
-        # production caller fails to link instead of relying on a nameable friend.
+    def test_partial_profile_overrides_are_reachable_only_from_tests(self):
+        # Production selects the complete regional profile. Partial overrides
+        # remain behind the existing test-only link boundary.
         header = (ROOT / "src/luminumbra_common/world/GameSession.h").read_text(
             encoding="utf-8")
         tag = function(header, "struct AuthorityProfileTestOnly")
@@ -298,10 +425,20 @@ class RegionAuthorityWiring(unittest.TestCase):
             text = path.read_text(encoding="utf-8", errors="replace")
             expected = 1 if rel == "test/CMakeLists.txt" else 0
             self.assertEqual(text.count(seam_name), expected, rel)
+        cmake = (ROOT / "test/CMakeLists.txt").read_text(encoding="utf-8")
+        for target in ("common_tests", "frontier_gates_test", "world_open_refusal_test"):
+            sources = cmake.split("add_executable(" + target, 1)[1].split(")", 1)[0]
+            self.assertIn("${_authority_profile_test_seam}", sources, target)
 
-    def test_regional_water_is_dormant_until_authority_profile_opt_in(self):
+    def test_regional_water_is_bound_to_enabled_production_authority(self):
         session = (ROOT / "src/luminumbra_common/world/GameSession.cpp").read_text(
             encoding="utf-8")
+        self.assertIn(".regional_water = true", session)
+        self.assertIn(".simulation_host_integration = true", session)
+        self.assertIn(".elapsed_consumers = true", session)
+        self.assertRegex(session, r"GameSession::GameSession\(\)\s*:\s*GameSession\("
+                         r"AuthorityProfileOptions\{\.regional_water = true,\s*"
+                         r"\.simulation_host_integration = true,\s*\.elapsed_consumers = true\}")
         for name, operation in (
                 ("void GameSession::ApplyWaterResolutionWiring(", "SetRegionalScheduling"),
                 ("void GameSession::UpdateRegionalWaterFromSimulation(",
@@ -350,8 +487,11 @@ class RegionAuthorityWiring(unittest.TestCase):
         self.assertIn("else { CommitTicks(session); }", idle_ticks)
         self.assertIn("m_foliageStep->CompleteIdleTicks(*this);", tail)
         ordered = ("if (!foliage_step)", "PublishRegionConsumers(",
-                   "m_regionalFieldView = nullptr;", "foliage_step->Commit(*this);",
-                   "UpdateRegionalWaterFromSimulation();", "PublishRegionCompletedWork(")
+                   "foliage_step->Commit(*this);", "UpdateRegionalWaterFromSimulation();",
+                   "CleanupNewbornCarcasses(", "PublishRegionCompletedWork(",
+                   "m_fieldPages.adopt_weather_state(*field_candidate);",
+                   "m_fieldPages.adopt_scheduled_pages(std::move(*field_candidate));",
+                   "m_regionalFieldView = nullptr;")
         for before, after in zip(ordered, ordered[1:]):
             self.assertLess(tail.index(before), tail.index(after))
         self.assertIn("if (m_regionFault) { return i + 1; } "
@@ -361,18 +501,21 @@ class RegionAuthorityWiring(unittest.TestCase):
         legacy = function(consumers, "if (!m_authorityProfile.regional_water)")
         self.assertEqual(legacy, "SettleWaterAuthority(defer_water_authority);")
         self.assertIn("foliage->PreparePublication(*this);", consumers)
-        self.assertIn("m_fieldPages.adopt_scheduled_pages(std::move(*fields));", consumers)
+        self.assertNotIn("adopt_scheduled_pages(", consumers)
+        self.assertNotIn("adopt_weather_state(", consumers)
         self.assertIn("energy->transaction.commit();", consumers)
-        self.assertIn("const auto completed = m_authorityProfile.regional_water "
-                      "? std::span<const RegionWork>{} "
-                      ": std::span<const RegionWork>{m_regionCompletedWork};", consumers)
-        self.assertIn("prepare_energy_work(ages, completed, next_id)", consumers)
+        self.assertIn("prepare_energy_work(ages, {}, next_id)", consumers)
+        self.assertLess(consumers.index("prepare_energy_work(ages, m_regionCompletedWork, next_id)"),
+                        consumers.index("foliage->PreparePublication(*this);"))
+        self.assertNotIn("m_regionCompletedWork.clear();", consumers)
         publish = function(session, "void GameSession::PublishRegionCompletedWork(")
-        self.assertEqual(function(publish, "if (!m_activeRegionsEnabled || "
-                                  "!m_authorityProfile.regional_water)"), "return;")
+        self.assertEqual(function(publish, "if (!m_activeRegionsEnabled)"), "return;")
+        self.assertEqual(function(publish, "if (m_authorityProfile.regional_water)"),
+                         "SettleWaterAuthority(defer_water_authority);")
         self.assertEqual(publish.count("SettleWaterAuthority(defer_water_authority);"), 1)
         self.assertLess(publish.index("if (m_regionFault)"),
-                        publish.index("prepare_energy_work({}, m_regionCompletedWork)"))
+                        publish.index("prepare_energy_work(ages, m_regionCompletedWork)"))
+        self.assertIn("energy ? energy->transaction.ages()", publish)
         self.assertLess(publish.index("m_activeRegionLedger.commit_energy_work();"),
                         publish.index("m_regionCompletedWork.clear();"))
         self.assertNotIn("m_regionalFieldView", publish)
@@ -485,7 +628,7 @@ class RegionAuthorityWiring(unittest.TestCase):
     def test_session_water_regressions_are_reachable_and_registered(self):
         native = (ROOT / "test/common/WaterSeedInputs_test.cpp").read_text(encoding="utf-8")
         for case in ("SessionRegionalParticipantsIgnoreCameraStreamingAndWorkerReadiness",
-                     "DefaultAuthorityProfileKeepsLegacyWaterWithActiveRegionsOn",
+                     "ExplicitLegacyAuthorityProfileKeepsLegacyWaterWithActiveRegionsOn",
                      "RegionalPressureDefersIdenticallyWithOppositeRendererResidency",
                      "RegionalWaterRewindMatchesUninterruptedSavedTimeline",
                      "RegionalSimulationAnchorsPreferReplicatedIncludingEmpty",
@@ -580,7 +723,7 @@ class RegionAuthorityWiring(unittest.TestCase):
             self.assertIn("EXPECT_EQ(saved.bytes(), bytes);", body)
             self.assertIn("ASSERT_TRUE(saved.save_dirty(loaded, errors));", body)
         for name in ("UnownedCanonicalAndDormantOffLayerPartialStatesRefuse",
-                     "ConflictingDormantOwnersRefuseWithoutChangingSavedBytes"):
+                     "ConflictingDormantOwnersSelectSurfaceOrFirstRecord"):
             case = function(native, f"TEST(RegionalWaterMigration, {name})")
             self.assertIn("saved.service.load_world(", case)
             self.assertIn("EXPECT_EQ(saved.bytes(), bytes);", case)
@@ -635,6 +778,37 @@ class RegionAuthorityWiring(unittest.TestCase):
         self.assertLess(dirty_save.index("!prepared.publish("),
                         dirty_save.index("transaction->defer_until_commit(std::move(acknowledge))"))
 
+    def test_elapsed_consumers_keep_dormant_windows_and_candidate_assignments(self):
+        session = (ROOT / "src/luminumbra_common/world/GameSession.cpp").read_text(
+            encoding="utf-8")
+        tick = function(session, "std::uint32_t GameSession::TickSimulation(")
+        self.assertIn("m_activeRegionsEnabled && m_authorityProfile.elapsed_consumers", tick)
+        self.assertLess(tick.index("m_foliageStep->CaptureWindows(*this);"),
+                        tick.index("CaptureCreatureTickAdmission("))
+        dispatch = function(session, "struct GameSession::EcologySchedule {")
+        self.assertIn("m_ecologySchedule->RunPlantEcology(", tick)
+        self.assertIn("EcologySchedule::SpreadFire(", tick)
+        self.assertLess(tick.index("m_ecologySchedule->RunPlantEcology("),
+                        tick.index("RunCropLifecycleRegional("))
+        self.assertLess(tick.index("EcologySchedule::SpreadFire("),
+                        tick.index("RunWildlifeFoliageOnTick<true>("))
+        for consumer in ("RunRegionalPlantGrowthOnTick", "RunPollinationRegional",
+                         "RunPlantDiseaseRegional", "RunCropLifecycleRegional",
+                         "RunFireSpreadOnTick<false, true>", "RunWildlifeFoliageOnTick<true>",
+                         "RunLifespanOnTick<true>", "RunHerdAlarmOnTick",
+                         "RunDecompositionStage", "RunCircadianOnTick", "RunTerritoryOnTick",
+                         "RunPredatorPackOnTick", "RunMigrationOnTick"):
+            self.assertIn(consumer, tick + dispatch)
+        for consumer in ("RunHerdAlarmOnTick", "RunDecompositionStage"):
+            self.assertRegex(tick, rf"(?s){consumer}\([^;]*,\s*elapsed_consumers\);")
+        for consumer in ("RunCircadianOnTick", "RunTerritoryOnTick",
+                         "RunPredatorPackOnTick", "RunMigrationOnTick"):
+            self.assertRegex(tick, rf"(?s){consumer}\([^;]*,\s*elapsed_gate\);")
+        self.assertIn("auto& assignment_registry = elapsed_consumers ? living_registry : m_registry;", tick)
+        self.assertIn("const auto* elapsed_gate = elapsed_consumers ? &foliage_gate : nullptr;", tick)
+        self.assertLess(tick.index("foliage_step->Commit(*this);"),
+                        tick.index("deliver_events();", tick.index("foliage_step->Commit(*this);")))
+
     def test_default_eviction_preserves_legacy_residency_probe(self):
         session = (ROOT / "src/luminumbra_common/world/GameSession.cpp").read_text(
             encoding="utf-8")
@@ -648,14 +822,15 @@ class RegionAuthorityWiring(unittest.TestCase):
         header = (ROOT / "src/luminumbra_common/world/GameSession.h").read_text(
             encoding="utf-8")
         self.assertEqual(function(header, "struct AuthorityProfileOptions"),
-                         "bool residency_free_eviction = false; bool regional_water = false; bool simulation_host_integration = false;")
+                         "bool residency_free_eviction = false; bool regional_water = false; bool simulation_host_integration = false; bool elapsed_consumers = false;")
         self.assertIn("const AuthorityProfileOptions m_authorityProfile;", header)
-        self.assertIn(": GameSession(AuthorityProfileOptions{}, AuthorityProfileTag{}) {}", session)
+        self.assertNotIn(": GameSession(AuthorityProfileOptions{}, AuthorityProfileTag{}) {}", session)
         self.assertIn(": m_authorityProfile(authority_profile)", session)
-        # Construction, eviction and eleven water load/execution/publication gates are the only uses.
-        # Config, hashes and save writers cannot read this dormant profile.
-        self.assertEqual(session.count("m_authorityProfile"), 13)
-        self.assertEqual(session.count("m_authorityProfile.regional_water"), 11)
+        # Uses are confined to construction, eviction, water and elapsed-consumer gates.
+        # Config and save formats share the negotiated production selection;
+        # the override object itself remains outside their encodings.
+        self.assertEqual(session.count("m_authorityProfile"), 20)
+        self.assertEqual(session.count("m_authorityProfile.regional_water"), 10)
         self.assertEqual(session.count("residency_free_eviction"), 1)
         native = (ROOT / "test/common/GameSessionHeadlessWorld_test.cpp").read_text(
             encoding="utf-8")
@@ -773,7 +948,10 @@ class RegionAuthorityWiring(unittest.TestCase):
         self.assertNotIn("authority_hash_revision", water)
         self.assertNotIn("voxel_revision", water)
         self.assertNotIn("current_lod", water)
-        self.assertIn("water_unchanged && "
+        # A neighbour ring change after dispatch keeps the wake as well (#1591).
+        self.assertIn("const bool ring_unchanged = "
+                      "chunk->water_mesh_ring_version == snapshot.water_mesh_ring_version;", water)
+        self.assertIn("water_unchanged && ring_unchanged && "
                       "chunk->pending_water_mesh_generated.load(std::memory_order_acquire)", water)
         for write in ("chunk->water_mesh_vertices = std::move(chunk->pending_water_mesh_vertices);",
                       "chunk->water_mesh_indices = std::move(chunk->pending_water_mesh_indices);",
@@ -913,7 +1091,7 @@ class SimulationCollisionWiring(unittest.TestCase):
             encoding="utf-8")
         step = function(source, "bool NetworkedSessionDriver::StepAgreedTick(")
         prepare = step.index("PrepareSimulationCollisions(")
-        self.assertIn("SetHostSimulationAnchors({&ctx->spawn_anchor, 1})", step)
+        self.assertIn("SetHostSimulationAnchors({})", step)
         self.assertIn("&m_impl->host_ctx, &m_impl->client_ctx", step)
         self.assertLess(prepare, step.index("m_impl->host->PumpTick("))
         self.assertIn("return true;", step[prepare:step.index("m_impl->host->PumpTick(")])
@@ -1156,7 +1334,10 @@ class SimulationCollisionWiring(unittest.TestCase):
         refused = function(smoke, guard)
         self.assertIn("runner.Shutdown(&result.shutdown_save);", refused)
         self.assertIn("return result;", refused)
-        self.assertLess(smoke.index(guard), smoke.index("runner.ComputeWorldHash()"))
+        self.assertLess(smoke.index(guard), smoke.index("runner.ComputeWorldHashAndSubHashes("))
+        self.assertEqual(smoke.count("runner.ComputeWorldHashAndSubHashes("), 1)
+        self.assertNotIn("runner.ComputeWorldHash()", smoke)
+        self.assertNotIn("runner.ComputeWorldSubHashes()", smoke)
         smoke_entry = function((modes / "Smoke.cpp").read_text(encoding="utf-8"), "int RunSmoke(")
         for guard in ("if (!first.ok)", "if (!replay.ok)"):
             self.assertIn("return 1;", function(smoke_entry, guard))
@@ -1280,6 +1461,34 @@ class SimulationCollisionWiring(unittest.TestCase):
         self.assertIn("i < candidate_count", body)
         self.assertIn("return false;", body[:body.index("std::move_backward(")])
 
+    def assert_host_anchor_overflow_contract(self, source):
+        prepare = function(source, "bool PhysicsSystem::prepare_simulation_collisions_impl(")
+        anchors = function(prepare, "for (const auto& anchor : anchors)")
+        self.assertIn("++state.owner_visit_count;", anchors)
+        self.assertIn("if (!SimulationHorizon::valid(anchor)) { return false; }", anchors)
+        admission = function(anchors, "if (!horizon.add(anchor))")
+        self.assertEqual(admission, "if (retain_horizon) { return false; } "
+                         "++state.uncovered_owner_count;")
+        self.assertIn("state.uncovered_owner_count = 0;", prepare)
+
+    def test_host_anchor_overflow_waits_in_order_but_edit_refresh_still_refuses(self):
+        source = (ROOT / "src/luminumbra_common/systems/PhysicsSystem.cpp").read_text(
+            encoding="utf-8")
+        self.assert_host_anchor_overflow_contract(source)
+        admission = function(source, "bool PhysicsSystem::prepare_simulation_collisions_impl(")
+        loop = function(admission, "for (const auto& anchor : anchors)")
+        overflow = function(loop, "if (!horizon.add(anchor))")
+        refused = "bool PhysicsSystem::prepare_simulation_collisions_impl() {" + admission.replace(
+            loop, loop.replace(overflow, "return false;")) + "}"
+        with self.assertRaises(AssertionError):
+            self.assert_host_anchor_overflow_contract(refused)
+        native = (ROOT / "test/common/GameSessionHeadlessWorld_test.cpp").read_text(
+            encoding="utf-8")
+        for case in ("TEST(SurfaceQuery, OverflowHostAnchorsAdmitCompleteRingsInOwnerOrder)",
+                     "TEST(GameSessionHeadlessWorldTest, "
+                     "OverflowHostAnchorsKeepDurableSessionsTicking)"):
+            self.assertIn(case, native)
+
     def test_traversal_catchup_stops_on_a_refused_tick(self):
         source = (ROOT / "src/luminumbra_client/main_client.cpp").read_text(encoding="utf-8")
         loop = source.split("while (!gameSession->GetRegionSchedulerFault()", 1)[1].split(
@@ -1358,12 +1567,17 @@ class SimulationCollisionWiring(unittest.TestCase):
         source = (ROOT / "src/luminumbra_common/systems/PhysicsSystem.cpp").read_text(
             encoding="utf-8")
         for name in ("bool PhysicsSystem::add_chunk_collision(",
+                     "bool PhysicsSystem::add_chunk_collision_impl(",
                      "void PhysicsSystem::remove_chunk_collision("):
             self.assertIn("if (simulation_collisions_enabled())", function(source, name))
+        self.assertIn("return add_chunk_collision_impl(chunk, restored_id, restored_heights, false);",
+                      function(source, "bool PhysicsSystem::add_chunk_collision(Chunk& chunk,"))
+        self.assertIn("return add_chunk_collision_impl(chunk, JPH::BodyID(), {}, true);",
+                      function(source, "bool PhysicsSystem::refresh_chunk_collision("))
         for name in ("void PhysicsSystem::update(", "void PhysicsSystem::update_avatars(",
                      "void PhysicsSystem::update_player("):
             self.assertIn("!simulation_collisions_ready()", function(source, name))
-        prepare = function(source, "bool PhysicsSystem::prepare_simulation_collisions(")
+        prepare = function(source, "bool PhysicsSystem::prepare_simulation_collisions_impl(")
         self.assertLess(prepare.index("sample_simulation_collision("),
                         prepare.index("m_body_interface->RemoveBody("))
         for whole_world_scan in ("snapshot_streamed_chunks", "m_chunk_bodies", "GetBodies(",
@@ -1715,7 +1929,7 @@ class SimulationCollisionWiring(unittest.TestCase):
     def test_overflow_horizons_keep_existing_sessions_running(self):
         source = (ROOT / "src/luminumbra_common/systems/PhysicsSystem.cpp").read_text(
             encoding="utf-8")
-        prepare = function(source, "bool PhysicsSystem::prepare_simulation_collisions(")
+        prepare = function(source, "bool PhysicsSystem::prepare_simulation_collisions_impl(")
         existing = function(prepare, "const auto include_existing =")
         self.assertIn("!SimulationHorizon::valid(position)", existing)
         self.assertIn("(void)horizon.add(position);", existing)
@@ -2007,7 +2221,23 @@ class SimulationHostWiring(unittest.TestCase):
         self.assertIn("return RegionalWaterAnchors(m_replicatedSimulationAnchors, "
                       "m_activeRegionLedger.local_anchor());", anchors)
         publish_inputs = function(session, "bool GameSession::SetHostSimulationAnchors(")
-        self.assertIn("m_activeRegionLedger.set_local_anchor(anchors.front())", publish_inputs)
+        self.assertNotIn("m_activeRegionLedger.set_local_anchor", publish_inputs)
+        schedule = function(session, "void GameSession::RunRegionScheduler(")
+        self.assertIn("m_activeRegionLedger.set_local_anchor(m_replicatedSimulationAnchors->front())",
+                      schedule)
+        local = function(session, "void GameSession::SetLocalPlayerSimulationPosition(")
+        self.assertIn("if (!m_activeRegionsEnabled || !walking)", local)
+        self.assertLess(local.index("if (!ActiveRegionLedger::valid_anchor(feet))"),
+                        local.index("m_pendingLocalSimulationAnchor = feet;"))
+        self.assertEqual(function(local, "if (SimulationHostIntegrationEnabled())"),
+                         "m_pendingLocalSimulationAnchor = feet;")
+        self.assertIn("m_activeRegionLedger.set_local_anchor(*m_pendingLocalSimulationAnchor)",
+                      schedule)
+        self.assertIn("m_pendingLocalSimulationAnchor.reset();", schedule)
+        self.assertIn("!m_replicatedSimulationAnchors && m_pendingLocalSimulationAnchor", anchors)
+        self.assertIn("return {&*m_pendingLocalSimulationAnchor, 1};", anchors)
+        replace = function(session, "void GameSession::ReplaceActiveRegionLedger(")
+        self.assertIn("m_pendingLocalSimulationAnchor.reset();", replace)
         prepare = function(session, "bool GameSession::PrepareSimulationCollisions(")
         self.assertIn("SimulationHostIntegrationEnabled() ? SimulationAnchors() : "
                       "std::span<const Vec3>{}", prepare)
@@ -2034,7 +2264,7 @@ class SimulationHostWiring(unittest.TestCase):
         self.assertIn("ActiveRegionsEnabled() && !m_session->SimulationHostIntegrationEnabled()", publish)
         for entry in ("bool NetSessionApplyStep(", "bool NetworkedSessionDriver::StepAgreedTick("):
             step = function(network, entry)
-            self.assertIn("SetHostSimulationAnchors({&ctx->spawn_anchor, 1})", step)
+            self.assertIn("SetHostSimulationAnchors({})", step)
             self.assertLess(step.index("SetHostSimulationAnchors("),
                             step.index("PrepareSimulationCollisions("))
         # Every legacy external rigid step is excluded from the fixed-tick profile.
@@ -2089,6 +2319,20 @@ class SimulationHostWiring(unittest.TestCase):
         self.assertIn("m_simulationSmokeAnchor = m_session->DefaultSimulationSmokeAnchor()", boot)
         self.assertNotIn("DefaultSimulationSmokeAnchor()", run)
         self.assertIn("if (count == 0 && m_config.simulation_smoke)", boot)
+        before_settle = boot.split("SettleInitialSimulation(", 1)[0]
+        self.assertIn("bool smoke_anchor_resolved = false;", before_settle)
+        self.assertIn("m_simulationSmokeAnchor = m_session->DefaultSimulationSmokeAnchor()",
+                      before_settle)
+        self.assertIn("smoke_anchor_resolved = true;", before_settle)
+        self.assertIn("m_simulationSmokeAnchor &&", before_settle)
+        self.assertIn("!m_session->SetHostSimulationAnchors({&*m_simulationSmokeAnchor, 1})",
+                      before_settle)
+        later_smoke = function(boot, "if (count == 0 && m_config.simulation_smoke)")
+        resolve = function(later_smoke, "if (!smoke_anchor_resolved)")
+        self.assertIn("m_simulationSmokeAnchor = m_session->DefaultSimulationSmokeAnchor()",
+                      resolve)
+        self.assertNotRegex(boot, r"boot_anchors\.(?:push_back|emplace_back|assign|insert)"
+                                 r"\([^;]*m_simulationSmokeAnchor")
         self.assertIn("if (count == 0 && smoke_anchor)", run)
         self.assertNotIn("SimulationSmokeWetRegionSeamPairs", run)
         smoke_entry = function(self.read("src/luminumbra_server/modes/Smoke.cpp"), "SmokeRunResult RunSmokeOnce(")
@@ -2097,7 +2341,7 @@ class SimulationHostWiring(unittest.TestCase):
         self.assertIn("result.ticks.region_fault = true", guard)
         self.assertIn("session->SimulationSmokeWetRegionSeamPairs(*anchor) == 0", smoke_entry)
         self.assertLess(smoke_entry.index("SimulationSmokeWetRegionSeamPairs(*anchor) == 0"),
-                        smoke_entry.index("runner.ComputeWorldHash()"))
+                        smoke_entry.index("runner.ComputeWorldHashAndSubHashes("))
         self.assertIn("const auto& smoke_anchor = m_simulationSmokeAnchor", run)
         smoke = function(native, "TEST(GameSessionHeadlessWorldTest, "
                          "DefaultSimulationSmokeHasPositiveWetRegionSeamPairs)")
@@ -2144,7 +2388,7 @@ class SimulationHostWiring(unittest.TestCase):
                 (0, "SimulationHostIntegrationEnabled() ? SimulationAnchors()",
                  "SimulationHostIntegrationEnabled() ? camera_anchors"),
                 (2, "anchors[count++] = avatar.position;", "anchors[count++] = camera.position;"),
-                (3, "SetHostSimulationAnchors({&ctx->spawn_anchor, 1})",
+                (3, "SetHostSimulationAnchors({})",
                  "SetHostSimulationAnchors({&camera.position, 1})"),
                 (4, "benchmark_v4 && g_camera &&\n                                !gameSession->SimulationHostIntegrationEnabled()",
                  "benchmark_v4 && g_camera")):
@@ -2187,6 +2431,7 @@ class SimulationHostWiring(unittest.TestCase):
         native = self.read("test/common/GameSessionHeadlessWorld_test.cpp")
         for case in ("BoundaryWaterAndFreezeIgnoreCameraFramesAndRestore",
                      "HostBoundaryInputsShareAuthoritySequenceWithoutRenderCadence",
+                     "LocalAnchorPreflightPreservesSavedCheckpointUntilCountedTick",
                      "DefaultSimulationSmokeHasPositiveWetRegionSeamPairs",
                      "HostAnchorAdmissionRefusesInvalidInputsWithoutReplacement",
                      "HostCollisionRefusalPreservesTheTickAndRetriesTheSameInputs",
@@ -2198,7 +2443,9 @@ class SimulationHostWiring(unittest.TestCase):
                             "BoundaryWaterAndFreezeIgnoreCameraFramesAndRestore)")
         for token in ("moving.SaveWorldState()", "reloaded.LoadWorld(", "RegionState::Frozen",
                       "EXPECT_NE(record.frozen_digest, 0u)", "EXPECT_NE(flowing->water_depth_mm",
-                      "EXPECT_GT(session->GetWaterSystem()->dbg_seam_wet_pairs(), 0)"):
+                      "session->GetWaterSystem()->dbg_seam_wet_pairs() > 0",
+                      "ExpectBoundaryWaterTransfer(*session)", "EXPECT_TRUE(transferred[0])",
+                      "EXPECT_TRUE(transferred[1])"):
             self.assertIn(token, boundary)
         parity = function(native, "TEST(GameSessionHeadlessWorldTest, "
                           "HostBoundaryInputsShareAuthoritySequenceWithoutRenderCadence)")

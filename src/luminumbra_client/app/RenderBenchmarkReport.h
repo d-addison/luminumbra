@@ -1,8 +1,11 @@
 #pragma once
 
+#include "FarBudgetMeasurement.h"
 #include "RenderMeasurement.h"
 #include "RenderWorkload.h"
+#include "luminumbra_client/rendering/FarWorldDiagnostics.h"
 #include "luminumbra_common/core/Environment.h"
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -10,8 +13,165 @@
 
 namespace Luminumbra::Client::Measurement {
 
+inline void add_far_ladder_binding(nlohmann::json& report,
+                                   const Rendering::FarLadderBindingReport& binding) {
+    report["far_world"]["diagnostics_binding"] = {{"enabled", binding.enabled},
+                                                  {"attempted", binding.attempted},
+                                                  {"attached", binding.attached},
+                                                  {"refused", binding.refused},
+                                                  {"refusal", binding.refusal},
+                                                  {"error", binding.error},
+                                                  {"epoch", binding.epoch}};
+}
+
 inline nlohmann::json optional_value(const std::optional<double>& value) {
     return value ? nlohmann::json(*value) : nlohmann::json(nullptr);
+}
+
+// Constant-size capture shared by every benchmark schema; no JSON or tile copies.
+inline void capture_far_world_authority(FarFrameSample& sample,
+                                        const Rendering::FarWorldDiagnosticSnapshot& snapshot,
+                                        bool admission_pending) {
+    sample.content_identity = snapshot.content_identity;
+    sample.authority_kind = snapshot.authority_kind == Rendering::FarWorldAuthorityKind::Session
+                                ? "session"
+                                : "fixture";
+    sample.world_epoch = snapshot.world_epoch;
+    sample.committed_generation = snapshot.bake_generation;
+    sample.serving_committed_generation = snapshot.serving_committed_generation;
+    sample.serving_serial = snapshot.serving_serial;
+    sample.target_serial = snapshot.target_serial;
+    sample.manifest_fingerprint = snapshot.manifest_fingerprint;
+    sample.latest_target_ready = snapshot.latest_target_ready;
+    // A newer candidate remains private during admission. The old admitted target
+    // may still cover, but cannot stand in for the pending refresh in a baseline.
+    if (snapshot.authority_kind == Rendering::FarWorldAuthorityKind::Session && admission_pending) {
+        sample.latest_target_ready = false;
+        sample.coverage_settled = false;
+    }
+    sample.source_error = static_cast<int>(snapshot.source_failure.source);
+    sample.capture_error = static_cast<int>(snapshot.source_failure.capture);
+    sample.refresh_work.reset();
+    if (snapshot.refresh_work) {
+        const auto& work = *snapshot.refresh_work;
+        sample.refresh_work = FarFrameSample::RefreshWork{work.source_read_bytes,
+                                                          work.source_copied_bytes,
+                                                          work.source_decode_work,
+                                                          work.capture_work,
+                                                          work.admission_work,
+                                                          work.admission_height_observations,
+                                                          work.source_ms};
+    }
+}
+
+inline nlohmann::json refresh_work_json(const std::optional<FarFrameSample::RefreshWork>& work) {
+    if (!work)
+        return nullptr;
+    return {{"source_read_bytes", work->source_read_bytes},
+            {"source_copied_bytes", work->source_copied_bytes},
+            {"source_decode_work", work->source_decode_work},
+            {"capture_work", work->capture_work},
+            {"admission_work", work->admission_work},
+            {"admission_height_observations", work->admission_height_observations},
+            {"source_ms", work->source_ms}};
+}
+
+inline void add_far_budget_reporting(nlohmann::json& report,
+                                     const FarBudgetMeasurement& measurement,
+                                     bool storage_complete) {
+    const auto kind_name = [](FarFillKind kind) {
+        switch (kind) {
+            case FarFillKind::Cold:
+                return "cold";
+            case FarFillKind::Epoch:
+                return "epoch";
+            case FarFillKind::EditBake:
+                return "edit_bake";
+            case FarFillKind::Cohort:
+                return "cohort";
+            case FarFillKind::Refill:
+                return "refill";
+        }
+        return "unknown";
+    };
+    nlohmann::json block = {{"schema", "luminumbra.far_budget.v1"},
+                            {"origin", "before_first_advancement"},
+                            {"origin_ms", 0},
+                            {"deadline_ms", 90000},
+                            {"storage_complete", storage_complete},
+                            {"frames", nlohmann::json::array()},
+                            {"fills", nlohmann::json::array()}};
+    for (const auto& frame : measurement.frames()) {
+        const auto& observed = frame.observed;
+        nlohmann::json row = {
+            {"render_frame", observed.render_frame},
+            {"timing_frame",
+             frame.timing_frame ? nlohmann::json(*frame.timing_frame) : nlohmann::json(nullptr)},
+            {"phase", frame.timing_frame ? "measured" : "cold_or_settling"},
+            {"elapsed_ms", frame.elapsed_ms},
+            {"render_wall_ms", frame.render_wall_ms},
+            {"event", frame.event},
+            {"world_epoch", observed.world_epoch},
+            {"target_serial", observed.target_serial},
+            {"target_cohort", std::to_string(observed.target_cohort)},
+            {"content_identity", std::to_string(observed.content_identity)},
+            {"bake_generation", observed.bake_generation},
+            {"accepted", observed.accepted},
+            {"current_coverage", observed.current_coverage},
+            {"tiers", nlohmann::json::array()}};
+        for (std::size_t i = 0; i < observed.tiers.size(); ++i) {
+            const auto& tier = observed.tiers[i];
+            const auto& resident = tier.observation.resident;
+            const auto& memory = resident.memory;
+            const auto& work = tier.work;
+            row["tiers"].push_back({{"tier", i + 1},
+                                    {"current_coverage", tier.current_coverage},
+                                    {"wanted", resident.wanted},
+                                    {"covering", resident.covering},
+                                    {"settled", resident.settled},
+                                    {"pending", resident.pending},
+                                    {"building", resident.building},
+                                    {"ready", resident.ready},
+                                    {"draws", tier.observation.draws},
+                                    {"indices", tier.observation.indices},
+                                    {"draw_refusals", tier.observation.draw_refusals},
+                                    {"memory",
+                                     {{"limit", memory.limit},
+                                      {"cpu_bytes", memory.bytes_cpu},
+                                      {"gpu_bytes", memory.bytes_gpu},
+                                      {"total_bytes", memory.bytes_total},
+                                      {"peak_bytes", memory.peak_total},
+                                      {"admission_refusals", memory.admission_refusals}}},
+                                    {"work",
+                                     {{"build_attempts", work.build_attempts},
+                                      {"dispatched", work.dispatched},
+                                      {"completed", work.completed},
+                                      {"upload_attempts", work.upload_attempts},
+                                      {"uploaded", work.uploaded},
+                                      {"upload_bytes", work.upload_bytes},
+                                      {"successful_upload_bytes", work.successful_upload_bytes},
+                                      {"rejected", work.rejected},
+                                      {"evicted", work.evicted}}}});
+        }
+        block["frames"].push_back(std::move(row));
+        nlohmann::json fill = {{"event", frame.event},
+                               {"kind", kind_name(frame.kind)},
+                               {"origin_ms", frame.origin_ms},
+                               {"accepted_ms", optional_value(frame.accepted_ms)},
+                               {"completed_ms", optional_value(frame.completed_ms)},
+                               {"status",
+                                frame.timed_out      ? "timeout"
+                                : frame.completed_ms ? "complete"
+                                                     : "incomplete"},
+                               {"tier_completed_ms", nlohmann::json::array()}};
+        for (const auto& completed : frame.tier_completed_ms)
+            fill["tier_completed_ms"].push_back(optional_value(completed));
+        if (block["fills"].size() == frame.event)
+            block["fills"].push_back(std::move(fill));
+        else
+            block["fills"].back() = std::move(fill);
+    }
+    report["far_budget"] = std::move(block);
 }
 
 inline void add_far_world_reporting(nlohmann::json& report, SampleRing& ring) {
@@ -41,6 +201,17 @@ inline void add_far_world_reporting(nlohmann::json& report, SampleRing& ring) {
                {"meshing_outstanding", far_state.meshing_outstanding},
                {"terrain_uploads_pending", far_state.terrain_uploads_pending}}},
              {"content_identity", std::to_string(far_state.content_identity)},
+             {"authority_kind", far_state.authority_kind},
+             {"world_epoch", far_state.world_epoch},
+             {"committed_generation", far_state.committed_generation},
+             {"serving_committed_generation", far_state.serving_committed_generation},
+             {"serving_serial", far_state.serving_serial},
+             {"target_serial", far_state.target_serial},
+             {"manifest_fingerprint", std::to_string(far_state.manifest_fingerprint)},
+             {"latest_target_ready", far_state.latest_target_ready},
+             {"source_error", far_state.source_error},
+             {"capture_error", far_state.capture_error},
+             {"refresh_work", refresh_work_json(far_state.refresh_work)},
              {"settings",
               {{"gns_compiled", far_state.gns_compiled},
                {"active_regions", far_state.active_regions},
@@ -190,10 +361,14 @@ inline bool write_render_benchmark(const std::filesystem::path& path,
 
 inline nlohmann::json render_overrides(int argc, char** argv) {
     nlohmann::json result = nlohmann::json::object();
-    // Treat every non-workload CLI option as an override requiring an exact declaration.
+    // CLI options outside workload and window controls require an exact declaration.
     // Roots select file locations; --systems-config still requires a declaration.
     const std::vector<std::string> flags = {
         "--no-audio", "--auto-create-world", "--auto-enter-world", "--no-menu-backdrop"};
+    // Window visibility does not change benchmark pixels: --capture-size pins
+    // and verifies the framebuffer independently. Like --window-mode below,
+    // these controls belong to window metadata, not render overrides.
+    constexpr std::array<std::string_view, 1> window_control_flags = {"--hidden-window"};
     const std::vector<std::string> options = {"--render-benchmark",
                                               "--render-benchmark-schema",
                                               "--render-benchmark-frames",
@@ -216,7 +391,9 @@ inline nlohmann::json render_overrides(int argc, char** argv) {
         const auto assignment = arg.find('=');
         const auto name = arg.substr(0, assignment);
         if (assignment == std::string::npos &&
-            std::find(flags.begin(), flags.end(), name) != flags.end())
+            (std::find(flags.begin(), flags.end(), name) != flags.end() ||
+             std::find(window_control_flags.begin(), window_control_flags.end(), name) !=
+                 window_control_flags.end()))
             continue;
         const bool hasValue = assignment == std::string::npos && i + 1 < argc &&
                               std::string_view(argv[i + 1]).rfind("--", 0) != 0;

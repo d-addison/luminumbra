@@ -7,15 +7,14 @@ gap map](distant-world-implementation-status.md) and
 planned work and pending evidence. Generation, meshing, queues, residency, upload
 accounting and renderer integration are implemented; normal presets still lack
 immutable authority and fall back from the default Ladder request to Legacy.
-Saved-world far production authority remains fixture-only until FW S8 (v0.3.1);
+Saved-world far production authority remains fixture-only until its v0.3.2 consumer;
 the renderer reports an explicit unavailable/refusal diagnostic.
 
-Indexed authority durability and rehydration are in preparation with native qualification pending.
-Durable completed work and ground-object continuation, durable regional fields/weather/scent/energy, regional foliage/water
-continuation (issue #242), strict distant policy and distant creatures (S8), remaining S9
-closure, and the committed-generation edited-SDF producer and FW S8 consumer are
-planned for v0.3.1. The per-system continuation and transaction requirements below
-describe that planned work. Regional continuation performance/default enablement
+Indexed authority durability and rehydration are implemented, with native qualification pending.
+Durable completed work and ground-object continuation, durable regional fields/weather/scent/energy
+and regional foliage/water continuation (issue #242) are implemented for v0.3.2
+(in preparation), with native qualification pending. The per-system continuation and transaction requirements below
+remain qualification obligations after implementation. Regional continuation performance/default enablement
 is planned for v0.4.0 as [issue #320](https://github.com/d-addison/luminumbra/issues/320).
 No current-candidate native qualification is claimed and no acceptance threshold
 is waived by source landing.
@@ -287,11 +286,13 @@ instead of being discarded. Dirtiness is defined per record, not only by voxel
 edits: modified water depths, fluxes, sleep and scheduling state, page bytes,
 entity records and ledger entries each carry their own dirty flag. The host
 autosaves on a tick interval short enough to cover a traversal capture, and
-parked memory is bounded by a byte limit: when parking would exceed it the host
-performs a blocking save first, and while a save is failing eviction of dirty
-chunks stops (they stay resident) and the failure is reported; dirty state is
-never dropped. Parked bytes, save latency and failures are shown in the
-diagnostic panel and qualified on the historical 5,433-chunk edited save.
+parked memory is bounded by a byte limit and a hard cap of 232210 parked
+chunks (including when the byte limit is unlimited): when parking would exceed
+either limit the host requests a save and keeps the chunk resident, and while
+a save is failing eviction of dirty chunks stops (they stay resident) and the
+failure is reported; dirty state is never dropped. Parked bytes, save latency
+and failures are shown in the diagnostic panel and qualified on the historical
+5,433-chunk edited save.
 
 The ledger and deterministic scheduler foundation is implemented and enabled by default;
 see [the active-region format and scheduling guide](active-regions.md) for its

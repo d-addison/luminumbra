@@ -40,7 +40,8 @@ SmokeRunResult RunSmokeOnce(const ServerCliOptions& options, const char* run_lab
     result.effective_simulation["weather_rain"] = session->WeatherRainEnabled();
 
     result.ticks = runner.RunFixedTicks(options.ticks);
-    if (session->SimulationHostIntegrationEnabled() && runner.Avatars().empty()) {
+    if (session->SimulationHostIntegrationEnabled() && runner.Avatars().empty() &&
+        !options.regional_cadence_workload) {
         const auto& anchor = runner.SimulationSmokeAnchor();
         if (!anchor || result.ticks.ticks_executed == 0 ||
             session->SimulationSmokeWetRegionSeamPairs(*anchor) == 0) {
@@ -76,8 +77,7 @@ SmokeRunResult RunSmokeOnce(const ServerCliOptions& options, const char* run_lab
                              grounded,
                              a0.position.y);
     }
-    result.world_hash = runner.ComputeWorldHash();
-    result.sub_hashes = runner.ComputeWorldSubHashes();
+    runner.ComputeWorldHashAndSubHashes(result.world_hash, result.sub_hashes);
     result.scent_hash = runner.Session() ? runner.Session()->ComputeScentSubHash() : std::string();
     result.ecology_hash = runner.ComputeEcologySubHash();
     result.plant_hash = runner.Session() ? runner.Session()->ComputePlantSubHash() : std::string();

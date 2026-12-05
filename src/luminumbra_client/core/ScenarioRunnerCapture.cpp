@@ -79,7 +79,11 @@ SkyPixelMask ReadScenarioSkyMask(const Luminumbra::Rendering::RenderPipeline& pi
     if (!source.read_aov(DiagnosticAov::Depth, depth)) {
         return {};
     }
-    if (include_water && pipeline.isolation_config().renders(IsolationLayer::Water)) {
+    // No forward submissions means no water coverage to merge. In particular,
+    // legacy captures need not have requested a visibility replay for a dry frame.
+    // Submitted water still requires its complete, matching visibility evidence.
+    if (include_water && pipeline.isolation_config().renders(IsolationLayer::Water) &&
+        pipeline.get_last_render_pass_stats().water_draws != 0) {
         const auto& water = pipeline.water_visibility_mask();
         if (!water.valid() || water.width != width || water.height != height) {
             return {};
@@ -540,6 +544,7 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
                                                       Luminumbra::Vec3(g_camera->Position),
                                                       gameSession->GetPhysicsSystem());
             }
+            renderPipeline.begin_gpu_pass_timing_presentation();
             renderPipeline.render_frame(gameSession->GetRegistry(),
                                         *gameSession->GetWorldSystem(),
                                         *g_camera,
@@ -564,6 +569,7 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
                             g_app.overlay.wireframe_mode,
                             Luminumbra::Rendering::UploadPresentation::Settled);
                     })) {
+                renderPipeline.discard_gpu_pass_timing_presentation();
                 renderPipeline.end_diagnostic_capture();
                 return false;
             }
@@ -571,6 +577,7 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
             if (w <= 0 || h <= 0 ||
                 static_cast<std::size_t>(w) >
                     out_pixels.max_size() / static_cast<std::size_t>(h) / 3u) {
+                renderPipeline.discard_gpu_pass_timing_presentation();
                 renderPipeline.end_diagnostic_capture();
                 return false;
             }
@@ -582,8 +589,10 @@ void ScenarioRunnerImpl::onPreRenderWorldSweep() {
             // Deferred attachments still belong to the backbuffer just read.
             if (!attribution_dir.empty() &&
                 !renderPipeline.capture_terrain_coverage(attribution_dir)) {
+                renderPipeline.discard_gpu_pass_timing_presentation();
                 return false;
             }
+            renderPipeline.end_gpu_pass_timing_presentation();
             LUMIN_PROFILE_WAIT("Client present wait", glfwSwapBuffers(window));
             glfwPollEvents();
             frame_cleanup.retain();
@@ -2509,6 +2518,7 @@ void ScenarioRunnerImpl::captureShowcaseVideo(std::chrono::steady_clock::time_po
                     const glm::vec3 d(dir.x, 0.0f, dir.z);
                     if (glm::length(d) > 0.01f)
                         tf.rotation = glm::angleAxis(std::atan2(d.x, d.z), glm::vec3(0, 1, 0));
+                    reg.patch<Luminumbra::Components::TransformComponent>(e);
                 };
                 glm::vec3 to_water = wildlife_water - wildlife_animal;
                 to_water.y = 0.0f;

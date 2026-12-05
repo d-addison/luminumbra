@@ -22,6 +22,7 @@
 
 #include <vector>
 
+#include "RegionalCadenceWorkload.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
@@ -157,6 +158,8 @@ struct ServerWorldRunnerConfig {
     bool water_smoke = false;
     // Workload input only; dormant unless the session host authority profile is enabled.
     bool simulation_smoke = false;
+    RegionalCadenceSelection regional_cadence_workload{}; // Explicit distributed smoke inputs.
+    bool regional_diagnostics = false; // Independent observation toggle for parity checks.
     bool sim_budget = false; // Opt-in simulation stage observation; default artifact unchanged.
     // Applied via GameSession::SetRegionSchedulerConfig right after the root path is set, so it
     // takes effect for the fresh world Boot() creates. A loaded ledger must match an explicit
@@ -165,6 +168,7 @@ struct ServerWorldRunnerConfig {
 };
 
 struct ServerTickReport {
+    std::optional<RegionalCadenceDiagnostics> regional_cadence;
     std::uint64_t ticks_executed = 0;
     std::uint64_t frames_executed = 0;
     bool region_fault = false;
@@ -235,11 +239,12 @@ public:
         return m_bootError;
     }
 
-    // boot water-settle exit stats + the settle CONTRACT. A global all-asleep
-    // fixed point does not exist for this solver (wet/dry boundary cells limit-cycle and
+    // Boot water-settle exit stats and contract. Flowing worlds need not reach an all-asleep
+    // fixed point (wet/dry boundary cells limit-cycle and
     // wake propagation re-wakes neighbours), so the contract that makes save/load water
     // round-trip is: FRESH boots leave zero uninitialized chunks (contract_ok) and run a
-    // fixed deterministic transient budget; LOADED boots skip the water settle entirely
+    // bounded deterministic transient budget, with exact continuation once asleep and drained;
+    // LOADED boots skip the water settle entirely
     // (water paused through Boot — water_settle_skipped — the restored mid-flow state is
     // authoritative) and resume from the persisted sim-window cursor. awake > 0 at exit
     // is expected and fine. Populated by Boot; asserted by the heavy oracle.
@@ -247,7 +252,7 @@ public:
         std::size_t water_chunks = 0;      // chunks with has_water_sim at exit
         std::size_t awake = 0;             // water chunks not asleep at exit (informational)
         std::size_t uninited = 0;          // streamed chunks never water-initialized
-        int iterations = 0;                // physics-creature settle iterations consumed
+        int iterations = 0;                // Water settle passes actually executed.
         bool water_settle_skipped = false; // true = loaded boot (water paused, no settle)
         bool contract_ok() const {
             return uninited == 0;
@@ -385,6 +390,7 @@ public:
 private:
     std::string m_bootError;
     ServerWorldRunnerConfig m_config;
+    std::optional<RegionalCadenceWorkload> m_regionalWorkload;
     world::OwnerContinuationOptions m_continuationOptions;
     std::uint64_t m_ownerStreamTick = 0;
     std::size_t m_spawnedAvatarCount = 0;

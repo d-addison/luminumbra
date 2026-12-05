@@ -15,6 +15,27 @@
 
 namespace Luminumbra::Rendering {
 
+// Compute programs share the vertex+fragment program-binary cache (statistics, entry
+// format, size budget). They are keyed by a stage marker plus the source text, so a compute
+// program can never share an entry with a vertex+fragment program of the same text.
+enum class ComputeProgramFailure {
+    None,
+    Compile,
+    Link
+};
+struct ComputeProgramResult {
+    AttributedGl::Program program{};
+    ComputeProgramFailure failure = ComputeProgramFailure::None;
+    // Driver info log of the failed stage, at most kComputeInfoLogBytes characters.
+    std::string log;
+};
+inline constexpr std::size_t kComputeInfoLogBytes = 2047;
+// Loads the linked binary from the cache when it is enabled and usable. A miss, a rejected
+// binary or a disabled cache compiles and links from source and, when the cache is enabled,
+// stores the binary. On failure `program` is 0 and `failure` and `log` describe the stage;
+// the caller decides what to log. Must run on the GL context thread.
+ComputeProgramResult CreateCachedComputeProgram(std::string_view compute_source);
+
 class Shader {
 public:
     Shader(const char* vertexPath,

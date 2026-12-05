@@ -1,7 +1,11 @@
 #include "luminumbra_common/fields/EnergyFieldState.h"
 #include "luminumbra_common/persistence/CreatedWorldArtifacts.h"
+#include "luminumbra_common/persistence/RecoveryDurability.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
+#include "luminumbra_common/persistence/SavedWorldCatalog.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
+#include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/WorldStreamingState.h"
 
 #include "../support/PersistenceFileOps.h"
 
@@ -15,6 +19,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -45,6 +50,10 @@
 #endif
 
 namespace fs = std::filesystem;
+
+namespace Luminumbra::Persistence::detail {
+std::size_t file_publication_stripe_for_testing(const fs::path& path);
+}
 
 namespace Luminumbra::Persistence {
 
@@ -156,6 +165,19 @@ std::string Get(const fs::path& file) {
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
+std::string_view& ReceiptInterruption() {
+    static std::string_view selected;
+    return selected;
+}
+
+fs::path FindReceiptCarrier(const fs::path& save) {
+    for (const auto& child : fs::directory_iterator(save))
+        if (const auto name = child.path().filename().string();
+            name.starts_with("journal.receipts.") && !name.ends_with(".journal"))
+            return child.path();
+    return {};
+}
+
 std::vector<nlohmann::json> JournalRecords(const fs::path& save) {
     std::istringstream input(Get(journal_directory(save) / "txn.json"));
     std::vector<nlohmann::json> records;
@@ -163,6 +185,26 @@ std::vector<nlohmann::json> JournalRecords(const fs::path& save) {
     while (std::getline(input, line))
         records.push_back(nlohmann::json::parse(line));
     return records;
+}
+
+std::array<std::uint64_t, 2> StableVolumeWords(const fs::path& root) {
+    WorldSaveService::ArtifactIdentity identity{};
+    detail::StableVolumeIdentity volume{};
+    bool missing = false;
+    if (!WorldSaveService::artifact_identity(
+            root, identity, missing, true, std::numeric_limits<unsigned>::max(), &volume) ||
+        missing)
+        throw std::runtime_error("cannot identify receipt volume");
+    return volume.words;
+}
+
+const nlohmann::json& LastEntryRecord(const std::vector<nlohmann::json>& records) {
+    const auto found = std::find_if(records.rbegin(), records.rend(), [](const auto& record) {
+        return record.at("record") == "entry" && !record.at("entries").empty();
+    });
+    if (found == records.rend())
+        throw std::runtime_error("missing journal entry record");
+    return *found;
 }
 
 std::string EncodeJournalRecords(const std::vector<nlohmann::json>& records) {
@@ -200,6 +242,11 @@ TreeMap UnregisteredStaging(const fs::path& save) {
     auto bytes = Get(journal_directory(save) / "txn.json");
     if (bytes.empty())
         bytes = Get(journal_directory(save) / "undo/cleanup.txn.json");
+    if (bytes.empty()) {
+        const auto carrier = FindReceiptCarrier(save);
+        if (!carrier.empty())
+            bytes = Get(carrier);
+    }
     std::string_view remaining(bytes);
     while (true) {
         const auto end = remaining.find('\n');
@@ -284,6 +331,32 @@ bool CommitOnce(const fs::path& dir,
     return txn.commit(&errors);
 }
 
+// Each chunk occupies a distinct region file. Both measured sizes start from
+// the same twelve-region committed tree and change only the requested members.
+bool PublishRegionGroup(const fs::path& directory,
+                        int members,
+                        bool baseline = false,
+                        int first_region = 0) {
+    WorldStreamingState state;
+    constexpr std::size_t lattice =
+        static_cast<std::size_t>(CHUNK_SIZE_X + 1) * (CHUNK_SIZE_Y + 1) * (CHUNK_SIZE_Z + 1);
+    for (int index = 0; index < members; ++index) {
+        auto chunk = state.get_or_create_chunk(
+            {(first_region + index) * WorldSaveService::kRegionChunkSpan, 0, 0});
+        chunk->set_state(ChunkState::Ready);
+        chunk->sdf_data.assign(lattice, baseline ? -1.0f : 1.0f);
+        chunk->mark_voxel_data_dirty();
+    }
+    WorldSaveService::SaveFactsScope facts(directory);
+    SaveTransaction transaction(directory, baseline ? 0 : 1, {}, &WorldSaveService::member_digest);
+    WorldSaveService::PreparedWorldWrite prepared;
+    std::vector<std::string> errors;
+    return transaction.begin(&errors) && prepared.prepare(state, directory, true, &errors) &&
+           prepared.publish(&errors) &&
+           WorldSaveService::finalize_indexed_envelope(directory, &errors) &&
+           transaction.commit(&errors);
+}
+
 SnapshotMember MakeMember(const std::string& path,
                           MemberClass cls,
                           bool present,
@@ -344,6 +417,300 @@ public:
     HookGuard(const HookGuard&) = delete;
     HookGuard& operator=(const HookGuard&) = delete;
 };
+
+struct RegionBatchFault {
+    std::string_view mode{};
+    std::vector<fs::path> incoming{};
+    fs::path retained{};
+    bool observed = false;
+    bool journal_owned = false;
+};
+
+RegionBatchFault& BatchFault() {
+    static RegionBatchFault fault;
+    return fault;
+}
+
+void FailRegionBatch(const char* step, const fs::path& path) {
+    auto& fault = BatchFault();
+    const std::string_view event(step);
+    if (event == "crash-staging-created" && path.filename().generic_string().starts_with("r.") &&
+        path.filename().generic_string().find(".lmr.tmp.") != std::string::npos) {
+        fault.incoming.push_back(path);
+        if (fault.incoming.size() == 3 && (fault.mode == "write" || fault.mode == "substitution")) {
+            if (fault.mode == "substitution") {
+                fs::rename(fault.incoming.front(), fault.retained);
+                Put(fault.incoming.front(), "substituted staging");
+            }
+            fault.observed = true;
+            WorldSaveService::set_interrupt_before_region_replace_for_testing(true);
+        }
+    }
+    // Removing an earlier, closed incoming member while the fourth is created
+    // makes prepare_publications fail before its append.
+    if (fault.mode == "admission" && event == "crash-staging-created" &&
+        fault.incoming.size() == 4 && !fault.observed) {
+        fault.observed = true;
+        fs::remove(fault.incoming.front());
+    }
+    if (fault.mode == "admitted" && event == "crash-record-published" &&
+        fault.incoming.size() == 4 && !fault.observed) {
+        fault.observed = true;
+        throw std::runtime_error("interrupt admitted region batch");
+    }
+    if (fault.mode == "partial-tail" && event == "crash-staging-created" &&
+        fault.incoming.size() == 4 && !fault.observed) {
+        fault.observed = true;
+        const auto journal = journal_directory(path.parent_path()) / "txn.json";
+        Put(journal, Get(journal) + "{partial");
+    }
+    if (fault.mode.ends_with("-journal") && event == "crash-staging-created" &&
+        fault.incoming.size() == 4 && !fault.observed) {
+        fault.observed = true;
+        const auto journal = journal_directory(path.parent_path()) / "txn.json";
+        fs::rename(journal, fault.retained);
+        if (fault.mode == "directory-journal") {
+            fs::create_directory(journal);
+        } else if (fault.mode != "missing-journal") {
+            Put(journal, fault.mode == "empty-journal" ? "" : "{partial");
+        }
+    }
+    if (fault.mode == "admitted" && fault.observed && event == "before-rollback") {
+        fault.journal_owned =
+            std::all_of(fault.incoming.begin(), fault.incoming.end(), [](const auto& incoming) {
+                return fs::exists(incoming);
+            });
+    }
+}
+
+std::pair<std::size_t, std::uintmax_t> SaveFootprint(const fs::path& directory) {
+    std::pair<std::size_t, std::uintmax_t> footprint{};
+    for (const auto& entry : fs::recursive_directory_iterator(directory)) {
+        ++footprint.first;
+        if (entry.is_regular_file())
+            footprint.second += entry.file_size();
+    }
+    return footprint;
+}
+
+TreeMap RemovalTree(const fs::path& root) {
+    auto tree = Tree(root);
+    // These fixtures contain only the bounded transaction inventory and payloads.
+    for (const auto& child : fs::recursive_directory_iterator(root)) {
+        if (child.is_directory()) {
+            tree.emplace(child.path().lexically_relative(root).generic_string() + "/", "");
+        }
+    }
+    return tree;
+}
+
+struct JournalRemovalMutation {
+    std::string_view fault{};
+    fs::path retained{};
+    TreeMap evidence{};
+    bool observed = false;
+};
+
+JournalRemovalMutation& RemovalMutation() {
+    static JournalRemovalMutation mutation;
+    return mutation;
+}
+
+void MutateJournalAfterRead(const fs::path& path, bool opened) {
+    auto& mutation = RemovalMutation();
+    if (opened || path.filename() != "txn.json" || mutation.observed)
+        return;
+    mutation.observed = true;
+    const auto original = Get(path);
+    const auto timestamp = fs::last_write_time(path);
+    if (mutation.fault == "same size") {
+        WorldSaveService::ArtifactIdentity before{}, after{};
+        bool missing = false;
+        ASSERT_TRUE(WorldSaveService::artifact_identity(path, before, missing));
+        ASSERT_FALSE(missing);
+        auto changed = original;
+        ASSERT_FALSE(changed.empty());
+        changed.front() = '#';
+        Put(path, changed);
+        fs::last_write_time(path, timestamp);
+        ASSERT_TRUE(WorldSaveService::artifact_identity(path, after, missing));
+        ASSERT_FALSE(missing);
+        ASSERT_EQ(after, before);
+        ASSERT_EQ(fs::file_size(path), original.size());
+        ASSERT_EQ(fs::last_write_time(path), timestamp);
+    } else if (mutation.fault == "empty") {
+        Put(path, "");
+    } else if (mutation.fault == "partial") {
+        Put(path, original.substr(0, original.size() / 2));
+    } else if (mutation.fault == "oversized") {
+        Put(path, std::string(kMaxSnapshotIndexBytes + 1u, ' '));
+    } else if (mutation.fault == "missing" || mutation.fault == "foreign identity" ||
+               mutation.fault == "directory") {
+        fs::rename(path, mutation.retained);
+        if (mutation.fault == "foreign identity") {
+            Put(path, original);
+        } else if (mutation.fault == "directory") {
+            ASSERT_TRUE(fs::create_directory(path));
+        }
+    }
+    mutation.evidence = RemovalTree(path.parent_path().parent_path());
+}
+
+class JournalRemovalReadObserver {
+public:
+    JournalRemovalReadObserver() {
+        detail::set_file_read_observer_for_testing(&MutateJournalAfterRead);
+    }
+    ~JournalRemovalReadObserver() {
+        detail::set_file_read_observer_for_testing(nullptr);
+    }
+    JournalRemovalReadObserver(const JournalRemovalReadObserver&) = delete;
+    JournalRemovalReadObserver& operator=(const JournalRemovalReadObserver&) = delete;
+};
+
+// Seed completed receipt history through the shipping encoding. A live occupant
+// must prepare another generation before removal on both supported protocols.
+void RecordCompletedFileReceipt(const fs::path& save,
+                                const fs::path& path,
+                                const WorldSaveService::ArtifactIdentity& identity) {
+    auto records = JournalRecords(save);
+    auto receipt = records.front();
+    receipt["record"] = "receipt";
+    receipt["receipts"] =
+        nlohmann::json::array({{{"path", path.lexically_relative(save).generic_string()},
+                                {"generation", 0u},
+                                {"identity", identity},
+                                {"directory", false},
+                                {"absent_only", false},
+                                {"stable_volume", StableVolumeWords(save)}}});
+    for (unsigned phase = 0; phase <= 3; ++phase) {
+        receipt["phase"] = phase;
+        records.push_back(receipt);
+    }
+    Put(journal_directory(save) / "txn.json", EncodeJournalRecords(records));
+}
+
+struct JournalComparisonObservation {
+    const SaveTransaction* transaction = nullptr;
+    fs::path member{};
+    std::string_view step = "crash-artifact-removed";
+    std::size_t comparisons = 0;
+    std::size_t observations = 0;
+};
+
+JournalComparisonObservation& ComparisonObservation() {
+    static JournalComparisonObservation observation;
+    return observation;
+}
+
+void ObserveRemovalComparisons(const char* step, const fs::path& path) {
+    auto& observation = ComparisonObservation();
+    if (observation.transaction && std::string_view(step) == observation.step &&
+        path == observation.member) {
+        observation.comparisons = observation.transaction->journal_byte_comparisons();
+        ++observation.observations;
+    }
+}
+
+void CheckCachedJournalRemoval(const std::string_view fault, bool append_receipt = false) {
+    for (const std::string_view operation :
+         {"publication", "staging", "absent publication", "retired publication"}) {
+        SCOPED_TRACE(operation);
+        SCOPED_TRACE(fault);
+        TempSave save, held;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        const auto baseline = Tree(save.path());
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        const std::string member =
+            operation == "absent publication" ? "chunks/region/r.1.0.lmr" : "world_info.json";
+        ASSERT_TRUE(transaction.protect({member}, nullptr));
+        fs::path incoming;
+        if (operation == "staging") {
+            WorldSaveService::ArtifactIdentity identity{};
+            ASSERT_TRUE(WorldSaveService::prepare_restoration(
+                save.path() / member, "incoming", incoming, identity, nullptr));
+        }
+        ASSERT_TRUE(SaveTransaction::prepare_publication(save.path() / member, incoming, nullptr));
+        const auto target = operation == "staging" ? incoming : save.path() / member;
+        const auto retired = journal_directory(save.path()) / "undo" /
+                             ("retired." + target.filename().generic_string());
+        if (append_receipt && operation != "absent publication") {
+            WorldSaveService::ArtifactIdentity identity{};
+            bool missing = false;
+            ASSERT_TRUE(WorldSaveService::artifact_identity(target, identity, missing));
+            ASSERT_FALSE(missing);
+            const auto receipt_path = operation == "staging" ? target : retired;
+            RecordCompletedFileReceipt(save.path(), receipt_path, identity);
+            ASSERT_TRUE(
+                SaveTransaction::prepare_publication(save.path() / member, incoming, nullptr));
+        }
+        if (operation == "retired publication") {
+            // Retry after the public name was consumed, with its bound slot
+            // still present. Completed history requires a reset before unlink.
+            fs::rename(target, retired);
+        }
+#if defined(_WIN32)
+        if (!append_receipt) {
+            // Retry a prepared receipt: preparation now appends nothing before
+            // removal, so the append writer cannot protect this mutation.
+            const HookGuard hook(+[](const char* step, const fs::path&) {
+                if (std::string_view(step) == "crash-record-published")
+                    throw std::runtime_error("interrupt prepared removal receipt");
+            });
+            EXPECT_THROW((void)SaveTransaction::complete_owned_removal(
+                             target, nullptr, operation != "staging"),
+                         std::runtime_error);
+        }
+        // Reload the durable preparation and prime the cache for the retry.
+        ASSERT_TRUE(SaveTransaction::prepare_publication(save.path() / member, incoming, nullptr));
+#endif
+        const auto control = journal_directory(save.path()) / "txn.json";
+        const auto original = Get(control);
+        const auto work = transaction.journal_work();
+        RemovalMutation() = {.fault = fault, .retained = held.path() / "control"};
+        std::vector<std::string> errors;
+        std::optional<bool> completed;
+        {
+            // The observer mutates only after the journal handle closes. Its
+            // version comparison has already selected the cache, even where
+            // ctime cannot be restored, without bypassing production checks.
+            const JournalRemovalReadObserver observer;
+            completed =
+                SaveTransaction::complete_owned_removal(target, &errors, operation != "staging");
+        }
+        ASSERT_TRUE(RemovalMutation().observed);
+        ASSERT_TRUE(completed.has_value());
+        if (completed.has_value()) {
+            EXPECT_EQ(*completed, fault == "unchanged");
+        }
+        // A cache hit parses no records; the removal's own inventory check remains.
+        EXPECT_EQ(transaction.journal_work()[0], work[0]);
+        if (fault == "unchanged") {
+            EXPECT_TRUE(errors.empty());
+            EXPECT_FALSE(fs::exists(target));
+            if (operation == "retired publication") {
+                EXPECT_FALSE(fs::exists(retired));
+            }
+        } else {
+            ASSERT_FALSE(errors.empty());
+            EXPECT_NE(errors.front().find("journal bytes"), std::string::npos);
+            EXPECT_EQ(RemovalTree(save.path()), RemovalMutation().evidence);
+            // Inventory checks now precede the byte comparison. Staging visits
+            // both the member and protected index; publication visits one member.
+            EXPECT_EQ(transaction.journal_work()[1], work[1] + (operation == "staging" ? 2u : 1u));
+            if (fs::exists(RemovalMutation().retained)) {
+                fs::remove(control);
+                fs::rename(RemovalMutation().retained, control);
+            } else {
+                Put(control, original);
+            }
+        }
+        transaction.abort(nullptr);
+        EXPECT_EQ(Tree(save.path()), baseline);
+        EXPECT_FALSE(journal_pending(save.path()));
+    }
+}
 
 #if defined(__linux__)
 std::size_t OpenDescriptorCount() {
@@ -537,6 +904,372 @@ void ComputeFinalTree(const fs::path& baseline_dir, TreeMap& out) {
 #endif
 
 } // namespace
+
+namespace {
+using Receipt = detail::NamespaceReceipt;
+using ReceiptPhase = detail::NamespaceReceiptPhase;
+using ReceiptOutcome = detail::NamespaceRetirementOutcome;
+using NamespaceState = detail::NamespaceEntryState;
+using FlushObservation = detail::NamespaceFlushObservation;
+
+// One artifact, one durable receipt, and at most one injected failure per attempt.
+// Reconstructing the receipt from durable models restarting between any two phases.
+struct ReceiptOperations {
+    Receipt durable{.identity = {7, 11, 13},
+                    .phase = ReceiptPhase::Prepared,
+                    .stable_volume = {.words = {17, 23}}};
+    std::array<std::uint64_t, 3> occupant = durable.identity;
+    FlushObservation observation{.succeeded = true,
+                                 .volume_known = true,
+                                 .ntfs = true,
+                                 .volume = 7,
+                                 .stable_volume = {.words = {17, 23}}};
+    bool present = true;
+    bool retained = true;
+    bool unknown_namespace = false;
+    std::string failure;
+    std::vector<std::string> trace;
+
+    NamespaceState inspect_namespace(const std::array<std::uint64_t, 3>& expected) {
+        trace.emplace_back("inspect");
+        if (unknown_namespace)
+            return static_cast<NamespaceState>(255);
+        if (failure == "inspect" || (present && occupant != expected))
+            return NamespaceState::Refused;
+        return present ? NamespaceState::Owned : NamespaceState::Absent;
+    }
+    bool record_prepared(const std::array<std::uint64_t, 3>& expected) {
+        trace.emplace_back("prepare");
+        if (failure == "prepare")
+            return false;
+        durable.identity = expected;
+        durable.phase = ReceiptPhase::Prepared;
+        return true;
+    }
+    bool remove_owned(const std::array<std::uint64_t, 3>& expected) {
+        trace.emplace_back("remove");
+        if (failure == "remove" || !present || occupant != expected)
+            return false;
+        present = false;
+        return failure != "remove-after";
+    }
+    bool record_namespace_done(const std::array<std::uint64_t, 3>& expected) {
+        trace.emplace_back("namespace-record");
+        if (failure == "namespace-record")
+            return false;
+        durable.identity = expected;
+        durable.phase = ReceiptPhase::NamespaceDone;
+        return true;
+    }
+    FlushObservation flush_later_commit() {
+        trace.emplace_back("later-flush");
+        return failure == "later-flush" ? FlushObservation{} : observation;
+    }
+    bool record_flush_observed(const std::array<std::uint64_t, 3>& expected,
+                               const FlushObservation& observed) {
+        trace.emplace_back("flush-record");
+        if (failure == "flush-record" || !observed.succeeded || !observed.volume_known ||
+            !observed.ntfs || observed.stable_volume != durable.stable_volume)
+            return false;
+        durable.identity = expected;
+        durable.phase = ReceiptPhase::FlushObserved;
+        return true;
+    }
+    bool retire_receipt(const std::array<std::uint64_t, 3>& expected) {
+        trace.emplace_back("retire");
+        if (failure == "retire" || durable.identity != expected ||
+            durable.phase != ReceiptPhase::FlushObserved)
+            return false;
+        retained = false;
+        return true;
+    }
+};
+} // namespace
+
+TEST(SaveTransaction, NamespaceReceiptRetainedWithoutLaterFlush) {
+    ReceiptOperations operations;
+    operations.observation.succeeded = false;
+    auto receipt = operations.durable;
+    EXPECT_EQ(detail::CompleteNamespaceRetirement(receipt, operations), ReceiptOutcome::Failed);
+    EXPECT_FALSE(operations.present);
+    EXPECT_TRUE(operations.retained);
+    EXPECT_EQ(operations.durable.phase, ReceiptPhase::NamespaceDone);
+    EXPECT_EQ(operations.trace,
+              (std::vector<std::string>{"inspect", "remove", "namespace-record", "later-flush"}));
+}
+
+TEST(SaveTransaction, NamespaceReceiptRetainedOnDifferentVolume) {
+    ReceiptOperations operations;
+    operations.observation.stable_volume.words = {29, 31};
+    ASSERT_EQ(operations.observation.volume, operations.durable.identity.front());
+    auto receipt = operations.durable;
+    EXPECT_EQ(detail::CompleteNamespaceRetirement(receipt, operations), ReceiptOutcome::Retained);
+    EXPECT_TRUE(operations.retained);
+    EXPECT_EQ(receipt.phase, ReceiptPhase::NamespaceDone);
+    EXPECT_EQ(operations.trace.back(), "later-flush");
+    // The very same observation can qualify another receipt on its own volume.
+    ReceiptOperations same_volume;
+    same_volume.observation = operations.observation;
+    same_volume.durable.stable_volume = operations.observation.stable_volume;
+    same_volume.occupant = same_volume.durable.identity;
+    auto qualified = same_volume.durable;
+    EXPECT_EQ(detail::CompleteNamespaceRetirement(qualified, same_volume), ReceiptOutcome::Retired);
+    EXPECT_TRUE(operations.retained);
+    EXPECT_FALSE(same_volume.retained);
+}
+
+TEST(SaveTransaction, NamespaceReceiptMissingStableIdentityRetainsEveryPhase) {
+    for (const auto phase :
+         {ReceiptPhase::Prepared, ReceiptPhase::NamespaceDone, ReceiptPhase::FlushObserved}) {
+        for (const bool artifact_missing : {false, true}) {
+            ReceiptOperations operations;
+            operations.present = false;
+            operations.durable.phase = phase;
+            if (artifact_missing) {
+                operations.durable.stable_volume = {};
+            } else {
+                operations.observation.stable_volume = {};
+            }
+            auto receipt = operations.durable;
+            // A v6 FlushObserved phase already qualified both identities durably.
+            const auto expected = phase == ReceiptPhase::FlushObserved && !artifact_missing
+                                      ? ReceiptOutcome::Retired
+                                      : ReceiptOutcome::Retained;
+            EXPECT_EQ(detail::CompleteNamespaceRetirement(receipt, operations), expected);
+            EXPECT_EQ(operations.retained, expected == ReceiptOutcome::Retained);
+        }
+    }
+}
+
+TEST(SaveTransaction, UnknownStableReceiptRetainsOwnedOccupantWithoutAdvancingAnyPhase) {
+    for (const auto phase :
+         {ReceiptPhase::Prepared, ReceiptPhase::NamespaceDone, ReceiptPhase::FlushObserved}) {
+        for (const bool present : {false, true}) {
+            SCOPED_TRACE(static_cast<unsigned>(phase));
+            SCOPED_TRACE(present);
+            ReceiptOperations operations;
+            operations.present = present;
+            operations.durable.phase = phase;
+            operations.durable.stable_volume = {};
+            auto receipt = operations.durable;
+            EXPECT_EQ(detail::CompleteNamespaceRetirement(receipt, operations),
+                      ReceiptOutcome::Retained);
+            EXPECT_EQ(operations.present, present);
+            EXPECT_TRUE(operations.retained);
+            EXPECT_EQ(receipt.phase, phase);
+            EXPECT_TRUE(operations.trace.empty());
+            // Reopening/retrying the retained evidence remains a successful refusal.
+            EXPECT_EQ(detail::CompleteNamespaceRetirement(receipt, operations),
+                      ReceiptOutcome::Retained);
+            EXPECT_TRUE(operations.trace.empty());
+        }
+    }
+}
+
+TEST(SaveTransaction, VolumeGuidIdentityCanonicalizesAndRefusesUnknownPaths) {
+    const auto identity = detail::VolumeIdentityFromGuidPath(
+        LR"(\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\world)");
+    ASSERT_TRUE(identity.known());
+    EXPECT_EQ(identity.words,
+              (std::array<std::uint64_t, 2>{0x0123456789abcdef, 0x0123456789abcdef}));
+    EXPECT_EQ(identity,
+              detail::VolumeIdentityFromGuidPath(
+                  LR"(\\?\Volume{01234567-89AB-CDEF-0123-456789ABCDEF}\OTHER~1)"));
+    EXPECT_NE(identity,
+              detail::VolumeIdentityFromGuidPath(
+                  LR"(\\?\Volume{01234567-89ab-cdef-0123-456789abcdee}\world)"));
+    for (const std::wstring_view invalid :
+         {L"",
+          LR"(C:\world)",
+          LR"(\\server\world)",
+          LR"(\\?\Volume{01234567-89ab-cdef-0123-456789abcdef})",
+          LR"(\\?\Volume{01234567889ab-cdef-0123-456789abcdef}\)",
+          LR"(\\?\Volume{g1234567-89ab-cdef-0123-456789abcdef}\)",
+          LR"(\\?\Volume{00000000-0000-0000-0000-000000000000}\)"}) {
+        EXPECT_FALSE(detail::VolumeIdentityFromGuidPath(invalid).known());
+    }
+#if defined(_WIN32)
+    EXPECT_FALSE(detail::VolumeIdentityFromHandle(INVALID_HANDLE_VALUE).known());
+#endif
+    const std::wstring_view valid = LR"(\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\)";
+    for (std::size_t size = 0; size < valid.size(); ++size) {
+        EXPECT_FALSE(detail::VolumeIdentityFromGuidPath(valid.substr(0, size)).known());
+    }
+}
+
+TEST(SaveTransaction, NamespaceReceiptRetainedOnNonNtfsOrUnknownVolume) {
+    for (const bool known : {false, true}) {
+        SCOPED_TRACE(known);
+        ReceiptOperations operations;
+        operations.observation.volume_known = known;
+        operations.observation.ntfs = !known;
+        auto receipt = operations.durable;
+        EXPECT_EQ(detail::CompleteNamespaceRetirement(receipt, operations),
+                  ReceiptOutcome::Retained);
+        EXPECT_TRUE(operations.retained);
+        EXPECT_EQ(receipt.phase, ReceiptPhase::NamespaceDone);
+        EXPECT_EQ(operations.trace.back(), "later-flush");
+    }
+}
+
+TEST(SaveTransaction, NamespaceReceiptRetiresAfterLaterSameVolumeNtfsFlush) {
+    ReceiptOperations operations;
+    auto receipt = operations.durable;
+    EXPECT_EQ(detail::CompleteNamespaceRetirement(receipt, operations), ReceiptOutcome::Retired);
+    EXPECT_FALSE(operations.retained);
+    EXPECT_EQ(operations.durable.phase, ReceiptPhase::FlushObserved);
+    EXPECT_EQ(
+        operations.trace,
+        (std::vector<std::string>{
+            "inspect", "remove", "namespace-record", "later-flush", "flush-record", "retire"}));
+}
+
+TEST(SaveTransaction, NamespaceReceiptSurvivesInterruptionBeforeLaterFlush) {
+    ReceiptOperations operations;
+    operations.failure = "later-flush";
+    auto receipt = operations.durable;
+    EXPECT_EQ(detail::CompleteNamespaceRetirement(receipt, operations), ReceiptOutcome::Failed);
+    ASSERT_TRUE(operations.retained);
+    ASSERT_FALSE(operations.present);
+    // Discard volatile phase state, and model an identity-matching resurrected entry.
+    receipt = operations.durable;
+    operations.present = true;
+    operations.occupant = receipt.identity;
+    operations.failure.clear();
+    operations.trace.clear();
+    EXPECT_EQ(detail::CompleteNamespaceRetirement(receipt, operations), ReceiptOutcome::Retired);
+    EXPECT_FALSE(operations.present);
+    EXPECT_FALSE(operations.retained);
+    EXPECT_EQ(operations.trace,
+              (std::vector<std::string>{"inspect",
+                                        "prepare",
+                                        "remove",
+                                        "namespace-record",
+                                        "later-flush",
+                                        "flush-record",
+                                        "retire"}));
+}
+
+TEST(SaveTransaction, NamespaceReceiptFailuresPreserveEvidenceAndRetry) {
+    for (const auto* failure : {"inspect",
+                                "prepare",
+                                "remove",
+                                "namespace-record",
+                                "later-flush",
+                                "flush-record",
+                                "retire"}) {
+        SCOPED_TRACE(failure);
+        ReceiptOperations operations;
+        operations.failure = failure;
+        if (operations.failure == "prepare")
+            operations.durable.phase = ReceiptPhase::FlushObserved;
+        auto receipt = operations.durable;
+        EXPECT_EQ(detail::CompleteNamespaceRetirement(receipt, operations), ReceiptOutcome::Failed);
+        EXPECT_TRUE(operations.retained);
+        EXPECT_EQ(operations.trace.back(), failure);
+        EXPECT_LE(operations.trace.size(), 7u);
+        // Retry uses only the durable record, including when the entry is already absent.
+        receipt = operations.durable;
+        operations.failure.clear();
+        operations.trace.clear();
+        EXPECT_EQ(detail::CompleteNamespaceRetirement(receipt, operations),
+                  ReceiptOutcome::Retired);
+        EXPECT_FALSE(operations.present);
+        EXPECT_FALSE(operations.retained);
+    }
+}
+
+TEST(SaveTransaction, NamespaceReceiptRetirementRetryReusesCompletedPhases) {
+    ReceiptOperations operations;
+    operations.failure = "retire";
+    auto receipt = operations.durable;
+    ASSERT_EQ(detail::CompleteNamespaceRetirement(receipt, operations), ReceiptOutcome::Failed);
+    ASSERT_EQ(operations.durable.phase, ReceiptPhase::FlushObserved);
+    ASSERT_FALSE(operations.present);
+    // Retries append no records and need no further flush once completion is durable.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        SCOPED_TRACE(attempt);
+        receipt = operations.durable;
+        operations.trace.clear();
+        EXPECT_EQ(detail::CompleteNamespaceRetirement(receipt, operations), ReceiptOutcome::Failed);
+        EXPECT_TRUE(operations.retained);
+        EXPECT_EQ(operations.trace, (std::vector<std::string>{"inspect", "retire"}));
+    }
+    operations.failure.clear();
+    EXPECT_EQ(detail::CompleteNamespaceRetirement(receipt, operations), ReceiptOutcome::Retired);
+}
+
+TEST(SaveTransaction, NamespaceReceiptInvalidatesOldCompletionBeforeRepeatedRemoval) {
+    ReceiptOperations operations;
+    operations.durable.phase = ReceiptPhase::FlushObserved;
+    operations.failure = "remove-after";
+    auto receipt = operations.durable;
+    EXPECT_EQ(detail::CompleteNamespaceRetirement(receipt, operations), ReceiptOutcome::Failed);
+    EXPECT_FALSE(operations.present);
+    EXPECT_TRUE(operations.retained);
+    EXPECT_EQ(operations.durable.phase, ReceiptPhase::Prepared);
+    EXPECT_EQ(operations.trace, (std::vector<std::string>{"inspect", "prepare", "remove"}));
+    // A crash after removal but before its completion record cannot reuse the old flush.
+    operations.failure = "later-flush";
+    operations.trace.clear();
+    receipt = operations.durable;
+    EXPECT_EQ(detail::CompleteNamespaceRetirement(receipt, operations), ReceiptOutcome::Failed);
+    EXPECT_TRUE(operations.retained);
+    EXPECT_EQ(operations.durable.phase, ReceiptPhase::NamespaceDone);
+    EXPECT_EQ(operations.trace,
+              (std::vector<std::string>{"inspect", "namespace-record", "later-flush"}));
+}
+
+TEST(SaveTransaction, NamespaceReceiptRefusesForeignIdentityAndInvalidState) {
+    for (const auto invalid : {0, 1, 2, 3}) {
+        SCOPED_TRACE(invalid);
+        ReceiptOperations operations;
+        auto receipt = operations.durable;
+        if (invalid == 0)
+            operations.occupant[1] = 23;
+        else if (invalid == 1)
+            receipt.identity = {};
+        else if (invalid == 2)
+            receipt.phase = static_cast<ReceiptPhase>(255);
+        else
+            operations.unknown_namespace = true;
+        EXPECT_EQ(detail::CompleteNamespaceRetirement(receipt, operations), ReceiptOutcome::Failed);
+        EXPECT_TRUE(operations.present);
+        EXPECT_TRUE(operations.retained);
+        EXPECT_EQ(operations.durable.phase, ReceiptPhase::Prepared);
+        EXPECT_EQ(operations.trace.size(), invalid == 0 || invalid == 3 ? 1u : 0u);
+    }
+}
+
+TEST(SaveTransaction, HistoricalV4JournalStillDecodesAndRecovers) {
+    TempSave save;
+    ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+    const auto baseline = Tree(save.path());
+    {
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "new"));
+        HookGuard hook(+[](const char* step, const fs::path&) {
+            if (std::string_view(step) == "before-rollback")
+                throw std::runtime_error("interrupted before rollback");
+        });
+        transaction.abort(nullptr);
+    }
+    auto records = JournalRecords(save.path());
+    ASSERT_FALSE(records.empty());
+    // Historical writers emitted entries only, without v5 receipt phases.
+    std::erase_if(records, [](const auto& record) { return record.at("record") != "entry"; });
+    // Pin the historical schema independently of the current writer constant.
+    for (auto& record : records) {
+        record["schema"] = "luminumbra.journal.v4";
+        record.erase("record");
+    }
+    Put(journal_directory(save.path()) / "txn.json", EncodeJournalRecords(records));
+    EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::RolledBack);
+    EXPECT_EQ(Tree(save.path()), baseline);
+    EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
+}
 
 TEST(SaveTransaction, TemporaryRootsAreProcessScopedAndDistinct) {
     const TempSave first, second;
@@ -788,6 +1521,943 @@ TEST(SaveTransaction, UnprotectedMemberAndEscapingPublicationRefuseWithoutMutati
         SaveTransaction::prepare_publication(outside.path() / "world_info.json", {}, &errors));
     EXPECT_FALSE(errors.empty());
     EXPECT_EQ(Tree(save.path()), before);
+}
+
+TEST(SaveTransaction, CollidingJournalStripeAllowsMemberUpdateAndRemoval) {
+    for (const bool commit : {false, true}) {
+        SCOPED_TRACE(commit);
+        TempSave save;
+        const std::string member = "chunks/region/r.25.8.lmr";
+        const auto path = save.path() / member;
+        const auto journal = journal_directory(save.path()) / "txn.json";
+        ASSERT_EQ(detail::file_publication_stripe_for_testing(path), 236u);
+        ASSERT_EQ(detail::file_publication_stripe_for_testing(path),
+                  detail::file_publication_stripe_for_testing(journal));
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{member, "previous"}}));
+        const auto baseline = Tree(save.path());
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        std::vector<std::string> errors;
+        ASSERT_TRUE(transaction.begin(&errors));
+        ASSERT_TRUE(transaction.protect({member}, &errors));
+        // Both operations read txn.json while holding the member's exclusive
+        // stripe. The reader must borrow ownership without unlocking that gate.
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), member, "updated", &errors));
+        EXPECT_EQ(Get(path), "updated");
+        ASSERT_TRUE(WorldSaveService::remove_member(save.path(), member, &errors));
+        EXPECT_FALSE(fs::exists(path));
+        if (commit) {
+            ASSERT_TRUE(transaction.commit(&errors));
+            SnapshotIndex index;
+            ASSERT_TRUE(read_snapshot_index(save.path(), index, &errors));
+            const auto* removed = FindMember(index, member);
+            ASSERT_NE(removed, nullptr);
+            EXPECT_FALSE(removed->present);
+        } else {
+            transaction.abort(&errors);
+            EXPECT_EQ(Tree(save.path()), baseline);
+        }
+        EXPECT_TRUE(errors.empty());
+        EXPECT_FALSE(journal_pending(save.path()));
+    }
+}
+
+TEST(SaveTransaction, PreparedRegionGroupDurabilityCountsScaleWithDataOnly) {
+    TempSave baseline;
+    ASSERT_TRUE(PublishRegionGroup(baseline.path(), 12, true));
+    std::array<DurabilityCounts, 2> counts{};
+    const std::array<int, 2> sizes{2, 12};
+    for (std::size_t index = 0; index < sizes.size(); ++index) {
+        TempSave work;
+        CopyTree(baseline.path(), work.path());
+        reset_durability_counts_for_testing();
+        ASSERT_TRUE(PublishRegionGroup(work.path(), sizes[index]));
+        counts[index] = read_durability_counts_for_testing();
+        std::cout << "group members=" << sizes[index]
+                  << " journal_appends=" << counts[index].journal_appends
+                  << " directory_flushes=" << counts[index].directory_flushes
+                  << " file_flushes=" << counts[index].file_flushes << '\n';
+#if !defined(_WIN32)
+        // Undo and incoming data once per region; index/control/envelope are fixed.
+        EXPECT_LE(counts[index].file_flushes, 2u * static_cast<std::size_t>(sizes[index]) + 8u);
+#else
+        // Windows flushes published undo/incoming handles and completes each
+        // undo file again; directories cannot provide a POSIX namespace barrier.
+        EXPECT_LE(counts[index].file_flushes, 5u * static_cast<std::size_t>(sizes[index]) + 16u);
+#endif
+    }
+    EXPECT_EQ(counts[0].directory_flushes, counts[1].directory_flushes);
+    EXPECT_EQ(counts[0].journal_appends, counts[1].journal_appends);
+}
+
+TEST(SaveTransaction, FailedRegionBatchRemovesUnadmittedStagingBeforeEitherNextMemberSet) {
+    for (const int next_region : {0, 4}) {
+        SCOPED_TRACE(next_region);
+        TempSave save;
+        ASSERT_TRUE(PublishRegionGroup(save.path(), 8, true));
+        const auto baseline = Tree(save.path());
+        BatchFault() = {.mode = "write", .incoming = {}, .retained = {}, .observed = false};
+        {
+            const HookGuard hook(&FailRegionBatch);
+            EXPECT_FALSE(PublishRegionGroup(save.path(), 4));
+        }
+        ASSERT_TRUE(BatchFault().observed);
+        ASSERT_EQ(BatchFault().incoming.size(), 3u);
+        EXPECT_TRUE(UnregisteredStaging(save.path()).empty());
+        EXPECT_EQ(Tree(save.path()), baseline);
+        EXPECT_FALSE(journal_pending(save.path()));
+        EXPECT_TRUE(PublishRegionGroup(save.path(), 4, false, next_region));
+        EXPECT_TRUE(UnregisteredStaging(save.path()).empty());
+    }
+}
+
+TEST(SaveTransaction, IndexedReclaimRefusesUnrecordedStagingForSameAndDifferentRegions) {
+    for (const int next_region : {0, 4}) {
+        SCOPED_TRACE(next_region);
+        TempSave save;
+        ASSERT_TRUE(PublishRegionGroup(save.path(), 8, true));
+        const auto stranded = save.path() / "r.0.0.lmr.tmp.123.456";
+        Put(stranded, Get(save.path() / "chunks/region/r.0.0.lmr"));
+        const auto evidence = Get(stranded);
+        {
+            SaveTransaction transaction(save.path(), 1, {}, &WorldSaveService::member_digest);
+            ASSERT_TRUE(transaction.begin(nullptr));
+            std::vector<std::string> errors;
+            const auto removed = SaveTransaction::complete_owned_removal(stranded, &errors, false);
+            ASSERT_TRUE(removed.has_value());
+            EXPECT_FALSE(removed.value_or(true));
+            ASSERT_FALSE(errors.empty());
+            EXPECT_NE(errors.front().find("outside recorded snapshot inventory"),
+                      std::string::npos);
+            transaction.abort(nullptr);
+        }
+        // Root staging is neutral to indexed validation, but reclaim cannot
+        // adopt it. A different member set does not even visit its name.
+        ASSERT_TRUE(PublishRegionGroup(save.path(), 4, false, next_region));
+        EXPECT_EQ(Get(stranded), evidence);
+        EXPECT_TRUE(fs::exists(stranded));
+    }
+}
+
+TEST(SaveTransaction, RepeatedFailedRegionBatchesDoNotGrowTheSaveDirectory) {
+    TempSave save;
+    ASSERT_TRUE(PublishRegionGroup(save.path(), 4, true));
+    const auto baseline = Tree(save.path());
+    const auto footprint = SaveFootprint(save.path());
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        SCOPED_TRACE(attempt);
+        BatchFault() = {.mode = "write", .incoming = {}, .retained = {}, .observed = false};
+        {
+            const HookGuard hook(&FailRegionBatch);
+            EXPECT_FALSE(PublishRegionGroup(save.path(), 4));
+        }
+        ASSERT_TRUE(BatchFault().observed);
+        EXPECT_EQ(SaveFootprint(save.path()), footprint);
+        EXPECT_EQ(Tree(save.path()), baseline);
+    }
+    EXPECT_TRUE(PublishRegionGroup(save.path(), 4));
+}
+
+TEST(SaveTransaction, FailedRegionBatchPreservesSubstitutedStaging) {
+    TempSave save, retained;
+    ASSERT_TRUE(PublishRegionGroup(save.path(), 4, true));
+    const auto baseline = Tree(save.path());
+    BatchFault() = {.mode = "substitution",
+                    .incoming = {},
+                    .retained = retained.path() / "incoming",
+                    .observed = false};
+    {
+        const HookGuard hook(&FailRegionBatch);
+        EXPECT_FALSE(PublishRegionGroup(save.path(), 4));
+    }
+    ASSERT_TRUE(BatchFault().observed);
+    ASSERT_EQ(BatchFault().incoming.size(), 3u);
+    EXPECT_EQ(Get(BatchFault().incoming.front()), "substituted staging");
+    EXPECT_TRUE(fs::exists(BatchFault().retained));
+    EXPECT_FALSE(fs::exists(BatchFault().incoming[1]));
+    EXPECT_FALSE(fs::exists(BatchFault().incoming[2]));
+    ASSERT_TRUE(fs::remove(BatchFault().incoming.front()));
+    EXPECT_EQ(Tree(save.path()), baseline);
+    EXPECT_TRUE(PublishRegionGroup(save.path(), 4));
+}
+
+TEST(SaveTransaction, RegionBatchAdmissionFailureReleasesOnlyUnadmittedStaging) {
+    for (const std::string_view mode : {"admission", "admitted"}) {
+        SCOPED_TRACE(mode);
+        TempSave save;
+        ASSERT_TRUE(PublishRegionGroup(save.path(), 4, true));
+        const auto baseline = Tree(save.path());
+        BatchFault() = {.mode = mode, .incoming = {}, .retained = {}, .observed = false};
+        {
+            const HookGuard hook(&FailRegionBatch);
+            EXPECT_FALSE(PublishRegionGroup(save.path(), 4));
+        }
+        ASSERT_TRUE(BatchFault().observed);
+        ASSERT_EQ(BatchFault().incoming.size(), 4u);
+        EXPECT_EQ(BatchFault().journal_owned, mode == "admitted");
+        EXPECT_TRUE(UnregisteredStaging(save.path()).empty());
+        EXPECT_EQ(Tree(save.path()), baseline);
+        EXPECT_FALSE(journal_pending(save.path()));
+        EXPECT_TRUE(PublishRegionGroup(save.path(), 4));
+    }
+}
+
+TEST(SaveTransaction, RegionBatchAdmissionStillTruncatesAPartialJournalTail) {
+    TempSave save;
+    ASSERT_TRUE(PublishRegionGroup(save.path(), 4, true));
+    BatchFault() = {.mode = "partial-tail", .incoming = {}, .retained = {}, .observed = false};
+    {
+        const HookGuard hook(&FailRegionBatch);
+        EXPECT_TRUE(PublishRegionGroup(save.path(), 4));
+    }
+    ASSERT_TRUE(BatchFault().observed);
+    EXPECT_TRUE(UnregisteredStaging(save.path()).empty());
+    EXPECT_FALSE(journal_pending(save.path()));
+}
+
+TEST(SaveTransaction, RegionBatchPreservesStagingWhenJournalAdmissionCannotBeDetermined) {
+    for (const std::string_view mode :
+         {"missing-journal", "empty-journal", "partial-journal", "directory-journal"}) {
+        SCOPED_TRACE(mode);
+        TempSave save, retained;
+        ASSERT_TRUE(PublishRegionGroup(save.path(), 4, true));
+        const auto baseline = Tree(save.path());
+        BatchFault() = {.mode = mode,
+                        .incoming = {},
+                        .retained = retained.path() / "control",
+                        .observed = false};
+        {
+            const HookGuard hook(&FailRegionBatch);
+            EXPECT_FALSE(PublishRegionGroup(save.path(), 4));
+        }
+        ASSERT_TRUE(BatchFault().observed);
+        ASSERT_EQ(BatchFault().incoming.size(), 4u);
+        for (const auto& incoming : BatchFault().incoming) {
+            EXPECT_TRUE(fs::exists(incoming));
+        }
+        // Restore the fixture's known journal before recovery. Its protected
+        // prefix did not admit these temps; their test owner removes them last.
+        const auto journal = journal_directory(save.path()) / "txn.json";
+        fs::remove(journal);
+        fs::rename(BatchFault().retained, journal);
+        ASSERT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::RolledBack);
+        for (const auto& incoming : BatchFault().incoming) {
+            ASSERT_TRUE(fs::remove(incoming));
+        }
+        EXPECT_EQ(Tree(save.path()), baseline);
+        EXPECT_TRUE(PublishRegionGroup(save.path(), 4));
+    }
+}
+
+TEST(SaveTransaction, PublicationBatchTruncatesPartialTailAndKeepsCachedBytes) {
+    TempSave save;
+    ASSERT_TRUE(
+        CommitOnce(save.path(), 1, {{"world_info.json", "old"}, {"aether_state.efs", "old"}}));
+    const auto baseline = Tree(save.path());
+    SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json", "aether_state.efs"}, nullptr));
+    std::vector<SaveTransaction::Publication> publications;
+    for (const auto* member : {"world_info.json", "aether_state.efs"}) {
+        fs::path incoming;
+        WorldSaveService::ArtifactIdentity identity{};
+        ASSERT_TRUE(WorldSaveService::prepare_restoration(
+            save.path() / member, "new", incoming, identity, nullptr));
+        publications.push_back({.destination = save.path() / member, .incoming = incoming});
+    }
+    const auto control = journal_directory(save.path()) / "txn.json";
+    const auto prefix = Get(control);
+    Put(control, prefix + "{partial");
+    reset_durability_counts_for_testing();
+    ASSERT_TRUE(SaveTransaction::prepare_publications(publications, nullptr));
+#if !defined(_WIN32)
+    EXPECT_EQ(read_durability_counts_for_testing().journal_appends, 1u);
+#endif
+    const auto bytes = Get(control);
+    EXPECT_TRUE(bytes.starts_with(prefix));
+    EXPECT_EQ(bytes.find("{partial"), std::string::npos);
+    const auto records = JournalRecords(save.path());
+    for (const auto& record : records) {
+        if (record.at("record") == "entry" && !record.at("entries").empty()) {
+            EXPECT_EQ(record.at("entries").size(), 1u);
+        }
+    }
+    const auto work = transaction.journal_work();
+    ASSERT_TRUE(SaveTransaction::prepare_publication(
+        publications.front().destination, publications.front().incoming, nullptr));
+    EXPECT_EQ(transaction.journal_work()[0], work[0] + 1u);
+    transaction.abort(nullptr);
+    EXPECT_EQ(Tree(save.path()), baseline);
+}
+
+TEST(SaveTransaction, PublicationBatchAcceptsEmptyAndRefusesDuplicatesWithoutAppending) {
+    TempSave save;
+    SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    reset_durability_counts_for_testing();
+    EXPECT_TRUE(SaveTransaction::prepare_publications({}, nullptr));
+    const std::array<SaveTransaction::Publication, 2> repeated{
+        SaveTransaction::Publication{.destination = save.path() / "world_info.json",
+                                     .incoming = {}},
+        SaveTransaction::Publication{.destination = save.path() / "world_info.json",
+                                     .incoming = {}}};
+    EXPECT_FALSE(SaveTransaction::prepare_publications(repeated, nullptr));
+    EXPECT_EQ(read_durability_counts_for_testing().journal_appends, 0u);
+    transaction.abort(nullptr);
+}
+
+TEST(SaveTransaction, ReceiptPublicationFlushesDeferredNamespacesFirst) {
+    TempSave save;
+    ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+    SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    ASSERT_TRUE(SaveTransaction::prepare_publication(save.path() / "world_info.json", {}, nullptr));
+    const auto retired = journal_directory(save.path()) / "undo/retired.world_info.json";
+    WorldSaveService::ArtifactIdentity identity{};
+    bool missing = false;
+    ASSERT_TRUE(
+        WorldSaveService::artifact_identity(save.path() / "world_info.json", identity, missing));
+    ASSERT_FALSE(missing);
+    RecordCompletedFileReceipt(save.path(), retired, identity);
+    ASSERT_TRUE(SaveTransaction::prepare_publication(save.path() / "world_info.json", {}, nullptr));
+    reset_durability_counts_for_testing();
+    {
+        detail::DirectoryFlushBatch directories;
+        const auto removed =
+            SaveTransaction::complete_owned_removal(save.path() / "world_info.json", nullptr);
+        ASSERT_TRUE(removed.has_value());
+        ASSERT_TRUE(removed.value_or(false));
+#if !defined(_WIN32)
+        // Receipt advancement forced a real barrier without waiting for scope exit.
+        EXPECT_GT(read_durability_counts_for_testing().directory_flushes, 0u);
+#endif
+        ASSERT_TRUE(directories.flush(nullptr));
+    }
+    transaction.abort(nullptr);
+    EXPECT_EQ(Get(save.path() / "world_info.json"), "old");
+    EXPECT_FALSE(journal_pending(save.path()));
+}
+
+TEST(SaveTransaction, FailedProtectionBatchCannotPublishOrCommit) {
+    TempSave save;
+    ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+    const auto baseline = Tree(save.path());
+    SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    EXPECT_FALSE(transaction.protect({"world_info.json", "../escape"}, nullptr));
+    EXPECT_FALSE(transaction.protect({"world_info.json"}, nullptr));
+    EXPECT_FALSE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "new"));
+    EXPECT_FALSE(transaction.commit(nullptr));
+    transaction.abort(nullptr);
+    const auto neutral = UnregisteredStaging(save.path());
+    EXPECT_EQ(RecoveredCommittedTree(save.path(), neutral), baseline);
+}
+
+TEST(SaveTransaction, PublicationBatchRefusesMissingIncomingBeforeInstallingAnyMember) {
+    TempSave save;
+    ASSERT_TRUE(
+        CommitOnce(save.path(), 1, {{"world_info.json", "old"}, {"aether_state.efs", "old"}}));
+    const auto baseline = Tree(save.path());
+    SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json", "aether_state.efs"}, nullptr));
+    fs::path incoming;
+    WorldSaveService::ArtifactIdentity identity{};
+    ASSERT_TRUE(WorldSaveService::prepare_restoration(
+        save.path() / "world_info.json", "new", incoming, identity, nullptr));
+    const std::array<SaveTransaction::Publication, 2> publications{
+        SaveTransaction::Publication{.destination = save.path() / "world_info.json",
+                                     .incoming = incoming},
+        SaveTransaction::Publication{.destination = save.path() / "aether_state.efs",
+                                     .incoming = save.path() / "missing"}};
+    reset_durability_counts_for_testing();
+    EXPECT_FALSE(SaveTransaction::prepare_publications(publications, nullptr));
+    EXPECT_EQ(read_durability_counts_for_testing().journal_appends, 0u);
+    EXPECT_EQ(Get(save.path() / "world_info.json"), "old");
+    EXPECT_EQ(Get(save.path() / "aether_state.efs"), "old");
+    transaction.abort(nullptr);
+    ASSERT_TRUE(fs::remove(incoming)); // Unadmitted neutral staging belongs to this caller.
+    EXPECT_EQ(Tree(save.path()), baseline);
+}
+
+TEST(SaveTransaction, ForwardJournalWorkScalesWithAppendedRecords) {
+    constexpr std::size_t kMembers = 24;
+    for (const bool existing : {false, true}) {
+        for (const bool commit : {false, true}) {
+            SCOPED_TRACE(existing);
+            SCOPED_TRACE(commit);
+            TempSave save;
+            std::vector<std::string> members;
+            for (std::size_t index = 0; index < kMembers; ++index) {
+                members.push_back("chunks/region/r." + std::to_string(index) + ".0.lmr");
+                if (existing)
+                    Put(save.path() / members.back(), "previous");
+            }
+            const auto baseline = Tree(save.path());
+            SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+            std::vector<std::string> errors;
+            ASSERT_TRUE(transaction.begin(&errors));
+            ASSERT_TRUE(transaction.protect(members, &errors));
+            // One header read, then one parse per appended member/index record.
+            EXPECT_EQ(transaction.journal_work(), (std::array<std::size_t, 2>{kMembers + 2, 0}));
+            for (const auto& member : members) {
+                ASSERT_TRUE(
+                    WorldSaveService::write_member_bytes(save.path(), member, "incoming", &errors));
+            }
+            EXPECT_EQ(transaction.journal_work(),
+                      (std::array<std::size_t, 2>{2 * kMembers + 2, existing ? kMembers : 0}));
+            if (commit) {
+                ASSERT_TRUE(transaction.commit(&errors));
+            } else {
+                transaction.abort(&errors);
+                EXPECT_EQ(Tree(save.path()), baseline);
+            }
+            EXPECT_TRUE(errors.empty());
+            EXPECT_FALSE(journal_pending(save.path()));
+        }
+    }
+}
+
+TEST(SaveTransaction, ReceiptAppendingPublicationsCompareJournalOnceBeforeEachRemoval) {
+    constexpr std::size_t kMembers = 2;
+    for (const bool source_missing : {false, true}) {
+        SCOPED_TRACE(source_missing);
+        TempSave save;
+        std::vector<std::string> members;
+        for (std::size_t index = 0; index < kMembers; ++index) {
+            members.push_back("chunks/region/r." + std::to_string(index) + ".0.lmr");
+            Put(save.path() / members.back(), "previous");
+        }
+        const auto baseline = Tree(save.path());
+        SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+        std::vector<std::string> errors;
+        ASSERT_TRUE(transaction.begin(&errors));
+        ASSERT_TRUE(transaction.protect(members, &errors));
+        for (const auto& member : members) {
+            SCOPED_TRACE(member);
+            const auto path = save.path() / member;
+            const auto retired = journal_directory(save.path()) / "undo" /
+                                 ("retired." + path.filename().generic_string());
+            // Bind the slot first; completed history then forces a reset on retry.
+            ASSERT_TRUE(SaveTransaction::prepare_publication(path, {}, &errors));
+            WorldSaveService::ArtifactIdentity identity{};
+            bool missing = false;
+            ASSERT_TRUE(WorldSaveService::artifact_identity(path, identity, missing));
+            ASSERT_FALSE(missing);
+            RecordCompletedFileReceipt(save.path(), retired, identity);
+            ASSERT_TRUE(SaveTransaction::prepare_publication(path, {}, &errors));
+            if (source_missing) {
+                fs::rename(path, retired);
+            }
+            const auto before = transaction.journal_byte_comparisons();
+            ComparisonObservation() = {.transaction = &transaction,
+                                       .member = source_missing ? retired : path};
+            {
+                const HookGuard hook(&ObserveRemovalComparisons);
+                const auto removed = SaveTransaction::complete_owned_removal(path, &errors);
+                ASSERT_TRUE(removed.has_value());
+                if (removed.has_value()) {
+                    ASSERT_TRUE(*removed);
+                }
+            }
+            // Observe through the first mutation, before the existing completion
+            // phases append their own records. Preparation or a slot reset supplies
+            // the sole full comparison; an earlier removal reread makes this two.
+            EXPECT_EQ(ComparisonObservation().observations, 1u);
+            EXPECT_EQ(ComparisonObservation().comparisons - before, 1u);
+            EXPECT_FALSE(fs::exists(path));
+            EXPECT_FALSE(fs::exists(retired));
+        }
+        ComparisonObservation() = {};
+        transaction.abort(&errors);
+        EXPECT_TRUE(errors.empty());
+        EXPECT_EQ(Tree(save.path()), baseline);
+        EXPECT_FALSE(journal_pending(save.path()));
+    }
+}
+
+#if defined(_WIN32)
+TEST(SaveTransaction, PreparedAbsenceReceiptComparesJournalOnceBeforeCompletion) {
+    TempSave save;
+    SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+    std::vector<std::string> errors;
+    ASSERT_TRUE(transaction.begin(&errors));
+    const std::string member = "chunks/region/r.0.0.lmr";
+    const auto path = save.path() / member;
+    ASSERT_TRUE(transaction.protect({member}, &errors));
+    auto records = JournalRecords(save.path());
+    auto receipt = records.front();
+    receipt["record"] = "receipt";
+    receipt["phase"] = 0u;
+    receipt["receipts"] =
+        nlohmann::json::array({{{"path", member},
+                                {"generation", 0u},
+                                {"identity", receipt.at("journal_identity")},
+                                {"directory", false},
+                                {"absent_only", true},
+                                {"stable_volume", StableVolumeWords(save.path())}}});
+    records.push_back(receipt);
+    Put(journal_directory(save.path()) / "txn.json", EncodeJournalRecords(records));
+    ASSERT_TRUE(SaveTransaction::prepare_publication(path, {}, &errors));
+    const auto before = transaction.journal_byte_comparisons();
+    ComparisonObservation() = {
+        .transaction = &transaction, .member = path, .step = "crash-before-namespace-completion"};
+    {
+        const HookGuard hook(&ObserveRemovalComparisons);
+        const auto removed = SaveTransaction::complete_owned_removal(path, &errors);
+        ASSERT_TRUE(removed.has_value());
+        if (removed.has_value()) {
+            ASSERT_TRUE(*removed);
+        }
+    }
+    // No object needs deletion. The namespace phase append verifies the bytes
+    // before recording completion; a separate earlier reread would duplicate it.
+    EXPECT_EQ(ComparisonObservation().observations, 1u);
+    EXPECT_EQ(ComparisonObservation().comparisons - before, 1u);
+    EXPECT_FALSE(fs::exists(path));
+    ComparisonObservation() = {};
+    transaction.abort(&errors);
+    EXPECT_TRUE(errors.empty());
+    EXPECT_FALSE(journal_pending(save.path()));
+}
+#endif
+
+TEST(SaveTransaction, LiveJournalReloadRefusesChangedControlWithoutPublishing) {
+    for (const std::string_view fault : {"empty",
+                                         "partial header",
+                                         "malformed",
+                                         "unknown metadata",
+                                         "transaction",
+                                         "base generation",
+                                         "new generation",
+                                         "journal identity",
+                                         "undo identity",
+                                         "cleanup",
+                                         "oversized"}) {
+        SCOPED_TRACE(fault);
+        TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+        const auto control = journal_directory(save.path()) / "txn.json";
+        const auto original = Get(control);
+        auto records = JournalRecords(save.path());
+        if (fault == "empty") {
+            Put(control, "");
+        } else if (fault == "partial header") {
+            Put(control, original.substr(0, original.find('\n')));
+        } else if (fault == "malformed") {
+            Put(control, original + "{broken}\n");
+        } else if (fault == "oversized") {
+            Put(control, original + std::string(kMaxSnapshotIndexBytes, ' '));
+        } else {
+            if (fault == "cleanup") {
+                auto cleanup = records.front();
+                cleanup["record"] = "cleanup";
+                cleanup["root_identity"] = std::array<std::uint64_t, 3>{1, 2, 3};
+                cleanup["control_identity"] = std::array<std::uint64_t, 3>{1, 2, 3};
+                records.push_back(cleanup);
+            } else {
+                for (auto& record : records) {
+                    if (fault == "unknown metadata") {
+                        record["unknown"] = true;
+                    } else if (fault == "transaction") {
+                        record["txn_id"] = 9u; // Same encoded size still invalidates the cache.
+                    } else if (fault == "base generation") {
+                        record["base_generation"] = 5u;
+                        record["new_generation"] = 6u;
+                    } else if (fault == "new generation") {
+                        record["new_generation"] = 999u;
+                    } else if (fault == "journal identity") {
+                        record["journal_identity"] = std::array<std::uint64_t, 3>{1, 2, 3};
+                    } else if (fault == "undo identity") {
+                        record["undo_directory_identity"] = std::array<std::uint64_t, 3>{1, 2, 3};
+                    }
+                }
+            }
+            Put(control, EncodeJournalRecords(records));
+        }
+        const auto evidence = Tree(save.path());
+        std::vector<std::string> errors;
+        EXPECT_FALSE(
+            SaveTransaction::prepare_publication(save.path() / "world_info.json", {}, &errors));
+        EXPECT_FALSE(errors.empty());
+        EXPECT_EQ(Tree(save.path()), evidence);
+        Put(control, original);
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "next"));
+        transaction.abort(nullptr);
+        EXPECT_EQ(Get(save.path() / "world_info.json"), "old");
+        EXPECT_FALSE(journal_pending(save.path()));
+    }
+}
+
+TEST(SaveTransaction, LiveJournalReloadAcceptsCompletePrefixAndDiscardsUnpublishedTail) {
+    for (const bool partial : {false, true}) {
+        SCOPED_TRACE(partial);
+        TempSave save;
+        SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({}, nullptr));
+        EXPECT_EQ(transaction.journal_work(), (std::array<std::size_t, 2>{2, 0}));
+        const auto control = journal_directory(save.path()) / "txn.json";
+        const auto original = Get(control);
+        const auto records = JournalRecords(save.path());
+        Put(control, original + (partial ? "{unpublished" : records.back().dump() + "\n"));
+        ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+        EXPECT_GT(transaction.journal_work()[0], 3u);
+        EXPECT_EQ(transaction.journal_work()[1], 1u);
+        EXPECT_EQ(Get(control).find("{unpublished"), std::string::npos);
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "next"));
+        transaction.abort(nullptr);
+        EXPECT_FALSE(fs::exists(save.path() / "world_info.json"));
+        EXPECT_FALSE(journal_pending(save.path()));
+    }
+}
+
+TEST(SaveTransaction, LiveJournalCacheRechecksControlAndDirectoryIdentities) {
+    for (const bool directory : {false, true}) {
+        SCOPED_TRACE(directory);
+        TempSave save, held;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+        const auto original = journal_directory(save.path()) / (directory ? "undo" : "txn.json");
+        const auto retained = held.path() / "retained";
+        fs::rename(original, retained);
+        for (const bool occupied : {false, true}) {
+            SCOPED_TRACE(occupied);
+            if (occupied) {
+                if (directory) {
+                    ASSERT_TRUE(fs::create_directory(original));
+                } else {
+                    Put(original, Get(retained));
+                }
+            }
+            const auto evidence = Tree(save.path());
+            const auto completed =
+                SaveTransaction::complete_owned_removal(save.path() / "world_info.json", nullptr);
+            ASSERT_TRUE(completed.has_value());
+            if (completed.has_value()) {
+                EXPECT_FALSE(*completed);
+            }
+            EXPECT_EQ(Tree(save.path()), evidence);
+            EXPECT_EQ(Get(save.path() / "world_info.json"), "old");
+            if (occupied) {
+                ASSERT_TRUE(fs::remove(original));
+            }
+        }
+        fs::rename(retained, original);
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "next"));
+        transaction.abort(nullptr);
+        EXPECT_EQ(Get(save.path() / "world_info.json"), "old");
+        EXPECT_FALSE(journal_pending(save.path()));
+    }
+}
+
+TEST(SaveTransaction, LiveJournalCacheDoesNotAdoptChangesAfterAppendFlush) {
+    TempSave save;
+    ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+    SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    {
+        const HookGuard hook(+[](const char* step, const fs::path& path) {
+            if (std::string_view(step) == "crash-record-published") {
+                Put(path, Get(path) + "{invalid}\n");
+            }
+        });
+        EXPECT_FALSE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "next"));
+    }
+    EXPECT_EQ(Get(save.path() / "world_info.json"), "old");
+    const auto control = journal_directory(save.path()) / "txn.json";
+    auto bytes = Get(control);
+    const auto invalid = bytes.find("{invalid}\n");
+    ASSERT_NE(invalid, std::string::npos);
+    bytes.resize(invalid);
+    Put(control, bytes);
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "next"));
+    transaction.abort(nullptr);
+    EXPECT_EQ(Get(save.path() / "world_info.json"), "old");
+    EXPECT_FALSE(journal_pending(save.path()));
+}
+
+TEST(SaveTransaction, LiveJournalCachedBytesRefuseSameSizeRewriteBeforeRemoval) {
+    CheckCachedJournalRemoval("same size");
+}
+
+TEST(SaveTransaction, LiveJournalCachedBytesRefuseUnavailableOrIncompleteControlBeforeRemoval) {
+    for (const std::string_view fault :
+         {"empty", "partial", "oversized", "missing", "foreign identity", "directory"}) {
+        CheckCachedJournalRemoval(fault);
+    }
+}
+
+TEST(SaveTransaction, LiveJournalCachedBytesAllowUnmodifiedRemovalWithoutReplay) {
+    CheckCachedJournalRemoval("unchanged");
+}
+
+TEST(SaveTransaction, LiveJournalCheckedReceiptAppendRefusesChangedControlBeforeRemoval) {
+    for (const std::string_view fault : {"same size",
+                                         "empty",
+                                         "partial",
+                                         "oversized",
+                                         "missing",
+                                         "foreign identity",
+                                         "directory",
+                                         "unchanged"}) {
+        CheckCachedJournalRemoval(fault, true);
+    }
+}
+
+TEST(SaveTransaction, JournalAppendRequiresUnchangedVersionBeforeMutatingPrefix) {
+    for (const std::string_view fault :
+         {"same length", "matching stamp", "partial tail", "empty", "published hook"}) {
+        SCOPED_TRACE(fault);
+        TempSave save;
+        const auto control = save.path() / "control";
+        Put(control, "first\n");
+        std::string cached = "first\n";
+        WorldSaveService::ArtifactIdentity identity{};
+        std::array<std::uint64_t, 8> version{};
+        bool missing = false;
+        ASSERT_TRUE(WorldSaveService::artifact_identity(control, identity, missing));
+        ASSERT_FALSE(missing);
+        ASSERT_TRUE(WorldSaveService::artifact_version(control, version, missing));
+        ASSERT_FALSE(missing);
+        if (fault == "published hook") {
+            const HookGuard hook(+[](const char* step, const fs::path& path) {
+                if (std::string_view(step) == "crash-record-published") {
+                    Put(path, Get(path) + "foreign\n");
+                }
+            });
+            ASSERT_TRUE(WorldSaveService::append_journal_record(
+                control, "next\n", identity, nullptr, 0, nullptr, &version, &cached));
+            cached += "next\n";
+        } else {
+            Put(control,
+                fault == "empty"          ? ""
+                : fault == "partial tail" ? "first\n{tail"
+                                          : "other\n");
+            if (fault == "matching stamp") {
+                // Force metadata equality without changing timestamps: bytes
+                // must independently refuse the same-size immediate rewrite.
+                ASSERT_TRUE(WorldSaveService::artifact_version(control, version, missing));
+                ASSERT_FALSE(missing);
+            }
+        }
+        const auto evidence = Tree(save.path());
+        EXPECT_FALSE(WorldSaveService::append_journal_record(
+            control, "next\n", identity, nullptr, 0, nullptr, &version, &cached));
+        EXPECT_EQ(version, (std::array<std::uint64_t, 8>{}));
+        EXPECT_EQ(Tree(save.path()), evidence);
+        Put(control, "first\n");
+        cached = "first\n";
+        // Unknown stamps use the existing append path and return a new stamp.
+        ASSERT_TRUE(WorldSaveService::append_journal_record(
+            control, "next\n", identity, nullptr, 0, nullptr, &version, &cached));
+        cached += "next\n";
+        EXPECT_NE(version, (std::array<std::uint64_t, 8>{}));
+        EXPECT_EQ(Get(control), "first\nnext\n");
+        ASSERT_TRUE(WorldSaveService::artifact_version(control, version, missing));
+        ASSERT_FALSE(missing);
+        ASSERT_TRUE(WorldSaveService::append_journal_record(
+            control, "last\n", identity, nullptr, 0, nullptr, &version, &cached));
+        cached += "last\n";
+        EXPECT_EQ(Get(control), "first\nnext\nlast\n");
+        const auto completed = Tree(save.path());
+        EXPECT_FALSE(WorldSaveService::append_journal_record(
+            control, "partial", identity, nullptr, 0, nullptr, &version, &cached));
+        EXPECT_EQ(version, (std::array<std::uint64_t, 8>{}));
+        EXPECT_EQ(Tree(save.path()), completed);
+    }
+}
+
+TEST(SaveTransaction, JournalAppendChecksEveryCachedByteBeforeTruncationOrWrite) {
+    for (const std::string_view fault : {"first block",
+                                         "middle block",
+                                         "last block",
+                                         "short read",
+                                         "empty cache",
+                                         "oversized cache",
+                                         "missing cache",
+                                         "unknown stamp",
+                                         "partial tail"}) {
+        SCOPED_TRACE(fault);
+        TempSave save;
+        const auto control = save.path() / "control";
+        std::string cached(2u * 65536u + 17u, 'a');
+        cached.back() = '\n';
+        Put(control, cached);
+        WorldSaveService::ArtifactIdentity identity{};
+        bool missing = false;
+        ASSERT_TRUE(WorldSaveService::artifact_identity(control, identity, missing));
+        ASSERT_FALSE(missing);
+        auto changed = cached;
+        if (fault == "empty cache") {
+            cached.clear();
+        } else if (fault == "oversized cache") {
+            cached.resize(kMaxSnapshotIndexBytes + 1u, 'a');
+        } else if (fault == "short read") {
+            changed.resize(65536u);
+        } else if (fault == "partial tail") {
+            changed += "{unpublished";
+        } else {
+            changed[fault == "middle block" ? 65536u
+                    : fault == "last block" ? changed.size() - 2u
+                                            : 0u] = 'b';
+        }
+        Put(control, changed);
+        std::array<std::uint64_t, 8> version{};
+        ASSERT_TRUE(WorldSaveService::artifact_version(control, version, missing));
+        ASSERT_FALSE(missing);
+        if (fault == "unknown stamp") {
+            version = {};
+        }
+        const auto evidence = Tree(save.path());
+        EXPECT_FALSE(
+            WorldSaveService::append_journal_record(control,
+                                                    "next\n",
+                                                    identity,
+                                                    nullptr,
+                                                    0,
+                                                    nullptr,
+                                                    &version,
+                                                    fault == "missing cache" ? nullptr : &cached));
+        EXPECT_EQ(version, (std::array<std::uint64_t, 8>{}));
+        EXPECT_EQ(Tree(save.path()), evidence);
+    }
+}
+
+TEST(SaveTransaction, JournalAppendCachedBytesHandleBoundariesAndUnavailableControl) {
+    for (const std::string_view state : {"matching",
+                                         "unknown stamp",
+                                         "no stamp",
+                                         "partial tail",
+                                         "empty",
+                                         "unpublished",
+                                         "missing",
+                                         "directory"}) {
+        SCOPED_TRACE(state);
+        TempSave save, held;
+        const auto control = save.path() / "control";
+        // Exercise more than two 64 KiB reads, including the final short block.
+        std::string cached(2u * 65536u + 17u, 'a');
+        cached.back() = '\n';
+        if (state == "empty") {
+            cached.clear();
+        } else if (state == "unpublished") {
+            cached.back() = 'a';
+        } else if (state == "partial tail") {
+            cached += "{unpublished";
+        }
+        Put(control, cached);
+        WorldSaveService::ArtifactIdentity identity{};
+        std::array<std::uint64_t, 8> version{};
+        bool missing = false;
+        ASSERT_TRUE(WorldSaveService::artifact_identity(control, identity, missing));
+        ASSERT_FALSE(missing);
+        ASSERT_TRUE(WorldSaveService::artifact_version(control, version, missing));
+        ASSERT_FALSE(missing);
+        if (state == "missing" || state == "directory") {
+            fs::rename(control, held.path() / "control");
+            if (state == "directory") {
+                ASSERT_TRUE(fs::create_directory(control));
+            }
+        } else if (state == "unknown stamp") {
+            version = {};
+        }
+        const auto evidence = Tree(save.path());
+        const bool accepted = state == "matching" || state == "unknown stamp" ||
+                              state == "no stamp" || state == "partial tail";
+        EXPECT_EQ(WorldSaveService::append_journal_record(control,
+                                                          "next\n",
+                                                          identity,
+                                                          nullptr,
+                                                          0,
+                                                          nullptr,
+                                                          state == "no stamp" ? nullptr : &version,
+                                                          &cached),
+                  accepted);
+        if (accepted) {
+            cached.resize(cached.rfind('\n') + 1u);
+            EXPECT_EQ(Get(control), cached + "next\n");
+            if (state != "no stamp") {
+                EXPECT_NE(version, (std::array<std::uint64_t, 8>{}));
+            }
+        } else {
+            EXPECT_EQ(version, (std::array<std::uint64_t, 8>{}));
+            EXPECT_EQ(Tree(save.path()), evidence);
+        }
+    }
+}
+
+TEST(SaveTransaction, ForwardRemovalRefusesForeignMemberSlotsBeforeMutation) {
+    for (const std::string_view slot :
+         {"undo", "incoming", "retired", "restored", "rollback-retired"}) {
+        SCOPED_TRACE(slot);
+        TempSave save, held;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+        const auto member = save.path() / "world_info.json";
+        ASSERT_TRUE(SaveTransaction::prepare_publication(member, {}, nullptr));
+        const auto record = JournalRecords(save.path()).back().at("entries").at(0);
+        ASSERT_EQ(record.at("path"), "world_info.json");
+        const auto target =
+            slot == "undo" ? journal_directory(save.path()) / record.at("undo").get<std::string>()
+                           : journal_directory(save.path()) / "undo" /
+                                 (std::string(slot) + ".world_info.json");
+        if (slot == "undo") {
+            fs::rename(target, held.path() / "undo");
+        }
+        Put(target, "foreign");
+        const auto evidence = Tree(save.path());
+        const auto completed = SaveTransaction::complete_owned_removal(member, nullptr);
+        ASSERT_TRUE(completed.has_value());
+        if (completed.has_value()) {
+            EXPECT_FALSE(*completed);
+        }
+        EXPECT_EQ(Tree(save.path()), evidence);
+        EXPECT_EQ(Get(member), "old");
+        ASSERT_TRUE(fs::remove(target));
+        if (slot == "undo") {
+            fs::rename(held.path() / "undo", target);
+        }
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "next"));
+        transaction.abort(nullptr);
+        EXPECT_EQ(Get(member), "old");
+        EXPECT_FALSE(journal_pending(save.path()));
+    }
+}
+
+TEST(SaveTransaction, LiveJournalCacheRefusesMissingProtectedEntry) {
+    TempSave save;
+    SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    const auto control = journal_directory(save.path()) / "txn.json";
+    const auto original = Get(control);
+    auto records = JournalRecords(save.path());
+    std::erase_if(records, [](const auto& record) {
+        return !record.at("entries").empty() &&
+               record.at("entries").at(0).at("path") == "world_info.json";
+    });
+    Put(control, EncodeJournalRecords(records));
+    const auto evidence = Tree(save.path());
+    const auto completed =
+        SaveTransaction::complete_owned_removal(save.path() / "world_info.json", nullptr);
+    ASSERT_TRUE(completed.has_value());
+    if (completed.has_value()) {
+        EXPECT_FALSE(*completed);
+    }
+    EXPECT_EQ(Tree(save.path()), evidence);
+    Put(control, original);
+    transaction.abort(nullptr);
+    EXPECT_FALSE(journal_pending(save.path()));
 }
 
 #if defined(__linux__)
@@ -1216,6 +2886,94 @@ TEST(SaveTransaction, InterruptedPublicationsKeepTemporaryFilesInsideTheJournal)
     }
 }
 
+namespace {
+struct CreationRollbackSchedule {
+    unsigned cut = 0;
+    unsigned observed = 0;
+};
+CreationRollbackSchedule& CreationRollbackCuts() {
+    static CreationRollbackSchedule schedule;
+    return schedule;
+}
+void InterruptCreationRollback(const char* step, const fs::path& path) {
+    if (std::string_view(step) == "journal-unlinked") {
+        EXPECT_FALSE(fs::exists(path.parent_path().parent_path() / "world_info.json"));
+    }
+    auto& schedule = CreationRollbackCuts();
+    if (++schedule.observed == schedule.cut)
+        throw std::runtime_error("interrupted creation rollback");
+}
+} // namespace
+
+TEST(SaveTransaction, CreationRollbackCompletesFilesBeforeJournalAndRetriesEveryInterruption) {
+    bool finished = false;
+    // One tiny snapshot member; the existing disk schedule remains capped at 256.
+    for (unsigned cut = 1; cut <= 256 && !finished; ++cut) {
+        SCOPED_TRACE(cut);
+        TempSave parent;
+        const auto saves = parent.path() / "worlds/saves";
+        fs::create_directories(saves);
+        const auto root = saves / "created";
+        CreatedWorldArtifacts artifacts;
+        artifacts.create_root(root);
+        artifacts.create_directory(root / "chunks");
+        artifacts.create_directory(root / "chunks/region");
+        artifacts.write_file(root / "world_info.json",
+                             R"({"container_version":3,"snapshotFormat":1})");
+        SaveTransaction transaction(root, 0, {}, &RawDigest, &artifacts);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+        CreationRollbackCuts() = {.cut = cut, .observed = 0};
+        std::vector<std::string> rollback_errors;
+        {
+            const HookGuard hook(&InterruptCreationRollback);
+            transaction.abort(&rollback_errors);
+        }
+        finished = CreationRollbackCuts().observed < cut;
+        if (finished) {
+            EXPECT_TRUE(rollback_errors.empty());
+            EXPECT_FALSE(fs::exists(root));
+        }
+        // Catalog inspection may accept an empty directory as a clean miss.
+        // The catalog must expose pending evidence without accepting payloads;
+        // neither that listing nor a clean miss authorizes opening a world.
+        const auto listed = InspectSavedWorld(parent.path(), "created");
+        EXPECT_TRUE(listed.pending_recovery || !listed.error.empty());
+        EXPECT_FALSE(listed.payloads_verified);
+        EXPECT_FALSE(snapshot_index_exists(root));
+        EXPECT_FALSE(WorldSaveService::has_world_save(root));
+        WorldStreamingState state;
+        std::vector<std::string> errors;
+        EXPECT_FALSE(WorldSaveService{}.load_world(state, root, errors));
+        // Retained registry identities and recorded phases complete on retry;
+        // empty creation directories never gain receipt inventory locations.
+        transaction.abort(nullptr);
+        EXPECT_TRUE(artifacts.rollback().empty());
+        EXPECT_FALSE(fs::exists(root));
+    }
+    EXPECT_TRUE(finished);
+}
+
+TEST(SaveTransaction, CreationRollbackCompletesRecordedTemporaryOutsideRegistry) {
+    TempSave parent;
+    const auto root = parent.path() / "created";
+    CreatedWorldArtifacts artifacts;
+    artifacts.create_root(root);
+    artifacts.write_file(root / "world_info.json", "uncommitted");
+    SaveTransaction transaction(root, 0, {}, &RawDigest, &artifacts);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    const auto entry = LastEntryRecord(JournalRecords(root)).at("entries").at(0);
+    // Interrupted undo publication leaves its identity-bound temporary in the
+    // neutral root, outside the creation registry but inside the v6 inventory.
+    const auto temporary = root / entry.at("undo_temporary").get<std::string>();
+    fs::rename(journal_directory(root) / entry.at("undo").get<std::string>(), temporary);
+    transaction.abort(nullptr);
+    EXPECT_FALSE(journal_pending(root));
+    EXPECT_TRUE(artifacts.rollback().empty());
+    EXPECT_FALSE(fs::exists(root));
+}
+
 TEST(SaveTransaction, CreationIndexPublicationRetainsIdentitiesForRollback) {
     for (const std::string_view failure :
          {"none", "before-replace", "after-replace", "occupied", "substituted"}) {
@@ -1261,7 +3019,9 @@ TEST(SaveTransaction, CreationIndexPublicationRetainsIdentitiesForRollback) {
         if (failure == "occupied" || failure == "substituted") {
             EXPECT_EQ(Get(snapshot_index_path(root)), "unowned");
             EXPECT_FALSE(artifacts.rollback().empty());
+            EXPECT_TRUE(journal_pending(root));
             ASSERT_TRUE(fs::remove(snapshot_index_path(root)));
+            transaction.abort(nullptr);
         } else if (committed) {
             EXPECT_TRUE(snapshot_index_exists(root));
         } else {
@@ -1462,7 +3222,7 @@ TEST(SaveTransaction, TornJournalTailsRestoreCompletedOwnershipAndAllowTheNextSa
                 WorldSaveService::write_member_bytes(save.path(), "aether_state.efs", "created"));
             const auto control = journal_directory(save.path()) / "txn.json";
             const auto complete = Get(control);
-            const auto record = JournalRecords(save.path()).back().dump();
+            const auto record = LastEntryRecord(JournalRecords(save.path())).dump();
             const auto tail = cut > record.size() ? std::string(cut, '{') : record.substr(0, cut);
             Put(control, complete + tail);
             std::vector<std::string> errors;
@@ -1495,7 +3255,7 @@ TEST(SaveTransaction, RecoveryRetiresTheRecordedPublicationAliasAndRefusesForeig
             const auto records = JournalRecords(save.path());
             ASSERT_FALSE(records.empty());
             std::string incoming;
-            for (const auto& entry : records.back().at("entries")) {
+            for (const auto& entry : LastEntryRecord(records).at("entries")) {
                 if (entry.at("path") == "world_info.json")
                     incoming = entry.at("incoming_temporary").get<std::string>();
             }
@@ -1595,14 +3355,130 @@ TEST(SaveTransaction, CompleteMalformedJournalRecordsAndForeignArtifactsRefuseBe
         const auto evidence = Tree(save.path());
         EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
         EXPECT_EQ(Tree(save.path()), evidence);
-        if (fault == 0)
+        if (fault == 0) {
             Put(control, complete);
-        else
+        } else {
             ASSERT_TRUE(fs::remove(foreign));
+        }
         transaction.abort(nullptr);
         EXPECT_FALSE(journal_pending(save.path()));
         EXPECT_EQ(Get(save.path() / "world_info.json"), "old");
     }
+}
+
+TEST(SaveTransaction, RecoveryFailureAlwaysAppendsDiagnostic) {
+    for (const int fault : {0, 1, 2}) {
+        SCOPED_TRACE(fault);
+        TempSave save;
+        const auto journal = journal_directory(save.path());
+        std::optional<SaveTransaction> transaction;
+        if (fault == 2) {
+            ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+            transaction.emplace(save.path(), 2, std::vector<std::array<float, 3>>{}, &RawDigest);
+            ASSERT_TRUE(transaction->begin(nullptr));
+            ASSERT_TRUE(transaction->protect({"world_info.json"}, nullptr));
+            ASSERT_TRUE(
+                WorldSaveService::write_member_bytes(save.path(), "world_info.json", "new"));
+            auto records = JournalRecords(save.path());
+            auto prior = LastEntryRecord(records);
+            auto& entry = prior["entries"].at(0);
+            const auto identity = entry.at("previous_identity");
+            entry["rollback_retired_identity"] = identity;
+            records.push_back(prior);
+            // A prepared historical receipt is admitted, but cannot be reused
+            // for another identity. That refusal has no lower-level diagnostic.
+            auto receipt = records.front();
+            receipt["record"] = "receipt";
+            receipt["phase"] = 0u;
+            receipt["receipts"] =
+                nlohmann::json::array({{{"path", "journal/undo/rollback-retired.world_info.json"},
+                                        {"generation", 0u},
+                                        {"identity", identity},
+                                        {"directory", false},
+                                        {"absent_only", false},
+                                        {"stable_volume", StableVolumeWords(save.path())}}});
+            records.push_back(receipt);
+            Put(journal / "txn.json", EncodeJournalRecords(records));
+        } else {
+            fs::create_directory(journal);
+            if (fault == 1)
+                Put(journal / "undo", "foreign file instead of directory");
+            else
+                Put(journal / "txn.json", "{partial}\n");
+        }
+        const auto evidence = Tree(save.path());
+        for (const bool prior_error : {false, true}) {
+            SCOPED_TRACE(prior_error);
+            std::vector<std::string> errors;
+            if (prior_error)
+                errors.emplace_back("prior diagnostic");
+            const auto count = errors.size();
+            EXPECT_EQ(recover_pending_journal(save.path(), &errors), RecoveryOutcome::Failed);
+            ASSERT_GT(errors.size(), count);
+            EXPECT_FALSE(errors.back().empty());
+            if (fault != 2) {
+                EXPECT_EQ(Tree(save.path()), evidence);
+            }
+            EXPECT_TRUE(journal_pending(save.path()));
+        }
+    }
+}
+
+TEST(SaveTransaction, RecoveryPreflightsLiveVersionsBeforeChangingAnyMember) {
+    TempSave save;
+    ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+    SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "new"));
+    // Keep the admitted native identity but change its version. Recovery must
+    // refuse before appending restoration ownership or changing the index.
+    Put(save.path() / "world_info.json", "foreign changed bytes");
+    const auto evidence = Tree(save.path());
+    std::vector<std::string> errors;
+    EXPECT_EQ(recover_pending_journal(save.path(), &errors), RecoveryOutcome::Failed);
+    EXPECT_FALSE(errors.empty());
+    EXPECT_EQ(Tree(save.path()), evidence);
+    EXPECT_EQ(Get(save.path() / "world_info.json"), "foreign changed bytes");
+}
+
+TEST(SaveTransaction, RecoveryVersionsRequireMatchingWriterAndProtectedPath) {
+    TempSave save, elsewhere;
+    Put(save.path() / "world_info.json", "old");
+    SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    WorldSaveService::ArtifactIdentity control{};
+    bool missing = false;
+    ASSERT_TRUE(WorldSaveService::artifact_identity(
+        journal_directory(save.path()) / "txn.json", control, missing));
+    ASSERT_FALSE(missing);
+    std::array<std::array<std::uint64_t, 8>, 3> versions{};
+    ASSERT_TRUE(SaveTransaction::recovery_versions(
+        save.path() / "world_info.json", control, versions, nullptr));
+    EXPECT_EQ(versions[1], (std::array<std::uint64_t, 8>{}));
+    EXPECT_EQ(versions[2], (std::array<std::uint64_t, 8>{}));
+    EXPECT_EQ(versions[0][0], control[0]);
+    EXPECT_NE(versions[0], (std::array<std::uint64_t, 8>{}));
+    const auto retained = versions;
+    const auto evidence = Tree(save.path());
+    for (const auto& invalid :
+         {fs::path{}, elsewhere.path() / "world_info.json", save.path() / "aether_state.efs"}) {
+        SCOPED_TRACE(invalid);
+        std::vector<std::string> errors;
+        EXPECT_FALSE(SaveTransaction::recovery_versions(invalid, control, versions, &errors));
+        EXPECT_FALSE(errors.empty());
+        EXPECT_EQ(versions, retained);
+        EXPECT_EQ(Tree(save.path()), evidence);
+    }
+    auto other_control = control;
+    other_control[0] ^= 1u;
+    EXPECT_TRUE(SaveTransaction::recovery_versions({}, other_control, versions, nullptr));
+    EXPECT_EQ(versions, retained);
+    transaction.abort(nullptr);
+    // Without the matching live writer, replay keeps its recorded version state.
+    EXPECT_TRUE(SaveTransaction::recovery_versions({}, control, versions, nullptr));
+    EXPECT_EQ(versions, retained);
 }
 
 TEST(SaveTransaction, TornStaleJournalTailKeepsTheCommittedGeneration) {
@@ -1690,8 +3566,9 @@ TEST(SaveTransaction, FullForwardJournalRetainsRollbackCapacity) {
         ASSERT_FALSE(missing);
         // A valid whitespace-padded duplicate reaches the byte boundary without
         // thousands of synchronous writes. Subsequent ordinary writes consume it.
-        const auto encoded = JournalRecords(save.path()).back().dump() + "\n";
-        constexpr std::size_t headroom = 16384;
+        const auto encoded = LastEntryRecord(JournalRecords(save.path())).dump() + "\n";
+        // v6 reserves completion records as well as restoration records.
+        const auto headroom = transaction.rollback_reserve_bytes();
         const auto padding = kMaxSnapshotIndexBytes - headroom - Get(control).size();
         ASSERT_GT(padding, encoded.size());
         const auto record = std::string(padding - encoded.size(), ' ') + encoded;
@@ -1729,7 +3606,7 @@ TEST(SaveTransaction, RecoveryTracksReusedInstalledIdentityAcrossJournalRecords)
         // that record to exercise replay after the incoming identity has been superseded.
         ASSERT_TRUE(SaveTransaction::prepare_publication(member, {}, nullptr));
         ASSERT_TRUE(SaveTransaction::prepare_publication(member, {}, nullptr));
-        const auto installed = JournalRecords(save.path()).back().at("entries").at(0);
+        const auto installed = LastEntryRecord(JournalRecords(save.path())).at("entries").at(0);
         const auto original_identity = installed.at("previous_identity");
         const auto reused_identity = installed.at("installed_identity");
         if (occupant != "installed") {
@@ -1751,6 +3628,16 @@ TEST(SaveTransaction, RecoveryTracksReusedInstalledIdentityAcrossJournalRecords)
                     entry["previous_identity"] = reused_identity;
                     if (entry.at("installed_identity") == original_identity)
                         entry["installed_identity"] = reused_identity;
+                }
+            }
+        }
+        // The synthetic identity substitution covers every bound use, including
+        // historical immutable receipts emitted by Windows forward retirement.
+        for (auto& record : records) {
+            if (record.at("record") == "receipt" || record.at("record") == "receipt-reset") {
+                for (auto& receipt : record["receipts"]) {
+                    if (receipt.at("identity") == original_identity)
+                        receipt["identity"] = reused_identity;
                 }
             }
         }
@@ -1793,10 +3680,11 @@ TEST(SaveTransaction, RepeatedRecoveryReusesPublishedRetirementAndRestoration) {
             EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
         }
         const auto bytes = Get(journal_directory(save.path()) / "txn.json");
-        if (interruption == 0)
+        if (interruption == 0) {
             published = bytes;
-        else
+        } else {
             EXPECT_EQ(bytes, published);
+        }
     }
     ASSERT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::RolledBack);
     EXPECT_EQ(Tree(save.path()), baseline);
@@ -1830,6 +3718,2027 @@ TEST(SaveTransaction, RecoveryCanResumeAfterTailTruncationBodyFlushAndDelimiterP
     }
 }
 
+TEST(SaveTransaction, AbsentCreateRetryCompletesBeforePayloadRollback) {
+    TempSave save;
+    SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "payload"));
+    ASSERT_TRUE(
+        WorldSaveService::durable_write_file(snapshot_index_path(save.path()), "new index"));
+    std::string retained;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        HookGuard hook(+[](const char* step, const fs::path& path) {
+            if (std::string_view(step) == "crash-before-namespace-completion" &&
+                path.filename() == "snapshot.json")
+                throw std::runtime_error("index absence completion interrupted");
+        });
+        if (attempt == 0) {
+            transaction.abort(nullptr);
+        } else {
+            EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+        }
+        EXPECT_FALSE(fs::exists(snapshot_index_path(save.path())));
+        EXPECT_EQ(Get(save.path() / "world_info.json"), "payload");
+        EXPECT_TRUE(fs::exists(journal_directory(save.path()) / "txn.json"));
+        const auto control = Get(journal_directory(save.path()) / "txn.json");
+        if (attempt == 0) {
+            retained = control;
+        } else {
+            EXPECT_EQ(control, retained);
+        }
+    }
+    EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::RolledBack);
+    EXPECT_FALSE(fs::exists(save.path() / "world_info.json"));
+    EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
+}
+
+TEST(SaveTransaction, AbortFlushFailureRetainsRecoveryEvidence) {
+    TempSave save;
+    ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+    const auto baseline = Tree(save.path());
+    SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "new"));
+    {
+        HookGuard hook(+[](const char* step, const fs::path&) {
+            if (std::string_view(step) == "crash-before-namespace-completion")
+                throw std::runtime_error("completion flush interrupted");
+        });
+        transaction.abort(nullptr);
+    }
+    EXPECT_TRUE(fs::exists(journal_directory(save.path()) / "txn.json"));
+    EXPECT_FALSE(fs::is_empty(journal_directory(save.path()) / "undo"));
+    EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::RolledBack);
+    EXPECT_EQ(Tree(save.path()), baseline);
+}
+
+TEST(SaveTransaction, MatchingRestoreFailureBlocksCleanup) {
+    TempSave save;
+    ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+    const auto baseline = Tree(save.path());
+    SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "new"));
+    const auto evidence = Tree(save.path());
+    {
+        HookGuard hook(+[](const char* step, const fs::path& path) {
+            if (std::string_view(step) == "crash-before-restoration-completion" &&
+                path.filename() == "snapshot.json")
+                throw std::runtime_error("matching index completion interrupted");
+        });
+        transaction.abort(nullptr);
+        EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+    }
+    EXPECT_EQ(Tree(save.path()), evidence);
+    EXPECT_EQ(Get(save.path() / "world_info.json"), "new");
+    EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::RolledBack);
+    EXPECT_EQ(Tree(save.path()), baseline);
+}
+
+TEST(SaveTransaction, ReceiptDiscoverySurvivesControlAndDirectoryRetirement) {
+    for (const std::string_view interruption : {"crash-receipt-carrier-published",
+                                                "journal-unlinked",
+                                                "crash-before-receipt-retirement"}) {
+        SCOPED_TRACE(interruption);
+        TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        const auto baseline = Tree(save.path());
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "new"));
+        {
+            ReceiptInterruption() = interruption;
+            HookGuard hook(+[](const char* step, const fs::path&) {
+                if (step == ReceiptInterruption())
+                    throw std::runtime_error("receipt retirement interrupted");
+            });
+            transaction.abort(nullptr);
+        }
+        EXPECT_FALSE(fs::exists(journal_directory(save.path()) / "txn.json"));
+        EXPECT_TRUE(!FindReceiptCarrier(save.path()).empty());
+        EXPECT_TRUE(journal_pending(save.path()));
+        EXPECT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+        EXPECT_EQ(Tree(save.path()), baseline);
+        EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
+    }
+}
+
+TEST(SaveTransaction, AbortRetriesRecordedCleanupWithoutRepeatingRollback) {
+    for (const bool protect_member : {false, true}) {
+        for (const std::string_view interruption : {"crash-receipt-carrier-published",
+                                                    "journal-unlinked",
+                                                    "crash-before-receipt-retirement"}) {
+            SCOPED_TRACE(protect_member);
+            SCOPED_TRACE(interruption);
+            TempSave save;
+            ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+            const auto baseline = Tree(save.path());
+            SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+            ASSERT_TRUE(transaction.begin(nullptr));
+            ASSERT_TRUE(transaction.protect(protect_member
+                                                ? std::vector<std::string>{"world_info.json"}
+                                                : std::vector<std::string>{},
+                                            nullptr));
+            if (protect_member) {
+                ASSERT_TRUE(
+                    WorldSaveService::write_member_bytes(save.path(), "world_info.json", "new"));
+            }
+            {
+                ReceiptInterruption() = interruption;
+                HookGuard hook(+[](const char* step, const fs::path&) {
+                    if (step == ReceiptInterruption())
+                        throw std::runtime_error("cleanup interrupted");
+                });
+                transaction.abort(nullptr);
+            }
+            EXPECT_TRUE(journal_pending(save.path()));
+            std::vector<std::string> errors;
+            transaction.abort(&errors);
+            EXPECT_TRUE(errors.empty());
+            EXPECT_EQ(Tree(save.path()), baseline);
+            EXPECT_FALSE(journal_pending(save.path()));
+            transaction.abort(nullptr);
+            EXPECT_EQ(Tree(save.path()), baseline);
+        }
+    }
+}
+
+TEST(SaveTransaction, AbortCleanupRetryRefusesPartialAndSubstitutedEvidence) {
+    for (const bool substitute : {false, true}) {
+        TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        const auto baseline = Tree(save.path());
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "new"));
+        {
+            HookGuard hook(+[](const char* step, const fs::path&) {
+                if (std::string_view(step) == "crash-receipt-carrier-published")
+                    throw std::runtime_error("cleanup interrupted");
+            });
+            transaction.abort(nullptr);
+        }
+        const auto carrier = FindReceiptCarrier(save.path());
+        ASSERT_FALSE(carrier.empty());
+        const auto recorded = Get(carrier);
+        const auto retained = save.path() / "retained-receipts";
+        if (substitute)
+            fs::rename(carrier, retained);
+        Put(carrier, "{partial");
+        const auto evidence = Tree(save.path());
+        std::vector<std::string> errors;
+        transaction.abort(&errors);
+        EXPECT_FALSE(errors.empty());
+        EXPECT_EQ(Tree(save.path()), evidence);
+        if (substitute) {
+            fs::remove(carrier);
+            fs::rename(retained, carrier);
+        } else {
+            Put(carrier, recorded);
+        }
+        transaction.abort(nullptr);
+        EXPECT_EQ(Tree(save.path()), baseline);
+        EXPECT_FALSE(journal_pending(save.path()));
+    }
+}
+
+TEST(SaveTransaction, RecordedFileReceiptsRemainAuthoritativeAcrossCompletionPhases) {
+    for (unsigned phase = 0; phase <= 3; ++phase) {
+        TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        const auto baseline = Tree(save.path());
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "new"));
+        const auto header = JournalRecords(save.path()).front();
+        {
+            HookGuard hook(+[](const char* step, const fs::path&) {
+                if (std::string_view(step) == "crash-receipt-carrier-published")
+                    throw std::runtime_error("cleanup interrupted");
+            });
+            transaction.abort(nullptr);
+        }
+        const auto carrier = FindReceiptCarrier(save.path());
+        ASSERT_FALSE(carrier.empty());
+        WorldSaveService::ArtifactIdentity control{}, undo_identity{};
+        bool missing = false;
+        const auto undo = journal_directory(save.path()) / "undo/0";
+        ASSERT_TRUE(WorldSaveService::artifact_identity(carrier, control, missing));
+        ASSERT_FALSE(missing);
+        ASSERT_TRUE(WorldSaveService::artifact_identity(undo, undo_identity, missing));
+        ASSERT_FALSE(missing);
+        auto receipt = header;
+        receipt["record"] = "receipt";
+        receipt["receipts"] =
+            nlohmann::json::array({{{"path", "journal/undo/0"},
+                                    {"identity", undo_identity},
+                                    {"directory", false},
+                                    {"absent_only", false},
+                                    {"stable_volume", StableVolumeWords(save.path())}}});
+        // POSIX must honour persisted file receipts too; Windows preparation
+        // already recorded the same phase before carrier publication.
+        for (unsigned recorded = 0; recorded <= phase; ++recorded) {
+            receipt["phase"] = recorded;
+            ASSERT_TRUE(WorldSaveService::append_journal_record(
+                carrier, receipt.dump() + "\n", control, nullptr));
+        }
+        const auto retained = save.path() / "retained-undo";
+        fs::rename(undo, retained);
+        Put(undo, "foreign undo");
+        const auto evidence = Tree(save.path());
+        EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+        EXPECT_EQ(Tree(save.path()), evidence);
+        fs::remove(undo);
+        fs::rename(retained, undo);
+        EXPECT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+        EXPECT_EQ(Tree(save.path()), baseline);
+        EXPECT_FALSE(journal_pending(save.path()));
+    }
+}
+
+TEST(SaveTransaction, CompletedReceiptsRefuseSubstitutedDirectoriesAndUnknownContents) {
+    for (const bool substitute_directory : {false, true}) {
+        TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "new"));
+        {
+            HookGuard hook(+[](const char* step, const fs::path&) {
+                if (std::string_view(step) == "crash-receipt-carrier-published")
+                    throw std::runtime_error("cleanup interrupted");
+            });
+            transaction.abort(nullptr);
+        }
+        const auto journal = journal_directory(save.path());
+        const auto retained = save.path() / "retained-journal";
+        if (substitute_directory) {
+            fs::rename(journal, retained);
+            fs::create_directory(journal);
+        } else {
+            Put(journal / "undo/unknown", "foreign");
+        }
+        const auto evidence = Tree(save.path());
+        EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+        EXPECT_EQ(Tree(save.path()), evidence);
+        if (substitute_directory) {
+            fs::remove(journal);
+            fs::rename(retained, journal);
+        } else {
+            fs::remove(journal / "undo/unknown");
+        }
+        EXPECT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+    }
+}
+
+TEST(SaveTransaction, ReceiptDiscoveryCompletesOnlyRecordedControlAliases) {
+    TempSave save;
+    ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+    const auto baseline = Tree(save.path());
+    SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "new"));
+    {
+        HookGuard hook(+[](const char* step, const fs::path&) {
+            if (std::string_view(step) == "crash-receipt-carrier-published")
+                throw std::runtime_error("carrier publication interrupted");
+        });
+        transaction.abort(nullptr);
+    }
+    const auto carrier = FindReceiptCarrier(save.path());
+    ASSERT_FALSE(carrier.empty());
+    // Model both link-publication interruption and namespace resurrection on
+    // every platform; no symlink privilege or native crash harness is required.
+    fs::create_hard_link(carrier, journal_directory(save.path()) / "txn.json");
+    const auto foreign = save.path() / "foreign-control-alias";
+    fs::create_hard_link(carrier, foreign);
+    const auto evidence = Tree(save.path());
+    EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+    EXPECT_EQ(Tree(save.path()), evidence);
+    fs::remove(foreign);
+    fs::create_hard_link(carrier, journal_directory(save.path()) / "undo/cleanup.txn.json");
+    EXPECT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+    EXPECT_EQ(Tree(save.path()), baseline);
+    EXPECT_FALSE(journal_pending(save.path()));
+}
+
+namespace {
+// Model Windows' persisted absence receipts through the same on-disk seam as
+// receipt recovery tests, so POSIX exercises the shipping parser and completion.
+void RecordProtectedAbsence(const fs::path& save, unsigned last_phase, unsigned generations) {
+    auto records = JournalRecords(save);
+    std::erase_if(records, [](const auto& record) {
+        return record.at("record") == "receipt" || record.at("record") == "receipt-reset";
+    });
+    auto receipt = records.front();
+    receipt["record"] = "receipt";
+    receipt["receipts"] = nlohmann::json::array({{{"path", "world_info.json"},
+                                                  {"generation", 0u},
+                                                  {"identity", receipt.at("journal_identity")},
+                                                  {"directory", false},
+                                                  {"absent_only", true},
+                                                  {"stable_volume", StableVolumeWords(save)}}});
+    for (unsigned generation = 0; generation < generations; ++generation) {
+        receipt["receipts"][0]["generation"] = generation;
+        const auto final_phase = generation + 1 == generations ? last_phase : 3u;
+        for (unsigned phase = 0; phase <= final_phase; ++phase) {
+            receipt["phase"] = phase;
+            records.push_back(receipt);
+        }
+    }
+    Put(journal_directory(save) / "txn.json", EncodeJournalRecords(records));
+}
+
+void InterruptSelectedReceiptStep(const char* step, const fs::path&) {
+    if (step == ReceiptInterruption())
+        throw std::runtime_error("snapshot completion interrupted");
+}
+} // namespace
+
+TEST(SaveTransaction, LaterPublicationSupersedesEarlierAbsenceReceipts) {
+    for (unsigned phase = 0; phase <= 3; ++phase) {
+        for (const unsigned generations : {1u, 2u}) {
+            for (const std::string_view interruption :
+                 {"", "commit-point", "crash-receipt-carrier-published"}) {
+                SCOPED_TRACE(phase);
+                SCOPED_TRACE(generations);
+                SCOPED_TRACE(interruption);
+                TempSave save;
+                SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+                ASSERT_TRUE(transaction.begin(nullptr));
+                ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+                ASSERT_TRUE(WorldSaveService::remove_member(save.path(), "world_info.json"));
+                RecordProtectedAbsence(save.path(), phase, generations);
+                ASSERT_TRUE(WorldSaveService::write_member_bytes(
+                    save.path(), "world_info.json", "published"));
+                {
+                    ReceiptInterruption() = interruption;
+                    const HookGuard hook(&InterruptSelectedReceiptStep);
+                    ASSERT_TRUE(transaction.commit(nullptr));
+                }
+                EXPECT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+                EXPECT_EQ(Get(save.path() / "world_info.json"), "published");
+                EXPECT_FALSE(journal_pending(save.path()));
+                // Recovery must also release the next writer's begin gate.
+                ASSERT_TRUE(CommitOnce(save.path(), 2, {{"world_info.json", "next"}}));
+                EXPECT_EQ(Get(save.path() / "world_info.json"), "next");
+            }
+        }
+    }
+}
+
+namespace {
+void PrepareAbsencePublicationState(const fs::path& save, std::string_view state) {
+    const auto destination = save / "world_info.json";
+    if (state == "prepared" || state == "partial") {
+        fs::path incoming;
+        WorldSaveService::ArtifactIdentity identity{};
+        ASSERT_TRUE(WorldSaveService::prepare_restoration(
+            destination, "incoming", incoming, identity, nullptr));
+        if (state == "prepared") {
+            ASSERT_TRUE(SaveTransaction::prepare_publication(destination, incoming, nullptr));
+        } else {
+            // The body of an ownership entry cannot supersede a receipt until
+            // its newline is durable. Leave an actual, unpublished incoming tail.
+            auto record = LastEntryRecord(JournalRecords(save));
+            record["entries"][0]["incoming_identity"] = identity;
+            record["entries"][0]["incoming_temporary"] = incoming.filename().string();
+            const auto control = journal_directory(save) / "txn.json";
+            Put(control, Get(control) + record.dump());
+            // This staging name never became owned by the journal.
+            ASSERT_TRUE(fs::remove(incoming));
+        }
+    } else if (state == "unreadable") {
+        const auto evidence = Tree(save);
+        EXPECT_FALSE(SaveTransaction::prepare_publication(destination, save / "missing", nullptr));
+        EXPECT_EQ(Tree(save), evidence);
+    } else if (state != "absent") {
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save, "world_info.json", "first"));
+        if (state == "removed" || state == "replacement") {
+            ASSERT_TRUE(WorldSaveService::remove_member(save, "world_info.json"));
+        }
+        if (state == "replacement") {
+            ASSERT_TRUE(WorldSaveService::write_member_bytes(save, "world_info.json", "second"));
+        }
+    }
+}
+} // namespace
+
+TEST(SaveTransaction, SupersededAbsenceReceiptsRebindDuringRollback) {
+    for (unsigned phase = 0; phase <= 3; ++phase) {
+        for (const std::string_view state : {"absent",
+                                             "partial",
+                                             "unreadable",
+                                             "prepared",
+                                             "published",
+                                             "removed",
+                                             "replacement"}) {
+            SCOPED_TRACE(phase);
+            SCOPED_TRACE(state);
+            TempSave save, retained;
+            const auto destination = save.path() / "world_info.json";
+            // Allocate the foreign inode before removing the owned publication.
+            Put(retained.path() / "foreign", "foreign");
+            SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+            ASSERT_TRUE(transaction.begin(nullptr));
+            ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+            ASSERT_TRUE(WorldSaveService::remove_member(save.path(), "world_info.json"));
+            RecordProtectedAbsence(save.path(), phase, 2);
+            PrepareAbsencePublicationState(save.path(), state);
+            ASSERT_FALSE(::testing::Test::HasFatalFailure());
+            {
+                ReceiptInterruption() = "crash-before-receipt-retirement";
+                const HookGuard hook(&InterruptSelectedReceiptStep);
+                transaction.abort(nullptr);
+            }
+            ASSERT_FALSE(fs::exists(destination));
+            ASSERT_FALSE(FindReceiptCarrier(save.path()).empty());
+            fs::rename(retained.path() / "foreign", destination);
+            const auto evidence = Tree(save.path());
+            EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+            EXPECT_EQ(Tree(save.path()), evidence);
+            fs::rename(destination, retained.path() / "foreign");
+            EXPECT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+            EXPECT_FALSE(journal_pending(save.path()));
+        }
+    }
+}
+
+TEST(SaveTransaction, SupersededAbsenceSurvivesRepeatedPublicationAndRemovalBeforeCommit) {
+    TempSave save;
+    SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    ASSERT_TRUE(WorldSaveService::remove_member(save.path(), "world_info.json"));
+    RecordProtectedAbsence(save.path(), 1, 2);
+    for (const std::string bytes : {"first", "second", "third"}) {
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", bytes));
+        ASSERT_TRUE(WorldSaveService::remove_member(save.path(), "world_info.json"));
+    }
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "last"));
+    ASSERT_TRUE(transaction.commit(nullptr));
+    EXPECT_EQ(Get(save.path() / "world_info.json"), "last");
+    EXPECT_FALSE(journal_pending(save.path()));
+}
+
+TEST(SaveTransaction, SupersededAbsenceRollbackResumesAcrossReceiptPublication) {
+    for (unsigned phase = 0; phase <= 3; ++phase) {
+        for (const std::string_view event :
+             {"crash-record-body-flushed", "crash-record-published"}) {
+            SCOPED_TRACE(phase);
+            SCOPED_TRACE(event);
+            TempSave save;
+            SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+            ASSERT_TRUE(transaction.begin(nullptr));
+            ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+            ASSERT_TRUE(WorldSaveService::remove_member(save.path(), "world_info.json"));
+            RecordProtectedAbsence(save.path(), phase, 2);
+            ASSERT_TRUE(
+                WorldSaveService::write_member_bytes(save.path(), "world_info.json", "new"));
+            {
+                ReceiptInterruption() = event;
+                const HookGuard hook(+[](const char* step, const fs::path& path) {
+                    if (step != ReceiptInterruption())
+                        return;
+                    // At body flush the complete JSON is visible, but its absent
+                    // delimiter must not yet change replay's receipt binding.
+                    const auto records = JournalRecords(path.parent_path().parent_path());
+                    const auto& last = records.back();
+                    if (last.at("record") != "receipt" || last.at("phase") != 1u)
+                        return;
+                    for (const auto& receipt : last.at("receipts")) {
+                        if (receipt.at("path") == "world_info.json") {
+                            ReceiptInterruption() = {};
+                            throw std::runtime_error("absence completion interrupted");
+                        }
+                    }
+                });
+                EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+            }
+            EXPECT_TRUE(ReceiptInterruption().empty());
+            EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::RolledBack);
+            EXPECT_FALSE(fs::exists(save.path() / "world_info.json"));
+            EXPECT_FALSE(journal_pending(save.path()));
+        }
+    }
+}
+
+TEST(SaveTransaction, CreatedWorldRollbackReestablishesSupersededAbsenceReceipts) {
+    for (unsigned phase = 0; phase <= 3; ++phase) {
+        SCOPED_TRACE(phase);
+        TempSave parent;
+        const auto root = parent.path() / "created";
+        CreatedWorldArtifacts artifacts;
+        artifacts.create_root(root);
+        SaveTransaction transaction(root, 0, {}, &RawDigest, &artifacts);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+        ASSERT_TRUE(WorldSaveService::remove_member(root, "world_info.json"));
+        RecordProtectedAbsence(root, phase, 2);
+        ASSERT_TRUE(WorldSaveService::write_file_durably(
+            root / "world_info.json", "created", nullptr, &artifacts));
+        std::vector<std::string> errors;
+        transaction.abort(&errors);
+        EXPECT_TRUE(errors.empty());
+        EXPECT_FALSE(journal_pending(root));
+        EXPECT_FALSE(fs::exists(root));
+    }
+}
+
+TEST(SaveTransaction, CleanupReplaysCreateAndAbsentOnlyReceiptsBeforeRetirement) {
+    for (const bool absent_only : {false, true}) {
+        for (const bool directory : {false, true}) {
+            SCOPED_TRACE(absent_only);
+            SCOPED_TRACE(directory);
+            TempSave save;
+            const auto destination = save.path() / "world_info.json";
+            const auto foreign = save.path() / "foreign";
+            if (directory) {
+                ASSERT_TRUE(fs::create_directory(foreign));
+            } else {
+                Put(foreign, "foreign bytes");
+            }
+            SaveTransaction transaction(save.path(), 1, {}, &RawDigest);
+            ASSERT_TRUE(transaction.begin(nullptr));
+            ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+            if (!absent_only) {
+                ASSERT_TRUE(
+                    WorldSaveService::write_member_bytes(save.path(), "world_info.json", "new"));
+            }
+            auto record = JournalRecords(save.path()).front();
+            WorldSaveService::ArtifactIdentity identity{}, control{};
+            bool missing = false;
+            ASSERT_TRUE(WorldSaveService::artifact_identity(
+                absent_only ? journal_directory(save.path()) : destination,
+                identity,
+                missing,
+                absent_only));
+            ASSERT_FALSE(missing);
+            record["record"] = "receipt";
+            record["phase"] = 0u;
+            record["receipts"] =
+                nlohmann::json::array({{{"path", "world_info.json"},
+                                        {"identity", identity},
+                                        {"directory", false},
+                                        {"absent_only", absent_only},
+                                        {"stable_volume", StableVolumeWords(save.path())}}});
+            {
+                HookGuard hook(+[](const char* step, const fs::path&) {
+                    if (std::string_view(step) == "crash-before-receipt-retirement")
+                        throw std::runtime_error("cleanup interrupted");
+                });
+                transaction.abort(nullptr);
+            }
+            const auto carrier = FindReceiptCarrier(save.path());
+            ASSERT_FALSE(carrier.empty());
+            ASSERT_FALSE(fs::exists(destination));
+            ASSERT_TRUE(WorldSaveService::artifact_identity(carrier, control, missing));
+            ASSERT_FALSE(missing);
+            // Windows already persists these receipts during rollback. POSIX
+            // must replay the same evidence when it is present on disk.
+            bool recorded = false;
+            std::istringstream stream(Get(carrier));
+            std::string line;
+            while (std::getline(stream, line)) {
+                const auto parsed = nlohmann::json::parse(line);
+                if (parsed.at("record") == "receipt") {
+                    for (const auto& item : parsed.at("receipts"))
+                        recorded = recorded || item.at("path") == "world_info.json";
+                }
+            }
+            if (!recorded) {
+                for (unsigned phase = 0; phase <= 3; ++phase) {
+                    record["phase"] = phase;
+                    ASSERT_TRUE(WorldSaveService::append_journal_record(
+                        carrier, record.dump() + "\n", control, nullptr));
+                }
+            }
+            fs::rename(foreign, destination);
+            const auto evidence = Tree(save.path());
+            EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+            EXPECT_EQ(Tree(save.path()), evidence);
+            EXPECT_TRUE(fs::exists(carrier));
+            fs::rename(destination, foreign);
+            EXPECT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+            EXPECT_FALSE(journal_pending(save.path()));
+        }
+    }
+}
+
+TEST(SaveTransaction, ReceiptDiscoveryIgnoresNoncanonicalNamesAndRefusesCanonicalCorruption) {
+    TempSave save;
+    for (const std::string_view suffix : {"",
+                                          "notes",
+                                          "1.2.3",
+                                          "1.2.3.4.extra",
+                                          "01.2.3.4",
+                                          "1.02.3.4",
+                                          "1.2.03.4",
+                                          "1.2.3.04",
+                                          "1.2.3.-4",
+                                          "1.2.3.+4",
+                                          "1.2.3.",
+                                          "1..3.4",
+                                          "18446744073709551616.2.3.4",
+                                          "1.2.3.18446744073709551616"}) {
+        Put(save.path() / ("journal.receipts." + std::string(suffix)), "unrelated");
+    }
+    const auto baseline = Tree(save.path());
+    EXPECT_FALSE(journal_pending(save.path()));
+    EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
+    EXPECT_EQ(Tree(save.path()), baseline);
+    for (const std::string_view suffix : {"1.2.3.4", "18446744073709551615.0.0.0"}) {
+        const auto carrier = save.path() / ("journal.receipts." + std::string(suffix));
+        Put(carrier, "{partial");
+        const auto evidence = Tree(save.path());
+        EXPECT_TRUE(journal_pending(save.path()));
+        EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+        EXPECT_EQ(Tree(save.path()), evidence);
+        ASSERT_TRUE(fs::remove(carrier));
+    }
+}
+
+namespace {
+struct ReceiptBatchCapture {
+    unsigned stop_phase = 4;
+    std::size_t event = 0;
+    std::size_t removal = 0;
+    std::size_t flush = 0;
+    struct Published {
+        nlohmann::json record;
+        std::size_t removal;
+        std::size_t flush;
+    };
+    std::vector<Published> published;
+};
+
+ReceiptBatchCapture& BatchCapture() {
+    static ReceiptBatchCapture capture;
+    return capture;
+}
+
+void CaptureReceiptBatch(const char* step, const fs::path& path) {
+    auto& capture = BatchCapture();
+    ++capture.event;
+    const std::string_view event(step);
+    if (event == "crash-artifact-removed")
+        capture.removal = capture.event;
+    if (event == "crash-record-body-flushed")
+        capture.flush = capture.event;
+    if (event != "crash-record-published" ||
+        !path.filename().string().starts_with("journal.receipts."))
+        return;
+    std::istringstream input(Get(path));
+    nlohmann::json record;
+    std::string line;
+    while (std::getline(input, line))
+        record = nlohmann::json::parse(line);
+    if (record.at("record") != "receipt")
+        return;
+    capture.published.push_back({record, capture.removal, capture.flush});
+    const auto& receipts = record.at("receipts");
+    if (record.at("phase") == capture.stop_phase && receipts.size() == 2 &&
+        receipts.at(0).at("directory") == true && receipts.at(1).at("directory") == true)
+        throw std::runtime_error("directory batch interrupted");
+}
+} // namespace
+
+TEST(SaveTransaction, TornReceiptBatchAdvancesNoReceipt) {
+    for (const bool complete_body : {false, true}) {
+        TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        const auto baseline = Tree(save.path());
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+        BatchCapture() = {.stop_phase = 2, .published = {}};
+        {
+            HookGuard hook(&CaptureReceiptBatch);
+            transaction.abort(nullptr);
+        }
+        const auto carrier = FindReceiptCarrier(save.path());
+        ASSERT_FALSE(carrier.empty());
+        ASSERT_FALSE(BatchCapture().published.empty());
+        auto batch = BatchCapture().published.back().record;
+        ASSERT_EQ(batch.at("phase"), 2u);
+        ASSERT_EQ(batch.at("receipts").size(), 2u);
+        batch["phase"] = 3u;
+        const auto body = batch.dump();
+        // A full JSON body without its delimiter is unpublished too. The partial
+        // body includes the first receipt, which must not advance independently.
+        const auto cut = complete_body ? body.size() : body.find("},{") + 1;
+        ASSERT_GT(cut, 0u);
+        ASSERT_LE(cut, body.size());
+        Put(carrier, Get(carrier) + body.substr(0, cut));
+        BatchCapture() = {.stop_phase = 3, .published = {}};
+        {
+            HookGuard hook(&CaptureReceiptBatch);
+            EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+        }
+        ASSERT_EQ(BatchCapture().published.size(), 1u);
+        EXPECT_EQ(BatchCapture().published.front().record.at("phase"), 3u);
+        EXPECT_EQ(BatchCapture().published.front().record.at("receipts"), batch.at("receipts"));
+        EXPECT_TRUE(journal_pending(save.path()));
+        EXPECT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+        EXPECT_EQ(Tree(save.path()), baseline);
+    }
+}
+
+TEST(SaveTransaction, ReceiptPhaseBatchesFollowLaterCarrierFlush) {
+    TempSave save;
+    ASSERT_TRUE(CommitOnce(save.path(),
+                           1,
+                           {{"world_info.json", "old metadata"},
+                            {"aether_state.efs", "old energy"},
+                            {"chunks/region/world-manifest.json", "old manifest"}}));
+    BatchCapture() = {};
+    {
+        HookGuard hook(&CaptureReceiptBatch);
+        ASSERT_TRUE(RunInventoryScenario(save.path()));
+    }
+    std::array<unsigned, 4> counts{};
+    for (const auto& published : BatchCapture().published) {
+        const auto phase = published.record.at("phase").get<unsigned>();
+        ASSERT_LT(phase, counts.size());
+        ++counts[phase];
+        EXPECT_GT(published.flush, published.removal);
+        const auto& receipts = published.record.at("receipts");
+        EXPECT_GE(receipts.size(), 2u);
+        if (phase == 3) {
+            EXPECT_GT(published.removal, 0u);
+        }
+    }
+    // Preparation is appended before carrier relocation; the capture starts at
+    // that relocation. Windows completes files then directories; POSIX only dirs.
+#if defined(_WIN32)
+    EXPECT_EQ(counts, (std::array<unsigned, 4>{0, 2, 2, 2}));
+#else
+    EXPECT_EQ(counts, (std::array<unsigned, 4>{0, 1, 1, 1}));
+#endif
+    EXPECT_FALSE(journal_pending(save.path()));
+}
+
+TEST(SaveTransaction, ReceiptDiscoveryRefusesMalformedOrForeignEvidence) {
+    TempSave save;
+    ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+    SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "new"));
+    {
+        HookGuard hook(+[](const char* step, const fs::path&) {
+            if (std::string_view(step) == "crash-receipt-carrier-published")
+                throw std::runtime_error("carrier publication interrupted");
+        });
+        transaction.abort(nullptr);
+    }
+    const auto carrier = FindReceiptCarrier(save.path());
+    ASSERT_FALSE(carrier.empty());
+    const auto valid = Get(carrier);
+    std::istringstream lines(valid);
+    std::vector<nlohmann::json> original;
+    std::string line;
+    while (std::getline(lines, line))
+        original.push_back(nlohmann::json::parse(line));
+    ASSERT_EQ(original.back().at("record"), "receipt");
+    // One tiny retained transaction exercises all decode refusals without repeating
+    // successful synchronous save/cleanup work for each malformed input.
+    for (const std::string_view mutation : {"unknown phase",          "phase order",
+                                            "phase regression",       "mixed phase regression",
+                                            "duplicate path",         "empty batch",
+                                            "nonarray batch",         "scalar receipt",
+                                            "invalid receipt flags",  "unknown receipt field",
+                                            "missing stable volume",  "partial stable volume",
+                                            "nonarray stable volume", "negative stable volume",
+                                            "overflow stable volume", "changed stable volume",
+                                            "invalid reset",          "negative phase",
+                                            "escaped name",           "foreign identity",
+                                            "zero identity",          "unknown metadata",
+                                            "unknown version",        "mixed versions",
+                                            "version downgrade",      "unknown kind",
+                                            "unknown inventory",      "unknown entry field",
+                                            "foreign control",        "partial"}) {
+        SCOPED_TRACE(mutation);
+        auto records = original;
+        if (mutation == "unknown phase")
+            records.back()["phase"] = 4u;
+        else if (mutation == "phase order")
+            records.back()["phase"] = 2u;
+        else if (mutation == "phase regression") {
+            auto advanced = records.back();
+            advanced["phase"] = 1u;
+            records.push_back(advanced);
+            advanced["phase"] = 0u;
+            records.push_back(advanced);
+        } else if (mutation == "mixed phase regression") {
+            auto advanced = records.back();
+            advanced["receipts"] = nlohmann::json::array({advanced.at("receipts").back()});
+            advanced["phase"] = 1u;
+            records.push_back(advanced);
+            advanced["phase"] = 2u;
+            records.push_back(advanced);
+            advanced = original.back();
+            advanced["phase"] = 1u;
+            records.push_back(advanced);
+        } else if (mutation == "duplicate path") {
+            records.back()["receipts"].push_back(records.back()["receipts"].at(0));
+        } else if (mutation == "empty batch") {
+            records.back()["receipts"] = nlohmann::json::array();
+        } else if (mutation == "nonarray batch") {
+            records.back()["receipts"] = true;
+        } else if (mutation == "scalar receipt") {
+            records.back()["receipts"].at(0) = 7u;
+        } else if (mutation == "invalid receipt flags") {
+            records.back()["receipts"].at(0)["directory"] = true;
+            records.back()["receipts"].at(0)["absent_only"] = true;
+        } else if (mutation == "unknown receipt field") {
+            records.back()["receipts"].at(0)["unknown"] = true;
+        } else if (mutation == "missing stable volume") {
+            records.back()["receipts"].at(0).erase("stable_volume");
+        } else if (mutation == "partial stable volume") {
+            records.back()["receipts"].at(0)["stable_volume"] = {1u};
+        } else if (mutation == "nonarray stable volume") {
+            records.back()["receipts"].at(0)["stable_volume"] = true;
+        } else if (mutation == "negative stable volume") {
+            records.back()["receipts"].at(0)["stable_volume"] = {-1, 2};
+        } else if (mutation == "overflow stable volume") {
+            records.back()["receipts"].at(0)["stable_volume"] = {1e38, 2u};
+        } else if (mutation == "changed stable volume") {
+            auto advanced = records.back();
+            advanced["phase"] = 1u;
+            advanced["receipts"].at(0)["stable_volume"] = {71u, 73u};
+            records.push_back(advanced);
+        } else if (mutation == "invalid reset") {
+            records.back()["record"] = "receipt-reset";
+        } else if (mutation == "negative phase")
+            records.back()["phase"] = -1;
+        else if (mutation == "escaped name")
+            records.back()["receipts"].at(0)["path"] = "../world_info.json";
+        else if (mutation == "foreign identity")
+            records.back()["receipts"].at(0)["identity"] = std::array<std::uint64_t, 3>{1, 2, 3};
+        else if (mutation == "zero identity")
+            records.back()["receipts"].at(0)["identity"] = std::array<std::uint64_t, 3>{};
+        else if (mutation == "unknown metadata")
+            records.back()["unknown"] = true;
+        else if (mutation == "unknown version")
+            records.front()["schema"] = "luminumbra.journal.v7";
+        else if (mutation == "mixed versions")
+            records.back()["schema"] = "luminumbra.journal.v4";
+        else if (mutation == "version downgrade") {
+            records.back()["schema"] = "luminumbra.journal.v5";
+            for (auto& receipt : records.back()["receipts"]) {
+                receipt.erase("stable_volume");
+            }
+        } else if (mutation == "unknown kind")
+            records.back()["record"] = "unknown";
+        else if (mutation == "unknown inventory")
+            records.back()["receipts"].at(0)["path"] = "journal/undo/unrecorded";
+        else if (mutation == "unknown entry field") {
+            ASSERT_FALSE(records.at(1).at("entries").empty());
+            records.at(1).at("entries").at(0)["unknown"] = true;
+        } else if (mutation == "foreign control") {
+            for (auto& record : records) {
+                if (record.at("record") == "cleanup") {
+                    record["control_identity"] = std::array<std::uint64_t, 3>{1, 2, 3};
+                }
+            }
+        }
+        Put(carrier,
+            mutation == "partial" ? valid.substr(0, valid.find('\n'))
+                                  : EncodeJournalRecords(records));
+        const auto evidence = Tree(save.path());
+        EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+        EXPECT_EQ(Tree(save.path()), evidence);
+    }
+    Put(carrier, valid);
+    EXPECT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+}
+
+namespace {
+enum class ReceiptEncoding {
+    Current,
+    SerialOnly,
+    UnknownVolume
+};
+
+void InterruptCleanup(const fs::path& save, fs::path& carrier, bool completed = false) {
+    ASSERT_TRUE(CommitOnce(save, 1, {{"world_info.json", "old"}}));
+    SaveTransaction transaction(save, 2, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save, "world_info.json", "new"));
+    ReceiptInterruption() =
+        completed ? "crash-before-receipt-retirement" : "crash-receipt-carrier-published";
+    {
+        const HookGuard hook(&InterruptSelectedReceiptStep);
+        transaction.abort(nullptr);
+    }
+    carrier = FindReceiptCarrier(save);
+    ASSERT_FALSE(carrier.empty());
+}
+
+std::vector<nlohmann::json> CarrierRecords(const fs::path& carrier) {
+    std::istringstream input(Get(carrier));
+    std::vector<nlohmann::json> records;
+    std::string line;
+    while (std::getline(input, line))
+        records.push_back(nlohmann::json::parse(line));
+    return records;
+}
+
+fs::path CarrierJournal(const fs::path& carrier) {
+    auto path = carrier;
+    path += ".journal";
+    return path;
+}
+
+void InstallUnqualifiedReceipts(const fs::path& save,
+                                const fs::path& carrier,
+                                ReceiptEncoding encoding) {
+    auto records = CarrierRecords(carrier);
+    for (auto& record : records) {
+        if (encoding == ReceiptEncoding::SerialOnly)
+            record["schema"] = "luminumbra.journal.v5";
+        if (!record.contains("receipts"))
+            continue;
+        for (auto& receipt : record["receipts"]) {
+            if (encoding == ReceiptEncoding::SerialOnly)
+                receipt.erase("stable_volume");
+            else
+                receipt["stable_volume"] = std::array<std::uint64_t, 2>{};
+        }
+    }
+#if !defined(_WIN32)
+    // POSIX qualifies unknown historical volumes by directory fsync. Model the
+    // retained-occupant branch with a known volume conflict in the same inventory.
+    WorldSaveService::ArtifactIdentity payload{};
+    bool missing = false;
+    ASSERT_TRUE(
+        WorldSaveService::artifact_identity(journal_directory(save) / "undo/0", payload, missing));
+    ASSERT_FALSE(missing);
+    auto receipt = records.front();
+    receipt["schema"] = "luminumbra.journal.v6";
+    receipt["record"] = "receipt";
+    receipt["phase"] = 0u;
+    auto volume = StableVolumeWords(save);
+    volume[1] ^= 1u;
+    receipt["receipts"] = nlohmann::json::array({{{"path", "journal/undo/0"},
+                                                  {"identity", payload},
+                                                  {"directory", false},
+                                                  {"absent_only", false},
+                                                  {"stable_volume", volume}}});
+    records.push_back(std::move(receipt));
+#else
+    (void)save;
+#endif
+    Put(carrier, EncodeJournalRecords(records));
+}
+
+void CheckRetainedSaveCycles(const fs::path& save, const fs::path& carrier) {
+    const auto evidence = Get(carrier);
+    const auto retained = Tree(CarrierJournal(carrier));
+    for (unsigned cycle = 0; cycle < 5; ++cycle) {
+        const auto value = "next " + std::to_string(cycle);
+        ASSERT_TRUE(CommitOnce(save, 3u + cycle, {{"world_info.json", value}}));
+        EXPECT_FALSE(fs::exists(journal_directory(save)));
+        EXPECT_EQ(recover_pending_journal(save, nullptr), RecoveryOutcome::NothingToDo);
+        EXPECT_EQ(Get(save / "world_info.json"), value);
+        EXPECT_EQ(Get(carrier), evidence);
+        EXPECT_EQ(Tree(CarrierJournal(carrier)), retained);
+        EXPECT_TRUE(journal_pending(save));
+    }
+}
+
+void BindCompletedCarrierDirectory(const fs::path& save,
+                                   const fs::path& carrier,
+                                   bool matching_identity) {
+    WorldSaveService::ArtifactIdentity directory{};
+    bool missing = false;
+    ASSERT_TRUE(
+        WorldSaveService::artifact_identity(journal_directory(save), directory, missing, true));
+    ASSERT_FALSE(missing);
+    if (!matching_identity) {
+        directory[1] = directory[1] == 1u ? 2u : 1u;
+    }
+    auto records = CarrierRecords(carrier);
+    const auto previous = records.front().at("journal_identity");
+    for (auto& record : records) {
+        record["journal_identity"] = directory;
+        if (!record.contains("receipts"))
+            continue;
+        for (auto& receipt : record["receipts"]) {
+            if (receipt.at("identity") == previous) {
+                receipt["identity"] = directory;
+            }
+        }
+    }
+    // Explicitly model both outcomes of directory ID recycling. The retained
+    // control object remains allocated, so its ID cannot recycle with the directory.
+    Put(carrier, EncodeJournalRecords(records));
+}
+
+void ConflictCarrierVolumes(const fs::path& save, const fs::path& carrier) {
+    auto records = CarrierRecords(carrier);
+    auto volume = StableVolumeWords(save);
+    volume[1] ^= 1u;
+    for (auto& record : records) {
+        if (!record.contains("receipts"))
+            continue;
+        for (auto& receipt : record["receipts"])
+            receipt["stable_volume"] = volume;
+    }
+    Put(carrier, EncodeJournalRecords(records));
+}
+
+void CheckCompletedRetainedSaveCycles(const fs::path& save,
+                                      const fs::path& carrier,
+                                      bool matching_identity,
+                                      bool staged_control) {
+    const auto retained = Tree(CarrierJournal(carrier));
+    auto evidence = Get(carrier);
+    for (unsigned cycle = 0; cycle < 5; ++cycle) {
+        SaveTransaction transaction(save, 3u + cycle, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+        const auto value = "next " + std::to_string(cycle);
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save, "world_info.json", value));
+        EXPECT_EQ(Get(carrier), evidence);
+        if (cycle == 0) {
+            BindCompletedCarrierDirectory(save, carrier, matching_identity);
+            evidence = Get(carrier);
+        }
+        if (staged_control) {
+            // Interrupt after publication, before recovery. Exercise the other
+            // control name without moving a file that the live writer still needs.
+            ReceiptInterruption() = "commit-point";
+            {
+                const HookGuard hook(&InterruptSelectedReceiptStep);
+                ASSERT_TRUE(transaction.commit(nullptr));
+            }
+            fs::rename(journal_directory(save) / "txn.json",
+                       journal_directory(save) / "undo/cleanup.txn.json");
+            EXPECT_EQ(recover_pending_journal(save, nullptr), RecoveryOutcome::DiscardedStale);
+        } else {
+            ASSERT_TRUE(transaction.commit(nullptr));
+        }
+        EXPECT_FALSE(fs::exists(journal_directory(save)));
+        EXPECT_EQ(recover_pending_journal(save, nullptr), RecoveryOutcome::NothingToDo);
+        EXPECT_EQ(Get(save / "world_info.json"), value);
+        EXPECT_EQ(Get(carrier), evidence);
+        EXPECT_EQ(Tree(CarrierJournal(carrier)), retained);
+        EXPECT_TRUE(journal_pending(save));
+    }
+}
+
+void CheckReceiptVersionRoundTrip(ReceiptEncoding encoding) {
+    const bool historical = encoding == ReceiptEncoding::SerialOnly;
+    const bool missing_identity = encoding == ReceiptEncoding::UnknownVolume;
+    TempSave save;
+    ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+    SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "new"));
+    {
+        const HookGuard hook(+[](const char* step, const fs::path&) {
+            if (std::string_view(step) == "crash-receipt-carrier-published")
+                throw std::runtime_error("receipt round trip interrupted");
+        });
+        transaction.abort(nullptr);
+    }
+    const auto carrier = FindReceiptCarrier(save.path());
+    ASSERT_FALSE(carrier.empty());
+    std::istringstream lines(Get(carrier));
+    std::vector<nlohmann::json> records;
+    std::string line;
+    std::size_t receipt_count = 0;
+    while (std::getline(lines, line)) {
+        auto record = nlohmann::json::parse(line);
+        EXPECT_EQ(record.at("schema"), "luminumbra.journal.v6");
+        if (record.contains("receipts")) {
+            for (auto& receipt : record["receipts"]) {
+                EXPECT_EQ(receipt.at("stable_volume"),
+                          nlohmann::json(StableVolumeWords(save.path())));
+                ++receipt_count;
+                if (historical) {
+                    receipt.erase("stable_volume");
+                } else if (missing_identity) {
+                    receipt["stable_volume"] = std::array<std::uint64_t, 2>{};
+                }
+            }
+        }
+        if (historical) {
+            record["schema"] = "luminumbra.journal.v5";
+        }
+        records.push_back(std::move(record));
+    }
+    ASSERT_GT(receipt_count, 0u);
+    Put(carrier, EncodeJournalRecords(records));
+#if defined(_WIN32)
+    const auto undo = journal_directory(save.path()) / "undo/0";
+    ASSERT_TRUE(fs::exists(undo));
+    const auto undo_bytes = Get(undo);
+#endif
+    EXPECT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+    EXPECT_EQ(Get(save.path() / "world_info.json"), "old");
+#if defined(_WIN32)
+    if (historical || missing_identity) {
+        auto retained_undo = carrier;
+        retained_undo += ".journal";
+        retained_undo /= "undo/0";
+        EXPECT_TRUE(fs::exists(carrier));
+        EXPECT_FALSE(fs::exists(journal_directory(save.path())));
+        EXPECT_TRUE(fs::exists(retained_undo));
+        EXPECT_EQ(Get(retained_undo), undo_bytes);
+        const auto retained = Get(carrier);
+        EXPECT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+        EXPECT_EQ(Get(carrier), retained);
+        EXPECT_EQ(Get(retained_undo), undo_bytes);
+    } else {
+        EXPECT_FALSE(fs::exists(carrier));
+    }
+#else
+    EXPECT_FALSE(fs::exists(carrier));
+#endif
+}
+} // namespace
+
+TEST(SaveTransaction, V6ReceiptRoundTripsStableVolumeIdentity) {
+    CheckReceiptVersionRoundTrip(ReceiptEncoding::Current);
+}
+
+TEST(SaveTransaction, RetainedUnknownJournalAllowsRepeatedSaveAndReopen) {
+    for (const auto encoding : {ReceiptEncoding::UnknownVolume, ReceiptEncoding::SerialOnly}) {
+        SCOPED_TRACE(static_cast<unsigned>(encoding));
+        TempSave save;
+        fs::path carrier;
+        InterruptCleanup(save.path(), carrier);
+        ASSERT_FALSE(carrier.empty());
+        const auto payload = Get(journal_directory(save.path()) / "undo/0");
+        InstallUnqualifiedReceipts(save.path(), carrier, encoding);
+        const auto receipts = Get(carrier);
+        ASSERT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+        EXPECT_FALSE(fs::exists(journal_directory(save.path())));
+        EXPECT_EQ(Get(CarrierJournal(carrier) / "undo/0"), payload);
+        EXPECT_EQ(Get(carrier), receipts);
+        EXPECT_EQ(Get(save.path() / "world_info.json"), "old");
+        CheckRetainedSaveCycles(save.path(), carrier);
+    }
+}
+
+TEST(SaveTransaction, CompletedSerialOnlyCarrierDoesNotBlockLaterCleanupOrReopen) {
+    TempSave save;
+    fs::path carrier;
+    InterruptCleanup(save.path(), carrier, true);
+    ASSERT_FALSE(carrier.empty());
+    ASSERT_FALSE(fs::exists(journal_directory(save.path())));
+    auto records = CarrierRecords(carrier);
+    for (auto& record : records) {
+        record["schema"] = "luminumbra.journal.v5";
+        if (record.contains("receipts")) {
+            for (auto& receipt : record["receipts"])
+                receipt.erase("stable_volume");
+        }
+    }
+    Put(carrier, EncodeJournalRecords(records));
+#if defined(_WIN32)
+    CheckCompletedRetainedSaveCycles(save.path(), carrier, true, false);
+#else
+    // POSIX still retires serial-only evidence. The Windows-only coexistence
+    // predicate is also pinned by the portable source contract regression.
+    ASSERT_TRUE(CommitOnce(save.path(), 3, {{"world_info.json", "next"}}));
+    EXPECT_FALSE(fs::exists(carrier));
+    EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
+#endif
+}
+
+TEST(SaveTransaction, IncompleteUnqualifiedCarrierWithoutContainersLoadsButRefusesAdmission) {
+    TempSave save;
+    fs::path carrier;
+    InterruptCleanup(save.path(), carrier, true);
+    ASSERT_FALSE(carrier.empty());
+    ASSERT_FALSE(fs::exists(journal_directory(save.path())));
+    auto records = CarrierRecords(carrier);
+    std::erase_if(records, [](const auto& record) {
+        return record.contains("receipts") && record.at("phase") != 0u &&
+               record.at("receipts").at(0).at("directory") == true;
+    });
+#if !defined(_WIN32)
+    auto volume = StableVolumeWords(save.path());
+    volume[1] ^= 1u;
+#endif
+    for (auto& record : records) {
+#if defined(_WIN32)
+        record["schema"] = "luminumbra.journal.v5";
+#endif
+        if (!record.contains("receipts"))
+            continue;
+        for (auto& receipt : record["receipts"]) {
+#if defined(_WIN32)
+            receipt.erase("stable_volume");
+#else
+            receipt["stable_volume"] = volume;
+#endif
+        }
+    }
+    Put(carrier, EncodeJournalRecords(records));
+    const auto evidence = Tree(save.path());
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        EXPECT_EQ(recover_pending_journal(save.path(), nullptr),
+                  RecoveryOutcome::RetainedIncomplete);
+        EXPECT_EQ(Get(save.path() / "world_info.json"), "old");
+        SnapshotIndex index;
+        ASSERT_TRUE(read_snapshot_index(save.path(), index, nullptr));
+        EXPECT_EQ(index.generation, 1u);
+        SaveTransaction refused(save.path(), 3, {}, &RawDigest);
+        EXPECT_FALSE(refused.begin(nullptr));
+        EXPECT_FALSE(fs::exists(journal_directory(save.path())));
+        EXPECT_EQ(Tree(save.path()), evidence);
+    }
+}
+
+TEST(SaveTransaction, CompletedVolumeConflictCarrierDoesNotBlockLaterCleanupOrReopen) {
+    for (const bool matching_identity : {false, true}) {
+        for (const bool staged_control : {false, true}) {
+            SCOPED_TRACE(matching_identity);
+            SCOPED_TRACE(staged_control);
+            TempSave save;
+            fs::path carrier;
+            InterruptCleanup(save.path(), carrier, true);
+            ASSERT_FALSE(carrier.empty());
+            ASSERT_FALSE(fs::exists(journal_directory(save.path())));
+            ConflictCarrierVolumes(save.path(), carrier);
+            CheckCompletedRetainedSaveCycles(
+                save.path(), carrier, matching_identity, staged_control);
+        }
+    }
+}
+
+TEST(SaveTransaction, CompletedRetainedCarrierRefusesInvalidEvidenceBeforeReusedNames) {
+    TempSave save;
+    fs::path carrier;
+    InterruptCleanup(save.path(), carrier, true);
+    ASSERT_FALSE(carrier.empty());
+    ConflictCarrierVolumes(save.path(), carrier);
+    SaveTransaction transaction(save.path(), 3, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "next"));
+    BindCompletedCarrierDirectory(save.path(), carrier, true);
+    const auto valid = Get(carrier);
+    const auto original = CarrierRecords(carrier);
+    for (const std::string_view mutation : {"partial",
+                                            "unknown metadata",
+                                            "empty receipts",
+                                            "missing journal",
+                                            "missing undo",
+                                            "prepared journal",
+                                            "prepared undo",
+                                            "reset journal",
+                                            "reset undo",
+                                            "extra link",
+                                            "unreadable"}) {
+        SCOPED_TRACE(mutation);
+        auto records = original;
+        const auto other = save.path() / "other-control";
+        const auto directory = mutation.ends_with("undo") ? "journal/undo" : "journal";
+        if (mutation == "partial") {
+            Put(carrier, valid.substr(0, valid.find('\n')));
+        } else if (mutation == "extra link") {
+            fs::create_hard_link(carrier, other);
+        } else if (mutation == "unreadable") {
+            fs::rename(carrier, other);
+            ASSERT_TRUE(fs::create_directory(carrier));
+        } else {
+            if (mutation == "unknown metadata") {
+                records.back()["unknown"] = true;
+            } else if (mutation.starts_with("prepared") || mutation.starts_with("reset")) {
+                if (mutation.starts_with("prepared")) {
+                    // Leave only this directory's original Prepared phase.
+                    for (auto& record : records) {
+                        if (record.contains("receipts") && record.at("phase") != 0u) {
+                            std::erase_if(record["receipts"].get_ref<nlohmann::json::array_t&>(),
+                                          [directory](const auto& receipt) {
+                                              return receipt.at("path") == directory;
+                                          });
+                        }
+                    }
+                } else {
+                    auto reset = records.back();
+                    reset["record"] = "receipt-reset";
+                    reset["phase"] = 0u;
+                    reset["receipts"] = nlohmann::json::array();
+                    for (const auto& record : original) {
+                        if (!record.contains("receipts"))
+                            continue;
+                        for (const auto& receipt : record.at("receipts")) {
+                            if (receipt.at("path") == directory) {
+                                reset["receipts"].push_back(receipt);
+                                break;
+                            }
+                        }
+                        if (!reset["receipts"].empty())
+                            break;
+                    }
+                    records.push_back(std::move(reset));
+                }
+            } else {
+                for (auto& record : records) {
+                    if (!record.contains("receipts"))
+                        continue;
+                    std::erase_if(record["receipts"].get_ref<nlohmann::json::array_t&>(),
+                                  [mutation](const auto& receipt) {
+                                      return mutation == "empty receipts" ||
+                                             receipt.at("path") == (mutation == "missing journal"
+                                                                        ? "journal"
+                                                                        : "journal/undo");
+                                  });
+                }
+            }
+            std::erase_if(records, [](const auto& record) {
+                return record.contains("receipts") && record.at("receipts").empty();
+            });
+            Put(carrier, EncodeJournalRecords(records));
+        }
+        const auto evidence = Tree(save.path());
+        EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+        EXPECT_EQ(Tree(save.path()), evidence);
+        if (mutation == "extra link") {
+            ASSERT_TRUE(fs::remove(other));
+        } else if (mutation == "unreadable") {
+            ASSERT_TRUE(fs::remove(carrier));
+            fs::rename(other, carrier);
+        }
+        Put(carrier, valid);
+    }
+    ASSERT_TRUE(transaction.commit(nullptr));
+    EXPECT_FALSE(fs::exists(journal_directory(save.path())));
+    EXPECT_EQ(Get(carrier), valid);
+    EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
+}
+
+TEST(SaveTransaction, KnownVolumeConflictRetainsReceiptWithoutReusingOwnership) {
+    for (const bool undo_missing : {false, true}) {
+        SCOPED_TRACE(undo_missing);
+        TempSave save;
+        fs::path carrier;
+        InterruptCleanup(save.path(), carrier);
+        ASSERT_FALSE(carrier.empty());
+        if (undo_missing) {
+            ASSERT_GT(fs::remove_all(journal_directory(save.path()) / "undo"), 0u);
+        }
+        const auto payloads = Tree(journal_directory(save.path()));
+        auto records = CarrierRecords(carrier);
+        auto volume = StableVolumeWords(save.path());
+        volume[1] ^= 1u;
+        for (auto& record : records) {
+            if (record.contains("receipts")) {
+                for (auto& receipt : record["receipts"]) {
+                    if (receipt.at("path") == "journal/undo")
+                        receipt["stable_volume"] = volume;
+                }
+            }
+        }
+        Put(carrier, EncodeJournalRecords(records));
+        const auto evidence = Get(carrier);
+        EXPECT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+        EXPECT_FALSE(fs::exists(journal_directory(save.path())));
+        EXPECT_EQ(Tree(CarrierJournal(carrier)), payloads);
+        EXPECT_EQ(fs::exists(CarrierJournal(carrier) / "undo"), !undo_missing);
+        EXPECT_EQ(Get(carrier), evidence);
+        CheckRetainedSaveCycles(save.path(), carrier);
+    }
+}
+
+TEST(SaveTransaction, RetainedJournalRefusesOccupiedIsolationAndInvalidInventory) {
+    TempSave save;
+    fs::path carrier;
+    InterruptCleanup(save.path(), carrier);
+    ASSERT_FALSE(carrier.empty());
+    InstallUnqualifiedReceipts(save.path(), carrier, ReceiptEncoding::UnknownVolume);
+    const auto retained = CarrierJournal(carrier);
+    Put(retained, "foreign occupant");
+    const auto evidence = Tree(save.path());
+    EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+    EXPECT_EQ(Tree(save.path()), evidence);
+    ASSERT_TRUE(fs::remove(retained));
+    ASSERT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+    const auto receipts = Get(carrier);
+    for (const bool partial : {false, true}) {
+        SCOPED_TRACE(partial);
+        if (partial) {
+            Put(carrier, receipts.substr(0, receipts.find('\n')));
+        } else {
+            Put(retained / "undo/uninventoried", "preserve");
+        }
+        const auto invalid = Tree(save.path());
+        EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+        EXPECT_EQ(Tree(save.path()), invalid);
+        SaveTransaction refused(save.path(), 3, {}, &RawDigest);
+        EXPECT_FALSE(refused.begin(nullptr));
+        EXPECT_FALSE(fs::exists(journal_directory(save.path()) / "txn.json"));
+        Put(carrier, receipts);
+        if (!partial) {
+            ASSERT_TRUE(fs::remove(retained / "undo/uninventoried"));
+        }
+    }
+    CheckRetainedSaveCycles(save.path(), carrier);
+}
+
+TEST(SaveTransaction, RetainedDirectoryMoveRefusesInvalidOwnershipWithoutMutation) {
+    TempSave save;
+    const auto source = save.path() / "journal";
+    const auto destination = save.path() / std::string(128, 'r');
+    Put(source / "payload", "preserve");
+    Put(save.path() / "ordinary-file", "preserve");
+    WorldSaveService::ArtifactIdentity root{}, directory{};
+    bool missing = false;
+    ASSERT_TRUE(WorldSaveService::artifact_identity(save.path(), root, missing, true));
+    ASSERT_FALSE(missing);
+    ASSERT_TRUE(WorldSaveService::artifact_identity(source, directory, missing, true));
+    ASSERT_FALSE(missing);
+    const auto evidence = Tree(save.path());
+    EXPECT_FALSE(WorldSaveService::retain_owned_directory(source, destination, {}, root, nullptr));
+    EXPECT_FALSE(
+        WorldSaveService::retain_owned_directory(source, destination, directory, {}, nullptr));
+    EXPECT_FALSE(WorldSaveService::retain_owned_directory(
+        save.path() / "missing", destination, directory, root, nullptr));
+    EXPECT_FALSE(WorldSaveService::retain_owned_directory(
+        save.path() / "ordinary-file", destination, directory, root, nullptr));
+    EXPECT_FALSE(WorldSaveService::retain_owned_directory(
+        source, save.path() / std::string(129, 'x'), directory, root, nullptr));
+    EXPECT_FALSE(WorldSaveService::retain_owned_directory(
+        source, save.path() / "..", directory, root, nullptr));
+    EXPECT_FALSE(WorldSaveService::retain_owned_directory(
+        source, source / "nested", directory, root, nullptr));
+    EXPECT_EQ(Tree(save.path()), evidence);
+    Put(destination, "occupied");
+    EXPECT_FALSE(
+        WorldSaveService::retain_owned_directory(source, destination, directory, root, nullptr));
+    EXPECT_EQ(Get(destination), "occupied");
+    EXPECT_EQ(Get(source / "payload"), "preserve");
+    ASSERT_TRUE(fs::remove(destination));
+    ASSERT_TRUE(fs::create_directory(destination));
+    EXPECT_FALSE(
+        WorldSaveService::retain_owned_directory(source, destination, directory, root, nullptr));
+    EXPECT_TRUE(fs::is_empty(destination));
+    ASSERT_TRUE(fs::remove(destination));
+    ASSERT_TRUE(
+        WorldSaveService::retain_owned_directory(source, destination, directory, root, nullptr));
+    EXPECT_FALSE(fs::exists(source));
+    EXPECT_EQ(Get(destination / "payload"), "preserve");
+    WorldSaveService::ArtifactIdentity moved{};
+    ASSERT_TRUE(WorldSaveService::artifact_identity(destination, moved, missing, true));
+    EXPECT_FALSE(missing);
+    EXPECT_EQ(moved, directory);
+}
+
+TEST(SaveTransaction, ForwardReceiptVolumeConflictRefusesRemovalAndRecoveryRetainsEvidence) {
+    TempSave save;
+    ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+    {
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "first"));
+        WorldSaveService::ArtifactIdentity installed{};
+        bool missing = false;
+        ASSERT_TRUE(WorldSaveService::artifact_identity(
+            save.path() / "world_info.json", installed, missing));
+        ASSERT_FALSE(missing);
+        auto records = JournalRecords(save.path());
+        std::erase_if(records, [](const auto& record) {
+            return record.at("record") == "receipt" || record.at("record") == "receipt-reset";
+        });
+        auto receipt = records.front();
+        receipt["record"] = "receipt";
+        auto volume = StableVolumeWords(save.path());
+        volume[1] ^= 1u;
+        receipt["receipts"] =
+            nlohmann::json::array({{{"path", "journal/undo/retired.world_info.json"},
+                                    {"identity", installed},
+                                    {"directory", false},
+                                    {"absent_only", false},
+                                    {"stable_volume", volume}}});
+        for (unsigned phase = 0; phase <= 1; ++phase) {
+            receipt["phase"] = phase;
+            records.push_back(receipt);
+        }
+        Put(journal_directory(save.path()) / "txn.json", EncodeJournalRecords(records));
+        EXPECT_FALSE(
+            WorldSaveService::write_member_bytes(save.path(), "world_info.json", "second"));
+        EXPECT_EQ(Get(save.path() / "world_info.json"), "first");
+        transaction.abort(nullptr);
+    }
+    EXPECT_EQ(Get(save.path() / "world_info.json"), "old");
+    EXPECT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+    const auto carrier = FindReceiptCarrier(save.path());
+    ASSERT_FALSE(carrier.empty());
+    bool retained_volume = false;
+    for (const auto& record : CarrierRecords(carrier)) {
+        if (!record.contains("receipts"))
+            continue;
+        for (const auto& receipt : record.at("receipts")) {
+            if (receipt.at("path") == "journal/undo/retired.world_info.json") {
+                retained_volume = true;
+                EXPECT_EQ(receipt.value("generation", std::uint64_t{}), 0u);
+                EXPECT_LE(record.at("phase").get<unsigned>(), 1u);
+            }
+        }
+    }
+    EXPECT_TRUE(retained_volume);
+    CheckRetainedSaveCycles(save.path(), carrier);
+}
+
+TEST(SaveTransaction, RollbackAndConsumedAliasReceiptsKeepStableVolumeIdentity) {
+    TempSave save;
+    ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+    const auto baseline = Tree(save.path());
+    const auto volume = StableVolumeWords(save.path());
+    ASSERT_NE(volume, (std::array<std::uint64_t, 2>{}));
+    SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "new"));
+    auto records = JournalRecords(save.path());
+    auto entry = LastEntryRecord(records);
+    ASSERT_EQ(entry.at("entries").at(0).at("path"), "world_info.json");
+    WorldSaveService::ArtifactIdentity occupant{}, control{};
+    bool missing = false;
+    ASSERT_TRUE(
+        WorldSaveService::artifact_identity(save.path() / "world_info.json", occupant, missing));
+    ASSERT_FALSE(missing);
+    const auto control_path = journal_directory(save.path()) / "txn.json";
+    ASSERT_TRUE(WorldSaveService::artifact_identity(control_path, control, missing));
+    ASSERT_FALSE(missing);
+    entry["entries"].at(0)["rollback_retired_identity"] = occupant;
+    ASSERT_TRUE(WorldSaveService::append_journal_record(
+        control_path, entry.dump() + "\n", control, nullptr));
+    // A prior completed/reset generation forces the POSIX path to replay this
+    // file receipt too. Its next generation must capture the live occupant before
+    // restoration consumes it, just as the normal Windows receipt path does.
+    const std::string retired_name = "journal/undo/rollback-retired.world_info.json";
+    auto receipt = records.front();
+    receipt["record"] = "receipt";
+    receipt["receipts"] = nlohmann::json::array({{{"path", retired_name},
+                                                  {"generation", 0u},
+                                                  {"identity", occupant},
+                                                  {"stable_volume", volume},
+                                                  {"directory", false},
+                                                  {"absent_only", false}}});
+    for (unsigned phase = 0; phase <= 1; ++phase) {
+        receipt["phase"] = phase;
+        ASSERT_TRUE(WorldSaveService::append_journal_record(
+            control_path, receipt.dump() + "\n", control, nullptr));
+    }
+    receipt["record"] = "receipt-reset";
+    receipt["phase"] = 0u;
+    ASSERT_TRUE(WorldSaveService::append_journal_record(
+        control_path, receipt.dump() + "\n", control, nullptr));
+    {
+        const HookGuard hook(+[](const char* step, const fs::path&) {
+            if (std::string_view(step) == "crash-receipt-carrier-published")
+                throw std::runtime_error("inspect rollback receipt identities");
+        });
+        transaction.abort(nullptr);
+    }
+    EXPECT_EQ(Get(save.path() / "world_info.json"), "old");
+    EXPECT_FALSE(fs::exists(save.path() / retired_name));
+    const auto carrier = FindReceiptCarrier(save.path());
+    ASSERT_FALSE(carrier.empty());
+    std::istringstream input(Get(carrier));
+    std::string line;
+    bool observed_rollback = false;
+    std::set<std::string> consumed_aliases;
+    while (std::getline(input, line)) {
+        const auto record = nlohmann::json::parse(line);
+        if (!record.contains("receipts"))
+            continue;
+        for (const auto& item : record.at("receipts")) {
+            EXPECT_EQ(item.at("stable_volume"), nlohmann::json(volume));
+            const auto name = item.at("path").get<std::string>();
+            if (name == retired_name && item.at("generation") == 1u) {
+                observed_rollback = true;
+                const detail::StableVolumeIdentity captured{
+                    .words = item.at("stable_volume").get<std::array<std::uint64_t, 2>>()};
+                EXPECT_TRUE(detail::QualifiesNamespaceFlush(captured,
+                                                            {.succeeded = true,
+                                                             .volume_known = true,
+                                                             .ntfs = true,
+                                                             .volume = occupant.front(),
+                                                             .stable_volume = {.words = volume}}));
+            }
+            if ((name.find(".tmp.") != std::string::npos || name.ends_with("txn.json")) &&
+                !fs::exists(save.path() / name))
+                consumed_aliases.insert(name);
+        }
+    }
+    EXPECT_TRUE(observed_rollback);
+#if defined(_WIN32)
+    EXPECT_TRUE(consumed_aliases.contains("journal/undo/cleanup.txn.json"));
+    EXPECT_TRUE(std::any_of(consumed_aliases.begin(), consumed_aliases.end(), [](const auto& name) {
+        return name.find(".tmp.") != std::string::npos;
+    }));
+#endif
+    EXPECT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+    EXPECT_EQ(Tree(save.path()), baseline);
+    SaveTransaction reopened(save.path(), 3, {}, &RawDigest);
+    ASSERT_TRUE(reopened.begin(nullptr));
+    reopened.abort(nullptr);
+}
+
+TEST(SaveTransaction, RestorationRechecksCapturedStableVolumeBeforeRemovingOccupant) {
+    TempSave save;
+    const auto destination = save.path() / "world_info.json";
+    Put(destination, "occupant");
+    WorldSaveService::ArtifactIdentity occupant{}, incoming{};
+    detail::StableVolumeIdentity volume{};
+    bool missing = false;
+    ASSERT_TRUE(
+        WorldSaveService::artifact_identity(destination, occupant, missing, false, 1, &volume));
+    ASSERT_FALSE(missing);
+    ASSERT_TRUE(volume.known());
+    fs::path temporary;
+    ASSERT_TRUE(WorldSaveService::prepare_restoration(
+        destination, "restoration", temporary, incoming, nullptr));
+    auto different_volume = volume;
+    different_volume.words[0] ^= 1u;
+    different_volume.words[1] ^= 1u;
+    ASSERT_TRUE(different_volume.known());
+    const BoundPublicationStage retired_stage{
+        .directory = save.path(), .name = "retired", .directory_identity = {}, .report = nullptr};
+    std::vector<std::string> errors;
+    EXPECT_FALSE(WorldSaveService::publish_restoration(temporary,
+                                                       destination,
+                                                       occupant,
+                                                       incoming,
+                                                       &errors,
+                                                       nullptr,
+                                                       &retired_stage,
+                                                       &different_volume));
+    EXPECT_FALSE(errors.empty());
+    EXPECT_EQ(Get(destination), "occupant");
+    EXPECT_EQ(Get(temporary), "restoration");
+#if defined(_WIN32)
+    const detail::StableVolumeIdentity unknown{};
+    EXPECT_FALSE(WorldSaveService::publish_restoration(
+        temporary, destination, occupant, incoming, nullptr, nullptr, &retired_stage, &unknown));
+    EXPECT_FALSE(WorldSaveService::remove_owned_entry(
+        destination, occupant, nullptr, false, &retired_stage, &unknown));
+    EXPECT_EQ(Get(destination), "occupant");
+    EXPECT_EQ(Get(temporary), "restoration");
+#endif
+}
+
+TEST(SaveTransaction, ConsumedDirectoryReceiptsRecaptureVolumeFromBoundSaveRoot) {
+    TempSave save;
+    ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+    const auto baseline = Tree(save.path());
+    const auto volume = StableVolumeWords(save.path());
+    SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    {
+        const HookGuard hook(+[](const char* step, const fs::path&) {
+            if (std::string_view(step) == "crash-before-receipt-retirement")
+                throw std::runtime_error("retain consumed directories");
+        });
+        transaction.abort(nullptr);
+    }
+    ASSERT_FALSE(fs::exists(journal_directory(save.path())));
+    const auto carrier = FindReceiptCarrier(save.path());
+    ASSERT_FALSE(carrier.empty());
+    WorldSaveService::ArtifactIdentity control{};
+    bool missing = false;
+    ASSERT_TRUE(WorldSaveService::artifact_identity(carrier, control, missing));
+    ASSERT_FALSE(missing);
+    std::istringstream input(Get(carrier));
+    std::string line;
+    nlohmann::json directories;
+    while (std::getline(input, line)) {
+        const auto record = nlohmann::json::parse(line);
+        if (record.at("record") == "receipt" && record.at("phase") == 3u &&
+            record.at("receipts").at(0).at("directory") == true)
+            directories = record;
+    }
+    ASSERT_FALSE(directories.is_null());
+    directories["record"] = "receipt-reset";
+    directories["phase"] = 0u;
+    ASSERT_TRUE(WorldSaveService::append_journal_record(
+        carrier, directories.dump() + "\n", control, nullptr));
+    BatchCapture() = {.stop_phase = 3, .published = {}};
+    {
+        const HookGuard hook(&CaptureReceiptBatch);
+        EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+    }
+    bool observed = false;
+    for (const auto& published : BatchCapture().published) {
+        if (published.record.at("phase") != 0u)
+            continue;
+        for (const auto& item : published.record.at("receipts")) {
+            observed = true;
+            EXPECT_EQ(item.at("generation"), 1u);
+            EXPECT_EQ(item.at("stable_volume"), nlohmann::json(volume));
+        }
+    }
+    EXPECT_TRUE(observed);
+    EXPECT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+    EXPECT_EQ(Tree(save.path()), baseline);
+}
+
+TEST(SaveTransaction, V6MissingStableIdentityDecodesWithoutQualification) {
+    CheckReceiptVersionRoundTrip(ReceiptEncoding::UnknownVolume);
+}
+
+TEST(SaveTransaction, HistoricalV5ReceiptsDecodeWithoutSerialOnlyQualification) {
+    CheckReceiptVersionRoundTrip(ReceiptEncoding::SerialOnly);
+}
+
+TEST(SaveTransaction, ReceiptSlotReuseExplicitlyResetsOnlyCompletedOwnedAbsence) {
+    for (const std::string_view phase : {"prepared",
+                                         "namespace",
+                                         "flush",
+                                         "retired",
+                                         "foreign",
+                                         "namespace matching",
+                                         "flush matching",
+                                         "retired matching",
+                                         "prepared matching"}) {
+        SCOPED_TRACE(phase);
+        TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        const auto baseline = Tree(save.path());
+        WorldSaveService::ArtifactIdentity original{}, installed{};
+        bool missing = false;
+        ASSERT_TRUE(WorldSaveService::artifact_identity(
+            save.path() / "world_info.json", original, missing));
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "first"));
+        ASSERT_TRUE(WorldSaveService::artifact_identity(
+            save.path() / "world_info.json", installed, missing));
+        auto records = JournalRecords(save.path());
+        // Model retained completion evidence on every CI platform. Remove native
+        // forward receipt records before installing this bounded synthetic prefix.
+        std::erase_if(records, [](const auto& record) {
+            return record.at("record") == "receipt" || record.at("record") == "receipt-reset";
+        });
+        auto receipt = records.front();
+        receipt["record"] = "receipt";
+        receipt["phase"] = 0u;
+        receipt["receipts"] = nlohmann::json::array(
+            {{{"path", "journal/undo/retired.world_info.json"},
+              {"generation", 0u},
+              {"identity",
+               phase == "foreign"             ? WorldSaveService::ArtifactIdentity{1, 2, 3}
+               : phase.ends_with(" matching") ? installed
+                                              : original},
+              {"directory", false},
+              {"absent_only", false},
+              {"stable_volume", StableVolumeWords(save.path())}}});
+        records.push_back(receipt);
+        const unsigned last_phase = (phase == "prepared" || phase == "prepared matching") ? 0u
+                                    : phase.starts_with("retired")                        ? 3u
+                                    : phase.starts_with("flush")                          ? 2u
+                                                                                          : 1u;
+        for (unsigned recorded = 1; recorded <= last_phase; ++recorded) {
+            receipt["phase"] = recorded;
+            records.push_back(receipt);
+        }
+        Put(journal_directory(save.path()) / "txn.json", EncodeJournalRecords(records));
+        const bool reused =
+            WorldSaveService::write_member_bytes(save.path(), "world_info.json", "second");
+        EXPECT_EQ(reused,
+                  phase == "namespace" || phase == "flush" || phase == "retired" ||
+                      phase.ends_with(" matching"));
+        EXPECT_EQ(Get(save.path() / "world_info.json"), reused ? "second" : "first");
+        if (reused) {
+            bool reset = false, next = false;
+            for (const auto& record : JournalRecords(save.path())) {
+                if (record.at("record") == "receipt-reset") {
+                    reset = true;
+                    EXPECT_EQ(record.at("receipts").at(0).at("identity"),
+                              nlohmann::json(phase.ends_with(" matching") ? installed : original));
+                } else if (record.at("record") == "receipt" &&
+                           record.at("receipts").at(0).at("generation") == 1u) {
+                    next = true;
+                    EXPECT_EQ(record.at("receipts").at(0).at("identity"),
+                              nlohmann::json(installed));
+                }
+            }
+            EXPECT_EQ(reset,
+                      phase == "namespace" || phase == "flush" || phase == "namespace matching" ||
+                          phase == "flush matching");
+            EXPECT_EQ(next, phase != "prepared matching");
+        } else {
+            // Restore the admitted history before the transaction's ordinary abort.
+            records.pop_back();
+            if (phase == "foreign") {
+                records.pop_back();
+            }
+            Put(journal_directory(save.path()) / "txn.json", EncodeJournalRecords(records));
+        }
+        transaction.abort(nullptr);
+        EXPECT_EQ(Tree(save.path()), baseline);
+        EXPECT_FALSE(journal_pending(save.path()));
+    }
+}
+
+TEST(SaveTransaction, PendingReceiptCapacityIsReservedBeforeForwardCompletion) {
+    TempSave save;
+    ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+    const auto baseline = Tree(save.path());
+    const auto member = save.path() / "world_info.json";
+    SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+    ASSERT_TRUE(transaction.begin(nullptr));
+    ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+    ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "first"));
+    ASSERT_TRUE(SaveTransaction::prepare_publication(member, {}, nullptr));
+    WorldSaveService::ArtifactIdentity installed{}, control_identity{};
+    bool missing = false;
+    ASSERT_TRUE(WorldSaveService::artifact_identity(member, installed, missing));
+    ASSERT_FALSE(missing);
+    auto records = JournalRecords(save.path());
+    std::erase_if(records, [](const auto& record) {
+        return record.at("record") == "receipt" || record.at("record") == "receipt-reset";
+    });
+    auto receipt = records.front();
+    receipt["record"] = "receipt";
+    receipt["receipts"] =
+        nlohmann::json::array({{{"path", "journal/undo/retired.world_info.json"},
+                                {"generation", 0u},
+                                {"identity", installed},
+                                {"directory", false},
+                                {"absent_only", false},
+                                {"stable_volume", StableVolumeWords(save.path())}}});
+    for (unsigned phase = 0; phase <= 1; ++phase) {
+        receipt["phase"] = phase;
+        records.push_back(receipt);
+    }
+    ASSERT_TRUE(fs::remove(member));
+    const auto control = journal_directory(save.path()) / "txn.json";
+    const auto history = EncodeJournalRecords(records);
+    Put(control, history);
+    ASSERT_TRUE(WorldSaveService::artifact_identity(control, control_identity, missing));
+    ASSERT_FALSE(missing);
+    // Leave room for the immediate phase records, but not the independent
+    // pending-receipt reserve. A duplicate completed record is valid replay.
+    constexpr std::size_t kForwardRoom = 2048;
+    const auto encoded = receipt.dump() + "\n";
+    const auto padding = kMaxSnapshotIndexBytes - transaction.rollback_reserve_bytes() -
+                         kForwardRoom - history.size();
+    ASSERT_GT(padding, encoded.size());
+    ASSERT_TRUE(WorldSaveService::append_journal_record(
+        control,
+        std::string(padding - encoded.size(), ' ') + encoded,
+        control_identity,
+        nullptr,
+        transaction.rollback_reserve_bytes() + kForwardRoom));
+    const auto evidence = Get(control);
+    // Entry updates must preserve the same pending capacity as phase appends.
+    EXPECT_FALSE(SaveTransaction::prepare_publication(member, {}, nullptr));
+    EXPECT_EQ(Get(control), evidence);
+    const auto completed = SaveTransaction::complete_owned_removal(member, nullptr);
+    ASSERT_TRUE(completed.has_value());
+    if (completed.has_value()) {
+        EXPECT_FALSE(*completed);
+    }
+    EXPECT_EQ(Get(control), evidence);
+    EXPECT_TRUE(journal_pending(save.path()));
+    Put(control, history);
+    transaction.abort(nullptr);
+    EXPECT_EQ(Tree(save.path()), baseline);
+    EXPECT_FALSE(journal_pending(save.path()));
+}
+
+TEST(SaveTransaction, ReceiptGenerationsRetainEachRecordedPublicationIdentity) {
+    for (const bool explicit_reset : {false, true}) {
+        SCOPED_TRACE(explicit_reset);
+        TempSave save;
+        ASSERT_TRUE(CommitOnce(save.path(), 1, {{"world_info.json", "old"}}));
+        const auto baseline = Tree(save.path());
+        SaveTransaction transaction(save.path(), 2, {}, &RawDigest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+        WorldSaveService::ArtifactIdentity original{}, first{};
+        bool missing = false;
+        ASSERT_TRUE(WorldSaveService::artifact_identity(
+            save.path() / "world_info.json", original, missing));
+        ASSERT_FALSE(missing);
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "first"));
+        ASSERT_TRUE(
+            WorldSaveService::artifact_identity(save.path() / "world_info.json", first, missing));
+        ASSERT_FALSE(missing);
+        ASSERT_NE(original, first);
+        ASSERT_TRUE(WorldSaveService::write_member_bytes(save.path(), "world_info.json", "second"));
+        {
+            const HookGuard hook(+[](const char* step, const fs::path&) {
+                if (std::string_view(step) == "crash-receipt-carrier-published")
+                    throw std::runtime_error("carrier publication interrupted");
+            });
+            transaction.abort(nullptr);
+        }
+        const auto carrier = FindReceiptCarrier(save.path());
+        ASSERT_FALSE(carrier.empty());
+        const auto retained = Get(carrier);
+        std::istringstream lines(retained);
+        std::vector<nlohmann::json> records;
+        std::string line;
+        while (std::getline(lines, line))
+            records.push_back(nlohmann::json::parse(line));
+        for (auto record = records.begin(); record != records.end();) {
+            if (record->at("record") == "receipt" || record->at("record") == "receipt-reset") {
+                auto& items = (*record)["receipts"];
+                for (auto item = items.begin(); item != items.end();) {
+                    if (item->at("path") == "journal/undo/retired.world_info.json")
+                        item = items.erase(item);
+                    else
+                        ++item;
+                }
+                if (items.empty()) {
+                    record = records.erase(record);
+                    continue;
+                }
+            }
+            ++record;
+        }
+        auto receipt = records.front();
+        receipt["record"] = "receipt";
+        receipt["receipts"] =
+            nlohmann::json::array({{{"path", "journal/undo/retired.world_info.json"},
+                                    {"generation", 0u},
+                                    {"identity", original},
+                                    {"directory", false},
+                                    {"absent_only", false},
+                                    {"stable_volume", StableVolumeWords(save.path())}}});
+        // Four phase records per generation. The second identity was bound by a
+        // preceding entry record, even though the slot's final identity is different.
+        for (unsigned generation = 0; generation < 2; ++generation) {
+            receipt["receipts"][0]["generation"] = generation;
+            receipt["receipts"][0]["identity"] = generation == 0 ? original : first;
+            for (unsigned phase = 0; phase < 4; ++phase) {
+                const bool reset = explicit_reset && generation == 0 && phase == 3;
+                receipt["record"] = reset ? "receipt-reset" : "receipt";
+                receipt["phase"] = reset ? 0u : phase;
+                records.push_back(receipt);
+            }
+        }
+        for (const std::string_view mutation : {"gap",
+                                                "regression",
+                                                "second live",
+                                                "old generation",
+                                                "duplicate",
+                                                "negative",
+                                                "string",
+                                                "foreign",
+                                                "changed retired"}) {
+            SCOPED_TRACE(mutation);
+            auto invalid = records;
+            const auto start = invalid.size() - 8;
+            if (mutation == "gap")
+                invalid[start + 4]["receipts"][0]["generation"] = 2u;
+            else if (mutation == "regression")
+                invalid[start + 4]["receipts"][0]["generation"] = 0u;
+            else if (mutation == "second live")
+                invalid.erase(invalid.begin() + static_cast<std::ptrdiff_t>(start + 3));
+            else if (mutation == "old generation")
+                invalid.push_back(invalid[start + 3]);
+            else if (mutation == "duplicate")
+                invalid[start]["receipts"].push_back(invalid[start]["receipts"][0]);
+            else if (mutation == "negative")
+                invalid[start]["receipts"][0]["generation"] = -1;
+            else if (mutation == "string")
+                invalid[start]["receipts"][0]["generation"] = "0";
+            else if (mutation == "foreign") {
+                for (std::size_t index = start; index < start + 4; ++index)
+                    invalid[index]["receipts"][0]["identity"] =
+                        std::array<std::uint64_t, 3>{1, 2, 3};
+            } else if (mutation == "changed retired")
+                invalid[start + 3]["receipts"][0]["identity"] = first;
+            Put(carrier, EncodeJournalRecords(invalid));
+            const auto evidence = Tree(save.path());
+            EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+            EXPECT_EQ(Tree(save.path()), evidence);
+        }
+        // Absence of generation continues to mean zero for earlier v5 writers.
+        for (std::size_t index = records.size() - 8; index < records.size() - 4; ++index)
+            records[index]["receipts"][0].erase("generation");
+        Put(carrier, EncodeJournalRecords(records));
+        EXPECT_NE(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
+        EXPECT_FALSE(journal_pending(save.path()));
+        EXPECT_EQ(Tree(save.path()), baseline);
+    }
+}
+
 TEST(SaveTransaction, RecoveryRejectsUnparsableJournal) {
     TempSave save;
     Put(journal_directory(save.path()) / "txn.json", "garbage");
@@ -1859,13 +5768,14 @@ TEST(SaveTransaction, RecoveryRestoresRetiringControlAndRefusesInvalidRetiringEv
             EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
         } else {
             fs::rename(control, saved_control);
-            if (std::string_view(input) == "directory")
+            if (std::string_view(input) == "directory") {
                 ASSERT_TRUE(fs::create_directory(slot));
-            else
+            } else {
                 Put(slot,
                     std::string_view(input) == "empty"     ? ""
                     : std::string_view(input) == "partial" ? "{"
                                                            : R"({"schema":"unknown"})");
+            }
             const auto evidence = Tree(save.path());
             EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::Failed);
             EXPECT_EQ(Tree(save.path()), evidence);
@@ -2077,6 +5987,90 @@ TEST(SaveTransactionDeathTest, EveryRecoveryDiskTransitionRestoresThePreviousCom
         complete = DeathState().last_exit_code == 0;
     }
     EXPECT_TRUE(complete);
+}
+
+TEST(SaveTransactionDeathTest, RegionBatchKilledAfterAdmissionRecoversThroughJournal) {
+    ::testing::GTEST_FLAG(death_test_style) = "fast";
+    TempSave save, finished;
+    ASSERT_TRUE(PublishRegionGroup(save.path(), 4, true));
+    const auto baseline = Tree(save.path());
+    CopyTree(save.path(), finished.path());
+    ASSERT_TRUE(PublishRegionGroup(finished.path(), 4));
+    const auto final_tree = Tree(finished.path());
+    ASSERT_NE(baseline, final_tree);
+    EXPECT_EXIT(
+        {
+            set_snapshot_step_hook_for_testing(+[](const char* step, const fs::path& path) {
+                if (std::string_view(step) == "before-replace" && path.extension() == ".lmr")
+                    std::_Exit(7);
+            });
+            std::_Exit(PublishRegionGroup(save.path(), 4) ? 0 : 9);
+        },
+        ::testing::ExitedWithCode(7),
+        "");
+    ASSERT_TRUE(journal_pending(save.path()));
+    std::set<std::string> incoming;
+    for (const auto& record : JournalRecords(save.path())) {
+        for (const auto& entry : record.at("entries")) {
+            const auto name = entry.at("incoming_temporary").get<std::string>();
+            if (!name.empty()) {
+                EXPECT_TRUE(fs::exists(save.path() / name));
+                incoming.insert(name);
+            }
+        }
+    }
+    EXPECT_EQ(incoming.size(), 4u);
+    std::vector<std::string> errors;
+    ASSERT_EQ(recover_pending_journal(save.path(), &errors), RecoveryOutcome::RolledBack)
+        << ::testing::PrintToString(errors);
+    const auto recovered = Tree(save.path());
+    EXPECT_TRUE(recovered == baseline || recovered == final_tree);
+    EXPECT_TRUE(UnregisteredStaging(save.path()).empty());
+    EXPECT_EQ(recover_pending_journal(save.path(), nullptr), RecoveryOutcome::NothingToDo);
+    EXPECT_TRUE(PublishRegionGroup(save.path(), 4));
+}
+
+TEST(SaveTransactionDeathTest, BatchedRegionsKillAtEveryDiskStepRecoversToBaselineOrFinal) {
+    ::testing::GTEST_FLAG(death_test_style) = "fast";
+    TempSave baseline_dir, final_dir;
+    ASSERT_TRUE(PublishRegionGroup(baseline_dir.path(), 4, true));
+    const auto baseline = Tree(baseline_dir.path());
+    CopyTree(baseline_dir.path(), final_dir.path());
+    DeathState().calls = 0;
+    DeathState().include_disk_events = true;
+    {
+        const HookGuard hook(&RecordHook);
+        ASSERT_TRUE(PublishRegionGroup(final_dir.path(), 4));
+    }
+    const int steps = DeathState().calls;
+    const auto final_tree = Tree(final_dir.path());
+    ASSERT_NE(baseline, final_tree);
+    ASSERT_GT(steps, 0);
+    for (int cut = 1; cut <= steps + 1; ++cut) {
+        SCOPED_TRACE(cut);
+        TempSave work;
+        CopyTree(baseline_dir.path(), work.path());
+        EXPECT_EXIT(
+            {
+                DeathState().calls = 0;
+                DeathState().kill_at = cut;
+                DeathState().include_disk_events = true;
+                set_snapshot_step_hook_for_testing(&KillHook);
+                std::_Exit(PublishRegionGroup(work.path(), 4) ? 0 : 9);
+            },
+            KilledOrFinished,
+            "");
+        ASSERT_EQ(DeathState().last_exit_code, cut <= steps ? 7 : 0);
+        const auto neutral = UnregisteredStaging(work.path());
+        std::vector<std::string> errors;
+        ASSERT_NE(recover_pending_journal(work.path(), &errors), RecoveryOutcome::Failed)
+            << ::testing::PrintToString(errors);
+        const auto recovered = RecoveredCommittedTree(work.path(), neutral);
+        EXPECT_TRUE(recovered == baseline || recovered == final_tree);
+        EXPECT_EQ(recover_pending_journal(work.path(), nullptr), RecoveryOutcome::NothingToDo);
+        EXPECT_FALSE(journal_pending(work.path()));
+    }
+    DeathState().include_disk_events = false;
 }
 
 TEST(SaveTransactionDeathTest, KillAtEveryStepRecoversToBaselineOrFinal) {
@@ -2413,8 +6407,9 @@ void CheckWindowsTransitions(int batch, bool disk_events, bool recovery) {
     }
     // Earlier batches need not reach completion; the final batch must prove
     // that no unvisited transition lies beyond the unchanged enumeration bound.
-    if (last == bound)
+    if (last == bound) {
         EXPECT_TRUE(complete);
+    }
 }
 } // namespace
 

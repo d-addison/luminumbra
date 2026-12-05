@@ -1,25 +1,39 @@
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
+#include "AsyncReadbackRingTestPeer.h"
 #include "TerrainCullingTestPeer.h"
+#include "core/JobSystem.h"
 #include "luminumbra_client/app/ClientAppContext.h"
+#include "luminumbra_client/app/GpuPassTiming.h"
 #include "luminumbra_client/app/RuntimeStateRecorder.h"
 #include "luminumbra_client/core/IsolationConfig.h"
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_client/core/RuntimeScenarioHarness.h"
 #include "luminumbra_client/core/ScenarioRunner.h"
 #include "luminumbra_client/core/scenarios/ScenarioCommon.h"
+#include "luminumbra_client/rendering/AsyncReadbackRing.h"
+#include "luminumbra_client/rendering/BenchmarkGpuQueries.h"
 #include "luminumbra_client/rendering/Camera.h"
+#include "luminumbra_client/rendering/DiagnosticDrawTable.h"
 #include "luminumbra_client/rendering/DiagnosticReadback.h"
 #include "luminumbra_client/rendering/EnvironmentBrdfLut.gen.h"
 #include "luminumbra_client/rendering/FarLodSystem.h"
 #include "luminumbra_client/rendering/FarVolumeGlBackend.h"
+#include "luminumbra_client/rendering/FarVolumeTilePool.h"
 #include "luminumbra_client/rendering/FarWorldDepthBias.h"
+#include "luminumbra_client/rendering/FarWorldHandoffRenderer.h"
+#include "luminumbra_client/rendering/FarWorldRenderer.h"
+#include "luminumbra_client/rendering/GBufferTargets.h"
+#include "luminumbra_client/rendering/GpuFrameArena.h"
 #include "luminumbra_client/rendering/Mesh.h"
 #include "luminumbra_client/rendering/PassShaderLayouts.h"
+#include "luminumbra_client/rendering/ProgramBinaryCache.h"
 #include "luminumbra_client/rendering/RenderGraph.h"
 #include "luminumbra_client/rendering/Shader.h"
 #include "luminumbra_client/rendering/ShaderSource.h"
 #include "luminumbra_client/rendering/SkyAtmosphereLut.h"
+#include "luminumbra_client/rendering/SkyDeckMetrics.h"
+#include "luminumbra_client/rendering/SkyTwilightModel.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
 #include "luminumbra_client/rendering/TreeLod.h"
 #include "luminumbra_client/rendering/passes/AerialPass.h"
@@ -40,6 +54,7 @@
 #include "luminumbra_client/rendering/passes/WaterfallPass.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "luminumbra_common/core/Environment.h"
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/Chunk.h"
@@ -61,17 +76,21 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iomanip>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -851,7 +870,7 @@ std::vector<ShaderProgramSpec> PipelineProgramSpecs() {
         {"instanced_mesh_gbuffer", "instanced_mesh.vert", "g_buffer.frag"},
         {"skinned_mesh_gbuffer", "skinned_mesh.vert", "g_buffer.frag"},
         {"lighting_pass", "lighting_pass.vert", "lighting_pass.frag"},
-        {"skybox", "skybox.vert", "enhanced_skybox.frag"},
+        {"skybox", "skybox.vert", "skybox.frag"},
         {"shadow_map", "shadow_map.vert", "shadow_map.frag"},
         {"ssao", "ssao.vert", "ssao.frag"},
         {"post", "ssao.vert", "post.frag"},
@@ -3423,6 +3442,184 @@ TEST(RenderSmokeTest, ReversedDepthSoftParticlesFadeAgainstGeometry) {
     glDeleteProgram(program);
 }
 
+// Integrate the visible area of the continuous four-texel box independently of
+// the shader's 25 discrete taps. Anything beyond the map has white visibility.
+float ShadowBoxVisibility(const glm::vec3& projected,
+                          const glm::ivec2& extent,
+                          const std::vector<float>& depths,
+                          int layer,
+                          float bias) {
+    for (int axis = 0; axis < 3; ++axis)
+        if (projected[axis] < 0 || projected[axis] > 1)
+            return 1;
+    const glm::vec2 start = glm::vec2(projected) * glm::vec2(extent) - glm::vec2(2);
+    const glm::vec2 finish = start + glm::vec2(4);
+    float occluded_area = 0;
+    // Test maps are at most 32 by 16; no scene-sized staging or traversal.
+    for (int y = 0; y < extent.y; ++y) {
+        const float overlap_y = std::max(0.0f,
+                                         std::min(finish.y, static_cast<float>(y + 1)) -
+                                             std::max(start.y, static_cast<float>(y)));
+        for (int x = 0; x < extent.x; ++x) {
+            const auto index = static_cast<std::size_t>((layer * extent.y + y) * extent.x + x);
+            if (projected.z - bias > depths[index]) {
+                const float overlap_x = std::max(0.0f,
+                                                 std::min(finish.x, static_cast<float>(x + 1)) -
+                                                     std::max(start.x, static_cast<float>(x)));
+                occluded_area += overlap_x * overlap_y;
+            }
+        }
+    }
+    return 1 - occluded_area / 16;
+}
+
+TEST(RenderSmokeTest, ShadowFilterFractionalFootprintCascadesBiasAndWhiteBorders) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    const std::string source = ReadTextFile(SourceRoot() / "res/shaders/lighting_pass.frag");
+    const auto begin = source.find("float filteredShadow(");
+    ASSERT_NE(begin, std::string::npos);
+    const auto end = source.find("\n// sample the tinted transmission", begin);
+    ASSERT_NE(end, std::string::npos);
+    // As in the historical shadow probe, compile the shipping filter. Include
+    // CalculateShadow too so layer selection and the production bias are exercised.
+    const std::string fragment_source = R"(#version 450 core
+out vec4 FragColor;
+uniform sampler2DArray u_shadowCascades;
+uniform mat4 u_lightSpaceMatrices[4];
+uniform vec4 u_cascadeSplits;
+uniform vec3 u_points[32];
+uniform int u_layer;
+uniform float u_bias;
+)" + source.substr(begin, end - begin) + R"(
+void main() {
+    vec3 point = u_points[int(gl_FragCoord.x)];
+    vec3 normal = vec3(0, 1, 0);
+    FragColor = vec4(filteredShadow(point, u_layer, u_bias),
+        CalculateShadow(point * 2 - 1, normal, normal, float(u_layer) + 0.5),
+        CalculateShadow(point * 2 - 1, normal, normal, float(u_layer) + 1.0), 1);
+})";
+    const GLuint fragment = glCreateShader(GL_FRAGMENT_SHADER);
+    const char* fragment_text = fragment_source.c_str();
+    glShaderSource(fragment, 1, &fragment_text, nullptr);
+    glCompileShader(fragment);
+    GLint compiled = GL_FALSE;
+    glGetShaderiv(fragment, GL_COMPILE_STATUS, &compiled);
+    ASSERT_EQ(compiled, GL_TRUE) << GetShaderInfoLog(fragment);
+    const GLuint vertex = CompileShader(SourceRoot() / "res/shaders/ssao.vert", GL_VERTEX_SHADER);
+    ASSERT_NE(vertex, 0u);
+    const GLuint program = glCreateProgram();
+    glAttachShader(program, vertex);
+    glAttachShader(program, fragment);
+    glLinkProgram(program);
+    glDeleteShader(vertex);
+    glDeleteShader(fragment);
+    GLint linked = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    ASSERT_EQ(linked, GL_TRUE) << GetProgramInfoLog(program);
+    glUseProgram(program);
+    glUniform1i(glGetUniformLocation(program, "u_shadowCascades"), 0);
+    glUniform4f(glGetUniformLocation(program, "u_cascadeSplits"), 1, 2, 3, 4);
+    const glm::mat4 identity(1);
+    for (int layer = 0; layer < 4; ++layer) {
+        const auto name = "u_lightSpaceMatrices[" + std::to_string(layer) + "]";
+        glUniformMatrix4fv(
+            glGetUniformLocation(program, name.c_str()), 1, GL_FALSE, &identity[0][0]);
+    }
+    FullscreenFloatProbe probe;
+    ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    GLuint shadows = 0;
+    glGenTextures(1, &shadows);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, shadows);
+    // Match ShadowPass: nearest depth, comparison in GLSL, white border.
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+    constexpr std::array<float, 4> border = {1, 1, 1, 1};
+    glTexParameterfv(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_BORDER_COLOR, border.data());
+    for (const glm::ivec2 extent : {glm::ivec2(8, 8), glm::ivec2(16, 8), glm::ivec2(32, 16)}) {
+        SCOPED_TRACE(::testing::Message() << extent.x << 'x' << extent.y);
+        // Four layers of at most 32 by 16 floats: 8 KiB of CPU staging.
+        std::vector<float> depths(static_cast<std::size_t>(extent.x * extent.y * 4));
+        for (int layer = 0; layer < 4; ++layer)
+            for (int y = 0; y < extent.y; ++y)
+                for (int x = 0; x < extent.x; ++x)
+                    depths[static_cast<std::size_t>((layer * extent.y + y) * extent.x + x)] =
+                        static_cast<float>(1 + (x * 3 + y * 5 + layer * 7) % 11 % 3) * 0.25f;
+        glTexImage3D(GL_TEXTURE_2D_ARRAY,
+                     0,
+                     GL_DEPTH_COMPONENT32F,
+                     extent.x,
+                     extent.y,
+                     4,
+                     0,
+                     GL_DEPTH_COMPONENT,
+                     GL_FLOAT,
+                     depths.data());
+        std::array<glm::vec3, FullscreenFloatProbe::width> points{};
+        std::size_t next = 0;
+        for (const float offset_y : {-0.75f, -0.25f, 0.25f, 0.75f})
+            for (const float offset_x : {-0.75f, -0.25f, 0.25f, 0.75f})
+                points[next++] = glm::vec3(0.5f + offset_x / static_cast<float>(extent.x),
+                                           0.5f + offset_y / static_cast<float>(extent.y),
+                                           0.5f);
+        for (int axis = 0; axis < 2; ++axis)
+            for (const float edge : {0.0f, 1.0f}) {
+                glm::vec3 point(0.5f);
+                point[axis] = edge;
+                points[next++] = point;
+            }
+        for (const float coord_y : {0.0f, 1.0f})
+            for (const float coord_x : {0.0f, 1.0f})
+                points[next++] = glm::vec3(coord_x, coord_y, 0.5f);
+        for (int axis = 0; axis < 3; ++axis)
+            for (const float outside : {-0.125f, 1.125f}) {
+                glm::vec3 point(0.5f);
+                point[axis] = outside;
+                points[next++] = point;
+            }
+        points[next++] = glm::vec3(0.5f, 0.5f, 0);
+        points[next++] = glm::vec3(0.5f, 0.5f, 1);
+        ASSERT_EQ(next, points.size());
+        // Flatten explicitly so aligned GLM configurations have identical uniforms.
+        std::array<float, FullscreenFloatProbe::width * 3> coordinates{};
+        for (std::size_t index = 0; index < points.size(); ++index)
+            for (int axis = 0; axis < 3; ++axis)
+                coordinates[index * 3 + static_cast<std::size_t>(axis)] = points[index][axis];
+        glUniform3fv(glGetUniformLocation(program, "u_points[0]"),
+                     FullscreenFloatProbe::width,
+                     coordinates.data());
+        // 36 draws total, each checking 32 positions against an area oracle.
+        for (int layer = 0; layer < 4; ++layer) {
+            SCOPED_TRACE(layer);
+            glUniform1i(glGetUniformLocation(program, "u_layer"), layer);
+            for (const float bias : {0.0f, 0.001f, 0.25f}) {
+                SCOPED_TRACE(bias);
+                glUniform1f(glGetUniformLocation(program, "u_bias"), bias);
+                const auto pixels = probe.draw();
+                for (std::size_t index = 0; index < points.size(); ++index) {
+                    SCOPED_TRACE(index);
+                    EXPECT_NEAR(pixels[index].r,
+                                ShadowBoxVisibility(points[index], extent, depths, layer, bias),
+                                1e-6f);
+                    const float expected =
+                        ShadowBoxVisibility(points[index], extent, depths, layer, 0.001f);
+                    EXPECT_NEAR(pixels[index].g, expected, 1e-6f);
+                    EXPECT_NEAR(pixels[index].b, expected, 1e-6f);
+                }
+            }
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glDeleteTextures(1, &shadows);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
 TEST(RenderSmokeTest, GrassAndTerrainSampleTheSameProjectedCloudShadow) {
     HiddenGlContext context;
     if (!context.ready())
@@ -3517,6 +3714,844 @@ FragColor = vec4(shadow, shadow, shadow, 1); })";
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     for (GLuint program : programs)
         glDeleteProgram(program);
+}
+
+// Returns the text of `name` up to `next` in a production shader, or an empty string.
+std::string ShaderSpan(const std::string& file, const char* name, const char* next) {
+    const std::string source = ReadTextFile(SourceRoot() / "res/shaders" / file);
+    const auto begin = source.find(name);
+    const auto end = begin == std::string::npos ? begin : source.find(next, begin);
+    return end == std::string::npos ? std::string() : source.substr(begin, end - begin);
+}
+
+// Shared compiler for extracted layer probes and the complete shipping dome.
+void CompileSkyProbeSource(const std::string& probe, GLuint& program) {
+    GLuint fragment = glCreateShader(GL_FRAGMENT_SHADER);
+    const char* text = probe.c_str();
+    glShaderSource(fragment, 1, &text, nullptr);
+    glCompileShader(fragment);
+    GLint compiled = GL_FALSE;
+    glGetShaderiv(fragment, GL_COMPILE_STATUS, &compiled);
+    ASSERT_EQ(compiled, GL_TRUE) << GetShaderInfoLog(fragment);
+    const GLuint vertex = CompileShader(SourceRoot() / "res/shaders/ssao.vert", GL_VERTEX_SHADER);
+    program = glCreateProgram();
+    glAttachShader(program, vertex);
+    glAttachShader(program, fragment);
+    glLinkProgram(program);
+    glDeleteShader(vertex);
+    glDeleteShader(fragment);
+    GLint linked = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    ASSERT_EQ(linked, GL_TRUE) << GetProgramInfoLog(program);
+}
+
+// Compiles the production sky dome noise (hash, noise, fbm, cloudCoverageAt) and aurora,
+// the two other copies of the cloud field hash, and a probe main() into one program
+// drawn by FullscreenFloatProbe.
+void CompileSkyDomeProbe(const std::string& probeMain, GLuint& program) {
+    const std::array<std::string, 4> spans = {
+        ShaderSpan("skybox.frag", "float hash(vec2 p)", "// sample the sky-view LUT"),
+        ShaderSpan("skybox.frag", "vec3 renderAurora(", "// Legacy authored gradient"),
+        ShaderSpan("lighting_pass.frag", "float cloud_hash(vec2 p)", "float cloud_noise("),
+        ShaderSpan("foliage.frag", "float fol_cloud_hash(vec2 p)", "float fol_cloud_noise(")};
+    std::string probe = R"(#version 450 core
+out vec4 FragColor;
+const float PI_SKY = 3.14159265359;
+uniform vec2 u_cloudScrollOffset;
+uniform float u_cloudCoverageAmount, u_cloudBiomeVariation;
+uniform float u_auroraStrength, u_stormSkyFloor, u_time;
+uniform vec4 u_probe;
+)";
+    for (const std::string& span : spans) {
+        ASSERT_FALSE(span.empty()) << "a sky probe function moved; update the probe";
+        probe += span;
+    }
+    probe += probeMain;
+    CompileSkyProbeSource(probe, program);
+}
+
+// Compiles one shipping shader function span inside a minimal fragment probe.
+void CompileShaderFunctionProbe(const std::string& span,
+                                const std::string& probeMain,
+                                GLuint& program) {
+    ASSERT_FALSE(span.empty()) << "the probed shader function moved; update the probe";
+    CompileSkyProbeSource("#version 450 core\nout vec4 FragColor;\n" + span + probeMain, program);
+}
+
+// Water specular: surface-to-light exactly opposite surface-to-eye (camera under the
+// surface looking toward the sun) makes the half vector zero. The shipping function
+// must return a finite zero there and must keep the ordinary highlight elsewhere.
+TEST(RenderSmokeTest, WaterSpecularStaysFiniteWhenTheHalfVectorVanishes) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    GLuint program = 0;
+    CompileShaderFunctionProbe(
+        ShaderSpan("water.frag", "float water_specular_power(", "void main()"),
+        R"(
+void main() {
+    int i = int(floor(gl_FragCoord.x));
+    vec3 n = vec3(0.0, 1.0, 0.0);
+    vec3 to_light = vec3(0.0, 1.0, 0.0);
+    vec3 to_eye = vec3(0.0, -1.0, 0.0);
+    if (i == 1) to_eye = vec3(0.0, -1.0 + 1e-5, 0.0);
+    if (i == 2) { to_light = normalize(vec3(1.0, 1.0, 0.0)); to_eye = normalize(vec3(-1.0, 1.0, 0.0)); }
+    if (i == 3) to_eye = vec3(0.0, 1.0, 0.0);
+    if (i == 4) { n = vec3(1.0, 0.0, 0.0); to_light = vec3(1.0, 0.0, 0.0); to_eye = vec3(-1.0, 0.0, 0.0); }
+    FragColor = vec4(water_specular_power(n, to_light, to_eye), 0.0, 0.0, 1.0);
+})",
+        program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    const auto pixels = probe.draw();
+    for (int i = 0; i < 5; ++i) {
+        SCOPED_TRACE(::testing::Message() << "case=" << i);
+        const float value = pixels[static_cast<std::size_t>(i)].r;
+        EXPECT_TRUE(std::isfinite(value));
+        EXPECT_GE(value, 0.0f);
+        EXPECT_LE(value, 1.0f);
+    }
+    EXPECT_EQ(pixels[0].r, 0.0f) << "an exactly opposed light and eye has no defined highlight";
+    EXPECT_EQ(pixels[4].r, 0.0f) << "a vanishing half vector must not leak a highlight";
+    EXPECT_NEAR(pixels[2].r, 1.0f, 1e-4f) << "a mirror configuration keeps the full highlight";
+    EXPECT_NEAR(pixels[3].r, 1.0f, 1e-4f) << "light and eye along the normal keep the highlight";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Lighting diagnostic quad pairing: on an odd-sized target the paired lane of the last
+// row is one texel outside the image, where clamp-to-edge sampling would look valid.
+// The shipping bounds predicate must reject exactly the rows that are outside.
+TEST(RenderSmokeTest, DiagnosticPairedLaneRejectsRowsOutsideAnOddSizedTarget) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    GLuint program = 0;
+    CompileShaderFunctionProbe(ShaderSpan("lighting_pass.frag",
+                                          "bool diagnosticUvInsideTarget(",
+                                          "bool diagnosticPositionAt("),
+                               R"(
+void main() {
+    // Five-row target: row r has centre (r + 0.5) / 5. Pixels 0..31 probe rows -16..15.
+    int row = int(floor(gl_FragCoord.x)) - 16;
+    vec2 uv = vec2(0.5, (float(row) + 0.5) / 5.0);
+    FragColor = vec4(diagnosticUvInsideTarget(uv) ? 1.0 : 0.0, 0.0, 0.0, 1.0);
+})",
+                               program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    const auto pixels = probe.draw();
+    for (int row = -16; row < 16; ++row) {
+        SCOPED_TRACE(::testing::Message() << "row=" << row);
+        const bool inside = row >= 0 && row < 5;
+        EXPECT_EQ(pixels[static_cast<std::size_t>(row + 16)].r, inside ? 1.0f : 0.0f);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Issue 1536: the dome clouds showed a hard vertical edge on a world axis, and zig-zag
+// steps elsewhere. The cloud field hash was fract(sin(dot(p, k)) * 43758.5), which
+// amplifies the rounding of the lattice corner coordinate: the same corner reached from
+// two neighbouring cells (i + 1 against the next cell's i) could hash differently on a GPU
+// whose compiler rounds those two paths differently. The hash must depend only on the
+// lattice cell: any point inside a cell hashes to the cell corner's value. The sky dome,
+// lighting pass and foliage copies must also agree, so dome clouds stay registered with
+// their ground shadows.
+TEST(RenderSmokeTest, SkyCloudFieldHashDependsOnlyOnTheLatticeCell) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    GLuint program = 0;
+    CompileSkyDomeProbe(R"(
+void main() {
+    float pixel = floor(gl_FragCoord.x);
+    vec2 corner = vec2(pixel * 131.0 + u_probe.x, pixel * -97.0 + u_probe.y);
+    FragColor = vec4(hash(corner), cloud_hash(corner), fol_cloud_hash(corner),
+                     hash(corner + u_probe.zw));
+})",
+                        program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    float largest_copy_difference = 0, largest_in_cell_difference = 0;
+    float lowest = 1, highest = 0;
+    for (const glm::vec2 origin : {glm::vec2(0), glm::vec2(-4000, 2500), glm::vec2(1, -1)}) {
+        // Offsets inside the cell, from one float step above the corner to just below the
+        // next corner.
+        for (const glm::vec2 offset : {glm::vec2(1e-3f, 0),
+                                       glm::vec2(0, 1e-3f),
+                                       glm::vec2(0.37f, 0.61f),
+                                       glm::vec2(0.999f)}) {
+            glUniform4f(
+                glGetUniformLocation(program, "u_probe"), origin.x, origin.y, offset.x, offset.y);
+            for (const glm::vec4& sample : probe.draw()) {
+                largest_copy_difference = std::max({largest_copy_difference,
+                                                    std::abs(sample.r - sample.g),
+                                                    std::abs(sample.r - sample.b)});
+                largest_in_cell_difference =
+                    std::max(largest_in_cell_difference, std::abs(sample.r - sample.a));
+                lowest = std::min(lowest, sample.r);
+                highest = std::max(highest, sample.r);
+            }
+        }
+    }
+    EXPECT_GE(lowest, 0.0f);
+    EXPECT_LT(highest, 1.0f);
+    EXPECT_GT(highest - lowest, 0.5f) << "the hash must still spread lattice corners over [0, 1)";
+    EXPECT_EQ(largest_copy_difference, 0.0f)
+        << "the sky dome, lighting pass and foliage cloud hashes must be identical";
+    EXPECT_EQ(largest_in_cell_difference, 0.0f)
+        << "the cloud hash changes inside a lattice cell, so rounding of a corner coordinate "
+           "changes the cloud field: a vertical seam in the dome clouds";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+TEST(RenderSmokeTest, SkyDomeAuroraUsesFiveFbmSamplesWithoutWrapCrossfades) {
+    const std::string source =
+        ShaderSpan("skybox.frag", "vec3 renderAurora(", "// Legacy authored gradient");
+    ASSERT_FALSE(source.empty());
+    std::size_t calls = 0;
+    // Both searches are bounded by the aurora source span and advance past each call.
+    for (const std::string_view token : {"fbm(", "fbmPeriodicX("}) {
+        std::size_t position = 0;
+        while ((position = source.find(token, position)) != std::string::npos) {
+            ++calls;
+            position += token.size();
+        }
+    }
+    EXPECT_EQ(calls, 5u);
+    EXPECT_EQ(source.find("wrapBlend"), std::string::npos);
+    EXPECT_EQ(source.find("wrapCoord"), std::string::npos);
+}
+
+TEST(RenderSmokeTest, SkyDomeAuroraNoiseIsPeriodicAcrossTheAzimuthTurn) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeProbe(R"(
+void main() {
+    float pixel = floor(gl_FragCoord.x);
+    float x = u_probe.x + pixel * 0.37;
+    float y = u_probe.y;
+    float period = u_probe.z;
+    int octaves = int(u_probe.w);
+    float k = floor(u_probe.x) + pixel;
+    FragColor = vec4(fbmPeriodicX(vec2(x, y), octaves, period),
+                     fbmPeriodicX(vec2(x + period, y), octaves, period),
+                     fbmPeriodicX(vec2(k - 1e-4, y), octaves, period),
+                     fbmPeriodicX(vec2(k + 1e-4, y), octaves, period));
+})",
+                        program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    // 72 bounded draws include negative/fractional x, just below zero, and every
+    // lattice boundary in each period, including the wrap at k = period.
+    for (const float period : {6.0f, 5.0f, 21.0f}) {
+        float largest_period_difference = 0, largest_boundary_step = 0;
+        for (const int octaves : {3, 4}) {
+            for (const float y : {-0.37f, 0.0f, 1.19f}) {
+                float lowest = 1, highest = 0;
+                for (const float origin : {-43.25f, -1e-4f, 17.375f, 0.0f}) {
+                    glUniform4f(glGetUniformLocation(program, "u_probe"),
+                                origin,
+                                y,
+                                period,
+                                static_cast<float>(octaves));
+                    for (const glm::vec4& sample : probe.draw()) {
+                        for (int channel = 0; channel < 4; ++channel) {
+                            EXPECT_TRUE(std::isfinite(sample[channel]));
+                        }
+                        lowest = std::min(lowest, sample.r);
+                        highest = std::max(highest, sample.r);
+                        largest_period_difference =
+                            std::max(largest_period_difference, std::abs(sample.r - sample.g));
+                        largest_boundary_step =
+                            std::max(largest_boundary_step, std::abs(sample.b - sample.a));
+                    }
+                }
+                SCOPED_TRACE(::testing::Message()
+                             << "period=" << period << " octaves=" << octaves << " y=" << y);
+                EXPECT_GT(highest - lowest, 0.1f) << "periodic noise must vary across x";
+            }
+        }
+        SCOPED_TRACE(::testing::Message() << "period=" << period);
+        EXPECT_LE(largest_period_difference, 1e-5f);
+        EXPECT_LT(largest_boundary_step, 1e-3f);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Issue 1536 at night: the aurora azimuth wraps from +pi to -pi behind the -X axis, and
+// the curtain noise must be continuous across it. Each probe pixel pair looks just
+// either side of the wrap at one elevation.
+TEST(RenderSmokeTest, SkyDomeAuroraIsContinuousAcrossTheAzimuthWrap) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    GLuint program = 0;
+    CompileSkyDomeProbe(R"(
+void main() {
+    int pixel = int(gl_FragCoord.x);
+    float y = 0.30 + 0.04 * float(pixel / 2);
+    float z = (pixel % 2 == 0) ? 2e-4 : -2e-4;
+    vec3 view = normalize(vec3(-sqrt(1.0 - y * y), y, z));
+    FragColor = vec4(renderAurora(view, 0.0), 1.0);
+})",
+                        program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    glUniform1f(glGetUniformLocation(program, "u_auroraStrength"), 1.0f);
+    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 0.2f);
+    glUniform1f(glGetUniformLocation(program, "u_stormSkyFloor"), 0.0f);
+    float largest_step = 0, brightest = 0;
+    for (const float time : {0.0f, 37.0f, 123.0f, 400.0f, 911.0f, 2750.0f}) {
+        glUniform1f(glGetUniformLocation(program, "u_time"), time);
+        const auto samples = probe.draw();
+        for (std::size_t i = 0; i + 1 < samples.size(); i += 2) {
+            brightest = std::max(brightest, samples[i].g);
+            for (int channel = 0; channel < 3; ++channel) {
+                largest_step =
+                    std::max(largest_step, std::abs(samples[i][channel] - samples[i + 1][channel]));
+            }
+        }
+    }
+    EXPECT_GT(brightest, 0.02f) << "the probe must see aurora curtains at the wrap";
+    EXPECT_LT(largest_step, 0.002f)
+        << "the aurora jumps across the azimuth wrap: a vertical seam in the night sky";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Feed explicit directions to the complete shipping fragment shader, including
+// cloud occlusion, display grade and gamma. Each draw reads only 32 float pixels.
+void CompileSkyDomeRenderProbe(const std::string& probeMain, GLuint& program) {
+    std::string source = ReadTextFile(SourceRoot() / "res/shaders/skybox.frag");
+    const auto input = source.find("in vec3 WorldPos;");
+    const auto entry = source.find("void main()");
+    ASSERT_NE(input, std::string::npos);
+    ASSERT_NE(entry, std::string::npos);
+    source.replace(entry, std::string("void main()").size(), "void skyDomeMain()");
+    source.replace(input, std::string("in vec3 WorldPos;").size(), "vec3 WorldPos;");
+    source += "\nuniform vec4 u_probe;\n" + probeMain;
+    CompileSkyProbeSource(source, program);
+}
+
+float SkyProbeLuma(const glm::vec3& color) {
+    return glm::dot(color, glm::vec3(0.2126f, 0.7152f, 0.0722f));
+}
+
+void SetSkyProbeSun(GLuint program, float degrees) {
+    const float sun_y = std::sin(glm::radians(degrees));
+    glUniform3f(
+        glGetUniformLocation(program, "u_sunDirection"), std::sqrt(1.0f - sun_y * sun_y), sun_y, 0);
+    glUniform3f(glGetUniformLocation(program, "u_moonDirection"), 0, -1, 0);
+    glUniform1f(glGetUniformLocation(program, "u_sunCosZenith"), sun_y);
+    glUniform1f(glGetUniformLocation(program, "u_skyDayFactor"),
+                glm::smoothstep(-0.22f, 0.34f, sun_y));
+    glUniform1f(glGetUniformLocation(program, "u_skyTwilight"),
+                Luminumbra::Rendering::SkyTwilightGlow(sun_y));
+    glUniform1f(glGetUniformLocation(program, "u_skyTwilightWarmth"),
+                Luminumbra::Rendering::SkyTwilightWarmth(sun_y));
+}
+
+TEST(RenderSmokeTest, SkyDomeFairWeatherCloudsReceiveTwilightTint) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    float pixel = u_probe.x + floor(gl_FragCoord.x);
+    float az = mod(pixel, 16.0) * (2.0 * PI_SKY / 16.0);
+    float y = 0.30 + 0.60 * floor(pixel / 16.0) / 5.0;
+    vec3 dir = vec3(sqrt(1.0 - y * y) * cos(az), y,
+                    sqrt(1.0 - y * y) * sin(az));
+    FragColor = vec4(renderClouds(dir, vec3(0.0), u_skyDayFactor), 1.0);
+})",
+                              program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    probe.texture(0, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 0);
+    glUniform1f(glGetUniformLocation(program, "u_cloudPlaneHeight"), 900.0f);
+    glUniform1f(glGetUniformLocation(program, "u_cloudBiomeVariation"), 0.0f);
+    glUniform2f(glGetUniformLocation(program, "u_cloudScrollOffset"), 0.0f, 0.0f);
+    for (const float coverage : {0.5f, 0.9f}) {
+        glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+        float total_gain = 0;
+        std::size_t cloudy_pixels = 0;
+        // Three 32-pixel batches cover 16 azimuths at six elevations, 0.3 to 0.9.
+        for (int offset = 0; offset < 96; offset += FullscreenFloatProbe::width) {
+            glUniform4f(
+                glGetUniformLocation(program, "u_probe"), static_cast<float>(offset), 0, 0, 0);
+            SetSkyProbeSun(program, -8.0f);
+            const auto twilight = probe.draw();
+            glUniform1f(glGetUniformLocation(program, "u_skyTwilight"), 0.0f);
+            glUniform1f(glGetUniformLocation(program, "u_skyTwilightWarmth"), 0.0f);
+            const auto unlit_cool = probe.draw();
+            glUniform1f(glGetUniformLocation(program, "u_skyTwilightWarmth"), 1.0f);
+            const auto unlit_warm = probe.draw();
+            for (std::size_t i = 0; i < twilight.size(); ++i) {
+                for (int channel = 0; channel < 3; ++channel) {
+                    EXPECT_TRUE(std::isfinite(twilight[i][channel]));
+                    EXPECT_TRUE(std::isfinite(unlit_cool[i][channel]));
+                    EXPECT_EQ(unlit_cool[i][channel], unlit_warm[i][channel])
+                        << "zero twilight must ignore warmth";
+                }
+                if (SkyProbeLuma(glm::vec3(unlit_cool[i])) > 1e-5f) {
+                    ++cloudy_pixels;
+                    total_gain += SkyProbeLuma(glm::vec3(twilight[i] - unlit_cool[i]));
+                }
+            }
+        }
+        SCOPED_TRACE(::testing::Message() << "coverage=" << coverage);
+        ASSERT_GT(cloudy_pixels, 0u) << "the probe must sample cloud bodies";
+        // CPU reference means: 0.00070623 at coverage 0.5, 0.00130314 at 0.9.
+        // Leave margin for raymarch rounding while rejecting absent twilight tint.
+        EXPECT_GT(total_gain / static_cast<float>(cloudy_pixels), 0.0003f);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+TEST(RenderSmokeTest, SkyDomeSubhorizonSunHasOnlyColouredTwilight) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    float pixel = floor(gl_FragCoord.x);
+    float az = (pixel < 16.0 ? 0.0 : PI_SKY);
+    float y = 0.002 + mod(pixel, 16.0) * 0.001;
+    WorldPos = vec3(sqrt(1.0 - y * y) * cos(az), y,
+                    sqrt(1.0 - y * y) * sin(az));
+    skyDomeMain();
+})",
+                              program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    // A neutral sun-side LUT lobe isolates daylight leakage from the coloured
+    // twilight term. Its deliberately bright HDR value also stresses the grade.
+    std::vector<glm::vec4> radiance(32, glm::vec4(0));
+    std::fill_n(radiance.begin(), 8, glm::vec4(20.0f));
+    probe.texture(0, radiance);
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    for (const int use_lut : {0, 1}) {
+        glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), use_lut);
+        for (const float coverage : {0.0f, 0.85f}) {
+            glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+            for (const float elevation : {-25.0f, -12.0f, -2.0f}) {
+                SetSkyProbeSun(program, elevation);
+                const auto pixels = probe.draw();
+                // Rotate only the sun, keeping every cloud sample fixed. Subtract
+                // that reference so cloud-base masses are not counted as solar glow.
+                const float sun_y = std::sin(glm::radians(elevation));
+                glUniform3f(glGetUniformLocation(program, "u_sunDirection"),
+                            -std::sqrt(1.0f - sun_y * sun_y),
+                            sun_y,
+                            0);
+                const auto reference = probe.draw();
+                glm::vec3 sun_band(0), opposite_band(0);
+                for (std::size_t i = 0; i < 16; ++i) {
+                    sun_band += glm::vec3(pixels[i] - reference[i]) / 32.0f;
+                    opposite_band += glm::vec3(pixels[i + 16] - reference[i + 16]) / 32.0f;
+                }
+                const glm::vec3 excess = sun_band - opposite_band;
+                const float excess_luma = SkyProbeLuma(excess);
+                SCOPED_TRACE(::testing::Message() << "sun=" << elevation << " coverage=" << coverage
+                                                  << " lut=" << use_lut);
+                if (elevation == -25.0f) {
+                    EXPECT_LT(std::abs(excess_luma), 0.5f / 255.0f);
+                } else {
+                    const float chroma = std::max({excess.r, excess.g, excess.b}) -
+                                         std::min({excess.r, excess.g, excess.b});
+                    EXPECT_GT(excess_luma, 1.0f / 255.0f);
+                    EXPECT_GT(chroma, 0.5f * excess_luma);
+                    if (elevation == -12.0f) {
+                        EXPECT_GT(excess.b, excess.r);
+                    } else {
+                        EXPECT_GT(excess.r, excess.b);
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Issue 1518 probe: every pixel of a draw looks at one azimuth (u_probe.z) and at
+// sin(elevation) = u_probe.x + pixel * u_probe.y, through the complete shipping dome.
+void CompileSkyHorizonProbe(GLuint& program) {
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    float y = u_probe.x + floor(gl_FragCoord.x) * u_probe.y;
+    float az = u_probe.z;
+    WorldPos = vec3(sqrt(1.0 - y * y) * cos(az), y, sqrt(1.0 - y * y) * sin(az));
+    skyDomeMain();
+})",
+                              program);
+}
+
+// The sun sits at azimuth 0 (+X). The aurora gate is the CPU value from SkyboxPass.
+void SetSkyHorizonSun(GLuint program, float degrees) {
+    SetSkyProbeSun(program, degrees);
+    glUniform1f(glGetUniformLocation(program, "u_auroraStrength"),
+                glm::smoothstep(-0.22f, -0.42f, std::sin(glm::radians(degrees))));
+}
+
+// Mean display colour of 32 elevation rows (sin elevation first_y + row * step_y) over
+// `azimuths` evenly spaced azimuths starting at az_begin and covering az_span radians.
+std::array<glm::vec3, FullscreenFloatProbe::width>
+SkyHorizonRowMeans(GLuint program,
+                   const FullscreenFloatProbe& probe,
+                   float first_y,
+                   float step_y,
+                   float az_begin,
+                   float az_span,
+                   int azimuths) {
+    std::array<glm::vec3, FullscreenFloatProbe::width> rows{};
+    for (int index = 0; index < azimuths; ++index) {
+        const float az =
+            az_begin + az_span * (static_cast<float>(index) + 0.5f) / static_cast<float>(azimuths);
+        glUniform4f(glGetUniformLocation(program, "u_probe"), first_y, step_y, az, 0);
+        const auto pixels = probe.draw();
+        for (std::size_t row = 0; row < rows.size(); ++row) {
+            for (int channel = 0; channel < 3; ++channel) {
+                EXPECT_TRUE(std::isfinite(pixels[row][channel]));
+            }
+            rows[row] += glm::vec3(pixels[row]) / static_cast<float>(azimuths);
+        }
+    }
+    return rows;
+}
+
+glm::vec3 MeanOfRows(const std::array<glm::vec3, FullscreenFloatProbe::width>& rows) {
+    glm::vec3 total(0);
+    for (const glm::vec3& row : rows) {
+        total += row / static_cast<float>(rows.size());
+    }
+    return total;
+}
+
+// Row-to-row hard band rule. step_i is the luma change between rows i and i+1. A step
+// breaks the rule when it exceeds twice the largest neighbouring step (two rows either
+// side, where they exist) plus a quarter of an 8-bit level of slack for flat gradients.
+// Returns the worst excess over that limit; a result at or below zero obeys the rule.
+float WorstSingleRowStepExcess(const std::vector<float>& luma) {
+    std::vector<float> steps;
+    for (std::size_t row = 1; row < luma.size(); ++row) {
+        steps.push_back(std::abs(luma[row] - luma[row - 1]));
+    }
+    float worst = -1.0f;
+    for (std::size_t index = 0; index < steps.size(); ++index) {
+        float neighbours = 0.0f;
+        for (int offset = -2; offset <= 2; ++offset) {
+            const auto other = static_cast<std::ptrdiff_t>(index) + offset;
+            if (offset != 0 && other >= 0 && other < static_cast<std::ptrdiff_t>(steps.size())) {
+                neighbours = std::max(neighbours, steps[static_cast<std::size_t>(other)]);
+            }
+        }
+        worst = std::max(worst, steps[index] - (2.0f * neighbours + 0.25f / 255.0f));
+    }
+    return worst;
+}
+
+TEST(RenderSmokeTest, SkyDomeRowStepRuleFlagsOnlyAnIsolatedHardBand) {
+    std::vector<float> ramp;
+    for (int row = 0; row < 32; ++row) {
+        ramp.push_back(0.105f - 0.2f / 255.0f * static_cast<float>(row));
+    }
+    EXPECT_LE(WorstSingleRowStepExcess(ramp), 0.0f) << "a smooth ramp has no hard step";
+    std::vector<float> banded = ramp;
+    for (std::size_t row = 20; row < banded.size(); ++row) {
+        banded[row] += 2.0f / 255.0f;
+    }
+    EXPECT_GT(WorstSingleRowStepExcess(banded), 1.0f / 255.0f)
+        << "a two-level step at the horizon row must be reported";
+}
+
+// Issue 1518, first item. The dome composes only the night floor while the sun is below
+// -18 degrees, so the horizon band at -28, -20 and -18 degrees must match the one at -40.
+// The probe is exact: repeated renders agree to the last bit and the -60 degree render
+// agrees with the -40 degree one to 1e-6, so the allowance is the 8-bit display
+// quantum, half a level (0.5 / 255). Measured on the shipped shader, the worst excess
+// over the -40 degree band is 0; the -12 degree twilight sky is 0.026 (6.6 levels)
+// brighter, and a leaked twilight term at -28 degrees is checked below.
+TEST(RenderSmokeTest, SkyDomeHorizonBandStaysAtTheNightFloorBelowAstronomicalTwilight) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyHorizonProbe(program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    // A bright neutral daylight LUT exposes any daylight leak below the horizon.
+    probe.texture(0, {glm::vec4(20.0f)});
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    constexpr float tolerance = 0.5f / 255.0f;
+    for (const int use_lut : {0, 1}) {
+        glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), use_lut);
+        for (const float coverage : {0.0f, 0.45f}) {
+            glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+            // Band: sin elevation 0 to 0.155 (about 9 degrees), 64 azimuths round the dome.
+            const auto band = [&](float degrees) {
+                SetSkyHorizonSun(program, degrees);
+                return SkyProbeLuma(MeanOfRows(
+                    SkyHorizonRowMeans(program, probe, 0.0f, 0.005f, 0.0f, 6.2831853f, 64)));
+            };
+            SCOPED_TRACE(::testing::Message() << "lut=" << use_lut << " coverage=" << coverage);
+            const float reference = band(-40.0f);
+            EXPECT_GT(reference, 0.05f) << "the night dome must not be trivially black";
+            EXPECT_NEAR(band(-40.0f), reference, 1e-6f);
+            EXPECT_NEAR(band(-60.0f), reference, 1e-6f);
+            for (const float elevation : {-28.0f, -20.0f, -18.0f}) {
+                SCOPED_TRACE(::testing::Message() << "sun=" << elevation);
+                EXPECT_LE(band(elevation) - reference, tolerance)
+                    << "grey glow on the horizon while the sun is below astronomical twilight";
+            }
+            // Detector self-check: the CPU twilight uniforms the shader would receive from a
+            // leaking model must be visible to this measurement at -28 degrees.
+            SetSkyHorizonSun(program, -28.0f);
+            glUniform1f(glGetUniformLocation(program, "u_skyTwilight"), 0.25f);
+            glUniform1f(glGetUniformLocation(program, "u_skyTwilightWarmth"), 0.0f);
+            const float leaked = SkyProbeLuma(
+                MeanOfRows(SkyHorizonRowMeans(program, probe, 0.0f, 0.005f, 0.0f, 6.2831853f, 64)));
+            EXPECT_GT(leaked - reference, 4.0f * tolerance);
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Issue 1518, second item. Through nautical (-12 to -6 degrees) and civil twilight the
+// horizon under the sun is brighter and warmer (higher R/B) than the one 180 degrees
+// away, and the R/B ratio under the sun only grows as the sun rises: cool, then warm.
+// Both bands are 40 degrees wide and cover sin elevation 0.01 to 0.10. The sky-view LUT
+// is zero so the probe isolates the twilight model; the last two degrees below the
+// horizon belong to the daylight hand-over and are covered by the tests above and below.
+TEST(RenderSmokeTest, SkyDomeDawnGradientIsCoolThenWarmTowardTheSun) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyHorizonProbe(program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    probe.texture(0, {glm::vec4(0)});
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    for (const int use_lut : {0, 1}) {
+        glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), use_lut);
+        for (const float coverage : {0.0f, 0.45f}) {
+            glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+            SCOPED_TRACE(::testing::Message() << "lut=" << use_lut << " coverage=" << coverage);
+            float previous_ratio = 0.0f;
+            for (const float elevation :
+                 {-14.0f, -12.0f, -11.0f, -9.0f, -7.0f, -6.0f, -5.0f, -3.0f}) {
+                SCOPED_TRACE(::testing::Message() << "sun=" << elevation);
+                SetSkyHorizonSun(program, elevation);
+                const glm::vec3 sun = MeanOfRows(
+                    SkyHorizonRowMeans(program, probe, 0.01f, 0.003f, -0.349f, 0.698f, 16));
+                const glm::vec3 away = MeanOfRows(SkyHorizonRowMeans(
+                    program, probe, 0.01f, 0.003f, 3.1416f - 0.349f, 0.698f, 16));
+                const float sun_ratio = sun.r / sun.b;
+                const float away_ratio = away.r / away.b;
+                if (elevation >= -12.0f) {
+                    EXPECT_GT(SkyProbeLuma(sun), 1.1f * SkyProbeLuma(away));
+                    EXPECT_GT(sun_ratio, 1.05f * away_ratio)
+                        << "the sun side must be warmer than the opposite horizon";
+                }
+                EXPECT_GT(sun_ratio, previous_ratio + 0.005f)
+                    << "the sun-side horizon must only warm as the sun rises";
+                previous_ratio = sun_ratio;
+                if (elevation == -12.0f) {
+                    EXPECT_LT(sun.r, sun.b) << "nautical twilight begins cool";
+                }
+                if (elevation >= -6.0f) {
+                    EXPECT_GT(sun.r, sun.b) << "civil twilight is warm";
+                }
+            }
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+// Issue 1518, third item. Sun at -40 degrees: per-row mean luma over 128 azimuths for 32
+// rows from sin elevation -0.16 to 0.088 (row 20 is the horizon line), checked with
+// WorstSingleRowStepExcess. The window stops below the aurora feather (which starts at
+// 0.12 and is real structure). Measured on the shipped shader the row steps are 0.12 to
+// 0.24 of an 8-bit level and each is within 15 percent of its neighbours.
+TEST(RenderSmokeTest, SkyDomeNightHorizonRowsHaveNoSingleRowStep) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyHorizonProbe(program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    probe.texture(0, {glm::vec4(20.0f)});
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    for (const int use_lut : {0, 1}) {
+        glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), use_lut);
+        for (const float coverage : {0.0f, 0.45f}) {
+            glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+            SCOPED_TRACE(::testing::Message() << "lut=" << use_lut << " coverage=" << coverage);
+            SetSkyHorizonSun(program, -40.0f);
+            const auto rows =
+                SkyHorizonRowMeans(program, probe, -0.16f, 0.008f, 0.0f, 6.2831853f, 128);
+            std::vector<float> luma;
+            for (const glm::vec3& row : rows) {
+                luma.push_back(SkyProbeLuma(row));
+            }
+            EXPECT_GT(luma[20], 0.05f) << "the horizon row must be a lit night sky";
+            EXPECT_LE(WorstSingleRowStepExcess(luma), 0.0f)
+                << "a hard band crosses the night horizon";
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+TEST(RenderSmokeTest, SkyDomeLegacyFallbackMatchesLutPathAtTwilightAndNight) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    int pixel = int(gl_FragCoord.x);
+    float az = float(pixel % 8) * (2.0 * PI_SKY / 8.0);
+    const float elevations[4] = float[4](-0.1, 0.0, 0.45, 0.9);
+    float y = elevations[pixel / 8];
+    WorldPos = vec3(sqrt(1.0 - y * y) * cos(az), y,
+                    sqrt(1.0 - y * y) * sin(az));
+    skyDomeMain();
+})",
+                              program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    // Bright neutral daylight exposes any leak below the horizon. Each draw
+    // covers eight azimuths at four elevations, including the horizon and upper dome.
+    probe.texture(0, {glm::vec4(20.0f)});
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    glUniform1f(glGetUniformLocation(program, "u_atmosDensity"), 1.0f);
+    glUniform1f(glGetUniformLocation(program, "u_skyExposure"), 1.0f);
+    glUniform1f(glGetUniformLocation(program, "u_auroraStrength"), 0.0f);
+    // Fixed bounds: 7 sun elevations x 2 coverages x 2 moon states x 2 paths,
+    // with 32 float pixels per draw and no image-sized allocations.
+    for (const float elevation : {-25.0f, -18.0f, -12.0f, -8.0f, -6.0f, -4.0f, -2.0f}) {
+        for (const float coverage : {0.0f, 0.85f}) {
+            glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
+            for (const bool moon_above : {false, true}) {
+                SetSkyProbeSun(program, elevation);
+                if (moon_above) {
+                    glUniform3f(glGetUniformLocation(program, "u_moonDirection"), 0.6f, 0.8f, 0.0f);
+                }
+                SCOPED_TRACE(::testing::Message() << "sun=" << elevation << " coverage=" << coverage
+                                                  << " moon=" << (moon_above ? "above" : "below"));
+                glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), 1);
+                const auto lut_pixels = probe.draw();
+                glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), 0);
+                const auto legacy_pixels = probe.draw();
+                float mean_luma = 0.0f;
+                for (std::size_t pixel_index = 0; pixel_index < lut_pixels.size(); ++pixel_index) {
+                    SCOPED_TRACE(::testing::Message() << "pixel=" << pixel_index);
+                    for (int channel = 0; channel < 4; ++channel) {
+                        EXPECT_LT(std::abs(lut_pixels[pixel_index][channel] -
+                                           legacy_pixels[pixel_index][channel]),
+                                  1.0f / 255.0f)
+                            << "channel=" << channel;
+                    }
+                    mean_luma += SkyProbeLuma(glm::vec3(lut_pixels[pixel_index])) /
+                                 static_cast<float>(lut_pixels.size());
+                }
+                if (elevation == -25.0f) {
+                    EXPECT_GT(mean_luma, 0.02f) << "the night dome must not be trivially black";
+                }
+            }
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+TEST(RenderSmokeTest, SkyDomeAuroraHasSoftPanelsThroughoutTheAzimuth) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeProbe(R"(
+void main() {
+    float az = (u_probe.x + floor(gl_FragCoord.x)) * (2.0 * PI_SKY / 4096.0) - PI_SKY;
+    float y = 0.45;
+    vec3 view = vec3(sqrt(1.0 - y * y) * cos(az), y,
+                     sqrt(1.0 - y * y) * sin(az));
+    FragColor = vec4(renderAurora(view, 0.0), 1.0);
+})",
+                        program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    glUniform1f(glGetUniformLocation(program, "u_auroraStrength"), 1.0f);
+    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 0.2f);
+    float largest_step = 0, brightest = 0;
+    for (const float time : {0.0f, 37.0f, 123.0f, 400.0f, 911.0f, 2750.0f}) {
+        glUniform1f(glGetUniformLocation(program, "u_time"), time);
+        float first = 0, previous = 0;
+        // 128 bounded batches cover every adjacent pair, including the wrap.
+        for (int offset = 0; offset < 4096; offset += FullscreenFloatProbe::width) {
+            glUniform4f(
+                glGetUniformLocation(program, "u_probe"), static_cast<float>(offset), 0, 0, 0);
+            const auto pixels = probe.draw();
+            for (std::size_t i = 0; i < pixels.size(); ++i) {
+                const float luma = SkyProbeLuma(glm::vec3(pixels[i]));
+                brightest = std::max(brightest, luma);
+                if (offset == 0 && i == 0) {
+                    first = luma;
+                } else {
+                    largest_step = std::max(largest_step, std::abs(luma - previous));
+                }
+                previous = luma;
+            }
+        }
+        largest_step = std::max(largest_step, std::abs(first - previous));
+    }
+    EXPECT_GT(brightest, 0.02f);
+    // CPU evaluation of the base shader gives 0.00203411 at time 400,
+    // column 3302/4096; periodic noise and panels give a CPU maximum of 0.00153877.
+    EXPECT_LT(largest_step, 0.0019f) << "adjacent-column aurora luma step";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
 }
 
 // A reduced-resolution G-buffer silhouette moves between depth texels across
@@ -3720,6 +4755,76 @@ TEST(RenderSmokeTest, LightningChannelAndGlowRespectReversedSceneDepthAndRidges)
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+TEST(RenderSmokeTest, LightningGroundBloomRespectsSceneDepth) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    const auto vertex = (SourceRoot() / "res/shaders/lightning_overlay.vert").string();
+    const auto fragment = (SourceRoot() / "res/shaders/lightning_overlay.frag").string();
+    Luminumbra::Rendering::Shader shader(vertex.c_str(), fragment.c_str());
+    ASSERT_TRUE(shader.IsValid());
+    FullscreenFloatProbe probe;
+    shader.use();
+    shader.setInt("u_scene", 0);
+    shader.setInt("u_sceneDepth", 1);
+    shader.setVec2("u_jitter_ndc", {0, 0});
+    shader.setInt("u_active", 1);
+    shader.setFloat("u_pulse", 1);
+    shader.setFloat("u_aspect", 1);
+    shader.setInt("u_boltCount", 0);
+    shader.setInt("u_flashCount", 0);
+    constexpr int touchdown_pixel = FullscreenFloatProbe::width / 2;
+    const float touchdown_ndc =
+        (static_cast<float>(touchdown_pixel) + 0.5f) * 2.0f / FullscreenFloatProbe::width - 1.0f;
+    shader.setVec2("u_groundNdc", {touchdown_ndc, 0});
+    probe.texture(0, {glm::vec4(0.1f, 0.1f, 0.1f, 1)});
+    for (float far_plane : {3200.0f, 17408.0f}) {
+        const auto projection =
+            Luminumbra::Rendering::ReversedZPerspective(glm::radians(70.0f), 1.0f, 0.1f, far_plane);
+        shader.setMat4("u_gbufferInverseProjection", glm::inverse(projection));
+        const auto depth_at = [&](float distance) {
+            const glm::vec4 clip = projection * glm::vec4(0, 0, -distance, 1);
+            return clip.z / clip.w;
+        };
+        shader.setFloat("u_groundInverseDepth", 1.0f / 1000.0f);
+        shader.setFloat("u_groundFlash", 0);
+        probe.texture(1, {glm::vec4(0)});
+        const auto baseline = probe.draw();
+        shader.setFloat("u_groundFlash", 1);
+        const auto sky = probe.draw();
+        EXPECT_GT(sky[touchdown_pixel].r, baseline[touchdown_pixel].r + 0.5f);
+        // A foreground ridge hides the entire bloom, including the wash.
+        probe.texture(1, {glm::vec4(depth_at(25))});
+        const auto occluded = probe.draw();
+        probe.texture(1, {glm::vec4(depth_at(1000))});
+        const auto equal_depth = probe.draw();
+        shader.setFloat("u_groundInverseDepth", 0);
+        probe.texture(1, {glm::vec4(depth_at(25))});
+        const auto capture = probe.draw();
+        for (std::size_t i = 0; i < sky.size(); ++i) {
+            EXPECT_EQ(occluded[i], baseline[i]);
+            for (int channel = 0; channel < 3; ++channel) {
+                EXPECT_NEAR(equal_depth[i][channel], sky[i][channel], 0.0001f);
+            }
+            EXPECT_EQ(capture[i], sky[i]);
+        }
+        // Depth away from touchdown must not carve up an otherwise visible bloom.
+        shader.setFloat("u_groundInverseDepth", 1.0f / 1000.0f);
+        std::vector<glm::vec4> ridge_depth(FullscreenFloatProbe::width, glm::vec4(depth_at(25)));
+        ridge_depth[touchdown_pixel] = glm::vec4(0);
+        probe.texture(1, ridge_depth);
+        const auto visible_touchdown = probe.draw();
+        std::fill(ridge_depth.begin(), ridge_depth.end(), glm::vec4(0));
+        ridge_depth[touchdown_pixel] = glm::vec4(depth_at(25));
+        probe.texture(1, ridge_depth);
+        const auto hidden_touchdown = probe.draw();
+        for (std::size_t i = 0; i < sky.size(); ++i) {
+            EXPECT_EQ(visible_touchdown[i], sky[i]);
+            EXPECT_EQ(hidden_touchdown[i], baseline[i]);
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 TEST(RenderSmokeTest, LightningOverlayUploadsCurrentProjectionJitter) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -3739,6 +4844,7 @@ TEST(RenderSmokeTest, LightningOverlayUploadsCurrentProjectionJitter) {
     Luminumbra::Rendering::LightningRenderState lightning;
     lightning.active = true;
     lightning.pulse_intensity = 1;
+    lightning.ground_inverse_depth = 1.0f / 1000.0f;
     Luminumbra::Rendering::RenderContext ctx;
     ctx.screen_width = FullscreenFloatProbe::width;
     ctx.screen_height = 1;
@@ -3760,6 +4866,11 @@ TEST(RenderSmokeTest, LightningOverlayUploadsCurrentProjectionJitter) {
             glm::vec2 uploaded(0);
             glGetUniformfv(overlay, location, &uploaded.x);
             EXPECT_EQ(uploaded, jitter);
+            const GLint ground_location = glGetUniformLocation(overlay, "u_groundInverseDepth");
+            ASSERT_GE(ground_location, 0);
+            float uploaded_ground_depth = 0;
+            glGetUniformfv(overlay, ground_location, &uploaded_ground_depth);
+            EXPECT_FLOAT_EQ(uploaded_ground_depth, lightning.ground_inverse_depth);
         }
     }
     lighting.destroy_lighting_fbo(registry);
@@ -6713,6 +7824,975 @@ TEST(RenderSmokeTest, FarWorldOwnedUploadIndexedSubmissionAndRelativeOrigin) {
 
 namespace {
 using namespace Luminumbra::Rendering;
+
+// A bounded 96x96 position target and sentinel bindings shared by pool tests.
+class TilePoolPixelProbe {
+public:
+    ~TilePoolPixelProbe() {
+        glBindVertexArray(0);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, 0);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, 0);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+        glDeleteVertexArrays(1, &sentinel_vao_);
+        glDeleteBuffers(1, &sentinel_);
+        glUseProgram(0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteTextures(1, &lut_);
+        glDeleteTextures(1, &position_);
+        glDeleteFramebuffers(1, &fbo_);
+        glDeleteProgram(program_);
+    }
+    bool Initialize() {
+        program_ = LinkProgram({"g_buffer", "g_buffer.vert", "g_buffer.frag"});
+        if (!program_)
+            return false;
+        glGenFramebuffers(1, &fbo_);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+        glGenTextures(1, &position_);
+        glBindTexture(GL_TEXTURE_2D, position_);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, kEdge, kEdge, 0, GL_RGBA, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, position_, 0);
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+            return false;
+        const std::array<float, 16> pixels{0, .8f, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 0};
+        glGenTextures(1, &lut_);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, lut_);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 1, 4, 0, GL_RGBA, GL_FLOAT, pixels.data());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glUseProgram(program_);
+        SetMat3Identity(program_, "u_normalViewMatrix");
+        SetMat3Identity(program_, "normalMatrix");
+        SetMat4Identity(program_, "model");
+        SetMat4Identity(program_, "view");
+        const auto projection = Luminumbra::Rendering::ReversedZPerspective(
+            glm::radians(60.0f), 1, .1f, Luminumbra::World::kFarPlaneMeters);
+        glUniformMatrix4fv(Location("projection"), 1, GL_FALSE, &projection[0][0]);
+        glUniform1i(Location("u_farWorldLadder"), 1);
+        glUniform1i(Location("u_useInstanceOrigin"), 0);
+        glUniform1f(Location("u_farOuterRadius"), 16384);
+        glUniform1i(Location("u_forceFlat"), 1);
+        glUniform1i(Location("u_materialLUT"), 0);
+        for (const char* name : {"u_terrainTextures",
+                                 "u_terrainNormals",
+                                 "u_terrainRoughness",
+                                 "u_skinnedTextures",
+                                 "u_staticNormals",
+                                 "u_staticSurface"})
+            glUniform1i(Location(name), 1);
+        glUniform3i(Location("u_farOriginChunk"), 0, 0, 0);
+        glUniform3f(Location("u_farOriginRemainder"), 0, 0, 0);
+        glDisable(GL_BLEND);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_DEPTH_TEST);
+        glViewport(0, 0, kEdge, kEdge);
+        glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &alignment_);
+        if (alignment_ <= 0 || alignment_ > 256)
+            return false;
+        glCreateBuffers(1, &sentinel_);
+        glNamedBufferStorage(sentinel_,
+                             2 * static_cast<GLsizeiptr>(alignment_) + 256,
+                             nullptr,
+                             GL_DYNAMIC_STORAGE_BIT);
+        glCreateVertexArrays(1, &sentinel_vao_);
+        glBindVertexArray(sentinel_vao_);
+        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, sentinel_);
+        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 5, sentinel_, alignment_, 256);
+        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 6, sentinel_, 2 * alignment_, 128);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, sentinel_);
+        return glGetError() == GL_NO_ERROR;
+    }
+    std::uint64_t alignment() const {
+        return static_cast<std::uint64_t>(alignment_);
+    }
+    void ExpectRestored() const {
+        GLint vao = 0, generic = 0, indirect = 0;
+        glGetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &indirect);
+        EXPECT_EQ(static_cast<GLuint>(indirect), sentinel_);
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+        glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &generic);
+        EXPECT_EQ(static_cast<GLuint>(vao), sentinel_vao_);
+        EXPECT_EQ(static_cast<GLuint>(generic), sentinel_);
+        for (GLuint binding = 5; binding <= 6; ++binding) {
+            GLint buffer = 0;
+            GLint64 start = 0, size = 0;
+            glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, binding, &buffer);
+            glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, binding, &start);
+            glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, binding, &size);
+            EXPECT_EQ(static_cast<GLuint>(buffer), sentinel_);
+            EXPECT_EQ(start, static_cast<GLint64>(binding - 4) * alignment_);
+            EXPECT_EQ(size, binding == 5 ? 256 : 128);
+        }
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+    std::vector<float> Draw(FarVolumeGlDriver& driver,
+                            std::span<const std::unique_ptr<FarVolumeGpuAllocation>> allocations,
+                            bool owned) {
+        // These cells cover only the first plane. Other planes must reconstruct
+        // their own constant Z from their tile-local indexed vertices.
+        const std::array<FarWorldLiveCell, 4> cells{
+            {{-1, -1, 0, 1}, {-1, 0, 0, 1}, {0, -1, 0, 1}, {0, 0, 0, 1}}};
+        glUniform1i(Location("u_farLiveCellCount"), owned ? static_cast<GLint>(cells.size()) : 0);
+        if (owned && !driver.BindLiveOwnership(cells)) {
+            ADD_FAILURE() << "Ownership publication refused";
+            return {};
+        }
+        const GLfloat clear[4] = {0, 0, 0, 0};
+        glClearBufferfv(GL_COLOR, 0, clear);
+        for (std::size_t i = 0; i < allocations.size(); ++i) {
+            const auto shift = (static_cast<float>(i) - 1.0f) * 60.0f;
+            glUniform3f(Location("u_farRelativeOrigin"), shift, 0, -216);
+            glUniform3f(Location("u_farWorldOrigin"), shift, 0, -216);
+            EXPECT_TRUE(DrawFarVolumeGpu(*allocations[i], driver));
+        }
+        if (owned)
+            driver.UnbindLiveOwnership();
+        ExpectRestored();
+        std::vector<float> result(static_cast<std::size_t>(kEdge * kEdge * 4));
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glReadPixels(0, 0, kEdge, kEdge, GL_RGBA, GL_FLOAT, result.data());
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return result;
+    }
+    void UseFarDrawRecords(bool enabled) const {
+        glUniform1i(Location("u_farUseRecords"), enabled ? 1 : 0);
+    }
+    void PrepareRecordDraw(bool owned) const {
+        UseFarDrawRecords(true);
+        glUniform1i(Location("u_farLiveCellCount"), owned ? 4 : 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+        const GLfloat clear[4] = {0, 0, 0, 0};
+        glClearBufferfv(GL_COLOR, 0, clear);
+    }
+    std::vector<float> ReadRecordPixels() const {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+        // The fixed target bounds every readback to 96 * 96 RGBA floats.
+        std::vector<float> result(static_cast<std::size_t>(kEdge * kEdge * 4));
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glReadPixels(0, 0, kEdge, kEdge, GL_RGBA, GL_FLOAT, result.data());
+        // Leave pending errors for the driver's end-of-pass drain.
+        return result;
+    }
+
+private:
+    GLint Location(const char* name) const {
+        return glGetUniformLocation(program_, name);
+    }
+    static constexpr int kEdge = 96;
+    GLuint program_ = 0, fbo_ = 0, position_ = 0, lut_ = 0, sentinel_ = 0, sentinel_vao_ = 0;
+    GLint alignment_ = 0;
+};
+
+std::array<FarVolumeRenderMesh, 3> TilePoolMeshes() {
+    std::array<FarVolumeRenderMesh, 3> meshes;
+    for (std::size_t i = 0; i < meshes.size(); ++i) {
+        auto& mesh = meshes[i];
+        mesh.content = Luminumbra::World::FarVolumeContent::Mixed;
+        const auto plane = static_cast<float>(i) * 16.0f;
+        mesh.vertices = {{{-18, -18, plane}, {0, 0, 1}, 1},
+                         {{18, -18, plane}, {0, 0, 1}, 1},
+                         {{0, 18, plane}, {0, 0, 1}, 1}};
+        mesh.indices = {0, 1, 2};
+        if (i > 0) {
+            mesh.vertices.insert(mesh.vertices.begin(), {{512, 512, -64}, {0, 0, 1}, 1});
+            mesh.indices = {3, 1, 2};
+        }
+        if (i == 2) {
+            mesh.vertices.push_back({{18, 18, plane}, {0, 0, 1}, 1});
+            mesh.indices = {3, 1, 2, 3, 2, 4};
+        }
+    }
+    return meshes;
+}
+
+void ExpectIdenticalTilePixels(const std::vector<float>& actual,
+                               const std::vector<float>& expected) {
+    ASSERT_FALSE(actual.empty());
+    ASSERT_EQ(actual.size(), expected.size());
+    EXPECT_EQ(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)), 0);
+    std::size_t covered = 0;
+    for (std::size_t i = 2; i < expected.size(); i += 4)
+        covered += expected[i] != 0 ? 1u : 0u;
+    EXPECT_GT(covered, 0u);
+}
+void ExpectFarDrawRecordStorage(GLint record_buffer, GLint instance_buffer) {
+    GLint64 record_bytes = 0, instance_bytes = 0;
+    GLint command_buffer = 0;
+    glGetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &command_buffer);
+    ASSERT_GT(command_buffer, 0);
+    GLint64 command_bytes = 0;
+    glGetNamedBufferParameteri64v(
+        static_cast<GLuint>(command_buffer), GL_BUFFER_SIZE, &command_bytes);
+    EXPECT_EQ(command_bytes, 512 * 20);
+    glGetNamedBufferParameteri64v(
+        static_cast<GLuint>(record_buffer), GL_BUFFER_SIZE, &record_bytes);
+    glGetNamedBufferParameteri64v(
+        static_cast<GLuint>(instance_buffer), GL_BUFFER_SIZE, &instance_bytes);
+    EXPECT_EQ(record_bytes, kFarDrawRecordCapacity * sizeof(FarDrawRecord));
+    EXPECT_EQ(record_bytes, 57344);
+    EXPECT_EQ(instance_bytes, kFarDrawRecordCapacity * sizeof(std::uint32_t));
+    std::array<std::uint32_t, kFarDrawRecordCapacity> instance_indices{};
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(instance_buffer));
+    glGetBufferSubData(
+        GL_SHADER_STORAGE_BUFFER, 0, sizeof(instance_indices), instance_indices.data());
+    for (std::size_t i = 0; i < instance_indices.size(); ++i) {
+        EXPECT_EQ(instance_indices[i], i);
+    }
+}
+void ExpectFarDrawRecord(const FarDrawRecord& actual,
+                         const FarDrawRecordValues& values,
+                         const FarVolumePoolSlot& slot,
+                         std::int32_t arrival_eligible) {
+    const FarDrawRecord expected{
+        .relative_origin = values.relative_origin,
+        .arrival_eligible = arrival_eligible,
+        .world_origin = values.world_origin,
+        .vertex_word_base = static_cast<std::uint32_t>(slot.vertex_offset / sizeof(std::uint32_t)),
+        .origin_chunk = values.origin_chunk,
+        .index_base = static_cast<std::uint32_t>(slot.index_offset / sizeof(std::uint32_t)),
+        .origin_remainder = values.origin_remainder,
+        .reserved = 0,
+        .child_local_y_spans = values.child_local_y_spans,
+        .tier_values = values.tier_values};
+    EXPECT_EQ(std::memcmp(&actual, &expected, sizeof(expected)), 0);
+}
+void FillFarDrawRecordStore(FarVolumeGlDriver& driver,
+                            const FarVolumePoolSlot& first_slot,
+                            const FarDrawRecordValues& values,
+                            std::int32_t index_count,
+                            std::uint32_t& record_index) {
+    EXPECT_FALSE(driver.UploadFarDrawRecords());
+    EXPECT_FALSE(driver.AppendFarDrawRecord(first_slot, values, index_count, record_index));
+    EXPECT_EQ(record_index, 1234u);
+    ASSERT_TRUE(driver.BeginFarDrawRecords());
+    EXPECT_FALSE(driver.AppendFarDrawRecord({}, values, 3, record_index));
+    EXPECT_EQ(record_index, 1234u);
+    for (std::size_t i = 0; i < kFarDrawRecordCapacity; ++i) {
+        ASSERT_TRUE(driver.AppendFarDrawRecord(first_slot, values, index_count, record_index));
+        EXPECT_EQ(record_index, i);
+        auto invalid_index = record_index;
+        EXPECT_FALSE(driver.AppendFarDrawRecord(first_slot, values, 0, invalid_index));
+        EXPECT_EQ(invalid_index, record_index);
+        EXPECT_FALSE(
+            driver.AppendFarDrawRecord(first_slot, values, index_count + 1, invalid_index));
+        EXPECT_EQ(invalid_index, record_index);
+    }
+    EXPECT_FALSE(driver.AppendFarDrawRecord(first_slot, values, index_count, record_index));
+    EXPECT_EQ(record_index, kFarDrawRecordCapacity - 1);
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+}
+
+// Extra sentinels for state outside TilePoolPixelProbe's existing contract.
+class FarDrawRecordStateProbe {
+public:
+    ~FarDrawRecordStateProbe() {
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, kFarDrawRecordBinding, 0);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, 0);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+        glDeleteBuffers(1, &sentinel_);
+    }
+    void Initialize(const TilePoolPixelProbe& probe) {
+        alignment_ = static_cast<GLintptr>(probe.alignment());
+        GLint generic = 0;
+        glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &generic);
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program_);
+        glCreateBuffers(1, &sentinel_);
+        // Probe initialization bounds alignment to 256, so storage is at most 768 bytes.
+        glNamedBufferStorage(sentinel_, 2 * alignment_ + 256, nullptr, 0);
+        glBindBuffer(GL_ARRAY_BUFFER, sentinel_);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sentinel_);
+        glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &element_);
+        glBindBufferRange(
+            GL_SHADER_STORAGE_BUFFER, kFarDrawRecordBinding, sentinel_, alignment_, 128);
+        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 7, sentinel_, 2 * alignment_, 256);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(generic));
+        ASSERT_NE(sentinel_, 0u);
+        ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    }
+    void ExpectRestored() const {
+        GLint array_buffer = 0, element = 0, program = 0;
+        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &array_buffer);
+        glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &element);
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        EXPECT_EQ(static_cast<GLuint>(array_buffer), sentinel_);
+        EXPECT_EQ(element, element_);
+        EXPECT_EQ(program, program_);
+        for (const GLuint binding : {kFarDrawRecordBinding, 7u}) {
+            GLint buffer = 0;
+            GLint64 start = 0, size = 0;
+            glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, binding, &buffer);
+            glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, binding, &start);
+            glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, binding, &size);
+            EXPECT_EQ(static_cast<GLuint>(buffer), sentinel_);
+            EXPECT_EQ(start, binding == kFarDrawRecordBinding ? alignment_ : 2 * alignment_);
+            EXPECT_EQ(size, binding == kFarDrawRecordBinding ? 128 : 256);
+        }
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+
+private:
+    GLuint sentinel_ = 0;
+    GLintptr alignment_ = 0;
+    GLint program_ = 0, element_ = 0;
+};
+
+void StageTilePoolDrawRecords(
+    FarVolumeGlDriver& driver,
+    std::span<const std::unique_ptr<FarVolumeGpuAllocation>> allocations) {
+    ASSERT_EQ(allocations.size(), 3u);
+    ASSERT_TRUE(driver.BeginFarDrawRecords());
+    FarVolumePoolSlot previous{};
+    for (std::size_t i = 0; i < allocations.size(); ++i) {
+        const auto* tile = dynamic_cast<const FarVolumeGlAllocation*>(allocations[i].get());
+        ASSERT_NE(tile, nullptr);
+        ASSERT_TRUE(tile->pooled());
+        const auto slot = tile->pool_slot();
+        if (i > 0) {
+            ASSERT_GT(slot.vertex_offset, previous.vertex_offset);
+            ASSERT_GT(slot.index_offset, previous.index_offset);
+            ASSERT_GT(slot.vertex_offset, 0u);
+            ASSERT_GT(slot.index_offset, 0u);
+            ASSERT_GT(slot.base_vertex, 0);
+        }
+        previous = slot;
+        const auto shift = (static_cast<float>(i) - 1.0f) * 60.0f;
+        const FarDrawRecordValues values{.relative_origin = {shift, 0, -216},
+                                         .world_origin = {shift, 0, -216},
+                                         .origin_chunk = {},
+                                         .origin_remainder = {},
+                                         .child_local_y_spans = {},
+                                         .arrival_eligible = 0,
+                                         .tier_values = {0, 16384, 0, 0}};
+        std::uint32_t record_index = 1234;
+        ASSERT_TRUE(driver.AppendFarDrawRecord(slot, values, tile->index_count(), record_index));
+        EXPECT_EQ(record_index, i);
+    }
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+}
+
+void ExpectTilePoolPlanes(const std::vector<float>& pixels) {
+    ASSERT_EQ(pixels.size(), 96u * 96u * 4u);
+    const std::array<float, 3> planes{-216, -200, -184};
+    std::array<std::size_t, 3> covered{};
+    for (std::size_t i = 2; i < pixels.size(); i += 4) {
+        const auto depth = pixels[i];
+        if (depth == 0) {
+            continue;
+        }
+        std::size_t matches = 0;
+        for (std::size_t tile_index = 0; tile_index < planes.size(); ++tile_index) {
+            if (std::abs(depth - planes[tile_index]) <= .001f) {
+                ++covered[tile_index];
+                ++matches;
+            }
+        }
+        EXPECT_EQ(matches, 1u) << "Unexpected view-space Z at texel " << i / 4 << ": " << depth;
+    }
+    for (const auto count : covered) {
+        EXPECT_GT(count, 0u);
+    }
+}
+} // namespace
+
+TEST(RenderSmokeTest, FarDrawRecordsHaveFixedStorageAndUploadOnlyStagedPrefix) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    FarVolumeGlDriver driver({65536, 32768, 4});
+    EXPECT_FALSE(driver.FarDrawRecordsAvailable());
+    EXPECT_FALSE(driver.BeginFarDrawRecords());
+    const auto meshes = TilePoolMeshes();
+    auto first = UploadFarVolumeGpu(meshes[0], driver);
+    auto second = UploadFarVolumeGpu(meshes[1], driver);
+    const auto* first_tile = dynamic_cast<const FarVolumeGlAllocation*>(first.get());
+    const auto* second_tile = dynamic_cast<const FarVolumeGlAllocation*>(second.get());
+    ASSERT_NE(first_tile, nullptr);
+    ASSERT_NE(second_tile, nullptr);
+    ASSERT_TRUE(first_tile->pooled());
+    ASSERT_TRUE(second_tile->pooled());
+    const auto first_slot = first_tile->pool_slot();
+    const auto second_slot = second_tile->pool_slot();
+    ASSERT_GT(second_slot.vertex_offset, first_slot.vertex_offset);
+    ASSERT_GT(second_slot.index_offset, first_slot.index_offset);
+    ASSERT_TRUE(driver.FarDrawRecordsAvailable());
+    FarDrawRecordValues values{
+        .relative_origin = {1, 2, 3},
+        .world_origin = {4, 5, 6},
+        .origin_chunk = {-7, 8, -9},
+        .origin_remainder = {10, 11, 12},
+        .child_local_y_spans = {{{-13, 14}, {-15, 16}, {-17, 18}, {-19, 20}}},
+        .arrival_eligible = 1,
+        .tier_values = {512, 1040, 0, 2}};
+    std::uint32_t record_index = 1234;
+    ASSERT_NO_FATAL_FAILURE(FillFarDrawRecordStore(
+        driver, first_slot, values, first_tile->index_count(), record_index));
+    ASSERT_TRUE(driver.BindLiveOwnership({}));
+    driver.BindFarDrawRecordPass();
+    GLint record_buffer = 0, instance_buffer = 0, integer_attribute = 0, divisor = 0;
+    glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, kFarDrawRecordBinding, &record_buffer);
+    glGetVertexAttribiv(
+        kFarDrawRecordAttribute, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &instance_buffer);
+    glGetVertexAttribiv(
+        kFarDrawRecordAttribute, GL_VERTEX_ATTRIB_ARRAY_INTEGER, &integer_attribute);
+    glGetVertexAttribiv(kFarDrawRecordAttribute, GL_VERTEX_ATTRIB_ARRAY_DIVISOR, &divisor);
+    ASSERT_GT(record_buffer, 0);
+    ASSERT_GT(instance_buffer, 0);
+    EXPECT_EQ(integer_attribute, GL_TRUE);
+    EXPECT_EQ(divisor, 1);
+    ExpectFarDrawRecordStorage(record_buffer, instance_buffer);
+    std::array<FarDrawRecord, kFarDrawRecordCapacity> before{}, after{};
+    std::array<std::array<std::uint32_t, 5>, kFarDrawRecordCapacity> commands_before{},
+        commands_after{};
+    GLint command_buffer = 0;
+    glGetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &command_buffer);
+    glGetNamedBufferSubData(
+        static_cast<GLuint>(command_buffer), 0, sizeof(commands_before), commands_before.data());
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(record_buffer));
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(before), before.data());
+    EXPECT_FALSE(driver.BeginFarDrawRecords());
+    EXPECT_FALSE(driver.UploadFarDrawRecords());
+    EXPECT_FALSE(
+        driver.AppendFarDrawRecord(first_slot, values, first_tile->index_count(), record_index));
+    driver.UnbindLiveOwnership();
+    probe.ExpectRestored();
+    GLint restored_record_buffer = -1;
+    glGetIntegeri_v(
+        GL_SHADER_STORAGE_BUFFER_BINDING, kFarDrawRecordBinding, &restored_record_buffer);
+    EXPECT_EQ(restored_record_buffer, 0);
+
+    ASSERT_TRUE(driver.BeginFarDrawRecords());
+    values.relative_origin = {21, 22, 23};
+    ASSERT_TRUE(
+        driver.AppendFarDrawRecord(first_slot, values, first_tile->index_count(), record_index));
+    EXPECT_EQ(record_index, 0u);
+    const auto first_values = values;
+    values.arrival_eligible = 0;
+    values.tier_values = {1024, 2080, 1040, 4};
+    ASSERT_TRUE(
+        driver.AppendFarDrawRecord(second_slot, values, second_tile->index_count(), record_index));
+    EXPECT_EQ(record_index, 1u);
+    EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(second_slot, second_tile->index_count(), 1));
+    EXPECT_FALSE(driver.DrawOwnedFarDrawRecords());
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, static_cast<GLuint>(record_buffer));
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(after), after.data());
+    glGetNamedBufferSubData(
+        static_cast<GLuint>(command_buffer), 0, sizeof(commands_after), commands_after.data());
+    EXPECT_EQ(std::memcmp(commands_after.data() + 2,
+                          commands_before.data() + 2,
+                          (kFarDrawRecordCapacity - 2) * sizeof(commands_after[0])),
+              0);
+    for (std::size_t i = 0; i < 2; ++i) {
+        const auto& slot = i == 0 ? first_slot : second_slot;
+        const auto count = i == 0 ? first_tile->index_count() : second_tile->index_count();
+        const std::array<std::uint32_t, 5> expected{
+            static_cast<std::uint32_t>(count),
+            1,
+            static_cast<std::uint32_t>(slot.index_offset / sizeof(std::uint32_t)),
+            static_cast<std::uint32_t>(slot.base_vertex),
+            static_cast<std::uint32_t>(i)};
+        EXPECT_EQ(commands_after[i], expected);
+    }
+    // The remaining records were initialized by the full upload above. A short
+    // upload must preserve every byte after the two newly staged records.
+    EXPECT_EQ(std::memcmp(after.data() + 2,
+                          before.data() + 2,
+                          (kFarDrawRecordCapacity - 2) * sizeof(FarDrawRecord)),
+              0);
+    for (std::size_t i = 0; i < 2; ++i) {
+        ExpectFarDrawRecord(after[i],
+                            i == 0 ? first_values : values,
+                            i == 0 ? first_slot : second_slot,
+                            i == 0 ? 1 : 0);
+    }
+    // Also preserve a pre-existing indexed range, independently of the generic
+    // target. The first pass above covered the initially unbound case.
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER,
+                      kFarDrawRecordBinding,
+                      static_cast<GLuint>(record_buffer),
+                      static_cast<GLintptr>(probe.alignment()),
+                      sizeof(FarDrawRecord));
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    ASSERT_TRUE(driver.BindLiveOwnership({}));
+    // Capture must block even a detached diagnostic scope.
+    {
+        DiagnosticDrawTable table;
+        GBufferDiagnosticCapture capture(table);
+        EXPECT_FALSE(driver.BeginFarDrawRecords());
+        EXPECT_FALSE(driver.BindFarDrawRecordPass());
+        EXPECT_FALSE(driver.DrawOwnedFarDrawRecords());
+        EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(second_slot, second_tile->index_count(), 1));
+    }
+    driver.BindFarDrawRecordPass();
+    EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(second_slot, 0, 1));
+    EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(second_slot, second_tile->index_count() + 1, 1));
+    EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(second_slot, second_tile->index_count(), 2));
+    EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(first_slot, first_tile->index_count(), 1));
+    {
+        DiagnosticDrawTable table;
+        GBufferDiagnosticCapture capture(table);
+        EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(second_slot, second_tile->index_count(), 1));
+    }
+    // No pixel contract until the shader record consumer is introduced.
+    glEnable(GL_RASTERIZER_DISCARD);
+    EXPECT_TRUE(driver.DrawOwnedPooledTileRecord(second_slot, second_tile->index_count(), 1));
+    glDisable(GL_RASTERIZER_DISCARD);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    driver.UnbindLiveOwnership();
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    GLint64 restored_record_start = 0, restored_record_size = 0;
+    glGetIntegeri_v(
+        GL_SHADER_STORAGE_BUFFER_BINDING, kFarDrawRecordBinding, &restored_record_buffer);
+    glGetInteger64i_v(
+        GL_SHADER_STORAGE_BUFFER_START, kFarDrawRecordBinding, &restored_record_start);
+    glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, kFarDrawRecordBinding, &restored_record_size);
+    EXPECT_EQ(restored_record_buffer, record_buffer);
+    EXPECT_EQ(restored_record_start, probe.alignment());
+    EXPECT_EQ(restored_record_size, sizeof(FarDrawRecord));
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, kFarDrawRecordBinding, 0);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    ASSERT_TRUE(driver.BeginFarDrawRecords());
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    EXPECT_FALSE(driver.BindFarDrawRecordPass());
+    EXPECT_FALSE(driver.DrawOwnedFarDrawRecords());
+    EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(first_slot, first_tile->index_count(), 0));
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(RenderSmokeTest, FarDrawRecordMissingBaseInstanceLeavesPooledFallbackUsable) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    const FarVolumeGlPoolConfig config{.vertex_pool_bytes = 65536,
+                                       .index_pool_bytes = 32768,
+                                       .max_tiles = 4,
+                                       .allow_base_instance = false};
+    FarVolumeGlDriver driver(config);
+    auto allocation = UploadFarVolumeGpu(TilePoolMeshes()[1], driver);
+    const auto* tile = dynamic_cast<const FarVolumeGlAllocation*>(allocation.get());
+    ASSERT_NE(tile, nullptr);
+    ASSERT_TRUE(tile->pooled());
+    ASSERT_TRUE(driver.BindLiveOwnership({}));
+    EXPECT_FALSE(driver.FarDrawRecordsAvailable());
+    EXPECT_FALSE(driver.BeginFarDrawRecords());
+    std::uint32_t record_index = 1234;
+    EXPECT_FALSE(
+        driver.AppendFarDrawRecord(tile->pool_slot(), {}, tile->index_count(), record_index));
+    EXPECT_EQ(record_index, 1234u);
+    EXPECT_FALSE(driver.UploadFarDrawRecords());
+    driver.BindFarDrawRecordPass();
+    EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(tile->pool_slot(), tile->index_count(), 0));
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    EXPECT_TRUE(driver.DrawOwnedPooledTile(tile->pool_slot(), tile->index_count()));
+    driver.UnbindLiveOwnership();
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    probe.ExpectRestored();
+}
+
+TEST(RenderSmokeTest, FarDrawRecordsMultiDrawSubmitsPooledTilesAtOwnOffsets) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    FarDrawRecordStateProbe state;
+    ASSERT_NO_FATAL_FAILURE(state.Initialize(probe));
+    FarVolumeGlDriver pooled({64 * 1024, 32 * 1024, 8});
+    FarVolumeGlDriver legacy(FarVolumeGlPoolConfig{0, 0, 0});
+    const auto meshes = TilePoolMeshes();
+    std::array<std::unique_ptr<FarVolumeGpuAllocation>, 3> allocations, references;
+    for (std::size_t i = 0; i < meshes.size(); ++i) {
+        allocations[i] = UploadFarVolumeGpu(meshes[i], pooled);
+        references[i] = UploadFarVolumeGpu(meshes[i], legacy);
+        ASSERT_NE(allocations[i], nullptr);
+        ASSERT_NE(references[i], nullptr);
+        const auto* reference = dynamic_cast<const FarVolumeGlAllocation*>(references[i].get());
+        ASSERT_NE(reference, nullptr);
+        ASSERT_FALSE(reference->pooled());
+    }
+    ASSERT_NO_FATAL_FAILURE(StageTilePoolDrawRecords(pooled, allocations));
+    probe.ExpectRestored();
+    state.ExpectRestored();
+    const std::array<FarWorldLiveCell, 4> cells{
+        {{-1, -1, 0, 1}, {-1, 0, 0, 1}, {0, -1, 0, 1}, {0, 0, 0, 1}}};
+    for (const bool owned : {false, true}) {
+        SCOPED_TRACE(owned);
+        probe.PrepareRecordDraw(owned);
+        ASSERT_TRUE(pooled.BindLiveOwnership(owned ? std::span<const FarWorldLiveCell>(cells)
+                                                   : std::span<const FarWorldLiveCell>{}));
+        ASSERT_TRUE(pooled.BindFarDrawRecordPass());
+        EXPECT_TRUE(pooled.DrawOwnedFarDrawRecords());
+        const auto before_refusal = probe.ReadRecordPixels();
+        EXPECT_FALSE(pooled.DrawOwnedFarDrawRecords());
+        pooled.UnbindLiveOwnership();
+        EXPECT_EQ(pooled.TakeDrainedErrorCount(), 0u);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        probe.ExpectRestored();
+        state.ExpectRestored();
+        const auto actual = probe.ReadRecordPixels();
+        ExpectIdenticalTilePixels(actual, before_refusal);
+        if (!owned) {
+            // Count all three distinct planes without relying on projected column boundaries.
+            ExpectTilePoolPlanes(actual);
+        }
+        probe.UseFarDrawRecords(false);
+        const auto expected = probe.Draw(legacy, references, owned);
+        ExpectIdenticalTilePixels(actual, expected);
+        state.ExpectRestored();
+    }
+    // Allocations also unwind before their drivers on every assertion failure.
+    for (auto& allocation : allocations) {
+        allocation.reset();
+    }
+    for (auto& reference : references) {
+        reference.reset();
+    }
+}
+
+TEST(RenderSmokeTest, FarDrawRecordsMultiDrawErrorIsCountedAndStateRestored) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    FarDrawRecordStateProbe state;
+    ASSERT_NO_FATAL_FAILURE(state.Initialize(probe));
+    FarVolumeGlDriver driver({64 * 1024, 32 * 1024, 8});
+    const auto meshes = TilePoolMeshes();
+    std::array<std::unique_ptr<FarVolumeGpuAllocation>, 3> allocations;
+    for (std::size_t i = 0; i < meshes.size(); ++i) {
+        allocations[i] = UploadFarVolumeGpu(meshes[i], driver);
+        ASSERT_NE(allocations[i], nullptr);
+    }
+    ASSERT_NO_FATAL_FAILURE(StageTilePoolDrawRecords(driver, allocations));
+    probe.ExpectRestored();
+    state.ExpectRestored();
+    probe.PrepareRecordDraw(false);
+    const auto cleared = probe.ReadRecordPixels();
+    ASSERT_TRUE(
+        std::all_of(cleared.begin(), cleared.end(), [](float value) { return value == 0; }));
+    ASSERT_TRUE(driver.BindLiveOwnership({}));
+    ASSERT_TRUE(driver.BindFarDrawRecordPass());
+    GLuint incomplete_fbo = 0;
+    glGenFramebuffers(1, &incomplete_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, incomplete_fbo);
+    ASSERT_NE(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    glDisable(GL_DEBUG_OUTPUT);
+    const bool submitted = driver.DrawOwnedFarDrawRecords();
+    glEnable(GL_DEBUG_OUTPUT);
+    EXPECT_TRUE(submitted);
+    driver.UnbindLiveOwnership();
+    // A single INVALID_FRAMEBUFFER_OPERATION flag is drained for this submission.
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 1u);
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    probe.ExpectRestored();
+    state.ExpectRestored();
+    EXPECT_EQ(probe.ReadRecordPixels(), cleared);
+    glDeleteFramebuffers(1, &incomplete_fbo);
+
+    probe.PrepareRecordDraw(false);
+    ASSERT_TRUE(driver.BindLiveOwnership({}));
+    ASSERT_TRUE(driver.BindFarDrawRecordPass());
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    glDisable(GL_DEBUG_OUTPUT);
+    glEnable(0); // One stale INVALID_ENUM flag must cause refusal before submission.
+    const bool refused_draw = driver.DrawOwnedFarDrawRecords();
+    glEnable(GL_DEBUG_OUTPUT);
+    EXPECT_FALSE(refused_draw);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    driver.UnbindLiveOwnership();
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    probe.ExpectRestored();
+    state.ExpectRestored();
+    EXPECT_EQ(probe.ReadRecordPixels(), cleared);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    probe.UseFarDrawRecords(false);
+    for (auto& allocation : allocations) {
+        allocation.reset();
+    }
+}
+
+TEST(RenderSmokeTest, FarWorldPooledTilesDrawIdenticallyToPerTileBuffers) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    FarVolumeGlDriver pooled({64 * 1024, 32 * 1024, 8});
+    FarVolumeGlDriver legacy(FarVolumeGlPoolConfig{0, 0, 0});
+    auto meshes = TilePoolMeshes();
+    std::array<std::unique_ptr<FarVolumeGpuAllocation>, 3> allocations, references;
+    for (std::size_t i = 0; i < meshes.size(); ++i) {
+        allocations[i] = UploadFarVolumeGpu(meshes[i], pooled);
+        references[i] = UploadFarVolumeGpu(meshes[i], legacy);
+        ASSERT_TRUE(allocations[i]);
+        ASSERT_TRUE(references[i]);
+        const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(allocations[i].get());
+        const auto* reference = dynamic_cast<const FarVolumeGlAllocation*>(references[i].get());
+        ASSERT_NE(allocation, nullptr);
+        ASSERT_NE(reference, nullptr);
+        EXPECT_TRUE(allocation->pooled());
+        EXPECT_FALSE(reference->pooled());
+        EXPECT_EQ(allocation->bytes(), reference->bytes());
+        if (i > 0) {
+            EXPECT_GT(allocation->pool_slot().vertex_offset, 0u);
+            EXPECT_GT(allocation->pool_slot().index_offset, 0u);
+            EXPECT_GT(allocation->pool_slot().base_vertex, 0);
+        }
+        probe.ExpectRestored();
+    }
+    for (const bool owned : {false, true}) {
+        const auto expected = probe.Draw(legacy, references, owned);
+        ExpectIdenticalTilePixels(probe.Draw(pooled, allocations, owned), expected);
+    }
+    const auto* middle = dynamic_cast<const FarVolumeGlAllocation*>(allocations[1].get());
+    ASSERT_NE(middle, nullptr);
+    const auto released = middle->pool_slot();
+    allocations[1].reset();
+    references[1].reset();
+    meshes[1].vertices.erase(meshes[1].vertices.begin());
+    meshes[1].indices = {2, 0, 1};
+    allocations[1] = UploadFarVolumeGpu(meshes[1], pooled);
+    references[1] = UploadFarVolumeGpu(meshes[1], legacy);
+    ASSERT_TRUE(allocations[1]);
+    ASSERT_TRUE(references[1]);
+    const auto* replacement = dynamic_cast<const FarVolumeGlAllocation*>(allocations[1].get());
+    ASSERT_NE(replacement, nullptr);
+    ASSERT_TRUE(replacement->pooled());
+    EXPECT_EQ(replacement->pool_slot().vertex_offset, released.vertex_offset);
+    EXPECT_EQ(replacement->pool_slot().index_offset, released.index_offset);
+    for (const bool owned : {false, true}) {
+        const auto expected = probe.Draw(legacy, references, owned);
+        ExpectIdenticalTilePixels(probe.Draw(pooled, allocations, owned), expected);
+    }
+    allocations[2].reset();
+    allocations[0].reset();
+    allocations[1].reset();
+    probe.ExpectRestored();
+}
+
+TEST(RenderSmokeTest, FarWorldTilePoolFullFallsBackToPerTileBuffers) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    auto mesh = TilePoolMeshes()[1];
+    const auto rounded = [](std::uint64_t bytes, std::uint64_t granule) {
+        return (bytes + granule - 1) / granule * granule;
+    };
+    const FarVolumeGlPoolConfig config{
+        rounded(mesh.vertices.size() * sizeof(Luminumbra::VoxelVertex),
+                FarTilePoolGranule(sizeof(Luminumbra::VoxelVertex), probe.alignment())),
+        rounded(mesh.indices.size() * sizeof(std::uint32_t),
+                FarTilePoolGranule(sizeof(std::uint32_t), probe.alignment())),
+        4};
+    FarVolumeGlDriver pooled(config);
+    FarVolumeGlDriver legacy(FarVolumeGlPoolConfig{0, 0, 0});
+    std::array<std::unique_ptr<FarVolumeGpuAllocation>, 2> allocations, references;
+    for (std::size_t i = 0; i < allocations.size(); ++i) {
+        allocations[i] = UploadFarVolumeGpu(mesh, pooled);
+        references[i] = UploadFarVolumeGpu(mesh, legacy);
+        ASSERT_TRUE(allocations[i]);
+        ASSERT_TRUE(references[i]);
+        const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(allocations[i].get());
+        ASSERT_NE(allocation, nullptr);
+        EXPECT_EQ(allocation->pooled(), i == 0);
+        EXPECT_EQ(allocations[i]->bytes(), references[i]->bytes());
+    }
+    for (const bool owned : {false, true}) {
+        const auto expected = probe.Draw(legacy, references, owned);
+        ExpectIdenticalTilePixels(probe.Draw(pooled, allocations, owned), expected);
+    }
+    probe.ExpectRestored();
+}
+
+TEST(RenderSmokeTest, FarWorldTilePoolRefusalsPreserveBindingsAndDoNotRetryFailedCreation) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    const auto mesh = TilePoolMeshes()[1];
+    const auto vertex_bytes = mesh.vertices.size() * sizeof(Luminumbra::VoxelVertex);
+    const auto index_bytes = mesh.indices.size() * sizeof(std::uint32_t);
+    const std::array<FarVolumeGlPoolConfig, 5> configs{
+        {{0, 32768, 4},
+         {65536, 0, 4},
+         {65536, 32768, 0},
+         {std::numeric_limits<std::uint64_t>::max(), 32768, 4},
+         {1, 1, 4}}};
+    for (const auto& config : configs) {
+        FarVolumeGlDriver driver(config);
+        FarVolumePoolSlot untouched{28, 56, 4, 12, 1};
+        EXPECT_FALSE(driver.AcquirePooledTile(
+            mesh.vertices.data(), vertex_bytes, mesh.indices.data(), index_bytes, untouched));
+        EXPECT_EQ(untouched.vertex_offset, 28u);
+        EXPECT_EQ(untouched.vertex_bytes, 56u);
+        EXPECT_EQ(untouched.index_offset, 4u);
+        EXPECT_EQ(untouched.index_bytes, 12u);
+        EXPECT_EQ(untouched.base_vertex, 1);
+        auto fallback = UploadFarVolumeGpu(mesh, driver);
+        ASSERT_TRUE(fallback);
+        const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(fallback.get());
+        ASSERT_NE(allocation, nullptr);
+        EXPECT_FALSE(allocation->pooled());
+        probe.ExpectRestored();
+    }
+    FarVolumeGlDriver failed({65536, 32768, 4});
+    FarVolumePoolSlot slot;
+    const auto create_buffers = glCreateBuffers;
+    glCreateBuffers = nullptr;
+    const bool acquired = failed.AcquirePooledTile(
+        mesh.vertices.data(), vertex_bytes, mesh.indices.data(), index_bytes, slot);
+    glCreateBuffers = create_buffers;
+    EXPECT_FALSE(acquired);
+    EXPECT_FALSE(slot.valid());
+    auto fallback = UploadFarVolumeGpu(mesh, failed);
+    ASSERT_TRUE(fallback);
+    const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(fallback.get());
+    ASSERT_NE(allocation, nullptr);
+    EXPECT_FALSE(allocation->pooled());
+    probe.ExpectRestored();
+
+    FarVolumeGlDriver driver({65536, 32768, 4});
+    EXPECT_FALSE(
+        driver.AcquirePooledTile(nullptr, vertex_bytes, mesh.indices.data(), index_bytes, slot));
+    EXPECT_FALSE(
+        driver.AcquirePooledTile(mesh.vertices.data(), 0, mesh.indices.data(), index_bytes, slot));
+    EXPECT_FALSE(driver.AcquirePooledTile(
+        mesh.vertices.data(), vertex_bytes - 1, mesh.indices.data(), index_bytes, slot));
+    EXPECT_FALSE(
+        driver.AcquirePooledTile(mesh.vertices.data(), vertex_bytes, nullptr, index_bytes, slot));
+    EXPECT_FALSE(
+        driver.AcquirePooledTile(mesh.vertices.data(), vertex_bytes, mesh.indices.data(), 0, slot));
+    EXPECT_FALSE(driver.AcquirePooledTile(
+        mesh.vertices.data(), vertex_bytes, mesh.indices.data(), index_bytes - 1, slot));
+    auto resource = UploadFarVolumeGpu(mesh, driver);
+    ASSERT_TRUE(resource);
+    allocation = dynamic_cast<const FarVolumeGlAllocation*>(resource.get());
+    ASSERT_NE(allocation, nullptr);
+    ASSERT_TRUE(allocation->pooled());
+    const auto valid = allocation->pool_slot();
+    const auto count = allocation->index_count();
+    EXPECT_EQ(valid.vertex_offset, 0u);
+    EXPECT_EQ(valid.index_offset, 0u);
+    EXPECT_FALSE(driver.DrawOwnedPooledTile(valid, count));
+    EXPECT_FALSE(driver.DrawPooledTile(valid, 0));
+    EXPECT_FALSE(driver.DrawPooledTile(valid, -1));
+    EXPECT_FALSE(driver.DrawPooledTile(valid, count + 1));
+    for (unsigned invalid = 0; invalid < 7; ++invalid) {
+        auto refused = valid;
+        switch (invalid) {
+            case 0:
+                refused.vertex_bytes = 0;
+                break;
+            case 1:
+                refused.index_bytes = 0;
+                break;
+            case 2:
+                refused.vertex_offset = std::numeric_limits<std::uint64_t>::max();
+                break;
+            case 3:
+                refused.index_offset = std::numeric_limits<std::uint64_t>::max();
+                break;
+            case 4:
+                refused.vertex_bytes = std::numeric_limits<std::uint64_t>::max();
+                break;
+            case 5:
+                refused.index_bytes = std::numeric_limits<std::uint64_t>::max();
+                break;
+            case 6:
+                refused.base_vertex = -1;
+                break;
+        }
+        EXPECT_FALSE(driver.DrawPooledTile(refused, count));
+        ASSERT_TRUE(driver.BindLiveOwnership({}));
+        EXPECT_FALSE(driver.DrawOwnedPooledTile(refused, count));
+        driver.UnbindLiveOwnership();
+        probe.ExpectRestored();
+    }
+}
+
+namespace {
+void APIENTRY RefuseTilePoolUpload(GLuint, GLintptr, GLsizeiptr, const void*) {
+    glEnable(static_cast<GLenum>(0));
+}
+} // namespace
+
+TEST(RenderSmokeTest, FarWorldTilePoolUploadErrorReturnsBothRangesBeforeFallback) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    const auto mesh = TilePoolMeshes()[1];
+    FarVolumeGlDriver driver({65536, 32768, 4});
+    std::unique_ptr<FarVolumeGpuAllocation> fallback;
+    {
+        struct UploadFailureScope {
+            PFNGLNAMEDBUFFERSUBDATAPROC upload = glNamedBufferSubData;
+            bool debug_enabled = glIsEnabled(GL_DEBUG_OUTPUT) == GL_TRUE;
+            UploadFailureScope() {
+                glDisable(GL_DEBUG_OUTPUT);
+                glNamedBufferSubData = RefuseTilePoolUpload;
+            }
+            ~UploadFailureScope() {
+                glNamedBufferSubData = upload;
+                if (debug_enabled)
+                    glEnable(GL_DEBUG_OUTPUT);
+            }
+        } failure;
+        fallback = UploadFarVolumeGpu(mesh, driver);
+    }
+    ASSERT_TRUE(fallback);
+    const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(fallback.get());
+    ASSERT_NE(allocation, nullptr);
+    EXPECT_FALSE(allocation->pooled());
+    probe.ExpectRestored();
+    auto resource = UploadFarVolumeGpu(mesh, driver);
+    ASSERT_TRUE(resource);
+    allocation = dynamic_cast<const FarVolumeGlAllocation*>(resource.get());
+    ASSERT_NE(allocation, nullptr);
+    ASSERT_TRUE(allocation->pooled());
+    EXPECT_EQ(allocation->pool_slot().vertex_offset, 0u);
+    EXPECT_EQ(allocation->pool_slot().index_offset, 0u);
+    probe.ExpectRestored();
+}
+
+TEST(RenderSmokeTest, FarWorldEmptyTilePoolDestructionAllowsDetachedContext) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    auto driver = std::make_unique<FarVolumeGlDriver>(FarVolumeGlPoolConfig{65536, 32768, 4});
+    auto resource = UploadFarVolumeGpu(TilePoolMeshes()[1], *driver);
+    ASSERT_TRUE(resource);
+    const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(resource.get());
+    ASSERT_NE(allocation, nullptr);
+    ASSERT_TRUE(allocation->pooled());
+    resource.reset();
+    auto* current = glfwGetCurrentContext();
+    glfwMakeContextCurrent(nullptr);
+    EXPECT_EQ(glfwGetCurrentContext(), nullptr);
+    driver.reset();
+    glfwMakeContextCurrent(current);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+namespace {
+using namespace Luminumbra::Rendering;
 // Sample the centre pixel of an odd-sized viewport at the exact centre ray.
 // A 1x1 viewport collapses oblique boundary triangles at rasterizer subpixel
 // precision, before the ownership/arrival fragment code can run.
@@ -7385,10 +9465,139 @@ TEST(RenderSmokeTest, FarWorldBoundedOwnershipStoreAndBindingsRestore) {
 }
 
 namespace {
+// Replace only the error reader around one driver call. Scripted errors are
+// consumed before forwarding the result; the real reader is always called.
+class GlErrorReadScope {
+public:
+    explicit GlErrorReadScope(std::uint32_t scripted_errors = 0)
+        : scripted_errors_(scripted_errors) {
+        Active() = this;
+        glGetError = ReadError;
+    }
+    ~GlErrorReadScope() {
+        glGetError = real_reader_;
+        Active() = nullptr;
+    }
+    GlErrorReadScope(const GlErrorReadScope&) = delete;
+    GlErrorReadScope& operator=(const GlErrorReadScope&) = delete;
+    std::uint32_t calls() const {
+        return calls_;
+    }
+
+private:
+    static GlErrorReadScope*& Active() {
+        static thread_local GlErrorReadScope* scope = nullptr;
+        return scope;
+    }
+    static GLenum APIENTRY ReadError() {
+        auto& scope = *Active();
+        ++scope.calls_;
+        const auto error = scope.real_reader_();
+        if (scope.scripted_errors_ != 0) {
+            --scope.scripted_errors_;
+            return GL_INVALID_OPERATION;
+        }
+        return error;
+    }
+    PFNGLGETERRORPROC real_reader_ = glGetError;
+    std::uint32_t calls_ = 0;
+    std::uint32_t scripted_errors_ = 0;
+};
+
+} // namespace
+
+TEST(RenderSmokeTest, FarDrawRecordErrorsAfterSubmissionInvalidateThePass) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    TilePoolPixelProbe probe;
+    ASSERT_TRUE(probe.Initialize());
+    FarVolumeGlDriver driver({65536, 32768, 4});
+    const auto meshes = TilePoolMeshes();
+    auto allocation = UploadFarVolumeGpu(meshes[0], driver);
+    const auto* tile = dynamic_cast<const FarVolumeGlAllocation*>(allocation.get());
+    ASSERT_NE(tile, nullptr);
+    ASSERT_TRUE(tile->pooled());
+    ASSERT_TRUE(driver.BeginFarDrawRecords());
+    std::uint32_t record_index = 0;
+    ASSERT_TRUE(
+        driver.AppendFarDrawRecord(tile->pool_slot(), {}, tile->index_count(), record_index));
+    ASSERT_TRUE(driver.UploadFarDrawRecords());
+    const auto discard_enabled = glIsEnabled(GL_RASTERIZER_DISCARD);
+    for (const bool prior_draw : {true, false}) {
+        SCOPED_TRACE(prior_draw);
+        ASSERT_TRUE(driver.BindLiveOwnership({}));
+        driver.BindFarDrawRecordPass();
+        glEnable(GL_RASTERIZER_DISCARD);
+        if (prior_draw) {
+            EXPECT_TRUE(driver.DrawOwnedPooledTileRecord(
+                tile->pool_slot(), tile->index_count(), record_index));
+        }
+        {
+            GlErrorReadScope reads(1);
+            EXPECT_FALSE(driver.DrawOwnedPooledTileRecord(
+                tile->pool_slot(), tile->index_count(), record_index));
+            EXPECT_EQ(reads.calls(), 1u);
+        }
+        driver.UnbindLiveOwnership();
+        EXPECT_EQ(driver.TakeDrainedErrorCount(), prior_draw ? 1u : 0u);
+        if (!discard_enabled) {
+            glDisable(GL_RASTERIZER_DISCARD);
+        }
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+namespace {
 // Production programs + checked uploaded allocations; full float attachments
 // expose depth, view position, motion and the unchanged material path directly.
+class SubmissionFixture final : public FarWorldPristineFixture {
+public:
+    std::uint64_t content_identity() const noexcept override {
+        return 42;
+    }
+    std::uint64_t owned_bytes() const noexcept override {
+        return sizeof(*this);
+    }
+    Luminumbra::World::FarVolumeNumericProfile numeric() const noexcept override {
+        return Luminumbra::World::FarVolumeNumericProfile::RawFloat;
+    }
+    std::optional<float> Height(std::int64_t, std::int64_t) const override {
+        return 0.0f;
+    }
+    std::optional<Luminumbra::World::FarVolumeSample>
+    Sample(const Luminumbra::World::FarVolumePosition& position,
+           float,
+           std::uint32_t,
+           Luminumbra::World::FarCaveMode) const override {
+        return Luminumbra::World::FarVolumeSample{static_cast<float>(position.y) + .25f, 7};
+    }
+    FarWorldWaterCapability WaterCapability() const noexcept override {
+        return FarWorldWaterCapability::Wet;
+    }
+    std::optional<FarWorldWaterBound>
+    WaterBound(const Luminumbra::World::FarTileKey&) const override {
+        return FarWorldWaterBound{false, 16, 16};
+    }
+    std::optional<FarWorldWaterSample> WaterSample(std::int64_t, std::int64_t) const override {
+        return FarWorldWaterSample{true, 16};
+    }
+};
+
 class FarWorldDepthProbe {
 public:
+    enum class SubmissionFault {
+        None,
+        RefuseLast,
+        ThrowLast,
+        RefuseAllWithError,
+        ThrowLastWithError,
+        // The first draw fails and the next tile is clean, so the next tile's pre-draw
+        // error read consumes the first draw's flag before the pass drain.
+        FailFirstDraw
+    };
+    explicit FarWorldDepthProbe(const FarVolumeGlPoolConfig& config = {})
+        : driver_(config) {}
     struct Pixel {
         glm::vec3 position{};
         glm::vec2 motion{};
@@ -7517,9 +9726,9 @@ public:
                 glUniform1f(Location(path, "u_farRayBiasMeters"), injected_bias_);
                 inject_bias_ = false;
             }
-            EXPECT_TRUE(driver_.BindLiveOwnership({}));
-            EXPECT_TRUE(DrawFarVolumeGpu(*allocation_, driver_));
-            driver_.UnbindLiveOwnership();
+            EXPECT_TRUE(GeometryDriver(path).BindLiveOwnership({}));
+            EXPECT_TRUE(DrawFarVolumeGpu(*allocation_, GeometryDriver(path)));
+            GeometryDriver(path).UnbindLiveOwnership();
         } else {
             uniforms_[path].Reset();
             // Deliberately poisonous ladder metadata proves the disabled branch
@@ -7532,7 +9741,7 @@ public:
                 glUniform1i(Location(path, "u_useInstanceOrigin"), 1);
                 glVertexAttrib3f(3, 0, 0, 0);
             }
-            EXPECT_TRUE(DrawFarVolumeGpu(*allocation_, driver_));
+            EXPECT_TRUE(DrawFarVolumeGpu(*allocation_, GeometryDriver(path)));
         }
         Pixel result;
         glReadPixels(0, 0, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &result.depth);
@@ -7577,7 +9786,7 @@ public:
             mesh.vertices.push_back(
                 {camera.Position + relative + glm::transpose(rotation) * corner, {0, 0, 1}, 1});
         mesh.indices = {0, 1, 2};
-        allocation_ = UploadFarVolumeGpu(mesh, driver_);
+        allocation_ = UploadFarVolumeGpu(mesh, GeometryDriver(path));
         ASSERT_TRUE(allocation_);
         if (path != 0) {
             const auto* gl_allocation =
@@ -7643,26 +9852,90 @@ public:
         glGetUniformfv(programs_[0], Location(0, "u_farFinerOuterRadius"), &radius);
         EXPECT_EQ(radius, 0);
     }
-    bool FailSamplerSubmission(const Camera& camera) {
+    struct DrawErrorSubmission {
+        bool submitted = false;
+        std::uint32_t error_reads = 0;
+        std::uint32_t drained_errors = 0;
+        std::uint32_t repeated_count = 0;
+    };
+    DrawErrorSubmission FailSamplerSubmission(const Camera& camera) {
         // Different active sampler types sharing a unit make the GL draw fail.
         // Some drivers accept a mapped index buffer, so use a validation error
         // independent of buffer mapping implementation details.
         // The production adapter must still restore VAO, and the owner scope
         // must restore ownership/depth/raster state and reset ladder uniforms.
+        DrawErrorSubmission result;
         FarWorldPassUniformScope reset(uniforms_[0]);
-        if (!driver_.BindLiveOwnership({}) || !uniforms_[0].Prepare(Command(camera, 2, 1040)))
-            return false;
+        if (!driver_.BindLiveOwnership({}))
+            return result;
+        if (!uniforms_[0].Prepare(Command(camera, 2, 1040))) {
+            driver_.UnbindLiveOwnership();
+            return result;
+        }
         const GLint sampler = Location(0, "u_materialLUT");
         EXPECT_GE(sampler, 0);
         EXPECT_GE(Location(0, "u_terrainTextures"), 0);
         glProgramUniform1i(programs_[0], sampler, 1);
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
         glDisable(GL_DEBUG_OUTPUT); // this one driver error is deliberate
-        const bool submitted = DrawFarVolumeGpu(*allocation_, driver_);
+        {
+            GlErrorReadScope reads;
+            result.submitted = DrawFarVolumeGpu(*allocation_, driver_);
+            result.error_reads = reads.calls();
+        }
         glEnable(GL_DEBUG_OUTPUT);
         glProgramUniform1i(programs_[0], sampler, 0);
         driver_.UnbindLiveOwnership();
-        return submitted;
+        result.drained_errors = driver_.TakeDrainedErrorCount();
+        result.repeated_count = driver_.TakeDrainedErrorCount();
+        return result;
+    }
+    template<class Renderer>
+    FarWorldSubmitStats SubmitRendererPass(Renderer& renderer,
+                                           bool conflict,
+                                           SubmissionFault fault = SubmissionFault::None) {
+        FarWorldPassUniformScope reset(uniforms_[0]);
+        const GLint sampler = Location(0, "u_materialLUT");
+        const bool debug_enabled = glIsEnabled(GL_DEBUG_OUTPUT) == GL_TRUE;
+        struct RestoreSampler {
+            GLuint program;
+            GLint sampler;
+            bool debug_enabled;
+            ~RestoreSampler() {
+                glProgramUniform1i(program, sampler, 0);
+                if (debug_enabled)
+                    glEnable(GL_DEBUG_OUTPUT);
+            }
+        } const restore{programs_[0], sampler, debug_enabled};
+        if (conflict || fault == SubmissionFault::RefuseAllWithError ||
+            fault == SubmissionFault::ThrowLastWithError || fault == SubmissionFault::FailFirstDraw)
+            glDisable(GL_DEBUG_OUTPUT);
+        std::size_t prepared = 0;
+        return renderer.Submit({0, 0, 0}, [&](const FarWorldDrawCommand& command) {
+            ++prepared;
+            if (fault == SubmissionFault::RefuseAllWithError) {
+                if (prepared == 2)
+                    glEnable(GL_INVALID_ENUM);
+                return false;
+            }
+            if (prepared == 2) {
+                if (fault == SubmissionFault::RefuseLast)
+                    return false;
+                if (fault == SubmissionFault::ThrowLastWithError)
+                    glEnable(GL_INVALID_ENUM);
+                if (fault == SubmissionFault::ThrowLast ||
+                    fault == SubmissionFault::ThrowLastWithError)
+                    throw std::runtime_error("prepare refused");
+            }
+            if (!uniforms_[0].Prepare(command))
+                return false;
+            // With conflict only the final draw fails, leaving its flag for the pass drain.
+            // FailFirstDraw fails the first draw and leaves the second tile clean.
+            const bool fail_this_draw = (conflict && prepared == 2) ||
+                                        (fault == SubmissionFault::FailFirstDraw && prepared == 1);
+            glProgramUniform1i(programs_[0], sampler, fail_this_draw ? 1 : 0);
+            return true;
+        });
     }
     bool SubmitExisting(const Camera& camera) {
         FarWorldPassUniformScope reset(uniforms_[0]);
@@ -7672,6 +9945,86 @@ public:
         const bool submitted = prepared && DrawFarVolumeGpu(*allocation_, driver_);
         driver_.UnbindLiveOwnership();
         return submitted;
+    }
+    struct CountedSubmissions {
+        bool bound = false;
+        bool prepared = true;
+        bool pooled = false;
+        // Three tiles exercise repeated submissions in one ownership scope.
+        std::array<bool, 3> submitted{};
+        std::array<std::uint32_t, 3> error_reads{};
+        std::array<GLuint, 3> primitives{};
+        std::uint32_t drained_errors = 0;
+        std::uint32_t repeated_count = 0;
+        GLenum leftover_error = GL_NO_ERROR;
+    };
+    CountedSubmissions SubmitCountedTiles(const Camera& camera, bool refuse_first) {
+        CountedSubmissions result;
+        FarWorldPassUniformScope reset(uniforms_[0]);
+        result.bound = driver_.BindLiveOwnership({});
+        if (!result.bound)
+            return result;
+        const auto& allocation = static_cast<const FarVolumeGlAllocation&>(*allocation_);
+        result.pooled = allocation.pooled();
+        std::array<GLuint, 3> queries{};
+        glGenQueries(static_cast<GLsizei>(queries.size()), queries.data());
+        for (std::size_t i = 0; i < queries.size(); ++i) {
+            const bool prepared = uniforms_[0].Prepare(Command(camera, 2, 1040));
+            result.prepared = result.prepared && prepared;
+            glBeginQuery(GL_PRIMITIVES_GENERATED, queries[i]);
+            if (prepared) {
+                GlErrorReadScope reads(refuse_first && i == 0 ? 1u : 0u);
+                result.submitted[i] = allocation.pooled()
+                                          ? driver_.DrawOwnedPooledTile(allocation.pool_slot(),
+                                                                        allocation.index_count())
+                                          : DrawFarVolumeGpu(allocation, driver_);
+                result.error_reads[i] = reads.calls();
+            }
+            glEndQuery(GL_PRIMITIVES_GENERATED);
+            glGetQueryObjectuiv(queries[i], GL_QUERY_RESULT, &result.primitives[i]);
+        }
+        glDeleteQueries(static_cast<GLsizei>(queries.size()), queries.data());
+        driver_.UnbindLiveOwnership();
+        result.drained_errors = driver_.TakeDrainedErrorCount();
+        result.repeated_count = driver_.TakeDrainedErrorCount();
+        result.leftover_error = glGetError();
+        return result;
+    }
+    struct PreparedErrorSubmission {
+        bool prepared = false;
+        bool submitted = true;
+        GLuint primitives = 0;
+        GLenum leftover_error = GL_NO_ERROR;
+        std::uint32_t drained_errors = 0;
+    };
+    PreparedErrorSubmission SubmitAfterPrepareError(const Camera& camera) {
+        // The uniform prepare succeeds, then a GL error is left pending before
+        // the tile draw, as with a reloaded shader whose uniform type changed.
+        // The owned draw must refuse before glDrawElements: no primitive is
+        // generated and the pending error is consumed, not read after a draw.
+        PreparedErrorSubmission result;
+        FarWorldPassUniformScope reset(uniforms_[0]);
+        if (!driver_.BindLiveOwnership({}))
+            return result;
+        result.prepared = uniforms_[0].Prepare(Command(camera, 2, 1040));
+        if (result.prepared) {
+            const GLint sampler = Location(0, "u_materialLUT");
+            EXPECT_GE(sampler, 0);
+            glDisable(GL_DEBUG_OUTPUT); // this one driver error is deliberate
+            glProgramUniform1f(programs_[0], sampler, 1.0f);
+            GLuint query = 0;
+            glGenQueries(1, &query);
+            glBeginQuery(GL_PRIMITIVES_GENERATED, query);
+            result.submitted = DrawFarVolumeGpu(*allocation_, driver_);
+            glEndQuery(GL_PRIMITIVES_GENERATED);
+            glGetQueryObjectuiv(query, GL_QUERY_RESULT, &result.primitives);
+            glDeleteQueries(1, &query);
+            glEnable(GL_DEBUG_OUTPUT);
+        }
+        driver_.UnbindLiveOwnership();
+        result.drained_errors = driver_.TakeDrainedErrorCount();
+        result.leftover_error = glGetError();
+        return result;
     }
     GLuint program() const {
         return programs_[0];
@@ -7683,6 +10036,9 @@ public:
     }
 
 private:
+    FarVolumeGlDriver& GeometryDriver(std::size_t path) {
+        return path == 0 ? driver_ : attribute_driver_;
+    }
     GLint Location(std::size_t path, const char* name) const {
         return glGetUniformLocation(programs_[path], name);
     }
@@ -7693,6 +10049,8 @@ private:
     std::array<FarWorldPassUniforms, 3> uniforms_{};
     GLuint fbo_ = 0, depth_ = 0, lut_ = 0, terrain_ = 0, palette_ = 0;
     FarVolumeGlDriver driver_;
+    // Alternate vertex layouts require individually mutable VAOs.
+    FarVolumeGlDriver attribute_driver_{FarVolumeGlPoolConfig{0, 0, 0}};
     std::unique_ptr<FarVolumeGpuAllocation> allocation_;
 };
 
@@ -7947,7 +10305,12 @@ TEST(RenderSmokeTest, FarWorldFailedSubmissionRestoresBindingsClipDepthRasterAnd
         EXPECT_TRUE(probe.SubmitExisting(camera));
         EXPECT_EQ(FarWorldGlSnapshot(), before);
         ExpectFarWorldUniformsReset(probe.program());
-        EXPECT_FALSE(probe.FailSamplerSubmission(camera));
+        const auto draw_error = probe.FailSamplerSubmission(camera);
+        EXPECT_TRUE(draw_error.submitted);
+        EXPECT_EQ(draw_error.error_reads, 1u);
+        EXPECT_GE(draw_error.drained_errors, 1u);
+        EXPECT_EQ(draw_error.repeated_count, 0u);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
         EXPECT_EQ(FarWorldGlSnapshot(), before);
         GLint polygon_modes[2]{};
         glGetIntegerv(GL_POLYGON_MODE, polygon_modes);
@@ -7965,6 +10328,374 @@ TEST(RenderSmokeTest, FarWorldFailedSubmissionRestoresBindingsClipDepthRasterAnd
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     glDeleteBuffers(3, sentinels.data());
     glDeleteVertexArrays(1, &vao);
+}
+
+TEST(RenderSmokeTest, OwnedTileDrawsReadOneErrorEachAndRefusePrepareErrors) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    for (const bool pooled : {false, true}) {
+        SCOPED_TRACE(pooled);
+        FarWorldDepthProbe probe(pooled ? FarVolumeGlPoolConfig{65536, 32768, 4}
+                                        : FarVolumeGlPoolConfig{0, 0, 0});
+        ASSERT_TRUE(probe.Init());
+        Camera camera;
+        camera.SelectFarWorldPlane(FarWorldMode::Ladder);
+        probe.Configure(camera, {0, 0, -200});
+        for (const bool refuse_first : {false, true}) {
+            SCOPED_TRACE(refuse_first);
+            const auto result = probe.SubmitCountedTiles(camera, refuse_first);
+            ASSERT_TRUE(result.bound);
+            ASSERT_TRUE(result.prepared);
+            EXPECT_EQ(result.pooled, pooled);
+            std::uint32_t total_reads = 0;
+            for (std::size_t i = 0; i < result.submitted.size(); ++i) {
+                SCOPED_TRACE(i);
+                const bool expected = !refuse_first || i != 0;
+                EXPECT_EQ(result.submitted[i], expected);
+                EXPECT_EQ(result.error_reads[i], 1u);
+                EXPECT_EQ(result.primitives[i], expected ? 1u : 0u);
+                total_reads += result.error_reads[i];
+            }
+            EXPECT_EQ(total_reads, result.submitted.size());
+            EXPECT_EQ(result.drained_errors, 0u);
+            EXPECT_EQ(result.repeated_count, 0u);
+            EXPECT_EQ(result.leftover_error, static_cast<GLenum>(GL_NO_ERROR));
+        }
+    }
+}
+
+namespace {
+void ExpectSubmissionDiagnostic(FarWorldRenderer& renderer, const FarWorldSubmitStats& stats) {
+    renderer.CaptureDiagnostic(renderer.Selection(FarWorldPurpose::World),
+                               1,
+                               {0, 0, 0},
+                               17408,
+                               true,
+                               stats.draws,
+                               stats.indices);
+    const auto& diagnostic = renderer.Diagnostic();
+    EXPECT_EQ(diagnostic.draws, stats.draws);
+    EXPECT_EQ(diagnostic.indices, stats.indices);
+    EXPECT_EQ(diagnostic.tiers[4].draws, stats.draws);
+    EXPECT_EQ(diagnostic.tiers[4].indices, stats.indices);
+    EXPECT_EQ(diagnostic.tiers[4].resident.submitted_water_indices, stats.water_indices);
+    if (stats.refused != 0) {
+        EXPECT_EQ(diagnostic.submission_refusal, FarWorldSubmissionRefusal::DrawRejected);
+        EXPECT_EQ(diagnostic.tiers[4].draw_refusals, std::min(stats.refused, std::size_t{2}));
+    } else if (stats.draws != 0) {
+        EXPECT_EQ(diagnostic.submission_refusal, FarWorldSubmissionRefusal::None);
+    }
+}
+
+void ExpectSubmissionDiagnostic(FarWorldHandoffRenderer& renderer,
+                                const FarWorldSubmitStats& stats) {
+    const auto& diagnostic = renderer.Diagnostic();
+    EXPECT_EQ(diagnostic.submission.draws, stats.draws);
+    EXPECT_EQ(diagnostic.submission.indices, stats.indices);
+    EXPECT_EQ(diagnostic.submission.water_indices, stats.water_indices);
+    EXPECT_EQ(diagnostic.submission.refused, stats.refused);
+    ASSERT_EQ(diagnostic.draw_count, 2u);
+    std::size_t submitted = 0;
+    for (std::size_t i = 0; i < diagnostic.draw_count; ++i)
+        submitted += diagnostic.draws[i].submitted ? 1u : 0u;
+    EXPECT_EQ(submitted, stats.draws);
+}
+
+template<class Renderer>
+void ExpectRendererPassPublication(Renderer& renderer, FarWorldDepthProbe& probe) {
+    using Fault = FarWorldDepthProbe::SubmissionFault;
+    const auto clean = probe.SubmitRendererPass(renderer, false);
+    ASSERT_EQ(clean.draws, 2u);
+    EXPECT_GT(clean.indices, 0u);
+    EXPECT_GT(clean.water_indices, 0u);
+    EXPECT_EQ(clean.refused, 0u);
+    EXPECT_TRUE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, clean);
+
+    const auto failed = probe.SubmitRendererPass(renderer, true);
+    EXPECT_EQ(failed.draws, 0u);
+    EXPECT_EQ(failed.indices, 0u);
+    EXPECT_EQ(failed.water_indices, 0u);
+    EXPECT_EQ(failed.refused, 2u);
+    EXPECT_FALSE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, failed);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+
+    // A failed first draw must not survive because the next tile's pre-draw read
+    // consumed its error flag: the whole pass is still invalidated.
+    const auto failed_first = probe.SubmitRendererPass(renderer, false, Fault::FailFirstDraw);
+    EXPECT_EQ(failed_first.draws, 0u);
+    EXPECT_EQ(failed_first.indices, 0u);
+    EXPECT_EQ(failed_first.water_indices, 0u);
+    EXPECT_EQ(failed_first.refused, 2u);
+    EXPECT_FALSE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, failed_first);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+
+    const auto recovered = probe.SubmitRendererPass(renderer, false);
+    EXPECT_EQ(recovered.draws, clean.draws);
+    EXPECT_EQ(recovered.indices, clean.indices);
+    EXPECT_EQ(recovered.water_indices, clean.water_indices);
+    EXPECT_EQ(recovered.refused, 0u);
+    EXPECT_TRUE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, recovered);
+
+    const auto refused = probe.SubmitRendererPass(renderer, false, Fault::RefuseLast);
+    EXPECT_EQ(refused.draws, 1u);
+    EXPECT_EQ(refused.refused, 1u);
+    ExpectSubmissionDiagnostic(renderer, refused);
+
+    for (const auto fault : {Fault::ThrowLast, Fault::ThrowLastWithError}) {
+        EXPECT_THROW(probe.SubmitRendererPass(renderer, false, fault), std::runtime_error);
+        EXPECT_FALSE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+        ExpectSubmissionDiagnostic(renderer, FarWorldSubmitStats{.refused = 1});
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+    const auto undrawn = probe.SubmitRendererPass(renderer, false, Fault::RefuseAllWithError);
+    EXPECT_EQ(undrawn.draws, 0u);
+    EXPECT_EQ(undrawn.indices, 0u);
+    EXPECT_EQ(undrawn.water_indices, 0u);
+    EXPECT_EQ(undrawn.refused, 3u); // Two prepare refusals and one pass error.
+    EXPECT_FALSE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, undrawn);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    const auto empty = renderer.Submit({0, 0, 0}, {});
+    EXPECT_EQ(empty.draws, 0u);
+    EXPECT_EQ(empty.indices, 0u);
+    EXPECT_EQ(empty.water_indices, 0u);
+    EXPECT_EQ(empty.refused, 0u);
+    EXPECT_FALSE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, empty);
+    const auto final_clean = probe.SubmitRendererPass(renderer, false);
+    EXPECT_EQ(final_clean.draws, clean.draws);
+    EXPECT_EQ(final_clean.indices, clean.indices);
+    EXPECT_EQ(final_clean.water_indices, clean.water_indices);
+    EXPECT_EQ(final_clean.refused, 0u);
+    EXPECT_TRUE(renderer.TerrainCoverage().Covers({200, 0, 0}));
+    ExpectSubmissionDiagnostic(renderer, final_clean);
+}
+} // namespace
+
+TEST(RenderSmokeTest, OwnedTileDrawErrorsAreSubmittedAndCountedByPassDrain) {
+    using namespace Luminumbra::World;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    for (const bool pooled : {false, true}) {
+        SCOPED_TRACE(pooled);
+        FarWorldDepthProbe probe(pooled ? FarVolumeGlPoolConfig{65536, 32768, 4}
+                                        : FarVolumeGlPoolConfig{0, 0, 0});
+        ASSERT_TRUE(probe.Init());
+        Camera camera;
+        camera.SelectFarWorldPlane(FarWorldMode::Ladder);
+        probe.Configure(camera, {0, 0, -200});
+        const auto result = probe.FailSamplerSubmission(camera);
+        EXPECT_TRUE(result.submitted);
+        EXPECT_EQ(result.error_reads, 1u);
+        // This conflict must raise a draw-time error on the GL implementation.
+        EXPECT_GE(result.drained_errors, 1u);
+        EXPECT_EQ(result.repeated_count, 0u);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        const auto clean = probe.SubmitCountedTiles(camera, false);
+        EXPECT_TRUE(clean.bound);
+        EXPECT_TRUE(clean.prepared);
+        EXPECT_EQ(clean.drained_errors, 0u);
+        EXPECT_EQ(clean.repeated_count, 0u);
+        EXPECT_EQ(clean.leftover_error, static_cast<GLenum>(GL_NO_ERROR));
+
+        // Exercise publication through both production owners, with enough
+        // pool storage for the two terrain/water pairs when pooling is enabled.
+        const auto config = pooled ? FarVolumeGlPoolConfig{32 * 1024 * 1024, 8 * 1024 * 1024, 4}
+                                   : FarVolumeGlPoolConfig{0, 0, 0};
+        Luminumbra::JobSystem jobs;
+        jobs.startup(1);
+        const auto limits = FarWorldDevelopmentLimits();
+        std::array<FarVolumeWantedRequest, 2> requests{};
+        for (std::size_t i = 0; i < requests.size(); ++i) {
+            auto& request = requests[i];
+            const FarTileKey key{5, 0, static_cast<std::int64_t>(i)};
+            request.identity = {
+                1, 42, static_cast<std::uint8_t>(FarCaveMode::BandLimited), key, 1, 1};
+            ASSERT_TRUE(ToFarVolumeTileKey(key, request.intent.key));
+            request.intent.extra_span = FarVolumeCoverageSpan{16, 16};
+        }
+        {
+            auto renderer = std::make_unique<FarWorldRenderer>(FarWorldMode::Ladder);
+            renderer->InstallBackend(std::make_unique<FarVolumeGlDriver>(config));
+            ASSERT_EQ(renderer->BindFixture(
+                          jobs, std::make_shared<const SubmissionFixture>(), 1, 1, limits),
+                      FarWorldRefusal::None);
+            std::uint64_t frame = 0;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            bool settled = false;
+            do {
+                ASSERT_TRUE(renderer->AdvanceFrame(++frame, {0, 0, 0}, requests));
+                settled = true;
+                for (const auto& request : requests) {
+                    const auto observation = renderer->Residency()->Observe(request.identity.key);
+                    settled = settled && observation.has_value() &&
+                              observation->eligibility == FarVolumeEligibility::Settled;
+                }
+                std::this_thread::yield();
+            } while (!settled && std::chrono::steady_clock::now() < deadline);
+            ASSERT_TRUE(settled);
+            renderer->BeginLiveOwnership(frame);
+            ASSERT_TRUE(renderer->FinishLiveOwnership());
+            ExpectRendererPassPublication(*renderer, probe);
+        }
+        {
+            auto renderer = std::make_unique<FarWorldHandoffRenderer>();
+            renderer->InstallBackend(std::make_unique<FarVolumeGlDriver>(config));
+            ASSERT_TRUE(renderer->Bind(jobs,
+                                       1,
+                                       FarCaveMode::BandLimited,
+                                       FarVolumeNumericProfile::RawFloat,
+                                       limits.budgets,
+                                       limits.residency));
+            FarFrozenCaptureSource source;
+            source.pristine.caves = FarCaveMode::BandLimited;
+            source.pristine.numeric = FarVolumeNumericProfile::RawFloat;
+            source.content_identity = source.pristine.field_identity = 42;
+            source.durable = {1, FarEditedImageState::Committed};
+            source.use = FarFrozenUse::Committed;
+            source.committed = [](std::uint8_t, const FarVolumePosition&) {
+                return FarFrozenOverride<FarVolumeSample>{FarFrozenPresence::Absent, {}};
+            };
+            source.pristine.height = [](std::int64_t, std::int64_t) {
+                return 0.0f;
+            };
+            source.pristine.density =
+                [](const FarVolumePosition& position, float, std::uint32_t, FarCaveMode) {
+                    return FarVolumeSample{static_cast<float>(position.y) + .25f, 7};
+                };
+            source.water = [](std::int64_t, std::int64_t) {
+                return FarFrozenWaterSample{true, 16};
+            };
+            std::array<FarHandoffTileInput, 2> inputs{};
+            for (std::size_t i = 0; i < requests.size(); ++i) {
+                FarVolumeRequest capture;
+                ASSERT_TRUE(
+                    ResolveFarVolumeCoverage(requests[i].intent,
+                                             source.pristine,
+                                             limits.residency.queues[4].compilation.authority,
+                                             capture));
+                std::shared_ptr<const FarFrozenObservation> image;
+                ASSERT_EQ(CaptureFarVolumeObservation(
+                              capture,
+                              source,
+                              {1, 100'000, 20'000'000, 100'000, 32ULL * 1024 * 1024},
+                              renderer->MemoryPool(5),
+                              image),
+                          FarFrozenCaptureError::None);
+                ASSERT_TRUE(image);
+                auto wanted = requests[i];
+                wanted.identity.content_hash = image->content_identity();
+                const auto input = MakeFarHandoffTileInput(wanted, image);
+                ASSERT_TRUE(input.has_value());
+                if (input.has_value())
+                    inputs[i] = *input;
+            }
+            ASSERT_TRUE(renderer->StageTarget(
+                {1, 1, 1, FarCaveMode::BandLimited, FarVolumeNumericProfile::RawFloat, inputs}));
+            std::uint64_t frame = 0;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            do {
+                ASSERT_TRUE(renderer->AdvanceFrame(++frame, {0, 0, 0}, limits.frame));
+                std::this_thread::yield();
+            } while (renderer->Handoff()->State().serving_serial != 1 &&
+                     std::chrono::steady_clock::now() < deadline);
+            ASSERT_EQ(renderer->Handoff()->State().serving_serial, 1u);
+            renderer->BeginLiveOwnership(frame);
+            ASSERT_TRUE(renderer->FinishLiveOwnership());
+            ExpectRendererPassPublication(*renderer, probe);
+        }
+    }
+}
+
+TEST(RenderSmokeTest, OwnedPassDrainAccumulatesBoundedErrorCountsAndResets) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    FarVolumeGlDriver driver({0, 0, 0});
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    for (const auto pending : {0u, 2u, 12u}) {
+        ASSERT_TRUE(driver.BindLiveOwnership({}));
+        GlErrorReadScope reads(pending);
+        driver.UnbindLiveOwnership();
+        // The production drain is bounded to eight positive reads per pass.
+        EXPECT_EQ(reads.calls(), pending < 8u ? pending + 1u : 8u);
+    }
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 10u);
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    driver.UnbindLiveOwnership();
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    ASSERT_TRUE(driver.BindLiveOwnership({}));
+    driver.UnbindLiveOwnership();
+    EXPECT_EQ(driver.TakeDrainedErrorCount(), 0u);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(RenderSmokeTest, FarWorldPrepareErrorRefusesTileBeforeDrawAndRestoresState) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    FarWorldDepthProbe probe;
+    ASSERT_TRUE(probe.Init());
+    Camera camera;
+    camera.SelectFarWorldPlane(FarWorldMode::Ladder);
+    probe.Configure(camera, {0, 0, -200});
+    GLint alignment = 0;
+    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &alignment);
+    ASSERT_GT(alignment, 0);
+    GLuint sentinel = 0;
+    glGenBuffers(1, &sentinel);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, sentinel);
+    glBufferData(GL_SHADER_STORAGE_BUFFER,
+                 2 * static_cast<GLsizeiptr>(alignment) + 256,
+                 nullptr,
+                 GL_DYNAMIC_DRAW);
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 5, sentinel, alignment, 256);
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 6, sentinel, 2 * alignment, 128);
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 7, sentinel, alignment, 64);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_CLIP_DISTANCE0);
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_FALSE);
+    glDepthRange(.2, .8);
+    glClipControl(GL_UPPER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+    glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(-4, 7);
+    const auto before = FarWorldGlSnapshot();
+    const auto expect_aliases_restored = [&] {
+        for (GLuint binding = 5; binding <= 6; ++binding) {
+            GLint buffer = 0;
+            GLint64 start = 0, size = 0;
+            glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, binding, &buffer);
+            glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_START, binding, &start);
+            glGetInteger64i_v(GL_SHADER_STORAGE_BUFFER_SIZE, binding, &size);
+            EXPECT_EQ(static_cast<GLuint>(buffer), sentinel);
+            EXPECT_EQ(start, static_cast<GLint64>(binding - 4) * alignment);
+            EXPECT_EQ(size, binding == 5 ? 256 : 128);
+        }
+    };
+    const auto refused = probe.SubmitAfterPrepareError(camera);
+    EXPECT_TRUE(refused.prepared);
+    EXPECT_FALSE(refused.submitted);
+    EXPECT_EQ(refused.drained_errors, 0u);
+    EXPECT_EQ(refused.primitives, 0u); // glDrawElements was never issued
+    EXPECT_EQ(refused.leftover_error, static_cast<GLenum>(GL_NO_ERROR));
+    EXPECT_EQ(FarWorldGlSnapshot(), before);
+    expect_aliases_restored();
+    ExpectFarWorldUniformsReset(probe.program());
+    // The consumed error does not leak into the next tile, and that tile draws.
+    EXPECT_TRUE(probe.SubmitExisting(camera));
+    EXPECT_EQ(FarWorldGlSnapshot(), before);
+    expect_aliases_restored();
+    ExpectFarWorldUniformsReset(probe.program());
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, 0);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, 0);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, 0);
+    glDeleteBuffers(1, &sentinel);
 }
 
 TEST(RenderSmokeTest, FarWorldUniformTierBoundaryKeepsLaterArrivalRadiusAndBatchedSpans) {
@@ -8404,6 +11135,50 @@ struct TreeSubmissionCapture {
     }
 };
 
+class TreeTerrainSupport {
+public:
+    explicit TreeTerrainSupport(int support_state)
+        : state_(support_state) {
+        record_.identity.key = {5, 0, 0};
+        record_.request.span = {-256, 256};
+        record_.horizontal_outer_clip_meters = 16384;
+        record_.terrain_indices = state_ == 7 ? 0 : 3;
+        // Retained Ladder coverage cannot authorize Legacy or far-OFF trees.
+        if (state_ == 5)
+            coverage_.RecordSubmitted(record_);
+    }
+    void Bind(Luminumbra::Rendering::GBufferPassInput& input,
+              Luminumbra::Rendering::SubmittedLiveTerrain& support) {
+        support.clear();
+        input.ladder_terrain_coverage = state_ >= 5 ? &coverage_ : nullptr;
+        input.submit_ladder = [this](const Luminumbra::Rendering::FarWorldPrepareDraw&) {
+            coverage_.Begin({0, 0, 0});
+            if (state_ != 6)
+                coverage_.RecordSubmitted(record_);
+            if (state_ == 8)
+                coverage_.Clear();
+            return Luminumbra::Rendering::FarWorldSubmitStats{};
+        };
+        input.resident_live_terrain = nullptr;
+        input.submitted_live_terrain = nullptr;
+        if (state_ > 0 && state_ < 5)
+            input.resident_live_terrain = &support;
+        if (state_ >= 2 && state_ < 5)
+            support.add_origin({192, 0, 0});
+        if (state_ == 3) {
+            input.resident_live_terrain = nullptr;
+            input.submitted_live_terrain = &support;
+        }
+        if (state_ == 4)
+            support.clear();
+    }
+
+private:
+    const int state_;
+    Luminumbra::Rendering::FarWorldTerrainCoverage coverage_;
+    Luminumbra::Rendering::FarVolumeDrawRecord record_{};
+};
+
 TEST(RenderSmokeTest, RefusedTreeImpostorsSubmitAvailableMeshLods) {
     using namespace Luminumbra::Rendering;
     HiddenGlContext context;
@@ -8546,26 +11321,14 @@ TEST(RenderSmokeTest, RefusedTreeImpostorsSubmitAvailableMeshLods) {
             ctx.far_world_ladder = mode == FarWorldMode::Ladder;
             // Null, empty and retired support all require meshes. Confirmed support
             // uses one leaf representative, folding in bark and trunk, in either mode.
-            for (const int support_state : {0, 1, 2, 3, 4}) {
-                support.clear();
-                input.resident_live_terrain = nullptr;
-                input.submitted_live_terrain = nullptr;
-                if (support_state != 0) {
-                    input.resident_live_terrain = &support;
-                }
-                if (support_state >= 2) {
-                    support.add_origin({192, 0, 0});
-                }
-                if (support_state == 3) {
-                    input.resident_live_terrain = nullptr;
-                    input.submitted_live_terrain = &support;
-                }
-                if (support_state == 4) {
-                    support.clear();
-                }
-                const bool confirmed = support_state == 2 || support_state == 3;
+            for (const int support_state : {0, 1, 2, 3, 4, 5, 6, 7, 8}) {
+                TreeTerrainSupport terrain_support(support_state);
+                terrain_support.Bind(input, support);
                 for (const bool submit : {false, true}) {
                     input.far_selection.submit = submit;
+                    const bool confirmed =
+                        support_state == 2 || support_state == 3 ||
+                        (mode == FarWorldMode::Ladder && support_state == 5 && submit);
                     // Warm normally, then verify frozen reuse without loading meshes.
                     for (const bool replay : {false, true}) {
                         ctx.frozen_replay = replay;
@@ -8587,6 +11350,10 @@ TEST(RenderSmokeTest, RefusedTreeImpostorsSubmitAvailableMeshLods) {
                 }
             }
         }
+        input.ladder_terrain_coverage = nullptr;
+        input.submit_ladder = [](const FarWorldPrepareDraw&) {
+            return FarWorldSubmitStats{};
+        };
         ctx.frozen_replay = false;
         entities.clear();
         (void)pass.execute(ctx, entities, input); // Invalidate the population cache.
@@ -8842,6 +11609,486 @@ TEST(RenderSmokeTest, DefineInjectionRestoresCompilerOriginalLineNumbers) {
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+namespace ProgramCacheTest {
+namespace ProgramCache = Luminumbra::Rendering::ProgramBinaryCache;
+
+void AssignEnvironment(const char* name, const std::optional<std::string>& value) {
+#if defined(_WIN32)
+    _putenv_s(name, value ? value->c_str() : "");
+#else
+    if (value) {
+        setenv(name, value->c_str(), 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+// CTest disables the program binary cache for every GL test so that ordinary tests never
+// touch a user cache. This test turns it on against a private directory and restores
+// the previous switch and directory when it ends.
+class ScopedCacheEnvironment {
+public:
+    ScopedCacheEnvironment(const std::optional<std::string>& enable,
+                           const std::optional<std::string>& directory)
+        : m_previous_enable(Luminumbra::Core::ReadEnvironment("LUMINUMBRA_SHADER_CACHE"))
+        , m_previous_directory(Luminumbra::Core::ReadEnvironment("LUMINUMBRA_SHADER_CACHE_DIR")) {
+        AssignEnvironment("LUMINUMBRA_SHADER_CACHE", enable);
+        AssignEnvironment("LUMINUMBRA_SHADER_CACHE_DIR", directory);
+    }
+    ~ScopedCacheEnvironment() {
+        AssignEnvironment("LUMINUMBRA_SHADER_CACHE", m_previous_enable);
+        AssignEnvironment("LUMINUMBRA_SHADER_CACHE_DIR", m_previous_directory);
+    }
+    ScopedCacheEnvironment(const ScopedCacheEnvironment&) = delete;
+    ScopedCacheEnvironment& operator=(const ScopedCacheEnvironment&) = delete;
+
+private:
+    std::optional<std::string> m_previous_enable;
+    std::optional<std::string> m_previous_directory;
+};
+
+struct ScopedDirectory {
+    fs::path path = Luminumbra::TestSupport::CreateUniqueTempDirectory("shader-cache-");
+    ~ScopedDirectory() {
+        std::error_code error;
+        fs::remove_all(path, error);
+    }
+};
+
+// Active uniforms (with locations) and active attributes (with locations), in a form that
+// compares equal exactly when two programs expose the same interface.
+std::vector<std::string> ProgramInterface(GLuint program) {
+    std::vector<std::string> lines;
+    GLint count = 0;
+    glGetProgramiv(program, GL_ACTIVE_UNIFORMS, &count);
+    for (GLint index = 0; index < count; ++index) {
+        std::array<GLchar, 256> name{};
+        GLint size = 0;
+        GLenum type = 0;
+        glGetActiveUniform(program,
+                           static_cast<GLuint>(index),
+                           static_cast<GLsizei>(name.size()),
+                           nullptr,
+                           &size,
+                           &type,
+                           name.data());
+        lines.push_back("uniform " + std::string(name.data()) + " type " + std::to_string(type) +
+                        " size " + std::to_string(size) + " location " +
+                        std::to_string(glGetUniformLocation(program, name.data())));
+    }
+    glGetProgramiv(program, GL_ACTIVE_ATTRIBUTES, &count);
+    for (GLint index = 0; index < count; ++index) {
+        std::array<GLchar, 256> name{};
+        GLint size = 0;
+        GLenum type = 0;
+        glGetActiveAttrib(program,
+                          static_cast<GLuint>(index),
+                          static_cast<GLsizei>(name.size()),
+                          nullptr,
+                          &size,
+                          &type,
+                          name.data());
+        lines.push_back("attribute " + std::string(name.data()) + " type " + std::to_string(type) +
+                        " size " + std::to_string(size) + " location " +
+                        std::to_string(glGetAttribLocation(program, name.data())));
+    }
+    std::sort(lines.begin(), lines.end());
+    return lines;
+}
+
+// Draws one full-target triangle with the program and returns the RGBA8 pixels.
+std::vector<std::uint8_t> RenderProgram(const Luminumbra::Rendering::Shader& shader) {
+    constexpr GLsizei kSize = 8;
+    GLuint texture = 0, framebuffer = 0, vertex_array = 0;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kSize, kSize, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glGenFramebuffers(1, &framebuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    glGenVertexArrays(1, &vertex_array);
+    glBindVertexArray(vertex_array);
+    glViewport(0, 0, kSize, kSize);
+    glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
+    glClear(GL_COLOR_BUFFER_BIT);
+    shader.use();
+    shader.setVec4("u_tint", 0.8F, 0.4F, 0.2F, 1.0F);
+    glVertexAttrib2f(3, 0.125F, 0.0625F);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(kSize * kSize * 4));
+    glReadPixels(0, 0, kSize, kSize, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    glBindVertexArray(0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteVertexArrays(1, &vertex_array);
+    glDeleteFramebuffers(1, &framebuffer);
+    glDeleteTextures(1, &texture);
+    return pixels;
+}
+
+std::vector<fs::path> CacheEntries(const fs::path& directory) {
+    std::vector<fs::path> entries;
+    for (const auto& item : fs::directory_iterator(directory)) {
+        if (item.path().extension() == ".lpb") {
+            entries.push_back(item.path());
+        }
+    }
+    return entries;
+}
+
+std::vector<std::uint8_t> ReadBytes(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+ProgramCache::Key KeyFromEntryName(const fs::path& entry) {
+    const auto hex = entry.stem().string();
+    ProgramCache::Key key{};
+    for (std::size_t index = 0; index < key.size() && index * 2 + 1 < hex.size(); ++index) {
+        key[index] = static_cast<std::uint8_t>(std::stoul(hex.substr(index * 2, 2), nullptr, 16));
+    }
+    return key;
+}
+
+struct CounterDelta {
+    std::uint64_t hits = 0, misses = 0, rejects = 0, stores = 0;
+    bool operator==(const CounterDelta&) const = default;
+};
+
+// Returns the counters accumulated since the previous call and starts a new window.
+CounterDelta TakeCounters() {
+    const auto counters = ProgramCache::Counters();
+    ProgramCache::ResetCountersForTest();
+    return {counters.hits, counters.misses, counters.rejects, counters.stores};
+}
+
+} // namespace ProgramCacheTest
+
+TEST(RenderSmokeTest, ProgramBinaryCacheColdStoreWarmHitFallbackAndParity) {
+    namespace Test = ProgramCacheTest;
+    namespace ProgramCache = Luminumbra::Rendering::ProgramBinaryCache;
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    GLint binary_format_count = 0;
+    glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &binary_format_count);
+    if (binary_format_count <= 0) {
+        GTEST_SKIP() << "driver exposes no program binary formats";
+    }
+    std::vector<GLint> formats(static_cast<std::size_t>(binary_format_count));
+    glGetIntegerv(GL_PROGRAM_BINARY_FORMATS, formats.data());
+    const std::vector<std::uint32_t> supported_formats(formats.begin(), formats.end());
+
+    Test::ScopedDirectory sources;
+    Test::ScopedDirectory cache_directory;
+    const auto vertex = (sources.path / "cache_parity.vert").string();
+    const auto fragment = (sources.path / "cache_parity.frag").string();
+    {
+        std::ofstream output(vertex, std::ios::binary);
+        output << "#version 450 core\n"
+                  "layout(location = 3) in vec2 a_bias;\n"
+                  "out vec2 v_uv;\n"
+                  "void main() {\n"
+                  "    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
+                  "    v_uv = p + a_bias;\n"
+                  "    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+                  "}\n";
+    }
+    {
+        std::ofstream output(fragment, std::ios::binary);
+        output << "#version 450 core\n"
+                  "uniform vec4 u_tint;\n"
+                  "in vec2 v_uv;\n"
+                  "out vec4 o_color;\n"
+                  "void main() { o_color = vec4(u_tint.rgb * (0.25 + 0.5 * v_uv.x), v_uv.y); }\n";
+    }
+
+    // Reference program from source with the cache explicitly off: it must not touch the
+    // cache directory or the counters.
+    std::vector<std::string> expected_interface;
+    std::vector<std::uint8_t> expected_pixels;
+    {
+        Test::ScopedCacheEnvironment environment("0", cache_directory.path.string());
+        Test::TakeCounters();
+        Luminumbra::Rendering::Shader reference(vertex.c_str(), fragment.c_str());
+        ASSERT_TRUE(reference.IsValid()) << reference.Diagnostic();
+        EXPECT_EQ(Test::TakeCounters(), Test::CounterDelta{});
+        EXPECT_TRUE(Test::CacheEntries(cache_directory.path).empty());
+        expected_interface = Test::ProgramInterface(reference.Id());
+        expected_pixels = Test::RenderProgram(reference);
+    }
+    ASSERT_GE(expected_interface.size(), 2u);
+    ASSERT_TRUE(std::any_of(expected_pixels.begin(), expected_pixels.end(), [](std::uint8_t value) {
+        return value != 0;
+    }));
+
+    Test::ScopedCacheEnvironment environment("1", cache_directory.path.string());
+    const auto expect_parity = [&](const Luminumbra::Rendering::Shader& shader) {
+        ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
+        EXPECT_EQ(Test::ProgramInterface(shader.Id()), expected_interface);
+        EXPECT_EQ(Test::RenderProgram(shader), expected_pixels);
+    };
+
+    // Cold: a miss compiles from source and stores exactly one entry.
+    Test::TakeCounters();
+    {
+        Luminumbra::Rendering::Shader cold(vertex.c_str(), fragment.c_str());
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.misses = 1, .stores = 1}));
+        expect_parity(cold);
+    }
+    const auto entries = Test::CacheEntries(cache_directory.path);
+    ASSERT_EQ(entries.size(), 1u);
+    const auto entry_path = entries.front();
+    const auto key = Test::KeyFromEntryName(entry_path);
+    const auto original = Test::ReadBytes(entry_path);
+
+    // Warm: the stored binary is loaded instead of compiling, on construction and on reload.
+    {
+        Luminumbra::Rendering::Shader warm(vertex.c_str(), fragment.c_str());
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.hits = 1}));
+        expect_parity(warm);
+        ASSERT_TRUE(warm.Reload()) << warm.Diagnostic();
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.hits = 1}));
+        expect_parity(warm);
+    }
+    EXPECT_EQ(Test::ReadBytes(entry_path), original);
+
+    // A damaged entry is rejected by its checksum, discarded, and rebuilt from source.
+    {
+        auto damaged = original;
+        damaged.back() ^= 0x5a;
+        ASSERT_TRUE(ProgramCache::WriteEntryAtomically(cache_directory.path, key, damaged));
+        Luminumbra::Rendering::Shader fallback(vertex.c_str(), fragment.c_str());
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.rejects = 1, .stores = 1}));
+        expect_parity(fallback);
+        // The rebuilt entry replaces the unusable one with a decodable binary.
+        const auto rebuilt = Test::ReadBytes(entry_path);
+        ProgramCache::DecodedEntry rebuilt_entry{};
+        EXPECT_EQ(ProgramCache::DecodeEntry(rebuilt, key, supported_formats, rebuilt_entry),
+                  ProgramCache::DecodeStatus::Ok);
+    }
+
+    // A well-formed entry whose binary the driver refuses falls back the same way.
+    {
+        ProgramCache::DecodedEntry decoded{};
+        ASSERT_EQ(ProgramCache::DecodeEntry(original, key, supported_formats, decoded),
+                  ProgramCache::DecodeStatus::Ok);
+        const std::vector<std::uint8_t> garbage(decoded.payload.size(), 0xa5);
+        ASSERT_TRUE(ProgramCache::WriteEntryAtomically(
+            cache_directory.path,
+            key,
+            ProgramCache::EncodeEntry(key, decoded.binary_format, garbage)));
+        Luminumbra::Rendering::Shader fallback(vertex.c_str(), fragment.c_str());
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.rejects = 1, .stores = 1}));
+        expect_parity(fallback);
+        // The rebuilt entry replaces the unusable one with a decodable binary.
+        const auto rebuilt = Test::ReadBytes(entry_path);
+        ProgramCache::DecodedEntry rebuilt_entry{};
+        EXPECT_EQ(ProgramCache::DecodeEntry(rebuilt, key, supported_formats, rebuilt_entry),
+                  ProgramCache::DecodeStatus::Ok);
+    }
+
+    // The fallback healed the entry: the next load is a hit again.
+    {
+        Luminumbra::Rendering::Shader healed(vertex.c_str(), fragment.c_str());
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.hits = 1}));
+        expect_parity(healed);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+namespace ComputeProgramCacheTest {
+namespace ProgramCache = Luminumbra::Rendering::ProgramBinaryCache;
+
+constexpr std::string_view kScaleSource =
+    "#version 450 core\n"
+    "layout(local_size_x = 8) in;\n"
+    "layout(std430, binding = 0) buffer Out { uint values[]; };\n"
+    "uniform uint u_scale;\n"
+    "void main() {\n"
+    "    uint i = gl_GlobalInvocationID.x;\n"
+    "    values[i] = i * u_scale + 7u;\n"
+    "}\n";
+
+// Runs one 8-invocation group with u_scale = 5 and returns the SSBO contents.
+std::vector<std::uint32_t> Dispatch(GLuint program) {
+    constexpr std::size_t kCount = 8;
+    GLuint buffer = 0;
+    glGenBuffers(1, &buffer);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffer);
+    const std::vector<std::uint32_t> zeros(kCount, 0u);
+    glBufferData(GL_SHADER_STORAGE_BUFFER,
+                 static_cast<GLsizeiptr>(kCount * sizeof(std::uint32_t)),
+                 zeros.data(),
+                 GL_DYNAMIC_COPY);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffer);
+    glUseProgram(program);
+    glUniform1ui(glGetUniformLocation(program, "u_scale"), 5u);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+    std::vector<std::uint32_t> values(kCount, 0u);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER,
+                       0,
+                       static_cast<GLsizeiptr>(kCount * sizeof(std::uint32_t)),
+                       values.data());
+    glUseProgram(0);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+    glDeleteBuffers(1, &buffer);
+    return values;
+}
+
+std::vector<std::uint32_t> ExpectedValues() {
+    std::vector<std::uint32_t> values;
+    for (std::uint32_t index = 0; index < 8; ++index) {
+        values.push_back(index * 5u + 7u);
+    }
+    return values;
+}
+
+// The fixture context fails a test on any GL debug error, so a step that provokes shader
+// compile or link errors on purpose mutes them for its duration.
+class ScopedExpectedShaderErrors {
+public:
+    ScopedExpectedShaderErrors() {
+        glDebugMessageControl(
+            GL_DONT_CARE, GL_DEBUG_TYPE_ERROR, GL_DONT_CARE, 0, nullptr, GL_FALSE);
+    }
+    ~ScopedExpectedShaderErrors() {
+        glDebugMessageControl(GL_DONT_CARE, GL_DEBUG_TYPE_ERROR, GL_DONT_CARE, 0, nullptr, GL_TRUE);
+    }
+    ScopedExpectedShaderErrors(const ScopedExpectedShaderErrors&) = delete;
+    ScopedExpectedShaderErrors& operator=(const ScopedExpectedShaderErrors&) = delete;
+};
+
+// Creates the program, dispatches it and releases it.
+std::vector<std::uint32_t> CreateAndDispatch(std::string_view source) {
+    auto result = Luminumbra::Rendering::CreateCachedComputeProgram(source);
+    EXPECT_EQ(result.failure, Luminumbra::Rendering::ComputeProgramFailure::None) << result.log;
+    if (result.program == 0) {
+        return {};
+    }
+    auto values = Dispatch(result.program);
+    Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, result.program);
+    return values;
+}
+} // namespace ComputeProgramCacheTest
+
+TEST(RenderSmokeTest, ComputeProgramBinaryCacheColdStoreWarmHitFallbackAndDisabled) {
+    namespace Test = ProgramCacheTest;
+    namespace ComputeTest = ComputeProgramCacheTest;
+    namespace ProgramCache = Luminumbra::Rendering::ProgramBinaryCache;
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    GLint binary_format_count = 0;
+    glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &binary_format_count);
+    if (binary_format_count <= 0) {
+        GTEST_SKIP() << "driver exposes no program binary formats";
+    }
+    std::vector<GLint> formats(static_cast<std::size_t>(binary_format_count));
+    glGetIntegerv(GL_PROGRAM_BINARY_FORMATS, formats.data());
+    const std::vector<std::uint32_t> supported_formats(formats.begin(), formats.end());
+    const auto expected = ComputeTest::ExpectedValues();
+    Test::ScopedDirectory cache_directory;
+
+    // Cache disabled: the program works from source, nothing is stored or counted.
+    {
+        Test::ScopedCacheEnvironment environment("0", cache_directory.path.string());
+        Test::TakeCounters();
+        EXPECT_EQ(ComputeTest::CreateAndDispatch(ComputeTest::kScaleSource), expected);
+        EXPECT_EQ(Test::TakeCounters(), Test::CounterDelta{});
+        EXPECT_TRUE(Test::CacheEntries(cache_directory.path).empty());
+    }
+
+    Test::ScopedCacheEnvironment environment("1", cache_directory.path.string());
+
+    // Cold: a miss compiles from source and stores exactly one entry.
+    Test::TakeCounters();
+    EXPECT_EQ(ComputeTest::CreateAndDispatch(ComputeTest::kScaleSource), expected);
+    EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.misses = 1, .stores = 1}));
+    const auto entries = Test::CacheEntries(cache_directory.path);
+    ASSERT_EQ(entries.size(), 1u);
+    const auto entry_path = entries.front();
+    const auto key = Test::KeyFromEntryName(entry_path);
+    const auto original = Test::ReadBytes(entry_path);
+
+    // The entry key does not match any vertex+fragment key built from the same text.
+    ProgramCache::DriverIdentity driver{
+        .vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR)),
+        .renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
+        .version = reinterpret_cast<const char*>(glGetString(GL_VERSION)),
+        .binary_formats = supported_formats};
+    const std::string text(ComputeTest::kScaleSource);
+    EXPECT_NE(key, ProgramCache::DeriveKey(text, text, {}, driver));
+    EXPECT_NE(key, ProgramCache::DeriveKey(text, {}, {}, driver));
+    EXPECT_NE(key, ProgramCache::DeriveKey({}, text, {}, driver));
+
+    // A vertex+fragment program over the same text would look in a different entry.
+    for (const auto& other : {ProgramCache::DeriveKey(text, text, {}, driver),
+                              ProgramCache::DeriveKey(text, {}, {}, driver),
+                              ProgramCache::DeriveKey({}, text, {}, driver)}) {
+        EXPECT_FALSE(fs::exists(ProgramCache::EntryPath(cache_directory.path, other)));
+    }
+
+    // Warm: the stored binary is loaded and dispatches to the same output.
+    EXPECT_EQ(ComputeTest::CreateAndDispatch(ComputeTest::kScaleSource), expected);
+    EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.hits = 1}));
+    EXPECT_EQ(Test::ReadBytes(entry_path), original);
+
+    // A damaged entry is rejected by its checksum and rebuilt from source.
+    {
+        auto damaged = original;
+        damaged.back() ^= 0x5a;
+        ASSERT_TRUE(ProgramCache::WriteEntryAtomically(cache_directory.path, key, damaged));
+        EXPECT_EQ(ComputeTest::CreateAndDispatch(ComputeTest::kScaleSource), expected);
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.rejects = 1, .stores = 1}));
+        ProgramCache::DecodedEntry rebuilt{};
+        const auto bytes = Test::ReadBytes(entry_path);
+        EXPECT_EQ(ProgramCache::DecodeEntry(bytes, key, supported_formats, rebuilt),
+                  ProgramCache::DecodeStatus::Ok);
+    }
+
+    // A well-formed entry whose binary the driver refuses falls back the same way.
+    {
+        ProgramCache::DecodedEntry decoded{};
+        ASSERT_EQ(ProgramCache::DecodeEntry(original, key, supported_formats, decoded),
+                  ProgramCache::DecodeStatus::Ok);
+        const std::vector<std::uint8_t> garbage(decoded.payload.size(), 0xa5);
+        ASSERT_TRUE(ProgramCache::WriteEntryAtomically(
+            cache_directory.path,
+            key,
+            ProgramCache::EncodeEntry(key, decoded.binary_format, garbage)));
+        EXPECT_EQ(ComputeTest::CreateAndDispatch(ComputeTest::kScaleSource), expected);
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.rejects = 1, .stores = 1}));
+    }
+
+    // The fallback healed the entry: the next load is a hit again.
+    EXPECT_EQ(ComputeTest::CreateAndDispatch(ComputeTest::kScaleSource), expected);
+    EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.hits = 1}));
+
+    // Compile and link failures keep the source-compile contract and store nothing.
+    {
+        const ComputeTest::ScopedExpectedShaderErrors expected_errors;
+        const auto compile_failure = Luminumbra::Rendering::CreateCachedComputeProgram(
+            "#version 450 core\nlayout(local_size_x = 1) in;\nvoid main() { undeclared = 1; }\n");
+        EXPECT_EQ(static_cast<std::uint32_t>(compile_failure.program), 0u);
+        EXPECT_EQ(compile_failure.failure, Luminumbra::Rendering::ComputeProgramFailure::Compile);
+        EXPECT_FALSE(compile_failure.log.empty());
+        EXPECT_LE(compile_failure.log.size(), Luminumbra::Rendering::kComputeInfoLogBytes);
+        const auto link_failure = Luminumbra::Rendering::CreateCachedComputeProgram(
+            "#version 450 core\nlayout(local_size_x = 1) in;\nvoid missing();\n"
+            "void main() { missing(); }\n");
+        EXPECT_EQ(static_cast<std::uint32_t>(link_failure.program), 0u);
+        EXPECT_EQ(link_failure.failure, Luminumbra::Rendering::ComputeProgramFailure::Link);
+        EXPECT_FALSE(link_failure.log.empty());
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.misses = 2}));
+        EXPECT_EQ(Test::CacheEntries(cache_directory.path).size(), 1u);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 TEST(RenderSmokeTest, UnterminatedBlockCommentRefusesCompilationAndRollsBackReload) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -8867,6 +12114,48 @@ TEST(RenderSmokeTest, UnterminatedBlockCommentRefusesCompilationAndRollsBackRelo
     EXPECT_EQ(shader.ProgramGeneration(), generation);
     EXPECT_TRUE(shader.IsValid());
     EXPECT_NE(shader.Diagnostic().find("unterminated GLSL block comment"), std::string::npos);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(RenderSmokeTest, ReloadRejectedByLayoutStoresValidationDiagnosticAndSuccessClearsIt) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    Luminumbra::TestSupport::ScopedTempFile temporary("shader-reload-layout-", ".root");
+    const auto root = temporary.Path().parent_path();
+    const auto vertex = root / "reload_layout.vert";
+    const auto fragment = root / "reload_layout.frag";
+    ASSERT_TRUE(WriteLayoutShader(vertex, kLayoutVertex));
+    ASSERT_TRUE(WriteLayoutShader(fragment, LayoutFragment("u_probe_sampler", false)));
+    Shader shader(vertex.string().c_str(), fragment.string().c_str());
+    ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
+    const ExpectedLayout expected{.pass_name = "reload_layout",
+                                  .samplers = {{"u_probe_sampler", GL_SAMPLER_2D, -1}},
+                                  .uniform_blocks = {},
+                                  .storage_blocks = {}};
+    ASSERT_TRUE(shader.ValidateLayout(expected));
+    EXPECT_TRUE(shader.Diagnostic().empty());
+
+    ASSERT_TRUE(WriteLayoutShader(fragment, LayoutFragment("u_probe_sampler", true)));
+    Shader probe(vertex.string().c_str(), fragment.string().c_str());
+    ASSERT_TRUE(probe.IsValid()) << probe.Diagnostic();
+    const auto validation = ValidateReflectedLayout(probe.Reflected(), expected);
+    ASSERT_FALSE(validation.ok);
+    ASSERT_FALSE(validation.diagnostic.empty());
+    const auto id = shader.Id();
+    const auto generation = shader.ProgramGeneration();
+    EXPECT_FALSE(shader.Reload());
+    EXPECT_EQ(shader.Id(), id);
+    EXPECT_EQ(shader.ProgramGeneration(), generation);
+    EXPECT_TRUE(shader.IsValid());
+    EXPECT_FALSE(shader.Diagnostic().empty());
+    EXPECT_EQ(shader.Diagnostic(), validation.diagnostic);
+
+    ASSERT_TRUE(WriteLayoutShader(fragment, LayoutFragment("u_probe_sampler", false)));
+    EXPECT_TRUE(shader.Reload()) << shader.Diagnostic();
+    EXPECT_TRUE(shader.Diagnostic().empty());
+    EXPECT_TRUE(shader.IsValid());
+    EXPECT_NE(shader.Id(), id);
+    EXPECT_EQ(shader.ProgramGeneration(), generation + 1);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
@@ -9066,6 +12355,288 @@ TEST(RenderSmokeTest, GlassLayoutsRequireBothProgramsBeforeAccumulationAndResolv
                 }
                 EXPECT_EQ(glGetError(), GL_NO_ERROR);
             });
+    }
+}
+
+namespace {
+// Observe the framebuffer at a real pane draw; every draw still reaches the driver.
+class GlassFramebufferObservation {
+public:
+    GlassFramebufferObservation() {
+        Active() = this;
+        glad_glDrawArrays = Draw;
+    }
+    ~GlassFramebufferObservation() {
+        glad_glDrawArrays = m_draw;
+        Active() = nullptr;
+    }
+    GlassFramebufferObservation(const GlassFramebufferObservation&) = delete;
+    GlassFramebufferObservation& operator=(const GlassFramebufferObservation&) = delete;
+    GLint framebuffer = 0;
+    unsigned draws = 0;
+
+private:
+    static GlassFramebufferObservation*& Active() {
+        static GlassFramebufferObservation* active = nullptr;
+        return active;
+    }
+    static void GLAPIENTRY Draw(GLenum mode, GLint first, GLsizei count) {
+        auto& observation = *Active();
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &observation.framebuffer);
+        ++observation.draws;
+        observation.m_draw(mode, first, count);
+    }
+    PFNGLDRAWARRAYSPROC m_draw = glad_glDrawArrays;
+};
+
+struct BorrowedGlassScene {
+    // Two fixed extents, at most two panes and two donors; readbacks hold at most 32 * 24 pixels.
+    static constexpr std::size_t max_pixels = 32u * 24u;
+    using RevealPixels = std::array<float, max_pixels>;
+    using ColorPixels = std::array<float, max_pixels * 4u>;
+    RenderResourceRegistry registry;
+    LightingPass lighting;
+    Camera camera{glm::vec3(0, 0, 2)};
+    GlassOitPass glass;
+    std::vector<GlassPaneItem> panes{2};
+    std::array<GLuint, 2> vaos{};
+    std::array<GLuint, 2> buffers{};
+    std::array<GLuint, 2> donors{};
+    RenderContext ctx;
+    GlassOitPassInput input;
+    GLsizei width = 16;
+    GLsizei height = 12;
+
+    BorrowedGlassScene() {
+        glGenVertexArrays(2, vaos.data());
+        glGenBuffers(2, buffers.data());
+        glBindVertexArray(vaos[0]);
+        constexpr std::array<float, 18> pane_vertices{
+            -1, -1, 0, 1, -1, 0, 1, 1, 0, -1, -1, 0, 1, 1, 0, -1, 1, 0};
+        glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(pane_vertices), pane_vertices.data(), GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+        glBindVertexArray(vaos[1]);
+        constexpr std::array<float, 20> quad{-1, -1, 0, 0, 0, 1, -1, 0, 1, 0,
+                                             -1, 1,  0, 0, 1, 1, 1,  0, 1, 1};
+        glBindBuffer(GL_ARRAY_BUFFER, buffers[1]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad.data(), GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), nullptr);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1,
+                              2,
+                              GL_FLOAT,
+                              GL_FALSE,
+                              5 * sizeof(float),
+                              reinterpret_cast<void*>(3 * sizeof(float)));
+        glBindVertexArray(0);
+        panes[0].model = glm::scale(glm::translate(glm::mat4(1), glm::vec3(-0.2f, 0, -0.1f)),
+                                    glm::vec3(0.65f, 0.7f, 1));
+        panes[0].tint = glm::vec3(0.2f, 0.8f, 0.3f);
+        panes[0].thickness = 1;
+        panes[1].model = glm::scale(glm::translate(glm::mat4(1), glm::vec3(0.2f, 0, -0.3f)),
+                                    glm::vec3(0.65f, 0.7f, 1));
+        panes[1].tint = glm::vec3(0.7f, 0.2f, 0.5f);
+        panes[1].thickness = 0.7f;
+        input = {.glass_items = &panes, .glass_vao = vaos[0], .root_path = SourceRoot()};
+        ctx.camera = &camera;
+        ctx.screen_width = 64;
+        ctx.screen_height = 64;
+        ctx.screen_quad_vao = vaos[1];
+        ctx.projection[2][2] = -0.5f;
+        ctx.projection[3][2] = 0.5f;
+        resize(false);
+    }
+    ~BorrowedGlassScene() {
+        glass.destroy();
+        lighting.destroy_lighting_fbo(registry);
+        glDeleteTextures(2, donors.data());
+        glDeleteBuffers(2, buffers.data());
+        glDeleteVertexArrays(2, vaos.data());
+    }
+    void resize(bool enlarged) {
+        lighting.destroy_lighting_fbo(registry);
+        width = enlarged ? 32 : 16;
+        height = enlarged ? 24 : 12;
+        ctx.internal_width = static_cast<unsigned>(width);
+        ctx.internal_height = static_cast<unsigned>(height);
+        lighting.init_lighting_fbo(registry, ctx.internal_width, ctx.internal_height);
+        const auto& target = lighting.lighting_fbo();
+        ctx.lit_scene = FboHandle{target.fbo_id};
+        ctx.lit_scene_depth = RenderbufferHandle{target.depth_texture};
+        ctx.opaque_scene = TextureHandle{target.opaque_color_texture};
+        constexpr std::array<float, 4> background{0.8f, 0.7f, 0.6f, 1};
+        glClearTexImage(ctx.opaque_scene.id, 0, GL_RGBA, GL_FLOAT, background.data());
+    }
+    GLuint make_donor(bool enlarged) {
+        GLuint& texture = donors[enlarged ? 1u : 0u];
+        glCreateTextures(GL_TEXTURE_2D, 1, &texture);
+        glTextureStorage2D(texture, 1, GL_R16F, width, height);
+        glTextureParameteri(texture, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTextureParameteri(texture, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        return texture;
+    }
+    void poison(GLuint texture) const {
+        RevealPixels garbage{};
+        for (std::size_t i = 0; i < garbage.size(); ++i) {
+            garbage[i] = 0.125f + 0.25f * static_cast<float>(i % 4u);
+        }
+        glTextureSubImage2D(texture, 0, 0, 0, width, height, GL_RED, GL_FLOAT, garbage.data());
+    }
+    static RevealPixels reveal_pixels(GLuint texture) {
+        RevealPixels pixels{};
+        glGetTextureImage(texture, 0, GL_RED, GL_FLOAT, sizeof(pixels), pixels.data());
+        return pixels;
+    }
+    GLuint accumulate() {
+        glBindFramebuffer(GL_FRAMEBUFFER, ctx.lit_scene.id);
+        glDisable(GL_SCISSOR_TEST);
+        glDepthMask(GL_TRUE);
+        glClearDepth(0);
+        glClearColor(0.8f, 0.7f, 0.6f, 1);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        GlassFramebufferObservation observation;
+        glass.execute_accum(ctx, input);
+        EXPECT_EQ(observation.draws, panes.size());
+        EXPECT_NE(observation.framebuffer, 0);
+        if (observation.framebuffer == 0) {
+            return 0;
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(observation.framebuffer));
+        EXPECT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+        GLint type = 0;
+        GLint texture = 0;
+        glGetFramebufferAttachmentParameteriv(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+        EXPECT_EQ(type, GL_TEXTURE);
+        glGetFramebufferAttachmentParameteriv(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &texture);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (texture != 0) {
+            GLint texture_width = 0;
+            GLint texture_height = 0;
+            GLint format = 0;
+            glGetTextureLevelParameteriv(
+                static_cast<GLuint>(texture), 0, GL_TEXTURE_WIDTH, &texture_width);
+            glGetTextureLevelParameteriv(
+                static_cast<GLuint>(texture), 0, GL_TEXTURE_HEIGHT, &texture_height);
+            glGetTextureLevelParameteriv(
+                static_cast<GLuint>(texture), 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
+            EXPECT_EQ(texture_width, width);
+            EXPECT_EQ(texture_height, height);
+            EXPECT_EQ(format, GL_R16F);
+        }
+        return static_cast<GLuint>(texture);
+    }
+    ColorPixels composite() {
+        glass.execute_resolve(ctx, input);
+        ColorPixels pixels{};
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, ctx.lit_scene.id);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glReadPixels(0, 0, width, height, GL_RGBA, GL_FLOAT, pixels.data());
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        return pixels;
+    }
+};
+} // namespace
+
+TEST(RenderSmokeTest, GlassBorrowedRevealAttachmentOwnershipAndResize) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    BorrowedGlassScene scene;
+    const GLuint borrowed = scene.make_donor(false);
+    scene.poison(borrowed);
+    scene.glass.set_borrowed_reveal_target(borrowed);
+    ASSERT_EQ(scene.accumulate(), borrowed);
+    ASSERT_TRUE(scene.glass.has_targets());
+    const auto original_contents = BorrowedGlassScene::reveal_pixels(borrowed);
+    ASSERT_EQ(scene.accumulate(), borrowed); // Reuse the existing targets.
+    scene.glass.destroy_targets();
+    EXPECT_FALSE(scene.glass.has_targets());
+    ASSERT_EQ(glIsTexture(borrowed), GL_TRUE);
+    EXPECT_EQ(BorrowedGlassScene::reveal_pixels(borrowed), original_contents);
+
+    const GLuint private_reveal = scene.accumulate(); // No new offer.
+    ASSERT_NE(private_reveal, 0u);
+    ASSERT_NE(private_reveal, borrowed);
+    ASSERT_EQ(glIsTexture(private_reveal), GL_TRUE);
+    scene.glass.destroy_targets();
+    EXPECT_EQ(glIsTexture(private_reveal), GL_FALSE);
+    const GLuint next_private = scene.accumulate();
+    ASSERT_NE(next_private, 0u);
+    ASSERT_NE(next_private, borrowed);
+    scene.glass.destroy();
+    EXPECT_EQ(glIsTexture(next_private), GL_FALSE);
+    ASSERT_EQ(glIsTexture(borrowed), GL_TRUE);
+    EXPECT_EQ(BorrowedGlassScene::reveal_pixels(borrowed), original_contents);
+
+    scene.resize(true); // Replace lighting depth only after the glass FBO is released.
+    const GLuint resized_borrowed = scene.make_donor(true);
+    ASSERT_NE(resized_borrowed, borrowed);
+    scene.poison(resized_borrowed);
+    scene.glass.set_borrowed_reveal_target(resized_borrowed);
+    ASSERT_EQ(scene.accumulate(), resized_borrowed);
+    ASSERT_TRUE(scene.glass.has_targets());
+    const auto resized_contents = BorrowedGlassScene::reveal_pixels(resized_borrowed);
+    scene.glass.destroy();
+    EXPECT_FALSE(scene.glass.has_targets());
+    ASSERT_EQ(glIsTexture(resized_borrowed), GL_TRUE);
+    EXPECT_EQ(BorrowedGlassScene::reveal_pixels(resized_borrowed), resized_contents);
+    ASSERT_EQ(glIsTexture(borrowed), GL_TRUE);
+    EXPECT_EQ(BorrowedGlassScene::reveal_pixels(borrowed), original_contents);
+    const GLuint resized_private = scene.accumulate();
+    ASSERT_NE(resized_private, 0u);
+    EXPECT_NE(resized_private, resized_borrowed);
+    EXPECT_NE(resized_private, borrowed);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(RenderSmokeTest, GlassBorrowedRevealCompositeMatchesPrivateAfterReuseAndResize) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    BorrowedGlassScene scene;
+    for (const bool enlarged : {false, true}) {
+        SCOPED_TRACE(enlarged);
+        scene.glass.destroy_targets();
+        scene.resize(enlarged);
+        const GLuint private_reveal = scene.accumulate();
+        ASSERT_NE(private_reveal, 0u);
+        // Seed the reference explicitly so omitting the pass clear cannot depend on
+        // undefined initial texture storage in the private path.
+        constexpr float one = 1;
+        glClearTexImage(private_reveal, 0, GL_RED, GL_FLOAT, &one);
+        ASSERT_EQ(scene.accumulate(), private_reveal);
+        const auto private_pixels = scene.composite();
+        const auto private_reveal_pixels = BorrowedGlassScene::reveal_pixels(private_reveal);
+        const auto center =
+            static_cast<std::size_t>((scene.height / 2) * scene.width + scene.width / 2);
+        // Both panes cover the center: reveal = (1 - 0.85)^2. The corner has no glass.
+        EXPECT_NEAR(private_reveal_pixels[center], 0.0225f, 0.0001f);
+        EXPECT_FLOAT_EQ(private_reveal_pixels[0], 1);
+        EXPECT_LT(private_pixels[center * 4u], private_pixels[0] - 0.1f);
+        scene.glass.destroy_targets();
+        EXPECT_EQ(glIsTexture(private_reveal), GL_FALSE);
+
+        const GLuint borrowed = scene.make_donor(enlarged);
+        scene.glass.set_borrowed_reveal_target(borrowed);
+        // First use and reuse must both clear the donor's spatially varying garbage.
+        for (int frame = 0; frame < 2; ++frame) {
+            SCOPED_TRACE(frame);
+            scene.poison(borrowed);
+            const auto garbage = BorrowedGlassScene::reveal_pixels(borrowed);
+            EXPECT_FLOAT_EQ(garbage[0], 0.125f);
+            EXPECT_FLOAT_EQ(garbage[1], 0.375f);
+            ASSERT_EQ(scene.accumulate(), borrowed);
+            EXPECT_EQ(BorrowedGlassScene::reveal_pixels(borrowed), private_reveal_pixels);
+            EXPECT_EQ(scene.composite(), private_pixels);
+        }
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
     }
 }
 
@@ -10552,8 +14123,8 @@ TEST(RenderSmokeTest, FarWorldPlaneCoherenceThroughProductionConsumers) {
     ctx.gbuffer_normal.id = passes.gbuffer.gbuffer().normal_texture;
     ctx.gbuffer_albedo.id = passes.gbuffer.gbuffer().albedo_texture;
     ctx.sky_lut_ready = true;
-    // Change modes on this same camera/pipeline so the real frustum cache must
-    // also invalidate on a plane-only change. Preview/refusal policy is covered
+    // Change modes on this same camera/pipeline so the published planes must
+    // follow a plane-only change. Preview/refusal policy is covered
     // below as well as the normal Ladder -> Legacy transition.
     const std::array selections{
         SelectFarWorld(FarWorldMode::Ladder, FarWorldPurpose::World, FarWorldRefusal::None),
@@ -10768,6 +14339,7 @@ struct ControlledSkyCapture {
 struct ControlledSkyStats {
     double sky_mean_luminance = 0;
     double sky_warm_half_r_b_ratio = 0;
+    std::array<double, 2> sky_half_mean_red{}, sky_half_mean_blue{};
     std::size_t sun_disc_pixels = 0, sun_disc_pixels_near_expected = 0;
     double sun_disc_centroid_x = 0, sun_disc_centroid_y = 0;
 };
@@ -10779,6 +14351,7 @@ AnalyzeControlledSky(const std::vector<unsigned char>& bytes, double sun_x = 0, 
     constexpr double cluster_radius = .30 * height;
     ControlledSkyStats stats;
     std::array<double, 2> red{}, blue{};
+    std::array<std::size_t, 2> half_counts{};
     std::size_t count = 0;
     for (int y = height - sky_rows; y < height; ++y) {
         for (int x = width / 64; x < width - width / 64; ++x) {
@@ -10790,6 +14363,7 @@ AnalyzeControlledSky(const std::vector<unsigned char>& bytes, double sun_x = 0, 
             const std::size_t half = x < width / 2 ? 0u : 1u;
             red[half] += r;
             blue[half] += b;
+            ++half_counts[half];
             ++count;
             if (luminance >= 254) {
                 ++stats.sun_disc_pixels;
@@ -10806,6 +14380,10 @@ AnalyzeControlledSky(const std::vector<unsigned char>& bytes, double sun_x = 0, 
     stats.sky_mean_luminance /= static_cast<double>(count);
     stats.sky_warm_half_r_b_ratio =
         std::max(red[0] / std::max(blue[0], 1.0), red[1] / std::max(blue[1], 1.0));
+    for (std::size_t half = 0; half < half_counts.size(); ++half) {
+        stats.sky_half_mean_red[half] = red[half] / static_cast<double>(half_counts[half]);
+        stats.sky_half_mean_blue[half] = blue[half] / static_cast<double>(half_counts[half]);
+    }
     if (stats.sun_disc_pixels > 0) {
         stats.sun_disc_centroid_x /= static_cast<double>(stats.sun_disc_pixels);
         stats.sun_disc_centroid_y /= static_cast<double>(stats.sun_disc_pixels);
@@ -10878,11 +14456,102 @@ TEST(RenderSmokeTest, SkyControlledNoonDuskNightAndBrightCloudsRetainOrdering) {
     }
 }
 
+TEST(RenderSmokeTest, SkyControlledDuskRetainsBlueOppositeTheSun) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    // Six bounded 320x180 captures cover both shipping LUT backends and all
+    // seasons. Face across the sun azimuth so the left half faces the sun and
+    // the right half faces away. Pitch 10 keeps the entire top-55% ROI above
+    // the horizon while including the low band where the red wash was strongest.
+    for (const bool gpu : {false, true}) {
+        ControlledSkyCapture capture;
+        capture.Init(gpu);
+        ASSERT_FALSE(HasFatalFailure());
+        for (const float declination : {-kSeasonalTiltAmplitude, 0.f, kSeasonalTiltAmplitude}) {
+            const auto direction = -ComputeSunGeometry(.22f, declination).direction;
+            capture.camera.Yaw = glm::degrees(std::atan2(direction.z, direction.x)) + 90.0f;
+            capture.camera.Pitch = 10.0f;
+            capture.camera.updateCameraVectors();
+            const auto bytes = capture.Draw(.22f, declination, 0);
+            ASSERT_EQ(bytes.size(), ControlledSkyCapture::channels);
+            const auto stats = AnalyzeControlledSky(bytes);
+            const double sun_red = stats.sky_half_mean_red[0];
+            const double sun_blue = stats.sky_half_mean_blue[0];
+            const double opposite_red = stats.sky_half_mean_red[1];
+            const double opposite_blue = stats.sky_half_mean_blue[1];
+            SCOPED_TRACE(::testing::Message()
+                         << "gpu=" << gpu << " tilt=" << declination << " sun R/B=" << sun_red
+                         << '/' << sun_blue << " opposite R/B=" << opposite_red << '/'
+                         << opposite_blue);
+            ASSERT_GT(sun_blue, 0);
+            ASSERT_GT(opposite_blue, 0);
+            ASSERT_GT(opposite_red, 0);
+            const double sun_ratio = sun_red / sun_blue;
+            const double opposite_ratio = opposite_red / opposite_blue;
+            EXPECT_LE(opposite_ratio, 1.6);
+            EXPECT_GE(opposite_blue, .25 * opposite_red);
+            EXPECT_GE(sun_ratio, 1.3 * opposite_ratio);
+        }
+    }
+}
+
+TEST(RenderSmokeTest, SkyStormDeckRetainsStructureWithoutHorizonStreaks) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    struct DeckView {
+        std::string_view angle;
+        float yaw;
+        float pitch;
+    };
+    constexpr std::array<DeckView, 3> views{
+        {{"yaw120", 120.f, 0.f}, {"yaw240", 240.f, 0.f}, {"up25", 200.f, 25.f}}};
+    // Same times, angles and vertical FOV as world_visual_sweep. The existing
+    // 320x180 target yields 80x45 metric pixels, including six low-band rows.
+    // Bound this regression to 48 captures across both shipping LUT backends,
+    // the coverage threshold and a filled storm deck; all buffers stay fixed.
+    for (const bool gpu : {false, true}) {
+        ControlledSkyCapture capture;
+        capture.Init(gpu);
+        ASSERT_FALSE(HasFatalFailure());
+        capture.camera.Zoom = 75.f;
+        capture.weather.driven = true;
+        capture.weather.storm_intensity = 1.f;
+        capture.weather.rain_intensity = 1.f;
+        for (const float coverage : {.75f, 1.f}) {
+            for (const float time_of_day : {.17f, 0.f, .25f, .5f}) {
+                for (const auto& view : views) {
+                    SCOPED_TRACE(::testing::Message()
+                                 << "gpu=" << gpu << " coverage=" << coverage
+                                 << " time=" << time_of_day << " angle=" << view.angle);
+                    capture.camera.Yaw = view.yaw;
+                    capture.camera.Pitch = view.pitch;
+                    capture.camera.updateCameraVectors();
+                    const auto bytes = capture.Draw(time_of_day, 0.f, coverage);
+                    ASSERT_EQ(bytes.size(), ControlledSkyCapture::channels);
+                    const auto metrics = MeasureSkyDeck(bytes,
+                                                        ControlledSkyCapture::width,
+                                                        ControlledSkyCapture::height,
+                                                        true,
+                                                        view.angle,
+                                                        coverage);
+                    ASSERT_TRUE(metrics.judged);
+                    EXPECT_FALSE(metrics.flat()) << "high_cv=" << metrics.high_cv;
+                    EXPECT_FALSE(metrics.streaks()) << "low_aniso=" << metrics.low_aniso;
+                    EXPECT_GE(metrics.high_cv, .10);
+                    if (metrics.horizon) {
+                        EXPECT_LE(metrics.low_aniso, .32);
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST(RenderSmokeTest, ShippingSkyGradePreservesColouredLuminanceAndGamut) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
     FullscreenFloatProbe probe;
-    const auto source = ReadTextFile(SourceRoot() / "res/shaders/enhanced_skybox.frag");
+    const auto source = ReadTextFile(SourceRoot() / "res/shaders/skybox.frag");
     const auto begin = source.find("vec3 preserveSkyLuminance(");
     ASSERT_NE(begin, std::string::npos);
     const auto end = source.find("void main()", begin);
@@ -11861,6 +15530,131 @@ TEST(RenderSmokeTest, TimedScenarioPublicHookPublishesSiblingBundlesAndKeepsLega
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+TEST(RenderSmokeTest, TimedScenarioLegacyWaterCoverageRequiresCurrentEvidenceOnlyWhenSubmitted) {
+    using namespace Luminumbra::Client::ScenarioHarness;
+    using namespace Luminumbra::Client::App;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    int width = 0;
+    int height = 0;
+    glfwGetFramebufferSize(glfwGetCurrentContext(), &width, &height);
+    ASSERT_GE(width, 4);
+    ASSERT_GE(height, 4);
+    Luminumbra::TestSupport::ScopedTempFile temporary("timed-water-", ".ppm");
+    RenderPipeline pipeline;
+    pipeline.enable_static_model_content(false);
+    ASSERT_TRUE(pipeline.startup(
+        static_cast<unsigned int>(width), static_cast<unsigned int>(height), SourceRoot()));
+    pipeline.set_far_world_mode(FarWorldMode::Legacy);
+    pipeline.set_far_lod_enabled(false);
+    pipeline.set_taau_enabled(false);
+    pipeline.set_capture_diagnostics({.enabled = false, .probe = std::nullopt});
+    Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    entt::registry registry;
+    auto camera = std::make_unique<Camera>(glm::vec3(8, 12, 8), glm::vec3(0, 1, 0), -90, -89);
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    auto session = std::make_unique<Luminumbra::world::GameSession>();
+    session->SetJobSystem(&jobs);
+    const auto root = SourceRoot();
+    const auto root_text = root.string();
+    const std::string world_type = "synthetic";
+    ClientAppContext app;
+    enum class CoverageCase {
+        Dry,
+        Water,
+        MissingMask,
+        StaleMask,
+        Isolated
+    };
+    for (const auto coverage : {CoverageCase::Dry,
+                                CoverageCase::Water,
+                                CoverageCase::MissingMask,
+                                CoverageCase::StaleMask,
+                                CoverageCase::Isolated}) {
+        SCOPED_TRACE(static_cast<int>(coverage));
+        if (coverage == CoverageCase::Water) {
+            auto chunk = std::make_shared<Luminumbra::Chunk>(Luminumbra::IVec3(0));
+            chunk->set_state(Luminumbra::ChunkState::Ready);
+            chunk->water_mesh_vertices = {{{0, 6, 0}, {0, 1, 0}, 0u},
+                                          {{0, 6, 16}, {0, 1, 0}, 0u},
+                                          {{16, 6, 0}, {0, 1, 0}, 0u}};
+            chunk->water_mesh_indices = {0u, 1u, 2u};
+            chunk->water_mesh_version.store(1u);
+            ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+        }
+        pipeline.set_isolation_config(
+            {.layer_mask = coverage == CoverageCase::Isolated
+                               ? IsolationLayer::All & ~IsolationLayer::Water
+                               : IsolationLayer::All,
+             .backdrop = BackdropMode::Scene});
+        pipeline.set_water_visibility_capture_enabled(coverage == CoverageCase::Water ||
+                                                      coverage == CoverageCase::StaleMask);
+        const auto render = [&] {
+            pipeline.render_frame(
+                registry, world, *camera, 0.0f, false, UploadPresentation::Settled);
+        };
+        render();
+        if (coverage == CoverageCase::StaleMask) {
+            ASSERT_TRUE(pipeline.water_visibility_mask().valid());
+            pipeline.set_water_visibility_capture_enabled(false);
+            render();
+            pipeline.set_water_visibility_capture_enabled(true);
+        }
+        const bool submitted = coverage != CoverageCase::Dry && coverage != CoverageCase::Isolated;
+        ASSERT_EQ(pipeline.get_last_render_pass_stats().water_draws, submitted ? 1u : 0u);
+        ASSERT_EQ(pipeline.water_visibility_mask().valid(), coverage == CoverageCase::Water);
+        RuntimeScenarioConfig config;
+        config.scenario = "lod_ground_smoke";
+        config.timed_run_seconds = 0;
+        config.artifact_dir =
+            temporary.Path().parent_path() / std::to_string(static_cast<int>(coverage));
+        RuntimeStateRecorder recorder(config, camera);
+        RuntimeScenarioFrameRecorder frame_recorder(false, 0, config.artifact_dir, camera);
+        bool ready = true;
+        TimedCaptureResult result;
+        auto started = std::chrono::steady_clock::now() - std::chrono::seconds(2);
+        RuntimeReadinessReport readiness;
+        auto runner = CreateScenarioRunner({.window = glfwGetCurrentContext(),
+                                            .root_dir = root,
+                                            .root_path_str = root_text,
+                                            .scenario_config = config,
+                                            .runtime_state_recorder = recorder,
+                                            .lod_ground_frame_recorder = frame_recorder,
+                                            .jobSystem = jobs,
+                                            .gameSession = session,
+                                            .renderPipeline = pipeline,
+                                            .g_camera = camera,
+                                            .g_app = app,
+                                            .scenario_world_type = world_type,
+                                            .scenario_failed = result.failed,
+                                            .scenario_failure_reason = result.failure,
+                                            .scenario_ready = ready,
+                                            .scenario_frame_count = result.frame_count,
+                                            .scenario_play_started_at = started,
+                                            .last_readiness_report = readiness,
+                                            .exit_code = result.exit_code});
+        const auto reference = config.artifact_dir / "reference.ppm";
+        ASSERT_TRUE(WriteBackbufferPpm(reference, width, height));
+        runner->onPostRenderCapture(0.0f);
+        const bool refused =
+            coverage == CoverageCase::MissingMask || coverage == CoverageCase::StaleMask;
+        EXPECT_EQ(result.failed, refused) << result.failure;
+        if (refused) {
+            EXPECT_EQ(result.failure, "capture_diagnostics_scenario_geometry_readback_unavailable");
+            for (const auto* role : {"start", "mid", "end"}) {
+                EXPECT_FALSE(fs::exists(config.artifact_dir / "screenshots" /
+                                        (std::string("lod-ground-") + role + ".ppm")));
+            }
+            glfwSetWindowShouldClose(glfwGetCurrentContext(), false);
+        } else {
+            ExpectTimedCaptureBundles(config, reference, false, *session);
+        }
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+}
+
 TEST(RenderSmokeTest, DiagnosticDestinationReservationExcludesOverlappingWritersAndCleansUp) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -12501,13 +16295,9 @@ private:
 
 TEST(RenderSmokeTest, WaterPreparationConsumerTruthTableAndDrawLimits) {
     for (const bool water : {false, true}) {
-        for (const bool glass : {false, true}) {
-            for (const bool capture : {false, true}) {
-                const WaterPreparationConsumers consumers{
-                    .water = water, .glass = glass, .capture = capture};
-                EXPECT_EQ(consumers.opaque_snapshot(), water || glass || capture);
-                EXPECT_EQ(consumers.caustics(), water || capture);
-            }
+        for (const bool capture : {false, true}) {
+            const WaterPreparationConsumers consumers{.water = water, .capture = capture};
+            EXPECT_EQ(consumers.caustics(), water || capture);
         }
     }
     EXPECT_FALSE(WaterPreparationDrawConsumes(0));
@@ -12541,6 +16331,10 @@ TEST(RenderSmokeTest, WaterPreparationCountsActualWritesForDryGlassCaptureAndWat
         pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Settled);
         EXPECT_EQ(calls.caustics_draws, caustics);
         EXPECT_EQ(calls.opaque_copies, copies);
+        // The frame graph prunes the snapshot exactly when no stage consumes it.
+        const auto& pruned = pipeline.frame_pruned_passes();
+        EXPECT_EQ(std::find(pruned.begin(), pruned.end(), "opaque_snapshot") != pruned.end(),
+                  copies == 0u);
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     };
     render(0, 0);
@@ -12698,6 +16492,98 @@ TEST(ScenarioGeometryMask, BoundaryMaterialCountsExcludeClearDepth) {
             EXPECT_EQ(sand_pixels, depth_value != 0.0f && colour[0] == 240 ? 32 : 0);
         }
     }
+}
+
+TEST(FarHorizonQualification, SelectedModePreservesVisualAndLegacyEvidence) {
+    using namespace Luminumbra::Client::ScenarioHarness;
+    using namespace Luminumbra::Rendering;
+    // File-only writer regression: two stations, no context or engine launch.
+    for (const auto mode : {FarWorldMode::Legacy, FarWorldMode::Ladder}) {
+        for (const bool expired : {false, true}) {
+            const Luminumbra::TestSupport::ScopedTempFile temporary("horizon-evidence-", ".root");
+            const auto directory = temporary.Path().parent_path();
+            std::vector<FarLodHorizonStationCapture> captures(2);
+            for (std::size_t index = 0; index < captures.size(); ++index) {
+                auto& capture = captures[index];
+                capture.station.name = index == 0 ? "origin" : "translated";
+                capture.camera_world_x = index == 0 ? 0.0f : -512.0f;
+                capture.regions_wanted = 132;
+                capture.regions_resident = 132;
+                capture.resident_bytes = 4096;
+                capture.far_world.selection =
+                    SelectFarWorld(mode, FarWorldPurpose::World, FarWorldRefusal::None);
+                capture.far_world.captured = true;
+                capture.far_world.complete = true;
+                capture.ready_within_deadline = !expired;
+                capture.paired_capture_preserved = true;
+            }
+            WriteFarLodHorizonAnalysis(
+                directory, "cave_dense", 0.0, captures, 2, 1.0, 1.25, true, true);
+            const bool compatibility = mode == FarWorldMode::Legacy;
+            std::ifstream visual_input(directory / (compatibility ? "farlod-horizon-analysis.json"
+                                                                  : "farlod-horizon-visual.json"));
+            ASSERT_TRUE(visual_input.is_open());
+            const auto visual = nlohmann::json::parse(visual_input);
+            EXPECT_EQ(visual.at("schema"),
+                      compatibility ? "luminumbra.farlod_horizon.v1"
+                                    : "luminumbra.farlod_horizon.visual.v1");
+            EXPECT_EQ(visual.at("stations").size(), 2u);
+            EXPECT_EQ(visual.contains("farlod"), compatibility);
+            EXPECT_EQ(visual.at("thresholds").contains("f2_outer_range_m"), compatibility);
+            EXPECT_EQ(visual.at("thresholds").at("max_gbuffer_delta_ms"), 1.5);
+            EXPECT_EQ(visual.at("gbuffer").at("gbuffer_delta_ms"), 0.25);
+            std::ifstream oracle_input(directory / "farlod-horizon-ladder-oracle.json");
+            ASSERT_TRUE(oracle_input.is_open());
+            const auto oracle = nlohmann::json::parse(oracle_input);
+            EXPECT_EQ(oracle.at("mode"), FarWorldModeName(mode));
+            EXPECT_EQ(oracle.at("complete"), !expired);
+            EXPECT_EQ(oracle.contains("legacy"), compatibility);
+            EXPECT_EQ(oracle.at("ladder_checked"), !compatibility);
+        }
+    }
+}
+
+TEST(FarHorizonQualification, EmptyMixedAndVisualFailureRemainFailures) {
+    using namespace Luminumbra::Client::ScenarioHarness;
+    using namespace Luminumbra::Rendering;
+    for (const int fault : {0, 1, 2}) {
+        const Luminumbra::TestSupport::ScopedTempFile temporary("horizon-refusal-", ".root");
+        const auto directory = temporary.Path().parent_path();
+        std::vector<FarLodHorizonStationCapture> captures(fault == 0 ? 0u : 2u);
+        for (std::size_t index = 0; index < captures.size(); ++index) {
+            auto& capture = captures[index];
+            capture.station.name = index == 0 ? "origin" : "other";
+            const auto mode =
+                fault == 1 && index == 0 ? FarWorldMode::Legacy : FarWorldMode::Ladder;
+            capture.far_world.selection =
+                SelectFarWorld(mode, FarWorldPurpose::World, FarWorldRefusal::None);
+            capture.far_world.captured = true;
+            capture.far_world.complete = true;
+            capture.ready_within_deadline = true;
+            capture.paired_capture_preserved = true;
+            capture.sky.void_cluster_count = fault == 2 ? 1u : 0u;
+        }
+        WriteFarLodHorizonAnalysis(directory, "default", 0.0, captures, 2, 1.0, 1.25, true, true);
+        std::ifstream oracle_input(directory / "farlod-horizon-ladder-oracle.json");
+        ASSERT_TRUE(oracle_input.is_open());
+        const auto oracle = nlohmann::json::parse(oracle_input);
+        if (fault != 2) {
+            EXPECT_EQ(oracle.at("complete"), false);
+        }
+        if (fault == 2) {
+            std::ifstream visual_input(directory / "farlod-horizon-visual.json");
+            ASSERT_TRUE(visual_input.is_open());
+            EXPECT_EQ(nlohmann::json::parse(visual_input).at("passed"), false);
+        }
+    }
+    const Luminumbra::TestSupport::ScopedTempFile blocked("horizon-write-refusal-", ".root");
+    {
+        std::ofstream file(blocked.Path());
+        file << "occupied";
+    }
+    EXPECT_THROW(
+        WriteFarLodHorizonAnalysis(blocked.Path(), "default", 0.0, {}, 2, 1.0, 1.25, true, true),
+        std::runtime_error);
 }
 
 TEST(ScenarioGeometryMask, FiniteSliverSurvivesAndPairedLiveGeometryCancels) {
@@ -13129,4 +17015,378 @@ TEST(ScenarioGeometryMask, SkinnedTemporalDiffRefusesEitherInvalidFrame) {
         EXPECT_THROW(AnalyzeSkinnedMeshCaptures(pixels, pixels, valid, valid, extent, height),
                      std::invalid_argument);
     }
+}
+
+TEST(RenderSmokeTest, GpuPassTimingRingProducesNonNegativeValuesOrUnavailable) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    namespace M = Luminumbra::Client::Measurement;
+    M::GpuPassTimingRing<Luminumbra::Rendering::GlBenchmarkTimestamps> ring;
+    ring.initialize(true);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, 64, 64);
+    for (std::uint64_t index = 0; index < 12; ++index) {
+        ring.begin_frame(1000 + 7 * index);
+        for (const std::string_view name : {"shadow", "gbuffer", "lighting", "final_blit"}) {
+            const auto found = std::find(M::kPassNames.begin(), M::kPassNames.end(), name);
+            ASSERT_NE(found, M::kPassNames.end());
+            const auto pass = static_cast<std::size_t>(found - M::kPassNames.begin());
+            ring.begin_pass(pass);
+            glClearColor(0.25f, 0.5f, 0.75f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glClear(GL_COLOR_BUFFER_BIT);
+            ring.end_pass(pass);
+        }
+        ring.end_frame();
+        glFlush();
+    }
+    // Only the test waits once; production readback always polls availability.
+    glFinish();
+    ring.poll();
+    M::GpuPassTimingFrame frame;
+    std::uint64_t previous_label = 0;
+    bool previous_known = false;
+    std::size_t count = 0, ok = 0;
+    while (ring.pop(frame)) {
+        EXPECT_GE(frame.frame, 1000u);
+        EXPECT_LE(frame.frame, 1077u);
+        EXPECT_EQ((frame.frame - 1000) % 7, 0u);
+        if (previous_known) {
+            EXPECT_GT(frame.frame, previous_label);
+        }
+        previous_label = frame.frame;
+        previous_known = true;
+        if (!ring.supported()) {
+            EXPECT_EQ(frame.status, M::GpuPassTimingStatus::Unsupported);
+        } else if (frame.status == M::GpuPassTimingStatus::Ok) {
+            ++ok;
+        } else {
+            EXPECT_EQ(frame.status, M::GpuPassTimingStatus::Dropped);
+        }
+        for (const auto& value : frame.ms) {
+            if (frame.status != M::GpuPassTimingStatus::Ok) {
+                EXPECT_FALSE(value.has_value());
+            }
+            if (value.has_value()) {
+                const double milliseconds = value.value_or(-1.0);
+                EXPECT_TRUE(std::isfinite(milliseconds));
+                EXPECT_GE(milliseconds, 0.0);
+            }
+        }
+        if (!ring.supported()) {
+            std::ostringstream csv;
+            M::write_gpu_pass_timing_csv_row(csv, frame);
+            EXPECT_NE(csv.str().find(",unsupported,unavailable,"), std::string::npos);
+            EXPECT_EQ(csv.str().find("0.0000"), std::string::npos);
+        }
+        ++count;
+    }
+    EXPECT_EQ(count, 12u);
+    if (ring.supported()) {
+        EXPECT_GT(ok, 0u);
+    }
+    ring.shutdown();
+}
+
+namespace {
+const char* GlObjectLabelsUnavailableReason() {
+    return glObjectLabel == nullptr || glGetObjectLabel == nullptr
+               ? "GL object labels require KHR_debug or OpenGL 4.3 entry points"
+               : nullptr;
+}
+
+std::string ReadGlObjectLabel(GLenum identifier, GLuint name) {
+    // All labels under test fit within this fixed 256-byte buffer, including the terminator.
+    std::array<GLchar, 256> buffer{};
+    GLsizei length = 0;
+    glGetObjectLabel(identifier, name, static_cast<GLsizei>(buffer.size()), &length, buffer.data());
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    return std::string(buffer.data(), static_cast<std::size_t>(length));
+}
+} // namespace
+
+// Source and cached programs can link successfully even when their labels silently fail.
+TEST(RenderSmokeTest, ShaderProgramsCarryCentralLabelsIncludingCachePath) {
+    namespace Test = ProgramCacheTest;
+    using Luminumbra::Rendering::Shader;
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    if (const char* reason = GlObjectLabelsUnavailableReason()) {
+        GTEST_SKIP() << reason;
+    }
+    Test::ScopedDirectory sources;
+    Test::ScopedDirectory cache_directory;
+    const auto vertex =
+        Luminumbra::Filesystem::GenericPathString(sources.path / "label_probe.vert");
+    const auto fragment =
+        Luminumbra::Filesystem::GenericPathString(sources.path / "label_probe.frag");
+    {
+        std::ofstream output(vertex, std::ios::binary);
+        output << "#version 450 core\nvoid main() { gl_Position = vec4(0.0); }\n";
+        output.close();
+        ASSERT_TRUE(output);
+    }
+    {
+        std::ofstream output(fragment, std::ios::binary);
+        output << "#version 450 core\nout vec4 color;\nvoid main() { color = vec4(1.0); }\n";
+        output.close();
+        ASSERT_TRUE(output);
+    }
+    {
+        Test::ScopedCacheEnvironment environment("0", cache_directory.path.string());
+        Shader shader(vertex.c_str(), fragment.c_str());
+        ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
+        EXPECT_EQ(ReadGlObjectLabel(GL_PROGRAM, shader.Id()), "shader.label_probe");
+    }
+    GLint binary_format_count = 0;
+    glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &binary_format_count);
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    if (binary_format_count <= 0) {
+        GTEST_SKIP() << "source label checked; cache labels require program binary formats";
+    }
+    Test::ScopedCacheEnvironment environment("1", cache_directory.path.string());
+    Test::TakeCounters();
+    {
+        Shader cold(vertex.c_str(), fragment.c_str());
+        ASSERT_TRUE(cold.IsValid()) << cold.Diagnostic();
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.misses = 1, .stores = 1}));
+        EXPECT_EQ(ReadGlObjectLabel(GL_PROGRAM, cold.Id()), "shader.label_probe");
+    }
+    {
+        Shader warm(vertex.c_str(), fragment.c_str());
+        ASSERT_TRUE(warm.IsValid()) << warm.Diagnostic();
+        EXPECT_EQ(Test::TakeCounters(), (Test::CounterDelta{.hits = 1}));
+        EXPECT_EQ(ReadGlObjectLabel(GL_PROGRAM, warm.Id()), "shader.label_probe");
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+// Resource allocation succeeds independently of default and explicit label application.
+TEST(RenderSmokeTest, RenderResourceRegistryLabelsOwnedResources) {
+    using namespace Luminumbra::Rendering;
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    if (const char* reason = GlObjectLabelsUnavailableReason()) {
+        GTEST_SKIP() << reason;
+    }
+    RenderResourceRegistry registry;
+    struct Cleanup {
+        RenderResourceRegistry& registry;
+        ~Cleanup() {
+            registry.destroy_all_owned();
+        }
+    } cleanup{registry};
+    TextureDesc texture_desc{};
+    texture_desc.width = 8;
+    texture_desc.height = 8;
+    texture_desc.internal_format = GL_RGBA8;
+    texture_desc.format = GL_RGBA;
+    texture_desc.type = GL_UNSIGNED_BYTE;
+    const auto texture = registry.create_texture("label_color", texture_desc);
+    ASSERT_TRUE(texture);
+    EXPECT_EQ(ReadGlObjectLabel(GL_TEXTURE, texture.id), "resource.label_color");
+    texture_desc.debug_label = "label.explicit_texture";
+    const auto explicit_texture = registry.create_texture("label_explicit", texture_desc);
+    ASSERT_TRUE(explicit_texture);
+    EXPECT_EQ(ReadGlObjectLabel(GL_TEXTURE, explicit_texture.id), "label.explicit_texture");
+    const auto depth = registry.create_renderbuffer(
+        "label_depth", {.width = 8, .height = 8, .internal_format = GL_DEPTH_COMPONENT24});
+    ASSERT_TRUE(depth);
+    EXPECT_EQ(ReadGlObjectLabel(GL_RENDERBUFFER, depth.id), "resource.label_depth");
+    FboDesc fbo_desc{};
+    fbo_desc.attachments = {{GL_COLOR_ATTACHMENT0, "label_color"},
+                            {GL_COLOR_ATTACHMENT1, "label_explicit"},
+                            {GL_DEPTH_ATTACHMENT, "label_depth"}};
+    fbo_desc.draw_buffers = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    const auto framebuffer = registry.create_fbo("label_fbo", fbo_desc);
+    ASSERT_TRUE(framebuffer);
+    EXPECT_EQ(ReadGlObjectLabel(GL_FRAMEBUFFER, framebuffer.id), "resource.label_fbo");
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+// Timestamp queries may work while their creation-time labels silently go missing.
+TEST(RenderSmokeTest, GpuTimestampQueriesCarryLabels) {
+    using Luminumbra::Rendering::GlBenchmarkTimestamps;
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    if (const char* reason = GlObjectLabelsUnavailableReason()) {
+        GTEST_SKIP() << reason;
+    }
+    if (!GlBenchmarkTimestamps::supported()) {
+        GTEST_SKIP() << "GPU timestamp queries are unsupported";
+    }
+    std::array<std::uint32_t, 4> queries{};
+    struct Cleanup {
+        const std::array<std::uint32_t, 4>& queries;
+        ~Cleanup() {
+            GlBenchmarkTimestamps::destroy(queries.data(), queries.size());
+        }
+    } cleanup{queries};
+    GlBenchmarkTimestamps::create(queries.data(), queries.size());
+    for (const auto id : queries) {
+        ASSERT_NE(id, 0u);
+        EXPECT_EQ(ReadGlObjectLabel(GL_QUERY, id), "gpu.timestamp");
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+// Arena uploads can succeed despite a missing buffer label that debug groups never inspect.
+TEST(RenderSmokeTest, GpuFrameArenaBuffersCarryLabels) {
+    using Luminumbra::Rendering::GpuFrameArena;
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    if (const char* reason = GlObjectLabelsUnavailableReason()) {
+        GTEST_SKIP() << reason;
+    }
+    if (!glBufferStorage || !glMapBufferRange) {
+        GTEST_SKIP() << "GPU frame arena requires persistent buffer mapping";
+    }
+    // The arena destructor destroys buffers before the context, including on early return.
+    GpuFrameArena arena;
+    if (!arena.initialize({.region_bytes = 4096, .frame_regions = 1, .overflow_regions = 1})) {
+        GTEST_SKIP() << "GPU frame arena could not allocate persistent mapped buffers";
+    }
+    ASSERT_TRUE(arena.begin_frame());
+    const auto allocation = arena.allocate(64, GpuFrameArena::Use::Uniform);
+    ASSERT_TRUE(allocation);
+    ASSERT_NE(allocation.buffer, 0u);
+    EXPECT_EQ(ReadGlObjectLabel(GL_BUFFER, allocation.buffer), "gpu_frame_arena.buffer");
+    EXPECT_TRUE(arena.end_frame());
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+// Readback slots can map successfully while their private SSBO labels silently fail.
+TEST(RenderSmokeTest, AsyncReadbackRingBuffersCarryLabels) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    if (const char* reason = GlObjectLabelsUnavailableReason()) {
+        GTEST_SKIP() << reason;
+    }
+    if (!glBufferStorage || !glMapBufferRange) {
+        GTEST_SKIP() << "readback ring requires persistent buffer mapping";
+    }
+    // The ring destructor shuts down all slots before the context, including on early return.
+    Luminumbra::Rendering::AsyncReadbackRing ring;
+    constexpr int kSlotCount = 3;
+    if (!ring.ensure(4096, kSlotCount)) {
+        GTEST_SKIP() << "readback ring could not allocate persistent mapped slots";
+    }
+    // Query the ring's own slot buffers through its test peer: GL does not promise that names
+    // increase in allocation order, so a numeric scan bounded by a later name can miss slots.
+    const std::vector<unsigned int> slot_names =
+        Luminumbra::Rendering::AsyncReadbackRingTestPeer::SlotBufferNames(ring);
+    ASSERT_EQ(slot_names.size(), static_cast<std::size_t>(kSlotCount));
+    int labelled_slots = 0;
+    for (const unsigned int name : slot_names) {
+        ASSERT_NE(name, 0u);
+        ASSERT_EQ(glIsBuffer(name), GL_TRUE);
+        if (ReadGlObjectLabel(GL_BUFFER, name) == "async_readback_ring.slot.ssbo") {
+            ++labelled_slots;
+        }
+    }
+    EXPECT_EQ(labelled_slots, kSlotCount);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(RenderSmokeTest, FullFrameNamesUntimedStagesAndRestoresDebugGroupStack) {
+    HiddenGlContext context;
+    if (!context.ready()) {
+        GTEST_SKIP() << context.error();
+    }
+    RenderPipeline pipeline;
+    pipeline.enable_static_model_content(false);
+    ASSERT_TRUE(pipeline.startup(32, 32, SourceRoot()));
+    pipeline.set_far_world_mode(FarWorldMode::Legacy);
+    pipeline.set_far_lod_enabled(false);
+    struct Cleanup {
+        RenderPipeline& pipeline;
+        ~Cleanup() {
+            pipeline.shutdown();
+        }
+    } cleanup{pipeline};
+    struct Groups {
+        // Fixed inventory: callback work and storage are bounded by these six names.
+        const std::array<std::string_view, 6> names{
+            "shadow", "plant_procgen", "ground_decals", "froxel_inject", "god_rays", "final_blit"};
+        std::array<bool, 6> seen{};
+        static void GLAPIENTRY Message(GLenum,
+                                       GLenum type,
+                                       GLuint,
+                                       GLenum,
+                                       GLsizei length,
+                                       const GLchar* message,
+                                       const void* user) {
+            if (type == GL_DEBUG_TYPE_ERROR) {
+                ADD_FAILURE() << "GL debug error: " << message;
+            }
+            if (type != GL_DEBUG_TYPE_PUSH_GROUP || length < 0 || !message) {
+                return;
+            }
+            auto& groups = *static_cast<Groups*>(const_cast<void*>(user));
+            const std::string_view label(message, static_cast<std::size_t>(length));
+            for (std::size_t index = 0; index < groups.names.size(); ++index) {
+                if (label == groups.names[index]) {
+                    groups.seen[index] = true;
+                }
+            }
+        }
+    } groups;
+    // This context belongs to this test. Restore the callback before its local storage dies.
+    struct CallbackCleanup {
+        GLDEBUGPROC previous = nullptr;
+        void* user = nullptr;
+        CallbackCleanup() {
+            if (glDebugMessageCallback) {
+                void* function = nullptr;
+                glGetPointerv(GL_DEBUG_CALLBACK_FUNCTION, &function);
+                glGetPointerv(GL_DEBUG_CALLBACK_USER_PARAM, &user);
+                previous = reinterpret_cast<GLDEBUGPROC>(function);
+            }
+        }
+        ~CallbackCleanup() {
+            if (glDebugMessageCallback) {
+                glDebugMessageCallback(previous, user);
+            }
+        }
+    } callback_cleanup;
+    const bool debug_supported =
+        glPushDebugGroup && glPopDebugGroup && glDebugMessageCallback && glDebugMessageControl;
+    if (debug_supported) {
+        glEnable(GL_DEBUG_OUTPUT);
+        glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+        glDebugMessageCallback(Groups::Message, &groups);
+        glDebugMessageControl(GL_DEBUG_SOURCE_APPLICATION,
+                              GL_DEBUG_TYPE_PUSH_GROUP,
+                              GL_DONT_CARE,
+                              0,
+                              nullptr,
+                              GL_TRUE);
+    }
+    Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    entt::registry registry;
+    Camera camera(glm::vec3(8, 56, 8));
+    pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Settled);
+    ASSERT_FALSE(pipeline.frame_stage_trace().empty());
+    if (debug_supported) {
+        GLint depth = 0;
+        glGetIntegerv(GL_DEBUG_GROUP_STACK_DEPTH, &depth);
+        EXPECT_EQ(depth, 1);
+        for (std::size_t index = 0; index < groups.names.size(); ++index) {
+            EXPECT_TRUE(groups.seen[index]) << groups.names[index];
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }

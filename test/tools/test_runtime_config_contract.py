@@ -65,6 +65,10 @@ class RuntimeConfigSourceContract(unittest.TestCase):
             "ui/components/common/Input.cpp": ("Core::ParseNumber(value,parsed)",),
             "ui/Rml_UIManager.cpp": ("Core::ParseNumber(v,st.tod)",
                                      "Core::ParseNumber(value,parsed)"),
+            "rendering/RenderPipeline.cpp": ("Core::ParseNumber(*value,scale)",
+                                              "Core::ParseNumber(*value,illumination)"),
+            "rendering/passes/LightingPass.cpp": ("Core::ParseNumber(*value,wrap_floor)",),
+            "debug/WorldGenViewer.cpp": ("Core::ParseNumber(m_seed_buf,m_seed)",),
             "main_client.cpp": (
                 "Luminumbra::Core::ParseNumber(volumetric_option,quality)",
                 "Luminumbra::Core::ParseNumber(cy,g_app.capture.fixed_cam_yaw)",
@@ -139,6 +143,42 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                 self.assertIn("LUMINUMBRA_CORE_ERROR(", failure)
                 self.assertIn(flag, failure)
 
+    def test_weather_pin_is_recorded_only_after_capture_run_acceptance(self):
+        source = self.client  # compact_cpp removes comments while preserving literal anchors.
+        # Mask literals before counting calls, so diagnostics cannot impersonate code.
+        code = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+                      lambda match: ' '*len(match[0]), source)
+        calls = list(re.finditer(r'\bset_weather_pin\(', code))
+        self.assertEqual(len(calls), 1)
+        pin_position = calls[0].start()
+        for message in (
+                'invalid --timelapse-daystep value', 'invalid --timelapse-tod value',
+                '--verdict-out requires exactly one of timelapse or survey',
+                '--timelapse-weather accepts only clear in a timelapse run',
+                'frame limit exceeded (10000)'):
+            with self.subTest(refusal=message):
+                refusal = compact_cpp(f'return refuse_verdict_run("{message}");')
+                self.assertEqual(source.count(refusal), 1)
+                self.assertGreater(pin_position, source.index(refusal),
+                                   'weather pin must follow every run-mode refusal')
+        self.assertGreater(pin_position, code.rindex('refuse_verdict_run('))
+        guard = 'if(capture_verdict&&pin_clear_weather)'
+        self.assertEqual(cpp_block(source, guard), '{capture_verdict->set_weather_pin(true);}')
+        # The last refusal returns before the guarded setter; accepted time-lapses
+        # then reach directory creation, and later incomplete runs retain the pin.
+        accepted = compact_cpp('''
+            return refuse_verdict_run("frame limit exceeded (10000)");
+            }
+            if (capture_verdict && pin_clear_weather) {
+                capture_verdict->set_weather_pin(true);
+            }
+            if (g_app.capture.timelapse_frames > 0) {
+        ''')
+        self.assertIn(accepted, source)
+        refusal_body = cpp_block(source, 'constautorefuse_verdict_run=')
+        self.assertNotIn('set_weather_pin(', refusal_body)
+        self.assertIn('g_app.capture.verdict=capture_verdict.get();', source)
+
     def test_preset_list_failures_have_process_bounded_diagnostics(self):
         body = cpp_block(self.client, "g_uiManager->SetWorldPresetList(")
         name_failure = cpp_block(body, "constautoreport_name_failure=")
@@ -164,15 +204,36 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                       "LUMINUMBRA_CORE_WARN(", failure)
 
     def test_moon_override_diagnostics_stay_in_one_time_initializers(self):
-        for filename, initializer, fallback in (
-                ("rendering/passes/LightingPass.cpp", "staticconstfloats_moon_wrap_floor=", "0.25f"),
-                ("rendering/RenderPipeline.cpp", "staticconstfloats_moon_env=", "-1.0f")):
+        for filename, initializer, variable, fallback in (
+                ("rendering/passes/LightingPass.cpp", "staticconstfloats_moon_wrap_floor=",
+                 "wrap_floor", "0.25f"),
+                ("rendering/RenderPipeline.cpp", "staticconstfloats_moon_env=",
+                 "illumination", "-1.0f")):
             with self.subTest(filename=filename):
                 source = compact_cpp((ROOT / "src/luminumbra_client" / filename)
                                      .read_text(encoding="utf-8"))
                 body = cpp_block(source, initializer)
-                self.assertIn("LUMINUMBRA_CORE_WARN(", cpp_block(body, "catch(...)"))
+                self.assertIn(f"float{variable}={fallback};", body)
+                checked_return = f"if(Core::ParseNumber(*value,{variable}))return{variable};"
+                self.assertIn(checked_return, body)
+                self.assertLess(body.index(checked_return), body.index("LUMINUMBRA_CORE_WARN("))
                 self.assertTrue(body.endswith(f"return{fallback};}}"))
+
+    def test_render_scale_startup_requires_a_complete_positive_override(self):
+        source = compact_cpp((ROOT / "src/luminumbra_client/rendering/RenderPipeline.cpp")
+                             .read_text(encoding="utf-8"))
+        startup = cpp_block(source, "boolRenderPipeline::startup(")
+        override = cpp_block(startup, 'if(constautovalue=Core::ReadEnvironment("LUMIN_RENDER_SCALE"))')
+        self.assertEqual(override, "{floatscale=0.0f;"
+                         "if(Core::ParseNumber(*value,scale)&&scale>0.0f)"
+                         "m_render_scale=std::clamp(scale,0.5f,1.0f);}")
+
+    def test_worldgen_seed_input_marks_preview_dirty_only_after_checked_assignment(self):
+        source = compact_cpp((ROOT / "src/luminumbra_client/debug/WorldGenViewer.cpp")
+                             .read_text(encoding="utf-8"))
+        checked_input = ('if(ImGui::InputText("Seed",m_seed_buf,sizeof(m_seed_buf),'
+                         'ImGuiInputTextFlags_CharsDecimal)&&Core::ParseNumber(m_seed_buf,m_seed))')
+        self.assertEqual(cpp_block(source, checked_input), "{m_paramsChanged=true;}")
 
     def authority_capture_blocks(self):
         service = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorldSaveService.cpp")
@@ -1665,6 +1726,13 @@ class StreamingLifecycleSourceContract(unittest.TestCase):
         self.assertIn("#ifndefNDEBUG", read)
         self.assertIn("assert(counts==expected)", read)
         self.assertIn("pending_lod.load(std::memory_order_acquire)>=0", read)
+        # The debug oracle samples one call per window, alternating boundaries,
+        # and always checks the first call.
+        self.assertIn("constexprstd::uint64_tkLifecycleOracleCadence=64;",
+                      compact_cpp((ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.h")
+                                  .read_text(encoding="utf-8")))
+        self.assertIn("call%kLifecycleOracleCadence!=(call/kLifecycleOracleCadence)%2u", read)
+        self.assertLess(read.index("#ifndefNDEBUG"), read.index("m_lifecycle_oracle_calls++"))
         for match in re.finditer(r"(chunk|item\.chunk)->pending_lod\.store\([^;]+;", self.world):
             self.assertTrue(self.world[match.end():].startswith(
                 "m_activation_index.observe_lifecycle(*" + match[1] + ");"))

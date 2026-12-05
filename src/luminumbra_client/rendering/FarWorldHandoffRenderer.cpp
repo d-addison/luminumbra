@@ -1,5 +1,6 @@
 #include "FarWorldHandoffRenderer.h"
 #include "core/JobSystem.h"
+#include "core/Log.h"
 #include "luminumbra_client/rendering/FarVolumeGpuBackend.h"
 #include "luminumbra_client/rendering/FarVolumeHandoff.h"
 #include "luminumbra_client/rendering/FarVolumeResidency.h"
@@ -12,6 +13,7 @@
 #include "world/FarVolumeMemory.h"
 #include "world/FarVolumeTierMemory.h"
 #include "world/FarWantedSet.h"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -68,6 +70,7 @@ void FarWorldHandoffRenderer::CheckOwner() const {
         throw std::logic_error("Far-world handoff ownership/reentrancy");
 }
 void FarWorldHandoffRenderer::Unbind() noexcept {
+    terrain_coverage_.Clear();
     if (driver_ && driver_->ValidContext()) {
         driver_->UnbindLiveOwnership();
         driver_->BindVertexArray(0);
@@ -319,6 +322,7 @@ bool FarWorldHandoffRenderer::AdvanceFrame(std::uint64_t frame,
 }
 void FarWorldHandoffRenderer::BeginLiveOwnership(std::uint64_t frame, std::size_t limit) {
     CheckOwner();
+    terrain_coverage_.Clear();
     ownership_.Begin(frame, limit);
 }
 bool FarWorldHandoffRenderer::AddLiveUpload(const FarWorldLiveUpload& upload) {
@@ -332,6 +336,7 @@ bool FarWorldHandoffRenderer::FinishLiveOwnership() {
 FarWorldSubmitStats FarWorldHandoffRenderer::Submit(const std::array<double, 3>& camera,
                                                     const FarWorldPrepareDraw& prepare) {
     Guard const guard(*this);
+    terrain_coverage_.Begin(camera);
     FarWorldSubmitStats stats;
     diagnostic_.submission = {};
     for (std::size_t i = 0; i < diagnostic_.draw_count; ++i)
@@ -385,11 +390,29 @@ FarWorldSubmitStats FarWorldHandoffRenderer::Submit(const std::array<double, 3>&
         bool& submitting_;
         std::uint32_t vao_, vbo_;
     } const restore{*driver_, submitting_, vao, vbo};
+    const auto finish_submission = [&](bool failed) {
+        driver_->UnbindLiveOwnership();
+        const auto drained_errors = driver_->TakeDrainedErrorCount();
+        if (!failed && drained_errors == 0)
+            return;
+        // Refusals include every provisional draw, or the empty pass itself.
+        stats.refused += std::max(stats.draws, std::size_t{1});
+        stats.draws = 0;
+        stats.indices = 0;
+        stats.water_indices = 0;
+        terrain_coverage_.Clear();
+        // Capture storage is bounded by kFarHandoffDiagnosticSlots (512).
+        for (std::size_t i = 0; i < diagnostic_.draw_count; ++i)
+            diagnostic_.draws[i].submitted = false;
+        if (drained_errors != 0)
+            LUMINUMBRA_CORE_WARN("Far-volume pass rejected: {} drained GL errors", drained_errors);
+    };
     submitting_ = true;
     if (!driver_->BindLiveOwnership(ownership_.cells())) {
         driver_->ReleaseLiveOwnership();
         ownership_charge_.reset();
         ++stats.refused;
+        finish_submission(false);
         return stats;
     }
     struct Context {
@@ -399,34 +422,43 @@ FarWorldSubmitStats FarWorldHandoffRenderer::Submit(const std::array<double, 3>&
         FarWorldSubmitStats& stats;
         std::size_t next_diagnostic = 0;
     } context{*this, camera, prepare, stats};
-    handoff_->VisitServingDraws(
-        [](void* opaque, const FarVolumeDrawRecord& record) {
-            auto& c = *static_cast<Context*>(opaque);
-            // Capture and submission visit the same stable serving order. Advance
-            // the cursor even when this draw is refused, without rescanning tiles.
-            const auto diagnostic_index = c.next_diagnostic++;
-            const auto* allocation = dynamic_cast<const FarVolumeGlAllocation*>(record.resource);
-            FarWorldDrawCommand command;
-            if (!allocation ||
-                !MakeFarWorldDrawCommand(record, c.camera, allocation->index_count(), command)) {
-                ++c.stats.refused;
-                return;
-            }
-            command.live_cell_count = static_cast<std::int32_t>(c.owner.ownership_.cells().size());
-            if (!c.prepare(command) || !DrawFarVolumeGpu(*allocation, *c.owner.driver_)) {
-                ++c.stats.refused;
-                return;
-            }
-            ++c.stats.draws;
-            if (diagnostic_index < c.owner.diagnostic_.draw_count) {
-                auto& diagnostic = c.owner.diagnostic_.draws[diagnostic_index];
-                if (diagnostic.identity == record.identity)
-                    diagnostic.submitted = true;
-            }
-            c.stats.indices += static_cast<std::size_t>(command.index_count);
-            c.stats.water_indices += record.water_indices;
-        },
-        &context);
+    try {
+        handoff_->VisitServingDraws(
+            [](void* opaque, const FarVolumeDrawRecord& record) {
+                auto& c = *static_cast<Context*>(opaque);
+                // Capture and submission visit the same stable serving order. Advance
+                // the cursor even when this draw is refused, without rescanning tiles.
+                const auto diagnostic_index = c.next_diagnostic++;
+                const auto* allocation =
+                    dynamic_cast<const FarVolumeGlAllocation*>(record.resource);
+                FarWorldDrawCommand command;
+                if (!allocation || !MakeFarWorldDrawCommand(
+                                       record, c.camera, allocation->index_count(), command)) {
+                    ++c.stats.refused;
+                    return;
+                }
+                command.live_cell_count =
+                    static_cast<std::int32_t>(c.owner.ownership_.cells().size());
+                if (!c.prepare(command) || !DrawFarVolumeGpu(*allocation, *c.owner.driver_)) {
+                    ++c.stats.refused;
+                    return;
+                }
+                ++c.stats.draws;
+                c.owner.terrain_coverage_.RecordSubmitted(record);
+                if (diagnostic_index < c.owner.diagnostic_.draw_count) {
+                    auto& diagnostic = c.owner.diagnostic_.draws[diagnostic_index];
+                    if (diagnostic.identity == record.identity)
+                        diagnostic.submitted = true;
+                }
+                c.stats.indices += static_cast<std::size_t>(command.index_count);
+                c.stats.water_indices += record.water_indices;
+            },
+            &context);
+    } catch (...) {
+        finish_submission(true);
+        throw;
+    }
+    finish_submission(false);
     return stats;
 }
 const FarVolumeHandoff* FarWorldHandoffRenderer::Handoff() const {

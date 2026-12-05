@@ -86,7 +86,7 @@ bool HasFarSubmissionAccess(const std::string& source) {
     static const std::regex forbidden(
         R"(\b(m_far_world|m_farlod)\b|)"
         R"(\b(FarWorldRenderer|FarLodSystem)\b|)"
-        R"(\b(far_world_renderer|legacy_far_compatibility|submit_ladder|SubmitSelectedFarWorld|DrawFarVolumeGpu)\s*\()");
+        R"(\b(far_world_renderer|legacy_far_compatibility|submit_ladder|SubmitSelectedFarWorld|DrawFarVolumeGpu|DrawOwnedFarDrawRecords|DrawOwnedPooledTileRecord)\s*\()");
     return std::regex_search(source, forbidden);
 }
 
@@ -370,6 +370,34 @@ TEST(GroundCoverContract, GrassHasSeparatedCurvedBladesAndClutterHasCutoutCorner
     const auto pass = ReadShader("src/luminumbra_client/rendering/passes/FoliagePass.cpp");
     ExpectContains(pass, "res/shaders/foliage.vert");
     ExpectContains(pass, "res/shaders/foliage.frag");
+}
+
+TEST(WeatherFrameContract, CloudScrollDriftsDownwindFromTheSampledWind) {
+    using Luminumbra::Rendering::WeatherBridge::BuildCloudRenderState;
+    Luminumbra::Systems::WeatherSample sample{};
+    for (const glm::vec2 wind : {glm::vec2(3.0f, 4.0f), glm::vec2(-4.0f, 3.0f)}) {
+        sample.wind = {wind.x, wind.y};
+        const auto at_zero = BuildCloudRenderState(sample, 0).scroll_offset;
+        EXPECT_EQ(at_zero, glm::vec2(0.0f));
+        const auto offset = BuildCloudRenderState(sample, 100).scroll_offset;
+        const auto direction = glm::normalize(wind);
+        EXPECT_LT(glm::dot(offset, direction), 0.0f);
+        EXPECT_NEAR(offset.x * direction.y - offset.y * direction.x, 0.0f, 1e-5f);
+        float previous_magnitude = 0.0f;
+        for (const float speed : {0.0f, 0.001f, 5.0f, 13.0f, 26.0f}) {
+            sample.wind = {direction.x * speed, direction.y * speed};
+            const auto drift = BuildCloudRenderState(sample, 100).scroll_offset;
+            EXPECT_TRUE(std::isfinite(drift.x));
+            EXPECT_TRUE(std::isfinite(drift.y));
+            EXPECT_GE(glm::length(drift), previous_magnitude);
+            previous_magnitude = glm::length(drift);
+        }
+    }
+    sample.wind = {0.0f, 0.0f};
+    const auto fallback = BuildCloudRenderState(sample, 100).scroll_offset;
+    EXPECT_LT(fallback.x, 0.0f);
+    EXPECT_FLOAT_EQ(fallback.y, 0.0f);
+    EXPECT_EQ(BuildCloudRenderState(sample, 100).scroll_offset, fallback);
 }
 
 TEST(WeatherFrameContract, LiveRainReachesSkyAndOverlayWithoutANearbyStorm) {
@@ -745,7 +773,7 @@ TEST(FarWorldPositionContract, EveryGbufferDepthWriterConsumesTheSharedLadderPro
 }
 
 TEST(ShaderCompositingContract, CloudAndAuroraGatesCoverTheFullStormSlab) {
-    const std::string source = ReadShader("res/shaders/enhanced_skybox.frag");
+    const std::string source = ReadShader("res/shaders/skybox.frag");
     ASSERT_FALSE(source.empty());
 
     ExpectContains(source, "float lowCov = cloudCoverageAt(viewDir.xz * tEnter)");
@@ -756,7 +784,7 @@ TEST(ShaderCompositingContract, CloudAndAuroraGatesCoverTheFullStormSlab) {
 }
 
 TEST(ShaderCompositingContract, SkyGradesAllChannelsBeforeReservingDisplayWhiteForTheDisc) {
-    const auto source = ReadShader("res/shaders/enhanced_skybox.frag");
+    const auto source = ReadShader("res/shaders/skybox.frag");
     const auto main = ExtractBlock(source, "void main()");
     const auto clouds = ExtractBlock(source, "vec3 renderClouds(");
     ExpectContains(clouds, "dot(cloudColor, lumaWeights)");
@@ -784,7 +812,7 @@ TEST(ShaderCompositingContract, SkyGradesAllChannelsBeforeReservingDisplayWhiteF
 }
 
 TEST(ShaderCompositingContract, StarsAreGatedByNightAndComposedBeforeClouds) {
-    const std::string source = ReadShader("res/shaders/enhanced_skybox.frag");
+    const std::string source = ReadShader("res/shaders/skybox.frag");
     ASSERT_FALSE(source.empty());
 
     const std::string stars =
@@ -799,6 +827,55 @@ TEST(ShaderCompositingContract, StarsAreGatedByNightAndComposedBeforeClouds) {
     ASSERT_NE(stars_pos, std::string::npos) << "renderStars composition missing from main()";
     ASSERT_NE(clouds_pos, std::string::npos) << "renderClouds composition missing from main()";
     EXPECT_LT(stars_pos, clouds_pos);
+}
+
+TEST(ShaderCompositingContract, SkyDomeKeepsTwilightGradientAndSmoothNightHorizon) {
+    const auto source = ReadShader("res/shaders/skybox.frag");
+    ASSERT_FALSE(source.empty());
+    ExpectContains(source, "uniform float u_skyTwilight = 0.0;");
+    ExpectContains(source, "uniform float u_skyTwilightWarmth = 0.0;");
+
+    const auto floor = ExtractBlock(source, "vec3 nightSkyFloor(");
+    ExpectContains(floor, "smoothstep(-0.35, 0.6, viewDir.y)");
+    ExpectContains(floor, "vec3(0.010, 0.020, 0.050)");
+    ExpectContains(floor, "vec3(0.004, 0.009, 0.028)");
+
+    const auto main = ExtractBlock(source, "void main()");
+    EXPECT_EQ(source.find("vec3(0.006, 0.012, 0.03)"), std::string::npos);
+    EXPECT_EQ(source.find("vec3(0.002, 0.004, 0.012)"), std::string::npos);
+    ExpectContains(main, "vec3 nightFloor = nightSkyFloor(viewDir);");
+    ExpectContains(main,
+                   "skyColor = (daylightSky * dayFactor * solarVisibility + nightFloor * "
+                   "nightFactor) * u_atmosDensity;");
+    const auto twilight_pos =
+        main.find("skyColor += twilightGlow(viewDir) * nightFactor * u_atmosDensity;");
+    const auto stars_pos = main.find("skyColor += renderStars(viewDir, nightFactor);");
+    ASSERT_NE(twilight_pos, std::string::npos);
+    ASSERT_NE(stars_pos, std::string::npos);
+    EXPECT_LT(twilight_pos, stars_pos);
+
+    const auto glow = ExtractBlock(source, "vec3 twilightGlow(");
+    ASSERT_FALSE(glow.empty());
+    const auto guard_pos = glow.find("if (u_skyTwilight <= 0.0)");
+    ASSERT_NE(guard_pos, std::string::npos);
+    EXPECT_EQ(glow.substr(1, guard_pos - 1).find_first_not_of(" \t\r\n"), std::string::npos);
+    ExpectContains(ExtractBlock(glow, "if (u_skyTwilight <= 0.0)"), "return vec3(0.0);");
+    ExpectContains(glow, "u_skyTwilightWarmth");
+    ExpectContains(glow, "if (viewLen > 1e-4 && sunLen > 1e-4)");
+    ExpectContains(glow, "0.12 + 0.88 * az * az * az");
+    ExpectContains(glow, "1.0 - smoothstep(-0.25, 0.65, viewDir.y)");
+    ExpectContains(glow, "vec3 cool = vec3(0.030, 0.040, 0.110);");
+    ExpectContains(main, "float lowSunAmount = 1.0 - smoothstep(0.10, 0.45, u_sunCosZenith);");
+    ExpectContains(main, "duskWarm, lowSunAmount");
+    ExpectContains(main, "pow(max(0.0, moonDot), 48.0)");
+    ExpectContains(main, "moonElevationFade()");
+    ExpectContains(ExtractBlock(source, "float moonElevationFade()"),
+                   "smoothstep(-0.10, 0.25, u_moonDirection.y)");
+    ExpectContains(ExtractBlock(source, "vec3 renderClouds("), "(0.35 + 0.65 * lit)");
+
+    const auto skybox = ReadShader("src/luminumbra_client/rendering/passes/SkyboxPass.cpp");
+    ExpectContains(skybox, "setFloat(\"u_skyTwilight\", SkyTwilightGlow(sun_up_factor));");
+    ExpectContains(skybox, "setFloat(\"u_skyTwilightWarmth\", SkyTwilightWarmth(sun_up_factor));");
 }
 
 TEST(GlassOitContract, UsesInternalExtentAndSharedLightingDepth) {
@@ -821,15 +898,22 @@ TEST(GlassOitContract, DestroyedBeforeLightingDepthInEveryLifecyclePath) {
     const std::string source = ReadShader("src/luminumbra_client/rendering/RenderPipeline.cpp");
     ASSERT_FALSE(source.empty());
 
-    const char* const functions[] = {
-        "void RenderPipeline::on_resize(u32 new_width, u32 new_height)",
-        "void RenderPipeline::cleanup_gpu_resources()",
+    // A resize keeps the pre-warmed glass programs and releases only the targets that
+    // borrow the lighting depth; shutdown releases the whole pass.
+    struct Lifecycle {
+        const char* signature;
+        const char* release;
     };
-    for (const char* signature : functions) {
+    const Lifecycle functions[] = {
+        {"void RenderPipeline::on_resize(u32 new_width, u32 new_height)",
+         "m_glass_oit_pass->destroy_targets()"},
+        {"void RenderPipeline::cleanup_gpu_resources()", "m_glass_oit_pass->destroy()"},
+    };
+    for (const auto& [signature, release] : functions) {
         SCOPED_TRACE(signature);
         const std::string body = ExtractBlock(source, signature);
         ASSERT_FALSE(body.empty());
-        const std::size_t destroy_pos = body.find("m_glass_oit_pass->destroy()");
+        const std::size_t destroy_pos = body.find(release);
         const std::size_t depth_pos = body.find("m_lighting_pass->destroy_lighting_fbo(");
         ASSERT_NE(destroy_pos, std::string::npos);
         ASSERT_NE(depth_pos, std::string::npos);
@@ -843,7 +927,7 @@ TEST(GlassOitContract, DestroyedBeforeLightingDepthInEveryLifecyclePath) {
     ExpectContains(apply, "resize_graphics_targets(config.render_scale,");
     const auto transaction = ExtractBlock(source, "bool RenderPipeline::resize_graphics_targets(");
     ASSERT_FALSE(transaction.empty());
-    const auto destroy_oit = transaction.find("m_glass_oit_pass->destroy()");
+    const auto destroy_oit = transaction.find("m_glass_oit_pass->destroy_targets()");
     const auto replace = transaction.find("m_render_registry.replace_targets(");
     ASSERT_NE(destroy_oit, std::string::npos);
     ASSERT_NE(replace, std::string::npos);
@@ -1725,6 +1809,8 @@ TEST(FarWorldShadowContract, SubmissionPredicateAllowsReplayStateAndRejectsDrawA
              "input.submit_ladder (prepare);",
              "SubmitSelectedFarWorld (input, prepare);",
              "DrawFarVolumeGpu (allocation, driver);",
+             "driver.DrawOwnedFarDrawRecords();",
+             "driver.DrawOwnedPooledTileRecord(slot, 3, 0);",
              "FarWorldRenderer::Submit(camera, prepare);",
              "FarLodSystem \n\t:: draw();",
              "FarLodSystem \t:: draw();",

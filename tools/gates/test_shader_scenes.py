@@ -44,7 +44,7 @@ class SkyWarmGradeTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.shader = (ROOT / 'res/shaders/enhanced_skybox.frag').read_text(encoding='utf-8')
+        cls.shader = (ROOT / 'res/shaders/skybox.frag').read_text(encoding='utf-8')
         helper = cls.shader.split('vec3 preserveSkyLuminance(', 1)[1].split('void main()', 1)[0]
         helper = re.sub(r'//[^\n]*', '', helper)
         cls.rolloff = 'saturation /= 2.0 - saturation;' in helper
@@ -93,7 +93,13 @@ class SkyWarmGradeTests(unittest.TestCase):
                    * math.sqrt(1 - sun_y ** 2) * math.cos(azimuth))
         toward = .80 + .20 * min(1, max(-1, sun_dot))
         low_sun = 1.05 + .40 * (1 - self.smoothstep(.10, .85, sun_y))
-        warmth = min(1, max(0, horizon * toward * low_sun))
+        whole_dome = min(1, max(0, horizon * toward * low_sun))
+        # At low sun the weight follows the sun lobe and the horizon band.
+        dusk_lobe = min(1, max(0, sun_dot * 2))
+        dusk_band = 1 - .80 * self.smoothstep(.25, 1, max(math.sin(elevation), 0))
+        dusk_warm = min(.65, max(0, dusk_lobe * dusk_band * 2.0))
+        low_sun_amount = 1 - self.smoothstep(.10, .45, sun_y)
+        warmth = whole_dome + (dusk_warm - whole_dome) * low_sun_amount
         warmth *= self.smoothstep(0, .22, day_factor)
         return tuple(1 + (c - 1) * warmth for c in hue)
 
@@ -143,7 +149,13 @@ class SkyWarmGradeTests(unittest.TestCase):
                 '0.80 + 0.20 * clamp(dot(viewDir, u_sunDirection), -1.0, 1.0)',
                 'mix(1.05, 1.45, 1.0 - smoothstep(0.10, 0.85, u_sunCosZenith))',
                 'smoothstep(0.0, 0.22, dayFactor)',
-                'clamp(aerialHorizonF * aerialTowardSun * aerialLowSun, 0.0, 1.0) * aerialNightFade',
+                'float duskLobe = clamp(dot(viewDir, u_sunDirection) * 2.0, 0.0, 1.0);',
+                'float duskBand = 1.0 - 0.80 * smoothstep(0.25, 1.0, max(viewDir.y, 0.0));',
+                'float duskWarm = clamp(duskLobe * duskBand * 2.0, 0.0, 0.65);',
+                'lowSun * (0.35 + 0.65 * lit) * dayFactor',
+                'float lowSunAmount = 1.0 - smoothstep(0.10, 0.45, u_sunCosZenith);',
+                'float aerialWarm = mix(clamp(aerialHorizonF * aerialTowardSun * aerialLowSun, '
+                '0.0, 1.0), duskWarm, lowSunAmount) * aerialNightFade;',
                 'vec3 tint = mix(vec3(1.0), aerialHue, clamp(aerialWarm, 0.0, 1.0));',
                 'skyColor = clamp(skyColor * (2.51 * skyColor + 0.03) '
                 '/ (skyColor * (2.43 * skyColor + 0.59) + 0.14), 0.0, 1.0);',
@@ -245,6 +257,96 @@ class SkyWarmGradeTests(unittest.TestCase):
                     self.assertGreaterEqual(red, green)
                     self.assertGreaterEqual(green, blue)
                     self.assertGreater(red - blue, .01)
+
+    def test_dusk_warm_half_retains_noon_ordering_and_directional_gradient(self):
+        # Match the controlled capture camera and top-55% ROI, sampled at a
+        # bounded 31 columns * 10 rows * 3 seasons * 2 phases * 2 input colours.
+        # Analytical post-ACES inputs isolate the grade; this does not replace
+        # the native CPU/GPU LUT and cloud-rendering smoke regression.
+        yaw = math.atan2(.2, -math.sin(.04 * 2 * math.pi))
+        pitch = math.pi / 6
+        forward = (math.cos(yaw) * math.cos(pitch), math.sin(pitch),
+                   math.sin(yaw) * math.cos(pitch))
+        right = (-math.sin(yaw), 0, math.cos(yaw))
+        up = (-math.sin(pitch) * math.cos(yaw), math.cos(pitch),
+              -math.sin(pitch) * math.sin(yaw))
+        for tilt in (-.41015237, 0, .41015237):
+            for color in ((.25, .40, .65), (.60, .65, .70)):
+                ratios = []
+                for phase in (.04, .22):
+                    angle = phase * 2 * math.pi
+                    z = math.sin(tilt) - .2
+                    length = math.sqrt(1 + z * z)
+                    sun = (-math.sin(angle) / length, math.cos(angle) / length, -z / length)
+                    day_factor = self.smoothstep(-.22, .34, sun[1])
+                    transmittance = self.transmittance(sun[1])
+                    red, blue = [0., 0.], [0., 0.]
+                    for y in range(81, 180, 10):
+                        for x in range(5, 315, 10):
+                            ray = tuple(forward[c] + ((x + .5) / 320 * 2 - 1) * 320 / 180 * right[c]
+                                        + ((y + .5) / 180 * 2 - 1) * up[c] for c in range(3))
+                            magnitude = math.sqrt(sum(c * c for c in ray))
+                            ray = tuple(c / magnitude for c in ray)
+                            horizontal_dot = ((ray[0] * sun[0] + ray[2] * sun[2])
+                                              / math.sqrt((1 - ray[1] ** 2) * (1 - sun[1] ** 2)))
+                            azimuth = math.acos(min(1, max(-1, horizontal_dot)))
+                            tint = self.tint(transmittance, sun[1], day_factor,
+                                             math.asin(ray[1]), azimuth)
+                            graded = self.grade(color, tint, day_factor=day_factor, sun_y=sun[1])
+                            half = int(x >= 160)
+                            red[half] += round(min(graded[0] ** (1 / 2.2), .99) * 255)
+                            blue[half] += round(min(graded[2] ** (1 / 2.2), .99) * 255)
+                    ratios.append(max(r / b for r, b in zip(red, blue)))
+                with self.subTest(tilt=tilt, color=color):
+                    self.assertGreaterEqual(ratios[1], .95)
+                    self.assertGreaterEqual(ratios[1], ratios[0] + .05)
+
+        for sun_y in (0, .161, .184):
+            transmittance = self.transmittance(sun_y)
+            ratios = []
+            for elevation, azimuth in ((0, 0), (0, math.pi), (math.pi / 2, 0)):
+                tint = self.tint(transmittance, sun_y, .9, elevation, azimuth)
+                graded = self.grade((.25, .40, .65), tint, day_factor=.9, sun_y=sun_y)
+                ratios.append((graded[0] / graded[2]) ** (1 / 2.2))
+            with self.subTest(sun_y=sun_y):
+                self.assertGreater(ratios[0], ratios[1] + .05)
+                self.assertGreater(ratios[0], ratios[2] + .05)
+
+    def test_low_sun_grade_retains_blue_away_from_the_horizon_lobe(self):
+        # Bounded 4 sun elevations * 5 view elevations, including the horizon,
+        # band boundary and zenith. The source contract pins the mirrored maths.
+        for sun_y in (-.08, 0, .161, .184):
+            transmittance = self.transmittance(sun_y)
+            for view_y in (0, .25, .5, .75, 1):
+                elevation = math.asin(view_y)
+                toward = self.tint(transmittance, sun_y, 1, elevation, 0)
+                opposite = self.tint(transmittance, sun_y, 1, elevation, math.pi)
+                with self.subTest(sun_y=sun_y, view_y=view_y):
+                    self.assertGreaterEqual(opposite[2], .8)
+                    self.assertGreaterEqual(opposite[2], toward[2])
+                    if sun_y <= .10:
+                        self.assertGreaterEqual(min(toward), .35 - 1e-12)
+                    if view_y == 1:
+                        self.assertGreaterEqual(toward[2], .8)
+
+        # No new tint at night and exactly the original high-sun weight at noon.
+        for sun_y in (.45, .85, 1):
+            transmittance = self.transmittance(sun_y)
+            peak = max(transmittance)
+            hue = tuple((c / peak) ** exponent for c, exponent in
+                        zip(transmittance, (1, 1.45, 2.6)))
+            for elevation in (0, math.pi / 4, math.pi / 2):
+                for azimuth in (0, math.pi / 2, math.pi):
+                    sun_dot = (math.sin(elevation) * sun_y + math.cos(elevation)
+                               * math.sqrt(1 - sun_y ** 2) * math.cos(azimuth))
+                    weight = min(1, (1 - .55 * self.smoothstep(.25, 1, math.sin(elevation)))
+                                 * (.8 + .2 * sun_dot)
+                                 * (1.05 + .4 * (1 - self.smoothstep(.1, .85, sun_y))))
+                    tint = self.tint(transmittance, sun_y, 1, elevation, azimuth)
+                    for actual, channel in zip(tint, hue):
+                        self.assertAlmostEqual(actual, 1 + (channel - 1) * weight)
+                    self.assertEqual(self.tint(transmittance, sun_y, 0, elevation, azimuth),
+                                     (1, 1, 1))
 
     def test_gamut_bound_preserves_in_range_grades_luminance_and_extinction(self):
         # 8 tint corners, neutral/faded/near-zero tints, and 125 input colors.
@@ -624,14 +726,14 @@ class ShaderScenesTests(unittest.TestCase):
                             "void GBufferPass::geometry_pass_static_meshes("))
         self.assertIn('const bool isBush = batch.basePath.starts_with("procgen://bush_");', draw)
         self.assertIn("const bool leafCards = isLeaf || (isBush && !isFarLod);", draw)
-        self.assertIn('shader->setInt("u_alphaTest", leafCards ? 2 : 0);', draw)
+        self.assertIn('glUniform1i(batch_loc[kBatchAlphaTest], leafCards ? 2 : 0);', draw)
         self.assertIn("two_sided = leafCards;", draw)
-        self.assertIn('shader->setFloat("u_windStrength", leafCards ? 0.85f : 0.0f);', draw)
+        self.assertIn('glUniform1f(batch_loc[kBatchWindStrength], leafCards ? 0.85f : 0.0f);', draw)
         self.assertNotIn('isLeaf ? 0.85f', draw)
-        self.assertIn('shader->setInt("u_forceFlat", (isBush || (isLeaf && isFarLod)) ? 1 : 0);', draw)
+        self.assertIn('glUniform1i(batch_loc[kBatchForceFlat], (isBush || (isLeaf && isFarLod)) ? 1 : 0);', draw)
         # Closed far hulls keep the leaf reflectance; every other draw resets it.
-        self.assertIn('shader->setInt("u_leafSurface", isBush ? 1 : 0);', draw)
-        self.assertIn('shader->setInt("u_forceFlat", 0); shader->setInt("u_leafSurface", 0);', draw)
+        self.assertIn('glUniform1i(batch_loc[kBatchLeafSurface], isBush ? 1 : 0);', draw)
+        self.assertIn('glUniform1i(batch_loc[kBatchForceFlat], 0); glUniform1i(batch_loc[kBatchLeafSurface], 0);', draw)
         frag = compact(read(ROOT / "res/shaders/g_buffer.frag"))
         self.assertIn("uniform int u_leafSurface = 0;", frag)
         self.assertIn("if (proceduralLeaf || u_leafSurface == 1) {", frag)
@@ -1049,7 +1151,7 @@ class ShaderScenesTests(unittest.TestCase):
                                       capture=capture, output=output)
             for filename in ('taau_resolve.frag', 'ssao.vert', 'grass_compact_prefix.comp',
                              'post-edge.pfm', 'post-edge-mask.pfm', 'compute-ssbo.bin',
-                             'enhanced_skybox.frag', 'SkyAtmosphereLut.ipp',
+                             'skybox.frag', 'SkyAtmosphereLut.ipp',
                              'g_buffer.vert', 'g_buffer.frag', 'night-sky.pfm',
                              'terrain-blend.pfm', 'dusk-sky.pfm', 'instanced_mesh.vert',
                              'shrub-leaf.pfm', 'shrub-normal.pfm'):
@@ -1108,7 +1210,7 @@ class ShaderScenesTests(unittest.TestCase):
                     if field == 'fixtures':
                         data[field] = [value for value in data[field] if value['name'] != name]
                     else:
-                        key = 'res/shaders/enhanced_skybox.frag' if field == 'inputs' else name
+                        key = 'res/shaders/skybox.frag' if field == 'inputs' else name
                         del data[field][key]
                     changes.append(data)
                 for metadata in (None, {}, {'origin': 'llvmpipe', 'renderer': 'hardware', 'version': '4.5'}):

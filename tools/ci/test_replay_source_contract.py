@@ -1,10 +1,14 @@
 """Guard replay fixture symbol ownership without claiming native link coverage."""
 
 import ast
+import os
 from pathlib import Path
 import re
 import runpy
+import subprocess
+import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,6 +32,65 @@ def without_comments(source):
 
 def read_source(path):
     return without_comments((ROOT / path).read_text(encoding="utf-8"))
+
+
+def tracked_sources():
+    paths = subprocess.check_output(
+        ["git", "-C", str(ROOT), "ls-files", "-z", "--", "src", "test", "tools"])
+    generated = {"__pycache__", "CMakeFiles", "build", ".cache"}
+    extensions = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx",
+                  ".inc", ".inl", ".ipp", ".py", ".cmake", ".sh", ".ps1"}
+    for name in sorted(paths.split(b"\0")):
+        if not name:
+            continue
+        path = Path(os.fsdecode(name))
+        if not generated.intersection(path.parts) and (
+                path.suffix in extensions or path.name == "CMakeLists.txt"):
+            yield path
+
+
+class NamedFnvBasisContract(unittest.TestCase):
+    def test_basis_scan_ignores_generated_and_untracked_files(self):
+        basis = b"146959810" b"3934665603"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for folder in ("src", "test", "tools/__pycache__", "tools/build"):
+                (root / folder).mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "--quiet", "--template=", str(root)], check=True,
+                           capture_output=True)
+            source = root / "src/owned.cpp"
+            source.write_bytes(b"// allowed source\n")
+            for name in ("tools/__pycache__/guard.pyc", "tools/__pycache__/generated.py",
+                         "tools/build/generated.cpp", "tools/capture.bin"):
+                (root / name).write_bytes(basis)
+            subprocess.run(["git", "-C", str(root), "add", "--force", "src", "tools"],
+                           check=True, capture_output=True)
+            (root / "tools/untracked.py").write_bytes(basis)
+            with mock.patch.dict(globals(), ROOT=root):
+                self.assertEqual(list(tracked_sources()), [Path("src/owned.cpp")])
+                self.test_named_digest_sites_do_not_reintroduce_the_truncated_literal()
+                source.write_bytes(basis)
+                with self.assertRaises(AssertionError):
+                    self.test_named_digest_sites_do_not_reintroduce_the_truncated_literal()
+
+    def test_named_digest_sites_do_not_reintroduce_the_truncated_literal(self):
+        # Split the spelling so this guard does not itself introduce a forbidden hit.
+        basis = b"146959810" b"3934665603"
+        literal = re.compile(rb"(?<![0-9])" + basis + rb"(?![0-9])")
+        allowed = {
+            ("src/luminumbra_common/core/IntegerPrimitives.h",
+             b"inline constexpr std::uint64_t kFnv1a64HistoricalBasis = " + basis + b"ull;"),
+            ("test/common/IntegerPrimitives_test.cpp",
+             b"EXPECT_EQ(Fnv1a64(nullptr, 0, kFnv1a64HistoricalBasis), " + basis + b"ull);"),
+            ("tools/perf/validate_foliage_evidence.py",
+             b"FNV1A64_HISTORICAL_BASIS = " + basis),
+        }
+        for path in tracked_sources():
+            relative = path.as_posix()
+            for number, line in enumerate((ROOT / path).read_bytes().splitlines(), 1):
+                if literal.search(line):
+                    self.assertIn((relative, line.strip()), allowed,
+                                  f"{relative}:{number}: use the named historical basis")
 
 
 class ReplaySourceContract(unittest.TestCase):
@@ -200,6 +263,60 @@ class ReplaySourceContract(unittest.TestCase):
         self.assertIn("i < 400 && stable < 8", settle)
         self.assertIn("kInitSettleCap = 50", settle)
         self.assertIn("kPostInitSettleTicks = 240", settle)
+        self.assertIn("TryCompleteBootWaterSettle(m_registry, settle_anchors, phys, skipped)", settle)
+        self.assertIn('"crest-only columns not yet inited, {} chunks total, {} settle passes{}"',
+                      settle)
+        # Regional boots report canonical participants, including restored and
+        # parked columns; legacy boots retain the streamed snapshot.
+        self.assertIn("const auto chunks = water_snapshot();", settle)
+        self.assertRegex(settle, r"chunks\.size\(\),\s*settle_iters,")
+        self.assertIn("if (!regional_boot)", settle)
+        self.assertNotIn("if (!regional_boot || water_loaded_from_save)", settle)
+        self.assertIn("if (regional_boot && water_loaded_from_save && m_worldClock.can_advance(1))",
+                      settle)
+        observation = settle.split(
+            "if (regional_boot && water_loaded_from_save &&", 1)[1].split(
+                "const auto settle_water", 1)[0]
+        self.assertIn("boot_ledger = m_activeRegionLedger;", observation)
+        self.assertIn("boot_ledger.schedule(", observation)
+        self.assertIn("WorldClock(m_worldClock.tick() + 1, m_worldClock.calendar())", observation)
+        self.assertIn("anchors.empty() && m_replicatedSimulationAnchors", observation)
+        self.assertIn("std::span<const Vec3>(*m_replicatedSimulationAnchors)", observation)
+        self.assertIn(": std::span<const Vec3>(settle_anchors)", observation)
+        self.assertIn("projected_anchors.size() > Systems::RegionalWater::kMaxSimulationAnchors",
+                      observation)
+        self.assertIn("std::optional<std::span<const Vec3>>(projected_anchors)", observation)
+        self.assertNotIn("m_activeRegionLedger.schedule(", settle)
+        self.assertIn("select_boot_columns(projected_anchors, boot_ledger);", observation)
+        self.assertRegex(runner, r"if \(boot_anchors.empty\(\) && m_session->ActiveRegionsEnabled\(\)\) \{"
+                         r"[^}]*if \(!m_session->SimulationHostIntegrationEnabled\(\)\) \{\s*"
+                         r"m_session->SetReplicatedSimulationAnchors\(\{\}\);\s*"
+                         r"\} else if \(!m_config.simulation_smoke\) \{[^}]*"
+                         r"m_session->SetHostSimulationAnchors\(\{\}\);\s*\} else \{\s*"
+                         r"m_simulationSmokeAnchor = m_session->DefaultSimulationSmokeAnchor\(\);\s*"
+                         r"smoke_anchor_resolved = true;\s*"
+                         r"if \(m_simulationSmokeAnchor &&\s*"
+                         r"!m_session->SetHostSimulationAnchors\(\{&\*m_simulationSmokeAnchor, 1\}\)\) \{\s*"
+                         r'm_bootError = "Simulation anchors refused";\s*return false;\s*'
+                         r"\}\s*\}\s*\}\s*"
+                         r"if \(!m_session->SettleInitialSimulation\(boot_anchors, settle_stats\)\)")
+        heavy = read_source("src/luminumbra_server/modes/Heavy.cpp")
+        self.assertEqual(heavy.count("Luminumbra::Server::HeavyBootSettleContract("), 2)
+        self.assertRegex(heavy, r"orig_at_save\.active_regions &&\s*"
+                         r"original.Session\(\)->CaptureWorldPreparationOptions\(\).regional_water")
+        self.assertRegex(heavy, r"loaded_at_load\.active_regions &&\s*"
+                         r"loaded.Session\(\)->CaptureWorldPreparationOptions\(\).regional_water")
+        self.assertIn("SettleJson(settle_orig, settle_orig_ok)", heavy)
+        self.assertIn("SettleJson(settle_loaded, settle_loaded_ok)", heavy)
+        comparison = read_source("src/luminumbra_server/HeavyComparison.h")
+        self.assertIn("uninited == 0 && (!water_settle_skipped || !regional_water || water_chunks > 0)",
+                      comparison)
+        self.assertIn("return ws->snapshot_streamed_chunks();", settle)
+        self.assertIn("ws->inspect_water_column(Chunk::decode_id(id))", settle)
+        self.assertIn("ActiveRegionLedger boot_ledger;", settle)
+        self.assertIn("WorldClock(++boot_tick)", settle)
+        self.assertIn("m_waterSystem->UpdateRegionalFromSimulation(", settle)
+        self.assertIn("regional_water->ResetRegionalTimeline();", settle)
         self.assertIn("!continuation && !water_loaded_from_save", settle)
         self.assertIn("for (int i = 0; !continuation && i < 400", settle)
         self.assertNotIn("settle_streaming", session)
@@ -824,7 +941,7 @@ class ReplaySourceContract(unittest.TestCase):
         self.assertEqual(consumers, {"capture_manifest_test", "capture_feature_profile_test",
                                      "diagnostic_bundle_test", "runtime_surface_options_test",
                                      "audio_disabled_test", "temporal_sweep_test",
-                                     "render_capture_test"})
+                                     "render_capture_test", "capture_verdict_test"})
         for target, retained in (
             ("capture_manifest_test", ("rendering/capture_manifest_test.cpp",
                                        "rendering/diagnostic_capture_test.cpp",
@@ -859,6 +976,40 @@ class ReplaySourceContract(unittest.TestCase):
         for target in consumers:
             self.assertEqual(registered[1].split().count(target), 1, target)
         self.assertIn("gtest_discover_tests(${_lum_gtest_target}", cmake)
+
+    def test_frame_health_defects_reach_all_capture_consumers(self):
+        main = read_source("src/luminumbra_client/main_client.cpp")
+        survey = read_source("src/luminumbra_client/rendering/SceneSurvey.cpp")
+        self.assertEqual(main.count(".defects = health.defects"), 2)
+        self.assertEqual(survey.count(".defects = health.defects"), 1)
+        for source, expected in ((main, 2), (survey, 1)):
+            calls = re.findall(r'\.set_rendered_weather\((.*?)\);', source, re.DOTALL)
+            self.assertEqual(len(calls), expected)
+            self.assertEqual(source.count(".live_precipitation_particle_count()"), len(calls))
+            for call in calls:
+                self.assertEqual(call.count(".live_precipitation_particle_count()"), 1)
+        self.assertIn("scan_metrics.bright_specks_evaluated()", main)
+        self.assertIn("scan_metrics.likely_bright_specks()", main)
+        self.assertIn("health.defects.likely_edge_black_wedge()", main)
+
+    def test_frame_health_analyzer_is_registered_without_gl(self):
+        cmake = read_source("test/CMakeLists.txt")
+        graph = TEST_SOURCES["test_targets"](ROOT, cmake)
+        sources = TEST_SOURCES["source_closure"](graph, "frame_health_test")
+        self.assertIn(Path("test/rendering/frame_health_test.cpp"),
+                      graph["frame_health_test"]["sources"])
+        for source in ("src/luminumbra_client/rendering/FrameHealth.cpp",
+                       "src/luminumbra_client/rendering/CaptureVerdict.cpp"):
+            self.assertEqual(sources[Path(source)], 1, source)
+        libraries = re.search(r'target_link_libraries\(frame_health_test\s+PRIVATE\s+(.*?)\)',
+                              cmake, re.DOTALL)
+        self.assertIsNotNone(libraries)
+        self.assertEqual(libraries[1].split(),
+                         ["gtest_main", "frame_health_test_support"])
+        registered = re.search(r'^set\(LUMINUMBRA_GTEST_TARGETS\s+(.*?)^\)', cmake,
+                               re.DOTALL | re.MULTILINE)
+        self.assertIsNotNone(registered)
+        self.assertEqual(registered[1].split().count("frame_health_test"), 1)
 
     def test_diagnostic_bundle_and_runtime_consumers_keep_current_dependencies(self):
         self.assert_diagnostic_bundle_build_graph(read_source("test/CMakeLists.txt"))
@@ -1323,6 +1474,639 @@ class AuthorityConsumerSourceContract(unittest.TestCase):
 
 
 class SessionUsabilitySourceContract(unittest.TestCase):
+    def assert_namespace_receipt_completion(self, source):
+        completion = self.function(source, "CompleteNamespaceRetirement", "")
+        ordered = (
+            "operations.inspect_namespace(receipt.identity)",
+            "operations.record_prepared(receipt.identity)",
+            "receipt.phase = NamespaceReceiptPhase::Prepared;",
+            "operations.remove_owned(receipt.identity)",
+            "operations.record_namespace_done(receipt.identity)",
+            "receipt.phase = NamespaceReceiptPhase::NamespaceDone;",
+            "operations.flush_later_commit()",
+            "if (!observation.succeeded)",
+            "!QualifiesNamespaceFlush(receipt.stable_volume, observation)",
+            "operations.record_flush_observed(receipt.identity, observation)",
+            "receipt.phase = NamespaceReceiptPhase::FlushObserved;",
+            "operations.retire_receipt(receipt.identity)",
+        )
+        positions = [completion.index(operation) for operation in ordered]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("return NamespaceRetirementOutcome::Retained;", completion)
+        self.assertIn("receipt.identity[1] == 0 && receipt.identity[2] == 0", completion)
+        self.assertIn("receipt.phase != NamespaceReceiptPhase::FlushObserved", completion)
+        self.assertIn("if (receipt.phase == NamespaceReceiptPhase::Prepared)", completion)
+        self.assertIn("if (receipt.phase == NamespaceReceiptPhase::NamespaceDone)", completion)
+
+    def test_namespace_receipt_requires_ordered_same_volume_ntfs_completion(self):
+        source = read_source("src/luminumbra_common/persistence/RecoveryDurability.h")
+        self.assert_namespace_receipt_completion(source)
+        for original, replacement in (
+            ("!QualifiesNamespaceFlush(receipt.stable_volume, observation)", "false"),
+            ("operations.record_flush_observed(receipt.identity, observation)", "true"),
+            ("operations.inspect_namespace(receipt.identity)", "NamespaceEntryState::Absent"),
+            ("operations.record_prepared(receipt.identity)", "true"),
+        ):
+            with self.subTest(original=original), self.assertRaises((AssertionError, ValueError)):
+                self.assert_namespace_receipt_completion(source.replace(original, replacement))
+
+    def assert_stable_volume_contract(self, source):
+        qualification = self.function(source, "QualifiesNamespaceFlush", "")
+        for guard in ("journal.succeeded", "journal.volume_known", "journal.ntfs",
+                      "artifact.known()", "journal.stable_volume.known()",
+                      "artifact == journal.stable_volume"):
+            self.assertIn(guard, qualification)
+        self.assertNotIn("journal.volume ==", qualification)
+        native = self.function(source, "VolumeIdentityFromHandle", "")
+        self.assertIn("FILE_NAME_NORMALIZED | VOLUME_NAME_GUID", native)
+        self.assertIn("length == 0 || length >= name.size()", native)
+        self.assertIn("VolumeIdentityFromGuidPath", native)
+
+    def test_stable_volume_contract_refuses_serial_only_or_unknown_identity(self):
+        source = read_source("src/luminumbra_common/persistence/RecoveryDurability.h")
+        self.assert_stable_volume_contract(source)
+        for guard in ("artifact.known()", "journal.stable_volume.known()",
+                      "artifact == journal.stable_volume"):
+            with self.subTest(guard=guard), self.assertRaises(AssertionError):
+                self.assert_stable_volume_contract(source.replace(guard, "true"))
+
+    def test_receipt_volume_preparation_precedes_durable_resets(self):
+        source = read_source("src/luminumbra_common/persistence/SaveTransaction.cpp")
+        prepare = self.function(source, "PrepareReceipts", "")
+        self.assertLess(prepare.index("ObserveReceiptVolume(save_dir, document, candidate)"),
+                        prepare.index("RecordReceipts("))
+        parse = self.function(source, "ParseJournalRecord", "")
+        self.assertIn('"luminumbra.journal.v5"', parse)
+        self.assertIn('"stable_volume", receipt.completion.stable_volume.words', parse)
+        self.assertIn('"luminumbra.journal.v6"',
+                      read_source("src/luminumbra_common/persistence/SaveTransaction.h"))
+
+    def assert_receipt_removal_retains_unknown_volume(self, source):
+        completion = self.function(source, "CompleteReceipts", "")
+        guard = completion.index('if (!removal.receipt->completion.stable_volume.known())')
+        retained = completion.index('return detail::NamespaceRetirementOutcome::Retained;', guard)
+        self.assertLess(guard, retained)
+        self.assertLess(retained, completion.index('WorldSaveService::artifact_identity('))
+        self.assertLess(retained, completion.index('RecordReceipts('))
+        finish = self.function(source, "FinishJournal", "")
+        guard = finish.index('if (file_outcome == detail::NamespaceRetirementOutcome::Retained)')
+        self.assertLess(finish.index('return IsolateRetainedJournal(save_dir, document, errors);', guard),
+                        finish.index('CompleteReceipts(save_dir, document, directory_removals'))
+        self.assertIn('&ReceiptFor(document, "journal").completion.stable_volume', finish)
+
+    def test_unknown_receipt_volume_retains_before_mutation_and_allows_reopening(self):
+        source = read_source("src/luminumbra_common/persistence/SaveTransaction.cpp")
+        self.assert_receipt_removal_retains_unknown_volume(source)
+        for original, replacement in (
+            ('if (!removal.receipt->completion.stable_volume.known())', 'if (false)'),
+            ('if (file_outcome == detail::NamespaceRetirementOutcome::Retained)', 'if (false)'),
+        ):
+            with self.subTest(original=original), self.assertRaises((AssertionError, ValueError)):
+                self.assert_receipt_removal_retains_unknown_volume(source.replace(original, replacement))
+
+    def assert_retained_journal_isolation(self, source):
+        isolate = self.function(source, "IsolateRetainedJournal", "")
+        self.assertIn('WorldSaveService::retain_owned_directory(journal_directory(save_dir),', isolate)
+        self.assertIn('RetainedJournal(save_dir, document)', isolate)
+        recovery = self.function(source, "RecoverReceiptCarriers", "")
+        self.assertLess(recovery.index('RetainedJournalInventory(save_dir, document, files)'),
+                        recovery.index('if (!FinishJournal('))
+        coexistence = recovery[recovery.index('const bool unqualified'):]
+        self.assertIn('#if defined(_WIN32)\n', coexistence)
+        self.assertIn('if (!item.second.completion.stable_volume.known() || !current_volume.known())', coexistence)
+        self.assertIn('item.second.completion.phase ==', coexistence)
+        self.assertIn('detail::NamespaceReceiptPhase::Prepared', coexistence)
+        prepare = self.function(source, "PrepareReceipts", "")
+        self.assertIn('ReceiptVolumesConflict(found->second, candidate)', prepare)
+        self.assertIn('ReceiptVolumesConflict(found->second, receipt)', prepare)
+        self.assertLess(prepare.index('ReceiptVolumesConflict('), prepare.index('RecordReceipts('))
+        admission = self.function(source, "begin", "SaveTransaction::")
+        self.assertLess(admission.index('recovery == RecoveryOutcome::RetainedIncomplete'),
+                        admission.index('m_state = State::Open;'))
+
+    def test_retained_journals_and_completed_legacy_carriers_allow_later_transactions(self):
+        source = read_source("src/luminumbra_common/persistence/SaveTransaction.cpp")
+        self.assert_retained_journal_isolation(source)
+        for token in ('WorldSaveService::retain_owned_directory(journal_directory(save_dir),',
+                      'RetainedJournalInventory(save_dir, document, files)',
+                      'if (!item.second.completion.stable_volume.known() || !current_volume.known())',
+                      'ReceiptVolumesConflict(found->second, candidate)',
+                      'ReceiptVolumesConflict(found->second, receipt)',
+                      'recovery == RecoveryOutcome::RetainedIncomplete'):
+            with self.subTest(token=token), self.assertRaises((AssertionError, ValueError)):
+                self.assert_retained_journal_isolation(source.replace(token, 'removed'))
+
+    def assert_completed_carrier_names_released(self, source):
+        recovery = self.function(source, "RecoverReceiptCarriers", "")
+        retain = recovery.index('if (!missing && unqualified && detached)')
+        compare = recovery.index('if (!missing && journal_identity != document.journal_identity)')
+        self.assertLess(retain, compare)
+        detached = recovery[recovery.index('const bool detached ='):retain]
+        for guard in ('HasReceipt(document, "journal")', 'HasReceipt(document, "journal/undo")',
+                      '!ReceiptFor(document, "journal").reset',
+                      '!ReceiptFor(document, "journal/undo").reset', 'std::none_of(',
+                      '!item.second.reset', 'detail::NamespaceReceiptPhase::Prepared'):
+            self.assertIn(guard, detached)
+        retained = recovery[retain:compare]
+        self.assertIn('WorldSaveService::artifact_identity(carrier, actual, carrier_missing, false, 1)',
+                      retained)
+        self.assertIn('carrier_missing || actual != identity', retained)
+        self.assertIn('continue;', retained)
+        self.assertNotIn('ControlAliasLinks(', retained)
+        self.assertNotIn('FinishJournal(', retained)
+
+    def test_completed_carrier_releases_names_before_directory_identity_comparison(self):
+        source = read_source("src/luminumbra_common/persistence/SaveTransaction.cpp")
+        self.assert_completed_carrier_names_released(source)
+        for token in ('if (!missing && unqualified && detached)',
+                      '!ReceiptFor(document, "journal").reset',
+                      '!ReceiptFor(document, "journal/undo").reset',
+                      'WorldSaveService::artifact_identity(carrier, actual, carrier_missing, false, 1)',
+                      'carrier_missing || actual != identity'):
+            with self.subTest(token=token), self.assertRaises((AssertionError, ValueError)):
+                self.assert_completed_carrier_names_released(source.replace(token, 'removed'))
+
+    def assert_consumed_receipt_volume_sources(self, source):
+        observe = self.function(source, "ObserveReceiptVolume", "")
+        for guard in ('actual != receipt.completion.identity',
+                      'actual != document.journal_identity',
+                      'actual != document.root_identity',
+                      'actual.front() != receipt.completion.identity.front()',
+                      '&receipt.completion.stable_volume'):
+            self.assertIn(guard, observe)
+        rollback = self.function(source, "RollbackEntries", "")
+        self.assertLess(rollback.index('!PrepareReceipt(save_dir,', rollback.index('const auto retired_path')),
+                        rollback.index('WorldSaveService::publish_restoration('))
+        superseded = self.function(source, "CompleteSupersededAbsence", "")
+        self.assertLess(superseded.index('!PrepareReceipt('),
+                        superseded.index('WorldSaveService::remove_owned_entry('))
+
+    def test_consumed_receipt_volumes_use_verified_sources_before_removal(self):
+        source = read_source("src/luminumbra_common/persistence/SaveTransaction.cpp")
+        self.assert_consumed_receipt_volume_sources(source)
+        for guard in ('actual != document.journal_identity',
+                      'actual != document.root_identity',
+                      'actual.front() != receipt.completion.identity.front()'):
+            with self.subTest(guard=guard), self.assertRaises(AssertionError):
+                self.assert_consumed_receipt_volume_sources(source.replace(guard, 'false'))
+
+    def assert_removal_volume_uses_deletion_handle(self, source):
+        removal = self.function(source, "remove_bound", "")
+        self.assertIn('!expected_volume->known()', removal)
+        self.assertLess(removal.index('detail::VolumeIdentityFromHandle(retiring) == *expected_volume'),
+                        removal.index('Detail::WindowsDisposeLink(retiring)'))
+        self.assertIn('verified && Detail::WindowsDisposeLink(retiring)', removal)
+        owned = self.function(source, "remove_owned_entry", "WorldSaveService::")
+        self.assertIn('!bound.remove_bound(directory, stage, stable_volume)', owned)
+        publication = self.function(source, "PublishProtectedMember", "")
+        self.assertIn('!current.remove_bound(false, retired_stage, retired_volume)', publication)
+
+    def test_receipt_removal_rechecks_stable_volume_on_final_deletion_handle(self):
+        source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
+        self.assert_removal_volume_uses_deletion_handle(source)
+        for original, replacement in (
+            ('detail::VolumeIdentityFromHandle(retiring) == *expected_volume', 'true'),
+            ('verified && Detail::WindowsDisposeLink(retiring)', 'Detail::WindowsDisposeLink(retiring)'),
+        ):
+            with self.subTest(original=original), self.assertRaises((AssertionError, ValueError)):
+                self.assert_removal_volume_uses_deletion_handle(source.replace(original, replacement))
+
+    def test_journal_flush_observation_uses_same_handle_and_clears_failures(self):
+        source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
+        append = self.function(source, "append_journal_record", "WorldSaveService::")
+        self.assertLess(append.index("*observation = {};"), append.index("if (record.empty()"))
+        native = append.index("::GetVolumeInformationByHandleW(file,")
+        self.assertLess(append.index('write_bytes("\\n", 1) && flush()'), native)
+        self.assertIn("detail::VolumeIdentityFromHandle(file)", append)
+        self.assertRegex(append, r"if \(completed_flush.stable_volume.known\(\) &&\s*::GetVolumeInformationByHandleW\(file,")
+        self.assertIn("serial == actual.front()", append)
+        self.assertIn('std::wstring_view(filesystem_name.data()) == L"NTFS"', append)
+        self.assertLess(native, append.index("const bool closed = close();"))
+        self.assertLess(append.index("if (!ok || !closed)"),
+                        append.index("*observation = completed_flush;"))
+
+    def assert_transaction_receipt_integration(self, source):
+        parse = self.function(source, "ParseJournalRecord", "")
+        self.assertIn('schema->get<std::string>() != "luminumbra.journal.v4"', parse)
+        self.assertIn('parsed.current_schema = schema->get<std::string>() != "luminumbra.journal.v4";', parse)
+        self.assertIn('root.size() != expected_fields', parse)
+        self.assertIn('phase->get<std::uint64_t>() > 3', parse)
+        stream = self.function(source, "ApplyJournalRecords", "")
+        self.assertIn('ApplyJournalRecords(bytes, out, error, true)',
+                      self.function(source, "ParseJournal", ""))
+        self.assertIn('record.current_schema != out.current_schema', stream)
+        self.assertIn('journal receipt transition invalid', stream)
+        completion = self.function(source, "CompleteReceipts", "")
+        self.assertIn('!detail::QualifiesNamespaceFlush(receipt.completion.stable_volume, latest_flush)', completion)
+        self.assertIn('if (!receipt.completion.stable_volume.known())', completion)
+        self.assertIn('FlushReceiptCarrier(RecoveryControl(save_dir, document), control)', completion)
+        self.assertIn('NearestExistingDirectory((save_dir / receipt.path).parent_path())', completion)
+        self.assertLess(completion.index('WorldSaveService::remove_owned_entry('),
+                        completion.index('namespace_done, 1, control, errors, &latest_flush'))
+        self.assertLess(completion.index('namespace_done, 1, control, errors, &latest_flush'),
+                        completion.index('!detail::QualifiesNamespaceFlush(receipt.completion.stable_volume, latest_flush)'))
+        self.assertLess(completion.index('!detail::QualifiesNamespaceFlush(receipt.completion.stable_volume, latest_flush)'),
+                        completion.index('flush_observed, 2, control, errors'))
+        self.assertLess(completion.index('flush_observed, 2, control, errors'),
+                        completion.index('retired, 3, control, errors'))
+        encoder = self.function(source, "RecordReceipts", "")
+        self.assertIn('kMaxSnapshotIndexBytes - 1 - batch_bytes - comma', encoder)
+        self.assertLess(encoder.index('AppendMetadata('), encoder.index('receipts[i]->completion.phase'))
+        self.assertIn('journal duplicate receipt path', parse)
+        self.assertIn('next_phase == previous_phase + 1', stream)
+        flush = self.function(source, "FlushReceiptCarrier", "")
+        self.assertIn('actual == expected', flush)
+        self.assertLess(flush.index('::FlushFileBuffers(file)'),
+                        flush.index('::GetVolumeInformationByHandleW(file,'))
+        self.assertIn('serial == actual.front()', flush)
+        self.assertIn('detail::VolumeIdentityFromHandle(file)', flush)
+        self.assertIn('if (!::CloseHandle(file))', flush)
+        finish = self.function(source, "FinishJournal", "")
+        self.assertLess(finish.index('PrepareReceipts('), finish.index('WorldSaveService::publish_restoration('))
+        self.assertLess(finish.index('document.external_control = true;'), finish.index('bool all_retired'))
+        self.assertLess(finish.index('if (!all_retired)'), finish.index('"crash-before-receipt-retirement"'))
+        self.assertIn('if (!document.current_schema)', finish)
+        self.assertIn('return FinishLegacyJournal(', finish)
+        aliases = self.function(source, "ControlAliasLinks", "")
+        self.assertIn('"undo/cleanup.txn.json"', aliases)
+        self.assertIn('false, present)', aliases)
+        inventory = self.function(source, "JournalInventory", "")
+        self.assertIn('ControlAliasLinks(save_dir, document)', inventory)
+        notifications = self.function(source, "report_snapshot_step", "void ")
+        self.assertIn('IsReceiptCarrierName(', notifications)
+        for event in ('before-publication', 'after-publication',
+                      'publication-quarantined', 'retirement-quarantined'):
+            self.assertIn('"crash-receipt-' + event + '"', notifications)
+        self.assertNotIn('"receipt-recorded"', source)
+        self.assertIn('if (kNeedsFileReceipts)', finish)
+        recovery = self.function(source, "recover_pending_journal", "")
+        self.assertLess(recovery.index('RecoverReceiptCarriers(save_dir, errors, admission_blocked)'),
+                        recovery.index('fs::symlink_status(journal, ec)'))
+        rollback = self.function(source, "RollbackEntries", "")
+        self.assertIn('const auto identity = missing ? entry->rollback_retired_identity : current;', rollback)
+        self.assertIn('CompleteRemoval(save_dir,', rollback)
+        self.assertIn('"crash-before-restoration-completion"', rollback)
+        self.assertNotIn('if (!missing && !WorldSaveService::remove_owned_entry(', rollback)
+
+    def assert_receipt_generation_contract(self, source):
+        parse = self.function(source, "ParseJournalRecord", "")
+        self.assertIn('generation ? generation->get<std::uint64_t>() : 0', parse)
+        self.assertIn('generation && !generation->is_number_unsigned()', parse)
+        self.assertIn('std::pair{receipt.path, receipt.generation}', parse)
+        stream = self.function(source, "ApplyJournalRecords", "")
+        for token in ('receipt.generation != 0',
+                      'receipt.generation != latest->second.generation + 1',
+                      '!latest->second.retired', 'latest != found',
+                      'out.recorded_slots[slot].insert(identity)'):
+            self.assertIn(token, stream)
+        self.assertGreaterEqual(stream.count('out.recorded_slots[slot].insert(identity)'), 2)
+        self.assertIn('!latest->second.reset', stream)
+        capacity = self.function(source, 'AppendMetadata', '')
+        self.assertLess(capacity.index('ReservePendingReceipts(document, reserve)'),
+                        capacity.index('WorldSaveService::append_journal_record('))
+        self.assertIn('!document.receipts.contains({name, generation})', capacity)
+        reserve = self.function(source, 'ReservePendingReceipts', '')
+        self.assertIn('document.pending_receipt_bytes > kMaxSnapshotIndexBytes - reserve', reserve)
+        self.assertNotIn('for (', reserve)
+        writer = self.function(source, 'write_journal', 'SaveTransaction::')
+        self.assertLess(writer.index('ReservePendingReceipts(document, append_reserve)'),
+                        writer.index('record,\n', writer.index('ReservePendingReceipts(')))
+        encoder = self.function(source, "RecordReceipts", "")
+        self.assertIn('{"generation", receipt.generation}', encoder)
+        inventory = self.function(source, "JournalInventory", "")
+        self.assertIn('history->second.contains(receipt.completion.identity)', inventory)
+
+    def test_receipt_generations_preserve_identity_and_refuse_unordered_reuse(self):
+        source = read_source("src/luminumbra_common/persistence/SaveTransaction.cpp")
+        self.assert_receipt_generation_contract(source)
+        for token in ('generation ? generation->get<std::uint64_t>() : 0',
+                      'receipt.generation != latest->second.generation + 1',
+                      '!latest->second.retired', 'latest != found',
+                      'out.recorded_slots[slot].insert(identity)',
+                      'ReservePendingReceipts(document, reserve)',
+                      'ReservePendingReceipts(document, append_reserve)',
+                      '{"generation", receipt.generation}',
+                      'history->second.contains(receipt.completion.identity)'):
+            with self.subTest(token=token), self.assertRaises((AssertionError, ValueError)):
+                self.assert_receipt_generation_contract(source.replace(token, 'removed', 1))
+        self.assertIn('TEST(SaveTransaction, ReceiptGenerationsRetainEachRecordedPublicationIdentity)',
+                      read_source("test/persistence/SaveTransaction_test.cpp"))
+
+    def assert_live_journal_work_is_incremental(self, source):
+        writer = self.function(source, 'write_journal', 'SaveTransaction::')
+        self.assertNotIn('ParseJournal(', writer)
+        self.assertNotIn('input.read(', writer)
+        self.assertIn('read_live_journal(errors)', writer)
+        self.assertIn('ApplyJournalRecords(record, document, error)', writer)
+        self.assertIn('&document.version', writer)
+        reader = self.function(source, 'read_live_journal', 'SaveTransaction::')
+        self.assertIn('state.valid && version == state.document.version', reader)
+        fast_path = reader.index('if (state.valid && version == state.document.version')
+        self.assertIn('state.document.cached_bytes)', reader[fast_path:reader.index('input.read(')])
+        self.assertLess(reader.index('input.version(version)'), fast_path)
+        self.assertLess(reader.index('return true;', fast_path), reader.index('input.read('))
+        self.assertLess(reader.index('after != version'), reader.index('ParseJournal('))
+        self.assertIn('state.document.cached_bytes = std::move(bytes)', reader)
+        self.assertIn('after != version', reader)
+        completion = self.function(source, 'complete_owned_removal', 'SaveTransaction::')
+        self.assertNotIn('ParseJournal(', completion)
+        self.assertLess(completion.index('if (!publication)'),
+                        completion.index('JournalInventory('))
+        self.assertLess(completion.index('JournalInventory('),
+                        completion.index('const auto& entry ='))
+        self.assertEqual(completion.count('JournalInventory('), 2)
+        self.assertIn('member_document.entries.push_back(document.entries[recorded->second])',
+                      completion)
+        self.assertRegex(completion, r'&state\.inventory_entries,\s*false\)\)')
+        inventory = self.function(source, 'JournalInventory', '')
+        self.assertIn('if (!scan_directories)', inventory)
+        reserve = self.function(source, 'ReservePendingReceipts', '')
+        self.assertNotIn('for (', reserve)
+        self.assertIn('document.pending_receipt_bytes', reserve)
+        stream = self.function(source, 'ApplyJournalRecords', '')
+        self.assertIn('out.pending_receipt_bytes -= PendingReceiptBytes(previous->second)', stream)
+        self.assertIn('out.pending_receipt_bytes += PendingReceiptBytes(receipt)', stream)
+        phases = self.function(source, 'RecordReceipts', '')
+        self.assertIn('document.pending_receipt_bytes -= PendingReceiptBytes(*receipts[i])', phases)
+        self.assertIn('document.pending_receipt_bytes += PendingReceiptBytes(*receipts[i])', phases)
+        prepare = self.function(source, 'PrepareReceipts', '')
+        self.assertIn('document.pending_receipt_bytes += PendingReceiptBytes(*receipt)', prepare)
+        metadata = self.function(source, 'AppendMetadata', '')
+        self.assertIn('document.version == SavedInputFile::Version{} ? nullptr : &document.version',
+                      metadata)
+        self.assertIn('document.cached_bytes->append(bytes)', metadata)
+        self.assertIn('document.cached_bytes->append(record)', writer)
+
+    def test_live_journal_work_is_incremental_and_revalidates_native_versions(self):
+        source = read_source('src/luminumbra_common/persistence/SaveTransaction.cpp')
+        self.assert_live_journal_work_is_incremental(source)
+        for token in ('state.valid && version == state.document.version',
+                      'state.document.cached_bytes)',
+                      'ApplyJournalRecords(record, document, error)',
+                      '&document.version', 'after != version',
+                      'member_document.entries.push_back(document.entries[recorded->second])'):
+            with self.subTest(token=token), self.assertRaises((AssertionError, ValueError)):
+                self.assert_live_journal_work_is_incremental(source.replace(token, 'removed'))
+        service = read_source('src/luminumbra_common/persistence/WorldSaveService.cpp')
+        append = self.function(service, 'append_journal_record', 'WorldSaveService::')
+        self.assertIn('const auto expected_version = version ? *version : SavedInputFile::Version{}',
+                      append)
+        self.assertLess(append.index('current == expected_version'),
+                        append.index('truncate_tail(published)'))
+        self.assertLess(append.index('current == expected_version'),
+                        append.index('write_bytes(record.data()'))
+        for token in ('expected_bytes->size() > kMaxSnapshotIndexBytes',
+                      'expected_version != SavedInputFile::Version{} && !expected_bytes',
+                      'size == expected_bytes->size()',
+                      'std::memcmp(tail.data(), expected_bytes->data() + offset, count) == 0'):
+            self.assertIn(token, append)
+        self.assertLess(append.index('std::memcmp('), append.index('truncate_tail(published)'))
+        self.assertLess(append.index('std::memcmp('), append.index('write_bytes(record.data()'))
+        stream = self.function(source, 'ApplyJournalRecords', '')
+        self.assertIn('out.recorded_slots[slot].insert(entry.incoming_identity)', stream)
+        self.assertLess(append.index('write_bytes("\\n", 1) && flush()'),
+                        append.index('SavedInputFile::native_version(file, appended_version)'))
+        self.assertLess(append.index('SavedInputFile::native_version(file, appended_version)'),
+                        append.index('const bool closed = close()'))
+        self.assertLess(append.index('::ReOpenFile(file,'),
+                        append.index('const bool closed = close()'))
+        self.assertLess(append.index('const bool closed = close()'),
+                        append.index('SavedInputFile::native_version(version_file, appended_version)'))
+        self.assertLess(append.index('::CloseHandle(version_file)'),
+                        append.index('report_snapshot_step("crash-record-published", path)'))
+        tests = read_source('test/persistence/SaveTransaction_test.cpp')
+        for name in ('ForwardJournalWorkScalesWithAppendedRecords',
+                     'LiveJournalReloadRefusesChangedControlWithoutPublishing',
+                     'LiveJournalReloadAcceptsCompletePrefixAndDiscardsUnpublishedTail',
+                     'LiveJournalCacheRechecksControlAndDirectoryIdentities',
+                     'LiveJournalCacheDoesNotAdoptChangesAfterAppendFlush',
+                     'JournalAppendRequiresUnchangedVersionBeforeMutatingPrefix',
+                     'JournalAppendChecksEveryCachedByteBeforeTruncationOrWrite',
+                     'JournalAppendCachedBytesHandleBoundariesAndUnavailableControl',
+                     'ForwardRemovalRefusesForeignMemberSlotsBeforeMutation',
+                     'LiveJournalCacheRefusesMissingProtectedEntry'):
+            self.assertIn('TEST(SaveTransaction, ' + name + ')', tests)
+
+    def assert_world_cleanup_consumers(self, source):
+        removal = self.function(source, "durable_remove", "WorldSaveService::")
+        self.assertLess(removal.index('SaveTransaction::publication_identity('),
+                        removal.index('StagingFile retained('))
+        self.assertIn('SaveTransaction::complete_owned_removal(path, errors)', removal)
+        self.assertIn('if (!completed.has_value() || !*completed)', removal)
+        publication = self.function(source, "PublishProtectedMember", "")
+        self.assertLess(publication.index('const bool recorded_restoration = source_stage || retired_stage;'),
+                        publication.index('SaveTransaction::publication_stages('))
+        self.assertRegex(publication, r'const auto completed = recorded_restoration\s*'
+                         r'\? std::optional<bool>\{\}\s*'
+                         r': SaveTransaction::complete_owned_removal\(destination, errors\);')
+        self.assertLess(publication.index('SaveTransaction::complete_owned_removal(destination, errors)'),
+                        publication.index('source.publish_bound('))
+        staging = self.function(source, "ReclaimAbandonedStaging", "")
+        self.assertIn('if (world_owned)', staging)
+        self.assertIn('SaveTransaction::complete_owned_removal(entry.path(), nullptr, false)', staging)
+        self.assertLess(staging.index('ReclaimClaimedLedgerStaging('),
+                        staging.index('if (world_owned)'))
+        shared = self.function(source, "remove_file_and_staging", "WorldSaveService::")
+        self.assertLess(shared.index('SaveTransaction::publication_identity('),
+                        shared.index('std::filesystem::remove(destination, error)'))
+        self.assertIn('return durable_remove(destination, errors);', shared)
+        reclaim = self.function(source, "reclaim_file_staging", "WorldSaveService::")
+        self.assertIn('SaveTransaction::publication_identity(destination, expected, incoming)', reclaim)
+
+    def test_world_cleanup_consumers_require_recorded_namespace_completion(self):
+        source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
+        self.assert_world_cleanup_consumers(source)
+        for token in ('SaveTransaction::complete_owned_removal(path, errors)',
+                      'const bool recorded_restoration = source_stage || retired_stage;',
+                      'const auto completed = recorded_restoration',
+                      'SaveTransaction::complete_owned_removal(destination, errors)',
+                      'SaveTransaction::complete_owned_removal(entry.path(), nullptr, false)',
+                      'return durable_remove(destination, errors);'):
+            with self.subTest(token=token), self.assertRaises((AssertionError, ValueError)):
+                self.assert_world_cleanup_consumers(source.replace(token, 'removed', 1))
+        self.assertIn('TEST(WorldSaveService, RemovalCompletionFailureRemainsRetryable)',
+                      read_source("test/persistence/world_save_service_test.cpp"))
+
+    def test_recovery_preflights_live_versions_and_always_diagnoses_failure(self):
+        source = read_source("src/luminumbra_common/persistence/SaveTransaction.cpp")
+        recovery = self.function(source, "recover_pending_journal", "")
+        self.assertEqual(recovery.count('RecoveryOutcome::Failed'), 1)
+        self.assertIn('if (errors && errors->size() == previous_errors)', recovery)
+        self.assertRegex(recovery, r'AddError\(errors, "snapshot recovery refused[^\n]*\);\s*'
+                         r'return RecoveryOutcome::Failed;')
+        rollback = self.function(source, "RollbackEntries", "")
+        self.assertLess(rollback.index('SaveTransaction::recovery_versions('),
+                        rollback.index('for (auto* entry : order)',
+                                       rollback.index('SaveTransaction::recovery_versions(')))
+        self.assertIn('save_dir / entry->path, control, entry->live_versions, errors)', rollback)
+        preflight = self.function(source, "recovery_versions", "bool SaveTransaction::")
+        self.assertIn('transaction->m_control_identity != control', preflight)
+        self.assertIn('versions = {entry.previous_version, entry.installed_version, entry.incoming_version};', preflight)
+        native = read_source("test/persistence/SaveTransaction_test.cpp")
+        for name in ('RecoveryFailureAlwaysAppendsDiagnostic',
+                     'RecoveryPreflightsLiveVersionsBeforeChangingAnyMember',
+                     'RecoveryVersionsRequireMatchingWriterAndProtectedPath'):
+            self.assertIn('TEST(SaveTransaction, ' + name + ')', native)
+
+    def assert_creation_completion_order(self, source, registry):
+        abort = self.function(source, "abort", "SaveTransaction::")
+        self.assertIn('ParseJournal(bytes, document, error)', abort)
+        self.assertLess(abort.index('m_artifacts->complete_files('),
+                        abort.index('if (FinishJournal(m_save_dir, document,'))
+        complete = self.function(source, "CompleteCreatedFiles", "")
+        self.assertLess(complete.index('JournalInventory('), complete.index('AppendMetadata('))
+        self.assertLess(complete.index('AppendMetadata('),
+                        complete.index('for (const bool index_batch : {true, false})'))
+        self.assertLess(complete.index('PrepareReceipts('),
+                        complete.index('WorldSaveService::remove_owned_entry('))
+        self.assertIn('CompleteReceipts(save_dir, document, completions, control, errors)', complete)
+        registered = self.function(registry, "complete_files", "")
+        self.assertLess(registered.index('if (!complete(files))'),
+                        registered.index('artifact.identity.reset();'))
+        self.assertIn('!tracked(child.path()) && child.path() != control_directory &&', registered)
+        self.assertIn('!admitted(child.path())', registered)
+        self.assertIn('creation_inventory.contains(path)', abort)
+        self.assertNotIn('directory = true', complete)
+
+    def test_creation_registry_completes_files_before_releasing_evidence(self):
+        source = read_source("src/luminumbra_common/persistence/SaveTransaction.cpp")
+        registry = read_source("src/luminumbra_common/persistence/CreatedWorldArtifacts.h")
+        self.assert_creation_completion_order(source, registry)
+        for token in ('m_artifacts->complete_files(', 'PrepareReceipts(',
+                      'CompleteReceipts(save_dir, document, completions, control, errors)'):
+            complete = self.function(source, "CompleteCreatedFiles", "")
+            mutated = (source.replace(complete, complete.replace(token, 'removed', 1), 1)
+                       if token in complete else source.replace(token, 'removed', 1))
+            with self.subTest(token=token), self.assertRaises((AssertionError, ValueError)):
+                self.assert_creation_completion_order(mutated, registry)
+        with self.assertRaises((AssertionError, ValueError)):
+            self.assert_creation_completion_order(source, registry.replace('if (!complete(files))', 'if (false)', 1))
+        self.assertIn('CreationRollbackCompletesFilesBeforeJournalAndRetriesEveryInterruption',
+                      read_source("test/persistence/SaveTransaction_test.cpp"))
+
+    def test_transaction_v5_receipts_survive_control_cleanup_and_complete_absent_retries(self):
+        source = read_source("src/luminumbra_common/persistence/SaveTransaction.cpp")
+        self.assert_transaction_receipt_integration(source)
+        for token in ('record.current_schema != out.current_schema',
+                      '"crash-receipt-before-publication"',
+                      'root.size() != expected_fields',
+                      'phase->get<std::uint64_t>() > 3',
+                      '!detail::QualifiesNamespaceFlush(receipt.completion.stable_volume, latest_flush)',
+                      'RecoverReceiptCarriers(save_dir, errors, admission_blocked)',
+                      'const auto identity = missing ? entry->rollback_retired_identity : current;'):
+            with self.subTest(token=token), self.assertRaises((AssertionError, ValueError)):
+                self.assert_transaction_receipt_integration(source.replace(token, 'removed', 1))
+        native = read_source("test/persistence/SaveTransaction_test.cpp")
+        for name in ('AbsentCreateRetryCompletesBeforePayloadRollback',
+                     'AbortFlushFailureRetainsRecoveryEvidence',
+                     'MatchingRestoreFailureBlocksCleanup',
+                     'ReceiptDiscoverySurvivesControlAndDirectoryRetirement',
+                     'ReceiptDiscoveryCompletesOnlyRecordedControlAliases',
+                     'ReceiptDiscoveryRefusesMalformedOrForeignEvidence',
+                     'HistoricalV4JournalStillDecodesAndRecovers'):
+            self.assertIn('TEST(SaveTransaction, ' + name + ')', native)
+        self.assertIn('persistence/SaveTransaction_test.cpp', read_source('test/CMakeLists.txt'))
+
+    def assert_matching_restoration_completion(self, source):
+        rollback = self.function(source, "RollbackEntries", "")
+        matching = re.search(
+            r"if \(previous_bytes &&\s*!WorldSaveService::complete_restoration\(\s*"
+            r"destination,\s*current,\s*\{destination.parent_path\(\),\s*save_dir,\s*"
+            r"restored_stage.directory,\s*retired_stage.directory\},\s*errors\)\)\s*return false;",
+            rollback)
+        self.assertIsNotNone(matching)
+        self.assertLess(matching.start(), rollback.index('report_snapshot_step("rollback-entry"'))
+        self.assertRegex(rollback, r'if \(entry.path == kSnapshotIndexRelativePath\)\s*'
+                         r'order.push_back\(&entry\);')
+        self.assertRegex(rollback, r'if \(it->path != kSnapshotIndexRelativePath\)\s*'
+                         r'order.push_back\(&\*it\);')
+        self.assertLess(rollback.index("order.push_back(&entry)"),
+                        rollback.index("order.push_back(&*it)"))
+        self.assertIn("NearestExistingDirectory(destination.parent_path()), errors)", rollback)
+        recovery = self.function(source, "recover_pending_journal", "")
+        self.assertRegex(recovery, r'if \(!RollbackEntries\(save_dir, document, control, errors\)\)'
+                         r'\s*\{\s*return fail\(\);\s*\}')
+
+    def test_matching_restoration_completes_before_rollback_progresses(self):
+        source = read_source("src/luminumbra_common/persistence/SaveTransaction.cpp")
+        self.assert_matching_restoration_completion(source)
+        for original, replacement in (
+            ("previous_bytes &&", "!previous_bytes &&"),
+            ("!WorldSaveService::complete_restoration", "!WorldSaveService::artifact_identity"),
+            ("restored_stage.directory,", "destination.parent_path(),"),
+            ("if (entry.path == kSnapshotIndexRelativePath)", "if (false)"),
+        ):
+            with self.subTest(original=original), self.assertRaises(AssertionError):
+                self.assert_matching_restoration_completion(source.replace(original, replacement))
+
+    def assert_published_restoration_completion(self, source):
+        publication = self.function(source, "publish_restoration", "WorldSaveService::")
+        self.assertRegex(
+            publication, r'if \(!complete_restoration\(\s*destination,\s*incoming,\s*'
+            r'\{destination.parent_path\(\),\s*temp.parent_path\(\),\s*'
+            r'source_stage \? source_stage->directory : std::filesystem::path\{\},\s*'
+            r'retired_stage \? retired_stage->directory : std::filesystem::path\{\}\},\s*'
+            r'errors\)\)\s*return false;')
+        self.assertLess(publication.index("PublishProtectedMember("),
+                        publication.index("complete_restoration("))
+        self.assertLess(publication.index("complete_restoration("),
+                        publication.index('report_snapshot_step("after-replace"'))
+
+    def test_newly_published_restoration_completes_before_success(self):
+        source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
+        self.assert_published_restoration_completion(source)
+        for original, replacement in (
+            ("if (!complete_restoration(destination,", "if (false && !complete_restoration(destination,"),
+            ("temp.parent_path(),", "destination.parent_path(),"),
+            ("retired_stage ? retired_stage->directory", "source_stage ? source_stage->directory"),
+        ):
+            with self.subTest(original=original), self.assertRaises(AssertionError):
+                self.assert_published_restoration_completion(source.replace(original, replacement))
+
+    def test_restoration_completion_binds_writable_identity_and_checks_close(self):
+        source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
+        completion = self.function(source, "complete_restoration", "WorldSaveService::")
+        for operation in ("LockPublication(destination)", "file.open(StagingFile::Mode::Complete)",
+                          "file.identity(actual, false, allowed_links)", "identity != ArtifactIdentity{}",
+                          "std::equal(identity.begin(), identity.end(), actual.begin())",
+                          "return file.flush();", "return file.close();",
+                          "WorldSaveService::durable_flush_directory(parent, diagnostics)"):
+            self.assertIn(operation, completion)
+        self.assertRegex(completion, r'#if defined\(_WIN32\)\s*constexpr bool flush_file = true;'
+                         r'\s*#else\s*constexpr bool flush_file = false;')
+        self.assertIn("!detail::CompleteRestoration<flush_file>(operations, expected, parents)",
+                      completion)
+        staging = source.split("class StagingFile {", 1)[1].split("~StagingFile()", 1)[0]
+        self.assertRegex(staging, r'mode == Mode::Create \|\| mode == Mode::Complete\s*'
+                         r'\? GENERIC_READ \| GENERIC_WRITE')
+        self.assertIn("mode == Mode::Complete ? FILE_SHARE_READ", staging)
+        barrier = read_source("src/luminumbra_common/persistence/RecoveryDurability.h")
+        self.assertIn("flushed = owned && operations.flush_file();", barrier)
+        self.assertIn("const bool closed = operations.close_file();", barrier)
+        self.assertIn("if (!owned || !flushed || !closed)", barrier)
+        self.assertIn("!parent.empty() && !operations.flush_parent(parent)", barrier)
+
+    def assert_matching_pair_completion(self, source):
+        recovery = self.function(source, "RecoverReplayPair", "")
+        self.assertRegex(
+            recovery, r'if \(old_trace != PairIdentity\{\} && '
+            r'\(trace_identity == old_trace \|\| restored\) &&\s*'
+            r'!WorldSaveService::complete_restoration\(\s*companion,\s*trace_identity,\s*'
+            r'\{directory, directory, \{\}, \{\}\},\s*nullptr,\s*'
+            r'std::numeric_limits<unsigned>::max\(\)\)\)\s*return false;')
+        self.assertLess(recovery.index("complete_restoration("),
+                        recovery.index("journal.remove()"))
+
+    def test_matching_replay_trace_completes_before_pair_cleanup(self):
+        source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
+        self.assert_matching_pair_completion(source)
+        for original, replacement in (
+            ("(trace_identity == old_trace || restored)", "(trace_identity == old_trace)"),
+            ("std::numeric_limits<unsigned>::max()))", "1))"),
+        ):
+            with self.subTest(original=original), self.assertRaises(AssertionError):
+                self.assert_matching_pair_completion(source.replace(original, replacement))
+
     def assert_concrete_ecology_admission(self, source):
         self.assertRegex(source, r"const auto plant_env\s*=\s*\[")
         self.assertNotRegex(source, r"\bEnvSampler\b")
@@ -1632,6 +2416,43 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertLess(world.index("ReadRegionFile(path, records, &errors, stop)"), skip)
         self.assertLess(world.index("retain_chunks->contains(record.id)"), skip)
         self.assertLess(skip, world.index("AdmitChunkRecord(record,"))
+
+    def assert_publication_reader_borrows_exclusive_ownership(self, source):
+        guard = self.function(source, "FilePublicationReadGuard", "FilePublicationReadGuard::")
+        release = self.function(source, "~FilePublicationReadGuard", "FilePublicationReadGuard::")
+        self.assertIn('const auto& held = HeldPublicationMutexes();', guard)
+        self.assertIn('std::find(held.begin(), held.end(), &m_sync->publication)', guard)
+        self.assertRegex(guard, r'm_sync = nullptr;\s*return;')
+        self.assertLess(guard.index('m_sync = nullptr;'),
+                        guard.index('m_sync->publication.lock_shared();'))
+        self.assertRegex(release, r'if \(m_sync\)\s*\{\s*m_sync->publication\.unlock_shared\(\);\s*\}')
+
+    def test_publication_reader_borrows_its_threads_exclusive_stripe(self):
+        source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
+        self.assert_publication_reader_borrows_exclusive_ownership(source)
+        for token in ('const auto& held = HeldPublicationMutexes();',
+                      'std::find(held.begin(), held.end(), &m_sync->publication)',
+                      'm_sync = nullptr;', 'if (m_sync)'):
+            with self.subTest(token=token), self.assertRaises((AssertionError, ValueError)):
+                self.assert_publication_reader_borrows_exclusive_ownership(
+                    source.replace(token, 'removed', 1))
+        tests = read_source("test/persistence/SaveTransaction_test.cpp")
+        self.assertIn('CollidingJournalStripeAllowsMemberUpdateAndRemoval', tests)
+        self.assertIn('detail::file_publication_stripe_for_testing(journal)', tests)
+        self.assertIn('ManyMembersKeepDescriptorsBoundedThroughPublicationAndRollback', tests)
+
+    def test_absent_world_member_completion_flushes_existing_ancestor(self):
+        source = read_source("src/luminumbra_common/persistence/SaveTransaction.cpp")
+        completion = self.function(source, "complete_owned_removal", "SaveTransaction::")
+        absent = completion.split('if (identity == ArtifactIdentity{}) {', 1)[1]
+        absent = absent.split('#endif', 1)[0]
+        self.assertRegex(absent, r'#else\s*if \(!verification\.verify\(errors\)\)\s*'
+                         r'return false;\s*(?://[^\n]*\n\s*)*'
+                         r'return WorldSaveService::durable_flush_directory\(\s*'
+                         r'NearestExistingDirectory\(owned_path.parent_path\(\)\), errors\);')
+        tests = read_source("test/persistence/world_save_service_test.cpp")
+        self.assertIn('FreshPlantSaveCompletesAbsentRegionMembers', tests)
+        self.assertIn('AbsentRegionRemovalRefusesNonDirectoryAncestors', tests)
 
     def test_native_saved_input_holds_publication_until_after_close(self):
         source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
@@ -2128,6 +2949,64 @@ class FarVolumeAdmissionSourceContract(unittest.TestCase):
         self.assertIn("CancelAt(index)", forget)
         self.assertNotIn("Find(", forget)
         self.assertNotIn("Cancel(", forget)
+
+
+class ServerArtifactWriterContract(unittest.TestCase):
+    def test_mode_artifacts_close_and_check_the_stream_before_success(self):
+        # A writer that checks only is_open() reports success after a short or
+        # failed write. Every mode serializes its artifact through the helper.
+        modes = sorted((ROOT / MODES).glob("*.cpp"))
+        self.assertTrue(modes)
+        for path in modes:
+            with self.subTest(mode=path.stem):
+                self.assertNotRegex(read_source(path.relative_to(ROOT)), r"<<\s*\w+\.dump\(")
+        for mode in ("AetherBench", "WindBench", "WeatherBench"):
+            with self.subTest(mode=mode):
+                source = read_source(f"{MODES}{mode}.cpp")
+                self.assertIn('#include "JsonArtifact.h"', source)
+                write = source.index("WriteJsonArtifact(out, artifact, options.artifact_path)")
+                self.assertLess(write, source.index("artifact written: {}", write))
+                self.assertNotIn("is_open()", source)
+
+
+def capture_refusals_before_verdict_placeholder(main_source):
+    """Return exits in main() that run before the --verdict-out placeholder is written.
+
+    The placeholder must precede every admission and option check (temporal, path,
+    benchmark, camera, scene and capture options). The only permitted earlier exits are
+    --version (first in main(), runs nothing) and a --verdict-out without a path."""
+    begin = main_source.index("int main(int argc, char* argv[])")
+    placeholder = main_source.index("IncompleteRunJson(", begin)
+    before = main_source[begin:placeholder]
+    early = re.findall(r"\breturn\b[^;]*;", before)
+    # --version prints and exits before anything runs; it must stay first in main().
+    if early[:1] == ["return 0;"] and "PrintEngineVersionIfRequested(" in before:
+        early = early[1:]
+    if early[:1] == ["return 2;"] and "--verdict-out requires a path" in before:
+        early = early[1:]
+    return early
+
+
+class CaptureVerdictPlaceholderContract(unittest.TestCase):
+    def test_placeholder_precedes_every_refusal_in_main(self):
+        main = read_source("src/luminumbra_client/main_client.cpp")
+        self.assertEqual(capture_refusals_before_verdict_placeholder(main), [])
+        self.assertEqual(main.count("IncompleteRunJson("), 1)
+        for option in ("--timelapse-daystep", "--timelapse-tod"):
+            self.assertIn(f'return refuse_verdict_run("invalid {option} value");', main)
+
+    def test_detects_a_refusal_ahead_of_the_placeholder(self):
+        regressed = ('int main(int argc, char* argv[]) {\n'
+                     'if (bad_yaw) { return 2; }\n'
+                     'if (none) { fprintf(stderr, "--verdict-out requires a path"); return 2; }\n'
+                     'WriteJson(out, IncompleteRunJson(mode));\n')
+        self.assertEqual(capture_refusals_before_verdict_placeholder(regressed), ["return 2;"])
+        version_then_temporal = ('int main(int argc, char* argv[]) {\n'
+                                 'if (PrintEngineVersionIfRequested()) { return 0; }\n'
+                                 'if (temporal_refused) { return 2; }\n'
+                                 'WriteJson(out, IncompleteRunJson(mode));\n')
+        self.assertEqual(capture_refusals_before_verdict_placeholder(version_then_temporal),
+                         ["return 2;"])
 
 
 def load_tests(loader, tests, pattern):

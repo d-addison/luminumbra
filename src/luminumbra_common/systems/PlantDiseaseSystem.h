@@ -7,10 +7,10 @@
 //   1. (snapshot) collect every INFECTED plant's position + infectious strength.
 //   2. (expose)   for every plant, sum the infection pressure from infected
 //      neighbours within kDiseaseRadius, scaled by (1 - this plant's resistance).
-//      A Healthy plant whose infection crosses kInfectThreshold tips to Infected.
+//      A Healthy or Recovered plant at kInfectThreshold tips to Infected.
 //      An Infected plant accrues infected_ticks and, once past kSickTicks, resolves
 //      to Recovered (if resistant enough) or Dead (otherwise); recovery raises
-//      resistance (acquired immunity).
+//      resistance (acquired resistance).
 //
 // DETERMINISM (this changes sim state -> world_hash):
 //   * Each source contribution becomes an integer before summation. Legacy
@@ -30,6 +30,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
+#include <span>
 #include <vector>
 
 #include <entt/entt.hpp>
@@ -42,6 +44,7 @@
 
 #include "../simulation/SimulationParticipantOrder.h"
 #include "RegionConsumerGate.h"
+#include "RegionalPlantTicks.h"
 
 namespace luminumbra::foliage {
 
@@ -61,7 +64,7 @@ inline constexpr float kDiseaseRadius = 4.0f;
 // plant at zero distance; it falls off linearly to zero at kDiseaseRadius.
 inline constexpr std::uint16_t kDiseaseBasePressure = 220u;
 
-// Infection (milli-units) at/above which a Healthy plant tips to Infected.
+// Infection (milli-units) at/above which a Healthy or Recovered plant tips to Infected.
 inline constexpr std::uint16_t kInfectThreshold = 500u;
 
 // An Infected plant resolves (recover-or-die) once it has been sick this long.
@@ -70,7 +73,7 @@ inline constexpr std::uint32_t kSickTicks = 90u; // ~3s @ 30Hz
 // At resolution, a plant with resistance at/above this RECOVERS; otherwise it DIES.
 inline constexpr std::uint16_t kRecoverResistance = 400u;
 
-// Recovery raises resistance by this much (acquired immunity), saturating at 1000.
+// Recovery raises resistance by this much, saturating at 1000.
 inline constexpr std::uint16_t kRecoveryResistanceGain = 250u;
 
 // While Infected and below resolution, infection naturally decays a little each
@@ -94,25 +97,11 @@ inline std::uint16_t SatSub(std::uint16_t a, std::uint32_t b) {
     return static_cast<std::uint16_t>(b >= a ? 0u : (static_cast<std::uint32_t>(a) - b));
 }
 
-// Advance the plant blight by ONE fixed tick. Pure function of registry state +
-// tick id. Returns telemetry (also useful for the world sub-hash). Deterministic,
-// id-ordered, two-phase. `world_seed` lets distinct worlds diverge (reserved for a
-// future stochastic variant); the default deterministic path ignores it.
-// The candidate traversal is permutation invariant: each source contribution is
-// converted to an integer before summation (unsigned addition is associative),
-// and each health write reads only the pre-tick source snapshot. There are no
-// ordered events or entity destruction here. Candidate ordering validates identity
-// admission before the snapshot; keep the legacy sort until activation.
-template<bool StableIdentity = false>
-inline PlantDiseaseStats
-RunPlantDiseaseOnTick(entt::registry& reg,
-                      std::uint64_t tick,
-                      std::uint64_t world_seed = 0,
-                      const ::Luminumbra::world::RegionConsumerGate& gate = {}) {
-    (void)tick;       // unused by the deterministic threshold path
-    (void)world_seed; // reserved for the +20 stochastic variant
-    PlantDiseaseStats stats;
+namespace disease_detail {
 
+template<bool StableIdentity>
+inline std::vector<entt::entity> Collect(entt::registry& reg,
+                                         const ::Luminumbra::world::RegionConsumerGate& gate) {
     auto view =
         reg.view<Comp::PlantTag, Comp::PlantHealthComponent, const Comp::TransformComponent>();
 
@@ -131,15 +120,27 @@ RunPlantDiseaseOnTick(entt::registry& reg,
         });
     }
 
+    return ents;
+}
+
+struct Source {
+    float x, y, z;
+};
+
+inline PlantDiseaseStats Run(entt::registry& reg,
+                             std::span<const entt::entity> ents,
+                             bool saturate,
+                             std::vector<Source>& sources) {
+    PlantDiseaseStats stats;
+    auto view =
+        reg.view<Comp::PlantTag, Comp::PlantHealthComponent, const Comp::TransformComponent>();
     if (ents.empty())
         return stats; // explicit no-op for the empty roster
 
     //  (snapshot): record every INFECTED plant's position. Reading the
     // infected set BEFORE any mutation makes spread order-independent within a tick.
-    struct Source {
-        float x, y, z;
-    };
-    std::vector<Source> sources;
+    // At most one source per admitted plant; regional steps retain this capacity.
+    sources.clear();
     sources.reserve(ents.size());
     for (auto e : ents) {
         const auto& h = view.get<Comp::PlantHealthComponent>(e);
@@ -193,7 +194,8 @@ RunPlantDiseaseOnTick(entt::registry& reg,
             // fights back a little. Net fixed-point integer step.
             h.infection = SatAdd(h.infection, effective);
             h.infection = SatSub(h.infection, kInfectionDecayPerTick);
-            ++h.infected_ticks;
+            if (!saturate || h.infected_ticks < std::numeric_limits<std::uint32_t>::max())
+                ++h.infected_ticks;
 
             if (h.infected_ticks >= kSickTicks) {
                 if (h.resistance >= kRecoverResistance) {
@@ -220,7 +222,8 @@ RunPlantDiseaseOnTick(entt::registry& reg,
             }
 
             if (h.infection >= kInfectThreshold &&
-                h.state == static_cast<std::uint8_t>(Comp::PlantDiseaseState::Healthy)) {
+                (h.state == static_cast<std::uint8_t>(Comp::PlantDiseaseState::Healthy) ||
+                 h.state == static_cast<std::uint8_t>(Comp::PlantDiseaseState::Recovered))) {
                 h.state = static_cast<std::uint8_t>(Comp::PlantDiseaseState::Infected);
                 h.infected_ticks = 0;
                 ++stats.new_infections;
@@ -233,6 +236,47 @@ RunPlantDiseaseOnTick(entt::registry& reg,
     }
 
     return stats;
+}
+
+} // namespace disease_detail
+
+// Legacy one-tick entry point deliberately ignores elapsed windows. Disease uses
+// no RNG; tick and world_seed remain reserved for the stochastic variant.
+template<bool StableIdentity = false>
+inline PlantDiseaseStats
+RunPlantDiseaseOnTick(entt::registry& reg,
+                      std::uint64_t tick,
+                      std::uint64_t world_seed = 0,
+                      const ::Luminumbra::world::RegionConsumerGate& gate = {}) {
+    (void)tick;
+    (void)world_seed;
+    const auto participants = disease_detail::Collect<StableIdentity>(reg, gate);
+    std::vector<disease_detail::Source> sources;
+    return disease_detail::Run(reg, participants, false, sources);
+}
+
+// Each substep snapshots only sources whose windows overlap that tick. Frozen,
+// zero-window and unborn neighbours neither emit pressure nor receive it. Repeat
+// integer rounding, saturation and resolution at each step; newly infected plants
+// first become sources on the next step. Terminal transitions publish once.
+template<bool StableIdentity = false>
+inline PlantDiseaseStats
+RunPlantDiseaseRegional(entt::registry& reg,
+                        std::uint64_t due_tick,
+                        const ::Luminumbra::world::RegionConsumerGate& gate) {
+    const auto participants = disease_detail::Collect<StableIdentity>(reg, gate);
+    plant_elapsed_detail::RegionalPlantTicks schedule(reg, participants, gate, due_tick);
+    PlantDiseaseStats total;
+    std::vector<disease_detail::Source> sources;
+    schedule.Run([&](std::span<const entt::entity> active, std::uint64_t, std::uint32_t) {
+        const auto stats = disease_detail::Run(reg, active, true, sources);
+        plant_elapsed_detail::AddCount(total.considered, stats.considered);
+        plant_elapsed_detail::AddCount(total.infected, stats.infected);
+        plant_elapsed_detail::AddCount(total.new_infections, stats.new_infections);
+        plant_elapsed_detail::AddCount(total.recovered, stats.recovered);
+        plant_elapsed_detail::AddCount(total.died, stats.died);
+    });
+    return total;
 }
 
 } // namespace luminumbra::foliage

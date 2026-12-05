@@ -1,4 +1,5 @@
 #include "../HeavyComparison.h"
+#include "JsonArtifact.h"
 #include "ModeHelpers.h"
 #include "Modes.h"
 #include "luminumbra_common/HashCheckpoint.h"
@@ -7,6 +8,7 @@
 using Luminumbra::Server::AuthoritativeStateEqual;
 using Luminumbra::Server::CaptureGroundObjects;
 using Luminumbra::Server::CaptureScentBits;
+using Luminumbra::Server::FieldPageDifference;
 using Luminumbra::Server::GroundObjectDifference;
 using Luminumbra::Server::HeavyHashes;
 using Luminumbra::Server::HeavyOwnerCapture;
@@ -33,6 +35,9 @@ HeavyHashes CaptureHashes(Luminumbra::Server::ServerWorldRunner& runner) {
     if (h.active_regions) {
         h.clock_bytes = runner.Session()->GetWorldClock().canonical_bytes();
         h.ledger_bytes = runner.Session()->GetActiveRegionLedger().canonical_bytes();
+        // Diagnostic checkpoint only: bounded by the existing field-store admission caps.
+        // Capture full canonical authority independently of the consumers' ambient hashes.
+        h.field_page_bytes = runner.Session()->GetFieldPages().canonical_bytes();
     }
     if (runner.Session()) {
         h.ground_objects = CaptureGroundObjects(runner.Session()->GetGroundObjects());
@@ -85,7 +90,7 @@ nlohmann::json HeavyHashJson(const HeavyHashes& h) {
                                   {"payload", object.payload},
                                   {"flags", object.flags}});
     }
-    return nlohmann::json{
+    nlohmann::json result{
         {"world_hash", h.world_hash},
         {"ground_objects", std::move(ground_objects)},
         {"ground_notifications", h.ground_notifications},
@@ -103,6 +108,13 @@ nlohmann::json HeavyHashJson(const HeavyHashes& h) {
              {"scents", h.scent_hash},
          }},
     };
+    if (h.active_regions) {
+        result["field_pages"] = {
+            {"present", !h.field_page_bytes.empty()},
+            {"canonical_byte_count", h.field_page_bytes.size()},
+            {"fingerprint", Luminumbra::Persistence::StableChecksum(h.field_page_bytes)}};
+    }
+    return result;
 }
 
 } // namespace
@@ -203,6 +215,12 @@ int RunHeavy(const ServerCliOptions& options,
         LUMINUMBRA_CORE_ERROR("heavy: roundtrip differs in {}", roundtrip_owner_difference);
     }
     const std::string roundtrip_scent_difference = ScentDifference(orig_at_save, loaded_at_load);
+    const std::string roundtrip_field_page_difference =
+        FieldPageDifference(orig_at_save, loaded_at_load);
+    if (!roundtrip_field_page_difference.empty()) {
+        LUMINUMBRA_CORE_ERROR("heavy: saved field authority differs in {}",
+                              roundtrip_field_page_difference);
+    }
     if (!roundtrip_scent_difference.empty()) {
         LUMINUMBRA_CORE_ERROR("heavy: saved scent differs in {}", roundtrip_scent_difference);
     }
@@ -221,6 +239,11 @@ int RunHeavy(const ServerCliOptions& options,
         LUMINUMBRA_CORE_ERROR("heavy: resim differs in {}", resim_owner_difference);
     }
     const std::string resim_scent_difference = ScentDifference(orig_final, loaded_final);
+    const std::string resim_field_page_difference = FieldPageDifference(orig_final, loaded_final);
+    if (!resim_field_page_difference.empty()) {
+        LUMINUMBRA_CORE_ERROR("heavy: resim field authority differs in {}",
+                              resim_field_page_difference);
+    }
     if (!resim_scent_difference.empty()) {
         LUMINUMBRA_CORE_ERROR("heavy: resim scent differs in {}", resim_scent_difference);
     }
@@ -305,21 +328,33 @@ int RunHeavy(const ServerCliOptions& options,
     // propagation), so awake > 0 is expected and NOT asserted.
     const auto& settle_orig = original.GetBootSettleStats();
     const auto& settle_loaded = loaded.GetBootSettleStats();
-    const bool settle_ok = settle_orig.contract_ok() && settle_loaded.contract_ok() &&
-                           settle_loaded.water_settle_skipped;
+    const bool settle_orig_ok = Luminumbra::Server::HeavyBootSettleContract(
+        settle_orig.water_chunks,
+        settle_orig.uninited,
+        settle_orig.water_settle_skipped,
+        orig_at_save.active_regions &&
+            original.Session()->CaptureWorldPreparationOptions().regional_water);
+    const bool settle_loaded_ok = Luminumbra::Server::HeavyBootSettleContract(
+        settle_loaded.water_chunks,
+        settle_loaded.uninited,
+        settle_loaded.water_settle_skipped,
+        loaded_at_load.active_regions &&
+            loaded.Session()->CaptureWorldPreparationOptions().regional_water);
+    const bool settle_ok = settle_orig_ok && settle_loaded_ok && settle_loaded.water_settle_skipped;
     const bool passed = roundtrip_ok && resim_ok && settle_ok &&
                         pre_save_ticks.ticks_executed == options.ticks &&
                         orig_resim.ticks_executed == options.heavy_resim &&
                         loaded_resim.ticks_executed == options.heavy_resim;
 
-    auto SettleJson = [](const Luminumbra::Server::ServerWorldRunner::BootSettleStats& s) {
+    auto SettleJson = [](const Luminumbra::Server::ServerWorldRunner::BootSettleStats& s,
+                         bool contract_ok) {
         return nlohmann::json{
             {"water_chunks", s.water_chunks},
             {"awake", s.awake},
             {"uninited", s.uninited},
             {"iterations", s.iterations},
             {"water_settle_skipped", s.water_settle_skipped},
-            {"contract_ok", s.contract_ok()},
+            {"contract_ok", contract_ok},
         };
     };
 
@@ -354,8 +389,8 @@ int RunHeavy(const ServerCliOptions& options,
              ? ""
              : Luminumbra::WaterHashDifferenceSection(orig_final.sub.water,
                                                       loaded_final.sub.water)},
-        {"boot_settle_original", SettleJson(settle_orig)},
-        {"boot_settle_loaded", SettleJson(settle_loaded)},
+        {"boot_settle_original", SettleJson(settle_orig, settle_orig_ok)},
+        {"boot_settle_loaded", SettleJson(settle_loaded, settle_loaded_ok)},
         {"settle_contract_ok", settle_ok},
         {"water_sim_cursor_at_save", cursor_at_save},
         {"water_sim_cursor_at_load", cursor_at_load},
@@ -375,6 +410,12 @@ int RunHeavy(const ServerCliOptions& options,
         artifact["roundtrip_owner_difference"] = roundtrip_owner_difference;
         artifact["resim_owner_difference"] = resim_owner_difference;
     }
+    if (orig_at_save.active_regions || loaded_at_load.active_regions || orig_final.active_regions ||
+        loaded_final.active_regions) {
+        artifact["roundtrip_field_page_difference"] = roundtrip_field_page_difference;
+        artifact["resim_field_page_difference"] = resim_field_page_difference;
+        artifact["authoritative_sections"].push_back("field_pages");
+    }
 
     // Tear down both and clean up the throwaway save directory.
     original.Shutdown();
@@ -391,13 +432,10 @@ int RunHeavy(const ServerCliOptions& options,
             fs::create_directories(artifact_path.parent_path(), ec);
         }
         std::ofstream out(artifact_path);
-        if (out.is_open()) {
-            out << artifact.dump(2) << "\n";
-            LUMINUMBRA_CORE_INFO("Heavy artifact written: {}", options.artifact_path);
-        } else {
-            LUMINUMBRA_CORE_ERROR("Failed to write heavy artifact: {}", options.artifact_path);
+        if (!Luminumbra::Server::WriteJsonArtifact(out, artifact, options.artifact_path)) {
             return 1;
         }
+        LUMINUMBRA_CORE_INFO("Heavy artifact written: {}", options.artifact_path);
     }
 
     if (!passed) {

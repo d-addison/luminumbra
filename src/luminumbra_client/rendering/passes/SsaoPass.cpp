@@ -8,6 +8,8 @@
 #include "rendering/Camera.h"
 #include "rendering/Shader.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <glm/gtc/matrix_transform.hpp>
 #include <random>
@@ -16,11 +18,21 @@
 
 namespace Luminumbra::Rendering {
 
+namespace {
+// The legacy kernel array; location of element 0 addresses all 64 vec3 entries.
+constexpr std::array<const char*, 1> kSampleUniformNames{"u_samples[0]"};
+
+// GL query handed to ResolvePassUniformLocations.
+GLint QueryUniformLocation(std::uint32_t program, const char* name) {
+    return glGetUniformLocation(program, name);
+}
+} // namespace
+
 SsaoPass::SsaoPass() = default;
 SsaoPass::~SsaoPass() = default;
 
 void SsaoPass::init_shaders(const std::filesystem::path& root_path) {
-    m_sample_names.Reset();
+    m_sample_location.Reset();
     m_ssao.ssaoShader =
         std::make_unique<Shader>((root_path / "res/shaders/ssao.vert").string().c_str(),
                                  (root_path / "res/shaders/ssao.frag").string().c_str());
@@ -36,15 +48,6 @@ void SsaoPass::init_shaders(const std::filesystem::path& root_path) {
     m_ssao.upsampleShader = std::make_unique<Shader>(
         (root_path / "res/shaders/ssao.vert").string().c_str(),
         (root_path / "res/shaders/ssao_bilateral_upsample.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_ssao.ssaoShader ? m_ssao.ssaoShader->Id() : 0u, "shader.ssao");
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_ssao.blurShader ? m_ssao.blurShader->Id() : 0u, "shader.ssao_blur");
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_ssao.gtaoShader ? m_ssao.gtaoShader->Id() : 0u, "shader.ssao_gtao");
-    PassGl::label_gl_object(GL_PROGRAM,
-                            m_ssao.upsampleShader ? m_ssao.upsampleShader->Id() : 0u,
-                            "shader.ssao_bilateral_upsample");
 
     // validate each AO program's sampler bindings against the registry.
     const auto validate = [](std::unique_ptr<Shader>& s, const char* name) {
@@ -131,8 +134,9 @@ void SsaoPass::init_ssao(RenderResourceRegistry& registry, u32 width, u32 height
             randomFloats(generator) * 2.0 - 1.0, randomFloats(generator) * 2.0 - 1.0, 0.0f));
     }
     glGenTextures(1, &m_ssao.noiseTexture);
-    PassGl::label_gl_object(GL_TEXTURE, m_ssao.noiseTexture, "ssao.noise");
+
     glBindTexture(GL_TEXTURE_2D, m_ssao.noiseTexture);
+    PassGl::label_gl_object(GL_TEXTURE, m_ssao.noiseTexture, "ssao.noise");
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, 4, 4, 0, GL_RGB, GL_FLOAT, &ssaoNoise[0]);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -164,6 +168,7 @@ void SsaoPass::destroy_ssao(RenderResourceRegistry& registry) {
 }
 
 void SsaoPass::reset_shaders() {
+    m_sample_location.Reset();
     m_ssao.ssaoShader.reset();
     m_ssao.blurShader.reset();
     m_ssao.gtaoShader.reset();
@@ -241,13 +246,14 @@ void SsaoPass::execute_ssao(const RenderContext& ctx) {
         m_ssao.ssaoShader->setInt("gPosition", 0);
         m_ssao.ssaoShader->setInt("gNormalMaterial", 1);
         m_ssao.ssaoShader->setInt("u_noiseTexture", 2);
-        for (unsigned int i = 0; i < 64; ++i) {
-            const auto& names = m_sample_names.Get(
-                m_ssao.ssaoShader->ProgramGeneration(), i, [](std::size_t index) {
-                    return IndexedUniformNames<64>::Names{"u_samples[" + std::to_string(index) +
-                                                          "]"};
-                });
-            m_ssao.ssaoShader->setVec3(names[0], m_ssao.kernel[i]);
+        // One upload of the whole kernel by location; the values are the same as the former
+        // 64 per-element writes. The location resolves once per program generation.
+        const auto& sample_loc = ResolvePassUniformLocations(
+            m_sample_location, *m_ssao.ssaoShader, kSampleUniformNames, QueryUniformLocation);
+        const std::size_t sample_count = std::min<std::size_t>(m_ssao.kernel.size(), 64);
+        if (sample_count != 0) {
+            glUniform3fv(
+                sample_loc[0], static_cast<GLsizei>(sample_count), &m_ssao.kernel.front().x);
         }
         m_ssao.ssaoShader->setMat4("u_projection", projection);
         m_ssao.ssaoShader->setVec2("u_screenSize", screen_size);

@@ -8,9 +8,10 @@
 
 namespace Luminumbra::Rendering {
 
-// Backend resource destructor frees its actual GPU objects on the owner thread.
-// Upload allocates exactly the admitted byte count. All backend temporary GL
-// objects are also RAII-managed on failure; no uncharged caching/extra buffers.
+// Backend resource destructor retires its geometry on the owner thread.
+// Upload reports exactly the admitted logical byte count. Backend temporary GL
+// objects are RAII-managed on failure. The optional geometry pool is a fixed,
+// separately bounded store; alignment padding does not alter residency charges.
 class FarVolumeGpuAllocation {
 public:
     virtual ~FarVolumeGpuAllocation() = default;
@@ -67,6 +68,21 @@ public:
     }
     std::uint64_t water_indices() const noexcept {
         return water_indices_;
+    }
+
+    // Owner admission transaction: retain the object while lending its charge.
+    // A lent tile still holds live memory that the pool no longer counts for it,
+    // so the lender must call DestroyLentResource before any lent byte is spent.
+    // Before that point the caller can restore; afterwards the tile is finished.
+    bool LendGpuCharge(World::FarVolumeMemoryLease& storage) noexcept {
+        return charge_ && charge_->LendTo(storage);
+    }
+    bool RestoreGpuCharge(World::FarVolumeMemoryLease& storage, std::uint64_t bytes) noexcept {
+        return charge_ && charge_->RestoreFrom(storage, bytes);
+    }
+    // Destroys the GPU object only; its (lent) charge is not touched.
+    void DestroyLentResource() noexcept {
+        resource_.reset();
     }
 
 private:

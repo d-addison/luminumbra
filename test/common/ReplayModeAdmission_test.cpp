@@ -795,6 +795,82 @@ TEST_F(ReplayModeAdmission, InvalidRecordingSchedulePreservesOutputAndDoesNotCre
     EXPECT_FALSE(fs::exists(root / "worlds/saves"));
 }
 
+TEST_F(ReplayModeAdmission, RegionalCadenceRejectsIncompatibleAuthority) {
+    options.ticks = 0;
+    ASSERT_EQ(RunRecord(options), 0);
+    const auto recorded = replay::ReadReplay(options.record_path);
+    ASSERT_TRUE(recorded.has_value());
+    if (!recorded)
+        return;
+    ASSERT_TRUE(recorded->header.authority_boot.has_value());
+    if (!recorded->header.authority_boot)
+        return;
+    EXPECT_EQ(replay::kLrec1BootVersion, 5u);
+    EXPECT_EQ(recorded->header.version, replay::kLrec1BootVersion);
+    EXPECT_EQ(recorded->header.authority_boot->authority_rules_revision, 12u);
+    EXPECT_TRUE(ReplayRunnerConfigFrom(options, recorded->header).has_value());
+    ASSERT_EQ(RunReplay(options), 0) << logs.str();
+    // All historical enabled identities are readable, but cannot select the
+    // current authority. A mismatched descriptor alone must also refuse.
+    for (unsigned mutation = 0; mutation < 7; ++mutation) {
+        SCOPED_TRACE(mutation);
+        auto changed = *recorded;
+        if (!changed.header.authority_boot) {
+            FAIL() << "Missing authority descriptor";
+            return;
+        }
+        auto& boot = *changed.header.authority_boot;
+        if (mutation < 3) {
+            changed.header.system_config_identity = mutation == 0   ? "45664f7615d96904"
+                                                    : mutation == 1 ? "bf48b15682a969bd"
+                                                                    : "c1cfd4e42aa58f8d";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = mutation == 0 ? 8u : 9u;
+        } else if (mutation == 3) {
+            boot.authority_rules_revision = 9;
+        } else if (mutation == 4) {
+            boot.system_config_identity = "bf48b15682a969bd";
+        } else if (mutation == 5) {
+            // Revision 10 produced independent, incoherent regional weather; its recordings
+            // must not replay under the current producer.
+            changed.header.system_config_identity = "a281d995a5f63702";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 10;
+        } else {
+            // Revision 11 predates the wider regional water window and crest-column admission;
+            // its recordings must not replay under the current water authority.
+            changed.header.system_config_identity = "b371f110a92c82ef";
+            boot.system_config_identity = changed.header.system_config_identity;
+            boot.authority_rules_revision = 11;
+        }
+        EXPECT_FALSE(ReplayRunnerConfigFrom(options, changed.header).has_value());
+        if (mutation == 4) {
+            // Header/descriptor disagreement is rejected by the frozen codec too.
+            const auto before = ReadReplayModeFile(options.replay_path);
+            replay::ReplayWriter writer;
+            EXPECT_FALSE(writer.Open(options.replay_path, changed.header));
+            EXPECT_EQ(ReadReplayModeFile(options.replay_path), before);
+            continue;
+        }
+        Rewrite(changed);
+        ASSERT_FALSE(testing::Test::HasFatalFailure());
+        {
+            std::ofstream output(options.artifact_path);
+            output << "retained";
+            ASSERT_TRUE(output.good());
+        }
+        logs.str("");
+        logs.clear();
+        EXPECT_EQ(RunReplay(options), 1);
+        EXPECT_EQ(ReadReplayModeFile(options.artifact_path), "retained");
+        EXPECT_TRUE(fs::is_empty(root / "worlds/saves"));
+        EXPECT_EQ(logs.str().find("Water resolution wired:"), std::string::npos) << logs.str();
+    }
+    Rewrite(*recorded);
+    ASSERT_FALSE(testing::Test::HasFatalFailure());
+    EXPECT_EQ(RunReplay(options), 0) << logs.str();
+}
+
 TEST_F(ReplayModeAdmission, CompleteBootDescriptorRefusesConflictsBeforeWorldOrOutput) {
     options.ticks = 0;
     ASSERT_EQ(RunRecord(options), 0);

@@ -1,6 +1,7 @@
 #include "RegionalWater.h"
 
 #include "../components/CoreComponents.h"
+#include "../core/WaterSeedInputs.h"
 #include "../persistence/WorldSaveService.h"
 #include "../world/Chunk.h"
 #include "SHIELD_WorldSystem.h"
@@ -17,7 +18,8 @@
 namespace Luminumbra::Systems::RegionalWater {
 Columns SelectColumns(std::span<const Vec3> anchors,
                       std::span<const Vec3> sources,
-                      const world::ActiveRegionLedger& ledger) {
+                      const world::ActiveRegionLedger& ledger,
+                      std::span<const ChunkID> crest_columns) {
     if (anchors.size() > kMaxSimulationAnchors || sources.size() > kMaxSimulationSources) {
         throw std::invalid_argument("Regional water simulation input cap exceeded");
     }
@@ -25,14 +27,16 @@ Columns SelectColumns(std::span<const Vec3> anchors,
     const auto append = [&](int x, int z) {
         if (x < Chunk::kPackedMinXz || x > Chunk::kPackedMaxXz || z < Chunk::kPackedMinXz ||
             z > Chunk::kPackedMaxXz) {
-            return;
+            return false;
         }
         const auto owner = world::ActiveRegionLedger::region_at(
             {static_cast<float>(x * CHUNK_SIZE_X), 0.0f, static_cast<float>(z * CHUNK_SIZE_Z)});
         const auto found = ledger.records().find(owner);
         if (found != ledger.records().end() && found->second.state != world::RegionState::Frozen) {
             columns.ids[columns.size++] = Chunk::calculate_id({x, 0, z});
+            return true;
         }
+        return false;
     };
     for (const auto& anchor : anchors) {
         ++columns.inputs_visited;
@@ -40,8 +44,8 @@ Columns SelectColumns(std::span<const Vec3> anchors,
             continue;
         }
         const auto centre = SHIELD_WorldSystem::world_to_chunk_coords({anchor.x, 0.0f, anchor.z});
-        for (int dz = -1; dz <= 1; ++dz) {
-            for (int dx = -1; dx <= 1; ++dx) {
+        for (int dz = -kSimulationRingRadius; dz <= kSimulationRingRadius; ++dz) {
+            for (int dx = -kSimulationRingRadius; dx <= kSimulationRingRadius; ++dx) {
                 append(centre.x + dx, centre.z + dz);
             }
         }
@@ -53,6 +57,21 @@ Columns SelectColumns(std::span<const Vec3> anchors,
         }
         const auto coords = SHIELD_WorldSystem::world_to_chunk_coords({source.x, 0.0f, source.z});
         append(coords.x, coords.z);
+    }
+    const auto crest_cap = kMaxSimulationSources - sources.size();
+    std::size_t admitted_crests = 0;
+    for (const auto id : crest_columns) {
+        if (admitted_crests == crest_cap) {
+            break;
+        }
+        const auto coords = Chunk::decode_id(id);
+        if (coords.y != 0) {
+            continue;
+        }
+        // append validates packed coordinates and the ledger before spending a slot.
+        if (append(coords.x, coords.z)) {
+            ++admitted_crests;
+        }
     }
     const auto end = columns.ids.begin() + static_cast<std::ptrdiff_t>(columns.size);
     std::sort(columns.ids.begin(), end);
@@ -72,8 +91,8 @@ using world::RegionState;
 
 world::RegionSchedule FilterSchedule(const Columns& columns,
                                      const world::RegionSchedule& schedule) {
-    // Each selected column has one owner: <= 9*64+256 = 832 owners, independent
-    // of ledger size. Only this bounded set is allocated or passed to planning.
+    // Each selected column has one owner: at most kMaxSimulationColumns owners,
+    // independent of ledger size. Only this bounded set is allocated or passed to planning.
     std::map<RegionKey, bool> owners;
     for (std::size_t i = 0; i < columns.size; ++i) {
         const auto coords = Chunk::decode_id(columns.ids[i]);
@@ -486,7 +505,7 @@ void Reconcile(const Groups& groups,
     // Only funding sees the full rings; execution may have no admitted group
     // for an owner that received no windows.
     // Never recredit owners or advance a cursor against the narrowed snapshot.
-    // Simulation admission bounds this pass to 832 owners and candidates.
+    // Simulation admission bounds this pass to kMaxSimulationColumns owners and candidates.
     for (const auto& funded : funding.regions) {
         const auto found = groups.find(funded.owner);
         if (found == groups.end()) {
@@ -933,8 +952,8 @@ std::int32_t SampleInteger(
     return static_cast<std::int32_t>(sum >= 0 ? sum / 65536 : -((-sum + 65535) / 65536));
 }
 
-std::int32_t RoundedMillimetres(double metres) {
-    const auto rounded = std::round(metres * 1000.0);
+std::int32_t RoundedWaterMm(double millimetres) {
+    const auto rounded = std::round(millimetres);
     if (!std::isfinite(rounded) || rounded < std::numeric_limits<std::int32_t>::min() ||
         rounded > std::numeric_limits<std::int32_t>::max()) {
         Refuse();
@@ -968,7 +987,24 @@ void Transaction::PrepareGrid(ChunkID id, SHIELD_WorldSystem& shield, int resolu
         grid.water_flow_data.assign(cells, Vec2(0.0f));
         grid.water_rest_level.resize(cells);
         grid.water_sim_terrain_height.resize(cells);
+        if (initialized &&
+            !ResampleWaterDepths(old_depth, old_resolution, grid.water_depth_mm, resolution)) {
+            Refuse();
+        }
         const auto coords = grid.get_coords();
+        // The transaction copies water only. Terrain provenance and heightmap
+        // belong to the live owner, never to the fresh staging chunk.
+        const bool edited_bed = entry.live->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited;
+        const bool have_edited_terrain =
+            !initialized && shield.get_params().rivers_enabled && edited_bed &&
+            SampleWaterSeedHeightmap(
+                grid.water_sim_terrain_height, entry.live->heightmap_data, resolution);
+        const bool conservative_seed =
+            !initialized && shield.get_params().rivers_enabled && resolution != 16 && !edited_bed;
+        if (conservative_seed &&
+            !ComputeConservativeWaterSeedDepths(grid.water_depth_mm, coords, resolution, shield)) {
+            Refuse();
+        }
         for (int z = 0; z < resolution; ++z) {
             for (int x = 0; x < resolution; ++x) {
                 const auto cell = static_cast<std::size_t>(z * resolution + x);
@@ -985,13 +1021,14 @@ void Transaction::PrepareGrid(ChunkID id, SHIELD_WorldSystem& shield, int resolu
                 if (initialized) {
                     grid.water_bed_mm[cell] =
                         SampleInteger(old_bed, old_resolution, resolution, x, z);
-                    grid.water_depth_mm[cell] =
-                        SampleInteger(old_depth, old_resolution, resolution, x, z);
                 } else {
-                    const auto bed = shield.GetTerrainHeightAt(wx, wz);
-                    grid.water_bed_mm[cell] = RoundedMillimetres(bed);
-                    grid.water_depth_mm[cell] = std::max<std::int32_t>(
-                        0, RoundedMillimetres(static_cast<double>(rest) - bed));
+                    const auto bed = have_edited_terrain ? grid.water_sim_terrain_height[cell]
+                                                         : shield.GetTerrainHeightAt(wx, wz);
+                    grid.water_bed_mm[cell] = RoundedWaterMm(bed * 1000.0f);
+                    if (!conservative_seed) {
+                        grid.water_depth_mm[cell] = std::max<std::int32_t>(
+                            0, RoundedWaterMm(static_cast<double>(rest - bed) * 1000.0));
+                    }
                 }
                 grid.water_rest_level[cell] = rest;
                 grid.water_sim_terrain_height[cell] =
@@ -1174,19 +1211,36 @@ void WaterSystem::UpdateRegionalFromSimulation(entt::registry& registry,
         sources[source_count++] = position;
         source_inputs.push_back(input);
     }
-    const auto columns =
+    const auto columns = RegionalWater::SelectColumns(anchors,
+                                                      {sources.data(), source_count},
+                                                      ledger,
+                                                      m_shield_system->waterfall_crest_columns());
+    const auto required_columns =
         RegionalWater::SelectColumns(anchors, {sources.data(), source_count}, ledger);
+    const std::span required{required_columns.ids.data(), required_columns.size};
+    auto crest_headroom = m_shield_system->water_column_reservation_headroom(required);
     const auto selected_schedule = RegionalWater::FilterSchedule(columns, schedule);
     if (completed.size() > world::ActiveRegionLedger::kMaxRegions - columns.size) {
         throw std::invalid_argument("Regional water completed work cap exceeded");
     }
     // Reserve the bounded append before stepping; never copy other consumers' work.
     completed.reserve(completed.size() + columns.size);
-    // At most 832 lookups and handles; no world scan or growing admission container.
+    // At most RegionalWater::kMaxSimulationColumns lookups and handles; no world scan
+    // or growing admission container.
     std::array<std::shared_ptr<Chunk>, std::tuple_size_v<decltype(columns.ids)>> participants{};
     std::vector<RegionalWater::Resident> residents;
     residents.reserve(columns.size);
     for (std::size_t i = 0; i < columns.size; ++i) {
+        bool available = true;
+        if (!std::binary_search(required.begin(), required.end(), columns.ids[i]) &&
+            !m_shield_system->has_water_column_reservation(columns.ids[i])) {
+            // Account for ALL required columns before funding any new crest-only
+            // reservation. Keep canonical order and all candidates when they fit.
+            available = crest_headroom > 0;
+            if (available) {
+                --crest_headroom;
+            }
+        }
         // Fund against the worst-case preparation cost without reading terrain or
         // renderer caches. Only the funded set may load committed payloads below.
         residents.push_back({.id = columns.ids[i],
@@ -1194,7 +1248,7 @@ void WaterSystem::UpdateRegionalFromSimulation(entt::registry& registry,
                              .resolution = 8,
                              .awake = true,
                              .preparation_ready = true,
-                             .available = true});
+                             .available = available});
     }
     const bool raining = m_rain_mm_per_tick > 0 || (m_weather_rain && m_weather_rain_scale_mm > 0);
     const auto resolution = static_cast<std::uint64_t>(m_sim_resolution);

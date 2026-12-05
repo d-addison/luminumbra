@@ -8,6 +8,7 @@
 // file in a reserved temporary directory and removed afterward, so the suite never
 // touches the committed gate fixtures.
 
+#include "../support/GameSessionTestWorld.h"
 #include "../support/SystemConfigVariants.h"
 #include "../support/UniqueTempPath.h"
 #include <gtest/gtest.h>
@@ -22,6 +23,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -30,16 +32,22 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "luminumbra_common/core/FilesystemPath.h"
+#include "luminumbra_common/core/WaterComponents.h"
 #include "luminumbra_common/net/LockstepSession.h"
 #include "luminumbra_common/persistence/ReplacementOutputFile.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
 #include "luminumbra_common/persistence/SavedInputFile.h"
 #include "luminumbra_common/replay/RegionScheduleTrace.h"
 #include "luminumbra_common/replay/ReplayStream.h"
+#include "luminumbra_common/systems/CropLifecycleSystem.h"
+#include "luminumbra_common/systems/PlantDiseaseSystem.h"
+#include "luminumbra_common/systems/RegionalWater.h"
+#include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -48,6 +56,172 @@ namespace replay = Luminumbra::Replay;
 namespace fs = std::filesystem;
 
 namespace {
+
+void ExpectRefusedCropParent(const entt::registry& registry, entt::entity parent, bool perennial) {
+    namespace C = Luminumbra::Components;
+    const auto& crop = registry.get<C::CropLifecycleComponent>(parent);
+    EXPECT_EQ(crop.perennial, perennial);
+    EXPECT_EQ(crop.ripe_ticks, 4u);
+    EXPECT_EQ(crop.lifespan_ticks, 5u);
+    EXPECT_EQ(crop.generations, 2u);
+    EXPECT_EQ(crop.species_id, 7u);
+    const auto& unchanged = registry.get<C::PlantGrowthComponent>(parent);
+    EXPECT_EQ(unchanged.species_id, 7u);
+    EXPECT_EQ(unchanged.stage, static_cast<std::uint8_t>(C::PlantStage::Fruiting));
+    EXPECT_EQ(unchanged.quality, 100u);
+    EXPECT_EQ(unchanged.growth_points, 12345u);
+    EXPECT_EQ(unchanged.stress_points, 234u);
+    EXPECT_EQ(unchanged.tended, 3u);
+    EXPECT_EQ(unchanged.planted_tick, 8u);
+    EXPECT_EQ(unchanged.last_tick, 8u);
+    EXPECT_EQ(registry.get<C::GrazeableComponent>(parent).biomass, 0.5f);
+    EXPECT_EQ(registry.get<C::GrazeableComponent>(parent).last_grazed_tick, 6u);
+}
+
+void CheckRefusedCropBirth(bool elapsed, bool perennial, bool shared_identity, unsigned refusal) {
+    namespace C = Luminumbra::Components;
+    namespace F = luminumbra::foliage;
+    namespace W = Luminumbra::world;
+    entt::registry registry;
+    W::ActiveRegionLedger allocator;
+    const auto parent = shared_identity ? F::PlantSeed(registry, {24, 0, 24}, {}, 7, 8, allocator)
+                                        : F::PlantSeed(registry, {24, 0, 24}, {}, 7, 8);
+    ASSERT_TRUE(parent != entt::null);
+    registry.emplace<C::PlantRegionComponent>(parent, C::PlantRegionComponent{1, 0, 0, 8});
+    auto& growth = registry.get<C::PlantGrowthComponent>(parent);
+    growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+    growth.growth_points = 12345;
+    growth.stress_points = 234;
+    growth.tended = 3;
+    registry.emplace<C::CropLifecycleComponent>(parent,
+                                                C::CropLifecycleComponent{perennial, 4, 5, 2, 7});
+    registry.emplace<C::GrazeableComponent>(parent, C::GrazeableComponent{0.5f, 6});
+    const auto cursor = allocator.next_persistent_id();
+    unsigned allocations = 0;
+    const auto allocate = [&allocations](std::uint64_t& identity) {
+        ++allocations;
+        identity = 2;
+        return true;
+    };
+    const std::array<W::RegionKey, 1> due{{{0, 0}}};
+    const std::map<W::RegionKey, std::uint32_t> windows{{{0, 0}, 2}};
+    const std::map<W::RegionKey, std::uint64_t> deadlines{{{0, 0}, 9}};
+    std::vector<std::uint64_t> membership;
+    const auto identity_mode = shared_identity ? W::RegionConsumerGate::PlantIdentity::Simulation
+                                               : W::RegionConsumerGate::PlantIdentity::Legacy;
+    const auto gate =
+        elapsed ? W::RegionConsumerGate(
+                      registry, due, membership, identity_mode, W::RegionElapsedTicks(windows), 10)
+                : W::RegionConsumerGate(identity_mode);
+    auto& farming_gate = registry.ctx().emplace<F::FarmingReplayGate>(
+        F::FarmingReplayGate{.blocked = refusal == 0,
+                             .inputs_pending = refusal != 0,
+                             .owner_deadlines = refusal == 2 ? &deadlines : nullptr,
+                             .current_deadline = 10,
+                             .owner_ledger = nullptr});
+    const auto run = [&]() {
+        if (elapsed) {
+            return shared_identity ? F::RunCropLifecycleRegional(registry, 10, gate, 0, allocator)
+                                   : F::RunCropLifecycleRegional(registry, 10, gate, 0, allocate);
+        }
+        return shared_identity ? F::RunCropLifecycleOnTick(registry, 10, 0, gate, allocator)
+                               : F::RunCropLifecycleOnTick(registry, 10, 0, gate, allocate);
+    };
+    const auto refused = run();
+    EXPECT_EQ(refused.ripening, 0);
+    EXPECT_EQ(refused.reseeded, 0);
+    EXPECT_EQ(refused.reset, 0);
+    EXPECT_EQ(refused.died, 0);
+    EXPECT_EQ(allocations, 0u);
+    EXPECT_EQ(allocator.next_persistent_id(), cursor);
+    ASSERT_TRUE(registry.valid(parent));
+    EXPECT_EQ(registry.view<C::PlantTag>().size(), 1u);
+    ExpectRefusedCropParent(registry, parent, perennial);
+    // Removing the refusal retries the same parent and commits exactly one birth.
+    farming_gate.blocked = false;
+    farming_gate.inputs_pending = false;
+    const auto accepted = run();
+    EXPECT_EQ(accepted.reseeded, 1);
+    EXPECT_EQ(accepted.reset, perennial ? 1 : 0);
+    EXPECT_EQ(accepted.died, perennial ? 0 : 1);
+    EXPECT_EQ(registry.valid(parent), perennial);
+    EXPECT_EQ(registry.view<C::PlantTag>().size(), perennial ? 2u : 1u);
+    EXPECT_EQ(allocations, shared_identity ? 0u : 1u);
+    EXPECT_EQ(allocator.next_persistent_id(), cursor + (shared_identity ? 1u : 0u));
+    if (perennial) {
+        EXPECT_EQ(registry.get<C::CropLifecycleComponent>(parent).generations, 3u);
+        EXPECT_EQ(registry.get<C::CropLifecycleComponent>(parent).ripe_ticks, 0u);
+        EXPECT_EQ(registry.get<C::PlantGrowthComponent>(parent).stage,
+                  static_cast<std::uint8_t>(C::PlantStage::Juvenile));
+    }
+}
+
+TEST(PlantLifecycleRegression, RefusedCropBirthPreservesParentAndIdentityInBothTickPaths) {
+    for (const bool elapsed : {false, true}) {
+        for (const bool perennial : {false, true}) {
+            for (const bool shared_identity : {false, true}) {
+                for (unsigned refusal = 0; refusal < 3; ++refusal) {
+                    SCOPED_TRACE(::testing::Message() << elapsed << ',' << perennial << ','
+                                                      << shared_identity << ',' << refusal);
+                    CheckRefusedCropBirth(elapsed, perennial, shared_identity, refusal);
+                    ASSERT_FALSE(testing::Test::HasFatalFailure());
+                }
+            }
+        }
+    }
+}
+
+void CheckRecoveredReinfection(bool elapsed, std::uint16_t threshold_result) {
+    namespace C = Luminumbra::Components;
+    namespace F = luminumbra::foliage;
+    entt::registry registry;
+    const auto target = F::PlantSeed(registry, {24, 0, 24}, {}, 0, 0);
+    const auto source = F::PlantSeed(registry, {26, 0, 24}, {}, 0, 0);
+    registry.emplace<C::PlantHealthComponent>(source).state =
+        static_cast<std::uint8_t>(C::PlantDiseaseState::Infected);
+    auto& health = registry.emplace<C::PlantHealthComponent>(target);
+    health.state = static_cast<std::uint8_t>(C::PlantDiseaseState::Infected);
+    health.resistance = F::kRecoverResistance;
+    health.infected_ticks = F::kSickTicks - 1;
+    const auto run = [&]() {
+        return elapsed ? F::RunPlantDiseaseRegional(registry, 1, {})
+                       : F::RunPlantDiseaseOnTick(registry, 1);
+    };
+    ASSERT_EQ(run().recovered, 1);
+    ASSERT_EQ(health.state, static_cast<std::uint8_t>(C::PlantDiseaseState::Recovered));
+    const auto acquired =
+        static_cast<std::uint16_t>(F::kRecoverResistance + F::kRecoveryResistanceGain);
+    ASSERT_EQ(health.resistance, acquired);
+    // Distance two admits exactly 110 * (1000 - 650) / 1000 = 38 milli-units.
+    health.infection = static_cast<std::uint16_t>(threshold_result - 38u);
+    const auto result = run();
+    const bool infected = threshold_result >= F::kInfectThreshold;
+    EXPECT_EQ(health.infection, threshold_result);
+    EXPECT_EQ(result.new_infections, infected ? 1 : 0);
+    EXPECT_EQ(health.state,
+              static_cast<std::uint8_t>(infected ? C::PlantDiseaseState::Infected
+                                                 : C::PlantDiseaseState::Recovered));
+    EXPECT_EQ(health.resistance, acquired);
+    EXPECT_EQ(health.infected_ticks, 0u);
+    // Full resistance still prevents new pressure and lets infection decay.
+    health.state = static_cast<std::uint8_t>(C::PlantDiseaseState::Recovered);
+    health.resistance = C::kDiseaseUnitScale;
+    health.infection = F::kInfectThreshold - 1;
+    EXPECT_EQ(run().new_infections, 0);
+    EXPECT_EQ(health.state, static_cast<std::uint8_t>(C::PlantDiseaseState::Recovered));
+    EXPECT_EQ(health.resistance, C::kDiseaseUnitScale);
+    EXPECT_EQ(health.infection, F::kInfectThreshold - 1 - F::kInfectionDecayPerTick);
+}
+
+TEST(PlantLifecycleRegression, RecoveredPlantsReinfectAtThresholdAndRetainAcquiredResistance) {
+    for (const bool elapsed : {false, true}) {
+        for (const std::uint16_t threshold_result : std::array<std::uint16_t, 3>{499, 500, 501}) {
+            SCOPED_TRACE(::testing::Message() << elapsed << ',' << threshold_result);
+            CheckRecoveredReinfection(elapsed, threshold_result);
+            ASSERT_FALSE(testing::Test::HasFatalFailure());
+        }
+    }
+}
 
 using AuthorityBoot = Luminumbra::world::AuthorityBootDescriptor;
 static_assert(AuthorityBoot::kSystemGateCount ==
@@ -3077,8 +3251,8 @@ TEST(AuthorityBootDescriptor, MaximumSizeRoundtripAndLittleEndianLayout) {
     std::string error;
     ASSERT_TRUE(Luminumbra::world::EncodeAuthorityBootDescriptor(original, bytes, error));
     ASSERT_EQ(bytes.size(), AuthorityBoot::kMaxEncodedBytes);
-    const std::vector<std::uint8_t> prefix{'A',  'U',  'B',  'D', 1, 0, 8, 0, 0, 0, 0x98,
-                                           0xba, 0xdc, 0xfe, 0,   0, 0, 0, 0, 1, 0, 0};
+    const std::vector<std::uint8_t> prefix{'A',  'U',  'B',  'D', 1, 0, 12, 0, 0, 0, 0x98,
+                                           0xba, 0xdc, 0xfe, 0,   0, 0, 0,  0, 1, 0, 0};
     EXPECT_TRUE(std::equal(prefix.begin(), prefix.end(), bytes.begin()));
     const std::vector<std::uint8_t> suffix{8, 7, 6, 5, 4, 3, 2, 1, 7, 0, 0, 0, 1, 1, 1, 1};
     EXPECT_TRUE(std::equal(
@@ -3499,6 +3673,198 @@ TEST_F(ReplayStreamTest, EffectiveConfigIdentityRefusesDifferentRulesBeforePlayb
     EXPECT_FALSE(replay::ConfigurationMatches(unbound, "", MakeHeader().preset_content_hash));
     EXPECT_FALSE(replay::ConfigurationMatches(
         unbound, MakeHeader().system_config_identity, MakeHeader().preset_content_hash));
+}
+
+TEST_F(ReplayStreamTest, PlantRulesRefusePreviousReplayBeforePlayback) {
+    for (const bool regions : {false, true}) {
+        for (const auto version :
+             {replay::kLrec1Version, replay::kLrec1BootVersion, replay::kLrec1WeatherVersion}) {
+            SCOPED_TRACE(::testing::Message() << "regions=" << regions << " version=" << version);
+            Luminumbra::world::GameSession session;
+            session.SetActiveRegionsEnabled(regions);
+            std::string previous = regions ? "45664f7615d96904" : "bafe22eabc5fc385";
+            auto header = MakeHeader();
+            header.version = version;
+            if (version == replay::kLrec1WeatherVersion) {
+                const Luminumbra::Systems::WeatherSchedule schedule{
+                    .phases = {{0, Luminumbra::Systems::WeatherCategory::Clear, 0, 0}},
+                    .strike_tick = std::nullopt};
+                ASSERT_TRUE(session.SetWeatherSchedule(schedule));
+                header.weather_schedule = schedule.canonical_bytes();
+                previous = std::string(Luminumbra::Systems::WeatherSchedule::kIdentityPrefix) +
+                           replay::Fnv1a64Hex(previous + header.weather_schedule);
+            }
+            header.system_config_identity = previous;
+            if (version == replay::kLrec1BootVersion) {
+                header.authority_boot =
+                    replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
+                EXPECT_EQ(header.authority_boot->authority_rules_revision, 12u);
+                // Retain a valid historical descriptor: parsing is independent of admission.
+                header.authority_boot->authority_rules_revision = 8;
+                header.authority_boot->system_config_identity = previous;
+            }
+            replay::ReplayWriter writer;
+            ASSERT_TRUE(writer.Open(m_path, header));
+            writer.RecordInput(1, {9});
+            ASSERT_TRUE(writer.Finalize(1));
+            const auto contents = replay::ReadReplay(m_path);
+            ASSERT_TRUE(contents.has_value());
+            if (!contents)
+                return;
+            EXPECT_FALSE(contents->truncated);
+            EXPECT_TRUE(contents->trailer_present);
+            EXPECT_EQ(contents->header.system_config_identity, previous);
+            EXPECT_EQ(replay::ConfigurationMatches(contents->header,
+                                                   session.SystemConfigIdentity(),
+                                                   header.preset_content_hash),
+                      false);
+            // The refused input remains unconsumed; no simulation has advanced.
+            ASSERT_EQ(contents->inputs.size(), 1u);
+            EXPECT_EQ(contents->inputs.front().tick, 1u);
+            EXPECT_EQ(session.GetSimulationTickCount(), 0u);
+            auto matching = contents->header;
+            matching.system_config_identity = session.SystemConfigIdentity();
+            if (matching.authority_boot) {
+                matching.authority_boot =
+                    replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
+            }
+            EXPECT_TRUE(replay::ConfigurationMatches(
+                matching, session.SystemConfigIdentity(), header.preset_content_hash));
+        }
+    }
+}
+
+TEST_F(ReplayStreamTest, PlantRulesRevisionAdmission) {
+    // Parsing remains historical inspection; both region modes reject older
+    // rules before consuming input, including both enabled revision-9 profiles.
+    for (const bool regions : {false, true}) {
+        for (const unsigned profile : {0u, 1u, 2u}) {
+            const std::uint32_t revision = profile == 0 ? 8u : 9u;
+            for (const auto version :
+                 {replay::kLrec1Version, replay::kLrec1BootVersion, replay::kLrec1WeatherVersion}) {
+                SCOPED_TRACE(::testing::Message() << regions << ',' << profile << ',' << version);
+                Luminumbra::world::GameSession session;
+                session.SetActiveRegionsEnabled(regions);
+                std::string previous = !regions       ? "bafe22eabc5fc385"
+                                       : profile == 0 ? "45664f7615d96904"
+                                       : profile == 1 ? "bf48b15682a969bd"
+                                                      : "c1cfd4e42aa58f8d";
+                auto header = MakeHeader();
+                header.version = version;
+                if (version == replay::kLrec1WeatherVersion) {
+                    const Luminumbra::Systems::WeatherSchedule schedule{
+                        .phases = {{0, Luminumbra::Systems::WeatherCategory::Clear, 0, 0}},
+                        .strike_tick = std::nullopt};
+                    ASSERT_TRUE(session.SetWeatherSchedule(schedule));
+                    header.weather_schedule = schedule.canonical_bytes();
+                    previous = std::string(Luminumbra::Systems::WeatherSchedule::kIdentityPrefix) +
+                               replay::Fnv1a64Hex(previous + header.weather_schedule);
+                }
+                header.system_config_identity = previous;
+                if (version == replay::kLrec1BootVersion) {
+                    header.authority_boot =
+                        replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
+                    header.authority_boot->authority_rules_revision = regions ? revision : 8u;
+                    header.authority_boot->system_config_identity = previous;
+                }
+                replay::ReplayWriter writer;
+                ASSERT_TRUE(writer.Open(m_path, header));
+                writer.RecordInput(1, {9});
+                ASSERT_TRUE(writer.Finalize(1));
+                const auto contents = replay::ReadReplay(m_path);
+                ASSERT_TRUE(contents.has_value());
+                if (!contents)
+                    return;
+                EXPECT_FALSE(contents->truncated);
+                EXPECT_TRUE(contents->trailer_present);
+                // Full streams and their suffix variants share admission rules.
+                for (const auto admission_version :
+                     {version, static_cast<std::uint16_t>(version + 1)}) {
+                    auto candidate = contents->header;
+                    candidate.version = admission_version;
+                    EXPECT_EQ(replay::ConfigurationMatches(candidate,
+                                                           session.SystemConfigIdentity(),
+                                                           header.preset_content_hash),
+                              false);
+                }
+                ASSERT_EQ(contents->inputs.size(), 1u);
+                EXPECT_EQ(contents->inputs.front().tick, 1u);
+                EXPECT_EQ(session.GetSimulationTickCount(), 0u);
+                auto matching = contents->header;
+                matching.system_config_identity = session.SystemConfigIdentity();
+                if (matching.authority_boot) {
+                    matching.authority_boot =
+                        replay::CaptureReplayBoot(session, 424242, session.GetRenderCalendar());
+                    EXPECT_EQ(matching.authority_boot->authority_rules_revision, 12u);
+                }
+                EXPECT_TRUE(replay::ConfigurationMatches(
+                    matching, session.SystemConfigIdentity(), header.preset_content_hash));
+            }
+        }
+    }
+}
+
+TEST_F(ReplayStreamTest, RegionalWaterRunsOncePerSimulationTick) {
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    std::unordered_map<Luminumbra::ChunkID, std::shared_ptr<Luminumbra::Chunk>> presentation_chunks;
+    Luminumbra::world::GameSession batched, single;
+    for (auto* session : {&batched, &single}) {
+        session->SetJobSystem(&jobs);
+        session->SetRootPath(root.root_string());
+        session->SetWeatherRainEnabled(false);
+        ASSERT_TRUE(session->SimulationHostIntegrationEnabled());
+        ASSERT_TRUE(session->CreateTransientWorld("Fixed water", "777", "default"));
+        session->GetWorldSystem()->debug_set_waterfall_crest_columns({});
+        session->GetWorldSystem()->SetWaterSimResolution(8);
+        session->SetReplicatedSimulationAnchors({Luminumbra::Vec3(40, 0, 40)});
+        ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_FALSE(session->GetRegionSchedulerFault());
+        ASSERT_EQ(session->GetWaterSystem()->regional_work().visits.size(),
+                  Luminumbra::Systems::RegionalWater::kSimulationRingColumns);
+        const auto source = session->GetRegistry().create();
+        session->GetRegistry()
+            .emplace<Luminumbra::Components::TransformComponent>(source)
+            .position = Luminumbra::Vec3(40, -100, 40);
+        session->GetRegistry()
+            .emplace<Luminumbra::Components::FlowingWaterSourceComponent>(source)
+            .flow_rate = 1.0f;
+    }
+    // One 5x5 ring of columns and four ticks; no camera or frame update may add a water step.
+    const auto before = batched.ComputeChunkStateHash();
+    const auto work = batched.GetWaterSystem()->regional_work();
+    for (const auto id : work.visits) {
+        auto chunk =
+            batched.GetWorldSystem()->inspect_water_column(Luminumbra::Chunk::decode_id(id));
+        ASSERT_TRUE(chunk);
+        presentation_chunks.emplace(id, std::move(chunk));
+    }
+    ASSERT_EQ(presentation_chunks.size(),
+              Luminumbra::Systems::RegionalWater::kSimulationRingColumns);
+    for (int frame = 0; frame < 3; ++frame) {
+        ASSERT_EQ(batched.TickSimulation(0), 0u);
+        batched.GetWaterSystem()->update(batched.GetRegistry(), presentation_chunks, true);
+    }
+    EXPECT_EQ(batched.ComputeChunkStateHash(), before);
+    EXPECT_EQ(batched.GetWaterSystem()->regional_work(), work);
+    const double dt = batched.GetSimulationClock().fixed_dt();
+    // Session catch-up is capped at two ticks per frame. Exercise batching
+    // within that production cap so this oracle never asks the clock to drop time.
+    ASSERT_EQ(batched.TickSimulation(2 * dt), 2u);
+    ASSERT_EQ(batched.TickSimulation(dt), 1u);
+    ASSERT_FALSE(batched.GetRegionSchedulerFault());
+    for (int tick = 0; tick < 3; ++tick) {
+        ASSERT_EQ(single.TickSimulation(dt), 1u);
+        ASSERT_FALSE(single.GetRegionSchedulerFault());
+        EXPECT_GT(single.GetWaterSystem()->regional_work().source_mm, 0);
+        EXPECT_LE(single.GetWaterSystem()->regional_work().total_cells, 4096u);
+    }
+    EXPECT_EQ(batched.GetSimulationTickCount(), 4u);
+    EXPECT_EQ(batched.GetWaterSystem()->regional_work(), single.GetWaterSystem()->regional_work());
+    EXPECT_EQ(batched.ComputeChunkStateHash(), single.ComputeChunkStateHash());
+    EXPECT_EQ(batched.GetActiveRegionLedger().canonical_bytes(),
+              single.GetActiveRegionLedger().canonical_bytes());
 }
 
 TEST_F(ReplayStreamTest, LegacyHeaderWithoutConfigIdentityIsRejected) {

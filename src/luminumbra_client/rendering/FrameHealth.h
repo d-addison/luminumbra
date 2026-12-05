@@ -39,6 +39,9 @@ namespace Luminumbra::Rendering {
 // "nothing was drawn" (zero coverage => pipeline/clear bug).
 // ===========================================================================
 
+// Issue #1547 layer diagnostic: top 30% of display rows.
+inline constexpr double kFrameHealthSkyBandFraction = 0.30;
+
 // One bucket of the coarse luminance histogram. Buckets are uniform over [0,1].
 struct LumaHistogramBucket {
     double lo = 0.0; // inclusive lower luma bound
@@ -57,15 +60,47 @@ struct FrameHealthVerdict {
     std::string reason;              // why (e.g. "zero gbuffer coverage at near-zero luminance")
 };
 
+// Coordinates use the readback row order; bbox endpoints are inclusive.
+// Top/bottom name the first/last analysis rows, respectively.
+// Analysis averages complete square RGB blocks with factor max(1, (height+400)/800).
+struct EdgeBlackMetrics {
+    std::uint64_t pixels = 0;
+    double fraction = 0.0;
+    int x0 = 0;
+    int y0 = 0;
+    int x1 = 0;
+    int y1 = 0;
+    double ring_luma = 0.0;
+    bool left = false;
+    bool right = false;
+    bool top = false;
+    bool bottom = false;
+};
+
+struct FrameDefectMetrics {
+    int analysis_width = 0;
+    int analysis_height = 0;
+    EdgeBlackMetrics edge_black{};
+    std::uint64_t bright_speck_count = 0;
+    double bright_speck_per_megapixel = 0.0;
+    double brightest_speck_luma = 0.0;
+
+    bool likely_edge_black_wedge() const {
+        return edge_black.pixels != 0;
+    }
+};
+
 struct FrameHealthReport {
     int width = 0;
     int height = 0;
     std::uint64_t total_pixels = 0;
 
-    double mean_luminance = 0.0;     // whole-frame mean back-buffer luma [0,1]
-    double max_luminance = 0.0;      // brightest pixel luma [0,1]
-    double black_fraction = 0.0;     // fraction of fully-black (r==g==b==0) pixels
-    double white_fraction = 0.0;     // fraction of fully-white/blown (r==g==b==255) pixels
+    double sky_band_mean_luminance = 0.0;    // top 30% of rows, mean luma [0,1]
+    double ground_band_mean_luminance = 0.0; // bottom 40% of rows, mean luma [0,1]
+    double mean_luminance = 0.0;             // whole-frame mean back-buffer luma [0,1]
+    double max_luminance = 0.0;              // brightest pixel luma [0,1]
+    double black_fraction = 0.0;             // fraction of fully-black (r==g==b==0) pixels
+    double white_fraction = 0.0;             // fraction of fully-white/blown (r==g==b==255) pixels
     std::uint64_t nan_inf_count = 0; // count of NaN/inf channels (0 unless a float source given)
 
     bool have_coverage = false;    // a G-buffer position readback was supplied
@@ -76,6 +111,7 @@ struct FrameHealthReport {
 
     std::vector<LumaHistogramBucket> histogram; // coarse luma histogram (default 8 buckets)
 
+    FrameDefectMetrics defects{};
     FrameHealthVerdict verdict;
     bool ok = false;
 };
@@ -85,6 +121,18 @@ struct FrameHealthReport {
 // units [0,1] unless noted. Exposed so the gate / scene can override per-context.
 struct FrameHealthThresholds {
     int histogram_buckets = 8;
+
+    static constexpr int analysis_reference_height = 800;
+    static constexpr int downsample_rounding_height = 400;
+    static constexpr double edge_black_max_channel = 8.0;
+    static constexpr double edge_black_min_fraction = 2e-5;
+    static constexpr double edge_black_max_fraction = 0.02;
+    static constexpr double edge_black_min_ring_luma = 0.10;
+    static constexpr double speck_min_luma = 0.6;
+    static constexpr double speck_min_contrast = 0.25;
+    static constexpr double speck_max_background_std = 0.05;
+    static constexpr std::uint64_t speck_max_area = 36;
+    static constexpr double speck_flag_per_megapixel = 8.0;
 
     // "near-zero luminance" — below this the frame is suspiciously dark.
     double near_black_mean_luma = 0.012;
@@ -107,9 +155,8 @@ struct FrameHealthThresholds {
 };
 
 // Analyze a final-color readback. `color_rgb8` MUST be width*height*3 bytes
-// (row-major, bottom-up as glReadPixels delivers — orientation is irrelevant to
-// the statistics). `gbuffer_position_rgb16f` is OPTIONAL: pass an empty vector to
-// skip coverage (have_coverage=false); when present it MUST be width*height*3
+// (row-major, bottom-up as glReadPixels delivers). `gbuffer_position_rgb16f` is OPTIONAL: pass an
+// empty vector to skip coverage (have_coverage=false); when present it MUST be width*height*3
 // floats. `gbuffer_albedo_rgb8` is OPTIONAL (width*height*3 bytes) and enables the
 // unlit-vs-correctly-dark discrimination. `color_rgbf` is OPTIONAL float color
 // (width*height*3 floats) used ONLY for NaN/inf counting; pass empty to skip.
@@ -124,6 +171,8 @@ FrameHealthReport AnalyzeFrameHealth(int width,
 // Serialize the report (metrics + verdict) to a JSON string in FrameScan's style
 // (schema-tagged, libm doubles ok — this is a client diagnostic). Caller writes
 // the string, or folds it into render-health-analysis.json (see integration spec).
+// Weather eligibility belongs to the verdict consumer, rather than the RGB analyzer.
 std::string FrameHealthToJson(const FrameHealthReport& report);
+std::string FrameHealthToJson(const FrameHealthReport& report, bool bright_specks_evaluated);
 
 } // namespace Luminumbra::Rendering

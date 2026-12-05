@@ -5,6 +5,7 @@
 #include "rendering/AttributedGl.h"
 
 #include "../PassShaderLayouts.h" // enumerable ExpectedLayout registry
+#include "../SkyTwilightModel.h"
 #include "../WeatherOverlayModel.h"
 #include "PassGlHelpers.h"
 #include "core/IsolationConfig.h"
@@ -35,14 +36,12 @@ SkyboxPass::~SkyboxPass() = default;
 
 void SkyboxPass::init_shader(const std::filesystem::path& root_path) {
     // the atmospheric skybox (scattering, clouds, stars, aurora)
-    // supersedes the original flat-gradient skybox.frag. It honors the same
+    // supersedes the original flat-gradient sky shader. It honors the same
     // uniform interface (u_sunDirection/u_moonDirection/u_sunIntensity/u_time)
     // plus defaulted u_atmosDensity/u_cloudCoverage/u_skyTint uniforms.
     m_skybox_shader =
         std::make_unique<Shader>((root_path / "res/shaders/skybox.vert").string().c_str(),
-                                 (root_path / "res/shaders/enhanced_skybox.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_skybox_shader ? m_skybox_shader->Id() : 0u, "shader.skybox");
+                                 (root_path / "res/shaders/skybox.frag").string().c_str());
     if (m_skybox_shader && m_skybox_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("skybox");
             layout && !m_skybox_shader->ValidateLayout(*layout)) {
@@ -55,8 +54,6 @@ void SkyboxPass::init_shader(const std::filesystem::path& root_path) {
     m_weather_shader =
         std::make_unique<Shader>((root_path / "res/shaders/ssao.vert").string().c_str(),
                                  (root_path / "res/shaders/weather_system.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_weather_shader ? m_weather_shader->Id() : 0u, "shader.weather_overlay");
     // NB: weather_system.frag declares gPosition but never samples it (stripped) ->
     // the registry entry excludes it, so this validates clean + non-vacuously.
     if (m_weather_shader && m_weather_shader->IsValid()) {
@@ -191,10 +188,11 @@ void SkyboxPass::init_geometry() {
     static_assert(sizeof(skyboxVertices) == 108 * sizeof(float), "skybox cube must be 36 vertices");
     glGenVertexArrays(1, &m_skybox_vao);
     glGenBuffers(1, &m_skybox_vbo);
-    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_skybox_vao, "skybox.vao");
-    PassGl::label_gl_object(GL_BUFFER, m_skybox_vbo, "skybox.vbo");
+
     glBindVertexArray(m_skybox_vao);
+    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_skybox_vao, "skybox.vao");
     glBindBuffer(GL_ARRAY_BUFFER, m_skybox_vbo);
+    PassGl::label_gl_object(GL_BUFFER, m_skybox_vbo, "skybox.vbo");
     glBufferData(GL_ARRAY_BUFFER, sizeof(skyboxVertices), &skyboxVertices, GL_STATIC_DRAW);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)nullptr);
@@ -333,7 +331,8 @@ void SkyboxPass::execute(const RenderContext& ctx,
         m_skybox_shader->setFloat("u_cloudShadowStrength", cloud.shadow_strength);
     }
 
-    //
+    // Twilight uniforms follow the sun elevation, adding a cool-to-warm glow only
+    // above astronomical twilight and handing over to the scattering dome in daylight.
     //  (defect 5) AURORA gate -- a deep-night-only strength from the sun's RAW
     //  elevation. u_skyDayFactor cannot separate dusk (sun on the horizon) from
     //  night (sun below), so derive the gate here: the sun must be clearly below
@@ -352,6 +351,8 @@ void SkyboxPass::execute(const RenderContext& ctx,
         // sun_up_factor >= -0.22 (dusk/twilight), full by -0.42 (deep night).
         const float aurora_strength = glm::smoothstep(-0.22f, -0.42f, sun_up_factor);
         m_skybox_shader->setFloat("u_auroraStrength", aurora_strength);
+        m_skybox_shader->setFloat("u_skyTwilight", SkyTwilightGlow(sun_up_factor));
+        m_skybox_shader->setFloat("u_skyTwilightWarmth", SkyTwilightWarmth(sun_up_factor));
 
         const auto weather =
             ResolveWeatherOverlayState(*ctx.weather_state, ctx.weather_type, ctx.weather_intensity);

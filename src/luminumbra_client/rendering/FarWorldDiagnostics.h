@@ -3,11 +3,51 @@
 #include "FarVolumeResidency.h"
 #include "FarWorldSelection.h"
 #include "world/FarWorldAuthorityProducer.h"
+#include <algorithm>
 #include <memory>
 #include <nlohmann/json_fwd.hpp>
 #include <optional>
+#include <string>
+#include <string_view>
 
 namespace Luminumbra::Rendering {
+const char* FarWorldRefusalName(FarWorldRefusal refusal) noexcept;
+// One binding attempt per world epoch; independent of per-frame selection refusal.
+struct FarLadderBindingReport {
+    bool enabled = false, attempted = false, attached = false, refused = false;
+    const char* refusal = FarWorldRefusalName(FarWorldRefusal::None);
+    std::string error;
+    std::uint64_t epoch = 0;
+    // A refused binding always names a real reason. None is not a refusal, so a
+    // caller that reaches here without one is reported as a host attach failure
+    // instead of the inconsistent `refused: true` with `refusal: None`.
+    void Refuse(FarWorldRefusal reason, std::string_view message) {
+        if (reason == FarWorldRefusal::None)
+            reason = FarWorldRefusal::HostAttachFailed;
+        attached = false;
+        refused = true;
+        refusal = FarWorldRefusalName(reason);
+        // Host errors are retained once, bounded to 255 bytes.
+        auto length = std::min(message.size(), std::size_t{255});
+        // Preserve a complete UTF-8 code point when truncating host text for JSON.
+        while (length < message.size() && length > 0 &&
+               (static_cast<unsigned char>(message[length]) & 0xc0u) == 0x80u) {
+            --length;
+        }
+        error.assign(message.substr(0, length));
+    }
+};
+
+// Configure refusals win; a host that cannot provide the authority source after a
+// successful Configure is HostAttachFailed. The host is asked only when Configure
+// succeeded.
+template<class AttachHost>
+FarWorldRefusal FarLadderBindingRefusal(FarWorldRefusal configured, AttachHost&& attach_host) {
+    if (configured != FarWorldRefusal::None)
+        return configured;
+    return attach_host() ? FarWorldRefusal::None : FarWorldRefusal::HostAttachFailed;
+}
+
 // Value storage only: no resource pointer, string, callback or growing container.
 // Included in the renderer's integration charge. Serialization allocates only
 // when a recorder/scenario explicitly requests an artifact, never at capture.
@@ -22,6 +62,13 @@ enum class FarWorldAuthorityKind {
     Session
 };
 struct FarWorldHandoffDiagnosticSnapshot;
+// Per-refresh measurements, absent until the refresh owner supplies them.
+// These counters are observations, never admission allowances or defaults.
+struct FarWorldRefreshWork {
+    std::uint64_t source_read_bytes = 0, source_copied_bytes = 0, source_decode_work = 0;
+    std::uint64_t capture_work = 0, admission_work = 0, admission_height_observations = 0;
+    double source_ms = 0;
+};
 struct FarWorldTileDiagnostic {
     World::FarBuildIdentity desired, built;
     World::FarVolumeCoverageIntent intent;
@@ -46,7 +93,9 @@ struct FarWorldDiagnosticSnapshot {
     FarWorldSelection selection;
     FarWorldAuthorityKind authority_kind = FarWorldAuthorityKind::Fixture;
     std::uint64_t serving_serial = 0, target_serial = 0, submitted_water_indices = 0;
+    std::uint64_t serving_committed_generation = 0, manifest_fingerprint = 0;
     bool latest_target_ready = false;
+    std::optional<FarWorldRefreshWork> refresh_work;
     World::FarWorldAuthorityProducer::FrozenResult source_failure;
     FarWorldSubmissionRefusal submission_refusal = FarWorldSubmissionRefusal::None;
     std::uint64_t world_epoch = 0, frame = 0, content_identity = 0, bake_generation = 0;
@@ -91,7 +140,6 @@ constexpr FarWorldSelection FarWorldSubmissionOverride(FarWorldSelection selecte
     return selected;
 }
 const char* FarWorldModeName(FarWorldMode mode) noexcept;
-const char* FarWorldRefusalName(FarWorldRefusal refusal) noexcept;
 const char* FarWorldSubmissionRefusalName(FarWorldSubmissionRefusal refusal) noexcept;
 // Total projection of typed producer errors; handoff refusals retain their exact enum.
 FarWorldRefusal

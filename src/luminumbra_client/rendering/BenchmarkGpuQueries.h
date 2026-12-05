@@ -1,6 +1,7 @@
 #pragma once
 
 #include "luminumbra_client/app/RenderMeasurement.h"
+#include "passes/PassGlHelpers.h"
 #include <glad/glad.h>
 
 namespace Luminumbra::Rendering {
@@ -11,8 +12,24 @@ struct GlBenchmarkTimestamps {
             glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits);
         return bits > 0 && glGenQueries && glDeleteQueries && glGetQueryObjectiv;
     }
+    // Width of the GL_TIMESTAMP counter; timestamps wrap modulo 2^width. Zero when unknown.
+    static unsigned counter_bits() {
+        GLint bits = 0;
+        if (glGetQueryiv)
+            glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits);
+        return bits > 0 ? static_cast<unsigned>(bits) : 0u;
+    }
     static void create(std::uint32_t* ids, std::size_t count) {
-        glGenQueries(static_cast<GLsizei>(count), ids);
+        // glCreateQueries materialises the objects so the labels below take effect;
+        // glGenQueries alone leaves them unlabelable until first use.
+        if (glCreateQueries) {
+            glCreateQueries(GL_TIMESTAMP, static_cast<GLsizei>(count), ids);
+        } else {
+            glGenQueries(static_cast<GLsizei>(count), ids);
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            PassGl::label_gl_object(GL_QUERY, ids[i], "gpu.timestamp");
+        }
     }
     static void destroy(const std::uint32_t* ids, std::size_t count) {
         glDeleteQueries(static_cast<GLsizei>(count), ids);

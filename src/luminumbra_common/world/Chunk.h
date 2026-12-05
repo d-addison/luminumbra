@@ -509,8 +509,18 @@ public:
     double water_mesh_min_y = -std::numeric_limits<double>::infinity();
     double water_mesh_max_y = std::numeric_limits<double>::infinity();
     bool water_mesh_inputs_captured = false;
+    // Render-only capture of the water cells around this column's grid (layout:
+    // MarchingCubes::WaterRingIndex). Adjacent chunks read each other's border
+    // cells here, so a shared edge gets one height. Empty (or NaN cells) keep the
+    // chunk's own cells for that corner.
+    std::vector<f32> water_mesh_ring_level;
+    std::vector<std::int32_t> water_mesh_ring_depth_mm;
     u64 water_mesh_owner_version = 0;
     ChunkID water_mesh_source_id = 0;
+    // Bumped when an adjacent column's shared border cells change. Publication
+    // still shows the dispatched mesh but keeps the wake until a later capture
+    // matches, like the content compare for this column's own source.
+    u64 water_mesh_ring_version = 0;
     // Cadence stamps are render-only, including when regional water stages them.
     u64 water_mesh_invalidation_version = 0;
 
@@ -576,6 +586,11 @@ private:
     const ChunkID m_id;
     void notify_lifecycle_change() const;
     std::atomic<ChunkState> m_state;
+    // Per-chunk binding fence; the queue itself is synchronized per index.
+    // Workers retain shared Chunk owners through state publication. Unbinding
+    // fences enqueue before eviction, and weak ownership permits index teardown.
+    mutable std::mutex m_lifecycle_mutex;
+    std::weak_ptr<ChunkLifecycleChanges> m_lifecycle_changes;
     std::atomic<bool> m_voxel_data_dirty{false};
     std::atomic<u8> m_sdf_provenance{static_cast<u8>(ChunkSdfProvenance::GeneratedCurrentParams)};
     std::atomic<u64> m_hash_revision{0};

@@ -40,6 +40,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace Luminumbra::Rendering {
+class CaptureVerdict;
+}
+
 namespace Luminumbra::Client::App {
 
 using Rendering::CaptureFeaturePolicy;
@@ -86,6 +90,8 @@ struct HudState {
     bool objectivesInit = false;
     std::string objHudSig;
     std::string farmHudSig;
+    // Document generation last observed by the cached HUD signatures.
+    std::uint64_t hudDocumentGeneration = 0;
     // Creature codex browse overlay (client-only). codexOpen toggles via the
     // ToggleCodex key; codexSig throttles re-population so rows are rebuilt
     // only when discovery changes.
@@ -135,6 +141,8 @@ struct OverlayState {
 // timeScale. See main_client.cpp's CLI parse for each flag's contract.
 struct CaptureModes {
     CaptureFeaturePolicy feature_policy;
+    // Borrowed from ClientRuntimeState; the owner outlives this render-only context.
+    Luminumbra::Rendering::CaptureVerdict* verdict = nullptr;
     // host_timescale-style engine time control (Source/GMod-like). 1.0 = real
     // time, 0 = paused, <1 slow-mo, >1 fast-forward. Render/client playback
     // rate: scales how many FIXED 30 Hz sim ticks run per real frame, NOT the
@@ -309,6 +317,12 @@ struct ForagerRenderState {
 struct ProfileFlyState {
     bool initialized = false;
     double start = 0.0;
+    // Measurement window: the first driven frame through the frame that closes the window.
+    // Slow frames inside it are logged without the general slow-frame cap.
+    bool completed = false;        // elapsed passed the requested duration
+    double elapsed = 0.0;          // seconds since start at the last driven frame
+    std::uint64_t frames = 0;      // frames attributed inside the window
+    std::uint64_t slow_frames = 0; // SLOWFRAME records logged inside the window
 };
 
 // One-time live-world dressing state. Skeleton and clip addresses remain

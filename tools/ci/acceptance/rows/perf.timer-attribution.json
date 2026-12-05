@@ -1,7 +1,7 @@
 {
   "id": "perf.timer-attribution",
   "source": "docs/distant-world.md#performance-measurement-contract",
-  "statement": "The software sample ring preserves frame identity when results are assigned directly out of order. GpuQueryRing with fake queries exercises delayed result collection and leaves unsupported GPU timings and incomplete pass timings unavailable. The query fixture uses identical durations for every frame; frame-distinct GPU-query attribution remains unproven. Water timing subzones remain nested in streaming. The source wiring regression checks bounded boot input batches, detached sampler ownership and owner publication after readiness and callback release. Registered native regressions cover Medium and High boot seed equivalence, mixed readiness, rejected dispatch and detached sampler lifetime; native execution remains required.",
+  "statement": "The software sample ring preserves frame identity when results are assigned directly out of order. GpuQueryRing with fake queries exercises delayed result collection and leaves unsupported GPU timings and incomplete pass timings unavailable. The query fixture uses identical durations for every frame; frame-distinct GPU-query attribution remains unproven. Water timing subzones remain nested in streaming. The source wiring regression checks bounded boot input batches, detached sampler ownership and owner publication after readiness and callback release. Registered native regressions cover Medium and High boot seed equivalence, mixed readiness, rejected dispatch and detached sampler lifetime; native execution remains required. Continuous GPU timing uses presentation boundaries for normal, boot and nested capture swaps, including cached and upload-drain frames; multiple renders fold into one row and skipped covered passes are not_run. Registered fake-backend regressions cover presentation counts, repeated passes, disabled and unsupported timing, aborted attempts and nonblocking exit; native execution remains required.",
   "status": "covered",
   "evidence": [
     {
@@ -11,6 +11,10 @@
     {
       "kind": "ctest",
       "ref": "RenderMeasurementGpuQueries"
+    },
+    {
+      "kind": "ctest",
+      "ref": "RenderReloadInterval"
     },
     {
       "kind": "ctest",
@@ -38,7 +42,8 @@
     },
     {
       "kind": "doc",
-      "ref": "docs/render-benchmark.md"
+      "ref": "docs/render-benchmark.md",
+      "detail": "Run-wide pass percentiles use a deterministic uniform reservoir of at most 65,536 values per pass; samples_not_stored counts values beyond capacity, including replacements. RenderReloadInterval registers regressions for shifted distributions, deterministic independent streams, capacity boundaries, discarded presentations and pending-ring ordering; native execution remains required. FrameAttributionWiringPython checks that all three capture failure branches discard their open presentation without draining or publishing it."
     }
   ]
 }

@@ -11,8 +11,10 @@
 //   * each pass is a true no-op when OFF (mode None / inactive mirror) -> target stays
 //     as cleared.
 #include "luminumbra_client/core/IsolationConfig.h"
+#include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/FarWorldReplayGl.h"
+#include "luminumbra_client/rendering/GBufferInstanceData.h"
 #include "luminumbra_client/rendering/Mesh.h"
 #include "luminumbra_client/rendering/RenderContext.h"
 #include "luminumbra_client/rendering/RenderPipeline.h"
@@ -26,6 +28,7 @@
 #include "luminumbra_client/rendering/passes/GlassOitPass.h"
 #include "luminumbra_client/rendering/passes/GroundDecalPass.h"
 #include "luminumbra_client/rendering/passes/LightingPass.h"
+#include "luminumbra_client/rendering/passes/LuminanceMeterPass.h"
 #include "luminumbra_client/rendering/passes/ParticlePass.h"
 #include "luminumbra_client/rendering/passes/PlantProcgenPass.h"
 #include "luminumbra_client/rendering/passes/ShadowPass.h"
@@ -36,6 +39,8 @@
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/GraphicsPresets.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <luminumbra/rendering/RenderView.h>
 #include <luminumbra/rendering/StaticScene.h>
@@ -50,13 +55,21 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <tuple>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -447,6 +460,219 @@ TEST(PassContext, FoliageKnownAndExternalEntriesAreEquivalentOnBothBackends) {
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+TEST(GBufferInstances, NewAndExistingBatchesRetryAbortedAppends) {
+    using namespace Luminumbra::Rendering;
+    struct Batch {
+        StaticPropStreamSelection selection;
+        std::vector<glm::mat4> matrices;
+        std::vector<glm::vec3> tints;
+    };
+    for (const bool existing : {false, true}) {
+        for (const bool matrix_written : {false, true}) {
+            std::unordered_map<std::uint64_t, Batch> batches;
+            if (existing) {
+                auto& previous = BeginStaticPropBatch(batches, 1);
+                ASSERT_TRUE(previous.selection.Select(2));
+                previous.matrices.emplace_back(1.0f);
+                previous.tints.emplace_back(1.0f);
+                previous.selection.Finish();
+                previous.selection.Begin();
+            }
+            auto& interrupted = BeginStaticPropBatch(batches, 1);
+            ASSERT_TRUE(interrupted.selection.Select(7));
+            interrupted.matrices.clear();
+            interrupted.tints.clear();
+            if (matrix_written)
+                interrupted.matrices.emplace_back(1.0f);
+            // Abort after selecting the ID, before either append or between
+            // the two appends. The next frame must rewrite both streams.
+            interrupted.selection.Begin();
+            auto& retry = BeginStaticPropBatch(batches, 1);
+            ASSERT_TRUE(retry.selection.Select(7));
+            retry.matrices.resize(retry.selection.size() - 1);
+            retry.tints.resize(retry.selection.size() - 1);
+            retry.matrices.emplace_back(2.0f);
+            retry.tints.emplace_back(0.5f);
+            EXPECT_TRUE(retry.selection.Finish());
+            ASSERT_EQ(retry.matrices.size(), 1u);
+            ASSERT_EQ(retry.tints.size(), 1u);
+            EXPECT_EQ(retry.matrices[0], glm::mat4(2.0f));
+            EXPECT_EQ(retry.tints[0], glm::vec3(0.5f));
+            retry.selection.Begin();
+            EXPECT_FALSE(BeginStaticPropBatch(batches, 1).selection.Select(7));
+            EXPECT_FALSE(retry.selection.Finish());
+            retry.selection.Begin();
+            EXPECT_TRUE(retry.selection.Finish()); // removal to an empty batch
+        }
+    }
+}
+
+TEST(GBufferInstances, TransformChangesRefreshCacheWithoutPopulationChanges) {
+    using namespace Luminumbra::Rendering;
+    namespace C = Luminumbra::Components;
+    entt::registry registry;
+    GBufferPass pass;
+    const auto entity = registry.create();
+    registry.emplace<C::TransformComponent>(entity).position = glm::vec3(0, -1000, 0);
+    registry.emplace<C::StaticMeshComponent>(entity).meshPath = "arrow";
+    EXPECT_EQ(pass.prepare_static_props(registry), 1u);
+    ASSERT_NE(pass.cached_static_prop_model(entity), nullptr);
+    EXPECT_EQ(glm::vec3((*pass.cached_static_prop_model(entity))[3]), glm::vec3(0, -1000, 0));
+    registry.patch<C::TransformComponent>(entity, [](auto& transform) {
+        transform.position = glm::vec3(2, 3, 4);
+        transform.rotation = glm::angleAxis(glm::radians(90.0f), glm::vec3(0, 1, 0));
+        transform.scale = glm::vec3(-2, 3, 4);
+    });
+    // Frozen replays must refuse pending changes without acknowledging them.
+    EXPECT_THROW(pass.prepare_static_props(registry, true), std::logic_error);
+    EXPECT_EQ(glm::vec3((*pass.cached_static_prop_model(entity))[3]), glm::vec3(0, -1000, 0));
+    EXPECT_EQ(registry.view<C::StaticMeshComponent>().size(), 1u);
+    EXPECT_EQ(pass.prepare_static_props(registry), 1u);
+    const auto& transform = registry.get<C::TransformComponent>(entity);
+    const glm::mat4 expected = glm::scale(glm::translate(glm::mat4(1), transform.position) *
+                                              glm::mat4_cast(transform.rotation),
+                                          transform.scale);
+    ASSERT_NE(pass.cached_static_prop_model(entity), nullptr);
+    EXPECT_EQ(*pass.cached_static_prop_model(entity), expected);
+    // The returned rebuild count is a visited-instance oracle. Repeated frames
+    // and edits to unrelated entities must never visit cached prop transforms.
+    const auto unrelated = registry.create();
+    registry.emplace<C::TransformComponent>(unrelated);
+    for (int frame = 0; frame < 64; ++frame) {
+        registry.patch<C::TransformComponent>(unrelated);
+        EXPECT_EQ(pass.prepare_static_props(registry), 0u);
+    }
+    EXPECT_EQ(pass.prepare_static_props(registry, true), 0u);
+    registry.remove<C::TransformComponent>(entity);
+    EXPECT_EQ(pass.prepare_static_props(registry), 0u);
+    EXPECT_EQ(pass.cached_static_prop_model(entity), nullptr);
+    registry.emplace<C::TransformComponent>(entity);
+    EXPECT_EQ(pass.prepare_static_props(registry), 1u);
+    registry.patch<C::StaticMeshComponent>(entity, [](auto& mesh) {
+        mesh.meshPath = "replacement";
+        mesh.materialId = 5;
+    });
+    EXPECT_EQ(pass.prepare_static_props(registry), 1u);
+    registry.remove<C::StaticMeshComponent>(entity);
+    registry.emplace<C::StaticMeshComponent>(unrelated);
+    EXPECT_EQ(pass.prepare_static_props(registry), 1u);
+    EXPECT_EQ(pass.cached_static_prop_model(entity), nullptr);
+    EXPECT_NE(pass.cached_static_prop_model(unrelated), nullptr);
+    registry.destroy(unrelated);
+    EXPECT_EQ(pass.prepare_static_props(registry), 0u);
+    EXPECT_EQ(pass.cached_static_prop_model(unrelated), nullptr);
+    registry.emplace<C::StaticMeshComponent>(entity);
+    EXPECT_EQ(pass.prepare_static_props(registry), 1u);
+    // Each pass tracks its own acknowledgement, and registry identity matters
+    // even when its population and revision happen to match another registry.
+    GBufferPass second_pass;
+    EXPECT_EQ(second_pass.prepare_static_props(registry), 1u);
+    EXPECT_EQ(pass.prepare_static_props(registry), 0u);
+    entt::registry replacement;
+    const auto replacement_entity = replacement.create();
+    replacement.emplace<C::StaticMeshComponent>(replacement_entity);
+    replacement.emplace<C::TransformComponent>(replacement_entity).position = glm::vec3(9);
+    EXPECT_EQ(pass.prepare_static_props(replacement), 1u);
+    ASSERT_NE(pass.cached_static_prop_model(replacement_entity), nullptr);
+    EXPECT_EQ(glm::vec3((*pass.cached_static_prop_model(replacement_entity))[3]), glm::vec3(9));
+}
+
+TEST(GBufferInstances, EmptyCachesAndBothRegistryLifetimesRemainValid) {
+    using namespace Luminumbra::Rendering;
+    namespace C = Luminumbra::Components;
+    GBufferPass survivor;
+    {
+        entt::registry registry;
+        EXPECT_THROW(survivor.prepare_static_props(registry, true), std::logic_error);
+        EXPECT_EQ(survivor.prepare_static_props(registry), 0u);
+        EXPECT_EQ(survivor.prepare_static_props(registry, true), 0u);
+        {
+            GBufferPass temporary;
+            EXPECT_EQ(temporary.prepare_static_props(registry), 0u);
+        }
+        const auto entity = registry.create();
+        registry.emplace<C::StaticMeshComponent>(entity);
+        registry.emplace<C::TransformComponent>(entity);
+        EXPECT_EQ(survivor.prepare_static_props(registry), 1u);
+    }
+    entt::registry replacement;
+    EXPECT_EQ(survivor.prepare_static_props(replacement), 0u);
+    EXPECT_EQ(survivor.prepare_static_props(replacement, true), 0u);
+}
+
+TEST(GBufferInstances, OffCentreSkinnedSphereUsesDrawRotationAndAbsoluteScale) {
+    using namespace Luminumbra::Rendering;
+    glm::vec4 planes[6];
+    std::fill_n(planes, 6, glm::vec4(0, 0, 0, 1));
+    planes[0] = glm::vec4(1, 0, 0, 0); // visible half-space: x >= 0
+    const glm::vec4 local_sphere(0, 0, 2, 0.25f);
+    for (const float axis_scale : {-4.0f, 4.0f}) {
+        const auto rotation = glm::mat4_cast(
+            glm::angleAxis(glm::radians(axis_scale < 0 ? -90.0f : 90.0f), glm::vec3(0, 1, 0)));
+        glm::mat4 model =
+            glm::scale(glm::translate(glm::mat4(1), glm::vec3(-8.5f, 0, 0)) * rotation,
+                       glm::vec3(1, 2, axis_scale));
+        const auto sphere = TransformInstanceSphere(model, local_sphere, 1.5f);
+        EXPECT_NEAR(sphere.x, -0.5f, 0.00001f);
+        EXPECT_FLOAT_EQ(sphere.w, 1.5f);
+        EXPECT_FALSE(InstanceSphereCulled(sphere, planes));
+        // The old centre (translation + local offset) would reject this draw.
+        EXPECT_TRUE(InstanceSphereCulled(glm::vec4(-8.5f, 0, 2, 1.5f), planes));
+        model[3].x -= 3.0f;
+        EXPECT_TRUE(
+            InstanceSphereCulled(TransformInstanceSphere(model, local_sphere, 1.5f), planes));
+    }
+    glm::mat4 collapsed(1.0f);
+    collapsed = glm::scale(collapsed, glm::vec3(0));
+    EXPECT_EQ(TransformInstanceSphere(collapsed, local_sphere, 1.5f), glm::vec4(0));
+    EXPECT_FALSE(InstanceSphereCulled(glm::vec4(-1, 0, 0, 1), planes)); // tangent
+    EXPECT_TRUE(InstanceSphereCulled(glm::vec4(-1.01f, 0, 0, 1), planes));
+    for (glm::length_t axis = 0; axis < 3; ++axis) {
+        glm::vec3 scale(0.5f);
+        scale[axis] = -4.0f;
+        EXPECT_FLOAT_EQ(InstanceAxisScale(glm::scale(glm::mat4(1), scale)), 4.0f);
+    }
+}
+
+// Movement must invalidate both the spatial bounds (underground -> visible)
+// and retained selection bytes (visible -> another visible pose).
+void ExpectGBufferMovementInvalidatesCaches(auto& pass,
+                                            auto& ctx,
+                                            auto& camera,
+                                            glm::vec4 (&planes)[6],
+                                            entt::registry& entities,
+                                            auto& input,
+                                            const auto& readback) {
+    using namespace Luminumbra::Rendering;
+    constexpr unsigned extent = 32;
+    planes[0] = glm::vec4(0, 1, 0, 2);
+    for (const auto mode : {FarWorldMode::Legacy, FarWorldMode::Ladder}) {
+        camera.SelectFarWorldPlane(mode);
+        ctx.far_world_ladder = mode == FarWorldMode::Ladder;
+        ctx.gbuffer_projection = camera.GetProjectionMatrix(extent, extent);
+        input.far_selection = SelectFarWorld(mode, FarWorldPurpose::World, FarWorldRefusal::None);
+        for (const float height : {-1000.0f, 0.0f, 0.25f}) {
+            for (const auto entity : entities.view<Luminumbra::Components::StaticMeshComponent>()) {
+                entities.patch<Luminumbra::Components::TransformComponent>(
+                    entity, [height](auto& transform) { transform.position.y = height; });
+            }
+            pass.execute_external(ctx, entities, input);
+            const auto data = readback();
+            const auto depth_begin = data.begin() + extent * extent * 20;
+            const auto covered =
+                std::count_if(depth_begin, data.end(), [](float depth) { return depth > 0; });
+            EXPECT_EQ(covered > 0, height >= 0);
+            EXPECT_EQ(pass.static_prop_work().instances, height >= 0 ? 2u : 0u);
+            if (height >= 0) {
+                glm::mat4 uploaded(0);
+                glGetNamedBufferSubData(
+                    pass.instance_matrix_vbo(), 0, sizeof(uploaded), glm::value_ptr(uploaded));
+                EXPECT_FLOAT_EQ(uploaded[3].y, height);
+            }
+        }
+    }
+}
+
 TEST(PassContext, GBufferKnownAndExternalEntriesAreEquivalentOnBothBackends) {
     HiddenGlContext gl;
     ASSERT_TRUE(gl.ready()) << gl.error();
@@ -570,6 +796,9 @@ TEST(PassContext, GBufferKnownAndExternalEntriesAreEquivalentOnBothBackends) {
             }
         }
     }
+    ctx.frozen_replay = false;
+    isolation.layer_mask = SH::IsolationLayer::All;
+    ExpectGBufferMovementInvalidatesCaches(pass, ctx, camera, planes, entities, input, readback);
     // Invalid authored input refuses before changing state or any target attachment.
     auto authored = std::make_shared<StaticDrawSnapshot>();
     authored->draws.emplace_back();
@@ -1186,6 +1415,621 @@ TEST(PassContext, ShadowCascadesDiscardPreviousFrameDepth) {
     pass.destroy_shadow_map(registry);
 }
 
+TEST(PassContext, ShadowTreeCasterPresetGate) {
+    using luminumbra::core::GraphicsPreset;
+    using Luminumbra::Rendering::TreeCastersForPreset;
+    static_assert(!TreeCastersForPreset(GraphicsPreset::Low));
+    static_assert(TreeCastersForPreset(GraphicsPreset::Medium));
+    static_assert(TreeCastersForPreset(GraphicsPreset::High));
+    static_assert(TreeCastersForPreset(GraphicsPreset::Ultra));
+    EXPECT_FALSE(TreeCastersForPreset(GraphicsPreset::Low));
+    EXPECT_TRUE(TreeCastersForPreset(GraphicsPreset::Medium));
+    EXPECT_TRUE(TreeCastersForPreset(GraphicsPreset::High));
+    EXPECT_TRUE(TreeCastersForPreset(GraphicsPreset::Ultra));
+}
+
+TEST(PassContext, ShadowTreeCasterLeafCardCastsDappledShadowAndRespectsGates) {
+    HiddenGlContext gl;
+    if (!gl.ready()) {
+        GTEST_SKIP() << gl.error();
+    }
+    using namespace Luminumbra::Rendering;
+    RenderResourceRegistry registry;
+    ShadowPass pass;
+    constexpr int resolution = 16;
+    constexpr int layerPixels = resolution * resolution;
+    pass.shadow_map().resolution = resolution;
+    pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    ASSERT_TRUE(pass.init_shadow_map(registry));
+    auto mesh = MeshLoader::CreateFromArrays({{{-.5f, -.5f, 0}, {0, 0, 1}, {0, 0}},
+                                              {{.5f, -.5f, 0}, {0, 0, 1}, {1, 0}},
+                                              {{.5f, .5f, 0}, {0, 0, 1}, {1, 1}},
+                                              {{-.5f, .5f, 0}, {0, 0, 1}, {0, 1}}},
+                                             {0, 1, 2, 2, 3, 0});
+    ASSERT_NE(mesh, nullptr);
+    GLuint matrixVbo = 0, texture = 0;
+    glGenBuffers(1, &matrixVbo);
+    glGenTextures(1, &texture);
+    struct Cleanup {
+        ShadowPass& pass;
+        RenderResourceRegistry& registry;
+        GLuint matrix_vbo;
+        GLuint texture;
+        ~Cleanup() {
+            glDeleteBuffers(1, &matrix_vbo);
+            glDeleteTextures(1, &texture);
+            pass.destroy_shadow_map(registry);
+        }
+    } cleanup{pass, registry, matrixVbo, texture};
+    glm::mat4 model(1.0f);
+    glBindVertexArray(mesh->vao);
+    glBindBuffer(GL_ARRAY_BUFFER, matrixVbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(model), glm::value_ptr(model), GL_STATIC_DRAW);
+    for (GLuint column = 0; column < 4; ++column) {
+        glEnableVertexAttribArray(3 + column);
+        glVertexAttribPointer(3 + column,
+                              4,
+                              GL_FLOAT,
+                              GL_FALSE,
+                              sizeof(glm::mat4),
+                              reinterpret_cast<void*>(sizeof(glm::vec4) * column));
+        glVertexAttribDivisor(3 + column, 1);
+    }
+    glBindVertexArray(0);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+    const std::array<unsigned char, 8> pixels{255, 255, 255, 255, 255, 255, 255, 0};
+    glTexImage3D(
+        GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 2, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    std::array<int, ShadowMap::CASCADE_COUNT> casterCalls{};
+    int terrainCalls = 0;
+    int alphaTest = 2;
+    const auto drawCaster = [&](Shader& caster, int cascade) {
+        ASSERT_GE(cascade, 0);
+        ASSERT_LT(cascade, kTreeCasterCascades);
+        ++casterCalls[static_cast<std::size_t>(cascade)];
+        caster.setInt("u_alphaTest", alphaTest);
+        caster.setInt("u_albedoLayer", 0);
+        caster.setFloat("u_windStrength", 0.0f);
+        caster.setFloat("u_time", 0.0f);
+        glDisable(GL_CULL_FACE);
+        glBindVertexArray(mesh->vao);
+        glDrawElementsInstanced(GL_TRIANGLES, 6, GL_UNSIGNED_INT, nullptr, 1);
+        glBindVertexArray(0);
+    };
+    pass.set_tree_caster_draw(drawCaster);
+    ShadowPassInput input;
+    input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT, glm::mat4(1.0f));
+    input.submit_terrain = [&](const glm::vec4*) {
+        ++terrainCalls;
+        GLint program = 0, face = 0, depth = 0, clip = 0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        glGetIntegerv(GL_CULL_FACE_MODE, &face);
+        glGetIntegerv(GL_DEPTH_FUNC, &depth);
+        glGetIntegerv(GL_CLIP_DEPTH_MODE, &clip);
+        EXPECT_EQ(static_cast<GLuint>(program), pass.shader()->Id());
+        EXPECT_EQ(face, GL_FRONT);
+        EXPECT_EQ(glIsEnabled(GL_CULL_FACE), GL_TRUE);
+        EXPECT_EQ(depth, GL_LESS);
+        EXPECT_EQ(clip, GL_NEGATIVE_ONE_TO_ONE);
+        return TerrainSubmitStats{};
+    };
+    RenderContext ctx;
+    std::array<float, layerPixels * ShadowMap::CASCADE_COUNT> depths{};
+    const auto runFrame = [&](bool expectCasters) {
+        casterCalls.fill(0);
+        terrainCalls = 0;
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_BACK);
+        pass.execute_external(ctx, input);
+        EXPECT_EQ(terrainCalls, ShadowMap::CASCADE_COUNT);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, pass.shadow_map().depth_texture_array);
+        glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT, GL_FLOAT, depths.data());
+        // Reading the depth array replaced unit 3's alpha texture binding.
+        glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        for (int cascade = 0; cascade < ShadowMap::CASCADE_COUNT; ++cascade) {
+            SCOPED_TRACE(cascade);
+            const bool casts = expectCasters && cascade < kTreeCasterCascades;
+            EXPECT_EQ(casterCalls[static_cast<std::size_t>(cascade)], casts ? 1 : 0);
+            const auto begin = depths.begin() + cascade * layerPixels;
+            if (!casts) {
+                EXPECT_TRUE(
+                    std::all_of(begin, begin + layerPixels, [](float d) { return d == 1.0f; }));
+            } else if (alphaTest == 2) {
+                EXPECT_LT(begin[8 * resolution + 8], 1.0f);
+                EXPECT_FLOAT_EQ(begin[4 * resolution + 4], 1.0f);
+                EXPECT_FLOAT_EQ(begin[0], 1.0f);
+            } else if (alphaTest == 3) {
+                EXPECT_LT(begin[8 * resolution + 5], 1.0f);
+                EXPECT_FLOAT_EQ(begin[8 * resolution + 10], 1.0f);
+            } else {
+                EXPECT_LT(begin[8 * resolution + 5], 1.0f);
+                EXPECT_LT(begin[8 * resolution + 10], 1.0f);
+            }
+        }
+    };
+    EXPECT_FALSE(pass.tree_casters_enabled());
+    runFrame(false);
+    pass.set_tree_casters_enabled(true);
+    runFrame(true);
+    alphaTest = 3;
+    runFrame(true);
+    alphaTest = 0;
+    runFrame(true);
+    ctx.frozen_replay = true;
+    runFrame(false);
+    ctx.frozen_replay = false;
+    pass.set_tree_casters_enabled(false);
+    runFrame(false);
+    pass.set_tree_casters_enabled(true);
+    pass.set_cascade_update_intervals({1, 2, 8, 8});
+    input.frame_index = 101;
+    runFrame(true);
+    alphaTest = 3;
+    input.frame_index = 102;
+    casterCalls.fill(0);
+    terrainCalls = 0;
+    pass.execute_external(ctx, input);
+    EXPECT_EQ(terrainCalls, 1);
+    EXPECT_EQ(casterCalls, (std::array<int, ShadowMap::CASCADE_COUNT>{1, 0, 0, 0}));
+    glBindTexture(GL_TEXTURE_2D_ARRAY, pass.shadow_map().depth_texture_array);
+    glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT, GL_FLOAT, depths.data());
+    glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+    EXPECT_FLOAT_EQ(depths[8 * resolution + 10], 1.0f);
+    EXPECT_LT(depths[layerPixels + 8 * resolution + 10], 1.0f)
+        << "a skipped cascade retains its previous opaque caster depth";
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    ASSERT_TRUE(pass.caster_shader()->Reload());
+    pass.on_shader_reload("shadow_caster", true);
+    ++input.frame_index;
+    runFrame(true);
+    // Disabling the feature invalidates amortised layers so old casters disappear immediately.
+    pass.set_tree_casters_enabled(false);
+    runFrame(false);
+    // A missing callback leaves the terrain-only path intact.
+    pass.set_tree_casters_enabled(true);
+    pass.set_tree_caster_draw({});
+    runFrame(false);
+    ASSERT_NE(pass.caster_shader(), nullptr);
+    EXPECT_TRUE(pass.caster_shader()->IsValid());
+    pass.reset_shader();
+    EXPECT_EQ(pass.caster_shader(), nullptr);
+}
+
+TEST(PassContext, ShadowCasterReloadInvalidatesOnlySuccessfulCasterSwaps) {
+    using namespace Luminumbra::Rendering;
+    ShadowCascadeSchedule schedule;
+    schedule.set_intervals({8, 8, 8, 8});
+    ShadowCascadeSchedule::Inputs input;
+    const auto all = ShadowCascadeSchedule::Mask{true, true, true, true};
+    EXPECT_EQ(schedule.plan(input), all);
+    input.frame_index = 1;
+    EXPECT_NE(schedule.plan(input), all);
+    for (const auto* name : {"shadow", "shadow_tint", "gbuffer", "unknown", ""}) {
+        InvalidateShadowScheduleAfterReload(schedule, name, true);
+        EXPECT_FALSE(schedule.refresh_pending());
+        EXPECT_NE(schedule.plan(input), all);
+    }
+    InvalidateShadowScheduleAfterReload(schedule, "shadow_caster", false);
+    EXPECT_FALSE(schedule.refresh_pending());
+    EXPECT_NE(schedule.plan(input), all);
+    InvalidateShadowScheduleAfterReload(schedule, "shadow_caster", true);
+    EXPECT_TRUE(schedule.refresh_pending());
+    ++input.frame_index;
+    EXPECT_EQ(schedule.plan(input), all);
+    ++input.frame_index;
+    EXPECT_NE(schedule.plan(input), all);
+}
+
+TEST(PassContext, ShadowTreeCasterContentOrderWinsAcrossDenseForestPermutations) {
+    using namespace Luminumbra::Rendering;
+    using namespace Luminumbra::Components;
+    constexpr std::size_t count = GBufferPass::kTreeCasterCandidateBudget + 1024;
+    constexpr std::size_t selectedCount =
+        GBufferPass::kTreeCasterInstanceBudget / kTreeCasterCascades;
+    std::vector<glm::vec3> forest;
+    forest.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const float radius = 1.0f + static_cast<float>(i % 32);
+        // Equal horizontal distances, distinct transforms, including both sides of the camera.
+        forest.emplace_back(i % 2 == 0 ? radius : -radius, static_cast<float>(i), 0.0f);
+    }
+    Camera camera({0, 0, 0}, {0, 1, 0}, -90, 0);
+    RenderContext ctx;
+    ctx.camera = &camera;
+    const auto reads = MeshLoader::file_read_count();
+    for (const std::size_t population : {selectedCount + 1, count}) {
+        auto expectedPopulation = forest;
+        expectedPopulation.resize(population);
+        std::sort(
+            expectedPopulation.begin(), expectedPopulation.end(), [](const auto& a, const auto& b) {
+                const double da = double{a.x} * a.x + double{a.z} * a.z;
+                const double db = double{b.x} * b.x + double{b.z} * b.z;
+                return da != db ? da < db : std::tie(a.x, a.y, a.z) < std::tie(b.x, b.y, b.z);
+            });
+        expectedPopulation.resize(selectedCount);
+        for (std::size_t permutation = 0; permutation < 3; ++permutation) {
+            GBufferPass pass;
+            auto mesh = std::make_unique<Mesh>();
+            mesh->indexCount = 3; // CPU-only resident metadata: no GL names allocated.
+            pass.register_cached_mesh("procgen://tree_selection_leaf", std::move(mesh));
+            entt::registry registry;
+            for (std::size_t i = 0; i < population; ++i) {
+                const auto index = permutation == 0   ? i
+                                   : permutation == 1 ? population - 1 - i
+                                                      : (i + population / 2) % population;
+                const auto entity = registry.create();
+                registry.emplace<TransformComponent>(entity).position = forest[index];
+                registry.emplace<StaticMeshComponent>(entity).meshPath =
+                    "procgen://tree_selection_leaf";
+            }
+            for (int repeat = 0; repeat < 3; ++repeat) {
+                pass.prepare_shadow_casters(ctx, registry, false);
+                EXPECT_EQ(pass.shadow_caster_positions(), expectedPopulation);
+                EXPECT_LE(pass.shadow_caster_prepared_visits(),
+                          GBufferPass::kTreeCasterCandidateBudget);
+                EXPECT_EQ(pass.shadow_caster_positions().size(), selectedCount);
+            }
+        }
+    }
+    EXPECT_EQ(MeshLoader::file_read_count(), reads);
+}
+
+TEST(PassContext, ShadowTreeCasterWorkCutoffAndResidentFallbacks) {
+    using namespace Luminumbra::Rendering;
+    using namespace Luminumbra::Components;
+    GBufferPass pass;
+    Camera camera({0, 0, 0}, {0, 1, 0}, -90, 0);
+    RenderContext ctx;
+    ctx.camera = &camera;
+    entt::registry registry;
+    const auto add = [&](const char* path, const glm::vec3& position, std::uint32_t material = 0) {
+        const auto entity = registry.create();
+        registry.emplace<TransformComponent>(entity).position = position;
+        auto& component = registry.emplace<StaticMeshComponent>(entity);
+        component.meshPath = path;
+        component.materialId = material;
+        return entity;
+    };
+    const auto resident = [&](const char* path, std::uint32_t indices = 3) {
+        auto mesh = std::make_unique<Mesh>();
+        mesh->indexCount = indices;
+        pass.register_cached_mesh(path, std::move(mesh));
+    };
+    const auto reads = MeshLoader::file_read_count();
+    pass.prepare_shadow_casters(ctx, registry, false);
+    EXPECT_TRUE(pass.shadow_caster_positions().empty());
+    EXPECT_EQ(pass.shadow_caster_prepared_visits(), 0u);
+    resident("procgen://tree_resident_leaf.lod1");
+    // Missing selected LOD0 uses an already resident LOD1, without a load/request.
+    const auto tree = add("procgen://tree_resident_leaf", {1, 0, 0});
+    add("procgen://ordinary_prop", {0, 0, 0});
+    add("procgen://tree_unresolved", {0, 0, 0});
+    add("procgen://tree_resident_leaf", {40, 0, 0});
+    add("procgen://tree_resident_leaf", {40.01f, 0, 0});
+    add("procgen://tree_resident_leaf", {std::numeric_limits<float>::quiet_NaN(), 0, 0});
+    pass.prepare_shadow_casters(ctx, registry, false);
+    EXPECT_EQ(pass.shadow_caster_positions(), (std::vector<glm::vec3>{{1, 0, 0}, {40, 0, 0}}));
+    registry.destroy(tree);
+    pass.prepare_shadow_casters(ctx, registry, false);
+    EXPECT_EQ(pass.shadow_caster_positions(), (std::vector<glm::vec3>{{40, 0, 0}}));
+    camera.Position.x = std::numeric_limits<float>::infinity();
+    pass.prepare_shadow_casters(ctx, registry, false);
+    EXPECT_TRUE(pass.shadow_caster_positions().empty());
+    camera.Position.x = 0;
+    ctx.camera = nullptr;
+    pass.prepare_shadow_casters(ctx, registry, false);
+    EXPECT_TRUE(pass.shadow_caster_positions().empty());
+    ctx.camera = &camera;
+    registry.clear();
+    resident("procgen://tree_oversized", std::numeric_limits<std::uint32_t>::max());
+    add("procgen://tree_oversized", {0, 0, 0});
+    for (std::size_t i = 0; i < GBufferPass::kTreeCasterCandidateBudget + 1; ++i)
+        add("procgen://tree_unresolved", {1, static_cast<float>(i), 0});
+    add("procgen://tree_resident_leaf", {2, 0, 0});
+    pass.prepare_shadow_casters(ctx, registry, false);
+    EXPECT_TRUE(pass.shadow_caster_positions().empty());
+    EXPECT_EQ(pass.shadow_caster_prepared_visits(), GBufferPass::kTreeCasterCandidateBudget);
+    registry.clear();
+    for (std::uint32_t i = 0; i < GBufferPass::kTreeCasterGroupBudget + 20; ++i)
+        add("procgen://tree_resident_leaf", {static_cast<float>(i) / 10.0f, 0, 0}, i);
+    pass.prepare_shadow_casters(ctx, registry, false);
+    ASSERT_EQ(pass.shadow_caster_positions().size(), GBufferPass::kTreeCasterGroupBudget);
+    EXPECT_EQ(pass.shadow_caster_positions().back(), glm::vec3(25.5f, 0, 0));
+    EXPECT_LE(pass.shadow_caster_prepared_visits(), GBufferPass::kTreeCasterCandidateBudget);
+    EXPECT_EQ(MeshLoader::file_read_count(), reads);
+    EXPECT_FALSE(pass.has_cached_mesh("procgen://tree_unresolved"));
+    EXPECT_FALSE(pass.has_cached_mesh("procgen://tree_resident_leaf.lod2"));
+}
+
+TEST(PassContext, ShadowTreeCasterSupportAndCacheChangesApplyOutsideTheView) {
+    using namespace Luminumbra;
+    using namespace Luminumbra::Rendering;
+    using namespace Luminumbra::Components;
+    GBufferPass pass;
+    auto mesh = std::make_unique<Mesh>();
+    mesh->indexCount = 3;
+    const char* path = "procgen://bush_tree_support_leaf";
+    pass.register_cached_mesh(path, std::move(mesh));
+    entt::registry registry;
+    const auto entity = registry.create();
+    registry.emplace<TransformComponent>(entity).position = {1, 1, 1};
+    registry.emplace<StaticMeshComponent>(entity).meshPath = path;
+    Camera camera({0, 1, 0}, {0, 1, 0}, -90, 0);
+    RenderContext ctx;
+    ctx.camera = &camera;
+    const auto expectCount = [&](std::size_t count) {
+        pass.prepare_shadow_casters(ctx, registry, false);
+        EXPECT_EQ(pass.shadow_caster_positions().size(), count);
+    };
+    expectCount(1); // No support owner: retain generated dressing.
+    Systems::TerrainGenParams params;
+    params.biomes_enabled = params.structures_enabled = params.hydro_enabled = false;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
+    ctx.world_system = &world;
+    expectCount(1); // Unstreamed support is unknown.
+    auto chunk = std::make_shared<Chunk>(IVec3(0));
+    chunk->set_state(ChunkState::Ready);
+    ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+    expectCount(1); // No authoritative SDF yet.
+    chunk->sdf_data.assign(1, 2.0f);
+    chunk->mark_voxel_data_dirty();
+    expectCount(1); // Partial support is unknown too.
+    chunk->sdf_data.assign(17u * 17u * 17u, 2.0f);
+    chunk->mark_voxel_data_dirty();
+    expectCount(0); // Complete edited air removes the anchored tree.
+    std::fill(chunk->sdf_data.begin(), chunk->sdf_data.end(), -2.0f);
+    chunk->mark_voxel_data_dirty();
+    expectCount(1); // Revision change restores it without a registry change.
+    ctx.frozen_replay = true;
+    expectCount(0);
+    ctx.frozen_replay = false;
+    expectCount(1);
+    registry.patch<StaticMeshComponent>(
+        entity, [](auto& component) { component.meshPath = "procgen://ordinary_prop"; });
+    expectCount(0); // Same population, changed classification.
+}
+
+TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
+    HiddenGlContext gl;
+    if (!gl.ready()) {
+        GTEST_SKIP() << gl.error();
+    }
+    using namespace Luminumbra::Rendering;
+    using namespace Luminumbra::Components;
+    RenderResourceRegistry resources;
+    GBufferPass pass;
+    pass.init_geometry_shader(LUMINUMBRA_SOURCE_ROOT);
+    pass.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
+    pass.init_skinned_mesh(LUMINUMBRA_SOURCE_ROOT);
+    pass.init_gbuffer(resources, 16, 16);
+    const GLuint material = MakeFloatTexture(1, 1, {.2f, .6f, .9f, 1});
+    GLuint array = 0, query = 0;
+    glGenTextures(1, &array);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, array);
+    const std::array<unsigned char, 4> white{255, 255, 255, 255};
+    glTexImage3D(
+        GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white.data());
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glGenQueries(1, &query);
+    struct Cleanup {
+        GBufferPass& pass;
+        RenderResourceRegistry& resources;
+        GLuint material;
+        GLuint array;
+        GLuint query;
+        ~Cleanup() {
+            glDisable(GL_RASTERIZER_DISCARD);
+            glDeleteQueries(1, &query);
+            glDeleteTextures(1, &array);
+            glDeleteTextures(1, &material);
+            pass.destroy_gbuffer(resources);
+            pass.destroy_instanced_static_mesh();
+            pass.destroy_skinned_mesh();
+        }
+    } cleanup{pass, resources, material, array, query};
+    for (const char* key : {"procgen://tree_shadow_leaf",
+                            "procgen://tree_shadow_bark",
+                            "procgen://bush_shadow",
+                            "procgen://prop_shadow"}) {
+        auto mesh = MeshLoader::CreateFromArrays({{{-.5f, -.5f, 0}, {0, 0, 1}, {0, 0}},
+                                                  {{.5f, -.5f, 0}, {0, 0, 1}, {1, 0}},
+                                                  {{0, .5f, 0}, {0, 0, 1}, {.5f, 1}}},
+                                                 {0, 1, 2});
+        ASSERT_NE(mesh, nullptr);
+        pass.register_cached_mesh(key, std::move(mesh));
+    }
+    Shader caster((std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "res/shaders/shadow_map.vert")
+                      .string()
+                      .c_str(),
+                  (std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "res/shaders/shadow_map.frag")
+                      .string()
+                      .c_str(),
+                  {},
+                  {"LUMIN_SHADOW_CASTER 1"});
+    ASSERT_TRUE(caster.IsValid());
+    entt::registry entities;
+    Camera camera({0, 0, 0}, {0, 1, 0}, -90, 0);
+    glm::vec4 planes[6];
+    std::fill_n(planes, 6, glm::vec4(0, 0, 0, 1));
+    Luminumbra::Client::ScenarioHarness::IsolationConfig isolation;
+    RenderContext ctx;
+    ctx.camera = &camera;
+    ctx.registry = &resources;
+    ctx.screen_width = ctx.screen_height = 16;
+    ctx.frustum_planes = planes;
+    ctx.isolation = &isolation;
+    ctx.material_lut = TextureHandle{material};
+    GBufferPassInput input;
+    input.root_path = LUMINUMBRA_SOURCE_ROOT;
+    input.submit_terrain_chunks = [](const glm::vec4(&)[6]) {
+        return TerrainSubmitStats{};
+    };
+    input.submit_ladder = [](const FarWorldPrepareDraw&) {
+        return FarWorldSubmitStats{};
+    };
+    StaticModelTex authored;
+    authored.albedoLayer = 0;
+    authored.alphaTest = true;
+    authored.doubleSided = true;
+    bool useAuthored = false;
+    input.static_model_tex = [&](const std::string&) -> const StaticModelTex* {
+        return useAuthored ? &authored : nullptr;
+    };
+    GBufferPass::ShadowCasterView view{.camera_position = glm::vec3(0),
+                                       .time_seconds = 42.25f,
+                                       .cascade = 0,
+                                       .static_model_texture_array = 0,
+                                       .static_model_tex = input.static_model_tex};
+    const auto populate = [&](const char* key, std::size_t count, const glm::vec3& position) {
+        entities.clear();
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto entity = entities.create();
+            entities.emplace<TransformComponent>(entity).position = position;
+            entities.emplace<StaticMeshComponent>(entity).meshPath = key;
+        }
+        input.static_model_texture_array = view.static_model_texture_array;
+        glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+        glCullFace(GL_BACK);
+        const auto stats = pass.execute_external(ctx, entities, input);
+        EXPECT_EQ(stats.invalid_program_refusals, 0u);
+        pass.prepare_shadow_casters(ctx, entities, input.tree_impostor_enabled);
+    };
+    const auto countCasters = [&] {
+        caster.use();
+        caster.setMat4("u_lightSpaceMatrix", glm::mat4(1));
+        glEnable(GL_RASTERIZER_DISCARD);
+        glBeginQuery(GL_PRIMITIVES_GENERATED, query);
+        pass.draw_shadow_casters(caster, view);
+        glEndQuery(GL_PRIMITIVES_GENERATED);
+        glDisable(GL_RASTERIZER_DISCARD);
+        GLuint primitives = 0;
+        glGetQueryObjectuiv(query, GL_QUERY_RESULT, &primitives);
+        EXPECT_EQ(primitives, pass.shadow_caster_work().submitted_instances);
+        EXPECT_LE(pass.shadow_caster_work().submitted_instances,
+                  GBufferPass::kTreeCasterInstanceBudget / kTreeCasterCascades);
+        EXPECT_LE(pass.shadow_caster_work().candidate_visits,
+                  GBufferPass::kTreeCasterCandidateBudget);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return primitives;
+    };
+    const auto expectMaterial = [&](int alpha, float wind) {
+        GLint actualAlpha = -1, actualLayer = -2;
+        GLfloat actualWind = -1, actualTime = -1;
+        glGetUniformiv(caster.Id(), glGetUniformLocation(caster.Id(), "u_alphaTest"), &actualAlpha);
+        glGetUniformiv(
+            caster.Id(), glGetUniformLocation(caster.Id(), "u_albedoLayer"), &actualLayer);
+        glGetUniformfv(
+            caster.Id(), glGetUniformLocation(caster.Id(), "u_windStrength"), &actualWind);
+        glGetUniformfv(caster.Id(), glGetUniformLocation(caster.Id(), "u_time"), &actualTime);
+        EXPECT_EQ(actualAlpha, alpha);
+        EXPECT_EQ(actualLayer,
+                  useAuthored && view.static_model_texture_array != 0 ? authored.albedoLayer : -1);
+        EXPECT_FLOAT_EQ(actualWind, wind);
+        EXPECT_FLOAT_EQ(actualTime, view.time_seconds);
+    };
+    const auto expectCoverage = [&](bool covered) {
+        caster.use();
+        caster.setMat4("u_lightSpaceMatrix", glm::translate(glm::mat4(1), glm::vec3(0, 0, 3)));
+        glBindFramebuffer(GL_FRAMEBUFFER, pass.gbuffer().fbo_id);
+        glViewport(0, 0, 16, 16);
+        glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+        glDepthFunc(GL_LESS);
+        glClearDepth(1.0);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        pass.draw_shadow_casters(caster, view);
+        float depth = 1.0f;
+        glReadPixels(8, 8, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+        EXPECT_EQ(depth < 1.0f, covered);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    };
+    populate("procgen://tree_shadow_leaf", 0, {0, 0, -3});
+    EXPECT_EQ(countCasters(), 0u);
+    for (const char* key : {"procgen://bush_shadow", "procgen://prop_shadow"}) {
+        populate(key, 1, {0, 0, -3});
+        EXPECT_EQ(countCasters(), 0u);
+    }
+    populate("procgen://tree_shadow_leaf", 1, {0, 0, -3});
+    EXPECT_EQ(countCasters(), 1u);
+    expectMaterial(2, .85f);
+    expectCoverage(true);
+    // A genuine orthographic camera volume covers x=[2,4], y=[-2,2], z=[-5,-1].
+    // The tree at x=0 is outside even after its mesh sphere radius is included.
+    planes[0] = {1, 0, 0, -2};
+    planes[1] = {-1, 0, 0, 4};
+    planes[2] = {0, 1, 0, 2};
+    planes[3] = {0, -1, 0, 2};
+    planes[4] = {0, 0, 1, 5};
+    planes[5] = {0, 0, -1, -1};
+    populate("procgen://tree_shadow_leaf", 1, {0, 0, -3});
+    // Re-executing with the same volume produces no camera-group draw primitives.
+    glEnable(GL_RASTERIZER_DISCARD);
+    glBeginQuery(GL_PRIMITIVES_GENERATED, query);
+    pass.execute_external(ctx, entities, input);
+    glEndQuery(GL_PRIMITIVES_GENERATED);
+    glDisable(GL_RASTERIZER_DISCARD);
+    GLuint cameraPrimitives = 1;
+    glGetQueryObjectuiv(query, GL_QUERY_RESULT, &cameraPrimitives);
+    EXPECT_EQ(cameraPrimitives, 0u);
+    EXPECT_EQ(pass.static_prop_work().instances, 0u);
+    EXPECT_EQ(countCasters(), 1u);
+    expectCoverage(true);
+    std::fill_n(planes, 6, glm::vec4(0, 0, 0, 1));
+    populate("procgen://tree_shadow_bark", 1, {0, 0, -3});
+    EXPECT_EQ(countCasters(), 1u);
+    expectMaterial(0, 0.0f);
+    expectCoverage(false);
+    useAuthored = true;
+    view.static_model_texture_array = array;
+    populate("procgen://tree_shadow_leaf", 1, {0, 0, -3});
+    EXPECT_EQ(countCasters(), 1u);
+    expectMaterial(3, 1.0f);
+    expectCoverage(true);
+    authored.alphaTest = authored.doubleSided = false;
+    EXPECT_EQ(countCasters(), 1u);
+    expectMaterial(0, 1.0f);
+    expectCoverage(false);
+    view.static_model_texture_array = 0;
+    EXPECT_EQ(countCasters(), 1u);
+    expectMaterial(2, .85f);
+    expectCoverage(true);
+    // Empty metadata lookup is also a quiet procedural fallback for direct hosts.
+    input.static_model_tex = {};
+    EXPECT_EQ(countCasters(), 1u);
+    expectMaterial(2, .85f);
+    input.static_model_tex = [&](const std::string&) -> const StaticModelTex* {
+        return nullptr;
+    };
+    useAuthored = false;
+    populate("procgen://tree_shadow_leaf", 1, {40, 1000, 0});
+    EXPECT_EQ(countCasters(), 1u) << "distance is horizontal and inclusive at 40 m";
+    populate("procgen://tree_shadow_leaf", 1, {40.01f, 0, 0});
+    EXPECT_EQ(countCasters(), 0u);
+    populate("procgen://tree_shadow_leaf", GBufferPass::kTreeCasterCandidateBudget + 1, {41, 0, 0});
+    EXPECT_EQ(countCasters(), 0u);
+    EXPECT_EQ(pass.shadow_caster_work().candidate_visits, 0u) << "distance prunes the entire index";
+    populate("procgen://tree_shadow_leaf", GBufferPass::kTreeCasterInstanceBudget + 1, {0, 0, -3});
+    GLuint framePrimitives = 0;
+    for (int cascade = 0; cascade < ShadowMap::CASCADE_COUNT; ++cascade) {
+        view.cascade = cascade;
+        const auto primitives = countCasters();
+        EXPECT_EQ(primitives,
+                  cascade < kTreeCasterCascades
+                      ? GBufferPass::kTreeCasterInstanceBudget / kTreeCasterCascades
+                      : 0u);
+        framePrimitives += primitives;
+    }
+    EXPECT_EQ(framePrimitives, GBufferPass::kTreeCasterInstanceBudget);
+    view.cascade = -1;
+    EXPECT_EQ(countCasters(), 0u);
+}
+
 void ExpectShadowRasterState(const Luminumbra::Rendering::ShadowPass::CallerState& expected) {
     const auto actual = Luminumbra::Rendering::ShadowPass::CallerState::QueryExternal();
     EXPECT_EQ(actual.depth.function, expected.depth.function);
@@ -1370,7 +2214,7 @@ TEST(PassContext, LivePrecipitationStartsStopsAndRetainsOtherEmitters) {
     pass.update(0.1f);
     EXPECT_GT(pass.frame_instance_count(), 400u)
         << "live rain must actually emit world-space drops";
-    // A weather change retains the existing emitter identities and particles.
+    // A weather change retains emitter identities and unrelated particles.
     pass.set_precipitation(root, glm::vec3(100, 200, -100), 0, 1);
     pass.rebuild_emitter_descriptors(1337, 1);
     ASSERT_EQ(pass.emitter_descriptors().size(), 3u);
@@ -1396,6 +2240,155 @@ TEST(PassContext, LivePrecipitationStartsStopsAndRetainsOtherEmitters) {
         << "world reset must recreate the weather emitter";
     pass.update(0.1f);
     EXPECT_GT(pass.frame_instance_count(), 400u);
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+    pass.destroy_buffers();
+}
+
+TEST(PassContext, SnowSwitchRetiresStaleRainParticles) {
+    HiddenGlContext gl;
+    if (!gl.ready()) {
+        GTEST_SKIP() << gl.error();
+    }
+    using Luminumbra::Rendering::ParticlePass;
+    ParticlePass pass;
+    pass.init_buffers();
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "data/common/particles";
+    const glm::vec3 camera(0.0f, 100.0f, 0.0f);
+    for (const bool start_with_snow : {false, true}) {
+        for (const bool clear_between : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "snow=" << start_with_snow << " clear=" << clear_between);
+            pass.clear_emitters();
+            // Removing spray leaves emitter ids distinct from vector indices.
+            ASSERT_NE(pass.add_waterfall_spray(root / "waterfall_spray.json", camera, 8.0f, 4.0f),
+                      ParticlePass::kInvalidEmitter);
+            ASSERT_NE(pass.add_emitter(root / "fixture_sparkle.json", camera),
+                      ParticlePass::kInvalidEmitter);
+            pass.set_precipitation(root, camera, start_with_snow ? 0 : 1, start_with_snow ? 1 : 0);
+            pass.clear_waterfall_spray();
+            pass.rebuild_emitter_descriptors(1337, 0);
+            const auto count_type = [&](uint32_t type) {
+                const auto states = pass.live_particle_states();
+                return std::count_if(states.begin(), states.end(), [&](const auto& particle) {
+                    return pass.emitter_descriptors().at(particle.emitter_index).type == type;
+                });
+            };
+            const uint32_t old_type = start_with_snow ? 2u : 1u;
+            const uint32_t new_type = start_with_snow ? 1u : 2u;
+            for (int frame = 0; frame < 3; ++frame) {
+                pass.update(0.1f);
+            }
+            ASSERT_GT(count_type(old_type), 0);
+            EXPECT_EQ(pass.live_precipitation_particle_count(),
+                      static_cast<std::size_t>(count_type(old_type)));
+            const auto ambient_count = count_type(0u);
+            ASSERT_GT(ambient_count, 0);
+            if (clear_between) {
+                const auto drops = count_type(old_type);
+                pass.set_precipitation(root, camera, 0, 0);
+                pass.update(0.0f);
+                EXPECT_EQ(count_type(old_type), drops) << "clear weather keeps natural fade-out";
+            }
+            pass.set_precipitation(root, camera, start_with_snow ? 1 : 0, start_with_snow ? 0 : 1);
+            pass.rebuild_emitter_descriptors(1337, 0);
+            const auto descriptor_hash = pass.emitter_descriptor_hash();
+            EXPECT_GT(count_type(old_type), 0) << "retirement waits for the frame update";
+            pass.update(0.0f); // Retires the switched-off type without aging or spawning.
+            EXPECT_EQ(pass.frame_instance_count(), static_cast<std::size_t>(ambient_count))
+                << "prepared streaks must be invalidated";
+            EXPECT_EQ(count_type(old_type), 0);
+            EXPECT_EQ(count_type(0u), ambient_count);
+            EXPECT_EQ(pass.live_precipitation_particle_count(), 0u);
+            pass.update(0.0f); // Nothing can age out or spawn at zero dt.
+            EXPECT_EQ(count_type(old_type), 0);
+            EXPECT_EQ(count_type(0u), ambient_count);
+            EXPECT_EQ(pass.live_particle_count(), pass.live_particle_states().size());
+            pass.update(0.1f);
+            EXPECT_GT(count_type(new_type), 0);
+            EXPECT_EQ(count_type(old_type), 0);
+            EXPECT_EQ(pass.live_precipitation_particle_count(),
+                      static_cast<std::size_t>(count_type(new_type)));
+            const auto prepared = pass.frame_instance_count();
+            pass.set_precipitation(root, camera, start_with_snow ? 1 : 0, start_with_snow ? 0 : 1);
+            pass.update(0.0f);
+            EXPECT_EQ(pass.frame_instance_count(), prepared) << "retire once per switch";
+            pass.rebuild_emitter_descriptors(1337, 0);
+            EXPECT_EQ(pass.emitter_descriptor_hash(), descriptor_hash);
+            // Mixed precipitation preserves both kinds, including existing drops.
+            const auto retained = count_type(new_type);
+            pass.set_precipitation(root, camera, 1, 1);
+            pass.update(0.0f);
+            EXPECT_EQ(count_type(new_type), retained);
+            pass.update(0.1f);
+            EXPECT_GT(count_type(1u), 0);
+            EXPECT_GT(count_type(2u), 0);
+            EXPECT_EQ(pass.live_precipitation_particle_count(),
+                      static_cast<std::size_t>(count_type(1u) + count_type(2u)));
+        }
+    }
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+    pass.destroy_buffers();
+}
+
+TEST(PassContext, LivePrecipitationParticleCountExcludesOtherEmittersAndDrains) {
+    HiddenGlContext gl;
+    if (!gl.ready()) {
+        GTEST_SKIP() << gl.error();
+    }
+    using Luminumbra::Rendering::ParticlePass;
+    ParticlePass pass;
+    EXPECT_EQ(pass.live_precipitation_particle_count(), 0u);
+    pass.init_buffers();
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "data/common/particles";
+    const glm::vec3 camera(0.0f);
+    ASSERT_NE(pass.add_waterfall_spray(root / "waterfall_spray.json", camera, 8.0f, 4.0f),
+              ParticlePass::kInvalidEmitter);
+    ASSERT_NE(pass.add_emitter(root / "fixture_sparkle.json", camera),
+              ParticlePass::kInvalidEmitter);
+    pass.update(0.1f);
+    EXPECT_GT(pass.live_particle_count(), 0u);
+    EXPECT_EQ(pass.live_precipitation_particle_count(), 0u);
+    pass.set_precipitation(root, camera, 1, 1);
+    const auto splash = pass.add_splash_emitter(root / "precip_splash.json");
+    ASSERT_NE(splash, ParticlePass::kInvalidEmitter);
+    // Exercise id-to-index resolution after removal, with another live spray retained below.
+    pass.clear_waterfall_spray();
+    ASSERT_NE(pass.add_waterfall_spray(root / "waterfall_spray.json", camera, 8.0f, 4.0f),
+              ParticlePass::kInvalidEmitter);
+    pass.rebuild_emitter_descriptors(1337, 0);
+    for (int frame = 0; frame < 10; ++frame) {
+        pass.update(0.1f);
+    }
+    const auto states = pass.live_particle_states();
+    std::size_t expected = 0;
+    std::size_t splashes = 0;
+    float longest_lifetime = 0.0f;
+    for (const auto& particle : states) {
+        const auto& descriptor = pass.emitter_descriptors().at(particle.emitter_index);
+        if (descriptor.type == 1u || descriptor.type == 2u || descriptor.id == splash) {
+            ++expected;
+            longest_lifetime = std::max(longest_lifetime, particle.lifetime);
+        }
+        if (descriptor.id == splash) {
+            ++splashes;
+        }
+    }
+    ASSERT_GT(splashes, 0u);
+    ASSERT_GT(expected, splashes);
+    EXPECT_EQ(pass.live_precipitation_particle_count(), expected);
+    EXPECT_EQ(pass.live_particle_count(), states.size());
+    EXPECT_LT(expected, pass.live_particle_count());
+    pass.set_precipitation(root, camera, 0, 0);
+    pass.update(0.1f);
+    EXPECT_GT(pass.live_precipitation_particle_count(), 0u);
+    const int drain_steps = static_cast<int>(std::ceil(longest_lifetime / 0.1f)) + 5;
+    for (int step = 0; step < drain_steps; ++step) {
+        pass.update(0.1f);
+    }
+    EXPECT_EQ(pass.live_precipitation_particle_count(), 0u);
+    EXPECT_GT(pass.live_particle_count(), 0u);
+    pass.clear_emitters();
+    EXPECT_EQ(pass.live_precipitation_particle_count(), 0u);
     EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
     pass.destroy_buffers();
 }
@@ -2194,6 +3187,81 @@ TEST(PassContext, TaauReplayStorageIsLazyReusableAndMatchesNormalResolveAfterRes
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+TEST(PassContext, CloudScrollIsDownwindAndContinuousAcrossWindChanges) {
+    HiddenGlContext gl;
+    if (!gl.ready()) {
+        GTEST_SKIP() << gl.error();
+    }
+    using namespace Luminumbra;
+    using namespace Luminumbra::Rendering;
+    struct ClockGuard {
+        Client::PresentationClock saved = Client::presentation_clock();
+        ~ClockGuard() {
+            Client::presentation_clock() = saved;
+        }
+    } clock_guard;
+    Client::presentation_clock().use_wall_clock();
+    ScopedEnv pinned_scale("LUMIN_RENDER_SCALE", "1.0");
+    RenderPipeline pipeline;
+    ASSERT_TRUE(pipeline.startup(64, 48, LUMINUMBRA_SOURCE_ROOT));
+    pipeline.set_far_lod_enabled(false);
+    Systems::TerrainGenParams params;
+    params.biomes_enabled = params.structures_enabled = params.hydro_enabled = false;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
+    entt::registry registry;
+    Camera camera({8, 80, 8}, {0, 1, 0}, -90, 0);
+    CloudRenderState clouds;
+    clouds.enabled = true;
+    clouds.scroll_offset = {12345.0f, -54321.0f}; // Incoming offsets are ignored.
+    WeatherRenderState weather;
+    weather.wind_direction = {1.0f, 0.0f, 0.0f};
+    weather.wind_strength = 0.5f;
+    constexpr float dt = 1.0f / 30.0f;
+    const auto render = [&](float frame_dt) {
+        pipeline.set_weather_state(weather);
+        pipeline.set_cloud_state(clouds);
+        pipeline.render_frame(registry, world, camera, frame_dt);
+        return pipeline.get_cloud_state().scroll_offset;
+    };
+    const auto initial = pipeline.get_cloud_state().scroll_offset;
+    for (int frame = 0; frame < 8; ++frame) {
+        render(dt);
+    }
+    const auto before_turn = pipeline.get_cloud_state().scroll_offset;
+    EXPECT_LT(before_turn.x, initial.x);
+    EXPECT_NEAR(before_turn.y, initial.y, 1e-5f);
+    weather.wind_direction = {0.0f, 0.0f, 1.0f};
+    const auto after_turn = render(dt);
+    constexpr float max_step = 60.0f * 1.0f * dt * 1.01f;
+    EXPECT_LE(std::abs(after_turn.x - before_turn.x), max_step);
+    EXPECT_LE(std::abs(after_turn.y - before_turn.y), max_step);
+    EXPECT_NEAR(after_turn.x, before_turn.x, 1e-5f);
+    EXPECT_LT(after_turn.y, before_turn.y);
+    weather.wind_strength = 1.0f;
+    const auto after_speed_change = render(dt);
+    EXPECT_NEAR(after_speed_change.y - after_turn.y, -60.0f * dt, 1e-5f);
+    EXPECT_EQ(render(0.0f), after_speed_change);
+    weather.wind_direction = glm::vec3(0.0f);
+    weather.wind_strength = 0.0f;
+    const auto fallback = render(dt);
+    EXPECT_NEAR(fallback.x - after_speed_change.x, -60.0f * 0.12f * dt, 1e-5f);
+    EXPECT_FLOAT_EQ(fallback.y, after_speed_change.y);
+    clouds.enabled = false;
+    EXPECT_EQ(render(dt), fallback);
+    clouds.enabled = true;
+    weather.wind_direction = {0.0f, 0.0f, 4.0f};
+    weather.wind_strength = 0.5f;
+    Client::presentation_clock().set_capture_tick(18000, 30);
+    const auto captured = render(dt);
+    EXPECT_FLOAT_EQ(captured.x, 0.0f);
+    EXPECT_FLOAT_EQ(captured.y, -18000.0f);
+    EXPECT_EQ(render(dt), captured) << "repeated capture time ignores render history";
+    Client::presentation_clock().set_capture_tick(9000, 30);
+    EXPECT_FLOAT_EQ(render(0.0f).y, -9000.0f) << "capture time may move backwards";
+    EXPECT_EQ(pipeline.get_cloud_state().sun_travel_dir, pipeline.sun_direction());
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 TEST(PassContext, QualificationUploadsDrainBeforeDispatchAndTemporalHistory) {
     HiddenGlContext gl;
     ASSERT_TRUE(gl.ready()) << gl.error();
@@ -2654,6 +3722,7 @@ public:
         glad_glTexStorage3D = TexStorage;
         glad_glObjectLabel = ObjectLabel;
         glad_glDispatchCompute = Dispatch;
+        glad_glGetUniformLocation = UniformLocation;
     }
     ~FroxelInitCalls() {
         glad_glGetShaderiv = shader_status;
@@ -2665,6 +3734,7 @@ public:
         glad_glTexStorage3D = tex_storage;
         glad_glObjectLabel = object_label;
         glad_glDispatchCompute = dispatch;
+        glad_glGetUniformLocation = uniform_location;
         current() = nullptr;
     }
     FroxelInitCalls(const FroxelInitCalls&) = delete;
@@ -2681,6 +3751,10 @@ public:
     int live_programs = 0;
     int live_textures = 0;
     int dispatches = 0;
+    int uniform_lookups = 0;
+    bool missing_uniform = false;
+    GLuint uniform_program = 0;
+    std::unordered_map<std::string, GLint> locations;
 
 private:
     static FroxelInitCalls*& current() {
@@ -2761,6 +3835,16 @@ private:
             throw std::runtime_error("volume label failure");
         calls.object_label(type, name, length, label);
     }
+    static GLint GLAPIENTRY UniformLocation(GLuint program, const char* name) {
+        auto& calls = *current();
+        ++calls.uniform_lookups;
+        calls.uniform_program = program;
+        const GLint location = calls.missing_uniform && std::strcmp(name, "u_baseHeight") == 0
+                                   ? -1
+                                   : calls.uniform_location(program, name);
+        calls.locations.insert_or_assign(name, location);
+        return location;
+    }
     static void GLAPIENTRY Dispatch(GLuint, GLuint, GLuint) {
         auto& calls = *current();
         // Verify injection/integration bind real allocated images without running
@@ -2780,6 +3864,7 @@ private:
     PFNGLTEXSTORAGE3DPROC tex_storage = glad_glTexStorage3D;
     PFNGLOBJECTLABELPROC object_label = glad_glObjectLabel;
     PFNGLDISPATCHCOMPUTEPROC dispatch = glad_glDispatchCompute;
+    PFNGLGETUNIFORMLOCATIONPROC uniform_location = glad_glGetUniformLocation;
 };
 
 struct ScopedFroxelPass {
@@ -2790,6 +3875,188 @@ struct ScopedFroxelPass {
 };
 
 } // namespace
+
+TEST(RegistryOwnership, HeterogeneousAdoptedLookupsPreserveKeysAndSnapshots) {
+    Luminumbra::Rendering::RenderResourceRegistry registry;
+    const std::string key = "case_sensitive_resource_name_beyond_small_string_storage";
+    const std::string_view view(key);
+    const char* text = key.c_str();
+    registry.adopt_texture(view, 123u);
+    registry.adopt_fbo(text, 456u);
+    const auto check = [&](const auto& name) {
+        EXPECT_EQ(registry.texture(name).id, 123u);
+        EXPECT_EQ(registry.fbo(name).id, 456u);
+        EXPECT_TRUE(registry.has_fbo(name));
+        EXPECT_FALSE(registry.owns_texture(name));
+        EXPECT_FALSE(registry.owns_fbo(name));
+        EXPECT_FALSE(registry.owns_renderbuffer(name));
+        EXPECT_EQ(registry.owned_texture_desc(name), nullptr);
+        EXPECT_FALSE(static_cast<bool>(registry.renderbuffer(name)));
+    };
+    check(key);
+    check(view);
+    check(text);
+    for (const std::string missing :
+         {"", "missing", "Case_sensitive_resource_name_beyond_small_string_storage"}) {
+        EXPECT_FALSE(static_cast<bool>(registry.texture(std::string_view(missing))));
+        EXPECT_FALSE(static_cast<bool>(registry.fbo(missing.c_str())));
+        EXPECT_FALSE(registry.has_fbo(missing));
+    }
+    // Views need no terminator, and embedded nulls retain their full key length.
+    const std::string decorated = key + "suffix";
+    EXPECT_EQ(registry.texture(std::string_view(decorated.data(), key.size())).id, 123u);
+    const std::string embedded("key\0suffix", 10);
+    registry.adopt_texture(std::string_view(embedded), 789u);
+    EXPECT_EQ(registry.texture(embedded).id, 789u);
+    EXPECT_FALSE(static_cast<bool>(registry.texture(embedded.c_str())));
+
+    // Public snapshots use the same heterogeneous maps; these find(view) calls
+    // fail to compile if either adopted map loses transparent lookup.
+    auto state = registry.adopted_state();
+    const auto texture = state.textures.find(view);
+    const auto fbo = state.fbos.find(view);
+    ASSERT_NE(texture, state.textures.end());
+    ASSERT_NE(fbo, state.fbos.end());
+    EXPECT_EQ(texture->second.id, 123u);
+    EXPECT_EQ(fbo->second.id, 456u);
+    EXPECT_EQ(state.textures.find(std::string_view("missing")), state.textures.end());
+    EXPECT_EQ(state.fbos.find("missing"), state.fbos.end());
+    registry.adopt_texture(text, 321u);
+    registry.adopt_fbo(view, 654u);
+    EXPECT_EQ(registry.texture(view).id, 321u);
+    EXPECT_EQ(registry.fbo(text).id, 654u);
+    registry.restore_adopted_state(state);
+    check(view);
+    const auto restored_texture = state.textures.find(view);
+    const auto restored_fbo = state.fbos.find(text);
+    ASSERT_NE(restored_texture, state.textures.end());
+    ASSERT_NE(restored_fbo, state.fbos.end());
+    EXPECT_EQ(restored_texture->second.id, 321u);
+    EXPECT_EQ(restored_fbo->second.id, 654u);
+    registry.clear_adopted();
+    EXPECT_FALSE(static_cast<bool>(registry.texture(view)));
+    EXPECT_FALSE(registry.has_fbo(text));
+}
+
+TEST(RegistryOwnership, HeterogeneousOwnedLookupsWinOverAdoptedEntries) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    RenderResourceRegistry registry;
+    struct Cleanup {
+        RenderResourceRegistry& registry;
+        ~Cleanup() {
+            registry.destroy_all_owned();
+        }
+    } cleanup{registry};
+    const TextureDesc desc{.width = 16,
+                           .height = 16,
+                           .internal_format = GL_RGBA8,
+                           .format = GL_RGBA,
+                           .type = GL_UNSIGNED_BYTE,
+                           .min_filter = GL_NEAREST,
+                           .mag_filter = GL_NEAREST};
+    const auto texture = registry.create_texture("owned_color", desc);
+    const auto depth = registry.create_renderbuffer(
+        "owned_depth", {.width = 16, .height = 16, .internal_format = GL_DEPTH_COMPONENT24});
+    ASSERT_TRUE(static_cast<bool>(texture));
+    ASSERT_TRUE(static_cast<bool>(depth));
+    FboDesc fbo_desc;
+    fbo_desc.attachments = {{GL_COLOR_ATTACHMENT0, "owned_color"},
+                            {GL_DEPTH_ATTACHMENT, "owned_depth"}};
+    fbo_desc.draw_buffers = {GL_COLOR_ATTACHMENT0};
+    const auto fbo = registry.create_fbo("owned_fbo", fbo_desc);
+    ASSERT_TRUE(static_cast<bool>(fbo));
+    registry.adopt_texture("owned_color", 999999u);
+    registry.adopt_fbo("owned_fbo", 999998u);
+    const auto check = [&]<typename T>() {
+        const T color_key("owned_color");
+        const T fbo_key("owned_fbo");
+        const T depth_key("owned_depth");
+        const T missing("missing");
+        EXPECT_EQ(registry.texture(color_key).id, texture.id);
+        EXPECT_EQ(registry.fbo(fbo_key).id, fbo.id);
+        EXPECT_EQ(registry.renderbuffer(depth_key).id, depth.id);
+        EXPECT_TRUE(registry.owns_texture(color_key));
+        EXPECT_TRUE(registry.owns_fbo(fbo_key));
+        EXPECT_TRUE(registry.owns_renderbuffer(depth_key));
+        EXPECT_TRUE(registry.has_fbo(fbo_key));
+        ASSERT_NE(registry.owned_texture_desc(color_key), nullptr);
+        EXPECT_EQ(registry.owned_texture_desc(color_key)->width, desc.width);
+        EXPECT_FALSE(static_cast<bool>(registry.texture(missing)));
+        EXPECT_FALSE(static_cast<bool>(registry.fbo(missing)));
+        EXPECT_FALSE(static_cast<bool>(registry.renderbuffer(missing)));
+        EXPECT_FALSE(registry.owns_texture(missing));
+        EXPECT_FALSE(registry.owns_fbo(missing));
+        EXPECT_FALSE(registry.owns_renderbuffer(missing));
+        EXPECT_FALSE(registry.has_fbo(missing));
+        EXPECT_EQ(registry.owned_texture_desc(missing), nullptr);
+    };
+    check.operator()<std::string>();
+    check.operator()<std::string_view>();
+    check.operator()<const char*>();
+    registry.clear_adopted();
+    check.operator()<std::string_view>();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, FroxelUniformLocationsAreCachedUntilProgramRecreation) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    FroxelInitCalls calls;
+    ScopedFroxelPass scoped;
+    RenderContext ctx;
+    Luminumbra::Rendering::Camera camera;
+    ctx.camera = &camera;
+    ctx.screen_width = 64;
+    ctx.screen_height = 64;
+    ctx.volumetric_quality = 1;
+    ctx.cascade_splits = glm::vec4(10.0f, 20.0f, 30.0f, 40.0f);
+    std::vector<glm::mat4> matrices(4, glm::mat4(1.0f));
+    ctx.light_space_matrices = &matrices;
+    // Recreate twice, also exercising an ignored -1 location on the second link.
+    for (int generation = 1; generation <= 2; ++generation) {
+        calls.missing_uniform = generation == 2;
+        ASSERT_TRUE(scoped.pass.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+        EXPECT_EQ(calls.uniform_lookups, 18 * generation);
+        EXPECT_EQ(calls.locations.size(), 18u);
+        if (calls.missing_uniform) {
+            EXPECT_EQ(calls.locations.at("u_baseHeight"), -1);
+        }
+        std::array<float, 4> splits{};
+        glGetUniformfv(calls.uniform_program, calls.locations.at("u_cascadeSplits"), splits.data());
+        EXPECT_EQ(splits, (std::array<float, 4>{10.0f, 20.0f, 30.0f, 40.0f}));
+        // Empty, partial, full and excess cascade inputs never refresh the cache.
+        // Only the first four matrices can be uploaded, in their existing order.
+        for (std::size_t count : {0u, 1u, 4u, 5u}) {
+            matrices.assign(count, glm::mat4(static_cast<float>(count + 1)));
+            ASSERT_TRUE(scoped.pass.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+            scoped.pass.execute_integrate(ctx);
+            EXPECT_EQ(calls.uniform_lookups, 18 * generation);
+            if (count > 0) {
+                std::array<float, 16> matrix{};
+                glGetUniformfv(calls.uniform_program,
+                               calls.locations.at("u_lightSpaceMatrices[0]"),
+                               matrix.data());
+                EXPECT_EQ(matrix[0], static_cast<float>(count + 1));
+                EXPECT_EQ(matrix[15], static_cast<float>(count + 1));
+            }
+        }
+        ctx.light_space_matrices = nullptr;
+        ctx.frozen_replay = true;
+        ASSERT_TRUE(scoped.pass.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+        EXPECT_EQ(calls.uniform_lookups, 18 * generation);
+        ctx.frozen_replay = false;
+        ctx.volumetric_quality = 0;
+        ASSERT_TRUE(scoped.pass.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+        EXPECT_EQ(calls.uniform_lookups, 18 * generation);
+        ctx.volumetric_quality = 1;
+        ctx.light_space_matrices = &matrices;
+        scoped.pass.destroy();
+        EXPECT_EQ(calls.live_programs, 0);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+}
 
 TEST(PassContext, FroxelInitializationFailureCleansUpAndRequiresExplicitRetry) {
     HiddenGlContext gl;
@@ -2890,3 +4157,1156 @@ TEST(PassContext, FroxelOffAndUninitializedFrozenReplayDoNotAllocateOrLatchFailu
     EXPECT_EQ(calls.live_textures, 0);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
+
+TEST(PassContext, FroxelPrewarmIsIdempotentAndFirstInjectionCreatesNoNewProgram) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    FroxelInitCalls calls;
+    ScopedFroxelPass scoped;
+    auto& pass = scoped.pass;
+    Luminumbra::Rendering::Camera camera;
+    RenderContext ctx;
+    ctx.camera = &camera;
+    ctx.screen_width = 64;
+    ctx.screen_height = 64;
+    ctx.volumetric_quality = 1;
+    ctx.cascade_splits = glm::vec4(10.0f, 20.0f, 30.0f, 40.0f);
+    std::vector<glm::mat4> matrices(4, glm::mat4(1.0f));
+    ctx.light_space_matrices = &matrices;
+
+    ASSERT_TRUE(pass.prewarm(ctx, LUMINUMBRA_SOURCE_ROOT));
+    // Both compute programs and both volumes exist before any injection runs.
+    EXPECT_EQ(calls.shader_checks, 2);
+    EXPECT_EQ(calls.texture_calls, 2);
+    EXPECT_EQ(calls.live_programs, 2);
+    EXPECT_EQ(calls.live_textures, 2);
+    EXPECT_EQ(calls.uniform_lookups, 18);
+    EXPECT_EQ(calls.dispatches, 0);
+    EXPECT_NE(pass.integrated_texture(), 0u);
+
+    // A second prewarm is a no-op: no compile, no allocation, no new lookup.
+    const GLuint integrated = pass.integrated_texture();
+    ASSERT_TRUE(pass.prewarm(ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(calls.shader_checks, 2);
+    EXPECT_EQ(calls.texture_calls, 2);
+    EXPECT_EQ(calls.live_programs, 2);
+    EXPECT_EQ(calls.uniform_lookups, 18);
+    EXPECT_EQ(pass.integrated_texture(), integrated);
+
+    // The first injection after prewarm creates nothing and still dispatches once.
+    ASSERT_TRUE(pass.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(calls.shader_checks, 2);
+    EXPECT_EQ(calls.texture_calls, 2);
+    EXPECT_EQ(calls.live_programs, 2);
+    EXPECT_EQ(calls.live_textures, 2);
+    EXPECT_EQ(calls.uniform_lookups, 18);
+    EXPECT_EQ(calls.dispatches, 1);
+    EXPECT_EQ(pass.integrated_texture(), integrated);
+    pass.execute_integrate(ctx);
+    EXPECT_EQ(calls.dispatches, 2);
+    // Prewarm after the pass is in use stays a no-op.
+    ASSERT_TRUE(pass.prewarm(ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(calls.shader_checks, 2);
+    EXPECT_EQ(calls.texture_calls, 2);
+
+    pass.destroy();
+    EXPECT_EQ(calls.live_programs, 0);
+    EXPECT_EQ(calls.live_textures, 0);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, FroxelPrewarmKeepsQualityFrozenReplayAndLatchedFailureGates) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    FroxelInitCalls calls;
+    ScopedFroxelPass scoped;
+    auto& pass = scoped.pass;
+    Luminumbra::Rendering::Camera camera;
+    RenderContext ctx;
+    ctx.camera = &camera;
+    ctx.screen_width = 64;
+    ctx.screen_height = 64;
+    const std::filesystem::path root = LUMINUMBRA_SOURCE_ROOT;
+
+    // Quality 0 succeeds without GL work; frozen replay refuses without latching.
+    ctx.volumetric_quality = 0;
+    EXPECT_TRUE(pass.prewarm(ctx, root));
+    ctx.volumetric_quality = 1;
+    ctx.frozen_replay = true;
+    EXPECT_FALSE(pass.prewarm(ctx, root));
+    EXPECT_EQ(calls.shader_checks, 0);
+    EXPECT_EQ(calls.texture_calls, 0);
+    EXPECT_EQ(calls.live_programs, 0);
+    EXPECT_EQ(pass.integrated_texture(), 0u);
+
+    // A failed prewarm latches: fixing the input does not retry it, the first
+    // injection reports the same failure, and only destroy() permits a new attempt.
+    ctx.frozen_replay = false;
+    calls.failed_shader = 1;
+    EXPECT_FALSE(pass.prewarm(ctx, root));
+    const int checks = calls.shader_checks;
+    const int textures = calls.texture_calls;
+    EXPECT_EQ(calls.live_programs, 0);
+    EXPECT_EQ(calls.live_textures, 0);
+    calls.failed_shader = 0;
+    EXPECT_FALSE(pass.prewarm(ctx, root));
+    EXPECT_FALSE(pass.execute_inject(ctx, root));
+    EXPECT_EQ(calls.shader_checks, checks);
+    EXPECT_EQ(calls.texture_calls, textures);
+    EXPECT_EQ(calls.dispatches, 0);
+    pass.destroy();
+    ASSERT_TRUE(pass.prewarm(ctx, root));
+    EXPECT_EQ(calls.live_programs, 2);
+    EXPECT_EQ(calls.live_textures, 2);
+    EXPECT_EQ(calls.dispatches, 0);
+    pass.destroy();
+    EXPECT_EQ(calls.live_programs, 0);
+    EXPECT_EQ(calls.live_textures, 0);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+namespace Luminumbra::Rendering {
+// Reaches the pipeline's glass and lighting passes and shader root, so a test can rebuild
+// their programs from a scratch shader root.
+struct ShaderRosterTestPeer {
+    static GlassOitPass& glass(RenderPipeline& pipeline) {
+        return *pipeline.m_glass_oit_pass;
+    }
+    static LightingPass& lighting(RenderPipeline& pipeline) {
+        return *pipeline.m_lighting_pass;
+    }
+    static void set_root(RenderPipeline& pipeline, const std::filesystem::path& root) {
+        pipeline.m_root_path = root;
+    }
+};
+} // namespace Luminumbra::Rendering
+
+namespace {
+
+// Counts real program creations at the public GL boundary so a test can tell a
+// build from a reuse. The programs themselves still compile and link for real.
+class ProgramCreations {
+public:
+    ProgramCreations() {
+        current() = this;
+        glad_glCreateProgram = Create;
+    }
+    ~ProgramCreations() {
+        glad_glCreateProgram = create_program;
+        current() = nullptr;
+    }
+    ProgramCreations(const ProgramCreations&) = delete;
+    ProgramCreations& operator=(const ProgramCreations&) = delete;
+
+    int count = 0;
+    GLuint last_program = 0;
+
+private:
+    static ProgramCreations*& current() {
+        static ProgramCreations* instance = nullptr;
+        return instance;
+    }
+    static GLuint GLAPIENTRY Create() {
+        auto& self = *current();
+        ++self.count;
+        self.last_program = self.create_program();
+        return self.last_program;
+    }
+    PFNGLCREATEPROGRAMPROC create_program = glad_glCreateProgram;
+};
+
+struct LuminancePrewarmScene {
+    Luminumbra::Rendering::RenderResourceRegistry registry;
+    GLuint texture = MakeFloatTexture(2, 2, std::vector<float>(16, 1.0f));
+    RenderContext ctx;
+
+    LuminancePrewarmScene() {
+        ctx.registry = &registry;
+        ctx.lit_scene_color = registry.adopt_texture("lit_scene_color", texture);
+    }
+    ~LuminancePrewarmScene() {
+        glDeleteTextures(1, &texture);
+    }
+};
+
+TEST(PassContext,
+     LuminanceMeterPrewarmBuildsProgramBeforeFirstMeteredFrameAndFirstFrameCreatesNothing) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LuminancePrewarmScene scene;
+    ProgramCreations creations;
+    LuminanceMeterPass reference;
+    ASSERT_TRUE(reference.execute(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 1);
+    EXPECT_TRUE(reference.program_ready());
+    reference.destroy();
+
+    LuminanceMeterPass pass;
+    ASSERT_TRUE(pass.prewarm(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_TRUE(pass.program_ready());
+    EXPECT_FALSE(pass.initialized());
+    ASSERT_TRUE(pass.prewarm(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_FALSE(pass.initialized());
+    ASSERT_TRUE(pass.execute(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_TRUE(pass.initialized());
+    const void* result = nullptr;
+    std::size_t bytes = 0;
+    pass.consume(&result, &bytes);
+    pass.destroy();
+    EXPECT_FALSE(pass.program_ready());
+    EXPECT_FALSE(pass.initialized());
+    ASSERT_TRUE(pass.prewarm(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 3);
+    EXPECT_TRUE(pass.program_ready());
+    EXPECT_FALSE(pass.initialized());
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, LuminanceMeterPrewarmKeepsFrozenReplayAndLazyFallbackGates) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LuminancePrewarmScene scene;
+    ProgramCreations creations;
+    LuminanceMeterPass pass;
+    RenderContext frozen = scene.ctx;
+    frozen.frozen_replay = true;
+    EXPECT_FALSE(pass.prewarm(frozen, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 0);
+    EXPECT_FALSE(pass.program_ready());
+    EXPECT_FALSE(pass.initialized());
+
+    const std::filesystem::path missing = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "missing";
+    EXPECT_FALSE(pass.prewarm(scene.ctx, missing));
+    EXPECT_EQ(creations.count, 0);
+    EXPECT_FALSE(pass.program_ready());
+    EXPECT_FALSE(pass.initialized());
+    ASSERT_TRUE(pass.execute(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 1);
+    EXPECT_TRUE(pass.program_ready());
+    EXPECT_TRUE(pass.initialized());
+    // Frozen replay also refuses prewarm when the program already exists.
+    EXPECT_FALSE(pass.prewarm(frozen, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 1);
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, LuminanceMeterPrewarmBufferFailureLeavesNoProgramAndCanRetry) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LuminancePrewarmScene scene;
+    ProgramCreations creations;
+    LuminanceMeterPass pass;
+    {
+        struct BufferGenerationFailure {
+            PFNGLGENBUFFERSPROC original = glad_glGenBuffers;
+            BufferGenerationFailure() {
+                glad_glGenBuffers = Fail;
+            }
+            ~BufferGenerationFailure() {
+                glad_glGenBuffers = original;
+            }
+            static void GLAPIENTRY Fail(GLsizei count, GLuint* buffers) {
+                std::fill_n(buffers, count, GLuint{0});
+            }
+        } failure;
+        EXPECT_FALSE(pass.prewarm(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+        EXPECT_EQ(creations.count, 1);
+        EXPECT_NE(creations.last_program, 0u);
+        EXPECT_FALSE(glIsProgram(creations.last_program));
+        EXPECT_FALSE(pass.program_ready());
+        EXPECT_FALSE(pass.initialized());
+    }
+    ASSERT_TRUE(pass.prewarm(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_TRUE(pass.program_ready());
+    EXPECT_FALSE(pass.initialized());
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+// One tinted pane in front of cleared sky over a lit scene, rendered through the glass
+// accumulation and resolve entries.
+struct GlassPrewarmScene {
+    static constexpr int extent = 16;
+    Luminumbra::Rendering::Camera camera{glm::vec3(0, 0, 2)};
+    std::vector<Luminumbra::Rendering::GlassPaneItem> panes{1};
+    RenderTarget target;
+    GLuint pane_vao = 0;
+    GLuint quad_vao = 0;
+    GLuint opaque = 0;
+    GLuint depth = 0;
+    RenderContext ctx;
+    Luminumbra::Rendering::GlassOitPassInput input;
+
+    GlassPrewarmScene() {
+        std::array<GLuint, 2> buffers{};
+        glGenBuffers(2, buffers.data());
+        glGenVertexArrays(1, &pane_vao);
+        glBindVertexArray(pane_vao);
+        constexpr float pane_vertices[] = {
+            -1, -1, 0, 1, -1, 0, 1, 1, 0, -1, -1, 0, 1, 1, 0, -1, 1, 0};
+        glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(pane_vertices), pane_vertices, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+        glGenVertexArrays(1, &quad_vao);
+        glBindVertexArray(quad_vao);
+        constexpr float quad[] = {-1, -1, 0, 0, 0, 1, -1, 0, 1, 0, -1, 1, 0, 0, 1, 1, 1, 0, 1, 1};
+        glBindBuffer(GL_ARRAY_BUFFER, buffers[1]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), nullptr);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1,
+                              2,
+                              GL_FLOAT,
+                              GL_FALSE,
+                              5 * sizeof(float),
+                              reinterpret_cast<void*>(3 * sizeof(float)));
+        glBindVertexArray(0);
+        panes[0].model = glm::mat4(1);
+        panes[0].tint = glm::vec3(0.2f, 0.8f, 0.3f);
+        panes[0].thickness = 1;
+        input = {&panes, pane_vao, LUMINUMBRA_SOURCE_ROOT};
+        target = MakeTarget(extent, extent);
+        opaque = MakeFloatTexture(extent,
+                                  extent,
+                                  std::vector<float>(static_cast<std::size_t>(extent) *
+                                                         static_cast<std::size_t>(extent) * 4,
+                                                     0.8f));
+        glGenRenderbuffers(1, &depth);
+        glBindRenderbuffer(GL_RENDERBUFFER, depth);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, extent, extent);
+        glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+        ctx.camera = &camera;
+        ctx.screen_width = static_cast<unsigned>(extent);
+        ctx.screen_height = static_cast<unsigned>(extent);
+        ctx.lit_scene = Luminumbra::Rendering::FboHandle{target.fbo};
+        ctx.lit_scene_depth = Luminumbra::Rendering::RenderbufferHandle{depth};
+        ctx.opaque_scene = TextureHandle{opaque};
+        ctx.screen_quad_vao = quad_vao;
+        // Identity projection converted to reversed depth, as in the shared-depth test.
+        ctx.projection[2][2] = -0.5f;
+        ctx.projection[3][2] = 0.5f;
+    }
+
+    // Clears the scene and depth, then runs accumulation and resolve; returns the pixels.
+    std::vector<unsigned char> frame(Luminumbra::Rendering::GlassOitPass& pass) {
+        glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
+        glDepthMask(GL_TRUE);
+        glClearDepth(0.0);
+        glClearColor(0.8f, 0.8f, 0.8f, 1);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        pass.execute_accum(ctx, input);
+        pass.execute_resolve(ctx, input);
+        return ReadTarget(target);
+    }
+};
+
+TEST(PassContext, GlassPrewarmBuildsOnlyShadersAndFirstFrameReusesThemWithIdenticalPixels) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    GlassPrewarmScene scene;
+    std::vector<unsigned char> lazy_pixels;
+    {
+        // Reference: the lazy first-glass-frame path with no prewarm.
+        GlassOitPass lazy;
+        ProgramCreations creations;
+        EXPECT_EQ(creations.count, 0);
+        lazy_pixels = scene.frame(lazy);
+        EXPECT_EQ(creations.count, 2);
+        EXPECT_TRUE(lazy.has_targets());
+        lazy.destroy();
+    }
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+
+    GlassOitPass pass;
+    {
+        ProgramCreations creations;
+        ASSERT_TRUE(pass.prewarm(scene.ctx, scene.input.root_path));
+        EXPECT_EQ(creations.count, 2);
+        ASSERT_NE(pass.accum_shader(), nullptr);
+        ASSERT_NE(pass.resolve_shader(), nullptr);
+        EXPECT_TRUE(pass.accum_shader()->IsValid());
+        EXPECT_TRUE(pass.resolve_shader()->IsValid());
+        // Only the shaders: the targets borrow the lighting depth and stay lazy.
+        EXPECT_FALSE(pass.has_targets());
+        const Shader* accum = pass.accum_shader().get();
+        const Shader* resolve = pass.resolve_shader().get();
+
+        // A second prewarm is a no-op.
+        ASSERT_TRUE(pass.prewarm(scene.ctx, scene.input.root_path));
+        EXPECT_EQ(creations.count, 2);
+        EXPECT_EQ(pass.accum_shader().get(), accum);
+        EXPECT_EQ(pass.resolve_shader().get(), resolve);
+
+        // The first glass frame builds no program, creates the targets and renders
+        // exactly what the lazy path rendered.
+        const auto pixels = scene.frame(pass);
+        EXPECT_EQ(creations.count, 2);
+        EXPECT_EQ(pass.accum_shader().get(), accum);
+        EXPECT_EQ(pass.resolve_shader().get(), resolve);
+        EXPECT_TRUE(pass.has_targets());
+        EXPECT_EQ(pixels, lazy_pixels);
+        constexpr auto half = static_cast<std::size_t>(GlassPrewarmScene::extent / 2);
+        const std::size_t center =
+            (half * static_cast<std::size_t>(GlassPrewarmScene::extent) + half) * 4;
+        EXPECT_LT(pixels[center], 100) << "the pane must tint the lit scene";
+
+        // Later frames neither rebuild nor change the result.
+        EXPECT_EQ(scene.frame(pass), lazy_pixels);
+        EXPECT_EQ(creations.count, 2);
+    }
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, GlassPrewarmKeepsFrozenReplayAndLazyFallbackGates) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    GlassPrewarmScene scene;
+    ProgramCreations creations;
+    GlassOitPass pass;
+
+    // Frozen replay never initializes, through prewarm or through the first frame.
+    RenderContext frozen = scene.ctx;
+    frozen.frozen_replay = true;
+    EXPECT_FALSE(pass.prewarm(frozen, scene.input.root_path));
+    pass.execute_accum(frozen, scene.input);
+    EXPECT_EQ(creations.count, 0);
+    EXPECT_EQ(pass.accum_shader(), nullptr);
+    EXPECT_EQ(pass.resolve_shader(), nullptr);
+
+    // Without prewarm the first glass frame still builds everything itself.
+    scene.frame(pass);
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_TRUE(pass.has_targets());
+
+    // After destroy() a prewarmed pass in frozen replay builds no targets either.
+    pass.destroy();
+    ASSERT_TRUE(pass.prewarm(scene.ctx, scene.input.root_path));
+    EXPECT_EQ(creations.count, 4);
+    pass.execute_accum(frozen, scene.input);
+    EXPECT_FALSE(pass.has_targets());
+    EXPECT_EQ(creations.count, 4);
+
+    // A prewarm with an unusable shader root leaves nothing half-built, and the lazy
+    // path still reports the same failure on the first frame instead of drawing.
+    pass.destroy();
+    const std::filesystem::path missing = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "missing";
+    EXPECT_FALSE(pass.prewarm(scene.ctx, missing));
+    EXPECT_FALSE(pass.has_targets());
+    GlassOitPassInput broken = scene.input;
+    broken.root_path = missing;
+    pass.destroy();
+    pass.execute_accum(scene.ctx, broken);
+    EXPECT_FALSE(pass.has_targets());
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+// A one-pixel-high strike target: lighting FBO, depth sampler and quad for the overlay.
+struct LightningPrewarmScene {
+    static constexpr int width = 4;
+    Luminumbra::Rendering::RenderResourceRegistry registry;
+    Luminumbra::Rendering::LightningRenderState lightning;
+    RenderContext ctx;
+    GLuint quad_vao = 0;
+    GLuint depth = 0;
+
+    LightningPrewarmScene() {
+        GLuint buffer = 0;
+        glGenBuffers(1, &buffer);
+        glGenVertexArrays(1, &quad_vao);
+        glBindVertexArray(quad_vao);
+        constexpr float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+        glBindBuffer(GL_ARRAY_BUFFER, buffer);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), nullptr);
+        glBindVertexArray(0);
+        depth = MakeFloatTexture(1, 1, {0, 0, 0, 0});
+        lightning.active = true;
+        lightning.pulse_intensity = 1.0f;
+        // A strike on the first pixel so the flash visibly brightens it.
+        lightning.flashes.entries[0] = {glm::vec2(-0.75f, 0.0f), 1.0f, true};
+        lightning.flashes.count = 1;
+        ctx.screen_width = static_cast<unsigned>(width);
+        ctx.screen_height = 1;
+        ctx.lightning_state = &lightning;
+        ctx.screen_quad_vao = quad_vao;
+        ctx.gbuffer_depth.id = depth;
+    }
+
+    // Clears the lighting color, runs the overlay and reads the first pixel back.
+    std::array<float, 4> strike(Luminumbra::Rendering::LightingPass& lighting) {
+        glBindFramebuffer(GL_FRAMEBUFFER, lighting.lighting_fbo().fbo_id);
+        glViewport(0, 0, width, 1);
+        glClearColor(0.25f, 0.25f, 0.25f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        lighting.execute_lightning_overlay(ctx);
+        std::array<float, 4> pixel{};
+        glBindFramebuffer(GL_FRAMEBUFFER, lighting.lighting_fbo().fbo_id);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glReadPixels(0, 0, 1, 1, GL_RGBA, GL_FLOAT, pixel.data());
+        return pixel;
+    }
+};
+
+TEST(PassContext, LightningPrewarmBuildsOverlayBeforeFirstStrikeAndMatchesLazyPixels) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LightningPrewarmScene scene;
+    std::array<float, 4> lazy_pixel{};
+    {
+        // Reference: the lazy first-strike path with no prewarm.
+        LightingPass lazy;
+        lazy.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        lazy.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+        ProgramCreations creations;
+        lazy_pixel = scene.strike(lazy);
+        EXPECT_EQ(creations.count, 1);
+        lazy.destroy_lighting_fbo(scene.registry);
+    }
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    EXPECT_GT(lazy_pixel[0], 0.25f) << "the strike pulse must brighten the lit scene";
+
+    LightingPass pass;
+    pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    pass.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+    {
+        ProgramCreations creations;
+        ASSERT_TRUE(pass.prewarm_lightning_overlay(scene.ctx));
+        EXPECT_EQ(creations.count, 1);
+        // A second prewarm keeps the program.
+        ASSERT_TRUE(pass.prewarm_lightning_overlay(scene.ctx));
+        EXPECT_EQ(creations.count, 1);
+        // The first strike builds nothing and renders what the lazy path rendered.
+        const auto pixel = scene.strike(pass);
+        EXPECT_EQ(creations.count, 1);
+        EXPECT_EQ(pixel, lazy_pixel);
+        EXPECT_EQ(scene.strike(pass), lazy_pixel);
+        EXPECT_EQ(creations.count, 1);
+    }
+    // Shader cleanup at shutdown drops the prewarmed overlay, and the next prewarm
+    // builds it again.
+    pass.reset_shader();
+    EXPECT_EQ(pass.lightning_overlay_shader(), nullptr);
+    {
+        ProgramCreations creations;
+        ASSERT_TRUE(pass.prewarm_lightning_overlay(scene.ctx));
+        EXPECT_EQ(creations.count, 1);
+    }
+    pass.destroy_lighting_fbo(scene.registry);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, LightningPrewarmKeepsFrozenReplayAndLazyFallbackGates) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LightningPrewarmScene scene;
+    ProgramCreations creations;
+
+    // Without init_shader there is no shader root: prewarm builds nothing.
+    LightingPass uninitialized;
+    EXPECT_FALSE(uninitialized.prewarm_lightning_overlay(scene.ctx));
+    EXPECT_EQ(creations.count, 0);
+
+    LightingPass pass;
+    pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    pass.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+    const int after_init = creations.count;
+
+    // Frozen replay never initializes, through prewarm or through a strike.
+    RenderContext frozen = scene.ctx;
+    frozen.frozen_replay = true;
+    EXPECT_FALSE(pass.prewarm_lightning_overlay(frozen));
+    pass.execute_lightning_overlay(frozen);
+    EXPECT_EQ(creations.count, after_init);
+
+    // With no strike active the prewarm still builds the program, and a quiet frame
+    // creates nothing more.
+    LightningRenderState quiet;
+    RenderContext quiet_ctx = scene.ctx;
+    quiet_ctx.lightning_state = &quiet;
+    ASSERT_TRUE(pass.prewarm_lightning_overlay(quiet_ctx));
+    EXPECT_EQ(creations.count, after_init + 1);
+    pass.execute_lightning_overlay(quiet_ctx);
+    EXPECT_EQ(creations.count, after_init + 1);
+
+    // Without prewarm the first strike builds it itself.
+    RenderResourceRegistry lazy_registry;
+    LightingPass lazy;
+    lazy.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    lazy.init_lighting_fbo(lazy_registry, LightningPrewarmScene::width, 1);
+    const int before_lazy = creations.count;
+    scene.strike(lazy);
+    EXPECT_EQ(creations.count, before_lazy + 1);
+
+    pass.destroy_lighting_fbo(scene.registry);
+    lazy.destroy_lighting_fbo(lazy_registry);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+// A scratch shader root holding copies of the named shader sources, so a test can break
+// a source, watch the pass fail, then restore it and reload. Removed on destruction.
+class ScratchShaderRoot {
+public:
+    explicit ScratchShaderRoot(const std::vector<std::string>& files)
+        : m_root(std::filesystem::temp_directory_path() /
+                 ("lum-pass-shader-root-" +
+                  std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))) {
+        std::filesystem::create_directories(m_root / "res/shaders");
+        for (const std::string& file : files) {
+            restore(file);
+        }
+    }
+    ~ScratchShaderRoot() {
+        std::error_code ec;
+        std::filesystem::remove_all(m_root, ec);
+    }
+    ScratchShaderRoot(const ScratchShaderRoot&) = delete;
+    ScratchShaderRoot& operator=(const ScratchShaderRoot&) = delete;
+
+    const std::filesystem::path& path() const {
+        return m_root;
+    }
+    std::string original(const std::string& file) const {
+        std::ifstream in(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "res/shaders" / file,
+                         std::ios::binary);
+        std::ostringstream text;
+        text << in.rdbuf();
+        return text.str();
+    }
+    void write(const std::string& file, const std::string& text) const {
+        std::ofstream out(m_root / "res/shaders" / file, std::ios::binary | std::ios::trunc);
+        out << text;
+    }
+    void restore(const std::string& file) const {
+        write(file, original(file));
+    }
+    void remove(const std::string& file) const {
+        std::filesystem::remove(m_root / "res/shaders" / file);
+    }
+
+private:
+    std::filesystem::path m_root;
+};
+
+// Lets a test build a deliberately broken shader. The fixture fails the test on any GL
+// error message, so this swaps in a counting callback and restores the fixture's on exit.
+class ExpectGlShaderErrors {
+public:
+    ExpectGlShaderErrors() {
+        count() = 0;
+        glDebugMessageCallback(Count, nullptr);
+    }
+    ~ExpectGlShaderErrors() {
+        glDebugMessageCallback(Fail, nullptr);
+    }
+    ExpectGlShaderErrors(const ExpectGlShaderErrors&) = delete;
+    ExpectGlShaderErrors& operator=(const ExpectGlShaderErrors&) = delete;
+
+    int errors() const {
+        return count();
+    }
+
+private:
+    static int& count() {
+        static int errors = 0;
+        return errors;
+    }
+    static void GLAPIENTRY
+    Count(GLenum, GLenum type, GLuint, GLenum, GLsizei, const GLchar*, const void*) {
+        if (type == GL_DEBUG_TYPE_ERROR) {
+            ++count();
+        }
+    }
+    static void GLAPIENTRY
+    Fail(GLenum, GLenum type, GLuint, GLenum, GLsizei, const GLchar* message, const void*) {
+        if (type == GL_DEBUG_TYPE_ERROR) {
+            ADD_FAILURE() << "GL debug error: " << message;
+        }
+    }
+};
+
+TEST(PassContext, LuminanceMeterPrewarmCompileFailureLeavesNoProgramAndCanRetry) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LuminancePrewarmScene scene;
+    ScratchShaderRoot root({"luminance_reduce.comp"});
+    root.write("luminance_reduce.comp", "#version 450 core\ninvalid compute shader\n");
+    LuminanceMeterPass pass;
+    {
+        ExpectGlShaderErrors expected;
+        EXPECT_FALSE(pass.prewarm(scene.ctx, root.path()));
+        EXPECT_FALSE(pass.program_ready());
+        EXPECT_FALSE(pass.initialized());
+    }
+    ASSERT_TRUE(pass.execute(scene.ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_TRUE(pass.program_ready());
+    EXPECT_TRUE(pass.initialized());
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+const std::vector<std::string> kGlassShaderFiles = {
+    "glass_oit.vert", "glass_oit.frag", "volumetric_lighting.vert", "glass_oit_resolve.frag"};
+
+// The accumulation fragment shader with u_opaqueScene declared as a cube sampler: it still
+// compiles and links, but the pass adopts that sampler as a 2D texture, so layout
+// validation rejects it.
+std::string GlassAccumWithWrongSamplerType(const ScratchShaderRoot& root) {
+    std::string text = root.original("glass_oit.frag");
+    const auto replace = [&text](const std::string& from, const std::string& to) {
+        const auto at = text.find(from);
+        EXPECT_NE(at, std::string::npos) << from;
+        if (at != std::string::npos) {
+            text.replace(at, from.size(), to);
+        }
+    };
+    replace("uniform sampler2D u_opaqueScene;", "uniform samplerCube u_opaqueScene;");
+    replace("texture(u_opaqueScene, clamp(uv + offset, vec2(0.001), vec2(0.999)))",
+            "texture(u_opaqueScene, vec3(clamp(uv + offset, vec2(0.001), vec2(0.999)), 0.0))");
+    return text;
+}
+
+// The lightning overlay fragment shader with u_scene declared as a cube sampler: it still
+// compiles and links, but the pass adopts that sampler as a 2D texture, so layout
+// validation rejects it.
+std::string LightningOverlayWithWrongSamplerType(const ScratchShaderRoot& root) {
+    std::string text = root.original("lightning_overlay.frag");
+    const auto replace = [&text](const std::string& from, const std::string& to) {
+        const auto at = text.find(from);
+        EXPECT_NE(at, std::string::npos) << from;
+        if (at != std::string::npos) {
+            text.replace(at, from.size(), to);
+        }
+    };
+    replace("uniform sampler2D u_scene;", "uniform samplerCube u_scene;");
+    replace("texture(u_scene, TexCoords).rgb", "texture(u_scene, vec3(TexCoords, 0.0)).rgb");
+    return text;
+}
+
+TEST(PassContext, GlassFailedFirstBuildAllocatesTargetsAndRendersAfterReload) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    GlassPrewarmScene scene;
+    std::vector<unsigned char> reference;
+    {
+        GlassOitPass lazy;
+        reference = scene.frame(lazy);
+        lazy.destroy();
+    }
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+
+    ScratchShaderRoot root(kGlassShaderFiles);
+    root.write("glass_oit.frag", "this is not GLSL\n");
+    scene.input.root_path = root.path();
+    GlassOitPass pass;
+    {
+        const ExpectGlShaderErrors expected;
+        EXPECT_FALSE(pass.prewarm(scene.ctx, root.path()));
+        EXPECT_GT(expected.errors(), 0);
+    }
+    ASSERT_NE(pass.accum_shader(), nullptr);
+    ASSERT_NE(pass.resolve_shader(), nullptr);
+    EXPECT_FALSE(pass.accum_shader()->IsValid());
+    EXPECT_TRUE(pass.resolve_shader()->IsValid());
+
+    // The failed first build draws nothing and allocates no targets.
+    const auto empty = scene.frame(pass);
+    EXPECT_FALSE(pass.has_targets());
+    EXPECT_NE(empty, reference);
+
+    // A fix that breaks the pass-adopted layout is rolled back, not adopted unchecked.
+    root.write("glass_oit.frag", GlassAccumWithWrongSamplerType(root));
+    EXPECT_FALSE(pass.accum_shader()->Reload());
+    EXPECT_FALSE(pass.accum_shader()->IsValid());
+    EXPECT_FALSE(pass.has_targets());
+
+    // Correcting the source and reloading restores the shader, and the next glass frame
+    // allocates the targets and renders what a clean pass renders.
+    root.restore("glass_oit.frag");
+    EXPECT_TRUE(pass.accum_shader()->Reload());
+    EXPECT_TRUE(pass.accum_shader()->IsValid());
+    EXPECT_FALSE(pass.has_targets());
+    const auto pixels = scene.frame(pass);
+    EXPECT_TRUE(pass.has_targets());
+    EXPECT_EQ(pixels, reference);
+    EXPECT_NE(pixels, empty);
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, GlassLayoutRejectedShaderIsRebuiltIndependentlyOfItsSibling) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    GlassPrewarmScene scene;
+    std::vector<unsigned char> reference;
+    {
+        GlassOitPass lazy;
+        reference = scene.frame(lazy);
+        lazy.destroy();
+    }
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+
+    ScratchShaderRoot root(kGlassShaderFiles);
+    scene.input.root_path = root.path();
+    RenderContext frozen = scene.ctx;
+    frozen.frozen_replay = true;
+
+    // A pass that never attempted its shaders stays lazy on reload.
+    {
+        GlassOitPass untouched;
+        ProgramCreations creations;
+        EXPECT_FALSE(untouched.reload_missing_shaders(scene.ctx, root.path()));
+        EXPECT_EQ(creations.count, 0);
+        EXPECT_EQ(untouched.accum_shader(), nullptr);
+    }
+
+    root.write("glass_oit.frag", GlassAccumWithWrongSamplerType(root));
+    GlassOitPass pass;
+    ProgramCreations creations;
+    EXPECT_FALSE(pass.prewarm(scene.ctx, root.path()));
+    EXPECT_EQ(creations.count, 2);
+    // Layout validation deleted the accumulation program; its sibling survives.
+    EXPECT_EQ(pass.accum_shader(), nullptr);
+    ASSERT_NE(pass.resolve_shader(), nullptr);
+    const Shader* resolve = pass.resolve_shader().get();
+    // The rejection stays visible after the program is gone, for the reload report and
+    // shader health; the surviving sibling reports none.
+    EXPECT_NE(pass.accum_rejection().find("layout rejected"), std::string::npos);
+    EXPECT_TRUE(pass.resolve_rejection().empty());
+
+    // The attempt is latched: glass frames neither recompile nor allocate targets.
+    scene.frame(pass);
+    scene.frame(pass);
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_FALSE(pass.has_targets());
+
+    // Frozen replay never rebuilds; a reload with the source still broken rebuilds only
+    // the missing program and rejects it again.
+    EXPECT_FALSE(pass.reload_missing_shaders(frozen, root.path()));
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_FALSE(pass.reload_missing_shaders(scene.ctx, root.path()));
+    EXPECT_EQ(creations.count, 3);
+    EXPECT_EQ(pass.accum_shader(), nullptr);
+    EXPECT_NE(pass.accum_rejection().find("layout rejected"), std::string::npos);
+    EXPECT_EQ(pass.resolve_shader().get(), resolve);
+
+    // After the source is corrected, the reload restores glass without touching the
+    // surviving program, and the next frame renders it.
+    root.restore("glass_oit.frag");
+    EXPECT_TRUE(pass.reload_missing_shaders(scene.ctx, root.path()));
+    EXPECT_EQ(creations.count, 4);
+    ASSERT_NE(pass.accum_shader(), nullptr);
+    EXPECT_TRUE(pass.accum_shader()->IsValid());
+    EXPECT_TRUE(pass.accum_rejection().empty());
+    EXPECT_EQ(pass.resolve_shader().get(), resolve);
+    EXPECT_EQ(scene.frame(pass), reference);
+    EXPECT_TRUE(pass.has_targets());
+    EXPECT_EQ(creations.count, 4);
+
+    // With nothing missing the reload builds nothing.
+    EXPECT_TRUE(pass.reload_missing_shaders(scene.ctx, root.path()));
+    EXPECT_EQ(creations.count, 4);
+    pass.destroy();
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, GlassTargetRebuildKeepsPrewarmedShadersAndPixels) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    GlassPrewarmScene scene;
+    GlassOitPass pass;
+    ProgramCreations creations;
+    ASSERT_TRUE(pass.prewarm(scene.ctx, scene.input.root_path));
+    EXPECT_EQ(creations.count, 2);
+    const Shader* accum = pass.accum_shader().get();
+    const Shader* resolve = pass.resolve_shader().get();
+    const auto before = scene.frame(pass);
+    ASSERT_TRUE(pass.has_targets());
+
+    // A resize or render-scale change releases only the targets: no shader is destroyed or
+    // compiled, and the next glass frame recreates the targets and draws the same image.
+    pass.destroy_targets();
+    EXPECT_FALSE(pass.has_targets());
+    EXPECT_EQ(pass.accum_shader().get(), accum);
+    EXPECT_EQ(pass.resolve_shader().get(), resolve);
+    EXPECT_TRUE(pass.accum_shader()->IsValid());
+    EXPECT_TRUE(pass.resolve_shader()->IsValid());
+    EXPECT_EQ(scene.frame(pass), before);
+    EXPECT_TRUE(pass.has_targets());
+    EXPECT_EQ(creations.count, 2);
+
+    // Frozen replay still never builds targets after the shaders survive a rebuild.
+    pass.destroy_targets();
+    RenderContext frozen = scene.ctx;
+    frozen.frozen_replay = true;
+    pass.execute_accum(frozen, scene.input);
+    EXPECT_FALSE(pass.has_targets());
+    EXPECT_EQ(creations.count, 2);
+
+    // destroy() still releases the shaders as well.
+    pass.destroy();
+    EXPECT_EQ(pass.accum_shader(), nullptr);
+    EXPECT_EQ(pass.resolve_shader(), nullptr);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, LightningFailedBuildStaysReloadableAndRendersAfterReload) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LightningPrewarmScene scene;
+    std::array<float, 4> reference{};
+    {
+        LightingPass clean;
+        clean.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        clean.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+        reference = scene.strike(clean);
+        clean.destroy_lighting_fbo(scene.registry);
+    }
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    ASSERT_GT(reference[0], 0.25f) << "the strike pulse must brighten the lit scene";
+
+    ScratchShaderRoot root({"lightning_overlay.vert", "lightning_overlay.frag"});
+    // The compile failure and the file-read failure both leave an invalid overlay program.
+    for (const bool unreadable : {false, true}) {
+        SCOPED_TRACE(unreadable ? "source file missing" : "source does not compile");
+        if (unreadable) {
+            root.remove("lightning_overlay.frag");
+        } else {
+            root.write("lightning_overlay.frag", "this is not GLSL\n");
+        }
+        LightingPass pass;
+        pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        pass.m_root_path = root.path();
+        pass.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+        const ExpectGlShaderErrors expected;
+        EXPECT_FALSE(pass.prewarm_lightning_overlay(scene.ctx));
+        if (!unreadable) {
+            EXPECT_GT(expected.errors(), 0);
+        }
+        // The failed program stays exposed (so the shader roster enumerates it) and the
+        // strike draws nothing.
+        ASSERT_NE(pass.lightning_overlay_shader(), nullptr);
+        EXPECT_FALSE(pass.lightning_overlay_shader()->IsValid());
+        EXPECT_FLOAT_EQ(scene.strike(pass)[0], 0.25f);
+
+        // The failure is latched, not retried on every strike: a corrected source alone
+        // changes nothing until the enumerated shader is reloaded.
+        root.restore("lightning_overlay.frag");
+        EXPECT_FLOAT_EQ(scene.strike(pass)[0], 0.25f);
+        EXPECT_TRUE(pass.lightning_overlay_shader()->Reload());
+        EXPECT_TRUE(pass.lightning_overlay_shader()->IsValid());
+        EXPECT_EQ(scene.strike(pass), reference);
+        pass.destroy_lighting_fbo(scene.registry);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, LightningLayoutRejectionIsLatchedUntilExplicitReload) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    LightningPrewarmScene scene;
+    std::array<float, 4> reference{};
+    {
+        LightingPass clean;
+        clean.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        clean.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+        reference = scene.strike(clean);
+        clean.destroy_lighting_fbo(scene.registry);
+    }
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    ASSERT_GT(reference[0], 0.25f);
+    RenderContext frozen = scene.ctx;
+    frozen.frozen_replay = true;
+
+    ScratchShaderRoot root({"lightning_overlay.vert", "lightning_overlay.frag"});
+    root.write("lightning_overlay.frag", LightningOverlayWithWrongSamplerType(root));
+    LightingPass pass;
+    pass.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    pass.m_root_path = root.path();
+    pass.init_lighting_fbo(scene.registry, LightningPrewarmScene::width, 1);
+
+    // A reload before any build attempt stays lazy.
+    {
+        ProgramCreations untouched;
+        EXPECT_TRUE(pass.reload_rejected_lightning_overlay(scene.ctx));
+        EXPECT_EQ(untouched.count, 0);
+        EXPECT_EQ(pass.lightning_overlay_shader(), nullptr);
+    }
+
+    ProgramCreations creations;
+    // The first strike builds the program once; validation rejects and deletes it, and
+    // the rejected program never draws.
+    EXPECT_FLOAT_EQ(scene.strike(pass)[0], 0.25f);
+    EXPECT_EQ(creations.count, 1);
+    EXPECT_EQ(pass.lightning_overlay_shader(), nullptr);
+    EXPECT_NE(pass.lightning_overlay_rejection().find("layout rejected"), std::string::npos);
+
+    // Active strike frames and prewarm do not rebuild a latched rejection.
+    for (int frame = 0; frame < 5; ++frame) {
+        EXPECT_FLOAT_EQ(scene.strike(pass)[0], 0.25f);
+    }
+    EXPECT_FALSE(pass.prewarm_lightning_overlay(scene.ctx));
+    EXPECT_EQ(creations.count, 1);
+
+    // Frozen replay never reloads; an explicit reload with the source still broken builds
+    // once, rejects again, and re-latches.
+    EXPECT_FALSE(pass.reload_rejected_lightning_overlay(frozen));
+    EXPECT_EQ(creations.count, 1);
+    EXPECT_FALSE(pass.reload_rejected_lightning_overlay(scene.ctx));
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_FALSE(pass.lightning_overlay_rejection().empty());
+    for (int frame = 0; frame < 5; ++frame) {
+        EXPECT_FLOAT_EQ(scene.strike(pass)[0], 0.25f);
+    }
+    EXPECT_EQ(creations.count, 2);
+
+    // After the source is corrected the next strike alone changes nothing; the explicit
+    // reload clears the latch and the overlay draws.
+    root.restore("lightning_overlay.frag");
+    EXPECT_FLOAT_EQ(scene.strike(pass)[0], 0.25f);
+    EXPECT_EQ(creations.count, 2);
+    EXPECT_TRUE(pass.reload_rejected_lightning_overlay(scene.ctx));
+    EXPECT_EQ(creations.count, 3);
+    EXPECT_TRUE(pass.lightning_overlay_rejection().empty());
+    ASSERT_NE(pass.lightning_overlay_shader(), nullptr);
+    EXPECT_TRUE(pass.lightning_overlay_shader()->IsValid());
+    EXPECT_EQ(scene.strike(pass), reference);
+    EXPECT_EQ(creations.count, 3);
+
+    // reset_shader (shutdown) clears a latch too, so a later prewarm builds afresh.
+    root.write("lightning_overlay.frag", LightningOverlayWithWrongSamplerType(root));
+    pass.reset_shader();
+    EXPECT_FALSE(pass.prewarm_lightning_overlay(scene.ctx));
+    EXPECT_EQ(creations.count, 4);
+    EXPECT_FALSE(pass.lightning_overlay_rejection().empty());
+    pass.reset_shader();
+    EXPECT_TRUE(pass.lightning_overlay_rejection().empty());
+    EXPECT_EQ(pass.lightning_overlay_shader(), nullptr);
+    root.restore("lightning_overlay.frag");
+    EXPECT_TRUE(pass.prewarm_lightning_overlay(scene.ctx));
+    EXPECT_EQ(creations.count, 5);
+    EXPECT_EQ(scene.strike(pass), reference);
+    pass.destroy_lighting_fbo(scene.registry);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, GlassDestroyClearsLayoutRejection) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    GlassPrewarmScene scene;
+    ScratchShaderRoot root(kGlassShaderFiles);
+    root.write("glass_oit.frag", GlassAccumWithWrongSamplerType(root));
+    GlassOitPass pass;
+    EXPECT_FALSE(pass.prewarm(scene.ctx, root.path()));
+    EXPECT_FALSE(pass.accum_rejection().empty());
+    pass.destroy();
+    EXPECT_TRUE(pass.accum_rejection().empty());
+    EXPECT_TRUE(pass.resolve_rejection().empty());
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
+TEST(PassContext, ReloadReportCountsRejectedShadersSeparatelyFromKept) {
+    Luminumbra::Rendering::RenderPipeline::ShaderReloadReport report;
+    report.add_failure("x", "layout rejected: y");
+    EXPECT_EQ(report.attempted, 1);
+    EXPECT_EQ(report.rejected, 1);
+    EXPECT_EQ(report.kept, 0);
+    EXPECT_EQ(report.reloaded, 0);
+    ASSERT_EQ(report.failures.size(), 1u);
+    EXPECT_EQ(report.failures.front(), "x: layout rejected: y");
+}
+
+TEST(PassContext, ReloadReportAndHealthShowLayoutRejectedShaders) {
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    using namespace Luminumbra::Rendering;
+    ScopedEnv pinned_scale("LUMIN_RENDER_SCALE", "1.0");
+    RenderPipeline pipeline;
+    ASSERT_TRUE(pipeline.startup(64, 48, LUMINUMBRA_SOURCE_ROOT));
+    const auto rejected_health = [&pipeline](const std::string& name) {
+        for (const auto& entry : pipeline.get_shader_health()) {
+            if (entry.name == name && !entry.ok) {
+                return entry.diagnostic;
+            }
+        }
+        return std::string();
+    };
+    const auto has_failure = [](const RenderPipeline::ShaderReloadReport& report,
+                                const std::string& name) {
+        for (const std::string& failure : report.failures) {
+            if (failure.rfind(name + ": layout rejected", 0) == 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Break both programs' sampler layouts and rebuild them from the scratch root.
+    std::vector<std::string> files = kGlassShaderFiles;
+    files.push_back("lightning_overlay.vert");
+    files.push_back("lightning_overlay.frag");
+    ScratchShaderRoot root(files);
+    root.write("glass_oit.frag", GlassAccumWithWrongSamplerType(root));
+    root.write("lightning_overlay.frag", LightningOverlayWithWrongSamplerType(root));
+    ShaderRosterTestPeer::glass(pipeline).destroy();
+    ShaderRosterTestPeer::lighting(pipeline).reset_shader();
+    ShaderRosterTestPeer::lighting(pipeline).m_root_path = root.path();
+    ShaderRosterTestPeer::set_root(pipeline, root.path());
+    pipeline.prewarm_lazy_programs();
+
+    // Shader health lists each rejected program as not ok with the reason, even though
+    // the deleted program is gone from the roster.
+    EXPECT_NE(rejected_health("glass_oit").find("layout rejected"), std::string::npos);
+    EXPECT_NE(rejected_health("lightning_overlay").find("layout rejected"), std::string::npos);
+
+    // A reload that still rejects them reports each failure instead of looking clean.
+    const RenderPipeline::ShaderReloadReport broken = pipeline.reload_all_shaders();
+    EXPECT_TRUE(has_failure(broken, "glass_oit"));
+    EXPECT_TRUE(has_failure(broken, "lightning_overlay"));
+    EXPECT_GE(broken.rejected, 2);
+
+    // Once the sources are corrected the reload recovers both and health clears.
+    root.restore("glass_oit.frag");
+    root.restore("lightning_overlay.frag");
+    const RenderPipeline::ShaderReloadReport fixed = pipeline.reload_all_shaders();
+    EXPECT_EQ(fixed.rejected, 0);
+    EXPECT_FALSE(has_failure(fixed, "glass_oit"));
+    EXPECT_FALSE(has_failure(fixed, "lightning_overlay"));
+    EXPECT_TRUE(rejected_health("glass_oit").empty());
+    EXPECT_TRUE(rejected_health("lightning_overlay").empty());
+
+    // Shutdown drops a rejection along with the programs.
+    root.write("glass_oit.frag", GlassAccumWithWrongSamplerType(root));
+    ShaderRosterTestPeer::glass(pipeline).destroy();
+    pipeline.prewarm_lazy_programs();
+    ASSERT_FALSE(rejected_health("glass_oit").empty());
+    pipeline.shutdown();
+    EXPECT_TRUE(rejected_health("glass_oit").empty());
+}
+
+} // namespace

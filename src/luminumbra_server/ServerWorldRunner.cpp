@@ -28,9 +28,11 @@
 #include "luminumbra_common/components/PackHunterComponents.h"
 #include "luminumbra_common/components/TerritoryComponents.h"
 #include "luminumbra_common/core/Environment.h"
+#include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/core/Profiler.h"
 #include "luminumbra_common/core/SystemConfig.h" // sim.water_high_res (host==peer)
+#include "luminumbra_common/core/WaterComponents.h"
 #include "luminumbra_common/ecs/EntitySnapshot.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
@@ -173,6 +175,9 @@ bool HorizontalChunkHorizonCovers(const Vec3& center, const Vec3& candidate, int
 }
 
 world::AuthorityBootDescriptor DescribeWorkload(const ServerWorldRunnerConfig& config) {
+    if (config.regional_cadence_workload) {
+        throw std::invalid_argument("Regional smoke workload cannot be recorded in replay");
+    }
     if (config.avatar_count < 0 ||
         config.avatar_count > static_cast<int>(world::AuthorityBootDescriptor::kMaxAvatars)) {
         throw std::invalid_argument("Replay avatar roster exceeds descriptor bound");
@@ -236,8 +241,19 @@ ServerWorldRunner::~ServerWorldRunner() {
 }
 
 bool ServerWorldRunner::Boot() {
+    if (!m_config.regional_cadence_workload.Valid()) {
+        m_bootError = "Regional cadence anchors require the workload and one of 1, 8, 32, 64";
+        return false;
+    }
     if (!World::SurfaceRadiiSupported(m_config.surface_radius, m_config.collision_radius)) {
         m_bootError = "Surface and collision radii must be between 0 and 12 chunks";
+        return false;
+    }
+    if (m_config.regional_cadence_workload &&
+        (!m_config.world_id.empty() || m_config.avatar_count != 0 || m_config.moving_anchor ||
+         m_config.water_smoke || m_config.ecology_roster || m_config.planted_roster ||
+         m_continuationOptions.owner_continuation)) {
+        m_bootError = "Regional workload requires a fresh standalone smoke world";
         return false;
     }
     if (m_booted) {
@@ -288,6 +304,12 @@ bool ServerWorldRunner::Boot() {
         m_session->SetParkedBytesLimit(static_cast<std::size_t>(m_config.parked_bytes_limit));
     }
     m_session->SetFiniteHydrologyEnabled(m_config.finite_hydrology);
+    if (m_config.regional_cadence_workload && !m_session->SimulationHostIntegrationEnabled()) {
+        m_bootError = "Regional workload requires the runtime regional authority profile";
+        m_session.reset();
+        m_jobSystem.shutdown();
+        return false;
+    }
     if (m_session->ActiveRegionsEnabled() &&
         m_config.avatar_count > static_cast<int>(Systems::PhysicsSystem::kSimulationOwnerBudget)) {
         m_bootError = "Avatar collider preparation budget exceeded";
@@ -353,8 +375,10 @@ bool ServerWorldRunner::Boot() {
     // stepping advances the loaded session past the original's saved state and the
     // water sub-hash can never round-trip. Pause BEFORE the first streaming call
     // (EnsureSurfaceReadyNear runs the water update too); unpause at the end of Boot.
+    // Empty initial snapshots are fresh; nonresident durable records are restored.
     const auto* continuation = m_session->RestoredOwnerContinuation();
-    const bool water_loaded_from_save = continuation || m_session->GetLastLoadedChunkCount() > 0;
+    const bool water_loaded_from_save = continuation || m_session->RestoredWorldSnapshot() ||
+                                        m_session->GetLastLoadedChunkCount() > 0;
     if (water_loaded_from_save) {
         world_system->SetWaterBootPaused(true);
     }
@@ -508,6 +532,29 @@ bool ServerWorldRunner::Boot() {
         LUMINUMBRA_CORE_INFO("ServerWorldRunner: spawned deterministic plant roster (6 plants).");
     }
 
+    if (m_config.regional_cadence_workload) {
+        m_regionalWorkload.emplace(spawn_anchor, m_config.regional_cadence_workload.anchors);
+        namespace F = luminumbra::foliage;
+        F::SpeciesTemplate species;
+        species.id = "regional_smoke_crop";
+        species.perennial = true;
+        species.lifespan_ticks = 900;
+        species.gene_lo.fill(0.3f);
+        species.gene_hi.fill(0.7f);
+        auto rng = luminumbra::core::DeterministicRng::seeded(F::kPlantSeedOffset, 9001u, 7u);
+        m_regionalWorkload->Populate(
+            m_session->GetRegistry(), [&](entt::registry& registry, const Vec3& position) {
+                const auto entity = F::MakePlantFromSpecies(registry, position, species, rng, 0);
+                if (entity != entt::null) {
+                    // Keep the explicit roster finite for long captures.
+                    registry.remove<Components::CropLifecycleComponent>(entity);
+                    registry.emplace<Components::MortalComponent>(entity);
+                    registry.emplace<Components::FlowingWaterSourceComponent>(entity);
+                }
+                return entity;
+            });
+    }
+
     // One shared bounded residency/water boot for runner and ordinary clients.
     // Bounded by the already admitted avatar roster, reused across all boot passes.
     std::vector<Vec3> boot_anchors;
@@ -516,6 +563,29 @@ bool ServerWorldRunner::Boot() {
         boot_anchors.push_back(avatar.position);
     }
     world::GameSession::BootSettleStats settle_stats;
+    if (m_regionalWorkload) {
+        const auto anchors = m_regionalWorkload->Anchors();
+        boot_anchors.assign(anchors.begin(), anchors.end());
+    }
+    bool smoke_anchor_resolved = false;
+    if (boot_anchors.empty() && m_session->ActiveRegionsEnabled()) {
+        // Resolve and publish the smoke anchor (or the explicit empty live list) before
+        // settling so the loaded-boot projection observes the first counted tick's participants.
+        if (!m_session->SimulationHostIntegrationEnabled()) {
+            m_session->SetReplicatedSimulationAnchors({});
+        } else if (!m_config.simulation_smoke) {
+            // An empty publication is always admitted.
+            m_session->SetHostSimulationAnchors({});
+        } else {
+            m_simulationSmokeAnchor = m_session->DefaultSimulationSmokeAnchor();
+            smoke_anchor_resolved = true;
+            if (m_simulationSmokeAnchor &&
+                !m_session->SetHostSimulationAnchors({&*m_simulationSmokeAnchor, 1})) {
+                m_bootError = "Simulation anchors refused";
+                return false;
+            }
+        }
+    }
     if (!m_session->SettleInitialSimulation(boot_anchors, settle_stats)) {
         m_bootError = "Initial simulation preparation failed";
         m_session.reset();
@@ -553,14 +623,21 @@ bool ServerWorldRunner::Boot() {
         }
         m_session->SetOwnerContinuationAnchor(m_ownerOrigin, m_ownerAnchor, m_ownerStreamTick);
     }
-    if (m_session->SimulationHostIntegrationEnabled()) {
+    if (m_session->SimulationHostIntegrationEnabled() && m_regionalWorkload) {
+        if (!m_session->SetHostSimulationAnchors(m_regionalWorkload->Anchors())) {
+            m_bootError = "Regional simulation anchors refused";
+            return false;
+        }
+    } else if (m_session->SimulationHostIntegrationEnabled()) {
         std::array<Vec3, Systems::PhysicsSystem::kSimulationOwnerBudget> anchors{};
         std::size_t count = 0;
         for (const auto& avatar : m_avatars) {
             anchors[count++] = avatar.position;
         }
         if (count == 0 && m_config.simulation_smoke) {
-            m_simulationSmokeAnchor = m_session->DefaultSimulationSmokeAnchor();
+            if (!smoke_anchor_resolved) {
+                m_simulationSmokeAnchor = m_session->DefaultSimulationSmokeAnchor();
+            }
             if (m_simulationSmokeAnchor) {
                 anchors[count++] = *m_simulationSmokeAnchor;
             }
@@ -603,7 +680,7 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
 
     const auto& smoke_anchor = m_simulationSmokeAnchor;
     if (tick_count != 0 && m_session->SimulationHostIntegrationEnabled() &&
-        m_config.simulation_smoke && m_avatars.empty() && !smoke_anchor) {
+        m_config.simulation_smoke && !m_regionalWorkload && m_avatars.empty() && !smoke_anchor) {
         report.region_fault = true;
         report.region_fault_message = "Simulation smoke requires a wet region seam";
         return report;
@@ -629,6 +706,15 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
         water_total_samples.reserve(n);
     }
 
+    if (m_regionalWorkload && m_config.regional_diagnostics) {
+        report.regional_cadence =
+            RegionalCadenceDiagnostics::Start<Components::PlantGrowthComponent,
+                                              Components::MortalComponent>(
+                *m_regionalWorkload,
+                m_session->GetRegistry(),
+                m_session->GetSimulationTickCount(),
+                m_session->GetWaterSystem());
+    }
     const auto wall_start = std::chrono::steady_clock::now();
     // Keep batch tick indices and telemetry in this invocation. Retries cannot
     // exceed the requested tick budget, even if preparation refuses permanently.
@@ -691,7 +777,11 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
             if (count == 0 && smoke_anchor) {
                 anchors[count++] = *smoke_anchor;
             }
-            if (!m_session->SetHostSimulationAnchors({anchors.data(), count})) {
+            if (m_regionalWorkload) {
+                if (!m_session->SetHostSimulationAnchors(m_regionalWorkload->Anchors())) {
+                    break;
+                }
+            } else if (!m_session->SetHostSimulationAnchors({anchors.data(), count})) {
                 break;
             }
         }
@@ -887,6 +977,16 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count) {
         // settled its writers and before autosave or any checkpoint can observe this tick.
         // sync_water_authority visits only queued changes, never the resident chunk set.
         world_system->sync_water_authority();
+        // Sample the completed tick only after update, activation and water authority
+        // promotion. The final counted tick uses the same boundary as earlier ticks.
+        if (report.regional_cadence && m_regionalWorkload) {
+            report.regional_cadence
+                ->Observe<Components::PlantGrowthComponent, Components::MortalComponent>(
+                    *m_session,
+                    m_session->GetRegistry(),
+                    *m_regionalWorkload,
+                    m_session->GetWaterSystem());
+        }
         if (budget.Enabled()) {
             // Include the complete update, including its final resident-chunk scan and
             // queue bookkeeping. Water has its own disjoint bracket; activation is separate.
@@ -1095,7 +1195,7 @@ std::string ServerWorldRunner::ComputeAvailabilityDigest() {
     }
     std::sort(ready_ids.begin(), ready_ids.end());
 
-    std::uint64_t h = 1469598103934665603ull; // FNV-1a 64-bit offset basis
+    std::uint64_t h = Luminumbra::Core::kFnv1a64HistoricalBasis;
     const auto mix = [&h](std::int64_t v) {
         const auto u = static_cast<std::uint64_t>(v);
         for (int b = 0; b < 8; ++b) {

@@ -3,6 +3,7 @@
 #include "../RenderContext.h"
 #include "../RenderInputs.h"
 #include "../WaterVisibility.h"
+#include "PassUniformLocations.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -18,14 +19,12 @@ constexpr bool WaterPreparationDrawConsumes(std::uint32_t elements) noexcept {
            elements <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
 }
 
+// Consumers of the caustics target generated inside the water pass. The opaque snapshot copy is
+// decided by the frame graph's pruning plan instead.
 struct WaterPreparationConsumers {
     bool water = false;
-    bool glass = false;
     bool capture = false;
 
-    constexpr bool opaque_snapshot() const noexcept {
-        return water || glass || capture;
-    }
     constexpr bool caustics() const noexcept {
         return water || capture;
     }
@@ -53,7 +52,7 @@ public:
     static constexpr int kCausticsResolution = 256;
 
     // Approximate sky reflection color for SSR rays that leave the screen
-    // without hitting geometry. Tracks the enhanced skybox day
+    // without hitting geometry. Tracks the skybox day
     // gradient, faded toward the night sky by the sun intensity. Exposed
     // statically so the water visual analysis can use the exact same
     // reference when correlating reflected water hue against the sky.
@@ -134,6 +133,8 @@ private:
 
     WaterVisibilityMask m_visibility_mask;
     std::unique_ptr<Shader> m_water_shader;
+    // u_model location for the per-chunk draw loop; diagnostic variants use call-local storage.
+    PassUniformLocations<1> m_model_location;
     std::unique_ptr<Shader> m_caustics_shader;
     u32 m_water_flat_normal_texture = 0;
     u32 m_water_neutral_flow_texture = 0;

@@ -3,7 +3,12 @@
 // Deterministic (id-ordered, integer ticks, no rng), gated by MortalComponent.
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <map>
+#include <span>
+#include <stdexcept>
 #include <vector>
 
 #include <entt/entt.hpp>
@@ -134,6 +139,152 @@ TEST(Lifespan, Deterministic) {
         return out;
     };
     EXPECT_EQ(run(), run());
+}
+
+TEST(Lifespan, RegionalElapsedStopsAtDeathAndMatchesSingleTicks) {
+    namespace W = ::Luminumbra::world;
+    namespace A = luminumbra::ai;
+    for (const std::uint32_t steps : {0u, 1u, 8u, 36000u, 36001u, 65536u}) {
+        SCOPED_TRACE(steps);
+        entt::registry actual, reference;
+        auto seed = [](entt::registry& registry) {
+            const std::array entities{spawnMortal(registry, 5),
+                                      spawnMortal(registry, 0xFFFFFFFFu, 0xFFFFFFFDu),
+                                      spawnMortal(registry, 0xFFFFFFFFu, 0xFFFFFFFFu),
+                                      spawnMortal(registry, 20, 3),
+                                      spawnMortal(registry, 0),
+                                      spawnMortalCreature(registry, 1000000, 1.0f),
+                                      spawnMortalCreature(registry, 1000000, 0.5f),
+                                      spawnMortalCreature(registry, 1000000, 1.0f)};
+            registry.get<Comp::MortalComponent>(entities[3]).dead = 1;
+            for (std::size_t index = 0; index < 5; ++index)
+                registry.emplace<Comp::PlantRegionComponent>(entities[index]);
+            for (std::size_t index = 5; index < entities.size(); ++index)
+                registry.emplace<Comp::TransformComponent>(entities[index]).position.x =
+                    index == 7 ? 512.0f : 0.0f;
+            return entities;
+        };
+        const auto entities = seed(actual);
+        const auto expected = seed(reference);
+        const std::array<W::RegionKey, 1> due{{{0, 0}}};
+        const std::map<W::RegionKey, std::uint32_t> windows{{{0, 0}, steps}};
+        const W::RegionConsumerGate gate(actual, due, W::RegionElapsedTicks(windows));
+        const W::RegionConsumerGate single(reference, due);
+        A::CreatureTickAdmission captured, reference_capture;
+        captured.Capture(actual, gate);
+        reference_capture.Capture(reference, single);
+        actual.get<Comp::TransformComponent>(entities[6]).position.x = 512;
+        actual.get<Comp::TransformComponent>(entities[7]).position.x = 0;
+        reference.get<Comp::TransformComponent>(expected[6]).position.x = 512;
+        reference.get<Comp::TransformComponent>(expected[7]).position.x = 0;
+        const auto stats = RunLifespanOnTick<true>(actual, 65536, gate, &captured);
+        int deaths = 0;
+        for (std::uint32_t step = 0; step < steps; ++step)
+            deaths +=
+                RunLifespanOnTick(reference, 65537 - steps + step, single, &reference_capture).died;
+        EXPECT_EQ(stats.died, deaths);
+        EXPECT_LE(gate.owner_visits(), 40u);
+        for (std::size_t index = 0; index < entities.size(); ++index) {
+            const auto& got = actual.get<Comp::MortalComponent>(entities[index]);
+            const auto& want = reference.get<Comp::MortalComponent>(expected[index]);
+            EXPECT_EQ(got.age_ticks, want.age_ticks);
+            EXPECT_EQ(got.dead, want.dead);
+            if (index >= 5) {
+                EXPECT_EQ(actual.get<Comp::CreatureComponent>(entities[index]).eaten,
+                          reference.get<Comp::CreatureComponent>(expected[index]).eaten);
+            }
+        }
+        if (steps >= 8) {
+            EXPECT_EQ(RunLifespanOnTick<true>(actual, 65536, gate, &captured).died, 0);
+        }
+        EXPECT_EQ(actual.get<Comp::MortalComponent>(entities[7]).age_ticks, 0u);
+    }
+}
+
+TEST(Lifespan, RegionalElapsedNewbornAndReusedHandleHaveOnlyCurrentTick) {
+    namespace W = ::Luminumbra::world;
+    entt::registry registry;
+    const auto original = spawnMortalCreature(registry, 1000, 0.5f);
+    registry.emplace<Comp::TransformComponent>(original);
+    const std::array<W::RegionKey, 1> due{{{0, 0}}};
+    const std::map<W::RegionKey, std::uint32_t> windows{{{0, 0}, 8}};
+    const W::RegionConsumerGate gate(registry, due, W::RegionElapsedTicks(windows));
+    luminumbra::ai::CreatureTickAdmission admission;
+    admission.Capture(registry, gate);
+    registry.destroy(original);
+    const auto reused = spawnMortalCreature(registry, 1000, 0.5f);
+    const auto newborn = spawnMortalCreature(registry, 1000, 0.5f);
+    RunLifespanOnTick<true>(registry, 8, gate, &admission);
+    EXPECT_EQ(registry.get<Comp::MortalComponent>(reused).age_ticks, 1u);
+    EXPECT_EQ(registry.get<Comp::MortalComponent>(newborn).age_ticks, 1u);
+    // Without a capture, an admitted creature uses its due-time owner window.
+    entt::registry uncaptured;
+    const auto creature = spawnMortalCreature(uncaptured, 1000, 0.5f);
+    uncaptured.emplace<Comp::TransformComponent>(creature);
+    const W::RegionConsumerGate current(uncaptured, due, W::RegionElapsedTicks(windows));
+    RunLifespanOnTick<true>(uncaptured, 8, current);
+    EXPECT_EQ(uncaptured.get<Comp::MortalComponent>(creature).age_ticks, 8u);
+    // A default gate remains a single tick even on the explicit elapsed entry.
+    RunLifespanOnTick<true>(uncaptured);
+    EXPECT_EQ(uncaptured.get<Comp::MortalComponent>(creature).age_ticks, 9u);
+    entt::registry empty;
+    EXPECT_EQ(RunLifespanOnTick<true>(empty).aged, 0);
+}
+
+TEST(Lifespan, RegionalOversizedWindowRefusesWholeRosterBeforeMutation) {
+    namespace W = ::Luminumbra::world;
+    // Bare mortal, uncaptured creature, and captured creature owner windows.
+    for (const int mode : {0, 1, 2}) {
+        const bool capture = mode == 2;
+        for (const bool invalid_dead : {false, true}) {
+            for (const auto ticks : {65537u, 0xFFFFFFFFu}) {
+                SCOPED_TRACE(mode);
+                SCOPED_TRACE(invalid_dead);
+                SCOPED_TRACE(ticks);
+                entt::registry registry;
+                const auto valid = spawnMortalCreature(registry, 1, 1.0f);
+                const auto invalid = spawnMortalCreature(registry, 5, 1.0f);
+                const auto plant = spawnMortal(registry, 5, 2);
+                registry.emplace<Comp::PlantRegionComponent>(valid).owner_x = 0;
+                registry.emplace<Comp::PlantRegionComponent>(invalid).owner_x = mode == 0 ? 0 : 1;
+                registry.emplace<Comp::PlantRegionComponent>(plant).owner_x = mode == 0 ? 1 : 0;
+                registry.get<Comp::MortalComponent>(mode == 0 ? plant : invalid).dead =
+                    invalid_dead ? 1 : 0;
+                const std::array<W::RegionKey, 2> due{{{0, 0}, {1, 0}}};
+                const std::map<W::RegionKey, std::uint32_t> windows{{{0, 0}, 1}, {{1, 0}, ticks}};
+                const W::RegionConsumerGate gate(registry, due, W::RegionElapsedTicks(windows));
+                luminumbra::ai::CreatureTickAdmission admission;
+                admission.Capture(registry, gate);
+                EXPECT_THROW(
+                    RunLifespanOnTick<true>(registry, ticks, gate, capture ? &admission : nullptr),
+                    std::invalid_argument);
+                EXPECT_EQ(registry.get<Comp::MortalComponent>(valid).age_ticks, 0u);
+                EXPECT_EQ(registry.get<Comp::MortalComponent>(valid).dead, 0u);
+                EXPECT_FALSE(registry.get<Comp::CreatureComponent>(valid).eaten);
+                EXPECT_EQ(registry.get<Comp::MortalComponent>(invalid).age_ticks, 0u);
+                EXPECT_EQ(registry.get<Comp::MortalComponent>(invalid).dead,
+                          mode != 0 && invalid_dead ? 1u : 0u);
+                EXPECT_FALSE(registry.get<Comp::CreatureComponent>(invalid).eaten);
+                EXPECT_EQ(registry.get<Comp::MortalComponent>(plant).age_ticks, 2u);
+                EXPECT_EQ(registry.get<Comp::MortalComponent>(plant).dead,
+                          mode == 0 && invalid_dead ? 1u : 0u);
+                // The legacy entry still ignores observational elapsed values.
+                EXPECT_EQ(RunLifespanOnTick(registry, ticks, gate).aged, invalid_dead ? 2 : 3);
+            }
+        }
+    }
+}
+
+TEST(Lifespan, RegionalDeniedOversizedWindowIsIgnored) {
+    namespace W = ::Luminumbra::world;
+    entt::registry registry;
+    const auto denied = spawnMortal(registry, 5);
+    registry.emplace<Comp::PlantRegionComponent>(denied).owner_x = 1;
+    const std::array<W::RegionKey, 1> due{{{0, 0}}};
+    const std::map<W::RegionKey, std::uint32_t> windows{{{1, 0}, 0xFFFFFFFFu}};
+    const W::RegionConsumerGate gate(registry, due, W::RegionElapsedTicks(windows));
+    EXPECT_EQ(RunLifespanOnTick<true>(registry, 1, gate).aged, 0);
+    EXPECT_EQ(registry.get<Comp::MortalComponent>(denied).age_ticks, 0u);
 }
 
 } // namespace

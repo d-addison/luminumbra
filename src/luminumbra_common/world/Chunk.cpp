@@ -9,50 +9,21 @@
 #include <cstring>
 #include <memory>
 #include <span>
-#include <unordered_map>
 #include <utility>
 
 namespace Luminumbra {
 
-namespace {
-struct LifecycleBindings {
-    std::mutex mutex;
-    std::unordered_map<const Chunk*, std::weak_ptr<ChunkLifecycleChanges>> owners;
-};
-LifecycleBindings& lifecycle_bindings() {
-    // Bounded by the resident chunks of live indexes. No retained history;
-    // indexes unregister before dropping their resident shared owners.
-    static LifecycleBindings bindings;
-    return bindings;
-}
-} // namespace
-
-void ChunkLifecycleChanges::bind(const Chunk& chunk,
-                                 const std::shared_ptr<ChunkLifecycleChanges>& changes) {
-    auto& bindings = lifecycle_bindings();
-    const std::lock_guard lock(bindings.mutex);
-    if (changes)
-        bindings.owners.insert_or_assign(&chunk, changes);
-    else
-        bindings.owners.erase(&chunk);
-}
-
-void ChunkLifecycleChanges::notify(const Chunk& chunk) {
-    auto& bindings = lifecycle_bindings();
-    const std::lock_guard lock(bindings.mutex);
-    const auto found = bindings.owners.find(&chunk);
-    if (found != bindings.owners.end()) {
-        if (const auto changes = found->second.lock())
-            changes->enqueue(chunk.get_id());
-    }
-}
-
 void Chunk::bind_lifecycle_changes(const std::shared_ptr<ChunkLifecycleChanges>& changes) {
-    ChunkLifecycleChanges::bind(*this, changes);
+    const std::lock_guard lock(m_lifecycle_mutex);
+    m_lifecycle_changes = changes;
 }
 
 void Chunk::notify_lifecycle_change() const {
-    ChunkLifecycleChanges::notify(*this);
+    // Keep the binding locked through enqueue: unbind must fence every old
+    // notification before the owner erases/drains its pending IDs on retirement.
+    const std::lock_guard lock(m_lifecycle_mutex);
+    if (const auto changes = m_lifecycle_changes.lock())
+        changes->enqueue(m_id);
 }
 
 Chunk::Chunk(const IVec3& coords)
@@ -96,9 +67,9 @@ bool Chunk::has_complete_water_state() const {
 bool Chunk::same_water_state(const Chunk& rhs) const {
     const auto& lhs = *this;
     // Legacy containers have no per-layer water revision or precedence. Only
-    // equal evolution-relevant state can represent duplicate copies of a column.
-    // Persisted mirrors gate queries/sources and resizing, so ambiguous mirrors
-    // also refuse migration. Render counters and source masks are accelerators.
+    // equal evolution-relevant state represents duplicate copies of a column.
+    // Persisted mirrors gate queries/sources and resizing, so they participate
+    // in equality. Render counters and source masks are accelerators.
     return lhs.water_depth_mm == rhs.water_depth_mm && lhs.water_bed_mm == rhs.water_bed_mm &&
            lhs.water_edge_flux == rhs.water_edge_flux &&
            lhs.water_level_data == rhs.water_level_data &&

@@ -71,9 +71,9 @@ inline float CloudCoverageFor(Systems::WeatherCategory category, float storm_int
     return std::clamp(base + 0.25f * std::clamp(storm_intensity, 0.0f, 1.0f), 0.0f, 1.0f);
 }
 
-// Wind-advected cloud scroll: direction * a tick-derived phase (deterministic
-// drift; the dome and its cast shadow stay registered — the CloudRenderState
-// contract). Metres of drift per tick at full wind.
+// The pipeline owns live cloud scroll. This sample's nominal drift points
+// downwind; its noise sampling offset has the opposite sign because consumers
+// sample worldXZ + scroll_offset. Metres of drift per tick at full wind.
 inline constexpr float kCloudScrollMetresPerTick = 0.35f;
 
 // sun_travel_dir defaults to overhead — the same POD default the WeatherVisual
@@ -91,7 +91,7 @@ BuildCloudRenderState(const Systems::WeatherSample& s,
         (wlen > 1e-4f) ? glm::vec2(s.wind.x / wlen, s.wind.y / wlen) : glm::vec2(1.0f, 0.0f);
     const float wind01 = std::clamp(wlen / kWindFullStrength, 0.0f, 1.0f);
     const float phase = static_cast<float>(simTick % 4320000ull); // wraps ~40 h; float-safe
-    c.scroll_offset = wind_dir * (phase * kCloudScrollMetresPerTick * (0.35f + 0.65f * wind01));
+    c.scroll_offset = -wind_dir * (phase * kCloudScrollMetresPerTick * (0.35f + 0.65f * wind01));
     // Denser cover casts stronger crawling shadows; clear skies barely any.
     c.shadow_strength = std::clamp((c.coverage_amount - 0.30f) * 0.9f, 0.0f, 0.6f);
     c.sun_travel_dir = sun_travel_dir;

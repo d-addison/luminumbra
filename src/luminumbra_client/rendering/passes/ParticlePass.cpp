@@ -94,6 +94,8 @@ struct ParticlePass::ActiveSlots {
     std::array<uint64_t, kSlotWords> slots{};
     std::array<uint64_t, kGroups> groups{};
     uint64_t root = 0;
+    // Render-thread scratch: at most one impact for each of kMaxInstances slots.
+    std::vector<glm::vec3> impacts;
 
     void insert(std::size_t slot) {
         const auto word = slot / kWordBits;
@@ -148,6 +150,32 @@ struct ParticlePass::ActiveSlots {
 ParticlePass::ParticlePass() = default;
 ParticlePass::~ParticlePass() = default;
 
+std::size_t ParticlePass::live_precipitation_particle_count() const {
+    if (m_live_count == 0) {
+        return 0;
+    }
+    std::array<std::size_t, 3> indices{kMaxEmitters, kMaxEmitters, m_splash_emitter_index};
+    // Ownership lookup is bounded by kMaxEmitters and the two precipitation ids.
+    for (std::size_t index = 0; index < m_active_emitters.size(); ++index) {
+        for (std::size_t kind = 0; kind < m_precip_emitters.size(); ++kind) {
+            if (m_precip_emitters[kind] != kInvalidEmitter &&
+                m_active_emitters[index].id == m_precip_emitters[kind]) {
+                indices[kind] = index;
+            }
+        }
+    }
+    std::size_t count = 0;
+    // Visit only live slots, bounded by kMaxInstances, without copying particle state.
+    for (auto slot = m_active_slots->next(0); slot < kMaxInstances;
+         slot = m_active_slots->next(slot + 1)) {
+        const auto owner = m_particles[slot].emitter_index;
+        if (owner == indices[0] || owner == indices[1] || owner == indices[2]) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 std::vector<ParticlePass::LiveParticleState> ParticlePass::live_particle_states() const {
     std::vector<LiveParticleState> states;
     states.reserve(m_live_count);
@@ -170,7 +198,6 @@ void ParticlePass::init_shader(const std::filesystem::path& root_path) {
     m_shader = std::make_unique<Shader>(
         (root_path / "res/shaders/magical_particles.vert").string().c_str(),
         (root_path / "res/shaders/magical_particles.frag").string().c_str());
-    PassGl::label_gl_object(GL_PROGRAM, m_shader ? m_shader->Id() : 0u, "shader.particles");
     // validate the soft-particle depth sampler against the registry.
     if (m_shader && m_shader->IsValid()) {
         if (const ExpectedLayout* layout = FindPassExpectedLayout("magical_particles");
@@ -188,8 +215,9 @@ void ParticlePass::init_buffers() {
     m_live_count = 0;
 
     glGenVertexArrays(1, &m_vao);
-    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_vao, "particles.vao");
+
     glBindVertexArray(m_vao);
+    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_vao, "particles.vao");
 
     const GLbitfield storage_flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
     const GLsizeiptr bytes = static_cast<GLsizeiptr>(kMaxInstances * sizeof(InstanceRecord));
@@ -439,11 +467,13 @@ void ParticlePass::set_precipitation(const std::filesystem::path& particle_data_
                                      const glm::vec3& camera_position,
                                      float rain_intensity,
                                      float snow_intensity) {
-    const std::array<float, 2> intensities{rain_intensity, snow_intensity};
+    std::array<float, 2> intensities{rain_intensity, snow_intensity};
+    for (float& intensity : intensities) {
+        intensity = std::isfinite(intensity) ? std::clamp(intensity, 0.0f, 1.0f) : 0.0f;
+    }
     constexpr std::array<const char*, 2> files{"precip_rain.json", "precip_snow.json"};
     for (std::size_t i = 0; i < files.size(); ++i) {
-        const float intensity =
-            std::isfinite(intensities[i]) ? std::clamp(intensities[i], 0.0f, 1.0f) : 0.0f;
+        const float intensity = intensities[i];
         if (intensity > 0.0f && !m_precip_load_attempted[i]) {
             m_precip_load_attempted[i] = true;
             m_precip_emitters[i] = add_emitter(particle_data_root / files[i], camera_position);
@@ -458,6 +488,55 @@ void ParticlePass::set_precipitation(const std::filesystem::path& particle_data_
             }
         }
     }
+    // Retirement is decided in update() from the final per-frame state, so a layered
+    // override that calls this setter again in the same frame cannot churn particles.
+}
+
+void ParticlePass::retire_switched_precipitation() {
+    std::array<float, 2> scales{0.0f, 0.0f};
+    std::array<ActiveEmitter*, 2> emitters{nullptr, nullptr};
+    for (std::size_t i = 0; i < m_precip_emitters.size(); ++i) {
+        if (m_precip_emitters[i] == kInvalidEmitter) {
+            continue;
+        }
+        for (ActiveEmitter& emitter : m_active_emitters) {
+            if (emitter.id == m_precip_emitters[i]) {
+                emitters[i] = &emitter;
+                scales[i] = emitter.spawn_scale;
+                break;
+            }
+        }
+    }
+    for (std::size_t i = 0; i < emitters.size(); ++i) {
+        if (emitters[i] == nullptr) {
+            continue;
+        }
+        // A disabled type with live drops is retired only when the other type took over.
+        // Disabling both lets drops age out naturally.
+        if (scales[i] == 0.0f && scales[1 - i] > 0.0f && emitters[i]->precip_may_have_particles) {
+            retire_emitter_particles(static_cast<uint32_t>(emitters[i] - m_active_emitters.data()));
+            emitters[i]->precip_may_have_particles = false;
+        }
+    }
+    for (std::size_t i = 0; i < emitters.size(); ++i) {
+        if (emitters[i] != nullptr && scales[i] > 0.0f) {
+            emitters[i]->precip_may_have_particles = true;
+        }
+    }
+}
+
+void ParticlePass::retire_emitter_particles(uint32_t emitter_index) {
+    // The ring is bounded by kMaxInstances; scan only once per type switch.
+    for (std::size_t slot = 0; slot < m_particles.size(); ++slot) {
+        auto& particle = m_particles[slot];
+        if (particle.alive && particle.emitter_index == emitter_index) {
+            particle.alive = false;
+            m_active_slots->erase(slot);
+            --m_live_count;
+        }
+    }
+    // Prepared instance records may still contain the retired precipitation.
+    m_frame_instance_count = 0;
 }
 
 uint32_t ParticlePass::add_splash_emitter(const std::filesystem::path& json_path) {
@@ -640,7 +719,9 @@ void ParticlePass::update(float dt) {
         return;
     }
 
-    // 1. Spawn (render-only).
+    // 1. Spawn (render-only). Retire switched-off precipitation first, from the state
+    // left by every set_precipitation call this frame.
+    retire_switched_precipitation();
     for (auto& emitter : m_active_emitters) {
         spawn_from_emitter(emitter, dt);
     }
@@ -654,10 +735,8 @@ void ParticlePass::update(float dt) {
 
     // collect impact-splash spawn points this frame, then emit them
     // after the integration loop (so we never mutate the ring while iterating it).
-    struct ImpactEvent {
-        glm::vec3 pos;
-    };
-    std::vector<ImpactEvent> impacts;
+    auto& impacts = m_active_slots->impacts;
+    impacts.clear();
 
     std::size_t live = 0;
     std::size_t written = 0;
@@ -686,8 +765,7 @@ void ParticlePass::update(float dt) {
         // G-buffer surface intersection visually; this is the spray response).
         if (emitter.data.impact_splash && advected_vel.y < 0.0f &&
             p.pos.y <= emitter.data.impact_plane_y && m_splash_emitter_index != kNoSplashEmitter) {
-            impacts.push_back(
-                ImpactEvent{glm::vec3(p.pos.x, emitter.data.impact_plane_y, p.pos.z)});
+            impacts.emplace_back(p.pos.x, emitter.data.impact_plane_y, p.pos.z);
             p.alive = false;
             m_active_slots->erase(slot);
             continue;
@@ -778,17 +856,18 @@ void ParticlePass::update(float dt) {
         }
     }
 
+    // Splash spawning updates this count, including ring-slot eviction.
+    m_live_count = live;
     // Emit splash bursts for this frame's impacts (bounded; a few particles each).
     if (!impacts.empty() && m_splash_emitter_index != kNoSplashEmitter) {
         ActiveEmitter& splash = m_active_emitters[m_splash_emitter_index];
         // Sub-sample impacts so a dense storm does not flood the ring with splash
         // particles (every 4th impact yields a small crown).
         for (std::size_t i = 0; i < impacts.size(); i += 4) {
-            spawn_splash_burst(impacts[i].pos, 3, splash);
+            spawn_splash_burst(impacts[i], 3, splash);
         }
     }
 
-    m_live_count = live;
     m_frame_instance_count = written;
 }
 
@@ -908,16 +987,42 @@ ParticlePass::execute(const RenderContext& ctx, const Camera& camera, const Call
     draw_shader->setFloat("u_sunIntensity", ctx.sun.intensity);
     draw_shader->setVec3("u_ambientColor", ctx.sky_ambient_color);
 
-    const int max_lights = 4;
+    // Fixed names use Shader's per-program cache, including capture variants.
+    // Shader::Reload clears it only after a successful link; replacement owns a new cache.
+    struct PointLightNames {
+        const char* position;
+        const char* color;
+        const char* radius;
+        const char* intensity;
+    };
+    static constexpr std::array<PointLightNames, 4> light_names{{
+        {"u_pointLights[0].position",
+         "u_pointLights[0].color",
+         "u_pointLights[0].radius",
+         "u_pointLights[0].intensity"},
+        {"u_pointLights[1].position",
+         "u_pointLights[1].color",
+         "u_pointLights[1].radius",
+         "u_pointLights[1].intensity"},
+        {"u_pointLights[2].position",
+         "u_pointLights[2].color",
+         "u_pointLights[2].radius",
+         "u_pointLights[2].intensity"},
+        {"u_pointLights[3].position",
+         "u_pointLights[3].color",
+         "u_pointLights[3].radius",
+         "u_pointLights[3].intensity"},
+    }};
+    const int max_lights = static_cast<int>(light_names.size());
     int light_count = std::min(static_cast<int>(ctx.point_lights->size()), max_lights);
     draw_shader->setInt("u_pointLightCount", light_count);
     for (int i = 0; i < light_count; ++i) {
         const PointLight& l = (*ctx.point_lights)[static_cast<std::size_t>(i)];
-        const std::string base = "u_pointLights[" + std::to_string(i) + "].";
-        draw_shader->setVec3(base + "position", l.position);
-        draw_shader->setVec3(base + "color", l.color);
-        draw_shader->setFloat(base + "radius", l.radius);
-        draw_shader->setFloat(base + "intensity", l.intensity);
+        const auto& names = light_names[static_cast<std::size_t>(i)];
+        draw_shader->setVec3(names.position, l.position);
+        draw_shader->setVec3(names.color, l.color);
+        draw_shader->setFloat(names.radius, l.radius);
+        draw_shader->setFloat(names.intensity, l.intensity);
     }
 
     // Soft-particle depth read from the G-buffer depth attachment.

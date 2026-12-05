@@ -167,6 +167,12 @@ def inventory(root: Path, ignore_git: bool = False, allowed_directories: set[str
                     require(allowed_directories is None or name in allowed_directories, "extra source directory")
                     pending.append(Path(entry.path))
                 else:
+                    # Git probes core.symlinks by briefly creating a randomly named
+                    # symlink under .git and deleting it. Skip it, unfollowed and
+                    # uncounted, during the live scan only; the strict post-exit scan
+                    # and symlinks outside .git stay refused.
+                    if transient_git and stat.S_ISLNK(info.st_mode):
+                        continue
                     # Apply/checkout unlinks working-tree files; a racing lookup can
                     # observe zero links. The strict post-exit scan checks the final tree.
                     if live_git and not transient_git and ordinary(info) and info.st_nlink == 0:

@@ -26,6 +26,14 @@ namespace Luminumbra::Rendering {
 
 namespace {
 
+// Uniforms written for every water chunk draw.
+constexpr std::array<const char*, 1> kWaterDrawUniformNames{"u_model"};
+
+// GL query handed to ResolvePassUniformLocations.
+GLint QueryUniformLocation(std::uint32_t program, const char* name) {
+    return glGetUniformLocation(program, name);
+}
+
 GLsizei WaterElementCount(u32 count) {
     static_assert(std::numeric_limits<GLsizei>::max() == std::numeric_limits<std::int32_t>::max());
     if (count > static_cast<u32>(std::numeric_limits<GLsizei>::max())) {
@@ -37,8 +45,9 @@ GLsizei WaterElementCount(u32 count) {
 GLuint make_solid_rgba_texture(const unsigned char rgba[4], const std::string& label) {
     GLuint texture = 0;
     glGenTextures(1, &texture);
-    PassGl::label_gl_object(GL_TEXTURE, texture, label);
+
     glBindTexture(GL_TEXTURE_2D, texture);
+    PassGl::label_gl_object(GL_TEXTURE, texture, label);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -55,10 +64,10 @@ WaterPass::~WaterPass() = default;
 
 void WaterPass::init_shader(const std::filesystem::path& root_path) {
     m_caustics_valid = false;
+    m_model_location.Reset();
     m_water_shader =
         std::make_unique<Shader>((root_path / "res/shaders/water.vert").string().c_str(),
                                  (root_path / "res/shaders/water.frag").string().c_str());
-    PassGl::label_gl_object(GL_PROGRAM, m_water_shader ? m_water_shader->Id() : 0u, "shader.water");
     // validate water.frag's sampler bindings (the caustics generator
     // program binds no samplers, so it has no registry entry).
     if (m_water_shader && m_water_shader->IsValid()) {
@@ -73,8 +82,6 @@ void WaterPass::init_shader(const std::filesystem::path& root_path) {
     m_caustics_shader = std::make_unique<Shader>(
         (root_path / "res/shaders/lighting_pass.vert").string().c_str(),
         (root_path / "res/shaders/caustics_generator.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_caustics_shader ? m_caustics_shader->Id() : 0u, "shader.water_caustics");
 }
 
 void WaterPass::init_water_fallback_textures(RenderResourceRegistry& registry) {
@@ -156,6 +163,7 @@ void WaterPass::destroy_water_fallback_textures(RenderResourceRegistry& registry
 
 void WaterPass::reset_shader() {
     m_caustics_valid = false;
+    m_model_location.Reset();
     m_water_shader.reset();
     m_caustics_shader.reset();
 }
@@ -206,8 +214,8 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
         std::any_of(input.draw_items.begin(), input.draw_items.end(), [](const auto& item) {
             return WaterPreparationDrawConsumes(item.element_count);
         });
-    const WaterPreparationConsumers consumers{
-        .water = water_draws, .glass = false, .capture = capture_visibility_requested};
+    const WaterPreparationConsumers consumers{.water = water_draws,
+                                              .capture = capture_visibility_requested};
     if (consumers.caustics()) {
         generate_caustics(ctx);
     }
@@ -310,6 +318,14 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
     glActiveTexture(GL_TEXTURE5);
     glBindTexture(GL_TEXTURE_2D, m_water_underwater_texture);
     draw_shader->setInt("u_underwater_texture", 5);
+    // Per-chunk u_model location: cached on the pass for the shipping shader, call-local
+    // for a diagnostic variant. A reload bumps the program generation and re-resolves it.
+    PassUniformLocations<1> diagnostic_model_location;
+    const auto& model_loc = ResolvePassUniformLocations(
+        draw_shader == m_water_shader.get() ? m_model_location : diagnostic_model_location,
+        *draw_shader,
+        kWaterDrawUniformNames,
+        QueryUniformLocation);
     // shoreline foam is generated procedurally in the shader; the
     // old u_foam_texture slot (black fallback) is gone.
 
@@ -321,7 +337,7 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
         if (count == 0) {
             continue;
         }
-        draw_shader->setMat4("u_model", item.model);
+        glUniformMatrix4fv(model_loc[0], 1, GL_FALSE, &item.model[0][0]);
         if (auto* capture = GBufferDiagnosticCapture::Current()) {
             // The input contract is a chunk translation, never a guessed asset or GL name.
             // Recover only exact integral coordinates; check bounds before conversion.
@@ -415,10 +431,12 @@ void WaterPass::capture_visibility(const RenderContext& ctx, const WaterPassInpu
     glGenFramebuffers(1, &fbo);
     glGenTextures(1, &color);
     glBindTexture(GL_TEXTURE_2D, color);
+    Luminumbra::Rendering::PassGl::label_gl_object(GL_TEXTURE, color, "water_pass.color");
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, width, height);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    Luminumbra::Rendering::PassGl::label_gl_object(GL_FRAMEBUFFER, fbo, "water_pass.fbo");
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture));
     // Share the exact opaque depth used by the real draw. Depth writes stay OFF.

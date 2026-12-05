@@ -223,7 +223,7 @@ constexpr std::array<EdgeGradientStencil, 12> kEdgeGradientStencils = [] {
         {0, 0, 0}, {1, 0, 0}, {1, 0, 1}, {0, 0, 1}, {0, 1, 0}, {1, 1, 0}, {1, 1, 1}, {0, 1, 1}};
     std::array<EdgeGradientStencil, 12> stencils{};
     for (int e = 0; e < 12; ++e) {
-        auto& stencil = stencils[e];
+        auto& stencil = stencils[static_cast<std::size_t>(e)];
         stencil.axis = kAxis[e];
         const auto corner = [&](int along, int other, int side) {
             u8 b[3] = {kBits[kLowCorner[e]][0], kBits[kLowCorner[e]][1], kBits[kLowCorner[e]][2]};
@@ -515,66 +515,123 @@ bool HasCompleteWaterGrid(const Chunk& chunk, int resolution) {
 }
 
 constexpr std::int32_t kMinRenderableWaterDepthMm = 50; // 5 cm, shared by sampling and culling
+// Every blended corner stays within this band of each contributing surface.
+constexpr float kMaxWaterCornerBandM = 0.5f;
 
-float SampleChunkWaterLevel(const Chunk& chunk, float world_x, float world_z, int resolution) {
-    const Vec3 base_pos = Vec3(chunk.get_coords() * IVec3(CHUNK_SIZE_X, 0, CHUNK_SIZE_Z));
-    const float local_x = world_x - base_pos.x;
-    const float local_z = world_z - base_pos.z;
+// The captured ring of cells around a chunk's water grid (see WaterRingIndex).
+// A ring of the wrong size is ignored.
+struct WaterCellRing {
+    const std::vector<float>* level = nullptr;
+    const std::vector<std::int32_t>* depth_mm = nullptr;
+};
 
-    const float sim_xf =
-        (local_x / static_cast<float>(CHUNK_SIZE_X)) * static_cast<float>(resolution) - 0.5f;
-    const float sim_zf =
-        (local_z / static_cast<float>(CHUNK_SIZE_Z)) * static_cast<float>(resolution) - 0.5f;
-
-    int x0 = static_cast<int>(std::floor(sim_xf));
-    int z0 = static_cast<int>(std::floor(sim_zf));
-    x0 = std::clamp(x0, 0, resolution - 2);
-    z0 = std::clamp(z0, 0, resolution - 2);
-
-    const float tx = std::clamp(sim_xf - static_cast<float>(x0), 0.0f, 1.0f);
-    const float tz = std::clamp(sim_zf - static_cast<float>(z0), 0.0f, 1.0f);
-
-    const float h00 = chunk.water_level_data[static_cast<std::size_t>(z0 * resolution + x0)];
-    const float h10 = chunk.water_level_data[static_cast<std::size_t>(z0 * resolution + (x0 + 1))];
-    const float h01 = chunk.water_level_data[static_cast<std::size_t>((z0 + 1) * resolution + x0)];
-    const float h11 =
-        chunk.water_level_data[static_cast<std::size_t>((z0 + 1) * resolution + (x0 + 1))];
-
-    const float h_z0 = glm::mix(h00, h10, tx);
-    const float h_z1 = glm::mix(h01, h11, tx);
-    const float legacy_height = glm::mix(h_z0, h_z1, tz);
+// Surface height at grid corner (corner_x, corner_z), 0..resolution on each
+// axis. The corner is shared by the four cells around it, in this fixed
+// footprint order: (-1,-1), (0,-1), (-1,0), (0,0). Cells beyond this chunk's
+// grid come from the ring. Footprint, weights and ordering depend only on
+// the cells' world positions, so the chunk across a shared edge computes the
+// identical value from the same cells.
+float SampleChunkWaterLevel(const Chunk& chunk,
+                            int corner_x,
+                            int corner_z,
+                            int resolution,
+                            float reference_surface,
+                            const WaterCellRing& ring = {}) {
     const auto cells = static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution);
-    if (chunk.water_depth_mm.size() != cells) {
-        return legacy_height;
-    }
+    const bool have_depth = chunk.water_depth_mm.size() == cells;
+    const bool have_ring = ring.level != nullptr && ring.depth_mm != nullptr &&
+                           ring.level->size() == WaterRingCellCount(resolution) &&
+                           ring.depth_mm->size() == WaterRingCellCount(resolution);
 
     // A dry cell's level is its BED height, not a water surface. Interpolating
     // that height into a wet cell stretches the surface up a dry bank (or down
     // an empty excavation), producing translucent triangles over land. Keep the
-    // bilinear footprint, but normalize only the standing-water contributions.
-    // Exactly four samples per corner; this changes render geometry only.
-    const std::array<std::size_t, 4> samples = {
-        static_cast<std::size_t>(z0 * resolution + x0),
-        static_cast<std::size_t>(z0 * resolution + x0 + 1),
-        static_cast<std::size_t>((z0 + 1) * resolution + x0),
-        static_cast<std::size_t>((z0 + 1) * resolution + x0 + 1)};
-    const std::array<float, 4> weights = {
-        (1.0f - tx) * (1.0f - tz), tx * (1.0f - tz), (1.0f - tx) * tz, tx * tz};
-    float surface_sum = 0.0f;
-    float weight_sum = 0.0f;
-    bool all_wet = true;
-    for (std::size_t corner = 0; corner < samples.size(); ++corner) {
-        const auto index = samples[corner];
-        if (chunk.water_depth_mm[index] > kMinRenderableWaterDepthMm) {
-            surface_sum += chunk.water_level_data[index] * weights[corner];
-            weight_sum += weights[corner];
-        } else {
-            all_wet = false;
+    // bilinear footprint, but use only finite surfaces with positive weights
+    // that hold standing water when the depth grid is complete. Corners on the
+    // chunk border also read the adjacent chunk's cells from the ring; absent
+    // neighbours contribute nothing, which leaves this chunk's own cells.
+    struct Contributor {
+        float level;
+        float weight;
+    };
+    // At most four footprint cells; all sorting and clustering stay on the stack.
+    std::array<Contributor, 4> contributors{};
+    std::size_t contributor_count = 0;
+    for (int offset_z = -1; offset_z <= 0; ++offset_z) {
+        for (int offset_x = -1; offset_x <= 0; ++offset_x) {
+            const int cell_x = corner_x + offset_x;
+            const int cell_z = corner_z + offset_z;
+            float level = std::numeric_limits<float>::quiet_NaN();
+            bool standing = false;
+            if (cell_x >= 0 && cell_x < resolution && cell_z >= 0 && cell_z < resolution) {
+                const auto index =
+                    static_cast<std::size_t>(cell_z) * static_cast<std::size_t>(resolution) +
+                    static_cast<std::size_t>(cell_x);
+                level = chunk.water_level_data[index];
+                standing = !have_depth || chunk.water_depth_mm[index] > kMinRenderableWaterDepthMm;
+            } else if (const auto slot = WaterRingIndex(resolution, cell_x, cell_z);
+                       have_ring && slot != kNoWaterRingCell) {
+                level = (*ring.level)[slot];
+                standing = (*ring.depth_mm)[slot] > kMinRenderableWaterDepthMm;
+            }
+            if (std::isfinite(level) && standing) {
+                contributors[contributor_count++] = {level, 1.0f};
+            }
         }
     }
-    // Preserve fully wet and legacy interpolation. A zero-weight footprint is
-    // dry and is culled by GenerateWaterMesh before its heights can be emitted.
-    return all_wet || weight_sum == 0.0f ? legacy_height : surface_sum / weight_sum;
+
+    // Stable insertion sort breaks level ties by the original footprint order.
+    for (std::size_t index = 1; index < contributor_count; ++index) {
+        const auto candidate = contributors[index];
+        std::size_t position = index;
+        while (position > 0 && contributors[position - 1].level > candidate.level) {
+            contributors[position] = contributors[position - 1];
+            --position;
+        }
+        contributors[position] = candidate;
+    }
+
+    std::size_t reference_index = contributor_count;
+    for (std::size_t index = 0; index < contributor_count; ++index) {
+        if (contributors[index].level == reference_surface) {
+            reference_index = index;
+            break;
+        }
+    }
+    if (reference_index == contributor_count) {
+        return reference_surface;
+    }
+
+    // Cluster by footprint alone so all quads touching a corner within a
+    // cluster share its height. Cells farther apart than two bands stay hard
+    // steps; comparing to the lowest member prevents transitive blending.
+    for (std::size_t begin = 0; begin < contributor_count;) {
+        std::size_t end = begin + 1;
+        const float cluster_min = contributors[begin].level;
+        while (end < contributor_count &&
+               contributors[end].level - cluster_min <= 2.0f * kMaxWaterCornerBandM) {
+            ++end;
+        }
+        if (reference_index >= begin && reference_index < end) {
+            if (end == begin + 1) {
+                return cluster_min;
+            }
+            float surface_sum = 0.0f;
+            float weight_sum = 0.0f;
+            for (std::size_t index = begin; index < end; ++index) {
+                surface_sum += contributors[index].level * contributors[index].weight;
+                weight_sum += contributors[index].weight;
+            }
+            const float height = surface_sum / weight_sum;
+            const float lower = contributors[end - 1].level - kMaxWaterCornerBandM;
+            const float upper = cluster_min + kMaxWaterCornerBandM;
+            // Rounding can invert the interval; its midpoint keeps the shared
+            // boundary within rounding tolerance of every contributor's band.
+            return lower <= upper ? std::clamp(height, lower, upper) : 0.5f * (lower + upper);
+        }
+        begin = end;
+    }
+    return reference_surface;
 }
 
 u32 FallbackTransitionMaterial(const Chunk& chunk, TerrainTransitionFace face) {
@@ -2198,6 +2255,19 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
         (water_source.water_depth_mm.size() ==
          static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution));
 
+    // Direct meshing reads the adjacent columns now; scratch meshing was handed the
+    // ring captured on the owner thread with its other inputs.
+    std::vector<float> direct_ring_level;
+    std::vector<std::int32_t> direct_ring_depth_mm;
+    if (!chunk.water_mesh_inputs_captured) {
+        world_system.capture_water_mesh_ring(
+            chunk, resolution, direct_ring_level, direct_ring_depth_mm);
+    }
+    const WaterCellRing ring =
+        chunk.water_mesh_inputs_captured
+            ? WaterCellRing{&chunk.water_mesh_ring_level, &chunk.water_mesh_ring_depth_mm}
+            : WaterCellRing{&direct_ring_level, &direct_ring_depth_mm};
+
     const float cell_width_x = static_cast<float>(CHUNK_SIZE_X) / static_cast<float>(resolution);
     const float cell_width_z = static_cast<float>(CHUNK_SIZE_Z) / static_cast<float>(resolution);
 
@@ -2216,13 +2286,14 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
                 static_cast<float>(chunk_base_pos.x) + static_cast<float>(x) * cell_width_x;
             float world_z0 =
                 static_cast<float>(chunk_base_pos.z) + static_cast<float>(z) * cell_width_z;
-            float world_x1 = world_x0 + cell_width_x;
-            float world_z1 = world_z0 + cell_width_z;
 
-            float water_h00 = SampleChunkWaterLevel(water_source, world_x0, world_z0, resolution);
-            float water_h10 = SampleChunkWaterLevel(water_source, world_x1, world_z0, resolution);
-            float water_h01 = SampleChunkWaterLevel(water_source, world_x0, world_z1, resolution);
-            float water_h11 = SampleChunkWaterLevel(water_source, world_x1, world_z1, resolution);
+            float water_h00 = SampleChunkWaterLevel(water_source, x, z, resolution, surface, ring);
+            float water_h10 =
+                SampleChunkWaterLevel(water_source, x + 1, z, resolution, surface, ring);
+            float water_h01 =
+                SampleChunkWaterLevel(water_source, x, z + 1, resolution, surface, ring);
+            float water_h11 =
+                SampleChunkWaterLevel(water_source, x + 1, z + 1, resolution, surface, ring);
 
             if (!std::isfinite(water_h00) || !std::isfinite(water_h10) ||
                 !std::isfinite(water_h01) || !std::isfinite(water_h11)) {

@@ -12,7 +12,7 @@ from pathlib import Path
 import stat
 import sys
 
-# Flat backdrop colours SkyboxPass writes (see enhanced_skybox.frag).
+# Flat backdrop colours SkyboxPass writes (see skybox.frag).
 BACKDROPS = {
     "void": (5, 5, 5),
     "greenscreen": (0, 255, 0),

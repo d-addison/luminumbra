@@ -3,6 +3,7 @@
 #include "../RenderResourceRegistry.h"
 #include "../Shader.h"
 #include "../passes/LightingPass.h"
+#include "../passes/PassGlHelpers.h"
 #include "../passes/StaticDrawPass.h"
 #include <glad/glad.h>
 #include <luminumbra/rendering/StaticRenderer.h>
@@ -89,8 +90,12 @@ struct StaticRenderer::Impl {
             const float vertices[]{-1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1, 1, 1, 1, 1};
             glGenVertexArrays(1, &quad);
             glBindVertexArray(quad);
+            Luminumbra::Rendering::PassGl::label_gl_object(
+                GL_VERTEX_ARRAY, quad, "static_renderer.quad");
             glGenBuffers(1, &quad_buffer);
             glBindBuffer(GL_ARRAY_BUFFER, quad_buffer);
+            Luminumbra::Rendering::PassGl::label_gl_object(
+                GL_BUFFER, quad_buffer, "static_renderer.quad_buffer");
             glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
             glEnableVertexAttribArray(0);
             glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);

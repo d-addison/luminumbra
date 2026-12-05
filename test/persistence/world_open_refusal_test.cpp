@@ -3,6 +3,7 @@
 #include "../support/IndexedSaveFixture.h"
 #include "../support/PersistenceFileOps.h"
 #include "../support/SessionEnergyTick.h"
+#include "../support/WorldSaveTestAccess.h"
 #include "../support/WorldgenTestData.h"
 #include "core/EngineVersion.h"
 #include "luminumbra_client/app/SessionExit.h"
@@ -29,6 +30,7 @@
 #include "luminumbra_common/replay/ReplayStream.h"
 #include "luminumbra_common/systems/AetherFieldSystem.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
+#include "luminumbra_common/systems/RegionalWater.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
@@ -39,6 +41,7 @@
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
+#include "luminumbra_server/HeavyComparison.h"
 #include "luminumbra_server/ServerCliOptions.h"
 #include "luminumbra_server/ServerWorldRunner.h"
 #include "luminumbra_server/modes/ModeHelpers.h"
@@ -63,6 +66,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <stop_token>
@@ -151,7 +155,7 @@ void ExpectMissingPresetReason(const std::string& error, const fs::path& expecte
 void ExpectWarmReaderPasses(const fs::path& save_dir,
                             std::uint32_t count,
                             WorldSaveService::ChunkReader& reader) {
-    const auto validations = WorldSaveService::decode_count_for_testing();
+    const auto validations = Persistence::detail::decode_count_for_testing();
     const auto compressions = WorldSaveService::record_compression_count_for_testing();
     const auto coordinates = Persistence::SyntheticChunkCoords(count);
     const auto reads_before_passes = WorldSaveService::region_read_count_for_testing();
@@ -183,7 +187,7 @@ void ExpectWarmReaderPasses(const fs::path& save_dir,
         EXPECT_EQ(Persistence::saved_json_parse_count_for_testing(), admitted_parses);
         EXPECT_EQ(WorldSaveService::chunk_record_decode_count_for_testing(),
                   admitted_decodes + (pass_number + 1) * count);
-        EXPECT_EQ(WorldSaveService::decode_count_for_testing(), validations);
+        EXPECT_EQ(Persistence::detail::decode_count_for_testing(), validations);
         EXPECT_EQ(WorldSaveService::record_compression_count_for_testing(), compressions);
     }
 }
@@ -1305,7 +1309,10 @@ TEST_F(WorldOpenRefusal, CurrentServerBootKeepsLoadedAuthorityAndSkipsWaterSettl
     EXPECT_EQ(runner.Session()->GetLastLoadedChunkCount(), 1u);
     EXPECT_TRUE(runner.GetBootSettleStats().water_settle_skipped);
     bool found = false;
-    for (const auto& chunk : runner.Session()->GetWorldSystem()->snapshot_streamed_chunks()) {
+    const auto residents = runner.Session()->GetWorldSystem()->snapshot_streamed_chunks();
+    EXPECT_EQ(runner.GetBootSettleStats().water_chunks + runner.GetBootSettleStats().uninited,
+              residents.size());
+    for (const auto& chunk : residents) {
         if (chunk->get_coords() == IVec3(0, 0, 0)) {
             found = true;
             EXPECT_EQ(chunk->sdf_provenance(), ChunkSdfProvenance::LoadedOrEdited);
@@ -1867,12 +1874,12 @@ TEST_F(WorldOpenRefusal, IndexedOpenValidatesOnceWithoutCompressionAcrossRepeate
         reopened.SetJobSystem(&jobs);
         for (int opening = 0; opening < 3; ++opening) {
             SCOPED_TRACE(opening);
-            const auto validations = WorldSaveService::decode_count_for_testing();
+            const auto validations = Persistence::detail::decode_count_for_testing();
             const auto decodes = WorldSaveService::chunk_record_decode_count_for_testing();
             const auto compressions = WorldSaveService::record_compression_count_for_testing();
             const auto parses = Persistence::saved_json_parse_count_for_testing();
             ASSERT_TRUE(reopened.LoadWorld(spec.world_id)) << reopened.GetWorldOpenError();
-            EXPECT_EQ(WorldSaveService::decode_count_for_testing(), validations + 1);
+            EXPECT_EQ(Persistence::detail::decode_count_for_testing(), validations + 1);
             EXPECT_EQ(WorldSaveService::chunk_record_decode_count_for_testing(), decodes + count);
             EXPECT_EQ(WorldSaveService::record_compression_count_for_testing(), compressions);
             // Metadata, embedded preset and manifest: each DOM is parsed once per open.
@@ -2255,6 +2262,8 @@ TEST_F(WorldOpenRefusal, ServerAutosaveAndFullSnapshotCarryTheAbsoluteClock) {
     original.Session()->GetWorldSystem()->clear_world(original.Session()->GetPhysicsSystem());
     original.Session()->GetWorldSystem()->debug_set_streaming_radius_cap(1);
     ASSERT_TRUE(original.Session()->LoadWorldState());
+    // Direct session ticks use the runner's explicit zero-avatar roster too.
+    ASSERT_TRUE(original.Session()->SetHostSimulationAnchors({}));
     // A single runner tick must autosave at absolute tick 45, even though
     // this RunFixedTicks call has executed only one tick.
     for (int i = 0; i < 44; ++i)
@@ -2441,6 +2450,84 @@ void BootSnapshotRunner(Server::ServerWorldRunner& runner, bool active_regions) 
     session->GetWorldSystem()->clear_world(session->GetPhysicsSystem());
 }
 
+struct RegionalBootObservation {
+    std::set<ChunkID> anchor_columns;
+    std::set<ChunkID> columns;
+    std::size_t water_chunks = 0;
+    std::size_t uninited = 0;
+};
+
+RegionalBootObservation ExpectedRegionalBootObservation(GameSession& session,
+                                                        const std::vector<Vec3>& anchors,
+                                                        bool loaded) {
+    RegionalBootObservation expected;
+    const auto& clock = session.GetWorldClock();
+    if (loaded && !clock.can_advance(1)) {
+        return expected;
+    }
+    auto ledger = loaded ? session.GetActiveRegionLedger() : world::ActiveRegionLedger{};
+    const auto projected_clock =
+        loaded ? world::WorldClock(clock.tick() + 1, clock.calendar()) : world::WorldClock(1);
+    ledger.schedule(projected_clock,
+                    std::optional<std::span<const Vec3>>(anchors),
+                    {},
+                    [&session](world::RegionKey key) {
+                        return session.GetActiveRegionLedger().records().at(key).frozen_digest;
+                    });
+    // Independent set oracle: do not ask SelectColumns for its own expected output.
+    // At most 64 fixed rings and 256 admitted crests; duplicate anchors/crests coalesce.
+    const auto admitted = [&ledger](const IVec3& coords) {
+        if (coords.y != 0 || coords.x < Chunk::kPackedMinXz || coords.x > Chunk::kPackedMaxXz ||
+            coords.z < Chunk::kPackedMinXz || coords.z > Chunk::kPackedMaxXz) {
+            return false;
+        }
+        const auto owner =
+            world::ActiveRegionLedger::region_at(Vec3(static_cast<float>(coords.x * CHUNK_SIZE_X),
+                                                      0.0f,
+                                                      static_cast<float>(coords.z * CHUNK_SIZE_Z)));
+        const auto found = ledger.records().find(owner);
+        return found != ledger.records().end() && found->second.state != world::RegionState::Frozen;
+    };
+    for (const auto& anchor : anchors) {
+        if (!world::ActiveRegionLedger::valid_anchor(anchor)) {
+            continue;
+        }
+        const auto centre =
+            Systems::SHIELD_WorldSystem::world_to_chunk_coords(Vec3(anchor.x, 0.0f, anchor.z));
+        constexpr int radius = Systems::RegionalWater::kSimulationRingRadius;
+        for (int dz = -radius; dz <= radius; ++dz) {
+            for (int dx = -radius; dx <= radius; ++dx) {
+                const IVec3 coords(centre.x + dx, 0, centre.z + dz);
+                if (admitted(coords)) {
+                    expected.anchor_columns.insert(Chunk::calculate_id(coords));
+                }
+            }
+        }
+    }
+    expected.columns = expected.anchor_columns;
+    std::size_t admitted_crests = 0;
+    auto* ws = session.GetWorldSystem();
+    for (const auto id : ws->waterfall_crest_columns()) {
+        if (admitted_crests == Systems::RegionalWater::kMaxSimulationSources) {
+            break;
+        }
+        if (admitted(Chunk::decode_id(id))) {
+            ++admitted_crests;
+            expected.columns.insert(id);
+        }
+    }
+    for (const auto id : expected.columns) {
+        const auto column = ws->inspect_water_column(Chunk::decode_id(id));
+        if (column && column->has_water_sim.load()) {
+            ++expected.water_chunks;
+        } else if (expected.anchor_columns.contains(id)) {
+            // Crest-only misses are opportunistic, not a fresh-boot readiness failure.
+            ++expected.uninited;
+        }
+    }
+    return expected;
+}
+
 struct ServerWaterHashes {
     std::string world, chunk, checkpoint;
     Persistence::WorldStreamingStateSubHashes sub, checkpoint_sub;
@@ -2500,11 +2587,12 @@ void ExpectSameServerWaterHashes(const ServerWaterHashes& actual,
     ExpectSameServerSubHashes(actual.checkpoint_sub, actual.sub);
 }
 
-std::shared_ptr<Chunk> PrepareServerWaterChange(GameSession& session) {
+std::shared_ptr<Chunk> PrepareServerWaterChange(GameSession& session,
+                                                const IVec3& coords = IVec3(0, 0, 0)) {
     const int resolution = session.GetWorldSystem()->debug_water_sim_resolution();
     const auto side = static_cast<std::size_t>(resolution);
     const auto cells = side * side;
-    auto chunk = std::make_shared<Chunk>(IVec3(0, 0, 0));
+    auto chunk = std::make_shared<Chunk>(coords);
     chunk->set_state(ChunkState::Idle);
     chunk->sdf_data.assign(std::size_t{17} * 17 * 17, -4.0f);
     chunk->mark_sdf_generated_current_params();
@@ -4638,6 +4726,477 @@ TEST_F(WorldOpenRefusal, OwnerContinuationMovingAnchorResumesAcrossRunBoundaries
     EXPECT_EQ(restored_terrain, original_terrain);
 }
 
+TEST_F(WorldOpenRefusal, LoadedRegionalBootCountsCanonicalWaterColumnsWithoutSettling) {
+    auto config = SnapshotRunnerConfig(RootString(), true);
+    config.avatar_count = 1;
+    // Exact resident sub-hash parity requires the saved owner topology, as in
+    // OwnerContinuationRunnerRestoresRosterAndRejectsConflictingBoot.
+    Server::ServerWorldRunner original(config, {.owner_continuation = true});
+    ASSERT_TRUE(original.Boot()) << original.GetBootError();
+    ASSERT_TRUE(original.Session()->ActiveRegionsEnabled());
+    ASSERT_EQ(original.Avatars().size(), 1u);
+    const auto fresh_observation = ExpectedRegionalBootObservation(
+        *original.Session(), {original.Avatars().front().position}, false);
+    ASSERT_EQ(fresh_observation.uninited, 0u);
+    ASSERT_EQ(original.GetBootSettleStats().water_chunks, fresh_observation.water_chunks);
+    ASSERT_EQ(original.RunFixedTicks(1).ticks_executed, 1u);
+    ASSERT_GT(original.SaveFullSnapshot(), 0u);
+    const auto expected = ReadServerWaterHashes(original);
+    const auto ledger = original.Session()->GetActiveRegionLedger().canonical_bytes();
+    const auto clock = original.Session()->GetWorldClock().canonical_bytes();
+    config.world_id = original.Session()->GetMetadata().worldId;
+    const auto saved_bytes = DiskBytes(original.Session()->GetWorldSaveDir());
+
+    Server::ServerWorldRunner restored(config, {.owner_continuation = true});
+    ASSERT_TRUE(restored.Boot()) << restored.GetBootError();
+    ASSERT_EQ(restored.Avatars().size(), 1u);
+    const auto& stats = restored.GetBootSettleStats();
+    EXPECT_TRUE(stats.water_settle_skipped);
+    EXPECT_EQ(stats.iterations, 0);
+    EXPECT_GT(stats.water_chunks, 0u);
+    const auto loaded_observation = ExpectedRegionalBootObservation(
+        *restored.Session(), {restored.Avatars().front().position}, true);
+    EXPECT_EQ(stats.water_chunks, loaded_observation.water_chunks);
+    EXPECT_EQ(stats.uninited, loaded_observation.uninited);
+    EXPECT_EQ(stats.uninited, 0u);
+    EXPECT_TRUE(stats.contract_ok());
+    EXPECT_TRUE(Server::HeavyBootSettleContract(
+        stats.water_chunks, stats.uninited, stats.water_settle_skipped, true));
+    // Render layers are resident but do not own canonical water payloads.
+    const auto resident_chunks = restored.Session()->GetWorldSystem()->snapshot_streamed_chunks();
+    EXPECT_TRUE(std::any_of(
+        resident_chunks.begin(), resident_chunks.end(), [&loaded_observation](const auto& chunk) {
+            return chunk->get_coords().y != 0 &&
+                   !loaded_observation.columns.contains(chunk->get_id());
+        }));
+    EXPECT_EQ(restored.Session()->GetActiveRegionLedger().canonical_bytes(), ledger);
+    EXPECT_EQ(restored.Session()->GetWorldClock().canonical_bytes(), clock);
+    ExpectSameServerSimulationHashes(ReadServerWaterHashes(restored), expected);
+    EXPECT_EQ(DiskBytes(restored.Session()->GetWorldSaveDir()), saved_bytes);
+    ASSERT_EQ(original.RunFixedTicks(1).ticks_executed, 1u);
+    ASSERT_EQ(restored.RunFixedTicks(1).ticks_executed, 1u);
+    ExpectSameServerSimulationHashes(ReadServerWaterHashes(restored),
+                                     ReadServerWaterHashes(original));
+}
+
+TEST_F(WorldOpenRefusal, LoadedRegionalBootCountsSavedCrestsOnceWithEmptyAndOverlappingAnchors) {
+    auto config = SnapshotRunnerConfig(RootString(), true);
+    Server::ServerWorldRunner original(config);
+    ASSERT_NO_FATAL_FAILURE(BootSnapshotRunner(original, true));
+    auto* original_session = original.Session();
+    const auto& crests = original_session->GetWorldSystem()->waterfall_crest_columns();
+    ASSERT_FALSE(crests.empty());
+    // The first detected crest cannot be truncated by the crest admission cap.
+    const auto coords = Chunk::decode_id(crests.front());
+    const Vec3 crest_position(static_cast<float>(coords.x * CHUNK_SIZE_X),
+                              0.0f,
+                              static_cast<float>(coords.z * CHUNK_SIZE_Z));
+    const auto column = PrepareServerWaterChange(*original_session, coords);
+    column->mark_water_state_dirty();
+    column->mark_water_data_dirty();
+    original_session->NotifyGroundObjectEdit(crest_position);
+    ASSERT_TRUE(original_session->SaveWorldState());
+    config.world_id = original_session->GetMetadata().worldId;
+    const auto saved_bytes = DiskBytes(original_session->GetWorldSaveDir());
+
+    Server::ServerWorldRunner restored(config);
+    ASSERT_TRUE(restored.Boot()) << restored.GetBootError();
+    auto* session = restored.Session();
+    const auto empty = ExpectedRegionalBootObservation(*session, {}, true);
+    ASSERT_TRUE(empty.anchor_columns.empty());
+    ASSERT_TRUE(empty.columns.contains(column->get_id()));
+    ASSERT_EQ(empty.water_chunks, 1u);
+    EXPECT_EQ(restored.GetBootSettleStats().water_chunks, empty.water_chunks);
+    EXPECT_EQ(restored.GetBootSettleStats().uninited, empty.uninited);
+    EXPECT_EQ(restored.GetBootSettleStats().iterations, 0);
+    EXPECT_TRUE(restored.GetBootSettleStats().water_settle_skipped);
+    session->GetWorldSystem()->SetWaterBootPaused(true);
+    const auto ledger = session->GetActiveRegionLedger().canonical_bytes();
+    const auto clock = session->GetWorldClock().canonical_bytes();
+    const auto hashes = ReadServerWaterHashes(restored);
+    for (const auto& anchors : {std::vector<Vec3>{},
+                                std::vector<Vec3>{crest_position},
+                                std::vector<Vec3>{crest_position, crest_position}}) {
+        session->SetReplicatedSimulationAnchors(anchors);
+        const auto expected = ExpectedRegionalBootObservation(*session, anchors, true);
+        GameSession::BootSettleStats stats;
+        ASSERT_TRUE(session->SettleInitialSimulation({}, stats));
+        EXPECT_EQ(stats.water_chunks, expected.water_chunks);
+        EXPECT_EQ(stats.uninited, expected.uninited);
+        EXPECT_EQ(stats.iterations, 0);
+        EXPECT_TRUE(stats.water_settle_skipped);
+        EXPECT_EQ(session->GetActiveRegionLedger().canonical_bytes(), ledger);
+        EXPECT_EQ(session->GetWorldClock().canonical_bytes(), clock);
+        ExpectSameServerSimulationHashes(ReadServerWaterHashes(restored), hashes);
+        EXPECT_EQ(DiskBytes(session->GetWorldSaveDir()), saved_bytes);
+    }
+    session->GetWorldSystem()->SetWaterBootPaused(false);
+}
+
+TEST_F(WorldOpenRefusal, LoadedRegionalBootObservesEmptyLiveAnchorsFromEmptyLedger) {
+    auto config = SnapshotRunnerConfig(RootString(), true);
+    Server::ServerWorldRunner original(config);
+    ASSERT_TRUE(original.Boot()) << original.GetBootError();
+    ASSERT_EQ(original.RunFixedTicks(1).ticks_executed, 1u);
+    // Zero avatars supply an explicit empty live anchor list. Fresh boot's
+    // transient ledger is separate, so no session records have been created.
+    ASSERT_TRUE(original.Session()->GetActiveRegionLedger().records().empty());
+    ASSERT_GT(original.SaveFullSnapshot(), 0u);
+    const auto expected = ReadServerWaterHashes(original);
+    const auto ledger = original.Session()->GetActiveRegionLedger().canonical_bytes();
+    const auto clock = original.Session()->GetWorldClock().canonical_bytes();
+    config.world_id = original.Session()->GetMetadata().worldId;
+    const auto saved_bytes = DiskBytes(original.Session()->GetWorldSaveDir());
+    Server::ServerWorldRunner restored(config);
+    ASSERT_TRUE(restored.Boot()) << restored.GetBootError();
+    const auto& stats = restored.GetBootSettleStats();
+    EXPECT_EQ(stats.water_chunks, 0u);
+    EXPECT_EQ(stats.uninited, 0u);
+    EXPECT_EQ(stats.iterations, 0);
+    EXPECT_TRUE(stats.water_settle_skipped);
+    EXPECT_FALSE(Server::HeavyBootSettleContract(
+        stats.water_chunks, stats.uninited, stats.water_settle_skipped, true));
+    EXPECT_EQ(restored.Session()->GetActiveRegionLedger().canonical_bytes(), ledger);
+    EXPECT_EQ(restored.Session()->GetWorldClock().canonical_bytes(), clock);
+    const auto actual = ReadServerWaterHashes(restored);
+    // Ordinary load filters regenerable residents. The regional authority
+    // projection, unlike resident terrain/water sub-hashes, must round-trip.
+    EXPECT_EQ(actual.world, expected.world);
+    EXPECT_EQ(actual.chunk, expected.chunk);
+    EXPECT_EQ(actual.checkpoint, expected.checkpoint);
+    EXPECT_EQ(DiskBytes(restored.Session()->GetWorldSaveDir()), saved_bytes);
+}
+
+TEST_F(WorldOpenRefusal, LoadedRegionalBootProjectsTheFirstLiveTickAnchorList) {
+    auto config = SnapshotRunnerConfig(RootString(), true);
+    Server::ServerWorldRunner original(config, {.owner_continuation = true});
+    ASSERT_TRUE(original.Boot()) << original.GetBootError();
+    ASSERT_EQ(original.RunFixedTicks(1).ticks_executed, 1u);
+    original.Session()->GetWorldSystem()->clear_world(original.Session()->GetPhysicsSystem());
+    ASSERT_TRUE(original.Session()->SaveWorldState());
+    config.world_id = original.Session()->GetMetadata().worldId;
+    Server::ServerWorldRunner restored(config, {.owner_continuation = true});
+    ASSERT_TRUE(restored.Boot()) << restored.GetBootError();
+    const auto& boot_stats = restored.GetBootSettleStats();
+    EXPECT_EQ(boot_stats.water_chunks, 0u);
+    EXPECT_EQ(boot_stats.uninited, 0u);
+    EXPECT_EQ(boot_stats.iterations, 0);
+    EXPECT_TRUE(boot_stats.water_settle_skipped);
+    EXPECT_FALSE(Server::HeavyBootSettleContract(
+        boot_stats.water_chunks, boot_stats.uninited, boot_stats.water_settle_skipped, true));
+
+    auto* session = restored.Session();
+    session->GetWorldSystem()->SetWaterBootPaused(true);
+    const auto spawn = session->GetMetadata().spawnPoint;
+    const auto ledger = session->GetActiveRegionLedger().canonical_bytes();
+    const auto clock = session->GetWorldClock().canonical_bytes();
+    const auto save_dir = session->GetWorldSaveDir();
+    const auto saved_bytes = DiskBytes(save_dir);
+    const auto expect_unchanged = [&] {
+        EXPECT_EQ(session->GetActiveRegionLedger().canonical_bytes(), ledger);
+        EXPECT_EQ(session->GetWorldClock().canonical_bytes(), clock);
+        EXPECT_EQ(DiskBytes(save_dir), saved_bytes);
+        EXPECT_TRUE(session->GetWorldSystem()->snapshot_streamed_chunks().empty());
+    };
+    const auto observe = [&](const std::vector<Vec3>& anchors,
+                             const std::vector<Vec3>& projected_anchors) {
+        const auto observation = ExpectedRegionalBootObservation(*session, projected_anchors, true);
+        GameSession::BootSettleStats stats;
+        ASSERT_TRUE(session->SettleInitialSimulation(anchors, stats));
+        EXPECT_EQ(stats.water_chunks, 0u);
+        EXPECT_EQ(stats.uninited, observation.uninited);
+        EXPECT_EQ(stats.water_chunks, observation.water_chunks);
+        EXPECT_EQ(stats.iterations, 0);
+        EXPECT_TRUE(stats.water_settle_skipped);
+        expect_unchanged();
+    };
+
+    session->SetReplicatedSimulationAnchors({});
+    observe({}, {});
+    session->SetReplicatedSimulationAnchors({spawn});
+    observe({}, {spawn});
+    session->SetReplicatedSimulationAnchors(
+        std::vector<Vec3>(Systems::RegionalWater::kMaxSimulationAnchors, spawn));
+    observe({}, {spawn});
+    session->SetReplicatedSimulationAnchors(
+        std::vector<Vec3>(Systems::RegionalWater::kMaxSimulationAnchors + 1, spawn));
+    GameSession::BootSettleStats refused;
+    EXPECT_THROW(session->SettleInitialSimulation({}, refused), std::invalid_argument);
+    expect_unchanged();
+    // The cap applies only to the selected list; explicit arguments take precedence.
+    observe({spawn}, {spawn});
+    for (const bool valid : {true, false}) {
+        const Vec3 anchor = valid ? Vec3(1000000.0f, 0.0f, 1000000.0f)
+                                  : Vec3(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f);
+        session->SetReplicatedSimulationAnchors({anchor});
+        observe({}, {anchor});
+        observe({spawn}, {spawn});
+    }
+    session->SetReplicatedSimulationAnchors({});
+    observe({spawn}, {spawn});
+    // Reload clears the publication, restoring the default spawn projection.
+    ASSERT_TRUE(session->LoadWorldStateFrom(save_dir)) << session->GetWorldOpenError();
+    session->GetWorldSystem()->SetWaterBootPaused(true);
+    observe({}, {spawn});
+    session->GetWorldSystem()->SetWaterBootPaused(false);
+}
+
+TEST_F(WorldOpenRefusal, LoadedRegionalSmokeBootProjectsTheFirstLiveTickAnchorList) {
+    auto config = SnapshotRunnerConfig(RootString(), true);
+    config.seed = "1337";
+    config.simulation_smoke = true;
+    Server::ServerWorldRunner original(config);
+    ASSERT_TRUE(original.Boot()) << original.GetBootError();
+    ASSERT_TRUE(original.Session()->SimulationHostIntegrationEnabled());
+    const auto smoke_anchor = original.SimulationSmokeAnchor();
+    ASSERT_TRUE(smoke_anchor.has_value());
+    if (!smoke_anchor) {
+        return;
+    }
+    // Fresh boot still settles the spawn footprint, not the published smoke footprint.
+    const auto fresh_observation = ExpectedRegionalBootObservation(
+        *original.Session(), {original.Session()->GetMetadata().spawnPoint}, false);
+    ASSERT_EQ(fresh_observation.uninited, 0u);
+    ASSERT_EQ(original.GetBootSettleStats().water_chunks, fresh_observation.water_chunks);
+    ASSERT_EQ(original.GetBootSettleStats().uninited, 0u);
+    ASSERT_EQ(original.RunFixedTicks(18).ticks_executed, 18u);
+    auto* original_world = original.Session()->GetWorldSystem();
+    const auto smoke_column = Systems::SHIELD_WorldSystem::world_to_chunk_coords(
+        Vec3(smoke_anchor->x, 0.0f, smoke_anchor->z));
+    const auto spawn = original.Session()->GetMetadata().spawnPoint;
+    const auto spawn_column =
+        Systems::SHIELD_WorldSystem::world_to_chunk_coords(Vec3(spawn.x, 0.0f, spawn.z));
+    ASSERT_TRUE(std::abs(smoke_column.x - spawn_column.x) > 1 ||
+                std::abs(smoke_column.z - spawn_column.z) > 1);
+    const auto column = original_world->inspect_water_column(smoke_column);
+    ASSERT_NE(column, nullptr);
+    ASSERT_TRUE(column->has_water_sim.load());
+    // Persist one uninitialized smoke column while retaining the settled spawn water.
+    // This distinguishes the projections even if the complete smoke ring was seeded.
+    column->clear_water_data();
+    column->mark_sdf_loaded_or_edited();
+    ASSERT_GT(original.SaveFullSnapshot(), 0u);
+    config.world_id = original.Session()->GetMetadata().worldId;
+
+    Server::ServerWorldRunner restored(config);
+    ASSERT_TRUE(restored.Boot()) << restored.GetBootError();
+    const auto boot_stats = restored.GetBootSettleStats();
+    EXPECT_TRUE(boot_stats.water_settle_skipped);
+    EXPECT_EQ(boot_stats.iterations, 0);
+    EXPECT_EQ(restored.SimulationSmokeAnchor(), smoke_anchor);
+    auto* session = restored.Session();
+    session->GetWorldSystem()->SetWaterBootPaused(true);
+    GameSession::BootSettleStats observed;
+    const bool observed_ok = session->SettleInitialSimulation({}, observed);
+    GameSession::BootSettleStats smoke_observed;
+    const bool smoke_observed_ok =
+        session->SettleInitialSimulation({*smoke_anchor}, smoke_observed);
+    const auto smoke_expected = ExpectedRegionalBootObservation(*session, {*smoke_anchor}, true);
+    session->SetReplicatedSimulationAnchors({spawn});
+    GameSession::BootSettleStats spawn_observed;
+    const bool spawn_observed_ok = session->SettleInitialSimulation({}, spawn_observed);
+    const auto spawn_expected = ExpectedRegionalBootObservation(*session, {spawn}, true);
+    session->GetWorldSystem()->SetWaterBootPaused(false);
+    session->SetReplicatedSimulationAnchors({*smoke_anchor});
+    ASSERT_TRUE(observed_ok);
+    ASSERT_TRUE(smoke_observed_ok);
+    ASSERT_TRUE(spawn_observed_ok);
+    EXPECT_EQ(smoke_observed.water_chunks, smoke_expected.water_chunks);
+    EXPECT_EQ(smoke_observed.uninited, smoke_expected.uninited);
+    EXPECT_EQ(spawn_observed.water_chunks, spawn_expected.water_chunks);
+    EXPECT_EQ(spawn_observed.uninited, spawn_expected.uninited);
+    ASSERT_TRUE(spawn_observed.water_chunks != observed.water_chunks ||
+                spawn_observed.uninited != observed.uninited);
+    EXPECT_EQ(observed.water_chunks, smoke_observed.water_chunks);
+    EXPECT_EQ(observed.uninited, smoke_observed.uninited);
+    EXPECT_EQ(boot_stats.water_chunks, observed.water_chunks);
+    EXPECT_EQ(boot_stats.uninited, observed.uninited);
+}
+
+TEST_F(WorldOpenRefusal, DrySimulationSmokeBootStillDefersRefusalToCountedTicks) {
+    auto config = SnapshotRunnerConfig(RootString(), true);
+    config.simulation_smoke = true;
+    auto preset = nlohmann::json::parse(Read(root / "worlds/atlas/presets/default.json"));
+    preset["generation_params"]["terrain"]["island_mask_enabled"] = false;
+    preset["generation_params"]["terrain"]["height_offset"] = 4096.0f;
+    preset["generation_params"]["features"]["lakes_enabled"] = false;
+    preset["generation_params"]["features"]["rivers_enabled"] = false;
+    config.preset_json_override = preset.dump();
+    Server::ServerWorldRunner runner(config);
+    ASSERT_TRUE(runner.Boot()) << runner.GetBootError();
+    EXPECT_FALSE(runner.SimulationSmokeAnchor());
+    const auto report = runner.RunFixedTicks(1);
+    EXPECT_TRUE(report.region_fault);
+    EXPECT_EQ(report.ticks_executed, 0u);
+    EXPECT_EQ(report.region_fault_message, "Simulation smoke requires a wet region seam");
+}
+
+TEST(HeavyBootSettleContract, LoadedRegionalObservationsMustBeNonempty) {
+    for (const bool regional : {false, true}) {
+        for (const bool loaded : {false, true}) {
+            SCOPED_TRACE(regional);
+            SCOPED_TRACE(loaded);
+            EXPECT_EQ(Server::HeavyBootSettleContract(0, 0, loaded, regional),
+                      !(loaded && regional));
+            EXPECT_TRUE(Server::HeavyBootSettleContract(9, 0, loaded, regional));
+            EXPECT_FALSE(Server::HeavyBootSettleContract(0, 9, loaded, regional));
+            EXPECT_FALSE(Server::HeavyBootSettleContract(9, 1, loaded, regional));
+        }
+    }
+}
+
+TEST_F(WorldOpenRefusal, LoadedRegionalBootObservesMissingAndEmptyColumnSelections) {
+    auto config = SnapshotRunnerConfig(RootString(), true);
+    Server::ServerWorldRunner original(config, {.owner_continuation = true});
+    ASSERT_TRUE(original.Boot()) << original.GetBootError();
+    ASSERT_EQ(original.RunFixedTicks(1).ticks_executed, 1u);
+    original.Session()->GetWorldSystem()->clear_world(original.Session()->GetPhysicsSystem());
+    ASSERT_TRUE(original.Session()->SaveWorldState());
+    config.world_id = original.Session()->GetMetadata().worldId;
+    Server::ServerWorldRunner restored(config, {.owner_continuation = true});
+    // Zero avatars publish an empty live anchor list, so boot observes no columns and
+    // fails the loaded contract. Missing payloads under real anchors are observed below.
+    ASSERT_TRUE(restored.Boot()) << restored.GetBootError();
+    EXPECT_TRUE(restored.GetBootSettleStats().water_settle_skipped);
+    EXPECT_EQ(restored.GetBootSettleStats().water_chunks, 0u);
+    EXPECT_EQ(restored.GetBootSettleStats().uninited, 0u);
+    EXPECT_TRUE(restored.GetBootSettleStats().contract_ok());
+    EXPECT_FALSE(Server::HeavyBootSettleContract(restored.GetBootSettleStats().water_chunks,
+                                                 restored.GetBootSettleStats().uninited,
+                                                 restored.GetBootSettleStats().water_settle_skipped,
+                                                 true));
+    auto* session = restored.Session();
+    const auto expected = ReadServerWaterHashes(restored);
+    const auto ledger = session->GetActiveRegionLedger().canonical_bytes();
+    const auto clock = session->GetWorldClock().canonical_bytes();
+    const auto saved_bytes = DiskBytes(session->GetWorldSaveDir());
+    session->GetWorldSystem()->SetWaterBootPaused(true);
+    const std::vector<Vec3> capped(Systems::RegionalWater::kMaxSimulationAnchors,
+                                   session->GetMetadata().spawnPoint);
+    GameSession::BootSettleStats at_cap;
+    ASSERT_TRUE(session->SettleInitialSimulation(capped, at_cap));
+    EXPECT_EQ(at_cap.water_chunks, 0u);
+    const auto capped_observation = ExpectedRegionalBootObservation(*session, capped, true);
+    EXPECT_EQ(at_cap.uninited, capped_observation.uninited);
+    EXPECT_EQ(at_cap.iterations, 0);
+    EXPECT_TRUE(at_cap.water_settle_skipped);
+    const std::vector<Vec3> oversized(Systems::RegionalWater::kMaxSimulationAnchors + 1);
+    GameSession::BootSettleStats refused;
+    EXPECT_THROW(session->SettleInitialSimulation(oversized, refused), std::invalid_argument);
+    std::stop_source cancellation;
+    cancellation.request_stop();
+    EXPECT_FALSE(session->SettleInitialSimulation({}, refused, cancellation.get_token()));
+    // Unknown valid anchors admit missing columns on the private projection;
+    // invalid anchors admit none. Neither observation generates payloads.
+    for (const bool valid : {true, false}) {
+        const Vec3 anchor = valid ? Vec3(1000000.0f, 0.0f, 1000000.0f)
+                                  : Vec3(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f);
+        GameSession::BootSettleStats stats;
+        ASSERT_TRUE(session->SettleInitialSimulation({anchor}, stats));
+        EXPECT_TRUE(stats.water_settle_skipped);
+        EXPECT_EQ(stats.iterations, 0);
+        EXPECT_EQ(stats.water_chunks, 0u);
+        const auto observation = ExpectedRegionalBootObservation(*session, {anchor}, true);
+        EXPECT_EQ(stats.uninited, observation.uninited);
+        EXPECT_FALSE(Server::HeavyBootSettleContract(
+            stats.water_chunks, stats.uninited, stats.water_settle_skipped, true));
+    }
+    session->GetWorldSystem()->SetWaterBootPaused(false);
+    EXPECT_TRUE(session->GetWorldSystem()->snapshot_streamed_chunks().empty());
+    EXPECT_EQ(session->GetActiveRegionLedger().canonical_bytes(), ledger);
+    EXPECT_EQ(session->GetWorldClock().canonical_bytes(), clock);
+    ExpectSameServerWaterHashes(ReadServerWaterHashes(restored), expected);
+    EXPECT_EQ(DiskBytes(session->GetWorldSaveDir()), saved_bytes);
+
+    // A nearby Frozen owner must wake only in the projection. Completed remote
+    // work can also require an unrelated freeze during that hypothetical tick.
+    const auto frozen_input = root / "frozen-input";
+    const auto owner = world::ActiveRegionLedger::region_at(session->GetMetadata().spawnPoint);
+    const world::RegionKey remote_owner{10, 10};
+    world::ActiveRegionLedger frozen_ledger({0, 1, 1});
+    frozen_ledger.mark_edited(owner, world::WorldClock{});
+    frozen_ledger.schedule(world::WorldClock(1), std::span<const Vec3>{});
+    const std::array local_work{world::RegionWork{owner, 1, 0, 0, 0}};
+    frozen_ledger.schedule(world::WorldClock(2), std::span<const Vec3>{}, local_work);
+    frozen_ledger.schedule(world::WorldClock(3),
+                           std::span<const Vec3>{},
+                           local_work,
+                           [](world::RegionKey) { return std::uint64_t{123}; });
+    frozen_ledger.mark_edited(remote_owner, world::WorldClock(3));
+    const std::array remote_work{world::RegionWork{remote_owner, 1, 0, 0, 0}};
+    frozen_ledger.schedule(world::WorldClock(4), std::span<const Vec3>{}, remote_work);
+    frozen_ledger.schedule(world::WorldClock(5), std::span<const Vec3>{}, remote_work);
+    frozen_ledger.publish_completed_work(remote_work);
+    ASSERT_EQ(frozen_ledger.records().at(owner).state, world::RegionState::Frozen);
+    ASSERT_EQ(frozen_ledger.records().at(remote_owner).state, world::RegionState::Reduced);
+    // Republish a copy of the indexed save so only the clock and ledger differ.
+    fs::copy(session->GetWorldSaveDir(), frozen_input, fs::copy_options::recursive);
+    auto frozen_metadata =
+        nlohmann::json::parse(Read(session->GetWorldSaveDir() / "world_info.json"));
+    world::WorldClock(5).write_metadata(frozen_metadata);
+    auto frozen_continuation =
+        nlohmann::json::parse(frozen_metadata.at("owner_continuation").get<std::string>());
+    frozen_continuation["simulation_tick"] = 5;
+    frozen_metadata["owner_continuation"] = frozen_continuation.dump();
+    ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(frozen_input, [&] {
+        Write(frozen_input / "world_info.json", frozen_metadata.dump());
+        Write(WorldSaveService::active_regions_path(frozen_input), frozen_ledger.encode());
+        return true;
+    }));
+    ASSERT_TRUE(session->LoadWorldStateFrom(frozen_input)) << session->GetWorldOpenError();
+    const auto frozen_bytes = DiskBytes(frozen_input);
+    const auto frozen_before = session->GetActiveRegionLedger().canonical_bytes();
+    const auto frozen_clock = session->GetWorldClock().canonical_bytes();
+    const auto frozen_hashes = ReadServerWaterHashes(restored);
+    GameSession::BootSettleStats frozen_stats;
+    ASSERT_TRUE(session->SettleInitialSimulation({}, frozen_stats));
+    EXPECT_EQ(frozen_stats.water_chunks, 0u);
+    const auto frozen_observation =
+        ExpectedRegionalBootObservation(*session, {session->GetMetadata().spawnPoint}, true);
+    EXPECT_EQ(frozen_stats.uninited, frozen_observation.uninited);
+    EXPECT_EQ(frozen_stats.iterations, 0);
+    EXPECT_TRUE(frozen_stats.water_settle_skipped);
+    EXPECT_FALSE(Server::HeavyBootSettleContract(
+        frozen_stats.water_chunks, frozen_stats.uninited, frozen_stats.water_settle_skipped, true));
+    EXPECT_EQ(session->GetActiveRegionLedger().canonical_bytes(), frozen_before);
+    EXPECT_EQ(session->GetWorldClock().canonical_bytes(), frozen_clock);
+    ExpectSameServerWaterHashes(ReadServerWaterHashes(restored), frozen_hashes);
+    EXPECT_EQ(DiskBytes(frozen_input), frozen_bytes);
+
+    // There is no first live tick at the last representable clock. Report an
+    // empty observation honestly, without scheduling or overflowing the clock.
+    const auto exhausted_input = root / "exhausted-input";
+    fs::copy(session->GetWorldSaveDir(), exhausted_input, fs::copy_options::recursive);
+    auto exhausted_metadata =
+        nlohmann::json::parse(Read(session->GetWorldSaveDir() / "world_info.json"));
+    world::WorldClock(world::WorldClock::kTickLimit - 1).write_metadata(exhausted_metadata);
+    auto exhausted_continuation =
+        nlohmann::json::parse(exhausted_metadata.at("owner_continuation").get<std::string>());
+    exhausted_continuation["simulation_tick"] = world::WorldClock::kTickLimit - 1;
+    exhausted_metadata["owner_continuation"] = exhausted_continuation.dump();
+    ASSERT_TRUE(Luminumbra::Test::PublishIndexedSave(exhausted_input, [&] {
+        Write(exhausted_input / "world_info.json", exhausted_metadata.dump());
+        return true;
+    }));
+    ASSERT_TRUE(session->LoadWorldStateFrom(exhausted_input)) << session->GetWorldOpenError();
+    const auto exhausted_bytes = DiskBytes(exhausted_input);
+    const auto exhausted_ledger = session->GetActiveRegionLedger().canonical_bytes();
+    const auto exhausted_clock = session->GetWorldClock().canonical_bytes();
+    GameSession::BootSettleStats exhausted;
+    ASSERT_TRUE(session->SettleInitialSimulation({}, exhausted));
+    EXPECT_TRUE(exhausted.water_settle_skipped);
+    EXPECT_EQ(exhausted.iterations, 0);
+    EXPECT_EQ(exhausted.water_chunks, 0u);
+    EXPECT_EQ(exhausted.uninited, 0u);
+    EXPECT_FALSE(Server::HeavyBootSettleContract(
+        exhausted.water_chunks, exhausted.uninited, exhausted.water_settle_skipped, true));
+    EXPECT_EQ(session->GetActiveRegionLedger().canonical_bytes(), exhausted_ledger);
+    EXPECT_EQ(session->GetWorldClock().canonical_bytes(), exhausted_clock);
+    EXPECT_TRUE(session->GetWorldSystem()->snapshot_streamed_chunks().empty());
+    EXPECT_EQ(DiskBytes(session->GetWorldSaveDir()), saved_bytes);
+    EXPECT_EQ(DiskBytes(exhausted_input), exhausted_bytes);
+}
+
 TEST_F(WorldOpenRefusal, OwnerContinuationRunnerRestoresEmptySnapshotWithoutWarmup) {
     auto config = SnapshotRunnerConfig(RootString(), false);
     Server::ServerWorldRunner original(config, {.owner_continuation = true});
@@ -5462,6 +6021,16 @@ TEST_F(WorldOpenRefusal, SaveAsWithTrailingSeparatorRetainsCanonicalPendingEdits
             ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
         }
         const auto ledger = session->GetActiveRegionLedger().encode();
+        // A regional tick can acquire generated crest water, including parked columns.
+        // Full export must retain that complete pre-save inventory exactly once.
+        std::set<ChunkID> expected_export;
+        for (const auto& owned : regions
+                                     ? session->GetWorldSystem()->snapshot_authoritative_chunks()
+                                     : session->GetWorldSystem()->snapshot_streamed_chunks()) {
+            ASSERT_NE(owned, nullptr);
+            ASSERT_TRUE(expected_export.insert(owned->get_id()).second);
+        }
+        ASSERT_TRUE(expected_export.contains(chunk->get_id()));
         Write(canonical / "unrelated/retained.txt", "canonical member");
         const auto destination = root / (regions ? "enabled-export" : "legacy-export") / "";
         ASSERT_TRUE(destination.filename().empty());
@@ -5479,7 +6048,13 @@ TEST_F(WorldOpenRefusal, SaveAsWithTrailingSeparatorRetainsCanonicalPendingEdits
         std::vector<std::string> errors;
         ASSERT_TRUE(WorldSaveService{}.load_world(exported, destination, errors));
         EXPECT_TRUE(errors.empty());
-        ASSERT_EQ(exported.size(), 1u);
+        std::set<ChunkID> exported_ids;
+        for (const auto& exported_chunk : exported.snapshot_chunks()) {
+            ASSERT_NE(exported_chunk, nullptr);
+            ASSERT_TRUE(exported_ids.insert(exported_chunk->get_id()).second);
+        }
+        EXPECT_EQ(exported_ids, expected_export);
+        ASSERT_EQ(exported.size(), expected_export.size());
         ASSERT_NE(exported.find_chunk(chunk->get_id()), nullptr);
         EXPECT_EQ(exported.find_chunk(chunk->get_id())->heightmap_data, chunk->heightmap_data);
         ASSERT_TRUE(session->SaveWorldState());
@@ -6687,6 +7262,88 @@ TEST(WeatherScheduleTest, InstallationSamplesBothBackendsAndLocksEveryUpdateEntr
     }
 }
 
+TEST_F(WorldOpenRefusal, ActivatedAmbientPagesRefuseDamagedInputsAcrossLoadPaths) {
+    GameSession source;
+    source.SetRootPath(RootString());
+    source.SetJobSystem(&jobs);
+    source.SetActiveRegionsEnabled(true);
+    ASSERT_TRUE(source.CreateWorld("Activated refusal", "1337", "default"));
+    source.SetReplicatedSimulationAnchors({});
+    source.PinActiveRegion({0, 0}, true);
+    ASSERT_EQ(source.TickSimulation(source.GetSimulationClock().fixed_dt()), 1u);
+    ASSERT_FALSE(source.GetRegionSchedulerFault());
+    ASSERT_TRUE(source.GetFieldPages().has_ambient());
+    ASSERT_TRUE(source.SaveWorld());
+    const auto directory = source.GetWorldSaveDir();
+    const auto path = WorldSaveService::field_pages_path(directory);
+    const auto original = Read(path);
+    Persistence::SnapshotIndex index;
+    ASSERT_TRUE(Persistence::read_snapshot_index(directory, index, nullptr));
+    const auto index_path = Persistence::snapshot_index_path(directory);
+    const auto original_index = Read(index_path);
+    for (int damage = 0; damage < 5; ++damage) {
+        SCOPED_TRACE(damage);
+        auto bytes = original;
+        if (damage == 0) {
+            bytes.resize(7); // Partial header, with a matching outer index.
+        } else if (damage == 1) {
+            bytes[4] = 4; // Future FPG version, with both checksums consistent.
+            const auto checksum = Persistence::fnv1a64_bytes(bytes.data(), bytes.size() - 8);
+            for (unsigned shift = 0; shift < 8; ++shift)
+                bytes[bytes.size() - 8 + shift] =
+                    static_cast<char>((checksum >> (shift * 8)) & 255);
+        } else {
+            bytes.back() ^= 1; // Corrupt footer, or stale indexed member bytes.
+        }
+        if (damage == 4) {
+            ASSERT_TRUE(fs::remove(path)); // Indexed authority cannot become optional.
+        } else {
+            Write(path, bytes);
+        }
+        auto changed_index = index;
+        if (damage < 3) {
+            auto member = std::find_if(
+                changed_index.members.begin(), changed_index.members.end(), [](const auto& value) {
+                    return value.path == world::FieldPageState::kRelativePath;
+                });
+            ASSERT_NE(member, changed_index.members.end());
+            member->bytes = bytes.size();
+            member->fnv64 = Persistence::fnv1a64_bytes(bytes.data(), bytes.size());
+            Write(index_path, Persistence::encode_snapshot_index(changed_index));
+        }
+        const auto disk = DiskBytes(directory);
+        const auto fields = source.GetFieldPages().serialize();
+        const auto ledger = source.GetActiveRegionLedger().canonical_bytes();
+        const auto revision = source.WorldRevision();
+        EXPECT_FALSE(source.LoadWorld(source.GetMetadata().worldId));
+        EXPECT_FALSE(source.GetWorldOpenError().empty());
+        GameSession state_target;
+        state_target.SetRootPath(RootString());
+        state_target.SetJobSystem(&jobs);
+        state_target.SetActiveRegionsEnabled(true);
+        ASSERT_TRUE(state_target.CreateTransientWorld("Refused ambient state", "1337", "default"));
+        const auto state_fields = state_target.GetFieldPages().serialize();
+        const auto state_ledger = state_target.GetActiveRegionLedger().canonical_bytes();
+        // This entry point can invalidate resident chunks on legacy snapshot damage;
+        // it must still refuse publication of the staged field and ledger authority.
+        EXPECT_FALSE(state_target.LoadWorldStateFrom(directory));
+        EXPECT_FALSE(state_target.GetWorldOpenError().empty());
+        EXPECT_EQ(state_target.GetFieldPages().serialize(), state_fields);
+        EXPECT_EQ(state_target.GetActiveRegionLedger().canonical_bytes(), state_ledger);
+        EXPECT_EQ(state_target.GetSimulationTickCount(), 0u);
+        const auto prepared =
+            GameSession::PrepareWorldState(source.CaptureWorldPreparationOptions(), directory);
+        EXPECT_FALSE(source.AdoptPreparedWorld(prepared));
+        EXPECT_EQ(source.GetFieldPages().serialize(), fields);
+        EXPECT_EQ(source.GetActiveRegionLedger().canonical_bytes(), ledger);
+        EXPECT_EQ(source.WorldRevision(), revision);
+        EXPECT_EQ(DiskBytes(directory), disk);
+        Write(path, original);
+        Write(index_path, original_index);
+    }
+    ASSERT_TRUE(source.LoadWorldStateFrom(directory)) << source.GetWorldOpenError();
+}
+
 TEST_F(WorldOpenRefusal, RemovedScheduleCannotReturnAfterSavingLegacySnapshot) {
     const auto legacy_bytes = Read(save / "world_info.json");
     ASSERT_FALSE(nlohmann::json::parse(legacy_bytes).contains("renderCalendar"));
@@ -7659,7 +8316,10 @@ TEST_F(WorldOpenRefusal, AvatarRestoreRefusesAfterFirstTickWithoutMutation) {
                 : R"({"sim":{"active_regions":{"enabled":false},"water_high_res":{"enabled":false}}})");
         Server::ServerWorldRunnerConfig config;
         config.root_path = RootString();
-        config.world_id = "fixture";
+        // Each mode starts from the same untouched legacy fixture. An off-mode
+        // shutdown can save stacked water, which is a different migration input.
+        config.world_id = regional ? "regional-avatar" : "legacy-avatar";
+        fs::copy(save, root / "worlds/saves" / config.world_id, fs::copy_options::recursive);
         config.surface_radius = 0;
         config.collision_radius = 0;
         config.test_streaming_radius_cap = 1;

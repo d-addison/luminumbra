@@ -88,9 +88,23 @@ const float PI = 3.14159265359;
 const float SUN_IRRADIANCE_SCALE = PI; // matches lighting_pass.frag
 const vec3  LUMA = vec3(0.2126, 0.7152, 0.0722);
 
-// --- cloud coverage field (matches lighting_pass.frag / enhanced_skybox.frag) ---
+// --- cloud coverage field (matches lighting_pass.frag / skybox.frag) ---
 float fol_cloud_hash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    // Integer lattice hash (pcg2d). The noise lattice is integer valued, so this is
+    // exact: the same corner always hashes to the same value whichever cell asks for
+    // it. The previous fract(sin(dot(p, k)) * 43758.5) hash was ill-conditioned: the
+    // same corner reached from two neighbouring cells could differ, and with every
+    // octave sharing the lattice line at p = 0 the errors stacked into a hard vertical
+    // seam in the dome clouds and zig-zag steps elsewhere (issue 1536).
+    uvec2 v = uvec2(ivec2(floor(p)));
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= v >> 16u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= v >> 16u;
+    return float(v.x >> 8u) * (1.0 / 16777216.0);
 }
 float fol_cloud_noise(vec2 p) {
     vec2 i = floor(p);
@@ -212,22 +226,19 @@ void main() {
     vec3  greenAmbient = albedo * ambientLum;
     vec3  skyTint = u_ambientColor * albedo;       // raw (blue-leaning) sky*albedo
     vec3  ambient = mix(greenAmbient, skyTint, 0.20);
-    // NIGHT GATE (foliage night-glow fix): the dusk/aurora band keeps u_ambientColor
-    // elevated + blue (m_sun.intensity only reaches 0 below -0.1 sun elevation), so
-    // up-facing ambient-dominated cards stayed near-WHITE (~rgb 239,248,254) at night
-    // while the terrain went dark. Tie the foliage ambient to the sun-up factor with a
-    // small night floor so the blades darken WITH the scene across the whole dusk band;
-    // the moonlight fill below re-adds a dim cool tone..
-    // Mirror the DEFERRED path's night transition EXACTLY: lighting_pass.frag
-    // computes nightFactor = 1 - smoothstep(0, 0.06, sunLum) from the SUN COLOUR
-    // luminance (which actually reaches 0 at night), NOT from u_sunIntensity (which
-    // stays elevated across the dusk band). Drop the sky ambient to ZERO at night
-    // with NO floor so the blades collapse with the terrain's hemispheric ambient;
-    // the moon fill below re-adds the same dim cool tone the deferred moon gives the
-    // terrain..
+    // Keep the shared twilight/starlight ambient when the solar key disappears,
+    // as the deferred terrain path does. The CPU already bounds its night fill;
+    // gating it again here caused grass to lose the entire twilight handoff.
     float sunLum = max(max(u_sunColor.r, u_sunColor.g), u_sunColor.b);
     float nightFactor = 1.0 - smoothstep(0.0, 0.06, sunLum);
-    ambient *= (1.0 - nightFactor);
+    // Lunar adaptation removes 40% of material chroma, preserving recognisable
+    // soil and grass hues at the same reflectance luminance under the cool key.
+    const float kMoonAlbedoDesaturation = 0.40;
+    vec3 moonAlbedo = mix(albedo, vec3(dot(albedo, LUMA)), kMoonAlbedoDesaturation);
+    float moonAmbientWeight = nightFactor * clamp(u_moonIllum, 0.0, 1.0) *
+        clamp(max(u_moonRadiance.r, max(u_moonRadiance.g, u_moonRadiance.b)), 0.0, 1.0);
+    ambient = mix(ambient, vec3(dot(albedo, LUMA)) * u_ambientColor,
+                  kMoonAlbedoDesaturation * moonAmbientWeight);
     // Overcast strongly cuts the diffuse sky light reaching the ground cover.
     ambient *= (1.0 - 0.9 * lightLoss);
 
@@ -244,13 +255,14 @@ void main() {
     vec3 color = (ambient + direct) * ao;
 
     // Share the deferred key's radiance and scale, including phase and elevation.
-    const float kMoonKeyScale = 0.12;
+    // Dim lunar irradiance preserves ground detail without a daylight wash.
+    const float kMoonKeyScale = 0.16;
     float ndlMoon = max(dot(N, -normalize(u_moonDir)), 0.0);
     // Wrap the moon Lambert a little (half-lit) so vertical blade backs aren't pure
-    // black under an overhead midnight moon; keep it dim. Hue = blade albedo crossed
-    // with the cool moon colour so it stays desaturated + blue-leaning.
+    // black under an overhead midnight moon; keep it dim. Blade albedo and the
+    // cool moon colour retain a muted green hue with a cool cast.
     float moonWrap = ndlMoon * 0.7 + 0.3;
-    vec3 moonFill = (albedo / PI) * u_moonRadiance *
+    vec3 moonFill = (moonAlbedo / PI) * u_moonRadiance *
                     (kMoonKeyScale * u_moonIllum * SUN_IRRADIANCE_SCALE) * moonWrap;
     float moonLuma = dot(moonFill, LUMA);
     moonFill = mix(moonFill, moonLuma * vec3(0.70, 0.80, 1.05), 0.55);

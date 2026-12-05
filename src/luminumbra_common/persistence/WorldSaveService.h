@@ -38,6 +38,10 @@ bool HasValidWaterColumnState(const Chunk& chunk);
 
 class CreatedWorldArtifacts;
 struct BoundPublicationStage;
+namespace detail {
+struct NamespaceFlushObservation;
+struct StableVolumeIdentity;
+} // namespace detail
 
 // Counters describing one incremental save pass over the streaming state.
 struct WorldSaveDirtyReport {
@@ -492,6 +496,9 @@ public:
         AuthorityMembership membership = AuthorityMembership::Unavailable;
         std::uint64_t generation = 0;
         std::uint64_t source_identity = 0;
+        // Read-local work receipts, including envelope verification and validation
+        // outside the window. Process-local only; never serialized.
+        std::uint64_t compressed_bytes = 0, decoded_bytes = 0;
         std::vector<AuthorityMemberEvidence, World::FarVolumePoolAllocator<AuthorityMemberEvidence>>
             members;
         std::vector<std::shared_ptr<const Chunk>,
@@ -688,39 +695,73 @@ public:
     // Versioned journal records append through one verified handle; total control bytes stay
     // within kMaxSnapshotIndexBytes, retaining rollback_reserve bytes for recovery.
     // Empty expected identity requests exclusive creation.
+    // An optional observation describes only an appended commit's final successful flush,
+    // using volume metadata from that same handle. Initial publication supplies no observation.
+    // Cached callers supply exact expected_bytes (bounded by kMaxSnapshotIndexBytes),
+    // compared through the writable handle before truncation or append. A nonzero
+    // version additionally requires those bytes and matching handle metadata.
+    // The version is replaced from the bound object after the delimiter flush;
+    // Windows retains an attribute-only handle across writer close for settled timestamps.
+    // Zero means unavailable or failed (including initial publication); readers must reload.
     static bool append_journal_record(const std::filesystem::path& path,
                                       const std::string& record,
                                       ArtifactIdentity& identity,
                                       std::vector<std::string>* errors,
-                                      std::size_t rollback_reserve = 0);
+                                      std::size_t rollback_reserve = 0,
+                                      detail::NamespaceFlushObservation* observation = nullptr,
+                                      std::array<std::uint64_t, 8>* version = nullptr,
+                                      const std::string* expected_bytes = nullptr);
     // Recovery operations require the recorded object, including at the destructive operation.
     // A file with more than max_links names is reported as neither identified nor missing.
+    // Optional stable volume metadata comes from that same inspected handle; zero is unknown.
     static bool artifact_identity(const std::filesystem::path& path,
                                   ArtifactIdentity& identity,
                                   bool& missing,
                                   bool directory = false,
-                                  unsigned max_links = std::numeric_limits<unsigned>::max());
+                                  unsigned max_links = std::numeric_limits<unsigned>::max(),
+                                  detail::StableVolumeIdentity* stable_volume = nullptr);
     // Caller owns publication; this inspection does not reacquire the file's read lock.
     static bool artifact_version(const std::filesystem::path& path,
                                  std::array<std::uint64_t, 8>& version,
                                  bool& missing);
+    // Nondestructively isolate a receipt-inventoried directory in the same parent.
+    // Both identities are checked on bound no-reparse handles; never replace a name.
+    static bool retain_owned_directory(const std::filesystem::path& source,
+                                       const std::filesystem::path& destination,
+                                       const ArtifactIdentity& identity,
+                                       const ArtifactIdentity& parent_identity,
+                                       std::vector<std::string>* errors);
+    // A supplied known stable volume must also match the handle used for removal.
+    // Windows refuses a supplied unknown identity; callers retain its receipt.
     static bool remove_owned_entry(const std::filesystem::path& path,
                                    const ArtifactIdentity& identity,
                                    std::vector<std::string>* errors,
                                    bool directory = false,
-                                   const BoundPublicationStage* stage = nullptr);
+                                   const BoundPublicationStage* stage = nullptr,
+                                   const detail::StableVolumeIdentity* stable_volume = nullptr);
     static bool prepare_restoration(const std::filesystem::path& staging,
                                     const std::string& bytes,
                                     std::filesystem::path& temp,
                                     ArtifactIdentity& identity,
                                     std::vector<std::string>* errors);
+    // Receipt-backed replacement verifies retired_volume on the final deletion handle.
     static bool publish_restoration(const std::filesystem::path& temp,
                                     const std::filesystem::path& destination,
                                     const ArtifactIdentity& expected,
                                     const ArtifactIdentity& incoming,
                                     std::vector<std::string>* errors,
                                     const BoundPublicationStage* source_stage = nullptr,
-                                    const BoundPublicationStage* retired_stage = nullptr);
+                                    const BoundPublicationStage* retired_stage = nullptr,
+                                    const detail::StableVolumeIdentity* retired_volume = nullptr);
+    // Complete a matching or newly published restoration before advancing rollback.
+    // Rebinds the recorded identity; Windows retries its writable-handle flush, POSIX
+    // repeats all four relevant parent barriers. Failure retains the recovery journal.
+    // Replay companions may retain other names; snapshot restorations require one link.
+    static bool complete_restoration(const std::filesystem::path& destination,
+                                     const ArtifactIdentity& expected,
+                                     const std::array<std::filesystem::path, 4>& parents,
+                                     std::vector<std::string>* errors,
+                                     unsigned max_links = 1);
     // Unlinks `path` when it exists (a missing file is success) and flushes the parent directory.
     // Fires "before-delete"/"after-delete".
     static bool durable_remove(const std::filesystem::path& path,
@@ -728,8 +769,6 @@ public:
     // fsync of a directory (no-op success where the platform cannot open directories).
     static bool durable_flush_directory(const std::filesystem::path& directory,
                                         std::vector<std::string>* errors = nullptr);
-    // Number of full load_world decodes since process start (single-decode contract tests).
-    static std::uint64_t decode_count_for_testing();
     // Number of region record payload compressions since process start.
     static std::uint64_t record_compression_count_for_testing();
     // Number of lod-0 chunk record payload decodes since process start.

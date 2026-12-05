@@ -1,6 +1,7 @@
 #include "SkyAtmosphereLut.h"
 #include "app/FrameAttribution.h"
 #include "rendering/AttributedGl.h"
+#include "rendering/Shader.h"
 
 #include "passes/PassGlHelpers.h"
 
@@ -325,29 +326,10 @@ void main() {
 }
 )GLSL";
 
-// Compile + link a compute program from source. Returns 0 on failure (caller falls back to CPU).
+// Compile + link a compute program from source through the shared cached factory. Returns 0 on
+// failure (caller falls back to CPU).
 AttributedGl::Program compile_compute(const char* src) {
-    const Luminumbra::Client::Attribution::PhaseScope shader_phase(
-        Luminumbra::Client::Attribution::Phase::ShaderLoad);
-    GLuint s = glCreateShader(GL_COMPUTE_SHADER);
-    glShaderSource(s, 1, &src, nullptr);
-    glCompileShader(s);
-    GLint ok = GL_FALSE;
-    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        glDeleteShader(s);
-        return {};
-    }
-    auto p = Luminumbra::Rendering::AttributedGl::CreateProgram(glCreateProgram);
-    glAttachShader(p, s);
-    glLinkProgram(p);
-    glDeleteShader(s);
-    glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        Luminumbra::Rendering::AttributedGl::DeleteProgram(glDeleteProgram, p);
-        return {};
-    }
-    return p;
+    return CreateCachedComputeProgram(src).program;
 }
 
 } // namespace
@@ -643,6 +625,7 @@ bool SkyAtmosphereLut::ensure_skyview_compute_resources() {
     if (m_skyview_ssbo == 0) {
         glGenBuffers(1, &m_skyview_ssbo);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_skyview_ssbo);
+        PassGl::label_gl_object(GL_BUFFER, m_skyview_ssbo, "sky.lut.compute_ssbo");
         // Sized to the LARGEST LUT (sky-view 192x108 > transmittance 256x64 > multiscatter 32x32),
         // so the same SSBO is reused as the dispatch target + PBO upload source for all three.
         glBufferData(GL_SHADER_STORAGE_BUFFER,
@@ -660,8 +643,8 @@ void allocate_empty_lut_texture(GLuint& tex, int width, int height, const char* 
     if (tex != 0)
         return;
     glGenTextures(1, &tex);
-    PassGl::label_gl_object(GL_TEXTURE, tex, label);
     glBindTexture(GL_TEXTURE_2D, tex);
+    PassGl::label_gl_object(GL_TEXTURE, tex, label); // a texture name is only labelable once bound
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, width, height, 0, GL_RGB, GL_FLOAT, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -789,13 +772,25 @@ bool SkyAtmosphereLut::build_sky_view_gpu(const glm::vec3& sun_dir_world) {
     bool readback_ok = false;
     if (m_skyview_readback.ensure(skyview_bytes) && m_skyview_readback.begin()) {
         m_skyview_readback.copy_region(m_skyview_ssbo, 0, 0, skyview_bytes);
-        m_skyview_readback.submit();
+        // A request that timed out earlier leaves its slot in flight; the ring can deliver that
+        // older payload later. Tag this submission and accept only a result carrying the tag.
+        const std::uint64_t request_tag = ++m_skyview_request_tag;
+        m_skyview_readback.submit(request_tag);
         glFlush();
         const void* mapped = nullptr;
         std::size_t mapped_bytes = 0;
         const auto readback_deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
-        while (!(readback_ok = m_skyview_readback.consume(&mapped, &mapped_bytes))) {
+        for (;;) {
+            std::uint64_t result_tag = 0;
+            if (m_skyview_readback.consume(&mapped, &mapped_bytes, &result_tag)) {
+                if (result_tag == request_tag) {
+                    readback_ok = true;
+                    break;
+                }
+                // consume() has retired that older slot; keep waiting for this request's own.
+                continue;
+            }
             if (std::chrono::steady_clock::now() >= readback_deadline) {
                 break;
             }
@@ -839,6 +834,7 @@ bool SkyAtmosphereLut::submit_deferred_sky_view(const glm::vec3& sun_dir_world) 
         if (m_deferred_pbo == 0)
             return false;
         glBindBuffer(GL_COPY_WRITE_BUFFER, m_deferred_pbo);
+        PassGl::label_gl_object(GL_BUFFER, m_deferred_pbo, "sky.lut.deferred_readback");
         constexpr GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
         glBufferStorage(
             GL_COPY_WRITE_BUFFER, static_cast<GLsizeiptr>(kSkyViewBytes), nullptr, flags);
@@ -913,9 +909,12 @@ void SkyAtmosphereLut::reduce_sky_view_ambient(const glm::vec3& sun_dir_world) {
 
 void SkyAtmosphereLut::upload_texture(
     GLuint& tex, int width, int height, const std::vector<glm::vec3>& cpu, const char* label) {
-    glGenTextures(1, &tex);
-    PassGl::label_gl_object(GL_TEXTURE, tex, label);
+    // GPU initialization may already have allocated this texture before its readback failed;
+    // reuse the handle so the CPU fallback does not orphan it (destroy() deletes only handles).
+    if (tex == 0)
+        glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
+    PassGl::label_gl_object(GL_TEXTURE, tex, label); // a texture name is only labelable once bound
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, width, height, 0, GL_RGB, GL_FLOAT, cpu.data());
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);

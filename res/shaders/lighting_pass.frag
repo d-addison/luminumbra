@@ -151,7 +151,7 @@ uniform vec2  u_screenSize;            // pixels
 // nothing here writes back into the sim (regression contract, one-way). directSun is
 // scaled by (1 - cloudShadow(worldPos)) so cloud cores throw crawling terrain
 // shadows that drift with the SAME wind scroll as the sky-dome clouds. The fbm/
-// hash/cloudCoverageAt trio below is byte-identical to enhanced_skybox.frag so the
+// hash/cloudCoverageAt trio below is byte-identical to skybox.frag so the
 // dome cloud and its ground shadow stay registered (GLSL has no shared includes).
 //   u_cloudShadowEnabled  - 0 disables the sample entirely (zero added cost)
 //   u_cloudScrollOffset   - wind * tick-phase, world metres (matches the dome)
@@ -170,9 +170,23 @@ uniform vec3  u_cloudSunDir = vec3(0.0, -1.0, 0.0);
 
 const float PI = 3.14159265359;
 
-// ---  cloud coverage field (MUST match enhanced_skybox.frag verbatim) ---
+// ---  cloud coverage field (MUST match skybox.frag verbatim) ---
 float cloud_hash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    // Integer lattice hash (pcg2d). The noise lattice is integer valued, so this is
+    // exact: the same corner always hashes to the same value whichever cell asks for
+    // it. The previous fract(sin(dot(p, k)) * 43758.5) hash was ill-conditioned: the
+    // same corner reached from two neighbouring cells could differ, and with every
+    // octave sharing the lattice line at p = 0 the errors stacked into a hard vertical
+    // seam in the dome clouds and zig-zag steps elsewhere (issue 1536).
+    uvec2 v = uvec2(ivec2(floor(p)));
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= v >> 16u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= v >> 16u;
+    return float(v.x >> 8u) * (1.0 / 16777216.0);
 }
 float cloud_noise(vec2 p) {
     vec2 i = floor(p);
@@ -198,7 +212,7 @@ float cloud_fbm(vec2 p, int octaves) {
 float cloudCoverageAt(vec2 worldXZ) {
     // larger cloud clusters (~2400 m feature scale, was 1200) for bolder,
     // more pronounced cloud masses + their cast shadows. MUST stay identical to
-    // enhanced_skybox.frag::cloudCoverageAt so the dome cloud and its ground
+    // skybox.frag::cloudCoverageAt so the dome cloud and its ground
     // shadow remain registered.
     vec2 p = (worldXZ + u_cloudScrollOffset) * (1.0 / 2400.0);
     float base = cloud_fbm(p, 5);
@@ -313,11 +327,17 @@ vec3 diagnosticDpdy;
 bool diagnosticQuadValid;
 bool diagnosticShadowObserved = false;
 
+// A paired lane can sit one texel outside an odd-sized target. Clamped sampling
+// would make that lane look like a valid edge texel, so reject it by position.
+bool diagnosticUvInsideTarget(vec2 uv) {
+    return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)));
+}
+
 bool diagnosticPositionAt(vec2 uv, inout vec3 position) {
     bool reconstructed = farWorldPosition(gPosition, u_sceneDepth, uv, position);
     // Legacy storage reports success for cleared sky texels as well.
-    return reconstructed && !any(isnan(position)) && !any(isinf(position)) &&
-        dot(position, position) >= 1e-8;
+    return diagnosticUvInsideTarget(uv) && reconstructed && !any(isnan(position)) &&
+        !any(isinf(position)) && dot(position, position) >= 1e-8;
 }
 #endif
 // Interpolate visibility after comparison, never the stored depths. The
@@ -726,15 +746,19 @@ void main() {
     diagnosticSpecular = diagnosticLightSpecular * shadow * (1.0 - cloud_shadow) * shadowTint;
     diagnosticShadow = shadow;
 #endif
-    //  moonlight (owner: "there should be some brightness from the moon"):
-    // a dim cool directional fill so night terrain reads as FORMED (directional
-    // N.L gives contrast/detail) rather than a flat near-black sheet. Derived
-    // entirely from the (working) sun uniforms: the moon is the anti-sun, and it
-    // ramps in as the sun color fades to ~0 below the horizon (see L_moon below
-    // for the direction). Diffuse-only + unshadowed (moonlight is soft; we
-    // avoid a second shadow pass). u_sun.color is already x-transmittance scaled.
+    // Cool lunar key and sky fill share phase, horizon attenuation and colour.
+    // Preserve the directional cascade shadows as the solar key fades out.
     float sunLum = max(u_sun.color.r, max(u_sun.color.g, u_sun.color.b));
     float nightFactor = 1.0 - smoothstep(0.0, 0.06, sunLum); // ~0 day -> ~1 night
+    // Lunar adaptation removes 40% of material chroma, preserving recognisable
+    // soil and grass hues at the same reflectance luminance under the cool key.
+    const float kMoonAlbedoDesaturation = 0.40;
+    vec3 moonAlbedo = mix(Albedo, vec3(dot(Albedo, vec3(0.2126, 0.7152, 0.0722))),
+                          kMoonAlbedoDesaturation);
+    // Radiance already includes the moon's smooth horizon gate. An absent key
+    // or zero lunar phase retains the existing ambient, including its floor.
+    float moonAmbientWeight = nightFactor * clamp(u_moonIllum, 0.0, 1.0) *
+        clamp(max(u_moonRadiance.r, max(u_moonRadiance.g, u_moonRadiance.b)), 0.0, 1.0);
     if (u_staticStudio == 0 && nightFactor > 0.001) {
         // MoonGeometry supplies a ray-travel direction too. Use its opposite for
         // lighting, matching foliage and the cascade camera convention.
@@ -749,22 +773,18 @@ void main() {
         // A FULL moon throws PROPER, crisp cast shadows (floor ~0.25 -> shadows read as real
         // directional contrast, DayZ bright-night feel); toward NEW moon the moon is too dim
         // to cast hard shadow, so the floor lifts (~0.7) and shadows fade out gracefully
-        // rather than crushing the already-dark scene to black. (Was a flat 0.5.)
+        // rather than crushing the already-dark scene to black.
         float moonShadowFloor = mix(0.70, 0.25, u_moonIllum);
         if (!isFarSurface) moonShadow = mix(moonShadowFloor, 1.0, moonShadow);
         // The CPU radiance includes horizon attenuation; apply lunar phase once.
-        // Keep the full-moon key well below the calibrated daylight irradiance.
-        const float kMoonKeyScale = 0.12;
+        // Dim lunar irradiance preserves ground detail without a daylight wash.
+        const float kMoonKeyScale = 0.16;
         float moonKey = nightFactor * kMoonKeyScale * u_moonIllum * SUN_IRRADIANCE_SCALE;
         vec3 moonRadiance = u_moonRadiance * moonKey;
-        // WRAPPED Lambert: an overhead midnight moon gives camera-facing SLOPES
-        // NdotL~0, which left them pure black (the night ambient sits on the wrong
-        // hemisphere to fill them). A modest wrap (NdotL*0.6+0.25) lets the moon
-        // softly fill slopes + undersides so the night is NAVIGABLE, while the low
-        // floor + cast-shadow term keep it clearly NIGHT (dim, directional) not a
-        // flat day-bright wash.
+        // Wrapped Lambert softly fills camera-facing slopes and undersides;
+        // the low wrap floor and cast shadows retain dim directional contrast.
         float moonWrap = NdotL_moon * 0.6 + u_moonWrapFloor;
-        vec3 moonDiffuse = (Albedo / PI) * moonRadiance * moonWrap;
+        vec3 moonDiffuse = (moonAlbedo / PI) * moonRadiance * moonWrap;
         // Soft, cheap specular highlight so wet/low-roughness night surfaces catch
         // a cool moon glint (sun uses the full BRDF; the moon gets a light Blinn-
         // Phong lobe to stay inexpensive). Reuses the existing N, V, and Roughness.
@@ -773,14 +793,8 @@ void main() {
         float moonSpec = pow(max(dot(Normal, H_moon), 0.0), specPow) * (1.0 - Roughness) * 0.35;
         vec3 moonSpecular = u_moonRadiance * moonKey * moonSpec * NdotL_moon;
         vec3 moonLit = (moonDiffuse + moonSpecular) * moonShadow;
-        // Desaturate toward the cool moon hue (Purkinje shift): warm (dusty) albedo
-        // would otherwise read daytime-yellow under the key. Pull the lit result
-        // partway toward its own luma scaled by the cool moon tint.
-        //  rendering: the tint is a DESATURATED moon-grey, not a
-        // strongly saturated blue. u_moonRadiance is already cool-biased, so the old
-        // (0.55,0.75,1.35) target double-pulled foliage/bark to a garish electric
-        // blue-purple. A gentle cool grey (0.70,0.80,1.05) keeps the Purkinje feel
-        // (cool, slightly blue) while letting bark/foliage read as natural night tones.
+        // Pull the lit result partway toward a cool grey (Purkinje shift),
+        // retaining material hue alongside the cool-biased lunar radiance.
         float moonLuma = dot(moonLit, vec3(0.2126, 0.7152, 0.0722));
         moonLit = mix(moonLit, moonLuma * vec3(0.70, 0.80, 1.05), 0.55);
         Lo += moonLit;
@@ -904,6 +918,9 @@ void main() {
     vec3 groundBounce = u_skyAmbientColor * vec3(0.32, 0.29, 0.25); // dim, warm
     vec3 hemiAmbient = mix(groundBounce, u_skyAmbientColor, hemi);
     vec3 ambientDiffuse  = kD_amb * Albedo * hemiAmbient;
+    ambientDiffuse = mix(ambientDiffuse, kD_amb *
+        vec3(dot(Albedo, vec3(0.2126, 0.7152, 0.0722))) * hemiAmbient,
+        kMoonAlbedoDesaturation * moonAmbientWeight * float(u_staticStudio == 0));
     // Recover incident radiance from the PI-scaled sky irradiance and apply the
     // integrated rough-surface response. Pointwise Fresnel overstates grazing
     // reflections and previously turned brown soil purple under the cool sky.
