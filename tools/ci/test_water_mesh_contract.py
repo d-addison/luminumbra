@@ -228,11 +228,14 @@ class WaterPreparationContract(unittest.TestCase):
         self.assertIn("facts.glass_capture_active = GBufferDiagnosticCapture::Current() != nullptr;", plan)
         self.assertIn("facts.snapshot_read_outside = m_terrain_coverage_enabled || "
                       "m_water_visibility_capture_enabled;", plan)
+        self.assertIn("facts.weather_overlay_runs = weather_overlay_will_run();", plan)
         self.assertIn("return kGraph.plan_frame(kOrder, Rendering::BuildFrameGraphInputs(facts));", plan)
         graph = source("src/luminumbra_client/rendering/RenderGraph.h")
         mapping = graph.split("inline RenderGraphFrameInputs BuildFrameGraphInputs(", 1)[1].split(
             "class RenderGraph", 1)[0]
         self.assertIn("if (!facts.water_has_draws) { inputs.idle_nodes.push_back(\"water\"); }", mapping)
+        self.assertIn("if (!facts.weather_overlay_runs) { "
+                      "inputs.idle_nodes.push_back(\"weather_overlay\"); }", mapping)
         self.assertIn("if (!facts.glass_has_work) { inputs.idle_nodes.push_back(\"glass_oit_accum\"); }",
                       mapping)
         self.assertIn("if (!facts.glass_has_work || !facts.glass_can_resolve) { "
@@ -257,6 +260,28 @@ class WaterPreparationContract(unittest.TestCase):
                       water)
         self.assertIn("const auto& water_input = m_frame_water_input;", water)
         self.assertNotIn("draw_items.push_back", water)
+
+    def test_weather_snapshot_uses_the_graph_and_preserves_the_activation_guard(self):
+        pipeline = source("src/luminumbra_client/rendering/RenderPipeline.cpp")
+        helper = pipeline.split("bool RenderPipeline::weather_overlay_will_run() const {", 1)[1].split(
+            "void RenderPipeline::execute_stage_weather_opaque_snapshot(", 1)[0]
+        self.assertIn("const FrameBufferObject& lighting_fbo = m_lighting_pass->lighting_fbo();", helper)
+        self.assertIn("const bool overlay_will_run = m_weather_type != WeatherType::None && "
+                      "m_weather_intensity > 0.0f && m_skybox_pass->weather_shader() && "
+                      "m_skybox_pass->weather_shader()->IsValid() && lighting_fbo.fbo_id && "
+                      "lighting_fbo.opaque_color_texture && m_screen_quad_vao; "
+                      "return overlay_will_run;", helper)
+        snapshot = pipeline.split("void RenderPipeline::execute_stage_weather_opaque_snapshot(", 1)[1].split(
+            "void RenderPipeline::execute_stage_god_rays_opaque_snapshot(", 1)[0]
+        for statement in ('PassGl::ScopedDebugGroup group("weather_opaque_snapshot");',
+                          'LUMIN_PROFILE_ZONE_N("GL weather_opaque_snapshot");',
+                          'record_frame_stage("weather_opaque_snapshot");'):
+            self.assertIn(statement, snapshot)
+        self.assertIn("const Rendering::RenderGraphPlan plan = plan_frame_passes();", snapshot)
+        self.assertIn('if (plan.unknown_inputs.empty() ? plan.runs("weather_opaque_snapshot") '
+                      ': weather_overlay_will_run()) { '
+                      'm_lighting_pass->copy_lighting_color_to_opaque_texture(weather_ctx); }', snapshot)
+        self.assertNotIn("m_weather_type", snapshot)
 
     def test_empty_and_overflow_draws_cannot_trigger_caustics(self):
         water = source("src/luminumbra_client/rendering/passes/WaterPass.cpp")
