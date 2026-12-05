@@ -2,7 +2,7 @@
 
 // The one-time world-entry cave-flourish region extracted verbatim from
 // main_client.cpp's frame loop: the background doline/enclosed-cave scan batch
-// (dispatched once to the JobSystem), the --debug-goto feature framing, and
+// (dispatched once per world to the JobSystem), the --debug-goto feature framing, and
 // the lumin-crystal point-light consume. Client-only decoration — the crystal
 // lights never feed any hash.
 
