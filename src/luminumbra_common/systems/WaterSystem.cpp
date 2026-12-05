@@ -309,11 +309,14 @@ int PositiveMod(int value, int divisor) {
 // While a worker steps one chunk of the parallel interior pass, the kernel's dirty marks are
 // only counted here. The marks feed shared, order-sensitive queues (distant-world change
 // notices and the water-change queue), so update() replays them in chunk-id order after the join.
-thread_local int* t_deferred_water_marks = nullptr;
+int*& DeferredWaterMarks() {
+    thread_local int* marks = nullptr;
+    return marks;
+}
 
 void MarkRuntimeWaterMutation(Chunk& chunk, bool make_authoritative = false) {
-    if (t_deferred_water_marks != nullptr && !make_authoritative) {
-        ++*t_deferred_water_marks;
+    if (DeferredWaterMarks() != nullptr && !make_authoritative) {
+        ++*DeferredWaterMarks();
         return;
     }
     if (make_authoritative || chunk.has_water_authority())
@@ -1511,10 +1514,10 @@ struct ParallelInteriorStep {
         struct MarkScope {
             int count = 0;
             MarkScope() {
-                t_deferred_water_marks = &count;
+                DeferredWaterMarks() = &count;
             }
             ~MarkScope() {
-                t_deferred_water_marks = nullptr;
+                DeferredWaterMarks() = nullptr;
             }
         };
         for (;;) {
