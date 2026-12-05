@@ -259,6 +259,12 @@ def validate_matrix(matrix):
                 raise ValueError('invalid world ' + key)
         if world['content_identity'] is not None and int(world['content_identity']) > 2**64 - 1:
             raise ValueError('world content identity exceeds uint64')
+        # A 64-bit parameter hash below 2^32 is an unfilled placeholder (the scripts
+        # pin "1" until the native identity is verified). Such a world must stay
+        # blocked: it can never match a capture bound to the real identity.
+        if (world['content_identity'] is not None and int(world['content_identity']) < 2**32 and
+                world['blocked_by'] is None):
+            raise ValueError('placeholder world content identity requires a blocked_by reason')
         inputs = world['inputs']
         if not isinstance(inputs, dict) or not 1 <= len(inputs) <= 32:
             raise ValueError('missing or excessive fixture inputs')

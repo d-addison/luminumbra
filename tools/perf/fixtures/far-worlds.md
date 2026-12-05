@@ -7,7 +7,9 @@ last 60 seconds at 30 ticks/second with speed 8 m/s and cold-cache intent.
 starts at 260 m before descending through its tick-zero prepared opening.
 These conservative altitudes and coordinates await headless clearance validation.
 The default settled pose is the first surface-flight point. The edited camera
-observes the recipe site from 120 m throughout its orbit.
+observes the recipe site from 120 m while orbiting, then holds one fixed pose
+from the final edit (tick 1360) through the last tick, as the edit workload
+contract requires.
 
 Preset identities use FNV-1a over sorted compact JSON without a trailing newline,
 matching `preset_checksum` in `tools/test_frozen_terrain_presets.py`. The oracle
@@ -17,13 +19,15 @@ compact ASCII JSON with a trailing newline. Traversal SHA-256 pins use decoded
 UTF-8 with universal newline translation, including the final newline.
 
 Mountain and cave-dense content identities are explicitly the placeholder `1`
-in both matrix and scripts. They require replacement with the actual decimal
-`ComputeTerrainParamsHash` from `FarBudgetWorldSpec` and then new traversal
-SHA-256 pins. That headless regression loads each preset through
-`GameSession::CreateTransientWorld`, prints actual identity values on mismatch,
-and compares quantized generated samples across fresh sessions. No native
-identity or clearance verification is claimed here. Default and edited reuse
-the existing default content identity `7583622726659997707`.
+in both matrix and scripts. Those two worlds are blocked in the matrix
+(`blocked_by` names the unverified native content identity), so none of their
+cells is offered for qualification, launched or reported as measured; the matrix
+validator refuses a placeholder identity that carries no blocker. Unblocking
+requires replacing the placeholder with the actual decimal
+`ComputeTerrainParamsHash` of the preset, new traversal SHA-256 pins, and clearing
+`blocked_by`. No native identity or clearance verification is claimed here.
+Default and edited reuse the existing default content identity
+`7583622726659997707`.
 
 The ordered edited recipe is stored in the matrix. Ten overlapping radius-5 m
 digs descend from y=64 to y=-8 at (8,8), cutting a pit about 10 m across.

@@ -53,7 +53,7 @@
         "yaw": 0,
         "pitch": -6
       },
-      "blocked_by": null,
+      "blocked_by": "issue #1877 native content identity unverified for the mountains preset; the pinned content identity 1 is a placeholder, not a ComputeTerrainParamsHash value",
       "recipe": null
     },
     {
@@ -76,7 +76,7 @@
         "yaw": 0,
         "pitch": -6
       },
-      "blocked_by": null,
+      "blocked_by": "issue #1877 native content identity unverified for the cave_dense preset; the pinned content identity 1 is a placeholder, not a ComputeTerrainParamsHash value",
       "recipe": null
     },
     {
@@ -91,7 +91,7 @@
         "data/common/biomes.json": "89be737dc5be1833fdd11ce431ece3226f9bede839f2f275c051cc2333a4ec1e"
       },
       "script": "tools/perf/fixtures/far-edited.traversal",
-      "script_sha256": "d16daba43a7c48404f9b5ac2f6e19157c92be2621d56f5de431dc732ddaf96de",
+      "script_sha256": "e36d83d06a10894849db2318366c33bfa05497cfedd4edae64ab084c7af862c4",
       "pose": {
         "x": 24,
         "y": 120,
