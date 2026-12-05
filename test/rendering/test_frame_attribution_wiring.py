@@ -1415,7 +1415,7 @@ class ProgramCreationCoverage(unittest.TestCase):
             ("exempt", 'Shader cache/factory internals, also used by explicit Shader::Reload.'),
         ('rendering/Shader.cpp', 'CreateCachedComputeProgram'):
             ("exempt", 'Compute program cache/factory internals; callers are classified separately.'),
-        ('ui/Rml_Interfaces.cpp', 'RmlRenderer::RmlRenderer'):
+        ('ui/RmlInterfaces.cpp', 'RmlRenderer::RmlRenderer'):
             ("exempt", 'UI renderer startup, not the world frame loop.'),
         ('ui/gl3/RmlUi_Renderer_GL3.cpp', 'CreateProgram'):
             ("exempt", 'UI renderer startup through CreateShaders, not the world frame loop.'),
@@ -2194,9 +2194,9 @@ class FrameAttributionWiring(unittest.TestCase):
         for method, phase in (("Update()", "UiUpdate"), ("Render()", "UiRender"),
                               ("LoadDocument(", "DocumentLoad")):
             self.assertIn(f"Phase::{phase}", block(ui, f"void Rml_UIManager::{method}"))
-        for path, marker in (("ui/Rml_Interfaces.cpp", "RmlRenderer::LoadTexture("),
+        for path, marker in (("ui/RmlInterfaces.cpp", "RmlRenderer::LoadTexture("),
                              ("ui/gl3/RmlUi_Renderer_GL3.cpp", "RenderInterface_GL3::LoadTexture("),
-                             ("ui/Rml_Interfaces.cpp", "RmlRenderer::GenerateTexture("),
+                             ("ui/RmlInterfaces.cpp", "RmlRenderer::GenerateTexture("),
                              ("ui/gl3/RmlUi_Renderer_GL3.cpp", "RenderInterface_GL3::GenerateTexture(")):
             self.assertIn("Phase::TextureLoad", block(read(CLIENT / path), marker))
         preview = read(CLIENT / "world/WorldgenPreview.cpp")
@@ -2222,7 +2222,7 @@ class FrameAttributionWiring(unittest.TestCase):
             self.assertIn("CreateCachedComputeProgram(", wrapper)
             self.assertNotIn("glCreateShader(", wrapper)
             self.assertNotIn("glCompileShader(", wrapper)
-        legacy = read(CLIENT / "ui/Rml_Interfaces.cpp")
+        legacy = read(CLIENT / "ui/RmlInterfaces.cpp")
         self.assertIn("Phase::ShaderLoad", block(legacy, "RmlRenderer::RmlRenderer()"))
         self.assertIn("AttributedGl::UseProgram(glUseProgram,",
                       block(legacy, "void RmlRenderer::RenderGeometry("))
@@ -2333,7 +2333,7 @@ class FrameAttributionWiring(unittest.TestCase):
             ("rendering/SkyAtmosphereLut.h", ("m_skyview_compute_prog",
                                            "m_transmittance_compute_prog",
                                            "m_multiscatter_compute_prog")),
-            ("ui/Rml_Interfaces.h", ("m_program",)),
+            ("ui/RmlInterfaces.h", ("m_program",)),
         ):
             source = read(CLIENT / path)
             for member in members:
