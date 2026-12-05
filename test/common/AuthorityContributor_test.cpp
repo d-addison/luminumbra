@@ -180,11 +180,11 @@ TEST(AuthorityContributor, CanonicalByteLimitIsExactAndOversizeCanRecover) {
     EXPECT_EQ(registry.SerializeCanonicalState().size(),
               P::AuthorityContributorRegistry::kMaxCanonicalBytes);
     contributor.bytes.push_back('x');
-    EXPECT_THROW(registry.SerializeCanonicalState(), std::length_error);
+    EXPECT_THROW(static_cast<void>(registry.SerializeCanonicalState()), std::length_error);
     EXPECT_THROW(WorldHash(registry), std::length_error);
     contributor.bytes.assign(P::AuthorityContributorRegistry::kMaxCanonicalBytes + 1, 'x');
-    EXPECT_THROW(contributor.ComputeHash(), std::length_error);
-    EXPECT_THROW(registry.SerializeCanonicalState(), std::length_error);
+    EXPECT_THROW(static_cast<void>(contributor.ComputeHash()), std::length_error);
+    EXPECT_THROW(static_cast<void>(registry.SerializeCanonicalState()), std::length_error);
     contributor.bytes.clear();
     EXPECT_EQ(WorldHash(registry), "76950c71eb8bf95e");
 }
