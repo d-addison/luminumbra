@@ -17104,7 +17104,9 @@ TEST(GameSessionHeadlessWorldTest, ScatterPromotionFiltersBlockedOwnersBeforeRan
               std::string::npos);
     const auto selected = source.find("if (best < 0)", ranking);
     ASSERT_NE(selected, std::string::npos);
-    const auto creation = source.find("const entt::entity e = reg.create();", selected);
+    const auto creation = source.find(
+        "const entt::entity e = Luminumbra::world::GameSession::CreateSimulationParticipant(",
+        selected);
     ASSERT_NE(creation, std::string::npos);
     EXPECT_EQ(source.substr(selected, creation - selected).find("FarmingActionsAllowed"),
               std::string::npos);

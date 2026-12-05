@@ -236,7 +236,8 @@ entt::entity PromoteNearestScatter(ProcgenPlantState& state,
         return entt::null;
     ProcgenPlantInstance& inst = state.plants[static_cast<std::size_t>(best)];
     const Luminumbra::Vec3 position{inst.worldPos.x, inst.worldPos.y, inst.worldPos.z};
-    const entt::entity e = reg.create();
+    const entt::entity e = Luminumbra::world::GameSession::CreateSimulationParticipant(
+        reg, Luminumbra::world::GameSession::SpawnSource::Promotion);
     auto& tf = reg.emplace<C::TransformComponent>(e);
     tf.position = position;
     reg.emplace<C::PlantTag>(e);

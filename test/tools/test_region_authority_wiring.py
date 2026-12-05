@@ -789,7 +789,8 @@ class RegionAuthorityWiring(unittest.TestCase):
         self.assertIn("m_ecologySchedule->RunPlantEcology(", tick)
         self.assertIn("EcologySchedule::SpreadFire(", tick)
         self.assertLess(tick.index("m_ecologySchedule->RunPlantEcology("),
-                        tick.index("RunCropLifecycleRegional("))
+                        tick.index("FoliageStep::ReproducePlants("))
+        reproduce = function(session, "static void ReproducePlants(")
         self.assertLess(tick.index("EcologySchedule::SpreadFire("),
                         tick.index("RunWildlifeFoliageOnTick<true>("))
         for consumer in ("RunRegionalPlantGrowthOnTick", "RunPollinationRegional",
@@ -798,7 +799,7 @@ class RegionAuthorityWiring(unittest.TestCase):
                          "RunLifespanOnTick<true>", "RunHerdAlarmOnTick",
                          "RunDecompositionStage", "RunCircadianOnTick", "RunTerritoryOnTick",
                          "RunPredatorPackOnTick", "RunMigrationOnTick"):
-            self.assertIn(consumer, tick + dispatch)
+            self.assertIn(consumer, tick + dispatch + reproduce)
         for consumer in ("RunHerdAlarmOnTick", "RunDecompositionStage"):
             self.assertRegex(tick, rf"(?s){consumer}\([^;]*,\s*elapsed_consumers\);")
         for consumer in ("RunCircadianOnTick", "RunTerritoryOnTick",
@@ -829,7 +830,7 @@ class RegionAuthorityWiring(unittest.TestCase):
         # Uses are confined to construction, eviction, water and elapsed-consumer gates.
         # Config and save formats share the negotiated production selection;
         # the override object itself remains outside their encodings.
-        self.assertEqual(session.count("m_authorityProfile"), 20)
+        self.assertEqual(session.count("m_authorityProfile"), 22)
         self.assertEqual(session.count("m_authorityProfile.regional_water"), 10)
         self.assertEqual(session.count("residency_free_eviction"), 1)
         native = (ROOT / "test/common/GameSessionHeadlessWorld_test.cpp").read_text(
@@ -2022,7 +2023,7 @@ class SimulationCollisionWiring(unittest.TestCase):
             replicate, "if (ci == Luminumbra::Systems::PhysicsSystem::kInvalidAvatar)"))
         self.assertIn("return 1;", function(replicate, "if (arrow_body.IsInvalid())"))
         self.assertLess(replicate.index("if (arrow_body.IsInvalid())"),
-                        replicate.index("arrow_entity = registry.create();"))
+                        replicate.index("arrow_entity = Luminumbra::world::GameSession::CreateSimulationParticipant("))
         driver = (ROOT / "src/luminumbra_client/core/scenarios/NetworkedSessionDriver.cpp").read_text(
             encoding="utf-8")
         self.assertNotIn("create_avatar_character(", driver)

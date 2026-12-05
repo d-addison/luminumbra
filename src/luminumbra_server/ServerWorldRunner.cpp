@@ -93,7 +93,8 @@ void SpawnEcologyRoster(entt::registry& r, const Vec3& anchor) {
     const float oy = anchor.y;
 
     auto pred = [&](float x, float z) {
-        auto e = r.create();
+        auto e = world::GameSession::CreateSimulationParticipant(
+            r, world::GameSession::SpawnSource::Boot);
         auto& tf = r.emplace<Comp::TransformComponent>(e);
         tf.position = Vec3(ox + x, oy, oz + z);
         auto& cr = r.emplace<Comp::CreatureComponent>(e);
@@ -106,7 +107,8 @@ void SpawnEcologyRoster(entt::registry& r, const Vec3& anchor) {
     };
     int idx = 0;
     auto prey = [&](float x, float z) {
-        auto e = r.create();
+        auto e = world::GameSession::CreateSimulationParticipant(
+            r, world::GameSession::SpawnSource::Boot);
         auto& tf = r.emplace<Comp::TransformComponent>(e);
         tf.position = Vec3(ox + x, oy, oz + z);
         auto& cr = r.emplace<Comp::CreatureComponent>(e);
@@ -159,7 +161,10 @@ void SpawnPlantRoster(world::GameSession& session, const Vec3& anchor) {
         // Admit only the six roster positions' regions, even with no avatar anchors.
         // The consumer gate resolves these legacy plants' owners from their transforms.
         session.PinActiveRegion(world::ActiveRegionLedger::region_at(pos), true);
-        fol::MakePlantFromSpecies(r, pos, tmpl, rng, 0u);
+        world::GameSession::QueueSimulationParticipant(
+            r,
+            fol::MakePlantFromSpecies(r, pos, tmpl, rng, 0u),
+            world::GameSession::SpawnSource::Plants);
     }
 }
 
@@ -546,6 +551,8 @@ bool ServerWorldRunner::Boot() {
             m_session->GetRegistry(), [&](entt::registry& registry, const Vec3& position) {
                 const auto entity = F::MakePlantFromSpecies(registry, position, species, rng, 0);
                 if (entity != entt::null) {
+                    world::GameSession::QueueSimulationParticipant(
+                        registry, entity, world::GameSession::SpawnSource::Plants);
                     // Keep the explicit roster finite for long captures.
                     registry.remove<Components::CropLifecycleComponent>(entity);
                     registry.emplace<Components::MortalComponent>(entity);
@@ -554,6 +561,8 @@ bool ServerWorldRunner::Boot() {
                 return entity;
             });
     }
+
+    world::GameSession::PublishSimulationSpawns(m_session->GetRegistry());
 
     // One shared bounded residency/water boot for runner and ordinary clients.
     // Bounded by the already admitted avatar roster, reused across all boot passes.
