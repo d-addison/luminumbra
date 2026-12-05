@@ -2143,6 +2143,26 @@ target_link_libraries(developer_console_pure_test PRIVATE
     gtest_main Threads::Threads spdlog::spdlog command_registry_test_support)
 luminumbra_configure_first_party_target(developer_console_pure_test)
 
+# Backend-neutral gamepad seam driven through a fake backend: dead zones, hot-plug,
+# keyboard-equivalent ownership gating and one-shot replay suppression. Pure CPU; the
+# GLFW backend is compiled for its conversion function only (glfwInit is never called).
+add_executable(gamepad_input_test
+    client/gamepad_input_test.cpp
+    ../src/luminumbra_client/input/GamepadInput.cpp
+    ../src/luminumbra_client/input/GlfwGamepadBackend.cpp
+)
+target_include_directories(gamepad_input_test PRIVATE
+    ../src/luminumbra_client ../src/luminumbra_common)
+target_link_libraries(gamepad_input_test PRIVATE
+    gtest_main glfw Threads::Threads spdlog::spdlog command_registry_test_support)
+luminumbra_configure_first_party_target(gamepad_input_test)
+
+# Gamepad frames through the real PlayerController (hidden no-API window, no physics).
+add_executable(gamepad_player_controller_test client/gamepad_player_controller_test.cpp)
+target_include_directories(gamepad_player_controller_test PRIVATE
+    ../src ../src/luminumbra_client)
+target_link_libraries(gamepad_player_controller_test PRIVATE gtest_main luminumbra_client)
+
 # CPU-only ImGui acceptance compiles the pinned core directly, without GL backends
 # or the complete client. The ordinary imgui target also links graphics libraries.
 FetchContent_GetProperties(imgui_src SOURCE_DIR _developer_imgui_source)
@@ -2536,6 +2556,8 @@ set(LUMINUMBRA_GTEST_TARGETS
     audio_propagation_metrics_test
     audio_prune_guard_test
     client_policy_test
+    gamepad_input_test
+    gamepad_player_controller_test
     audio_physics_binding_test
     hang_watchdog_test
     crash_report_test
@@ -2575,6 +2597,7 @@ set(LUMINUMBRA_GL_GTEST_TARGETS
     pilot_shader_reflection_test
     rhi_device_bringup_test
     rhi_pilot_flip_test
+    gamepad_player_controller_test
 )
 # register the RHI device-bringup GPU ctest only when Diligent is
 # vendored in (the target does not exist otherwise).
