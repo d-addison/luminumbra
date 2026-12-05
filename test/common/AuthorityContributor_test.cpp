@@ -1,6 +1,6 @@
 #include "luminumbra_common/core/FilesystemPath.h"
-#include "luminumbra_common/game/WorldClockAuthorityAdapter.h"
 #include "luminumbra_common/persistence/AuthorityContributor.h"
+#include "luminumbra_common/persistence/WorldClockAuthority.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/replay/ReplayStream.h"
 
@@ -17,6 +17,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 namespace {
 namespace P = Luminumbra::Persistence;
@@ -205,11 +207,12 @@ TEST(AuthorityContributor, AggregateSizeLimitIncludesEveryRecord) {
     EXPECT_THROW(registry.SerializeCanonicalState(), std::length_error);
 }
 
-using ClockAdapter = Luminumbra::Game::WorldClockAuthorityAdapter;
 using Luminumbra::ModuleRegistry;
 using Luminumbra::ModuleResult;
 using Luminumbra::world::WorldCalendar;
 using Luminumbra::world::WorldClock;
+using P::MakeWorldClockContributor;
+using P::WorldClockAuthority;
 
 void RegisterModule(ModuleRegistry& modules, std::string_view id) {
     ASSERT_EQ(modules.register_module({.id = std::string(id),
@@ -221,6 +224,34 @@ void RegisterModule(ModuleRegistry& modules, std::string_view id) {
               ModuleResult::Ok);
 }
 
+TEST(AuthorityContributor, GameClockContributorRegistersThroughEngineRegistry) {
+    WorldClock clock(12345, WorldCalendar::Legacy());
+    auto adapter = MakeWorldClockContributor(clock);
+    ASSERT_NE(adapter, nullptr);
+    EXPECT_EQ(adapter->contributor_id(), WorldClockAuthority::kContributorId);
+    ModuleRegistry modules;
+    RegisterModule(modules, WorldClockAuthority::kModuleId);
+    P::AuthorityContributorRegistry registry;
+    ASSERT_TRUE(registry.RegisterMetadata(*adapter, WorldClockAuthority::kModuleId));
+    ASSERT_EQ(modules.startup(), ModuleResult::Ok);
+    const std::string pinned = std::string("world_clock:v1:") +
+                               std::string("\x39\x30\0\0\0\0\0\0\xc0\x4b\x03\0\x08\0\0\0", 16);
+    EXPECT_EQ(adapter->canonical_state(), pinned);
+    EXPECT_EQ(adapter->canonical_state(), clock.canonical_bytes());
+    EXPECT_EQ(registry.LegacyCanonicalState(modules,
+                                            WorldClockAuthority::kRequiredModules,
+                                            WorldClockAuthority::kContributorId),
+              pinned);
+    nlohmann::json expected{{"unrelated", "retained"}};
+    clock.write_metadata(expected);
+    nlohmann::json actual{{"unrelated", "retained"}};
+    adapter->WriteMetadata(actual);
+    EXPECT_EQ(actual, expected);
+    nlohmann::json registered{{"unrelated", "retained"}};
+    ASSERT_TRUE(registry.WriteMetadata(modules, WorldClockAuthority::kRequiredModules, registered));
+    EXPECT_EQ(registered, expected);
+}
+
 TEST(AuthorityContributor, ClockAdapterPreservesLegacyAndCurrentBytesAndRoundTrips) {
     for (const auto calendar :
          {WorldCalendar::Legacy(), WorldCalendar{}, WorldCalendar{123456, 17, 3, 7, 19}}) {
@@ -230,13 +261,13 @@ TEST(AuthorityContributor, ClockAdapterPreservesLegacyAndCurrentBytesAndRoundTri
             nlohmann::json expected{{"unrelated", "retained"}};
             original.write_metadata(expected);
             nlohmann::json actual{{"unrelated", "retained"}};
-            ClockAdapter::WriteMetadata(original, actual);
+            WorldClockAuthority::WriteMetadata(original, actual);
             EXPECT_EQ(actual.dump(4), expected.dump(4));
-            EXPECT_EQ(ClockAdapter::CanonicalBytes(original), original.canonical_bytes());
+            EXPECT_EQ(WorldClockAuthority::CanonicalBytes(original), original.canonical_bytes());
             WorldClock restored;
             std::string error;
-            ASSERT_TRUE(
-                ClockAdapter::ReadMetadata(nlohmann::json::parse(actual.dump()), restored, error));
+            ASSERT_TRUE(WorldClockAuthority::ReadMetadata(
+                nlohmann::json::parse(actual.dump()), restored, error));
             EXPECT_TRUE(error.empty());
             EXPECT_EQ(restored.canonical_bytes(), original.canonical_bytes());
         }
@@ -244,9 +275,9 @@ TEST(AuthorityContributor, ClockAdapterPreservesLegacyAndCurrentBytesAndRoundTri
     const WorldClock legacy(12345, WorldCalendar::Legacy());
     const std::string pinned = std::string("world_clock:v1:") +
                                std::string("\x39\x30\0\0\0\0\0\0\xc0\x4b\x03\0\x08\0\0\0", 16);
-    EXPECT_EQ(ClockAdapter::CanonicalBytes(legacy), pinned);
+    EXPECT_EQ(WorldClockAuthority::CanonicalBytes(legacy), pinned);
     nlohmann::json metadata;
-    ClockAdapter::WriteMetadata(legacy, metadata);
+    WorldClockAuthority::WriteMetadata(legacy, metadata);
     EXPECT_EQ(
         metadata.dump(),
         "{\"calendar\":{\"dayLengthTicks\":216000,\"daysPerYear\":8},\"simulationTick\":12345}");
@@ -264,7 +295,7 @@ TEST(AuthorityContributor, ClockAdapterPreservesComposedCheckpointAndReplayBytes
                                    "plant");
     };
     const auto legacy_hash = compose(clock.canonical_bytes());
-    const auto registered_hash = compose(ClockAdapter::CanonicalBytes(clock));
+    const auto registered_hash = compose(WorldClockAuthority::CanonicalBytes(clock));
     EXPECT_EQ(registered_hash, legacy_hash);
     const Luminumbra::TestSupport::ScopedTempFile legacy_file("clock_legacy_", ".lrec1");
     const Luminumbra::TestSupport::ScopedTempFile registered_file("clock_registered_", ".lrec1");
@@ -361,33 +392,34 @@ TEST(AuthorityContributor, RequiredIdentitiesRefuseBeforeEveryCallbackOrWrite) {
 
 TEST(AuthorityContributor, MissingBindingUnknownRequirementAndLimitsRefuse) {
     ModuleRegistry modules;
-    RegisterModule(modules, ClockAdapter::kModuleId);
+    RegisterModule(modules, WorldClockAuthority::kModuleId);
     RegisterModule(modules, "other.module");
     ASSERT_EQ(modules.startup(), ModuleResult::Ok);
-    EXPECT_TRUE(modules.contains(ClockAdapter::kModuleId));
+    EXPECT_TRUE(modules.contains(WorldClockAuthority::kModuleId));
     EXPECT_FALSE(modules.contains("luminumbra.world_clock.v2"));
     P::AuthorityContributorRegistry registry;
-    EXPECT_FALSE(registry.ValidateRequiredModules(modules, ClockAdapter::kRequiredModules));
+    EXPECT_FALSE(registry.ValidateRequiredModules(modules, WorldClockAuthority::kRequiredModules));
     WorldClock clock(7);
-    ClockAdapter adapter(clock);
-    EXPECT_FALSE(registry.RegisterMetadata(adapter, ""));
-    EXPECT_FALSE(registry.RegisterMetadata(adapter, "invalid/id"));
-    ASSERT_TRUE(registry.RegisterMetadata(adapter, ClockAdapter::kModuleId));
-    EXPECT_FALSE(registry.RegisterMetadata(adapter, ClockAdapter::kModuleId));
-    EXPECT_TRUE(registry.ValidateRequiredModules(modules, ClockAdapter::kRequiredModules));
+    auto adapter = MakeWorldClockContributor(clock);
+    EXPECT_FALSE(registry.RegisterMetadata(*adapter, ""));
+    EXPECT_FALSE(registry.RegisterMetadata(*adapter, "invalid/id"));
+    ASSERT_TRUE(registry.RegisterMetadata(*adapter, WorldClockAuthority::kModuleId));
+    EXPECT_FALSE(registry.RegisterMetadata(*adapter, WorldClockAuthority::kModuleId));
+    EXPECT_TRUE(registry.ValidateRequiredModules(modules, WorldClockAuthority::kRequiredModules));
     const std::array<std::string_view, 1> unbound{"other.module"};
     const std::array<std::string_view, 1> unknown{"unknown.module"};
     const std::array<std::string_view, 1> invalid{""};
     EXPECT_FALSE(registry.ValidateRequiredModules(modules, unbound));
     EXPECT_FALSE(registry.ValidateRequiredModules(modules, unknown));
     EXPECT_FALSE(registry.ValidateRequiredModules(modules, invalid));
-    EXPECT_EQ(registry.LegacyCanonicalState(
-                  modules, ClockAdapter::kRequiredModules, ClockAdapter::kContributorId),
+    EXPECT_EQ(registry.LegacyCanonicalState(modules,
+                                            WorldClockAuthority::kRequiredModules,
+                                            WorldClockAuthority::kContributorId),
               clock.canonical_bytes());
     std::vector<std::string_view> requirements(P::AuthorityContributorRegistry::kMaxContributors,
-                                               ClockAdapter::kModuleId);
+                                               WorldClockAuthority::kModuleId);
     EXPECT_TRUE(registry.ValidateRequiredModules(modules, requirements));
-    requirements.push_back(ClockAdapter::kModuleId);
+    requirements.push_back(WorldClockAuthority::kModuleId);
     EXPECT_FALSE(registry.ValidateRequiredModules(modules, requirements));
     EXPECT_THROW((void)registry.LegacyCanonicalState(modules, {}, "missing:contributor"),
                  std::invalid_argument);
@@ -424,38 +456,39 @@ TEST(AuthorityContributor, UnknownRequirementsPrecedeCallbacksWithLiveRegistered
 
 TEST(AuthorityContributor, ClockRestoreStagesAllContributorsBeforeCommitAndCanRetry) {
     ModuleRegistry modules;
-    RegisterModule(modules, ClockAdapter::kModuleId);
+    RegisterModule(modules, WorldClockAuthority::kModuleId);
     RegisterModule(modules, "test.module");
     ASSERT_EQ(modules.startup(), ModuleResult::Ok);
     WorldClock clock(7);
-    ClockAdapter adapter(clock);
+    auto adapter = MakeWorldClockContributor(clock);
     MetadataContributor refusing;
     P::AuthorityContributorRegistry registry;
-    ASSERT_TRUE(registry.RegisterMetadata(adapter, ClockAdapter::kModuleId));
+    ASSERT_TRUE(registry.RegisterMetadata(*adapter, WorldClockAuthority::kModuleId));
     ASSERT_TRUE(registry.RegisterMetadata(refusing, "test.module"));
     nlohmann::json metadata;
     WorldClock(42).write_metadata(metadata);
     std::string error;
     EXPECT_FALSE(
-        registry.RestoreMetadata(modules, ClockAdapter::kRequiredModules, metadata, error));
+        registry.RestoreMetadata(modules, WorldClockAuthority::kRequiredModules, metadata, error));
     EXPECT_EQ(clock.tick(), 7u);
-    EXPECT_EQ(adapter.canonical_state(), clock.canonical_bytes());
+    EXPECT_EQ(adapter->canonical_state(), clock.canonical_bytes());
     EXPECT_EQ(refusing.preparations, 1u);
     EXPECT_EQ(refusing.commits, 0u);
     P::AuthorityContributorRegistry admitted;
-    ASSERT_TRUE(admitted.RegisterMetadata(adapter, ClockAdapter::kModuleId));
-    ASSERT_TRUE(admitted.RestoreMetadata(modules, ClockAdapter::kRequiredModules, metadata, error));
+    ASSERT_TRUE(admitted.RegisterMetadata(*adapter, WorldClockAuthority::kModuleId));
+    ASSERT_TRUE(
+        admitted.RestoreMetadata(modules, WorldClockAuthority::kRequiredModules, metadata, error));
     EXPECT_EQ(clock.tick(), 42u);
-    EXPECT_EQ(adapter.canonical_state(), clock.canonical_bytes());
+    EXPECT_EQ(adapter->canonical_state(), clock.canonical_bytes());
     nlohmann::json saved;
-    ASSERT_TRUE(admitted.WriteMetadata(modules, ClockAdapter::kRequiredModules, saved));
+    ASSERT_TRUE(admitted.WriteMetadata(modules, WorldClockAuthority::kRequiredModules, saved));
     EXPECT_EQ(saved, metadata);
 }
 
 TEST(AuthorityContributor, ClockAdapterRetainsMissingDefaultsAndRejectsMalformedInputUnchanged) {
     WorldClock clock(7);
     std::string error;
-    ASSERT_TRUE(ClockAdapter::ReadMetadata(nlohmann::json::object(), clock, error));
+    ASSERT_TRUE(WorldClockAuthority::ReadMetadata(nlohmann::json::object(), clock, error));
     EXPECT_EQ(clock.canonical_bytes(), WorldClock(0, WorldCalendar::Legacy()).canonical_bytes());
     const auto before = clock.canonical_bytes();
     auto invalid = Luminumbra::TestSupport::InvalidCalendarMetadata();
@@ -465,7 +498,7 @@ TEST(AuthorityContributor, ClockAdapterRetainsMissingDefaultsAndRejectsMalformed
     invalid.push_back({{"simulationTick", "0"}});
     invalid.push_back({{"simulationTick", WorldClock::kTickLimit}});
     for (const auto& metadata : invalid) {
-        EXPECT_FALSE(ClockAdapter::ReadMetadata(metadata, clock, error));
+        EXPECT_FALSE(WorldClockAuthority::ReadMetadata(metadata, clock, error));
         EXPECT_FALSE(error.empty());
         EXPECT_EQ(clock.canonical_bytes(), before);
     }
