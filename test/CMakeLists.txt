@@ -135,6 +135,7 @@ set_source_files_properties("${ASSET_PROCESSOR_SOURCE}" PROPERTIES
 
 add_executable(asset_processor_round_trip_test
     tools/asset_processor_round_trip_test.cpp
+    tools/alpha_cutoff_qualification_test.cpp
     tools/skeletal_asset_round_trip_test.cpp
     "${ASSET_PROCESSOR_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../tools/morph_asset_processor.cpp"
