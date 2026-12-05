@@ -159,6 +159,29 @@ def write_evidence(root, cell, data):
 
 
 class FarBudgetRunnerTests(unittest.TestCase):
+    def test_every_ready_scripted_traversal_runs_with_the_scripted_schema(self):
+        """The client rejects traversal.v2 workloads unless benchmark schema v4 is selected."""
+        matrix = budget.load_matrix()
+        pose = dict(x=1.0, y=2.0, z=3.0, yaw=4.0, pitch=5.0)
+        scripted = 0
+        for cell in budget.cells(matrix):
+            world = next(w for w in matrix['worlds'] if w['id'] == cell['world'])
+            if cell['workload'] != 'traversal' or budget.dependencies(world, cell):
+                continue
+            text = budget.fixture_paths.decode_text(budget.read(budget.ROOT, world['script'], budget.MAX_SCRIPT_BYTES))
+            is_scripted = text.startswith('luminumbra.traversal.v2')
+            argv = runner.command(cell, dict(world, pose=pose), matrix, 'client', 'capture', 'script')
+            with self.subTest(cell=cell['id']):
+                self.assertEqual(argv[argv.index('--render-benchmark-schema') + 1], 'v4' if is_scripted else 'v3')
+            scripted += is_scripted
+        # Cave and edited traversals stay blocked until their dependencies clear.
+        for cell in budget.cells(matrix):
+            world = next(w for w in matrix['worlds'] if w['id'] == cell['world'])
+            text = budget.fixture_paths.decode_text(budget.read(budget.ROOT, world['script'], budget.MAX_SCRIPT_BYTES))
+            if cell['workload'] == 'traversal' and text.startswith('luminumbra.traversal.v2'):
+                with self.subTest(blocked=cell['id']):
+                    self.assertTrue(budget.dependencies(world, cell))
+
     def test_observation_admission_boundaries_and_overflow(self):
         frames = matrix_lib.benchmark_observation_frames
         for arguments, expected in (((18000, 8008), 36000), ((400, 18000), 28392),

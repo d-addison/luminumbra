@@ -120,7 +120,9 @@ def traversal_manifest(text):
                 raise ValueError('edit requires bounded dig/fill actions')
             elif result['kind'] != 'edit' and names != ACTION_SEQUENCES[result['kind']]:
                 raise ValueError('actions do not match workload')
-            elif any(a['tick'] >= b['tick'] for a, b in zip(actions, actions[1:])):
+            # Cave preparation shares tick zero; every other workload needs distinct
+            # ticks, whichever branch above validated its action names.
+            if result['kind'] != 'cave' and any(a['tick'] >= b['tick'] for a, b in zip(actions, actions[1:])):
                 raise ValueError('actions require distinct ticks')
             result['actions'] = actions
         if next(tokens, None) is not None:

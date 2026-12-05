@@ -426,8 +426,40 @@ class FarBudgetTests(unittest.TestCase):
         for cell in budget.cells(matrix):
             world = next(w for w in matrix['worlds'] if w['id'] == cell['world'])
             reasons = budget.dependencies(world, cell)
-            ready = cell['world'] != 'edited'
+            # Only the default world has a verified identity and no open dependency.
+            ready = cell['world'] == 'default'
             self.assertEqual(not reasons, ready, (cell['id'], reasons))
+
+    def test_placeholder_identities_are_blocked_and_never_ready(self):
+        matrix = budget.load_matrix()
+        placeholders = set()
+        for world in matrix['worlds']:
+            if world['content_identity'] is not None and int(world['content_identity']) < 2**32:
+                placeholders.add(world['id'])
+                self.assertIsNotNone(world['blocked_by'], world['id'])
+                self.assertIn('content identity unverified', world['blocked_by'])
+        self.assertEqual(placeholders, {'mountains', 'cave-dense'})
+        for cell in budget.cells(matrix):
+            if cell['world'] in placeholders:
+                world = next(w for w in matrix['worlds'] if w['id'] == cell['world'])
+                with self.subTest(cell=cell['id']):
+                    self.assertTrue(budget.dependencies(world, cell))
+
+    def test_matrix_refuses_unblocked_placeholder_content_identity(self):
+        matrix = budget.load_matrix()
+        for world_id in ('mountains', 'cave-dense'):
+            broken = copy.deepcopy(matrix)
+            world = next(w for w in broken['worlds'] if w['id'] == world_id)
+            self.assertEqual(world['content_identity'], '1')
+            world['blocked_by'] = None
+            with self.subTest(world=world_id), self.assertRaisesRegex(ValueError, 'placeholder'):
+                budget.validate_matrix(broken)
+            world['blocked_by'] = 'issue #1877 native content identity unverified'
+            budget.validate_matrix(broken)
+            world['content_identity'] = '14922126372934891479'
+            world['blocked_by'] = None
+            with self.subTest(world=world_id, real=True):
+                budget.validate_matrix(broken)
             self.assertEqual(len(budget.fixture_identity(world)), 64)
 
     def test_fixture_hash_covers_dependencies_and_metadata(self):
