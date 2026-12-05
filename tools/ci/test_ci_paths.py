@@ -973,7 +973,7 @@ def fake_signals():
 def pid_alive(pid):
     """Whether pid is a live process; a zombie waiting to be reaped counts as gone."""
     try:
-        state = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[0]
+        state = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(") ", 1)[1].split()[0]
         return state != "Z"
     except FileNotFoundError:
         return False
@@ -1028,13 +1028,13 @@ class PythonTestsRunnerTests(unittest.TestCase):
             "assert callable(handler), 'SIGBREAK handler is not callable'\n"
             "try:\n"
             "    if os.name == 'nt':\n"
-            "        pathlib.Path('break.ready').write_text('ready')\n"
+            "        pathlib.Path('break.ready').write_text('ready', encoding='utf-8')\n"
             "        time.sleep(30)\n"
             "    else:\n"
             "        handler(signal.SIGBREAK, None)\n"
             "finally:\n"
             "    print('finally ran', flush=True)\n"
-            "    pathlib.Path('break.cleaned').write_text('cleaned')\n"
+            "    pathlib.Path('break.cleaned').write_text('cleaned', encoding='utf-8')\n"
         ))
         with self.break_launcher():
             if os.name == "nt":
@@ -1047,11 +1047,11 @@ class PythonTestsRunnerTests(unittest.TestCase):
                 self.assertNotEqual(code, 0, out)
                 self.assertIn("KeyboardInterrupt", out)
         self.assertIn("finally ran", out)
-        self.assertEqual((self.root / "break.cleaned").read_text(), "cleaned")
+        self.assertEqual((self.root / "break.cleaned").read_text(encoding="utf-8"), "cleaned")
 
     def test_break_launcher_preserves_script_arguments_and_exit_codes(self):
         (self.root / "nested").mkdir()
-        (self.root / "nested/sibling.py").write_text("VALUE = 'sibling imported'\n")
+        (self.root / "nested/sibling.py").write_text("VALUE = 'sibling imported'\n", encoding="utf-8")
         arguments = ("", "--flag", "space and unicode \u00e9", "3")
         for jobs, tail in ((1, False), (2, False), (2, True)):
             for ending, expected in (("pass", 0), ("raise RuntimeError('failure')", 1),
@@ -1064,7 +1064,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
                         "assert callable(handler), 'SIGBREAK handler is not callable'\n"
                         "pathlib.Path('execution.json').write_text(json.dumps([\n"
                         "    sys.argv, __name__, __main__.__dict__ is globals(), os.getcwd(),\n"
-                        "    sys.flags.dont_write_bytecode, sys.flags.isolated, sibling.VALUE]))\n"
+                        "    sys.flags.dont_write_bytecode, sys.flags.isolated, sibling.VALUE]), encoding='utf-8')\n"
                     ) + ending + "\n"), *arguments)
                     children = []
                     original_popen = subprocess.Popen
@@ -1080,7 +1080,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
                         code = gate.run_python_tests(self.root, [command], jobs, (command,) if tail else ())
                     self.assertEqual(code, int(expected != 0))
                     self.assertEqual([child.returncode for child in children], [expected])
-                    self.assertEqual(json.loads((self.root / "execution.json").read_text()), [
+                    self.assertEqual(json.loads((self.root / "execution.json").read_text(encoding="utf-8")), [
                         list(command), "__main__", True, str(self.root), 1, 0, "sibling imported",
                     ])
                     self.assertFalse((self.root / "nested/__pycache__").exists())
@@ -1099,18 +1099,18 @@ class PythonTestsRunnerTests(unittest.TestCase):
         command = self.script("test_safe_path.py", (
             "import json, pathlib, sys\n"
             "pathlib.Path('safe-path.json').write_text(json.dumps([\n"
-            "    sys.argv, sys.path, sys.flags.safe_path, sys.flags.isolated]))\n"
+            "    sys.argv, sys.path, sys.flags.safe_path, sys.flags.isolated]), encoding='utf-8')\n"
         ))
         with patch.dict(os.environ, PYTHONSAFEPATH="1"):
             baseline = subprocess.run([sys.executable, "-B", *command], cwd=self.root,
                                       capture_output=True, text=True, check=False)
             self.assertEqual(baseline.returncode, 0, baseline.stdout + baseline.stderr)
-            expected = json.loads((self.root / "safe-path.json").read_text())
+            expected = json.loads((self.root / "safe-path.json").read_text(encoding="utf-8"))
             for jobs in (1, 2):
                 with self.subTest(jobs=jobs), self.break_launcher(), \
                         contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(gate.run_python_tests(self.root, [command], jobs), 0)
-                self.assertEqual(json.loads((self.root / "safe-path.json").read_text()), expected)
+                self.assertEqual(json.loads((self.root / "safe-path.json").read_text(encoding="utf-8")), expected)
 
     def barrier_pair(self):
         # Each script creates its own marker, then waits for the other's. Both can
@@ -1516,7 +1516,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
             path = self.root / name
             if path.exists():
                 with contextlib.suppress(ValueError, OSError):
-                    os.kill(int(path.read_text()), signal.SIGKILL)
+                    os.kill(int(path.read_text(encoding="utf-8")), signal.SIGKILL)
 
     @POSIX_ONLY
     def test_interrupt_stops_descendants_that_hold_the_output_pipe(self):
@@ -1528,20 +1528,20 @@ class PythonTestsRunnerTests(unittest.TestCase):
             "root = pathlib.Path(__file__).parent\n"
             "writer = subprocess.Popen([sys.executable, '-c',\n"
             "    'import sys, time\\n'\n"
-            "    'out = open(sys.argv[1], \"a\")\\n'\n"
+            "    'out = open(sys.argv[1], \"a\", encoding=\"utf-8\")\\n'\n"
             "    'for _ in range(400):\\n'\n"
             "    '    out.write(\"x\"); out.flush(); time.sleep(0.05)\\n',\n"
             "    str(root / 'writer.out')])\n"
-            "(root / 'writer.pid').write_text(str(writer.pid))\n"
+            "(root / 'writer.pid').write_text(str(writer.pid), encoding='utf-8')\n"
             "while not (root / 'writer.out').exists() or not (root / 'writer.out').stat().st_size:\n"
             "    time.sleep(0.02)\n"
-            "(root / 'tree.up').write_text('x')\n"
+            "(root / 'tree.up').write_text('x', encoding='utf-8')\n"
             "time.sleep(60)\n"))
         self.addCleanup(self.kill_leftovers, "writer.pid")
         code, elapsed, out, err = self.run_real_interrupted_lane([script], ["tree.up", "writer.pid"], jobs=2)
         self.assertEqual(code, 130, out + err)
         self.assertLess(elapsed, 15.0, "the interrupt waited on the writer holding the pipe")
-        writer = int((self.root / "writer.pid").read_text())
+        writer = int((self.root / "writer.pid").read_text(encoding="utf-8"))
         self.assertTrue(wait_until_gone(writer), "the descendant outlived the interrupt")
         size = (self.root / "writer.out").stat().st_size
         time.sleep(0.3)
@@ -1558,22 +1558,22 @@ class PythonTestsRunnerTests(unittest.TestCase):
             "root = pathlib.Path(__file__).parent\n"
             "detached = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
             "    start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-            "(root / 'detached.pid').write_text(str(detached.pid))\n"
-            "(root / 'cleanup.up').write_text('x')\n"
+            "(root / 'detached.pid').write_text(str(detached.pid), encoding='utf-8')\n"
+            "(root / 'cleanup.up').write_text('x', encoding='utf-8')\n"
             "try:\n"
             "    time.sleep(60)\n"
             "except KeyboardInterrupt:\n"
-            "    (root / 'cleanup.began').write_text('x')\n"
+            "    (root / 'cleanup.began').write_text('x', encoding='utf-8')\n"
             "    time.sleep(0.6)\n"
             "    os.killpg(detached.pid, signal.SIGKILL)\n"
             "    detached.wait()\n"
-            "    (root / 'cleanup.done').write_text('x')\n"))
+            "    (root / 'cleanup.done').write_text('x', encoding='utf-8')\n"))
         self.addCleanup(self.kill_leftovers, "detached.pid")
         code, elapsed, out, err = self.run_real_interrupted_lane([script], ["cleanup.up", "detached.pid"])
         self.assertEqual(code, 130, out + err)
         self.assertTrue((self.root / "cleanup.began").exists(), "the test never saw the interrupt")
         self.assertTrue((self.root / "cleanup.done").exists(), "the test was killed during its cleanup")
-        self.assertTrue(wait_until_gone(int((self.root / "detached.pid").read_text())))
+        self.assertTrue(wait_until_gone(int((self.root / "detached.pid").read_text(encoding="utf-8"))))
         self.assertLess(elapsed, 20.0)  # Only bounds a hang; cleanup.done proves no early kill.
 
     @POSIX_ONLY
@@ -1583,7 +1583,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
             "import pathlib, signal, sys, time\n"
             "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
             "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-            "pathlib.Path(sys.argv[1]).write_text('x')\n"
+            "pathlib.Path(sys.argv[1]).write_text('x', encoding='utf-8')\n"
             "time.sleep(60)\n")
         processes = gate.ActiveProcesses()
         started = []
@@ -1616,7 +1616,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
             "import pathlib, subprocess, sys\n"
             "root = pathlib.Path(__file__).parent\n"
             "leaked = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            "(root / 'leaked.pid').write_text(str(leaked.pid))\n"
+            "(root / 'leaked.pid').write_text(str(leaked.pid), encoding='utf-8')\n"
             "print('test body done')\n"))
         self.addCleanup(self.kill_leftovers, "leaked.pid")
         begin = time.monotonic()
@@ -1625,7 +1625,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
         self.assertEqual(code, 0, out + err)
         self.assertLess(time.monotonic() - begin, 20.0)
         self.assertIn("test body done", out)
-        self.assertTrue(wait_until_gone(int((self.root / "leaked.pid").read_text())))
+        self.assertTrue(wait_until_gone(int((self.root / "leaked.pid").read_text(encoding="utf-8"))))
 
     @POSIX_ONLY
     def test_a_detached_descendant_holding_the_pipe_cannot_hang_the_lane(self):
@@ -1636,7 +1636,7 @@ class PythonTestsRunnerTests(unittest.TestCase):
             "root = pathlib.Path(__file__).parent\n"
             "escapee = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
             "    start_new_session=True)\n"
-            "(root / 'escapee.pid').write_text(str(escapee.pid))\n"
+            "(root / 'escapee.pid').write_text(str(escapee.pid), encoding='utf-8')\n"
             "print('test body done')\n"))
         self.addCleanup(self.kill_leftovers, "escapee.pid")
         begin = time.monotonic()
