@@ -897,19 +897,26 @@ TEST(WaterDeterminism, WaterResolutionMigrationConvergesAtLoadBothWays) {
 // Medium's physics: a pit dug beside a settled water body fills with the same physical volume,
 // and a dam raised under it displaces the same physical volume out of the edit disc.
 //
-// The activity-priority budget keeps the edited flow front in High's smaller window, so compare at
-// the same wall-clock horizon. Cadence remains the scheduler's domain (not folded into the physics
-// constants), and the half-fill bound carries 2x safety for grid-discretization differences.
+// Two resolution-parity probes share one harness. The only difference is who decides how often a
+// chunk is simulated:
+//   * HighResWaterMatchesMediumPhysicsPerSimPass compares the solver itself. Both resolutions step
+//     every awake chunk every tick (the boot-settle mode, which lifts the cell-budget window), so
+//     High/Medium differ only by the resolution-scaled constants. Bands [0.85, 1.30] (pit fill) and
+//     [0.15, 1.50] (dam displacement).
+//   * HighResWaterFrontKeepsPriorityCadenceOverMediumFlatWindow keeps the shipped cell-budget
+//     windows. Medium's flat rotating window steps each of the ~375 awake chunks in the capped
+//     disc about 15% of ticks, while High's activity-priority window steps the edited front chunks
+//     up to every tick (a dam: 192 of 192 ticks) and starves quiet chunks. That deliberate
+//     difference, not the physics, produced the settled-probe excess of issue #1583: with the
+//     window removed the same probe measures pit 0.95-1.05x and dam 0.72-0.82x at 4..192 ticks,
+//     while with the windows in place the pit reads 2.0-2.8x early and 1.44x at 128 ticks, and
+//     the dam 0.05x. Cadence remains the scheduler's domain (not folded into the physics
+//     constants), so this probe keeps wide bounds around the measured wall-clock behaviour.
+// The half-fill bound carries 2x safety for grid-discretization differences.
 //
-// Bands compare High(T)/Medium(T) area-normalized volumes:
-//   pit fill  [0.85, 1.60] — the old fixed 80-tick baseline concealed an excess. From a settled
-//     baseline, squared gain everywhere measures 1.76x; linear gain on free-fall edges (a finite
-//     rim drop) measures 1.45x. The upper bound is that measurement plus headroom, so a further
-//     speed-up still fails; issue #1583 restores the original 1.30 bound.
-//   dam displacement [0.025, 1.50] — settled, High keeps the response direction but displaces
-//     0.05x of Medium (0.18x before the free-fall gain). Unscaled constants measured a positive
-//     fill (the response was slower than river inflow), so the sign still separates sharply;
-//     #1583 restores the original 0.15 floor.
+// Bands compare High(T)/Medium(T) area-normalized volumes. Before the settled baseline, the old
+// fixed 80-tick bed edit concealed the cadence effect. Unscaled constants measured a positive dam
+// fill (the response was slower than river inflow), so the sign still separates sharply.
 // All-integer sim, one seed, capped streaming disc -> deterministic and bounded.
 // Both discs must stay within these physical-volume spans for 64 consecutive ticks.
 // 128 mm*m^2 over the 14 m disc is about 0.21 mm mean depth. A river crosses the 48 m disc and
@@ -1016,7 +1023,8 @@ PhysicsCompareResult run_bed_edit_compare(const std::string& root,
                                           std::int32_t delta_mm,
                                           int probe_ticks,
                                           int max_ticks,
-                                          std::int64_t target_fill) {
+                                          std::int64_t target_fill,
+                                          bool step_every_awake_chunk) {
     JobSystem jobs;
     jobs.startup();
     PhysicsCompareResult r;
@@ -1032,6 +1040,11 @@ PhysicsCompareResult run_bed_edit_compare(const std::string& root,
         session.SetRootPath(root);
         session.SetWaterHighResEnabled(high_res);
         EXPECT_TRUE(session.CreateWorld("PhysCompare", "777", "default"));
+        if (step_every_awake_chunk) {
+            // The boot-settle mode steps every awake chunk each tick instead of the resolution's
+            // cell-budget window, so the comparison no longer depends on scheduler cadence.
+            session.GetWaterSystem()->SetBootSettleMode(true);
+        }
         SHIELD_WorldSystem* world = session.GetWorldSystem();
         EXPECT_EQ(world->get_params().surface_sampling_revision, 1);
         EXPECT_FALSE(world->get_params().island_mask_enabled);
@@ -1101,57 +1114,108 @@ PhysicsCompareResult run_bed_edit_compare(const std::string& root,
     return r;
 }
 
-TEST(WaterDeterminism, HighResWaterMatchesMediumPhysicsPerSimPass) {
+struct ParityBands {
+    int pit_min_permille; // High pit fill / Medium pit fill, lower bound
+    int pit_max_permille; // upper bound
+    int dam_min_permille; // High dam displacement / Medium dam displacement, lower bound
+    int dam_max_permille; // upper bound
+};
+
+void expect_high_matches_medium(bool step_every_awake_chunk, const ParityBands& bands) {
     // Keep the bed, shoreline and activation used to calibrate both resolution bands.
     // The island mask moves find_wet_anchor; sampling revision 2 changes the resident
     // chunks feeding the capped water scheduler. Neither belongs in a flow-scaling probe.
     const HeadlessRoot root(/*historical_physics_scenario=*/true);
     const int probe_high = kCompareCadence * kCompareMedTicks; // equal wall-clock horizon
     const int max_high = 2 * probe_high;                       // 2x cadence safety
+    const std::string mode =
+        step_every_awake_chunk ? "every awake chunk stepped" : "cell-budget windows";
 
     // PIT: dig the bed 4 m down beside the settled body; water must flow in.
-    const PhysicsCompareResult pit_med = run_bed_edit_compare(
-        root.root_string(), false, -4000, kCompareMedTicks, kCompareMedTicks, 0);
+    const PhysicsCompareResult pit_med = run_bed_edit_compare(root.root_string(),
+                                                              false,
+                                                              -4000,
+                                                              kCompareMedTicks,
+                                                              kCompareMedTicks,
+                                                              0,
+                                                              step_every_awake_chunk);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
     ASSERT_GT(pit_med.fill_at_probe, 0)
         << "the Medium pit never gained water — the comparability probe is vacuous";
-    const PhysicsCompareResult pit_high = run_bed_edit_compare(
-        root.root_string(), true, -4000, probe_high, max_high, pit_med.fill_at_probe / 2);
+    const PhysicsCompareResult pit_high = run_bed_edit_compare(root.root_string(),
+                                                               true,
+                                                               -4000,
+                                                               probe_high,
+                                                               max_high,
+                                                               pit_med.fill_at_probe / 2,
+                                                               step_every_awake_chunk);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
     EXPECT_TRUE(pit_med.mass_ok && pit_high.mass_ok) << "mass invariant violated while probing";
-    EXPECT_GE(pit_high.fill_at_probe * 100, pit_med.fill_at_probe * 85)
-        << "High pit fill at the same wall-clock horizon is under 0.85x Medium's ("
-        << pit_high.fill_at_probe << " vs " << pit_med.fill_at_probe
+    EXPECT_GE(pit_high.fill_at_probe * 1000, pit_med.fill_at_probe * bands.pit_min_permille)
+        << mode << ": High pit fill at the same wall-clock horizon is under "
+        << bands.pit_min_permille / 1000.0 << "x Medium's (" << pit_high.fill_at_probe << " vs "
+        << pit_med.fill_at_probe
         << " mm*m^2) — the resolution-scaled constants regressed (unscaled measures ~0.7x)";
-    EXPECT_LE(pit_high.fill_at_probe * 100, pit_med.fill_at_probe * 160)
-        << "High pit fill at the same wall-clock horizon exceeds 1.60x Medium's ("
-        << pit_high.fill_at_probe << " vs " << pit_med.fill_at_probe
-        << " mm*m^2) — High moves water too fast";
+    EXPECT_LE(pit_high.fill_at_probe * 1000, pit_med.fill_at_probe * bands.pit_max_permille)
+        << mode << ": High pit fill at the same wall-clock horizon exceeds "
+        << bands.pit_max_permille / 1000.0 << "x Medium's (" << pit_high.fill_at_probe << " vs "
+        << pit_med.fill_at_probe << " mm*m^2) — High moves water too fast";
     EXPECT_GT(pit_high.half_reach_tick, 0)
-        << "High never reached half of Medium's pit fill within 2x Medium's tick count "
+        << mode
+        << ": High never reached half of Medium's pit fill within 2x Medium's tick count "
            "— settle/fill is stalled, "
            "not merely cadence-lagged";
 
     // DAM: raise the bed 4 m under the settled body; water must be displaced OUT of the disc.
-    const PhysicsCompareResult dam_med = run_bed_edit_compare(
-        root.root_string(), false, +4000, kCompareMedTicks, kCompareMedTicks, 0);
+    const PhysicsCompareResult dam_med = run_bed_edit_compare(root.root_string(),
+                                                              false,
+                                                              +4000,
+                                                              kCompareMedTicks,
+                                                              kCompareMedTicks,
+                                                              0,
+                                                              step_every_awake_chunk);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
     ASSERT_LT(dam_med.fill_at_probe, 0)
         << "the Medium dam displaced no water — the comparability probe is vacuous";
-    const PhysicsCompareResult dam_high =
-        run_bed_edit_compare(root.root_string(), true, +4000, probe_high, probe_high, 0);
+    const PhysicsCompareResult dam_high = run_bed_edit_compare(
+        root.root_string(), true, +4000, probe_high, probe_high, 0, step_every_awake_chunk);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
     EXPECT_TRUE(dam_med.mass_ok && dam_high.mass_ok) << "mass invariant violated while probing";
     EXPECT_LT(dam_high.fill_at_probe, 0)
-        << "the High dam did not displace water out of the edit disc at the equal-sim-work "
+        << mode
+        << ": the High dam did not displace water out of the edit disc at the equal-sim-work "
            "horizon — with unscaled constants the response is slower than the river inflow "
            "and the volume RISES; the scaling is not being applied";
-    EXPECT_LE(dam_high.fill_at_probe * 1000, dam_med.fill_at_probe * 25)
-        << "High displaced under 0.025x Medium's volume (" << dam_high.fill_at_probe << " vs "
-        << dam_med.fill_at_probe << " mm*m^2)";
-    EXPECT_GE(dam_high.fill_at_probe * 100, dam_med.fill_at_probe * 150)
-        << "High displaced over 1.50x Medium's volume (" << dam_high.fill_at_probe << " vs "
-        << dam_med.fill_at_probe << " mm*m^2)";
+    EXPECT_LE(dam_high.fill_at_probe * 1000, dam_med.fill_at_probe * bands.dam_min_permille)
+        << mode << ": High displaced under " << bands.dam_min_permille / 1000.0
+        << "x Medium's volume (" << dam_high.fill_at_probe << " vs " << dam_med.fill_at_probe
+        << " mm*m^2)";
+    EXPECT_GE(dam_high.fill_at_probe * 1000, dam_med.fill_at_probe * bands.dam_max_permille)
+        << mode << ": High displaced over " << bands.dam_max_permille / 1000.0
+        << "x Medium's volume (" << dam_high.fill_at_probe << " vs " << dam_med.fill_at_probe
+        << " mm*m^2)";
+}
+
+// Solver parity: both resolutions step every awake chunk each tick. Measured (issue #1583) pit
+// 0.95-1.05x and dam 0.72-0.82x of Medium at 4..192 ticks, inside the original bands.
+TEST(WaterDeterminism, HighResWaterMatchesMediumPhysicsPerSimPass) {
+    expect_high_matches_medium(true,
+                               {.pit_min_permille = 850,
+                                .pit_max_permille = 1300,
+                                .dam_min_permille = 150,
+                                .dam_max_permille = 1500});
+}
+
+// Wall-clock behaviour with the shipped cell-budget windows. High's priority window keeps the
+// edited front on near-every-tick cadence while Medium's flat window steps a chunk about 15% of
+// ticks, so High fills the pit 1.45x and displaces the dam 0.05x at 128 ticks. The bounds are the
+// measurement plus headroom: a further speed-up or a lost response still fails.
+TEST(WaterDeterminism, HighResWaterFrontKeepsPriorityCadenceOverMediumFlatWindow) {
+    expect_high_matches_medium(false,
+                               {.pit_min_permille = 850,
+                                .pit_max_permille = 1600,
+                                .dam_min_permille = 25,
+                                .dam_max_permille = 1500});
 }
 
 } // namespace
