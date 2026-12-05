@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <ratio>
+#include <string>
 #include <thread>
 
 #include "luminumbra_common/net/ReplicationAdmission.h"
@@ -53,6 +54,9 @@ struct RuntimeTcpClientSlot {
 };
 
 Luminumbra::Server::ServerWorldRunnerConfig RunnerConfigFrom(const ServerCliOptions& options);
+std::string ScheduledWorkloadRefusal(const ServerCliOptions& options);
+std::string ScheduledWorkloadRefusal(const ServerCliOptions& options,
+                                     const Luminumbra::Replay::ReplayHeader& header);
 // Refuses invalid or unmatched identities before playback can create a world.
 std::optional<Luminumbra::Server::ServerWorldRunnerConfig>
 ReplayRunnerConfigFrom(const ServerCliOptions& options,
