@@ -5992,6 +5992,11 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertIn('"overdraw"', header)
         self.assertIn("return view == Wireframe || view == Overdraw;", header)
         self.assertIn("control.view == Overdraw ? None", header)
+        # A selected Overdraw view outranks the global wireframe toggle in both resolvers.
+        self.assertIn("return controls().enabled && controls().view == Overdraw;", header)
+        self.assertIn("return overdraw_selected() ? Overdraw : controls().wireframe ? Wireframe"
+                      " : controls().view;", header)
+        self.assertIn("if (control.wireframe && !overdraw_selected())", header)
 
     def test_overdraw_ramp_reserves_saturation_and_does_not_read_final_colour(self):
         count = block(self.overlay, "if (u_mode == 37)")

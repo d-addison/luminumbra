@@ -457,7 +457,11 @@ invalid-coordinate and frozen-replay paths perform no inspector readback.
 **Freeze frame** retains one deferred albedo image, normal/material and depth
 textures together with that frame's IDs, camera and draw table. Frozen inspection
 uses only these retained attachments and metadata, even as the live camera and
-scene change. The panel previews the retained albedo image. Unfrozen inspection
+scene change, including while a contribution overlay is displayed. The panel previews
+the retained albedo image. Closing the inspector clears the frozen state and the
+preview, and the pass releases the retained attachments on the next frame. A failed
+zoom-target allocation keeps the sample buffer, so the next frozen inspection can
+recover. Unfrozen inspection
 captures a new frame only on request; **Refresh snapshot / inspect selected pixel**
 releases freeze and requests a new capture. Output resizing or render-scale changes
 clear the selected pixel, pending request and frozen frame, with a visible status.
@@ -577,7 +581,9 @@ means zero participating fragments, blue-to-yellow bands mean 1..15, and cyan me
 >=16 (saturation, never an exact count). Authored/impostor coverage refuses the view;
 forward and sky remain explicitly unavailable. The live inspector reads one selected
 top-left render texel on request through its fixed 48-byte record; it does not freeze
-counts or infer coverage from final colour. The last requested count stays visible
+counts or infer coverage from final colour. An explicitly selected `overdraw` view takes
+precedence over the global wireframe toggle, so the toggle never swaps the count replay
+for a wireframe mask; a pending request is dropped when the inspector closes. The last requested count stays visible
 until the next inspection or invalidation. Registered source and hidden-GL fixtures
 cover 0..17 overlapping quads, saturation, unavailable producers, state restoration
 and unchanged production colour/depth; native execution remains pending.
