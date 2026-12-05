@@ -2440,7 +2440,7 @@ TEST(WaterDeterminism, ParallelInteriorWindowMatchesSerialBytesMarksAndOrder) {
                 EXPECT_EQ(chunk->authority_hash_revision(), other->authority_hash_revision());
                 EXPECT_EQ(chunk->is_water_state_dirty(), other->is_water_state_dirty());
                 EXPECT_EQ(chunk->is_water_sleeping.load(), other->is_water_sleeping.load());
-                marked += chunk->water_revision() > 0 ? 1 : 0;
+                marked += chunk->water_revision() > 0 ? std::size_t{1} : std::size_t{0};
             }
             EXPECT_GT(marked, 0u);
             EXPECT_EQ(serial.Capture().sub.water, parallel.Capture().sub.water);
