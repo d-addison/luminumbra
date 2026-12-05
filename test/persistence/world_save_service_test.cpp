@@ -2366,6 +2366,38 @@ TEST(ChunkDirtyTracking, SaveDirtyChunksWithoutDirtyChunksWritesNothing) {
     EXPECT_FALSE(std::filesystem::exists(WorldSaveService::region_directory(save_dir.path())));
 }
 
+TEST(ChunkDirtyTracking, WaterOnlyDirtyOwnerIsNotCountedAsCleanSibling) {
+    const TempSaveDir save_dir("water_only_sibling");
+    const WorldSaveService service;
+
+    // Three owners share region (0, 0). Only the voxel edit selects the region; the others are
+    // serialized with it because they are not yet recorded on disk.
+    WorldStreamingState state;
+    const auto voxel = AddFixtureChunk(state, IVec3(0, 0, 0), ChunkState::Idle, 1u);
+    const auto water = AddFixtureChunk(state, IVec3(1, 0, 0), ChunkState::Idle, 2u);
+    const auto clean = AddFixtureChunk(state, IVec3(2, 0, 0), ChunkState::Idle, 3u);
+    voxel->sdf_data[1] = 9.5f;
+    voxel->mark_voxel_data_dirty();
+    water->max_water_delta_last_tick = 0.5f;
+    water->mark_water_state_dirty();
+    ASSERT_TRUE(voxel->is_voxel_data_dirty());
+    ASSERT_FALSE(water->is_voxel_data_dirty());
+    ASSERT_TRUE(water->is_water_state_dirty());
+    ASSERT_FALSE(clean->is_voxel_data_dirty());
+    ASSERT_FALSE(clean->is_water_state_dirty());
+
+    const auto before = WorldSaveService::work_counts();
+    std::vector<std::string> errors;
+    const auto report = service.save_dirty_chunks(state, save_dir.path(), &errors);
+    const auto work = WorldSaveService::work_counts() - before;
+    ASSERT_TRUE(report.saved);
+    EXPECT_TRUE(errors.empty());
+    EXPECT_EQ(report.chunks_dirty, 1u);
+    EXPECT_EQ(work.owners_serialized, 3u);
+    // The voxel owner and the water-only owner are dirty; only the untouched owner is clean.
+    EXPECT_EQ(work.clean_siblings_serialized, 1u);
+}
+
 TEST(ChunkDirtyTracking, GenerationAndMeshingLeaveChunkClean) {
     Luminumbra::Systems::TerrainGenParams params = Luminumbra::Test::SyntheticTerrainParams();
     params.base_amplitude = 0.0f;
