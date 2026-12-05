@@ -29,7 +29,7 @@ def workflow_sources():
 
 
 class RegistrationTests(unittest.TestCase):
-    def test_networking_fixture_reuses_outer_compiler_probes_before_project(self):
+    def test_networking_fixture_reuses_outer_compiler_without_discovery(self):
         production = (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8")
         start = production.index("    if(WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.21)")
         end = production.index("    endif()", start) + len("    endif()")
@@ -39,22 +39,32 @@ class RegistrationTests(unittest.TestCase):
             root = Path(temporary)
             info = root / "outer compiler" / "CMakeCXXCompiler.cmake"
             info.parent.mkdir()
-            info.write_text(
-                'set(CMAKE_CXX_COMPILER "outer-compiler")\n'
-                'set(CMAKE_CXX_COMPILER_ID "outer-id")\n'
+            metadata = (
+                'set(CMAKE_CXX_COMPILER "${CMAKE_COMMAND}")\n'
+                'set(CMAKE_CXX_COMPILER_ID GNU)\n'
+                'set(CMAKE_CXX_COMPILER_VERSION 15.1)\n'
+                'set(CMAKE_CXX_STANDARD_COMPUTED_DEFAULT 17)\n'
+                'set(CMAKE_CXX_EXTENSIONS_COMPUTED_DEFAULT ON)\n'
                 'set(CMAKE_CXX_COMPILER_ID_RUN TRUE)\n'
                 'set(CMAKE_CXX_COMPILER_LOADED TRUE)\n'
                 'set(CMAKE_CXX_COMPILER_WORKS TRUE)\n'
                 'set(CMAKE_CXX_ABI_COMPILED TRUE)\n'
-                'set(CMAKE_CXX_COMPILE_FEATURES "outer-features")\n'
-                'set(CMAKE_CXX_IMPLICIT_LINK_LIBRARIES "outer-libraries")\n', encoding="utf-8")
+                'set(CMAKE_CXX_SIZEOF_DATA_PTR 8)\n'
+                'set(CMAKE_CXX_SOURCE_FILE_EXTENSIONS cpp)\n'
+                'set(CMAKE_CXX_LINKER_PREFERENCE 30)\n'
+                'set(CMAKE_CXX_COMPILE_FEATURES "cxx_std_17")\n'
+                'set(CMAKE_CXX_IMPLICIT_LINK_LIBRARIES "outer-libraries")\n')
+            info.write_text(metadata, encoding="utf-8")
             block = production[start:end].replace("${CMAKE_CURRENT_SOURCE_DIR}",
                                                    (ROOT / "tools").as_posix())
             (root / "CMakeLists.txt").write_text(
                 'cmake_minimum_required(VERSION 3.20)\n'
                 'project(NetworkRegistration LANGUAGES NONE)\nenable_testing()\n'
                 'set(WIN32 TRUE)\nset(CMAKE_VERSION 3.21)\n'
-                'set(CMAKE_CXX_COMPILER "outer-compiler")\n'
+                'set(CMAKE_CXX_COMPILER "${CMAKE_COMMAND}")\n'
+                'set(CMAKE_OBJDUMP "outer tools/objdump")\n'
+                'set(CMAKE_DUMPBIN "outer tools/dumpbin")\n'
+                'set(CMAKE_NM "outer tools/nm")\n'
                 f'set(CMAKE_PLATFORM_INFO_DIR [==[{info.parent.as_posix()}]==])\n'
                 + block, encoding="utf-8")
             build = root / "build"
@@ -64,15 +74,18 @@ class RegistrationTests(unittest.TestCase):
                                        check=True, capture_output=True, text=True)
             test, = json.loads(discovery.stdout)["tests"]
             self.assertEqual(test["name"], "NetworkingRuntimeBuildIntegration")
+            properties = {item["name"]: item["value"] for item in test["properties"]}
+            self.assertEqual(properties["TIMEOUT"], 90)
+            self.assertEqual(properties["LABELS"], ["ci", "net", "tools"])
             command = test["command"]
             info_argument = f"-DNETWORK_TEST_COMPILER_INFO={info.as_posix()}"
             self.assertIn(info_argument, command)
             self.assertEqual(command[-2:], ["-P", driver.as_posix()])
+            for tool in ("OBJDUMP", "DUMPBIN", "NM"):
+                self.assertIn(f"-DNETWORK_TEST_{tool}=outer tools/{tool.lower()}", command)
 
-            # Stop at the first configure launch, before any native work. This
-            # intercepts the real driver's expanded argv inside its subprocess.
-            # Only pre-project script commands run, so the boundary checks also
-            # work on CMake 3.20 hosts without generating the Windows fixture.
+            # Intercept the real driver's expanded configure argv in its child
+            # process. No compiler, build tool or fixture binary is executed.
             boundary = (
                 'cmake_minimum_required(VERSION 3.20)\n'
                 'macro(cmake_minimum_required)\n'
@@ -88,50 +101,99 @@ class RegistrationTests(unittest.TestCase):
                 f'  if(NOT [==[{info_argument}]==] IN_LIST _arguments)\n'
                 '    message(FATAL_ERROR "Compiler information was not forwarded")\n'
                 '  endif()\n'
-                '  message(FATAL_ERROR "Configure received outer compiler information")\n'
+                '  foreach(_tool IN ITEMS OBJDUMP DUMPBIN NM)\n'
+                '    string(TOLOWER "${_tool}" _name)\n'
+                '    if(NOT "-DCMAKE_${_tool}=outer tools/${_name}" IN_LIST _arguments)\n'
+                '      message(FATAL_ERROR "Binary inspector was not forwarded: ${_tool}")\n'
+                '    endif()\n'
+                '  endforeach()\n'
+                '  message(FATAL_ERROR "Configure received outer compiler information and tools")\n'
                 'endmacro()\n'
                 f'include([==[{driver.as_posix()}]==])\n', encoding="utf-8")
             result = subprocess.run(command[:-2] + ["-P", str(wrapper)],
                                     capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Configure received outer compiler information", result.stderr)
+            self.assertIn("Configure received outer compiler information and tools", result.stderr)
             result = subprocess.run([arg for arg in command[:-2] if arg != info_argument]
                                     + ["-P", str(wrapper)], capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Pass NETWORK_TEST_COMPILER_INFO", result.stderr)
 
-            # Inspect restored metadata at project(), which normally enables
-            # CXX. Replacing only that boundary keeps this contract compiler-free.
-            wrapper = root / "project boundary.cmake"
-            wrapper.write_text(
-                boundary +
-                'macro(project)\n'
-                '  if(NOT CMAKE_CXX_COMPILER STREQUAL "outer-compiler"\n'
-                '     OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "outer-id"\n'
-                '     OR NOT CMAKE_CXX_COMPILER_ID_RUN OR CMAKE_CXX_COMPILER_LOADED\n'
-                '     OR NOT CMAKE_CXX_COMPILER_WORKS OR NOT CMAKE_CXX_ABI_COMPILED\n'
-                '     OR NOT CMAKE_CXX_COMPILE_FEATURES STREQUAL "outer-features"\n'
-                '     OR NOT CMAKE_CXX_IMPLICIT_LINK_LIBRARIES STREQUAL "outer-libraries"\n'
-                '     OR NOT CMAKE_CXX_COMPILER_FORCED)\n'
-                '    message(FATAL_ERROR "Outer compiler information was not restored")\n'
-                '  endif()\n'
-                '  message(FATAL_ERROR "Project received outer compiler information")\n'
-                'endmacro()\n'
-                f'include([==[{fixture.as_posix()}]==])\n', encoding="utf-8")
-            result = subprocess.run(["cmake", info_argument, "-P", str(wrapper)],
-                                    capture_output=True, text=True)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Project received outer compiler information", result.stderr)
-            for contents in (None, 'set(CMAKE_CXX_COMPILER "outer-compiler")\n'):
-                with self.subTest(contents=contents):
-                    if contents is None:
+            # Run the unchanged production preamble through real project and
+            # enable_language commands. Synthetic metadata identifies CMake as
+            # the compiler, so any attempt to probe/compile is a test failure.
+            prefix = fixture.read_text(encoding="utf-8").split(
+                'set(CMAKE_RUNTIME_OUTPUT_DIRECTORY', 1)[0]
+            self.assertTrue(prefix.startswith('cmake_minimum_required(VERSION 3.21)'))
+            # The reuse commands also work on compiler-free CMake 3.20 hosts;
+            # Windows registration still requires the fixture's actual 3.21.
+            prefix = prefix.replace('cmake_minimum_required(VERSION 3.21)',
+                                    'cmake_minimum_required(VERSION 3.20)', 1)
+            source = root / "language fixture"
+            source.mkdir()
+            (source / "empty.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
+            (source / "CMakeLists.txt").write_text(
+                prefix +
+                'if(NOT CMAKE_CXX_COMPILER_WORKS OR NOT CMAKE_CXX_ABI_COMPILED\n'
+                '   OR NOT CMAKE_CXX_COMPILE_FEATURES STREQUAL "cxx_std_17"\n'
+                '   OR NOT CMAKE_CXX_IMPLICIT_LINK_LIBRARIES STREQUAL "outer-libraries"\n'
+                '   OR NOT CMAKE_CXX_COMPILE_OBJECT OR NOT CMAKE_CXX_LINK_EXECUTABLE)\n'
+                '  message(FATAL_ERROR "Compiler metadata or language rules were not restored")\n'
+                'endif()\n'
+                'add_executable(language_fixture empty.cpp)\n', encoding="utf-8")
+            # CMake still runs the synthetic "compiler" (CMake itself) for its
+            # linker probe. Give it an empty working directory so the probe
+            # cannot configure whatever project the test was launched from.
+            probe_cwd = root / "compiler probe cwd"
+            probe_cwd.mkdir()
+            for generator in ("Ninja", "Ninja Multi-Config"):
+                with self.subTest(generator=generator):
+                    build = root / generator
+                    trace = root / (generator + ".jsonl")
+                    result = subprocess.run(
+                        ["cmake", "-S", str(source), "-B", str(build), "-G", generator,
+                         info_argument, "-DCMAKE_SYSTEM_NAME=Generic",
+                         "--trace-format=json-v1", f"--trace-redirect={trace}"],
+                        cwd=probe_cwd, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    events = [json.loads(line) for line in trace.read_text(
+                        encoding="utf-8").splitlines()[1:]]
+                    modules = {Path(event["file"]).name for event in events}
+                    self.assertNotIn("CMakeDetermineCXXCompiler.cmake", modules)
+                    self.assertNotIn("CMakeFindBinUtils.cmake", modules)
+                    self.assertNotIn("CMakeTestCXXCompiler.cmake", modules)
+                    self.assertIn("CMakeCXXInformation.cmake", modules)
+                    self.assertTrue(any(event["cmd"] == "enable_language" for event in events))
+                    installed, = (build / "CMakeFiles").glob("*/CMakeCXXCompiler.cmake")
+                    self.assertEqual(installed.read_bytes(), info.read_bytes())
+                    self.assertTrue((build / "build.ninja").is_file())
+
+            # A missing or partial outer result must refuse before discovery
+            # can turn this compiler-free check into native work.
+            for missing in (None, "empty", "compiler-only", "CMAKE_CXX_COMPILER", "CMAKE_CXX_COMPILER_ID",
+                            "CMAKE_CXX_COMPILER_LOADED", "CMAKE_CXX_COMPILER_ID_RUN",
+                            "CMAKE_CXX_COMPILER_WORKS", "CMAKE_CXX_ABI_COMPILED"):
+                with self.subTest(missing=missing):
+                    if missing is None:
                         info.unlink()
+                    elif missing == "empty":
+                        info.write_text("", encoding="utf-8")
+                    elif missing == "compiler-only":
+                        info.write_text(metadata.splitlines()[0] + "\n", encoding="utf-8")
                     else:
-                        info.write_text(contents, encoding="utf-8")
-                    result = subprocess.run(["cmake", info_argument, "-P", str(wrapper)],
-                                            capture_output=True, text=True)
+                        info.write_text(re.sub(r"(?m)^set\(" + missing + r" .*\)$",
+                                               f"set({missing} FALSE)", metadata), encoding="utf-8")
+                    trace = root / "refusal.jsonl"
+                    result = subprocess.run(
+                        ["cmake", "-S", str(source), "-B", str(root / str(missing)),
+                         "-G", "Ninja", info_argument, "-DCMAKE_SYSTEM_NAME=Generic",
+                         "--trace-format=json-v1",
+                         f"--trace-redirect={trace}"], cwd=probe_cwd, capture_output=True, text=True)
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertNotIn("Project received outer compiler information", result.stderr)
+                    self.assertIn("Outer CXX compiler information is incomplete", result.stderr)
+                    events = [json.loads(line) for line in trace.read_text(
+                        encoding="utf-8").splitlines()[1:]]
+                    self.assertFalse(any(event["cmd"] == "enable_language" for event in events))
 
     def test_borrowed_source_contracts_share_an_effective_resource_lock(self):
         production = (ROOT / "tools/CMakeLists.txt").read_text(encoding="utf-8")
@@ -623,6 +685,145 @@ class RegistrationTests(unittest.TestCase):
                             self.assertEqual([item for item in output if item.startswith("cmake=-DPython3_")],
                                              ["cmake=-DPython3_EXECUTABLE=" + native])
                             self.assertEqual(output[-1], "native=" + native)
+
+
+class TaauShaderContracts(unittest.TestCase):
+    def setUp(self):
+        self.source = (ROOT / "res/shaders/taau_resolve.frag").read_text(encoding="utf-8")
+
+    def body(self, name):
+        match = re.search(r"\b" + name + r"\([^)]*\)\s*\{", self.source)
+        self.assertIsNotNone(match, name)
+        start = match.end()
+        nesting = 1
+        for index in range(start, len(self.source)):
+            nesting += (self.source[index] == "{") - (self.source[index] == "}")
+            if nesting == 0:
+                return re.sub(r"//[^\n]*", "", self.source[start:index])
+        self.fail("Incomplete shader helper: " + name)
+
+    def sharpen(self, color, mean, lower, upper, sharpness):
+        # Evaluate shipping expressions as scalars; the source contract below
+        # pins the fixed three-channel reduction and its branch directions.
+        body = self.body("sharpenLuma")
+        weights = (0.2126, 0.7152, 0.0722)
+        luminance = sum(c * w for c, w in zip(color, weights))
+        names = {"max": max, "min": min,
+                 "clamp": lambda v, lo, hi: min(hi, max(lo, v)),
+                 "luminance": luminance,
+                 "detail": luminance - sum(c * w for c, w in zip(mean, weights)),
+                 "u_sharpness": sharpness}
+
+        def evaluate(expression, **values):
+            return eval(expression, {"__builtins__": {}}, dict(names, **values))
+
+        names["gain"] = evaluate(re.search(r"float gain = ([^;]+);", body)[1])
+        self.assertGreaterEqual(names["gain"], 0.)
+        initial_fraction = re.search(r"float fraction = ([^;]+);", body)
+        fraction = evaluate(initial_fraction[1]) if initial_fraction else 1.
+        if "vec3 delta =" in body:
+            delta_expression = re.search(r"vec3 delta = ([^;]+);", body)[1]
+            bounds = re.findall(r"fraction = min\(fraction, ([^;]+)\);", body)
+            self.assertEqual(len(bounds), 2)
+            for channel, value in enumerate(color):
+                delta = evaluate(delta_expression, color=value)
+                if delta != 0.:
+                    fraction = min(fraction, evaluate(bounds[0 if delta > 0. else 1],
+                                   channel=channel, color=color, lower=lower, upper=upper,
+                                   delta=[delta] * 3))
+        expression = re.search(r"return ([^;]+);", body)[1]
+        return tuple(evaluate(expression, color=c, lower=lo, upper=hi, fraction=fraction)
+                     for c, lo, hi in zip(color, lower, upper))
+
+    def test_sharpen_uses_luminance_and_bounds_the_published_history(self):
+        body = self.body("sharpenLuma")
+        for statement in (
+            "const vec3 weights = vec3(0.2126, 0.7152, 0.0722);",
+            "float luminance = dot(color, weights);",
+            "float detail = luminance - dot(mean, weights);",
+            "vec3 delta = color * (gain - 1.0);",
+            "float fraction = 1.0;",
+            "for (int channel = 0; channel < 3; ++channel)",
+            "if (delta[channel] > 0.0)",
+            "fraction = min(fraction, (upper[channel] - color[channel]) / delta[channel]);",
+            "else if (delta[channel] < 0.0)",
+            "fraction = min(fraction, (lower[channel] - color[channel]) / delta[channel]);",
+            "return color * (1.0 + clamp(fraction, 0.0, 1.0) * (gain - 1.0));",
+        ):
+            self.assertIn(statement, body)
+        self.assertIn("resolved = sharpenLuma(resolved, mean, nmin, nmax);", self.source)
+        self.assertNotIn("resolved + u_sharpness * (resolved - mean)", self.source)
+        self.assertIn("hist = clamp(hist, nmin, nmax);", self.source)
+
+    def test_sharpen_black_hdr_flat_and_silhouette_inputs(self):
+        cases = (
+            ((0., 0., 0.), (1., 1., 1.), (0., 0., 0.), (1., 1., 1.)),
+            ((0.1, 0.4, 0.05), (0.3, 0.6, 0.9), (0., 0., 0.), (1., 1., 1.)),
+            ((0.8, 0.9, 1.), (0.1, 0.3, 0.05), (0.1, 0.3, 0.05), (0.8, 0.9, 1.)),
+            ((4., 8., 2.), (2., 4., 1.), (0., 0., 0.), (16., 16., 16.)),
+            ((0.2, 0.5, 0.1), (0.2, 0.5, 0.1), (0.2, 0.5, 0.1), (0.2, 0.5, 0.1)),
+        )
+        for color, mean, lower, upper in cases:
+            for sharpness in (0., 0.4):
+                with self.subTest(color=color, sharpness=sharpness):
+                    result = self.sharpen(color, mean, lower, upper, sharpness)
+                    for value, lo, hi in zip(result, lower, upper):
+                        self.assertGreaterEqual(value, lo)
+                        self.assertLessEqual(value, hi)
+                    if sharpness == 0. or color == mean:
+                        self.assertEqual(result, color)
+                    if color == (0., 0., 0.):
+                        self.assertEqual(result, color)
+                    if color == (4., 8., 2.) and sharpness > 0.:
+                        self.assertGreater(result[0], color[0])
+                        self.assertAlmostEqual(result[1] / result[0], 2.)
+                        self.assertAlmostEqual(result[2] / result[0], 0.5)
+
+    def test_sharpen_preserves_chroma_when_any_channel_limits_brightening_or_darkening(self):
+        # Unequal channel headroom exposes the previous independent RGB clamp.
+        # Permutations make each channel the limiting channel in both branches.
+        for permutation in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+            for mean in ((.1, .4, .3), (.21, .8, .4)):
+                for color in ((.2, .5, .1), (.2, 0., .1), (0., 0., 0.),
+                              (-.2, .5, .1), (4., 8., 2.), (65504., 0., 0.)):
+                    lower = tuple(min(c, m) for c, m in zip(color, mean))
+                    upper = tuple(max(c, m) for c, m in zip(color, mean))
+                    for bounds in ((lower, upper), (color, upper), (lower, color),
+                                   (color, color)):
+                        ordered = [tuple(v[i] for i in permutation)
+                                   for v in (color, mean, *bounds)]
+                        for sharpness in (0., .4):
+                            with self.subTest(inputs=ordered, sharpness=sharpness):
+                                c, m, lo, hi = ordered
+                                result = self.sharpen(c, m, lo, hi, sharpness)
+                                for channel in range(3):
+                                    self.assertGreaterEqual(result[channel], lo[channel] - 1e-9)
+                                    self.assertLessEqual(result[channel], hi[channel] + 1e-9)
+                                    other = (channel + 1) % 3
+                                    self.assertAlmostEqual(result[channel] * c[other],
+                                                           result[other] * c[channel], delta=1e-8)
+                                if sharpness == 0. or lo == hi:
+                                    self.assertEqual(result, c)
+
+    def test_current_reads_clamp_before_filtering_at_all_extents(self):
+        body = self.body("currentUv")
+        expression = re.search(r"return ([^;]+);", body)
+        self.assertIsNotNone(expression)
+        for size in (1, 2, 1920, 3840):
+            texel = 1. / size
+            for uv in (-texel, 0., texel * 0.5, 0.5, 1. - texel * 0.5, 1., 1. + texel):
+                with self.subTest(size=size, uv=uv):
+                    result = eval(expression[1], {"__builtins__": {}}, {
+                        "uv": uv, "u_texel": texel, "vec2": float,
+                        "clamp": lambda v, lo, hi: min(hi, max(lo, v)),
+                    })
+                    self.assertEqual(result, min(1. - texel * 0.5, max(texel * 0.5, uv)))
+        self.assertIn("texture(u_current, currentUv(TexCoords))", self.source)
+        self.assertIn("texture(u_motion, currentUv(TexCoords))", self.source)
+        self.assertIn("sampleUV = currentUv(TexCoords + vec2(float(dx), float(dy)) * u_texel);",
+                      self.source)
+        self.assertIn("texture(u_current, sampleUV)", self.source)
+        self.assertEqual(len(re.findall(r"texture\(u_current,", self.source)), 2)
 
 
 if __name__ == "__main__":

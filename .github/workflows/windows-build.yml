@@ -40,11 +40,25 @@ jobs:
       needs_heavy: ${{ steps.paths.outputs.needs_heavy }}
       heavy_reason: ${{ steps.paths.outputs.heavy_reason }}
     steps:
+      - name: Check out pull request head
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
       - name: Check out candidate
+        if: github.event_name != 'pull_request'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           clean: true
           ref: ${{ github.event_name == 'schedule' && 'devel' || github.sha }}
+      - name: Refresh frozen preset bytes
+        shell: bash
+        # Reused workspaces can retain CRLF from before the -text attribute.
+        run: |
+          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | xargs -0 rm -f --
+          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | git checkout-index --force -z --stdin
       - name: Resolve exact tested revision
         id: source
         shell: pwsh
@@ -78,7 +92,7 @@ jobs:
       CI_NEEDS_HEAVY: ${{ needs.changes.outputs.needs_heavy }}
       CI_HEAVY_REASON: ${{ needs.changes.outputs.heavy_reason }}
       CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 1200M
+      CCACHE_MAXSIZE: 4G
       # Only the main configure opts in via command-line launchers. Captures
       # and packaging must not inherit a launcher from the environment.
       CMAKE_C_COMPILER_LAUNCHER: ""
@@ -91,6 +105,12 @@ jobs:
         with:
           clean: true
           ref: ${{ needs.changes.outputs.head_sha }}
+      - name: Refresh frozen preset bytes
+        shell: bash
+        # Reused workspaces can retain CRLF from before the -text attribute.
+        run: |
+          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | xargs -0 rm -f --
+          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | git checkout-index --force -z --stdin
       - name: Select Python runtime
         id: python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -423,7 +443,7 @@ jobs:
   windows-ucrt64:
     name: ${{ matrix.shard == 0 && 'Windows / MSYS2 UCRT64 full qualification' || format('Windows / MSYS2 UCRT64 shard {0}/2', matrix.shard) }}
     needs: changes
-    if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (needs.changes.result == 'success' && needs.changes.outputs.head_sha != '' && !cancelled() && needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) }}
+    if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'windows-proof'))) && (needs.changes.result == 'success' && needs.changes.outputs.head_sha != '' && !cancelled() && needs.changes.outputs.needs_cpp != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))) }}
     runs-on: ${{ fromJSON(inputs.runner) }}
     # Measured 40.6 min end to end on the first post-release promotion run
     # (previously two 135-minute cap kills, before the test streaming caps
@@ -448,6 +468,12 @@ jobs:
         with:
           clean: true
           ref: ${{ needs.changes.outputs.head_sha }}
+      - name: Refresh frozen preset bytes
+        shell: bash
+        # Reused workspaces can retain CRLF from before the -text attribute.
+        run: |
+          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | xargs -0 rm -f --
+          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | git checkout-index --force -z --stdin
       - name: Select Python runtime
         id: python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -698,6 +724,12 @@ jobs:
         with:
           clean: true
           ref: ${{ needs.changes.outputs.head_sha }}
+      - name: Refresh frozen preset bytes
+        shell: bash
+        # Reused workspaces can retain CRLF from before the -text attribute.
+        run: |
+          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | xargs -0 rm -f --
+          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | git checkout-index --force -z --stdin
       - name: Select Python runtime
         id: python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -806,6 +838,12 @@ jobs:
         with:
           clean: true
           ref: ${{ needs.changes.outputs.head_sha }}
+      - name: Refresh frozen preset bytes
+        shell: bash
+        # Reused workspaces can retain CRLF from before the -text attribute.
+        run: |
+          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | xargs -0 rm -f --
+          git ls-files -z -- 'worlds/atlas/presets-rev6/*.json' | git checkout-index --force -z --stdin
       - name: Select Python runtime
         id: python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -844,7 +882,7 @@ jobs:
           CI_EVENT: ${{ github.event_name }}
           CI_DRAFT: ${{ github.event.pull_request.draft }}
           CI_QUALIFICATION: ${{ github.event_name == 'workflow_dispatch' && inputs.qualification_capture }}
-          CI_ENABLED: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+          CI_ENABLED: ${{ needs.changes.outputs.needs_cpp != 'false' && (github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
         run: >-
           python3 tools/ci/ctest_shards.py gate --result "$SHARD_RESULT" --cpp "$NEEDS_CPP"
           --cancelled "$CI_CANCELLED" --event "$CI_EVENT" --draft "$CI_DRAFT"

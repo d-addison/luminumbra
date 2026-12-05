@@ -60,7 +60,7 @@ private:
 class ScentParticipants {
 public:
     // Default-constructed gates are empty; see fields::kNullableGate.
-    using nullable_gate = void;
+    using NullableGate = void;
     ScentParticipants() = default;
     template<typename Gate>
         requires(!std::is_same_v<std::remove_cvref_t<Gate>, ScentParticipants> &&
@@ -93,7 +93,7 @@ private:
 class ScentExchange {
 public:
     // Default-constructed gates are empty; see fields::kNullableGate.
-    using nullable_gate = void;
+    using NullableGate = void;
     ScentExchange() = default;
     template<typename Gate>
         requires(!std::is_same_v<std::remove_cvref_t<Gate>, ScentExchange> &&

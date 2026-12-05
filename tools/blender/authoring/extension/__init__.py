@@ -145,19 +145,22 @@ class Session:
         except OSError:
             pass
         try:
-            self.process.stdin.close()
-        except BrokenPipeError:
-            pass
-        try:
-            self.process.wait(timeout=0.3)
-        except subprocess.TimeoutExpired:
-            self.process.terminate()
+            if self.process.stdin:
+                try:
+                    self.process.stdin.close()
+                except (OSError, ValueError):
+                    pass
             try:
                 self.process.wait(timeout=0.3)
             except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=0.3)
-        self.log.close()
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=0.3)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=0.3)
+        finally:
+            self.log.close()
 
 
 def stop():
@@ -328,8 +331,8 @@ CLASSES = (LUMINUMBRA_OT_mark_geometry, LUMINUMBRA_OT_geometry,
 
 
 def register():
-    if bpy.app.version != (5, 1, 0):
-        raise RuntimeError("Qualify this extension for the installed Blender version first; expected 5.1.0")
+    if bpy.app.version != (5, 2, 4):
+        raise RuntimeError("Qualify this extension for the installed Blender version first; expected 5.2.4")
     blender_recipes.reset_document()
     for cls in CLASSES:
         bpy.utils.register_class(cls)
@@ -357,18 +360,20 @@ def register():
 def unregister():
     from . import viewport_engine
     viewport_engine.unregister()
-    stop()
-    blender_recipes.reset_document()
-    blender_recipes.before_apply = None
-    if bpy.app.timers.is_registered(timer):
-        bpy.app.timers.unregister(timer)
-    for handlers, callback in ((bpy.app.handlers.load_pre, file_changed),
-                               (bpy.app.handlers.depsgraph_update_post, edited),
-                               (bpy.app.handlers.undo_post, undone), (bpy.app.handlers.redo_post, undone)):
-        if callback in handlers:
-            handlers.remove(callback)
-    for name in ("collection", "project", "python", "service", "toolchain", "auto", "prefab",
-                 "preview_host", "preview_manifest", "generation"):
-        delattr(bpy.types.Scene, "lum_author_" + name)
-    for cls in reversed(CLASSES):
-        bpy.utils.unregister_class(cls)
+    try:
+        stop()
+    finally:
+        blender_recipes.reset_document()
+        blender_recipes.before_apply = None
+        if bpy.app.timers.is_registered(timer):
+            bpy.app.timers.unregister(timer)
+        for handlers, callback in ((bpy.app.handlers.load_pre, file_changed),
+                                   (bpy.app.handlers.depsgraph_update_post, edited),
+                                   (bpy.app.handlers.undo_post, undone), (bpy.app.handlers.redo_post, undone)):
+            if callback in handlers:
+                handlers.remove(callback)
+        for name in ("collection", "project", "python", "service", "toolchain", "auto", "prefab",
+                     "preview_host", "preview_manifest", "generation"):
+            delattr(bpy.types.Scene, "lum_author_" + name)
+        for cls in reversed(CLASSES):
+            bpy.utils.unregister_class(cls)

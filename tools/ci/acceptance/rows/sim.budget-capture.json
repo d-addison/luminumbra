@@ -1,0 +1,33 @@
+{
+  "id": "sim.budget-capture",
+  "source": "docs/sim-budget-telemetry.md",
+  "statement": "Per-system simulation tick work counts must be captured deterministically on representative worlds. SimBudgetCaptureContract validates synthetic artifacts and command construction. ActiveRegionScaleReportContract validates the separate synthetic ledger/save report, including mixed identities and missing samples; fast ActiveRegionScale regressions cover observational schedule/encoding parity and bounded save work. Retained populated default/mountains/archipelago captures and large-ledger/save measurements remain PENDING.",
+  "status": "needs-native-run",
+  "evidence": [
+    {
+      "kind": "ctest",
+      "ref": "SimBudgetCaptureContract"
+    },
+    {
+      "kind": "ctest",
+      "ref": "ActiveRegionScaleReportContract"
+    },
+    {
+      "kind": "ctest",
+      "ref": "ActiveRegionScale.SmallLedgerPreservesScheduleAndEncodedBytes"
+    },
+    {
+      "kind": "ctest",
+      "ref": "ActiveRegionScale.UnchangedPrioritiesAndSparseSaveHaveBoundedWork"
+    },
+    {
+      "kind": "native",
+      "ref": "tools/perf/capture_sim_budget.py",
+      "command": "python3 tools/perf/capture_sim_budget.py --binary <server> --evidence-dir <capture-dir>",
+      "receipt_schema": "luminumbra.sim_budget_capture.v1"
+    }
+  ],
+  "requirements": [
+    "dw.mappings.025"
+  ]
+}

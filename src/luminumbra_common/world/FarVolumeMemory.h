@@ -22,6 +22,7 @@
 // needs its own output and its own `retained` lease, and a retained lease must stay
 // paired with the one output it describes (never reuse another output's lease). A
 // caller-supplied `upstream` must itself be thread-safe if operations share it.
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -51,34 +52,166 @@ public:
     FarVolumeMemoryPool(const FarVolumeMemoryPool&) = delete;
     FarVolumeMemoryPool& operator=(const FarVolumeMemoryPool&) = delete;
 
+    // A synchronous operation can spend an already-held reservation. Releases on
+    // this thread refill it, so failure can return lent charges without admission.
+    // Other threads still use the ordinary atomic pool limit. Nesting is lexical;
+    // a scope and its reservation must stay on one thread until the scope ends.
+    //
+    // Collateral is charged memory that is still live. The scope therefore has a
+    // commit point: immediately before the first collateral byte is spent, the
+    // optional commit callback destroys whatever the collateral still backs, so
+    // the spender never allocates while that memory is alive. A refusal before the
+    // commit spends nothing and leaves the collateral intact; after it, the
+    // collateral is gone and its unspent bytes stay charged until the owner of
+    // the reservation releases them.
+    class Prepayment {
+    public:
+        using CommitCallback = void (*)(void*) noexcept;
+        Prepayment(FarVolumeMemoryPool* pool, std::uint64_t& available) noexcept
+            : pool_(pool)
+            , available_(available)
+            , previous_(ActivePrepayment()) {
+            ActivePrepayment() = this;
+        }
+        ~Prepayment() {
+            ActivePrepayment() = previous_;
+        }
+        Prepayment(const Prepayment&) = delete;
+        Prepayment& operator=(const Prepayment&) = delete;
+        FarVolumeMemoryPool* pool() const noexcept {
+            return pool_;
+        }
+        std::uint64_t available() const noexcept {
+            return available_;
+        }
+        // The first real charge must still match the canonical selection. Once
+        // held, later allocations belong to that admitted operation.
+        void Pin(std::uint64_t expected) noexcept {
+            expected_ = expected;
+            check_snapshot_ = true;
+            changed_ = false;
+        }
+        bool AcceptSnapshot(std::uint64_t observed) noexcept {
+            if (changed_)
+                return false;
+            if (!check_snapshot_ || observed == expected_)
+                return true;
+            changed_ = true;
+            return false;
+        }
+        void Admitted() noexcept {
+            check_snapshot_ = false;
+        }
+        // Producers need not allocate. In that case enqueue is the first
+        // operation that claims the collateral, and must validate it too.
+        bool Admit() noexcept {
+            if (changed_)
+                return false;
+            if (check_snapshot_ && (!pool_ || !pool_->TryReserveIfUnchanged(0, expected_))) {
+                changed_ = true;
+                return false;
+            }
+            Admitted();
+            Commit();
+            return true;
+        }
+        // Registers what destroys the memory the collateral still backs. It runs at
+        // most once, on this thread, and must not touch the pool.
+        void OnCommit(CommitCallback callback, void* context) noexcept {
+            commit_ = callback;
+            context_ = context;
+        }
+        bool committed() const noexcept {
+            return committed_;
+        }
+        void Commit() noexcept {
+            if (committed_)
+                return;
+            committed_ = true;
+            if (commit_)
+                commit_(context_);
+        }
+        bool changed() const noexcept {
+            return changed_;
+        }
+        void Take(std::uint64_t bytes) noexcept {
+            available_ -= bytes;
+        }
+        void Return(std::uint64_t bytes) noexcept {
+            if (!pool_)
+                return;
+            const auto held = pool_->used();
+            available_ += std::min(bytes, held - std::min(held, available_));
+        }
+
+    private:
+        FarVolumeMemoryPool* pool_;
+        std::uint64_t& available_;
+        Prepayment* previous_;
+        std::uint64_t expected_ = 0;
+        CommitCallback commit_ = nullptr;
+        void* context_ = nullptr;
+        bool check_snapshot_ = false, changed_ = false, committed_ = false;
+    };
+    // Checks the selection snapshot and admits the uncollateralized portion in
+    // ONE atomic step. Even a zero-byte check must observe that exact snapshot.
+    bool TryReserveIfUnchanged(std::uint64_t bytes, std::uint64_t expected) noexcept {
+        if (bytes > limit_ || expected > limit_ - bytes)
+            return false;
+        if (bytes != 0 && !Attempt())
+            return false;
+        if (!used_.compare_exchange_strong(
+                expected, expected + bytes, std::memory_order_acq_rel, std::memory_order_relaxed))
+            return false;
+        RecordPeak(expected + bytes);
+        return true;
+    }
+
     // Atomically admits `bytes`. Never throws, never overflows. A zero request
     // always succeeds and is not counted as an attempt.
     bool TryReserve(std::uint64_t bytes) noexcept {
         if (bytes == 0)
             return true;
-        const auto attempt = attempts_.fetch_add(1, std::memory_order_relaxed);
-        if (attempt >= fail_after_.load(std::memory_order_relaxed)) {
-            refusals_.fetch_add(1, std::memory_order_relaxed);
+        if (!Attempt())
             return false;
-        }
+        auto* prepaid = ActivePrepayment();
+        const auto covered =
+            prepaid && prepaid->pool() == this ? std::min(bytes, prepaid->available()) : 0;
+        const auto additional = bytes - covered;
         auto used = used_.load(std::memory_order_relaxed);
         for (;;) {
-            if (bytes > limit_ || used > limit_ - bytes) {
+            if (prepaid && prepaid->pool() == this && !prepaid->AcceptSnapshot(used)) {
+                refusals_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            if (additional > limit_ || used > limit_ - additional) {
                 refusals_.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
             if (used_.compare_exchange_weak(
-                    used, used + bytes, std::memory_order_acq_rel, std::memory_order_relaxed))
+                    used, used + additional, std::memory_order_acq_rel, std::memory_order_relaxed))
                 break;
         }
-        const auto now = used + bytes;
-        auto peak = peak_.load(std::memory_order_relaxed);
-        while (peak < now && !peak_.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {}
+        if (prepaid && prepaid->pool() == this) {
+            // The admission cannot fail now. Spending collateral first retires the
+            // memory it backs, so live bytes never exceed the charged bytes.
+            if (covered != 0)
+                prepaid->Commit();
+            prepaid->Take(covered);
+            prepaid->Admitted();
+        }
+        RecordPeak(used + additional);
         return true;
     }
     // Returns bytes previously admitted. Releasing more than is held clamps to
     // zero rather than wrapping.
     void Release(std::uint64_t bytes) noexcept {
+        auto* prepaid = ActivePrepayment();
+        if (prepaid && prepaid->pool() == this) {
+            // Held pool bytes bound the bank plus every participating lease.
+            prepaid->Return(bytes);
+            return;
+        }
         auto used = used_.load(std::memory_order_relaxed);
         while (!used_.compare_exchange_weak(used,
                                             used > bytes ? used - bytes : 0,
@@ -110,6 +243,21 @@ public:
     }
 
 private:
+    static Prepayment*& ActivePrepayment() noexcept {
+        static thread_local Prepayment* active = nullptr;
+        return active;
+    }
+    bool Attempt() noexcept {
+        const auto attempt = attempts_.fetch_add(1, std::memory_order_relaxed);
+        if (attempt < fail_after_.load(std::memory_order_relaxed))
+            return true;
+        refusals_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    void RecordPeak(std::uint64_t now) noexcept {
+        auto peak = peak_.load(std::memory_order_relaxed);
+        while (peak < now && !peak_.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {}
+    }
     const std::uint64_t limit_;
     std::atomic<std::uint64_t> used_{0}, peak_{0}, attempts_{0}, refusals_{0};
     std::atomic<std::uint64_t> fail_after_{std::numeric_limits<std::uint64_t>::max()};
@@ -127,6 +275,18 @@ public:
     FarVolumePoolAllocator() noexcept = default;
     explicit FarVolumePoolAllocator(std::shared_ptr<FarVolumeMemoryPool> pool) noexcept
         : pool_(std::move(pool)) {}
+    // Moves copy the pool: allocator move construction and assignment must leave the
+    // source equal to its previous value, so a moved-from container can still release
+    // what it frees.
+    FarVolumePoolAllocator(const FarVolumePoolAllocator&) noexcept = default;
+    FarVolumePoolAllocator(FarVolumePoolAllocator&& other) noexcept
+        : pool_(other.pool_) {}
+    FarVolumePoolAllocator& operator=(const FarVolumePoolAllocator&) noexcept = default;
+    FarVolumePoolAllocator& operator=(FarVolumePoolAllocator&& other) noexcept {
+        pool_ = other.pool_;
+        return *this;
+    }
+    ~FarVolumePoolAllocator() = default;
     template<class U>
     FarVolumePoolAllocator(const FarVolumePoolAllocator<U>& other) noexcept
         : pool_(other.pool()) {}
@@ -139,13 +299,13 @@ public:
             throw FarVolumeMemoryRefused();
         }
         const auto bytes = count * sizeof(T);
-        if (pool_ && !pool_->TryReserve(bytes)) {
+        if (charged() && !pool_->TryReserve(bytes)) {
             throw FarVolumeMemoryRefused();
         }
         try {
             return std::allocator<T>{}.allocate(count);
         } catch (...) {
-            if (pool_) {
+            if (charged()) {
                 pool_->Release(bytes);
             }
             throw;
@@ -153,7 +313,7 @@ public:
     }
     void deallocate(T* pointer, std::size_t count) noexcept {
         std::allocator<T>{}.deallocate(pointer, count);
-        if (pool_) {
+        if (charged()) {
             pool_->Release(count * sizeof(T));
         }
     }
@@ -163,6 +323,16 @@ public:
     }
 
 private:
+#if defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL != 0
+    // MSVC iterator debugging allocates container proxies inside noexcept constructors
+    // and moves. A refusal there would terminate, so proxies bypass admission.
+    static constexpr bool kAdmitted = !std::is_same_v<T, std::_Container_proxy>;
+#else
+    static constexpr bool kAdmitted = true;
+#endif
+    bool charged() const noexcept {
+        return kAdmitted && pool_ != nullptr;
+    }
     std::shared_ptr<FarVolumeMemoryPool> pool_;
 };
 
@@ -199,6 +369,27 @@ public:
             return false;
         bytes_ += bytes;
         return true;
+    }
+    bool TryChargeIfUnchanged(std::uint64_t bytes, std::uint64_t expected) noexcept {
+        if (!pool_ || bytes > std::numeric_limits<std::uint64_t>::max() - bytes_ ||
+            !pool_->TryReserveIfUnchanged(bytes, expected))
+            return false;
+        bytes_ += bytes;
+        return true;
+    }
+    // Moves reservation ownership only; no pool admission or release occurs.
+    bool TransferTo(FarVolumeMemoryLease& destination, std::uint64_t bytes) noexcept {
+        if (this == &destination)
+            return pool_ != nullptr && bytes <= bytes_;
+        if (pool_ == nullptr || destination.pool_ != pool_ || bytes > bytes_ ||
+            bytes > std::numeric_limits<std::uint64_t>::max() - destination.bytes_)
+            return false;
+        bytes_ -= bytes;
+        destination.bytes_ += bytes;
+        return true;
+    }
+    FarVolumeMemoryPool::Prepayment Prepay() noexcept {
+        return {pool_, bytes_};
     }
     void Uncharge(std::uint64_t bytes) noexcept {
         if (pool_ == nullptr)

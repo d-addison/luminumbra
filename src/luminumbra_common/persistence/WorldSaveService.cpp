@@ -1,9 +1,11 @@
 #include "WorldSaveService.h"
 #include "CreatedWorldArtifacts.h"
+#include "RecoveryDurability.h"
 #include "RegionFileWriteGuard.h"
 #include "ReplacementOutputFile.h"
 #include "WorldSaveEncoding.h"
 #include "core/Profiler.h"
+#include "systems/WeatherSystem.h"
 #include "world/FarVolumeMemory.h"
 
 #include "../ecs/EntitySnapshot.h" //  plant entity snapshot persistence
@@ -18,6 +20,8 @@
 #include "core/CaptureContentPaths.h"
 #include "core/FilesystemPath.h"
 #include "core/Log.h"
+#include "core/NativeFileOwner.h"
+#include "game/WorldClockAuthorityAdapter.h"
 #include "luminumbra/core/Types.h"
 #include "world/ActiveRegionLedger.h"
 #include "world/Chunk.h"
@@ -39,6 +43,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -89,7 +94,110 @@
 #endif
 
 namespace Luminumbra::Persistence {
+
+bool HasValidWaterColumnState(const Chunk& chunk) {
+    const int resolution = chunk.current_water_resolution.load();
+    if (chunk.has_water_sim.load() && resolution != 0) {
+        return chunk.has_complete_water_state();
+    }
+    if (!HasValidWaterPersistenceState(chunk)) {
+        return false;
+    }
+    // Off clears the resolution and float mirrors, retaining integer truth.
+    // Validate its former grid by shape; at most 1,024 cells / 2,048 fluxes.
+    const auto cells = chunk.water_depth_mm.size();
+    if (cells != 0u) {
+        if (resolution == 0) {
+            if (cells != 4u && cells != 16u && cells != 64u && cells != 256u && cells != 1024u) {
+                return false;
+            }
+        } else if (cells !=
+                   static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution)) {
+            return false;
+        }
+    }
+    if (chunk.water_bed_mm.size() != cells || chunk.water_edge_flux.size() != 2u * cells ||
+        (!chunk.water_flow_data.empty() && chunk.water_flow_data.size() != cells)) {
+        return false;
+    }
+    for (const auto* mirror :
+         {&chunk.water_level_data, &chunk.water_sim_terrain_height, &chunk.water_rest_level}) {
+        if ((!mirror->empty() && mirror->size() != cells) ||
+            !std::all_of(
+                mirror->begin(), mirror->end(), [](float value) { return std::isfinite(value); })) {
+            return false;
+        }
+    }
+    return true;
+}
+
+namespace {
+std::vector<const std::shared_mutex*>& HeldPublicationMutexes() {
+    thread_local std::vector<const std::shared_mutex*> held;
+    return held;
+}
+} // namespace
+
+namespace {
+DurabilityCounts& DurabilityCounters() {
+    static thread_local DurabilityCounts counts;
+    return counts;
+}
+} // namespace
+
+void reset_durability_counts_for_testing() {
+    DurabilityCounters() = {};
+}
+
+DurabilityCounts read_durability_counts_for_testing() {
+    return DurabilityCounters();
+}
+
 namespace detail {
+
+DirectoryFlushBatch*& DirectoryFlushBatch::active() {
+    static thread_local DirectoryFlushBatch* batch = nullptr;
+    return batch;
+}
+
+DirectoryFlushBatch::DirectoryFlushBatch()
+    : m_previous(active()) {
+    active() = this;
+}
+
+DirectoryFlushBatch::~DirectoryFlushBatch() {
+    active() = m_previous;
+}
+
+bool DirectoryFlushBatch::defer(const std::filesystem::path& directory) {
+    if (!active())
+        return false;
+    active()->m_directories.insert(directory);
+    return true;
+}
+
+bool DirectoryFlushBatch::barrier(std::vector<std::string>* errors) {
+    auto* batch = active();
+    if (!batch)
+        return true;
+    const bool flushed = batch->flush(errors);
+    active() = batch;
+    return flushed;
+}
+
+bool DirectoryFlushBatch::flush(std::vector<std::string>* errors) {
+    // Bypass all enclosing batches: success is a real durable phase barrier.
+    active() = nullptr;
+    for (const auto& directory : m_directories) {
+        if (!WorldSaveService::durable_flush_directory(directory, errors)) {
+            active() = m_previous;
+            return false;
+        }
+    }
+    m_directories.clear();
+    active() = m_previous;
+    return true;
+}
 
 struct RegionFileSync {
     std::shared_mutex publication;
@@ -97,12 +205,11 @@ struct RegionFileSync {
 };
 
 namespace {
-RegionFileSync& RegionFileSyncFor(const std::filesystem::path& path) {
+std::size_t RegionFileStripeFor(const std::filesystem::path& path) {
     // Fixed storage bounds synchronization overhead regardless of world size.
     // Hash the generated filename so relative/absolute world paths and Windows
     // case differences select the same stripe. Collisions may delay publication;
     // readers never acquire the writer mutex that covers compression or fsync.
-    static std::array<RegionFileSync, 256> stripes;
     std::size_t hash = 0;
     const auto filename = path.filename().native();
     for (const auto character : filename) {
@@ -110,17 +217,37 @@ RegionFileSync& RegionFileSyncFor(const std::filesystem::path& path) {
             character >= 'A' && character <= 'Z' ? character + ('a' - 'A') : character;
         hash = hash * 31u + static_cast<std::size_t>(folded);
     }
-    return stripes[hash % stripes.size()];
+    return hash % 256u;
+}
+
+RegionFileSync& RegionFileSyncFor(const std::filesystem::path& path) {
+    static std::array<RegionFileSync, 256> stripes;
+    return stripes[RegionFileStripeFor(path)];
 }
 } // namespace
 
+// Const diagnostic of the actual publication stripe; does not acquire a gate.
+std::size_t file_publication_stripe_for_testing(const std::filesystem::path& path) {
+    return RegionFileStripeFor(path);
+}
+
 FilePublicationReadGuard::FilePublicationReadGuard(const std::filesystem::path& path)
     : m_sync(&RegionFileSyncFor(path)) {
+    // Completion can read a journal whose filename collides with the member
+    // currently being published. Its owning thread already excludes writers
+    // and readers on this stripe; do not recursively acquire a shared lock.
+    const auto& held = HeldPublicationMutexes();
+    if (std::find(held.begin(), held.end(), &m_sync->publication) != held.end()) {
+        m_sync = nullptr;
+        return;
+    }
     m_sync->publication.lock_shared();
 }
 
 FilePublicationReadGuard::~FilePublicationReadGuard() {
-    m_sync->publication.unlock_shared();
+    if (m_sync) {
+        m_sync->publication.unlock_shared();
+    }
 }
 
 RegionFileWriteGuard::RegionFileWriteGuard(const std::filesystem::path&) {}
@@ -216,8 +343,10 @@ SavedInputFile::SavedInputFile(const std::filesystem::path& path, LeafSymlinks l
 #endif
 
 #if defined(_WIN32)
+    Filesystem::NativeFileOwner opened_file(m_handle);
     const bool opened = m_handle != INVALID_HANDLE_VALUE;
 #else
+    Filesystem::NativeFileOwner opened_file(m_descriptor);
     const bool opened = m_descriptor >= 0;
 #endif
     if (!opened && m_missing && leaf_symlinks == LeafSymlinks::Refuse)
@@ -231,6 +360,7 @@ SavedInputFile::SavedInputFile(const std::filesystem::path& path, LeafSymlinks l
         if (leaf_symlinks == LeafSymlinks::Refuse)
             m_location_admitted = is_within_save_root();
     }
+    opened_file.release(); // The completed reader now owns the native file.
 }
 
 SavedInputFile::~SavedInputFile() {
@@ -262,22 +392,13 @@ std::shared_ptr<const void> SavedInputFile::retain_identity() const {
     if (!identity(checked))
         return {};
 #if defined(_WIN32)
-    const auto retained = CreatedWorldArtifacts::retain_file_identity(m_handle);
-    return std::shared_ptr<const void>(new HANDLE(retained), [](const void* pointer) {
-        const auto* handle = static_cast<const HANDLE*>(pointer);
-        ::CloseHandle(*handle);
-        delete handle;
-    });
+    Filesystem::NativeFileOwner retained(CreatedWorldArtifacts::retain_file_identity(m_handle));
 #else
-    const auto retained = ::fcntl(m_descriptor, F_DUPFD_CLOEXEC, 0);
-    if (retained < 0)
+    Filesystem::NativeFileOwner retained(::fcntl(m_descriptor, F_DUPFD_CLOEXEC, 0));
+    if (retained.get() < 0)
         return {};
-    return std::shared_ptr<const void>(new int(retained), [](const void* pointer) {
-        const auto* descriptor = static_cast<const int*>(pointer);
-        ::close(*descriptor);
-        delete descriptor;
-    });
 #endif
+    return std::make_shared<Filesystem::NativeFileOwner>(std::move(retained));
 }
 
 namespace {
@@ -298,22 +419,54 @@ void AcquirePublicationLock(std::unique_lock<std::shared_mutex>& lock,
     }
 }
 
+// Exclusive publication gate that its owning thread may re-enter. Recorded
+// removal completion retires a world member through remove_owned_entry while
+// the publisher (PublishProtectedMember, durable_remove) already holds that
+// member's gate; locking a std::shared_mutex twice from one thread is undefined
+// and fails with EDEADLK on glibc. Readers on this thread borrow that ownership.
+class PublicationLock {
+public:
+    PublicationLock() = default;
+    PublicationLock(const PublicationLock&) = delete;
+    PublicationLock& operator=(const PublicationLock&) = delete;
+    PublicationLock(PublicationLock&& other) noexcept = default;
+    PublicationLock& operator=(PublicationLock&&) = delete;
+    ~PublicationLock() {
+        if (!m_lock.owns_lock())
+            return;
+        auto& held = HeldPublicationMutexes();
+        const auto found = std::find(held.begin(), held.end(), m_lock.mutex());
+        if (found != held.end())
+            held.erase(found);
+    }
+
+    void acquire(std::shared_mutex& mutex, detail::RegionFileSync& sync) {
+        auto& held = HeldPublicationMutexes();
+        if (std::find(held.begin(), held.end(), &mutex) != held.end())
+            return;
+        m_lock = std::unique_lock(mutex, std::defer_lock);
+        AcquirePublicationLock(m_lock, sync);
+        held.push_back(&mutex);
+    }
+
+private:
+    std::unique_lock<std::shared_mutex> m_lock;
+};
+
 struct PublicationLocks {
-    std::unique_lock<std::shared_mutex> clock_pair;
-    std::unique_lock<std::shared_mutex> file;
+    PublicationLock clock_pair;
+    PublicationLock file;
 };
 
 PublicationLocks LockPublication(const std::filesystem::path& path) {
     auto& sync = detail::RegionFileSyncFor(path);
-    PublicationLocks locks{.clock_pair =
-                               std::unique_lock(ClockPairPublicationMutex(), std::defer_lock),
-                           .file = std::unique_lock(sync.publication, std::defer_lock)};
+    PublicationLocks locks;
     // Readers comparing ledger and clock need one consistent pair, including
     // across a rewind. Writers keep the installed ledger tick <= clock tick.
     // Only replacement holds this gate; staging and fsync never acquire it.
     if (path.filename() == "world_info.json" || path.filename() == "active-regions.arl")
-        AcquirePublicationLock(locks.clock_pair, sync);
-    AcquirePublicationLock(locks.file, sync);
+        locks.clock_pair.acquire(ClockPairPublicationMutex(), sync);
+    locks.file.acquire(sync.publication, sync);
     return locks;
 }
 
@@ -665,6 +818,15 @@ bool AllowPublication(const std::filesystem::path& path,
     return true;
 }
 
+bool ValidSimulationAnchorCoordinate(double value, bool horizontal) {
+    // ActiveRegionLedger's horizontal domain is [-2^24, 2^24) metres. This
+    // also leaves ample int64_t headroom for wind/aether cell origins and extents.
+    constexpr double kSimulationAnchorLimitM = 16777216.0;
+    return std::isfinite(value) && value >= -std::numeric_limits<float>::max() &&
+           value <= std::numeric_limits<float>::max() &&
+           (!horizontal || (value >= -kSimulationAnchorLimitM && value < kSimulationAnchorLimitM));
+}
+
 bool ReadAmbientAnchor(const nlohmann::json& metadata,
                        std::optional<Vec3>& anchor,
                        std::string& error) {
@@ -684,11 +846,16 @@ bool ReadAmbientAnchor(const nlohmann::json& metadata,
             error = "Corrupt world metadata: invalid ambient field anchor.";
             return false;
         }
-        point[i] = value.at(axis).get<float>();
-        if (!std::isfinite(point[i])) {
-            error = "Corrupt world metadata: ambient field anchor must be finite.";
+        const double coordinate = value.at(axis).get<double>();
+        if (!ValidSimulationAnchorCoordinate(coordinate, i != 1)) {
+            error = "Corrupt world metadata: ambient field anchor outside simulation domain.";
             return false;
         }
+        point[i] = value.at(axis).get<float>();
+    }
+    if (!world::ActiveRegionLedger::valid_anchor(point)) {
+        error = "Corrupt world metadata: ambient field anchor outside simulation domain.";
+        return false;
     }
     anchor = point;
     return true;
@@ -732,6 +899,7 @@ public:
     };
     enum class Mode {
         Inspect,
+        Complete,
         Create,
         Deferred,
         Directory
@@ -746,9 +914,13 @@ public:
     void open(Mode mode) {
 #if defined(_WIN32)
         const DWORD access = mode == Mode::Directory ? FILE_READ_ATTRIBUTES
-                             : mode == Mode::Create  ? GENERIC_READ | GENERIC_WRITE
-                                                     : GENERIC_READ | DELETE;
-        const DWORD sharing = mode == Mode::Create || mode == Mode::Directory
+                             : mode == Mode::Create || mode == Mode::Complete
+                                 ? GENERIC_READ | GENERIC_WRITE
+                                 : GENERIC_READ | DELETE;
+        // Completion holds the verified name against rename/removal and excludes writers
+        // until its flush finishes. Inspection/publication retain their existing sharing.
+        const DWORD sharing = mode == Mode::Complete ? FILE_SHARE_READ
+                              : mode == Mode::Create || mode == Mode::Directory
                                   ? FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
                                   : FILE_SHARE_READ | FILE_SHARE_DELETE;
         m_handle = ::CreateFileW(m_path.c_str(),
@@ -787,6 +959,17 @@ public:
         m_descriptor = -1;
 #endif
         return closed;
+    }
+
+    detail::StableVolumeIdentity stable_volume() const {
+#if defined(_WIN32)
+        return detail::VolumeIdentityFromHandle(m_handle);
+#else
+        struct stat info {};
+        if (m_descriptor < 0 || ::fstat(m_descriptor, &info) != 0)
+            return {};
+        return {.words = {static_cast<std::uint64_t>(info.st_dev), 1}};
+#endif
     }
 
     bool identity(StagingIdentity& result, bool directory = false, unsigned links = 1) const {
@@ -874,8 +1057,10 @@ public:
 
     bool flush() const {
 #if defined(_WIN32)
+        ++DurabilityCounters().file_flushes;
         return ::FlushFileBuffers(m_handle) != 0;
 #else
+        ++DurabilityCounters().file_flushes;
         int flushed = 0;
         do {
             flushed = ::fsync(m_descriptor);
@@ -1129,6 +1314,7 @@ public:
             // Keep only an attributes-only, open-by-ID handle across that reopen.
             retain_publication_identity();
             CreatedWorldArtifacts::publish_bound_file(m_path, destination, m_handle, stage);
+            ++DurabilityCounters().file_flushes;
 #else
             CreatedWorldArtifacts::publish_bound_file(m_path, destination, m_descriptor, stage);
 #endif
@@ -1138,11 +1324,50 @@ public:
         }
     }
 
-    bool remove_bound(bool directory = false, const BoundPublicationStage* stage = nullptr) {
+    bool remove_bound(bool directory = false,
+                      const BoundPublicationStage* stage = nullptr,
+                      const detail::StableVolumeIdentity* expected_volume = nullptr) {
         try {
 #if defined(_WIN32)
+            if (expected_volume) {
+                // Directory inspection has attributes-only access. Bind the final
+                // deletion handle and verify the stable identity on that handle,
+                // rather than letting a path reopen fall back to serial equality.
+                StagingIdentity held{};
+                if (!expected_volume->known() ||
+                    !identity(held, directory, std::numeric_limits<unsigned>::max()))
+                    return false;
+                const HANDLE retiring =
+                    ::CreateFileW(m_path.c_str(),
+                                  FILE_READ_ATTRIBUTES | DELETE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr,
+                                  OPEN_EXISTING,
+                                  FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                                  nullptr);
+                if (retiring == INVALID_HANDLE_VALUE)
+                    return false;
+                Filesystem::NativeFileOwner retirement_owner(retiring);
+                BY_HANDLE_FILE_INFORMATION info{};
+                const bool verified =
+                    ::GetFileType(retiring) == FILE_TYPE_DISK &&
+                    ::GetFileInformationByHandle(retiring, &info) &&
+                    (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+                    ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) == directory &&
+                    (directory || info.nNumberOfLinks > 0) &&
+                    WorldSaveService::ArtifactIdentity{
+                        info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow} ==
+                        WorldSaveService::ArtifactIdentity{held[0], held[1], held[2]} &&
+                    detail::VolumeIdentityFromHandle(retiring) == *expected_volume;
+                if (verified && stage && stage->report)
+                    stage->report("crash-retirement-bound", m_path);
+                const bool removed = verified && Detail::WindowsDisposeLink(retiring);
+                const bool closed = ::CloseHandle(retirement_owner.release()) != 0;
+                return removed && closed && close();
+            }
             CreatedWorldArtifacts::remove_bound_entry(m_path, m_handle, directory, stage);
 #else
+            (void)expected_volume;
             CreatedWorldArtifacts::remove_bound_entry(m_path, m_descriptor, directory, stage);
 #endif
             return close();
@@ -1609,7 +1834,8 @@ bool StagingNameEquals(const std::filesystem::path& name, const std::filesystem:
 // active in-process writer. Independently launched processes sharing a save
 // directory are outside the persistence ownership contract. Best effort: one
 // pass over the staging directory, outside strict save scans.
-std::size_t ReclaimAbandonedStaging(const std::filesystem::path& destination) {
+std::size_t ReclaimAbandonedStaging(const std::filesystem::path& destination,
+                                    bool world_owned = false) {
     std::error_code list_error;
     const auto directory =
         destination.has_parent_path() ? destination.parent_path() : std::filesystem::path(".");
@@ -1639,6 +1865,15 @@ std::size_t ReclaimAbandonedStaging(const std::filesystem::path& destination) {
                 ++reclaimed;
             continue;
         }
+        if (world_owned) {
+            const auto completed =
+                SaveTransaction::complete_owned_removal(entry.path(), nullptr, false);
+            if (completed.has_value()) {
+                if (*completed)
+                    ++reclaimed;
+                continue;
+            }
+        }
         StagingFile abandoned(entry.path(), StagingFile::Mode::Inspect);
         StagingIdentity identity{};
         if (abandoned.identity(identity) && abandoned.remove_bound())
@@ -1653,9 +1888,13 @@ bool PublishProtectedMember(const std::filesystem::path& temp,
                             const std::array<std::uint64_t, 3>& incoming,
                             std::vector<std::string>* errors,
                             const BoundPublicationStage* source_stage = nullptr,
-                            const BoundPublicationStage* retired_stage = nullptr) {
+                            const BoundPublicationStage* retired_stage = nullptr,
+                            const detail::StableVolumeIdentity* retired_volume = nullptr) {
+    // Explicit stages belong to journal replay, whose recorded identities and
+    // rollback slots are authoritative even if a live writer remains registered.
+    const bool recorded_restoration = source_stage || retired_stage;
     BoundPublicationStage source_slot, retired_slot;
-    if (!source_stage &&
+    if (!recorded_restoration &&
         SaveTransaction::publication_stages(destination, source_slot, retired_slot)) {
         source_stage = &source_slot;
         retired_stage = &retired_slot;
@@ -1668,13 +1907,29 @@ bool PublishProtectedMember(const std::filesystem::path& temp,
         return false;
     }
     if (expected != std::array<std::uint64_t, 3>{}) {
-        StagingFile current(destination, StagingFile::Mode::Inspect);
-        StagingIdentity actual{};
-        if (!current.identity(actual) ||
-            !std::equal(expected.begin(), expected.end(), actual.begin()) ||
-            !current.remove_bound(false, retired_stage)) {
-            AddError(errors, "snapshot publication occupant changed");
-            return false;
+        const auto completed = recorded_restoration
+                                   ? std::optional<bool>{}
+                                   : SaveTransaction::complete_owned_removal(destination, errors);
+        if (completed.has_value()) {
+            if (!*completed)
+                return false;
+        } else {
+            StagingFile current(destination, StagingFile::Mode::Inspect);
+            StagingIdentity actual{};
+#if defined(_WIN32)
+            if (retired_volume && !retired_volume->known()) {
+                AddError(errors, "snapshot publication stable volume unknown");
+                return false;
+            }
+#endif
+            if (!current.identity(actual) ||
+                !std::equal(expected.begin(), expected.end(), actual.begin()) ||
+                (retired_volume && retired_volume->known() &&
+                 current.stable_volume() != *retired_volume) ||
+                !current.remove_bound(false, retired_stage, retired_volume)) {
+                AddError(errors, "snapshot publication occupant changed");
+                return false;
+            }
         }
         report_snapshot_step("after-retire", destination);
     }
@@ -1702,9 +1957,11 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
     if (written_version)
         *written_version = {};
     LUMIN_PROFILE_ZONE_N("File save write");
+    // At most one probe per path component, plus 128 occupied temporary names.
+    auto staging = destination;
     HANDLE file = INVALID_HANDLE_VALUE;
-    for (int attempt = 0; attempt < 128; ++attempt) {
-        out_temp = NextRegionTempPath(destination);
+    for (int attempt = 0; attempt < 128;) {
+        out_temp = NextRegionTempPath(staging);
         if (artifacts)
             artifacts->reserve_file(out_temp);
         file = ::CreateFileW(out_temp.c_str(),
@@ -1728,13 +1985,22 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
         const DWORD error = ::GetLastError();
         if (artifacts)
             artifacts->abandon_file_reservation();
-        if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) {
-            AddError(errors,
-                     "failed to create temporary region file: " +
-                         Filesystem::GenericUtf8PathString(out_temp) + ": " +
-                         WindowsErrorMessage(error));
-            return false;
+        if (!artifacts && (error == ERROR_PATH_NOT_FOUND || error == ERROR_FILE_NOT_FOUND)) {
+            const auto parent = staging.parent_path();
+            if (!parent.empty() && parent != parent.parent_path()) {
+                staging = parent.parent_path() / staging.filename();
+                continue;
+            }
         }
+        if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS) {
+            ++attempt;
+            continue;
+        }
+        AddError(errors,
+                 "failed to create temporary region file: " +
+                     Filesystem::GenericUtf8PathString(out_temp) + ": " +
+                     WindowsErrorMessage(error));
+        return false;
     }
     if (file == INVALID_HANDLE_VALUE) {
         AddError(errors,
@@ -1772,6 +2038,7 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
         }
     }
 
+    ++DurabilityCounters().file_flushes;
     if (!::FlushFileBuffers(file)) {
         const DWORD error = ::GetLastError();
         ::CloseHandle(file);
@@ -1881,6 +2148,7 @@ bool ReplaceRegionFileAtomically(const std::filesystem::path& temp,
                                                      destination,
                                                      GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES);
         // Flush the published object's data and metadata through its bound link.
+        ++DurabilityCounters().file_flushes;
         if (!::FlushFileBuffers(file))
             throw std::system_error(static_cast<int>(::GetLastError()),
                                     std::system_category(),
@@ -1911,9 +2179,11 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
     if (written_version)
         *written_version = {};
     LUMIN_PROFILE_ZONE_N("File save write");
+    // At most one probe per path component, plus 128 occupied temporary names.
+    auto staging = destination;
     int file = -1;
-    for (int attempt = 0; attempt < 128; ++attempt) {
-        out_temp = NextRegionTempPath(destination);
+    for (int attempt = 0; attempt < 128;) {
+        out_temp = NextRegionTempPath(staging);
         if (artifacts)
             artifacts->reserve_file(out_temp);
         file = ::open(out_temp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666);
@@ -1931,13 +2201,21 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
         const int error = errno;
         if (artifacts)
             artifacts->abandon_file_reservation();
-        if (error != EEXIST) {
-            AddError(errors,
-                     "failed to create temporary region file: " +
-                         Filesystem::GenericUtf8PathString(out_temp) + ": " +
-                         PosixErrorMessage(error));
-            return false;
+        if (!artifacts && error == ENOENT) {
+            const auto parent = staging.parent_path();
+            if (!parent.empty() && parent != parent.parent_path()) {
+                staging = parent.parent_path() / staging.filename();
+                continue;
+            }
         }
+        if (error == EEXIST) {
+            ++attempt;
+            continue;
+        }
+        AddError(errors,
+                 "failed to create temporary region file: " +
+                     Filesystem::GenericUtf8PathString(out_temp) + ": " + PosixErrorMessage(error));
+        return false;
     }
     if (file < 0) {
         AddError(errors,
@@ -1977,6 +2255,7 @@ bool WriteDurableRegionTemp(const std::filesystem::path& destination,
         }
     }
 
+    ++DurabilityCounters().file_flushes;
     while (::fsync(file) != 0) {
         if (errno == EINTR) {
             continue;
@@ -2068,6 +2347,12 @@ bool ReplaceRegionFileAtomically(const std::filesystem::path& temp,
                      Filesystem::GenericUtf8PathString(parent));
         return false;
     }
+    if (detail::DirectoryFlushBatch::defer(parent)) {
+        detail::DirectoryFlushBatch::defer(temp.has_parent_path() ? temp.parent_path()
+                                                                  : std::filesystem::path("."));
+        return true;
+    }
+    ++DurabilityCounters().directory_flushes;
     int directory_flags = O_RDONLY;
 #if defined(O_DIRECTORY)
     directory_flags |= O_DIRECTORY;
@@ -2113,6 +2398,9 @@ bool FlushDirectoryEntry(const std::filesystem::path& directory_path,
                      Filesystem::GenericUtf8PathString(directory_path));
         return false;
     }
+    if (detail::DirectoryFlushBatch::defer(directory_path))
+        return true;
+    ++DurabilityCounters().directory_flushes;
     int directory_flags = O_RDONLY;
 #if defined(O_DIRECTORY)
     directory_flags |= O_DIRECTORY;
@@ -2166,14 +2454,94 @@ struct WrittenRegionDigest {
     std::uint64_t observation_revision = 0;
 };
 
+class MemberPublicationBatch {
+public:
+    explicit MemberPublicationBatch(bool enabled = true)
+        : m_previous(active()) {
+        active() = enabled ? this : nullptr;
+    }
+    ~MemberPublicationBatch() {
+        active() = m_previous;
+        try {
+            if (m_admitted)
+                return;
+            if (m_admission_started) {
+                // A failed append (or Windows receipt preparation) can already be
+                // durable. Only an unchanged complete journal proves no admission.
+                const SavedInputFile journal(m_journal_path);
+                SavedInputFile::Version current{};
+                if (m_journal_version == SavedInputFile::Version{} || !journal.version(current) ||
+                    current != m_journal_version)
+                    return;
+            }
+            // At most kMaxSnapshotMembers identities, captured before admission.
+            for (std::size_t index = 0; index < m_staged.size(); ++index) {
+                StagingFile incoming(m_publications[index].incoming, StagingFile::Mode::Inspect);
+                StagingIdentity current{};
+                if (incoming.identity(current) && current == m_staged[index].identity)
+                    incoming.remove_bound();
+            }
+        } catch (const std::exception&) {
+            // Cleanup is best effort and must not throw while unwinding a writer.
+        }
+    }
+    MemberPublicationBatch(const MemberPublicationBatch&) = delete;
+    MemberPublicationBatch& operator=(const MemberPublicationBatch&) = delete;
+    static MemberPublicationBatch*& active() {
+        static thread_local MemberPublicationBatch* batch = nullptr;
+        return batch;
+    }
+    bool stage(const std::filesystem::path& temp,
+               const std::filesystem::path& destination,
+               const WrittenRegionDigest* written,
+               std::vector<std::string>* errors) {
+        // The same snapshot member cap bounds paths and retained digests.
+        if (m_publications.size() == kMaxSnapshotMembers) {
+            AddError(errors, "snapshot member count limit");
+            return false;
+        }
+        StagingFile incoming(temp, StagingFile::Mode::Inspect);
+        StagingIdentity identity{};
+        if (!incoming.identity(identity))
+            return incoming.refuse("cannot bind unadmitted staging", errors);
+        try {
+            m_publications.push_back({.destination = destination, .incoming = temp});
+            m_staged.push_back(
+                {.identity = identity,
+                 .digest = written ? std::optional<WrittenRegionDigest>{*written} : std::nullopt});
+        } catch (const std::exception&) {
+            incoming.remove_bound();
+            throw;
+        }
+        return true;
+    }
+    bool publish(std::vector<std::string>* errors);
+
+private:
+    struct StagedMember {
+        StagingIdentity identity;
+        std::optional<WrittenRegionDigest> digest;
+    };
+    MemberPublicationBatch* m_previous;
+    std::vector<SaveTransaction::Publication> m_publications;
+    std::vector<StagedMember> m_staged;
+    std::filesystem::path m_journal_path;
+    SavedInputFile::Version m_journal_version{};
+    bool m_admission_started = false;
+    bool m_admitted = false;
+};
+
 // Every member replacement funnels through here so tests can observe real publication sites.
 bool ReplaceMember(const std::filesystem::path& temp,
                    const std::filesystem::path& destination,
                    std::vector<std::string>* errors,
                    CreatedWorldArtifacts* artifacts = nullptr,
                    StagingFile* retained_payload = nullptr,
-                   const WrittenRegionDigest* written = nullptr) {
-    if (!SaveTransaction::prepare_publication(destination, temp, errors))
+                   const WrittenRegionDigest* written = nullptr,
+                   bool prepared = false) {
+    if (auto* batch = MemberPublicationBatch::active(); batch && !artifacts && !retained_payload)
+        return batch->stage(temp, destination, written, errors);
+    if (!prepared && !SaveTransaction::prepare_publication(destination, temp, errors))
         return false;
     report_snapshot_step("before-replace", destination);
     bool unchanged_output = false;
@@ -2203,6 +2571,47 @@ bool ReplaceMember(const std::filesystem::path& temp,
     report_snapshot_step("after-replace", destination);
     return true;
 }
+bool MemberPublicationBatch::publish(std::vector<std::string>* errors) {
+    active() = m_previous;
+    if (!m_publications.empty()) {
+        const auto root =
+            m_publications.front().destination.parent_path().parent_path().parent_path();
+        if (SaveTransaction::active_for(root)) {
+            m_journal_path = journal_directory(root) / "txn.json";
+            const SavedInputFile journal(m_journal_path);
+            SavedInputFile::Version current{};
+            char delimiter = 0;
+            // A complete prefix cannot be truncated by append_journal_record.
+            // Read its final byte and version through the same bounded handle.
+            if (!journal.version(m_journal_version) || m_journal_version[3] == 0 ||
+                !journal.seek(m_journal_version[3] - 1) || !journal.read_exact(&delimiter, 1) ||
+                delimiter != '\n' || !journal.version(current) || current != m_journal_version) {
+                // An unreadable journal or partial tail cannot prove non-admission.
+                // Preserve the ordinary append/recovery handling in that case.
+                m_journal_version = {};
+            }
+            m_admission_started = true;
+        }
+    }
+    if (!SaveTransaction::prepare_publications(m_publications, errors))
+        return false;
+    m_admitted = true;
+    detail::DirectoryFlushBatch directories;
+    for (std::size_t index = 0; index < m_publications.size(); ++index) {
+        const auto& publication = m_publications[index];
+        const auto& digest = m_staged[index].digest;
+        if (!ReplaceMember(publication.incoming,
+                           publication.destination,
+                           errors,
+                           nullptr,
+                           nullptr,
+                           digest ? &*digest : nullptr,
+                           true))
+            return false;
+    }
+    return directories.flush(errors);
+}
+
 class AncestorFlushBatch {
 public:
     explicit AncestorFlushBatch(std::filesystem::path root)
@@ -2308,7 +2717,10 @@ public:
             try {
                 CreatedWorldArtifacts::remove_bound_entry(m_destination, m_descriptor, false);
                 FlushRemovalDirectory(m_destination, nullptr);
-            } catch (const std::exception&) {}
+            } catch (const std::exception&) {
+                // Best-effort rollback must not throw during stack unwinding. Retain any
+                // artifact that cannot be removed; descriptor and temporary cleanup continue.
+            }
         }
         if (m_descriptor >= 0)
             ::close(m_descriptor);
@@ -2350,6 +2762,7 @@ public:
             return false;
         }
         m_published = true;
+        ++DurabilityCounters().file_flushes;
         if (!::FlushFileBuffers(m_handle)) {
             AddError(errors,
                      "cannot flush published file: " + WindowsErrorMessage(::GetLastError()));
@@ -2394,13 +2807,20 @@ std::atomic<std::uint64_t>& RecordCompressionCounter() {
     return counter;
 }
 
+SaveWorkCounts& SaveWork() {
+    static thread_local SaveWorkCounts counts;
+    return counts;
+}
+
 bool CompressPayload(const std::string& payload,
                      RegionRecord& record,
-                     std::vector<std::string>* errors) {
+                     std::vector<std::string>* errors,
+                     std::uint64_t& bytes_compressed) {
     if (payload.empty() || payload.size() > SavedInputLimits::kRegionRecordBytes) {
         AddError(errors, "region record payload exceeds the 64 MiB compatibility limit");
         return false;
     }
+    bytes_compressed += payload.size();
     RecordCompressionCounter().fetch_add(1, std::memory_order_relaxed);
     const int bound = LZ4_compressBound(static_cast<int>(payload.size()));
     std::string compressed(static_cast<std::size_t>(bound), '\0');
@@ -2427,6 +2847,8 @@ struct ChunkEncodeWork {
     bool success = false;
     std::vector<std::string> errors{};
     std::exception_ptr exception{};
+    std::uint64_t bytes_compressed = 0;
+    bool serialized = false;
 };
 
 // Matches the budget of the admitted-record cache that receives the retained inputs.
@@ -2465,6 +2887,20 @@ private:
 };
 
 void EncodeChunkRecords(std::vector<ChunkEncodeWork>& work) {
+    struct WorkReport {
+        const std::vector<ChunkEncodeWork>& items;
+        ~WorkReport() {
+            // Workers join before this diagnostic folds their plain per-record counts,
+            // including on failure or thread-creation exceptions. No shared hot counter.
+            auto& counts = SaveWork();
+            for (const auto& item : items) {
+                counts.owners_serialized += item.serialized ? 1u : 0u;
+                counts.clean_siblings_serialized +=
+                    item.serialized && !item.chunk->is_voxel_data_dirty() ? 1u : 0u;
+                counts.bytes_compressed += item.bytes_compressed;
+            }
+        }
+    } work_report{work};
     const auto hook = detail::ChunkEncodeHookForTesting().load(std::memory_order_acquire);
     const auto limit_override =
         detail::ChunkEncodeInFlightLimitForTesting().load(std::memory_order_acquire);
@@ -2500,9 +2936,10 @@ void EncodeChunkRecords(std::vector<ChunkEncodeWork>& work) {
             if (hook)
                 hook(index);
             item.inputs = ChunkSnapshotInputBytes(*item.chunk);
+            item.serialized = true;
             const std::string payload =
                 SerializeChunkRecordPayloadJson(*item.chunk, &item.strict_water_valid);
-            if (!CompressPayload(payload, item.record, &item.errors)) {
+            if (!CompressPayload(payload, item.record, &item.errors, item.bytes_compressed)) {
                 in_flight.release(admitted);
                 admitted = 0;
                 note_failure(index);
@@ -2860,9 +3297,21 @@ bool DigestRegionRecords(const std::filesystem::path& path,
                          MemberDigest& out,
                          std::string& error);
 
+bool CreatePayloadDirectory(const std::filesystem::path& destination,
+                            std::vector<std::string>* errors) {
+    std::error_code error;
+    if (destination.has_parent_path())
+        std::filesystem::create_directories(destination.parent_path(), error);
+    if (!error)
+        return true;
+    AddError(errors, "cannot create publication directory: " + error.message());
+    return false;
+}
+
 bool WriteRegionFile(const std::filesystem::path& path,
                      std::vector<RegionRecord>& records,
-                     std::vector<std::string>* errors) {
+                     std::vector<std::string>* errors,
+                     bool reclaim_staging = true) {
     if (!AdmitRegionWrite(records, errors))
         return false;
 
@@ -2891,7 +3340,9 @@ bool WriteRegionFile(const std::filesystem::path& path,
     bytes.append(kRegionMagic, sizeof(kRegionMagic));
     AppendU16(bytes, kRegionVersion);
     AppendU16(bytes, static_cast<std::uint16_t>(records.size()));
+    std::uint64_t owners_rewritten = 0;
     for (const RegionRecord& record : records) {
+        owners_rewritten += record.lod_level == 0 ? 1u : 0u;
         AppendU64(bytes, record.id);
         bytes.push_back(static_cast<char>(record.lod_level));
         bytes.push_back(static_cast<char>(record.flags));
@@ -2905,11 +3356,17 @@ bool WriteRegionFile(const std::filesystem::path& path,
     WrittenRegionDigest written;
     std::string admission_error;
     const auto root = path.parent_path().parent_path().parent_path();
-    const bool admitted = SaveTransaction::active_for(root) &&
-                          DigestRegionRecords(path, records, written.digest, admission_error);
+    const auto* active = SaveTransaction::active_for(root);
+    const bool admitted =
+        active && DigestRegionRecords(path, records, written.digest, admission_error);
     std::filesystem::path temp_path;
     const auto staging = WorldSaveService::region_staging_path(path);
-    ReclaimAbandonedStaging(staging);
+    if (reclaim_staging) {
+        if (active)
+            ReclaimAbandonedStaging(staging, true);
+        else
+            ReclaimAbandonedStaging(staging);
+    }
     if (admitted)
         written.observation_revision = snapshot_observation_revision();
     if (!WriteDurableRegionTemp(staging,
@@ -2932,10 +3389,16 @@ bool WriteRegionFile(const std::filesystem::path& path,
         return false;
     }
 
+    if (!CreatePayloadDirectory(path, errors)) {
+        RemoveTemporaryFile(temp_path);
+        return false;
+    }
     if (!ReplaceMember(temp_path, path, errors, nullptr, nullptr, admitted ? &written : nullptr)) {
         RemoveTemporaryFile(temp_path);
         return false;
     }
+    ++SaveWork().regions_rewritten;
+    SaveWork().owners_rewritten += owners_rewritten;
     return true;
 }
 
@@ -2981,6 +3444,7 @@ std::shared_ptr<Chunk> DecodeChunkRecord(const RegionRecord& record,
                                          bool strict_water = false,
                                          bool* strict_water_valid = nullptr) {
     ChunkRecordDecodeCounter().fetch_add(1, std::memory_order_acq_rel);
+    ++SaveWork().chunk_decodes;
     std::string payload;
     if (!DecompressPayload(record, payload, errors)) {
         return nullptr;
@@ -3041,6 +3505,7 @@ struct ChunkRecordFacts {
     bool lattice_ok = false;
     bool loaded_or_edited = false;
     bool strict_water = false;
+    bool water_owned = false;
 };
 
 struct ChunkRecordKey {
@@ -3299,8 +3764,11 @@ bool SdfLatticeAdmissible(const Chunk& chunk) {
 }
 
 ChunkRecordFacts DecodedChunkRecordFacts(const Chunk& chunk) {
-    return ChunkRecordFacts{
-        chunk.get_coords(), SdfLatticeAdmissible(chunk), chunk.has_simulation_authority(), false};
+    return ChunkRecordFacts{chunk.get_coords(),
+                            SdfLatticeAdmissible(chunk),
+                            chunk.has_simulation_authority(),
+                            false,
+                            chunk.has_water_authority()};
 }
 
 // Exact record bytes gate both facts and the transfer of a cold validation decode.
@@ -3387,12 +3855,157 @@ bool PromoteLegacyWaterRecord(Chunk& chunk, const RegionRecord& record) {
     return true;
 }
 
+class WorldPersistenceRefusal : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+bool HasWaterArrays(const Chunk& chunk) {
+    return !chunk.water_depth_mm.empty() || !chunk.water_bed_mm.empty() ||
+           !chunk.water_edge_flux.empty() || !chunk.water_level_data.empty() ||
+           !chunk.water_flow_data.empty() || !chunk.water_sim_terrain_height.empty();
+}
+
+bool HasWaterPayload(const Chunk& chunk) {
+    return chunk.has_water_sim.load() || HasWaterArrays(chunk);
+}
+
+bool HasPersistedWater(const Chunk& chunk) {
+    return chunk.has_water_authority() || HasWaterPayload(chunk);
+}
+
+bool IsLegacyWaterRetirement(const Chunk& chunk) {
+    return chunk.has_pending_water_retirement() && !chunk.has_simulation_authority();
+}
+
+bool NeedsLegacyWaterMigration(const Chunk& chunk, bool unowned_legacy, bool legacy_container) {
+    if (unowned_legacy || chunk.get_coords().y != 0) {
+        return HasPersistedWater(chunk);
+    }
+    // Empty owned canonical records can validly be dormant. Present incomplete
+    // legacy payloads must still reach admission and refuse, even if already owned.
+    return legacy_container && HasWaterPayload(chunk) && !chunk.has_complete_water_state();
+}
+
+bool EqualLegacyWater(const Chunk& lhs, const Chunk& rhs) {
+    // Value-equal signed zeros also coalesce. Mirrors participate because
+    // queries, sources and resolution changes consume them after admission.
+    return lhs.water_depth_mm == rhs.water_depth_mm && lhs.water_bed_mm == rhs.water_bed_mm &&
+           lhs.water_edge_flux == rhs.water_edge_flux &&
+           lhs.water_level_data == rhs.water_level_data &&
+           lhs.water_flow_data == rhs.water_flow_data &&
+           lhs.water_sim_terrain_height == rhs.water_sim_terrain_height &&
+           lhs.current_water_resolution.load() == rhs.current_water_resolution.load() &&
+           lhs.has_water_sim.load() == rhs.has_water_sim.load() &&
+           lhs.is_water_sleeping.load() == rhs.is_water_sleeping.load() &&
+           lhs.ticks_below_threshold == rhs.ticks_below_threshold &&
+           lhs.max_water_delta_last_tick == rhs.max_water_delta_last_tick;
+}
+
+// Load-time only: at most 4096 legacy sources and one destination per column.
+// Encoded input and combined source/destination/copy heap have separate 256 MiB
+// budgets; each water grid has at most 1024 cells. No disk writes occur here:
+// the next ordinary save transaction publishes these dirty records.
+void MigrateLegacyWaterColumns(WorldStreamingState& state,
+                               const std::vector<std::shared_ptr<Chunk>>& sources) {
+    std::map<ChunkID, std::shared_ptr<Chunk>> columns;
+    constexpr std::size_t kMaxMigrationBytes = std::size_t{256} * 1024 * 1024;
+    std::size_t migration_bytes = 0;
+    for (const auto& source : sources) {
+        const auto source_bytes = source->estimated_heap_bytes();
+        if (source_bytes > kMaxMigrationBytes - migration_bytes) {
+            throw WorldPersistenceRefusal(
+                "Saved-input admission refused: legacy water migration storage cap.");
+        }
+        migration_bytes += source_bytes;
+        if (!HasValidWaterColumnState(*source)) {
+            throw WorldPersistenceRefusal(
+                "Saved-input admission refused: incomplete legacy water record.");
+        }
+        auto coords = source->get_coords();
+        coords.y = 0;
+        // Sources arrive in packed-id order. Without surface water, retain the
+        // first record verbatim; never average, resample or combine fluxes.
+        columns.emplace(Chunk::calculate_id(coords), source);
+    }
+    // Admission retained every existing destination, including cold Y=0 terrain.
+    // A missing staged destination is proven absent from the validated inventory.
+    std::map<ChunkID, std::shared_ptr<Chunk>> destinations;
+    for (auto& [id, source] : columns) {
+        auto destination = state.find_chunk(id);
+        if (!destination) {
+            destination = std::make_shared<Chunk>(Chunk::decode_id(id));
+        }
+        if (HasPersistedWater(*destination)) {
+            if (!HasValidWaterColumnState(*destination)) {
+                throw WorldPersistenceRefusal(
+                    "Saved-input admission refused: incomplete legacy water destination.");
+            }
+            // Enabled frame-water sources resolved to Y=0. On conflict its saved
+            // grid is the column authority, including dormant/Off state. Equal
+            // records keep the old first representative (including signed zeros),
+            // so every previously admitted migration remains byte-identical.
+            if (!EqualLegacyWater(*destination, *source)) {
+                source = destination;
+            }
+        }
+        // Charge destination terrain plus a second grid before copying. The
+        // extra source charge conservatively includes its terrain and mirrors.
+        const auto destination_bytes = destination->estimated_heap_bytes();
+        const auto copy_bytes = source->estimated_heap_bytes();
+        if (destination_bytes > kMaxMigrationBytes - migration_bytes ||
+            copy_bytes > kMaxMigrationBytes - migration_bytes - destination_bytes) {
+            throw WorldPersistenceRefusal(
+                "Saved-input admission refused: legacy water migration storage cap.");
+        }
+        migration_bytes += destination_bytes + copy_bytes;
+        destinations.emplace(id, destination);
+    }
+    // Only private load staging changes below. A subsequent allocation/read
+    // refusal discards the entire staged world; live owners and saved bytes stay intact.
+    for (const auto& [id, source] : columns) {
+        auto& destination = *destinations.at(id);
+        if (&destination != source.get()) {
+            destination.water_depth_mm = source->water_depth_mm;
+            destination.water_bed_mm = source->water_bed_mm;
+            destination.water_edge_flux = source->water_edge_flux;
+            destination.water_level_data = source->water_level_data;
+            destination.water_flow_data = source->water_flow_data;
+            destination.water_sim_terrain_height = source->water_sim_terrain_height;
+            destination.water_rest_level = source->water_rest_level;
+            destination.current_water_resolution.store(source->current_water_resolution.load());
+            destination.has_water_sim.store(source->has_water_sim.load());
+            destination.is_water_sleeping.store(source->is_water_sleeping.load());
+            destination.max_water_delta_last_tick = source->max_water_delta_last_tick;
+            destination.ticks_below_threshold = source->ticks_below_threshold;
+            destination.water_mesh_dirty_ticks = source->water_mesh_dirty_ticks;
+        }
+        destination.set_water_authority();
+        destination.mark_dirty_for_save();
+        if (!state.contains_chunk(id)) {
+            state.insert_chunk(destinations.at(id));
+        }
+    }
+    for (const auto& source : sources) {
+        if (source->get_coords().y != 0) {
+            source->retire_legacy_water();
+            // Preserve terrain ownership. Dirty unowned retirements also stay
+            // retained until commit; claiming terrain here could turn a valid
+            // water-only layer into an invalid owned record without an SDF.
+        }
+    }
+}
+
 std::uint8_t ChunkRecordFlags(const Chunk& chunk, std::uint8_t previous_flags) {
     std::uint8_t flags = 0;
     // Edited/authoritative is sticky: once a chunk record was persisted with
     // post-generation edits it stays authoritative even after the in-memory
     // dirty flag is cleared by the save.
-    if (chunk.has_simulation_authority() || (previous_flags & kRecordFlagEdited) != 0u) {
+    // A pending, unowned migration retirement also retires its former
+    // water-owned flag, independently of terrain generation and dirty revisions.
+    const bool retired_water = IsLegacyWaterRetirement(chunk);
+    if (chunk.has_simulation_authority() ||
+        ((previous_flags & kRecordFlagEdited) != 0u && !retired_water)) {
         flags |= kRecordFlagEdited;
     }
     if (chunk.has_water_sim.load(std::memory_order_acquire) || !chunk.water_mesh_vertices.empty()) {
@@ -3417,11 +4030,6 @@ bool ParseRegionFileName(const std::filesystem::path& path, int& rx, int& rz) {
            z.ptr == begin + stem.size() &&
            stem == "r." + std::to_string(rx) + "." + std::to_string(rz);
 }
-
-class WorldPersistenceRefusal : public std::runtime_error {
-public:
-    using std::runtime_error::runtime_error;
-};
 
 void ChargeInventoryProbe(AuthorityReadBudget* budget) {
     if (budget && !AuthorityReadBudget::Charge(1, budget->limits.probes, budget->probes))
@@ -3571,6 +4179,16 @@ bool WriteWorldManifest(const std::filesystem::path& manifest_path,
     const bool unchanged = FileBytesEqual(manifest_path, bytes);
     if (!unchanged && !WriteDurableRegionTemp(staging, bytes, temp, errors))
         return false;
+    if (!unchanged &&
+        InterruptBeforeRegionReplaceForTesting().exchange(false, std::memory_order_acq_rel)) {
+        RemoveTemporaryFile(temp);
+        AddError(errors, "interrupted before world manifest replacement");
+        return false;
+    }
+    if (!unchanged && !CreatePayloadDirectory(manifest_path, errors)) {
+        RemoveTemporaryFile(temp);
+        return false;
+    }
     if (!unchanged && !ReplaceMember(temp, manifest_path, errors)) {
         RemoveTemporaryFile(temp);
         return false;
@@ -3594,6 +4212,23 @@ bool ReadWaterCursor(const nlohmann::json& metadata, std::size_t& cursor, std::s
     return true;
 }
 
+// The unreleased v4 envelope stores three finite floats within the simulation
+// anchor domain, before wind restoration converts horizontal coordinates to cells.
+bool ValidWeatherScheduleAnchor(const nlohmann::json& anchor) {
+    if (!anchor.is_array() || anchor.size() != 3)
+        return false;
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        const auto& coordinate = anchor.at(axis);
+        if (!coordinate.is_number())
+            return false;
+        const auto value = coordinate.get<double>();
+        if (!ValidSimulationAnchorCoordinate(value, axis != 1))
+            return false;
+    }
+    return world::ActiveRegionLedger::valid_anchor(
+        Vec3(anchor.at(0).get<float>(), anchor.at(1).get<float>(), anchor.at(2).get<float>()));
+}
+
 // Metadata gate shared by load_world and member_digest. Returns an empty string when the file is
 // absent or valid, else the rejection message. Malformed JSON throws like before.
 std::string CheckMetadataValue(const nlohmann::json& metadata,
@@ -3608,12 +4243,33 @@ std::string CheckMetadataValue(const nlohmann::json& metadata,
     if (!version.is_number_integer())
         return "corrupt world metadata container version";
     if (version != WorldSaveService::kContainerVersion &&
-        version != WorldSaveService::kIndexedMetadataVersion) {
+        version != WorldSaveService::kIndexedMetadataVersion &&
+        version != kScheduledWeatherMetadataVersion) {
         if (version >= 0 && version < WorldSaveService::kContainerVersion)
             return WorldSaveService::kObsoleteWorldMessage;
-        if (version > WorldSaveService::kIndexedMetadataVersion)
+        if (version > kScheduledWeatherMetadataVersion)
             return "unsupported future world metadata container version " + version.dump();
         return "corrupt world metadata container version";
+    }
+    const bool scheduled = version == kScheduledWeatherMetadataVersion;
+    if (metadata.contains("weatherSchedule") != scheduled ||
+        metadata.contains("weatherScheduleTick") != scheduled ||
+        metadata.contains("weatherScheduleAnchor") != scheduled)
+        return "corrupt world metadata: weather schedule version mismatch";
+    if (scheduled) {
+        const auto& encoding = metadata.at("weatherSchedule");
+        const auto& tick = metadata.at("weatherScheduleTick");
+        Systems::WeatherSchedule schedule;
+        if (!ValidWeatherScheduleAnchor(metadata.at("weatherScheduleAnchor")) ||
+            !encoding.is_string() ||
+            !Systems::WeatherSchedule::Decode(encoding.get_ref<const std::string&>(), schedule) ||
+            !tick.is_number_integer() || (!tick.is_number_unsigned() && tick < 0) ||
+            tick >= world::WorldClock::kTickLimit ||
+            // Calendar-bearing saves use the regional clock. No writer emits a
+            // nonzero schedule clock without its matching simulation clock.
+            (metadata.contains("calendar") && tick != 0 && !metadata.contains("simulationTick")) ||
+            (metadata.contains("simulationTick") && metadata.at("simulationTick") != tick))
+            return "corrupt world metadata: invalid weather schedule";
     }
     if (const auto seed_error = world::ValidateWorldSeedMetadata(metadata); !seed_error.empty())
         return seed_error;
@@ -3623,7 +4279,7 @@ std::string CheckMetadataValue(const nlohmann::json& metadata,
         std::string error;
         std::optional<Vec3> anchor;
         std::optional<world::WorldCalendar> render_calendar;
-        if (!world::WorldClock::from_metadata(metadata, clock, error) ||
+        if (!Game::WorldClockAuthorityAdapter::ReadMetadata(metadata, clock, error) ||
             !ReadAmbientAnchor(metadata, anchor, error) ||
             !world::WorldClock::read_render_calendar(metadata, render_calendar, error))
             return error;
@@ -3641,6 +4297,18 @@ std::string CheckMetadataValue(const nlohmann::json& metadata,
                                ? 1
                                : 0;
     return {};
+}
+
+// Legacy direct metadata writes retain their opaque-byte contract. Admit new
+// schedule fields and explicit unsupported versions before any publication.
+std::string CheckMetadataVersionInput(const nlohmann::json& metadata) {
+    if (metadata.contains("weatherSchedule") || metadata.contains("weatherScheduleTick") ||
+        metadata.contains("weatherScheduleAnchor") ||
+        (metadata.contains("container_version") && metadata.at("container_version") != 1 &&
+         metadata.at("container_version") != WorldSaveService::kContainerVersion &&
+         metadata.at("container_version") != WorldSaveService::kIndexedMetadataVersion))
+        return CheckMetadataValue(metadata);
+    return world::ValidateWorldSeedMetadata(metadata);
 }
 
 std::string CheckMetadataFile(const std::filesystem::path& save_dir,
@@ -4255,8 +4923,14 @@ bool WorldSaveService::admit_metadata_bytes(const std::string& bytes,
             "Saved-input admission refused: world name or seed exceeds 4 KiB compatibility limit.");
         return false;
     }
-    if (const auto seed_error = world::ValidateWorldSeedMetadata(metadata); !seed_error.empty()) {
+    if (const auto seed_error = CheckMetadataVersionInput(metadata); !seed_error.empty()) {
         AddError(errors, seed_error);
+        return false;
+    }
+    std::size_t cursor = 0;
+    std::string cursor_error;
+    if (!ReadWaterCursor(metadata, cursor, cursor_error)) {
+        AddError(errors, cursor_error);
         return false;
     }
     const bool has_clock = metadata.contains("simulationTick") || metadata.contains("calendar");
@@ -4268,14 +4942,14 @@ bool WorldSaveService::admit_metadata_bytes(const std::string& bytes,
         std::string error;
         std::optional<Vec3> anchor;
         std::optional<world::WorldCalendar> calendar;
-        if (!world::WorldClock::from_metadata(metadata, clock, error) ||
+        if (!Game::WorldClockAuthorityAdapter::ReadMetadata(metadata, clock, error) ||
             !ReadAmbientAnchor(metadata, anchor, error) ||
             !world::WorldClock::read_render_calendar(metadata, calendar, error)) {
             AddError(errors, error);
             return false;
         }
         if (has_clock)
-            clock.write_metadata(metadata);
+            Game::WorldClockAuthorityAdapter::WriteMetadata(clock, metadata);
         if (calendar)
             metadata["renderCalendar"] = world::WorldClock(0, *calendar).calendar_metadata();
         std::string normalized;
@@ -4387,9 +5061,12 @@ bool WorldSaveService::finalize_indexed_envelope(const std::filesystem::path& sa
             AddError(errors, error);
             return false;
         }
-        if (metadata.at("container_version") != kIndexedMetadataVersion ||
+        const auto metadata_version = metadata.contains("weatherSchedule")
+                                          ? kScheduledWeatherMetadataVersion
+                                          : kIndexedMetadataVersion;
+        if (metadata.at("container_version") != metadata_version ||
             !metadata.contains("snapshotFormat")) {
-            metadata["container_version"] = kIndexedMetadataVersion;
+            metadata["container_version"] = metadata_version;
             metadata["snapshotFormat"] = 1;
             std::string bytes;
             if (!BoundedJsonDump(metadata, SavedInputLimits::kMetadataBytes - 1, bytes, 4, false) ||
@@ -4441,7 +5118,7 @@ bool WorldSaveService::save_metadata(const std::string& bytes,
     std::optional<Vec3> ambient_anchor;
     const bool has_render_calendar = metadata.contains("renderCalendar");
     if ((has_clock || has_render_calendar) &&
-        (!world::WorldClock::from_metadata(metadata, clock, clock_error) ||
+        (!Game::WorldClockAuthorityAdapter::ReadMetadata(metadata, clock, clock_error) ||
          !ReadAmbientAnchor(metadata, ambient_anchor, clock_error))) {
         AddError(errors, clock_error);
         return false;
@@ -4467,7 +5144,7 @@ bool WorldSaveService::save_metadata(const std::string& bytes,
     }
     // Explicit writes normalize supported calendar encodings; reads never rewrite.
     if (has_clock)
-        clock.write_metadata(metadata);
+        Game::WorldClockAuthorityAdapter::WriteMetadata(clock, metadata);
     if (has_render_calendar) {
         std::optional<world::WorldCalendar> calendar;
         if (!world::WorldClock::read_render_calendar(metadata, calendar, clock_error)) {
@@ -4481,7 +5158,9 @@ bool WorldSaveService::save_metadata(const std::string& bytes,
         metadata["renderCalendar"] = world::WorldClock(0, *calendar).calendar_metadata();
     }
     if (scope.engaged()) {
-        metadata["container_version"] = kIndexedMetadataVersion;
+        metadata["container_version"] = metadata.contains("weatherSchedule")
+                                            ? kScheduledWeatherMetadataVersion
+                                            : kIndexedMetadataVersion;
         metadata["snapshotFormat"] = 1;
     }
     const std::string output_bytes = (scope.engaged() || has_clock || has_render_calendar)
@@ -4492,6 +5171,8 @@ bool WorldSaveService::save_metadata(const std::string& bytes,
     const auto destination = save_dir / "world_info.json";
     if (artifacts)
         artifacts->reserve_file(destination);
+    else if (scope.engaged())
+        ReclaimAbandonedStaging(destination, true);
     else
         ReclaimAbandonedStaging(destination);
     if (!artifacts && FileBytesEqual(destination, output_bytes))
@@ -4548,9 +5229,13 @@ bool WorldSaveService::save_metadata_active_regions_and_ground_objects(
     {
         world::WorldClock clock;
         std::string clock_error;
-        if (!world::WorldClock::from_metadata(
+        if (!Game::WorldClockAuthorityAdapter::ReadMetadata(
                 nlohmann::json::parse(bytes, nullptr, false), clock, clock_error)) {
             AddError(errors, clock_error);
+            return false;
+        }
+        if (ledger.header_tick() != clock.tick()) {
+            AddError(errors, world::ActiveRegionLedger::kCorruptMessage);
             return false;
         }
         if (!GroundObjectsMatchLedger(store, ledger, clock.tick(), errors))
@@ -4582,13 +5267,18 @@ bool WorldSaveService::save_metadata_and_active_regions(const std::string& bytes
     world::WorldClock clock;
     std::optional<Vec3> ambient_anchor;
     std::string error;
-    if (!world::WorldClock::from_metadata(metadata, clock, error) ||
+    if (!Game::WorldClockAuthorityAdapter::ReadMetadata(metadata, clock, error) ||
         !ReadAmbientAnchor(metadata, ambient_anchor, error)) {
         AddError(errors, error);
         return false;
     }
     if (!metadata.contains("simulationTick") && !metadata.contains("calendar")) {
         AddError(errors, "Corrupt world metadata: active regions require clock metadata.");
+        return false;
+    }
+    // Empty ledgers have no record stamps for decode to compare with the clock.
+    if (ledger.header_tick() != clock.tick()) {
+        AddError(errors, world::ActiveRegionLedger::kCorruptMessage);
         return false;
     }
     auto saved = ledger;
@@ -4629,6 +5319,65 @@ bool WorldSaveService::save_metadata_and_active_regions(const std::string& bytes
         return false;
     if (!joined)
         ledger = std::move(saved);
+    return true;
+}
+
+bool ReadWeatherSchedule(const std::filesystem::path& save_dir,
+                         std::shared_ptr<const Systems::WeatherSchedule>& schedule,
+                         std::uint64_t& tick,
+                         std::vector<std::string>* errors,
+                         const std::stop_token& stop,
+                         Vec3* anchor) {
+    nlohmann::json metadata;
+    bool missing = false;
+    SavedJsonFailure failure = SavedJsonFailure::None;
+    if (!ReadSavedJson(save_dir / "world_info.json",
+                       SavedInputLimits::kMetadataBytes,
+                       metadata,
+                       missing,
+                       true,
+                       &failure,
+                       stop) ||
+        (!missing && !AdmitMetadata(metadata))) {
+        AddError(errors,
+                 failure == SavedJsonFailure::Cancelled   ? "Saved-world validation cancelled."
+                 : failure == SavedJsonFailure::Malformed ? "Corrupt world metadata: invalid JSON."
+                 : failure == SavedJsonFailure::Unreadable
+                     ? "Corrupt world metadata: unreadable or non-regular input."
+                     : "Saved-input admission refused: unreadable or oversized world metadata.");
+        return false;
+    }
+    if (!missing) {
+        const auto error = CheckMetadataValue(metadata);
+        if (!error.empty()) {
+            AddError(errors,
+                     metadata.contains("weatherSchedule") ||
+                             metadata.contains("weatherScheduleTick") ||
+                             metadata.contains("weatherScheduleAnchor")
+                         ? "Corrupt weather schedule metadata: " + error
+                         : error);
+            return false;
+        }
+    }
+    std::shared_ptr<const Systems::WeatherSchedule> decoded;
+    std::uint64_t decoded_tick = 0;
+    Vec3 decoded_anchor(0.0f);
+    if (!missing && metadata.contains("weatherSchedule")) {
+        Systems::WeatherSchedule value;
+        if (!Systems::WeatherSchedule::Decode(
+                metadata.at("weatherSchedule").get_ref<const std::string&>(), value))
+            return false;
+        decoded = std::make_shared<const Systems::WeatherSchedule>(std::move(value));
+        decoded_tick = metadata.at("weatherScheduleTick").get<std::uint64_t>();
+        const auto& coordinates = metadata.at("weatherScheduleAnchor");
+        decoded_anchor = Vec3(coordinates.at(0).get<float>(),
+                              coordinates.at(1).get<float>(),
+                              coordinates.at(2).get<float>());
+    }
+    schedule = std::move(decoded);
+    tick = decoded_tick;
+    if (anchor)
+        *anchor = decoded_anchor;
     return true;
 }
 
@@ -4679,14 +5428,13 @@ bool WorldSaveService::read_clock_metadata(const std::filesystem::path& save_dir
         }
         if (missing)
             return true;
-        if (const auto seed_error = world::ValidateWorldSeedMetadata(metadata);
-            !seed_error.empty()) {
+        if (const auto seed_error = CheckMetadataVersionInput(metadata); !seed_error.empty()) {
             AddError(errors, seed_error);
             return false;
         }
         std::string error;
         std::optional<Vec3> anchor;
-        if (!world::WorldClock::from_metadata(metadata, clock, error) ||
+        if (!Game::WorldClockAuthorityAdapter::ReadMetadata(metadata, clock, error) ||
             !ReadAmbientAnchor(metadata, anchor, error)) {
             AddError(errors, error);
             return false;
@@ -5047,16 +5795,26 @@ bool WorldSaveService::PreparedPlantWrite::publish(const std::filesystem::path& 
     // Like ledger staging, abandoned plant copies must live outside the strict
     // region scan. Reclaim them even when the new roster is empty.
     const auto staging = save_dir / path.filename();
-    ReclaimAbandonedStaging(staging);
+    if (scope.engaged())
+        ReclaimAbandonedStaging(staging, true);
+    else
+        ReclaimAbandonedStaging(staging);
     const auto identity_path = plant_identities_path(save_dir);
     const detail::RegionFileWriteGuard identity_guard(identity_path);
-    ReclaimAbandonedStaging(save_dir / identity_path.filename());
+    ReclaimAbandonedStaging(save_dir / identity_path.filename(), true);
     // Protect both before publishing either; the index commits their binding last.
     if (auto* active = SaveTransaction::active_for(save_dir);
         active &&
         !active->protect(
             {"chunks/region/plant-entities.json", "chunks/region/plant-identities.json"}, errors))
         return false;
+    if (!m_empty && !m_identity_bytes.empty() && !FileBytesEqual(path, m_bytes)) {
+        MemberPublicationBatch publications;
+        return write_member_bytes(
+                   save_dir, "chunks/region/plant-identities.json", m_identity_bytes, errors) &&
+               WriteFileDurably(path, m_bytes, staging, errors) && publications.publish(errors) &&
+               scope.commit(errors);
+    }
     if (!m_identity_bytes.empty()) {
         if (!write_member_bytes(
                 save_dir, "chunks/region/plant-identities.json", m_identity_bytes, errors))
@@ -5096,11 +5854,6 @@ bool WorldSaveService::PreparedPlantWrite::publish(const std::filesystem::path& 
             return false;
         }
         return FlushRemovalDirectory(path, errors) && scope.commit(errors);
-    }
-    std::filesystem::create_directories(path.parent_path(), ec);
-    if (ec) {
-        AddError(errors, "failed to create plant directory: " + ec.message());
-        return false;
     }
     return WriteFileDurably(path, m_bytes, staging, errors) && scope.commit(errors);
 }
@@ -5654,6 +6407,10 @@ bool WorldSaveService::save_active_regions(world::ActiveRegionLedger& ledger,
                                            std::vector<std::string>* errors,
                                            CreatedWorldArtifacts* artifacts) {
     const SaveGuard guard;
+    if (ledger.header_tick() != clock.tick()) {
+        AddError(errors, world::ActiveRegionLedger::kCorruptMessage);
+        return false;
+    }
     bool has_ledger =
         !ledger.records().empty() || ledger.local_anchor() || ledger.next_persistent_id() != 1;
     {
@@ -5762,6 +6519,180 @@ bool WorldSaveService::save_active_regions(world::ActiveRegionLedger& ledger,
     }
 }
 
+namespace {
+bool HasIncompleteAuthority(const std::vector<std::shared_ptr<Chunk>>& chunks) {
+    return std::any_of(chunks.begin(), chunks.end(), [](const auto& chunk) {
+        return chunk && chunk->has_simulation_authority() &&
+               chunk->get_state() == ChunkState::Loading;
+    });
+}
+
+bool NeedsRegionalAuthority(AuthorityCaptureParts parts) {
+    return parts == AuthorityCaptureParts::All || parts == AuthorityCaptureParts::Composite ||
+           parts == AuthorityCaptureParts::Chunk;
+}
+
+PreparedRegionDigest PrepareRegionDigest(const std::filesystem::path& save_dir,
+                                         world::RegionKey key,
+                                         const RegionDigestInputs& inputs,
+                                         const SnapshotIndex* admitted_index);
+std::uint64_t HashRegionDigestChunks(const std::vector<std::shared_ptr<Chunk>>& chunks,
+                                     const std::string& ground_object_bytes,
+                                     const std::string& field_page_bytes);
+} // namespace
+
+AuthorityCaptureResult CaptureAuthorityHashes(const WorldStreamingState& state,
+                                              std::optional<std::uint64_t> water_sim_cursor,
+                                              const std::optional<std::string>& regional_projection,
+                                              const std::string& entity_snapshot_json,
+                                              const AuthorityRuntimeHashes& runtime,
+                                              AuthorityCaptureParts parts,
+                                              AuthoritySubHashMask requested,
+                                              AuthorityHashWork* work) try {
+    if (!IsValidSubHashMask(requested)) {
+        return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
+    }
+    if (!water_sim_cursor.has_value()) {
+        return {AuthorityCaptureStatus::MissingCursor, std::nullopt};
+    }
+    if (HasIncompleteAuthority(state.snapshot_chunks())) {
+        return {AuthorityCaptureStatus::IncompleteOwner, std::nullopt};
+    }
+    const bool want_chunk = NeedsRegionalAuthority(parts);
+    const bool want_streamed = want_chunk || parts == AuthorityCaptureParts::StreamedAndSubHashes;
+    const bool want_composite =
+        parts == AuthorityCaptureParts::All || parts == AuthorityCaptureParts::Composite;
+    const bool want_sub = parts == AuthorityCaptureParts::All ||
+                          parts == AuthorityCaptureParts::SubHashes ||
+                          parts == AuthorityCaptureParts::StreamedAndSubHashes;
+    if (!want_streamed && !want_sub) {
+        return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
+    }
+    const auto cursor = water_sim_cursor.value();
+    const std::string streamed =
+        want_streamed ? ComputeWorldStreamingStateHash(state, cursor, work) : std::string();
+    const std::string chunk =
+        want_chunk ? (regional_projection ? StableChecksum(*regional_projection) : streamed)
+                   : std::string();
+    WorldStreamingStateSubHashes sub;
+    if (want_sub) {
+        sub = ComputeWorldStreamingStateSubHashes(state, cursor, requested, work);
+        if (RequestsSubHash(requested, AuthoritySubHashMask::Entities) &&
+            !entity_snapshot_json.empty()) {
+            sub.entities = StableChecksum(entity_snapshot_json);
+        }
+        if (RequestsSubHash(requested, AuthoritySubHashMask::Wind)) {
+            sub.wind = runtime.wind;
+        }
+        if (RequestsSubHash(requested, AuthoritySubHashMask::Weather)) {
+            sub.weather = runtime.weather;
+        }
+        if (RequestsSubHash(requested, AuthoritySubHashMask::Aether)) {
+            sub.aether = runtime.aether;
+        }
+        if (RequestsSubHash(requested, AuthoritySubHashMask::AetherState)) {
+            sub.aether_state = runtime.aether_state;
+        }
+    }
+    return {AuthorityCaptureStatus::Ready,
+            AuthorityHashCapture{streamed,
+                                 chunk,
+                                 want_composite ? ComposeWorldHash(chunk,
+                                                                   runtime.wind,
+                                                                   runtime.weather,
+                                                                   runtime.aether,
+                                                                   runtime.scent,
+                                                                   runtime.ecology,
+                                                                   runtime.plant)
+                                                : std::string(),
+                                 std::move(sub)}};
+} catch (const std::exception&) {
+    return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
+}
+
+AuthorityCaptureResult CaptureAuthorityHashes(const WorldStreamingState& state,
+                                              std::optional<std::uint64_t> water_sim_cursor,
+                                              const AuthorityRegionalInputs& regional,
+                                              const std::string& entity_snapshot_json,
+                                              const AuthorityRuntimeHashes& runtime,
+                                              AuthorityCaptureParts parts,
+                                              AuthoritySubHashMask requested,
+                                              AuthorityHashWork* work) try {
+    if (!IsValidSubHashMask(requested)) {
+        return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
+    }
+    if (!water_sim_cursor.has_value()) {
+        return {AuthorityCaptureStatus::MissingCursor, std::nullopt};
+    }
+    if (!NeedsRegionalAuthority(parts)) {
+        return CaptureAuthorityHashes(state,
+                                      water_sim_cursor,
+                                      std::nullopt,
+                                      entity_snapshot_json,
+                                      runtime,
+                                      parts,
+                                      requested,
+                                      work);
+    }
+    if (HasIncompleteAuthority(state.snapshot_chunks())) {
+        return {AuthorityCaptureStatus::IncompleteOwner, std::nullopt};
+    }
+    std::optional<world::RegionKey> previous;
+    // Work is bounded by the caller's participating regions and their grouped owner inputs;
+    // there is no world inventory scan. Durable decode retains at most one prepared region.
+    for (const auto& region : regional.regions) {
+        ValidateRegionDigestKey(region.key);
+        if (previous && !(previous->x < region.key.x ||
+                          (previous->x == region.key.x && previous->z < region.key.z))) {
+            return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
+        }
+        previous = region.key;
+        if (!region.frozen_digest && (HasIncompleteAuthority(region.inputs.live) ||
+                                      HasIncompleteAuthority(region.inputs.parked))) {
+            return {AuthorityCaptureStatus::IncompleteOwner, std::nullopt};
+        }
+    }
+    // One read-ownership scope spans index admission and every region: an indexed save cannot
+    // publish between regions, so the projection folds a single publication generation.
+    const detail::SnapshotReadOwnership capture_ownership;
+    RegionDigestOperation operation(regional.save_dir, regional.require_index);
+    std::string projection =
+        "authoritative_chunks:v2:" + std::to_string(water_sim_cursor.value()) + ":";
+    for (const auto& region : regional.regions) {
+        std::uint64_t digest = 0;
+        if (region.frozen_digest.has_value()) {
+            digest = region.frozen_digest.value();
+        } else {
+            // The regional index setting is the single source of truth for every region;
+            // copy the inputs only when a region's own default disagrees with it.
+            std::optional<RegionDigestInputs> adjusted;
+            if (region.inputs.require_index != regional.require_index) {
+                adjusted = region.inputs;
+                adjusted->require_index = regional.require_index;
+            }
+            const std::optional<PreparedRegionDigest> prepared =
+                operation.prepare(region.key, adjusted ? *adjusted : region.inputs);
+            if (!prepared.has_value()) {
+                return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
+            }
+            digest = HashPreparedRegionDigest(*prepared);
+        }
+        // The checked local prepared value has been released before the next owner read.
+        projection += std::to_string(region.key.x) + "," + std::to_string(region.key.z) + ":" +
+                      std::to_string(digest) + ";";
+    }
+    return CaptureAuthorityHashes(state,
+                                  water_sim_cursor,
+                                  std::optional{std::move(projection)},
+                                  entity_snapshot_json,
+                                  runtime,
+                                  parts,
+                                  requested,
+                                  work);
+} catch (const std::exception&) {
+    return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
+}
+
 RegionDigestOperation::RegionDigestOperation(const std::filesystem::path& save_dir,
                                              bool require_index)
     : m_save_dir(save_dir)
@@ -5782,6 +6713,22 @@ RegionDigestOperation::RegionDigestOperation(const std::filesystem::path& save_d
 std::uint64_t RegionDigestOperation::digest(world::RegionKey key,
                                             const RegionDigestInputs& inputs) {
     const detail::SnapshotReadOwnership ownership;
+    const auto prepared = PrepareChunks(key, inputs);
+    return HashRegionDigestChunks(
+        prepared.chunks, inputs.ground_object_bytes, inputs.field_page_bytes);
+}
+
+PreparedRegionDigest RegionDigestOperation::prepare(world::RegionKey key,
+                                                    const RegionDigestInputs& inputs) {
+    auto prepared = PrepareChunks(key, inputs);
+    prepared.ground_object_bytes = inputs.ground_object_bytes;
+    prepared.field_page_bytes = inputs.field_page_bytes;
+    return prepared;
+}
+
+PreparedRegionDigest RegionDigestOperation::PrepareChunks(world::RegionKey key,
+                                                          const RegionDigestInputs& inputs) {
+    const detail::SnapshotReadOwnership ownership;
     const auto revision = PublicationRevision().load(std::memory_order_relaxed);
     if (!m_save_dir.empty() && revision != m_publication_revision) {
         WorldSaveService::SaveFormat format;
@@ -5794,7 +6741,7 @@ std::uint64_t RegionDigestOperation::digest(world::RegionKey key,
         m_publication_revision = revision;
     }
     m_input_items += inputs.live.size() + inputs.parked.size() + inputs.durable.size();
-    return WorldSaveService::region_simulation_digest(m_save_dir, key, inputs, &m_index);
+    return PrepareRegionDigest(m_save_dir, key, inputs, &m_index);
 }
 
 namespace {
@@ -5838,17 +6785,29 @@ struct DigestAuthorityCache {
         std::array<std::uint64_t, 5> membership;
         std::vector<std::shared_ptr<Chunk>> chunks;
         std::size_t bytes = 0;
+        bool require_region = false;
     };
     std::uint64_t revision = 0;
     std::size_t bytes = 0;
     std::map<std::filesystem::path, Entry> regions;
 };
 
+bool ReadAuthoritativeRegionChunks(const std::filesystem::path& region_file,
+                                   int min_chunk_x,
+                                   int max_chunk_x,
+                                   int min_chunk_z,
+                                   int max_chunk_z,
+                                   std::vector<std::shared_ptr<Chunk>>& out_chunks,
+                                   std::vector<std::string>* errors,
+                                   const SnapshotIndex* admitted_index,
+                                   bool missing_allowed);
+
 bool ReadDigestAuthority(const std::filesystem::path& save_dir,
                          const world::RegionKey& key,
                          std::vector<std::shared_ptr<Chunk>>& chunks,
                          std::vector<std::string>* errors,
-                         const SnapshotIndex* admitted_index) {
+                         const SnapshotIndex* admitted_index,
+                         bool require_region) {
     static thread_local DigestAuthorityCache cache;
     constexpr std::size_t kMaxRegions = 16;
     constexpr std::size_t kMaxBytes = std::size_t{256} * 1024 * 1024;
@@ -5863,7 +6822,8 @@ bool ReadDigestAuthority(const std::filesystem::path& save_dir,
     const auto membership = DigestMembership(admitted_index, key);
     if (const auto found = cache.regions.find(path); found != cache.regions.end()) {
         if (versioned && found->second.versions == versions &&
-            found->second.membership == membership) {
+            found->second.membership == membership &&
+            found->second.require_region == require_region) {
             chunks = found->second.chunks;
             return true;
         }
@@ -5871,14 +6831,15 @@ bool ReadDigestAuthority(const std::filesystem::path& save_dir,
         cache.regions.erase(found);
     }
     constexpr auto span = WorldSaveService::kRegionChunkSpan;
-    if (!WorldSaveService::read_authoritative_region_chunks(path,
-                                                            key.x * span,
-                                                            key.x * span + span - 1,
-                                                            key.z * span,
-                                                            key.z * span + span - 1,
-                                                            chunks,
-                                                            errors,
-                                                            admitted_index))
+    if (!ReadAuthoritativeRegionChunks(path,
+                                       key.x * span,
+                                       key.x * span + span - 1,
+                                       key.z * span,
+                                       key.z * span + span - 1,
+                                       chunks,
+                                       errors,
+                                       admitted_index,
+                                       !require_region))
         return false;
     DigestVersions after{};
     if (!versioned || !ReadDigestVersions(save_dir, path, after) || versions != after)
@@ -5894,33 +6855,53 @@ bool ReadDigestAuthority(const std::filesystem::path& save_dir,
         cache.regions.erase(cache.regions.begin());
     }
     cache.bytes += bytes;
-    cache.regions.emplace(path, DigestAuthorityCache::Entry{versions, membership, chunks, bytes});
+    cache.regions.emplace(
+        path, DigestAuthorityCache::Entry{versions, membership, chunks, bytes, require_region});
     return true;
 }
 } // namespace
 
-std::uint64_t WorldSaveService::region_simulation_digest(const std::filesystem::path& save_dir,
-                                                         world::RegionKey key,
-                                                         const RegionDigestInputs& inputs,
-                                                         const SnapshotIndex* admitted_index) {
+namespace {
+PreparedRegionDigest PrepareRegionDigest(const std::filesystem::path& save_dir,
+                                         world::RegionKey key,
+                                         const RegionDigestInputs& inputs,
+                                         const SnapshotIndex* admitted_index) {
     const detail::SnapshotReadOwnership ownership;
     ValidateRegionDigestKey(key);
+    // A known durable participant must be read even for legacy saves without an index.
+    // Regions with only live or parked owners may legitimately have no file yet.
+    const bool require_region =
+        std::any_of(inputs.durable.begin(), inputs.durable.end(), [&key](const IVec3& coords) {
+            int rx = 0, rz = 0;
+            WorldSaveService::region_coords_for_chunk(coords, rx, rz);
+            return rx == key.x && rz == key.z;
+        });
+    if (require_region && save_dir.empty())
+        throw std::runtime_error("Cannot read durable region records without a save directory");
     WorldStreamingState region;
-    // Filtering precedes insertion: a live pristine or Loading chunk must not shadow a durable
-    // edited record with the same id. insert_chunk preserves the first record per id.
+    // A pending migration retirement shadows its old durable water until commit.
+    // Terrain-only Loading caches still cannot shadow edited records.
+    // insert_chunk preserves the first record per id.
     const auto qualifies = [&key](const std::shared_ptr<Chunk>& chunk) {
-        if (!chunk || !chunk->has_simulation_authority())
+        if (!chunk || (!chunk->has_simulation_authority() && !IsLegacyWaterRetirement(*chunk)))
             return false;
         int rx = 0, rz = 0;
-        region_coords_for_chunk(chunk->get_coords(), rx, rz);
+        WorldSaveService::region_coords_for_chunk(chunk->get_coords(), rx, rz);
         return rx == key.x && rz == key.z;
     };
+    const auto readable_projection = [](const Chunk& chunk) {
+        // In-place terrain backfill never writes water. Its owned water and
+        // pending retirement remain visible without reading worker terrain.
+        return chunk.get_state() != ChunkState::Loading ||
+               (!chunk.has_terrain_authority() &&
+                (chunk.has_water_authority() || chunk.has_pending_water_retirement()));
+    };
     for (const auto& chunk : inputs.live) {
-        if (qualifies(chunk) && chunk->get_state() != ChunkState::Loading)
+        if (qualifies(chunk) && readable_projection(*chunk))
             region.insert_chunk(chunk);
     }
     for (const auto& chunk : inputs.parked) {
-        if (qualifies(chunk) && chunk->get_state() != ChunkState::Loading)
+        if (qualifies(chunk) && readable_projection(*chunk))
             region.insert_chunk(chunk);
     }
     if (!save_dir.empty()) {
@@ -5929,7 +6910,8 @@ std::uint64_t WorldSaveService::region_simulation_digest(const std::filesystem::
             throw std::runtime_error("inconsistent snapshot: index missing");
         std::vector<std::shared_ptr<Chunk>> durable_chunks;
         std::vector<std::string> errors;
-        if (!ReadDigestAuthority(save_dir, key, durable_chunks, &errors, admitted_index))
+        if (!ReadDigestAuthority(
+                save_dir, key, durable_chunks, &errors, admitted_index, require_region))
             throw std::runtime_error(errors.empty() ? "Cannot read durable region records"
                                                     : errors.front());
         for (const auto& chunk : durable_chunks) {
@@ -5938,12 +6920,49 @@ std::uint64_t WorldSaveService::region_simulation_digest(const std::filesystem::
                 region.insert_chunk(chunk);
         }
     }
-    std::string composed = ComputeRegionContentHash(region);
-    if (!inputs.ground_object_bytes.empty())
-        composed = StableChecksum(composed + "|ground:" + inputs.ground_object_bytes);
-    if (!inputs.field_page_bytes.empty())
-        composed = StableChecksum(composed + "|pages:" + inputs.field_page_bytes);
+    auto chunks = region.snapshot_chunks();
+    std::sort(chunks.begin(), chunks.end(), [](const auto& lhs, const auto& rhs) {
+        return lhs->get_id() < rhs->get_id();
+    });
+    return {.chunks = std::move(chunks), .ground_object_bytes = {}, .field_page_bytes = {}};
+}
+} // namespace
+
+namespace {
+std::uint64_t HashRegionDigestChunks(const std::vector<std::shared_ptr<Chunk>>& chunks,
+                                     const std::string& ground_object_bytes,
+                                     const std::string& field_page_bytes) {
+    RegionContentHasher hasher;
+    for (const auto& chunk : chunks) {
+        hasher.append(*chunk);
+    }
+    std::ostringstream stream;
+    stream << std::hex << std::setw(16) << std::setfill('0') << hasher.value();
+    std::string composed = stream.str();
+    if (!ground_object_bytes.empty()) {
+        composed = StableChecksum(composed + "|ground:" + ground_object_bytes);
+    }
+    if (!field_page_bytes.empty()) {
+        composed = StableChecksum(composed + "|pages:" + field_page_bytes);
+    }
     return std::stoull(composed, nullptr, 16);
+}
+
+} // namespace
+
+std::uint64_t HashPreparedRegionDigest(const PreparedRegionDigest& prepared) {
+    return HashRegionDigestChunks(
+        prepared.chunks, prepared.ground_object_bytes, prepared.field_page_bytes);
+}
+
+std::uint64_t WorldSaveService::region_simulation_digest(const std::filesystem::path& save_dir,
+                                                         world::RegionKey key,
+                                                         const RegionDigestInputs& inputs,
+                                                         const SnapshotIndex* admitted_index) {
+    const detail::SnapshotReadOwnership ownership;
+    const auto prepared = PrepareRegionDigest(save_dir, key, inputs, admitted_index);
+    return HashRegionDigestChunks(
+        prepared.chunks, inputs.ground_object_bytes, inputs.field_page_bytes);
 }
 
 std::uint64_t
@@ -6121,6 +7140,28 @@ bool WorldSaveService::validate_save(const std::filesystem::path& save_dir,
     return diagnostics.empty();
 }
 
+bool WorldSaveService::inspect_save(const std::filesystem::path& save_dir,
+                                    std::vector<std::string>* errors,
+                                    const std::stop_token& stop,
+                                    bool* payloads_verified) {
+    WorldStreamingState state;
+    std::vector<std::string> diagnostics;
+    const std::unordered_set<ChunkID> retain_none;
+    WorldSaveService{}.load_world_impl(state,
+                                       save_dir,
+                                       diagnostics,
+                                       stop,
+                                       &retain_none,
+                                       false,
+                                       nullptr,
+                                       nullptr,
+                                       true,
+                                       payloads_verified);
+    for (const auto& message : diagnostics)
+        AddError(errors, message);
+    return diagnostics.empty();
+}
+
 bool WorldSaveService::read_container_records(const std::filesystem::path& region_file,
                                               std::vector<ContainerRecord>& out_records,
                                               std::vector<std::string>* errors) {
@@ -6177,15 +7218,16 @@ bool WorldSaveService::read_region_chunks(const std::filesystem::path& region_fi
     return true;
 }
 
-bool WorldSaveService::read_authoritative_region_chunks(
-    const std::filesystem::path& region_file,
-    int min_chunk_x,
-    int max_chunk_x,
-    int min_chunk_z,
-    int max_chunk_z,
-    std::vector<std::shared_ptr<Chunk>>& out_chunks,
-    std::vector<std::string>* errors,
-    const SnapshotIndex* admitted_index) {
+namespace {
+bool ReadAuthoritativeRegionChunks(const std::filesystem::path& region_file,
+                                   int min_chunk_x,
+                                   int max_chunk_x,
+                                   int min_chunk_z,
+                                   int max_chunk_z,
+                                   std::vector<std::shared_ptr<Chunk>>& out_chunks,
+                                   std::vector<std::string>* errors,
+                                   const SnapshotIndex* admitted_index,
+                                   bool missing_allowed) {
     const detail::SnapshotReadOwnership ownership;
     out_chunks.clear();
     if (min_chunk_x > max_chunk_x || min_chunk_z > max_chunk_z) {
@@ -6194,7 +7236,7 @@ bool WorldSaveService::read_authoritative_region_chunks(
     }
     bool strict_water = false;
     std::vector<RegionRecord> raw_records;
-    if (!ReadRegionFile(region_file, raw_records, errors, {}, true) ||
+    if (!ReadRegionFile(region_file, raw_records, errors, {}, missing_allowed) ||
         !VerifyRegionMembership(region_file, raw_records, errors, admitted_index, &strict_water)) {
         return false;
     }
@@ -6239,6 +7281,27 @@ bool WorldSaveService::read_authoritative_region_chunks(
                   return lhs->get_id() < rhs->get_id();
               });
     return true;
+}
+} // namespace
+
+bool WorldSaveService::read_authoritative_region_chunks(
+    const std::filesystem::path& region_file,
+    int min_chunk_x,
+    int max_chunk_x,
+    int min_chunk_z,
+    int max_chunk_z,
+    std::vector<std::shared_ptr<Chunk>>& out_chunks,
+    std::vector<std::string>* errors,
+    const SnapshotIndex* admitted_index) {
+    return ReadAuthoritativeRegionChunks(region_file,
+                                         min_chunk_x,
+                                         max_chunk_x,
+                                         min_chunk_z,
+                                         max_chunk_z,
+                                         out_chunks,
+                                         errors,
+                                         admitted_index,
+                                         true);
 }
 
 bool WorldSaveService::upsert_container_records(const std::filesystem::path& region_file,
@@ -6296,7 +7359,7 @@ bool WorldSaveService::upsert_container_records(const SaveOwnership&,
             raw.id = record.id;
             raw.lod_level = record.lod_level;
             raw.flags = record.flags;
-            if (!CompressPayload(record.payload, raw, errors)) {
+            if (!CompressPayload(record.payload, raw, errors, SaveWork().bytes_compressed)) {
                 return false;
             }
             const auto existing = record_index.find({raw.lod_level, raw.id});
@@ -6314,11 +7377,9 @@ bool WorldSaveService::upsert_container_records(const SaveOwnership&,
         if (!AdmitRegionWrite(raw_records, errors))
             return false;
         if (!changed) {
-            ReclaimAbandonedStaging(region_staging_path(region_file));
+            ReclaimAbandonedStaging(region_staging_path(region_file), true);
             return !scope || scope->commit(errors);
         }
-        if (!parent.empty())
-            std::filesystem::create_directories(parent);
         return WriteRegionFile(region_file, raw_records, errors) &&
                (!scope || scope->commit(errors));
     } catch (const std::exception& e) {
@@ -6334,9 +7395,11 @@ std::atomic<std::uint64_t>& DecodeCounter() {
 }
 } // namespace
 
-std::uint64_t WorldSaveService::decode_count_for_testing() {
+namespace detail {
+std::uint64_t decode_count_for_testing() {
     return DecodeCounter().load(std::memory_order_acquire);
 }
+} // namespace detail
 
 std::uint64_t WorldSaveService::record_compression_count_for_testing() {
     return RecordCompressionCounter().load(std::memory_order_relaxed);
@@ -6344,6 +7407,10 @@ std::uint64_t WorldSaveService::record_compression_count_for_testing() {
 
 std::uint64_t WorldSaveService::chunk_record_decode_count_for_testing() {
     return ChunkRecordDecodeCounter().load(std::memory_order_acquire);
+}
+
+SaveWorkCounts WorldSaveService::work_counts() {
+    return SaveWork();
 }
 
 std::uint64_t WorldSaveService::region_fingerprint_count_for_testing() {
@@ -6393,7 +7460,7 @@ bool WorldSaveService::audit_admitted_chunk_records_for_testing(
         const ChunkRecordFacts decoded = DecodedChunkRecordFacts(*chunk);
         if (admitted->coords != decoded.coords || admitted->lattice_ok != decoded.lattice_ok ||
             admitted->loaded_or_edited != decoded.loaded_or_edited ||
-            admitted->strict_water != water_valid)
+            admitted->strict_water != water_valid || admitted->water_owned != decoded.water_owned)
             ++audit.mismatched;
     }
     return true;
@@ -6410,6 +7477,9 @@ bool WorldSaveService::durable_flush_directory(const std::filesystem::path& dire
     (void)errors;
     return true;
 #else
+    if (detail::DirectoryFlushBatch::defer(directory))
+        return true;
+    ++DurabilityCounters().directory_flushes;
     int flags = O_RDONLY;
 #if defined(O_DIRECTORY)
     flags |= O_DIRECTORY;
@@ -6457,6 +7527,10 @@ bool WorldSaveService::durable_write_file(const std::filesystem::path& destinati
                                 nullptr,
                                 published_identity))
         return false;
+    if (!CreatePayloadDirectory(destination, errors)) {
+        RemoveTemporaryFile(temp);
+        return false;
+    }
     if (!ReplaceMember(temp, destination, errors)) {
         RemoveTemporaryFile(temp);
         return false;
@@ -6468,10 +7542,21 @@ bool WorldSaveService::append_journal_record(const std::filesystem::path& path,
                                              const std::string& record,
                                              ArtifactIdentity& expected,
                                              std::vector<std::string>* errors,
-                                             std::size_t rollback_reserve) {
+                                             std::size_t rollback_reserve,
+                                             detail::NamespaceFlushObservation* observation,
+                                             std::array<std::uint64_t, 8>* version,
+                                             const std::string* expected_bytes) {
+    ++DurabilityCounters().journal_appends;
     const SaveOwnership ownership;
+    const auto expected_version = version ? *version : SavedInputFile::Version{};
+    if (version)
+        *version = {};
+    if (observation)
+        *observation = {};
     if (record.empty() || record.back() != '\n' || rollback_reserve > kMaxSnapshotIndexBytes ||
-        record.size() > kMaxSnapshotIndexBytes - rollback_reserve) {
+        record.size() > kMaxSnapshotIndexBytes - rollback_reserve ||
+        (expected_bytes && expected_bytes->size() > kMaxSnapshotIndexBytes) ||
+        (expected_version != SavedInputFile::Version{} && !expected_bytes)) {
         AddError(errors, "invalid snapshot journal record");
         return false;
     }
@@ -6645,7 +7730,23 @@ bool WorldSaveService::append_journal_record(const std::filesystem::path& path,
             throw;
         }
     };
+    if (ok && expected_version != SavedInputFile::Version{}) {
+        SavedInputFile::Version current{};
+        ok = SavedInputFile::native_version(file, current) && current == expected_version;
+    }
     ok = ok && size <= kMaxSnapshotIndexBytes;
+    // Metadata can remain identical across an immediate same-size rewrite on
+    // ext4, tmpfs or NTFS. Compare every cached byte on this writable handle;
+    // the fixed 64 KiB buffer and 16 MiB control limit bound work and storage.
+    if (expected_bytes) {
+        ok = ok && size == expected_bytes->size();
+        for (std::size_t offset = 0; ok && offset < expected_bytes->size();) {
+            const auto count = std::min(tail.size(), expected_bytes->size() - offset);
+            ok = read_tail(offset, count) &&
+                 std::memcmp(tail.data(), expected_bytes->data() + offset, count) == 0;
+            offset += count;
+        }
+    }
     std::uint64_t published = 0;
     if (ok && size != 0) {
         ok = read_tail(size - 1, 1);
@@ -6675,18 +7776,83 @@ bool WorldSaveService::append_journal_record(const std::filesystem::path& path,
             report("crash-record-tail-truncated");
     }
     ok = ok && seek(published);
-    // Publish the delimiter only after the body is durable. A torn write can
-    // therefore discard only this record, whose mutation has not started.
-    ok = ok && write_bytes(record.data(), record.size() - 1) && flush();
-    if (ok)
-        report("crash-record-body-flushed");
-    ok = ok && write_bytes("\n", 1) && flush();
+    // A batch contains the same single-entry lines as separate appends. Before
+    // any dependent mutation, one flush makes the entire batch durable. A torn
+    // append exposes only complete prefix lines and an ignored partial tail.
+    const bool batch = record.find('\n') != record.size() - 1;
+    if (batch) {
+        ok = ok && write_bytes(record.data(), record.size()) && flush();
+        if (ok)
+            report("crash-record-body-flushed");
+    } else {
+        // Receipt/recovery callers retain their delimiter publication barrier.
+        ok = ok && write_bytes(record.data(), record.size() - 1) && flush();
+        if (ok)
+            report("crash-record-body-flushed");
+        ok = ok && write_bytes("\n", 1) && flush();
+    }
+    detail::NamespaceFlushObservation completed_flush{};
+    if (ok && observation) {
+        completed_flush.succeeded = true;
+#if defined(_WIN32)
+        // Query the SAME verified handle as FlushFileBuffers above. A local GUID
+        // excludes remote NTFS reports and survives drive-letter remounts.
+        completed_flush.stable_volume = detail::VolumeIdentityFromHandle(file);
+        // The filesystem name has its own fixed bound, independent of volume labels.
+        std::array<wchar_t, 64> filesystem_name{};
+        DWORD serial = 0;
+        if (completed_flush.stable_volume.known() &&
+            ::GetVolumeInformationByHandleW(file,
+                                            nullptr,
+                                            0,
+                                            &serial,
+                                            nullptr,
+                                            nullptr,
+                                            filesystem_name.data(),
+                                            static_cast<DWORD>(filesystem_name.size())) &&
+            serial == actual.front()) {
+            completed_flush.volume_known = true;
+            completed_flush.volume = serial;
+            completed_flush.ntfs = std::wstring_view(filesystem_name.data()) == L"NTFS";
+        }
+#else
+        completed_flush.volume_known = true;
+        completed_flush.volume = actual.front();
+        completed_flush.stable_volume = {.words = {actual.front(), 1}};
+#endif
+    }
+    SavedInputFile::Version appended_version{};
+#if defined(_WIN32)
+    // Last-write times can settle at the last writer close. Bind a non-writing
+    // handle to the same object first, then query it after that close, never by path.
+    const HANDLE version_file =
+        ok && version ? ::ReOpenFile(file,
+                                     FILE_READ_ATTRIBUTES,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     FILE_FLAG_OPEN_REPARSE_POINT)
+                      : INVALID_HANDLE_VALUE;
+#else
+    if (ok && version && !SavedInputFile::native_version(file, appended_version))
+        appended_version = {};
+#endif
     const bool closed = close();
+#if defined(_WIN32)
+    if (version_file != INVALID_HANDLE_VALUE) {
+        if (ok && closed && !SavedInputFile::native_version(version_file, appended_version))
+            appended_version = {};
+        if (!::CloseHandle(version_file))
+            appended_version = {};
+    }
+#endif
     if (!ok || !closed) {
         AddError(errors, "snapshot journal append failed or exceeded control byte limit");
         return false;
     }
     report_snapshot_step("crash-record-published", path);
+    if (observation)
+        *observation = completed_flush;
+    if (version)
+        *version = appended_version;
     return true;
 }
 
@@ -6694,13 +7860,18 @@ bool WorldSaveService::artifact_identity(const std::filesystem::path& path,
                                          ArtifactIdentity& result,
                                          bool& missing,
                                          bool directory,
-                                         unsigned max_links) {
+                                         unsigned max_links,
+                                         detail::StableVolumeIdentity* stable_volume) {
     result = {};
+    if (stable_volume)
+        *stable_volume = {};
     missing = false;
     StagingFile bound(path, directory ? StagingFile::Mode::Directory : StagingFile::Mode::Inspect);
     StagingIdentity identity{};
     if (bound.identity(identity, directory, max_links)) {
         std::copy_n(identity.begin(), result.size(), result.begin());
+        if (stable_volume)
+            *stable_volume = bound.stable_volume();
         return true;
     }
     std::error_code error;
@@ -6725,11 +7896,113 @@ bool WorldSaveService::artifact_version(const std::filesystem::path& path,
     return missing;
 }
 
+bool WorldSaveService::retain_owned_directory(const std::filesystem::path& source,
+                                              const std::filesystem::path& destination,
+                                              const ArtifactIdentity& expected,
+                                              const ArtifactIdentity& expected_parent,
+                                              std::vector<std::string>* errors) {
+    const SaveOwnership ownership;
+    const auto publish = LockPublication(source);
+    const auto name = destination.filename();
+    // Receipt carrier components bound this sibling name to at most 128 units.
+    if (source.parent_path() != destination.parent_path() || name.empty() ||
+        name.native().size() > 128 || name == "." || name == "..")
+        return false;
+#if defined(_WIN32)
+    const auto open_directory = [](const std::filesystem::path& path, DWORD access) {
+        return ::CreateFileW(path.c_str(),
+                             access | FILE_READ_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             nullptr,
+                             OPEN_EXISTING,
+                             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                             nullptr);
+    };
+    const Filesystem::NativeFileOwner parent(open_directory(source.parent_path(), 0));
+    const auto matches = [](HANDLE file, const ArtifactIdentity& identity) {
+        BY_HANDLE_FILE_INFORMATION info{};
+        return file != INVALID_HANDLE_VALUE && ::GetFileType(file) == FILE_TYPE_DISK &&
+               ::GetFileInformationByHandle(file, &info) &&
+               (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+               (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+               ArtifactIdentity{
+                   info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow} == identity;
+    };
+    if (!matches(parent.get(), expected_parent))
+        return false;
+    const Filesystem::NativeFileOwner directory(
+        open_directory(Detail::WindowsPublicationPath(parent.get()) / source.filename(), DELETE));
+    if (!matches(directory.get(), expected))
+        return false;
+    // Rename the verified handle relative to the pinned parent. No path reopen,
+    // replacement, or deletion occurs, including when stable metadata is unknown.
+    alignas(FILE_RENAME_INFO) std::array<std::byte, sizeof(FILE_RENAME_INFO) + 256> storage{};
+    auto* rename_info = reinterpret_cast<FILE_RENAME_INFO*>(storage.data());
+    rename_info->ReplaceIfExists = FALSE;
+    rename_info->RootDirectory = parent.get();
+    rename_info->FileNameLength = static_cast<DWORD>(name.native().size() * sizeof(wchar_t));
+    std::memcpy(rename_info->FileName, name.c_str(), rename_info->FileNameLength);
+    if (!::SetFileInformationByHandle(
+            directory.get(),
+            FileRenameInfo,
+            rename_info,
+            static_cast<DWORD>(offsetof(FILE_RENAME_INFO, FileName) + rename_info->FileNameLength)))
+        return false;
+#else
+    const Filesystem::NativeFileOwner parent(
+        ::open(source.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    const Filesystem::NativeFileOwner directory(::openat(
+        parent.get(), source.filename().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    const auto matches = [](int file, const ArtifactIdentity& identity) {
+        struct stat info {};
+        return file >= 0 && ::fstat(file, &info) == 0 && S_ISDIR(info.st_mode) &&
+               ArtifactIdentity{static_cast<std::uint64_t>(info.st_dev),
+                                static_cast<std::uint64_t>(info.st_ino),
+                                0} == identity;
+    };
+    if (!matches(parent.get(), expected_parent) || !matches(directory.get(), expected) ||
+        Detail::RenameWithoutReplacement(
+            parent.get(), source.filename().c_str(), parent.get(), name.c_str()) != 0)
+        return false;
+    // The destination is the inventoried quarantine. Check the moved entry
+    // before admitting a writer; a substituted entry is restored, never unlinked.
+    struct stat moved {};
+    if (::fstatat(parent.get(), name.c_str(), &moved, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !S_ISDIR(moved.st_mode) ||
+        ArtifactIdentity{static_cast<std::uint64_t>(moved.st_dev),
+                         static_cast<std::uint64_t>(moved.st_ino),
+                         0} != expected) {
+        (void)Detail::RenameWithoutReplacement(
+            parent.get(), name.c_str(), parent.get(), source.filename().c_str());
+        return false;
+    }
+    ++DurabilityCounters().directory_flushes;
+    int flushed = 0;
+    do {
+        flushed = ::fsync(parent.get());
+    } while (flushed != 0 && errno == EINTR);
+    if (flushed != 0) {
+        AddError(errors, "cannot flush retained journal parent");
+        return false;
+    }
+#endif
+    (void)errors;
+    PublicationRevision().fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 bool WorldSaveService::remove_owned_entry(const std::filesystem::path& path,
                                           const ArtifactIdentity& expected,
                                           std::vector<std::string>* errors,
                                           bool directory,
-                                          const BoundPublicationStage* stage) {
+                                          const BoundPublicationStage* stage,
+                                          const detail::StableVolumeIdentity* stable_volume) {
+#if defined(_WIN32)
+    if (stable_volume && !stable_volume->known()) {
+        AddError(errors, "snapshot artifact stable volume unknown");
+        return false;
+    }
+#endif
     const SaveOwnership ownership;
     const auto publish = LockPublication(path);
     PublicationRevision().fetch_add(1, std::memory_order_relaxed);
@@ -6737,7 +8010,8 @@ bool WorldSaveService::remove_owned_entry(const std::filesystem::path& path,
     StagingIdentity identity{};
     if (!bound.identity(identity, directory, std::numeric_limits<unsigned>::max()) ||
         !std::equal(expected.begin(), expected.end(), identity.begin()) ||
-        !bound.remove_bound(directory, stage)) {
+        (stable_volume && stable_volume->known() && bound.stable_volume() != *stable_volume) ||
+        !bound.remove_bound(directory, stage, stable_volume)) {
         AddError(errors,
                  "snapshot artifact ownership changed: " + Filesystem::GenericUtf8PathString(path));
         return false;
@@ -6764,21 +8038,74 @@ bool WorldSaveService::publish_restoration(const std::filesystem::path& temp,
                                            const ArtifactIdentity& incoming,
                                            std::vector<std::string>* errors,
                                            const BoundPublicationStage* source_stage,
-                                           const BoundPublicationStage* retired_stage) {
+                                           const BoundPublicationStage* retired_stage,
+                                           const detail::StableVolumeIdentity* retired_volume) {
     const SaveOwnership ownership;
     report_snapshot_step("before-replace", destination);
     PublicationRevision().fetch_add(1, std::memory_order_relaxed);
     {
         const auto publication = LockPublication(destination);
-        if (!PublishProtectedMember(
-                temp, destination, expected, incoming, errors, source_stage, retired_stage))
+        if (!PublishProtectedMember(temp,
+                                    destination,
+                                    expected,
+                                    incoming,
+                                    errors,
+                                    source_stage,
+                                    retired_stage,
+                                    retired_volume))
             return false;
     }
-    if (!durable_flush_directory(destination.parent_path(), errors) ||
-        (temp.parent_path() != destination.parent_path() &&
-         !durable_flush_directory(temp.parent_path(), errors)))
+    if (!complete_restoration(destination,
+                              incoming,
+                              {destination.parent_path(),
+                               temp.parent_path(),
+                               source_stage ? source_stage->directory : std::filesystem::path{},
+                               retired_stage ? retired_stage->directory : std::filesystem::path{}},
+                              errors))
         return false;
     report_snapshot_step("after-replace", destination);
+    return true;
+}
+
+bool WorldSaveService::complete_restoration(const std::filesystem::path& destination,
+                                            const ArtifactIdentity& expected,
+                                            const std::array<std::filesystem::path, 4>& parents,
+                                            std::vector<std::string>* errors,
+                                            unsigned max_links) {
+    const SaveOwnership ownership;
+    const auto publication = LockPublication(destination);
+    struct Operations {
+        StagingFile file;
+        std::vector<std::string>* diagnostics;
+        unsigned allowed_links;
+
+        bool bind(const ArtifactIdentity& identity) {
+            file.open(StagingFile::Mode::Complete);
+            StagingIdentity actual{};
+            return identity != ArtifactIdentity{} && file.identity(actual, false, allowed_links) &&
+                   std::equal(identity.begin(), identity.end(), actual.begin());
+        }
+        bool flush_file() const {
+            return file.flush();
+        }
+        bool close_file() {
+            return file.close();
+        }
+        bool flush_parent(const std::filesystem::path& parent) const {
+            return WorldSaveService::durable_flush_directory(parent, diagnostics);
+        }
+    } operations{StagingFile(destination, StagingFile::Mode::Deferred), errors, max_links};
+#if defined(_WIN32)
+    constexpr bool flush_file = true;
+#else
+    constexpr bool flush_file = false;
+#endif
+    if (!detail::CompleteRestoration<flush_file>(operations, expected, parents)) {
+        AddError(errors,
+                 "cannot complete owned snapshot restoration: " +
+                     Filesystem::GenericUtf8PathString(destination));
+        return false;
+    }
     return true;
 }
 
@@ -6790,6 +8117,20 @@ bool WorldSaveService::durable_remove(const std::filesystem::path& path,
     const auto publish = LockPublication(path);
     if (!AllowPublication(path, true, errors))
         return false;
+    ArtifactIdentity expected_identity{}, incoming_identity{};
+    if (SaveTransaction::publication_identity(path, expected_identity, incoming_identity)) {
+        report_snapshot_step("before-delete", path);
+        PublicationRevision().fetch_add(1, std::memory_order_relaxed);
+        if (!SaveTransaction::check_publication_target(path, errors))
+            return false;
+        if (ActiveFacts() != nullptr)
+            ActiveFacts()->invalidate_presence_facts();
+        const auto completed = SaveTransaction::complete_owned_removal(path, errors);
+        if (!completed.has_value() || !*completed)
+            return false;
+        report_snapshot_step("after-delete", path);
+        return true;
+    }
     StagingFile retained(path, StagingFile::Mode::Inspect);
     StagingIdentity expected{};
     if (!retained.identity(expected)) {
@@ -6913,7 +8254,7 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
                 world::ActiveRegionLedger ledger;
                 world::WorldClock clock;
                 if (load_active_regions(ledger, save_dir, &diagnostics) &&
-                    world::WorldClock::from_metadata(document, clock, error) &&
+                    Game::WorldClockAuthorityAdapter::ReadMetadata(document, clock, error) &&
                     ledger.header_tick() > clock.tick()) {
                     error = world::ActiveRegionLedger::kCorruptMessage;
                     return false;
@@ -7053,14 +8394,13 @@ bool WorldSaveService::write_member_bytes(const std::filesystem::path& save_dir,
     if (!scope.ok())
         return false;
     const std::filesystem::path destination = save_dir / relative;
-    ReclaimAbandonedStaging(scope.engaged() ? save_dir / destination.filename() : destination);
+    ReclaimAbandonedStaging(scope.engaged() ? save_dir / destination.filename() : destination,
+                            true);
     if (FileBytesEqual(destination, bytes))
         return scope.commit(errors);
     if (auto* transaction = SaveTransaction::active_for(save_dir);
         transaction && !transaction->protect({relative}, errors))
         return false;
-    std::error_code ec;
-    std::filesystem::create_directories(destination.parent_path(), ec);
     // Before registration, staging must be outside every strict save inventory.
     const auto staging = scope.engaged() ? save_dir / destination.filename() : destination;
     return durable_write_file(destination, bytes, errors, staging) && scope.commit(errors);
@@ -7096,17 +8436,6 @@ bool WriteFileDurably(const std::filesystem::path& destination,
                       FileIdentity* published_identity,
                       CreatedWorldArtifacts* artifacts) {
     // Callers hold SaveGuard and reclaim staging before reaching this helper.
-    std::error_code directory_error;
-    if (!artifacts && destination.has_parent_path()) {
-        std::filesystem::create_directories(destination.parent_path(), directory_error);
-    }
-    if (directory_error) {
-        AddError(errors,
-                 "cannot create directory " +
-                     Filesystem::GenericUtf8PathString(destination.parent_path()) + ": " +
-                     directory_error.message());
-        return false;
-    }
     if (artifacts)
         artifacts->reserve_file(destination);
     std::filesystem::path temp_path;
@@ -7125,6 +8454,10 @@ bool WriteFileDurably(const std::filesystem::path& destination,
         AddError(errors,
                  "file replacement interrupted by test seam before replacing: " +
                      Filesystem::GenericUtf8PathString(destination));
+        return false;
+    }
+    if (!artifacts && !CreatePayloadDirectory(destination, errors)) {
+        RemoveTemporaryFile(temp_path, artifacts);
         return false;
     }
     if (!ReplaceMember(temp_path, destination, errors, artifacts)) {
@@ -7361,6 +8694,15 @@ bool RecoverReplayPair(const std::filesystem::path& directory) {
         // when an occupant actually exists (an empty old trace is still undone).
         const bool restored =
             old_trace != PairIdentity{} && trace_identity != PairIdentity{} && trace_bytes == undo;
+        // This caller also retries a restoration through matching bytes. Repeat completion
+        // before retiring its undo journal, including a prior post-publication flush failure.
+        if (old_trace != PairIdentity{} && (trace_identity == old_trace || restored) &&
+            !WorldSaveService::complete_restoration(companion,
+                                                    trace_identity,
+                                                    {directory, directory, {}, {}},
+                                                    nullptr,
+                                                    std::numeric_limits<unsigned>::max()))
+            return false;
         if (trace_identity != old_trace && !restored) {
             if (trace_identity != new_trace && trace_identity != PairIdentity{})
                 return false;
@@ -7406,17 +8748,18 @@ struct ReplayPairReadGuard::State {
         const auto name =
             L"Global\\Luminumbra.ReplayPair." + std::to_wstring(info.dwVolumeSerialNumber) + L"." +
             std::to_wstring(info.nFileIndexHigh) + L"." + std::to_wstring(info.nFileIndexLow);
-        handle = ::CreateMutexW(nullptr, FALSE, name.c_str());
-        if (!handle)
+        handle.emplace(::CreateMutexW(nullptr, FALSE, name.c_str()));
+        if (!handle->get())
             return;
-        const auto acquired = ::WaitForSingleObject(handle, 0);
+        const auto acquired = ::WaitForSingleObject(handle->get(), 0);
         locked = acquired == WAIT_OBJECT_0 || acquired == WAIT_ABANDONED;
         if (!locked)
             return;
 #else
         // Lock the existing directory, so playback also works on read-only
         // media and there is no removable lock-file name to substitute.
-        descriptor = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        directory_file.emplace(::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        const int descriptor = directory_file->get();
         struct stat info {};
         if (descriptor < 0 || ::fstat(descriptor, &info) != 0 || !S_ISDIR(info.st_mode))
             return;
@@ -7433,23 +8776,18 @@ struct ReplayPairReadGuard::State {
     }
     ~State() {
 #if defined(_WIN32)
-        if (locked)
-            ::ReleaseMutex(handle);
-        if (handle)
-            ::CloseHandle(handle);
-#else
-        if (descriptor >= 0)
-            ::close(descriptor);
+        if (handle && locked)
+            ::ReleaseMutex(handle->get());
 #endif
     }
     std::unique_ptr<PairDirectoryLock> thread_lock;
     std::filesystem::path directory;
     bool ready = false;
 #if defined(_WIN32)
-    HANDLE handle = nullptr;
+    std::optional<Filesystem::NativeFileOwner> handle;
     bool locked = false;
 #else
-    int descriptor = -1;
+    std::optional<Filesystem::NativeFileOwner> directory_file;
 #endif
 };
 
@@ -7650,8 +8988,13 @@ bool WorldSaveService::write_file_durably(const std::filesystem::path& destinati
                                           std::vector<std::string>* errors,
                                           CreatedWorldArtifacts* artifacts) {
     const SaveGuard guard;
-    if (!artifacts)
-        ReclaimAbandonedStaging(destination);
+    if (!artifacts) {
+        ArtifactIdentity expected{}, incoming{};
+        if (SaveTransaction::publication_identity(destination, expected, incoming))
+            ReclaimAbandonedStaging(destination, true);
+        else
+            ReclaimAbandonedStaging(destination);
+    }
     const auto staging = artifacts ? region_staging_path(destination) : destination;
     return WriteFileDurably(destination, bytes, staging, errors, nullptr, artifacts);
 }
@@ -7661,13 +9004,6 @@ bool WorldSaveService::create_file_durably(const std::filesystem::path& destinat
                                            std::vector<std::string>* errors) {
     const SaveGuard guard;
     ReclaimAbandonedStaging(destination);
-    std::error_code error;
-    if (destination.has_parent_path())
-        std::filesystem::create_directories(destination.parent_path(), error);
-    if (error) {
-        AddError(errors, "cannot create publication directory: " + error.message());
-        return false;
-    }
     std::filesystem::path temp;
     if (!WriteDurableRegionTemp(destination, bytes, temp, errors))
         return false;
@@ -7676,6 +9012,8 @@ bool WorldSaveService::create_file_durably(const std::filesystem::path& destinat
         AddError(errors, "interrupted before exclusive file publication");
         return false;
     }
+    if (!CreatePayloadDirectory(destination, errors))
+        return false;
     if (!publication.Publish(errors))
         return false;
     publication.Commit();
@@ -7788,14 +9126,6 @@ bool WorldSaveService::rename_file_durably(const std::filesystem::path& source,
         return FlushRemovalDirectory(source, errors);
     }
     std::filesystem::path temp;
-    // Create the destination hierarchy using the same lexical spelling as the
-    // existing writer; parent aliases and UNC roots must retain their meaning.
-    if (destination.has_parent_path())
-        std::filesystem::create_directories(destination.parent_path(), error);
-    if (error) {
-        AddError(errors, "cannot create rename publication directory: " + error.message());
-        return false;
-    }
     if (!WriteDurableRegionTemp(destination, bytes, temp, errors))
         return false;
     NewFilePublication publication(temp, destination);
@@ -7803,6 +9133,8 @@ bool WorldSaveService::rename_file_durably(const std::filesystem::path& source,
         AddError(errors, "interrupted before rename publication");
         return false;
     }
+    if (!CreatePayloadDirectory(destination, errors))
+        return false;
     if (!publication.Publish(errors))
         return false;
     if (!std::filesystem::remove(source, error) || error) {
@@ -7818,12 +9150,20 @@ bool WorldSaveService::rename_file_durably(const std::filesystem::path& source,
 
 void WorldSaveService::reclaim_file_staging(const std::filesystem::path& destination) {
     const SaveGuard guard;
-    ReclaimAbandonedStaging(destination);
+    ReclaimAbandonedStaging(destination, [&] {
+        ArtifactIdentity expected{}, incoming{};
+        return SaveTransaction::publication_identity(destination, expected, incoming);
+    }());
 }
 
 bool WorldSaveService::remove_file_and_staging(const std::filesystem::path& destination,
                                                std::vector<std::string>* errors) {
     const SaveGuard guard;
+    ArtifactIdentity expected{}, incoming{};
+    if (SaveTransaction::publication_identity(destination, expected, incoming)) {
+        ReclaimAbandonedStaging(destination, true);
+        return durable_remove(destination, errors);
+    }
     ReclaimAbandonedStaging(destination);
     std::error_code error;
     std::filesystem::remove(destination, error);
@@ -8407,6 +9747,16 @@ WorldSaveService::AuthorityWindowReader::read(const AuthorityWindow& window,
     AuthorityWindowResult result(m_memory);
     try {
         AuthorityReadBudget budget{limits, m_memory};
+        // Fixed-size receipt survives every refusal, including stack unwinding.
+        // Declare after budget so its charged counters remain alive at teardown.
+        struct Receipt {
+            const AuthorityReadBudget& budget;
+            AuthorityWindowResult& result;
+            ~Receipt() {
+                result.compressed_bytes = budget.compressed;
+                result.decoded_bytes = budget.decoded;
+            }
+        } receipt{budget, result};
         if (!m_impl || !budget.valid())
             throw std::runtime_error("unadmitted source or missing finite authority limits");
         budget.charge_paths(m_impl->root);
@@ -8667,26 +10017,33 @@ WorldSaveService::chunk_save_acknowledgement(const std::vector<std::shared_ptr<C
                 revision.chunk->voxel_revision() == revision.voxel &&
                 revision.chunk->water_revision() == revision.water &&
                 revision.chunk->authority_hash_revision() == revision.authority) {
+                revision.chunk->acknowledge_water_retirement();
                 revision.chunk->clear_voxel_data_dirty();
                 revision.chunk->clear_water_state_dirty();
             }
     };
 }
 
-bool WorldSaveService::load_world(WorldStreamingState& state,
-                                  const std::filesystem::path& save_dir,
-                                  std::vector<std::string>& errors,
-                                  const std::stop_token& stop,
-                                  const std::unordered_set<ChunkID>* retain_chunks,
-                                  std::vector<IVec3>* authoritative_inventory,
-                                  std::size_t* decoded_chunk_count) const {
+bool WorldSaveService::load_world_impl(WorldStreamingState& state,
+                                       const std::filesystem::path& save_dir,
+                                       std::vector<std::string>& errors,
+                                       const std::stop_token& stop,
+                                       const std::unordered_set<ChunkID>* retain_chunks,
+                                       bool regional_water,
+                                       std::vector<IVec3>* authoritative_inventory,
+                                       std::size_t* decoded_chunk_count,
+                                       bool catalog_only,
+                                       bool* payloads_verified) const {
     const detail::SnapshotReadOwnership ownership;
     const SavedJsonReadScope json_reads;
     DecodeCounter().fetch_add(1, std::memory_order_acq_rel);
+    ++SaveWork().world_decodes;
     LUMIN_PROFILE_ZONE_N("File world load");
     // Staging lives outside the strict region inventory. Each published file
     // uses its file lock; the snapshot gate excludes partial indexed publication only.
     state.clear();
+    if (payloads_verified)
+        *payloads_verified = false;
     if (decoded_chunk_count)
         *decoded_chunk_count = 0;
     if (authoritative_inventory)
@@ -8783,6 +10140,12 @@ bool WorldSaveService::load_world(WorldStreamingState& state,
         constexpr std::size_t kMaxStagedRepairBytes = std::size_t{256} * 1024 * 1024;
         std::size_t staged_repair_bytes = 0;
         const bool promote_legacy_water = !indexed && authoritative_inventory != nullptr;
+        // Inspection/decoding uses the existing per-region bounds: 65535 records,
+        // 1 GiB decoded work and 64 MiB per record (SavedInputLimits). Migration
+        // retains at most 4096 actual water sources plus their destinations.
+        constexpr std::size_t kMaxLegacyWaterRecords = 4096;
+        std::size_t legacy_bytes = 0;
+        std::vector<std::shared_ptr<Chunk>> legacy_water;
         std::sort(region_files.begin(), region_files.end());
         for (const auto& path : region_files) {
             if (stop.stop_requested())
@@ -8799,38 +10162,77 @@ bool WorldSaveService::load_world(WorldStreamingState& state,
             }
             if (stop.stop_requested())
                 return reject("Saved-world validation cancelled.");
+            const auto first_legacy_source = legacy_water.size();
             for (const auto& record : records) {
                 if (stop.stop_requested())
                     return reject("Saved-world validation cancelled.");
                 if (record.lod_level == 0) {
                     // A decoded record carries its own id (DecodeChunkRecord checks it).
                     const bool retain = !retain_chunks || retain_chunks->contains(record.id);
+                    // ReadRegionFile has already admitted every header and payload length.
+                    // Catalogs need no chunk objects; the index below checks their exact bytes.
+                    // Complete validation must still admit cold payloads outside the retain set.
+                    if (catalog_only && indexed && !retain) {
+                        int chunk_rx = 0, chunk_rz = 0;
+                        region_coords_for_chunk(Chunk::decode_id(record.id), chunk_rx, chunk_rz);
+                        // O(1) work/storage per header (at most 65535 per admitted region).
+                        // An id maps to exactly one region; ReadRegionFile rejects duplicate
+                        // ids within it. Requiring that region also excludes duplicates across
+                        // regions without retaining a world-sized set of skipped ids.
+                        if (chunk_rx != rx || chunk_rz != rz)
+                            return reject("corrupt chunk region identity or duplicate id: " +
+                                          Filesystem::GenericUtf8PathString(path));
+                        continue;
+                    }
                     std::shared_ptr<Chunk> chunk;
                     ChunkRecordFacts facts;
+                    const bool materialize =
+                        retain || (regional_water && !indexed) || promote_legacy_water;
                     if (!AdmitChunkRecord(record,
                                           path,
                                           &errors,
                                           facts,
-                                          retain || promote_legacy_water ? &chunk : nullptr,
+                                          materialize ? &chunk : nullptr,
                                           retain_chunks && retain_chunks->empty() &&
                                               !authoritative_inventory,
                                           true,
                                           indexed))
                         return reject("");
-                    // Only inventory loads need a repair chunk outside the retain set.
-                    // Validation can use the cached authority facts without materializing it.
-                    if (authoritative_inventory && !chunk &&
-                        (record.flags & kRecordFlagEdited) == 0u && facts.loaded_or_edited &&
+                    // Indexed records can contain unowned legacy water even at Y=0.
+                    // Exact-byte facts let valid canonical owners stay cold; every
+                    // other regional candidate needs its payload inspected.
+                    const bool inspect_legacy_water =
+                        regional_water && (facts.coords.y != 0 || !facts.water_owned);
+                    const bool repair_owned_flag = authoritative_inventory &&
+                                                   (record.flags & kRecordFlagEdited) == 0u &&
+                                                   facts.loaded_or_edited;
+                    if (!chunk && (inspect_legacy_water || repair_owned_flag) &&
                         !AdmitChunkRecord(
                             record, path, &errors, facts, &chunk, false, false, indexed))
                         return reject("");
                     // Retain promotions and flag repairs until the save that records them commits.
                     // A pure validation (no inventory) re-derives repairs on every load, so it
                     // never retains them, and loads bound the staged repair chunks by bytes.
+                    // An already-owned canonical column can validly be dormant.
+                    // It needs only the existing flag repair, not legacy migration.
+                    const bool unowned_legacy_water = chunk && !chunk->has_water_authority();
                     const bool promoted =
                         chunk &&
                         (promote_legacy_water ? PromoteLegacyWaterRecord(*chunk, record)
                                               : RepairOwnedWaterRecordFlag(*chunk, record));
+                    const bool migrate_water =
+                        regional_water && chunk &&
+                        NeedsLegacyWaterMigration(*chunk, unowned_legacy_water, !indexed);
+                    if (migrate_water) {
+                        if (legacy_water.size() == kMaxLegacyWaterRecords ||
+                            record.uncompressed_size > kMaxStagedRepairBytes - legacy_bytes) {
+                            return reject(
+                                "Saved-input admission refused: legacy water migration cap.");
+                        }
+                        legacy_bytes += record.uncompressed_size;
+                        legacy_water.push_back(chunk);
+                        facts.loaded_or_edited = true;
+                    }
                     if (promoted)
                         facts.loaded_or_edited = true;
                     if ((indexed || authoritative_inventory) && !facts.lattice_ok)
@@ -8851,7 +10253,8 @@ bool WorldSaveService::load_world(WorldStreamingState& state,
                             return reject("Saved-input admission refused: world exceeds the flag "
                                           "repair staging budget");
                     }
-                    if (retain || (promoted && (promote_legacy_water || authoritative_inventory)))
+                    if (retain || migrate_water ||
+                        (promoted && (promote_legacy_water || authoritative_inventory)))
                         state.insert_chunk(chunk);
                     else if (chunk)
                         AdmittedChunkRecordCache().remember_decoded(ChunkRecordKeyOf(record),
@@ -8863,6 +10266,43 @@ bool WorldSaveService::load_world(WorldStreamingState& state,
                                       Filesystem::GenericUtf8PathString(path));
                     if (!AdmitFarLodRecord(record, rx, rz, &errors))
                         return reject("");
+                }
+            }
+            if (legacy_water.size() != first_legacy_source) {
+                // All layers of a column share this container. Resolve cold
+                // destinations from the bytes already read, never reopen/scan
+                // a region per column. O(records log records), <=4096 targets.
+                std::set<ChunkID> targets;
+                for (auto i = first_legacy_source; i < legacy_water.size(); ++i) {
+                    auto coords = legacy_water[i]->get_coords();
+                    coords.y = 0;
+                    targets.insert(Chunk::calculate_id(coords));
+                }
+                for (const auto& record : records) {
+                    if (stop.stop_requested()) {
+                        return reject("Saved-world validation cancelled.");
+                    }
+                    if (record.lod_level != 0 || !targets.contains(record.id) ||
+                        state.contains_chunk(record.id)) {
+                        continue;
+                    }
+                    if (record.uncompressed_size > kMaxStagedRepairBytes - legacy_bytes) {
+                        return reject("Saved-input admission refused: legacy water migration cap.");
+                    }
+                    legacy_bytes += record.uncompressed_size;
+                    ChunkRecordFacts destination_facts;
+                    std::shared_ptr<Chunk> destination;
+                    if (!AdmitChunkRecord(record,
+                                          path,
+                                          &errors,
+                                          destination_facts,
+                                          &destination,
+                                          false,
+                                          false,
+                                          indexed)) {
+                        return reject("");
+                    }
+                    state.insert_chunk(destination);
                 }
             }
         }
@@ -8923,12 +10363,45 @@ bool WorldSaveService::load_world(WorldStreamingState& state,
         // must discard the staged chunks just like cancellation during a read.
         if (stop.stop_requested())
             return reject("Saved-world validation cancelled.");
+        // Stable packed-id order also makes the selected fallback independent
+        // of container order. Admission covers every source before any publication.
+        if (!legacy_water.empty()) {
+            std::sort(
+                legacy_water.begin(), legacy_water.end(), [](const auto& lhs, const auto& rhs) {
+                    return lhs->get_id() < rhs->get_id();
+                });
+            MigrateLegacyWaterColumns(state, legacy_water);
+            if (stop.stop_requested()) {
+                return reject("Saved-world validation cancelled.");
+            }
+        }
+        if (payloads_verified)
+            *payloads_verified = !indexed;
         return true;
     } catch (const WorldPersistenceRefusal& failure) {
         return reject(failure.what());
     } catch (const std::exception& e) {
         return reject(std::string("corrupt or unreadable world persistence: ") + e.what());
     }
+}
+
+bool WorldSaveService::load_world(WorldStreamingState& state,
+                                  const std::filesystem::path& save_dir,
+                                  std::vector<std::string>& errors,
+                                  const std::stop_token& stop,
+                                  const std::unordered_set<ChunkID>* retain_chunks,
+                                  std::vector<IVec3>* authoritative_inventory,
+                                  std::size_t* decoded_chunk_count,
+                                  bool regional_water) const {
+    return load_world_impl(state,
+                           save_dir,
+                           errors,
+                           stop,
+                           retain_chunks,
+                           regional_water,
+                           authoritative_inventory,
+                           decoded_chunk_count,
+                           false);
 }
 
 std::string WorldSaveService::world_hash(const WorldStreamingState& state,
@@ -9102,7 +10575,8 @@ bool WorldSaveService::PreparedWorldWrite::prepare(const WorldStreamingState& st
                                           SdfLatticeAdmissible(*chunk),
                                           water_authority ||
                                               (record.flags & kRecordFlagEdited) != 0u,
-                                          item.strict_water_valid},
+                                          item.strict_water_valid,
+                                          water_authority},
                          std::move(cached)});
                 }
                 std::string().swap(inputs);
@@ -9158,15 +10632,24 @@ bool WorldSaveService::PreparedWorldWrite::publish(std::vector<std::string>* err
         TransactionScope scope(prepared->save_dir, members, errors);
         if (!scope.ok())
             return false;
-        std::filesystem::create_directories(region_directory(prepared->save_dir));
         const AncestorFlushBatch directory_flushes(prepared->save_dir);
         for (const auto& path : prepared->unchanged_regions)
-            ReclaimAbandonedStaging(region_staging_path(path));
+            ReclaimAbandonedStaging(region_staging_path(path), true);
+        // Reclaim before incoming staging accumulates. Repeating these scans
+        // during staging would inspect earlier members' temps quadratically.
+        if (scope.engaged()) {
+            for (const auto& [path, records] : prepared->regions) {
+                (void)records;
+                ReclaimAbandonedStaging(region_staging_path(path), true);
+            }
+        }
+        MemberPublicationBatch publications(scope.engaged());
         for (auto& [path, records] : prepared->regions) {
-            if (!WriteRegionFile(path, records, errors))
+            if (!WriteRegionFile(path, records, errors, !scope.engaged()))
                 return false;
         }
-        if (!WriteWorldManifest(world_manifest_path(prepared->save_dir), errors))
+        if (!WriteWorldManifest(world_manifest_path(prepared->save_dir), errors) ||
+            !publications.publish(errors))
             return false;
         if (!scope.commit(errors))
             return false;

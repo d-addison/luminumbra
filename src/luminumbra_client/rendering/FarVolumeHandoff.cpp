@@ -1,9 +1,11 @@
 #include "FarVolumeHandoff.h"
+#include "FarWorldDiagnostics.h"
 #include "core/JobSystem.h"
 #include "luminumbra_client/rendering/FarVolumeBuildQueue.h"
 #include "luminumbra_client/rendering/FarVolumeResidency.h"
 #include "luminumbra_client/rendering/FarVolumeUpload.h"
 #include "luminumbra_client/rendering/FarWorldWaterMesh.h"
+#include "systems/SHIELD_WorldSystem.h"
 #include "world/Chunk.h"
 #include "world/FarEditedBake.h"
 #include "world/FarFrozenObservation.h"
@@ -111,27 +113,7 @@ World::FarVolumeMemoryLease AdmitControl(World::FarVolumeTierMemory& memory) {
     return control;
 }
 FarWorldRefusal SourceRefusal(World::FarWorldAuthorityProducer::Error error) {
-    using SourceError = World::FarWorldAuthorityProducer::Error;
-    switch (error) {
-        case SourceError::None:
-            return FarWorldRefusal::None;
-        case SourceError::InvalidLimits:
-            return FarWorldRefusal::MissingLimits;
-        case SourceError::IndexCapacity:
-        case SourceError::CopyLimit:
-        case SourceError::AllocationFailure:
-        case SourceError::DeadlineExceeded:
-        // The committed reader has no typed failure category. Preserve its
-        // admission refusal rather than claiming resource exhaustion is absence.
-        case SourceError::CommittedReadRefused:
-            return FarWorldRefusal::AdmissionFailed;
-        case SourceError::WaterUnavailable:
-            return FarWorldRefusal::WaterUnavailable;
-        case SourceError::InvalidWindow:
-            return FarWorldRefusal::SpanRejected;
-        default:
-            return FarWorldRefusal::ImmutableAuthorityUnavailable;
-    }
+    return FarWorldProducerRefusal({error, World::FarFrozenCaptureError::None});
 }
 } // namespace
 std::optional<FarHandoffTileInput>
@@ -149,6 +131,76 @@ MakeFarHandoffTileInput(FarVolumeWantedRequest wanted,
         return {};
     }
 }
+struct FarVolumeHandoff::Admission {
+    enum class Phase {
+        CaptureStart,
+        CapturePump,
+        Index,
+        Sort,
+        SortCopy,
+        Keys,
+        Descriptors,
+        Header,
+        Columns,
+        Regions,
+        Tail
+    };
+    explicit Admission(World::FarVolumeMemoryLease&& charge)
+        : control(std::move(charge))
+        , resource(control)
+        , inputs(&resource)
+        , resolved(&resource)
+        , scratch(&resource) {}
+    // Direct manifests are bounded by the preallocated descriptor union; session
+    // requests retain the producer's fixed 512-slot bound. All buffers are charged.
+    World::FarVolumeMemoryLease control;
+    World::FarVolumeChargedResource resource;
+    std::pmr::vector<FarHandoffTileInput> inputs;
+    std::array<FarSessionHandoffTile, World::FarWorldAuthorityProducer::kSlots> requests{};
+    std::pmr::vector<World::FarVolumeRequest> resolved;
+    // At most count indices, separate from AdvanceFrame's descriptor ordering.
+    std::pmr::vector<std::size_t> scratch;
+    FarHandoffManifest manifest;
+    FarHandoffState before;
+    World::FarVolumeCoverageCursor coverage;
+    std::shared_ptr<World::FarWorldAuthorityProducer> producer;
+    std::shared_ptr<const Systems::SHIELD_WorldSystem> world;
+    std::shared_ptr<World::FarVolumeTierMemory> memory;
+    World::FarFrozenWorldSource world_guard;
+    World::FarWorldAuthorityProducer::FrozenPolicy policy;
+    World::FarFrozenCaptureLimits limits{};
+    std::optional<World::FarFrozenCaptureWork> work;
+    World::FarFrozenCaptureWork* sampling = nullptr;
+    std::size_t count = 0, tile = 0, region = 0, height_region = 0;
+    std::uint64_t height_observations = 0;
+    bool support = false, duplicate = false;
+    std::array<std::size_t, World::kFarTierCount> counts{};
+    std::array<bool, World::kFarTierCount> sorted{true, true, true, true, true};
+    std::size_t tier = 0, cursor = 0, old_count = 0, fallbacks = 0;
+    std::size_t width = 1, left = 0, middle = 0, right = 0, output = 0;
+    Phase phase = Phase::Index;
+    World::FarWorldAuthorityProducer::FrozenResult Failure(const FarHandoffState& state) const {
+        using Error = World::FarWorldAuthorityProducer::Error;
+        using CaptureError = World::FarFrozenCaptureError;
+        if (producer) {
+            const auto status = producer->capture_status();
+            if (status.error != Error::None)
+                return {status.error, CaptureError::None};
+            const auto* source = producer->capture();
+            if (source && source->deadline.expired())
+                return {Error::SourceReadExpired, CaptureError::None};
+            if (!world_guard.current())
+                return {Error::None, CaptureError::IdentityMismatch};
+            if (!source || status.paused || status.serving_serial != manifest.publication_serial ||
+                source->committed.generation != manifest.committed_generation)
+                return {Error::AuthorityUnavailable, CaptureError::None};
+        }
+        if (before.target_serial != state.target_serial || before.promotions != state.promotions ||
+            before.world_epoch != state.world_epoch)
+            return {Error::AuthorityUnavailable, CaptureError::None};
+        return {};
+    }
+};
 class FarVolumeHandoff::Guard {
 public:
     explicit Guard(FarVolumeHandoff& owner)
@@ -238,6 +290,14 @@ FarVolumeHandoff::~FarVolumeHandoff() {
         std::terminate();
     }
 }
+FarVolumeHandoff::Tier& FarVolumeHandoff::GetTier(std::size_t index) {
+    if (index >= tiers_.size())
+        throw std::logic_error("Far-volume handoff invalid tier");
+    auto& tier = tiers_[index];
+    if (!tier)
+        throw std::logic_error("Far-volume handoff missing tier");
+    return *tier;
+}
 void FarVolumeHandoff::CheckOwner() const {
     if (std::this_thread::get_id() != owner_)
         throw std::logic_error("Far-volume handoff outside owner thread");
@@ -301,8 +361,6 @@ bool FarVolumeHandoff::Covers(const Entry& entry, FarHandoffCoverageView view) c
 }
 FarWorldRefusal FarVolumeHandoff::ValidateInput(const FarHandoffManifest& manifest,
                                                 const FarHandoffTileInput& input,
-                                                const Tier& tier,
-                                                World::FarVolumeRequest& resolved,
                                                 bool duplicate,
                                                 const Entry* old) const {
     if (!input.observation)
@@ -343,48 +401,13 @@ FarWorldRefusal FarVolumeHandoff::ValidateInput(const FarHandoffManifest& manife
             return FarWorldRefusal::InvalidRequests;
         return FarWorldRefusal::None;
     }
-    World::FarVolumeAuthority authority;
-    try {
-        authority = image.Authority(key.tier);
-    } catch (const std::bad_alloc&) {
-        return FarWorldRefusal::AdmissionFailed;
-    } catch (...) {
-        return FarWorldRefusal::ImmutableAuthorityUnavailable;
-    }
-    World::FarVolumeFacadeFailure failure;
-    if (!World::ResolveFarVolumeCoverageCharged(wanted.intent,
-                                                authority,
-                                                tier.authority_limits,
-                                                {memory_.Pool(key.tier), nullptr, nullptr},
-                                                resolved,
-                                                &failure)) {
-        switch (failure.code) {
-            case World::FarVolumeFacadeError::AllocationFailure:
-            case World::FarVolumeFacadeError::InvalidMemory:
-            case World::FarVolumeFacadeError::HeightLimit:
-            case World::FarVolumeFacadeError::DensityLimit:
-                return FarWorldRefusal::AdmissionFailed;
-            case World::FarVolumeFacadeError::InvalidIntent:
-            case World::FarVolumeFacadeError::CoordinateRange:
-                return FarWorldRefusal::SpanRejected;
-            default:
-                return FarWorldRefusal::ImmutableAuthorityUnavailable;
-        }
-    }
-    const auto edge = World::FarTileEdgeMeters(key.tier);
-    bool support = false;
-    for (std::size_t r = 0; r < image.region_count(); ++r) {
-        const auto region = image.Region(r);
-        if (!region)
-            return FarWorldRefusal::InvalidRequests;
-        if (region->tier == key.tier && region->support.min.x == key.tx * edge &&
-            region->support.min.z == key.tz * edge &&
-            region->support.max.x == (key.tx + 1) * edge &&
-            region->support.max.z == (key.tz + 1) * edge &&
-            region->support.min.y <= resolved.span.min_y &&
-            region->support.max.y >= resolved.span.max_y)
-            support = true;
-    }
+    return FarWorldRefusal::None;
+}
+FarWorldRefusal FarVolumeHandoff::ValidateResolved(const FarHandoffTileInput& input,
+                                                   const World::FarVolumeRequest& resolved,
+                                                   bool support,
+                                                   const Entry* old) const {
+    const auto& wanted = input.wanted;
     const auto bound = wanted.water_bound;
     if (!support)
         return FarWorldRefusal::SpanRejected;
@@ -411,17 +434,28 @@ bool FarVolumeHandoff::StageSessionTarget(
     std::span<const FarSessionHandoffTile> requests,
     const World::FarWorldAuthorityProducer::FrozenPolicy& policy,
     const World::FarFrozenCaptureLimits& limits,
+    const World::FarFrozenCaptureWork::Counts& transaction_samples,
     const std::shared_ptr<World::FarVolumeTierMemory>& memory) {
+    CheckOwner();
     // One fixed manifest, never a partially installed prefix. Water bridges and
     // frozen allocations are released automatically if a later tile refuses.
     std::array<FarHandoffTileInput, World::FarWorldAuthorityProducer::kSlots> inputs{};
     FarHandoffManifest manifest;
+    const auto* source = producer.capture();
+    World::FarFrozenCaptureWork work(transaction_samples,
+                                     limits.work,
+                                     limits.deadline,
+                                     source ? source->deadline : World::FarFrozenCaptureDeadline{});
     {
         Guard const guard(*this);
+        ReleaseAdmission();
+        admission_status_ = FarHandoffAdmissionStatus::Idle;
         admission_work_ = {};
         admission_refusal_ = FarWorldRefusal::None;
+        session_capture_failure_ = {};
         const auto refuse = [this](FarWorldRefusal reason) {
             admission_refusal_ = reason;
+            admission_status_ = FarHandoffAdmissionStatus::Refused;
             return false;
         };
         if (policy.caves != World::FarCaveMode::BandLimited &&
@@ -430,7 +464,8 @@ bool FarVolumeHandoff::StageSessionTarget(
         }
         if (limits.max_regions == 0 || limits.max_height_samples == 0 ||
             limits.max_density_samples == 0 || limits.max_water_samples == 0 ||
-            limits.max_bytes == 0) {
+            limits.max_bytes == 0 || transaction_samples.height == 0 ||
+            transaction_samples.density == 0 || transaction_samples.water == 0) {
             return refuse(FarWorldRefusal::MissingLimits);
         }
         if (!world_epoch || requests.empty() || requests.size() > inputs.size() ||
@@ -443,9 +478,9 @@ bool FarVolumeHandoff::StageSessionTarget(
         }
         const auto source_refusal = SourceRefusal(producer.capture_status().error);
         if (source_refusal != FarWorldRefusal::None) {
+            session_capture_failure_.source = producer.capture_status().error;
             return refuse(source_refusal);
         }
-        const auto* source = producer.capture();
         if (!source) {
             return refuse(FarWorldRefusal::ImmutableAuthorityUnavailable);
         }
@@ -455,6 +490,8 @@ bool FarVolumeHandoff::StageSessionTarget(
                     policy.caves,
                     policy.numeric,
                     {inputs.data(), requests.size()}};
+        auto transaction_limits = limits;
+        transaction_limits.work = &work;
         for (std::size_t i = 0; i < requests.size(); ++i) {
             const auto& item = requests[i];
             const auto& key = item.wanted.identity.key;
@@ -465,23 +502,14 @@ bool FarVolumeHandoff::StageSessionTarget(
             const auto pool =
                 std::shared_ptr<World::FarVolumeMemoryPool>(memory, memory->Pool(key.tier));
             std::shared_ptr<const World::FarFrozenObservation> image;
-            const auto result =
-                producer.compose_frozen(world, item.capture, policy, limits, pool, image);
+            const auto result = producer.compose_frozen(
+                world, item.capture, policy, transaction_limits, pool, image);
             if (!result.ok()) {
+                session_capture_failure_ = result;
                 if (result.source != World::FarWorldAuthorityProducer::Error::None) {
                     return refuse(SourceRefusal(result.source));
                 }
-                switch (result.capture) {
-                    case World::FarFrozenCaptureError::WorkLimit:
-                    case World::FarFrozenCaptureError::ByteLimit:
-                    case World::FarFrozenCaptureError::AllocationFailure:
-                        return refuse(FarWorldRefusal::AdmissionFailed);
-                    case World::FarFrozenCaptureError::InvalidRegion:
-                    case World::FarFrozenCaptureError::CoordinateRange:
-                        return refuse(FarWorldRefusal::SpanRejected);
-                    default:
-                        return refuse(FarWorldRefusal::ImmutableAuthorityUnavailable);
-                }
+                return refuse(FarWorldProducerRefusal(result));
             }
             auto wanted = item.wanted;
             wanted.identity.world_epoch = world_epoch;
@@ -502,13 +530,489 @@ bool FarVolumeHandoff::StageSessionTarget(
             inputs[i] = std::move(*input);
         }
     }
-    return StageTarget(manifest);
+    if (StartTarget(manifest, &work) != FarHandoffAdmissionStatus::Pending) {
+        return false;
+    }
+    while (PumpAdmission(std::numeric_limits<std::uint64_t>::max()).status ==
+           FarHandoffAdmissionStatus::Pending) {}
+    return AdmissionStatus() == FarHandoffAdmissionStatus::Complete;
+}
+
+void FarVolumeHandoff::ReleaseAdmission() {
+    if (admission_ && admission_->producer && admission_->phase == Admission::Phase::CapturePump) {
+        admission_->producer->cancel_frozen();
+    }
+    admission_.reset();
+}
+FarHandoffAdmissionStatus FarVolumeHandoff::CancelAdmission() {
+    Guard const guard(*this);
+    ReleaseAdmission();
+    return admission_status_ = FarHandoffAdmissionStatus::Idle;
+}
+FarHandoffAdmissionStatus FarVolumeHandoff::AdmissionStatus() const {
+    CheckOwner();
+    return admission_status_;
+}
+FarHandoffAdmissionStatus FarVolumeHandoff::StartTarget(const FarHandoffManifest& manifest) {
+    return StartTarget(manifest, nullptr);
+}
+FarHandoffAdmissionStatus FarVolumeHandoff::StartTarget(const FarHandoffManifest& manifest,
+                                                        World::FarFrozenCaptureWork* sampling,
+                                                        bool capture) {
+    Guard const guard(*this);
+    ReleaseAdmission();
+    admission_work_ = {};
+    admission_refusal_ = FarWorldRefusal::None;
+    session_capture_failure_ = {};
+    admission_status_ = FarHandoffAdmissionStatus::Refused;
+    if (!capture) {
+        if (!ValidateManifest(manifest))
+            return admission_status_;
+    }
+    std::size_t capacity = 0;
+    for (const auto& tier : tiers_) {
+        if (!tier || tier->entries.size() > std::numeric_limits<std::size_t>::max() - capacity)
+            throw std::logic_error("Far-volume handoff invalid descriptor capacity");
+        capacity += tier->entries.size();
+    }
+    if (manifest.tiles.size() > capacity ||
+        manifest.tiles.size() >
+            std::numeric_limits<std::size_t>::max() / sizeof(FarHandoffTileInput) ||
+        manifest.tiles.size() >
+            std::numeric_limits<std::size_t>::max() / sizeof(World::FarVolumeRequest) ||
+        manifest.tiles.size() > std::numeric_limits<std::size_t>::max() / sizeof(std::size_t)) {
+        admission_refusal_ = FarWorldRefusal::AdmissionFailed;
+        return admission_status_;
+    }
+    try {
+        World::FarVolumeMemoryLease control(*memory_.Pool(World::kFarTierCount));
+        if (!control.TryCharge(sizeof(Admission)))
+            throw World::FarVolumeMemoryRefused();
+        auto pending = std::make_unique<Admission>(std::move(control));
+        pending->inputs.resize(manifest.tiles.size());
+        pending->resolved.resize(manifest.tiles.size());
+        pending->scratch.resize(manifest.tiles.size());
+        pending->before = state_;
+        pending->count = manifest.tiles.size();
+        std::copy(manifest.tiles.begin(), manifest.tiles.end(), pending->inputs.begin());
+        pending->manifest = manifest;
+        pending->manifest.tiles = {pending->inputs.data(), pending->count};
+        pending->duplicate = manifest.publication_serial == state_.target_serial;
+        pending->sampling = sampling;
+        admission_ = std::move(pending);
+        admission_status_ = FarHandoffAdmissionStatus::Pending;
+    } catch (...) {
+        admission_refusal_ = FarWorldRefusal::AdmissionFailed;
+    }
+    return admission_status_;
+}
+FarHandoffAdmissionStatus FarVolumeHandoff::StartSessionTarget(
+    const std::shared_ptr<World::FarWorldAuthorityProducer>& producer,
+    const std::shared_ptr<const Systems::SHIELD_WorldSystem>& world,
+    std::uint64_t epoch,
+    std::span<const FarSessionHandoffTile> requests,
+    const World::FarWorldAuthorityProducer::FrozenPolicy& policy,
+    const World::FarFrozenCaptureLimits& limits,
+    const World::FarFrozenCaptureWork::Counts& samples,
+    const std::shared_ptr<World::FarVolumeTierMemory>& memory) {
+    // Allocate the same private transaction used by direct manifest admission.
+    if (StartTarget({epoch, 0, 0, policy.caves, policy.numeric, {}}, nullptr, true) !=
+        FarHandoffAdmissionStatus::Pending)
+        return admission_status_;
+    Guard const guard(*this);
+    const auto refuse = [this](FarWorldRefusal reason) {
+        admission_refusal_ = reason;
+        ReleaseAdmission();
+        return admission_status_ = FarHandoffAdmissionStatus::Refused;
+    };
+    if (!producer || !world || !memory || memory.get() != &memory_)
+        return refuse(FarWorldRefusal::ImmutableAuthorityUnavailable);
+    if (policy.caves != World::FarCaveMode::BandLimited &&
+        policy.caves != World::FarCaveMode::BoxFiltered)
+        return refuse(FarWorldRefusal::InvalidCavePolicy);
+    if (!epoch || requests.empty() || requests.size() > admission_->requests.size() ||
+        (policy.numeric != World::FarVolumeNumericProfile::RawFloat &&
+         policy.numeric != World::FarVolumeNumericProfile::LegacySigned16))
+        return refuse(FarWorldRefusal::InvalidRequests);
+    if (!limits.max_regions || !limits.max_height_samples || !limits.max_density_samples ||
+        !limits.max_water_samples || !limits.max_bytes || !samples.height || !samples.density ||
+        !samples.water)
+        return refuse(FarWorldRefusal::MissingLimits);
+    const auto status = producer->capture_status();
+    const auto* source = producer->capture();
+    if (status.error != World::FarWorldAuthorityProducer::Error::None) {
+        session_capture_failure_.source = status.error;
+        return refuse(SourceRefusal(status.error));
+    }
+    if (producer->frozen_active())
+        return refuse(FarWorldRefusal::AdmissionFailed);
+    if (!source || status.paused ||
+        (!status.latest_ready && status.serving_serial <= state_.target_serial))
+        return refuse(FarWorldRefusal::AdmissionFailed);
+    auto& pending = *admission_;
+    pending.producer = producer;
+    pending.world = world;
+    pending.memory = memory;
+    pending.policy = policy;
+    pending.limits = limits;
+    pending.work.emplace(samples, limits.work, limits.deadline, source->deadline);
+    pending.sampling = &*pending.work;
+    pending.limits.work = pending.sampling;
+    try {
+        pending.inputs.resize(requests.size());
+        pending.resolved.resize(requests.size());
+        pending.scratch.resize(requests.size());
+    } catch (...) {
+        return refuse(FarWorldRefusal::AdmissionFailed);
+    }
+    pending.count = requests.size();
+    std::copy(requests.begin(), requests.end(), pending.requests.begin());
+    pending.manifest.publication_serial = source->serial;
+    pending.manifest.committed_generation = source->committed.generation;
+    pending.manifest.tiles = {pending.inputs.data(), pending.count};
+    pending.duplicate = source->serial == state_.target_serial;
+    {
+        const auto scope = world->acquire_worldgen_sample_scope();
+        pending.world_guard.Start(*world, {});
+    }
+    pending.phase = Admission::Phase::CaptureStart;
+    return admission_status_;
+}
+FarWorldRefusal FarVolumeHandoff::PrepareStep(Admission& pending) {
+    const auto& manifest = pending.manifest;
+    if (pending.phase == Admission::Phase::Index) {
+        if (pending.cursor == pending.count) {
+            if (pending.fallbacks == 0)
+                return FarWorldRefusal::InvalidRequests;
+            pending.cursor = 0;
+            pending.phase = Admission::Phase::Sort;
+            return FarWorldRefusal::None;
+        }
+        const auto index = pending.cursor++;
+        const auto& input = pending.inputs[index];
+        const auto& wanted = input.wanted;
+        World::FarTileKey key;
+        if (!World::ToFarTileKey(wanted.intent.key, key) || key != wanted.identity.key ||
+            wanted.identity.world_epoch != manifest.world_epoch ||
+            wanted.identity.cave_policy != static_cast<std::uint8_t>(manifest.caves))
+            return FarWorldRefusal::InvalidRequests;
+        if (!input.observation)
+            return FarWorldRefusal::ImmutableAuthorityUnavailable;
+        auto& tier = GetTier(key.tier - 1);
+        auto& count = pending.counts[key.tier - 1];
+        if (count == tier.entries.size())
+            return FarWorldRefusal::AdmissionFailed;
+        auto incoming = std::span(tier.key_index).subspan(tier.entries.size());
+        if (count != 0) {
+            ++admission_work_.key_comparisons;
+            const bool in_order = manifest.tiles[incoming[count - 1]].wanted.identity.key < key;
+            pending.sorted[key.tier - 1] = pending.sorted[key.tier - 1] && in_order;
+        }
+        incoming[count++] = index;
+        pending.fallbacks += key.tier == World::kFarTierCount;
+        return FarWorldRefusal::None;
+    }
+    if (pending.tier == tiers_.size()) {
+        pending.tier = 0;
+        pending.cursor = 0;
+        if (pending.phase == Admission::Phase::Descriptors) {
+            if (pending.duplicate && pending.old_count != pending.count)
+                return FarWorldRefusal::InvalidRequests;
+            pending.phase = Admission::Phase::Header;
+        } else {
+            pending.phase = Admission::Phase::Descriptors;
+        }
+        return FarWorldRefusal::None;
+    }
+    auto& tier = GetTier(pending.tier);
+    const auto count = pending.counts[pending.tier];
+    auto incoming = std::span(tier.key_index).subspan(tier.entries.size(), count);
+    if (pending.phase == Admission::Phase::Descriptors) {
+        if (pending.cursor == tier.entries.size()) {
+            ++pending.tier;
+            pending.cursor = 0;
+        } else {
+            const auto index = pending.cursor++;
+            ++admission_work_.descriptor_visits;
+            pending.old_count += tier.entries[index].target.has_value();
+        }
+    } else if (pending.phase == Admission::Phase::Sort) {
+        if (pending.sorted[pending.tier] || pending.width >= count) {
+            pending.phase = Admission::Phase::Keys;
+            pending.cursor = 1;
+        } else if (pending.output == count) {
+            pending.phase = Admission::Phase::SortCopy;
+            pending.cursor = 0;
+        } else {
+            // Bottom-up merge: one emitted index (at most one comparison) per
+            // budget unit, using the charged manifest-sized scratch buffer.
+            if (pending.output == pending.right) {
+                pending.left = pending.output;
+                pending.middle = pending.left + std::min(pending.width, count - pending.left);
+                pending.right = pending.middle + std::min(pending.width, count - pending.middle);
+                pending.cursor = pending.middle;
+            }
+            bool take_left = pending.left < pending.middle;
+            if (take_left && pending.cursor < pending.right) {
+                ++admission_work_.key_comparisons;
+                take_left = manifest.tiles[incoming[pending.left]].wanted.identity.key <
+                            manifest.tiles[incoming[pending.cursor]].wanted.identity.key;
+            }
+            pending.scratch[pending.output++] =
+                incoming[take_left ? pending.left++ : pending.cursor++];
+        }
+    } else if (pending.phase == Admission::Phase::SortCopy) {
+        if (pending.cursor == count) {
+            // Avoid overflow even for the largest admitted descriptor capacity.
+            pending.width = pending.width >= count - pending.width ? count : 2 * pending.width;
+            pending.left = pending.middle = pending.right = pending.output = 0;
+            pending.phase = Admission::Phase::Sort;
+        } else {
+            incoming[pending.cursor] = pending.scratch[pending.cursor];
+            ++pending.cursor;
+        }
+    } else if (pending.phase == Admission::Phase::Keys) {
+        if (pending.cursor >= count) {
+            ++pending.tier;
+            pending.width = 1;
+            pending.left = pending.middle = pending.right = pending.output = 0;
+            pending.phase = Admission::Phase::Sort;
+        } else {
+            const auto index = pending.cursor++;
+            ++admission_work_.key_comparisons;
+            if (manifest.tiles[incoming[index - 1]].wanted.identity.key ==
+                manifest.tiles[incoming[index]].wanted.identity.key)
+                return FarWorldRefusal::InvalidRequests;
+        }
+    }
+    return FarWorldRefusal::None;
+}
+FarWorldRefusal FarVolumeHandoff::AdmissionStep(Admission& pending) {
+    const auto& input = pending.inputs[pending.tile];
+    const auto& wanted = input.wanted;
+    const auto& key = wanted.identity.key;
+    auto& resolved = pending.resolved[pending.tile];
+    switch (pending.phase) {
+        case Admission::Phase::CaptureStart: {
+            if (pending.producer->frozen_active())
+                return FarWorldRefusal::AdmissionFailed;
+            const auto& item = pending.requests[pending.tile];
+            const auto& item_key = item.wanted.identity.key;
+            if (item_key.tier != item.capture.key.tier || item_key.tx != item.capture.key.x ||
+                item_key.tz != item.capture.key.z || !pending.memory->Pool(item_key.tier))
+                return FarWorldRefusal::InvalidRequests;
+            const auto pool = std::shared_ptr<World::FarVolumeMemoryPool>(
+                pending.memory, pending.memory->Pool(item_key.tier));
+            const auto result = pending.producer->start_frozen(
+                pending.world, item.capture, pending.policy, pending.limits, pool);
+            if (!result.ok()) {
+                session_capture_failure_ = result;
+                return FarWorldProducerRefusal(result);
+            }
+            pending.phase = Admission::Phase::CapturePump;
+            return FarWorldRefusal::None;
+        }
+        case Admission::Phase::CapturePump:
+            throw std::logic_error("Capture pump requires its remaining budget");
+        case Admission::Phase::Index:
+        case Admission::Phase::Sort:
+        case Admission::Phase::SortCopy:
+        case Admission::Phase::Keys:
+        case Admission::Phase::Descriptors:
+            return PrepareStep(pending);
+        case Admission::Phase::Header: {
+            World::FarTileKey converted;
+            if (!World::ToFarTileKey(wanted.intent.key, converted) || converted != key ||
+                wanted.identity.world_epoch != pending.manifest.world_epoch ||
+                wanted.identity.cave_policy != static_cast<std::uint8_t>(pending.manifest.caves))
+                return FarWorldRefusal::InvalidRequests;
+            const auto refusal = ValidateInput(
+                pending.manifest, input, pending.duplicate, Find(key, &admission_work_));
+            if (refusal != FarWorldRefusal::None)
+                return refusal;
+            if (pending.duplicate) {
+                ++pending.tile;
+                return FarWorldRefusal::None;
+            }
+            const auto error =
+                pending.coverage.Start(wanted.intent, input.observation->content_identity());
+            if (error != World::FarVolumeFacadeError::None)
+                return FarWorldRefusal::SpanRejected;
+            if (GetTier(key.tier - 1).authority_limits.max_height_samples < 129 * 129)
+                return FarWorldRefusal::AdmissionFailed;
+            pending.phase = Admission::Phase::Columns;
+            return FarWorldRefusal::None;
+        }
+        case Admission::Phase::Columns: {
+            const auto& image = *input.observation;
+            if (pending.height_region == image.region_count())
+                return FarWorldRefusal::ImmutableAuthorityUnavailable;
+            const auto region = image.Region(pending.height_region);
+            if (!region)
+                return FarWorldRefusal::InvalidRequests;
+            const auto [x, z] = pending.coverage.Column();
+            const auto dimensions = World::FarTierAt(key.tier);
+            if (!dimensions)
+                return FarWorldRefusal::InvalidRequests;
+            const auto step = std::int64_t(dimensions->sample_spacing_meters);
+            const auto dx = x - (region->support.min.x - step);
+            const auto dz = z - (region->support.min.z - step);
+            if (region->tier != key.tier || dx < 0 || dz < 0 || dx % step != 0 || dz % step != 0 ||
+                x > region->support.max.x + step || z > region->support.max.z + step) {
+                ++pending.height_region;
+                return FarWorldRefusal::None;
+            }
+            if (pending.sampling && !pending.sampling->ChargeHeight()) {
+                session_capture_failure_.capture =
+                    pending.sampling->deadline_exceeded()
+                        ? World::FarFrozenCaptureError::DeadlineExceeded
+                        : World::FarFrozenCaptureError::WorkLimit;
+                return FarWorldRefusal::AdmissionFailed;
+            }
+            ++pending.height_observations;
+            const auto error =
+                pending.coverage.Observe(image.RegionHeight(pending.height_region,
+                                                            static_cast<std::size_t>(dx / step),
+                                                            static_cast<std::size_t>(dz / step)));
+            pending.height_region = 0;
+            if (error != World::FarVolumeFacadeError::None)
+                return error == World::FarVolumeFacadeError::CoordinateRange
+                           ? FarWorldRefusal::SpanRejected
+                           : FarWorldRefusal::ImmutableAuthorityUnavailable;
+            if (pending.coverage.Complete()) {
+                if (pending.coverage.Finish(resolved) != World::FarVolumeFacadeError::None)
+                    return FarWorldRefusal::SpanRejected;
+                pending.phase = Admission::Phase::Regions;
+                pending.region = 0;
+                pending.support = false;
+            }
+            return FarWorldRefusal::None;
+        }
+        case Admission::Phase::Regions: {
+            const auto& image = *input.observation;
+            if (pending.region == image.region_count()) {
+                pending.phase = Admission::Phase::Tail;
+                return FarWorldRefusal::None;
+            }
+            const auto region = image.Region(pending.region++);
+            if (!region)
+                return FarWorldRefusal::InvalidRequests;
+            const auto edge = World::FarTileEdgeMeters(key.tier);
+            if (region->tier == key.tier && region->support.min.x == key.tx * edge &&
+                region->support.min.z == key.tz * edge &&
+                region->support.max.x == (key.tx + 1) * edge &&
+                region->support.max.z == (key.tz + 1) * edge &&
+                region->support.min.y <= resolved.span.min_y &&
+                region->support.max.y >= resolved.span.max_y)
+                pending.support = true;
+            return FarWorldRefusal::None;
+        }
+        case Admission::Phase::Tail: {
+            const auto refusal =
+                ValidateResolved(input, resolved, pending.support, Find(key, &admission_work_));
+            ++pending.tile;
+            pending.phase = Admission::Phase::Header;
+            return refusal;
+        }
+    }
+    throw std::logic_error("Unknown admission phase");
+}
+FarHandoffAdmissionPump FarVolumeHandoff::PumpAdmission(std::uint64_t budget) {
+    Guard const guard(*this);
+    FarHandoffAdmissionPump result{admission_status_, 0, 0};
+    if (!admission_)
+        return result;
+    const auto refuse = [this, &result](FarWorldRefusal reason) {
+        admission_refusal_ = reason;
+        ReleaseAdmission();
+        result.status = admission_status_ = FarHandoffAdmissionStatus::Refused;
+        return result;
+    };
+    auto& pending = *admission_;
+    const auto check_current = [&]() {
+        const auto failure = pending.Failure(state_);
+        if (!failure.ok()) {
+            if (pending.producer)
+                session_capture_failure_ = failure;
+            return FarWorldProducerRefusal(failure);
+        }
+        return FarWorldRefusal::None;
+    };
+    if (const auto refusal = check_current(); refusal != FarWorldRefusal::None)
+        return refuse(refusal);
+    while (result.work < budget && pending.tile < pending.count) {
+        if (const auto refusal = check_current(); refusal != FarWorldRefusal::None)
+            return refuse(refusal);
+        if (pending.sampling && !pending.sampling->CheckDeadline()) {
+            session_capture_failure_.capture = World::FarFrozenCaptureError::DeadlineExceeded;
+            return refuse(FarWorldRefusal::AdmissionFailed);
+        }
+        if (pending.phase == Admission::Phase::CapturePump) {
+            std::shared_ptr<const World::FarFrozenObservation> image;
+            const auto capture = pending.producer->pump_frozen(budget - result.work, image);
+            result.work += capture.work;
+            if (!capture.result.ok()) {
+                session_capture_failure_ = capture.result;
+                return refuse(FarWorldProducerRefusal(capture.result));
+            }
+            if (!capture.complete)
+                break;
+            auto wanted = pending.requests[pending.tile].wanted;
+            wanted.identity.world_epoch = pending.manifest.world_epoch;
+            wanted.identity.bake_generation = pending.manifest.committed_generation;
+            wanted.identity.content_hash = image->content_identity();
+            wanted.identity.cave_policy = static_cast<std::uint8_t>(pending.policy.caves);
+            if (pending.duplicate) {
+                const auto* old = Find(wanted.identity.key);
+                if (old && old->target &&
+                    old->target->observation->content_identity() == image->content_identity())
+                    image = old->target->observation;
+            }
+            auto input = MakeFarHandoffTileInput(std::move(wanted), std::move(image));
+            if (!input)
+                return refuse(FarWorldRefusal::AdmissionFailed);
+            pending.inputs[pending.tile++] = std::move(*input);
+            pending.phase = Admission::Phase::CaptureStart;
+            if (pending.tile == pending.count) {
+                pending.tile = 0;
+                pending.phase = Admission::Phase::Index;
+                if (!ValidateManifest(pending.manifest))
+                    return refuse(admission_refusal_);
+            }
+        } else {
+            ++result.work;
+            const auto before = pending.height_observations;
+            const auto refusal = AdmissionStep(pending);
+            result.height_observations += pending.height_observations - before;
+            if (refusal != FarWorldRefusal::None)
+                return refuse(refusal);
+        }
+    }
+    if (pending.tile == pending.count && budget != 0) {
+        if (const auto refusal = check_current(); refusal != FarWorldRefusal::None)
+            return refuse(refusal);
+        if (pending.sampling && !pending.sampling->CheckDeadline()) {
+            session_capture_failure_.capture = World::FarFrozenCaptureError::DeadlineExceeded;
+            return refuse(FarWorldRefusal::AdmissionFailed);
+        }
+        if (!CommitTarget(pending))
+            return refuse(admission_refusal_);
+        ReleaseAdmission();
+        result.status = admission_status_ = FarHandoffAdmissionStatus::Complete;
+    }
+    return result;
 }
 
 bool FarVolumeHandoff::StageTarget(const FarHandoffManifest& manifest) {
-    Guard const guard(*this);
-    admission_work_ = {};
-    auto& work = admission_work_;
+    if (StartTarget(manifest) != FarHandoffAdmissionStatus::Pending) {
+        return false;
+    }
+    while (PumpAdmission(std::numeric_limits<std::uint64_t>::max()).status ==
+           FarHandoffAdmissionStatus::Pending) {}
+    return AdmissionStatus() == FarHandoffAdmissionStatus::Complete;
+}
+
+bool FarVolumeHandoff::ValidateManifest(const FarHandoffManifest& manifest) {
     admission_refusal_ = FarWorldRefusal::None;
     const auto refuse = [this](FarWorldRefusal reason) {
         admission_refusal_ = reason;
@@ -531,71 +1035,42 @@ bool FarVolumeHandoff::StageTarget(const FarHandoffManifest& manifest) {
     const bool duplicate = manifest.publication_serial == state_.target_serial;
     if (duplicate && manifest.committed_generation != state_.committed_generation)
         return refuse(FarWorldRefusal::ImmutableAuthorityUnavailable);
-    std::array<std::size_t, World::kFarTierCount> counts{}, new_keys{}, next_free{};
-    std::size_t fallbacks = 0, old_count = 0;
+    if (manifest.tiles.empty())
+        return refuse(FarWorldRefusal::InvalidRequests);
+    return true;
+}
+bool FarVolumeHandoff::CommitTarget(const Admission& pending) {
+    const auto& manifest = pending.manifest;
+    const auto& counts = pending.counts;
+    const auto resolved = std::span(pending.resolved);
+    std::array<std::size_t, World::kFarTierCount> new_keys{}, next_free{};
+    const bool duplicate = pending.duplicate;
+    auto& work = admission_work_;
+    const auto refuse = [this](FarWorldRefusal reason) {
+        admission_refusal_ = reason;
+        return false;
+    };
+    // AdvanceFrame may reuse descriptor ordering between any two pumps. Reset
+    // its membership marks only in this bounded, non-yielding publication step.
     for (auto& tier : tiers_) {
         if (!tier)
             throw std::logic_error("Far-volume handoff missing tier");
         tier->order.assign(tier->entries.size(), 0);
-        for (const auto& entry : tier->entries) {
-            ++work.descriptor_visits;
-            old_count += entry.target.has_value();
-        }
-    }
-    if (duplicate && old_count != manifest.tiles.size())
-        return refuse(FarWorldRefusal::InvalidRequests);
-    // Bound each tier before sorting or resolving authority. Only charged,
-    // preallocated scratch changes before the whole manifest validates.
-    for (std::size_t index = 0; index < manifest.tiles.size(); ++index) {
-        const auto& input = manifest.tiles[index];
-        const auto& wanted = input.wanted;
-        const auto& identity = wanted.identity;
-        World::FarTileKey key;
-        if (!World::ToFarTileKey(wanted.intent.key, key) || key != identity.key ||
-            identity.world_epoch != manifest.world_epoch ||
-            identity.cave_policy != static_cast<std::uint8_t>(manifest.caves))
-            return refuse(FarWorldRefusal::InvalidRequests);
-        if (!input.observation)
-            return refuse(FarWorldRefusal::ImmutableAuthorityUnavailable);
-        auto& tier = *tiers_[key.tier - 1];
-        auto& count = counts[key.tier - 1];
-        if (count == tier.entries.size())
-            return refuse(FarWorldRefusal::AdmissionFailed);
-        tier.key_index[tier.entries.size() + count++] = index;
-        fallbacks += key.tier == World::kFarTierCount;
-    }
-    if (fallbacks == 0)
-        return refuse(FarWorldRefusal::InvalidRequests);
-    for (std::size_t i = 0; i < tiers_.size(); ++i) {
-        auto& tier = *tiers_[i];
-        auto incoming = std::span(tier.key_index).subspan(tier.entries.size(), counts[i]);
-        std::sort(incoming.begin(), incoming.end(), [&](std::size_t a, std::size_t b) {
-            ++work.key_comparisons;
-            return manifest.tiles[a].wanted.identity.key < manifest.tiles[b].wanted.identity.key;
-        });
-        for (std::size_t j = 1; j < incoming.size(); ++j) {
-            ++work.key_comparisons;
-            if (manifest.tiles[incoming[j - 1]].wanted.identity.key ==
-                manifest.tiles[incoming[j]].wanted.identity.key)
-                return refuse(FarWorldRefusal::InvalidRequests);
-        }
     }
     std::array<std::size_t, World::kFarTierCount> validated{};
-    for (const auto& input : manifest.tiles) {
+    for (std::size_t index = 0; index < manifest.tiles.size(); ++index) {
+        const auto& input = manifest.tiles[index];
         const auto& key = input.wanted.identity.key;
-        auto& tier = *tiers_[key.tier - 1];
+        auto& tier = GetTier(key.tier - 1);
         const auto* existing = Find(key, &work);
         if (existing)
             tier.order[static_cast<std::size_t>(existing - tier.entries.data())] = 1;
         else
             ++new_keys[key.tier - 1];
-        const auto refusal = ValidateInput(
-            manifest, input, tier, tier.validation[validated[key.tier - 1]++], duplicate, existing);
-        if (refusal != FarWorldRefusal::None)
-            return refuse(refusal);
+        tier.validation[validated[key.tier - 1]++] = resolved[index];
     }
     for (std::size_t i = 0; i < tiers_.size(); ++i) {
-        const auto& tier = *tiers_[i];
+        const auto& tier = GetTier(i);
         std::size_t free = 0;
         for (std::size_t index = 0; index < tier.entries.size(); ++index) {
             ++work.descriptor_visits;
@@ -612,7 +1087,7 @@ bool FarVolumeHandoff::StageTarget(const FarHandoffManifest& manifest) {
     // Validate first, then retire queue work in one descriptor pass per tier.
     // Binary searches over sorted input positions avoid per-key queue scans.
     for (std::size_t i = 0; i < tiers_.size(); ++i) {
-        auto& tier = *tiers_[i];
+        auto& tier = GetTier(i);
         const auto incoming = std::span(tier.key_index).subspan(tier.entries.size(), counts[i]);
         work.descriptor_visits +=
             tier.queue.ForgetMatching([&](const World::FarTileKey& key) noexcept {
@@ -666,7 +1141,7 @@ bool FarVolumeHandoff::StageTarget(const FarHandoffManifest& manifest) {
     for (const auto& input : manifest.tiles) {
         const auto& wanted = input.wanted;
         const auto number = std::size_t(wanted.identity.key.tier - 1);
-        auto& tier = *tiers_[number];
+        auto& tier = GetTier(number);
         auto* entry = Find(wanted.identity.key, &work);
         if (!entry) {
             // Each slot is examined at most once across all incoming new keys.
@@ -702,7 +1177,7 @@ bool FarVolumeHandoff::StageTarget(const FarHandoffManifest& manifest) {
     }
     for (std::size_t i = 0; i < tiers_.size(); ++i)
         if (new_keys[i] != 0)
-            tiers_[i]->RebuildIndex(work);
+            GetTier(i).RebuildIndex(work);
     state_.world_epoch = manifest.world_epoch;
     state_.committed_generation = manifest.committed_generation;
     state_.target_serial = manifest.publication_serial;
@@ -722,6 +1197,7 @@ void FarVolumeHandoff::Reject(Entry& entry, FarVolumeFrameResult& result) {
     entry.completion.reset();
     entry.eligibility = FarVolumeEligibility::RequestRejected;
     ++result.rejected;
+    ++result.tiers[entry.key->tier - 1].rejected;
     result.horizon_refused |= entry.key->tier == World::kFarTierCount;
 }
 FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
@@ -747,13 +1223,17 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
             if (!entry.target)
                 continue;
             tier->order.push_back(i);
-            entry.distance = World::FarTileNearestDistance(entry.target->wanted.identity.key, x, z);
+            // Within-tier ordering priority; nearest distance when the camera is stationary.
+            entry.distance = World::FarTilePriorityDistance(
+                entry.target->wanted.identity.key, x, z, limits.motion);
             if ((entry.eligibility == FarVolumeEligibility::Building ||
                  entry.eligibility == FarVolumeEligibility::Pending) &&
                 held < tier->completion_slots) {
                 const auto& request = entry.target->wanted;
                 auto completion = tier->queue.TakeCompleted(request.identity, request.intent);
                 if (completion) {
+                    ++result.completed;
+                    ++result.tiers[request.identity.key.tier - 1].completed;
                     tier->queue.Forget(request.identity.key);
                     if ((completion->status() == FarVolumeBuildStatus::Ready ||
                          completion->status() == FarVolumeBuildStatus::ReadyEmpty) &&
@@ -789,6 +1269,7 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
             const auto bytes = UploadBytes(*entry.completion);
             if (bytes > limits.upload_bytes) {
                 ++result.upload_attempts;
+                ++result.tiers[n - 1].upload_attempts;
                 entry.upload_failure = FarVolumeUploadError::ByteLimit;
                 Reject(entry, result);
                 continue;
@@ -796,6 +1277,7 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
             if (bytes > limits.upload_bytes - result.upload_bytes)
                 continue;
             ++result.upload_attempts;
+            ++result.tiers[n - 1].upload_attempts;
             const auto& request = entry.target->wanted;
             auto* pool = memory_.Pool(n);
             if (bytes > pool->limit() || pool->used() > pool->limit() - bytes) {
@@ -806,6 +1288,7 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
             const auto remaining = limits.upload_bytes - result.upload_bytes;
             // Attempt allowance is independent of retained GPU admission.
             result.upload_bytes += bytes;
+            result.tiers[n - 1].upload_bytes += bytes;
             FarVolumeUploadError error = FarVolumeUploadError::Stale;
             if (entry.completion->identity() != request.identity ||
                 !UploadFarVolume(*entry.completion,
@@ -823,7 +1306,9 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
             entry.completion.reset();
             entry.eligibility = FarVolumeEligibility::Settled;
             ++result.uploaded;
+            ++result.tiers[n - 1].uploaded;
             result.successful_upload_bytes += bytes;
+            result.tiers[n - 1].successful_upload_bytes += bytes;
         }
     }
     for (std::size_t n = tiers_.size(); n > 0; --n) {
@@ -844,6 +1329,7 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
             if (tier.queue.ResultCapacity(held) == 0)
                 break;
             ++result.build_attempts;
+            ++result.tiers[n - 1].build_attempts;
             const auto& request = entry.target->wanted;
             const std::array key{request.identity.key};
             if (entry.eligibility == FarVolumeEligibility::Wanted) {
@@ -875,6 +1361,7 @@ FarVolumeFrameResult FarVolumeHandoff::AdvanceFrame(double x,
             }
             const auto dispatched = tier.queue.Pump(1, key, held);
             result.dispatched += dispatched;
+            result.tiers[n - 1].dispatched += dispatched;
             entry.eligibility =
                 dispatched ? FarVolumeEligibility::Building : FarVolumeEligibility::Pending;
         }
@@ -934,6 +1421,38 @@ bool FarVolumeHandoff::TryPromote() {
             entry.retired_pair = {};
     }
     return true;
+}
+std::size_t FarVolumeHandoff::RetireIdleHistory() {
+    Guard const guard(*this);
+    if (admission_)
+        return 0;
+    std::size_t retired = 0;
+    for (auto& tier : tiers_) {
+        if (!tier)
+            throw std::logic_error("Far-volume handoff missing tier");
+        std::size_t retained = 0;
+        // Compact the sorted index in place, bounded by this tier's entry_slots.
+        // Omitted work was already forgotten by StageTarget; no worker owns Entry.
+        for (std::size_t position = 0; position < tier->index_count; ++position) {
+            const auto index = tier->key_index[position];
+            tier->key_index[position] = kEmptyIndex;
+            auto& entry = tier->entries[index];
+            if (entry.serving || entry.target) {
+                tier->key_index[retained++] = index;
+            } else {
+                entry = Entry{};
+                ++retired;
+            }
+        }
+        tier->index_count = retained;
+    }
+    return retired;
+}
+std::optional<World::FarVolumeRequest>
+FarVolumeHandoff::TargetCoverageRequest(const World::FarTileKey& key) const {
+    CheckOwner();
+    const auto* entry = Find(key);
+    return entry && entry->target ? std::optional{entry->resolved} : std::nullopt;
 }
 std::optional<FarHandoffTileObservation>
 FarVolumeHandoff::Observe(const World::FarTileKey& key) const {
@@ -1062,7 +1581,7 @@ void FarVolumeHandoff::VisitObservations(FarHandoffObservationVisitor visitor, v
             if (!tier)
                 throw std::logic_error("Far-volume handoff missing tier");
             for (const auto& entry : tier->entries)
-                if (entry.key && (entry.serving || entry.target))
+                if (entry.key && (entry.serving || entry.target || admission_))
                     visitor(context, *entry.key, ObserveEntry(entry));
         }
     }
@@ -1084,6 +1603,8 @@ std::array<World::FarVolumeTierMemoryStats, World::kFarTierCount> FarVolumeHando
 }
 void FarVolumeHandoff::CancelAndDrain() {
     Guard const guard(*this);
+    ReleaseAdmission();
+    admission_status_ = FarHandoffAdmissionStatus::Idle;
     // Drain every worker before either generation releases its input authority.
     for (auto& tier : tiers_) {
         if (!tier)
@@ -1121,6 +1642,11 @@ void FarVolumeHandoff::CancelAndDrain() {
     }
     state_ = {};
     admission_refusal_ = FarWorldRefusal::None;
+    session_capture_failure_ = {};
+}
+World::FarWorldAuthorityProducer::FrozenResult FarVolumeHandoff::SessionCaptureFailure() const {
+    CheckOwner();
+    return session_capture_failure_;
 }
 FarWorldRefusal FarVolumeHandoff::AdmissionRefusal() const {
     CheckOwner();

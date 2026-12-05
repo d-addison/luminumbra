@@ -2,7 +2,9 @@
 
 #include "FarVolumeUpload.h"
 #include "FarWorldOwnership.h"
+#include "FarWorldSelection.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -18,6 +20,68 @@ enum class FarVolumeVertexAttribute {
     Material = 2
 };
 
+struct FarVolumePoolSlot {
+    std::uint64_t vertex_offset = 0, vertex_bytes = 0, index_offset = 0, index_bytes = 0;
+    std::int32_t base_vertex = 0;
+    bool valid() const noexcept {
+        return vertex_bytes > 0 && index_bytes > 0;
+    }
+};
+
+// Per-tile and tier values uploaded by FarWorldPassUniforms::Prepare.
+// Pass mode/live-cell count stay pass uniforms. Tier values use the same
+// tile edge, outer radius, table-derived finer radius and ray bias as Prepare.
+struct FarDrawRecordValues {
+    std::array<float, 3> relative_origin{}, world_origin{};
+    std::array<std::int32_t, 3> origin_chunk{};
+    std::array<float, 3> origin_remainder{};
+    std::array<std::array<float, 2>, 4> child_local_y_spans{};
+    std::int32_t arrival_eligible = 0;
+    std::array<float, 4> tier_values{};
+};
+
+inline FarDrawRecordValues MakeFarDrawRecordValues(const FarWorldDrawCommand& command) noexcept {
+    return {.relative_origin = command.relative_origin,
+            .world_origin = command.world_origin,
+            .origin_chunk = command.origin_chunk,
+            .origin_remainder = command.origin_remainder,
+            .child_local_y_spans = command.child_local_y_spans,
+            .arrival_eligible = command.arrival_eligible ? 1 : 0,
+            .tier_values = {command.tile_edge_meters,
+                            static_cast<float>(command.horizontal_outer_clip_meters),
+                            FarWorldFinerOuterRadius(command.tile_edge_meters),
+                            static_cast<float>(command.view_ray_bias_meters)}};
+}
+
+// std430: 32-bit scalars align to 4, vec3/ivec3 to 16 (size 12),
+// vec2 to 8 (size/array stride 8). A scalar can fill a vec3's fourth word.
+// vec4 aligns to 16 (size 16). The struct aligns to 16 with array stride 112.
+// Mirror these offsets in GLSL; the explicit reserved word is always zero.
+struct alignas(16) FarDrawRecord {
+    std::array<float, 3> relative_origin{};
+    std::int32_t arrival_eligible = 0;
+    std::array<float, 3> world_origin{};
+    std::uint32_t vertex_word_base = 0;
+    std::array<std::int32_t, 3> origin_chunk{};
+    std::uint32_t index_base = 0;
+    std::array<float, 3> origin_remainder{};
+    std::uint32_t reserved = 0;
+    std::array<std::array<float, 2>, 4> child_local_y_spans{};
+    std::array<float, 4> tier_values{}; // Tile edge, outer radius, finer radius, ray bias.
+};
+static_assert(alignof(FarDrawRecord) == 16);
+static_assert(sizeof(FarDrawRecord) == 112);
+static_assert(offsetof(FarDrawRecord, relative_origin) == 0);
+static_assert(offsetof(FarDrawRecord, arrival_eligible) == 12);
+static_assert(offsetof(FarDrawRecord, world_origin) == 16);
+static_assert(offsetof(FarDrawRecord, vertex_word_base) == 28);
+static_assert(offsetof(FarDrawRecord, origin_chunk) == 32);
+static_assert(offsetof(FarDrawRecord, index_base) == 44);
+static_assert(offsetof(FarDrawRecord, origin_remainder) == 48);
+static_assert(offsetof(FarDrawRecord, reserved) == 60);
+static_assert(offsetof(FarDrawRecord, child_local_y_spans) == 64);
+static_assert(offsetof(FarDrawRecord, tier_values) == 96);
+
 // Only the operations used by the uploader. Attribute formats are fixed:
 // 0 position = 3 float, 1 normal = 3 float, 2 material = 1 unsigned integer.
 // Driver and exact context outlive every allocation. All methods, including
@@ -29,6 +93,81 @@ public:
     // Reads one error only. An earlier error is consumed and causes refusal;
     // the uploader never drains or silently continues past unknown errors.
     virtual bool HasError() noexcept = 0;
+    // Owner thread only. Uploads both stores and returns their slot on success.
+    // On false nothing is retained; the uploader uses per-tile objects instead.
+    virtual bool AcquirePooledTile(const void* vertices,
+                                   std::uint64_t vertex_bytes,
+                                   const void* indices,
+                                   std::uint64_t index_bytes,
+                                   FarVolumePoolSlot& slot) noexcept {
+        (void)vertices;
+        (void)vertex_bytes;
+        (void)indices;
+        (void)index_bytes;
+        (void)slot;
+        return false;
+    }
+    // Owner thread only; returns a successfully acquired slot without GL work.
+    virtual void ReleasePooledTile(const FarVolumePoolSlot& slot) noexcept {
+        (void)slot;
+    }
+    // Owner thread only; submission owns state until UnbindLiveOwnership.
+    virtual bool DrawOwnedPooledTile(const FarVolumePoolSlot& slot,
+                                     std::int32_t index_count) noexcept {
+        (void)slot;
+        (void)index_count;
+        return false;
+    }
+    // Owner thread only; owns error checking and binding save/restore itself.
+    virtual bool DrawPooledTile(const FarVolumePoolSlot& slot, std::int32_t index_count) noexcept {
+        (void)slot;
+        (void)index_count;
+        return false;
+    }
+    // Owner thread/current context only. Optional pooled record submission.
+    // Never use the record route while GBufferDiagnosticCapture::Current() is set;
+    // the renderer must select the per-tile route to preserve capture identities.
+    virtual bool FarDrawRecordsAvailable() const noexcept {
+        return false;
+    }
+    // Begin resets staging; append atomically stages the record and its indirect
+    // command, or refuses without changing the staged prefix or output index.
+    virtual bool BeginFarDrawRecords() noexcept {
+        return false;
+    }
+    virtual bool AppendFarDrawRecord(const FarVolumePoolSlot& slot,
+                                     const FarDrawRecordValues& values,
+                                     std::int32_t index_count,
+                                     std::uint32_t& record_index) noexcept {
+        (void)slot;
+        (void)values;
+        (void)index_count;
+        (void)record_index;
+        return false;
+    }
+    virtual bool DrawOwnedFarDrawRecords() noexcept {
+        return false;
+    }
+    virtual bool UploadFarDrawRecords() noexcept {
+        return false;
+    }
+    // After BindLiveOwnership and upload: bind whole stores once. Ownership
+    // unbind restores all bindings, including the record SSBO, once per pass.
+    // Submit the record group before per-tile fallbacks change the VAO or 5/6.
+    virtual bool BindFarDrawRecordPass() noexcept {
+        return false;
+    }
+    // Single-record oracle; production uses DrawOwnedFarDrawRecords multi-draw.
+    // Requires an uploaded record for this slot and an owned record pass.
+    // One pre-draw error read; draw errors belong to the end-of-pass drain.
+    virtual bool DrawOwnedPooledTileRecord(const FarVolumePoolSlot& slot,
+                                           std::int32_t index_count,
+                                           std::uint32_t record_index) noexcept {
+        (void)slot;
+        (void)index_count;
+        (void)record_index;
+        return false;
+    }
     virtual void GetVertexArrayBinding(std::uint32_t& name) noexcept = 0;
     virtual void GetVertexBufferBinding(std::uint32_t& name) noexcept = 0;
     virtual void CreateVertexArray(std::uint32_t& name) noexcept = 0;
@@ -52,7 +191,28 @@ public:
         return cells.empty();
     }
     virtual void UnbindLiveOwnership() noexcept {}
+    // Consume pass errors after unbinding: errors that in-pass draw checks read after a draw, and
+    // the end-of-pass drain. Drivers without deferred error reporting return zero;
+    // a nonzero count invalidates the whole pass.
+    virtual std::uint32_t TakeDrainedErrorCount() noexcept {
+        return 0;
+    }
     virtual void ReleaseLiveOwnership() noexcept {}
+    // True only while a submission snapshot owns the draw state; tiles may then
+    // skip state queries until UnbindLiveOwnership, reading one error per draw.
+    virtual bool SubmissionStateOwned() const noexcept {
+        return false;
+    }
+    virtual bool DrawOwnedTile(std::uint32_t vao,
+                               std::uint32_t vbo,
+                               std::uint32_t ebo,
+                               std::int32_t index_count) noexcept {
+        (void)vao;
+        (void)vbo;
+        (void)ebo;
+        (void)index_count;
+        return false;
+    }
     virtual bool DrawIndexed(std::int32_t index_count) noexcept {
         (void)index_count;
         return false;
@@ -69,8 +229,10 @@ bool CheckFarVolumeGpuSizes(std::uint64_t vertex_count,
                             std::uint64_t index_count,
                             FarVolumeGpuSizes& sizes) noexcept;
 
-// One VAO, VBO and EBO, with immediate ownership even on partial creation.
+// A pool slot or one VAO, VBO and EBO, owned even on partial creation.
 // bytes() reports logical buffer stores, excluding driver overhead/physical VRAM.
+// Pool alignment padding is uncharged: the pool is one fixed, bounded,
+// separately sized store. Residency still charges unaligned logical tile bytes.
 // Resources MUST be unbound before retirement/replacement by the renderer.
 // Destruction on the wrong thread/context terminates so the upstream charge
 // cannot be released while GPU objects still exist. No deferred deletion.
@@ -90,8 +252,20 @@ public:
     std::uint32_t native_vao() const noexcept {
         return vao_;
     }
+    std::uint32_t native_vbo() const noexcept {
+        return vbo_;
+    }
+    std::uint32_t native_ebo() const noexcept {
+        return ebo_;
+    }
     std::int32_t index_count() const noexcept {
         return sizes_.index_count;
+    }
+    bool pooled() const noexcept {
+        return pooled_;
+    }
+    const FarVolumePoolSlot& pool_slot() const noexcept {
+        return slot_;
     }
 
 private:
@@ -102,11 +276,13 @@ private:
         , sizes_(sizes) {}
     FarVolumeGpuDriver& driver_;
     FarVolumeGpuSizes sizes_;
+    FarVolumePoolSlot slot_;
+    bool pooled_ = false;
     std::uint32_t vao_ = 0, vbo_ = 0, ebo_ = 0;
 };
 
 // Call only after UploadFarVolume's exact-byte admission. No extra reservation,
-// cache, reuse or staging stores. Invalid geometry makes no driver calls.
+// staging stores or residency charge. Invalid geometry makes no driver calls.
 // Saves/restores VAO and ARRAY_BUFFER (the saved VAO owns its EBO binding).
 // Restoration is checked before success; guarantees require a functioning
 // context. Allocation failure may throw before any object creation.
@@ -114,7 +290,8 @@ std::unique_ptr<FarVolumeGpuAllocation> UploadFarVolumeGpu(const FarVolumeRender
                                                            FarVolumeGpuDriver& driver);
 
 // Checked backend-specific adapter: rejects foreign allocation implementations
-// and allocations from another driver/context. Restores VAO on every draw path.
+// and allocations from another driver/context. Legacy draws restore the VAO;
+// owned submissions restore it once in the driver's UnbindLiveOwnership.
 bool DrawFarVolumeGpu(const FarVolumeGpuAllocation& allocation,
                       FarVolumeGpuDriver& driver) noexcept;
 

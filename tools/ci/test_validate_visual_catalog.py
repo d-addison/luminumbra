@@ -20,6 +20,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import validate_visual_catalog as check
+import render_visual_catalog as render
 
 
 class CatalogTests(unittest.TestCase):
@@ -62,6 +63,51 @@ class CatalogTests(unittest.TestCase):
     def test_omitted_group_cannot_shrink_denominator(self):
         self.data["rows"].remove(self.row("U10"))
         self.rejected("roster changed")
+
+    def test_historical_source_mapping_preserves_requirements(self):
+        row = self.row("D21")
+        before = check.requirement_digest(row, self.data["policy"], self.root)
+        row["reconciliation"]["source_paths_at_commit"] = {
+            row["fixture"]["source_paths"][0]: "test/shield/historical_fixture.cpp"}
+        self.assertEqual([], check.validate(self.data, self.root))
+        self.assertEqual(before, check.requirement_digest(row, self.data["policy"], self.root))
+        row["reconciliation"]["source_paths_at_commit"] = {}
+        self.assertEqual([], check.validate(self.data, self.root))
+
+    def test_historical_source_mapping_rejects_unknown_key(self):
+        self.row("D21")["reconciliation"]["source_paths_at_commit"] = {"unknown.cpp": "past.cpp"}
+        self.rejected("key must be a fixture source path")
+
+    def test_historical_source_mapping_rejects_invalid_values(self):
+        row = self.row("D21")
+        current = row["fixture"]["source_paths"][0]
+        for historical in ("../escape.cpp", "/absolute.cpp", "dir\\file.cpp", "bad\0path", "", " ",
+                           ".", "C:file.cpp", "safe/file:stream", ".GIT/config", "BUILD/file",
+                           ".codex/file", ".agents/file", None, 3):
+            with self.subTest(historical=historical):
+                row["reconciliation"]["source_paths_at_commit"] = {current: historical}
+                self.rejected("path")
+        row["reconciliation"]["source_paths_at_commit"] = {current: current}
+        self.rejected("must change the path")
+        for mapping in (None, [], "path", 1):
+            with self.subTest(mapping=mapping):
+                row["reconciliation"]["source_paths_at_commit"] = mapping
+                self.rejected("must be an object")
+
+    def test_render_historical_and_current_source_links(self):
+        pages = render.files(self.data)
+        for scenario_id in ("D21", "B11"):
+            row = self.row(scenario_id)
+            commit = row["reconciliation"]["source_commit"]
+            page = pages[f"docs/visual-catalog-{row['family']}.md"]
+            for current in row["fixture"]["source_paths"]:
+                historical = row["reconciliation"]["source_paths_at_commit"].get(current, current)
+                link = f"- [{historical}](https://github.com/d-addison/luminumbra/blob/{commit}/{historical})"
+                self.assertIn(link + (f" (now `{current}`)" if historical != current else "") + "\n", page)
+            del row["reconciliation"]["source_paths_at_commit"]
+            plain = render.files(self.data)[f"docs/visual-catalog-{row['family']}.md"]
+            for current in row["fixture"]["source_paths"]:
+                self.assertIn(f"- [{current}](https://github.com/d-addison/luminumbra/blob/{commit}/{current})\n", plain)
 
     def test_original_cannot_be_reclassified_as_added(self):
         self.row("D22")["origin"] = "added"

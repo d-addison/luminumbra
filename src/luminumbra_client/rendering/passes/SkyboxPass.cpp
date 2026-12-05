@@ -1,8 +1,12 @@
 #include "SkyboxPass.h"
+#include "../DiagnosticDrawTable.h"
+#include "../GBufferTargets.h"
 #include "core/Profiler.h"
 #include "rendering/AttributedGl.h"
 
 #include "../PassShaderLayouts.h" // enumerable ExpectedLayout registry
+#include "../SkyTwilightModel.h"
+#include "../WeatherOverlayModel.h"
 #include "PassGlHelpers.h"
 #include "core/IsolationConfig.h"
 #include "rendering/Camera.h"
@@ -11,24 +15,38 @@
 #include <GLFW/glfw3.h>
 #include <glm/gtc/matrix_transform.hpp>
 
+#include <optional>
+
 namespace Luminumbra::Rendering {
+namespace {
+// The production overlay leaves its program current. Restore that same postcondition
+// after capture, including unwinding; an inactive guard performs no GL calls.
+struct WeatherProgramRestore {
+    const Shader* shader = nullptr;
+    ~WeatherProgramRestore() {
+        if (shader) {
+            AttributedGl::UseProgram(glUseProgram, shader->Id());
+        }
+    }
+};
+} // namespace
 
 SkyboxPass::SkyboxPass() = default;
 SkyboxPass::~SkyboxPass() = default;
 
 void SkyboxPass::init_shader(const std::filesystem::path& root_path) {
     // the atmospheric skybox (scattering, clouds, stars, aurora)
-    // supersedes the original flat-gradient skybox.frag. It honors the same
+    // supersedes the original flat-gradient sky shader. It honors the same
     // uniform interface (u_sunDirection/u_moonDirection/u_sunIntensity/u_time)
     // plus defaulted u_atmosDensity/u_cloudCoverage/u_skyTint uniforms.
     m_skybox_shader =
         std::make_unique<Shader>((root_path / "res/shaders/skybox.vert").string().c_str(),
-                                 (root_path / "res/shaders/enhanced_skybox.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_skybox_shader ? m_skybox_shader->Id() : 0u, "shader.skybox");
+                                 (root_path / "res/shaders/skybox.frag").string().c_str());
     if (m_skybox_shader && m_skybox_shader->IsValid()) {
-        if (const ExpectedLayout* layout = FindPassExpectedLayout("skybox"))
-            m_skybox_shader->ValidateLayout(*layout);
+        if (const ExpectedLayout* layout = FindPassExpectedLayout("skybox");
+            layout && !m_skybox_shader->ValidateLayout(*layout)) {
+            m_skybox_shader.reset();
+        }
     }
 
     // screen-space weather overlay (rain/snow/fog/storm). Reuses
@@ -36,13 +54,13 @@ void SkyboxPass::init_shader(const std::filesystem::path& root_path) {
     m_weather_shader =
         std::make_unique<Shader>((root_path / "res/shaders/ssao.vert").string().c_str(),
                                  (root_path / "res/shaders/weather_system.frag").string().c_str());
-    PassGl::label_gl_object(
-        GL_PROGRAM, m_weather_shader ? m_weather_shader->Id() : 0u, "shader.weather_overlay");
     // NB: weather_system.frag declares gPosition but never samples it (stripped) ->
     // the registry entry excludes it, so this validates clean + non-vacuously.
     if (m_weather_shader && m_weather_shader->IsValid()) {
-        if (const ExpectedLayout* layout = FindPassExpectedLayout("weather_overlay"))
-            m_weather_shader->ValidateLayout(*layout);
+        if (const ExpectedLayout* layout = FindPassExpectedLayout("weather_overlay");
+            layout && !m_weather_shader->ValidateLayout(*layout)) {
+            m_weather_shader.reset();
+        }
     }
 }
 
@@ -170,10 +188,11 @@ void SkyboxPass::init_geometry() {
     static_assert(sizeof(skyboxVertices) == 108 * sizeof(float), "skybox cube must be 36 vertices");
     glGenVertexArrays(1, &m_skybox_vao);
     glGenBuffers(1, &m_skybox_vbo);
-    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_skybox_vao, "skybox.vao");
-    PassGl::label_gl_object(GL_BUFFER, m_skybox_vbo, "skybox.vbo");
+
     glBindVertexArray(m_skybox_vao);
+    PassGl::label_gl_object(GL_VERTEX_ARRAY, m_skybox_vao, "skybox.vao");
     glBindBuffer(GL_ARRAY_BUFFER, m_skybox_vbo);
+    PassGl::label_gl_object(GL_BUFFER, m_skybox_vbo, "skybox.vbo");
     glBufferData(GL_ARRAY_BUFFER, sizeof(skyboxVertices), &skyboxVertices, GL_STATIC_DRAW);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)nullptr);
@@ -196,15 +215,29 @@ void SkyboxPass::reset_shader() {
     m_weather_shader.reset();
 }
 
+SkyboxPass::CallerState SkyboxPass::CallerState::QueryExternal() {
+    return {.cull_enabled = glIsEnabled(GL_CULL_FACE)};
+}
+
+void SkyboxPass::execute_external(const RenderContext& ctx,
+                                  const Camera& camera,
+                                  bool draw_weather_overlay) {
+    LUMIN_PROFILE_ZONE_N("GL SkyboxPass.execute_external");
+    return execute(ctx, camera, draw_weather_overlay, CallerState::QueryExternal());
+}
+
 void SkyboxPass::execute(const RenderContext& ctx,
                          const Camera& camera,
-                         bool draw_weather_overlay) {
+                         bool draw_weather_overlay,
+                         const CallerState& caller) {
     LUMIN_PROFILE_ZONE_N("GL SkyboxPass.execute");
+    if (!m_skybox_shader || !m_skybox_shader->IsValid())
+        return;
     glDepthFunc(GL_GEQUAL);
     // The camera sits inside the skybox cube, so its upward faces wind
     // clockwise from the inside view and were backface-culled (black wedges
     // above ~50 degrees elevation, first caught by skybox_visual_smoke).
-    const GLboolean cull_was_enabled = glIsEnabled(GL_CULL_FACE);
+    const GLboolean cull_was_enabled = caller.cull_enabled;
     if (cull_was_enabled) {
         glDisable(GL_CULL_FACE);
     }
@@ -253,7 +286,8 @@ void SkyboxPass::execute(const RenderContext& ctx,
     // noon). The skybox shader compares dot(viewDir, u_sunDirection) against
     // ~1 to place the sun/moon discs, so it needs the toward-body directions:
     // with the old wiring the discs sat below the horizon and never rendered.
-    m_skybox_shader->setVec3("u_sunDirection", -ctx.sun.direction);
+    const glm::vec3 toward_sun = -ctx.sun.direction;
+    m_skybox_shader->setVec3("u_sunDirection", toward_sun);
     m_skybox_shader->setVec3("u_moonDirection", -ctx.moon_direction);
     m_skybox_shader->setFloat("u_sunIntensity", ctx.sun.intensity);
     // continuous day->twilight->night factor from the
@@ -278,8 +312,7 @@ void SkyboxPass::execute(const RenderContext& ctx,
     m_skybox_shader->setInt("u_useSkyLut", sky_lut_ready ? 1 : 0);
     // dot(toward-sun, up): the transmittance LUT's mu axis. up is +Y; the
     // pipeline stores the light-travel direction, so toward-sun is -direction.
-    m_skybox_shader->setFloat("u_sunCosZenith",
-                              glm::dot(-ctx.sun.direction, glm::vec3(0.0f, 1.0f, 0.0f)));
+    m_skybox_shader->setFloat("u_sunCosZenith", toward_sun.y);
     // push the wind-advected cloud-coverage state to the sky-dome.
     // The shader holds GLSL defaults, but the live scroll offset/coverage must be
     // pushed each frame or the dome clouds never drift (and never register with the
@@ -298,7 +331,8 @@ void SkyboxPass::execute(const RenderContext& ctx,
         m_skybox_shader->setFloat("u_cloudShadowStrength", cloud.shadow_strength);
     }
 
-    //
+    // Twilight uniforms follow the sun elevation, adding a cool-to-warm glow only
+    // above astronomical twilight and handing over to the scattering dome in daylight.
     //  (defect 5) AURORA gate -- a deep-night-only strength from the sun's RAW
     //  elevation. u_skyDayFactor cannot separate dusk (sun on the horizon) from
     //  night (sun below), so derive the gate here: the sun must be clearly below
@@ -317,12 +351,16 @@ void SkyboxPass::execute(const RenderContext& ctx,
         // sun_up_factor >= -0.22 (dusk/twilight), full by -0.42 (deep night).
         const float aurora_strength = glm::smoothstep(-0.22f, -0.42f, sun_up_factor);
         m_skybox_shader->setFloat("u_auroraStrength", aurora_strength);
+        m_skybox_shader->setFloat("u_skyTwilight", SkyTwilightGlow(sun_up_factor));
+        m_skybox_shader->setFloat("u_skyTwilightWarmth", SkyTwilightWarmth(sun_up_factor));
 
-        const float storm_floor = glm::clamp(ctx.weather_state->storm_intensity, 0.0f, 1.0f);
+        const auto weather =
+            ResolveWeatherOverlayState(*ctx.weather_state, ctx.weather_type, ctx.weather_intensity);
+        const float storm_floor = glm::clamp(ResolveWeatherOvercast(weather), 0.0f, 1.0f);
         m_skybox_shader->setFloat("u_stormSkyFloor", storm_floor);
     }
     glBindVertexArray(m_skybox_vao);
-    Luminumbra::Rendering::AttributedGl::Submit(glDrawArrays, GL_TRIANGLES, 0, 36);
+    Luminumbra::Rendering::AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLES}, 0, 36);
     (*ctx.skybox_draw_counter)++;
     glBindVertexArray(0);
     if (sky_lut_ready) {
@@ -381,7 +419,30 @@ void SkyboxPass::execute_weather_overlay(const RenderContext& ctx,
     glBindFramebuffer(GL_FRAMEBUFFER, ctx.lit_scene.id);
     glDisable(GL_DEPTH_TEST);
 
-    m_weather_shader->use();
+    Shader* draw_shader = m_weather_shader.get();
+    WeatherProgramRestore diagnostic_program;
+    std::optional<GBufferDiagnosticAttachment> diagnostic_attachment;
+    if (auto* capture = GBufferDiagnosticCapture::Current()) {
+        GLint color_texture = 0;
+        GLint attachment_type = 0;
+        glGetNamedFramebufferAttachmentParameteriv(ctx.lit_scene.id,
+                                                   GL_COLOR_ATTACHMENT0,
+                                                   GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
+                                                   &attachment_type);
+        if (attachment_type == GL_TEXTURE) {
+            glGetNamedFramebufferAttachmentParameteriv(ctx.lit_scene.id,
+                                                       GL_COLOR_ATTACHMENT0,
+                                                       GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
+                                                       &color_texture);
+        }
+        diagnostic_attachment.emplace(ctx.lit_scene.id,
+                                      static_cast<GLuint>(color_texture),
+                                      DiagnosticExtent{ctx.internal_w(), ctx.internal_h()});
+        diagnostic_program.shader = m_weather_shader.get();
+        draw_shader = capture->variant(draw_shader, false);
+    }
+
+    draw_shader->use();
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, ctx.opaque_scene.id);
     glActiveTexture(GL_TEXTURE1);
@@ -390,21 +451,21 @@ void SkyboxPass::execute_weather_overlay(const RenderContext& ctx,
     glBindTexture(GL_TEXTURE_2D, ctx.gbuffer_position.id);
     glActiveTexture(GL_TEXTURE3);
     glBindTexture(GL_TEXTURE_2D, ctx.gbuffer_normal.id);
-    m_weather_shader->setInt("u_sceneColor", 0);
-    m_weather_shader->setInt("u_sceneDepth", 1);
-    m_weather_shader->setInt("gPosition", 2);
-    m_weather_shader->setInt("gNormal", 3);
-    m_weather_shader->setFloat("u_time", ctx.time_seconds);
-    m_weather_shader->setVec3("u_cameraPos", camera.Position);
-    m_weather_shader->setMat4("u_inverseView", glm::inverse(camera.GetViewMatrix()));
-    m_weather_shader->setMat4("u_inverseProjection",
-                              ctx.far_world_ladder ? ctx.gbuffer_inverse_projection
-                                                   : glm::inverse(projection));
+    draw_shader->setInt("u_sceneColor", 0);
+    draw_shader->setInt("u_sceneDepth", 1);
+    draw_shader->setInt("gPosition", 2);
+    draw_shader->setInt("gNormal", 3);
+    draw_shader->setFloat("u_time", ctx.time_seconds);
+    draw_shader->setVec3("u_cameraPos", camera.Position);
+    draw_shader->setMat4("u_inverseView", glm::inverse(camera.GetViewMatrix()));
+    draw_shader->setMat4("u_inverseProjection",
+                         ctx.far_world_ladder ? ctx.gbuffer_inverse_projection
+                                              : glm::inverse(projection));
     // Weather fog scattering follows the lighting-pass convention (the
     // light-travel direction), unlike the skybox disc uniforms above.
-    m_weather_shader->setVec3("u_sunDirection", ctx.sun.direction);
-    m_weather_shader->setVec3("u_sunColor", ctx.sun.color);
-    m_weather_shader->setFloat("u_sunIntensity", ctx.sun.intensity);
+    draw_shader->setVec3("u_sunDirection", ctx.sun.direction);
+    draw_shader->setVec3("u_sunColor", ctx.sun.color);
+    draw_shader->setFloat("u_sunIntensity", ctx.sun.intensity);
 
     // the weather uniforms are SIM-DRIVEN when a replicated weather
     // state has been pushed (one-way, ): the WeatherSystem region category +
@@ -414,61 +475,28 @@ void SkyboxPass::execute_weather_overlay(const RenderContext& ctx,
     // WeatherType+intensity) is the FALLBACK for non-driven callers. The wetness
     // material response (u_wetness) is: it shifts roughness/albedo by
     // local precip and never feeds back into the sim or world_hash.
-    float rain = 0.0f;
-    float snow = 0.0f;
-    float fog = 0.0f;
-    float storm = 0.0f;
-    float wetness = 0.0f;
-    glm::vec3 wind_dir(1.0f, 0.0f, 0.0f);
-    float wind_strength = 0.0f;
-    if (ctx.weather_state->driven) {
-        const WeatherRenderState& w = *ctx.weather_state;
-        rain = w.rain_intensity;
-        snow = w.snow_intensity;
-        fog = w.fog_density;
-        storm = w.storm_intensity;
-        wetness = w.wetness;
-        wind_dir = w.wind_direction;
-        wind_strength = w.wind_strength;
-    } else {
-        // Legacy DEBUG mapping. Rain carries a sub-lightning storm component
-        // (overcast darkening without flashes) and light fog; Storm enables the
-        // full storm path.
-        const float intensity = ctx.weather_intensity;
-        switch (ctx.weather_type) {
-            case WeatherType::Rain:
-                rain = intensity;
-                storm = 0.25f * intensity;
-                fog = 0.1f * intensity;
-                break;
-            case WeatherType::Snow:
-                snow = intensity;
-                fog = 0.05f * intensity;
-                break;
-            case WeatherType::Fog:
-                fog = intensity;
-                break;
-            case WeatherType::Storm:
-                rain = intensity;
-                storm = intensity;
-                break;
-            case WeatherType::None:
-            default:
-                break;
-        }
-        wetness = rain;
-        wind_strength = 0.3f * intensity;
-    }
-    m_weather_shader->setFloat("u_rainIntensity", rain);
-    m_weather_shader->setFloat("u_snowIntensity", snow);
-    m_weather_shader->setFloat("u_fogDensity", fog);
-    m_weather_shader->setFloat("u_stormIntensity", storm);
-    m_weather_shader->setFloat("u_wetness", wetness);
-    m_weather_shader->setVec3("u_windDirection", wind_dir);
-    m_weather_shader->setFloat("u_windStrength", wind_strength);
+    const auto weather =
+        ResolveWeatherOverlayState(*ctx.weather_state, ctx.weather_type, ctx.weather_intensity);
+    draw_shader->setFloat("u_rainIntensity", weather.rain_intensity);
+    draw_shader->setFloat("u_snowIntensity", weather.snow_intensity);
+    draw_shader->setFloat("u_fogDensity", weather.fog_density);
+    draw_shader->setFloat("u_stormIntensity", ResolveWeatherOvercast(weather));
+    draw_shader->setFloat("u_wetness", weather.wetness);
+    draw_shader->setVec3("u_windDirection", weather.wind_direction);
+    draw_shader->setFloat("u_windStrength", weather.wind_strength);
 
     glBindVertexArray(ctx.screen_quad_vao);
-    Luminumbra::Rendering::AttributedGl::Submit(glDrawArrays, GL_TRIANGLE_STRIP, 0, 4);
+    if (auto* capture = GBufferDiagnosticCapture::Current()) {
+        capture->write_current({.mesh_path = {},
+                                .shader_variant = "weather_overlay",
+                                .chunk = {},
+                                .lod = 0,
+                                .ownership = DiagnosticOwnership::Live,
+                                .pass = DiagnosticPass::Forward,
+                                .provenance = DiagnosticProvenance::Mesh,
+                                .generated_mesh = "weather-overlay/fullscreen-quad"});
+    }
+    Luminumbra::Rendering::AttributedGl::Submit(glDrawArrays, GLenum{GL_TRIANGLE_STRIP}, 0, 4);
     glBindVertexArray(0);
     glActiveTexture(GL_TEXTURE0);
     glEnable(GL_DEPTH_TEST);

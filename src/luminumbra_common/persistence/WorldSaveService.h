@@ -1,6 +1,8 @@
 #pragma once
+#include "SaveWorkCounts.h"
 
 #include "SaveTransaction.h"
+#include "WorldPersistenceRoundtrip.h"
 #include "fields/FieldPageState.h"
 #include "world/ActiveRegionLedger.h"
 #include "world/FarVolumeMemory.h"
@@ -10,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <initializer_list>
@@ -29,9 +32,17 @@ struct EntityRegistrySnapshot;
 
 namespace Luminumbra::Persistence {
 
+// Admission shared by legacy migration, regional resolution and terrain-less reads.
+// Active grids must be complete; dormant grids may retain bounded integer truth.
+bool HasValidWaterColumnState(const Chunk& chunk);
+
 class CreatedWorldArtifacts;
 struct BoundPublicationStage;
 struct PlantSnapshot;
+namespace detail {
+struct NamespaceFlushObservation;
+struct StableVolumeIdentity;
+} // namespace detail
 
 // Counters describing one incremental save pass over the streaming state.
 struct WorldSaveDirtyReport {
@@ -56,12 +67,115 @@ struct RegionDigestInputs {
     std::string field_page_bytes{};
 };
 
+// Prepared on the owner boundary; chunk references stay fenced until hashing finishes.
+// Chunks are already filtered and sorted by id, with live over parked over durable precedence.
+struct PreparedRegionDigest {
+    std::vector<std::shared_ptr<Chunk>> chunks;
+    std::string ground_object_bytes;
+    std::string field_page_bytes;
+};
+std::uint64_t HashPreparedRegionDigest(const PreparedRegionDigest& prepared);
+
+// Process-local values only: never serialized or used as a cache key.
+struct AuthorityRuntimeHashes {
+    std::string wind;
+    std::string weather;
+    std::string aether;
+    std::string scent;
+    std::string ecology;
+    std::string plant;
+    std::string aether_state;
+};
+
+// Each legacy consumer selects its own quantity from the same immutable observation.
+struct AuthorityHashCapture {
+    const std::string streamed;
+    const std::string chunk;
+    const std::string composite;
+    const WorldStreamingStateSubHashes sub;
+};
+
+enum class AuthorityCaptureStatus {
+    Ready,
+    MissingCursor,
+    IncompleteOwner,
+    PreparationRefused
+};
+// Bridges the legacy void hash callbacks. The checked API itself returns status.
+class AuthorityCaptureRefused final : public std::exception {
+public:
+    explicit AuthorityCaptureRefused(
+        AuthorityCaptureStatus capture_status = AuthorityCaptureStatus::PreparationRefused) noexcept
+        : m_status(capture_status) {}
+    AuthorityCaptureStatus status() const noexcept {
+        return m_status;
+    }
+    const char* what() const noexcept override {
+        return "authority capture refused";
+    }
+
+private:
+    AuthorityCaptureStatus m_status;
+};
+// Which slots a consumer reads. Skipped slots stay empty; every requested slot is computed
+// from the same observation as a full capture. Single-slot consumers avoid re-serializing
+// the streamed state for slots they discard.
+enum class AuthorityCaptureParts {
+    All,                 // streamed, chunk, composite and sub-hashes
+    Composite,           // streamed, chunk and composite
+    SubHashes,           // sub-hashes only
+    Chunk,               // streamed and chunk only
+    StreamedAndSubHashes // streamed and sub-hashes; never prepares regional owners
+};
+struct AuthorityCaptureResult {
+    AuthorityCaptureStatus status = AuthorityCaptureStatus::PreparationRefused;
+    std::optional<AuthorityHashCapture> capture;
+};
+
+// Owner-thread, settled inputs only. Refusal never returns a partially filled capture.
+// An absent regional projection selects the legacy streamed chunk slot.
+[[nodiscard]] AuthorityCaptureResult
+CaptureAuthorityHashes(const WorldStreamingState& state,
+                       std::optional<std::uint64_t> water_sim_cursor,
+                       const std::optional<std::string>& regional_projection = std::nullopt,
+                       const std::string& entity_snapshot_json = {},
+                       const AuthorityRuntimeHashes& runtime = {},
+                       AuthorityCaptureParts parts = AuthorityCaptureParts::All,
+                       AuthoritySubHashMask requested = AuthoritySubHashMask::All,
+                       AuthorityHashWork* work = nullptr);
+
+// Caller-selected participating regions, in canonical (x,z) order with no duplicates.
+// Frozen digests bypass preparation, matching the settled ledger's existing projection.
+struct AuthorityRegionInput {
+    world::RegionKey key;
+    RegionDigestInputs inputs;
+    std::optional<std::uint64_t> frozen_digest;
+};
+struct AuthorityRegionalInputs {
+    std::filesystem::path save_dir;
+    bool require_index = true;
+    std::vector<AuthorityRegionInput> regions;
+};
+
+// Reads, hashes and releases one prepared region at a time. No decoded owner collection
+// spans the region loop. SubHashes and StreamedAndSubHashes do not inspect regional inputs.
+[[nodiscard]] AuthorityCaptureResult
+CaptureAuthorityHashes(const WorldStreamingState& state,
+                       std::optional<std::uint64_t> water_sim_cursor,
+                       const AuthorityRegionalInputs& regional,
+                       const std::string& entity_snapshot_json = {},
+                       const AuthorityRuntimeHashes& runtime = {},
+                       AuthorityCaptureParts parts = AuthorityCaptureParts::All,
+                       AuthoritySubHashMask requested = AuthoritySubHashMask::All,
+                       AuthorityHashWork* work = nullptr);
+
 // One owner-thread digest operation admits the index once. Durable authority is cached by
 // publication revision and native file versions; live and parked inputs are always projected.
 class RegionDigestOperation {
 public:
     RegionDigestOperation(const std::filesystem::path& save_dir, bool require_index);
     std::uint64_t digest(world::RegionKey key, const RegionDigestInputs& inputs);
+    PreparedRegionDigest prepare(world::RegionKey key, const RegionDigestInputs& inputs);
     [[nodiscard]] std::size_t index_reads() const {
         return m_index_reads;
     }
@@ -70,6 +184,7 @@ public:
     }
 
 private:
+    PreparedRegionDigest PrepareChunks(world::RegionKey key, const RegionDigestInputs& inputs);
     std::filesystem::path m_save_dir;
     SnapshotIndex m_index;
     std::uint64_t m_publication_revision = 0;
@@ -284,6 +399,15 @@ public:
                               std::vector<std::string>* errors = nullptr,
                               const std::stop_token& stop = {});
 
+    // Read-only catalog inspection. Indexed saves check container structure and all snapshot
+    // fingerprints without decoding lod-0 payloads. Unindexed saves use complete validation.
+    // This verdict never authorizes loading or writing: those require validate_save/load_world.
+    // The optional output stays false on refusal or when indexed payloads were skipped.
+    static bool inspect_save(const std::filesystem::path& save_dir,
+                             std::vector<std::string>* errors = nullptr,
+                             const std::stop_token& stop = {},
+                             bool* payloads_verified = nullptr);
+
     // Uses the same durable temporary-file/atomic replacement path as chunk containers.
     // Refuses an unsupported existing save before touching its metadata.
     static bool save_metadata(const std::string& bytes,
@@ -398,6 +522,9 @@ public:
         AuthorityMembership membership = AuthorityMembership::Unavailable;
         std::uint64_t generation = 0;
         std::uint64_t source_identity = 0;
+        // Read-local work receipts, including envelope verification and validation
+        // outside the window. Process-local only; never serialized.
+        std::uint64_t compressed_bytes = 0, decoded_bytes = 0;
         std::vector<AuthorityMemberEvidence, World::FarVolumePoolAllocator<AuthorityMemberEvidence>>
             members;
         std::vector<std::shared_ptr<const Chunk>,
@@ -594,39 +721,73 @@ public:
     // Versioned journal records append through one verified handle; total control bytes stay
     // within kMaxSnapshotIndexBytes, retaining rollback_reserve bytes for recovery.
     // Empty expected identity requests exclusive creation.
+    // An optional observation describes only an appended commit's final successful flush,
+    // using volume metadata from that same handle. Initial publication supplies no observation.
+    // Cached callers supply exact expected_bytes (bounded by kMaxSnapshotIndexBytes),
+    // compared through the writable handle before truncation or append. A nonzero
+    // version additionally requires those bytes and matching handle metadata.
+    // The version is replaced from the bound object after the delimiter flush;
+    // Windows retains an attribute-only handle across writer close for settled timestamps.
+    // Zero means unavailable or failed (including initial publication); readers must reload.
     static bool append_journal_record(const std::filesystem::path& path,
                                       const std::string& record,
                                       ArtifactIdentity& identity,
                                       std::vector<std::string>* errors,
-                                      std::size_t rollback_reserve = 0);
+                                      std::size_t rollback_reserve = 0,
+                                      detail::NamespaceFlushObservation* observation = nullptr,
+                                      std::array<std::uint64_t, 8>* version = nullptr,
+                                      const std::string* expected_bytes = nullptr);
     // Recovery operations require the recorded object, including at the destructive operation.
     // A file with more than max_links names is reported as neither identified nor missing.
+    // Optional stable volume metadata comes from that same inspected handle; zero is unknown.
     static bool artifact_identity(const std::filesystem::path& path,
                                   ArtifactIdentity& identity,
                                   bool& missing,
                                   bool directory = false,
-                                  unsigned max_links = std::numeric_limits<unsigned>::max());
+                                  unsigned max_links = std::numeric_limits<unsigned>::max(),
+                                  detail::StableVolumeIdentity* stable_volume = nullptr);
     // Caller owns publication; this inspection does not reacquire the file's read lock.
     static bool artifact_version(const std::filesystem::path& path,
                                  std::array<std::uint64_t, 8>& version,
                                  bool& missing);
+    // Nondestructively isolate a receipt-inventoried directory in the same parent.
+    // Both identities are checked on bound no-reparse handles; never replace a name.
+    static bool retain_owned_directory(const std::filesystem::path& source,
+                                       const std::filesystem::path& destination,
+                                       const ArtifactIdentity& identity,
+                                       const ArtifactIdentity& parent_identity,
+                                       std::vector<std::string>* errors);
+    // A supplied known stable volume must also match the handle used for removal.
+    // Windows refuses a supplied unknown identity; callers retain its receipt.
     static bool remove_owned_entry(const std::filesystem::path& path,
                                    const ArtifactIdentity& identity,
                                    std::vector<std::string>* errors,
                                    bool directory = false,
-                                   const BoundPublicationStage* stage = nullptr);
+                                   const BoundPublicationStage* stage = nullptr,
+                                   const detail::StableVolumeIdentity* stable_volume = nullptr);
     static bool prepare_restoration(const std::filesystem::path& staging,
                                     const std::string& bytes,
                                     std::filesystem::path& temp,
                                     ArtifactIdentity& identity,
                                     std::vector<std::string>* errors);
+    // Receipt-backed replacement verifies retired_volume on the final deletion handle.
     static bool publish_restoration(const std::filesystem::path& temp,
                                     const std::filesystem::path& destination,
                                     const ArtifactIdentity& expected,
                                     const ArtifactIdentity& incoming,
                                     std::vector<std::string>* errors,
                                     const BoundPublicationStage* source_stage = nullptr,
-                                    const BoundPublicationStage* retired_stage = nullptr);
+                                    const BoundPublicationStage* retired_stage = nullptr,
+                                    const detail::StableVolumeIdentity* retired_volume = nullptr);
+    // Complete a matching or newly published restoration before advancing rollback.
+    // Rebinds the recorded identity; Windows retries its writable-handle flush, POSIX
+    // repeats all four relevant parent barriers. Failure retains the recovery journal.
+    // Replay companions may retain other names; snapshot restorations require one link.
+    static bool complete_restoration(const std::filesystem::path& destination,
+                                     const ArtifactIdentity& expected,
+                                     const std::array<std::filesystem::path, 4>& parents,
+                                     std::vector<std::string>* errors,
+                                     unsigned max_links = 1);
     // Unlinks `path` when it exists (a missing file is success) and flushes the parent directory.
     // Fires "before-delete"/"after-delete".
     static bool durable_remove(const std::filesystem::path& path,
@@ -634,12 +795,13 @@ public:
     // fsync of a directory (no-op success where the platform cannot open directories).
     static bool durable_flush_directory(const std::filesystem::path& directory,
                                         std::vector<std::string>* errors = nullptr);
-    // Number of full load_world decodes since process start (single-decode contract tests).
-    static std::uint64_t decode_count_for_testing();
     // Number of region record payload compressions since process start.
     static std::uint64_t record_compression_count_for_testing();
     // Number of lod-0 chunk record payload decodes since process start.
     static std::uint64_t chunk_record_decode_count_for_testing();
+    // Calling-thread cumulative work. Take differences within one save worker boundary;
+    // parallel encoders contribute their plain per-record counts after joining.
+    [[nodiscard]] static SaveWorkCounts work_counts();
     // Number of region lod-0 fingerprints hashed (not reused from identical bytes) since
     // process start.
     static std::uint64_t region_fingerprint_count_for_testing();
@@ -777,13 +939,16 @@ public:
     // Loads a previously saved snapshot into state. A missing snapshot file is
     // a clean miss (fresh world): returns false WITHOUT appending an error.
     // Malformed or unreadable snapshots return false with diagnostics.
+    // regional_water explicitly opts into column migration; inventory collection
+    // alone preserves the legacy per-chunk layout. Validation never migrates.
     bool load_world(WorldStreamingState& state,
                     const std::filesystem::path& save_dir,
                     std::vector<std::string>& errors,
                     const std::stop_token& stop = {},
                     const std::unordered_set<ChunkID>* retain_chunks = nullptr,
                     std::vector<IVec3>* authoritative_inventory = nullptr,
-                    std::size_t* decoded_chunk_count = nullptr) const;
+                    std::size_t* decoded_chunk_count = nullptr,
+                    bool regional_water = false) const;
 
     // Deterministic hash of the streaming state, reusing the persistence hash
     // machinery (fnv1a_64 over the canonical snapshot bytes). Format
@@ -806,6 +971,18 @@ public:
                                            const std::filesystem::path& save_dir,
                                            std::vector<std::string>* errors = nullptr,
                                            bool acknowledge_dirty = true) const;
+
+private:
+    bool load_world_impl(WorldStreamingState& state,
+                         const std::filesystem::path& save_dir,
+                         std::vector<std::string>& errors,
+                         const std::stop_token& stop,
+                         const std::unordered_set<ChunkID>* retain_chunks,
+                         bool regional_water,
+                         std::vector<IVec3>* authoritative_inventory,
+                         std::size_t* decoded_chunk_count,
+                         bool catalog_only,
+                         bool* payloads_verified = nullptr) const;
 };
 
 } // namespace Luminumbra::Persistence
