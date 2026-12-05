@@ -227,11 +227,12 @@ TEST(ResourceOrder, IdentityTiesNeverOverrideNearerResources) {
     registry.emplace<C::ScavengerComponent>(actor);
     registry.get<C::CreatureComponent>(actor).hunger = 0.9f;
     registry.emplace<C::ForagerComponent>(actor, 4, 4, 4, 4, false, 0u);
-    for (bool near : {false, true}) {
-        const auto source = Identified(registry, near ? kHighId : kLowId, near ? 98.0f : 110.0f);
+    for (bool closer : {false, true}) {
+        const auto source =
+            Identified(registry, closer ? kHighId : kLowId, closer ? 98.0f : 110.0f);
         registry.get<C::CreatureComponent>(source).eaten = true;
         registry.emplace<C::WaterHoleComponent>(source).radius = 0;
-        registry.emplace<C::FoodSourceComponent>(source, near ? 3 : 7, 4, 1);
+        registry.emplace<C::FoodSourceComponent>(source, closer ? 3 : 7, 4, 1);
     }
     A::RunThirstOnTickV2(registry, 0.0f);
     A::RunScavengingOnTickV2(registry, 0);
